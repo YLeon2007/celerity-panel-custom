@@ -22,7 +22,7 @@ with patch.object(sys, 'argv', sys.argv[:1]):
 from rebuildTransitMainWindowHost import System
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from rebuildTransitDirectReceipt import DirectReceipt, direct_main_wire, FINAL, LEGACY_NET, UNCONFIRMED, UNPROVED, WRITERS
+from rebuildTransitDirectReceipt import DirectReceipt, direct_main_wire, FINAL, LEGACY_NET, MAIN_DRIFT, UNCONFIRMED, UNPROVED, WRITERS
 from rebuildTransitMainSession import HostMainFlock, HostMainSession, WindowError
 import rebuildTransitMainWindow as window
 from rebuildTransitMainWindow import XRAY_PROPS
@@ -31,6 +31,7 @@ from rebuildTransitMainWindow import XRAY_PROPS
 class ReceiptFixture(unittest.TestCase):
     active_bridge = False
     legacy_empty_bridge = False
+    reattest_before_apply = False
 
     def setUp(self):
         f = self.f = fixture.RuntimeReattest()
@@ -59,6 +60,16 @@ class ReceiptFixture(unittest.TestCase):
             f.manifest['before']['bridge'] = h['read'](h['BRIDGE'])
             f.manifest['before']['units'][b] = h['install_unit_pins'](f.units)[b]
             f.save_manifest()
+        if self.reattest_before_apply:
+            # Stock Install can lack boot/PID pins. The modeled boot change
+            # triggers the existing typed refusal and attestation, not a
+            # hand-written runtime or a repair after the ordinary Apply.
+            with patch.dict(f.request):
+                del f.request['nodeId']
+                self.assertEqual(f.call('check-apply-network'), (70, '', 'DIRECT_RUNTIME_REATTEST_REQUIRED\n'))
+            self.call('reattest-runtime')
+            runtime = self.manifest()['runtime']
+            self.pre_apply_epoch = {key: runtime[key] for key in ('boot', 'invocations', 'pids')}
         params, handoff = f.apply_fixture(bridge=self.active_bridge)
         if self.legacy_empty_bridge:
             f.put(h['BRIDGE'] + '.rebuild-' + params['stageId'] + '.json', h['EMPTY_BRIDGE_BYTES'], 0o600)
@@ -74,7 +85,8 @@ class ReceiptFixture(unittest.TestCase):
             f.rows.append(('tcp', '127.0.0.1', 9443, ['76']))
         self.call('finalize-apply-profiles', proof=proof)
         f.request['nodeId'] = f.node
-        self.call('reattest-runtime')
+        if not self.reattest_before_apply:
+            self.call('reattest-runtime')
         self.original = self.main.read_bytes()
         self.loaded = self.original
         cfg = json.loads(self.original)
@@ -422,10 +434,10 @@ class ReceiptHost(ReceiptFixture):
         h, f = self.h, self.f
         original = self.manifest()
 
-        def stale(receipt):
-            receipt['runtime']['invocations'][0] = '9' * 32
+        def stale_vpn(receipt):
+            receipt['runtime']['invocations'][1] = '9' * 32
 
-        for edit in (lambda m: m.pop('currentApply'), lambda m: m['runtime'].pop('pids'), stale,
+        for edit in (lambda m: m.pop('currentApply'), lambda m: m['runtime'].pop('pids'), stale_vpn,
                      lambda m: m.update(phase='apply-profiles-pending'), lambda m: m.update(unknown=True)):
             with self.subTest(edit=edit):
                 changed = copy.deepcopy(original)
@@ -523,6 +535,16 @@ class ReceiptHost(ReceiptFixture):
 class ActiveBridgeReceiptHost(ReceiptFixture):
     active_bridge = True
 
+    def test_replaced_active_bridge_invocation_refuses(self):
+        frozen = self.f.image()
+        with patch.dict(self.f.units[self.h['B']], InvocationID='f' * 32), self.session() as session:
+            with self.assertRaises(WindowError) as exc:
+                self.capture(session)
+            self.assertEqual((exc.exception.code, exc.exception.check_id), (UNPROVED, 'runtime-epoch'))
+        self.assertEqual(self.f.image(), frozen)
+        self.assertEqual(self.effects(), [])
+        self.assertEqual(self.write_calls, 0)
+
     def test_active_bridge_epoch_preserved_in_fenced_chap_phase(self):
         h, f = self.h, self.f
         users = [dict(login='synthetic', password='fixture-only', ipAddress='10.60.0.4', enabled=True)]
@@ -558,6 +580,7 @@ class ActiveBridgeReceiptHost(ReceiptFixture):
 
 class StockAbsentBridgeReceiptHost(ReceiptFixture):
     legacy_empty_bridge = True
+    reattest_before_apply = True
 
     def setUp(self):
         super().setUp()
@@ -591,20 +614,31 @@ class StockAbsentBridgeReceiptHost(ReceiptFixture):
                  subprocess=SimpleNamespace(run=run, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE,
                                             TimeoutExpired=subprocess.TimeoutExpired))
 
-    def test_stock_not_found_bridge_capture_and_cutover_preserve_legacy_profile(self):
+    def test_ordinary_apply_restart_then_serial_capture_and_cutover(self):
         b = self.h['B']
         self.assertEqual(self.h['unit'](b)['UnitFileState'], 'not-found')
         before = self.manifest()
+        self.assertEqual({key: before['runtime'][key] for key in self.pre_apply_epoch}, self.pre_apply_epoch)
+        x = self.f.units[self.x]
+        self.assertNotEqual(x['InvocationID'], self.pre_apply_epoch['invocations'][0])
+        self.assertNotEqual(x['MainPID'], self.pre_apply_epoch['pids'][0])
         self.assertIsNone(before['currentApply']['bridgeUnit'])
         self.assertIs(before['currentApply']['bridgeActive'], False)
         self.assertTrue(self.h['canonical_empty_bridge'](self.h['read'](self.h['BRIDGE'])))
         frozen = self.f.image()
+        with patch.dict(self.f.request):
+            del self.f.request['nodeId']
+            self.assertTrue(self.call('check-apply-network')['ok'])
+        self.assertEqual(self.f.image(), frozen)
         with self.session() as session:
             baseline, receipt = self.capture(session)
             self.assertEqual(self.f.image(), frozen)
             final = self.cutover(session, baseline, receipt)
             receipt.advance(final, prove_final=self.final_proof)
         after = self.manifest()
+        self.assertEqual(after['runtime']['pids'], [str(final.xray.pid), *self.pre_apply_epoch['pids'][1:]])
+        self.assertEqual(after['runtime']['invocations'], [final.xray.invocation_id, *self.pre_apply_epoch['invocations'][1:]])
+        self.assertEqual(after['runtime']['boot'], self.pre_apply_epoch['boot'])
         self.assertEqual(after['currentApply']['files']['bridge'], before['currentApply']['files']['bridge'])
         self.assertEqual(after['currentChap'], before['currentChap'])
         self.assertGreater(self.show_calls, 3)
@@ -640,12 +674,36 @@ class StockAbsentBridgeReceiptHost(ReceiptFixture):
         self.f.put(self.h['SYSTEM'] + '/' + self.h['B'], b'foreign unit on disk', 0o644)
         self.refuse_capture('runtime-sample')
 
-    def test_runtime_and_profile_fences_still_refuse(self):
-        f, h = self.f, self.h
+    def test_boot_and_non_main_epochs_still_refuse(self):
+        f = self.f
         with patch.object(f, 'boot', '12345678-1234-1234-1234-123456789abe'):
-            self.refuse_capture('runtime-boot')
-        with patch.dict(f.units[self.x], InvocationID='f' * 32):
             self.refuse_capture('runtime-epoch')
+        for unit in (self.xl, self.ike, self.net):
+            with self.subTest(unit=unit), patch.dict(f.units[unit], InvocationID='f' * 32):
+                self.refuse_capture('runtime-epoch')
+        # Keep the invocation and model a coherent replacement xl2tpd PID,
+        # including the UDP listener, so only the saved PID pin disagrees.
+        xl = f.units[self.xl]
+        old, new = xl['MainPID'], '112'
+        rows = [(p, a, n, [new if pid == old else pid for pid in owners]) for p, a, n, owners in f.rows]
+        with patch.dict(xl, MainPID=new, ModelCgroup=[new]), patch.dict(f.starts, {new: 312}), patch.object(f, 'rows', rows):
+            self.refuse_capture('runtime-epoch')
+
+    def test_current_main_generation_must_match_held_session(self):
+        f, h = self.f, self.h
+        frozen = f.image()
+        with self.session() as session:
+            baseline = session.read()
+            with patch.dict(f.units[self.x], InvocationID='f' * 32), self.assertRaises(WindowError) as exc:
+                DirectReceipt.capture(session, baseline, direct=SimpleNamespace(**h), machine_id=f.machine,
+                                      backup_id=f.token, node_id=f.node, network=f.network, verify_writers=lambda: True)
+            self.assertEqual(str(exc.exception), MAIN_DRIFT)
+        self.assertEqual(f.image(), frozen)
+        self.assertEqual(self.effects(), [])
+        self.assertEqual(self.write_calls, 0)
+
+    def test_profile_generation_still_refuses(self):
+        f, h = self.f, self.h
         self.rewrite_same(f.physical(h['BRIDGE']))
         self.refuse_capture('profile-pin')
 

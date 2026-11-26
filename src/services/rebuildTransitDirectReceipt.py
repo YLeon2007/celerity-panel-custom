@@ -8,8 +8,8 @@ of this capability or restoration of old manifest bytes. The caller retains
 its operation intent and treats any failure after stop as unresolved.
 
 Stock finalize-apply-profiles produces currentApply, but doesn't advance
-runtime. Only a settled canonical MAIN-owned Apply with a fully attested live
-boot/PID/invocation vector is supported here, in either installed CHAP phase.
+runtime. MAIN's live generation comes from the held session; boot and the
+non-MAIN PID/invocation vector must still match the durable receipt.
 No install-only or historically split Install, no pending operations, no
 legacy Requires= policy (restart can stop NET/VPN). No topology-only rebase
 of a client/agent rewrite, even a byte-identical replacement. A startup log
@@ -112,7 +112,7 @@ class DirectReceipt:
                 path, self._manifest, self._backup, self._intent = direct.owned_installation(self._request)
             except direct.Refusal as error:
                 if type(error) is direct.Refusal and error.args == (direct.RUNTIME_REATTEST_REQUIRED,):
-                    raise WindowError(UNPROVED, check_id='runtime-boot') from None
+                    raise WindowError(UNPROVED, check_id='runtime-epoch') from None
                 raise
             backup = self._backup
             require(path == self._path and self._generation is not None
@@ -186,7 +186,10 @@ class DirectReceipt:
             epoch, units, processes, connections, policy, listeners = d.reattest_sample(self._request, backup)
         runtime = backup['runtime']
         with _check('runtime-epoch'):
-            require(d.encode(epoch) == d.encode({k: runtime[k] for k in ('boot', 'invocations', 'pids')}), UNPROVED)
+            # Ordinary Apply restarts MAIN without updating slot zero. Its
+            # PID/invocation are checked against main.xray below, not Install.
+            require(d.encode([epoch['boot'], epoch['invocations'][1:], epoch['pids'][1:]]) ==
+                    d.encode([runtime['boot'], runtime['invocations'][1:], runtime['pids'][1:]]), UNPROVED)
         with _check('bridge-unit'):
             b = d.unit(d.B)
         x, net = units[d.X], units[d.NET_UNIT]

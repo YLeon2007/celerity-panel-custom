@@ -545,7 +545,8 @@ class RuntimeReattest(unittest.TestCase):
         self.assert_foreign()
 
     def apply_fixture(self, *, bridge=False, classic=False, classic_fragment=CLASSIC_BRIDGE_426):
-        if self.boot != self.old_boot:
+        _, _, installed = self.h['read_manifest'](self.token)
+        if self.boot != self.h['installed_boot'](installed):
             self.boot = self.old_boot
             self.manifest['runtime']['invocations'] = [self.units[n]['InvocationID'] for n in self.watch]
             self.save_manifest()
