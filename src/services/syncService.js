@@ -57,6 +57,13 @@ const REBUILD_USER_SYNC_TIMEOUT_MS = 65_000;
 const rebuildUserSyncError = code => Object.assign(new Error(code), { code, retryAllowed: false });
 const primaryMajority = query => query.read('primary').readConcern('majority').maxTimeMS(5000).lean();
 
+// Both labels come from fixed literals in the sync path, never a verifier,
+// exception, node record, payload or agent response.
+function logRebuildUserSyncCheck(stage, checkId) {
+    try { logger.warn(JSON.stringify({ event: 'rebuild.node_user_sync.refused', stage, checkId })); }
+    catch { /* Diagnostics must not change the outcome. */ }
+}
+
 function inheritedNodeUsersFilter(node) {
     const nodeGroupIds = (node.groups || []).map(g => g._id?.toString() || g.toString());
     return {
@@ -617,75 +624,126 @@ class SyncService {
         const rebuildEnabled = require('./rebuildMode').isRebuildEnabled;
         const fenceError = () => rebuildUserSyncError('REBUILD_NODE_USER_SYNC_FENCE_UNPROVED');
         const prepareError = () => rebuildUserSyncError('REBUILD_NODE_USER_SYNC_PREPARE_FAILED');
-        if (!rebuildEnabled() || typeof verifyFence !== 'function' ||
-            (verifyPayload !== undefined && typeof verifyPayload !== 'function')) throw fenceError();
-        if (typeof nodeId !== 'string' || nodeId.length !== 24 || !/^[a-f0-9]+$/.test(nodeId)) throw prepareError();
+        if (!rebuildEnabled()) {
+            logRebuildUserSyncCheck('admission', 'rebuild-mode');
+            throw fenceError();
+        }
+        if (typeof verifyFence !== 'function') {
+            logRebuildUserSyncCheck('admission', 'fence-verifier-type');
+            throw fenceError();
+        }
+        if (verifyPayload !== undefined && typeof verifyPayload !== 'function') {
+            logRebuildUserSyncCheck('admission', 'payload-verifier-type');
+            throw fenceError();
+        }
+        if (typeof nodeId !== 'string' || nodeId.length !== 24 || !/^[a-f0-9]+$/.test(nodeId)) {
+            logRebuildUserSyncCheck('admission', 'node-id');
+            throw prepareError();
+        }
         const ownsNode = require('./rebuildLocks').nodeLockVerifier(nodeId);
-        if (!ownsNode()) throw fenceError();
+        if (!ownsNode()) {
+            logRebuildUserSyncCheck('admission', 'node-lock');
+            throw fenceError();
+        }
 
-        let node, target;
+        let node, target, targetCheck = 'node-read';
         try {
             node = await primaryMajority(HyNode.findById(nodeId).select(
                 'type ip groups xray.agentPort xray.agentTls xray.agentToken xray.security xray.transport xray.flow'));
+            targetCheck = 'node-target';
             if (node?.type !== 'xray' || String(node._id) !== nodeId || typeof node.ip !== 'string' || !node.ip
                 || typeof node.xray?.agentToken !== 'string' || !node.xray.agentToken) throw prepareError();
             const agentPort = node.xray.agentPort ?? 62080;
+            targetCheck = 'agent-port';
             if (!Number.isInteger(agentPort) || agentPort < 1 || agentPort > 65535) throw prepareError();
+            targetCheck = 'node-target';
             target = Object.freeze({ nodeId, ip: node.ip, agentTls: node.xray.agentTls !== false, agentPort });
-        } catch { throw prepareError(); }
+        } catch {
+            logRebuildUserSyncCheck('prepare-target', targetCheck);
+            throw prepareError();
+        }
 
-        const verify = async () => {
-            try {
-                if (ownsNode() && rebuildEnabled() && await verifyFence(target) === true && ownsNode() && rebuildEnabled()) return;
+        const verify = async stage => {
+            let checkId = 'fence-node-lock-before';
+            checks: try {
+                if (!ownsNode()) break checks;
+                checkId = 'fence-rebuild-mode-before';
+                if (!rebuildEnabled()) break checks;
+                checkId = 'fence-verifier';
+                if (await verifyFence(target) !== true) break checks;
+                checkId = 'fence-node-lock-after';
+                if (!ownsNode()) break checks;
+                checkId = 'fence-rebuild-mode-after';
+                if (!rebuildEnabled()) break checks;
+                return;
             } catch { /* Do not expose the caller's private diagnostics. */ }
+            logRebuildUserSyncCheck(stage, checkId);
             throw fenceError();
         };
-        await verify();
+        await verify('before-payload');
 
-        let payload;
+        let payload, payloadCheck = 'user-read';
         try {
             // One authoritative query for the complete union. Separate reads can
             // miss someone moving between explicit and inherited assignment.
             const rows = await primaryMajority(HyUser.find({ enabled: true,
                 $or: [{ nodes: node._id }, inheritedNodeUsersFilter(node)],
             }).select('userId xrayUuid'));
+            payloadCheck = 'payload-build';
             // Match the HyNode defaults used by the hydrated legacy path,
             // without applying HyUser defaults (in particular, minting a UUID).
             const { security = 'reality', transport = 'tcp', flow } = node.xray;
             const users = xrayUserSyncPayload(rows, security, transport, flow);
             payload = Object.freeze({ users: Object.freeze(users.map(Object.freeze)) });
-        } catch { throw prepareError(); }
-        await verify();
-        const verifyUsers = async () => {
+        } catch {
+            logRebuildUserSyncCheck('prepare-payload', payloadCheck);
+            throw prepareError();
+        }
+        await verify('after-user-snapshot');
+        const verifyUsers = async stage => {
             if (!verifyPayload) return;
             // Pass the exact immutable body used by this dispatch; a second
             // DB read or the agent's counters can't prove this was a no-op.
-            try {
-                if (ownsNode() && await verifyPayload(target, payload.users) === true && ownsNode()) return;
+            let checkId = 'payload-node-lock-before';
+            checks: try {
+                if (!ownsNode()) break checks;
+                checkId = 'payload-verifier';
+                if (await verifyPayload(target, payload.users) !== true) break checks;
+                checkId = 'payload-node-lock-after';
+                if (!ownsNode()) break checks;
+                return;
             } catch { /* Keep the snapshot private. */ }
+            logRebuildUserSyncCheck(stage, checkId);
             throw rebuildUserSyncError('REBUILD_NODE_USER_SYNC_PAYLOAD_UNPROVED');
         };
         if (verifyPayload) {
-            await verifyUsers();
-            await verify();
+            await verifyUsers('before-post');
+            await verify('before-post');
         }
 
+        let stage = 'post', checkId = 'agent-request';
         try {
             // _agentRequest may acquire the per-node lock. This caller already
             // owns it, so dispatch once through the underlying stock transport.
             const response = await this._sendAgentRequest(node, 'POST', '/sync', payload,
                 { timeout: REBUILD_USER_SYNC_TIMEOUT_MS });
+            stage = 'ack';
+            checkId = 'ack-decode';
             const ack = response.status === 200 && typeof response.data === 'string' && JSON.parse(response.data);
+            checkId = 'ack-validate';
             if (ack && Object.keys(ack).length === 4
                 && ['added', 'removed', 'errors', 'total'].every(key =>
                     Object.hasOwn(ack, key) && Number.isSafeInteger(ack[key]) && ack[key] >= 0)
                 && ack.errors === 0 && ack.total === payload.users.length && ack.added <= ack.total &&
                 (!verifyPayload || (ack.added === 0 && ack.removed === 0))) {
-                await verifyUsers();
-                await verify();
+                checkId = null; // The verifiers emit their own failing check, if any.
+                await verifyUsers('after-ack');
+                await verify('after-ack');
+                checkId = 'ack-freeze';
                 return Object.freeze(ack);
             }
         } catch { /* No raw Axios error, response, or verification detail crosses this boundary. */ }
+        if (checkId !== null) logRebuildUserSyncCheck(stage, checkId);
         throw rebuildUserSyncError('REBUILD_NODE_USER_SYNC_UNCONFIRMED');
     }
 

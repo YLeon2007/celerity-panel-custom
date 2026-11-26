@@ -83,3 +83,42 @@ outside these two profiles, compatibility with the installed Xray binary, and
 atomicity/rollback of service application are not decided here.
 
 For installed follow-relay states, the composer calls `attachLocalFollowRelay` in **MAIN**. The stable loopback SOCKS joins the subscriber deny rules and then the same geo/default rules as ordinary clients, including `block` without an exit. It does not join API/control routes or become a user-management inbound. Sniffing happens on the listener making the decision. The composer emits the existing transparent ingress in the candidate; it does not install PPP, change firewall rules or restart services.
+
+## Serial MAIN: last withdrawal step left UNKNOWN
+
+`agent-reconcile` is saved before its action. A tail with the withdrawal's
+last intent at this checkpoint, no last ACK, and no `finish` is not an applied
+withdrawal, even when MAIN matches `publication-forward-desired` byte for
+byte and client traffic works. Reconcile precedes the fenced `/sync`, final
+native `verify` (including the DIRECT receipt where present), and step ACK.
+
+For a same-origin authenticated panel session, `GET /api/cascade/rebuild/lock`
+can report the retained phase/checkpoint. It does not contact nodes or
+complete the operation. `POST /api/cascade/rebuild/release-cutover` is only
+for a proven `not-dispatched` operation, not this tail. The serial provider
+has no fresh-process observation/recovery authority. Do not repeat Apply or
+`/sync`, restart services to induce a clean result, or edit the lock, journal,
+MAIN, DIRECT receipt or Mongo publication by hand. Preserve the journal and
+encrypted artifacts and leave the lock in place.
+
+The narrow completion path requires a dedicated recovery action, not a
+normal Apply. It must claim the exact retained lock and journal head without
+releasing either, prove the previous writer drained and hold fresh native
+writer exclusion. Reopen the exact plan, ACK prefix and pending publication
+artifacts. Under that exclusion reprove all peers, including the confirmed
+MAIN and runtime generations, the final node's exact MAIN, loaded runtime and
+complete managed-user inventory, and the applicable DIRECT lineage and
+network state. A stale DIRECT receipt needs a separately fenced native repair;
+it cannot be skipped for a Mongo-only completion. Require the original typed
+Mongo preimages (or an independently authenticated equivalent); the original
+invocation held them in memory, and a fresh read unbound to that invocation is
+not their replacement. On proof, bind a **new recovery receipt** to this lock
+and journal head, make one exact publication CAS with majority readback, then
+use owner-checked handback. Never manufacture the old ACK or `finish`. If a
+required proof is missing, remain UNKNOWN.
+
+For new attempts, panel-only warnings `rebuild.node_user_sync.refused` and
+`rebuild.main_fence.refused` name the failing boundary using fixed `stage`
+and/or `checkId` labels. They neither expose the evidence nor change retry,
+public errors, or recovery eligibility. They cannot diagnose an earlier run
+that did not emit them.

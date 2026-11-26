@@ -18,7 +18,8 @@ const exactTarget = { nodeId, ip: '2001:db8::44', agentTls: true, agentPort: 620
 
 function fixture() {
     const state = {
-        mode: true, held: false, checks: [], requests: [], userReads: [], nodeReads: [], lockEntries: [],
+        mode: true, held: false, ownsNode: true, checks: [], warnings: [],
+        requests: [], userReads: [], nodeReads: [], lockEntries: [],
         node: { _id: nodeId, type: 'xray', ip: exactTarget.ip, groups: [groupId],
             xray: { agentTls: true, agentPort: 62081, agentToken: fixtureMarker, security: 'reality', transport: 'tcp' } },
         users: [], reply: () => ack(0),
@@ -46,7 +47,7 @@ function fixture() {
         '../models/hyNodeModel': { findById(id) {
             const record = { id };
             state.nodeReads.push(record);
-            return query(record, () => state.node);
+            return query(record, () => state.readNode ? state.readNode() : state.node);
         }, updateOne(...args) {
             assert.equal(typeof state.updateNode, 'function', 'user-only path must not write the node card');
             return state.updateNode(...args);
@@ -61,10 +62,14 @@ function fixture() {
         } },
         './rebuildMode': { isRebuildEnabled: () => state.mode },
         './rebuildLocks': { ...locks, withNode(id, fn) { state.lockEntries.push(id); return withNode(id, fn); },
+            nodeLockVerifier(id) {
+                const owns = locks.nodeLockVerifier(id);
+                return () => owns() && state.ownsNode;
+            },
             async assertAgentWriterAllowed(id) { assert(locks.nodeLockVerifier(id)()); } },
         './topologyConfigOwnership': { usesTestTopologyConfig: () => false },
         '../../config': {},
-        '../utils/logger': { info() {}, error() {} },
+        '../utils/logger': { info() {}, error() {}, warn(...args) { state.warnings.push(args); state.onWarn?.(); } },
         '../utils/helpers': { invalidateNodesCache: async () => {} },
         axios: async options => {
             state.requests.push(options);
@@ -108,6 +113,7 @@ function safe(code) {
         assert.equal(err.retryAllowed, false);
         assert.equal(err.message, code);
         assert.equal(err.cause, undefined);
+        assert.deepEqual(Object.keys(err).sort(), ['code', 'retryAllowed']);
         assert.doesNotMatch(JSON.stringify(err), /synthetic-private-marker/);
         return true;
     };
@@ -115,6 +121,14 @@ function safe(code) {
 const fenceError = 'REBUILD_NODE_USER_SYNC_FENCE_UNPROVED';
 const prepError = 'REBUILD_NODE_USER_SYNC_PREPARE_FAILED';
 const unconfirmed = 'REBUILD_NODE_USER_SYNC_UNCONFIRMED';
+const payloadError = 'REBUILD_NODE_USER_SYNC_PAYLOAD_UNPROVED';
+const privateError = () => Object.assign(new Error(fixtureMarker), { code: fixtureMarker });
+
+function assertWarnings(state, ...checks) {
+    assert.deepEqual(state.warnings, checks.map(([stage, checkId]) => [JSON.stringify({
+        event: 'rebuild.node_user_sync.refused', stage, checkId,
+    })]));
+}
 
 test('fresh stock snapshot is acknowledged under the original node lock before queued deltas', { timeout: 5000 }, async () => {
     const { state, service, scoped, sync } = fixture();
@@ -177,6 +191,7 @@ test('fresh stock snapshot is acknowledged under the original node lock before q
     assert.equal(await queued, true);
     assert.deepEqual(state.checks, [exactTarget, exactTarget, exactTarget]);
     assert.deepEqual(state.requests.map(r => [r.method, new URL(r.url).pathname]), [['POST', '/sync'], ['DELETE', '/users/disabled']]);
+    assertWarnings(state);
 });
 
 test('no-group selection and fresh explicit empty snapshot use the same user-only wire', async () => {
@@ -199,6 +214,7 @@ test('no-group selection and fresh explicit empty snapshot use the same user-onl
 test('requires Rebuild and a strictly affirmative verifier for the exact target', async () => {
     const { state, scoped, sync } = fixture();
     await scoped(() => assert.rejects(sync(nodeId, {}), safe(fenceError)));
+    await scoped(() => assert.rejects(sync(nodeId, { verifyFence: () => true, verifyPayload: null }), safe(fenceError)));
     state.mode = false;
     await scoped(() => assert.rejects(sync(), safe(fenceError)));
     state.mode = true;
@@ -216,10 +232,14 @@ test('requires Rebuild and a strictly affirmative verifier for the exact target'
     state.node.xray.agentPort++;
     state.verify = target => target.nodeId === nodeId && target.agentPort === exactTarget.agentPort;
     await scoped(() => assert.rejects(sync(), safe(fenceError)));
-    state.verify = () => { throw new Error(fixtureMarker); };
+    state.verify = () => { throw privateError(); };
     await scoped(() => assert.rejects(sync(), safe(fenceError)));
     assert.equal(state.userReads.length, 0);
     assert.equal(state.requests.length, 0);
+    assertWarnings(state,
+        ['admission', 'fence-verifier-type'], ['admission', 'payload-verifier-type'],
+        ['admission', 'rebuild-mode'], ['admission', 'node-lock'],
+        ...Array.from({ length: 6 }, () => ['before-payload', 'fence-verifier']));
 });
 
 test('a valid-looking verifier cannot replace the current node lock or reuse a detached scope', async () => {
@@ -236,6 +256,7 @@ test('a valid-looking verifier cannot replace the current node lock or reuse a d
     await assert.rejects(detached, safe(fenceError));
     assert.equal(state.nodeReads.length, 0);
     assert.equal(state.requests.length, 0);
+    assertWarnings(state, ...Array.from({ length: 3 }, () => ['admission', 'node-lock']));
 });
 
 test('fence loss while loading users prevents dispatch', async () => {
@@ -246,18 +267,48 @@ test('fence loss while loading users prevents dispatch', async () => {
     await scoped(() => assert.rejects(sync(), safe(fenceError)));
     assert.equal(state.checks.length, 2);
     assert.equal(state.requests.length, 0);
+    assertWarnings(state, ['after-user-snapshot', 'fence-verifier']);
 });
+
+for (const [field, check] of [['ownsNode', 'fence-node-lock'], ['mode', 'fence-rebuild-mode']]) {
+    test(`a ${check} failure before and after the caller check is attributed to the first failing subcheck`, async () => {
+        const { state, scoped, sync } = fixture();
+        state.readUsers = () => { state[field] = false; return []; };
+        await scoped(() => assert.rejects(sync(), safe(fenceError)));
+        assert.equal(state.checks.length, 1); // Short-circuits the second caller check.
+
+        state[field] = true;
+        state.verify = () => { state[field] = false; return true; };
+        await scoped(() => assert.rejects(sync(), safe(fenceError)));
+        assert.equal(state.checks.length, 2);
+        assert.equal(state.userReads.length, 1);
+        assert.equal(state.requests.length, 0);
+        assertWarnings(state, ['after-user-snapshot', `${check}-before`], ['before-payload', `${check}-after`]);
+    });
+}
 
 test('unreadable inventory or invalid current target never becomes an empty snapshot', async () => {
     const { state, scoped, sync } = fixture();
-    state.readUsers = () => { throw new Error(fixtureMarker); };
+    state.readUsers = () => { throw privateError(); };
     await scoped(() => assert.rejects(sync(), safe(prepError)));
+    state.readUsers = () => ({ invalid: fixtureMarker });
+    await scoped(() => assert.rejects(sync(), safe(prepError)));
+    state.readNode = () => { throw privateError(); };
+    await scoped(() => assert.rejects(sync(), safe(prepError)));
+    delete state.readNode;
     const original = state.node;
     for (const node of [null, { ...original, _id: otherId }, { ...original, type: 'hysteria' }, { ...original, xray: {} }]) {
         state.node = node;
         await scoped(() => assert.rejects(sync(), safe(prepError)));
     }
+    state.node = { ...original, xray: { ...original.xray, agentPort: 65536 } };
+    await scoped(() => assert.rejects(sync(), safe(prepError)));
+    await scoped(() => assert.rejects(sync(fixtureMarker), safe(prepError)));
     assert.equal(state.requests.length, 0);
+    assertWarnings(state, ['prepare-payload', 'user-read'], ['prepare-payload', 'payload-build'],
+        ['prepare-target', 'node-read'],
+        ...Array.from({ length: 4 }, () => ['prepare-target', 'node-target']),
+        ['prepare-target', 'agent-port'], ['admission', 'node-id']);
 });
 
 test('fence loss with POST outstanding invalidates even a correct ACK without replay', async () => {
@@ -268,6 +319,7 @@ test('fence loss with POST outstanding invalidates even a correct ACK without re
     await scoped(() => assert.rejects(sync(), safe(unconfirmed)));
     assert.equal(state.checks.length, 3);
     assert.equal(state.requests.length, 1);
+    assertWarnings(state, ['after-ack', 'fence-verifier']);
 });
 
 test('exact-mode /sync refuses a rotated UUID at the same email before the POST', async () => {
@@ -279,9 +331,62 @@ test('exact-mode /sync refuses a rotated UUID at the same email before the POST'
         assert.deepEqual(users.map(({ id, email }) => [id, email]), [[uid(2), 'existing']]);
         proved++;
         return users[0].id === uid(1);
-    } }), safe('REBUILD_NODE_USER_SYNC_PAYLOAD_UNPROVED')));
+    } }), safe(payloadError)));
     assert.equal(proved, 1);
     assert.deepEqual(state.requests, []);
+    assertWarnings(state, ['before-post', 'payload-verifier']);
+});
+
+test('exact-mode fence refusal before POST stays safe even if both verifier and logger throw', async () => {
+    const { state, scoped, sync } = fixture();
+    let fenceChecks = 0, payloadChecks = 0;
+    state.onWarn = () => { throw privateError(); };
+    await scoped(() => assert.rejects(sync(nodeId, {
+        verifyFence() { if (++fenceChecks === 3) throw privateError(); return true; },
+        verifyPayload() { payloadChecks++; return true; },
+    }), safe(fenceError)));
+    assert.equal(fenceChecks, 3);
+    assert.equal(payloadChecks, 1);
+    assert.equal(state.requests.length, 0);
+    assertWarnings(state, ['before-post', 'fence-verifier']);
+});
+
+test('exact-mode payload lock loss is diagnosed on either side of the verifier', async () => {
+    const { state, scoped, sync } = fixture();
+    let payloadChecks = 0;
+    const verifyFence = () => true;
+    await scoped(() => assert.rejects(sync(nodeId, { verifyFence, verifyPayload() {
+        payloadChecks++;
+        state.ownsNode = false;
+        return true;
+    } }), safe(payloadError)));
+    assert.equal(payloadChecks, 1);
+    assert.equal(state.requests.length, 0);
+
+    state.ownsNode = true;
+    state.reply = () => { state.ownsNode = false; return ack(0, { removed: 0 }); };
+    await scoped(() => assert.rejects(sync(nodeId, { verifyFence, verifyPayload() {
+        payloadChecks++;
+        return true;
+    } }), safe(unconfirmed)));
+    assert.equal(payloadChecks, 2); // The failed post-ACK lock check skips the verifier.
+    assert.equal(state.requests.length, 1);
+    assertWarnings(state, ['before-post', 'payload-node-lock-after'], ['after-ack', 'payload-node-lock-before']);
+});
+
+test('post-ACK payload verifier failure is unconfirmed even if logging throws', async () => {
+    const { state, scoped, sync } = fixture();
+    let fenceChecks = 0, payloadChecks = 0;
+    state.reply = () => ack(0, { removed: 0 });
+    state.onWarn = () => { throw privateError(); };
+    await scoped(() => assert.rejects(sync(nodeId, {
+        verifyFence() { fenceChecks++; return true; },
+        verifyPayload() { if (++payloadChecks === 2) throw privateError(); return true; },
+    }), safe(unconfirmed)));
+    assert.equal(fenceChecks, 3); // Still skips the final fence when payload proof fails.
+    assert.equal(payloadChecks, 2);
+    assert.equal(state.requests.length, 1);
+    assertWarnings(state, ['after-ack', 'payload-verifier']);
 });
 
 test('exact-mode /sync binds the original immutable payload before and after the only dispatch', async () => {
@@ -308,25 +413,27 @@ test('exact-mode /sync binds the original immutable payload before and after the
     await scoped(() => assert.rejects(sync(nodeId, opts), safe(unconfirmed)));
     assert.equal(proved, 3);
     assert.equal(state.requests.length, 2);
+    assertWarnings(state, ['ack', 'ack-validate']);
 });
 
-for (const [name, reply] of [
-    ['HTTP refusal', () => ({ status: 503, data: fixtureMarker })],
-    ['redirect', () => ({ status: 307, data: fixtureMarker })],
+for (const [name, reply, stage = 'ack', checkId = 'ack-validate'] of [
+    ['HTTP refusal', () => ({ status: 503, data: fixtureMarker }), 'post', 'agent-request'],
+    ['redirect', () => ({ status: 307, data: fixtureMarker }), 'post', 'agent-request'],
     ['non-stock 2xx', () => ({ ...ack(0), status: 202 })],
     ['legacy runtime errors', () => ack(0, { errors: 1 })],
     ['different accepted total', () => ack(1)],
     ['wrong counter type', () => ack(0, { errors: '0' })],
     ['impossible added count', () => ack(0, { added: 1 })],
     ['unexpected response keys', () => ack(0, { extra: fixtureMarker })],
-    ['malformed response', () => ({ status: 200, data: fixtureMarker })],
-    ['lost transport reply', opts => { throw Object.assign(new Error(fixtureMarker), { config: opts }); }],
+    ['malformed response', () => ({ status: 200, data: fixtureMarker }), 'ack', 'ack-decode'],
+    ['lost transport reply', opts => { throw Object.assign(privateError(), { config: opts }); }, 'post', 'agent-request'],
 ]) {
     test(`${name} is unconfirmed, safe, and never replays POST`, async () => {
         const { state, scoped, sync } = fixture();
         state.reply = reply;
         await scoped(() => assert.rejects(sync(), safe(unconfirmed)));
         assert.equal(state.requests.length, 1);
+        assertWarnings(state, [stage, checkId]);
     });
 }
 

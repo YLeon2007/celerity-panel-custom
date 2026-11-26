@@ -6,6 +6,7 @@ const { isDeepStrictEqual: equal } = require('node:util');
 const { createFileCutoverJournal } = require('./rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('./rebuildTransitCutoverArtifacts');
 const { planSerialScopedTransition } = require('./rebuildTransitActivationPlan');
+const { logMainFenceCheck, fenceFact, fenceProbe } = require('./rebuildMainFenceChecks');
 
 const { PATHS } = require('./rebuildMainStorage');
 const MAIN_CARD_SELECT = 'ip ssh.port ssh.username cascadeRole role active type useCustomConfig machineId ssh.machineId ssh.hostKeySha256 sshHostKeySha256 xray.agentPort xray.agentTls xray.agentToken';
@@ -42,6 +43,8 @@ function agentTarget(node) {
 // client. Never return MAIN bytes, agent credentials, or raw manager output.
 // The receiver still owns exclusion, runtime TestRoute, and final DIRECT CAS.
 const observeScript = String.raw`import os, stat, sys, json, hashlib, subprocess, re
+
+check = 'observe-init'
 
 def file(path, bound):
     with os.fdopen(os.open(path, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK), 'rb') as f:
@@ -99,11 +102,16 @@ def owns_port(pid, port):
     assert found and all(found)
 
 def main():
+    global check
     xbin = '/usr/local/bin/xray'; abin = '/usr/local/bin/cc-agent'; main = '/usr/local/etc/xray/config.json'
     args = [[xbin.encode(),b'run',flag,main.encode(),b''] for flag in (b'-c', b'-config')]
+    check = 'observe-xray-unit'
     x = unit('xray.service',xbin,args)
+    check = 'observe-agent-unit'
     a = unit('cc-agent.service',abin,[[abin.encode(),b'']])
+    check = 'observe-main-file'
     s, data = file(main,8<<20)
+    check = 'observe-agent-config'
     path = '/etc/cc-agent/config.json'
     ac, raw = file(path,65536)
     cfg = json.loads(raw,object_pairs_hook=unique)
@@ -119,31 +127,54 @@ def main():
     else:
         # Legacy agent probes the exact on-disk Xray transport at process birth.
         flows = [[cfg.get('inbound_tag','vless-in'),None]]
+    check = 'observe-listener'
     owns_port(a[0],port)
+    check = 'observe-agent-config-epoch'
     # btime rounds down: refuse rather than accepting a post-birth config.
     with open('/proc/stat', 'rb') as f:
         boot = next(int(row.split()[1]) for row in f if row.startswith(b'btime '))
     assert ac.st_ctime_ns <= boot*10**9 + a[2]*10**9//os.sysconf('SC_CLK_TCK')
+    check = 'observe-files-resample'
     assert gen(s) == gen(os.stat(main,follow_symlinks=False)) and gen(ac) == gen(os.stat(path,follow_symlinks=False))
-    assert x == unit('xray.service',xbin,args) and a == unit('cc-agent.service',abin,[[abin.encode(),b'']])
+    check = 'observe-xray-resample'
+    assert x == unit('xray.service',xbin,args)
+    check = 'observe-agent-resample'
+    assert a == unit('cc-agent.service',abin,[[abin.encode(),b'']])
+    check = 'observe-encode'
     print(json.dumps(dict(main=hashlib.sha256(data).hexdigest(),metadata=[stat.S_IMODE(s.st_mode),s.st_uid,s.st_gid],
         generation=gen(s),xray=x[:2],agent=a[:3],agentConfig=gen(ac),token=hashlib.sha256(token.encode()).hexdigest(),tls=tls,flows=flows)))
 
 try: main()
-except Exception: sys.exit(70)
+except Exception:
+    # Only a source-defined label, never exception/stdout/stderr from subprocesses.
+    print(check)
+    sys.exit(70)
 `;
+const observerChecks = ['observe-init', 'observe-xray-unit', 'observe-agent-unit', 'observe-main-file',
+    'observe-agent-config', 'observe-listener', 'observe-agent-config-epoch', 'observe-files-resample',
+    'observe-xray-resample', 'observe-agent-resample', 'observe-encode'];
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 async function observeMain(transport, node) {
     const { agentPort, agentTls } = agentTarget(node);
-    need(Number.isInteger(agentPort) && agentPort > 0 && agentPort <= 65535 && typeof node.xray?.agentToken === 'string' && node.xray.agentToken);
-    const result = await transport.observeMain(`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(observeScript)} ${agentPort}`);
-    need(result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string');
+    need(fenceFact('observe-target', Number.isInteger(agentPort) && agentPort > 0 && agentPort <= 65535 &&
+        typeof node.xray?.agentToken === 'string' && node.xray.agentToken));
+    let result;
+    try {
+        result = await transport.observeMain(`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(observeScript)} ${agentPort}`);
+    } catch (err) { logMainFenceCheck('observe-transport'); throw err; }
+    if (result?.code !== 0 || result.stderr !== '' || typeof result.stdout !== 'string') {
+        const known = result?.code === 70 && result.stderr === '' && observerChecks.find(id => result.stdout === id || result.stdout === `${id}\n`);
+        logMainFenceCheck(known || 'observe-reply');
+        throw fail();
+    }
     let proof;
-    try { proof = JSON.parse(result.stdout); } catch { throw fail(); }
-    need(hex(proof?.main, 64) && equal(proof.token, sha(node.xray.agentToken)) && proof.tls === agentTls &&
-        Array.isArray(proof.flows) && proof.flows.length > 0 && proof.flows.length <= 16 &&
+    try { proof = JSON.parse(result.stdout); } catch { logMainFenceCheck('observe-decode'); throw fail(); }
+    need(fenceFact('observe-main-digest', hex(proof?.main, 64)));
+    need(fenceFact('observe-agent-auth', equal(proof.token, sha(node.xray.agentToken))));
+    need(fenceFact('observe-agent-tls', proof.tls === agentTls));
+    need(fenceFact('observe-flow-shape', Array.isArray(proof.flows) && proof.flows.length > 0 && proof.flows.length <= 16 &&
         proof.flows.every(pair => Array.isArray(pair) && pair.length === 2 && tag(pair[0]) && [null, '', 'xtls-rprx-vision'].includes(pair[1])) &&
-        new Set(proof.flows.map(pair => pair[0])).size === proof.flows.length);
+        new Set(proof.flows.map(pair => pair[0])).size === proof.flows.length));
     return proof;
 }
 
@@ -212,9 +243,10 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
         const root = env.ENCRYPTION_KEY;
         need(typeof root === 'string' && root.trim().length >= 32);
         const fence = async () => {
-            need(env.C3_REBUILD_CHAIN_APPLY === '1' && env.ENCRYPTION_KEY === root);
-            need(await verify() !== false && await verifyApply() !== false);
-            need(env.C3_REBUILD_CHAIN_APPLY === '1' && env.ENCRYPTION_KEY === root);
+            need(fenceFact('authority-env-before', env.C3_REBUILD_CHAIN_APPLY === '1' && env.ENCRYPTION_KEY === root));
+            need(await fenceProbe('authority-scope-cas', async () => await verify() !== false));
+            need(await fenceProbe('authority-apply-binding', async () => await verifyApply() !== false));
+            need(fenceFact('authority-env-after', env.C3_REBUILD_CHAIN_APPLY === '1' && env.ENCRYPTION_KEY === root));
             return true;
         };
         await fence();
@@ -276,12 +308,16 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
         };
         const hostProof = async (id, snap, target) => {
             const entry = touched.get(id);
-            need(entry && (!target || equal(target, agentTarget(entry.node))));
+            need(fenceFact('host-entry', entry));
+            need(fenceFact('host-agent-target', !target || equal(target, agentTarget(entry.node))));
             await fence();
             const live = await observeMain(entry.transport, entry.node);
-            need(equal(live.agentConfig, entry.first.agentConfig) && equal(live.flows, entry.first.flows) &&
-                live.main === sha(Buffer.from(snap.data, 'base64')) && equal(live.metadata, snap.metadata) &&
-                equal(live.generation, snap.generation) && equal(live.xray, snap.xray));
+            need(fenceFact('host-agent-config-generation', equal(live.agentConfig, entry.first.agentConfig)));
+            need(fenceFact('host-agent-flows', equal(live.flows, entry.first.flows)));
+            need(fenceFact('host-main-bytes', live.main === sha(Buffer.from(snap.data, 'base64'))));
+            need(fenceFact('host-main-metadata', equal(live.metadata, snap.metadata)));
+            need(fenceFact('host-main-generation', equal(live.generation, snap.generation)));
+            need(fenceFact('host-xray-runtime', equal(live.xray, snap.xray)));
             await fence();
             return live;
         };
@@ -343,20 +379,24 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
             async verifyAgentEndpoint(id, target, snap) {
                 const live = await hostProof(id, snap, target), entry = touched.get(id);
                 entry.sync ??= { snap, agent: live.agent };
-                return equal(entry.sync.snap, snap) && equal(entry.sync.agent, live.agent);
+                return fenceFact('host-sync-snapshot', equal(entry.sync.snap, snap)) &&
+                    fenceFact('host-agent-runtime', equal(entry.sync.agent, live.agent));
             },
             async readAgentManagedFlows(id, target, snap) {
                 const live = await hostProof(id, snap, target);
                 const sync = touched.get(id).sync;
-                need(sync && equal(sync.snap, snap) && equal(sync.agent, live.agent));
-                const cfg = JSON.parse(Buffer.from(snap.data, 'base64').toString('utf8'));
+                need(fenceFact('host-sync-snapshot', sync && equal(sync.snap, snap)));
+                need(fenceFact('host-agent-runtime', equal(sync.agent, live.agent)));
+                let cfg;
+                try { cfg = JSON.parse(Buffer.from(snap.data, 'base64').toString('utf8')); }
+                catch (err) { logMainFenceCheck('host-flow-image-decode'); throw err; }
                 return new Map(live.flows.map(([tag, flow]) => {
                     const inbound = cfg.inbounds.find(row => row.tag === tag);
-                    need(inbound?.protocol === 'vless');
+                    need(fenceFact('host-flow-inbound', inbound?.protocol === 'vless'));
                     // Legacy cc-agent only reads client[0].flow from the
                     // same generation it loaded on startup.
                     const value = flow ?? inbound.settings?.clients?.[0]?.flow ?? '';
-                    need(['', 'xtls-rprx-vision'].includes(value));
+                    need(fenceFact('host-flow-value', ['', 'xtls-rprx-vision'].includes(value)));
                     return [tag, value];
                 }));
             },

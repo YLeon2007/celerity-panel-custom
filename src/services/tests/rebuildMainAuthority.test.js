@@ -60,7 +60,8 @@ function fixture(withdrawal = false) {
             assert.match(command, /^exec \/usr\/bin\/timeout -k 1s 10s \/usr\/bin\/env -i LC_ALL=C \/usr\/bin\/python3 -I -B -c /);
             assert.ok(!command.includes('synthetic-agent-token'));
             const { data, ...snap } = entry.snap;
-            return { code: 0, stderr: '', stdout: JSON.stringify({ ...snap, main: sha(Buffer.from(data, 'base64')),
+            if (entry.reply) return entry.reply();
+            return { code: 0, stderr: '', stdout: JSON.stringify({ ...snap, ...entry.observation, main: sha(Buffer.from(data, 'base64')),
                 token: sha('synthetic-agent-token'), tls: false, flows: entry.flows,
                 agent: [entry.agentPid ?? 13, '1'.repeat(32), 100], agentConfig: ['9','8',entry.agentConfig ?? '7'] }) };
         }, async openMainWindow(options) { entry.opens.push(options); return 'synthetic channel'; } }];
@@ -127,6 +128,44 @@ test('stock authority refuses without opt in or on stale DB state', async () => 
     assert.deepEqual(mainCardIdentity({}), { machineId: null, sshHostKeySha256: null });
     assert.throws(() => mainCardIdentity({ machineId: 'x' }), refused);
     assert.throws(() => mainCardIdentity({ sshHostKeySha256: `${'a'.repeat(64)}\n` }), refused);
+});
+
+test('host proof distinguishes target, file, runtime, agent and observer refusals without logging evidence', async t => {
+    const warn = t.mock.method(require('../../utils/logger'), 'warn', () => {});
+    const f = fixture(), authority = await f.admit(f.args);
+    const entry = f.entries.get(f.relay), snap = structuredClone(entry.snap);
+    const target = { nodeId: f.relay, ip: f.args.nodes.find(n => n._id === f.relay).ip, agentTls: false, agentPort: 62080 };
+    const marker = 'synthetic-private-marker';
+    const verify = (candidate = target) => authority.verifyAgentEndpoint(f.relay, candidate, snap);
+    const check = checkId => {
+        assert.deepEqual(warn.mock.calls.map(call => call.arguments), [[JSON.stringify({ event: 'rebuild.main_fence.refused', checkId })]]);
+        warn.mock.resetCalls();
+    };
+    assert.equal(await verify(), true);
+    await assert.rejects(verify({ ...target, ip: marker }), refused);
+    check('host-agent-target');
+    for (const [key, value, id] of [
+        ['metadata', [0, 0, 0], 'host-main-metadata'], ['generation', ['4','7','6'], 'host-main-generation'],
+        ['xray', [17, '2'.repeat(32)], 'host-xray-runtime'],
+    ]) {
+        entry.observation = { [key]: value };
+        await assert.rejects(verify(), refused);
+        check(id);
+    }
+    entry.observation = null;
+    entry.agentPid = 45;
+    assert.equal(await verify(), false);
+    check('host-agent-runtime');
+    entry.agentPid = null;
+    entry.reply = () => ({ code: 70, stderr: '', stdout: 'observe-listener\n' });
+    await assert.rejects(verify(), refused);
+    check('observe-listener');
+    entry.reply = () => ({ code: 70, stderr: marker, stdout: marker });
+    await assert.rejects(verify(), refused);
+    check('observe-reply');
+    entry.reply = () => { throw new Error(marker); };
+    await assert.rejects(verify(), { message: marker }); // Keep existing transport semantics; do not log the error.
+    check('observe-transport');
 });
 
 test('withdrawal reopens the selector ACK and verifies not-yet-restarted generations before pruning', async () => {

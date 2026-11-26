@@ -13,6 +13,7 @@ const { isKcp, isReverse, unverified } = require('./rebuildReverseLinkHealth');
 const { storedExit } = require('./rebuildExit');
 const { planSerialScopedTransition } = require('./rebuildTransitActivationPlan');
 const { runJournaledMainApply } = require('./rebuildTransitMainApply');
+const { logMainFenceCheck } = require('./rebuildMainFenceChecks');
 const { transactOnce, AcknowledgedCommitCleanupError } = require('./rebuildRelayInstallTransaction');
 const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 
@@ -152,8 +153,11 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                     untouchedPins.set(node, pin);
                 }
                 await locked();
-                const fenced = async (plan, terminal = false) => {
-                    const verify = terminal ? check : (_, fn) => fn();
+                const fenced = async (plan, diagnostic) => {
+                    const verify = diagnostic === 'terminal' ? check : diagnostic === 'sync' ? async (id, fn) => {
+                        try { return await fn(); }
+                        catch (err) { logMainFenceCheck(id); throw err; }
+                    } : (_, fn) => fn();
                     await verify('panel-lock-authority', locked);
                     await verify('panel-provider-authority', async () => need(await verifyFence(plan) === true));
                     await verify('panel-peer-authority', async () => {
@@ -162,7 +166,7 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                     await verify('panel-lock-authority', locked);
                     return true;
                 };
-                const terminalAuthority = plan => fenced(plan, true);
+                const terminalAuthority = plan => fenced(plan, 'terminal');
                 const verifyUntouched = async plan => {
                     await terminalAuthority(plan);
                     await check('panel-unchanged-main', async () => {

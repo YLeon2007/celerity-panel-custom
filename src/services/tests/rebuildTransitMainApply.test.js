@@ -49,7 +49,7 @@ function lockStore() {
     };
 }
 
-function fixture(t, { fault = '', loseSync = false, rejectBefore = false, rotated = false, changedFlow = false,
+function fixture(t, { fault = '', loseSync = false, rejectBefore = false, rejectAgentFence = false, rotated = false, changedFlow = false,
     replaceBeforeInverse = false, refusalAction = 'stop', refusalReply, drain } = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'c3-main-join.'));
     const journalPath = path.join(root, 'journal'), artifactPath = path.join(root, 'artifacts');
@@ -111,7 +111,10 @@ function fixture(t, { fault = '', loseSync = false, rejectBefore = false, rotate
             if (phase === 'before' && rejectBefore) return false;
             return fs.readFileSync(main).equals(Buffer.from(snap.data, 'base64'));
         },
-        async verifyAgentEndpoint(node, target) { return node === id && target === id && verifyLock(); },
+        async verifyAgentEndpoint(node, target) {
+            if (rejectAgentFence) throw new Error('synthetic-private-marker');
+            return node === id && target === id && verifyLock();
+        },
         async readAgentManagedFlows(node, target, snapshot) {
             assert(verifyLock());
             assert.equal(node, id);
@@ -121,7 +124,9 @@ function fixture(t, { fault = '', loseSync = false, rejectBefore = false, rotate
         },
         async syncNodeUsers(node, { verifyFence, verifyPayload }) {
             assert.equal(node, id);
-            assert(await verifyFence(id));
+            let authorized;
+            try { authorized = await verifyFence(id); } catch { /* Match the stock sync caller's refusal. */ }
+            if (!authorized) throw Object.assign(new Error('refused before POST'), { code: 'REBUILD_NODE_USER_SYNC_FENCE_UNPROVED' });
             const users = Object.freeze([Object.freeze({ id: rotated ? 'rotated' : 'drained', email: 'fixture@example.invalid', flow: '' })]);
             if (!await verifyPayload(id, users)) throw Object.assign(new Error('refused before POST'), { code: 'REBUILD_NODE_USER_SYNC_PAYLOAD_UNPROVED' });
             events.push('sync');
@@ -193,6 +198,25 @@ test('joined MAIN wire: refusal after reconcile retains intent and never replays
     assert.equal(f.state().status, 'unknown');
     assert.equal(f.state().pending.checkpoint, 'agent-reconcile');
     assert.equal(f.store.copy().allowStaleUnlock, false);
+});
+test('joined MAIN wire: pre-POST endpoint refusal leaves UNKNOWN with no ACK, settlement or release ticket', async t => {
+    const warn = t.mock.method(require('../../utils/logger'), 'warn', () => {});
+    const f = fixture(t, { rejectAgentFence: true });
+    await assert.rejects(f.run(), { code: 'REBUILD_MAIN_CUTOVER_UNRESOLVED', retryAllowed: false,
+        failure: { phase: 'agent-reconcile', reason: 'REBUILD_NODE_USER_SYNC_FENCE_UNPROVED' } });
+    assert.deepEqual(f.events, complete);
+    assert.equal(f.state().confirmed.length, 0);
+    assert.equal(f.state().terminalProof, null);
+    const retained = f.store.copy();
+    const fresh = f.fresh();
+    assert.deepEqual(await fresh.status({ inspectCutover: true }), {
+        locked: true, stale: false, cutover: { phase: 'unknown', checkpoint: 'agent-reconcile' },
+    });
+    await assert.rejects(fresh.releaseCutover('e'.repeat(64)), { code: 'REBUILD_MAIN_CUTOVER_RELEASE_BLOCKED' });
+    assert.deepEqual(f.store.copy(), retained);
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments), [[JSON.stringify({
+        event: 'rebuild.main_fence.refused', checkId: 'sync-agent-endpoint',
+    })]]);
 });
 test('joined MAIN wire: no-effect refusal before stop releases the promoted owner', async t => {
     const f = fixture(t, { rejectBefore: true });

@@ -5,6 +5,7 @@ const { createScopedCutoverExecutor, readMainCutover, cutoverPhaseOrder } = requ
 const { cutoverOwner, nodeLockVerifier } = require('./rebuildLocks');
 const { authorityReason, projectManagerChecks } = require('./rebuildMainManagerChecks');
 const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
+const { logMainFenceCheck, fenceFact, fenceProbe } = require('./rebuildMainFenceChecks');
 
 const MAX = 8 * 1024 * 1024;
 const MAX_FRAME = 8 * Math.ceil(MAX / 3) + 1024;
@@ -179,8 +180,23 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         need(fact(state, ctx), 'REBUILD_MAIN_AUTHORITY_UNPROVED');
         return state;
     }
-    const fenced = async ctx => !revoked && ownsNodes() && await reservation.verify() === true &&
-        await verifyFence(ctx.plan) === true && !revoked && ownsNodes();
+    const fenced = async (ctx, diagnose = false) => {
+        let checkId = 'sync-window-revoked-before';
+        const tested = value => diagnose ? fenceFact(checkId, value) : value;
+        try {
+            if (!tested(!revoked)) return false;
+            checkId = 'sync-window-node-locks-before';
+            if (!tested(ownsNodes())) return false;
+            checkId = 'sync-window-reservation';
+            if (!tested(await reservation.verify() === true)) return false;
+            checkId = 'sync-window-authority';
+            if (!tested(await verifyFence(ctx.plan, diagnose ? 'sync' : undefined) === true)) return false;
+            checkId = 'sync-window-revoked-after';
+            if (!tested(!revoked)) return false;
+            checkId = 'sync-window-node-locks-after';
+            return tested(ownsNodes());
+        } catch (err) { if (diagnose) logMainFenceCheck(checkId); throw err; }
+    };
     function seal(ctx, side, data) { return artifacts.seal(ctx, side, data); }
     function pub(ctx, side) { return `publication-${ctx.direction}-${side}`; }
     function reopen(ctx, side, pin) { return artifacts.read(ctx, side, pin); }
@@ -380,28 +396,39 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                         const settled = image(await send(current, 'agent-reconcile', 'reconcile'), true);
                         need(equal(settled, restarted), drift);
                         const nodeId = active.row.nodeId;
+                        const readSyncJournal = checkId => {
+                            try { return journal.read(plan.scope); }
+                            catch (err) { logMainFenceCheck(checkId); throw err; }
+                        };
                         const verifySyncFence = async target => {
-                            const state = journal.read(plan.scope);
-                            return fact(state, current) && state.pending?.step.id === ctx.step.id &&
-                                state.pending.direction === ctx.direction && state.pending.checkpoint === 'agent-reconcile' &&
-                                await fenced(current) && await verifyAgentEndpoint(nodeId, target, settled, current) === true &&
-                                await fenced(current) && journal.read(plan.scope)?.head === state.head;
+                            const state = readSyncJournal('sync-journal-read');
+                            return fenceFact('sync-journal-plan', !!fact(state, current)) &&
+                                fenceFact('sync-journal-step', state.pending?.step.id === ctx.step.id) &&
+                                fenceFact('sync-journal-direction', state.pending.direction === ctx.direction) &&
+                                fenceFact('sync-journal-checkpoint', state.pending.checkpoint === 'agent-reconcile') &&
+                                await fenced(current, true) &&
+                                await fenceProbe('sync-agent-endpoint', async () => await verifyAgentEndpoint(nodeId, target, settled, current) === true) &&
+                                await fenced(current, true) &&
+                                fenceFact('sync-journal-head', readSyncJournal('sync-journal-reread')?.head === state.head);
                         };
                         let payloadProofs = 0, provedUsers;
                         const ack = await syncNodeUsers(nodeId, { verifyFence: verifySyncFence,
                             async verifyPayload(target, users) {
-                                if (!Array.isArray(users) || !Object.isFrozen(users) || !users.every(Object.isFrozen) ||
-                                    payloadProofs > 1 || (payloadProofs === 1 && provedUsers !== users) || !await verifySyncFence(target)) return false;
-                                const flows = await readAgentManagedFlows(nodeId, target, settled, current);
-                                if (!stockSyncIsNoop(raw(settled.data), active.row.managed, flows, users) ||
+                                if (!fenceFact('sync-payload-immutable', Array.isArray(users) && Object.isFrozen(users) && users.every(Object.isFrozen)) ||
+                                    !fenceFact('sync-payload-identity', payloadProofs <= 1 && (payloadProofs !== 1 || provedUsers === users)) ||
                                     !await verifySyncFence(target)) return false;
+                                const flows = await fenceProbe('sync-agent-managed-flows', () => readAgentManagedFlows(nodeId, target, settled, current));
+                                let noop;
+                                try { noop = stockSyncIsNoop(raw(settled.data), active.row.managed, flows, users); }
+                                catch (err) { logMainFenceCheck('sync-payload-noop'); throw err; }
+                                if (!fenceFact('sync-payload-noop', noop) || !await verifySyncFence(target)) return false;
                                 provedUsers = users;
                                 payloadProofs++;
                                 return true;
                             },
                         });
-                        need(payloadProofs === 2 && own(ack, ['added', 'removed', 'errors', 'total']) && ack.errors === 0 &&
-                            ack.added === 0 && ack.removed === 0 && ack.total === provedUsers.length,
+                        need(fenceFact('sync-zero-delta-ack', payloadProofs === 2 && own(ack, ['added', 'removed', 'errors', 'total']) &&
+                            ack.errors === 0 && ack.added === 0 && ack.removed === 0 && ack.total === provedUsers.length),
                             'REBUILD_NODE_USER_SYNC_UNCONFIRMED');
                         verified = image(await send(current, 'agent-reconcile', 'verify'), true);
                         need(equal(verified, settled), drift);
