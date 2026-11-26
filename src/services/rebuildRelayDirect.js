@@ -8,7 +8,7 @@ const { performance } = require('node:perf_hooks');
 const { deflateSync } = require('node:zlib');
 const { identityChanged, isIdentityChanged } = require('./rebuildRelayEffectAuthority');
 const { captureRelayBinding } = require('./rebuildRelayAuthorization');
-const { CONNECT_TIMEOUT_MS } = require('./rebuildSshLimits');
+const { CONNECT_TIMEOUT_MS, MAX_MAIN_PROOF_BYTES } = require('./rebuildSshLimits');
 const { validCensus, validRetirementCensus } = require('./rebuildRelayCounts');
 const { composeRebuildRelayPair } = require('./rebuildRelayInstallSteps');
 const { isInstallStage, specificHostRefusal, packageWriteCheck, prerequisiteCheck, hasNativePreparation, hasPackagePreparation, requireInstallHostReady,
@@ -329,7 +329,7 @@ function readMainWriterBundle() {
 // Only pinned application bytes enter the loader. The exact binary preamble
 // precedes NDJSON on the original held exec, never a second command or SFTP.
 function bundledMainReceiverCommand(bootstrap, proof) {
-    requireThat(Buffer.isBuffer(proof) && proof.length > 64 && proof.length <= 16 * 1024 * 1024 &&
+    requireThat(Buffer.isBuffer(proof) && proof.length > 64 && proof.length <= MAX_MAIN_PROOF_BYTES &&
         proof.subarray(0, 6).equals(Buffer.from([127, 69, 76, 70, 2, 1])), 'REBUILD_MAIN_AUTHORITY_UNPROVED');
     const { manifest, directPacked, mainPacked, mainRows, directRows } = readMainWriterBundle();
     const direct = bootstrap?.direct != null;

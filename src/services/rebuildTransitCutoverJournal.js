@@ -8,6 +8,7 @@ const MAX_STEPS = 128;
 const MAX_BYTES = 512 * 1024;
 const PHASES = ['prepare', 'selector', 'portal'];
 const MAIN_PHASES = ['agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile'];
+const { PATHS: { journal: MAIN_CUTOVER_JOURNAL_DIR } } = require('./rebuildMainStorage');
 const mainWindow = step => step.window === 'main-agent';
 const ZERO = '0'.repeat(64);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -216,7 +217,7 @@ function createFileCutoverJournal({ directory } = {}) {
         const dir = fs.openSync(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
         try { verifyDir(dir); return dir; } catch (err) { fs.closeSync(dir); throw err; }
     }
-    function inspect(dir, file, writer) {
+    function inspect(dir, file, writer, durable = false) {
         verifyDir(dir);
         let fd;
         try { fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK); }
@@ -234,20 +235,26 @@ function createFileCutoverJournal({ directory } = {}) {
                 need(got > 0);
                 offset += got;
             }
+            // A complete tail can be visible even when the original fsync
+            // failed. Confirm these exact bytes and their name before handback.
+            if (durable) {
+                fs.fsyncSync(fd);
+                fs.fsyncSync(dir);
+            }
             const after = fs.fstatSync(fd, statOpts), named = fs.lstatSync(file, statOpts);
-            need(privateRegular(named) && sameFile(named, before) && after.size === before.size
-                && after.mtimeNs === before.mtimeNs && after.ctimeNs === before.ctimeNs);
+            need(privateRegular(named) && [after, named].every(st => sameFile(st, before) && st.size === before.size
+                && st.mtimeNs === before.mtimeNs && st.ctimeNs === before.ctimeNs));
             verifyDir(dir);
             return bytes;
         } finally { fs.closeSync(fd); }
     }
     const filename = scope => path.join(directory, `cutover-${sha256(scope)}.jsonl`);
-    function read(scope) {
+    function read(scope, durable = false) {
         if (!matches(LABEL, scope)) throw invalid();
         try {
             const dir = openDir();
             try {
-                const bytes = inspect(dir, filename(scope));
+                const bytes = inspect(dir, filename(scope), undefined, durable);
                 return bytes === null ? null : decode(scope, bytes);
             } finally { fs.closeSync(dir); }
         } catch { throw uncertain(); }
@@ -538,4 +545,20 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
     });
 }
 
-module.exports = { createFileCutoverJournal, createScopedCutoverExecutor };
+// This is the panel MAIN dialect, not the generic v1/v2 journal. In v3 a
+// detached authority check/duplicate/failed checkpoint leaves a pending intent,
+// never a finished refusal. A native action requires a durable checkpoint;
+// an earlier ACK cannot disappear from the validated chain. Thus a complete
+// no-dispatch terminal record certifies zero submissions, including in legacy
+// rows produced before the release endpoint. It is not a host-state inference.
+function readMainCutover(journal, identity, durable = false) {
+    need(stores.has(journal) && identity?.scope === identity.operationId);
+    const state = journal.read(identity.scope, durable);
+    need(state?.version === 3 && state.plan.steps.every(mainWindow) &&
+        ['scope', 'operationId', 'fenceId', 'planDigest'].every(key => state.plan[key] === identity[key]));
+    const noDispatch = state.status === 'not-dispatched' && !state.pending && state.confirmed.length === 0 &&
+        state.restored.length === 0 && !!state.refusal?.step && !state.rollbackRefusal && !state.terminalProof && !state.terminalFailure;
+    return { head: state.head, phase: state.status, checkpoint: state.pending?.checkpoint ?? null, noDispatch };
+}
+
+module.exports = { createFileCutoverJournal, createScopedCutoverExecutor, readMainCutover, MAIN_CUTOVER_JOURNAL_DIR };

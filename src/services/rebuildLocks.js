@@ -1,11 +1,14 @@
 'use strict';
-const { randomUUID, createHash } = require('node:crypto');
+const { randomUUID, createHash, createHmac, timingSafeEqual } = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
+const { createFileCutoverJournal, readMainCutover, MAIN_CUTOVER_JOURNAL_DIR } = require('./rebuildTransitCutoverJournal');
 const error = code => Object.assign(new Error(code), {code});
 const installOwners = new WeakMap();
 const installOwner = retain => installOwners.get(retain);
 const cutoverOwners = new WeakMap();
 const cutoverOwner = retain => cutoverOwners.get(retain);
+const noDispatchHandbacks = new WeakSet();
+const noDispatchHandedBack = result => noDispatchHandbacks.has(result);
 const lockName = 'c3_rebuild_locks';
 const majority = { writeConcern: { w: 'majority' }, timeoutMS: 5000 };
 const lockRead = { readPreference: 'primary', readConcern: { level: 'majority' }, timeoutMS: 5000 };
@@ -41,6 +44,28 @@ function writerRoster(ids) {
         ids.some(id => typeof id !== 'string' || !cutoverNodeId.test(id))) throw error('REBUILD_LOCK_LOST');
     return [...ids].sort();
 }
+const journalPhases = new Set(['interrupted', 'unknown', 'blocked', 'applied', 'rolled-back', 'not-dispatched']);
+const journalCheckpoints = new Set(['agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile']);
+const ticketSyntax = /^[a-f0-9]{64}(?![\s\S])/;
+function mainRowIdentity(row) {
+    const keys = ['_id', 'token', 'heartbeat', 'allowStaleUnlock', 'cutover'];
+    if (Object.hasOwn(row, 'cutoverNodes')) {
+        const roster = writerRoster(row.cutoverNodes);
+        if (roster.some((id, i) => id !== row.cutoverNodes[i])) throw error('REBUILD_LOCK_LOST');
+        keys.push('cutoverNodes');
+    }
+    if (Object.getPrototypeOf(row) !== Object.prototype || Reflect.ownKeys(row).length !== keys.length ||
+        !keys.every(key => Object.hasOwn(row, key)) || row._id !== rowId || !validGeneration(row.token) ||
+        !(row.heartbeat instanceof Date) || !Number.isFinite(row.heartbeat.getTime()) || row.allowStaleUnlock !== false)
+        throw error('REBUILD_LOCK_LOST');
+    const identity = journalIdentity(row.cutover);
+    if (!validGeneration(identity.operationId) || !validGeneration(identity.fenceId)) throw error('REBUILD_LOCK_LOST');
+    return identity;
+}
+// An opaque confirmation of what the operator inspected, not an unlock token.
+// It conveys no lock or journal identifiers and cannot select a different row.
+const releaseTicket = (row, head) => createHmac('sha256', row.token)
+    .update(JSON.stringify(['rebuild-main-release-v1', row, head])).digest('hex');
 const queues = new Map(), held = new AsyncLocalStorage();
 function nodeLockVerifier(nodeId) {
     const key = String(nodeId), lease = held.getStore()?.get(key);
@@ -61,9 +86,9 @@ function withNodes(ids, fn) {
 }
 // Single active panel. No TTL index: only the owning invocation or an explicit
 // observed-token operator action can remove this singleton.
-const active=new Set(), rowId='apply', staleMs=120000;
+const active=new Set(), releasingCutovers=new Set(), rowId='apply', staleMs=120000;
 function mongoStore(){return require('mongoose').connection.collection(lockName);}
-function makeLocks(store=mongoStore(), clock=Date.now) {
+function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=MAIN_CUTOVER_JOURNAL_DIR}={}) {
     const sameDb = db => db?.collection(lockName) === store;
     const run=async (fn,{allowStaleUnlock=true}={})=>{
         const token=randomUUID(), beat=()=>new Date(clock());
@@ -78,7 +103,7 @@ function makeLocks(store=mongoStore(), clock=Date.now) {
             }
         } catch(e) { if(e.code===11000)throw error('REBUILD_BUSY'); throw e; }
         active.add(token);let lost=false, heartbeat, reservation, handedBack=false;
-        let live=true, lastBeat=row.heartbeat, cutoverPhase, cutoverFilter, checks=0;
+        let live=true, lastBeat=row.heartbeat, cutoverPhase, cutoverFilter, checks=0, drainFailed=false;
         const canVerifyCutover = () => live && !lost && (cutoverPhase === 'promoted' || cutoverPhase === 'settling');
         const verifyCutover = async () => {
             if (!canVerifyCutover()) throw error('REBUILD_LOCK_LOST');
@@ -104,7 +129,7 @@ function makeLocks(store=mongoStore(), clock=Date.now) {
                     .finally(()=>{heartbeat=undefined;});
             }
         },15000);timer.unref();
-        let completed=false, retained=false;
+        let completed=false, retained=false, callbackResult, noDispatchProof;
         const retain=()=>{retained=true;};
         // Use the retain from the original run, including on already-held paths.
         // promote() is one-shot; only its acknowledged exact readback grants
@@ -130,7 +155,7 @@ function makeLocks(store=mongoStore(), clock=Date.now) {
                     cutoverFilter=exactLock({...before, ...change});
                     if (!await store.findOne(cutoverFilter, cutoverRead) || !live || lost || retained) throw error('REBUILD_LOCK_LOST');
                     cutoverPhase='promoted';
-                    return Object.freeze({verify:verifyCutover, async settle(prove) {
+                    async function settle(prove, recheck) {
                         if (!live || lost || retained || cutoverPhase!=='promoted') throw error('REBUILD_LOCK_LOST');
                         cutoverPhase='settling';
                         try {
@@ -139,12 +164,22 @@ function makeLocks(store=mongoStore(), clock=Date.now) {
                             if (!canVerifyCutover() || retained || await prove()!==true) throw error('REBUILD_LOCK_LOST');
                             await verifyCutover();
                             if (!canVerifyCutover() || retained || checks) throw error('REBUILD_LOCK_LOST');
+                            noDispatchProof=recheck;
                             cutoverPhase='settled';
                         } catch {
                             lost=true;
                             throw error('REBUILD_LOCK_LOST');
                         }
-                    }});
+                    }
+                    return Object.freeze({verify:verifyCutover, settle: prove => settle(prove), blockHandback() { drainFailed=true; lost=true; },
+                        async settleNoDispatch(journal, head, drain) {
+                            const check = () => {
+                                const proof = readMainCutover(journal, cutover, true);
+                                return proof.noDispatch && proof.head === head;
+                            };
+                            await settle(async () => await drain() === true && check(), check);
+                        },
+                    });
                 } catch {
                     lost=true;
                     throw error('REBUILD_LOCK_LOST');
@@ -165,9 +200,9 @@ function makeLocks(store=mongoStore(), clock=Date.now) {
         try {
             // A lifecycle with unconfirmed settlement must not delete its
             // exclusion record on unwind. The token is never transferred.
-            const result=await fn(verify,retain);
+            callbackResult=await fn(verify,retain);
             completed=true;
-            return result;
+            return callbackResult;
         } finally {
             live=false;
             clearInterval(timer);
@@ -178,7 +213,10 @@ function makeLocks(store=mongoStore(), clock=Date.now) {
                 // The exact singleton predicate matches at most one row. Use
                 // the non-retryable MongoDB delete form even on retryWrites clients.
                 if (cutoverPhase) {
-                    if (completed && cutoverPhase==='settled' && !lost && !retained)
+                    // Readers may still close after settlement. Reconfirm
+                    // the exact durable tail at the final handback boundary.
+                    if (completed && cutoverPhase==='settled' && !lost && !retained &&
+                        (noDispatchProof ? noDispatchProof() : callbackResult?.status!=='not-dispatched'))
                         released=one(await store.deleteMany(cutoverFilter, cutoverWrite),'deletedCount');
                 } else if (retained && reservation && handedBack) {
                     await heartbeat;
@@ -190,21 +228,73 @@ function makeLocks(store=mongoStore(), clock=Date.now) {
                 }
             } catch {
                 // Do not expose DB details or replace a primary callback refusal.
-            } finally { active.delete(token); }
+            } finally {
+                // An unconfirmed local drain cannot hand back a live owner.
+                if(!drainFailed)active.delete(token);
+            }
             if(completed&&!released){
                 const failure=error('REBUILD_LOCK_RELEASE_UNCONFIRMED');
                 if(cutoverPhase==='settled')failure.settledMain=true;
                 throw failure;
             }
+            if(released&&noDispatchProof&&callbackResult?.status==='not-dispatched')noDispatchHandbacks.add(callbackResult);
         }
     };
-    const status=async()=>{
-        const row=await store.findOne({_id:rowId});
+    const status=async({inspectCutover=false}={})=>{
+        const row=await store.findOne({_id:rowId},inspectCutover ? cutoverRead : undefined);
         if(!row)return {locked:false};
         const eligible=row.allowStaleUnlock===true&&!Object.hasOwn(row,'cutover');
+        if(inspectCutover&&Object.hasOwn(row,'cutover')){
+            let cutover={phase:'unavailable'};
+            try {
+                const identity=mainRowIdentity(row);
+                const journal=createFileCutoverJournal({directory:cutoverJournalDirectory});
+                const proof=readMainCutover(journal,identity);
+                if(journalPhases.has(proof.phase))cutover={phase:proof.phase,
+                    ...(journalCheckpoints.has(proof.checkpoint)&&{checkpoint:proof.checkpoint})};
+                if(proof.noDispatch&&!active.has(row.token)&&!releasingCutovers.has(row.token)){
+                    const durable=readMainCutover(journal,identity,true);
+                    if(durable.noDispatch&&durable.head===proof.head)cutover.releaseTicket=releaseTicket(row,proof.head);
+                }
+            } catch { /* Missing/unreadable/unmatched is not a disposition. */ }
+            return {locked:true,stale:false,cutover};
+        }
         return {locked:true,...(eligible&&{token:row.token}),
             stale:eligible&&!active.has(row.token)&&new Date(row.heartbeat).getTime()<=clock()-staleMs};
     };
+    async function releaseCutover(ticket) {
+        const blocked=()=>error('REBUILD_MAIN_CUTOVER_RELEASE_BLOCKED');
+        if(typeof ticket!=='string'||!ticketSyntax.test(ticket))throw blocked();
+        let row;
+        try {
+            row=await store.findOne({_id:rowId},cutoverRead);
+            // This panel has a single live process (the same assumption as
+            // stale-lock admission). The live owner remains active through
+            // the joined local drain. After restart only the journal proves
+            // no handoff; process absence alone is never sufficient.
+            if(!row||active.has(row.token)||releasingCutovers.has(row.token))throw blocked();
+            const identity=mainRowIdentity(row);
+            const journal=createFileCutoverJournal({directory:cutoverJournalDirectory});
+            const proof=readMainCutover(journal,identity);
+            if(!proof.noDispatch||!timingSafeEqual(Buffer.from(ticket,'hex'),Buffer.from(releaseTicket(row,proof.head),'hex')))
+                throw blocked();
+            const durable=readMainCutover(journal,identity,true);
+            if(!durable.noDispatch||durable.head!==proof.head)throw blocked();
+        } catch { throw blocked(); }
+        let ack;
+        try {
+            releasingCutovers.add(row.token);
+            // One non-retryable majority delete, even when retryWrites is on.
+            // At most one row can match; include the entire observed preimage.
+            ack=await store.deleteMany(exactLock(row),cutoverWrite);
+        } catch {
+            // Later absence is not acknowledgement. Never retry or recreate.
+            throw error('REBUILD_MAIN_CUTOVER_RELEASE_UNCONFIRMED');
+        } finally { releasingCutovers.delete(row.token); }
+        if(ack?.acknowledged===true&&ack.deletedCount===0)throw blocked();
+        if(!one(ack,'deletedCount'))throw error('REBUILD_MAIN_CUTOVER_RELEASE_UNCONFIRMED');
+        return {locked:false,outcome:'not-dispatched',retryAllowed:false};
+    }
     const unlock=async token=>{
         if(typeof token!=='string'||active.has(token))throw error('REBUILD_LOCK_NOT_STALE');
         // Check eligibility inside the delete. An unmarked legacy row could be an unresolved Install.
@@ -270,7 +360,7 @@ function makeLocks(store=mongoStore(), clock=Date.now) {
             if (!ownsNode() || (row !== null && writerRoster(row?.cutoverNodes).includes(String(nodeId)))) throw blocked();
         } catch { throw blocked(); }
     }
-    return {run,status,unlock,readInstallRecovery,assertAgentWriterAllowed};
+    return {run,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed};
 }
 const assertAgentWriterAllowed = async nodeId => makeLocks().assertAgentWriterAllowed(nodeId);
-module.exports={withNode,withNodes,nodeLockVerifier,makeLocks,installOwner,cutoverOwner,assertAgentWriterAllowed};
+module.exports={withNode,withNodes,nodeLockVerifier,makeLocks,installOwner,cutoverOwner,noDispatchHandedBack,assertAgentWriterAllowed};

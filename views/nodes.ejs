@@ -97,6 +97,9 @@ function nodeMetaFor(node) {
     <% } %>
 </div>
 
+<% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
+<%- include('partials/rebuild-apply-lock') %>
+<% } %>
 <div id="viewList"<% if (openMap) { %> style="display:none"<% } %>>
 <div class="card">
     <div class="card-body no-padding">
@@ -1400,7 +1403,7 @@ function loadNetworkScripts() {
         'https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.30.4/cytoscape.min.js',
         'https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js',
         'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js',
-        window._c3Rebuild ? '/js/network.js?v=8469233c557ede9d' : '/js/network.min.js?v=ceb598cb633c877f'
+        window._c3Rebuild ? '/js/network.js?v=2d30496fc3d4513d' : '/js/network.min.js?v=ceb598cb633c877f'
     ];
 
     let idx = 0;

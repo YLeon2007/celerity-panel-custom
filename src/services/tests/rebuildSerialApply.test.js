@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createHash, randomBytes } = require('node:crypto');
+const { request } = require('node:http');
+const { once } = require('node:events');
 const { mongo: { BSON }, Types: { ObjectId } } = require('mongoose');
 const { createRebuildService } = require('../rebuildService');
 const { makeLocks, nodeLockVerifier } = require('../rebuildLocks');
@@ -60,11 +62,11 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
             assert(match(q));
             if (lock.cutover) {
                 events.push('release');
-                if (fault === 'release-ack') return { acknowledged: false };
+                if (fault === 'release-ack' || fault === 'not-dispatched-ack') return { acknowledged: false };
             }
             lock = null; return { acknowledged: true, deletedCount: 1 };
         },
-    });
+    }, Date.now, { cutoverJournalDirectory: path.join(root, 'journal') });
     const state = () => scope && journal.read(scope);
     const fenced = () => lock?.cutover?.scope === scope && lock?.allowStaleUnlock === false &&
         cards.every(({ _id }) => nodeLockVerifier(String(_id))());
@@ -143,7 +145,13 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                 let staged, held = false, releasing = false;
                 return { async request({ action, target, desiredSha256 }) {
                     assert(await verifyBeforeFrame());
-                    if (action === 'hold') { assert(!held); held = true; return frame(null); }
+                    if (action === 'hold') {
+                        assert(!held);
+                        if (['not-dispatched', 'not-dispatched-ack', 'journal-drift'].includes(fault))
+                            return { ok: false, reason: 'REBUILD_MAIN_AUTHORITY_UNPROVED' };
+                        held = true;
+                        return frame(null);
+                    }
                     assert(held && !releasing);
                     if (action === 'release') { releasing = true; return frame(null); }
                     if (['check', 'discard-read'].includes(action)) return frame(null);
@@ -172,7 +180,7 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                         snap.xray = [pid, pid.toString(16).padStart(32, '0')];
                     }
                     return frame(['stop', 'start'].includes(action) ? null : snap);
-                }, async finish() { assert(fenced() && held && releasing); held = false; }, abort() { held = false; } };
+                }, async finish() { assert(fenced() && held && releasing); held = false; }, async abortAndDrain() { held = false; } };
             },
             async verifySnapshot(n, phase, snap) { return fenced() && snap.data === current.get(n).data; },
             async verifyAgentEndpoint(n, target) { return fenced() && n === target; },
@@ -226,7 +234,7 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
         ...overrides,
     });
     return { service: make(authority), ordinary: make(), current, after, counts, events, state, artifacts, journal,
-        make, reader, authority, db: selectedDb,
+        make, reader, authority, db: selectedDb, root,
         lock: () => lock, stored: () => stored.map(clone) };
 }
 
@@ -436,6 +444,72 @@ test('ordinary Apply rebinds the authority baseline before opening the journaled
     assert.equal(f.counts.open, 0);
     assert.equal(f.lock(), null);
 });
+
+for (const fault of ['not-dispatched', 'not-dispatched-ack', 'commit', 'journal-drift'])
+    test(`Apply route ${fault}: retry copy requires zero effects and acknowledged exact handback`, async t => {
+        const f = fixture(t, fault, undefined, true);
+        const initial = structuredClone(f.current);
+        const { previewId } = await f.service.execute({ linkId: anchor, preview: true });
+        const express = require('express');
+        const app = express(), session = { authenticated: true };
+        const token = require('../../routes/panel/csrf').issuePanelCsrfToken({ session });
+        const { routerForRebuild } = require('../../routes/cascadeRebuild');
+        // Actual HTTP and service on a private Unix socket. The outer wrapper
+        // models a journal fault after adapter return but before the final CAS.
+        const service = fault !== 'journal-drift' ? f.service : { ...f.service, execute: input => f.service.locks.run(async verify => {
+            const outcome = await f.service.execute(input, verify);
+            assert.equal(outcome.status, 'not-dispatched');
+            fs.appendFileSync(path.join(f.root, 'journal', `cutover-${sha(f.state().plan.scope)}.jsonl`), '{');
+            return outcome;
+        }) };
+        app.use(express.json(), (req, res, next) => { req.session = session; next(); });
+        app.use('/api/cascade', require('../../middleware/auth'), routerForRebuild({ service, Link: {}, Node: {} }));
+        const socketPath = path.join(f.root, 'apply.sock');
+        const server = app.listen(socketPath);
+        await once(server, 'listening');
+        let response;
+        try {
+            response = await new Promise((resolve, reject) => {
+                const req = request({ socketPath, path: `/api/cascade/links/${anchor}/deploy`, method: 'POST', agent: false, headers: {
+                    host: 'fixture.invalid', origin: 'http://fixture.invalid', 'content-type': 'application/json',
+                    'x-csrf-token': token, 'accept-language': 'ru',
+                } }, res => {
+                    let text = '';
+                    res.setEncoding('utf8').on('data', chunk => text += chunk);
+                    res.once('error', reject).once('end', () => resolve({ status: res.statusCode, text }));
+                });
+                req.once('error', reject).end(JSON.stringify({ expectedPreview: previewId }));
+            });
+        } finally { await new Promise(resolve => server.close(resolve)); }
+        assert.equal(response.status, 409);
+        const { error } = JSON.parse(response.text);
+        const retry = 'ничего не изменено, можно повторить';
+        assert.equal(error.retryAllowed, false);
+        if (fault === 'not-dispatched') {
+            assert.equal(error.code, 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED');
+            assert.equal(error.handbackConfirmed, true);
+            assert(error.message.includes(retry));
+            assert.equal(f.lock(), null);
+        } else {
+            assert.equal(error.code, fault === 'commit' ? unknown.code : 'REBUILD_MAIN_CUTOVER_HANDBACK_UNCONFIRMED');
+            assert.equal(error.handbackConfirmed, undefined);
+            assert(!error.message.includes(retry));
+            assert(f.lock()?.cutover);
+        }
+        const applied = fault === 'commit';
+        assert.equal(f.counts.commit, Number(applied));
+        assert.equal(f.counts.write, applied ? links.length : 0);
+        if (!applied) {
+            assert.deepEqual(initial, f.current);
+            assert.deepEqual(f.stored(), links);
+        }
+        assert.deepEqual(f.events, ['not-dispatched', 'not-dispatched-ack'].includes(fault) ? ['release'] : []);
+        if (applied || fault === 'journal-drift') {
+            const phase = applied ? 'applied' : 'unavailable';
+            assert.deepEqual(await f.service.locks.status({ inspectCutover: true }), { locked: true, stale: false, cutover: { phase } });
+            await assert.rejects(f.service.locks.releaseCutover('e'.repeat(64)), { code: 'REBUILD_MAIN_CUTOVER_RELEASE_BLOCKED' });
+        }
+    });
 
 test('ordinary Apply under the original outer owner reports inverse only after successful handback', async t => {
     const f = fixture(t, 'rollback', undefined, true);

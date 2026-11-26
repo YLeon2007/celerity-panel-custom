@@ -561,18 +561,6 @@
     // ==================== INIT ====================
 
     function init() {
-        if (rebuild) {
-            const parent = document.getElementById('btnAddLink')?.parentElement;
-            if (parent) { const unlock = document.createElement('button'); unlock.type='button'; unlock.className='btn btn-sm btn-outline';
-                unlock.textContent='Блокировка Apply'; parent.appendChild(unlock); unlock.onclick=async()=>{try{
-                    const sessionToken = csrfToken;
-                    const r=await fetchInPanel('/api/cascade/rebuild/lock');const s=await r.json(); if(!r.ok)throw Error('Статус блокировки недоступен');
-                    if(!s.stale){ showToast(s.locked?'Apply занят':'Свободно');return; }
-                    if(!confirm('Предыдущий исполнитель и его команды на нодах остановлены? Снять именно эту устаревшую блокировку?'))return;
-                    const u=await fetchTopologyWrite('/api/cascade/rebuild/unlock',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:s.token})}, sessionToken);
-                    if(!u.ok)throw Error('Блокировка не снята');showToast('Устаревшая блокировка снята');
-                }catch(e){showToast(e.message,'error');}}; }
-        }
         cy = cytoscape({
             container: document.getElementById('cy'),
             style: getCytoscapeStyle(),

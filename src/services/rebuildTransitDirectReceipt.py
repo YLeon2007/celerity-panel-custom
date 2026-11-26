@@ -22,6 +22,7 @@ companion deliberately doesn't make an applied layout install-rollbackable.
 """
 import os
 import re
+from contextlib import contextmanager
 from typing import Any, NamedTuple
 
 from rebuildTransitMainSession import HostMainSession, MainPublication, MainSnapshot, WindowError, require
@@ -33,6 +34,20 @@ MAIN_DRIFT = 'REBUILD_DIRECT_RECEIPT_MAIN_DRIFT'
 WRITERS = 'REBUILD_DIRECT_RECEIPT_WRITER_EXCLUSION_UNPROVED'
 FINAL = 'REBUILD_DIRECT_RECEIPT_FINAL_UNPROVED'
 UNCONFIRMED = 'REBUILD_DIRECT_RECEIPT_WRITE_UNCONFIRMED'
+
+@contextmanager
+def _check(check_id):
+    # Annotate the fixed predicate, never the host exception or its text.
+    try:
+        yield
+    except WindowError as error:
+        if type(error) is not WindowError or error.code != UNPROVED or error.check_id is not None:
+            raise
+    except Exception:
+        pass
+    else:
+        return
+    raise WindowError(UNPROVED, check_id=check_id)
 
 
 class ManifestPin(NamedTuple):
@@ -89,14 +104,20 @@ class DirectReceipt:
         self._publication: MainPublication | None = None
         self._request = dict(machineId=machine_id, backupId=backup_id, nodeId=node_id, network=direct.routing(dict(network)))
         self._authority()
-        self._path = direct.manifest_path(backup_id)
-        self._vault = self._vault_identity()
-        self._generation = direct.remove_generation(self._path)
-        path, self._manifest, self._backup, self._intent = direct.owned_installation(self._request)
-        backup = self._backup
-        require(path == self._path and self._generation is not None
-                and self._manifest == direct.entry(direct.encode(backup)), UNPROVED)
-        self._require_only_manifest()
+        with _check('install-owner'):
+            self._path = direct.manifest_path(backup_id)
+            self._vault = self._vault_identity()
+            self._generation = direct.remove_generation(self._path)
+            try:
+                path, self._manifest, self._backup, self._intent = direct.owned_installation(self._request)
+            except direct.Refusal as error:
+                if type(error) is direct.Refusal and error.args == (direct.RUNTIME_REATTEST_REQUIRED,):
+                    raise WindowError(UNPROVED, check_id='runtime-boot') from None
+                raise
+            backup = self._backup
+            require(path == self._path and self._generation is not None
+                    and self._manifest == direct.entry(direct.encode(backup)), UNPROVED)
+            self._require_only_manifest()
         applied, runtime = backup.get('currentApply'), backup['runtime']
         require(set(backup) <= {'machineId', 'backupId', 'before', 'after', 'network', 'phase', 'runtime',
                                'currentApply', 'currentChap', 'nativePrepared', 'bootEnrollment', 'swanStart',
@@ -107,11 +128,13 @@ class DirectReceipt:
                 and type(applied) is dict and set(applied) == {'nodeId', 'files', 'bridgeActive', 'bridgeUnit', 'tcp'}
                 and set(applied['files']) == {'main', 'bridge'} and type(applied['bridgeActive']) is bool
                 and applied['nodeId'] == node_id, LAYOUT)
-        record = direct.read(direct.NET, 65536)
-        self._kind = direct.network_kind(record, self._request['network'], False, backup_id, backup['after']['nft']['data'])
+        with _check('kernel-policy'):
+            record = direct.read(direct.NET, 65536)
+            self._kind = direct.network_kind(record, self._request['network'], False, backup_id, backup['after']['nft']['data'])
         require(self._kind != 'requires', LEGACY_NET)
-        self._old_main = direct.reattest_files(backup)['main']
-        self._owned = self._owned_profile(self._old_main)
+        with _check('profile-pin'):
+            self._old_main = direct.reattest_files(backup)['main']
+            self._owned = self._owned_profile(self._old_main)
         self._observed = self._sample(backup, baseline)
         self._boundary(backup, baseline, self._observed, self._manifest, self._generation)
         self.predecessor = ManifestPin(direct.digest(direct.raw(self._manifest)), tuple(self._generation))
@@ -154,33 +177,48 @@ class DirectReceipt:
 
     def _sample(self, backup, main):
         d, s = self._direct, self._session
-        d.require_network_observers()
-        require(d.ppp_device() is True and d.ppp_registered(), UNPROVED)
-        d.removal_owned_dirs()
-        epoch, units, processes, connections, policy, listeners = d.reattest_sample(self._request, backup)
+        with _check('ppp-observer'):
+            d.require_network_observers()
+            require(d.ppp_device() is True and d.ppp_registered(), UNPROVED)
+        with _check('profile-pin'):
+            d.removal_owned_dirs()
+        with _check('runtime-sample'):
+            epoch, units, processes, connections, policy, listeners = d.reattest_sample(self._request, backup)
         runtime = backup['runtime']
-        require(d.encode(epoch) == d.encode({k: runtime[k] for k in ('boot', 'invocations', 'pids')}), UNPROVED)
-        x, b, net = units[d.X], d.unit(d.B), units[d.NET_UNIT]
-        records = d.reattest_files(backup)
-        d.removal_units({**units, d.B: b}, d.runtime_before(backup), runtime, False, False, records['net'])
-        require(not x['RequiredBy'] and not any(x[k] for k in ('BoundBy', 'ConsistsOf', 'PropagatesStopTo'))
-                and not any(units[n].get(k) for n in (d.NET_UNIT, d.XL, d.IKE)
-                            for k in ('BindsTo', 'PartOf', 'PropagatesStopTo'))
-                and set(net['RequiredBy'].split()) == {d.XL}, UNPROVED)
+        with _check('runtime-epoch'):
+            require(d.encode(epoch) == d.encode({k: runtime[k] for k in ('boot', 'invocations', 'pids')}), UNPROVED)
+        with _check('bridge-unit'):
+            b = d.unit(d.B)
+        x, net = units[d.X], units[d.NET_UNIT]
+        with _check('profile-pin'):
+            records = d.reattest_files(backup)
+        with _check('unit-dependencies'):
+            d.removal_units({**units, d.B: b}, d.runtime_before(backup), runtime, False, False, records['net'])
+            require(not x['RequiredBy'] and not any(x[k] for k in ('BoundBy', 'ConsistsOf', 'PropagatesStopTo'))
+                    and not any(units[n].get(k) for n in (d.NET_UNIT, d.XL, d.IKE)
+                                for k in ('BindsTo', 'PartOf', 'PropagatesStopTo'))
+                    and set(net['RequiredBy'].split()) == {d.XL}, UNPROVED)
         applied = backup['currentApply']
         bridge_unit = applied['bridgeUnit']
-        require(d.apply_bridge_state(b, applied['bridgeActive']) == bridge_unit
-                and (d.bridge_unit_absent(b) if bridge_unit is None else
-                     bridge_unit[0]['data'] == d.APPLY_BRIDGE_UNIT_SHA), UNPROVED)
-        rows = d.sock_rows()
+        with _check('bridge-unit'):
+            # As in stock runtime admission, systemd can spell the missing
+            # UnitFileState as not-found. Project only that field for the
+            # existing absence predicate; keep the raw row for all comparisons.
+            absent = {**b, 'UnitFileState': ''} if b.get('UnitFileState') == 'not-found' else b
+            require(d.apply_bridge_state(b, applied['bridgeActive']) == bridge_unit
+                    and (d.bridge_unit_absent(absent) if bridge_unit is None else
+                         bridge_unit[0]['data'] == d.APPLY_BRIDGE_UNIT_SHA), UNPROVED)
+        with _check('live-sockets'):
+            rows = d.sock_rows()
         require(d.apply_tcp_pin(rows, x, b) == applied['tcp']
                 and d.encode(d.file_pin(self._record(main), list(main.main.generation))) == d.encode(applied['files']['main'])
                 and (x['MainPID'], x['InvocationID']) == (str(main.xray.pid), main.xray.invocation_id)
                 and s._sample(main=main.main) == main, MAIN_DRIFT)
-        binary = d.remove_generation(d.XRAY)  # Same pin as Remove; do not read an unbounded ELF.
-        require(binary is not None, UNPROVED)
-        framework = (*(units[n]['FragmentPath'] for n in (d.X, d.XL, d.IKE)), *x['DropInPaths'].split())
-        files = {p: d.file_pin(*d.apply_profile_read(p)) for p in framework}
+        with _check('framework-files'):
+            binary = d.remove_generation(d.XRAY)  # Same pin as Remove; do not read an unbounded ELF.
+            require(binary is not None, UNPROVED)
+            framework = (*(units[n]['FragmentPath'] for n in (d.X, d.XL, d.IKE)), *x['DropInPaths'].split())
+            files = {p: d.file_pin(*d.apply_profile_read(p)) for p in framework}
         # Use the DIRECT roster codec; preserve BRIDGE's TCP subset separately,
         # since replacing the combined TCP hash would otherwise hide its drift.
         bridge_tcp = d.apply_tcp_pin(rows, b)
@@ -192,14 +230,21 @@ class DirectReceipt:
         return _Observation(fixed, files, binary, {**units, d.B: b}, processes, policy, listeners)
 
     def _boundary(self, backup, main, observed, record, generation=None):
-        d, s = self._direct, self._session
         self._authority()
+        with _check('receipt-boundary'):
+            return self._confirm_boundary(backup, main, observed, record, generation)
+
+    def _confirm_boundary(self, backup, main, observed, record, generation):
+        d, s = self._direct, self._session
         require(self._vault_identity() == self._vault and d.directory_absent(self._intent), UNPROVED)
         d.foreign_no_pending()
         d.package_no_pending()
-        d.check_runtime_boot(backup)
-        records = d.reattest_files(backup)
-        require(d.checked_installed_policy(backup, self._kind, exact_flags=True) == observed.policy, UNPROVED)
+        with _check('runtime-boot'):
+            d.check_runtime_boot(backup)
+        with _check('profile-pin'):
+            records = d.reattest_files(backup)
+        with _check('kernel-policy'):
+            require(d.checked_installed_policy(backup, self._kind, exact_flags=True) == observed.policy, UNPROVED)
         d.no_jobs(d.UNITS)
         units = observed.units
         by_pid = {row['MainPID']: row for row in units.values()}
@@ -209,11 +254,12 @@ class DirectReceipt:
                 and d.remove_generation(d.XRAY) == observed.binary
                 and d.apply_bridge_state(units[d.B], backup['currentApply']['bridgeActive']) ==
                     backup['currentApply']['bridgeUnit'], UNPROVED)
-        rows = d.sock_rows()
-        d.vpn_listener_ownership(rows, units, require_xl_listener=True)
-        d.apply_udp_check(records, rows, units[d.X], units[d.B], self._request['network']['tproxyPort'])
-        ports = {row[2] for row in observed.listeners}
-        require(sorted(row for row in rows if row[2] in ports) == observed.listeners, UNPROVED)
+        with _check('live-sockets'):
+            rows = d.sock_rows()
+            d.vpn_listener_ownership(rows, units, require_xl_listener=True)
+            d.apply_udp_check(records, rows, units[d.X], units[d.B], self._request['network']['tproxyPort'])
+            ports = {row[2] for row in observed.listeners}
+            require(sorted(row for row in rows if row[2] in ports) == observed.listeners, UNPROVED)
         require(s._sample(main=main.main) == main
                 and d.apply_tcp_pin(rows, units[d.X], units[d.B]) == backup['currentApply']['tcp'], MAIN_DRIFT)
         require(d.read(self._path, 2 * d.MAX_FILE) == record

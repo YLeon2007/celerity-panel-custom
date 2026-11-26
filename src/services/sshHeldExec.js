@@ -2,6 +2,7 @@
 
 const { constants } = require('node:buffer');
 const { performance } = require('node:perf_hooks');
+const { MAX_MAIN_PREAMBLE_BYTES } = require('./rebuildSshLimits');
 
 const error = (code, message) => Object.assign(new Error(`SSH held exec ${message}`), { code: `SSH_HELD_${code}` });
 const revoked = () => error('REVOKED', 'was revoked');
@@ -9,6 +10,7 @@ const timedOut = () => error('TIMEOUT', 'timed out');
 const protocol = () => error('PROTOCOL', 'received unexpected channel output or status');
 const limit = () => error('LIMIT', 'frame exceeds its byte limit');
 const io = () => error('IO', 'channel I/O failed');
+const drainUnconfirmed = () => error('DRAIN_UNCONFIRMED', 'local socket or verifier was not joined');
 const ignoreError = () => {};
 
 function deferred() {
@@ -22,7 +24,7 @@ function heldOptions(command, options) {
     if (typeof command !== 'string' || !command || !Number.isInteger(timeout) || timeout < 1 || timeout > 0x7fffffff
         || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 2 || maxFrameBytes > constants.MAX_LENGTH
         || typeof verifyBeforeFrame !== 'function' || (preamble !== undefined &&
-            (!Buffer.isBuffer(preamble) || preamble.length < 1 || preamble.length > 17 * 1024 * 1024))) {
+            (!Buffer.isBuffer(preamble) || preamble.length < 1 || preamble.length > MAX_MAIN_PREAMBLE_BYTES))) {
         throw error('OPTIONS', 'requires a command, finite timeout, frame byte limit and verifier');
     }
     return { timeout, maxFrameBytes, verifyBeforeFrame, ...(preamble !== undefined && { preamble }) };
@@ -39,7 +41,7 @@ function openHeldExec(command, { timeout, maxFrameBytes, verifyBeforeFrame, prea
     const opened = deferred();
     const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
     const unlisten = [];
-    let phase = 'opening', terminalError, stream, timer, startupTimer, pending;
+    let phase = 'opening', terminalError, stream, timer, startupTimer, pending, sending, finished = false;
     let input, used = 0;
     let stdoutEnded = false, stderrEnded = false, channelClosed = false, eofWritten = false;
 
@@ -78,12 +80,32 @@ function openHeldExec(command, { timeout, maxFrameBytes, verifyBeforeFrame, prea
             opened.reject(failure);
             operation?.reject(failure);
         } else {
+            finished = true;
             operation.resolve();
         }
         stream = undefined;
     }
 
     function abort() { stop(revoked()); }
+
+    // Revocation fences a late affirmative verifier, but does not join it.
+    // Handback needs both local joins, never an ACK from the remote helper.
+    function abortAndDrain() {
+        const sendDone = sending;
+        if (!sendDone && (finished || socket.closed === true)) { abort(); return Promise.resolve(); }
+        return new Promise((resolve, reject) => {
+            const closed = deferred();
+            if (finished || socket.closed === true) closed.resolve();
+            else socket.once('close', closed.resolve);
+            const limit = setTimeout(() => {
+                socket.off('close', closed.resolve);
+                closed.resolve(); // drop the close wait even on timed-out joins
+                reject(drainUnconfirmed());
+            }, 5000);
+            void Promise.all([closed.promise, sendDone]).then(() => { clearTimeout(limit); resolve(); });
+            abort();
+        });
+    }
 
     function live() {
         if (phase === 'done') return false;
@@ -159,7 +181,15 @@ function openHeldExec(command, { timeout, maxFrameBytes, verifyBeforeFrame, prea
         if (phase !== 'idle') throw error('BUSY', 'is busy');
         const operation = pending = deferred();
         phase = 'verifying';
-        void send(frame, operation).catch(() => stop(io()));
+        // Publish the join handle before calling the verifier, even if it
+        // synchronously revokes the channel before its first await.
+        const done = deferred();
+        sending = done.promise;
+        function joined() {
+            if (sending === done.promise) sending = undefined;
+            done.resolve();
+        }
+        void send(frame, operation).catch(() => stop(io())).then(joined, joined);
         return operation.promise;
     }
 
@@ -238,7 +268,7 @@ function openHeldExec(command, { timeout, maxFrameBytes, verifyBeforeFrame, prea
             const ready = () => {
                 if (!writable()) return;
                 phase = 'idle';
-                opened.resolve(Object.freeze({ request, finish, abort }));
+                opened.resolve(Object.freeze({ request, finish, abort, abortAndDrain }));
             };
             queueMicrotask(() => {
                 if (!writable()) return;
@@ -253,7 +283,12 @@ function openHeldExec(command, { timeout, maxFrameBytes, verifyBeforeFrame, prea
             });
         });
     } catch { stop(io()); }
-    return opened.promise;
+    return opened.promise.catch(async failure => {
+        // The caller may never have received the channel. Join the opening
+        // failure's disposal and distinguish a failed join.
+        await abortAndDrain();
+        throw failure;
+    });
 }
 
 module.exports = { heldOptions, openHeldExec };

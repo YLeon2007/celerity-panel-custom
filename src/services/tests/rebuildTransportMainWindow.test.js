@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const test = require('node:test');
 
@@ -13,7 +14,7 @@ const pool = require('../sshPoolService');
 const { captureRelayBinding, relayListKey } = require('../rebuildRelayAuthorization');
 const fs = require('node:fs');
 const read = fs.readFileSync;
-const proofBytes = Buffer.alloc(80);
+let proofBytes = Buffer.alloc(80);
 proofBytes.writeUInt16LE(62, 18);
 fs.readFileSync = (file, ...args) => typeof file === 'string' && file.endsWith('/libexec/rebuild-main-proof-linux-amd64')
     ? proofBytes : read(file, ...args);
@@ -39,7 +40,7 @@ const OWNER = 'REBUILD_MAIN_AUTHORITY_UNPROVED';
 const USED = 'REBUILD_MAIN_WINDOW_USED';
 const fails = (promise, code) => assert.rejects(promise, { code });
 
-function fixture(t, { machine = MACHINE, deferOpen = false } = {}) {
+function fixture(t, { machine = MACHINE, deferOpen = false, factory = createBoundRelayTransport } = {}) {
     const binding = { nodeId: '1'.repeat(24), host: '192.0.2.10', port: 2222, username: 'root',
         machineId: MACHINE, sshHostKeySha256: '2'.repeat(64) };
     const node = { _id: binding.nodeId, ip: binding.host, ssh: { port: binding.port, username: binding.username } };
@@ -49,11 +50,20 @@ function fixture(t, { machine = MACHINE, deferOpen = false } = {}) {
     const state = { owner: true, frame: true, lock: undefined };
     let dials = 0, eof = 0, closes = 0;
     const opening = Promise.withResolvers();
-    const socket = Object.assign(new EventEmitter(), { destroy() { this.destroyed = true; } });
+    const socket = Object.assign(new EventEmitter(), { destroy() {
+        if (this.destroyed) return;
+        this.destroyed = this.closed = true;
+        this.emit('close');
+    } });
     const client = Object.assign(new EventEmitter(), { _sock: socket, end() {} });
     const wire = Object.assign(new EventEmitter(), {
         stderr: new EventEmitter(),
         write(bytes, done) {
+            if (state.capturePreamble && !state.preamble) {
+                state.preamble = state.capturePreamble(bytes);
+                done();
+                return true;
+            }
             writes.push(String(bytes));
             done();
             if (String(bytes) !== PREAMBLE) this.emit('data', Buffer.from('{"ok":true}\n'));
@@ -78,7 +88,8 @@ function fixture(t, { machine = MACHINE, deferOpen = false } = {}) {
             ch.emit('close', 0);
             return;
         }
-        assert.equal(command, MAIN);
+        if (state.capturePreamble) assert.match(command, /^exec \/usr\/bin\/env -i LC_ALL=C \/usr\/bin\/python3 /);
+        else assert.equal(command, MAIN);
         opening.resolve(() => cb(null, wire));
         if (!deferOpen) cb(null, wire);
     };
@@ -93,7 +104,7 @@ function fixture(t, { machine = MACHINE, deferOpen = false } = {}) {
     t.mock.method(NodeSSH.prototype, 'connect', () => assert.fail('ordinary SSH connect'));
     t.mock.method(NodeSSH.prototype, 'connectDirect', () => assert.fail('retrying SSH connect'));
     t.mock.method(pool, 'exec', () => assert.fail('pooled SSH exec'));
-    const transport = createBoundRelayTransport(node, fence, () => { checks.push('lock'); return state.lock; }, undefined, () => {
+    const transport = factory(node, fence, () => { checks.push('lock'); return state.lock; }, undefined, () => {
         checks.push('binding');
         if (state.binding === false) return false;
         return fence.check();
@@ -143,6 +154,52 @@ test('failed machine attestation cannot launch MAIN', async t => {
     await fails(f.transport.openMainWindow(f.options), NOT_ATTESTED);
     assert.deepEqual(f.calls, [ATTEST]);
     assert.equal(f.counts().dials, 1);
+});
+
+test('named MAIN proof crosses real transport and bundle gates up to 32 MiB only', async t => {
+    const transportModule = require.resolve('../rebuildTransport');
+    const savedTransport = require.cache[transportModule], savedDirect = require.cache[directModule], savedProof = proofBytes;
+    delete require.cache[directModule];  // Use the real assembler and preamble checks.
+    t.after(() => {
+        require.cache[transportModule] = savedTransport;
+        require.cache[directModule] = savedDirect;
+        proofBytes = savedProof;
+    });
+    const ceiling = 32 * 1024 * 1024;
+    const sha = data => createHash('sha256').update(data).digest('hex');
+    for (const [size, machine, elf, refusal] of [
+        [16912544, 62, true, null], [ceiling, 62, true, null], [ceiling + 1, 62, true, OWNER],
+        [80, 183, true, OWNER], [80, 62, false, 'REBUILD_L2TP_REBUILD_MAIN_AUTHORITY_UNPROVED'],
+    ]) await t.test(`proof bytes=${size}, machine=${machine}, ELF=${elf}`, async t => {
+        proofBytes = Buffer.alloc(size);
+        if (elf) Buffer.from([127, 69, 76, 70, 2, 1]).copy(proofBytes);
+        proofBytes.writeUInt16LE(machine, 18);
+        delete require.cache[transportModule];
+        fs.readFileSync = (file, ...args) => typeof file === 'string' && file.endsWith('/libexec/rebuild-main-proof-linux-amd64')
+            ? proofBytes : read(file, ...args);
+        let factory;
+        try { ({ createBoundRelayTransport: factory } = require(transportModule)); }
+        finally { fs.readFileSync = read; }
+        const f = fixture(t, { factory });
+        const payload = require('../rebuildRelayDirectPayload.json');
+        f.options.bootstrap.direct = {};
+        f.state.capturePreamble = bytes => {
+            assert.equal(bytes.length, payload.main.size + payload.directSize + size);
+            assert.equal(sha(bytes.subarray(-size)), sha(proofBytes));
+            return true;
+        };
+        await f.transport.attest();
+        if (!refusal) {
+            const held = await f.transport.openMainWindow(f.options);
+            assert.equal(f.state.preamble, true);
+            await held.finish();
+            assert.equal(f.calls.length, 3);
+        } else {
+            await fails(f.transport.openMainWindow(f.options), refusal);
+            assert.deepEqual(f.calls, [ATTEST, ARCH]);
+            assert.equal(f.state.preamble, undefined);
+        }
+    });
 });
 
 test('MAIN open refuses nonaffirmative ownership, a lost lock and changed binding before exec', async t => {

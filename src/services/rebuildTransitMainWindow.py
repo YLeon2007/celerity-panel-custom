@@ -53,8 +53,9 @@ class MainImage(NamedTuple):
 
 
 class WindowError(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code, *, check_id=None):
         self.code = code
+        self.check_id = check_id  # wire applies a closed, reason-scoped allowlist
         super().__init__(code)
 
 

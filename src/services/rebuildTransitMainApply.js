@@ -1,7 +1,7 @@
 'use strict';
 const { createHash, randomUUID } = require('node:crypto');
 const { isDeepStrictEqual: equal, TextDecoder } = require('node:util');
-const { createScopedCutoverExecutor } = require('./rebuildTransitCutoverJournal');
+const { createScopedCutoverExecutor, readMainCutover } = require('./rebuildTransitCutoverJournal');
 const { cutoverOwner, nodeLockVerifier } = require('./rebuildLocks');
 const { authorityReason, projectManagerChecks } = require('./rebuildMainManagerChecks');
 
@@ -95,9 +95,20 @@ const alwaysUnknown = new Set([
     ...directReceiptReasons,
 ]);
 const wireChecks = new WeakMap();
+// Only private DIRECT receipt diagnostics, never attached to a returned error.
+const directChecks = new Set([
+    'install-owner', 'runtime-boot', 'profile-pin', 'ppp-observer', 'runtime-sample', 'runtime-epoch',
+    'unit-dependencies', 'bridge-unit', 'framework-files', 'kernel-policy', 'live-sockets', 'receipt-boundary',
+]);
 async function request(channel, action, fields) {
     const response = await channel.request({ action, ...fields });
     if (own(response, ['ok', 'reason']) && response.ok === false && alwaysUnknown.has(response.reason)) throw error(response.reason);
+    if (own(response, ['ok', 'reason', 'checkId']) && response.ok === false && response.reason === 'REBUILD_DIRECT_RECEIPT_UNPROVED' &&
+        directChecks.has(response.checkId) && ['read', 'capture', 'verify'].includes(action)) {
+        try { require('../utils/logger').warn(JSON.stringify({ event: 'rebuild.direct_receipt.refused', action, checkId: response.checkId })); }
+        catch { /* Diagnostics do not change the refusal or its settlement. */ }
+        throw error(response.reason);
+    }
     if (own(response, ['ok', 'reason', 'checks']) && response.ok === false && response.reason === authorityReason) {
         const checks = projectManagerChecks(response.checks);
         if (checks) {
@@ -157,14 +168,15 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     const ownsNodes = () => [...nodeFences.values()].every(owns => owns());
     need(ownsNodes() && await verifyFence(plan) === true && ownsNodes(), 'REBUILD_MAIN_AUTHORITY_UNPROVED');
     const reservation = await owner.promote(identity, roster);
-    let active, failure, terminal;
+    let active, failure, terminal, revoked = false, drain;
     const fact = (state, ctx) => state && equal(state.plan, plan) && equal(ctx.plan, plan);
     function current(ctx) {
         const state = journal.read(plan.scope);
         need(fact(state, ctx), 'REBUILD_MAIN_AUTHORITY_UNPROVED');
         return state;
     }
-    const fenced = async ctx => ownsNodes() && await reservation.verify() === true && await verifyFence(ctx.plan) === true && ownsNodes();
+    const fenced = async ctx => !revoked && ownsNodes() && await reservation.verify() === true &&
+        await verifyFence(ctx.plan) === true && !revoked && ownsNodes();
     function seal(ctx, side, data) { return artifacts.seal(ctx, side, data); }
     function pub(ctx, side) { return `publication-${ctx.direction}-${side}`; }
     function reopen(ctx, side, pin) { return artifacts.read(ctx, side, pin); }
@@ -236,6 +248,17 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         }
         return true;
     }
+    function drainHolds() {
+        revoked = true;
+        return drain ??= Promise.allSettled([...hosts.values()].filter(host => host.channel && !host.closed)
+            .map(async host => { await host.channel.abortAndDrain(); })).then(results => {
+            if (results.some(result => result.status === 'rejected')) {
+                reservation.blockHandback();
+                return false;
+            }
+            return true;
+        });
+    }
     async function discardRead() {
         if (!active) return;
         const prior = active;
@@ -279,6 +302,7 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                 await confirmIdlePeers(ctx);
                 return await fenced(ctx);
             } catch (err) {
+                if (err?.code === 'SSH_HELD_DRAIN_UNCONFIRMED') reservation.blockHandback();
                 remember(ctx, err);
                 return false;
             }
@@ -406,18 +430,20 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
             const pins = new Map([...terminal.latest].map(([node, snapshot]) => [node, sha(raw(snapshot.data))]));
             need(await confirmHolds() && await settle(result.status, pins, plan, confirmHolds) === true && await confirmHolds());
             await reservation.settle(async () => await releaseHolds() && await fenced({ plan }) && current({ plan }).head === final.head);
-        } else if (result.status === 'not-dispatched' && final.status === 'not-dispatched' && !final.pending && !final.confirmed.length) {
-            await discardRead();
-            await reservation.settle(async () => await releaseHolds() && await fenced({ plan }) && current({ plan }).head === final.head);
+        } else if (result.status === 'not-dispatched' && readMainCutover(journal, identity).noDispatch) {
+            await reservation.settleNoDispatch(journal, final.head, async () => {
+                // Failed host checks need not answer another control frame.
+                // Join the original LOCAL writer; only the journal (not
+                // disconnect or a host status) proves zero dispatch.
+                return await drainHolds() && ownsNodes();
+            });
         } else throw unresolved(failure);
         return { ...result, failure: failure ?? null };
     } catch (err) {
         remember({ plan }, err);
         throw unresolved(failure);
     } finally {
-        for (const host of hosts.values()) if (!host.closed) {
-            try { host.channel?.abort(); } catch { /* no authority to resume or clear fence */ }
-        }
+        await drainHolds();
     }
 }
 

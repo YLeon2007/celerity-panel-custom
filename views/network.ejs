@@ -27,6 +27,9 @@
         <button type="button" class="btn btn-sm btn-outline" disabled>Повторно включить any-order</button>
         <span role="status"></span>
     </div>
+    <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
+    <%- include('partials/rebuild-apply-lock') %>
+    <% } %>
     <div class="network-container">
         <div id="cy" class="cytoscape-canvas"></div>
         <div class="network-minimap" id="minimap"></div>
@@ -170,5 +173,5 @@ window._networkI18n = {
 };
 </script>
 <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
-<script src="/js/network.js?v=8469233c557ede9d"></script>
+<script src="/js/network.js?v=2d30496fc3d4513d"></script>
 <% } else { %><script src="/js/network.min.js?v=ceb598cb633c877f"></script><% } %>

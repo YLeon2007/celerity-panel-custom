@@ -6,7 +6,7 @@ const { MAIN, BRIDGE, readClassicProfile }=require('./classicAppliedConfig');
 const {generateBridgeSystemdService}=require('./configGenerator');
 const {READ_CHAIN,VERIFY_CHAIN}=require('./rebuildTunnelTls');
 const {identityChanged,isIdentityChanged,isGrantAuthorityError}=require('./rebuildRelayEffectAuthority');
-const {CONNECT_TIMEOUT_MS}=require('./rebuildSshLimits');
+const {CONNECT_TIMEOUT_MS,MAX_MAIN_PROOF_BYTES}=require('./rebuildSshLimits');
 const {heldOptions}=require('./sshHeldExec');
 const fail=code=>Object.assign(new Error(code),{code});
 const profileBytes=config=>JSON.stringify(config);
@@ -105,7 +105,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         if(!proof){
             try{proof=readFileSync(join(__dirname,'../../libexec',`rebuild-main-proof-linux-${arch}`));}
             catch{throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');}
-            if(proof.length<64||proof.length>16*1024*1024||proof.readUInt16LE(18)!==machine)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+            if(proof.length<64||proof.length>MAX_MAIN_PROOF_BYTES||proof.readUInt16LE(18)!==machine)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
             proofs.set(arch,proof);
         }
         const {command,preamble}=require('./rebuildRelayDirect').bundledMainReceiverCommand(bootstrap,proof);

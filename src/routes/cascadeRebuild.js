@@ -3,6 +3,7 @@ const express=require('express');
 const {requireScope}=require('../middleware/auth');
 const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./panel/csrf');
 const {createRebuildService}=require('../services/rebuildService');
+const {noDispatchHandedBack}=require('../services/rebuildLocks');
 const {componentFor,previewForError}=require('../services/rebuildCoordinator');
 const {neighborRefusalForError}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
@@ -31,7 +32,7 @@ const mainCutoverReasons=new Set([
     'REBUILD_DIRECT_RECEIPT_WRITER_EXCLUSION_UNPROVED','REBUILD_DIRECT_RECEIPT_FINAL_UNPROVED',
     'REBUILD_DIRECT_RECEIPT_WRITE_UNCONFIRMED',
 ]);
-function formatTransitRefusal(req,res,error,code){
+function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
     if(code==='REBUILD_MAIN_ROUTING_SERVICE_REQUIRED')return {code,outcome:'not-dispatched',retryAllowed:false,
         message:t('network.rebuildPreview.routingServiceRequired',res.locals.lang||detectLanguage(req))};
     if(code==='REBUILD_LOCK_RELEASE_UNCONFIRMED'&&settledMain(error)){
@@ -39,6 +40,14 @@ function formatTransitRefusal(req,res,error,code){
         return {code:'REBUILD_MAIN_CUTOVER_HANDBACK_UNCONFIRMED',outcome:'handback-unconfirmed',retryAllowed:false,
             message:t('network.rebuildPreview.mainCutover.handbackUnconfirmed',lang)};
     }
+    if(code==='REBUILD_MAIN_CUTOVER_RELEASE_BLOCKED'||code==='REBUILD_MAIN_CUTOVER_RELEASE_UNCONFIRMED'){
+        const lang=res.locals.lang||detectLanguage(req);
+        const unconfirmed=code==='REBUILD_MAIN_CUTOVER_RELEASE_UNCONFIRMED';
+        return {code,outcome:unconfirmed?'handback-unconfirmed':'blocked',retryAllowed:false,
+            message:t(`network.rebuildPreview.mainCutover.lock.${unconfirmed?'releaseUnconfirmed':'releaseBlocked'}`,lang)};
+    }
+    // A callback disposition or an exception code alone cannot promise handback.
+    if(code==='REBUILD_MAIN_CUTOVER_NOT_DISPATCHED'&&!noDispatchConfirmed)code='REBUILD_MAIN_CUTOVER_UNRESOLVED';
     const outcomes={REBUILD_MAIN_CUTOVER_UNRESOLVED:['unknown','unknown'],
         REBUILD_MAIN_CUTOVER_ROLLED_BACK:['rolled-back','rolledBack'],
         REBUILD_MAIN_CUTOVER_NOT_DISPATCHED:['not-dispatched','notDispatched']};
@@ -59,7 +68,7 @@ function formatTransitRefusal(req,res,error,code){
         }
     }catch{/* Unreadable metadata still means an unknown outcome. */}
     const [outcome,label]=outcomes[code];
-    return {code,outcome,retryAllowed:false,failure:{phase,reason,...(checks&&{checks})},
+    return {code,outcome,retryAllowed:false,...(outcome==='not-dispatched'&&{handbackConfirmed:true}),failure:{phase,reason,...(checks&&{checks})},
         message:[copy(label),outcome==='unknown'&&phase&&copy(`phase.${phase}`),reason&&copy(`reason.${reason}`),
             checks&&`(${checks.join(', ')})`].filter(Boolean).join(' ')};
 }
@@ -118,7 +127,7 @@ function routerForRebuild({service=createRebuildService(),Link=require('../model
     try{res.json(await fn(req,outcome));}catch(e){
         const rawCode=errorField(e,'code');
         const code=rawCode===INVALID_KCP_LINK_SETTINGS?rawCode:typeof rawCode==='string'&&rawCode!=='REBUILD_RETIRE_NEIGHBOR_REFUSED'&&/^(?:REBUILD_|L2TP_FOLLOW_RELAY_)[A-Z0-9_]+(?![\s\S])/.test(rawCode)?rawCode:'REBUILD_FAILED';
-        const refusal=formatTransitRefusal(req,res,e,code)??exitRefusalForError(e)??formatOperationRefusal(req,res,e)??neighborRefusalForError(e);
+        const refusal=formatTransitRefusal(req,res,e,code,outcome)??exitRefusalForError(e)??formatOperationRefusal(req,res,e)??neighborRefusalForError(e);
         const preview=previewForError(e);
         const fingerprintIssue=fingerprintIssueForError(e,code);
         res.status(code==='REBUILD_PREVIEW_REQUIRED'?428:code==='REBUILD_LINK_NOT_FOUND'?404:(['REBUILD_INVALID_REQUEST',PORTAL_EXIT_INVALID,INVALID_KCP_LINK_SETTINGS].includes(code))?400:409)
@@ -145,13 +154,26 @@ function routerForRebuild({service=createRebuildService(),Link=require('../model
     if((site && site!=='same-origin') || !originMatchesHost(req)) return res.sendStatus(403);
     return res.json({csrfRequired:true,csrfToken:issuePanelCsrfToken(req)});
  });
- router.get('/rebuild/lock',requireScope('nodes:write'),wrap(()=>service.locks.status()));
+ const lockNoStore=(req,res,next)=>{res.set('Cache-Control','no-store');res.removeHeader('Access-Control-Allow-Origin');next();};
+ router.get('/rebuild/lock',lockNoStore,requireScope('nodes:write'),wrap(req=>
+    service.locks.status({inspectCutover:!req.apiKey&&req.session?.authenticated===true&&originMatchesHost(req)
+        && [undefined,'same-origin'].includes(req.get('Sec-Fetch-Site'))})));
  router.post('/rebuild/unlock',...write,wrap(req=>service.locks.unlock(req.body?.token)));
+ router.post('/rebuild/release-cutover',lockNoStore,requireScope('nodes:write'),(req,res,next)=>{
+    if(req.apiKey)return res.sendStatus(403);
+    return requirePanelCsrf(req,res,next);
+ },wrap(async req=>{
+    if(!req.is('application/json')||!req.body||Object.keys(req.body).length!==1||
+        !Object.hasOwn(req.body,'releaseTicket')||typeof req.body.releaseTicket!=='string')throw fail('REBUILD_INVALID_REQUEST');
+    const result=await service.locks.releaseCutover(req.body.releaseTicket);
+    return {...result,message:t('network.rebuildPreview.mainCutover.lock.released',detectLanguage(req))};
+ }));
  router.post('/rebuild/preview',...write,wrap(req=>run(req,true,req.body?.remove===true)));
- for(const p of ['/topology/deploy','/links/:id/deploy','/chain/deploy'])router.post(p,...write,wrap(async req=>{
+ for(const p of ['/topology/deploy','/links/:id/deploy','/chain/deploy'])router.post(p,...write,wrap(async (req,outcome)=>{
     const result=await run(req);
     // Also outside the owning callback for unscoped Apply.
     if(result.status==='rolled-back'||result.status==='not-dispatched'){
+        outcome.noDispatchConfirmed=noDispatchHandedBack(result);
         throw Object.assign(fail(result.status==='rolled-back'?'REBUILD_MAIN_CUTOVER_ROLLED_BACK':'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED'),{failure:result.failure});
     }
     return {executionMode:'rebuild',status:'succeeded',...result};

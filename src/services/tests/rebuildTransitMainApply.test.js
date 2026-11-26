@@ -30,7 +30,11 @@ function lockStore() {
     }
     const copy = () => structuredClone(row);
     return { copy,
-        async insertOne(value) { assert(!row); row = structuredClone(value); return { acknowledged: true }; },
+        async insertOne(value) {
+            if (row) throw Object.assign(new Error('fixture duplicate'), { code: 11000 });
+            row = structuredClone(value);
+            return { acknowledged: true };
+        },
         async findOne(q) { return matches(q) ? copy() : null; },
         async updateMany(q, change) {
             const count = Number(!!matches(q));
@@ -46,13 +50,15 @@ function lockStore() {
 }
 
 function fixture(t, { fault = '', loseSync = false, rejectBefore = false, rotated = false, changedFlow = false,
-    replaceBeforeInverse = false, refusalAction = 'stop', refusalReply } = {}) {
+    replaceBeforeInverse = false, refusalAction = 'stop', refusalReply, drain } = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'c3-main-join.'));
     const journalPath = path.join(root, 'journal'), artifactPath = path.join(root, 'artifacts');
     const main = path.join(root, 'MAIN');
     for (const dir of [journalPath, artifactPath, path.join(root, 'slice'), path.join(root, 'lock')]) fs.mkdirSync(dir, { mode: 0o700 });
     fs.writeFileSync(main, JSON.stringify(config('a', 'initial')), { mode: 0o640 });
-    const store = lockStore(), locks = makeLocks(store), journal = createFileCutoverJournal({ directory: journalPath });
+    const store = lockStore(), journal = createFileCutoverJournal({ directory: journalPath });
+    const fresh = () => makeLocks(store, Date.now, { cutoverJournalDirectory: journalPath });
+    const locks = fresh();
     const artifacts = createCutoverArtifactStore({ directory: artifactPath, key: randomBytes(32) });
     let scope;
     const events = [], children = [];
@@ -97,7 +103,7 @@ function fixture(t, { fault = '', loseSync = false, rejectBefore = false, rotate
                     assert.deepEqual(await done, [0, null], savedError.join(''));
                     assert((await lines.next()).done);
                 },
-                abort() { child.kill(); },
+                async abortAndDrain() { child.kill(); if (drain) await drain(done); await done; },
             };
         },
         async verifySnapshot(target, phase, snap) {
@@ -152,7 +158,7 @@ function fixture(t, { fault = '', loseSync = false, rejectBefore = false, rotate
         },
         async observe() { assert.fail('must not auto-reconcile'); },
     };
-    return { store, main, events, state, run: () => locks.run((_, retain) => withNode(id, () => runJournaledMainApply({ ...opts, retain }))) };
+    return { store, main, events, state, fresh, run: () => locks.run((_, retain) => withNode(id, () => runJournaledMainApply({ ...opts, retain }))) };
 }
 
 const complete = ['read', 'stop', 'capture', 'publish', 'restart', 'start', 'reconcile'];
@@ -210,14 +216,64 @@ test('joined MAIN wire: only exact authority refusal frames carry manager check 
         assert.equal(f.store.copy().allowStaleUnlock, false);
     }
 });
-test('joined MAIN wire: initial hold refusal keeps checks without claiming settled handback', async t => {
+test('joined MAIN wire: allowlisted DIRECT check IDs go only to the panel log', async t => {
+    const loggerPath = require.resolve('../../utils/logger');
+    const previous = require.cache[loggerPath], logs = [];
+    require.cache[loggerPath] = { exports: { warn: json => logs.push(JSON.parse(json)) } };
+    t.after(() => { if (previous) require.cache[loggerPath] = previous; else delete require.cache[loggerPath]; });
+    const reason = 'REBUILD_DIRECT_RECEIPT_UNPROVED', checkId = 'bridge-unit';
+    for (const [refusalAction, reply, logged] of [
+        ['capture', { ok: false, reason, checkId }, true],
+        ['capture', { ok: false, reason, checkId: 'fixture-private-marker' }, false],
+        ['capture', { ok: false, reason, checkId: `${checkId}\n` }, false],
+        ['capture', { ok: false, reason, checkId, stderr: 'fixture-private-marker' }, false],
+        ['capture', { ok: false, reason: 'REBUILD_MAIN_AUTHORITY_UNPROVED', checkId }, false],
+        ['stop', { ok: false, reason, checkId }, false],
+    ]) {
+        logs.length = 0;
+        const f = fixture(t, { refusalAction, refusalReply: reply });
+        await assert.rejects(f.run(), err => {
+            assert.equal(err.code, 'REBUILD_MAIN_CUTOVER_UNRESOLVED');
+            assert.equal(err.retryAllowed, false);
+            assert.deepEqual(err.failure, { phase: 'agent-stop', reason: logged ? reason : 'REBUILD_MAIN_PROOF_UNCONFIRMED' });
+            return true;
+        });
+        assert.deepEqual(logs, logged ? [{ event: 'rebuild.direct_receipt.refused', action: 'capture', checkId }] : []);
+        assert.equal(f.store.copy().allowStaleUnlock, false);
+    }
+});
+test('joined MAIN wire: initial hold refusal preserves check IDs and releases after local close', async t => {
     const reason = 'REBUILD_MAIN_AUTHORITY_UNPROVED', checks = ['xray.service:PartOf'];
     const f = fixture(t, { refusalAction: 'hold', refusalReply: { ok: false, reason, checks } });
-    await assert.rejects(f.run(), { code: 'REBUILD_MAIN_CUTOVER_UNRESOLVED', retryAllowed: false,
-        failure: { phase: null, reason, checks } });
+    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false, failure: { phase: null, reason, checks } });
     assert.deepEqual(f.events, []);
     assert.equal(f.state().status, 'not-dispatched');
-    assert.equal(f.store.copy().allowStaleUnlock, false);
+    assert.equal(f.store.copy(), null);
+});
+test('joined MAIN wire: even a terminal certificate cannot release during live adapter drain', async t => {
+    const draining = Promise.withResolvers(), finish = Promise.withResolvers();
+    const f = fixture(t, { refusalAction: 'hold', refusalReply: { ok: false, reason: 'REBUILD_MAIN_AUTHORITY_UNPROVED' },
+        async drain(done) { draining.resolve(); await finish.promise; await done; } });
+    const running = f.run();
+    await draining.promise;
+    const locks = f.fresh();
+    try {
+        assert.deepEqual(await locks.status({ inspectCutover: true }), { locked: true, stale: false,
+            cutover: { phase: 'not-dispatched' } });
+        await assert.rejects(locks.run(() => assert.fail('entered during drain')), { code: 'REBUILD_BUSY' });
+        await assert.rejects(locks.releaseCutover('d'.repeat(64)), { code: 'REBUILD_MAIN_CUTOVER_RELEASE_BLOCKED' });
+    } finally { finish.resolve(); }
+    assert.equal((await running).status, 'not-dispatched');
+    assert.deepEqual(f.events, []);
+    assert.equal(f.state().status, 'not-dispatched');
+    assert.equal(f.store.copy(), null);
+    assert.equal(await locks.run(() => 'new explicit Apply'), 'new explicit Apply');
+});
+test('joined MAIN wire: a rejected local drain retains the certified row and vetoes operator handback', async t => {
+    const f = fixture(t, { rejectBefore: true, async drain(done) { await done; throw new Error('unconfirmed cleanup'); } });
+    await assert.rejects(f.run(), { code: 'REBUILD_MAIN_CUTOVER_UNRESOLVED' });
+    assert.deepEqual(f.events, ['read']);
+    assert.deepEqual(await f.fresh().status({ inspectCutover: true }), { locked: true, stale: false, cutover: { phase: 'not-dispatched' } });
 });
 test('joined MAIN wire: inverse refuses a byte-identical replacement before its second stop', async t => {
     const f = fixture(t, { replaceBeforeInverse: true });

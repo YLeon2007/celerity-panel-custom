@@ -15,6 +15,7 @@ const auth = require('../../middleware/auth');
 const { t } = require('../../middleware/i18n');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const { routerForRebuild } = require('../cascadeRebuild');
+const { fixture: retainedCutover } = require('../../services/tests/helpers/rebuildRetainedMainFixture');
 
 const root = path.resolve(__dirname, '../../..');
 const assetUrl = file => `/js/${file}?v=` + createHash('sha256')
@@ -29,12 +30,12 @@ const previewId = 'b'.repeat(64);
 const csrf = code => ({ error: 'CSRF validation failed', code });
 
 // Real Express dispatch and auth/CSRF guards, no sockets listening or connecting.
-function makeApp(previewFailure, deployFailure) {
+function makeApp(previewFailure, deployFailure, locks) {
     const browser = { authenticated: true }, other = { authenticated: true };
     const stale = issuePanelCsrfToken({ session: browser });
     const fresh = issuePanelCsrfToken({ session: other });
     const calls = [];
-    const service = { execute: async input => {
+    const service = { locks, execute: async input => {
         calls.push(input);
         if (input.preview && previewFailure) throw previewFailure;
         if (input.preview) return { allowed: true, previewId, nodes: [] };
@@ -49,6 +50,7 @@ function makeApp(previewFailure, deployFailure) {
         res.set('Access-Control-Allow-Origin', 'https://cors.example.invalid');
         if (['fixture=session', 'fixture=both'].includes(req.headers.cookie)) req.session = browser;
         if (['fixture=api', 'fixture=both'].includes(req.headers.cookie)) req.apiKey = { scopes: ['nodes:read'] };
+        if (req.headers.cookie === 'fixture=api-write') req.apiKey = { scopes: ['nodes:read', 'nodes:write'] };
         next();
     });
     app.use('/api/cascade', (req, res, next) => req.apiKey ? next() : auth(req, res, next),
@@ -56,7 +58,7 @@ function makeApp(previewFailure, deployFailure) {
     const request = (url, { method = 'GET', headers = {}, body } = {}) => new Promise(resolve => {
         const req = new IncomingMessage(new Socket());
         Object.assign(req, { url, method, headers: { host: hostname, 'x-forwarded-proto': 'https',
-            ...(body ? { 'content-length': String(Buffer.byteLength(body)) } : {}), ...headers } });
+            ...(body ? { 'content-length': String(Buffer.byteLength(body)) } : {}), ...Object.fromEntries(new Headers(headers)) } });
         if (body) req.push(body);
         req.push(null);
         const res = new ServerResponse(req);
@@ -147,13 +149,13 @@ function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () =>
     context.window = context;
     runAsset = src => {
         resources.push(src);
-        if (/^\/js\/(network|rebuild-preview)\.js\?/.test(src)) {
+        if (/^\/js\/(network|rebuild-preview|rebuild-apply-lock)\.js\?/.test(src)) {
             vm.runInContext(readFileSync(path.join(root, 'public', src.split('?')[0]), 'utf8'), context);
         }
     };
     for (const [, src, code] of html.matchAll(/<script(?: src="([^"]+)"[^>]*)?>([\s\S]*?)<\/script>/g)) {
         if (src) runAsset(src);
-        else if (code.includes('_networkCsrfToken') || code.includes('_networkRebuildPreviewI18n')) vm.runInContext(code, context);
+        else if (['_networkCsrfToken', '_networkRebuildPreviewI18n', '_rebuildApplyLock'].some(key => code.includes(key))) vm.runInContext(code, context);
     }
     const openEdge = () => handlers.tapedge({ target: { data: () => ({ linkId, label: 'Graph fixture' }) } });
     return { context, document, requests, resources, openEdge, confirmations, alerts, html, drawn,
@@ -576,12 +578,13 @@ test('Rebuild cutover HTTP projects only public fields; the guard is a distinct 
         failure = cutoverFault({ phase: 'xray-restart', reason: checkpointFailures[2][1] }, transitGuard);
         assert.deepEqual(await post(lang, previewPath), { error: { code: transitGuard, outcome: 'not-dispatched',
             reason: 'guarded-preflight', retryAllowed: false, message: labels.guardedPreflight } });
-        for (const [status, suffix, label] of [['rolled-back', 'ROLLED_BACK', 'rolledBack'], ['not-dispatched', 'NOT_DISPATCHED', 'notDispatched']]) {
-            const reason = 'REBUILD_MAIN_CAS_UNPROVED';
-            settled = { status, failure: { phase: null, reason }, raw: privateText };
-            assert.deepEqual(await post(lang), { error: { code: `REBUILD_MAIN_CUTOVER_${suffix}`, outcome: status, retryAllowed: false,
-                failure: { phase: null, reason }, message: `${labels[label]} ${labels.reason[reason]}` } });
-        }
+        const reason = 'REBUILD_MAIN_CAS_UNPROVED';
+        settled = { status: 'rolled-back', failure: { phase: null, reason }, raw: privateText };
+        assert.deepEqual(await post(lang), { error: { code: 'REBUILD_MAIN_CUTOVER_ROLLED_BACK', outcome: 'rolled-back', retryAllowed: false,
+            failure: { phase: null, reason }, message: `${labels.rolledBack} ${labels.reason[reason]}` } });
+        settled = { ...settled, status: 'not-dispatched', handbackConfirmed: true };
+        assert.deepEqual(await post(lang), { error: { code: mainUnresolved, outcome: 'unknown', retryAllowed: false,
+            failure: { phase: null, reason }, message: `${labels.unknown} ${labels.reason[reason]}` } });
         settled = undefined;
         failure = Object.assign(new Error(privateText), { code: 'REBUILD_LOCK_RELEASE_UNCONFIRMED', settledMain: true });
         assert.deepEqual(await post(lang), { error: { code: 'REBUILD_MAIN_CUTOVER_HANDBACK_UNCONFIRMED',
@@ -651,6 +654,9 @@ test('shipped preview does not render unknown enums, arbitrary messages, or old 
     assert.equal(describeApplyFailure(409, { code: 'REBUILD_L2TP_APPLY_BRIDGE_PLACEHOLDER_UNPROVED' }), null);
     const handback = { code: 'REBUILD_MAIN_CUTOVER_HANDBACK_UNCONFIRMED', outcome: 'handback-unconfirmed', retryAllowed: false, message: privateText };
     assert.equal(describeApplyFailure(409, handback).message, labels.handbackUnconfirmed);
+    const notDispatched = { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', outcome: 'not-dispatched', retryAllowed: false };
+    assert.equal(describeApplyFailure(409, notDispatched).message, labels.unknown);
+    assert.equal(describeApplyFailure(409, { ...notDispatched, handbackConfirmed: true }).message, labels.notDispatched);
 });
 
 test('Rebuild guard at preview stays close-only and never submits Apply', async () => {
@@ -878,4 +884,90 @@ test('a refused preview without native dialog can be read but never approved', a
     assert.ok(ui.alerts[0].startsWith(copy.en.refused));
     assertSummary(ui.alerts[0], copy.en, true);
     assert.deepEqual(ui.writes().map(call => call.pathname), [previewPath]);
+});
+
+const lockPath = '/api/cascade/rebuild/lock';
+const releasePath = '/api/cascade/rebuild/release-cutover';
+for (const [view, lang, modern] of [['nodes', 'ru', true], ['network', 'en', false], ['nodes', 'zh-CN', false]]) {
+    test(`rendered ${view}/${lang} inspects and explicitly releases a retained MAIN lock`, async t => {
+        const f = await retainedCutover(t);
+        const app = makeApp(undefined, undefined, f.locks);
+        const labels = require(`../../locales/${lang}.json`).network.rebuildPreview.mainCutover.lock;
+        const paths = [];
+        const ui = mount(view, lang, app.stale, true, async ({ pathname, method, headers, body }) => {
+            if (![lockPath, releasePath].includes(pathname)) {
+                assert.notEqual(method, 'POST');
+                return response(origin + pathname, { nodes: [], links: [] });
+            }
+            paths.push(pathname);
+            const res = await app.request(pathname, { method, body, headers: { ...headers, cookie: 'fixture=session', origin,
+                    'accept-language': lang, 'sec-fetch-site': 'same-origin' } });
+            assert.equal(res.headers.get('cache-control'), 'no-store');
+            assert.equal(res.headers.get('access-control-allow-origin'), null);
+            const text = await res.clone().text();
+            assert(![f.identity.operationId, f.identity.fenceId, f.identity.planDigest, f.file, 'relay-private-label'].some(s => text.includes(s)));
+            return res;
+        }, { useModernMap: modern });
+        const get = suffix => ui.document.getElementById('rebuildApplyLock' + suffix);
+        assert(ui.resources.includes(assetUrl('rebuild-apply-lock.js')));
+        assert.match(ui.html, /id="rebuildApplyLockRelease" hidden disabled/);
+        assert.deepEqual(paths, []);
+        await get('Release').onclick();
+        await get('Inspect').onclick();
+        assert.deepEqual(paths, [lockPath]);
+        assert.equal(get('Release').hidden, false);
+        assert.equal(get('Status').textContent, `${labels.phase['not-dispatched']} ${labels.available}`);
+        await Promise.all([get('Release').onclick(), get('Release').onclick()]);
+        assert.deepEqual(paths, [lockPath, releasePath]);
+        assert.equal(get('Status').textContent, labels.released);
+        assert.equal(get('Release').hidden, true);
+        assert.equal(f.row(), null);
+        assert.equal(f.deletes.length, 1);
+        assert.equal(await f.locks.run(() => 'fresh Apply'), 'fresh Apply');
+    });
+}
+
+test('release endpoint rejects missing auth, API keys, CSRF drift, foreign origin and extra body fields', async t => {
+    const f = await retainedCutover(t), app = makeApp(undefined, undefined, f.locks);
+    const { releaseTicket } = (await f.locks.status({ inspectCutover: true })).cutover;
+    for (const [overrides, extraBody, status] of [
+        [{ cookie: '' }, {}, 401], [{ cookie: 'fixture=api-write' }, {}, 403],
+        [{ 'x-csrf-token': app.fresh }, {}, 403], [{ origin: 'https://foreign.invalid' }, {}, 403],
+        [{}, { phase: 'not-dispatched' }, 400], [{}, { releaseTicket: { $ne: null } }, 400],
+    ]) {
+        const res = await app.request(releasePath, { method: 'POST', headers: { cookie: 'fixture=session', origin,
+            'x-csrf-token': app.stale, 'content-type': 'application/json', ...overrides }, body: JSON.stringify({ releaseTicket, ...extraBody }) });
+        assert.equal(res.status, status);
+    }
+    for (const headers of [{ cookie: 'fixture=api-write' }, { cookie: 'fixture=session', origin: 'https://foreign.invalid' }]) {
+        const res = await app.request(lockPath, { headers });
+        assert.deepEqual(await res.json(), { locked: true, stale: false });
+    }
+    assert.equal(f.deletes.length, 0);
+});
+
+test('unknown phase stays inspect-only; a lost release ACK never yields retry copy', async t => {
+    const f = await retainedCutover(t, 'checkpoint'), good = await retainedCutover(t);
+    const fault = makeApp(undefined, undefined, f.locks);
+    const app = makeApp(undefined, undefined, good.locks);
+    good.hooks.afterDelete = () => { throw new Error(privateText); };
+    const paths = [];
+    const ui = mount('nodes', 'ru', app.stale, true, async ({ pathname, method, headers, body }) => {
+        paths.push(pathname);
+        const target = paths.length === 1 ? fault : app;
+        return target.request(pathname, { method, body, headers: { ...headers, origin, cookie: 'fixture=session' } });
+    }, { useModernMap: true });
+    const get = suffix => ui.document.getElementById('rebuildApplyLock' + suffix);
+    await get('Inspect').onclick();
+    assert.equal(get('Release').hidden, true);
+    const labels = require('../../locales/ru.json').network.rebuildPreview.mainCutover;
+    assert.equal(get('Status').textContent, `${labels.lock.phase.unknown} ${labels.phase['agent-stop']} ${labels.lock.retained}`);
+    await get('Release').onclick();
+    await get('Inspect').onclick();
+    await get('Release').onclick();
+    assert.equal(get('Status').textContent, labels.lock.releaseUnconfirmed);
+    assert.equal(get('Release').hidden, true);
+    assert.equal(good.row(), null, 'delete may have committed');
+    await get('Release').onclick();
+    assert.deepEqual(paths, [lockPath, lockPath, releasePath]);
 });

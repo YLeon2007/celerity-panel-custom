@@ -10,3 +10,10 @@ test('DIRECT runtime reattestation: modeled host with real file and lock guards'
         { cwd: join(__dirname, '../../..'), env: {}, encoding: 'utf8', timeout: 15000 });
     assert.equal(result.status, 0, result.stderr || result.error?.message);
 });
+
+test('DIRECT settled Apply receipt: real file, lock, wire and stock absence predicates', () => {
+    // This fixture imports a sibling native-I/O veto before loading the helper.
+    const result = spawnSync('/usr/bin/python3', ['-B', join(__dirname, 'rebuildTransitDirectReceiptHost.py'), '-v'],
+        { cwd: join(__dirname, '../../..'), env: {}, encoding: 'utf8', timeout: 45000 });
+    assert.equal(result.status, 0, result.stderr || result.error?.message);
+});

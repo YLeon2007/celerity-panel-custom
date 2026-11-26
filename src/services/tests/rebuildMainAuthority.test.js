@@ -5,6 +5,7 @@ const { createHash } = require('node:crypto');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { planSerialScopedTransition } = require('../rebuildTransitActivationPlan');
 const { createSerialMainAuthority, mainCardIdentity } = require('../rebuildMainAuthority');
+const { geoFixture, expectedTailRoute } = require('./helpers/rebuildMainAuthorityGeoFixture');
 
 const id = n => n.toString(16).padStart(24, '0');
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -146,3 +147,26 @@ test('an untouched peer cannot publish a digest for a different confirmed MAIN',
     assert.equal(entry.observationCount, 0);
     assert.deepEqual(entry.opens, []);
 });
+
+test('country GeoIP on a shared tail does not mask the literal loopback default', async () => {
+    const f = geoFixture();
+    const authority = await f.admit();
+    await authority.openWindow(f.b._id, {});
+    assert.deepEqual(f.opens.get(f.b._id).routes, expectedTailRoute(f));
+    await authority.openWindow(f.r._id, {});
+    assert.deepEqual(f.opens.get(f.r._id).direct, f.direct);
+});
+
+test('an earlier private GeoIP deny still wins for loopback', async () => {
+    const f = geoFixture({ aclRules: ['reject(geoip:private)'] });
+    await (await f.admit()).openWindow(f.b._id, {});
+    assert.deepEqual(f.opens.get(f.b._id).routes, expectedTailRoute(f, 'block'));
+});
+
+for (const selector of ['geoip:!ru', 'geoip:custom', 'geoip:ru/24']) {
+    test(`an earlier ${selector} selector is still unknown, not a non-match`, async () => {
+        const f = geoFixture({ aclRules: [`reject(${selector})`] });
+        await assert.rejects(f.admit(), refused);
+        assert.equal(f.opens.size, 0);
+    });
+}

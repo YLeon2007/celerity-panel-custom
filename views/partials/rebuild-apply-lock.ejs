@@ -1,0 +1,15 @@
+<style>#rebuildApplyLockRelease[hidden] { display: none; }</style>
+<div class="filters-bar" aria-label="<%= t('network.rebuildPreview.mainCutover.lock.inspect') %>">
+    <button type="button" class="btn btn-sm btn-outline" id="rebuildApplyLockInspect" aria-controls="rebuildApplyLockStatus">
+        <%= t('network.rebuildPreview.mainCutover.lock.inspect') %>
+    </button>
+    <button type="button" class="btn btn-sm btn-outline" id="rebuildApplyLockRelease" hidden disabled></button>
+    <span id="rebuildApplyLockStatus" role="status"></span>
+</div>
+<script>
+window._rebuildApplyLock = <%- JSON.stringify({
+    copy: (typeof locales !== 'undefined' ? locales : null)?.network?.rebuildPreview?.mainCutover?.lock,
+    csrfToken: typeof csrfToken === 'string' ? csrfToken : '',
+}).replace(/</g, '\\u003c') %>;
+</script>
+<script src="/js/rebuild-apply-lock.js?v=2bbf5e1ab336c26f"></script>

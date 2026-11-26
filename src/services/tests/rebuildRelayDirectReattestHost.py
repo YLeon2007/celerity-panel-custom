@@ -93,6 +93,7 @@ class RuntimeReattest(unittest.TestCase):
         h: dict[str, Any] = {'__name__': 'modeled_direct'}
         self.h = h
         exec(compile(SOURCE.read_bytes(), str(SOURCE), 'exec'), h)
+        self.native_unit, self.native_command = h['unit'], h['command']
         temp = tempfile.TemporaryDirectory(prefix='.reattest-runtime-', dir=Path.cwd())
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)

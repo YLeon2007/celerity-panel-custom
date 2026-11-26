@@ -261,7 +261,8 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                         return true;
                     },
                 });
-                need(result.status !== 'applied' || published, 'REBUILD_MAIN_CUTOVER_UNRESOLVED');
+                need((result.status !== 'applied' || published) && (result.status !== 'not-dispatched' || !consumed),
+                    'REBUILD_MAIN_CUTOVER_UNRESOLVED');
                 return result;
             });
         });

@@ -8,6 +8,9 @@ const { validateRebuildMode, rejectRebuildRoute } = require('./src/services/rebu
 const classicSettings = require('./src/classicSettings');
 const config = require('./config');
 const rebuildEnabled = validateRebuildMode();
+if (rebuildEnabled && process.env.C3_REBUILD_CHAIN_APPLY === '1') {
+    require('./src/services/rebuildMainStorage').initializeRebuildMainStorage();
+}
 const mongoose = require('mongoose');
 const logger = require('./src/utils/logger');
 const { createL2tpRootLifecycle, productionSchemaConnectionOptions } = require('./src/modules/l2tpRuntimeLifecycleHook');

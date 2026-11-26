@@ -44,6 +44,10 @@ _FIELDS = {
     'restart': (), 'start': (), 'reconcile': (), 'verify': (),
     'hold': (), 'check': (), 'discard-read': (), 'release': (),
 }
+_DIRECT_CHECKS = frozenset({
+    'install-owner', 'runtime-boot', 'profile-pin', 'ppp-observer', 'runtime-sample', 'runtime-epoch',
+    'unit-dependencies', 'bridge-unit', 'framework-files', 'kernel-policy', 'live-sockets', 'receipt-boundary',
+})
 _SHA256 = re.compile(r'[0-9a-f]{64}')
 _SMALL_FRAME = 1024  # including LF
 _B64_MAX = 4 * ((MAX_MAIN + 2) // 3)
@@ -376,6 +380,10 @@ class HostMainWire:
                     refusal = {'ok': False, 'reason': code if type(code) is str and code in _REASONS else UNKNOWN}
                     if isinstance(error, ManagerScopeError):
                         refusal['checks'] = error.checks  # fixed property identifiers, not systemctl values
+                    elif type(error) is WindowError and refusal['reason'] == 'REBUILD_DIRECT_RECEIPT_UNPROVED':
+                        check = error.check_id
+                        if type(check) is str and check in _DIRECT_CHECKS:
+                            refusal['checkId'] = check
                     channel.send(refusal)
                     return 1
             channel.remaining()

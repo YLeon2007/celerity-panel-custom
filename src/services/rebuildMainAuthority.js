@@ -7,7 +7,7 @@ const { createFileCutoverJournal } = require('./rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('./rebuildTransitCutoverArtifacts');
 const { planSerialScopedTransition } = require('./rebuildTransitActivationPlan');
 
-const PATHS = Object.freeze({ journal: '/app/data/rebuild-main/journal', artifacts: '/app/data/rebuild-main/artifacts' });
+const { PATHS } = require('./rebuildMainStorage');
 const MAIN_CARD_SELECT = 'ip ssh.port ssh.username cascadeRole role active type useCustomConfig machineId ssh.machineId ssh.hostKeySha256 sshHostKeySha256 xray.agentPort xray.agentTls xray.agentToken';
 const fail = () => Object.assign(new Error('REBUILD_MAIN_AUTHORITY_UNPROVED'), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
 const need = value => { if (!value) throw fail(); };
@@ -57,6 +57,7 @@ def gen(s):
     return [str(s.st_dev), str(s.st_ino), str(s.st_ctime_ns)]
 
 def unique(pairs):
+    pairs = list(pairs)
     d = dict(pairs)
     assert len(d) == len(pairs)
     return d
@@ -150,6 +151,8 @@ const probeIP = '127.0.0.1';
 function matchesProbeIP(selector) {
     if (selector === 'geoip:private') return true; // stock assets include loopback
     if (typeof selector !== 'string') return undefined;
+    // Stock country GeoIP groups do not include the fixed loopback probe.
+    if (/^geoip:[A-Za-z]{2}(?![\s\S])/.test(selector)) return false;
     const [address, prefix, extra] = selector.split('/');
     const family = isIP(address);
     if (!family || extra !== undefined || (prefix !== undefined && !/^(0|[1-9]\d{0,2})$/.test(prefix))) return undefined;
@@ -163,8 +166,7 @@ function matchesProbeIP(selector) {
 
 // Only certify an explicit, stable first match across the boot images. A
 // literal destination cannot match a domain or IPv6-only selector. If an
-// earlier GeoIP rule may match, both branches must choose the same outbound
-// (e.g. the country deny and private deny in a stock ACL).
+// earlier IP selector is unknown, both branches must choose the same outbound.
 function deriveRoutes(images, managed) {
     const routes = [];
     for (const inboundTag of managed) {

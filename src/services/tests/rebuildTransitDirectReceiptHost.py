@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -21,7 +22,7 @@ with patch.object(sys, 'argv', sys.argv[:1]):
 from rebuildTransitMainWindowHost import System
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from rebuildTransitDirectReceipt import DirectReceipt, direct_main_wire, FINAL, LEGACY_NET, UNCONFIRMED, WRITERS
+from rebuildTransitDirectReceipt import DirectReceipt, direct_main_wire, FINAL, LEGACY_NET, UNCONFIRMED, UNPROVED, WRITERS
 from rebuildTransitMainSession import HostMainFlock, HostMainSession, WindowError
 import rebuildTransitMainWindow as window
 from rebuildTransitMainWindow import XRAY_PROPS
@@ -29,6 +30,7 @@ from rebuildTransitMainWindow import XRAY_PROPS
 
 class ReceiptFixture(unittest.TestCase):
     active_bridge = False
+    legacy_empty_bridge = False
 
     def setUp(self):
         f = self.f = fixture.RuntimeReattest()
@@ -50,7 +52,17 @@ class ReceiptFixture(unittest.TestCase):
         f.put(h['XRAY'], b'modeled binary\n', 0o755)
         f.put(f.units[self.x]['FragmentPath'], b'modeled MAIN unit\n', 0o644)
         f.put(f.units[self.ike]['FragmentPath'], b'modeled IKE unit\n', 0o644)
+        if self.legacy_empty_bridge:
+            f.put(h['BRIDGE'], h['EMPTY_BRIDGE_BYTES'], 0o640)
+            with f.physical(h['BRIDGE']).open('rb') as file:
+                h['os'].fchown(file.fileno(), 0, h['grp'].getgrnam('nogroup').gr_gid)
+            f.manifest['before']['bridge'] = h['read'](h['BRIDGE'])
+            f.manifest['before']['units'][b] = h['install_unit_pins'](f.units)[b]
+            f.save_manifest()
         params, handoff = f.apply_fixture(bridge=self.active_bridge)
+        if self.legacy_empty_bridge:
+            f.put(h['BRIDGE'] + '.rebuild-' + params['stageId'] + '.json', h['EMPTY_BRIDGE_BYTES'], 0o600)
+            params['profiles']['bridge'] = h['digest'](h['EMPTY_BRIDGE_BYTES'])
         proof = self.call('publish-apply-profiles', **params)['proof']
         f.model_apply_main_restart(handoff)
         self.call('restart-apply-network', proof=proof)
@@ -542,6 +554,107 @@ class ActiveBridgeReceiptHost(ReceiptFixture):
             with self.assertRaises(WindowError):
                 receipt.advance(final, prove_final=self.final_proof)
         self.assertEqual(self.write_calls, 0)
+
+
+class StockAbsentBridgeReceiptHost(ReceiptFixture):
+    legacy_empty_bridge = True
+
+    def setUp(self):
+        super().setUp()
+        f, h = self.f, self.h
+        b = h['B']
+        self.call('sync-chap', currentUsers=[], desiredUsers=[dict(login='synthetic', password='fixture-only',
+                                                                  ipAddress='10.60.0.4', enabled=True)])
+        self.write_calls = 0
+        self.bridge_row = dict(LoadState='not-found', UnitFileState='not-found', ActiveState='inactive', SubState='dead',
+                               MainPID='0', InvocationID='0' * 32, NeedDaemonReload='no', FragmentPath='', DropInPaths='',
+                               SourcePath='', ControlGroup='', Job='')
+        self.exit_code = 1
+        self.show_calls = 0
+        self.change_spelling_at = None
+        existing_unit, existing_command = h['unit'], h['command']
+
+        def run(argv, **kw):
+            self.assertEqual(argv[:4], ('/usr/bin/systemctl', '--no-pager', 'show', '--all'))
+            self.assertEqual(argv[-1], b)
+            self.assertTrue(set(self.bridge_row) <= set(argv[4].removeprefix('--property=').split(',')))
+            self.assertIs(kw['stderr'], subprocess.DEVNULL)
+            self.show_calls += 1
+            row = dict(self.bridge_row, UnitFileState='') if self.show_calls == self.change_spelling_at else self.bridge_row
+            stdout = ''.join(f'{k}={v}\n' for k, v in row.items()).encode()
+            return subprocess.CompletedProcess(argv, self.exit_code, stdout)
+
+        def command(*argv, **kw):
+            return f.native_command(*argv, **kw) if argv[-1] == b else existing_command(*argv, **kw)
+
+        h.update(unit=lambda name: f.native_unit(name) if name == b else existing_unit(name), command=command,
+                 subprocess=SimpleNamespace(run=run, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE,
+                                            TimeoutExpired=subprocess.TimeoutExpired))
+
+    def test_stock_not_found_bridge_capture_and_cutover_preserve_legacy_profile(self):
+        b = self.h['B']
+        self.assertEqual(self.h['unit'](b)['UnitFileState'], 'not-found')
+        before = self.manifest()
+        self.assertIsNone(before['currentApply']['bridgeUnit'])
+        self.assertIs(before['currentApply']['bridgeActive'], False)
+        self.assertTrue(self.h['canonical_empty_bridge'](self.h['read'](self.h['BRIDGE'])))
+        frozen = self.f.image()
+        with self.session() as session:
+            baseline, receipt = self.capture(session)
+            self.assertEqual(self.f.image(), frozen)
+            final = self.cutover(session, baseline, receipt)
+            receipt.advance(final, prove_final=self.final_proof)
+        after = self.manifest()
+        self.assertEqual(after['currentApply']['files']['bridge'], before['currentApply']['files']['bridge'])
+        self.assertEqual(after['currentChap'], before['currentChap'])
+        self.assertGreater(self.show_calls, 3)
+        self.assertEqual(self.write_calls, 1)
+
+    def refuse_capture(self, check_id):
+        deadline = time.monotonic() + 5
+        d = SimpleNamespace(**(self.h | {'DEADLINE': deadline}))
+        wire = direct_main_wire(lambda _: self.session(), direct=d, machine_id=self.f.machine,
+                                backup_id=self.f.token, node_id=self.f.node, network=self.f.network,
+                                verify_writers=lambda: True, prove_final=lambda *_: self.fail('unexpected final proof'))
+        frozen = self.f.image()
+        query, tx = os.pipe()
+        rx, reply = os.pipe()
+        with os.fdopen(query, 'rb') as read, os.fdopen(tx, 'wb', buffering=0) as send, \
+                os.fdopen(rx, 'rb') as recv, os.fdopen(reply, 'wb') as write:
+            send.write(b'{"action":"read"}\n')
+            self.assertEqual(wire.serve(read.fileno(), write.fileno(), deadline=deadline), 1)
+            write.close()
+            self.assertEqual(json.loads(recv.read(1024)), {'ok': False, 'reason': UNPROVED, 'checkId': check_id})
+        self.assertEqual(self.f.image(), frozen)
+        self.assertEqual(self.effects(), [])
+        self.assertEqual(self.write_calls, 0)
+
+    def test_exact_absence_refuses_foreign_properties_and_files(self):
+        for key, value in [('UnitFileState', 'disabled'), ('FragmentPath', '/fixture-private-marker'), ('Job', 'start'),
+                           ('ControlGroup', '/fixture-private-marker'), ('NeedDaemonReload', 'yes'), ('InvocationID', '1' * 32)]:
+            with self.subTest(property=key), patch.dict(self.bridge_row, {key: value}):
+                self.refuse_capture('bridge-unit')
+        self.exit_code = 2  # The real command gate rejects even structured stdout.
+        self.refuse_capture('runtime-sample')
+        self.exit_code = 1
+        self.f.put(self.h['SYSTEM'] + '/' + self.h['B'], b'foreign unit on disk', 0o644)
+        self.refuse_capture('runtime-sample')
+
+    def test_runtime_and_profile_fences_still_refuse(self):
+        f, h = self.f, self.h
+        with patch.object(f, 'boot', '12345678-1234-1234-1234-123456789abe'):
+            self.refuse_capture('runtime-boot')
+        with patch.dict(f.units[self.x], InvocationID='f' * 32):
+            self.refuse_capture('runtime-epoch')
+        self.rewrite_same(f.physical(h['BRIDGE']))
+        self.refuse_capture('profile-pin')
+
+    def test_absence_projection_does_not_widen_boundary_comparison(self):
+        # Two observations in reattest_sample, then the receipt's own sample
+        # and boundary. Both spellings prove absence but are not a stable row.
+        self.change_spelling_at = 4
+        self.refuse_capture('receipt-boundary')
+        self.assertEqual(self.show_calls, 4)
 
 
 class open_lock:

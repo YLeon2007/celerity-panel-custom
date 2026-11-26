@@ -21,7 +21,11 @@ async function fixture(t) {
     const ssh = new NodeSSH(node, { expectedHostKeySha256: 'a'.repeat(64), expectedEndpoint: { ip: node.ip, ...node.ssh } });
     ssh.usePool = false;
     const socket = new EventEmitter();
-    socket.destroy = () => { socket.destroyed = true; };
+    socket.destroy = () => {
+        if (socket.destroyed) return;
+        socket.destroyed = socket.closed = true;
+        socket.emit('close');
+    };
     const client = Object.assign(new EventEmitter(), { _sock: socket, end() {} });
     client.on('error', () => {});
     let dials = 0, callback, eof = 0, closes = 0;
@@ -57,7 +61,7 @@ test('held exec serializes JSON lines, verifies each frame and joins terminal ev
     const gates = [Promise.withResolvers(), Promise.withResolvers()];
     let checked = 0;
     const held = await f.open({ verifyBeforeFrame: () => gates[checked++].promise });
-    assert.deepEqual(Reflect.ownKeys(held).sort(), ['abort', 'finish', 'request']);
+    assert.deepEqual(Reflect.ownKeys(held).sort(), ['abort', 'abortAndDrain', 'finish', 'request']);
     assert.ok(Object.isFrozen(held));
     assert.equal(checked, 0);
     await assert.rejects(f.exec.openHeld(COMMAND, OPTIONS));
@@ -142,6 +146,63 @@ test('held exec needs literal true and rechecks endpoint, original client/socket
         assert.equal(f.socket.destroyed, true);
     }
     assert.equal(replacementDisposals, 0);
+});
+
+test('held exec drain joins close, not destroy or a late affirmative verifier', async t => {
+    const f = await fixture(t), gate = Promise.withResolvers();
+    f.socket.destroy = () => { f.socket.destroyed = true; };
+    const held = await f.open({ verifyBeforeFrame: () => gate.promise });
+    const request = fails(held.request({ fixture: 1 }), 'SSH_HELD_REVOKED');
+    let closed = false;
+    const draining = held.abortAndDrain().then(() => { closed = true; });
+    gate.resolve(true);
+    await request;
+    await turn();
+    assert.equal(f.socket.destroyed, true);
+    assert.equal(closed, false);
+    assert.deepEqual(f.writes, []);
+    f.socket.emit('close');
+    await draining;
+});
+
+test('held exec drain also waits for the original verifier after socket close', async t => {
+    const f = await fixture(t), gate = Promise.withResolvers(), entered = Promise.withResolvers();
+    const held = await f.open({ verifyBeforeFrame: () => { entered.resolve(); return gate.promise; } });
+    const request = fails(held.request({ fixture: 1 }), 'SSH_HELD_REVOKED');
+    await entered.promise;
+    let joined = false;
+    const draining = held.abortAndDrain().then(() => { joined = true; });
+    try {
+        await request;
+        await turn();
+        assert.equal(f.socket.closed, true);
+        assert.equal(joined, false, 'closed socket is not a join of the pending verifier');
+    } finally { gate.resolve(true); await draining; }
+    assert.deepEqual(f.writes, []);
+});
+
+test('held exec drain refuses when the verifier outlives the join budget', async t => {
+    const f = await fixture(t), gate = Promise.withResolvers(), entered = Promise.withResolvers();
+    const held = await f.open({ verifyBeforeFrame: () => { entered.resolve(); return gate.promise; } });
+    const request = fails(held.request({ fixture: 1 }), 'SSH_HELD_REVOKED');
+    await entered.promise;
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const draining = fails(held.abortAndDrain(), 'SSH_HELD_DRAIN_UNCONFIRMED');
+    t.mock.timers.tick(5000);
+    try { await request; await draining; }
+    finally { gate.resolve(true); }
+    await turn();
+    assert.deepEqual(f.writes, []);
+});
+
+test('failed startup without an original socket close does not certify drain', async t => {
+    const f = await fixture(t);
+    f.socket.destroy = () => { f.socket.destroyed = true; };
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const opened = fails(f.open({}, () => f.data('0\n')), 'SSH_HELD_DRAIN_UNCONFIRMED');
+    await turn();
+    t.mock.timers.tick(5000);
+    await opened;
 });
 
 test('abort, disconnect and transport loss do not wait for a pending verifier', async t => {
