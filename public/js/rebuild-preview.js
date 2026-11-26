@@ -185,7 +185,12 @@
     function describeApplyFailure(status, error) {
         const labels = window._networkRebuildPreviewI18n;
         const copy = labels?.mainCutover;
-        if (status !== 409 || !copy) return null;
+        if (status !== 409 || !labels) return null;
+        if (error?.code === 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE' && error.outcome === 'not-dispatched' &&
+            error.retryAllowed === false && error.reason === 'live-scoped-transition-unavailable') {
+            return { title: labels.refused, message: labels.liveScopedTransitionUnavailable };
+        }
+        if (!copy) return null;
         if (error?.code === 'REBUILD_MAIN_ROUTING_SERVICE_REQUIRED' && error.retryAllowed === false) {
             return { title: labels.refused, message: labels.routingServiceRequired };
         }
@@ -228,7 +233,12 @@
         }
         const { previewId } = report;
         const text = rebuildPreviewText(report.nodes, removing, lookupNode, labels, report.transitBlocked === true);
-        if (report.transitBlocked === true) text.warning = [text.warning, labels.transitBlocked].filter(Boolean).join('\n\n');
+        if (report.transitBlocked === true) {
+            const reason = report.transitRefusal === 'live-scoped-transition-unavailable'
+                ? labels.liveScopedTransitionUnavailable : labels.transitBlocked;
+            text.warning = [text.warning, reason].filter(Boolean).join('\n\n');
+        }
+        if (report.noChanges === true && !removing) text.details = [labels.scopedNoChanges, text.details].filter(Boolean).join('\n\n');
         const allowed = report.allowed && !text.protectedChanged && report.transitBlocked !== true &&
             !report.nodes.some(node => node.routingServiceRequired === true);
         if (allowed && (typeof previewId !== 'string' || ![64, 128].includes(previewId.length) || /[^a-f0-9]/.test(previewId))) {

@@ -1,7 +1,8 @@
 'use strict';
 
 const { isDeepStrictEqual: equal } = require('node:util');
-const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+const { compileRebuildGraph, normalizeRebuildExit } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+const { normalizeRebuildExitNodeId } = require('../modules/relay-l2tp/domain/rebuildPortalExit');
 const { buildTransitChannels } = require('../modules/relay-l2tp/services/rebuildTransitChannels');
 const { composeRebuildProfiles, ingressTag, egressTag } = require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { xrayListenerProtocols } = require('../utils/cascadeTransport');
@@ -191,8 +192,7 @@ function planAdditiveScopedTransition({ before, after, composition, allowMainRes
 // Each transition is a full proposed MAIN boot image. The adapter must bind
 // these semantics to exact original bytes and the serving generation before
 // dispatch. No RoutingService mutation or BRIDGE restart is required here.
-function planSerialScopedTransition(input) {
-    requirePlan(input?.allowMainRestart === true, 'serial_restart_not_approved');
+function planSerialAddition(input) {
     const additive = planAdditiveScopedTransition(input);
     const graph = compileRebuildGraph(input.composition);
     const states = collect(input.before, graph), desired = collect(input.after, graph);
@@ -238,6 +238,81 @@ function planSerialScopedTransition(input) {
     }
     requirePlan(graph.nodeIds.every(id => equal(states.get(key(id, 'main')), desired.get(key(id, 'main')))), 'serial_final_image');
     return structuredClone(steps);
+}
+
+function appliedSelector(value, reason) {
+    try {
+        const selector = normalizeRebuildExit(value);
+        return selector?.nodeId == null ? null : selector;
+    } catch {
+        requirePlan(false, reason);
+    }
+}
+
+function matchesPhysicalReceipt({ source, target, mode, protocol, link }) {
+    const receipt = link.rebuildApplied;
+    try {
+        return receipt && Object.getPrototypeOf(receipt) === Object.prototype && Reflect.ownKeys(receipt).length === 5
+            && Object.hasOwn(receipt, 'listener') && normalizeRebuildExitNodeId(receipt.listener) === (mode === 'reverse' ? source : target)
+            && Object.hasOwn(receipt, 'mode') && receipt.mode === mode
+            && Object.hasOwn(receipt, 'protocol') && receipt.protocol === protocol
+            && Object.hasOwn(receipt, 'port') && Number.isInteger(receipt.port) && receipt.port === link.tunnelPort
+            && Object.hasOwn(receipt, 'uuid') && typeof receipt.uuid === 'string' && receipt.uuid === link.tunnelUuid;
+    } catch { return false; }
+}
+
+function planSerialWithdrawal(input, graph) {
+    const { before, after, composition, appliedLinks = composition.links } = input;
+    // Only clear an applied selector over the same physical graph. Derive the
+    // entire source image from private applied selections and current wire
+    // inputs; no handler, rule, UUID or suffix is learned from old MAIN bytes.
+    const links = [...graph.byLinkId.values()];
+    const receipts = new Map(appliedLinks.map(link => [String(link._id), link]));
+    requirePlan(appliedLinks.some(link => link.rebuildAppliedExit != null), 'no_new_channels');
+    requirePlan(links.length === composition.links.length && receipts.size === links.length &&
+        receipts.size === appliedLinks.length, 'withdraw_physical_scope');
+    let cleared = false;
+    const applied = links.map(edge => {
+        const { source, target, link } = edge;
+        const receipt = receipts.get(String(link._id));
+        requirePlan(receipt && String(receipt.portalNode) === source && String(receipt.bridgeNode) === target &&
+            link.active === true && !link.rebuildDelete && !link.lifecycle &&
+            matchesPhysicalReceipt({ ...edge, link: { ...link, rebuildApplied: receipt.rebuildApplied } }), 'applied_wire');
+        const portalIngress = graph.byNodeId.get(source).role === 'portal' && graph.byNodeId.get(target).role === 'relay';
+        requirePlan(portalIngress === Object.hasOwn(receipt, 'rebuildAppliedExit'), 'applied_selector');
+        const old = appliedSelector(receipt.rebuildAppliedExit, 'applied_selector');
+        const desired = appliedSelector(link.rebuildExit, 'desired_selector');
+        requirePlan(old === null || portalIngress, 'applied_selector');
+        requirePlan(equal(old, desired) || (old && desired === null), 'selector_not_cleared');
+        cleared ||= old !== null && desired === null;
+        // Retain prepared, non-enumerable transport key material.
+        return Object.create(Object.getPrototypeOf(link), { ...Object.getOwnPropertyDescriptors(link),
+            rebuildExit: { value: old, enumerable: true } });
+    });
+    requirePlan(cleared, 'selector_not_cleared');
+    const sourceComposition = { ...composition, links: applied };
+    const live = collect(before, graph), final = collect(after, graph);
+    requirePlan(equal(final, collect(composeRebuildProfiles(composition), graph)), 'desired_image_mismatch');
+    requirePlan(equal(live, collect(composeRebuildProfiles(sourceComposition), graph)), 'applied_image_mismatch');
+
+    // Use the identical additive guard, phase order and coalescing, then
+    // reverse every exact step. If the proposed source could not have been
+    // deployed as an addition to the desired base, it is not ours to prune.
+    const mirror = planSerialAddition({ ...input, before: after, after: before, composition: sourceComposition });
+    return mirror.reverse().map(({ nodeId, kind, before, after }, index) => ({
+        id: `withdraw-${kind}-${index + 1}`, nodeId, phase: `withdraw-${kind}`, kind, before: after, after: before,
+    }));
+}
+
+function planSerialScopedTransition(input) {
+    requirePlan(input?.allowMainRestart === true, 'serial_restart_not_approved');
+    const graph = compileRebuildGraph(input.composition);
+    const desired = new Map(input.composition.links.map(link => [String(link._id), link]));
+    if ((input.appliedLinks ?? input.composition.links).some(link => link.rebuildAppliedExit?.nodeId != null &&
+        desired.has(String(link._id)) && desired.get(String(link._id)).rebuildExit?.nodeId == null)) {
+        return planSerialWithdrawal(input, graph);
+    }
+    return buildTransitChannels(graph).artifacts.length > 0 ? planSerialAddition(input) : planSerialWithdrawal(input, graph);
 }
 
 module.exports = { planAdditiveScopedTransition, planSerialScopedTransition };

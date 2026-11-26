@@ -207,7 +207,7 @@ function bootstrapDirect(state, nodeId, machineId) {
 // Request-local provider: all clients were admitted by ordinary Apply, before
 // its confirmation. Never build a connector or reacquire a writer lock here.
 function createSerialMainAuthority({ env, transports, bindings, composition, admittedNodes, admittedStates, verifyApply, confirmation, stores }) {
-    return async ({ ids, nodes, states, verify }) => {
+    return async ({ ids, nodes, links, states, verify }) => {
         need(env.C3_REBUILD_CHAIN_APPLY === '1' && confirmation);
         const root = env.ENCRYPTION_KEY;
         need(typeof root === 'string' && root.trim().length >= 32);
@@ -220,8 +220,12 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
         await fence();
         const { before, after, coreIdentities } = confirmation;
         need(equal(states, admittedStates));
-        const steps = planSerialScopedTransition({ before, after, composition, allowMainRestart: true });
+        const steps = planSerialScopedTransition({ before, after, composition, appliedLinks: links, allowMainRestart: true });
         need(steps.length > 0);
+        const withdrawal = steps[0].phase.startsWith('withdraw-');
+        const barrierEnd = withdrawal ? steps.findIndex(step => step.phase === 'withdraw-transit') : 0;
+        need(!withdrawal || barrierEnd > 0);
+        const barrier = steps.slice(0, barrierEnd);
         const touched = new Map(), peers = new Map(), unchangedMainPins = new Map();
         const admitted = new Map(admittedNodes.map(node => [String(node._id), node]));
         const cards = new Map(nodes.map(node => [String(node._id), node]));
@@ -250,6 +254,8 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
             } };
             if (own.length) {
                 const first = await observeMain(transport, node);
+                if (withdrawal) need(equal(await transport.read('main'), baselineMain.get(id)) &&
+                    await transport.readMainSha256() === first.main);
                 const managed = first.flows.map(pair => pair[0]).sort();
                 const images = [own[0].before, ...own.map(step => step.after)];
                 const subscriberTags = new Set([node.xray?.inboundTag || 'vless-in',
@@ -279,6 +285,40 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
             await fence();
             return live;
         };
+        const sameUnrestarted = async entry => {
+            await fence();
+            const live = await observeMain(entry.transport, entry.node);
+            need(equal(live, entry.first));
+            await fence();
+            return live;
+        };
+        const proveWithdrawal = async ({ plan, confirmed }) => {
+            const journalSteps = list => list.map(({ id, phase }) => ({ id, phase, window: 'main-agent' }));
+            need(equal(plan.steps, journalSteps(steps)) && equal(confirmed.map(row => row.step), journalSteps(barrier)));
+            const latest = new Map(barrier.map((step, index) => [step.nodeId, confirmed[index]]));
+            // These ACKs cover the exact withdrawal prefix, not a guessed
+            // profile with a matching route tag. Prove the switched images
+            // and the original generations on hosts still awaiting teardown.
+            for (const [id, entry] of touched) {
+                const ack = latest.get(id);
+                if (!ack) {
+                    need(!entry.latest);
+                    await sameUnrestarted(entry);
+                    continue;
+                }
+                need(entry.latest && storage.artifacts.read({ plan, step: ack.step }, 'confirmed', ack.artifacts.confirmed)
+                    .equals(Buffer.from(JSON.stringify(entry.latest.snap))));
+                const live = await hostProof(id, entry.latest.snap);
+                need(equal(live.agent, entry.latest.agent));
+            }
+            for (const [id, peer] of peers) if (!touched.has(id)) {
+                const expected = unchangedMainPins.get(id); // pinned by the joined executor before the first effect
+                await fence();
+                need(expected && await peer.readMainSha256() === expected);
+                await fence();
+            }
+            return true;
+        };
         return { ...storage, before, profiles: composition, coreIdentities, peers,
             verifyFence: fence,
             async openWindow(id, options) {
@@ -292,6 +332,7 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
                 const entry = touched.get(id);
                 if (phase === 'before') {
                     need(equal(proof.agent, entry.latest?.agent ?? entry.first.agent));
+                    if (withdrawal && !entry.latest) need(equal(proof, entry.first));
                     entry.sync = null;
                 } else {
                     need(phase === 'after' && entry.sync && equal(entry.sync.snap, snap) && equal(entry.sync.agent, proof.agent));
@@ -319,7 +360,8 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
                     return [tag, value];
                 }));
             },
-            async prove() {
+            async prove(ctx) {
+                if (withdrawal) return proveWithdrawal(ctx);
                 for (const [id, entry] of touched) if (entry.latest) {
                     const live = await hostProof(id, entry.latest.snap);
                     need(equal(live.agent, entry.latest.agent));
@@ -328,6 +370,13 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
             },
             async verifyTerminal(ctx, latest) {
                 const evidence = [];
+                if (withdrawal) {
+                    for (const [id, entry] of touched) if (!latest.has(id)) {
+                        need(ctx.direction === 'rollback' && !entry.latest);
+                        const live = await sameUnrestarted(entry);
+                        evidence.push([id, live.main, live.generation, live.xray, live.agent]);
+                    }
+                }
                 for (const [id, snap] of latest) {
                     const live = await hostProof(id, snap);
                     need(equal(live.agent, touched.get(id).latest?.agent));

@@ -1,14 +1,15 @@
 'use strict';
 const { createHash, randomUUID } = require('node:crypto');
 const { isDeepStrictEqual: equal, TextDecoder } = require('node:util');
-const { createScopedCutoverExecutor, readMainCutover } = require('./rebuildTransitCutoverJournal');
+const { createScopedCutoverExecutor, readMainCutover, cutoverPhaseOrder } = require('./rebuildTransitCutoverJournal');
 const { cutoverOwner, nodeLockVerifier } = require('./rebuildLocks');
 const { authorityReason, projectManagerChecks } = require('./rebuildMainManagerChecks');
+const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 
 const MAX = 8 * 1024 * 1024;
 const MAX_FRAME = 8 * Math.ceil(MAX / 3) + 1024;
 const SHA = /^[a-f0-9]{64}(?![\s\S])/;
-const phases = ['prepare', 'selector', 'portal'];
+
 const bytes = value => Buffer.from(JSON.stringify(value));
 const sha = value => createHash('sha256').update(value).digest('hex');
 const own = (value, keys) => value && Object.getPrototypeOf(value) === Object.prototype &&
@@ -132,15 +133,18 @@ async function request(channel, action, fields) {
 // `settle` publishes graph state only
 // for an applied terminal proof and must not replay ambiguous commits.
 async function runJournaledMainApply({ journal, artifacts, retain, transitions, heldNodeIds, verifyFence,
-    openWindow, verifySnapshot, verifyAgentEndpoint, readAgentManagedFlows, syncNodeUsers, prove, verifyTerminal, settle, observe }) {
+    terminalAuthority = verifyFence, openWindow, verifySnapshot, verifyAgentEndpoint, readAgentManagedFlows, syncNodeUsers,
+    prove, verifyTerminal, settle, verifyPublication, observe }) {
     const owner = cutoverOwner(retain);
     need(owner && Array.isArray(transitions) && transitions.length > 0 && transitions.length <= 128 &&
-        [verifyFence, openWindow, verifySnapshot, verifyAgentEndpoint, readAgentManagedFlows, syncNodeUsers, prove, verifyTerminal, settle, observe]
+        [verifyFence, terminalAuthority, openWindow, verifySnapshot, verifyAgentEndpoint, readAgentManagedFlows, syncNodeUsers,
+            prove, verifyTerminal, settle, verifyPublication, observe]
             .every(fn => typeof fn === 'function'), 'REBUILD_MAIN_AUTHORITY_UNPROVED');
     need(Array.isArray(heldNodeIds) && heldNodeIds.length > 0 && heldNodeIds.length <= 128 &&
         new Set(heldNodeIds).size === heldNodeIds.length && heldNodeIds.every(id => match(/^[a-f0-9]{24}(?![\s\S])/, id)),
         'REBUILD_MAIN_AUTHORITY_UNPROVED');
     const roster = [...heldNodeIds].sort();
+    const phases = cutoverPhaseOrder(transitions[0]?.phase);
     const rows = new Map(), nodeFences = new Map(roster.map(id => [id, nodeLockVerifier(id)])), steps = [];
     let rank = 0;
     for (const { id, nodeId, phase, before, after, managed, authoritySha256 } of transitions) {
@@ -170,8 +174,8 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     const reservation = await owner.promote(identity, roster);
     let active, failure, terminal, revoked = false, drain;
     const fact = (state, ctx) => state && equal(state.plan, plan) && equal(ctx.plan, plan);
-    function current(ctx) {
-        const state = journal.read(plan.scope);
+    function current(ctx, durable = false) {
+        const state = journal.read(plan.scope, durable);
         need(fact(state, ctx), 'REBUILD_MAIN_AUTHORITY_UNPROVED');
         return state;
     }
@@ -239,11 +243,27 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         // interleave a check frame into that peer's step state machine.
         for (const host of hosts.values()) if (active?.host !== host) await control(host, 'check', ctx);
     }
+    async function terminalFence(ctx) {
+        await check('terminal-node-authority', () => need(!revoked && ownsNodes(), lockError));
+        await check('terminal-reservation-authority', async () => need(await reservation.verify() === true, lockError));
+        if (await terminalAuthority(ctx.plan) !== true) {
+            logTerminalCheck('terminal-authority-result');
+            throw error(lockError);
+        }
+        checkSync('terminal-node-authority', () => need(!revoked && ownsNodes(), lockError));
+    }
+    async function confirmTerminalHolds(ctx = { plan }) {
+        checkSync('terminal-writer-roster', () => need(hosts.size === writerRoster.length && !active, lockError));
+        await terminalFence(ctx);
+        await check('terminal-host-hold', () => confirmIdlePeers(ctx));
+        await terminalFence(ctx);
+        return true;
+    }
     async function releaseHolds() {
-        await confirmHolds();
+        await confirmTerminalHolds();
         for (const host of hosts.values()) {
-            await control(host, 'release');
-            await host.channel.finish();
+            await check('terminal-host-release-ack', () => control(host, 'release'));
+            await check('terminal-host-release-finish', () => host.channel.finish());
             host.closed = true;
         }
         return true;
@@ -406,16 +426,24 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         },
         async prove(ctx) { return await confirmHolds(ctx) && await prove(ctx) === true && await confirmHolds(ctx); },
         async verifyTerminal(ctx) {
-            const latest = new Map();
-            for (const entry of [...ctx.confirmed, ...ctx.restored]) {
-                latest.set(rows.get(entry.step.id).nodeId, readConfirmed(entry));
-            }
-            await confirmHolds(ctx);
+            const latest = checkSync('terminal-reopen-step-acks', () => {
+                const latest = new Map();
+                for (const entry of [...ctx.confirmed, ...ctx.restored]) {
+                    latest.set(rows.get(entry.step.id).nodeId, readConfirmed(entry));
+                }
+                return latest;
+            });
+            await confirmTerminalHolds(ctx);
             const evidence = await verifyTerminal(ctx, latest);
-            await confirmHolds(ctx);
-            if (evidence === false) return false;
-            need(Buffer.isBuffer(evidence) && evidence.length > 0);
-            const pin = seal(ctx, 'confirmed', evidence);
+            await confirmTerminalHolds(ctx);
+            if (evidence === false) {
+                logTerminalCheck('terminal-proof-mismatch');
+                return false;
+            }
+            const pin = checkSync('terminal-seal-proof', () => {
+                need(Buffer.isBuffer(evidence) && evidence.length > 0);
+                return seal(ctx, 'confirmed', evidence);
+            });
             terminal = { ctx, pin, latest };
             return pin;
         },
@@ -423,14 +451,40 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     } });
     try {
         const result = await executor.execute(plan);
-        const final = current({ plan });
         if (result.status === 'applied' || result.status === 'rolled-back') {
-            need(terminal && equal(final.terminalProof, terminal.pin) && final.status === result.status && !final.pending);
-            need(await fenced({ plan }));
-            const pins = new Map([...terminal.latest].map(([node, snapshot]) => [node, sha(raw(snapshot.data))]));
-            need(await confirmHolds() && await settle(result.status, pins, plan, confirmHolds) === true && await confirmHolds());
-            await reservation.settle(async () => await releaseHolds() && await fenced({ plan }) && current({ plan }).head === final.head);
+            const readTerminal = expectedHead => checkSync('terminal-journal-proof', () => {
+                const state = current({ plan }, true);
+                need(terminal && equal(state.terminalProof, terminal.pin) && state.status === result.status && !state.pending &&
+                    (expectedHead === undefined || state.head === expectedHead));
+                return state;
+            });
+            const final = readTerminal();
+            const reopenTerminal = () => checkSync('terminal-reopen-proof', () => reopen(terminal.ctx, 'confirmed', final.terminalProof));
+            const exactTail = () => {
+                readTerminal(final.head);
+                reopenTerminal();
+                return true;
+            };
+            reopenTerminal();
+            const pins = checkSync('terminal-publication-pins', () =>
+                new Map([...terminal.latest].map(([node, snapshot]) => [node, sha(raw(snapshot.data))])));
+            await confirmTerminalHolds();
+            const settled = await settle(result.status, pins, plan, confirmTerminalHolds);
+            checkSync('terminal-settlement-result', () => need(settled === true));
+            await reservation.settle(async () => {
+                await releaseHolds();
+                await verifyPublication(result.status);
+                await terminalFence({ plan });
+                return exactTail();
+            }, async () => {
+                // The original writer has finished and readers are closed.
+                // No host I/O here: only the exact stored business result
+                // and durable terminal tail can authorize deletion now.
+                await verifyPublication(result.status);
+                return exactTail();
+            });
         } else if (result.status === 'not-dispatched' && readMainCutover(journal, identity).noDispatch) {
+            const final = current({ plan });
             await reservation.settleNoDispatch(journal, final.head, async () => {
                 // Failed host checks need not answer another control frame.
                 // Join the original LOCAL writer; only the journal (not

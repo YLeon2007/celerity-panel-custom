@@ -8,6 +8,7 @@ const {refuseStaleKcpPreview}=require('./rebuildKcpAdmission');
 // The preview fingerprint is opaque and expires when the panel restarts.
 const previewKey=randomBytes(32);
 const fail = code => Object.assign(new Error(code), {code});
+const liveScopedTransitionUnavailable = 'live-scoped-transition-unavailable';
 // Only coordinator-generated refusal reports are safe to send over HTTP.
 const publicPreviews = new WeakMap();
 function previewRefusal(code, preview) {
@@ -160,7 +161,7 @@ async function runGraph(d, req, retire = false) {
             const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
             const {candidates,coreIdentities,kcpVersions,transit}=await d.build(nodes,desired,retirement);
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
-            const pairs=new Map(), report=[], observedMain=d.nodeRole?new Map():null, fingerprint=createHmac('sha256',previewKey);
+            const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
             const survivor=retire?createHmac('sha256',previewKey):null;
             const binding=[linkVersion,req.linkId,!!req.remove,removed.map(id).sort(),desired.map(id).sort()];
             if(retire)binding.push('retire',req.nodeId,req.mode);
@@ -179,15 +180,17 @@ async function runGraph(d, req, retire = false) {
                 fingerprint.update(JSON.stringify(['mkcp-health-versions',kcpVersions]));
                 survivor?.update(JSON.stringify(['mkcp-health-versions',kcpVersions]));
             }
-            const transitPreimages=transit?.planRestarts && [];
+            const preimages=[];
+            let exactProfiles=true;
             for(const nodeId of nodes){
                 const pair=candidates.filter(p=>p.nodeId===nodeId); pairs.set(nodeId,pair);
                 if(pair.length!==2||new Set(pair.map(p=>p.profile)).size!==2||!pair.every(p=>['main','bridge'].includes(p.profile)))throw fail('REBUILD_INCOMPLETE_PROFILES');
                 const profiles=[];
                 for(const p of pair){
                     const before=await d.read(nodeId,p.profile,true);
-                    transitPreimages?.push({nodeId,profile:p.profile,config:before});
-                    if(observedMain&&p.profile==='main')observedMain.set(nodeId,before);
+                    preimages.push({nodeId,profile:p.profile,config:before});
+                    if(p.profile==='main')observedMain.set(nodeId,before);
+                    exactProfiles&&=equal(before,p.config);
                     // Unlike ordinary Apply, retirement replaces every peer
                     // pair even if its links split off or all disappear.
                     const diff=profilePreview(before,p.config,p.profile,retire);
@@ -204,25 +207,41 @@ async function runGraph(d, req, retire = false) {
                 report.push({nodeId,profiles});
             }
             const protectedChanged=report.some(n=>n.profiles.some(p=>p.protectedChanged));
+            const liveScoped=hasObservedScopedTransit(observedMain,links);
+            const desiredScoped=transit?.after?.length>0;
+            const scoped=liveScoped||desiredScoped||!!transit?.blocked;
+            // An empty planner delta is not evidence: a planner may have
+            // refused, or a handler/rule/BRIDGE may have drifted. Compare the
+            // complete observed profile roster to the composed desired image.
+            const scopedNoOp=liveScoped&&desiredScoped&&exactProfiles&&!protectedChanged&&!retire&&!req.remove&&!removed.length;
+            const transitPreimages=scoped&&!scopedNoOp&&typeof transit?.planRestarts==='function' ? preimages : null;
             let mainSteps=[];
             if(transitPreimages&&!protectedChanged){
                 const counts=new Map();
+                // Trusted caller seam: this may prove an additive or reverse
+                // transition, even when transit.after is empty. [] cannot arm
+                // a writer. The joined executor must independently re-prove
+                // the schedule under its existing authority and store fences.
                 mainSteps=transit.planRestarts(transitPreimages);
                 for(const {nodeId} of mainSteps)counts.set(nodeId,(counts.get(nodeId)||0)+1);
                 for(const entry of report)if(counts.has(entry.nodeId))entry.mainRestartCount=counts.get(entry.nodeId);
             }
-            const serial=transit?.serial===true && !!d.activateSerial && !removed.length && !kcpVersions?.length && mainSteps.length>0;
+            const serial=scoped&&transit?.serial===true&&!!d.activateSerial&&!retire&&!req.remove
+                &&!removed.length&&!kcpVersions?.length&&mainSteps.length>0;
             const routingRequired=transitPreimages&&!protectedChanged&&d.checkSerialRouting
                 ? await d.checkSerialRouting(transitPreimages,candidates,mainSteps) : [];
             const routingNodes=new Set(routingRequired);
             for(const entry of report)if(routingNodes.has(entry.nodeId))entry.routingServiceRequired=true;
-            const transitBlocked=!serial&&(!!transit?.blocked||!!observedMain&&hasObservedScopedTransit(observedMain));
+            const transitBlocked=scoped&&!serial&&!scopedNoOp;
             if(serial)fingerprint.update(JSON.stringify(['scoped-main-v1',mainSteps.map(({nodeId,phase,kind})=>[nodeId,phase,kind])]));
+            if(scopedNoOp)fingerprint.update('scoped-no-op-v1');
             const result={allowed:!transitBlocked&&!protectedChanged&&!routingNodes.size,nodes:report,previewId:linkVersion+fingerprint.digest('hex')};
             if(transitBlocked)result.transitBlocked=true;
+            if(transitBlocked&&liveScoped)result.transitRefusal=liveScopedTransitionUnavailable;
+            if(scopedNoOp)result.noChanges=true;
             if(survivor)result.survivorPreview=linkVersion+survivor.digest('hex');
             const stale=req.expectedPreview!==undefined && req.expectedPreview!==result.previewId;
-            if(observedMain&&(req.preview||!result.allowed||stale))addExitImpacts(report,links,observedMain,candidates,d.nodeRole,d.nodeName,!!req.remove,transit);
+            if(d.nodeRole&&!scopedNoOp&&(req.preview||!result.allowed||stale))addExitImpacts(report,links,observedMain,candidates,d.nodeRole,d.nodeName,!!req.remove,transit);
             async function checkKcpSnapshot(){
                 if(!kcpVersions?.length)return;
                 const fresh=await d.links();
@@ -234,15 +253,26 @@ async function runGraph(d, req, retire = false) {
             }
             if(req.preview){
                 await checkKcpSnapshot();
-                if(d.checkActivation){await verify(); await d.checkActivation(nodes,retirement,{transitBlocked:transitBlocked||serial});}
+                if(d.checkActivation){await verify(); await d.checkActivation(nodes,retirement,{transitBlocked:scoped});}
                 await checkKcpSnapshot();
+                if(scopedNoOp)await verify();
                 return result;
             }
-            if(!result.allowed)throw previewRefusal(routingNodes.size?'REBUILD_MAIN_ROUTING_SERVICE_REQUIRED':
+            if(!result.allowed)throw previewRefusal(result.transitRefusal?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':
+                routingNodes.size?'REBUILD_MAIN_ROUTING_SERVICE_REQUIRED':
                 transitBlocked?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':'REBUILD_CLIENT_CHANGE',result);
             if(stale&&kcpVersions?.length)refuseStaleKcpPreview();
             if(stale)throw previewRefusal('REBUILD_PREVIEW_CHANGED',result);
             await verify();
+            if(scopedNoOp){
+                if(!confirmedLinks)throw fail('REBUILD_PREVIEW_REQUIRED');
+                // No legacy activation check (it can repair runtime metadata),
+                // staging, key persistence, settlement, or cache invalidation.
+                // The token was rebuilt from fresh reads under the same locks.
+                await checkKcpSnapshot();
+                await verify();
+                return result;
+            }
             if(serial){
                 if(!confirmedLinks)throw fail('REBUILD_PREVIEW_REQUIRED');
                 const outcome=await d.activateSerial({ids:nodes,linkVersion,before:transitPreimages,after:candidates,coreIdentities},verify);
@@ -269,4 +299,4 @@ async function runGraph(d, req, retire = false) {
         });
     });
 }
-module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError};
+module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,liveScopedTransitionUnavailable};

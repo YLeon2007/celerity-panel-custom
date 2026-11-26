@@ -2,7 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+const { composeRebuildProfiles, egressTag, ingressTag } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+const { appliedLink } = require('../rebuildAppliedLink');
 const { planAdditiveScopedTransition, planSerialScopedTransition } = require('../rebuildTransitActivationPlan');
 
 const id = n => n.toString(16).padStart(24, '0');
@@ -163,4 +164,76 @@ test('serial planning preserves the conflict and old policy guards', () => {
     const g = fixture();
     config(g.after, 3).routing.rules.find(r => r.ruleTag === 'rebuild-policy-default').outboundTag = 'block';
     assert.throws(() => planSerialScopedTransition({ ...g, allowMainRestart: true }), refused('existing_rules_changed'));
+});
+
+// The same physical exit has distinct normal and RU edges. The portal's
+// installed override bypasses RU, but the relay's own PPP routing never does.
+function retirementFixture() {
+    const nodes = [row(1, 'portal'), row(2, 'relay'), row(3, 'relay'), row(6, 'bridge')];
+    const stock = [link(1, 1, 2), link(2, 2, 3, { mode: 'forward' }), link(3, 3, 6),
+        link(4, 3, 6, { mode: 'forward', geoRouting: { enabled: true, domains: ['category-ru'], geoip: ['ru'] } })];
+    const common = { nodes, followRelayStates: [{ node: id(2), status: 'installed', desiredState: 'installed',
+        routingMode: 'follow-relay', routingVersion: 1, clientCidr: '198.51.100.0/24',
+        tproxyPort: 20443, fwmark: 120, routeTable: 120, secretRevision: 1 }], controlPlaneAddresses: nodes.map(node => node.ip) };
+    const override = { nodeId: id(6), relayGeo: false };
+    const addition = { ...common, links: [{ ...stock[0], rebuildExit: override }, ...stock.slice(1)] };
+    const composition = { ...common, links: stock.map((edge, i) => ({ ...edge, rebuildApplied: appliedLink(edge),
+        ...(i === 0 && { rebuildAppliedExit: override, rebuildExit: null }) })) };
+    return { before: composeRebuildProfiles(addition), after: composeRebuildProfiles(composition), composition, addition };
+}
+
+test('clearing an applied scoped override reverses the actual serial addition and preserves shared RU and PPP', () => {
+    const { addition, ...removal } = retirementFixture();
+    const add = planSerialScopedTransition({ before: removal.after, after: removal.before, composition: addition, allowMainRestart: true });
+    const remove = planSerialScopedTransition({ ...removal, allowMainRestart: true });
+    const payloads = steps => steps.map(({ before, after, nodeId, kind }) => ({ nodeId, kind, before, after }));
+    assert.deepEqual(payloads(remove), payloads(add).toReversed().map(({ before, after, ...step }) => ({ ...step, before: after, after: before })));
+    assert.deepEqual(remove.map(step => step.phase), [
+        'withdraw-portal', 'withdraw-selector', 'withdraw-transit', 'withdraw-dialers', 'withdraw-listeners',
+    ]);
+    const edge = i => ({ id: removal.composition.links[i]._id, mode: removal.composition.links[i].mode });
+    const route = (cfg, inbound) => cfg.routing.rules.filter(rule => rule.inboundTag?.includes(inbound)
+        && rule.ruleTag?.startsWith('rebuild-policy-'));
+    const sharedExit = cfg => route(cfg, ingressTag(edge(1))).map(rule => [rule.domain ?? rule.ip, rule.outboundTag]);
+    assert.deepEqual(sharedExit(config(removal.after, 3)), [[['geosite:category-ru'], egressTag(edge(3))],
+        [['geoip:ru'], egressTag(edge(3))], [undefined, egressTag(edge(2))]]);
+    const states = new Map(removal.before.filter(row => row.profile === 'main').map(row => [row.nodeId, row.config]));
+    const pppTag = `relay-l2tp-${id(2)}`;
+    const ppp = [states.get(id(2)).inbounds.find(row => row.tag === pppTag), route(states.get(id(2)), pppTag)];
+    const assertPreserved = () => {
+        assert.deepEqual([states.get(id(2)).inbounds.find(row => row.tag === pppTag), route(states.get(id(2)), pppTag)], ppp);
+        assert.deepEqual(sharedExit(states.get(id(3))), sharedExit(config(removal.after, 3)));
+    };
+    for (const step of remove) {
+        assert.deepEqual(states.get(step.nodeId), step.before);
+        states.set(step.nodeId, step.after);
+        assertPreserved();
+        if (step.phase === 'withdraw-selector') {
+            assert.deepEqual(route(states.get(id(2)), ingressTag(edge(0))), route(config(removal.after, 2), ingressTag(edge(0))));
+            assert.deepEqual(states.get(id(3)), config(removal.before, 3)); // Pair still installed at barrier.
+        }
+    }
+    for (const step of remove.toReversed()) {
+        assert.deepEqual(states.get(step.nodeId), step.after);
+        states.set(step.nodeId, step.before);
+        assertPreserved();
+    }
+    for (const row of removal.before.filter(row => row.profile === 'main')) assert.deepEqual(states.get(row.nodeId), row.config);
+});
+
+test('subtraction refuses unknown or modified scoped artifacts and stale applied data', () => {
+    for (const corrupt of [
+        f => { config(f.before, 3).inbounds.find(i => i.port >= 26000).settings.clients[0].level = 2; },
+        f => { config(f.before, 3).routing.rules.find(rule => rule.ruleTag?.startsWith('rebuild-policy-transit-')).outboundTag = 'block'; },
+        f => { config(f.before, 2).routing.rules.push({ ruleTag: 'rebuild-policy-transit-12345678-default',
+            type: 'field', inboundTag: ['fwd-hop-12345678'], outboundTag: 'block' }); },
+        f => { delete f.composition.links[0].rebuildAppliedExit; },
+        f => { f.composition.links[1].rebuildApplied.port++; },
+        f => { config(f.before, 6, 'bridge').log.loglevel = 'debug'; },
+        f => { config(f.after, 3).routing.rules.find(rule => rule.ruleTag === 'rebuild-policy-default').outboundTag = 'block'; },
+    ]) {
+        const f = retirementFixture();
+        corrupt(f);
+        assert.throws(() => planSerialScopedTransition({ ...f, allowMainRestart: true }), { code: 'REBUILD_SCOPE_STAGE_UNPROVED' });
+    }
 });

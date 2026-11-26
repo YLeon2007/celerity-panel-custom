@@ -4,7 +4,7 @@ const {requireScope}=require('../middleware/auth');
 const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./panel/csrf');
 const {createRebuildService}=require('../services/rebuildService');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
-const {componentFor,previewForError}=require('../services/rebuildCoordinator');
+const {componentFor,previewForError,liveScopedTransitionUnavailable}=require('../services/rebuildCoordinator');
 const {neighborRefusalForError}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
 const {detectLanguage,t}=require('../middleware/i18n');
@@ -54,9 +54,12 @@ function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
     if(!Object.hasOwn(outcomes,code)&&code!=='REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE')return;
     const lang=res.locals.lang||detectLanguage(req);
     const copy=key=>t(`network.rebuildPreview.mainCutover.${key}`,lang);
-    if(code==='REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE')return {
-        code,outcome:'not-dispatched',reason:'guarded-preflight',retryAllowed:false,message:copy('guardedPreflight'),
-    };
+    if(code==='REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE'){
+        const live=previewForError(error)?.transitRefusal===liveScopedTransitionUnavailable;
+        return {code,outcome:'not-dispatched',retryAllowed:false,
+            reason:live?liveScopedTransitionUnavailable:'guarded-preflight',
+            message:live?t('network.rebuildPreview.liveScopedTransitionUnavailable',lang):copy('guardedPreflight')};
+    }
     let phase=null,reason=null,checks;
     try {
         const failure=ownValue(error,'failure');

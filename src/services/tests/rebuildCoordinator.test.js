@@ -39,3 +39,52 @@ test('the link fingerprint depends on values, not array layout or object identit
     assert.deepEqual(a,b);
     assert.ok(linkSnapshotBytes(a).equals(linkSnapshotBytes(b)));
 });
+
+test('live scoped removal with no desired channels can join a proven serial plan only with authority and confirmation', async () => {
+    const {d,store,configs,trace}=fixture();
+    for(const id of ['b','c','p','r']) store.set(id,structuredClone(configs.get(id)));
+    const old=store.get('r')[0].config;
+    old.routing.rules.push({ruleTag:'rebuild-policy-transit-abcdef01-default'});
+    const step={nodeId:'r',phase:'prepare',kind:'fixture-retirement',before:old,after:configs.get('r')[0].config};
+    let steps=[];
+    const transit={after:[],serial:false,planRestarts(before){
+        assert.equal(before.length,8);
+        assert.deepEqual(before.find(p=>p.nodeId==='r'&&p.profile==='main').config,old);
+        return steps;
+    }};
+    const build=d.build;
+    d.build=async(...args)=>({...await build(...args),transit});
+    d.activateSerial=async({before,after},verify)=>{
+        await verify();
+        assert.deepEqual(before.find(p=>p.nodeId==='r'&&p.profile==='main').config,step.before);
+        assert.deepEqual(after.find(p=>p.nodeId==='r'&&p.profile==='main').config,step.after);
+        trace.push('serial');
+        return {status:'applied'};
+    };
+    const req={linkId:'m'};
+    const blocked=await runRebuild(d,{...req,preview:true});
+    assert.equal(blocked.transitRefusal,'live-scoped-transition-unavailable');
+    steps=[step];
+    await assert.rejects(runRebuild(d,{...req,expectedPreview:blocked.previewId}),{code:'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE'});
+    transit.serial=true;
+    const preview=await runRebuild(d,{...req,preview:true});
+    assert.equal(preview.allowed,true);
+    assert.equal(preview.nodes.find(n=>n.nodeId==='r').mainRestartCount,1);
+    await assert.rejects(runRebuild(d,req),{code:'REBUILD_PREVIEW_REQUIRED'});
+    await assert.rejects(runRebuild(d,{...req,expectedPreview:blocked.previewId}),{code:'REBUILD_PREVIEW_CHANGED'});
+    assert.deepEqual(await runRebuild(d,{...req,expectedPreview:preview.previewId}),preview);
+    assert.deepEqual(trace.filter(e=>!e.startsWith('build:')),['serial']);
+});
+
+test('an unexplained managed pair without a scoped rule cannot be dropped by legacy putPair',async()=>{
+    const {d,store,trace}=fixture();
+    store.get('p')[0].config.inbounds.push({tag:'rebuild-rp-conn-abcdef01',protocol:'vless',settings:{
+        clients:[{id:'fixture-pair',reverse:{tag:'rebuild-rp-egress-abcdef01'}}],
+    }});
+    store.get('r')[0].config.outbounds.push({tag:'rebuild-rp-dial-abcdef01',protocol:'vless'});
+    const req={linkId:'m'};
+    const preview=await runRebuild(d,{...req,preview:true});
+    assert.equal(preview.transitRefusal,'live-scoped-transition-unavailable');
+    await assert.rejects(runRebuild(d,{...req,expectedPreview:preview.previewId}),{code:'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE'});
+    assert.deepEqual(trace.filter(e=>!e.startsWith('build:')),[]);
+});

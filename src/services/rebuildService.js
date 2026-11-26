@@ -373,8 +373,25 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         transit={multiHop:true,blocked:after.length>0,after};
                     }
                 }
-                if(!req.preview&&!serialEligible&&transit?.blocked)throw fail('REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE');
-                const stockMain=transit?.blocked&&serialEligible&&!serial;
+                // Desired channels may be empty precisely because this draft
+                // clears the last override. The applied selector is only an
+                // admission hint; the serial planner must prove the full image.
+                let withdrawal=false;
+                if(!retire&&!req.remove&&links.some(link=>link.rebuildAppliedExit?.nodeId!=null&&link.rebuildExit?.nodeId==null)){
+                    // A clear of a shared-policy preference is still an ordinary Apply.
+                    try {
+                        const applied=links.map(link=>({...link,rebuildExit:link.rebuildAppliedExit??null}));
+                        withdrawal=buildTransitChannels(compileRebuildGraph({nodes,links:applied,affectedNodeIds:ids})).artifacts.length>0;
+                    } catch(error) {
+                        // An invalid predecessor cannot arm a planner. Observed
+                        // scoped artifacts still veto an ordinary write below.
+                        if(typeof error?.code!=='string'||!error.code.startsWith('REBUILD_'))throw error;
+                    }
+                }
+                if(withdrawal)transit??={after:[]};
+                if(!req.preview&&!serialEligible&&transit?.blocked&&req.expectedPreview?.length!==128)
+                    throw fail('REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE');
+                const stockMain=(transit?.blocked||withdrawal)&&serialEligible&&!serial;
                 states=await installedStates(ids,stockMain?{}:undefined);
                 const kcpLinks=links.filter(link=>link.tunnelTransport==='kcp');
                 let kcpVersions;
@@ -432,12 +449,12 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 await verifyTunnelTrust(prepared,panelTls,transports);
                 const mismatched=new Set(nodes.filter(inconsistentPublishedKey).map(n=>String(n._id)));
-                if(transit?.blocked){
+                if(transit?.blocked||withdrawal){
                     const keysSettled=prepared.every((link,i)=>!Object.hasOwn(link,'_rebuildVless')||Object.hasOwn(links[i],keyEnvelopeField));
                     transit.serial=serialEligible&&keysSettled;
                     if(!retire&&!req.remove)transit.planRestarts=before=>{
                         try {
-                            return planSerialScopedTransition({before,after:candidates,composition,allowMainRestart:true});
+                            return planSerialScopedTransition({before,after:candidates,composition,appliedLinks:links,allowMainRestart:true});
                         } catch(error) {
                             // This describes a plan, not live/boot attestation. Unsupported
                             // transitions must not invent a schedule or weaken the refusal.

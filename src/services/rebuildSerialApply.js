@@ -13,7 +13,8 @@ const { isKcp, isReverse, unverified } = require('./rebuildReverseLinkHealth');
 const { storedExit } = require('./rebuildExit');
 const { planSerialScopedTransition } = require('./rebuildTransitActivationPlan');
 const { runJournaledMainApply } = require('./rebuildTransitMainApply');
-const { transactOnce } = require('./rebuildRelayInstallTransaction');
+const { transactOnce, AcknowledgedCommitCleanupError } = require('./rebuildRelayInstallTransaction');
+const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 
 const MAX = 128;
 const inventoryLimit = 2048;
@@ -30,8 +31,8 @@ const read = session => ({ timeoutMS: 5000, ...(session ? { session } : {
 }) });
 const typed = { promoteValues: false, bsonRegExp: true };
 const unpack = (bytes, options) => BSON.deserialize(bytes, options);
-// Ignore only concurrent health telemetry we do not write, never business
-// metadata (including the edit flag and any unknown field).
+// Outside the transaction, ignore only independent health telemetry; never
+// business metadata (including the edit flag and any unknown field).
 const telemetry = ['status', 'lastError', 'lastHealthCheck', 'latencyMs', 'updatedAt', 'rebuildReverseObservation'];
 function image(row, written = []) {
     const omit = new Set(telemetry.filter(key => !written.includes(key)));
@@ -87,7 +88,7 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                 const confirmation = joined?.confirmation;
                 if (confirmation) need(equal(confirmation.ids, ids) &&
                     fingerprintLinks(links) === confirmation.linkVersion, changed);
-                // The serial planner is additive, TCP, MAIN-only. Do not
+                // The serial planner is TCP, MAIN-only. Do not
                 // combine it with tombstone deletion, new link keys or L2TP
                 // route-mode migration; those have different write contracts.
                 need(links.every(row => row.active === true && !row.rebuildDelete && !row.lifecycle && !isKcp(row) &&
@@ -135,7 +136,7 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                         (!confirmation.coreIdentities?.size || equal(authority.coreIdentities, confirmation.coreIdentities)),
                     'REBUILD_PREVIEW_CHANGED');
                 }
-                const steps = planSerialScopedTransition({ before, after, composition, allowMainRestart: true });
+                const steps = planSerialScopedTransition({ before, after, composition, appliedLinks: links, allowMainRestart: true });
                 need(steps.length > 0 && steps.length <= MAX && !after.some(row => profilePreview(
                     before.find(p => p.nodeId === row.nodeId && p.profile === row.profile)?.config, row.config, row.profile, true).protectedChanged), unavailable);
                 const transitions = steps.map(step => ({ ...step, authoritySha256: pinned.get(step.nodeId).digest,
@@ -151,17 +152,23 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                     untouchedPins.set(node, pin);
                 }
                 await locked();
-                const fenced = async plan => {
-                    await locked();
-                    need(await verifyFence(plan) === true);
-                    for (const [node, peer] of pinned) need(await peer.verify(node, peer.digest, plan) === true);
-                    await locked();
+                const fenced = async (plan, terminal = false) => {
+                    const verify = terminal ? check : (_, fn) => fn();
+                    await verify('panel-lock-authority', locked);
+                    await verify('panel-provider-authority', async () => need(await verifyFence(plan) === true));
+                    await verify('panel-peer-authority', async () => {
+                        for (const [node, peer] of pinned) need(await peer.verify(node, peer.digest, plan) === true);
+                    });
+                    await verify('panel-lock-authority', locked);
                     return true;
                 };
+                const terminalAuthority = plan => fenced(plan, true);
                 const verifyUntouched = async plan => {
-                    await fenced(plan);
-                    for (const [node, expected] of untouchedPins) need(await pinned.get(node).readMainSha256() === expected);
-                    await locked();
+                    await terminalAuthority(plan);
+                    await check('panel-unchanged-main', async () => {
+                        for (const [node, expected] of untouchedPins) need(await pinned.get(node).readMainSha256() === expected);
+                    });
+                    await check('panel-lock-authority', locked);
                 };
                 const checkScope = async (expected, session) => {
                     const fresh = await scope(session);
@@ -183,23 +190,23 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                 await checkScope(preimages);
                 await checkStates();
                 await locked();
-                let terminal, consumed = false, published = false;
+                let terminal, businessPostimages, consumed = false, published = false;
                 const result = await runJournaledMainApply({ journal, artifacts, transitions, heldNodeIds: ids, retain, verifyFence: fenced,
-                    openWindow, verifySnapshot, verifyAgentEndpoint, readAgentManagedFlows, syncNodeUsers, prove, observe,
+                    openWindow, verifySnapshot, verifyAgentEndpoint, readAgentManagedFlows, syncNodeUsers, prove, observe, terminalAuthority,
                     async verifyTerminal(ctx, latest) {
                         terminal = undefined;
                         await verifyUntouched(ctx.plan);
                         // A verifier gets a copy, not the snapshots the adapter
                         // will hash. Missing unchanged-host evidence is unknown,
                         // not affirmative mismatch or permission to invert.
-                        const proof = await verifyTerminal(ctx, structuredClone(latest));
+                        const proof = await check('panel-terminal-observer', () => verifyTerminal(ctx, structuredClone(latest)));
                         if (proof === false) return false;
-                        need(Buffer.isBuffer(proof?.evidence) && proof.evidence.length > 0);
+                        checkSync('panel-terminal-evidence', () => need(Buffer.isBuffer(proof?.evidence) && proof.evidence.length > 0));
                         const unchanged = proof.unchangedMainPins;
                         let confirmed;
                         if (ctx.direction === 'forward') {
-                            need(unchanged instanceof Map && equal(unchanged, untouchedPins) &&
-                                latest.size === touched.size && [...touched].every(n => latest.has(n)));
+                            checkSync('panel-terminal-pin-roster', () => need(unchanged instanceof Map && equal(unchanged, untouchedPins) &&
+                                latest.size === touched.size && [...touched].every(n => latest.has(n))));
                             confirmed = new Map([...latest].map(([n, snap]) => [n, digest(Buffer.from(snap.data, 'base64'))]));
                         }
                         const pins = confirmed && new Map([...confirmed, ...unchanged]);
@@ -213,52 +220,86 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                     // The only caller is this invocation's real journaled
                     // adapter, after a durable terminal record and drained writer.
                     async settle(status, changedPins, plan, verifyHolds) {
-                        need(!consumed && terminal && equal(terminal.ctx.plan, plan));
+                        checkSync('panel-settlement-invocation', () => need(!consumed && terminal && equal(terminal.ctx.plan, plan)));
                         consumed = true; // before any await; no settlement replay
                         await verifyUntouched(plan);
-                        const final = journal.read(plan.scope);
+                        const final = checkSync('panel-settlement-journal', () => journal.read(plan.scope));
                         const terminalFence = async (all = true) => {
-                            if (all) { await fenced(plan); need(await verifyHolds() === true); }
-                            else await locked();
-                            const live = journal.read(plan.scope);
-                            need(live && equal(live.plan, plan) && live.status === status && live.head === final?.head &&
-                                !live.pending && live.terminalProof);
-                            if (all) need(digest(artifacts.read(terminal.ctx, 'confirmed', live.terminalProof)) === terminal.digest);
+                            if (all) await verifyHolds();
+                            else await check('panel-lock-authority', locked);
+                            const live = checkSync('panel-settlement-journal', () => {
+                                const live = journal.read(plan.scope);
+                                need(live && equal(live.plan, plan) && live.status === status && live.head === final?.head &&
+                                    !live.pending && live.terminalProof);
+                                return live;
+                            });
+                            if (all) checkSync('panel-settlement-artifact', () =>
+                                need(digest(artifacts.read(terminal.ctx, 'confirmed', live.terminalProof)) === terminal.digest));
                         };
                         await terminalFence();
                         if (status === 'rolled-back' && terminal.ctx.direction === 'rollback') return true;
-                        need(status === 'applied' && terminal.ctx.direction === 'forward' && equal(changedPins, terminal.confirmed));
-                        const updates = new Map(links.map(link => [String(link._id), publication(link, roles, terminal.pins)]));
+                        checkSync('panel-publication-pins', () => need(status === 'applied' && terminal.ctx.direction === 'forward' &&
+                            equal(changedPins, terminal.confirmed)));
+                        const updates = checkSync('panel-publication-build', () =>
+                            new Map(links.map(link => [String(link._id), publication(link, roles, terminal.pins)])));
                         const postimages = new Map();
-                        await transactOnce(Link, State, async session => {
-                            await terminalFence();
-                            const fresh = await checkScope(preimages, session);
-                            await checkStates(session);
-                            for (const { bytes, row } of fresh) {
-                                const expected = unpack(bytes, typed);
-                                // Reject lossy BSON before using it as a CAS operand.
-                                need(BSON.serialize(expected).equals(bytes), changed);
-                                const update = updates.get(String(row._id));
-                                await terminalFence(false);
-                                const ack = await Link.collection.updateMany({ _id: row._id,
-                                    $expr: { $eq: ['$$ROOT', { $literal: expected }] } }, update,
-                                { session, collation: { locale: 'simple' } });
-                                need(ack?.acknowledged === true && ack.matchedCount === 1 && ack.modifiedCount === 1, changed);
-                                Object.assign(expected, unpack(BSON.serialize(update.$set), typed));
-                                for (const key of Object.keys(update.$unset)) delete expected[key];
-                                const written = [...Object.keys(update.$set), ...Object.keys(update.$unset)];
-                                postimages.set(String(row._id), { bytes: image(expected, written), written });
-                            }
-                            await checkScope(postimages, session);
-                            await terminalFence(); // last await inside the one-shot transaction
-                        });
-                        await checkScope(postimages); // independent majority readback; never retry COMMIT
-                        await checkStates();
+                        const business = new Map();
+                        let entered = false, committing = false;
+                        try {
+                            await transactOnce(Link, State, async session => {
+                                entered = true;
+                                await terminalFence();
+                                const fresh = await check('mongo-transaction-preimage', () => checkScope(preimages, session));
+                                await check('mongo-transaction-state', () => checkStates(session));
+                                for (const { bytes, row } of fresh) {
+                                    const expected = checkSync('mongo-publication-cas-image', () => {
+                                        const exact = unpack(bytes, typed);
+                                        need(BSON.serialize(exact).equals(bytes), changed);
+                                        return exact;
+                                    });
+                                    const update = updates.get(String(row._id));
+                                    await terminalFence(false);
+                                    await check('mongo-publication-write', async () => {
+                                        const ack = await Link.collection.updateMany({ _id: row._id,
+                                            $expr: { $eq: ['$$ROOT', { $literal: expected }] } }, update,
+                                        { session, collation: { locale: 'simple' } });
+                                        need(ack?.acknowledged === true && ack.matchedCount === 1 && ack.modifiedCount === 1, changed);
+                                    });
+                                    checkSync('mongo-publication-postimage-build', () => {
+                                        Object.assign(expected, unpack(BSON.serialize(update.$set), typed));
+                                        for (const key of Object.keys(update.$unset)) delete expected[key];
+                                        const written = [...Object.keys(update.$set), ...Object.keys(update.$unset)];
+                                        postimages.set(String(row._id), { bytes: image(expected, written), written });
+                                        business.set(String(row._id), { bytes: image(expected) });
+                                    });
+                                }
+                                await check('mongo-transaction-postimage', () => checkScope(postimages, session));
+                                await terminalFence(); // last await inside the one-shot transaction
+                            }, () => { committing = true; });
+                        } catch (err) {
+                            if (!entered) logTerminalCheck('mongo-transaction-start');
+                            else if (err instanceof AcknowledgedCommitCleanupError) logTerminalCheck('mongo-commit-cleanup');
+                            else if (committing) logTerminalCheck('mongo-commit-ack');
+                            throw err;
+                        }
+                        // The transaction proves all fields we wrote (including
+                        // health resets). Once it commits, independent health
+                        // writers may legitimately replace those advisory fields.
+                        // Prove the same typed business image, not their samples.
+                        await check('mongo-majority-postimage', () => checkScope(business));
+                        await check('mongo-majority-state', () => checkStates());
                         await terminalFence();
-                        await invalidate();
+                        await check('panel-cache-invalidate', invalidate);
                         await terminalFence();
+                        businessPostimages = business;
                         published = true;
                         return true;
+                    },
+                    async verifyPublication(status) {
+                        if (status === 'applied') {
+                            await check('mongo-handback-postimage', () => checkScope(businessPostimages));
+                            await check('mongo-handback-state', () => checkStates());
+                        }
                     },
                 });
                 need((result.status !== 'applied' || published) && (result.status !== 'not-dispatched' || !consumed),

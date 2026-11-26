@@ -2,6 +2,7 @@
 const { randomUUID, createHash, createHmac, timingSafeEqual } = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { createFileCutoverJournal, readMainCutover, MAIN_CUTOVER_JOURNAL_DIR } = require('./rebuildTransitCutoverJournal');
+const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 const error = code => Object.assign(new Error(code), {code});
 const installOwners = new WeakMap();
 const installOwner = retain => installOwners.get(retain);
@@ -129,7 +130,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                     .finally(()=>{heartbeat=undefined;});
             }
         },15000);timer.unref();
-        let completed=false, retained=false, callbackResult, noDispatchProof;
+        let completed=false, retained=false, callbackResult, noDispatchProof, terminalProof;
         const retain=()=>{retained=true;};
         // Use the retain from the original run, including on already-held paths.
         // promote() is one-shot; only its acknowledged exact readback grants
@@ -155,29 +156,42 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                     cutoverFilter=exactLock({...before, ...change});
                     if (!await store.findOne(cutoverFilter, cutoverRead) || !live || lost || retained) throw error('REBUILD_LOCK_LOST');
                     cutoverPhase='promoted';
-                    async function settle(prove, recheck) {
-                        if (!live || lost || retained || cutoverPhase!=='promoted') throw error('REBUILD_LOCK_LOST');
+                    async function settle(prove, recheck, noDispatch = false) {
+                        checkSync('lock-settlement-admission', () => {
+                            if (!live || lost || retained || cutoverPhase!=='promoted') throw error('REBUILD_LOCK_LOST');
+                        });
                         cutoverPhase='settling';
                         try {
-                            if (checks || typeof prove!=='function') throw error('REBUILD_LOCK_LOST');
-                            await verifyCutover();
-                            if (!canVerifyCutover() || retained || await prove()!==true) throw error('REBUILD_LOCK_LOST');
-                            await verifyCutover();
-                            if (!canVerifyCutover() || retained || checks) throw error('REBUILD_LOCK_LOST');
-                            noDispatchProof=recheck;
+                            checkSync('lock-settlement-quiescence', () => {
+                                if (checks || typeof prove!=='function') throw error('REBUILD_LOCK_LOST');
+                            });
+                            await check('lock-before-settlement-proof', verifyCutover);
+                            checkSync('lock-settlement-authority', () => {
+                                if (!canVerifyCutover() || retained) throw error('REBUILD_LOCK_LOST');
+                            });
+                            if (await prove()!==true) {
+                                logTerminalCheck('lock-settlement-proof-result');
+                                throw error('REBUILD_LOCK_LOST');
+                            }
+                            await check('lock-after-settlement-proof', verifyCutover);
+                            checkSync('lock-settlement-completion', () => {
+                                if (!canVerifyCutover() || retained || checks) throw error('REBUILD_LOCK_LOST');
+                            });
+                            if (noDispatch) noDispatchProof=recheck;
+                            else terminalProof=recheck;
                             cutoverPhase='settled';
                         } catch {
                             lost=true;
                             throw error('REBUILD_LOCK_LOST');
                         }
                     }
-                    return Object.freeze({verify:verifyCutover, settle: prove => settle(prove), blockHandback() { drainFailed=true; lost=true; },
+                    return Object.freeze({verify:verifyCutover, settle: (prove, recheck) => settle(prove, recheck), blockHandback() { drainFailed=true; lost=true; },
                         async settleNoDispatch(journal, head, drain) {
                             const check = () => {
                                 const proof = readMainCutover(journal, cutover, true);
                                 return proof.noDispatch && proof.head === head;
                             };
-                            await settle(async () => await drain() === true && check(), check);
+                            await settle(async () => await drain() === true && check(), check, true);
                         },
                     });
                 } catch {
@@ -214,10 +228,15 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                 // the non-retryable MongoDB delete form even on retryWrites clients.
                 if (cutoverPhase) {
                     // Readers may still close after settlement. Reconfirm
-                    // the exact durable tail at the final handback boundary.
+                    // publication and the durable tail at the owning handback.
                     if (completed && cutoverPhase==='settled' && !lost && !retained &&
-                        (noDispatchProof ? noDispatchProof() : callbackResult?.status!=='not-dispatched'))
-                        released=one(await store.deleteMany(cutoverFilter, cutoverWrite),'deletedCount');
+                        (noDispatchProof ? noDispatchProof() : callbackResult?.status!=='not-dispatched' &&
+                            (!terminalProof || await terminalProof()===true)) && !lost && !retained) {
+                        const ack=await check('lock-delete-reply', () => store.deleteMany(cutoverFilter, cutoverWrite));
+                        released=one(ack,'deletedCount');
+                        if (!released) logTerminalCheck(ack?.acknowledged===true && ack.deletedCount===0
+                            ? 'lock-delete-exact-row' : 'lock-delete-ack');
+                    }
                 } else if (retained && reservation && handedBack) {
                     await heartbeat;
                     if (!lost) await store.updateMany({ _id: rowId, token, allowStaleUnlock: false,

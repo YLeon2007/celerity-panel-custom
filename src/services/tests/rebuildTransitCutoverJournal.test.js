@@ -640,6 +640,65 @@ if (process.argv[2] === '--cutover-child') {
         return { file, bytes };
     }
 
+    const withdrawalPlan = { ...plan, steps: ['portal', 'selector', 'transit', 'dialers', 'listeners'].map(kind =>
+        ({ id: `withdraw-${kind}`, phase: `withdraw-${kind}`, window: 'main-agent' })) };
+
+    for (const fault of ['none', 'barrier', 'terminal mismatch']) {
+        test(`withdrawal uses the existing MAIN window, inverse and terminal proof (${fault})`, async t => {
+            const root = scratch(t);
+            for (const step of withdrawalPlan.steps) fs.writeFileSync(runtime(root, step.id), beforeImage, { mode: 0o600 });
+            const seen = [];
+            const binding = mainFixture(root, { afterAction(ctx, checkpoint) {
+                if (checkpoint === 'agent-stop') seen.push(`${ctx.direction}:${ctx.step.id}`);
+            } });
+            const { adapter, journal } = binding;
+            const ids = withdrawalPlan.steps.map(step => step.id);
+            adapter.prove = ctx => {
+                assert.deepEqual(ctx.confirmed.map(entry => entry.step.id), ids.slice(0, 2));
+                assert(ctx.confirmed.every(entry => entry.publication?.before));
+                assert.deepEqual(seen, ids.slice(0, 2).map(id => `forward:${id}`));
+                seen.push('proof');
+                return fault !== 'barrier';
+            };
+            adapter.verifyTerminal = ctx => fault === 'terminal mismatch' && ctx.direction === 'forward' ? false
+                : adapter.seal(ctx, Buffer.from(ctx.direction));
+            const service = createScopedCutoverExecutor(binding);
+            assert.deepEqual(await service.execute(withdrawalPlan), { status: fault === 'none' ? 'applied' : 'rolled-back', retryAllowed: false });
+            const applied = fault === 'barrier' ? ids.slice(0, 2) : ids;
+            assert.deepEqual(seen, [...ids.slice(0, 2).map(id => `forward:${id}`), 'proof',
+                ...applied.slice(2).map(id => `forward:${id}`), ...(fault === 'none' ? [] : applied.toReversed().map(id => `rollback:${id}`))]);
+            const state = journal.read(plan.scope);
+            assert.deepEqual(state.confirmed.map(entry => entry.step.id), applied);
+            assert.deepEqual(state.restored.map(entry => entry.step.id), fault === 'none' ? [] : applied.toReversed());
+            assert(state.terminalProof);
+            for (const step of withdrawalPlan.steps) assert.deepEqual(fs.readFileSync(runtime(root, step.id)),
+                fault === 'none' ? Buffer.concat([beforeImage, Buffer.from(step.id)]) : beforeImage);
+        });
+    }
+
+    test('withdrawal rejects hybrid, misordered and unproved destructive journal frames', async t => {
+        const root = scratch(t), binding = mainFixture(root);
+        const { journal } = binding;
+        const service = createScopedCutoverExecutor(binding);
+        const [portal, selector, transit, dialers, listeners] = withdrawalPlan.steps;
+        for (const steps of [[plan.steps[0], selector, transit, dialers, listeners], [portal, transit, selector, dialers, listeners],
+            [portal, selector, transit, listeners], [portal, selector, transit, dialers, { id: listeners.id, phase: listeners.phase }]]) {
+            await assert.rejects(service.execute({ ...withdrawalPlan, steps }), invalid);
+        }
+        assert.equal(journal.read(plan.scope), null);
+        const start = { type: 'start', version: 3, plan: { ...withdrawalPlan, steps: [selector, transit, dialers, listeners] } };
+        const artifacts = Object.fromEntries(['before', 'desired'].map(side => [side, { id: randomUUID(), sha256: digest(side) }]));
+        const publication = Object.fromEntries(['before', 'desired'].map(side => [side, { id: randomUUID(), sha256: digest(`post-drain-${side}`) }]));
+        const intent = step => ({ type: 'intent', direction: 'forward', stepId: step.id, artifacts });
+        const acknowledged = [start, intent(selector), ...mainPhases.map(phase => ({ type: 'checkpoint', phase,
+            ...(phase === 'main-publication' && { artifacts: publication }) })), { type: 'ack', confirmed: publication.desired }];
+        for (const frames of [[start, { type: 'proved' }], [...acknowledged, intent(transit)],
+            [{ ...start, version: 2 }]]) {
+            writeFrames(root, frames);
+            assert.throws(() => journal.read(plan.scope), uncertain);
+        }
+    });
+
     test('historical v1 accepts proof-less finish, v2 does not downgrade terminal proof', async t => {
         const root = scratch(t), binding = executor(root), service = createScopedCutoverExecutor(binding);
         const step = plan.steps[0], input = { ...plan, steps: [step] };

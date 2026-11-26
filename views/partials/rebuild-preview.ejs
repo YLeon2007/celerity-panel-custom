@@ -5,6 +5,7 @@ const previewKeys = [
     'inbounds', 'outbounds', 'routing', 'reverse', 'log', 'api', 'stats', 'policy', 'dns', 'observatory',
     'migration', 'settingsUnchanged', 'settingsChanged', 'exitLost', 'defaultExitLost', 'exitBlocked',
     'transitPath', 'transitGeoPaths', 'transitListeners', 'transitBlocked', 'transitCreate', 'transitReplace',
+    'liveScopedTransitionUnavailable', 'scopedNoChanges',
     'mainRestartCount', 'mainRestartWarning', 'routingServiceRequired',
 ];
 const previewLabels = Object.fromEntries(previewKeys.map(key => [key, t('network.rebuildPreview.' + key)]));
@@ -78,4 +79,4 @@ previewLabels.close = t('common.close');
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
-<script src="/js/rebuild-preview.js?v=f7e7e061e8150af2"></script>
+<script src="/js/rebuild-preview.js?v=9340a404f1caff01"></script>

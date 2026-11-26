@@ -32,19 +32,26 @@ const anchor = String(links[0]._id);
 const query = rows => ({ select() { return this; }, read() { return this; }, readConcern() { return this; },
     session() { return this; }, lean: async () => rows.map(clone) });
 const unknown = { code: 'REBUILD_MAIN_CUTOVER_UNRESOLVED', retryAllowed: false };
+const terminalLogs = t => {
+    const records = [];
+    t.mock.method(require('../../utils/logger'), 'warn', line => {
+        if (line.startsWith('{"event":"rebuild.main_terminal.refused"')) records.push(JSON.parse(line));
+    });
+    return (...ids) => assert.deepEqual(records, ids.map(checkId => ({ event: 'rebuild.main_terminal.refused', checkId })));
+};
 test.after(() => require.cache[require.resolve('../sshPoolService')]?.exports.closeAll());
 
 // Real service, planner, adapter, local locks, journal, artifacts and BSON.
 // Native-host observation is modeled. Optional native store executes the exact
 // transaction, command and BSON CAS against a disposable real replica set.
-function fixture(t, fault, native, mounted = false, { cards = nodes, desired = links } = {}) {
+function fixture(t, fault, native, mounted = false, { cards = nodes, desired = links, drainChanges = true } = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'c3-panel-serial.'));
     t.after(() => fs.rmSync(root, { recursive: true }));
     for (const dir of ['journal', 'artifacts']) fs.mkdirSync(path.join(root, dir), { mode: 0o700 });
     const journal = createFileCutoverJournal({ directory: path.join(root, 'journal') });
     const artifacts = createCutoverArtifactStore({ directory: path.join(root, 'artifacts'), key: randomBytes(32) });
     const events = [], counts = { open: 0, begin: 0, write: 0, commit: 0, abort: 0, invalidate: 0 };
-    let lock, stored = desired.map(clone), scope;
+    let lock, stored = desired.map(clone), scope, releaseFinished = 0;
     const match = q => lock && Object.entries(q).every(([k, v]) => k === '$expr' ?
         (assert.equal(v.$eq[0], '$$ROOT'), BSON.serialize(lock).equals(BSON.serialize(v.$eq[1].$literal))) : lock[k] === v);
     const locks = makeLocks({
@@ -55,14 +62,16 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
         async findOne(q) { return match(q) ? clone(lock) : null; },
         async updateMany(q, { $set }) {
             assert(match(q)); Object.assign(lock, $set);
-            scope ??= lock.cutover?.scope;
+            if (lock.cutover) scope = lock.cutover.scope;
             return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
         },
         async deleteMany(q) {
             assert(match(q));
             if (lock.cutover) {
                 events.push('release');
+                if (fault === 'delete-cas') return { acknowledged: true, deletedCount: 0 };
                 if (fault === 'release-ack' || fault === 'not-dispatched-ack') return { acknowledged: false };
+                if (fault === 'delete-reply') { lock = null; throw Error('fixture-private delete reply'); }
             }
             lock = null; return { acknowledged: true, deletedCount: 1 };
         },
@@ -93,6 +102,12 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                 counts.commit++; stored = session.rows;
                 if (fault === 'commit') throw Error('modeled lost reply after commit');
                 if (fault === 'postread') stored[0].rebuildAppliedExit.relayGeo = true;
+                if (fault === 'post-commit-health') {
+                    Object.assign(stored[1], { status: 'offline', lastError: 'fixture health result',
+                        lastHealthCheck: new Date(10), latencyMs: 3, updatedAt: new Date(11) });
+                    stored[0].rebuildReverseObservation = { version: 1, generation: '1'.repeat(64),
+                        observedAt: new Date(12), established: true };
+                }
                 return { ok: 1 };
             } };
         } }),
@@ -134,13 +149,14 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
         await verify();
         const peers = new Map(ids.map(n => [n, { authoritySha256: sha(n), managed: [managed],
             async readMainSha256() { return sha(bytes(current.get(n).data)); }, async verify(target, digest) {
-            assert.equal(target, n); assert.equal(digest, sha(n)); return !(fault === 'peer' && n === id(1));
+            assert.equal(target, n); assert.equal(digest, sha(n));
+            return !(n === id(1) && (fault === 'peer' || fault === 'post-commit-peer' && counts.commit));
         } }]));
         return { before: fault === 'admission-profile' ? before.map((p, i) => i ? p :
             { ...p, config: { ...p.config, log: { loglevel: 'error' } } }) : before, peers, journal, artifacts,
             async verifyFence(plan) { scope = plan.scope; return true; },
             async openWindow(n, { verifyBeforeFrame }) {
-                assert.notEqual(n, id(1), 'untouched portal must not have a writer');
+                if (mounted !== 'stock') assert.notEqual(n, id(1), 'untouched portal must not have a writer');
                 assert(fenced()); counts.open++;
                 let staged, held = false, releasing = false;
                 return { async request({ action, target, desiredSha256 }) {
@@ -153,10 +169,13 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                         return frame(null);
                     }
                     assert(held && !releasing);
-                    if (action === 'release') { releasing = true; return frame(null); }
+                    if (action === 'release') {
+                        if (fault === 'host-release-ack') throw Error('fixture-private release reply');
+                        releasing = true; return frame(null);
+                    }
                     if (['check', 'discard-read'].includes(action)) return frame(null);
                     const snap = current.get(n);
-                    if (action === 'stop') {
+                    if (action === 'stop' && drainChanges) {
                         const config = JSON.parse(bytes(snap.data));
                         clientList(config).splice(0, Infinity, { id: 'drained-fixture-user', email: 'fixture@example.invalid' });
                         snap.data = json(config).toString('base64');
@@ -180,7 +199,12 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                         snap.xray = [pid, pid.toString(16).padStart(32, '0')];
                     }
                     return frame(['stop', 'start'].includes(action) ? null : snap);
-                }, async finish() { assert(fenced() && held && releasing); held = false; }, async abortAndDrain() { held = false; } };
+                }, async finish() {
+                    assert(fenced() && held && releasing);
+                    if (fault === 'host-release-finish') throw Error('fixture-private release EOF');
+                    held = false; releaseFinished++;
+                    if (fault === 'late-postimage') stored[0].rebuildAppliedExit.relayGeo = true;
+                }, async abortAndDrain() { held = false; } };
             },
             async verifySnapshot(n, phase, snap) { return fenced() && snap.data === current.get(n).data; },
             async verifyAgentEndpoint(n, target) { return fenced() && n === target; },
@@ -235,10 +259,12 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
     });
     return { service: make(authority), ordinary: make(), current, after, counts, events, state, artifacts, journal,
         make, reader, authority, db: selectedDb, root,
-        lock: () => lock, stored: () => stored.map(clone) };
+        lock: () => lock, stored: () => stored.map(clone), releaseFinished: () => releaseFinished,
+        draftExit(exit) { stored[0].rebuildExit = exit; stored[0].rebuildDesiredEdited = true; },
+        driftPublication() { stored[0].rebuildApplyEpoch = 'e'.repeat(32); } };
 }
 
-test('real replica set accepts exact wire BSON and one raw majority COMMIT', { skip: !process.env.C3_MONGOD }, async t => {
+test('real replica set proves exact business BSON after independent post-commit health writes', { skip: !process.env.C3_MONGOD }, async t => {
     const mongo = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture').fixture();
     t.after(() => mongo.stop());
     await mongo.start();
@@ -247,21 +273,43 @@ test('real replica set accepts exact wire BSON and one raw majority COMMIT', { s
     const seed = links.map(clone);
     seed[0].foreign.typeWitness = new BSON.Long(7);
     await collection.insertMany(seed, { writeConcern: { w: 'majority' } });
-    const f = fixture(t, undefined, realLink);
     const countBefore = mongo.commands.length;
+    let healthWrites = 0;
+    const f = fixture(t, undefined, { db: realLink.db, find: realLink.find.bind(realLink), collection: {
+        updateMany: collection.updateMany.bind(collection),
+        find(filter, opts) {
+            return { async *[Symbol.asyncIterator]() {
+                if (!opts.session && healthWrites === 0 && mongo.commands.slice(countBefore).some(c => c.name === 'commitTransaction')) {
+                    assert.equal(opts.readConcern.level, 'majority');
+                    const w = { writeConcern: { w: 'majority' } };
+                    const observed = await collection.updateOne({ _id: seed[0]._id, rebuildAppliedMainSha256: { $ne: 'd'.repeat(64) } },
+                        { $set: { rebuildReverseObservation: { version: 1, generation: '1'.repeat(64), observedAt: new Date(), established: true } } }, w);
+                    const forward = await collection.updateOne({ _id: seed[1]._id, status: 'deployed' },
+                        { $set: { status: 'offline', lastError: 'fixture health result', lastHealthCheck: new Date(), latencyMs: 3, updatedAt: new Date(1) } }, w);
+                    assert.equal(observed.modifiedCount, 1); assert.equal(forward.modifiedCount, 1);
+                    healthWrites = 2;
+                }
+                yield* collection.find(filter, opts);
+            } };
+        },
+    } });
     assert.equal((await f.service.applySerialMain(anchor)).status, 'applied');
     assert.equal(f.lock(), null);
     const calls = mongo.commands.slice(countBefore);
-    const writes = calls.filter(c => c.name === 'update' && c.collection === collection.collectionName);
+    const writes = calls.filter(c => c.name === 'update' && c.collection === collection.collectionName && c.autocommit === false);
     assert.equal(writes.length, links.length);
     const commit = calls.filter(c => c.name === 'commitTransaction');
     assert.equal(commit.length, 1);
     assert.equal(commit[0].writeConcern.w, 'majority');
     assert(writes.every(c => c.lsid === commit[0].lsid && c.txnNumber === commit[0].txnNumber && c.autocommit === false));
     assert.equal(calls.filter(c => c.name === 'abortTransaction').length, 0);
+    assert.equal(healthWrites, 2);
+    assert.equal(f.releaseFinished(), f.counts.open);
     const stored = await collection.find({}, { readPreference: 'primary', readConcern: { level: 'majority' }, promoteValues: false })
         .sort({ _id: 1 }).toArray();
     assert.equal(stored[0].foreign.typeWitness._bsontype, 'Long');
+    assert.equal(stored[0].rebuildReverseObservation.established, true);
+    assert.equal(stored[1].status, 'offline');
     for (const row of stored) {
         assert.equal(row.rebuildAppliedMainSha256, sha(Buffer.from(f.current.get(String(row.portalNode)).data, 'base64')));
         assert.equal(Object.hasOwn(row, 'rebuildDesiredEdited'), false);
@@ -331,9 +379,13 @@ test('ordinary Apply drains Preview readers before it can dispatch a held write'
     assert.equal(f.lock(), null);
 });
 
-test('stock Preview and confirmed Apply use one SSH owner per node and only planned writers', async t => {
-    const f = fixture(t, undefined, undefined, 'stock');
-    const cards = nodes.map(node => ({ ...clone(node), xray: { ...node.xray, agentToken: 'fixture-agent-token' } }));
+test('stock Preview and Apply join one SSH owner per node through add, withdraw and re-add', async t => {
+    const desired = links.map(clone);
+    desired[0].rebuildExit.nodeId = oid(4);
+    Object.assign(desired[3], { bridgeNode: oid(4), mode: 'forward',
+        geoRouting: { enabled: true, domains: ['category-ru'], geoip: ['ru'] } });
+    const cards = nodes.slice(0, 4).map(node => ({ ...clone(node), xray: { ...node.xray, agentToken: 'fixture-agent-token' } }));
+    const f = fixture(t, 'post-commit-health', undefined, 'stock', { cards, desired, drainChanges: false });
     cards[0].ssh = { hostKeySha256: 'a'.repeat(64) };
     cards[3].ssh = { machineId: 'b'.repeat(32) };
     const env = { C3_REBUILD_ENABLED: 'true', ENCRYPTION_KEY: 'fixture-artifact-key'.repeat(3) };
@@ -407,7 +459,9 @@ test('stock Preview and confirmed Apply use one SSH owner per node and only plan
     roster.clear();
     await assert.rejects(service.execute({ linkId: anchor, expectedPreview: off.previewId }),
         { code: 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE' });
-    assert.equal(roster.size, 0);
+    assert.equal(roster.size, cards.length, 'a confirmed flag-off request can classify a read-only no-op');
+    assert.equal(writers.size, 0);
+    roster.clear();
     env.C3_REBUILD_CHAIN_APPLY = '1';
     const preview = await service.execute({ linkId: anchor, preview: true });
     assert.equal(preview.allowed, true);
@@ -422,6 +476,48 @@ test('stock Preview and confirmed Apply use one SSH owner per node and only plan
     assert.deepEqual(observations, writers);
     assert.deepEqual(fingerprints, new Set(cards.map(node => String(node._id)).filter(n => !writers.has(n))));
     assert.equal(f.counts.commit, 1);
+    assert.equal(f.releaseFinished(), writers.size);
+    assert.equal(f.lock(), null);
+
+    const prior = f.state().plan.scope;
+    const desiredExit = f.stored()[0].rebuildExit;
+    const run = async (linkId = anchor) => {
+        roster.clear(); writers.clear();
+        const preview = await service.execute({ linkId, preview: true });
+        assert.equal(preview.allowed, true);
+        assert.equal(writers.size, 0);
+        roster.clear();
+        const result = await service.execute({ linkId, expectedPreview: preview.previewId });
+        assert.equal(result.allowed, true);
+        assert.equal(f.lock(), null);
+        return result;
+    };
+    delete env.C3_REBUILD_CHAIN_APPLY;
+    const idle = await run(String(desired[1]._id));
+    assert.equal(idle.noChanges, true);
+    assert.equal(f.state().plan.scope, prior);
+    assert.equal(f.counts.commit, 1);
+    assert.equal(writers.size, 0);
+
+    env.C3_REBUILD_CHAIN_APPLY = '1';
+    f.draftExit(null);
+    await run();
+    const withdrawn = f.state();
+    assert.equal(withdrawn.status, 'applied');
+    assert.notEqual(withdrawn.plan.scope, prior);
+    assert.equal(withdrawn.proved, true);
+    assert.deepEqual([...new Set(withdrawn.confirmed.map(row => row.step.phase))],
+        ['withdraw-portal', 'withdraw-selector', 'withdraw-transit', 'withdraw-dialers', 'withdraw-listeners']);
+    assert.equal(f.stored()[0].rebuildAppliedExit, null);
+    for (const {nodeId, profile, config} of composeRebuildProfiles({nodes: cards, links: f.stored()})) {
+        if (profile === 'main') assert.deepEqual(JSON.parse(Buffer.from(f.current.get(nodeId).data, 'base64')), config);
+    }
+
+    f.draftExit(desiredExit);
+    await run();
+    assert.equal(f.state().status, 'applied');
+    assert.equal(f.stored()[0].rebuildAppliedExit.relayGeo, false);
+    assert.equal(f.counts.commit, 3);
 });
 
 for (const outer of [false, true]) test(`ordinary Apply classifies lost lock handback after verified commit (outer=${outer})`, async t => {
@@ -435,6 +531,24 @@ for (const outer of [false, true]) test(`ordinary Apply classifies lost lock han
     assert.equal(f.lock()?.allowStaleUnlock, false);
     await assert.rejects(apply(), { code: 'REBUILD_BUSY' });
     assert.equal(f.counts.commit, 1);
+});
+
+test('outer handback refuses business drift after the joined serial writer has returned', async t => {
+    const logs = terminalLogs(t);
+    const f = fixture(t, undefined, undefined, true);
+    const { previewId: expectedPreview } = await f.service.execute({ linkId: anchor, preview: true });
+    await assert.rejects(f.service.locks.run(async verify => {
+        const result = await f.service.execute({ linkId: anchor, expectedPreview }, verify);
+        assert.equal(result.allowed, true);
+        assert.equal(f.releaseFinished(), f.counts.open);
+        assert(f.lock()?.cutover);
+        f.driftPublication();
+        return result;
+    }), { code: 'REBUILD_LOCK_RELEASE_UNCONFIRMED', settledMain: true });
+    assert.equal(f.state().status, 'applied');
+    assert.equal(f.counts.commit, 1);
+    assert(f.lock()?.cutover);
+    logs('mongo-handback-postimage');
 });
 
 test('ordinary Apply rebinds the authority baseline before opening the journaled writer', async t => {
@@ -497,6 +611,7 @@ for (const fault of ['not-dispatched', 'not-dispatched-ack', 'commit', 'journal-
             assert(f.lock()?.cutover);
         }
         const applied = fault === 'commit';
+        if (applied) assert.deepEqual(error.failure, { phase: null, reason: 'REBUILD_MAIN_PROOF_UNCONFIRMED' });
         assert.equal(f.counts.commit, Number(applied));
         assert.equal(f.counts.write, applied ? links.length : 0);
         if (!applied) {
@@ -550,6 +665,23 @@ test('serial settlement publishes independently confirmed changed and unchanged 
     }
 });
 
+test('committed publication is proved by business state despite a concurrent health update', async t => {
+    const logs = terminalLogs(t);
+    const f = fixture(t, 'post-commit-health', undefined, true);
+    const { previewId: expectedPreview } = await f.service.execute({ linkId: anchor, preview: true });
+    const result = await f.service.execute({ linkId: anchor, expectedPreview });
+    assert.equal(result.allowed, true);
+    assert.equal(f.state().status, 'applied');
+    assert(f.state().terminalProof);
+    assert.deepEqual(f.events, ['invalidate', 'release']);
+    assert.equal(f.lock(), null);
+    assert.equal(f.counts.commit, 1);
+    assert.equal(f.releaseFinished(), f.counts.open);
+    assert(f.stored()[0].rebuildReverseObservation.established);
+    assert.equal(f.stored()[1].status, 'offline');
+    logs();
+});
+
 test('missing independent proof for an untouched portal refuses before opening a writer', async t => {
     const f = fixture(t, 'peer');
     await assert.rejects(f.service.applySerialMain(anchor), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
@@ -562,19 +694,62 @@ test('confirmed rollback writes no panel business state', async t => {
     assert.equal(f.counts.begin, 0); assert.deepEqual(f.stored(), links); assert.equal(f.lock(), null);
 });
 
-for (const [fault, begins, writes, commits, aborts] of [
-    ['no-pin', 0, 0, 0, 0], ['drift', 1, 0, 0, 1], ['cas', 1, 2, 0, 1], ['write-ack', 1, 2, 0, 1], ['readback', 1, links.length, 0, 1],
-    ['commit', 1, links.length, 1, 0], ['postread', 1, links.length, 1, 0],
+for (const [fault, checkId, begins, writes, commits, aborts] of [
+    ['no-pin', 'panel-terminal-pin-roster', 0, 0, 0, 0], ['drift', 'mongo-transaction-preimage', 1, 0, 0, 1],
+    ['cas', 'mongo-publication-write', 1, 2, 0, 1], ['write-ack', 'mongo-publication-write', 1, 2, 0, 1],
+    ['readback', 'mongo-transaction-postimage', 1, links.length, 0, 1],
+    ['commit', 'mongo-commit-ack', 1, links.length, 1, 0], ['postread', 'mongo-majority-postimage', 1, links.length, 1, 0],
+    ['post-commit-peer', 'panel-peer-authority', 1, links.length, 1, 0],
+    ['host-release-ack', 'terminal-host-release-ack', 1, links.length, 1, 0],
+    ['host-release-finish', 'terminal-host-release-finish', 1, links.length, 1, 0],
+    ['late-postimage', 'mongo-handback-postimage', 1, links.length, 1, 0],
 ]) test(`serial ${fault}: unknown, exact retained fence, no replay`, async t => {
+    const logs = terminalLogs(t);
     const f = fixture(t, fault);
-    await assert.rejects(f.service.applySerialMain(anchor), unknown);
+    await assert.rejects(f.service.applySerialMain(anchor), err => {
+        assert.equal(err.code, unknown.code);
+        assert.equal(err.retryAllowed, false);
+        assert(!JSON.stringify(err).includes(checkId));
+        return true;
+    });
     assert(f.counts.open > 0);
     const lock = f.lock();
     assert.equal(lock.allowStaleUnlock, false); assert.equal(lock.cutover.scope, f.state().plan.scope);
     assert.deepEqual([f.counts.begin, f.counts.write, f.counts.commit, f.counts.abort], [begins, writes, commits, aborts]);
-    assert.equal(f.counts.invalidate, 0);
+    assert.equal(f.counts.invalidate, Number(['host-release-ack', 'host-release-finish', 'late-postimage'].includes(fault)));
+    assert.equal(f.releaseFinished(), fault === 'late-postimage' ? f.counts.open : 0);
+    assert(!f.events.includes('release'));
     for (const row of f.stored()) assert.equal(row.rebuildAppliedMainSha256 === 'd'.repeat(64), !commits);
     const after = { ...f.counts };
     await assert.rejects(f.service.applySerialMain(anchor), { code: 'REBUILD_BUSY' });
     assert.deepEqual(f.counts, after); assert.deepEqual(f.lock(), lock);
+    logs(checkId);
+});
+
+for (const [fault, checkId] of [['delete-cas', 'lock-delete-exact-row'], ['delete-reply', 'lock-delete-reply']])
+    test(`terminal lock ${fault}: never claim handback or resubmit delete`, async t => {
+        const logs = terminalLogs(t), f = fixture(t, fault, undefined, true);
+        const { previewId: expectedPreview } = await f.service.execute({ linkId: anchor, preview: true });
+        const apply = () => f.service.execute({ linkId: anchor, expectedPreview });
+        await assert.rejects(apply(), { code: 'REBUILD_LOCK_RELEASE_UNCONFIRMED', settledMain: true });
+        assert.equal(f.releaseFinished(), f.counts.open);
+        assert.deepEqual(f.events, ['invalidate', 'release']);
+        await assert.rejects(apply(), { code: fault === 'delete-cas' ? 'REBUILD_BUSY' : 'REBUILD_LINK_CHANGED' });
+        assert.equal(f.counts.commit, 1);
+        assert.deepEqual(f.events, ['invalidate', 'release']);
+        logs(checkId);
+    });
+
+test('an applied journal must still be exact at the original outer lock deletion', async t => {
+    const logs = terminalLogs(t), f = fixture(t, undefined, undefined, true);
+    const { previewId: expectedPreview } = await f.service.execute({ linkId: anchor, preview: true });
+    await assert.rejects(f.service.locks.run(async verify => {
+        assert.equal((await f.service.execute({ linkId: anchor, expectedPreview }, verify)).allowed, true);
+        assert.equal(f.state().status, 'applied');
+        fs.appendFileSync(path.join(f.root, 'journal', `cutover-${sha(f.state().plan.scope)}.jsonl`), '{');
+    }), { code: 'REBUILD_LOCK_RELEASE_UNCONFIRMED', settledMain: true });
+    assert.deepEqual(f.events, ['invalidate']);
+    assert.equal(f.counts.commit, 1);
+    assert(f.lock()?.cutover);
+    logs('terminal-journal-proof');
 });

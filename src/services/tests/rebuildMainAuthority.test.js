@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createHash } = require('node:crypto');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+const { appliedLink } = require('../rebuildAppliedLink');
 const { planSerialScopedTransition } = require('../rebuildTransitActivationPlan');
 const { createSerialMainAuthority, mainCardIdentity } = require('../rebuildMainAuthority');
 const { geoFixture, expectedTailRoute } = require('./helpers/rebuildMainAuthorityGeoFixture');
@@ -13,7 +14,7 @@ const refused = { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' };
 const directModule = require.resolve('../rebuildRelayDirect');
 require.cache[directModule] = { exports: { bundledMainReceiverCommand() { assert.fail('authority must not run the receiver'); } } };
 
-function fixture() {
+function fixture(withdrawal = false) {
     const nodes = ['portal', 'relay', 'relay', 'bridge', 'bridge'].map((cascadeRole, i) => ({ _id: id(i+1), cascadeRole,
         type: 'xray', active: true, ip: `192.0.2.${i+1}`, port: 22001+i,
         xray: { security: 'none', agentTls: false, agentToken: 'synthetic-agent-token' } }));
@@ -31,9 +32,11 @@ function fixture() {
     nodes[1].xray.extraInbounds = [{ inboundTag: 'relay-extra', port: 22090, security: 'none', transport: 'ws' }];
     nodes[2].xray.inboundTag = 'transit-clients';
     nodes[2].aclRules = ['reject(::/0)', 'reject(geoip:cn)', 'reject(geoip:private)'];
-    const composition = { nodes, links, followRelayStates: [state], controlPlaneAddresses: nodes.map(node => node.ip) };
-    const before = composeRebuildProfiles({ ...composition, links: links.map(({ rebuildExit, ...link }) => link) });
-    const after = composeRebuildProfiles(composition);
+    const addition = { nodes, links, followRelayStates: [state], controlPlaneAddresses: nodes.map(node => node.ip) };
+    const stock = { ...addition, links: links.map(({ rebuildExit, ...link }) => ({ ...link, rebuildApplied: appliedLink(link),
+        ...(rebuildExit && { rebuildExit: null, rebuildAppliedExit: rebuildExit }) })) };
+    const [from, composition] = withdrawal ? [addition, stock] : [stock, addition];
+    const before = composeRebuildProfiles(from), after = composeRebuildProfiles(composition);
     const steps = planSerialScopedTransition({ before, after, composition, allowMainRestart: true });
     const entries = new Map(ids.map(n => {
         const data = Buffer.from(JSON.stringify(before.find(row => row.nodeId === n && row.profile === 'main').config));
@@ -63,9 +66,15 @@ function fixture() {
         }, async openMainWindow(options) { entry.opens.push(options); return 'synthetic channel'; } }];
     }));
     const env = { C3_REBUILD_CHAIN_APPLY: '1', ENCRYPTION_KEY: 'synthetic-only'.repeat(3) };
+    const pins = new Map();
+    const artifacts = { read(ctx, side, pin) {
+        assert.equal(side, 'confirmed');
+        assert.equal(ctx.step.id, pin.id);
+        return pins.get(pin.id);
+    } };
     const admit = createSerialMainAuthority({ env, transports, bindings, composition, admittedNodes: nodes, admittedStates: states,
-        async verifyApply() {}, confirmation: { before, after }, stores: { journal: {}, artifacts: {} } });
-    return { admit, args: { ids, nodes, states, async verify() {} }, ids, steps, entries, states, relay, machineId, network, env };
+        async verifyApply() {}, confirmation: { before, after }, stores: { journal: {}, artifacts } });
+    return { admit, args: { ids, nodes, states, async verify() {} }, ids, steps, entries, states, relay, machineId, network, env, pins };
 }
 
 test('stock authority derives the native option shapes and keeps untouched peers read-only', async () => {
@@ -118,6 +127,42 @@ test('stock authority refuses without opt in or on stale DB state', async () => 
     assert.deepEqual(mainCardIdentity({}), { machineId: null, sshHostKeySha256: null });
     assert.throws(() => mainCardIdentity({ machineId: 'x' }), refused);
     assert.throws(() => mainCardIdentity({ sshHostKeySha256: `${'a'.repeat(64)}\n` }), refused);
+});
+
+test('withdrawal reopens the selector ACK and verifies not-yet-restarted generations before pruning', async () => {
+    const f = fixture(true), authority = await f.admit(f.args);
+    const all = f.steps.map(({ id, phase }) => ({ id, phase, window: 'main-agent' }));
+    const plan = { steps: all };
+    const acknowledged = [];
+    for (const s of f.steps.filter(step => step.phase === 'withdraw-portal' || step.phase === 'withdraw-selector')) {
+        const entry = f.entries.get(s.nodeId);
+        entry.snap.data = Buffer.from(JSON.stringify(s.after)).toString('base64');
+        const node = f.args.nodes.find(node => node._id === s.nodeId);
+        assert.equal(await authority.verifyAgentEndpoint(s.nodeId,
+            { nodeId: s.nodeId, ip: node.ip, agentTls: false, agentPort: 62080 }, entry.snap), true);
+        assert.equal(await authority.verifySnapshot(s.nodeId, 'after', entry.snap), true);
+        f.pins.set(s.id, Buffer.from(JSON.stringify(entry.snap)));
+        acknowledged.push({ step: all.find(step => step.id === s.id), artifacts: { confirmed: { id: s.id } } });
+    }
+    assert(acknowledged.length);
+    for (const node of f.ids.filter(node => !f.steps.some(step => step.nodeId === node))) await authority.peers.get(node).readMainSha256();
+    await assert.rejects(authority.prove({ plan, confirmed: [] }), refused);
+    assert.equal(await authority.prove({ plan, confirmed: acknowledged }), true);
+    const neverRestarted = f.steps.find(step => !acknowledged.some(entry => f.steps.find(row => row.id === entry.step.id).nodeId === step.nodeId));
+    assert(neverRestarted);
+    f.entries.get(neverRestarted.nodeId).agentPid = 99;
+    await assert.rejects(authority.prove({ plan, confirmed: acknowledged }), refused);
+    f.entries.get(neverRestarted.nodeId).agentPid = undefined;
+    f.pins.set(acknowledged.at(-1).step.id, Buffer.from('{}'));
+    await assert.rejects(authority.prove({ plan, confirmed: acknowledged }), refused);
+});
+
+test('withdrawal rejects a same-byte Xray replacement before its first MAIN capture', async () => {
+    const f = fixture(true), authority = await f.admit(f.args);
+    const node = f.steps[0].nodeId, { snap } = f.entries.get(node);
+    assert.equal(await authority.verifySnapshot(node, 'before', snap), true);
+    snap.xray = [21, 'a'.repeat(32)];
+    await assert.rejects(authority.verifySnapshot(node, 'before', snap), refused);
 });
 
 test('ordinary card identity accepts stored SSH leaves without requiring a pin', () => {

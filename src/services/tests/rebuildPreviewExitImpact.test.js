@@ -33,20 +33,38 @@ const backup = link(3, relay, alternative);
 const users = [{ userId: 'preview-fixture-subscriber', xrayUuid: '00000000-0000-4000-8000-000000000100' }];
 const compose = links => composeRebuildProfiles({ nodes, links, usersByNode: { [portal]: users } });
 
-function fixture(t, links, observed = compose(links), inventory = nodes) {
+function fixture(t, links, observed = compose(links), inventory = nodes, serialEnabled = false) {
     t.mock.method(generator, 'buildPanelInlineCertificate', () => null);
     const query = rows => ({ select() { return this; }, read() { return this; }, readConcern() { return this; },
         lean: async () => structuredClone(rows) });
-    const noWrite = () => assert.fail('Preview must not write');
+    const effects = [], checks = [];
+    const noEffect = name => () => { effects.push(name); assert.fail(`Unexpected effect: ${name}`); };
+    let held = false;
     const service = createRebuildService({
-        env: { C3_REBUILD_ENABLED: 'true' }, locks: { run: fn => fn(async () => {}) },
+        env: { C3_REBUILD_ENABLED: 'true', ...(serialEnabled && { C3_REBUILD_CHAIN_APPLY: '1' }) },
+        locks: { async run(fn) {
+            assert.equal(held, false);
+            held = true;
+            try { return await fn(async () => assert.equal(held, true), noEffect('retain')); }
+            finally { held = false; }
+        } },
         Node: { find: filter => query(inventory.filter(n => filter._id.$in.includes(n._id))) },
-        Link: { find: filter => query(filter._id ? links.filter(l => filter._id.$in.includes(l._id)) : links), updateOne: noWrite },
-        State: { find: () => query([]) }, assertNoRelayAccountIntent: async () => {}, cache: {},
+        Link: { find: filter => query(filter._id ? links.filter(l => filter._id.$in.includes(l._id)) : links),
+            updateOne: noEffect('link-update'), deleteMany: noEffect('link-delete'), db: { transaction: noEffect('settlement') } },
+        State: { find: () => query([]), updateOne: noEffect('state-update') }, assertNoRelayAccountIntent: async () => {},
+        cache: { invalidateAllSubscriptions: noEffect('invalidate') },
+        ...(serialEnabled && { serialMainAuthority: noEffect('serial-admit') }),
         sync: { _getUsersForNode: async node => node._id === portal ? users : [] },
         connect: node => ({ requireSupportedCore: async () => {}, close: async () => {},
-            read: async profile => structuredClone(observed.find(p => p.nodeId === node._id && p.profile === profile)?.config ?? null),
-            stagePair: noWrite, putPair: noWrite }),
+            read: async profile => {
+                assert.equal(held, true);
+                return structuredClone(observed.find(p => p.nodeId === node._id && p.profile === profile)?.config ?? null);
+            },
+            ...(serialEnabled && { async checkActivation(options) {
+                checks.push(options);
+                if (!options.readOnly || options.reattestRuntime) noEffect('runtime-reattest')();
+            }, checkMainRoutingService: async () => true }),
+            stagePair: noEffect('stage'), prepareActivation: noEffect('prepare'), putPair: noEffect('put') }),
     });
     const app = express();
     app.use('/api/cascade', routerForRebuild({ service }));
@@ -61,6 +79,9 @@ function fixture(t, links, observed = compose(links), inventory = nodes) {
         body: { expectedPreview } });
     preview.confirm = (row, expectedPreview) => request(app, `/api/cascade/links/${row._id}/deploy`, { session, headers,
         body: { expectedPreview } });
+    preview.effects = effects;
+    preview.checks = checks;
+    preview.held = () => held;
     return preview;
 }
 
@@ -202,6 +223,89 @@ const geoRule = { enabled: true, domains: ['full:PRIVATE_MATCHER.fixture.invalid
 const geoEdge = link(14, r, b, { geoRouting: geoRule });
 const sharedDefault = link(15, r, b, { priority: 1 });
 
+for (const geoOnly of [false, true]) {
+    test(`mounted confirmed Apply beside exact live scoped transit is a no-op (Geo-only=${geoOnly})`, async t => {
+        const relay2 = 'b'.repeat(24);
+        const inventory = [...previewNodes, { ...previewNodes[1], _id: relay2, name: 'Tail relay', ip: '192.0.2.6' }];
+        const scoped = { ...inlet, ...(geoOnly && { geoRouting: geoRule }), rebuildExit: { nodeId: a, relayGeo: false } };
+        const adjacent = link(20, r, relay2);
+        const links = [scoped, adjacent, link(21, relay2, b), link(22, relay2, a, { priority: 30 }), ...(geoOnly ? [link(8, p, a)] : [])];
+        const observed = composeRebuildProfiles({ nodes: inventory, links });
+        assert.ok(observed.some(({ config }) => config.routing.rules.some(rule => rule.ruleTag?.startsWith('rebuild-policy-transit-'))));
+        const preview = fixture(t, links, observed, inventory, true);
+        const original = structuredClone(observed);
+        for (const target of [scoped, adjacent]) {
+            const result = await preview(target, false);
+            assert.equal(result.allowed, true);
+            assert.equal(result.noChanges, true);
+            assert.equal(Object.hasOwn(result, 'transitBlocked'), false);
+            assert.ok(result.nodes.every(n => !n.mainRestartCount && !n.transitListeners
+                && n.profiles.every(p => p.change === 'unchanged' && !p.protectedChanged)));
+            assert.equal(preview.held(), false);
+            assert.equal((await preview.confirm(target)).status, 428);
+            const stale = await preview.confirm(target, result.previewId.slice(0, 64) + '0'.repeat(64));
+            assert.equal(stale.status, 409);
+            assert.equal(JSON.parse(stale.body).error.code, 'REBUILD_PREVIEW_CHANGED');
+            const confirmed = await preview.confirm(target, result.previewId);
+            assert.equal(confirmed.status, 200);
+            assert.deepEqual(JSON.parse(confirmed.body), { executionMode: 'rebuild', status: 'succeeded', ...result });
+        }
+        assert.ok(preview.checks.length > 0, 'use the read-only Preview preflight');
+        assert.deepEqual(preview.effects, []);
+        assert.deepEqual(observed, original);
+        assert.equal(preview.held(), false);
+
+        const { previewId } = await preview(adjacent, false);
+        adjacent.name = 'Changed fixture link name';
+        const changedRow = await preview.confirm(adjacent, previewId);
+        assert.equal(changedRow.status, 409);
+        assert.equal(JSON.parse(changedRow.body).error.code, 'REBUILD_LINK_CHANGED');
+        delete adjacent.name;
+        // Link rows and deterministic channel IDs are unchanged now. Neither
+        // a matching selector nor an empty planner delta proves the whole pair.
+        const tail = observed.find(row => row.nodeId === relay2 && row.profile === 'main').config;
+        const { ruleTag } = tail.routing.rules.find(rule => /^rebuild-policy-transit-.*-default$/.test(rule.ruleTag));
+        const suffix = ruleTag.split('-').at(-2);
+        tail.outbounds.find(row => row.tag === `rebuild-rp-dial-${suffix}`).settings.address = '192.0.2.99';
+        const drift = await preview.confirm(adjacent, previewId);
+        assert.equal(drift.status, 409);
+        const refusal = JSON.parse(drift.body);
+        assert.equal(refusal.error.reason, 'live-scoped-transition-unavailable');
+        assert.notEqual(refusal.preview.previewId, previewId);
+        assert.equal(refusal.preview.noChanges, undefined);
+        assert.deepEqual(preview.effects, []);
+        assert.equal(preview.held(), false);
+    });
+}
+
+test('mounted neighboring physical edit beside live scoped transit refuses without an effect or retry prompt', async t => {
+    const relay2 = 'b'.repeat(24);
+    const inventory = [...previewNodes, { ...previewNodes[1], _id: relay2, name: 'Tail relay', ip: '192.0.2.6' }];
+    const scoped = { ...inlet, rebuildExit: { nodeId: a, relayGeo: false } };
+    const adjacent = link(21, relay2, b);
+    const originalLinks = [scoped, link(20, r, relay2), adjacent, link(22, relay2, a, { priority: 30 })];
+    const observed = composeRebuildProfiles({ nodes: inventory, links: originalLinks });
+    const edited = { ...adjacent, tunnelPort: adjacent.tunnelPort + 50 };
+    const savedLinks = originalLinks.map(link => link === adjacent ? edited : link);
+    const preview = fixture(t, savedLinks, observed, inventory, true);
+    const original = structuredClone(observed);
+    const report = await preview(edited, false);
+    assert.equal(report.allowed, false);
+    assert.equal(report.transitBlocked, true);
+    assert.equal(report.transitRefusal, 'live-scoped-transition-unavailable');
+    assert.equal(report.noChanges, undefined);
+    assert.ok(report.nodes.some(n => n.profiles.some(p => p.change === 'replace')));
+    const refused = await preview.confirm(edited, report.previewId);
+    assert.equal(refused.status, 409);
+    assert.deepEqual(JSON.parse(refused.body), { error: { code: 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE',
+        outcome: 'not-dispatched', reason: report.transitRefusal, retryAllowed: false,
+        message: require('../../locales/ru.json').network.rebuildPreview.liveScopedTransitionUnavailable }, preview: report });
+    assert.doesNotMatch(refused.body, /PRIVATE_MATCHER|tunnelUuid|00000000-0000-4000|fwd-hop|rebuild-rp-/);
+    assert.deepEqual(preview.effects, []);
+    assert.deepEqual(observed, original);
+    assert.equal(preview.held(), false);
+});
+
 function images(links, { scoped = false, geo = true } = {}) {
     return composeRebuildProfiles({ nodes: previewNodes,
         links: links.map(edge => scoped && edge._id === inlet._id
@@ -274,9 +378,10 @@ for (const mode of ['reverse', 'forward']) {
         assert.equal(listener.after, null);
         const refused = await preview.confirm(inlet, result.previewId);
         assert.equal(refused.status, 409);
+        assert.equal(result.transitRefusal, 'live-scoped-transition-unavailable');
         assert.deepEqual(JSON.parse(refused.body), { error: { code: 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE',
-            outcome: 'not-dispatched', reason: 'guarded-preflight', retryAllowed: false,
-            message: require('../../locales/ru.json').network.rebuildPreview.mainCutover.guardedPreflight }, preview: result });
+            outcome: 'not-dispatched', reason: result.transitRefusal, retryAllowed: false,
+            message: require('../../locales/ru.json').network.rebuildPreview.liveScopedTransitionUnavailable }, preview: result });
     });
 }
 
@@ -395,7 +500,7 @@ test('A scoped default terminates geo lookup before any later shared or foreign-
 });
 
 const project = path.join(__dirname, '../../..');
-async function previewDisplay(fields, modernMap, lang = 'en', reportFields = {}) {
+async function previewDisplay(fields, modernMap, lang = 'en', reportFields = {}, error) {
     const t = key => require('../../middleware/i18n').t(key, lang);
     const html = await ejs.renderFile(path.join(project, 'views/partials/rebuild-preview.ejs'), { t, lang, modernMap });
     let text;
@@ -408,8 +513,24 @@ async function previewDisplay(fields, modernMap, lang = 'en', reportFields = {})
         lookupNode: () => ({ label: 'Portal', role: 'portal' }), report: { allowed: true, previewId: 'a'.repeat(64), ...reportFields, nodes: [
             { nodeId: p, profiles: [{ change: 'replace', protectedChanged: false, sections: ['routing'] }], ...fields },
         ] } });
+    if (error) return { text, failure: window.C3RebuildPreview.describeApplyFailure(409, error) };
     return text;
 }
+
+test('Both map modes display page-local live-scoped refusal and scoped no-op copy', async () => {
+    for (const lang of ['en', 'ru', 'zh-CN']) for (const modern of [false, true]) {
+        const { liveScopedTransitionUnavailable, scopedNoChanges } = require(`../../locales/${lang}.json`).network.rebuildPreview;
+        const reason = 'live-scoped-transition-unavailable';
+        const { text, failure } = await previewDisplay({}, modern, lang, { allowed: false, transitBlocked: true, transitRefusal: reason }, {
+            code: 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', outcome: 'not-dispatched', retryAllowed: false,
+            reason, message: 'UNTRUSTED_SERVER_MESSAGE',
+        });
+        assert.ok(text.includes(liveScopedTransitionUnavailable));
+        assert.equal(failure.message, liveScopedTransitionUnavailable);
+        const noOp = await previewDisplay({ profiles: [{ change: 'unchanged', protectedChanged: false, sections: [] }] }, modern, lang, { noChanges: true });
+        assert.ok(noOp.includes(scopedNoChanges));
+    }
+});
 
 test('Preview text names both channels even with the same gateway name and keeps legacy default-only output unchanged', async () => {
     const channel = { before: publicTarget(first, 'Gateway'), after: publicTarget(second, 'Gateway') };

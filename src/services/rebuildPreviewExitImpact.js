@@ -8,7 +8,35 @@ const transitRule = /^rebuild-policy-transit-([a-f0-9]{8})-default$/;
 const list = value => Array.isArray(value) ? value : [];
 const scopedRules = config => list(config?.routing?.rules).filter(rule =>
     typeof rule?.ruleTag === 'string' && rule.ruleTag.startsWith(`${prefix}transit-`));
-const hasObservedScopedTransit = profiles => [...profiles.values()].some(config => scopedRules(config).length > 0);
+function hasObservedScopedTransit(profiles, links) {
+    const mains = [...profiles.values()];
+    if (mains.some(config => scopedRules(config).length > 0)) return true;
+    if (!links) return false;
+    // A damaged or partly retired channel may not have its transit rule.
+    // Its selector or pair of handlers can still identify an unexplained
+    // channel outside the physical inventory. This is only a write veto,
+    // not evidence of ownership or permission to remove the artifacts.
+    const physical = new Set(links.map(row => String(row._id).slice(-8)));
+    const listeners = new Set(), dialers = new Set();
+    const unexpected = (tag, pattern) => {
+        const match = typeof tag === 'string' && pattern.exec(tag);
+        if (match && !physical.has(match[2])) return `${match[1].startsWith('fwd') ? 'forward' : 'reverse'}:${match[2]}`;
+    };
+    for (const config of mains) {
+        if (list(config?.routing?.rules).some(rule => typeof rule?.ruleTag === 'string'
+            && rule.ruleTag.startsWith(`${prefix}portal-`)
+            && unexpected(rule.outboundTag, /^(fwd|rebuild-rp-egress)-([a-f0-9]{8})$/))) return true;
+        for (const row of list(config?.inbounds)) {
+            const key = unexpected(row?.tag, /^(fwd-hop|rebuild-rp-conn)-([a-f0-9]{8})$/);
+            if (key) listeners.add(key);
+        }
+        for (const row of list(config?.outbounds)) {
+            const key = unexpected(row?.tag, /^(fwd|rebuild-rp-dial)-([a-f0-9]{8})$/);
+            if (key) dialers.add(key);
+        }
+    }
+    return [...listeners].some(key => dialers.has(key));
+}
 const listenerTag = (mode, suffix) => mode === 'reverse' ? `rebuild-rp-conn-${suffix}` : `fwd-hop-${suffix}`;
 const validTcpListener = row => row?.streamSettings?.network === 'tcp' && Number.isInteger(row.port)
     && row.port > 0 && row.port <= 65535;

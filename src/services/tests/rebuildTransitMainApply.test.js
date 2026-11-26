@@ -156,6 +156,14 @@ function fixture(t, { fault = '', loseSync = false, rejectBefore = false, rotate
             events.push('settle');
             return true;
         },
+        async verifyPublication(status) {
+            // Outside the node callback, only the durable singleton remains
+            // held. Publication readback must not use a closed SSH reader or
+            // claim that the in-memory node fence is still live.
+            assert.equal(status, 'applied');
+            assert.equal(state().status, 'applied');
+            assert.equal(store.copy()?.cutover?.scope, scope);
+        },
         async observe() { assert.fail('must not auto-reconcile'); },
     };
     return { store, main, events, state, fresh, run: () => locks.run((_, retain) => withNode(id, () => runJournaledMainApply({ ...opts, retain }))) };

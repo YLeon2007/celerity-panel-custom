@@ -6,7 +6,11 @@ const { createHash } = require('node:crypto');
 
 const MAX_STEPS = 128;
 const MAX_BYTES = 512 * 1024;
-const PHASES = ['prepare', 'selector', 'portal'];
+const PHASES = Object.freeze(['prepare', 'selector', 'portal']);
+const WITHDRAWAL_PHASES = Object.freeze(['withdraw-portal', 'withdraw-selector', 'withdraw-transit',
+    'withdraw-dialers', 'withdraw-listeners', 'withdraw-sniffing']);
+const cutoverPhaseOrder = first => WITHDRAWAL_PHASES.includes(first) ? WITHDRAWAL_PHASES : PHASES;
+const beforeProof = step => ['prepare', 'withdraw-portal', 'withdraw-selector'].includes(step?.phase);
 const MAIN_PHASES = ['agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile'];
 const { PATHS: { journal: MAIN_CUTOVER_JOURNAL_DIR } } = require('./rebuildMainStorage');
 const mainWindow = step => step.window === 'main-agent';
@@ -35,16 +39,23 @@ function checkedPlan(value, version = 3) {
     let phase = 0;
     const ids = new Set();
     const checked = [];
+    const order = cutoverPhaseOrder(Object.getOwnPropertyDescriptor(steps, 0)?.value?.phase);
+    const withdrawing = order === WITHDRAWAL_PHASES;
+    const phases = new Set();
     for (let index = 0; index < steps.length; index++) {
         const step = Object.getOwnPropertyDescriptor(steps, index)?.value;
         const window = version === 3 && exact(step, ['id', 'phase', 'window']) && mainWindow(step);
-        need((window || exact(step, ['id', 'phase'])) && matches(LABEL, step.id) && !ids.has(step.id));
-        const next = PHASES.indexOf(step.phase);
+        need((window || (!withdrawing && exact(step, ['id', 'phase']))) && matches(LABEL, step.id) && !ids.has(step.id));
+        const next = order.indexOf(step.phase);
         need(next >= phase);
         phase = next;
         ids.add(step.id);
+        phases.add(step.phase);
         checked.push({ id: step.id, phase: step.phase, ...(window && { window: 'main-agent' }) });
     }
+    // An optional portal sniffing restart precedes the cut. All four required
+    // removal phases must follow, and every phase uses the MAIN window.
+    if (withdrawing) need(WITHDRAWAL_PHASES.slice(1, -1).every(required => phases.has(required)));
     return { scope, operationId, fenceId, planDigest, steps: checked };
 }
 
@@ -84,7 +95,7 @@ function advance(state, event, scope) {
     need(['interrupted', 'unknown'].includes(state.status) && !state.rollbackRefusal);
     switch (event.type) {
     case 'proved':
-        need(exact(event, ['type']) && !state.pending && !state.refusal && !state.proved && nextForward(state)?.phase !== 'prepare');
+        need(exact(event, ['type']) && !state.pending && !state.refusal && !state.proved && !beforeProof(nextForward(state)));
         state.proved = true;
         break;
     case 'stop':
@@ -99,7 +110,7 @@ function advance(state, event, scope) {
         if (event.direction === 'forward') {
             need(exact(event, ['type', 'direction', 'stepId', 'artifacts']) && !state.refusal);
             const step = nextForward(state);
-            need(step?.id === event.stepId && (step.phase === 'prepare' || state.proved));
+            need(step?.id === event.stepId && (beforeProof(step) || state.proved));
             state.pending = { direction: 'forward', step, artifacts: captured(event.artifacts) };
         } else {
             need(exact(event, ['type', 'direction', 'stepId']) && event.direction === 'rollback');
@@ -342,8 +353,10 @@ function frozen(value) {
  *   including the observed generations, or refuse. For a marked step, ctx has
  *   the final checkpoint and publication pins; nativeReply is the final
  *   action's reply. No target mutations here.
- * - prove({plan, confirmed}): true only after the read-only preparation proof
- *   (including old and new path checks). Called once before selectors or portals.
+ * - prove({plan, confirmed}): true only after the read-only barrier proof.
+ *   For addition, prove prepared old and new paths before selectors or portals.
+ *   For withdrawal, prove the shared path after the selector ACKs while the
+ *   retiring pairs are still intact, before the first destructive intent.
  * - verifyTerminal({plan, direction, confirmed, restored, step}): read-only on
  *   targets. Return an encrypted artifact pin for the complete final wire,
  *   runtime and boot verification. `step` is the terminal artifact namespace.
@@ -490,7 +503,7 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
             const state = tx.state(), step = nextForward(state);
             const ctx = frozen({ plan, step: step ?? null, direction: 'forward', history: history(state) });
             if (!await checkFence(ctx)) { stop('fence'); break; }
-            if (!state.proved && step?.phase !== 'prepare') {
+            if (!state.proved && !beforeProof(step)) {
                 let proved = false;
                 try { proved = await adapter.prove(frozen({ plan, confirmed: state.confirmed })) === true; } catch { /* refused */ }
                 if (!await checkFence(ctx)) { stop('fence'); break; }
@@ -561,4 +574,4 @@ function readMainCutover(journal, identity, durable = false) {
     return { head: state.head, phase: state.status, checkpoint: state.pending?.checkpoint ?? null, noDispatch };
 }
 
-module.exports = { createFileCutoverJournal, createScopedCutoverExecutor, readMainCutover, MAIN_CUTOVER_JOURNAL_DIR };
+module.exports = { createFileCutoverJournal, createScopedCutoverExecutor, readMainCutover, MAIN_CUTOVER_JOURNAL_DIR, cutoverPhaseOrder };
