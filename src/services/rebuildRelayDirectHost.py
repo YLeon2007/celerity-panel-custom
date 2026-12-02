@@ -168,6 +168,10 @@ class Refusal(Exception):
     pass
 
 
+class MainReattestRefusal(Refusal):
+    pass
+
+
 class FreshInstallConflict(Refusal):
     def __init__(self, check, keys=(), fingerprint=None, cleanable=()):
         super().__init__(check)
@@ -444,7 +448,7 @@ def rmdir(path, *, pin=None):
         os.fsync(fd)
 
 
-def write(path, before, after, *, generation=None, witness=False, reader=None, mtime_ns=None):
+def write(path, before, after, *, generation=None, witness=False, reader=None, mtime_ns=None, staged_check=None):
     get = reader if reader is not None else lambda path: read(path, 2 * MAX_FILE)
     need(get(path) == before, 'ROLLBACK_DRIFT')
     parent, name = os.path.split(path)
@@ -463,6 +467,9 @@ def write(path, before, after, *, generation=None, witness=False, reader=None, m
             os.unlink(name, dir_fd=fd)
         else:
             scratch = '.direct-' + uuid.uuid4().hex
+            if staged_check is not None:
+                check_generation(fd)
+                need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
             handle = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
             try:
                 with os.fdopen(handle, 'wb') as output:
@@ -475,11 +482,18 @@ def write(path, before, after, *, generation=None, witness=False, reader=None, m
                     if mtime_ns is not None:
                         os.utime(output.fileno(), ns=(mtime_ns, mtime_ns))
                     os.fsync(output.fileno())
-                    if path == PPP_PATH or witness:
+                    if path == PPP_PATH or witness or staged_check is not None:
                         st = os.fstat(output.fileno())
                         published = [st.st_dev, st.st_ino]
                 need(get(path) == before, 'ROLLBACK_DRIFT')
+                if staged_check is not None:
+                    staged_check(fd, scratch)
                 check_generation(fd)
+                if staged_check is not None:
+                    live = os.stat(scratch, dir_fd=fd, follow_symlinks=False)
+                    need((live.st_dev, live.st_ino, live.st_ctime_ns) ==
+                         (st.st_dev, st.st_ino, st.st_ctime_ns), 'ROLLBACK_DRIFT')
+                    need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
                 if before is None:
                     os.link(scratch, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
                 else:
@@ -4860,6 +4874,106 @@ def reattest_runtime(request, lock_fd):
     return {'ok': True, 'backupId': request['backupId']}
 
 
+def reattest_main(request):
+    global REATTEST_ENTERED
+    bad = 'ROLLBACK_DRIFT'
+    try:
+        need(set(request) == {'action', 'machineId', 'backupId', 'nodeId', 'network', 'appliedMain'}
+             and all(type(request[k]) is str and re.fullmatch(r'[a-f0-9]{%d}' % size, request[k])
+                     for k, size in (('machineId', 32), ('backupId', 32), ('nodeId', 24), ('appliedMain', 64))), bad)
+        routing(request['network'])
+        machine, token = request['machineId'], request['backupId']
+        with directory(SYSTEM) as lock_fd:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require_machine(machine)
+            lock = install_lock_identity(lock_fd)
+            owner = VAULT + '/' + token
+
+            def vault_pins():
+                with directory(VAULT, private=True) as root, directory(owner, private=True) as leaf:
+                    return [directory_pin(os.fstat(fd)) for fd in (root, leaf)]
+
+            dirs = vault_pins()
+            generation = remove_generation(manifest_path(token))
+            path, record, backup, _ = owned_installation(request, reattest=True)
+            applied, runtime = backup['currentApply'], backup['runtime']
+            journal = backup.get('foreignJournal')
+            need(generation is not None and record == entry(encode(backup))
+                 and not {'applyPending', 'networkUpgrade'}.intersection(backup)
+                 and ('foreignJournal' not in backup or journal.get('installSettled') is True
+                      and not {'reloadPending', 'rollbackTail'}.intersection(journal))
+                 and set(applied) == {'nodeId', 'files', 'bridgeActive', 'bridgeUnit', 'tcp'}
+                 and set(applied['files']) == {'main', 'bridge'} and type(applied['bridgeActive']) is bool
+                 and type(runtime['pids']) is list and runtime['boot'] == boot(), bad)
+            prior, old_generation = applied['files']['main']
+            current = file_pin(*apply_profile_read(MAIN))
+            # appliedMain is the panel's independent settled/composed digest;
+            # an observed file is never authority to change the stored digest.
+            need(re.fullmatch(r'[a-f0-9]{64}', prior['data']) and type(old_generation) is list
+                 and len(old_generation) == 3 and all(type(n) is int and n >= 0 for n in old_generation)
+                 and encode(current[0]) == encode({**prior, 'data': request['appliedMain']}), bad)
+            candidate = {**backup, 'currentApply': {**applied, 'files': {**applied['files'], 'main': current}}}
+            updated = entry(encode(candidate))
+            need(len(raw(updated)) <= 2 * MAX_FILE, bad)
+            parents = {os.path.dirname(p) for p in (*operation_files(backup['after']).values(), BRIDGE, PPP_PATH, XL_BOOT)}
+            prefixes = {os.path.dirname(p): os.path.basename(p) + '.rebuild-' for p in (MAIN, BRIDGE)}
+
+            def boundary(expected, gen, stage=None):
+                require_machine(machine)
+                foreign_no_pending()
+                package_no_pending()
+                recovery_scan(VAULT, lambda name: name.startswith('.direct-'), private=True)
+                recovery_scan(owner, lambda name: name not in ('manifest.json', stage), private=True)
+                for parent in parents:
+                    if recovery_stat(parent) is not None:
+                        stages = ('.direct-', prefixes[parent]) if parent in prefixes else ('.direct-',)
+                        recovery_scan(parent, lambda name: name.startswith(stages))
+                need(read(path, 2 * MAX_FILE) == expected and remove_generation(path) == gen, bad)
+                bridge = unit(B)
+                need(encode(apply_bridge_state(bridge, applied['bridgeActive'])) == encode(applied['bridgeUnit']), bad)
+                reattest_files(candidate)
+                need(boot() == runtime['boot'] and install_lock_identity(lock_fd) == lock and vault_pins() == dirs
+                     and remove_generation(path) == gen, bad)
+                need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
+                return bridge
+
+            def sample():
+                require_network_observers()
+                need(ppp_device() is True and ppp_registered(), bad)
+                # This is the normal argv/users/listener proof, not a claim
+                # that the running Xray loaded every on-disk route byte.
+                observed = reattest_sample(request, candidate)
+                epoch = observed[0]
+                need(epoch['boot'] == runtime['boot'] and epoch['invocations'][1:] == runtime['invocations'][1:]
+                     and epoch['pids'][1:] == runtime['pids'][1:] and observed[4]['nft'] == runtime['nft'], bad)
+                return observed
+
+            bridge = boundary(record, generation)
+            first = sample()
+            need(boundary(record, generation) == bridge, bad)
+            if current == [prior, old_generation]:
+                need(sample() == first, bad)
+                # Matching bytes may be visible after a lost directory fsync.
+                sync_rollback_receipt(path, record)
+                need(boundary(record, generation) == bridge, bad)
+            else:
+                def staged_check(fd, stage):
+                    need(directory_pin(os.fstat(fd)) == dirs[1] and sample() == first, bad)
+                    need(boundary(record, generation, stage) == bridge, bad)
+
+                # The stage itself is a possible write. No refusal frame is
+                # allowed from this point, even if the CAS never renames it.
+                REATTEST_ENTERED = True
+                installed = write(path, record, updated, generation=generation, witness=True, staged_check=staged_check)
+                need(installed is not None and sample() == first, bad)
+                need(boundary(updated, installed) == bridge, bad)
+    except (Refusal, OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        if REATTEST_ENTERED or isinstance(error, BlockingIOError) or time.monotonic() >= DEADLINE:
+            raise
+        raise MainReattestRefusal() from None
+    return {'ok': True, 'backupId': token}
+
+
 def verify_apply_handoff(rows, units, xpid, *, main_only=False):
     bad = 'RUNTIME_UNPROVED'
 
@@ -7933,6 +8047,8 @@ def dispatch(request: dict[str, Any]):
     action = request['action']
     NO_INSTALL_WRITES = action == 'install'
     CLEANUP_ENTERED = False
+    if action == 'reattest-main':
+        return reattest_main(request)
     cleanup = request.get('foreignCleanup')
     if 'foreignCleanup' in request:
         need(action in FRESH_ACTIONS and type(cleanup) is dict and set(cleanup) == {'digest', 'fixXrayUnitMode', 'at'}
@@ -8142,14 +8258,19 @@ def main():
         need(0 < len(wire) <= MAX_REQUEST, 'CANDIDATE_INVALID')
         request = json.loads(wire)
         action = request.get('action') if type(request) is dict else None
-        if action in ('preflight', 'prove-applied-main', 'prepare-packages', 'reconcile-install', 'reattest-runtime') \
+        if action in ('preflight', 'prove-applied-main', 'prepare-packages', 'reconcile-install', 'reattest-runtime', 'reattest-main') \
                 or type(request) is dict and 'foreignCleanup' in request:
+            def exact(condition):
+                if not condition and action == 'reattest-main':
+                    raise MainReattestRefusal()
+                need(condition, 'CANDIDATE_INVALID')
+
             if action not in ('prepare', 'check', 'install'):
-                need(len(wire) <= 1024, 'CANDIDATE_INVALID')
+                exact(len(wire) <= 1024)
 
             def unique_fields(pairs):
                 value = dict(pairs)
-                need(len(value) == len(pairs), 'CANDIDATE_INVALID')
+                exact(len(value) == len(pairs))
                 return value
 
             request = json.loads(wire, object_pairs_hook=unique_fields)
@@ -8157,13 +8278,18 @@ def main():
                 DEADLINE = PACKAGE_PREPARE_DEADLINE
             need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
         result = dispatch(request)
-        if action in ('prepare-packages', 'reconcile-install', 'reattest-runtime') or action == 'preflight' and 'packagePreparation' in result:
+        if action in ('prepare-packages', 'reconcile-install', 'reattest-runtime', 'reattest-main') or action == 'preflight' and 'packagePreparation' in result:
             need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
     except subprocess.TimeoutExpired:
         return unknown_rollback('TIMEOUT')
     except BlockingIOError:
         return unknown_rollback('UNPROVED')
     except Refusal as error:
+        if action == 'reattest-main':
+            if REATTEST_ENTERED or type(error) is not MainReattestRefusal or time.monotonic() >= DEADLINE:
+                return 75
+            print('DIRECT_MAIN_REATTEST_REFUSED', file=sys.stderr)
+            return 70
         if (action == 'reconcile-install' or REATTEST_ENTERED or REMOVE_ENTERED or CHAP_ENTERED or NETWORK_UPGRADE_ENTERED
                 or NATIVE_PREPARING or CLEANUP_ENTERED or str(error) == 'IN_FLIGHT'):
             return unknown_rollback('DRIFT' if str(error) == 'ROLLBACK_DRIFT' else 'UNPROVED')
@@ -8214,7 +8340,7 @@ def main():
         return 70
     except Exception:
         # Trap parser failures without ever echoing file contents/child stderr.
-        if (action == 'reconcile-install' or REATTEST_ENTERED or REMOVE_ENTERED or CHAP_ENTERED or NETWORK_UPGRADE_ENTERED
+        if (action in ('reconcile-install', 'reattest-main') or REATTEST_ENTERED or REMOVE_ENTERED or CHAP_ENTERED or NETWORK_UPGRADE_ENTERED
                 or PPP_PREPARING or NATIVE_PREPARING or CLEANUP_ENTERED):
             return unknown_rollback('UNPROVED')
         print(('DIRECT_NO_WRITE_' if NO_INSTALL_WRITES else 'DIRECT_') + ('REMOVE_REFUSED' if action == 'remove' else

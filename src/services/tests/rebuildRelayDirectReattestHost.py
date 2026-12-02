@@ -76,10 +76,11 @@ class RuntimeReattest(unittest.TestCase):
                     os.readlink(p) if p.is_symlink() else p.read_bytes())
                 for p in self.root.rglob('*') if p.is_symlink() or not p.is_dir()}
 
-    def call(self, action, **kwargs):
+    def call(self, action, *, wire=None, **kwargs):
         self.h.update(REATTEST_ENTERED=False, REMOVE_ENTERED=False, CHAP_ENTERED=False, NETWORK_UPGRADE_ENTERED=False)
         old_in = sys.stdin
-        sys.stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps({**self.request, 'action': action, **kwargs}).encode()))
+        sys.stdin = SimpleNamespace(buffer=io.BytesIO(wire if wire is not None else
+                                                       json.dumps({**self.request, 'action': action, **kwargs}).encode()))
         out, err = io.StringIO(), io.StringIO()
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -1186,6 +1187,256 @@ class RuntimeReattest(unittest.TestCase):
                     self.assertEqual(self.call(action, **extras), (70, '', 'DIRECT_RUNTIME_REATTEST_REQUIRED\n'))
                 finally:
                     self.request = request
+        self.assertEqual(self.image(), before)
+
+
+    def settled_main_fixture(self):
+        self.stage_pinned_network()
+        params, port = self.apply_fixture(bridge=True)
+        h, x, b = self.h, self.watch[0], self.h['B']
+        rc, out, err = self.call('publish-apply-profiles', **params)
+        self.assertEqual((rc, err), (0, ''))
+        proof = json.loads(out)['proof']
+        self.model_apply_main_restart(port)
+        self.assertEqual(self.call('restart-apply-network', proof=proof)[0], 0)
+        self.units[b].update(LoadState='loaded', ActiveState='active', SubState='running', User='nobody',
+                             UnitFileState='enabled', MainPID='22', InvocationID='3' * 32, ModelCgroup=['22'])
+        self.starts['22'] = 202
+        self.rows.append(('tcp', '127.0.0.1', 9443, ['22']))
+        self.assertEqual(self.call('finalize-apply-profiles', proof=proof)[0], 0)
+        # Model rebuildTransport.close() removing exactly this Apply's stages.
+        for path in (h['MAIN'], h['BRIDGE']):
+            self.physical(path + '.rebuild-' + params['stageId'] + '.json').unlink()
+        self.request['nodeId'] = self.node
+        self.boot = '12345678-1234-1234-1234-123456789abb'
+        self.assertEqual(self.reattest()[0], 0)
+        self.manifest = h['read_manifest'](self.token)[2]
+
+        # Model only argv/exe inputs, not the predicate. Ordinary Apply can
+        # leave slot zero behind; all other runtime slots remain the original.
+        self.units[x].update(MainPID='31', InvocationID='4' * 32)
+        self.starts['31'] = 301
+        self.rows = [(p, a, port, ['31'] if owners == ['21'] else owners) for p, a, port, owners in self.rows]
+        proc = {}
+        for name, target in ((x, h['MAIN']), (b, h['BRIDGE'])):
+            pid = self.units[name]['MainPID']
+            argv = (h['XRAY'], 'run', '-config', target)
+            self.units[name].update(WorkingDirectory='/', ExecStart=f'{{ path={argv[0]} ; argv[]={" ".join(argv)} ; }}')
+            proc['/proc/' + pid] = ('\0'.join(argv) + '\0').encode()
+        open_observer = h['open']
+        def proc_open(path, mode):
+            if mode == 'rb' and path.endswith('/cmdline') and path[:-8] in proc:
+                return io.BytesIO(proc[path[:-8]])
+            return open_observer(path, mode)
+        h['open'] = proc_open
+        class ProcPath:
+            def __getattr__(self, key):
+                return getattr(os.path, key)
+
+            def realpath(self, path):
+                if path.endswith('/exe') and path[:-4] in proc:
+                    return h['XRAY']
+                return os.path.realpath(path)
+
+        h['os'].path = ProcPath()
+        h['xray_argv'] = self.xray_argv
+        h['sc'] = lambda *args, **kw: h['command']('/usr/bin/systemctl', '--no-pager', *args, **kw)
+        self.applied_bytes = self.physical(h['MAIN']).read_bytes()
+        h['reattest_sample'](self.request, self.manifest)  # Control: unchanged normal observer accepts the fixture.
+
+    def replace_main(self, content):
+        path = self.h['MAIN']
+        self.put(path + '.fixture-replacement', content, stat.S_IMODE(self.physical(path).stat().st_mode))
+        self.physical(path + '.fixture-replacement').replace(self.physical(path))
+
+    def reattest_main(self, expected=None):
+        return self.call('reattest-main', appliedMain=self.h['digest'](self.applied_bytes if expected is None else expected))
+
+    def assert_main_refused(self, expected=None):
+        before = self.image()
+        self.assertEqual(self.reattest_main(expected), (70, '', 'DIRECT_MAIN_REATTEST_REFUSED\n'))
+        self.assertEqual(self.image(), before)
+
+    def assert_main_accepted(self):
+        h = self.h
+        before = self.image()
+        expected = copy.deepcopy(self.manifest)
+        expected['currentApply']['files']['main'] = h['file_pin'](*h['apply_profile_read'](h['MAIN']))
+        self.assertEqual(self.reattest_main(), (0, '{"ok":true,"backupId":"' + self.token + '"}\n', ''))
+        self.assertEqual(h['read_manifest'](self.token)[2], expected)
+        after = self.image()
+        key = str(self.physical(self.manifest_path).relative_to(self.root))
+        if expected != self.manifest:
+            self.assertNotEqual(after[key][0], before[key][0])
+            del before[key], after[key]
+        self.assertEqual(before, after)
+
+    def test_main_reattest_same_bytes_different_inode_then_verified_noop(self):
+        self.settled_main_fixture()
+        self.replace_main(self.applied_bytes)
+        self.assertEqual(self.reattest(), (70, '', 'DIRECT_RUNTIME_FOREIGN_CHANGE\n'))
+        self.assert_main_accepted()
+        self.manifest = self.h['read_manifest'](self.token)[2]
+        self.assert_main_accepted()
+
+    def test_main_reattest_different_predecessor_matches_canonical_digest(self):
+        self.settled_main_fixture()
+        # A separate publication before-image. Same listener/user inventory,
+        # different route bytes. The wire digest is computed from these bytes,
+        # not from a read of the replacement after it is installed.
+        profile = json.loads(self.applied_bytes)
+        profile['routing']['rules'][-1]['ruleTag'] += '-canonical'
+        self.applied_bytes = self.h['encode'](profile) + b'\n'
+        self.replace_main(self.applied_bytes)
+        self.assert_main_accepted()
+
+    def test_main_reattest_refuses_noncanonical_bytes_and_metadata(self):
+        self.settled_main_fixture()
+        self.replace_main(self.applied_bytes + b'\n')
+        self.assert_main_refused()
+        self.replace_main(self.applied_bytes)
+        path = self.physical(self.h['MAIN'])
+        path.chmod(0o644 if stat.S_IMODE(path.stat().st_mode) == 0o600 else 0o600)
+        self.assert_main_refused()
+
+    def test_main_reattest_refuses_original_epoch_bridge_net_and_tcp_drift(self):
+        self.settled_main_fixture()
+        h, (_, xl, ike, net) = self.h, self.watch
+        self.replace_main(self.applied_bytes)
+        epoch, units, rows = self.boot, copy.deepcopy(self.units), copy.deepcopy(self.rows)
+        for name, field, value in ((xl, 'InvocationID', '5' * 32), (xl, 'MainPID', '32'),
+                                   (ike, 'InvocationID', '5' * 32), (net, 'InvocationID', '5' * 32),
+                                   (h['B'], 'InvocationID', '5' * 32)):
+            with self.subTest(name=name, field=field):
+                self.units = copy.deepcopy(units)
+                previous = self.units[name][field]
+                self.units[name][field] = value
+                if field == 'MainPID':
+                    self.units[name]['ModelCgroup'] = [value]
+                    self.starts[value] = 302
+                self.rows = [(p, a, port, [value] if field == 'MainPID' and owners == [previous] else owners)
+                             for p, a, port, owners in rows]
+                self.assert_main_refused()
+        self.units, self.rows = units, rows
+        self.boot = self.old_boot
+        self.assert_main_refused()
+        self.boot = epoch
+        self.rows.append(('tcp', '127.0.0.1', 54443, ['22']))
+        self.assert_main_refused()
+    def assert_main_neighbor_replacement_refused(self, path):
+        self.settled_main_fixture()
+        h = self.h
+        record = h['read'](path)
+        stage = path + '.fixture-next'
+        self.put(stage, h['raw'](record), record['mode'])
+        with self.physical(stage).open('rb') as fd:
+            h['os'].fchown(fd.fileno(), record.get('uid', 0), record['gid'])
+        self.physical(stage).replace(self.physical(path))
+        self.assertEqual(h['read'](path), record)
+        self.assert_main_refused()
+
+    def test_main_reattest_refuses_replaced_bridge_unit(self):
+        self.assert_main_neighbor_replacement_refused(self.h['SYSTEM'] + '/' + self.h['B'])
+
+    def test_main_reattest_refuses_replaced_bridge_profile(self):
+        self.assert_main_neighbor_replacement_refused(self.h['BRIDGE'])
+
+    def test_main_reattest_refuses_replaced_net_unit(self):
+        self.assert_main_neighbor_replacement_refused(self.h['NET'])
+
+    def test_main_reattest_refuses_legacy_and_pending_state(self):
+        self.settled_main_fixture()
+        h = self.h
+        settled = copy.deepcopy(self.manifest)
+        for keys in (('currentApply',), ('runtime', 'boot'), ('runtime', 'pids'), ('currentApply', 'bridgeUnit'),
+                     ('currentApply', 'files', 'bridge')):
+            with self.subTest(keys=keys):
+                self.manifest = copy.deepcopy(settled)
+                target = self.manifest
+                for key in keys[:-1]:
+                    target = target[key]
+                del target[keys[-1]]
+                self.save_manifest()
+                self.assert_main_refused()
+        self.manifest = copy.deepcopy(settled)
+        self.manifest['runtime']['invocations'].pop()
+        self.manifest['runtime']['pids'].pop()
+        self.save_manifest()
+        self.assert_main_refused()
+        self.manifest = settled
+        self.save_manifest()
+        for path in (h['VAULT'] + '/' + h['FOREIGN_PENDING'], h['VAULT'] + '/' + h['PACKAGE_PENDING'],
+                     h['VAULT'] + '/.direct-foreign', str(Path(self.manifest_path).with_name('remove-attempt.json')),
+                     str(Path(self.manifest_path).with_name('.direct-foreign')), h['BRIDGE'] + '.rebuild-orphan.json'):
+            with self.subTest(path=path):
+                self.put(path, b'fixture pending\n', 0o600)
+                self.assert_main_refused()
+                self.physical(path).unlink()
+
+    def test_main_reattest_rechecks_files_at_staged_cas(self):
+        self.settled_main_fixture()
+        h = self.h
+        self.replace_main(self.applied_bytes)
+        self.assertEqual(h['read_manifest'](self.token)[2], self.manifest)
+        generation = h['remove_generation'](self.manifest_path)
+        syncs = []
+        def fsync(fd):
+            os.fsync(fd)
+            if Path(os.readlink(f'/proc/self/fd/{fd}')).name.startswith('.direct-'):
+                syncs.append(fd)
+                self.replace_main(self.applied_bytes)
+        h['os'].fsync = fsync
+        self.assertEqual(self.reattest_main(), (75, '', ''))
+        self.assertEqual(len(syncs), 1)
+        self.assertEqual(h['remove_generation'](self.manifest_path), generation)
+        self.assertEqual(os.listdir(self.physical(str(Path(self.manifest_path).parent))), ['manifest.json'])
+
+    def test_main_reattest_final_stage_check_uses_original_deadline(self):
+        self.settled_main_fixture()
+        h = self.h
+        self.replace_main(self.applied_bytes)
+        before = self.image()
+        now, end = time.monotonic(), h['DEADLINE']
+        h['time'] = SimpleNamespace(monotonic=lambda: now)
+        original_stat = h['os'].stat
+        checked = []
+        def check(path, **kw):
+            nonlocal now
+            result = original_stat(path, **kw)
+            if path.startswith('.direct-') and kw.get('dir_fd') is not None:
+                now = end  # Successful final stage observation returns exactly at the original deadline.
+                checked.append(path)
+            return result
+        h['os'].stat = check
+        self.assertEqual(self.reattest_main(), (75, '', ''))
+        self.assertEqual(len(checked), 1)
+        self.assertEqual(self.image(), before)
+
+    def test_main_reattest_lost_durability_ack_is_unknown(self):
+        self.settled_main_fixture()
+        h = self.h
+        self.replace_main(self.applied_bytes)
+        parent = self.physical(str(Path(self.manifest_path).parent)).resolve()
+        def fsync(fd):
+            if Path(os.readlink(f'/proc/self/fd/{fd}')) == parent:
+                raise OSError('fixture lost directory sync acknowledgement')
+            os.fsync(fd)
+        h['os'].fsync = fsync
+        self.assertEqual(self.reattest_main(), (75, '', ''))
+        written = h['read_manifest'](self.token)[2]
+        self.assertEqual(written['currentApply']['files']['main'], h['file_pin'](*h['apply_profile_read'](h['MAIN'])))
+
+    def test_main_reattest_exact_parser_and_original_deadline(self):
+        h = self.h
+        frame = {**self.request, 'action': 'reattest-main', 'appliedMain': 'e' * 64}
+        wire = json.dumps(frame).encode()
+        refused = (70, '', 'DIRECT_MAIN_REATTEST_REFUSED\n')
+        before = self.image()
+        for raw in (wire[:-1] + b', "appliedMain":"' + b'e' * 64 + b'"}', wire + b' ' * 1024,
+                    json.dumps({**frame, 'foreignCleanup': {}}).encode(), json.dumps({**frame, 'appliedMain': True}).encode()):
+            self.assertEqual(self.call('reattest-main', wire=raw), refused)
+        h['DEADLINE'] = time.monotonic()
+        self.assertEqual(self.call('reattest-main', wire=wire), (75, '', ''))
         self.assertEqual(self.image(), before)
 
 
