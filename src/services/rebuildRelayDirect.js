@@ -708,7 +708,59 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
             : readInstalled('session-count', params, validCensus, verifyLock);
     });
 
+    const reattestMain = (input, verify) => serial(async () => {
+        const invalid = 'MAIN_REATTEST_INPUT_INVALID';
+        requireThat(!held && !execPinned && exactKeys(input, ['nodeId', 'backupId', 'network', 'appliedMain'])
+            && input.nodeId === nodeId && nodeId.length === 24 && tokenMatches(/^[a-f0-9]{24}$/, nodeId)
+            && validGeneration(input.backupId) && input.appliedMain?.length === 64 && tokenMatches(PIN, input.appliedMain), invalid);
+        const { backupId, appliedMain } = input;
+        const network = removeNetwork(input.network, invalid);
+        const uncertain = () => fail('MAIN_REATTEST_OUTCOME_UNKNOWN', true);
+        let possible = false, refused = false;
+        try {
+            requireThat(typeof verify === 'function', 'DIRECT_LOCK_REQUIRED');
+            await fence.check();
+            await connect(CONNECT_TIMEOUT_MS);
+            requireThat(typeof execPinned.dispose === 'function', 'DIRECT_UNAVAILABLE');
+            await attestMachine(CONNECT_TIMEOUT_MS);
+            const command = directCommand('-k 4s 125s');
+            const stdin = JSON.stringify({ action: 'reattest-main', machineId, backupId, nodeId, network, appliedMain });
+            let result, veto;
+            try {
+                possible = true;
+                result = await execPinned(command, { stdin, timeout: TIMEOUT, maxOutputBytes: 256 }, async () => {
+                    try { await lock(verify); }
+                    catch (error) { veto = error; throw error; }
+                });
+            } catch (error) {
+                // A dropped channel, even on first write, is not a no-send witness.
+                if (!SSH && Transport.execStdinWasNotAttempted(error)) {
+                    possible = false;
+                    throw veto ?? fail('SSH_CONNECT_FAILED');
+                }
+                throw uncertain();
+            }
+            await lock(verify); // Recheck the same authority after the original reply.
+            refused = result?.code === 70 && result.stdout === '' && result.stderr === 'DIRECT_MAIN_REATTEST_REFUSED\n';
+            if (!refused && !runtimeAck(result, backupId)) throw uncertain();
+        } catch (error) {
+            if (!possible) throw error;
+            throw uncertain();
+        } finally {
+            closed = true;
+            if (execPinned && !poisoned) {
+                try {
+                    if (execPinned.dispose) await execPinned.dispose();
+                    else disconnect();
+                } catch { if (possible) throw uncertain(); }
+            }
+        }
+        if (refused) throw fail('DIRECT_MAIN_REATTEST_REFUSED');
+        return true;
+    });
+
     return Object.freeze({
+        reattestMain,
         preflight: cleanup => serial(async () => {
             packagePreparation = undefined;
             const proof = await preflight(cleanup);

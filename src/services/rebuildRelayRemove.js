@@ -491,4 +491,4 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
     };
 }
 
-module.exports = { createRebuildRelayRemove };
+module.exports = { createRebuildRelayRemove, installedNetwork };

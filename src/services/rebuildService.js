@@ -585,6 +585,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     const installDeps={Link,Node,State,L2tpUser,locks:guardedLocks,env,relayGrantStore,createRelayDirect,
         getCleanupConsent: grantDb && (()=>cleanupConsentFor(grantDb.db))};
     const installRelay=createRebuildRelayBackend(installDeps);
+    const reattestRelayMain=id=>{
+        gate();
+        return require('./rebuildRelayMainReattest').reattestRelayMain({...installDeps,assertNoRelayAccountIntent},id);
+    };
     const recoverRelayInstall=async (id,{actor}={})=>{
         if(!relayInstallEnabled(env))throw fail('REBUILD_L2TP_INSTALL_DISABLED');
         // Only this explicit entry loads the recovery backend. It owns live
@@ -606,7 +610,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         async invalidate(){await cache.invalidateAllSubscriptions();await require('./cascadeService')._invalidateTopologyCache();},
     });
     const serial=typeof serialMainAuthority==='function'&&makeSerial(serialMainAuthority);
-    return {execute,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,...relayRemoval,...relayRetire,
+    return {execute,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,reattestRelayMain,...relayRemoval,...relayRetire,
         ...(serial&&{applySerialMain:linkId=>serial(linkId)}),
         createRelayAccount: input=>relayAccounts().create(input),
         disableRelayAccount: input=>relayAccounts().disable(input),

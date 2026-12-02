@@ -19,12 +19,17 @@ const reconcilePath = /^\/rebuild\/relays\/l2tp\/accounts\/reconcile$/;
 // No Express parameter capture: validate the raw segment, without URL decoding.
 const pskPath = /^\/rebuild\/relays\/[^/]+\/l2tp\/psk\/reveal$/;
 const installRecoveryPath = /^\/rebuild\/relays\/[^/]+\/l2tp\/install\/recover$/;
+const mainReattestPath = /^\/rebuild\/relays\/[^/]+\/l2tp\/reattest-main$/;
 const effectPath = /^\/rebuild\/relays\/(?:[^/]+\/l2tp\/(?:install|remove(?:\/cancel)?)|l2tp\/accounts\/(?:create|disable|delete))\/?$/i;
 const loginPattern = /^[A-Za-z0-9._@-]{1,64}(?![\s\S])/;
 const idPattern = /^[a-f0-9]{24}(?![\s\S])/;
 const jsonString = String.raw`"(?:[^"\\]|\\.)*"`;
 const accountJson = new RegExp(String.raw`^\s*\{\s*${jsonString}\s*:\s*${jsonString}\s*\}\s*$`);
 const emptyJson = /^\s*\{\s*\}\s*$/;
+const csrfField = String.raw`"_csrf"\s*:\s*"[A-Za-z0-9_-]{43}"`;
+const confirmField = String.raw`"confirm"\s*:\s*true`;
+const mainReattestJson = new RegExp(String.raw`^\s*\{\s*(?:${confirmField}(?:\s*,\s*${csrfField})?|${csrfField}\s*,\s*${confirmField})\s*\}\s*$`);
+const csrfToken = /^[A-Za-z0-9_-]{43}(?![\s\S])/;
 const reconcileInvalid = 'REBUILD_L2TP_RECONCILE_INVALID_REQUEST';
 const reconcileUnavailable = res => revealError(res, 503, 'REBUILD_L2TP_RECONCILE_UNAVAILABLE');
 const reconcileBlocked = 'REBUILD_L2TP_ACCOUNTS_MANUAL_BLOCK';
@@ -61,7 +66,7 @@ const parseScopedJson = express.json({
         const path = req.path.slice('/panel'.length);
         const valid = admissionPath.test(path) ? validAdmissionJson(path, bytes)
             : retirePath.test(path) ? validRetireJson(path, bytes)
-                : (accountPath.test(path) ? accountJson : emptyJson).test(bytes.toString('utf8'));
+                : (accountPath.test(path) ? accountJson : mainReattestPath.test(path) ? mainReattestJson : emptyJson).test(bytes.toString('utf8'));
         if (!valid) throw new Error('Invalid rebuild L2TP request');
     },
 });
@@ -75,14 +80,15 @@ function rebuildL2tpIngress(req, res, next) {
     const admission = admissionPath.test(path);
     const retire = retirePath.test(path);
     const installRecovery = installRecoveryPath.test(path);
-    if (!admission && !retire && !reconcile && !installRecovery && !accountPath.test(path) && !pskPath.test(path)) return next();
+    const mainReattest = mainReattestPath.test(path);
+    if (!admission && !retire && !reconcile && !installRecovery && !mainReattest && !accountPath.test(path) && !pskPath.test(path)) return next();
     res.set('Cache-Control', 'no-store');
     if (req.method !== 'POST') return next();
     const reject = () => admission ? rejectAdmission(res)
-        : retire ? rejectRetire(res) : installRecovery ? invalidRecovery(res)
+        : retire ? rejectRetire(res) : installRecovery || mainReattest ? invalidRecovery(res)
             : reconcile ? revealError(res, 400, reconcileInvalid) : invalidRequest(res);
     if (req.url.includes('?') || !req.is('application/json') || req.get('content-length') === '0') return reject();
-    if ((admission || retire || installRecovery) && !req.get('content-length') && !req.get('transfer-encoding')) return reject();
+    if ((admission || retire || installRecovery || mainReattest) && !req.get('content-length') && !req.get('transfer-encoding')) return reject();
     return parseScopedJson(req, res, err => err ? reject() : next());
 }
 
@@ -154,7 +160,7 @@ function revealInput(isAccount) {
 }
 
 function mountNoStore(router) {
-    router.all([accountPath, pskPath, reconcilePath, admissionPath, effectPath, retirePath, installRecoveryPath], noStore);
+    router.all([accountPath, pskPath, reconcilePath, admissionPath, effectPath, retirePath, installRecoveryPath, mainReattestPath], noStore);
     router.get(pagePath, (req, res, next) => req.method === 'GET' ? noStore(req, res, next) : next());
 }
 
@@ -325,6 +331,58 @@ function mountInstallRecovery(router, limiter) {
     router.all(installRecoveryPath, (_req, res) => revealError(res.set('Allow', 'POST'), 405, 'METHOD_NOT_ALLOWED'));
 }
 
+const mainUnknown = 'REBUILD_L2TP_MAIN_REATTEST_OUTCOME_UNKNOWN';
+const mainUnavailable = 'REBUILD_L2TP_MAIN_REATTEST_UNAVAILABLE';
+const mainRefusal = 'REBUILD_L2TP_MAIN_REATTEST_REFUSED';
+const mainNoWrite = 'REBUILD_L2TP_DIRECT_MAIN_REATTEST_REFUSED';
+const mainBlocked = new Map([
+    ['REBUILD_BUSY', 'Завершите заблокировавшую операцию по её штатной процедуре. Совпадение байтов MAIN не разрешает снять блокировку.'],
+    ['REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', 'Нет точной опубликованной записи Apply для исходящих связей реле. Сверьте опубликованную топологию; не запускайте Apply автоматически.'],
+    [mainNoWrite, 'Реле отказало без записи. Проверьте точные восстановленные байты MAIN и завершение cutover. Не подставляйте хэш вручную.'],
+]);
+function mainError(res, status, code, message) {
+    return res.status(status).json({ error: { code, retryAllowed: false }, message });
+}
+
+function mountMainReattest(router, limiter) {
+    const unavailable = res => mainError(res, 503, mainUnavailable, 'Не удалось проверить предусловия. Не повторяйте запрос автоматически.');
+    const unconfirmed = res => mainError(res, 503, mainUnknown,
+        'Результат не подтверждён. Не повторяйте запрос, не запускайте Apply и не снимайте блокировку. Сохраните журнал операции и проверьте состояние вручную.');
+    router.post(mainReattestPath, requireAuth, requireSessionId, (req, res, next) => {
+        const id = req.path.split('/')[3], body = req.body;
+        if (!validNodeId(id) || req.url.includes('?') || !req.is('application/json')
+            || !body || Object.getPrototypeOf(body) !== Object.prototype || body.confirm !== true
+            || Object.keys(body).some(key => key !== 'confirm' && key !== '_csrf')
+            || (Object.hasOwn(body, '_csrf') && (typeof body._csrf !== 'string' || !csrfToken.test(body._csrf)))) {
+            return invalidRecovery(res);
+        }
+        const token = req.get('x-csrf-token') || body._csrf;
+        if (typeof token !== 'string' || !csrfToken.test(token)) {
+            return res.status(403).json({ error: 'CSRF validation failed', code: 'CSRF_TOKEN_INVALID' });
+        }
+        return requirePanelCsrf(req, res, next);
+    }, limiter, requireCompletedOnboarding(unavailable), async (req, res) => {
+        try {
+            const service = require('../../services/rebuildService').createRebuildService();
+            if ((await service.reattestRelayMain(req.path.split('/')[3]))?.status !== 'reattested') return unconfirmed(res);
+        } catch (error) {
+            const code = error?.code;
+            if (code === mainUnknown || code === 'REBUILD_LOCK_RELEASE_UNCONFIRMED') return unconfirmed(res);
+            if (mainBlocked.has(code)) return mainError(res, 409, code, mainBlocked.get(code));
+            if (!['REBUILD_DISABLED', 'REBUILD_LOCK_LOST', 'REBUILD_L2TP_ACCOUNTS_BLOCKED', 'REBUILD_L2TP_INSTALL_DISABLED',
+                'REBUILD_L2TP_BINDING_MISMATCH', 'REBUILD_L2TP_IDENTITY_CHANGED', 'REBUILD_L2TP_REMOVE_NOT_OWNED',
+                'REBUILD_L2TP_MAIN_REATTEST_NOT_OWNED', 'REBUILD_L2TP_KCP_LISTENER_UNSUPPORTED', 'REBUILD_L2TP_SSH_PIN_INVALID',
+                'REBUILD_L2TP_SSH_ENDPOINT_INVALID', 'REBUILD_L2TP_SSH_CONNECT_FAILED', 'REBUILD_L2TP_DIRECT_OUTCOME_UNKNOWN',
+                'REBUILD_L2TP_MAIN_REATTEST_INPUT_INVALID'].includes(code) && !grantEffectStatus(code)) return unavailable(res);
+            return mainError(res, 409, mainRefusal,
+                'Подтверждение MAIN не выполнено. Проверьте владельца L2TP, привязку реле и отсутствие незавершённых операций. Apply не запущен.');
+        }
+        return res.json({ executionMode: 'rebuild', status: 'reattested',
+            message: 'Метаданные MAIN подтверждены. Apply не запускался; проверьте состояние реле отдельно.' });
+    });
+    router.all(mainReattestPath, (_req, res) => revealError(res.set('Allow', 'POST'), 405, 'METHOD_NOT_ALLOWED'));
+}
+
 function createRoutes(service, admission) {
     // No service construction or query at startup or on a refused request.
     const getOverview = () => service ??= require('../../services/rebuildL2tpOverview').createRebuildL2tpOverview();
@@ -335,6 +393,7 @@ function createRoutes(service, admission) {
         mountReconcile: (router, limiter) => mountReconcile(router, getOverview, reconcile, limiter),
         mountReveals: router => mountReveals(router, getOverview),
         mountInstallRecovery,
+        mountMainReattest,
         mountAdmission: (router, limiter) => mountAdmission(router, admission,
             { requireSessionId, checkCsrf, requireCompletedOnboarding }, limiter),
         mountRetire: (router, limiter) => mountRetire(router,

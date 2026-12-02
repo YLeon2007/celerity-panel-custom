@@ -20,10 +20,11 @@ const fail = code => Object.assign(new Error(code), { code });
 const eligible = (node, id, listMode) => String(node?._id) === id && node.type === 'xray'
     && node.active === true && node.cascadeRole === 'relay' && !node.useCustomConfig && (listMode || !!isIP(node.ip));
 
-async function readTopology(Node, Link, node, panelDomain) {
+async function readTopology(Node, Link, node, panelDomain, { requireSettled = false } = {}) {
     const id = String(node._id);
     const links = await read(Link.find({ $or: [{ active: true }, { rebuildDelete: true }] })
-        .select('portalNode bridgeNode active rebuildDelete lifecycle status geoRouting priority mode tunnelProtocol tunnelTransport tunnelPort tunnelUuid rebuildApplied rebuildApplyEpoch rebuildExit rebuildAppliedExit +rebuildAppliedMainSha256 +rebuildKcpApplied'));
+        .select('portalNode bridgeNode active rebuildDelete lifecycle status geoRouting priority mode tunnelProtocol tunnelTransport tunnelPort tunnelUuid rebuildApplied rebuildApplyEpoch rebuildExit rebuildAppliedExit +rebuildAppliedMainSha256 +rebuildKcpApplied'
+            + (requireSettled ? ' +rebuildDesiredEdited' : '')));
     // Offline also describes an applied link whose tunnel is unconfirmed.
     const applied = link => link.active === true && !link.rebuildDelete && !link.lifecycle && ['deployed', 'online', 'offline'].includes(link.status);
     const notApplied = () => fail('REBUILD_L2TP_TOPOLOGY_NOT_APPLIED');
@@ -31,7 +32,7 @@ async function readTopology(Node, Link, node, panelDomain) {
     const ids = new Set(componentFor(links, [id]));
     const scoped = links.filter(link => ids.has(String(link.portalNode)) && ids.has(String(link.bridgeNode)));
     // This is a graph inventory, not evidence that the data plane works.
-    if (scoped.some(link => !applied(link))) {
+    if (scoped.some(link => !applied(link) || (requireSettled && link.rebuildDesiredEdited !== undefined && link.rebuildDesiredEdited !== false))) {
         throw fail('REBUILD_L2TP_TOPOLOGY_NOT_APPLIED');
     }
     const peers = ids.size > 1 ? await read(Node.find({ _id: { $in: [...ids].filter(n => n !== id) } })
@@ -71,6 +72,7 @@ async function readTopology(Node, Link, node, panelDomain) {
         return { id, target, expected, epoch: link.rebuildApplyEpoch, sha: link.rebuildAppliedMainSha256 };
     });
     if (!ready.length || ready.some(edge => edge.sha !== ready[0].sha)) throw fail('REBUILD_L2TP_TOPOLOGY_NOT_APPLIED');
+    if (requireSettled) ready.sort((a, b) => a.id.localeCompare(b.id));
     const transit = [...relay.outgoing.filter(edge => edge.mode === 'reverse'),
         ...relay.incoming.filter(edge => edge.mode === 'forward' && edge.protocol === 'vless')]
         .map(({ id: linkId, mode, link }) => ({ linkId, mode, port: link.tunnelPort, uuid: link.tunnelUuid }));
@@ -219,4 +221,4 @@ function createRebuildRelayBackend({ Node, Link, State, L2tpUser, locks, env, re
     };
 }
 
-module.exports = { createRebuildRelayBackend };
+module.exports = { createRebuildRelayBackend, readTopology };

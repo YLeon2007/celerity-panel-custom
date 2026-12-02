@@ -65,6 +65,27 @@ function discardPendingClient(client) {
     try { client?._sock?.destroy(); } catch { /* Preserve the admission failure. */ }
 }
 
+// Only the explicit DIRECT MAIN action requires an acknowledged disposal.
+// Wait on the original socket, not just Client.end()'s synchronous return.
+function closePinnedSocket(client, socket) {
+    return new Promise((resolve, reject) => {
+        const finish = clean => {
+            clearTimeout(timer);
+            socket.off('close', onClose).off('error', onError);
+            client.off('error', onError);
+            if (clean) resolve();
+            else reject(new Error('SSH pinned disposal unconfirmed'));
+        };
+        let failed = false;
+        const onError = () => { failed = true; };
+        const onClose = hadError => finish(hadError === false && !failed);
+        const timer = setTimeout(() => finish(false), 5000);
+        socket.once('close', onClose).on('error', onError);
+        client.on('error', onError);
+        try { client.end(); } catch { finish(false); }
+    });
+}
+
 class NodeSSH {
     #hostKeyOptions;
     #verifiedDirectClient = null;
@@ -190,6 +211,22 @@ class NodeSSH {
             const exec = (command, options, verify) => this.#exec(command, options, verify, assertConnection);
             if (hold) {
                 Object.defineProperty(exec, 'verifyConnection', { value() { assertConnection(); return true; } });
+                Object.defineProperty(exec, 'dispose', { value: async () => {
+                    try {
+                        assertConnection();
+                        if (!socket || this.#pendingStdin.size || this.#pendingHeld) throw new Error('SSH pinned client is not quiescent');
+                        this.#oneShotExec = null; // Revoke before asking the peer to close.
+                        await closePinnedSocket(client, socket);
+                        if (client._sock !== socket || this.directClient !== client) throw new Error('SSH pinned client changed during disposal');
+                    } catch (error) {
+                        try { socket?.destroy(); } catch { /* Preserve failure to prove disposal. */ }
+                        throw error;
+                    } finally {
+                        revoke();
+                        if (this.directClient === client) this.directClient = null;
+                        if (this.#verifiedDirectClient === client) this.#verifiedDirectClient = null;
+                    }
+                } });
                 let heldUsed = false;
                 Object.defineProperty(exec, 'openHeld', {
                     value: async (command, options) => {
