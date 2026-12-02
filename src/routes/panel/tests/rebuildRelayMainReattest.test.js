@@ -122,9 +122,15 @@ function fixture(t) {
                 return input.nodes.flatMap(({ _id }) => ['main', 'bridge'].map(profile =>
                     ({ nodeId: _id, profile, config: f.previewProfiles(_id, profile) })));
             },
-            connect: async node => observations(node), connectBoundRelay: node => observations(node),
+            connect: async node => observations(node), connectBoundRelay: (node, ...args) => {
+                const model = observations(node);
+                if (!f.realPreviewCheck) return model;
+                const transport = require('../../../services/rebuildTransport').createBoundRelayTransport(node, ...args);
+                return { ...transport, read: model.read, requireSupportedCore: model.requireSupportedCore };
+            },
         });
         return { ...actual, async reattestRelayMain(...args) {
+            if (f.serviceError) throw f.serviceError;
             try { return await actual.reattestRelayMain(...args); }
             catch (error) { if (f.previewProfiles) f.observedError = error; throw error; }
         } };
@@ -201,6 +207,11 @@ function fixture(t) {
         channel.end = done => {
             done();
             const frame = JSON.parse(Buffer.concat(chunks));
+            if (f.realPreviewCheck && frame.action === 'check-apply-network') {
+                (f.checkFrames ??= []).push(frame);
+                if (f.checkResult instanceof Error) return channel.emit('error', f.checkResult);
+                return finish(...f.checkResult);
+            }
             f.frames.push(frame);
             assert.ok(f.lock && !f.lock.allowStaleUnlock);
             f.afterStdin?.();
@@ -537,4 +548,79 @@ test('an exact ACK followed by unconfirmed lock release is not a success or a re
     assert.deepEqual([f.socketCloses, f.deletes, f.frames.length], [1, 1, 1]);
     assert.equal(code(await f.send()), 'REBUILD_BUSY');
     assert.equal(f.opens, 1);
+});
+
+test('the exact target refusal names the stage even with matching MAIN bytes', async t => {
+    const f = fixture(t);
+    f.result = [70, '', noWrite];
+    const response = await f.send();
+    assert.equal(response.status, 409);
+    assert.deepEqual(response.json.error, {
+        code: 'REBUILD_L2TP_DIRECT_MAIN_REATTEST_REFUSED', retryAllowed: false, checkId: 'target-direct-reattest',
+    });
+    assert.match(response.json.message, /Реле.*без записи/);
+    assert.ok(!response.json.message.includes(noWrite.trim()));
+    assert.equal(f.frames.length, 1);
+    clean(f);
+});
+
+for (const failure of ['channel disposal', 'lock release', 'authority changed']) test(`exact target refusal with ${failure} unconfirmed stays unknown`, async t => {
+    const f = fixture(t);
+    f.result = [70, '', noWrite];
+    if (failure === 'channel disposal') f.closeFailure = true;
+    if (failure === 'lock release') f.failDelete = true;
+    if (failure === 'authority changed') f.afterStdin = () => { f.link.rebuildApplyEpoch = '2'.repeat(32); };
+    const response = await f.send();
+    assert.equal(response.status, 503);
+    assert.deepEqual(response.json.error, { code: unknown, retryAllowed: false });
+    assert.equal(f.lock.allowStaleUnlock, false);
+    assert.equal(f.deletes, failure === 'lock release' ? 1 : 0);
+    assert.equal(code(await f.send()), 'REBUILD_BUSY');
+    assert.equal(f.frames.length, 1);
+});
+
+test('an untyped local error cannot supply the target check ID', async t => {
+    const f = fixture(t);
+    f.serviceError = Object.assign(Error('private fixture message'), {
+        code: 'REBUILD_L2TP_DIRECT_MAIN_REATTEST_REFUSED', checkId: 'target-direct-reattest',
+    });
+    const response = await f.send();
+    assert.equal(response.status, 503);
+    assert.ok(!response.body.includes('private fixture message'));
+    assert.equal(response.json.error.checkId, undefined);
+    assert.equal(f.connects, 0);
+});
+
+for (const [name, reply, definitive] of [
+    ['generic runtime refusal', [70, '', 'DIRECT_RUNTIME_UNPROVED\n'], true],
+    ['foreign runtime refusal', [70, '', 'DIRECT_RUNTIME_FOREIGN_CHANGE\n'], true],
+    ['network observation required', [70, '', 'DIRECT_NETWORK_OBSERVATION_REQUIRED\n'], true],
+    ['runtime epoch refusal', [70, '', 'DIRECT_RUNTIME_REATTEST_REQUIRED\n'], true],
+    ['host identity refusal', [70, '', 'DIRECT_IDENTITY\n'], true],
+    ['other action refusal', [70, '', noWrite], false],
+    ['tainted refusal', [70, '', 'DIRECT_RUNTIME_UNPROVED\nprivate fixture message'], false],
+    ['extra stdout', [70, 'private fixture message', 'DIRECT_RUNTIME_UNPROVED\n'], false],
+    ['exit 75', [75, '', 'DIRECT_RUNTIME_UNPROVED\n'], false],
+    ['no reply', Error('private fixture message'), false],
+]) test(`internal DIRECT Preview: ${name}`, async t => {
+    const f = fixture(t);
+    f.link.rebuildDesiredEdited = true;
+    f.realPreviewCheck = true;
+    f.checkResult = reply;
+    f.previewProfiles = (id, profile) => ({
+        inbounds: id === nodeId && profile === 'main' ? [{
+            tag: `relay-l2tp-${id}`, port: network.tproxyPort, protocol: 'dokodemo-door',
+            settings: { followRedirect: true }, streamSettings: { sockopt: { tproxy: 'tproxy' } },
+        }] : [], outbounds: [], routing: { rules: [] },
+    });
+    const response = await f.send();
+    assert.deepEqual(f.checkFrames, [{ action: 'check-apply-network', machineId, backupId, network }], f.observedError?.stack);
+    assert.deepEqual(f.frames, []);
+    assert.equal(f.opens, 1);
+    assert.equal(response.status, definitive ? 409 : 503);
+    assert.deepEqual(response.json.error, definitive ? {
+        code: 'REBUILD_L2TP_DIRECT_MAIN_REATTEST_CHECK_REFUSED', retryAllowed: false, checkId: 'neighbor-direct-check',
+    } : { code: 'REBUILD_L2TP_MAIN_REATTEST_UNAVAILABLE', retryAllowed: false });
+    assert.ok(!response.body.includes('private fixture message'));
+    clean(f);
 });

@@ -6,6 +6,7 @@ const { requireAuth, render } = require('./helpers');
 const { requirePanelCsrf } = require('./csrf');
 const { isRebuildEnabled } = require('../../services/rebuildMode');
 const { installCheckIds } = require('../../services/rebuildRelayInstallDiagnostics');
+const { mainReattestCheckId } = require('../../services/rebuildRelayMainReattestDiagnostics');
 const { isInspectionReason } = require('../../services/rebuildRelayInspection');
 const { runtimeForeignChange, networkObservationRequired, networkNotReadyDetails } = require('../../services/rebuildRelayRuntimeRefusal');
 const { mountAdmission, admissionPath, validAdmissionJson, reject: rejectAdmission,
@@ -334,14 +335,18 @@ function mountInstallRecovery(router, limiter) {
 const mainUnknown = 'REBUILD_L2TP_MAIN_REATTEST_OUTCOME_UNKNOWN';
 const mainUnavailable = 'REBUILD_L2TP_MAIN_REATTEST_UNAVAILABLE';
 const mainRefusal = 'REBUILD_L2TP_MAIN_REATTEST_REFUSED';
-const mainNoWrite = 'REBUILD_L2TP_DIRECT_MAIN_REATTEST_REFUSED';
+const mainDirectChecks = new Map([
+    ['target-direct-reattest', ['REBUILD_L2TP_DIRECT_MAIN_REATTEST_REFUSED',
+        'Реле отказало в подтверждении MAIN без записи метаданных. Точная причина не подтверждена. Проверьте состояние реле и завершение cutover; не запускайте Apply автоматически.']],
+    ['neighbor-direct-check', ['REBUILD_L2TP_DIRECT_MAIN_REATTEST_CHECK_REFUSED',
+        'Внутренняя проверка DIRECT на реле в этой топологии завершилась отказом. Подтверждение MAIN не запускалось, записи не было. Проверьте состояние реле; не запускайте Apply автоматически.']],
+]);
 const mainBlocked = new Map([
     ['REBUILD_BUSY', 'Завершите заблокировавшую операцию по её штатной процедуре. Совпадение байтов MAIN не разрешает снять блокировку.'],
     ['REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', 'Не подтверждено, что черновик соответствует опубликованной топологии или что исходящие связи однозначно указывают на опубликованный MAIN реле. Сверьте Preview и публикацию; не запускайте Apply автоматически.'],
-    [mainNoWrite, 'Реле отказало без записи. Проверьте точные восстановленные байты MAIN и завершение cutover. Не подставляйте хэш вручную.'],
 ]);
-function mainError(res, status, code, message) {
-    return res.status(status).json({ error: { code, retryAllowed: false }, message });
+function mainError(res, status, code, message, checkId) {
+    return res.status(status).json({ error: { code, retryAllowed: false, ...(checkId && { checkId }) }, message });
 }
 
 function mountMainReattest(router, limiter) {
@@ -368,6 +373,8 @@ function mountMainReattest(router, limiter) {
         } catch (error) {
             const code = error?.code;
             if (code === mainUnknown || code === 'REBUILD_LOCK_RELEASE_UNCONFIRMED') return unconfirmed(res);
+            const checkId = mainReattestCheckId(error), diagnostic = mainDirectChecks.get(checkId);
+            if (diagnostic) return mainError(res, 409, ...diagnostic, checkId);
             if (mainBlocked.has(code)) return mainError(res, 409, code, mainBlocked.get(code));
             if (!['REBUILD_DISABLED', 'REBUILD_LOCK_LOST', 'REBUILD_L2TP_ACCOUNTS_BLOCKED', 'REBUILD_L2TP_INSTALL_DISABLED',
                 'REBUILD_L2TP_BINDING_MISMATCH', 'REBUILD_L2TP_IDENTITY_CHANGED', 'REBUILD_L2TP_REMOVE_NOT_OWNED',

@@ -17,6 +17,7 @@ const { buildL2tpArtifacts } = require('../modules/relay-l2tp/services/l2tpConfi
 const { reconcileChapSecrets } = require('../modules/relay-l2tp/services/l2tpUserSyncService');
 const { reasonFromInspectionFrame } = require('./rebuildRelayInspection');
 const { networkObservationRequired } = require('./rebuildRelayRuntimeRefusal');
+const { targetDirectRefusal } = require('./rebuildRelayMainReattestDiagnostics');
 
 const { progressWire } = require('./rebuildInstallProgressWire');
 const TIMEOUT = 145000;
@@ -755,7 +756,7 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
                 } catch { if (possible) throw uncertain(); }
             }
         }
-        if (refused) throw fail('DIRECT_MAIN_REATTEST_REFUSED');
+        if (refused) throw targetDirectRefusal(fail('DIRECT_MAIN_REATTEST_REFUSED'));
         return true;
     });
 

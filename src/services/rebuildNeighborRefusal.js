@@ -1,6 +1,7 @@
 'use strict';
 
 const { networkObservationRequired } = require('./rebuildRelayRuntimeRefusal');
+const { preserveDirectCheckRefusal } = require('./rebuildRelayMainReattestDiagnostics');
 const code = 'REBUILD_RETIRE_NEIGHBOR_REFUSED';
 const refusals = new WeakMap();
 const reasons = new Set(['RUNTIME_FOREIGN_CHANGE', networkObservationRequired]);
@@ -16,7 +17,7 @@ function checkNeighborRefusal(error, inventoryName) {
     const reason = reasons.has(error.reason) ? error.reason : 'APPLY_NETWORK_REFUSED';
     const refusal = Object.assign(new Error(code), { code });
     refusals.set(refusal, Object.freeze({ code, neighborName, reason }));
-    return refusal;
+    return preserveDirectCheckRefusal(error, refusal);
 }
 
 const neighborRefusalForError = error => refusals.get(error);

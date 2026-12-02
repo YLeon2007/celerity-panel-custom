@@ -8,6 +8,7 @@ const {READ_CHAIN,VERIFY_CHAIN}=require('./rebuildTunnelTls');
 const {identityChanged,isIdentityChanged,isGrantAuthorityError}=require('./rebuildRelayEffectAuthority');
 const {CONNECT_TIMEOUT_MS,MAX_MAIN_PROOF_BYTES}=require('./rebuildSshLimits');
 const {heldOptions}=require('./sshHeldExec');
+const {noteDirectCheckRefusal}=require('./rebuildRelayMainReattestDiagnostics');
 const fail=code=>Object.assign(new Error(code),{code});
 const profileBytes=config=>JSON.stringify(config);
 const profileSha256=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -248,6 +249,9 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             if(runtime&&(error?.remoteOutcomeUncertain||isIdentityChanged(error)))runtimeUnsafe=true;
             // Only the existing decoder can confirm a refusal. A guard error or an
             // unframed exit 70 cannot vouch for it, nor for any earlier Apply step.
+            if(phase==='check'&&observePinned&&readOnly===true&&reattestRuntime===false&&failureClass==='unrecognized_exit_70'
+                && (['REBUILD_L2TP_APPLY_NETWORK_REFUSED','REBUILD_L2TP_DIRECT_RUNTIME_REATTEST_REQUIRED'].includes(error?.code)
+                    ||isIdentityChanged(error)))noteDirectCheckRefusal(error);
             if(failureClass==='unrecognized_exit_70' && (['REBUILD_L2TP_APPLY_NETWORK_REFUSED',
                 'REBUILD_L2TP_APPLY_BRIDGE_PLACEHOLDER_UNPROVED'].includes(error?.code)||isIdentityChanged(error)))failureClass='direct_refusal';
             try { require('../utils/logger').warn(JSON.stringify({event:'rebuild.apply_network.failure',phase,failureClass})); }

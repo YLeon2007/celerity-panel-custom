@@ -7,6 +7,7 @@ const { read } = require('./rebuildRelayBackendStore');
 const { readTopology } = require('./rebuildRelayBackend');
 const { installedNetwork } = require('./rebuildRelayRemove');
 const { readRelayAuthority, captureRelayEffect, identityChanged } = require('./rebuildRelayEffectAuthority');
+const { mainReattestCheckId } = require('./rebuildRelayMainReattestDiagnostics');
 
 const fail = code => Object.assign(new Error(code), { code });
 const unknown = () => Object.assign(fail('REBUILD_L2TP_MAIN_REATTEST_OUTCOME_UNKNOWN'), { retryAllowed: false });
@@ -21,7 +22,7 @@ async function reattestRelayMain({ Link, Node, State, locks, env, relayGrantStor
     assertNoRelayAccountIntent, previewSettled }, id) {
     if (typeof id !== 'string' || !/^[a-f0-9]{24}(?![\s\S])/.test(id)) throw fail('REBUILD_INVALID_REQUEST');
     // A pending cutover owns this same singleton. Never adopt, unlock or join it.
-    return locks.run(async (verify, retain) => {
+    const result = await locks.run(async (verify, retain) => {
         if (typeof retain !== 'function') throw fail('REBUILD_LOCK_LOST');
         const verifyLock = async () => {
             if (await verify() === false) throw fail('REBUILD_LOCK_LOST');
@@ -39,7 +40,14 @@ async function reattestRelayMain({ Link, Node, State, locks, env, relayGrantStor
         const node = await getNode();
         const topology = await topologyFor(node);
         const { appliedMain, component, edited, linkVersion } = topology;
-        return withNodes(edited.length ? component : [id], attest);
+        try {
+            return await withNodes(edited.length ? component : [id], attest);
+        } catch (error) {
+            // Project a definitive refusal only after acknowledged lock release.
+            // The lock intentionally preserves thrown callback errors on release failure.
+            if (mainReattestCheckId(error)) return error;
+            throw error;
+        }
 
         async function attest() {
             const authority = await readRelayAuthority(env, relayGrantStore);
@@ -87,6 +95,8 @@ async function reattestRelayMain({ Link, Node, State, locks, env, relayGrantStor
             }
         }
     }, { allowStaleUnlock: false });
+    if (mainReattestCheckId(result)) throw result;
+    return result;
 }
 
 module.exports = { reattestRelayMain };
