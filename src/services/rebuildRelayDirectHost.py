@@ -1098,8 +1098,8 @@ def cleanup_nft_base():
 
 
 def cleanup_nft(data, *, classic, machine=None):
-    # Demand byte equality with the known renderer; a table name/comment alone
-    # is insufficient. Do not run even nft --check during a read-only action.
+
+
     try:
         if classic:
             cidr, port, mark = re.search(rb'ip saddr ([0-9./]+) meta l4proto tcp tproxy ip to :([0-9]+) meta mark set ([0-9]+) accept', data).groups()
@@ -1150,7 +1150,7 @@ def cleanup_edits(found, contents, fwmark, *, machine=None, cleanup_at=None, sta
     try:
         cleanup_runtime(fwmark, has_unit='NETWORK_UNIT_ORPHANED' in found)
     except FreshInstallConflict:
-        # A late positive runtime conflict takes precedence over file diagnostics.
+
         raise
     except Refusal as error:
         if str(error) != OBSERVATION_REQUIRED:
@@ -1168,7 +1168,7 @@ def cleanup_edits(found, contents, fwmark, *, machine=None, cleanup_at=None, sta
             if mode not in (0o700, 0o755) or stat.S_IMODE(member[0][2]) != 0o644:
                 continue
             if key == 'NFT_DIR_PRESENT':
-                # A known body is not proof that a persistent include may be removed.
+
                 qualified = item[4] is not False and cleanup_nft(data, classic=False, machine=machine)
                 leaf = 'NFT_MEMBER'
             else:
@@ -1184,7 +1184,7 @@ def cleanup_edits(found, contents, fwmark, *, machine=None, cleanup_at=None, sta
             continue
         if key == 'LEGACY_NFT_PRESENT':
             base_nft = read('/etc/nftables.conf', 65536)
-            # No validator for a foreign persistent include graph.
+
             if base_nft is None and (
                     item[0] == paths[key] and stat.S_IMODE(item[1][2]) == 0o644 and cleanup_nft(data, classic=True)):
                 result[key] = [[key, cleanup_record(data, item[1]), None, item[1]]]
@@ -1260,7 +1260,7 @@ def stock_runtime_observation(expected):
 
 
 def pending_native(xl, ike, state):
-    # Independent live DIRECT sample must agree with the strict stock view.
+
     for info in (xl, ike):
         need((info['ActiveState'], info['SubState'], info.get('MainPID'), info.get('Job'),
               info.get('NeedDaemonReload'), info.get('DropInPaths')) == ('inactive', 'dead', '0', '', 'no', ''),
@@ -1283,8 +1283,8 @@ def module_name(name):
 
 
 def ppp_boot_file(dependencies, installed=None, *, drop_legacy=False):
-    # A same-name override may intentionally suppress a vendor module request.
-    # Do not circumvent it by publishing our own file with a different name.
+
+
     def modules(path):
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode) and os.readlink(path) == '/dev/null':
@@ -1315,7 +1315,7 @@ def ppp_boot_file(dependencies, installed=None, *, drop_legacy=False):
                 if name == PPP_CONF:
                     need(path == PPP_PATH and own is not None, PPP_CONFLICT)
                 elif name in {PPP_CONF[:-5] + '-' + observer + '.conf' for observer in OBSERVERS}:
-                    # Never adopt or remove unreceipted files from an older attempt.
+
                     raise Refusal(PPP_CONFLICT)
                 elif name in selected:
                     suppressed = modules(path) & dependencies
@@ -1359,9 +1359,9 @@ def ppp_policy(observers=(), *, include_ppp=True):
             observer = name in OBSERVERS
             need(name not in blocked, MODULE_BLACKLISTED if observer else PPP_REQUIRED)
             need(name not in hooks, OBSERVATION_REQUIRED if observer else PPP_REQUIRED)
-            # Read-only resolution, including soft dependencies; no install hooks run.
-            # For observers resolve even blacklisted dependencies so we can reject
-            # them explicitly; only the dry-run is unfiltered. Real loads use -b.
+
+
+
             bad = OBSERVATION_REQUIRED if observer else PPP_REQUIRED
             flags = () if observer else ('--use-blacklist',)
             listing = command(MODPROBE, '--show-depends', *flags, '--', name, quiet=True, refusal=bad).decode()
@@ -1401,9 +1401,9 @@ def ppp_loaded(builtin):
 
 
 def missing_network_observers():
-    # Even read-only netlink requests can autoload protocol/subsystem modules.
-    # Insist on available providers before ss, nft or ip xfrm, without loading
-    # them as a side effect of preparing a PPP/install plan.
+
+
+
     try:
         active = live_modules(OBSERVATION_REQUIRED)
         missing = []
@@ -1423,9 +1423,9 @@ def require_network_observers():
 
 
 def check_package_observer_policy():
-    # Package preparation can precede the normal Install baseline. Reject a
-    # known observer blacklist before publishing even the package intent.
-    # PPP itself may not be ready until the runtime packages are installed.
+
+
+
     try:
         ppp_host_scope()
     except (OSError, ValueError):
@@ -1437,12 +1437,12 @@ def check_package_observer_policy():
 
 def ppp_host_scope():
     detect = '/usr/bin/systemd-detect-virt'
-    # A full VM owns its kernel; a shared-kernel container does not. Require
-    # the detector's documented negative result, not an arbitrary failed probe.
+
+
     need(command(detect, '--container', quiet=True, negative=b'none\n', refusal=PPP_REQUIRED) == b'none\n', PPP_REQUIRED)
     need(command(detect, '--chroot', quiet=True, negative=b'', refusal=PPP_REQUIRED) == b'', PPP_REQUIRED)
-    # Linux reserves PROC_USER_INIT_INO for the initial user namespace. A
-    # child namespace with a full UID map must not pass this check.
+
+
     need(os.readlink('/proc/self/ns/user') == 'user:[4026531837]', PPP_REQUIRED)
     with open('/proc/self/status') as stream:
         caps = re.search(r'^CapEff:\s*([0-9a-f]+)$', stream.read(65536), re.M)
@@ -1457,9 +1457,9 @@ def observe_ppp_preparation(required_observers=(), *, installed=None, fresh=True
         if precheck:
             ppp_host_scope()  # Fresh Install always persists boot policy.
         absent = missing_network_observers()
-        # Fresh Install requests every provider at next boot, including the
-        # modules already loaded or built in on this boot. Check their policy
-        # and boot-file conflicts even if they need no live load.
+
+
+
         canonical = fresh and installed is None
         observers = OBSERVERS if canonical else tuple(name for name in OBSERVERS
                                                        if name in absent or name in required_observers)
@@ -1467,8 +1467,8 @@ def observe_ppp_preparation(required_observers=(), *, installed=None, fresh=True
         loaded, device = ppp_loaded(builtin), ppp_device()
         need(device is not False and (not loaded['ppp_generic'] or device is True), PPP_REQUIRED)
         if precheck:
-            # Only the known legacy leaf can be removed. Prepare rechecks the
-            # boot-file policy against the exact confirmed projection.
+
+
             ppp_boot_file(deps, drop_legacy=True)
             return
         before = ppp_boot_file(deps, installed, **({'drop_legacy': True} if drop_legacy else {}))
@@ -1498,11 +1498,11 @@ def apply_ppp_preparation(expected):
 
     for name in expected['missing']:
         if not loaded(name):
-            # Use ordinary kmod policy, never --ignore-install/force/insmod.
+
             command(MODPROBE, '--use-blacklist', '--', name, wait=10, quiet=True, refusal=PPP_FAILED)
             need(loaded(name), PPP_FAILED)
     if 'ppp_generic' in expected['missing']:
-        # Give the kernel/devtmpfs/udev time to expose the node; never mknod.
+
         ready_by = min(DEADLINE, time.monotonic() + 2)
         while ppp_device() is None and time.monotonic() < ready_by:
             time.sleep(0.05)
@@ -1528,7 +1528,7 @@ def module_boot_owner(backup, *, unwritten=False):
     """The private manifest binds one canonical file to this install generation."""
     plan = backup['before'].get('pppModules', {})
     if 'bootFile' not in plan:
-        # Legacy PPP-only receipts never claimed ownership of persistence.
+
         need('modulePersistence' not in backup and not plan.get('observers'), 'ROLLBACK_DRIFT')
         return None
     images, generation = plan['bootFile'], backup.get('modulePersistence')
@@ -1539,8 +1539,8 @@ def module_boot_owner(backup, *, unwritten=False):
         return None
     checked = set(plan.get('observers', {}))
     legacy = set(plan['missing']) & set(OBSERVERS)
-    # Older receipts checked and persisted only the absent observers. All
-    # other subset combinations are drift, not alternate file ownership.
+
+
     need(checked in (set(OBSERVERS), legacy), 'ROLLBACK_DRIFT')
     names = [name for name in OBSERVERS if name in checked]
     need(plan['persist'] is True and set(images) == {'before', 'after'}
@@ -1561,7 +1561,7 @@ def check_module_boot_owner(owner):
 def release_module_boot(owner):
     if owner is not None:
         before, after, generation = owner
-        # The caller holds the DIRECT flock; do not adopt byte-identical replacements.
+
         write(PPP_PATH, after, before, generation=generation)
 
 
@@ -1595,9 +1595,9 @@ def verify_socks_handoff(rows, port, handoff_pid, *, active=True):
     if not active or layout == ['tcp', 'udp']:
         return  # An exact fixed bind is the legacy proof. Invalid rows are not absence.
 
-    # Newer cores allocate UDP per association. Use the observed layout, not
-    # panel version metadata. One deadline covers connect, writes and every
-    # partial read. Never send a UDP datagram or connect to the returned BND.
+
+
+
     until = min(DEADLINE, time.monotonic() + 1)
 
     def remaining():
@@ -1657,13 +1657,13 @@ def xray_dropin(info, path, argv):
         names = []
     except (OSError, Refusal):
         raise Refusal(bad) from None
-    # Check even an empty manager list: a pending or foreign file is not absence.
+
     need(isinstance(loaded, str) and all(n == XRAY_DROPIN_NAME or n in XRAY_SETUP_DROPINS for n in names)
          and sorted(loaded.split(' ') if loaded else []) == [folder + '/' + n for n in names], bad)
     if not names:
         return
     need(info.get('LoadState') == 'loaded' and info.get('NeedDaemonReload') == 'no', bad)
-    # An exact systemctl command record, not a prefix or the first of several.
+
     prefix = '{ path=' + XRAY + ' ; argv[]=' + ' '.join(argv) + ' ; '
     need(re.fullmatch(re.escape(prefix) + r'ignore_errors=no ; start_time=\[[^\[\]{};\r\n]+\] ; '
                       r'stop_time=\[[^\[\]{};\r\n]+\] ; pid=[0-9]+ ; code=[^ ;{}\r\n]+ ; status=[^ ;{}\r\n]+ \}',
@@ -1679,7 +1679,7 @@ def xray_dropin(info, path, argv):
             if name != XRAY_DROPIN_NAME:
                 need(data == XRAY_SETUP_DROPINS[name], bad)
                 continue
-            # Only the existing XTLS file permits inert comments and CRLF.
+
             lines = [line.removesuffix(b'\r').strip(b' \t') for line in data.split(b'\n')]
             need(all(not any(c in line for c in (b'\0', b'\r')) and not line.endswith(b'\\') for line in lines)
                  and [line for line in lines if line and not line.startswith((b'#', b';'))]
@@ -1689,7 +1689,7 @@ def xray_dropin(info, path, argv):
 
 
 def same_xray_dropin(info, original):
-    # This operation never owns, writes or changes the MAIN drop-in selection.
+
     need((info.get('DropInPaths') or '') == (original.get('DropInPaths') or ''), XRAY_DROPIN_UNSUPPORTED)
 
 
@@ -1713,8 +1713,8 @@ def xray_argv(info, path=MAIN):
 
 
 def transit_inbounds(data: dict[str, Any], transit: Any) -> dict[str, int]:
-    # The applied graph under the panel's Apply lock supplies these descriptors.
-    # HandlerService lists the email index, not generated anonymous accounts.
+
+
     need(type(transit) is list and len(transit) <= 32, 'PROFILE_USERS')
     owned: dict[str, int] = {}
     for edge in transit:
@@ -1767,19 +1767,19 @@ def xray_users(config, info, rows, transit=None):
         need(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', tag) and isinstance(clients, list), 'PROFILE_USERS')
         if tag in owned:
             listeners = [(address, owners) for p, address, n, owners in rows if p == 'tcp' and n == owned[tag]]
-            # ss prints the IPv4 wildcard as 0.0.0.0 or * on a dual-stack socket.
+
             need(any(address in ('0.0.0.0', '*') for address, _ in listeners)
                  and all(owners == [pid] for _, owners in listeners), 'RUNTIME_UNPROVED')
             if not clients[0].get('email'):
                 continue  # Legacy anonymous transit is not listed by HandlerService.
-            # A labeled native reverse account is listed: verify it just like
-            # a subscriber without giving up the transit socket/receipt checks.
-        # Subscriber inventory still requires the full HandlerService list,
-        # not a count. Refuse dynamic or unrecognised account shapes.
+
+
+
+
         result = json.loads(command(XRAY, 'api', 'inbounduser', '--server=127.0.0.1:' + str(port), '-tag=' + tag,
                                     wait=4, quiet=True))
-        # Protobuf JSON can omit an empty repeated field. A nonempty expected
-        # inventory still has to match the complete runtime inventory below.
+
+
         need(type(result) is dict and set(result) <= {'users'} and type(result.get('users', [])) is list, 'PROFILE_USERS')
         actual = []
         for u in result.get('users', []):
@@ -1839,8 +1839,8 @@ def network_projection(d, token, removing=False, *, inspect_nft=True, exact_flag
         return pinned_network_projection(d, token, removing)
     rules = ip('rule', 'show')
     routes = ip('route', 'show', 'table', 'all')
-    # The narrow first-install profile supports only the stock all-source rules
-    # plus this exact addition. No flushes, masking existing marks, or adoption.
+
+
     own_rules = [r for r in rules if r.get('priority') == PRIORITY]
     others = [r for r in rules if r.get('priority') != PRIORITY]
     names = {0: ('local', '255', 255), 32766: ('main', '254', 254), 32767: ('default', '253', 253)}
@@ -1853,9 +1853,9 @@ def network_projection(d, token, removing=False, *, inspect_nft=True, exact_flag
             r.get('src') == 'all' and r.get('table') in names[r['priority']]
             and not (set(r) - {'priority', 'src', 'table', 'protocol'}) for r in others), 'NETWORK_CONFLICT')
     own_routes = [r for r in routes if str(r.get('table')) == str(table)]
-    # iproute2's ip/iprule.c prints IPv4 source addresses and prefix lengths
-    # separately in JSON. Match the canonical candidate exactly in either
-    # encoding; do not accept a hybrid or infer a missing prefix length.
+
+
+
     cidr = d['clientCidr']
     address, length = cidr.split('/')
     need(len(own_rules) <= 1 and all(
@@ -1878,8 +1878,8 @@ def ppp_empty():
 
 
 def vpn_empty(allow_socket_policies=False):
-    # `nokeys` is essential even though the result is discarded on a nonempty
-    # host. Text mode returns empty stdout for an empty dump, not JSON `[]`.
+
+
     options = ('nosock',) if allow_socket_policies else ()
     return (ppp_empty() and not command('/usr/sbin/ip', 'xfrm', 'policy', 'list', *options).strip()
             and not command('/usr/sbin/ip', 'xfrm', 'state', 'list', 'nokeys').strip())
@@ -1899,7 +1899,7 @@ def uncomment(data):
 
 
 def native_vpn(info, name):
-    # Refuse generated SysV wrappers and unreviewed local native units.
+
     paths = ['/usr/lib/systemd/system/' + name, '/lib/systemd/system/' + name]
     fragment = info.get('FragmentPath')
     if name == XL and fragment == SYSTEM + '/' + XL:
@@ -1916,7 +1916,7 @@ def native_vpn(info, name):
 
 
 def xl_defaults_admitted(record, info):
-    # An absent file cannot supply defaults. Keep the existing minimal layout.
+
     if record is None:
         return True
     metadata = command('/usr/bin/dpkg-query', '-W', r'-f=${Version}\n${Architecture}\n${Conffiles}', 'xl2tpd', quiet=True)
@@ -1925,12 +1925,12 @@ def xl_defaults_admitted(record, info):
     conffiles = [fields[1:] for row in rows if (fields := row.split()) and fields[0] == XL_DEFAULT.encode()]
     data = raw(record)
     if (version, arch) != (b'1.3.18-1+b1', b'amd64'):
-        # An inert local file is not the same as a package conffile edited to be inert.
+
         return not conffiles and not uncomment(data)
-    # The dpkg MD5 is only a conffile record check. The authenticated package's
-    # full SHA256 pins every byte (including both assignments and comments).
-    # observe() has already checked native_vpn, including the helper unit's
-    # on-disk digest and metadata. Only that exact unit can ignore these SysV defaults.
+
+
+
+
     return (conffiles == [[STOCK_XL_DEFAULT_MD5]] and record['mode'] == 0o644 and record['gid'] == 0
             and digest(data) == STOCK_XL_DEFAULT_SHA and info['FragmentPath'] == SYSTEM + '/' + XL
             and no_hooks(info) and info.get('Group', '') in ('', 'root')
@@ -1975,8 +1975,8 @@ def enroll_boot(target, expected=None):
         if expected is None:
             os.symlink(target, name, dir_fd=fd)  # no replacement or broad systemctl disable
         else:
-            # Verify and unlink relative to the same trusted directory FD.
-            # As with the file writes, other administrative writers must be excluded.
+
+
             need(expected[0] == target and boot_link_at(fd, name) == expected, 'ROLLBACK_DRIFT')
             os.unlink(name, dir_fd=fd)
         os.fsync(fd)
@@ -1984,7 +1984,7 @@ def enroll_boot(target, expected=None):
 
 def ike_include_matches(starter, expected, *, check_tree=False, removed=False):
     if check_tree or STOCK_IKE_INCLUDE in uncomment(raw(starter)):
-        # A wildcard must never enroll or reload an unmanaged connection.
+
         with directory('/etc/ipsec.d') as fd:
             return sorted(name for name in os.listdir(fd) if not name.startswith('.') and name.endswith('.conf')
                           and not (removed and name == os.path.basename(NAMES['ike']))) == expected
@@ -1992,9 +1992,9 @@ def ike_include_matches(starter, expected, *, check_tree=False, removed=False):
 
 
 def swan_inputs(present, bad, *, removed=False):
-    # The reviewed bytes close both stock globs. Do not validate just individual
-    # setting names: alternate includes, section references and other settings
-    # could still bypass the managed routing configuration.
+
+
+
     profile = os.path.basename(SWAN_PROFILE)
     rows = {}
     try:
