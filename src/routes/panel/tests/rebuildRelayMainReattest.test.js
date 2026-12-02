@@ -197,6 +197,27 @@ function fixture(t) {
 const code = response => response.json?.error?.code;
 const clean = f => { assert.equal(f.lock, undefined); assert.equal(f.deletes, 1); };
 
+const otherCandidate = digest(Buffer.from(oldBytes.toString().trim()));
+
+function relayChain(t, { mixed = false } = {}) {
+    const f = fixture(t);
+    const portal = { _id: '2'.repeat(24), active: true, type: 'xray', cascadeRole: 'portal', ip: '192.0.2.22' };
+    const exit = { ...f.nodes[1], _id: '4'.repeat(24), ip: '2001:db8::6' };
+    f.nodes[1].cascadeRole = 'relay';
+    f.nodes.push(portal, exit);
+    // Apply pins the source MAIN on each outgoing link, not the listener's MAIN.
+    const leg = (id, source, target, port, sha) => {
+        const uuid = `${id}0000000-0000-4000-8000-000000000000`;
+        return { ...f.link, _id: id.repeat(24), portalNode: source, bridgeNode: target, tunnelPort: port, tunnelUuid: uuid,
+            rebuildAppliedMainSha256: sha, rebuildApplied: { mode: 'forward', protocol: 'vmess', listener: target, port, uuid } };
+    };
+    f.link = leg('e', nodeId, bridgeId, 20443, mixed ? otherCandidate : appliedMain);
+    f.links = [leg('3', portal._id, nodeId, 20444, digest(Buffer.from('p MAIN'))), f.link,
+        leg('5', bridgeId, exit._id, 20445, digest(Buffer.from('b MAIN')))];
+    if (mixed) f.links.push({ ...leg('6', nodeId, exit._id, 20446, appliedMain), priority: 200 });
+    return f;
+}
+
 test('explicit POST submits just the restored source MAIN publication; unrelated incoming digest is not authority', async t => {
     const f = fixture(t);
     const portal = { _id: '2'.repeat(24), active: true, type: 'xray', cascadeRole: 'portal', ip: '192.0.2.22' };
@@ -212,6 +233,65 @@ test('explicit POST submits just the restored source MAIN publication; unrelated
     assert.deepEqual(f.frames, [{ action: 'reattest-main', machineId, backupId, nodeId, network, appliedMain }]);
     assert.deepEqual([f.connects, f.probes, f.opens, f.closes], [1, 1, 1, 1]);
     assert.deepEqual([f.state, f.links], before);
+    clean(f);
+});
+
+test('p/r/b/b6: reattest uses only r MAIN from the outgoing relay leg', async t => {
+    const f = relayChain(t);
+    const before = structuredClone([f.state, f.links]);
+    const response = await f.send();
+    assert.equal(response.status, 200, code(response));
+    assert.equal(response.json.status, 'reattested');
+    assert.deepEqual(f.frames, [{ action: 'reattest-main', machineId, backupId, nodeId, network, appliedMain }]);
+    assert.deepEqual([f.connects, f.probes, f.opens, f.closes], [1, 1, 1, 1]);
+    assert.deepEqual([f.state, f.links], before);
+    clean(f);
+});
+
+test('p/r/b/b6: different published candidate SHA reaches only the exact no-write refusal', async t => {
+    const f = relayChain(t);
+    f.link.rebuildAppliedMainSha256 = otherCandidate;
+    const response = await f.send();
+    assert.equal(response.status, 409);
+    assert.equal(code(response), 'REBUILD_L2TP_DIRECT_MAIN_REATTEST_REFUSED');
+    assert.equal(response.json.error.retryAllowed, false);
+    assert.deepEqual(f.frames, [{ action: 'reattest-main', machineId, backupId, nodeId, network, appliedMain: otherCandidate }]);
+    clean(f);
+});
+
+for (const [name, mutate] of [
+    ['inexact listener', f => { f.link.rebuildApplied.listener = nodeId; }],
+    ['malformed epoch', f => { f.link.rebuildApplyEpoch = '1'.repeat(31); }],
+    ['missing digest', f => { delete f.link.rebuildAppliedMainSha256; }],
+]) test(`p/r/b/b6: rejects ${name} before connecting`, async t => {
+    const f = relayChain(t);
+    mutate(f);
+    const response = await f.send();
+    assert.equal(response.status, 409);
+    assert.equal(code(response), 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED');
+    assert.equal(f.connects, 0);
+    assert.deepEqual(f.frames, []);
+    clean(f);
+});
+
+test('p/r/b/b6: rejects mixed relay/bridge digests before connecting even when the bridge pin matches', async t => {
+    const f = relayChain(t, { mixed: true });
+    const response = await f.send();
+    assert.equal(response.status, 409);
+    assert.equal(code(response), 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED');
+    assert.equal(f.connects, 0);
+    assert.deepEqual(f.frames, []);
+    clean(f);
+});
+
+test('p/r/b/b6: rechecks relay publication after receiver open and refuses changed SHA before stdin', async t => {
+    const f = relayChain(t);
+    f.beforeStdin = () => { f.link.rebuildAppliedMainSha256 = otherCandidate; };
+    const response = await f.send();
+    assert.equal(response.status, 409);
+    assert.equal(code(response), 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED');
+    assert.equal(f.opens, 1);
+    assert.deepEqual(f.frames, []);
     clean(f);
 });
 

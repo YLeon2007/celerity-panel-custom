@@ -60,7 +60,12 @@ async function readTopology(Node, Link, node, panelDomain, { requireSettled = fa
         || (link.rebuildKcpApplied != null && String(link.rebuildApplied?.listener) === id))) {
         throw fail('REBUILD_L2TP_KCP_LISTENER_UNSUPPORTED');
     }
-    const ready = relay.outgoing.filter(edge => byNodeId.get(edge.target).role === 'bridge').map(({ id, link, target }) => {
+    // Apply stamps the source MAIN even when the target is another relay.
+    // Only the settled reattestation path uses those pins; Install still requires a bridge.
+    const ready = relay.outgoing.filter(({ target }) => {
+        const role = byNodeId.get(target).role;
+        return role === 'bridge' || (requireSettled && role === 'relay');
+    }).map(({ id, link, target }) => {
         const expected = appliedLink(link), saved = link.rebuildApplied;
         if (!Number.isInteger(expected.port) || expected.port < 1 || expected.port > 65535
             || typeof expected.uuid !== 'string' || !/^\S{1,128}(?![\s\S])/.test(expected.uuid)
