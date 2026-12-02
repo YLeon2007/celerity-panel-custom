@@ -20,6 +20,7 @@ const oldBytes = Buffer.from('{"routing":{"rules":[]}}\n');
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const appliedMain = digest(oldBytes);
 const wireKey = Buffer.from('fixture host key');
+const peerMachineId = '9'.repeat(32), peerWireKey = Buffer.from('fixture peer host key');
 const ack = `${JSON.stringify({ ok: true, backupId })}\n`;
 const unknown = 'REBUILD_L2TP_MAIN_REATTEST_OUTCOME_UNKNOWN';
 const noWrite = 'DIRECT_MAIN_REATTEST_REFUSED\n';
@@ -67,8 +68,10 @@ function fixture(t) {
     f.grant = { nodeId, host: relay.ip, port: 22, username: 'root', machineId, sshHostKeySha256: digest(wireKey), generation: 'fixture-generation-1' };
     const snapshots = { snapshot: async () => {
         const { generation, ...grant } = f.grant;
-        return { env: { ...env, C3_REBUILD_L2TP_RELAYS_JSON: JSON.stringify(f.notEnrolled ? [] : [grant]) },
-            grants: [{ ...grant, generation }], sourceFor: () => 'db' };
+        const grants = [grant, ...(f.peerGrant ? [{ ...grant, nodeId: bridgeId, host: bridge.ip,
+            machineId: peerMachineId, sshHostKeySha256: digest(peerWireKey) }] : [])];
+        return { env: { ...env, C3_REBUILD_L2TP_RELAYS_JSON: JSON.stringify(f.notEnrolled ? [] : grants) },
+            grants: grants.map(grant => ({ ...grant, generation })), sourceFor: () => 'db' };
     } };
     const store = {
         async insertOne(row, options) {
@@ -113,7 +116,7 @@ function fixture(t) {
                 findOne: ({ _id }) => query(f.nodes.filter(n => _id === n._id), true),
                 find: ({ _id }) => query(f.nodes.filter(n => _id.$in.includes(n._id))) },
             State: { findOne: ({ node }) => query(f.state?.node === node ? [f.state] : [], true),
-                find: ({ node }) => query(node.$in.includes(f.state?.node) ? [f.state] : []) },
+                find: ({ node }) => query([f.state, f.peerState].filter(s => s && node.$in.includes(s.node))) },
             L2tpUser: {}, cache: {}, sync: { _getUsersForNode: async () => [] }, locks: makeLocks(store), relayGrantStore: snapshots,
             assertNoRelayAccountIntent: async () => { if (f.accountPending) throw Object.assign(Error('private'), { code: 'REBUILD_L2TP_ACCOUNTS_BLOCKED' }); },
             compose: input => {
@@ -124,7 +127,7 @@ function fixture(t) {
             },
             connect: async node => observations(node), connectBoundRelay: (node, ...args) => {
                 const model = observations(node);
-                if (!f.realPreviewCheck) return model;
+                if (f.realPreviewCheck !== node._id) return model;
                 const transport = require('../../../services/rebuildTransport').createBoundRelayTransport(node, ...args);
                 return { ...transport, read: model.read, requireSupportedCore: model.requireSupportedCore };
             },
@@ -143,7 +146,10 @@ function fixture(t) {
                 if (f.previewDrift && node._id === bridgeId && profile === 'bridge') return { ...config, routing: { rules: [] } };
                 return config;
             },
-            async checkActivation(options) { assert.deepEqual(options, { readOnly: true, reattestRuntime: false }); },
+            async checkActivation(options) {
+                assert.deepEqual(options, { readOnly: true, reattestRuntime: false });
+                (f.activationChecks ??= []).push(node._id);
+            },
             async stagePair() { assert.fail('Preview must not stage'); },
             async putPair() { assert.fail('Preview must not restart'); },
         };
@@ -165,8 +171,9 @@ function fixture(t) {
     // Actual NodeSSH and DIRECT driver; do not open IP sockets or execute the packed helper.
     t.mock.method(Client.prototype, 'connect', function (options) {
         f.connects++;
-        assert.equal(options.host, relay.ip);
-        const accepted = options.hostVerifier(f.hostKey ?? wireKey);
+        assert.equal(options.host, f.realPreviewCheck === bridgeId && f.connects === 1 ? bridge.ip : relay.ip);
+        this.fixturePeer = options.host === bridge.ip;
+        const accepted = options.hostVerifier(this.fixturePeer ? peerWireKey : f.hostKey ?? wireKey);
         const socket = this._sock = new EventEmitter();
         socket.destroy = () => {
             if (socket.destroyed) return;
@@ -218,7 +225,7 @@ function fixture(t) {
             f.result[0] === 0 && digest(f.bytes) !== frame.appliedMain ? finish(70, '', noWrite) : finish(...f.result);
         };
         callback(null, channel);
-        if (machine) queueMicrotask(() => finish(0, `${f.machine ?? machineId}\n`, ''));
+        if (machine) queueMicrotask(() => finish(0, `${this.fixturePeer ? peerMachineId : f.machine ?? machineId}\n`, ''));
     });
     const app = express();
     app.use(require('../rebuildL2tp').rebuildL2tpIngress);
@@ -316,7 +323,7 @@ for (const alias of ['source', 'target']) test(`p/r/b/b6: conflicting stored ${a
     clean(f);
 });
 
-for (const kind of ['equivalent', 'different BRIDGE', 'different selector', 'late row drift']) test(`edited chain: ${kind}`, async t => {
+for (const kind of ['equivalent', 'stale MAIN pin', 'different MAIN publication', 'different host bytes', 'different BRIDGE', 'different selector', 'late row drift']) test(`edited chain: ${kind}`, async t => {
     const f = relayChain(t);
     const incoming = f.links[0];
     const tail = f.links.at(-1);
@@ -339,12 +346,27 @@ for (const kind of ['equivalent', 'different BRIDGE', 'different selector', 'lat
     }] : [], ...(id === nodeId && profile === 'main' && {
         routing: { rules: [{ ruleTag: 'rebuild-policy-transit-d0000000-default' }] },
     }) });
+    f.bytes = Buffer.from(JSON.stringify(f.previewProfiles(nodeId, 'main')));
+    if (kind !== 'different MAIN publication') f.link.rebuildAppliedMainSha256 = digest(f.bytes);
+    if (kind === 'different host bytes') f.bytes = Buffer.concat([f.bytes, Buffer.from('\n')]);
+    if (kind === 'stale MAIN pin') {
+        f.realPreviewCheck = nodeId;
+        // Model a target activation refusal through the real transport; exact
+        // generation and host sample predicates are tested in the Python suite.
+        f.checkResult = [70, '', 'DIRECT_RUNTIME_UNPROVED\n'];
+    }
     const before = structuredClone(f.links);
     const response = await f.send();
     if (response.status === 503) assert.fail(f.observedError?.stack ?? 'unexpected unavailable');
-    if (kind === 'equivalent') {
+    if (kind === 'equivalent' || kind === 'stale MAIN pin') {
         assert.equal(response.status, 200, f.observedError?.stack ?? code(response));
         assert.equal(f.compositions, 1);
+        assert.equal(f.frames.length, 1);
+        assert.equal(f.checkFrames, undefined, 'the settled witness must not run target DIRECT check');
+        assert.deepEqual(f.activationChecks?.sort(), f.nodes.map(n => n._id).filter(id => id !== nodeId).sort());
+    } else if (kind === 'different host bytes') {
+        assert.equal(response.status, 409);
+        assert.equal(response.json.error.checkId, 'target-direct-reattest');
         assert.equal(f.frames.length, 1);
     } else {
         assert.equal(response.status, 409);
@@ -352,6 +374,7 @@ for (const kind of ['equivalent', 'different BRIDGE', 'different selector', 'lat
         assert.equal(f.compositions, kind === 'different selector' ? undefined : 1);
         assert.equal(f.frames.length, 0);
         assert.equal(f.connects, kind === 'late row drift' ? 1 : 0);
+        if (kind === 'different selector') assert.equal(f.activationChecks, undefined);
     }
     if (kind === 'late row drift') before[0].name = 'new draft name';
     assert.deepEqual(f.links, before);
@@ -605,16 +628,21 @@ for (const [name, reply, definitive] of [
 ]) test(`internal DIRECT Preview: ${name}`, async t => {
     const f = fixture(t);
     f.link.rebuildDesiredEdited = true;
-    f.realPreviewCheck = true;
+    f.nodes[1].cascadeRole = 'relay';
+    f.nodes[1].ssh = { ...f.nodes[0].ssh };
+    f.peerGrant = true;
+    f.realPreviewCheck = bridgeId;
+    f.peerState = { ...f.state, node: bridgeId, rebuildMachineId: peerMachineId };
     f.checkResult = reply;
     f.previewProfiles = (id, profile) => ({
-        inbounds: id === nodeId && profile === 'main' ? [{
+        inbounds: profile === 'main' ? [{
             tag: `relay-l2tp-${id}`, port: network.tproxyPort, protocol: 'dokodemo-door',
             settings: { followRedirect: true }, streamSettings: { sockopt: { tproxy: 'tproxy' } },
         }] : [], outbounds: [], routing: { rules: [] },
     });
+    f.link.rebuildAppliedMainSha256 = digest(JSON.stringify(f.previewProfiles(nodeId, 'main')));
     const response = await f.send();
-    assert.deepEqual(f.checkFrames, [{ action: 'check-apply-network', machineId, backupId, network }], f.observedError?.stack);
+    assert.deepEqual(f.checkFrames, [{ action: 'check-apply-network', machineId: peerMachineId, backupId, network }], f.observedError?.stack);
     assert.deepEqual(f.frames, []);
     assert.equal(f.opens, 1);
     assert.equal(response.status, definitive ? 409 : 503);

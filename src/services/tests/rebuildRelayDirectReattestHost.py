@@ -1271,6 +1271,19 @@ class RuntimeReattest(unittest.TestCase):
             del before[key], after[key]
         self.assertEqual(before, after)
 
+    def test_apply_network_check_does_not_read_settled_main_generation(self):
+        self.settled_main_fixture()
+        # The ordinary activation observer checks runtime and the handoff, not
+        # the settled MAIN file generation used by the serial receipt checker.
+        del self.request['nodeId']
+        self.assertEqual(self.call('check-apply-network')[0], 0)
+        self.replace_main(self.applied_bytes)
+        self.assertNotEqual(self.manifest['currentApply']['files']['main'][1],
+                            self.h['remove_generation'](self.h['MAIN']))
+        before = self.image()
+        self.assertEqual(self.call('check-apply-network')[0], 0)
+        self.assertEqual(self.image(), before)
+
     def test_main_reattest_same_bytes_different_inode_then_verified_noop(self):
         self.settled_main_fixture()
         self.replace_main(self.applied_bytes)

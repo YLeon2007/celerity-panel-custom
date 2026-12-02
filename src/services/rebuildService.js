@@ -281,7 +281,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         }
         return runGraph({nodeId,mode,preview,expectedPreview,finish,beforeEffects,onEffect,onCommit},heldVerify,true);
     }
-    async function runGraph(req,alreadyHeld,retire=false,noRuntimeReattest=false){
+    async function runGraph(req,alreadyHeld,retire=false,settledRelay){
         gate();const transports=new Map(), bindings=new Map(), roles=new Map();let prepared,states,verifyLock,verifyBinding,settlementSession,retainApply;
         const serialEligible=env.C3_REBUILD_CHAIN_APPLY==='1'&&(!!serial||stockSerialAvailable)&&!retire&&!req.remove&&(req.preview===true||req.expectedPreview?.length===128);
         let stockInputs;
@@ -444,6 +444,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const composition={nodes,links:prepared,dialerVersions:endpointVersions,affectedNodeIds:ids,usersByNode,bridgesWithClientInbound,panelTls,followRelayStates,controlPlaneAddresses};
                 if(stockMain&&!req.preview)stockInputs={env,transports,bindings,composition,admittedNodes:nodes,admittedStates:states,verifyApply};
                 const candidates=compose(composition);
+                if(settledRelay){
+                    const ownMain=candidates.filter(p=>p.nodeId===settledRelay.id&&p.profile==='main');
+                    if(ownMain.length!==1||profileSha256(profileBytes(ownMain[0].config))!==settledRelay.appliedMain)
+                        throw fail('REBUILD_L2TP_TOPOLOGY_NOT_APPLIED');
+                }
                 if(retire&&candidates.some(p=>p.profile==='bridge'
                     &&profilePreview(baseline.get(p.nodeId).bridge??emptyBridge,p.config,'main').protectedChanged)){
                     throw fail('REBUILD_CLIENT_CHANGE');
@@ -513,10 +518,15 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 if(retire)await checkLinks(retirement);
                 for(const id of ids)await preflight(id,()=>transports.get(id).verifyIdentity?.());
                 for(const id of ids){
+                    // Only the explicit, locked MAIN-reattest witness skips
+                    // target activation. The target still has both profiles
+                    // read/compared above and must pass the host's strict
+                    // under-flock reattestation; keep checks on every peer.
+                    if(settledRelay?.id===id)continue;
                     // An mKCP refusal must not follow even a runtime metadata
                     // repair. Make the existing relay preflight read-only until admission passes.
                     try{await preflight(id,()=>transports.get(id).checkActivation?.({
-                        readOnly:!!req.preview||!!kcpAdmission,reattestRuntime:!noRuntimeReattest&&!kcpAdmission&&!transitBlocked,
+                        readOnly:!!req.preview||!!kcpAdmission,reattestRuntime:!settledRelay&&!kcpAdmission&&!transitBlocked,
                     }));}
                     catch(error){
                         if(req.preview&&(!retire||id!==req.nodeId)&&inventoryNames.has(id)){
@@ -588,7 +598,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     const installRelay=createRebuildRelayBackend(installDeps);
     const reattestRelayMain=id=>{
         gate();
-        const previewSettled=(linkId,verify)=>runGraph({linkId,preview:true},verify,false,true);
+        const previewSettled=(linkId,verify,appliedMain)=>runGraph({linkId,preview:true},verify,false,{id,appliedMain});
         return require('./rebuildRelayMainReattest').reattestRelayMain({...installDeps,assertNoRelayAccountIntent,previewSettled},id);
     };
     const recoverRelayInstall=async (id,{actor}={})=>{

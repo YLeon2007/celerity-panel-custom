@@ -74,7 +74,7 @@ async function reattestRelayMain({ Link, Node, State, locks, env, relayGrantStor
                 // The marker records history, not a difference. Use the same full
                 // MAIN/BRIDGE comparison as Preview, for this exact draft snapshot.
                 // This internal Preview cannot repair runtime metadata or Apply.
-                const preview = await previewSettled(edited[0], verify);
+                const preview = await previewSettled(edited[0], verify, appliedMain);
                 if (!preview.allowed || !preview.previewId.startsWith(linkVersion)
                     || !equal(preview.nodes.map(n => n.nodeId).sort(), component)
                     || preview.nodes.some(n => n.profiles.some(p => p.change !== 'unchanged' || p.protectedChanged))) {
