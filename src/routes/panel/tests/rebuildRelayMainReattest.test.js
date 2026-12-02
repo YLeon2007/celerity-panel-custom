@@ -292,6 +292,19 @@ test('p/r/b/b6: different published candidate SHA reaches only the exact no-writ
     clean(f);
 });
 
+for (const alias of ['source', 'target']) test(`p/r/b/b6: conflicting stored ${alias} is refused before SSH`, async t => {
+    const f = relayChain(t);
+    const row = f.links.at(-1);
+    row[alias] = nodeId;
+    const before = structuredClone(f.links);
+    const response = await f.send();
+    assert.equal(response.status, 409);
+    assert.equal(code(response), 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED');
+    assert.deepEqual([f.connects, f.probes, f.opens, f.frames.length], [0, 0, 0, 0]);
+    assert.deepEqual(f.links, before);
+    clean(f);
+});
+
 for (const kind of ['equivalent', 'different BRIDGE', 'different selector', 'late row drift']) test(`edited chain: ${kind}`, async t => {
     const f = relayChain(t);
     const incoming = f.links[0];

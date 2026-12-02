@@ -34,10 +34,15 @@ async function readTopology(Node, Link, node, panelDomain, { requireSettled = fa
     const ids = new Set(componentFor(links, [id]));
     const scoped = links.filter(link => ids.has(String(link.portalNode)) && ids.has(String(link.bridgeNode)));
     // This is a graph inventory, not evidence that the data plane works.
-    if (scoped.some(link => !applied(link) || (requireSettled && link.rebuildDesiredEdited !== undefined
-        && typeof link.rebuildDesiredEdited !== 'boolean'))) {
-        throw fail('REBUILD_L2TP_TOPOLOGY_NOT_APPLIED');
-    }
+    if (scoped.some(link => !applied(link))) throw notApplied();
+    if (requireSettled && scoped.some(link => {
+        const { source, target, portalNode, bridgeNode, rebuildDesiredEdited: edited } = link;
+        // The compiler accepts endpoint aliases; Apply stamps MAIN against
+        // portalNode. A wider projection must not change publication ownership.
+        const conflicts = (alias, endpoint) => alias != null && String(alias?._id ?? alias) !== String(endpoint);
+        return (edited !== undefined && typeof edited !== 'boolean')
+            || conflicts(source, portalNode) || conflicts(target, bridgeNode);
+    })) throw notApplied();
     const peers = ids.size > 1 ? await read(Node.find({ _id: { $in: [...ids].filter(n => n !== id) } })
         .select('type active useCustomConfig cascadeRole ip domain')) : [];
     if (peers.length !== ids.size - 1 || peers.some(n => n.type !== 'xray' || !n.active || n.useCustomConfig)) {
@@ -69,6 +74,7 @@ async function readTopology(Node, Link, node, panelDomain, { requireSettled = fa
         const role = byNodeId.get(target).role;
         return role === 'bridge' || (requireSettled && role === 'relay');
     }).map(({ id, link, target }) => {
+        if (requireSettled && (String(link.portalNode) !== relay.id || String(link.bridgeNode) !== target)) throw notApplied();
         const expected = appliedLink(link), saved = link.rebuildApplied;
         if (!Number.isInteger(expected.port) || expected.port < 1 || expected.port > 65535
             || typeof expected.uuid !== 'string' || !/^\S{1,128}(?![\s\S])/.test(expected.uuid)
