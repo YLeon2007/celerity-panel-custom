@@ -65,6 +65,7 @@ function inconsistentPublishedKey(node){
 }
 function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=require('../models/hyNodeModel'),
     State=require('../modules/relay-l2tp/models/relayL2tpStateModel'),sync=require('./syncService'),locks=makeLocks(),connect=createTransport,
+    connectBoundRelay=createBoundRelayTransport,
     compose=composeRebuildProfiles,env=process.env,cache=require('./cacheService'),
     L2tpUser=require('../modules/relay-l2tp/models/l2tpUserModel'),
     createRelayDirect=options=>require('./rebuildRelayDirect').createRelayDirect(options),
@@ -178,7 +179,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             // for the owned-unit transition. Keep their existing Apply path.
             const direct=hasDirectLifecycle(state);
             const checkCard=cards&&cardCheck(node);
-            const transport=createBoundRelayTransport(node,binding,verifyLock,direct?state:undefined,async()=>{
+            const transport=connectBoundRelay(node,binding,verifyLock,direct?state:undefined,async()=>{
                 await checkCard?.();
                 return verifyBinding(id,binding);
             },mainApply);
@@ -280,7 +281,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         }
         return runGraph({nodeId,mode,preview,expectedPreview,finish,beforeEffects,onEffect,onCommit},heldVerify,true);
     }
-    async function runGraph(req,alreadyHeld,retire=false){
+    async function runGraph(req,alreadyHeld,retire=false,noRuntimeReattest=false){
         gate();const transports=new Map(), bindings=new Map(), roles=new Map();let prepared,states,verifyLock,verifyBinding,settlementSession,retainApply;
         const serialEligible=env.C3_REBUILD_CHAIN_APPLY==='1'&&(!!serial||stockSerialAvailable)&&!retire&&!req.remove&&(req.preview===true||req.expectedPreview?.length===128);
         let stockInputs;
@@ -515,7 +516,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     // An mKCP refusal must not follow even a runtime metadata
                     // repair. Make the existing relay preflight read-only until admission passes.
                     try{await preflight(id,()=>transports.get(id).checkActivation?.({
-                        readOnly:!!req.preview||!!kcpAdmission,reattestRuntime:!kcpAdmission&&!transitBlocked,
+                        readOnly:!!req.preview||!!kcpAdmission,reattestRuntime:!noRuntimeReattest&&!kcpAdmission&&!transitBlocked,
                     }));}
                     catch(error){
                         if(req.preview&&(!retire||id!==req.nodeId)&&inventoryNames.has(id)){
@@ -587,7 +588,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     const installRelay=createRebuildRelayBackend(installDeps);
     const reattestRelayMain=id=>{
         gate();
-        return require('./rebuildRelayMainReattest').reattestRelayMain({...installDeps,assertNoRelayAccountIntent},id);
+        const previewSettled=(linkId,verify)=>runGraph({linkId,preview:true},verify,false,true);
+        return require('./rebuildRelayMainReattest').reattestRelayMain({...installDeps,assertNoRelayAccountIntent,previewSettled},id);
     };
     const recoverRelayInstall=async (id,{actor}={})=>{
         if(!relayInstallEnabled(env))throw fail('REBUILD_L2TP_INSTALL_DISABLED');

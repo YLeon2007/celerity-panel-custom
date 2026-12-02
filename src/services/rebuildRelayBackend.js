@@ -5,7 +5,7 @@ const { isDeepStrictEqual: equal } = require('node:util');
 const { appliedLink } = require('./rebuildAppliedLink');
 const hex = (value, size) => typeof value === 'string' && value.length === size && /^[a-f0-9]+$/.test(value);
 const { withNode, installOwner } = require('./rebuildLocks');
-const { componentFor } = require('./rebuildCoordinator');
+const { componentFor, fingerprintLinks } = require('./rebuildCoordinator');
 const { readRelayAuthority, captureRelayEffect, isIdentityChanged, isGrantAuthorityError } = require('./rebuildRelayEffectAuthority');
 const { validateRebuildMode } = require('./rebuildMode');
 const { runFreshRelayInstall } = require('./rebuildRelayInstall');
@@ -22,9 +22,11 @@ const eligible = (node, id, listMode) => String(node?._id) === id && node.type =
 
 async function readTopology(Node, Link, node, panelDomain, { requireSettled = false } = {}) {
     const id = String(node._id);
-    const links = await read(Link.find({ $or: [{ active: true }, { rebuildDelete: true }] })
-        .select('portalNode bridgeNode active rebuildDelete lifecycle status geoRouting priority mode tunnelProtocol tunnelTransport tunnelPort tunnelUuid rebuildApplied rebuildApplyEpoch rebuildExit rebuildAppliedExit +rebuildAppliedMainSha256 +rebuildKcpApplied'
-            + (requireSettled ? ' +rebuildDesiredEdited' : '')));
+    const filter = { $or: [{ active: true }, { rebuildDelete: true }] };
+    // The reattestation witness uses the same private row image as Preview,
+    // plus the edited marker. Do not return these rows to the caller.
+    const links = await read(requireSettled ? Link.find(filter, null, { schemaLevelProjections: false }) : Link.find(filter)
+        .select('portalNode bridgeNode active rebuildDelete lifecycle status geoRouting priority mode tunnelProtocol tunnelTransport tunnelPort tunnelUuid rebuildApplied rebuildApplyEpoch rebuildExit rebuildAppliedExit +rebuildAppliedMainSha256 +rebuildKcpApplied'));
     // Offline also describes an applied link whose tunnel is unconfirmed.
     const applied = link => link.active === true && !link.rebuildDelete && !link.lifecycle && ['deployed', 'online', 'offline'].includes(link.status);
     const notApplied = () => fail('REBUILD_L2TP_TOPOLOGY_NOT_APPLIED');
@@ -32,7 +34,8 @@ async function readTopology(Node, Link, node, panelDomain, { requireSettled = fa
     const ids = new Set(componentFor(links, [id]));
     const scoped = links.filter(link => ids.has(String(link.portalNode)) && ids.has(String(link.bridgeNode)));
     // This is a graph inventory, not evidence that the data plane works.
-    if (scoped.some(link => !applied(link) || (requireSettled && link.rebuildDesiredEdited !== undefined && link.rebuildDesiredEdited !== false))) {
+    if (scoped.some(link => !applied(link) || (requireSettled && link.rebuildDesiredEdited !== undefined
+        && typeof link.rebuildDesiredEdited !== 'boolean'))) {
         throw fail('REBUILD_L2TP_TOPOLOGY_NOT_APPLIED');
     }
     const peers = ids.size > 1 ? await read(Node.find({ _id: { $in: [...ids].filter(n => n !== id) } })
@@ -78,11 +81,14 @@ async function readTopology(Node, Link, node, panelDomain, { requireSettled = fa
     });
     if (!ready.length || ready.some(edge => edge.sha !== ready[0].sha)) throw fail('REBUILD_L2TP_TOPOLOGY_NOT_APPLIED');
     if (requireSettled) ready.sort((a, b) => a.id.localeCompare(b.id));
+    const edited = requireSettled ? scoped.filter(row => row.rebuildDesiredEdited === true)
+        .map(row => String(row._id)).sort() : [];
     const transit = [...relay.outgoing.filter(edge => edge.mode === 'reverse'),
         ...relay.incoming.filter(edge => edge.mode === 'forward' && edge.protocol === 'vless')]
         .map(({ id: linkId, mode, link }) => ({ linkId, mode, port: link.tunnelPort, uuid: link.tunnelUuid }));
     return {
         appliedMain: ready[0].sha,
+        ...(requireSettled && { component: [...ids], edited, linkVersion: fingerprintLinks(scoped) }),
         // Compare authoritative inputs, not the periodically updated health time.
         topologyWitness: { ready, peers: peers.map(({ _id, ip, domain, cascadeRole }) => [String(_id), ip, domain, cascadeRole])
             .sort((a, b) => a[0].localeCompare(b[0])), relay: [node.ip, node.domain],

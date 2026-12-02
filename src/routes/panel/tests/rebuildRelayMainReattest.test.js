@@ -88,12 +88,17 @@ function fixture(t) {
             return { acknowledged: true, deletedCount: 1 };
         },
     };
-    const query = (rows, one) => {
+    const query = (rows, one, options) => {
         let fields;
-        return { select(value) { fields = new Set(value.split(' ').map(key => key.replace(/^\+/, '').split('.')[0])); return this; },
+        return { select(value) {
+            const paths = value.split(' ');
+            if (paths.some(key => !key.startsWith('+'))) fields = new Set(paths.map(key => key.replace(/^\+/, '').split('.')[0]));
+            return this;
+        },
             read(mode) { assert.equal(mode, 'primary'); return this; }, readConcern(mode) { assert.equal(mode, 'majority'); return this; },
             async lean() {
-                const projected = rows.map(row => Object.fromEntries(Object.entries(row).filter(([key]) => key === '_id' || fields.has(key))));
+                const projected = rows.map(row => Object.fromEntries(Object.entries(row).filter(([key]) =>
+                    fields ? key === '_id' || fields.has(key) : options?.projection?.[key] !== 0)));
                 return structuredClone(one ? projected[0] : projected);
             },
         };
@@ -101,14 +106,42 @@ function fixture(t) {
     const service = serviceModule.createRebuildService;
     t.mock.method(serviceModule, 'createRebuildService', () => {
         f.constructs++;
-        return service({ env, Link: { find: () => query(f.links.filter(l => l.active || l.rebuildDelete)) },
-            Node: { findById: id => query(f.nodes.filter(n => n._id === id), true), find: ({ _id }) => query(f.nodes.filter(n => _id.$in.includes(n._id))) },
-            State: { findOne: ({ node }) => query(f.state?.node === node ? [f.state] : [], true) },
-            L2tpUser: {}, cache: {}, sync: {}, locks: makeLocks(store), relayGrantStore: snapshots,
+        const actual = service({ env, Link: { find: (filter, _, options) => query(f.links.filter(l =>
+            filter._id ? filter._id.$in.includes(l._id) : l.active || l.rebuildDelete), false, options),
+            updateOne: () => assert.fail('Preview must not publish') },
+            Node: { findById: id => query(f.nodes.filter(n => n._id === id), true),
+                findOne: ({ _id }) => query(f.nodes.filter(n => _id === n._id), true),
+                find: ({ _id }) => query(f.nodes.filter(n => _id.$in.includes(n._id))) },
+            State: { findOne: ({ node }) => query(f.state?.node === node ? [f.state] : [], true),
+                find: ({ node }) => query(node.$in.includes(f.state?.node) ? [f.state] : []) },
+            L2tpUser: {}, cache: {}, sync: { _getUsersForNode: async () => [] }, locks: makeLocks(store), relayGrantStore: snapshots,
             assertNoRelayAccountIntent: async () => { if (f.accountPending) throw Object.assign(Error('private'), { code: 'REBUILD_L2TP_ACCOUNTS_BLOCKED' }); },
-            compose: () => assert.fail('desired MAIN must not be composed'), connect: () => assert.fail('ordinary connector used'),
+            compose: input => {
+                assert.ok(f.previewProfiles && f.lock);
+                f.compositions = (f.compositions || 0) + 1;
+                return input.nodes.flatMap(({ _id }) => ['main', 'bridge'].map(profile =>
+                    ({ nodeId: _id, profile, config: f.previewProfiles(_id, profile) })));
+            },
+            connect: async node => observations(node), connectBoundRelay: node => observations(node),
         });
+        return { ...actual, async reattestRelayMain(...args) {
+            try { return await actual.reattestRelayMain(...args); }
+            catch (error) { if (f.previewProfiles) f.observedError = error; throw error; }
+        } };
     });
+    function observations(node) {
+        assert.ok(f.previewProfiles && f.lock);
+        return { async attest() {}, async requireSupportedCore() {}, async verifyIdentity() {}, async close() {},
+            async read(profile) {
+                const config = f.previewProfiles(node._id, profile);
+                if (f.previewDrift && node._id === bridgeId && profile === 'bridge') return { ...config, routing: { rules: [] } };
+                return config;
+            },
+            async checkActivation(options) { assert.deepEqual(options, { readOnly: true, reattestRuntime: false }); },
+            async stagePair() { assert.fail('Preview must not stage'); },
+            async putPair() { assert.fail('Preview must not restart'); },
+        };
+    }
     const config = require('../../../../config');
     const savedMode = process.env.C3_REBUILD_ENABLED, savedWhitelist = config.PANEL_IP_WHITELIST;
     process.env.C3_REBUILD_ENABLED = 'true';
@@ -201,7 +234,7 @@ const otherCandidate = digest(Buffer.from(oldBytes.toString().trim()));
 
 function relayChain(t, { mixed = false } = {}) {
     const f = fixture(t);
-    const portal = { _id: '2'.repeat(24), active: true, type: 'xray', cascadeRole: 'portal', ip: '192.0.2.22' };
+    const portal = { _id: '2'.repeat(24), active: true, type: 'xray', cascadeRole: 'portal', ip: '192.0.2.22', xray: { security: 'none' } };
     const exit = { ...f.nodes[1], _id: '4'.repeat(24), ip: '2001:db8::6' };
     f.nodes[1].cascadeRole = 'relay';
     f.nodes.push(portal, exit);
@@ -256,6 +289,48 @@ test('p/r/b/b6: different published candidate SHA reaches only the exact no-writ
     assert.equal(code(response), 'REBUILD_L2TP_DIRECT_MAIN_REATTEST_REFUSED');
     assert.equal(response.json.error.retryAllowed, false);
     assert.deepEqual(f.frames, [{ action: 'reattest-main', machineId, backupId, nodeId, network, appliedMain: otherCandidate }]);
+    clean(f);
+});
+
+for (const kind of ['equivalent', 'different BRIDGE', 'different selector', 'late row drift']) test(`edited chain: ${kind}`, async t => {
+    const f = relayChain(t);
+    const incoming = f.links[0];
+    const tail = f.links.at(-1);
+    f.links.push({ ...tail, _id: '8'.repeat(24), tunnelPort: 20446, tunnelUuid: '80000000-0000-4000-8000-000000000000',
+        priority: 200, geoRouting: { enabled: true, geoip: ['ru'] },
+        rebuildApplied: { ...tail.rebuildApplied, port: 20446, uuid: '80000000-0000-4000-8000-000000000000' } });
+    incoming.rebuildDesiredEdited = true;
+    incoming.rebuildExit = incoming.rebuildAppliedExit = { nodeId: f.nodes.at(-1)._id, relayGeo: false };
+    if (kind === 'different selector') incoming.rebuildExit = null;
+    else {
+        const { compileRebuildGraph } = require('../../../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+        const { buildTransitChannels } = require('../../../modules/relay-l2tp/services/rebuildTransitChannels');
+        assert.ok(buildTransitChannels(compileRebuildGraph(f)).artifacts.length, 'fixture needs scoped transit');
+    }
+    f.previewDrift = kind === 'different BRIDGE';
+    if (kind === 'late row drift') f.beforeStdin = () => { incoming.name = 'new draft name'; };
+    f.previewProfiles = (id, profile) => ({ inbounds: id === nodeId && profile === 'main' ? [{
+        tag: `relay-l2tp-${nodeId}`, port: network.tproxyPort, protocol: 'dokodemo-door',
+        settings: { followRedirect: true }, streamSettings: { sockopt: { tproxy: 'tproxy' } },
+    }] : [], ...(id === nodeId && profile === 'main' && {
+        routing: { rules: [{ ruleTag: 'rebuild-policy-transit-d0000000-default' }] },
+    }) });
+    const before = structuredClone(f.links);
+    const response = await f.send();
+    if (response.status === 503) assert.fail(f.observedError?.stack ?? 'unexpected unavailable');
+    if (kind === 'equivalent') {
+        assert.equal(response.status, 200, f.observedError?.stack ?? code(response));
+        assert.equal(f.compositions, 1);
+        assert.equal(f.frames.length, 1);
+    } else {
+        assert.equal(response.status, 409);
+        assert.equal(code(response), 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED');
+        assert.equal(f.compositions, kind === 'different selector' ? undefined : 1);
+        assert.equal(f.frames.length, 0);
+        assert.equal(f.connects, kind === 'late row drift' ? 1 : 0);
+    }
+    if (kind === 'late row drift') before[0].name = 'new draft name';
+    assert.deepEqual(f.links, before);
     clean(f);
 });
 
@@ -345,7 +420,7 @@ for (const [name, mutate] of [
     ['no DIRECT owner', f => { delete f.state.rebuildInstallToken; }],
     ['wrong machine binding', f => { f.state.rebuildMachineId = '0'.repeat(32); }],
     ['pending replacement', f => { f.state.replacementFence = 1; }],
-    ['unpublished draft', f => { f.link.rebuildDesiredEdited = true; }],
+    ['malformed edit flag', f => { f.link.rebuildDesiredEdited = 'true'; }],
     ['missing source digest', f => { delete f.link.rebuildAppliedMainSha256; }],
     ['inexact applied descriptor', f => { f.link.rebuildApplied.port++; }],
     ['conflicting source digests', f => {

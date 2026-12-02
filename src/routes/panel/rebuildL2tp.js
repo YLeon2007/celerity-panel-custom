@@ -337,7 +337,7 @@ const mainRefusal = 'REBUILD_L2TP_MAIN_REATTEST_REFUSED';
 const mainNoWrite = 'REBUILD_L2TP_DIRECT_MAIN_REATTEST_REFUSED';
 const mainBlocked = new Map([
     ['REBUILD_BUSY', 'Завершите заблокировавшую операцию по её штатной процедуре. Совпадение байтов MAIN не разрешает снять блокировку.'],
-    ['REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', 'Нет точной опубликованной записи Apply для исходящих связей реле. Сверьте опубликованную топологию; не запускайте Apply автоматически.'],
+    ['REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', 'Не подтверждено, что черновик соответствует опубликованной топологии или что исходящие связи однозначно указывают на опубликованный MAIN реле. Сверьте Preview и публикацию; не запускайте Apply автоматически.'],
     [mainNoWrite, 'Реле отказало без записи. Проверьте точные восстановленные байты MAIN и завершение cutover. Не подставляйте хэш вручную.'],
 ]);
 function mainError(res, status, code, message) {
