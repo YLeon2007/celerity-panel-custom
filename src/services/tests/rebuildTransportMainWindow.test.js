@@ -226,6 +226,30 @@ test('MAIN open refuses nonaffirmative ownership, a lost lock and changed bindin
     });
 });
 
+test('only an exact committed release can use the release-only fence on the original SSH wire', async t => {
+    for (const [label, frame, committed, owner, result] of [
+        ['exact release', { action: 'release' }, true, false, null],
+        ['precommit release', { action: 'release' }, undefined, false, 'SSH_HELD_VERIFY'],
+        ['failed release proof', { action: 'release' }, false, true, 'SSH_HELD_VERIFY'],
+        ['extra named field', { action: 'release', unexpected: true }, true, false, 'SSH_HELD_VERIFY'],
+        ['write frame', { action: 'publish' }, true, false, 'SSH_HELD_VERIFY'],
+    ]) await t.test(label, async t => {
+        const f = fixture(t);
+        await f.transport.attest();
+        const channel = await f.transport.openMainWindow({ ...f.options, verifyCommittedRelease: () => committed });
+        f.state.owner = owner;
+        if (result) {
+            await fails(channel.request(frame), result);
+            assert.deepEqual(f.writes, [PREAMBLE]);
+        } else {
+            assert.deepEqual(await channel.request(frame), { ok: true });
+            await channel.finish();
+            assert.deepEqual(f.writes, [PREAMBLE, '{"action":"release"}\n']);
+        }
+        assert.equal(f.counts().dials, 1);
+    });
+});
+
 test('MAIN refuses a frame after fence or binding loss and never replays its write', async t => {
     for (const [name, lose] of [
         ['owner', f => { f.state.owner = undefined; }],

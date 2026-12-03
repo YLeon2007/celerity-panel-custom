@@ -135,7 +135,7 @@ async function request(channel, action, fields) {
 // for an applied terminal proof and must not replay ambiguous commits.
 async function runJournaledMainApply({ journal, artifacts, retain, transitions, heldNodeIds, verifyFence,
     terminalAuthority = verifyFence, openWindow, verifySnapshot, verifyAgentEndpoint, readAgentManagedFlows, syncNodeUsers,
-    prove, verifyTerminal, settle, verifyPublication, observe }) {
+    prove, verifyTerminal, settle, verifyPublication, warnCommittedPeers, observe }) {
     const owner = cutoverOwner(retain);
     need(owner && Array.isArray(transitions) && transitions.length > 0 && transitions.length <= 128 &&
         [verifyFence, terminalAuthority, openWindow, verifySnapshot, verifyAgentEndpoint, readAgentManagedFlows, syncNodeUsers,
@@ -173,7 +173,7 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     const ownsNodes = () => [...nodeFences.values()].every(owns => owns());
     need(ownsNodes() && await verifyFence(plan) === true && ownsNodes(), 'REBUILD_MAIN_AUTHORITY_UNPROVED');
     const reservation = await owner.promote(identity, roster);
-    let active, failure, terminal, revoked = false, drain;
+    let active, failure, terminal, revoked = false, drain, committedReleaseHead;
     const fact = (state, ctx) => state && equal(state.plan, plan) && equal(ctx.plan, plan);
     function current(ctx, durable = false) {
         const state = journal.read(plan.scope, durable);
@@ -241,6 +241,15 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                         if (checkpoint && (active?.host !== host || pending?.step.id !== next.step.id ||
                             pending.direction !== next.direction || pending.checkpoint !== checkpoint)) return false;
                         return await fenced(next) && host.flight === flight && current(next).head === state.head;
+                    }, async verifyCommittedRelease() {
+                        const flight = host.flight;
+                        const head = committedReleaseHead;
+                        if (!head) return undefined; // Precommit and rollback use the normal frame fence.
+                        if (flight?.action !== 'release' || !ownsNodes() || revoked ||
+                            host.failed || host.closed || active || await reservation.verify() !== true) return false;
+                        const state = current(flight.ctx);
+                        return !revoked && ownsNodes() && host.flight === flight && !host.closed && !host.failed && !active &&
+                            committedReleaseHead === head && state.status === 'applied' && !state.pending && state.head === head;
                     },
                 });
                 await control(host, 'hold', ctx);
@@ -275,8 +284,9 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         await terminalFence(ctx);
         return true;
     }
-    async function releaseHolds() {
-        await confirmTerminalHolds();
+    async function releaseHolds(committed) {
+        if (!committed) await confirmTerminalHolds();
+        else checkSync('terminal-writer-roster', () => need(hosts.size === writerRoster.length && !active, lockError));
         for (const host of hosts.values()) {
             await check('terminal-host-release-ack', () => control(host, 'release'));
             await check('terminal-host-release-finish', () => host.channel.finish());
@@ -499,14 +509,27 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
             const settled = await settle(result.status, pins, plan, confirmTerminalHolds);
             checkSync('terminal-settlement-result', () => need(settled === true));
             await reservation.settle(async () => {
-                await releaseHolds();
+                const committed = result.status === 'applied';
+                if (committed) {
+                    // A terminal host receipt alone never grants this phase.
+                    // It is entered only by the original acknowledged publisher.
+                    await verifyPublication(result.status);
+                    exactTail();
+                    committedReleaseHead = final.head;
+                }
+                try { await releaseHolds(committed); }
+                finally {
+                    committedReleaseHead = undefined;
+                    if (committed) warnCommittedPeers?.();
+                }
                 await verifyPublication(result.status);
-                await terminalFence({ plan });
+                if (!committed) await terminalFence({ plan });
                 return exactTail();
             }, async () => {
                 // The original writer has finished and readers are closed.
                 // No host I/O here: only the exact stored business result
                 // and durable terminal tail can authorize deletion now.
+                exactTail();
                 await verifyPublication(result.status);
                 return exactTail();
             });

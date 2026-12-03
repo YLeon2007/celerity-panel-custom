@@ -201,7 +201,7 @@ function openHeldExec(command, { timeout, maxFrameBytes, verifyBeforeFrame, prea
         if (Buffer.byteLength(json) >= maxFrameBytes) return stop(limit());
         const bytes = Buffer.from(`${json}\n`);
         let allowed;
-        try { allowed = await verifyBeforeFrame(); } catch { /* verifier did not affirm */ }
+        try { allowed = await verifyBeforeFrame(json); } catch { /* verifier did not affirm */ }
         if (!live()) return;
         if (allowed !== true) return stop(error('VERIFY', 'frame verifier did not affirm'));
         if (!writable()) return;

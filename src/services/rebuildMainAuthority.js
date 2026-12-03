@@ -281,8 +281,9 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
                 }
                 return observed;
             };
-            const peer = { authoritySha256, readMainSha256, async verify(target, expected) {
-                return target === id && expected === authoritySha256 && await transport.verifyMainConnection() === true;
+            const peer = { authoritySha256, readMainSha256, mainConnectionIssue: () => transport.mainConnectionIssue?.(),
+                async verify(target, expected, plan, note) {
+                return target === id && expected === authoritySha256 && await transport.verifyMainConnection(note) === true;
             } };
             if (own.length) {
                 const first = await observeMain(transport, node);

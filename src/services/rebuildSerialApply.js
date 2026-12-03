@@ -15,7 +15,8 @@ const { planSerialScopedTransition } = require('./rebuildTransitActivationPlan')
 const { runJournaledMainApply } = require('./rebuildTransitMainApply');
 const { logMainFenceCheck } = require('./rebuildMainFenceChecks');
 const { transactOnce, AcknowledgedCommitCleanupError } = require('./rebuildRelayInstallTransaction');
-const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
+const { createMainPublicationEvidence, mainPublicationImage: image } = require('./rebuildMainPublicationEvidence');
+const { logTerminalCheck, logTerminalPeer, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 
 const MAX = 128;
 const inventoryLimit = 2048;
@@ -32,13 +33,7 @@ const read = session => ({ timeoutMS: 5000, ...(session ? { session } : {
 }) });
 const typed = { promoteValues: false, bsonRegExp: true };
 const unpack = (bytes, options) => BSON.deserialize(bytes, options);
-// Outside the transaction, ignore only independent health telemetry; never
-// business metadata (including the edit flag and any unknown field).
-const telemetry = ['status', 'lastError', 'lastHealthCheck', 'latencyMs', 'updatedAt', 'rebuildReverseObservation'];
-function image(row, written = []) {
-    const omit = new Set(telemetry.filter(key => !written.includes(key)));
-    return BSON.serialize(Object.fromEntries(Object.keys(row).sort().filter(key => !omit.has(key)).map(key => [key, row[key]])));
-}
+
 function publication(link, roles, pins) {
     const source = String(link.portalNode), main = pins.get(source);
     need(isSha(main));
@@ -125,6 +120,7 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                     const peer = peers.get(n);
                     return [n, { digest: peer.authoritySha256, verify: peer.verify.bind(peer),
                         managed: Array.isArray(peer.managed) ? [...peer.managed] : undefined,
+                    mainConnectionIssue: typeof peer.mainConnectionIssue === 'function' ? peer.mainConnectionIssue.bind(peer) : undefined,
                         readMainSha256: typeof peer.readMainSha256 === 'function' ? peer.readMainSha256.bind(peer) : undefined }];
                 }));
                 const composition = { ...profiles, nodes, links: prepared, affectedNodeIds: ids, followRelayStates: [...states.values()] };
@@ -161,12 +157,29 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                     await verify('panel-lock-authority', locked);
                     await verify('panel-provider-authority', async () => need(await verifyFence(plan) === true));
                     await verify('panel-peer-authority', async () => {
-                        for (const [node, peer] of pinned) need(await peer.verify(node, peer.digest, plan) === true);
+                        for (const [node, peer] of pinned) need(await peer.verify(node, peer.digest, plan,
+                            diagnostic === 'terminal' ? issue => logTerminalPeer(node, issue) : undefined) === true);
                     });
                     await verify('panel-lock-authority', locked);
                     return true;
                 };
                 const terminalAuthority = plan => fenced(plan, 'terminal');
+                const checkCommitConnections = () => checkSync('mongo-commit-peer-authority', () => {
+                    let lost = false;
+                    for (const [node, peer] of pinned) {
+                        const issue = peer.mainConnectionIssue?.();
+                        if (issue === undefined) continue;
+                        lost = true;
+                        logTerminalPeer(node, issue);
+                    }
+                    need(!lost);
+                });
+                const warnCommittedPeers = () => {
+                    for (const [node, peer] of pinned) {
+                        try { logTerminalPeer(node, peer.mainConnectionIssue?.(), true); }
+                        catch { /* Advisory only; never perform peer I/O here. */ }
+                    }
+                };
                 const verifyUntouched = async plan => {
                     await terminalAuthority(plan);
                     await check('panel-unchanged-main', async () => {
@@ -193,10 +206,12 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                 // dispatch, but don't touch any business records here.
                 await checkScope(preimages);
                 await checkStates();
+                const publicationEvidence = createMainPublicationEvidence({ Link, State });
+                const stateSnapshot = await publicationEvidence.snapshotStates(ids);
                 await locked();
-                let terminal, businessPostimages, consumed = false, published = false;
+                let terminal, publicationIdentity, consumed = false, published = false;
                 const result = await runJournaledMainApply({ journal, artifacts, transitions, heldNodeIds: ids, retain, verifyFence: fenced,
-                    openWindow, verifySnapshot, verifyAgentEndpoint, readAgentManagedFlows, syncNodeUsers, prove, observe, terminalAuthority,
+                    openWindow, verifySnapshot, verifyAgentEndpoint, readAgentManagedFlows, syncNodeUsers, prove, observe, terminalAuthority, warnCommittedPeers,
                     async verifyTerminal(ctx, latest) {
                         terminal = undefined;
                         await verifyUntouched(ctx.plan);
@@ -248,7 +263,7 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                             new Map(links.map(link => [String(link._id), publication(link, roles, terminal.pins)])));
                         const postimages = new Map();
                         const business = new Map();
-                        let entered = false, committing = false;
+                        let entered = false, committing = false, commitAcknowledged = false;
                         try {
                             await transactOnce(Link, State, async session => {
                                 entered = true;
@@ -278,12 +293,25 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                                     });
                                 }
                                 await check('mongo-transaction-postimage', () => checkScope(postimages, session));
+                                const staged = { journal, artifacts, plan, head: final.head, linkId, nodeIds: ids };
+                                await check('mongo-publication-evidence', () => publicationEvidence.stage({ ...staged, session,
+                                    proofSha256: terminal.digest, business, stateSnapshot }));
                                 await terminalFence(); // last await inside the one-shot transaction
-                            }, () => { committing = true; });
+                            }, () => {
+                                // Close the await gap after the last full fence.
+                                checkCommitConnections();
+                                committing = true;
+                            }, () => {
+                                commitAcknowledged = true;
+                                // Exact original sockets cannot reconnect in
+                                // place. A loss observed at ACK is not an idle
+                                // peer failure known to occur after COMMIT.
+                                checkCommitConnections();
+                            });
                         } catch (err) {
                             if (!entered) logTerminalCheck('mongo-transaction-start');
                             else if (err instanceof AcknowledgedCommitCleanupError) logTerminalCheck('mongo-commit-cleanup');
-                            else if (committing) logTerminalCheck('mongo-commit-ack');
+                            else if (committing && !commitAcknowledged) logTerminalCheck('mongo-commit-ack');
                             throw err;
                         }
                         // The transaction proves all fields we wrote (including
@@ -292,17 +320,14 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                         // Prove the same typed business image, not their samples.
                         await check('mongo-majority-postimage', () => checkScope(business));
                         await check('mongo-majority-state', () => checkStates());
-                        await terminalFence();
                         await check('panel-cache-invalidate', invalidate);
-                        await terminalFence();
-                        businessPostimages = business;
+                        publicationIdentity = { identity: plan, journal, artifacts, head: final.head, nodeIds: ids };
                         published = true;
                         return true;
                     },
                     async verifyPublication(status) {
                         if (status === 'applied') {
-                            await check('mongo-handback-postimage', () => checkScope(businessPostimages));
-                            await check('mongo-handback-state', () => checkStates());
+                            await check('mongo-handback-postimage', () => publicationEvidence.verify(publicationIdentity));
                         }
                     },
                 });

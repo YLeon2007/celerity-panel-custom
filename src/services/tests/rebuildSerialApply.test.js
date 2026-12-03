@@ -12,6 +12,7 @@ const { createRebuildService } = require('../rebuildService');
 const { makeLocks, nodeLockVerifier } = require('../rebuildLocks');
 const { createFileCutoverJournal } = require('../rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
+const { COLLECTION: publicationCollection } = require('../rebuildMainPublicationEvidence');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { compileRebuildGraph } = require('../../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const { buildTransitChannels } = require('../../modules/relay-l2tp/services/rebuildTransitChannels');
@@ -51,6 +52,7 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
     const journal = createFileCutoverJournal({ directory: path.join(root, 'journal') });
     const artifacts = createCutoverArtifactStore({ directory: path.join(root, 'artifacts'), key: randomBytes(32) });
     const events = [], counts = { open: 0, begin: 0, write: 0, commit: 0, abort: 0, invalidate: 0 };
+    const receiptsById = new Map();
     let lock, stored = desired.map(clone), scope, releaseFinished = 0;
     const match = q => lock && Object.entries(q).every(([k, v]) => k === '$expr' ?
         (assert.equal(v.$eq[0], '$$ROOT'), BSON.serialize(lock).equals(BSON.serialize(v.$eq[1].$literal))) : lock[k] === v);
@@ -79,7 +81,9 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
     const state = () => scope && journal.read(scope);
     const fenced = () => lock?.cutover?.scope === scope && lock?.allowStaleUnlock === false &&
         cards.every(({ _id }) => nodeLockVerifier(String(_id))());
+    let peerLost = false;
     class Session {
+        client = client;
         transaction = { transition: value => { assert.equal(value, 'TRANSACTION_COMMITTED'); this.active = false; } };
         startTransaction(opts) {
             assert(fenced()); assert.equal(state().status, 'applied'); assert.equal(opts.readConcern.level, 'snapshot');
@@ -87,19 +91,21 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
         }
         inTransaction() { return this.active; }
         async abortTransaction() { counts.abort++; this.active = false; }
-        async endSession() { assert(!this.active); }
+        async endSession() {
+            assert(!this.active);
+            if (fault === 'post-commit-peer') peerLost = true;
+        }
         async commitTransaction() { assert.fail('retryable driver helper'); }
     }
     let session;
-    const db = {
-        async startSession() { session = new Session(); return session; },
-        transaction() { assert.fail('retryable body'); },
-        getClient: () => ({ db(name) {
+    const client = { db(name) {
             assert.equal(name, 'admin');
             return { async command(command, opts) {
                 assert.equal(command.commitTransaction, 1); assert.equal(command.writeConcern.w, 'majority');
                 assert.equal(opts.session, session); assert(fenced()); assert(session.inTransaction());
                 counts.commit++; stored = session.rows;
+                if (session.receipt) receiptsById.set(session.receipt.id, session.receipt.bytes);
+                if (fault === 'pending-commit-peer') peerLost = true;
                 if (fault === 'commit') throw Error('modeled lost reply after commit');
                 if (fault === 'postread') stored[0].rebuildAppliedExit.relayGeo = true;
                 if (fault === 'post-commit-health') {
@@ -110,7 +116,25 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                 }
                 return { ok: 1 };
             } };
-        } }),
+    } };
+    const db = {
+        async startSession() { session = new Session(); return session; },
+        transaction() { assert.fail('retryable body'); },
+        getClient: () => client,
+        collection(name) {
+            assert.equal(name, publicationCollection);
+            return { async insertOne(row, opts) {
+                assert.equal(opts.session, session);
+                assert(session.inTransaction() && !session.receipt && !receiptsById.has(row._id));
+                session.receipt = { id: row._id, bytes: BSON.serialize(row) };
+                return { acknowledged: true, insertedId: row._id };
+            }, async findOne(filter, opts) {
+                if (opts.session) assert.equal(opts.session, session);
+                else assert.equal(opts.readConcern.level, 'majority');
+                if (opts.session && session.receipt?.id === filter._id) return session.receipt.bytes;
+                return receiptsById.get(filter._id) ?? null;
+            } };
+        },
     };
     const Link = { db, find: () => query(stored), collection: {
         find(filter, opts) {
@@ -148,19 +172,28 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
     const authority = async ({ ids, verify }) => {
         await verify();
         const peers = new Map(ids.map(n => [n, { authoritySha256: sha(n), managed: [managed],
+            mainConnectionIssue() {
+                return n === id(1) && (peerLost || fault === 'post-release-peer' && releaseFinished)
+                    ? 'connection' : undefined;
+            },
             async readMainSha256() { return sha(bytes(current.get(n).data)); }, async verify(target, digest) {
-            assert.equal(target, n); assert.equal(digest, sha(n));
-            return !(n === id(1) && (fault === 'peer' || fault === 'post-commit-peer' && counts.commit));
+                assert.equal(target, n); assert.equal(digest, sha(n));
+                return !(n === id(1) && (fault === 'peer' || peerLost ||
+                    fault === 'post-release-peer' && releaseFinished));
         } }]));
         return { before: fault === 'admission-profile' ? before.map((p, i) => i ? p :
             { ...p, config: { ...p.config, log: { loglevel: 'error' } } }) : before, peers, journal, artifacts,
             async verifyFence(plan) { scope = plan.scope; return true; },
-            async openWindow(n, { verifyBeforeFrame }) {
+            async openWindow(n, { verifyBeforeFrame, verifyCommittedRelease }) {
                 if (mounted !== 'stock') assert.notEqual(n, id(1), 'untouched portal must not have a writer');
                 assert(fenced()); counts.open++;
                 let staged, held = false, releasing = false;
                 return { async request({ action, target, desiredSha256 }) {
-                    assert(await verifyBeforeFrame());
+                    if (action === 'release' && state().status === 'applied') assert.equal(await verifyCommittedRelease(), true);
+                    else {
+                        assert.equal(await verifyCommittedRelease(), undefined);
+                        assert(await verifyBeforeFrame());
+                    }
                     if (action === 'hold') {
                         assert(!held);
                         if (['not-dispatched', 'not-dispatched-ack', 'journal-drift'].includes(fault))
@@ -250,7 +283,8 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
         };
     }
     const make = (serialMainAuthority, factory = createRebuildService, overrides = {}) => factory({ Link: native ?? Link,
-        Node: { db: selectedDb, find: () => query(cards) }, State: { db: selectedDb, find: () => query([]) },
+        Node: { db: selectedDb, find: () => query(cards) }, State: { db: selectedDb, find: () => query([]),
+            collection: native?.stateCollection ?? { find: () => ({ async *[Symbol.asyncIterator]() {} }) } },
         L2tpUser: { db: selectedDb }, sync, locks, env: { C3_REBUILD_ENABLED: 'true',
             ...(mounted && serialMainAuthority && { C3_REBUILD_CHAIN_APPLY: '1' }) }, assertNoRelayAccountIntent: async () => {},
         connect: reader, serialMainAuthority,
@@ -275,7 +309,8 @@ test('real replica set proves exact business BSON after independent post-commit 
     await collection.insertMany(seed, { writeConcern: { w: 'majority' } });
     const countBefore = mongo.commands.length;
     let healthWrites = 0;
-    const f = fixture(t, undefined, { db: realLink.db, find: realLink.find.bind(realLink), collection: {
+    const f = fixture(t, undefined, { db: realLink.db, find: realLink.find.bind(realLink),
+        stateCollection: realLink.db.collection('fixture_empty_l2tp_states'), collection: {
         updateMany: collection.updateMany.bind(collection),
         find(filter, opts) {
             return { async *[Symbol.asyncIterator]() {
@@ -302,6 +337,9 @@ test('real replica set proves exact business BSON after independent post-commit 
     assert.equal(commit.length, 1);
     assert.equal(commit[0].writeConcern.w, 'majority');
     assert(writes.every(c => c.lsid === commit[0].lsid && c.txnNumber === commit[0].txnNumber && c.autocommit === false));
+    const receipts = calls.filter(c => c.name === 'insert' && c.collection === publicationCollection);
+    assert.equal(receipts.length, 1);
+    assert(receipts[0].lsid === commit[0].lsid && receipts[0].txnNumber === commit[0].txnNumber && receipts[0].autocommit === false);
     assert.equal(calls.filter(c => c.name === 'abortTransaction').length, 0);
     assert.equal(healthWrites, 2);
     assert.equal(f.releaseFinished(), f.counts.open);
@@ -694,12 +732,29 @@ test('confirmed rollback writes no panel business state', async t => {
     assert.equal(f.counts.begin, 0); assert.deepEqual(f.stored(), links); assert.equal(f.lock(), null);
 });
 
+for (const fault of ['post-commit-peer', 'post-release-peer']) {
+    test(`serial ${fault}: confirmed COMMIT releases all writers and the exact lock once`, async t => {
+        const log = t.mock.method(require('../../utils/logger'), 'warn', () => {});
+        const f = fixture(t, fault);
+        assert.equal((await f.service.applySerialMain(anchor)).status, 'applied');
+        assert.equal(f.counts.commit, 1);
+        assert.equal(f.releaseFinished(), f.counts.open);
+        assert.deepEqual(f.events, ['invalidate', 'release']);
+        assert.equal(f.lock(), null);
+        const actual = log.mock.calls.map(call => JSON.parse(call.arguments[0]));
+        assert.deepEqual(actual.filter(row => row.event === 'rebuild.main_terminal.peer_unconfirmed'), [
+            { event: 'rebuild.main_terminal.peer_unconfirmed', checkId: 'panel-peer-authority', nodeTail: id(1).slice(-4), predicate: 'connection' },
+        ]);
+    });
+}
+
 for (const [fault, checkId, begins, writes, commits, aborts] of [
     ['no-pin', 'panel-terminal-pin-roster', 0, 0, 0, 0], ['drift', 'mongo-transaction-preimage', 1, 0, 0, 1],
     ['cas', 'mongo-publication-write', 1, 2, 0, 1], ['write-ack', 'mongo-publication-write', 1, 2, 0, 1],
     ['readback', 'mongo-transaction-postimage', 1, links.length, 0, 1],
     ['commit', 'mongo-commit-ack', 1, links.length, 1, 0], ['postread', 'mongo-majority-postimage', 1, links.length, 1, 0],
-    ['post-commit-peer', 'panel-peer-authority', 1, links.length, 1, 0],
+    ['pending-commit-peer', 'mongo-commit-peer-authority', 1, links.length, 1, 0],
+
     ['host-release-ack', 'terminal-host-release-ack', 1, links.length, 1, 0],
     ['host-release-finish', 'terminal-host-release-finish', 1, links.length, 1, 0],
     ['late-postimage', 'mongo-handback-postimage', 1, links.length, 1, 0],

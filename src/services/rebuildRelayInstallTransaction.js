@@ -11,7 +11,7 @@ class AcknowledgedCommitCleanupError extends Error {
 // No withTransaction (body replay) or ClientSession.commitTransaction
 // (implicit commit retry). A lost commit response stays unknown. Keep this
 // one-shot driver boundary aligned with topologyV2Settlement in this repo.
-async function transactOnce(State, User, work, beforeCommit) {
+async function transactOnce(State, User, work, beforeCommit, atCommitAcknowledgement) {
     const db = State.db;
     if (!db || db !== User.db) throw new Error('Install requires a shared transaction-capable database');
     const session = await db.startSession();
@@ -29,6 +29,9 @@ async function transactOnce(State, User, work, beforeCommit) {
             throw new Error('Install transaction commit unconfirmed');
         }
         acknowledged = true;
+        // Synchronous observer at the raw ACK boundary, before session
+        // disposal can yield. A refusal here never authorizes abort/replay.
+        atCommitAcknowledgement?.();
         return result;
     } catch (error) {
         failed = true;

@@ -71,6 +71,18 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         await attestMachine();
         await authority.verify();
     }
+    function mainStateIssue(){
+        if(closed)return 'closed';
+        if(!attested)return 'attested';
+        if(runtimeUnsafe)return 'runtimeUnsafe';
+    }
+    function mainConnectionIssue(){
+        const issue=mainStateIssue();
+        if(issue)return issue;
+        try{if(execPinned?.verifyConnection?.()===true)return;}
+        catch{ /* Never expose the original SSH diagnostic. */ }
+        return 'connection';
+    }
     async function openMainWindow(options){
         const live=()=>{
             if(closed||!connected||!attested||runtimeUnsafe||typeof execPinned?.openHeld!=='function'){
@@ -79,9 +91,16 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         };
         live();
         if(mainWindowUsed)throw fail('REBUILD_MAIN_WINDOW_USED');
-        const {timeout,maxFrameBytes,verifyOwner,verifyBeforeFrame,bootstrap}=options??{};
+        const {timeout,maxFrameBytes,verifyOwner,verifyBeforeFrame,verifyCommittedRelease,bootstrap}=options??{};
         if(typeof verifyOwner!=='function'||typeof verifyBeforeFrame!=='function')throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
-        const verify=async frame=>{
+        const verify=async (frame,json)=>{
+            // Only the private adapter authorizes a release on this same
+            // original channel after COMMIT and independent readback. The
+            // lower SSH layer still verifies its original socket at handoff.
+            if(frame&&json==='{"action":"release"}'&&verifyCommittedRelease){
+                const proof=await verifyCommittedRelease();
+                if(proof!==undefined)return proof===true&&!closed;
+            }
             live();
             let owned;
             try{owned=await verifyOwner();}catch{ /* A missing owner proof is a refusal. */ }
@@ -110,7 +129,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             proofs.set(arch,proof);
         }
         const {command,preamble}=require('./rebuildRelayDirect').bundledMainReceiverCommand(bootstrap,proof);
-        const limits=heldOptions(command,{timeout,maxFrameBytes,preamble,verifyBeforeFrame:()=>verify(true)});
+        const limits=heldOptions(command,{timeout,maxFrameBytes,preamble,verifyBeforeFrame:json=>verify(true,json)});
         await verify(false);
         live();
         return execPinned.openHeld(command,limits);
@@ -323,10 +342,14 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     return {read,readMainSha256,requireSupportedCore,requireSupportedCoreIdentity,stagePair,putPair,close,checkMainRoutingService,
         ...(authority&&{attest}),
         ...(authority?.verifyMainBinding&&{openMainWindow}),
-        ...(authority?.mainApply&&{async verifyMainConnection(){
-            if(closed||!attested||runtimeUnsafe)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
-            await authority.verifyMainBinding();
-            if(closed||execPinned?.verifyConnection?.()!==true)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        ...(authority?.mainApply&&{mainConnectionIssue,async verifyMainConnection(note){
+            const refuse=issue=>{note?.(issue);throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');};
+            const initial=mainStateIssue();
+            if(initial)refuse(initial);
+            try { await authority.verifyMainBinding(); }
+            catch(error) { note?.('binding'); throw error; }
+            const issue=mainConnectionIssue();
+            if(issue)refuse(issue);
             return true;
         }, observeMain:command=>run(command,{timeout:12000,maxOutputBytes:65536})}),
         ...(authority?.merged&&{verifyIdentity}),
