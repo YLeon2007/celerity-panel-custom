@@ -337,6 +337,18 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             return fn(verifyApply);
         },serialEligible&&!req.preview?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>usingTransports(transports,fn)),
             links:retire?observedLinks:()=>Link.find({$or:[{active:true},{rebuildDelete:true}]},null,fullLinkRead).lean(),
+            async clearRevertedDraft(link){
+                // The coordinator proved the whole component matches the live profiles.
+                // Only clear the confirmed link's UI marker, not another draft or health.
+                const receipt=link.rebuildApplied;
+                if(!receipt||Object.keys(receipt).length!==5||!Number.isFinite(link.updatedAt?.getTime?.()))return;
+                const applied=appliedLink(link);
+                if(!isDeepStrictEqual({...receipt,listener:String(receipt.listener)},
+                    {...applied,listener:String(applied.listener)}))return;
+                const result=await Link.updateOne({_id:link._id,active:true,rebuildDelete:{$ne:true},lifecycle:null,
+                    updatedAt:link.updatedAt,rebuildDesiredEdited:true},{$set:{rebuildDesiredEdited:false}},{timestamps:false});
+                if(result.acknowledged!==true)throw fail('REBUILD_LINK_CHANGED');
+            },
             assertExitsUnused:checkExitRemoval,
             async build(ids,links,retirement){
                 const nodes=ids.length?await Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT}`).lean():[];

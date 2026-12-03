@@ -1488,9 +1488,9 @@ class CascadeService {
             const canEdit = rebuild && row.active === true && !row.rebuildDelete && !row.lifecycle;
             const applied = rebuild ? topologyApplied(row.rebuildApplied) : undefined;
             // The saved edit is independent of health and receipt presence.
-            // Keep the historical pending + valid receipt fallback for older edits.
+            // Keep the fallback only for older rows with no explicit marker.
             const hasUnappliedChanges = canEdit && (row.rebuildDesiredEdited === true
-                || (row.status === 'pending' && applied === true));
+                || (row.rebuildDesiredEdited === undefined && row.status === 'pending' && applied === true));
             const l = projectLinkHealth(row, rebuild);
             return {
                 data: {

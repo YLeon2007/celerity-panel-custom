@@ -224,6 +224,7 @@ test('Rebuild edge edit eligibility and unapplied changes use persisted state, n
         return row;
     };
     receipt('name-only edit', { status: 'pending', lastHealthCheck: observedAt });
+    receipt('confirmed revert', { status: 'pending', rebuildDesiredEdited: false });
     const older = receipt('pending older apply', { status: 'pending' });
     delete older.rebuildApplyEpoch;
     const kcp = receipt('mKCP tuning edit', { status: 'pending', mode: 'forward', tunnelTransport: 'kcp', tunnelSecurity: 'none', kcpTti: 30 });
@@ -246,7 +247,7 @@ test('Rebuild edge edit eligibility and unapplied changes use persisted state, n
         const { canEdit, hasUnappliedChanges } = edge(graph, name);
         assert.deepEqual([canEdit, hasUnappliedChanges], [false, false], name);
     }
-    for (const name of ['pending without receipt', 'new draft', 'pending malformed receipt', 'fresh', 'current kcp',
+    for (const name of ['confirmed revert', 'pending without receipt', 'new draft', 'pending malformed receipt', 'fresh', 'current kcp',
         'stale kcp', 'projected pending only', 'edited since apply', 'real error', 'offline with receipt']) {
         const { canEdit, hasUnappliedChanges } = edge(graph, name);
         assert.deepEqual([canEdit, hasUnappliedChanges], [true, false], name);

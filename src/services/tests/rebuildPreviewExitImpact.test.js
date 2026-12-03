@@ -33,7 +33,7 @@ const backup = link(3, relay, alternative);
 const users = [{ userId: 'preview-fixture-subscriber', xrayUuid: '00000000-0000-4000-8000-000000000100' }];
 const compose = links => composeRebuildProfiles({ nodes, links, usersByNode: { [portal]: users } });
 
-function fixture(t, links, observed = compose(links), inventory = nodes, serialEnabled = false) {
+function fixture(t, links, observed = compose(links), inventory = nodes, serialEnabled = false, updateLink) {
     t.mock.method(generator, 'buildPanelInlineCertificate', () => null);
     const query = rows => ({ select() { return this; }, read() { return this; }, readConcern() { return this; },
         lean: async () => structuredClone(rows) });
@@ -50,7 +50,8 @@ function fixture(t, links, observed = compose(links), inventory = nodes, serialE
         } },
         Node: { find: filter => query(inventory.filter(n => filter._id.$in.includes(n._id))) },
         Link: { find: filter => query(filter._id ? links.filter(l => filter._id.$in.includes(l._id)) : links),
-            updateOne: noEffect('link-update'), deleteMany: noEffect('link-delete'), db: { transaction: noEffect('settlement') } },
+            updateOne: updateLink ? (...args) => { assert.equal(held, true); return updateLink(...args); } : noEffect('link-update'),
+            deleteMany: noEffect('link-delete'), db: { transaction: noEffect('settlement') } },
         State: { find: () => query([]), updateOne: noEffect('state-update') }, assertNoRelayAccountIntent: async () => {},
         cache: { invalidateAllSubscriptions: noEffect('invalidate') },
         ...(serialEnabled && { serialMainAuthority: noEffect('serial-admit') }),
@@ -277,6 +278,44 @@ for (const geoOnly of [false, true]) {
         assert.equal(preview.held(), false);
     });
 }
+
+test('confirmed scoped no-op clears only the reverted draft badge, without writing profiles or health', async t => {
+    const relay2 = 'b'.repeat(24);
+    const inventory = [...previewNodes, { ...previewNodes[1], _id: relay2, name: 'Tail relay', ip: '192.0.2.6' }];
+    const scoped = { ...inlet, rebuildExit: { nodeId: a, relayGeo: false }, rebuildDesiredEdited: true };
+    const adjacent = link(20, r, relay2, { rebuildDesiredEdited: true, status: 'pending', updatedAt: new Date('2026-11-26T08:14:00Z') });
+    adjacent.rebuildApplied = require('../rebuildAppliedLink').appliedLink(adjacent);
+    const links = [scoped, adjacent, link(21, relay2, b), link(22, relay2, a, { priority: 30 })];
+    const observed = composeRebuildProfiles({ nodes: inventory, links });
+    const before = structuredClone(observed);
+    const writes = [];
+    const preview = fixture(t, links, observed, inventory, false, (filter, update, options) => {
+        assert.equal(filter._id, adjacent._id);
+        assert.equal(filter.rebuildDesiredEdited, true);
+        assert.deepEqual(filter.updatedAt, adjacent.updatedAt);
+        assert.deepEqual(update, { $set: { rebuildDesiredEdited: false } });
+        assert.equal(options.timestamps, false);
+        if (!adjacent.rebuildDesiredEdited) return { acknowledged: true, matchedCount: 0 };
+        writes.push(filter._id);
+        adjacent.rebuildDesiredEdited = false;
+        return { acknowledged: true, matchedCount: 1 };
+    });
+    const report = await preview(adjacent, false);
+    assert.equal(report.noChanges, true);
+    assert.deepEqual(writes, []);
+    const stale = await preview.confirm(adjacent, report.previewId.slice(0, 64) + '0'.repeat(64));
+    assert.equal(stale.status, 409);
+    assert.deepEqual(writes, []);
+    const confirmed = await preview.confirm(adjacent, report.previewId);
+    assert.equal(confirmed.status, 200);
+    assert.deepEqual(writes, [adjacent._id]);
+    assert.equal(adjacent.rebuildDesiredEdited, false);
+    assert.equal(scoped.rebuildDesiredEdited, true);
+    assert.equal(adjacent.status, 'pending', 'do not write a synthetic health result');
+    assert.deepEqual(preview.effects, []);
+    assert.deepEqual(observed, before);
+    assert.equal(preview.held(), false);
+});
 
 test('mounted neighboring physical edit beside live scoped transit refuses without an effect or retry prompt', async t => {
     const relay2 = 'b'.repeat(24);

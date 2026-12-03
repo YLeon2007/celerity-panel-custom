@@ -271,6 +271,7 @@ async function runGraph(d, req, retire = false) {
                 // The token was rebuilt from fresh reads under the same locks.
                 await checkKcpSnapshot();
                 await verify();
+                await d.clearRevertedDraft?.(anchor);
                 return result;
             }
             if(serial){
