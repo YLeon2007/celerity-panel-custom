@@ -84,6 +84,36 @@ atomicity/rollback of service application are not decided here.
 
 For installed follow-relay states, the composer calls `attachLocalFollowRelay` in **MAIN**. The stable loopback SOCKS joins the subscriber deny rules and then the same geo/default rules as ordinary clients, including `block` without an exit. It does not join API/control routes or become a user-management inbound. Sniffing happens on the listener making the decision. The composer emits the existing transparent ingress in the candidate; it does not install PPP, change firewall rules or restart services.
 
+### Per-account exit projection
+
+`composeRebuildProfilesWithAccountExits` accepts the same profile inputs plus
+`accountExitsByRelay` (a Map or record of `{ ipAddress, exit }` rows by relay),
+`resolveAccountExit(compiledGraph, relayId, exit, { chainApply })`, and optional
+`occupiedPortsByNode` (a Map or record of reserved port arrays by node). An
+explicit `exit` is `{ nodeId, relayGeo }`; omit it or pass `null` to inherit
+the existing relay policy. Only installed follow-relay nodes can have explicit
+assignments. Multi-hop choices still require `chainApply: true`.
+
+The result is `{ profiles, accountPortMapByRelay }`. Only the map contains the
+explicit IPv4 source-to-port rows, sorted by address within each relay. A single
+effective policy uses `relay-l2tp-x-<exitId>` whether the selection is geo or
+no-geo. Selections on the same path with identical ordered terminal geo links
+share that listener (e.g. when the terminal relay has no geo links). When both
+policies are selected and differ, the base listener serves `relayGeo: true` and
+`relay-l2tp-x-<exitId>-no-geo` serves `false`. Both retain the private/control
+plane guards and subscriber deny rules. Inherited traffic keeps the original
+listener and policy.
+
+With the graph and port reservations fixed, changing account assignments without
+changing the set of effective policies leaves profile bytes unchanged. Base
+ports keep their original hash and probe order; `-no-geo` listeners allocate
+after all base ports. Adding or removing base listeners or changing reservations
+can move ports under collision. When a no-geo-only exit gains a distinct geo
+policy, its no-geo accounts move off the base port. That is a profile-and-map
+change, not a map-only change: the old map must not target the repurposed base
+port. The composer returns a matching map and profiles but does not install
+either.
+
 ## Serial MAIN: last withdrawal step left UNKNOWN
 
 `agent-reconcile` is saved before its action. A tail with the withdrawal's

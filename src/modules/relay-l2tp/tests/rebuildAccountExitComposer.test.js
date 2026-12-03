@@ -146,9 +146,92 @@ test('a new selected branch uses a dedicated channel only for a divergent suffix
     assert.equal(route(tail, portal.replace('-egress-', '-ingress-'), 'full:tail.invalid'), 'rebuild-rp-egress-00000011');
 });
 
-test('denies ambiguous same-exit policy instead of giving a no-geo account the geo policy', () => {
-    assert.throws(() => make([row(30, pick(6, false)), row(31, pick(6, true))]),
-        { code: 'REBUILD_ACCOUNT_EXIT_POLICY_CONFLICT' });
+test('same exit keeps separate geo and no-geo policy, with only the source map changing when accounts move', () => {
+    const base = tag(5), noGeo = `${base}-no-geo`;
+    const { profiles, accountPortMapByRelay } = make([row(31, pick(5, false)), row(30, pick(5)), row(10, pick(5, false))]);
+    const main = cfg(profiles, 3);
+    const [primary, alternate] = accountInbounds(main);
+    assert.deepEqual([primary.tag, alternate.tag], [base, noGeo]);
+    assert.notEqual(primary.port, alternate.port);
+    for (const flag of [true, false]) {
+        assert.deepEqual(accountInbounds(cfg(make([row(30, pick(5, flag))]).profiles, 3)), [primary]);
+    }
+    assert.deepEqual(accountPortMapByRelay.get(id(3)), [
+        { ipAddress: '10.255.16.10', port: alternate.port },
+        { ipAddress: '10.255.16.30', port: primary.port },
+        { ipAddress: '10.255.16.31', port: alternate.port },
+    ]);
+    const allPolicyRules = main.routing.rules.filter(r => r.inboundTag?.some(t => t === base || t === noGeo));
+    assert.equal(new Set(allPolicyRules.map(r => r.ruleTag)).size, allPolicyRules.length);
+    for (const listener of [base, noGeo]) {
+        assert.equal(route(main, listener, 'geoip:private', 'full:local.invalid'), 'rebuild-l2tp-block');
+        assert.equal(route(main, listener, '192.0.2.100'), 'rebuild-l2tp-block');
+        assert.equal(route(main, listener, 'full:panel.invalid'), 'rebuild-l2tp-block');
+        assert.equal(route(main, listener, 'full:denied.invalid'), 'block');
+        assert.equal(route(main, listener), 'rebuild-rp-egress-0000000d');
+    }
+    assert.equal(route(main, base, 'full:local.invalid'), 'fwd-0000000e');
+    assert.equal(route(main, base, 'geoip:ru'), 'fwd-0000000e');
+    assert.equal(route(main, base, 'full:closed.invalid'), 'block');
+    for (const selector of ['full:local.invalid', 'geoip:ru', 'full:closed.invalid']) {
+        assert.equal(route(main, noGeo, selector), 'rebuild-rp-egress-0000000d');
+    }
+    const moved = make([row(32, pick(5)), row(31, pick(5)), row(30, pick(5, false)), row(10, null)]);
+    assert.equal(JSON.stringify(moved.profiles), JSON.stringify(profiles));
+    assert.deepEqual(moved.accountPortMapByRelay.get(id(3)), [
+        { ipAddress: '10.255.16.30', port: alternate.port },
+        { ipAddress: '10.255.16.31', port: primary.port },
+        { ipAddress: '10.255.16.32', port: primary.port },
+    ]);
+});
+
+test('same chained exit splits terminal policy without replacing an equivalent portal channel', () => {
+    const rows = [row(70, pick(8, false)), row(71, pick(8))];
+    assert.throws(() => make(rows), { code: 'REBUILD_L2TP_ACCOUNTS_EXIT_CHAIN_DISABLED' });
+    const { profiles } = make(rows, { chainApply: true });
+    const head = cfg(profiles, 3), tail = cfg(profiles, 4);
+    const [primary, alternate] = accountInbounds(head);
+    assert.deepEqual([primary.tag, alternate.tag], [tag(8), `${tag(8)}-no-geo`]);
+    const geoWire = route(head, primary.tag), plainWire = route(head, alternate.tag);
+    assert.equal(geoWire, route(head, 'fwd-hop-0000000b'));
+    assert.notEqual(plainWire, geoWire);
+    assert.equal(primary.sniffing.routeOnly, false);
+    assert.equal(alternate.sniffing.routeOnly, true);
+    const geoIngress = geoWire.replace('-egress-', '-ingress-');
+    const plainIngress = plainWire.replace('-egress-', '-ingress-');
+    assert.equal(route(tail, geoIngress, 'full:tail.invalid'), 'rebuild-rp-egress-00000011');
+    assert.equal(route(tail, geoIngress, 'full:tail-closed.invalid'), 'block');
+    for (const selector of ['full:tail.invalid', 'geoip:us', 'full:tail-closed.invalid']) {
+        assert.equal(route(tail, plainIngress, selector), 'fwd-00000010');
+    }
+});
+
+test('equivalent same-exit choices share the canonical inlet even when every account toggles relayGeo', () => {
+    const options = { links: source.links.filter(l => ![id(14), id(19)].includes(l._id)) };
+    const geoOn = make([row(30, pick(5))], options);
+    assert.deepEqual(make([row(30, pick(5, false))], options), geoOn);
+    const mixed = make([row(40, pick(5, false)), row(30, pick(5))], options);
+    assert.equal(JSON.stringify(mixed.profiles), JSON.stringify(geoOn.profiles));
+    const [inlet] = accountInbounds(cfg(mixed.profiles, 3));
+    assert.equal(inlet.tag, tag(5));
+    assert.deepEqual(mixed.accountPortMapByRelay.get(id(3)), [
+        { ipAddress: '10.255.16.30', port: inlet.port }, { ipAddress: '10.255.16.40', port: inlet.port },
+    ]);
+});
+
+test('additional no-geo listeners cannot displace canonical ports under collisions', () => {
+    const rows = [row(21, pick(5)), row(22, pick(6))];
+    const selected = [...rows, row(20, pick(5, false))];
+    const inventoryExcept = (...free) => ({ [id(3)]: Array.from({ length: 768 }, (_, i) => 32000 + i)
+        .filter(port => !free.includes(port)) });
+    const options = { occupiedPortsByNode: inventoryExcept(32000, 32001, 32002) };
+    const baseline = accountInbounds(cfg(make(rows, options).profiles, 3));
+    const [first, second, third] = accountInbounds(cfg(make(selected, options).profiles, 3));
+    assert.deepEqual([first, second], baseline);
+    assert.deepEqual([first.port, second.port, third.port], [32000, 32001, 32002]);
+    assert.equal(third.tag, `${tag(5)}-no-geo`);
+    assert.throws(() => make(selected, { occupiedPortsByNode: inventoryExcept(32000, 32001) }),
+        { code: 'REBUILD_ACCOUNT_EXIT_PORT_EXHAUSTED' });
 });
 
 test('ports avoid physical transit, API, extra, installed and supplied runtime reservations', () => {
@@ -194,4 +277,18 @@ test('rejects duplicate IPs and explicit choices without a matching installed fa
     assert.throws(() => make([row(30, pick(5))], { resolveAccountExit: undefined }), { code: 'REBUILD_ACCOUNT_EXIT_RESOLVER_REQUIRED' });
     assert.throws(() => make([row(30, pick(5))], { followRelayStates: [installed(4)] }),
         { code: 'REBUILD_ACCOUNT_EXIT_NOT_INSTALLED' });
+});
+
+test('a resolver cannot attach geo to a no-geo selection or disagree on the path to the same exit', () => {
+    const withGeo = (graph, relayId, exit, options) => resolveAccountExit(graph, relayId, { ...exit, relayGeo: true }, options);
+    assert.throws(() => make([row(30, pick(5, false))], { resolveAccountExit: withGeo }),
+        { code: 'REBUILD_INVALID_ACCOUNT_EXIT_POLICY' });
+    const conflicting = (graph, relayId, exit, options) => {
+        if (exit.relayGeo) return resolveAccountExit(graph, relayId, exit, options);
+        const defaultLink = graph.byLinkId.get(id(23));
+        return { defaultLink, path: [defaultLink], geoLinks: [] };
+    };
+    assert.throws(() => make([row(30, pick(5)), row(31, pick(5, false))], {
+        links: [...source.links, edge(23, 3, 5, { priority: 200 })], resolveAccountExit: conflicting,
+    }), { code: 'REBUILD_ACCOUNT_EXIT_POLICY_CONFLICT' });
 });

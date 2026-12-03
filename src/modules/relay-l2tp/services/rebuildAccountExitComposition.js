@@ -27,10 +27,7 @@ function byNode(input, code) {
     return result;
 }
 
-function samePolicy(a, b) {
-    return ['path', 'geoLinks'].every(key => a[key].length === b[key].length
-        && a[key].every((edge, i) => edge === b[key][i]));
-}
+const sameEdges = (a, b) => a.length === b.length && a.every((edge, i) => edge === b[i]);
 
 function projectedPolicy(graph, relayId, selection) {
     const { path, defaultLink, geoLinks } = selection ?? {};
@@ -62,26 +59,44 @@ function planAccountExitChannels(graph, { accountExitsByRelay, chainApply, resol
             requireRebuild(typeof resolveAccountExit === 'function', 'REBUILD_ACCOUNT_EXIT_RESOLVER_REQUIRED');
             const policy = projectedPolicy(graph, relayId, resolveAccountExit(graph, relayId, row.exit, { chainApply }));
             requireRebuild(policy.path.length === 1 || chainApply === true, 'REBUILD_L2TP_ACCOUNTS_EXIT_CHAIN_DISABLED');
+            const relayGeo = row.exit.relayGeo !== false;
+            requireRebuild(relayGeo || !policy.geoLinks.length, POLICY);
             const exitId = policy.defaultLink.target;
-            const existing = picks.get(exitId);
-            // One listener cannot honor two different first-match policies.
-            // Equal effective policies (including empty Geo) share one port.
-            requireRebuild(!existing || samePolicy(existing.policy, policy), 'REBUILD_ACCOUNT_EXIT_POLICY_CONFLICT');
-            if (!existing) picks.set(exitId, { exitId, policy, addresses: [] });
-            picks.get(exitId).addresses.push(row.ipAddress);
+            if (!picks.has(exitId)) picks.set(exitId, { path: policy.path });
+            const pick = picks.get(exitId);
+            const variant = relayGeo ? 'geo' : 'noGeo';
+            const existing = pick[variant];
+            requireRebuild(sameEdges(pick.path, policy.path) && (!existing || sameEdges(existing.policy.geoLinks, policy.geoLinks)),
+                'REBUILD_ACCOUNT_EXIT_POLICY_CONFLICT');
+            if (!existing) pick[variant] = { policy, addresses: [] };
+            pick[variant].addresses.push(row.ipAddress);
         }
         if (!picks.size) continue;
-        const plans = [...picks.keys()].sort().map(exitId => {
-            const plan = picks.get(exitId);
+        const plans = [], alternates = [];
+        for (const exitId of [...picks.keys()].sort()) {
+            const { geo, noGeo } = picks.get(exitId);
+            const primary = { ...(geo ?? noGeo), key: exitId };
+            if (geo && noGeo) {
+                if (sameEdges(geo.policy.geoLinks, noGeo.policy.geoLinks)) {
+                    primary.addresses = geo.addresses.concat(noGeo.addresses);
+                } else {
+                    alternates.push({ ...noGeo, key: `${exitId}-no-geo` });
+                }
+            }
+            plans.push(primary);
+        }
+        // Keep the original base allocator (keys and order) even when adding
+        // a second listener: alternates probe only after the base ports.
+        plans.push(...alternates);
+        for (const plan of plans) {
             // ':' is outside the physical ID grammar and also scopes carryFrom
             // correctly when two relays select the same exit.
-            const id = `account:${relayId}:${exitId}`;
+            const id = `account:${relayId}:${plan.key}`;
             const seed = { id, mode: 'forward', target: relayId, portalExit: plan.policy };
             plan.seed = seed;
             byIngress.set(seed, plan);
             byLinkId.set(id, seed);
-            return plan;
-        });
+        }
         byRelay.set(relayId, plans);
     }
     const channels = buildTransitChannels(byIngress.size ? { ...graph, byLinkId } : graph);
@@ -100,8 +115,8 @@ function collectOccupiedAccountPorts(input) {
     return result;
 }
 
-function allocatePort(relayId, exitId, reserved) {
-    const hash = createHash('sha256').update(`rebuild-account-tproxy-v1:${relayId}:${exitId}`).digest();
+function allocatePort(relayId, key, reserved) {
+    const hash = createHash('sha256').update(`rebuild-account-tproxy-v1:${relayId}:${key}`).digest();
     const offset = hash.readUInt32BE(0) % ACCOUNT_TPROXY_SPAN;
     for (let i = 0; i < ACCOUNT_TPROXY_SPAN; i++) {
         const port = ACCOUNT_TPROXY_BASE + (offset + i) % ACCOUNT_TPROXY_SPAN;
@@ -125,10 +140,10 @@ function attachAccountExits({ nodeId, plans, main, bridge, sharedPolicy, subscri
     requireRebuild(firstShared >= 0, POLICY);
     const start = main.routing.rules.length;
     const rows = [];
-    for (const { exitId, seed, localPolicy, addresses } of plans) {
-        const tag = `relay-l2tp-x-${exitId}`;
-        const prefix = `rebuild-account-exit-${exitId}-`;
-        const port = allocatePort(nodeId, exitId, reserved);
+    for (const { key, seed, localPolicy, addresses } of plans) {
+        const tag = `relay-l2tp-x-${key}`;
+        const prefix = `rebuild-account-exit-${key}-`;
+        const port = allocatePort(nodeId, key, reserved);
         main.inbounds.push({ tag, listen: '0.0.0.0', port, protocol: 'dokodemo-door',
             settings: { network: 'tcp,udp', followRedirect: true }, streamSettings: { sockopt: { tproxy: 'tproxy' } },
             sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: !channels.carryFrom.has(seed.id) } });
