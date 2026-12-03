@@ -1,0 +1,126 @@
+'use strict';
+
+const { spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const { existsSync, readlinkSync } = require('node:fs');
+const { join } = require('node:path');
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { renderNetworkCandidate } = require('../rebuildRelayNetworkPreview');
+
+const network = { clientCidr: '10.255.1.0/24', tproxyPort: 12345, fwmark: 77, routeTable: 177 };
+const backupId = 'd'.repeat(32);
+const input = { network, backupId, sidecar: false };
+const mixed = [{ ipAddress: '10.255.1.21', port: 12347 }, { ipAddress: '10.255.1.4', port: 12346 }];
+const serviceDir = join(__dirname, '..');
+const sha = text => createHash('sha256').update(text).digest('hex');
+const exec = (cmd, args, opts = {}) => {
+    const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 10000, ...opts });
+    assert.equal(r.status, 0, r.stderr || r.error?.message);
+    return r.stdout;
+};
+
+test('no account overrides retain the exact v1.6.47 pinned unit and nft bytes', () => {
+    const source = exec('git', ['show', '39223f889df2d7c03c789cbfba0edc5ab2b7db55:src/services/rebuildRelayDirectHost.py'], { cwd: serviceDir });
+    const stock = String.raw`
+import json, sys
+h = {'__name__': 'release_renderer'}
+exec(compile(sys.stdin.read(), '_v1.6.47', 'exec'), h)
+d, token, sidecar, account = json.loads(sys.argv[1])
+nft = h['managed_nft_bytes'](d, token)
+net = h['network_unit'](d, sidecar, backup_id=token, nft_sha256=h['digest'](nft))
+for kind, data in [('requires', h['network_unit'](d, sidecar, legacy=True)),
+                   ('wants', h['network_unit'](d, sidecar)), ('pinned', net)]:
+    assert h['network_kind'](h['entry'](data, 0o644), d, sidecar, token, h['digest'](nft)) == kind
+assert h['cleanup_nft'](nft, classic=False)
+assert not h['cleanup_nft'](account['nft'].encode(), classic=False)
+for old_sha, reason in [(h['digest'](nft), 'ROLLBACK_DRIFT'), (account['nftSha256'], 'CANDIDATE_INVALID')]:
+    try:
+        h['network_kind'](h['entry'](account['net'].encode(), 0o644), d, sidecar, token, old_sha)
+    except h['Refusal'] as exc:
+        assert str(exc) == reason
+    else:
+        raise AssertionError('the stable DIRECT receipt parser admitted a Preview account map')
+print(json.dumps({'nft': nft.decode(), 'net': net.decode()}))
+`;
+    for (const sidecar of [false, true]) {
+        const account = renderNetworkCandidate({ ...input, sidecar, accountMap: mixed });
+        const before = JSON.parse(exec('/usr/bin/python3', ['-IB', '-c', stock,
+            JSON.stringify([network, backupId, sidecar, account])], { input: source }));
+        for (const override of [{}, { accountMap: [] }]) {
+            const after = renderNetworkCandidate({ ...input, sidecar, ...override });
+            assert.equal(after.nft, before.nft);
+            assert.equal(after.net, before.net);
+            assert.equal(after.nftSha256, sha(before.nft));
+            assert.equal(after.netSha256, sha(before.net));
+            assert.equal(after.accountMapCount, 0);
+        }
+    }
+});
+
+test('mixed account map is deterministic, scoped, pinned, and keeps the default fallback', () => {
+    const { nft, net, nftSha256, netSha256, accountMapCount } = renderNetworkCandidate({ ...input, accountMap: mixed });
+    assert.deepEqual(renderNetworkCandidate({ ...input, accountMap: [...mixed].reverse() }), { nft, net, nftSha256, netSha256, accountMapCount });
+    assert.equal(accountMapCount, mixed.length);
+    assert.equal(nftSha256, sha(nft));
+    assert.equal(netSha256, sha(net));
+    assert.match(net, new RegExp(` ${backupId} ${nftSha256} /etc/celerity-rebuild-l2tp/ingress\\.nft celerity_rebuild_l2tp 10\\.255\\.1\\.0/24 77 177 10077 12345 `));
+    assert.match(nft, /elements = \{ 10\.255\.1\.4 : 12346, 10\.255\.1\.21 : 12347 \}/);
+    const rules = nft.split('\n').filter(line => line.includes('ip saddr') && line.includes('meta l4proto'));
+    const scope = '        iifname "ppp*" ip saddr 10.255.1.0/24 meta l4proto { tcp, udp } ';
+    assert.deepEqual(rules, [scope + 'tproxy ip to :ip saddr map @account_tproxy_ports meta mark set 77 accept',
+        scope + 'ip saddr @account_tproxy_ports drop',
+        scope + 'tproxy ip to :12345 meta mark set 77 accept']);
+    assert.match(nft, /th dport \{ 12345, 12346, 12347 \} drop/);
+    const stock = renderNetworkCandidate(input).nft;
+    assert.equal(nft.slice(nft.indexOf('        udp dport 1701')), stock.slice(stock.indexOf('        udp dport 1701')));
+});
+
+test('rejects malformed, duplicate, out-of-scope or over-limit input', () => {
+    const row = { ipAddress: '10.255.1.4', port: 12346 };
+    const invalid = /^(?:Error: )?REBUILD_L2TP_NETWORK_CANDIDATE_INVALID$/;
+    const rejected = props => assert.throws(() => renderNetworkCandidate({ ...input, ...props }), invalid);
+    for (const accountMap of [null, {}, '', 0, [null], [row, row], [row, { ...row, port: 12347 }],
+        [row, ,], [{ ...row, login: 'not-consumed' }], Array(2049).fill(row)]) rejected({ accountMap });
+    for (const ipAddress of ['10.255.1.04', '10.255.1.256', ' 10.255.1.4', '10.255.1.4\n', '10.255.1.4/32',
+        '10.255.1.4; flush ruleset', '::ffff:10.255.1.4', '10.255.2.4', '10.255.1.0', '10.255.1.255', 123]) {
+        rejected({ accountMap: [{ ...row, ipAddress }] });
+    }
+    for (const port of [false, '12346', 12346.1, 0, 1023, 1701, 4500, 65536, Infinity]) {
+        rejected({ accountMap: [{ ...row, port }] });
+    }
+    for (const n of [{ ...network, clientCidr: '10.255.1.1/24' }, { ...network, fwmark: '77' },
+        { ...network, routeTable: 253 }, { ...network, tproxyPort: 4500 }, { ...network, accountMap: mixed }]) {
+        rejected({ network: n });
+    }
+    rejected({ backupId: `${backupId}\n` });
+    rejected({ sidecar: 'false' });
+});
+
+test('native nft verifies the generated bytes and startup observer in a nested private namespace', t => {
+    const unshare = '/usr/bin/unshare';
+    const opts = ['--user', '--map-root-user', '--net', '--'];
+    if (process.platform !== 'linux' || ![unshare, '/usr/sbin/ip', '/usr/sbin/nft', '/usr/bin/python3',
+        '/sys/module/nf_tables', '/sys/module/nft_tproxy'].every(existsSync)) {
+        t.skip('requires Linux with nftables/TPROXY loaded and local namespace tools');
+        return;
+    }
+    const available = spawnSync(unshare, [...opts, unshare, ...opts, '/usr/bin/true'], { encoding: 'utf8', timeout: 3000 });
+    if (available.status !== 0 && /Operation not permitted|Permission denied/.test(available.stderr ?? '')) {
+        t.skip('nested unprivileged user/network namespaces unavailable');
+        return;
+    }
+    assert.equal(available.status, 0, available.stderr || available.error?.message);
+    const fixture = join(__dirname, 'helpers/rebuildRelayNetworkPreviewNative.py');
+    const max = Array.from({ length: 2048 }, (_, i) => ({ ipAddress: `10.255.${(i + 2) >> 8}.${(i + 2) % 256}`, port: 20000 + i }));
+    for (const accountMap of [[], [mixed[0]], mixed,
+        [mixed[0], { ...mixed[1], port: mixed[0].port }], [{ ...mixed[0], port: network.tproxyPort }], max]) {
+        const routing = accountMap === max ? { ...network, clientCidr: '10.255.0.0/16' } : network;
+        const candidate = renderNetworkCandidate({ ...input, network: routing, accountMap });
+        const packetProbe = accountMap === mixed && existsSync('/sys/module/veth');
+        exec(unshare, [...opts, '/bin/sh', '-ec',
+            'exec "$1" --user --map-root-user --net -- /usr/bin/python3 -IB "$2" "$3" "$4" "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/user)"',
+            'sh', unshare, fixture, readlinkSync('/proc/self/ns/net'), readlinkSync('/proc/self/ns/user')],
+        { input: JSON.stringify({ candidate, network: routing, accountMap, packetProbe }) });
+    }
+});
