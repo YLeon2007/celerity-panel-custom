@@ -7,7 +7,7 @@ const { assertRealityFingerprint } = require('../../../services/rebuildRealityFi
 const { reverseObservationEmail } = require('../../../services/rebuildReverseIdentity');
 const { CASCADE_TRANSPORTS, isKcpTransport, isKcpSecurity, xrayListenerProtocols } = require('../../../utils/cascadeTransport');
 const { compileRebuildGraph, rebuildId, requireRebuild } = require('../domain/rebuildTopologyCompiler');
-const { buildTransitChannels } = require('./rebuildTransitChannels');
+const { planAccountExitChannels, collectOccupiedAccountPorts, attachAccountExits } = require('./rebuildAccountExitComposition');
 
 const REBUILD_POLICY_RULE_PREFIX = 'rebuild-policy-';
 const short = entry => entry.id.slice(-8);
@@ -197,15 +197,32 @@ function assertProfileOwnership(main, bridge) {
 }
 
 /** Build owned MAIN/BRIDGE replacements from an explicit desired graph. No I/O. */
-function composeRebuildProfiles({ nodes, links, dialerVersions, usersByNode = {}, bridgesWithClientInbound = new Set(), affectedNodeIds, panelTls = {}, followRelayStates = [], controlPlaneAddresses = [] }) {
+function composeRebuildProfiles(input) {
+    return composeRebuildProfilesWithAccountExits(input).profiles;
+}
+
+/**
+ * For account-aware callers, return { profiles, accountPortMapByRelay } from
+ * one calculation. The latter is a Map<relayId, Array<{ ipAddress, port }>>
+ * with explicit assignments only, separate from all Xray profile bytes.
+ * Supply accountExitsByRelay (Map or record of { ipAddress, exit } arrays for
+ * scoped relays), the domain resolveAccountExit callback, and optional
+ * occupiedPortsByNode (Map or record of numeric port arrays). Occupied ports
+ * represent other owners, not previous instances of the regenerated listeners.
+ */
+function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, usersByNode = {}, bridgesWithClientInbound = new Set(),
+    affectedNodeIds, panelTls = {}, followRelayStates = [], controlPlaneAddresses = [], accountExitsByRelay = {},
+    occupiedPortsByNode = {}, chainApply = false, resolveAccountExit }) {
     requireRebuild(panelTls && typeof panelTls === 'object' && !Array.isArray(panelTls)
         && (panelTls.serverName === undefined || typeof panelTls.serverName === 'string'), 'REBUILD_INVALID_PANEL_TLS');
     const options = { panelTls };
     const graph = compileRebuildGraph({ nodes, links, affectedNodeIds });
-    const channels = buildTransitChannels(graph);
+    const { channels, byRelay, byIngress } = planAccountExitChannels(graph, { accountExitsByRelay, chainApply, resolveAccountExit });
+    const occupied = collectOccupiedAccountPorts(occupiedPortsByNode);
     const projected = projectLinks(graph, channels, options, dialerVersions);
     const users = collectUsers(usersByNode);
     const profiles = [];
+    const accountPortMapByRelay = new Map();
     for (const [nodeId, physical] of graph.byNodeId) {
         const entry = { ...physical, incoming: [...physical.incoming, ...(channels.incoming.get(nodeId) ?? [])],
             outgoing: [...physical.outgoing, ...(channels.outgoing.get(nodeId) ?? [])] };
@@ -234,6 +251,7 @@ function composeRebuildProfiles({ nodes, links, dialerVersions, usersByNode = {}
                 }
             }
             for (const { edge, policy } of channels.policies.get(nodeId) ?? []) {
+                if (byIngress.has(edge)) continue;
                 const kind = edge.physicalId ? 'transit' : 'portal';
                 addPolicy(main, [ingressTag(edge)], policy, graph, `${REBUILD_POLICY_RULE_PREFIX}${kind}-${short(edge)}-`);
             }
@@ -251,6 +269,13 @@ function composeRebuildProfiles({ nodes, links, dialerVersions, usersByNode = {}
                 controlPlaneAddresses, carryDomain: entry.carryDomain,
                 policy: [...subscriberDenies, ...sharedPolicy] });
         }
+        const plans = byRelay.get(nodeId);
+        if (plans) {
+            requireRebuild(installed.length === 1, 'REBUILD_ACCOUNT_EXIT_NOT_INSTALLED');
+            accountPortMapByRelay.set(nodeId, attachAccountExits({ nodeId, plans, main, bridge, sharedPolicy, subscriberDenies,
+                occupiedPorts: occupied.get(nodeId) ?? [], channels, addPolicy: (config, tags, policy, prefix) =>
+                    addPolicy(config, tags, policy, graph, prefix) }));
+        }
         assertProfileOwnership(main, bridge);
         // These are complete generated profiles, not fragment merges. Their
         // ownership check above knows the socket protocol, unlike the classic
@@ -258,7 +283,7 @@ function composeRebuildProfiles({ nodes, links, dialerVersions, usersByNode = {}
         profiles.push({ nodeId, profile: 'main', config: structuredClone(main) },
             { nodeId, profile: 'bridge', config: structuredClone(bridge) });
     }
-    return profiles;
+    return { profiles, accountPortMapByRelay };
 }
 
-module.exports = { composeRebuildProfiles, REBUILD_POLICY_RULE_PREFIX, ingressTag, egressTag };
+module.exports = { composeRebuildProfiles, composeRebuildProfilesWithAccountExits, REBUILD_POLICY_RULE_PREFIX, ingressTag, egressTag };
