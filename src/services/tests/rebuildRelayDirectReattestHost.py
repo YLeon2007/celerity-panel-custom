@@ -188,6 +188,8 @@ class RuntimeReattest(unittest.TestCase):
                 return OwnerStat(real_os.fstat(fd))
 
             def lstat(self, path):
+                if path == '/proc/' + parent.units[parent.watch[0]]['MainPID'] + '/root' + h['MAIN']:
+                    path = getattr(parent, 'process_main', h['MAIN'])
                 return OwnerStat(real_os.lstat(parent.physical(path)))
 
             def stat(self, path, **kw):
@@ -1190,19 +1192,20 @@ class RuntimeReattest(unittest.TestCase):
         self.assertEqual(self.image(), before)
 
 
-    def settled_main_fixture(self):
+    def settled_main_fixture(self, *, bridge=True):
         self.stage_pinned_network()
-        params, port = self.apply_fixture(bridge=True)
+        params, port = self.apply_fixture(bridge=bridge, classic=not bridge)
         h, x, b = self.h, self.watch[0], self.h['B']
         rc, out, err = self.call('publish-apply-profiles', **params)
         self.assertEqual((rc, err), (0, ''))
         proof = json.loads(out)['proof']
         self.model_apply_main_restart(port)
         self.assertEqual(self.call('restart-apply-network', proof=proof)[0], 0)
-        self.units[b].update(LoadState='loaded', ActiveState='active', SubState='running', User='nobody',
-                             UnitFileState='enabled', MainPID='22', InvocationID='3' * 32, ModelCgroup=['22'])
-        self.starts['22'] = 202
-        self.rows.append(('tcp', '127.0.0.1', 9443, ['22']))
+        if bridge:
+            self.units[b].update(LoadState='loaded', ActiveState='active', SubState='running', User='nobody',
+                                 UnitFileState='enabled', MainPID='22', InvocationID='3' * 32, ModelCgroup=['22'])
+            self.starts['22'] = 202
+            self.rows.append(('tcp', '127.0.0.1', 9443, ['22']))
         self.assertEqual(self.call('finalize-apply-profiles', proof=proof)[0], 0)
         # Model rebuildTransport.close() removing exactly this Apply's stages.
         for path in (h['MAIN'], h['BRIDGE']):
@@ -1218,7 +1221,7 @@ class RuntimeReattest(unittest.TestCase):
         self.starts['31'] = 301
         self.rows = [(p, a, port, ['31'] if owners == ['21'] else owners) for p, a, port, owners in self.rows]
         proc = {}
-        for name, target in ((x, h['MAIN']), (b, h['BRIDGE'])):
+        for name, target in ((x, h['MAIN']), (b, h['BRIDGE'])) if bridge else ((x, h['MAIN']),):
             pid = self.units[name]['MainPID']
             argv = (h['XRAY'], 'run', '-config', target)
             self.units[name].update(WorkingDirectory='/', ExecStart=f'{{ path={argv[0]} ; argv[]={" ".join(argv)} ; }}')
@@ -1252,16 +1255,18 @@ class RuntimeReattest(unittest.TestCase):
     def reattest_main(self, expected=None):
         return self.call('reattest-main', appliedMain=self.h['digest'](self.applied_bytes if expected is None else expected))
 
-    def assert_main_refused(self, expected=None):
+    def assert_main_refused(self, expected=None, frame='DIRECT_MAIN_REATTEST_REFUSED\n'):
         before = self.image()
-        self.assertEqual(self.reattest_main(expected), (70, '', 'DIRECT_MAIN_REATTEST_REFUSED\n'))
+        self.assertEqual(self.reattest_main(expected), (70, '', frame))
         self.assertEqual(self.image(), before)
 
-    def assert_main_accepted(self):
+    def assert_main_accepted(self, *, tcp=None):
         h = self.h
         before = self.image()
         expected = copy.deepcopy(self.manifest)
         expected['currentApply']['files']['main'] = h['file_pin'](*h['apply_profile_read'](h['MAIN']))
+        if tcp is not None:
+            expected['currentApply']['tcp'] = tcp
         self.assertEqual(self.reattest_main(), (0, '{"ok":true,"backupId":"' + self.token + '"}\n', ''))
         self.assertEqual(h['read_manifest'](self.token)[2], expected)
         after = self.image()
@@ -1303,6 +1308,121 @@ class RuntimeReattest(unittest.TestCase):
         self.replace_main(self.applied_bytes)
         self.assert_main_accepted()
 
+    def main_tcp_drift_fixture(self, *, bridge=False):
+        self.settled_main_fixture(bridge=bridge)
+        h, x = self.h, self.watch[0]
+        profile = json.loads(self.applied_bytes)
+        profile['inbounds'].append(dict(tag='fwd-hop-abcdef01', listen='0.0.0.0', port=28912, protocol='vless',
+                                       settings=dict(clients=[{'id': 'bbd54a5d-e043-42f6-b0da-3f34de9b8b34'}])))
+        self.applied_bytes = h['encode'](profile)
+        self.replace_main(self.applied_bytes)
+        pid = self.units[x]['MainPID']
+        self.rows.append(('tcp', '*', 28912, [pid]))
+        ctime = self.physical(h['MAIN']).stat().st_ctime_ns
+        hz = os.sysconf('SC_CLK_TCK')
+        self.starts[pid] = 10 * hz
+        self.clock_reference = ctime + 10**9
+        self.start_manager = [(ctime + 20_000_000) // 1000, 10_009_000]
+        self.clock_elapsed = 10_980_000_000
+        h['time'] = SimpleNamespace(monotonic=time.monotonic, time_ns=lambda: self.clock_reference,
+                                    monotonic_ns=lambda: self.clock_elapsed, CLOCK_BOOTTIME=time.CLOCK_BOOTTIME,
+                                    clock_gettime_ns=lambda _: self.clock_elapsed)
+        observer = h['command']
+        def clock_command(*args, **kwargs):
+            if args == ('/usr/bin/busctl', '--no-pager', 'get-property', 'org.freedesktop.systemd1',
+                        '/org/freedesktop/systemd1/unit/xray_2eservice', 'org.freedesktop.systemd1.Service',
+                        'ExecMainStartTimestamp', 'ExecMainStartTimestampMonotonic'):
+                return f't {self.start_manager[0]}\nt {self.start_manager[1]}\n'.encode()
+            return observer(*args, **kwargs)
+        h['command'] = clock_command
+        readlink = h['os'].readlink
+        def owner_exe(path, **kwargs):
+            if path.startswith('/proc/') and path.endswith('/exe'):
+                return h['XRAY'] if path == '/proc/22/exe' else '/usr/sbin/fixture'
+            return readlink(path, **kwargs)
+        h['os'].readlink = owner_exe
+        tcp = h['apply_tcp_pin'](self.rows, self.units[x], self.units[h['B']])
+        self.assertNotEqual(tcp, self.manifest['currentApply']['tcp'])
+        return tcp
+
+    def test_main_reattest_refreshes_stale_tcp_for_post_write_main_and_inactive_bridge(self):
+        tcp = self.main_tcp_drift_fixture()
+        before = self.image()
+        self.assertEqual(self.reattest(), (70, '', 'DIRECT_RUNTIME_FOREIGN_CHANGE\n'))
+        self.assertEqual(self.image(), before)
+        self.assert_main_accepted(tcp=tcp)
+        self.manifest = self.h['read_manifest'](self.token)[2]
+        self.assert_main_accepted()  # Idempotent, manifest generation unchanged.
+
+    def test_main_reattest_refuses_stale_tcp_for_process_older_than_file(self):
+        self.main_tcp_drift_fixture()
+        self.clock_elapsed += 10**9
+        self.start_manager[0] -= 10**6
+        self.assert_main_refused()
+        # Same boot and process after a forward wall-clock step, not a restart.
+        self.clock_reference += 2 * 10**9
+        self.assert_main_refused()
+
+    def test_main_reattest_refuses_unattributed_or_detached_bridge_listener(self):
+        self.main_tcp_drift_fixture()
+        for owners in (['22'], []):
+            self.rows.append(('tcp', '127.0.0.1', 54443, owners))
+            self.assert_main_refused()
+            self.rows.pop()
+
+    def test_main_reattest_refuses_process_root_alias_and_unproved_idle_bridge(self):
+        self.main_tcp_drift_fixture()
+        self.process_main = self.h['MAIN'] + '.alias'
+        self.put(self.process_main, self.applied_bytes, 0o600)
+        self.assert_main_refused()  # Same bytes through a different mount/inode.
+        self.process_main = self.h['MAIN']
+        self.units[self.h['B']]['ControlGroup'] = '/system.slice/' + self.h['B']
+        self.assert_main_refused()
+
+    def test_main_reattest_refresh_rechecks_tcp_at_staged_cas(self):
+        self.main_tcp_drift_fixture()
+        h = self.h
+        generation = h['remove_generation'](self.manifest_path)
+        cuts = []
+        def fsync(fd):
+            os.fsync(fd)
+            if Path(os.readlink(f'/proc/self/fd/{fd}')).name.startswith('.direct-'):
+                cuts.append(fd)
+                self.rows.append(('tcp', '127.0.0.1', 54443, [self.units[self.watch[0]]['MainPID']]))
+        h['os'].fsync = fsync
+        before = self.image()
+        self.assertEqual(self.reattest_main(), (75, '', ''))
+        self.assertEqual(len(cuts), 1)
+        self.assertEqual(self.image(), before)
+        self.assertEqual(h['remove_generation'](self.manifest_path), generation)
+
+    def test_main_reattest_refuses_stale_tcp_with_foreign_socket_owner(self):
+        self.main_tcp_drift_fixture()
+        proto, address, port, owners = self.rows[-1]
+        for observed in (['23'], owners + ['23']):
+            self.rows[-1] = (proto, address, port, observed)
+            self.assert_main_refused()
+
+    def test_main_reattest_rechecks_detached_bridge_at_staged_cas(self):
+        self.main_tcp_drift_fixture()
+        h = self.h
+        before = self.image()
+        def fsync(fd):
+            os.fsync(fd)
+            if Path(os.readlink(f'/proc/self/fd/{fd}')).name.startswith('.direct-'):
+                self.rows.append(('tcp', '127.0.0.1', 54443, ['22']))
+        h['os'].fsync = fsync
+        self.assertEqual(self.reattest_main(), (75, '', ''))
+        self.assertEqual(self.image(), before)
+
+    def test_main_reattest_refuses_stale_tcp_with_active_bridge(self):
+        self.main_tcp_drift_fixture(bridge=True)
+        self.assert_main_refused(frame='DIRECT_MAIN_REATTEST_REFUSED BRIDGE_ACTIVE\n')
+
+    def test_main_reattest_refuses_stale_tcp_without_publication_match(self):
+        self.main_tcp_drift_fixture()
+        self.assert_main_refused(self.applied_bytes + b'\n')
+
     def test_main_reattest_refuses_noncanonical_bytes_and_metadata(self):
         self.settled_main_fixture()
         self.replace_main(self.applied_bytes + b'\n')
@@ -1335,7 +1455,7 @@ class RuntimeReattest(unittest.TestCase):
         self.assert_main_refused()
         self.boot = epoch
         self.rows.append(('tcp', '127.0.0.1', 54443, ['22']))
-        self.assert_main_refused()
+        self.assert_main_refused(frame='DIRECT_MAIN_REATTEST_REFUSED BRIDGE_ACTIVE\n')
     def assert_main_neighbor_replacement_refused(self, path):
         self.settled_main_fixture()
         h = self.h
@@ -1426,9 +1546,8 @@ class RuntimeReattest(unittest.TestCase):
         self.assertEqual(self.image(), before)
 
     def test_main_reattest_lost_durability_ack_is_unknown(self):
-        self.settled_main_fixture()
+        tcp = self.main_tcp_drift_fixture()
         h = self.h
-        self.replace_main(self.applied_bytes)
         parent = self.physical(str(Path(self.manifest_path).parent)).resolve()
         def fsync(fd):
             if Path(os.readlink(f'/proc/self/fd/{fd}')) == parent:
@@ -1438,6 +1557,7 @@ class RuntimeReattest(unittest.TestCase):
         self.assertEqual(self.reattest_main(), (75, '', ''))
         written = h['read_manifest'](self.token)[2]
         self.assertEqual(written['currentApply']['files']['main'], h['file_pin'](*h['apply_profile_read'](h['MAIN'])))
+        self.assertEqual(written['currentApply']['tcp'], tcp)
 
     def test_main_reattest_exact_parser_and_original_deadline(self):
         h = self.h

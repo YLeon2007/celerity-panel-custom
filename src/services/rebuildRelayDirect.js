@@ -213,7 +213,11 @@ function bundleDirectScript() {
     // code itself. Validate that representation before emitting the loader.
     requireThat(Array.from({ length: 16 }, (_, i) => manifest.dictionary[161 + i] === '\n' + '    '.repeat(i + 1)).every(Boolean),
         'DIRECT_BUNDLE_INVALID');
-    const words = Object.fromEntries(dictionary.filter(([key]) => Number(key) > 176));
+    const words = dictionary.filter(([key]) => Number(key) > 176);
+    // Emit the values in numeric order; the fixed word-code ranges let the
+    // receiver reconstruct the keys without repeating them in shell argv.
+    requireThat(words.length === 44 && words.every(([key], i) => Number(key) === 211 + i + (i >= 15 ? 1 : 0)),
+        'DIRECT_BUNDLE_INVALID');
     const offsets = [0];
     const joined = createHash('sha256');
     names.forEach((name, i) => {
@@ -231,7 +235,7 @@ function bundleDirectScript() {
         '_c3_chunk=lambda chunk:functools.reduce(lambda n,c:n*120+_c3_digits[c],chunk,0).to_bytes(120,"big")',
         `_c3_sources=lzma.decompress(b"".join(_c3_chunk(_c3_payload[i:i+139]) for i in range(0,len(_c3_payload),139))[:${compressed.length}],memlimit=16777216)`,
         `_c3_dict={160+i:b"\\n"+b"    "*i for i in range(1,17)}`,
-        `_c3_dict.update((int(k),v.encode()) for k,v in ${JSON.stringify(words)}.items())`,
+        `_c3_dict.update(zip([*range(211,226),*range(227,256)],map(str.encode,${JSON.stringify(words.map(([, v]) => v))})))`,
         '_c3_pattern=bytes(_c3_dict)',
         '_c3_sources=re.sub(b"["+_c3_pattern+b"]",lambda m:_c3_dict[m[0][0]],_c3_sources)',
         `_c3_offsets=${JSON.stringify(offsets)}`,
@@ -717,7 +721,7 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
         const { backupId, appliedMain } = input;
         const network = removeNetwork(input.network, invalid);
         const uncertain = () => fail('MAIN_REATTEST_OUTCOME_UNKNOWN', true);
-        let possible = false, refused = false;
+        let possible = false, refusal;
         try {
             requireThat(typeof verify === 'function', 'DIRECT_LOCK_REQUIRED');
             await fence.check();
@@ -742,8 +746,11 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
                 throw uncertain();
             }
             await lock(verify); // Recheck the same authority after the original reply.
-            refused = result?.code === 70 && result.stdout === '' && result.stderr === 'DIRECT_MAIN_REATTEST_REFUSED\n';
-            if (!refused && !runtimeAck(result, backupId)) throw uncertain();
+            if (result?.code === 70 && result.stdout === '') {
+                if (result.stderr === 'DIRECT_MAIN_REATTEST_REFUSED\n') refusal = 'target-direct-reattest';
+                if (result.stderr === 'DIRECT_MAIN_REATTEST_REFUSED BRIDGE_ACTIVE\n') refusal = 'target-direct-bridge-active';
+            }
+            if (!refusal && !runtimeAck(result, backupId)) throw uncertain();
         } catch (error) {
             if (!possible) throw error;
             throw uncertain();
@@ -756,7 +763,7 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
                 } catch { if (possible) throw uncertain(); }
             }
         }
-        if (refused) throw targetDirectRefusal(fail('DIRECT_MAIN_REATTEST_REFUSED'));
+        if (refusal) throw targetDirectRefusal(fail('DIRECT_MAIN_REATTEST_REFUSED'), refusal);
         return true;
     });
 

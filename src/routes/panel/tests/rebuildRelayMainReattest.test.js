@@ -587,9 +587,33 @@ test('the exact target refusal names the stage even with matching MAIN bytes', a
     clean(f);
 });
 
-for (const failure of ['channel disposal', 'lock release', 'authority changed']) test(`exact target refusal with ${failure} unconfirmed stays unknown`, async t => {
+test('an authenticated active BRIDGE refusal reports the specific check without a retry', async t => {
     const f = fixture(t);
-    f.result = [70, '', noWrite];
+    f.result = [70, '', 'DIRECT_MAIN_REATTEST_REFUSED BRIDGE_ACTIVE\n'];
+    const response = await f.send();
+    assert.equal(response.status, 409);
+    assert.deepEqual(response.json.error, {
+        code: 'REBUILD_L2TP_DIRECT_MAIN_REATTEST_REFUSED', retryAllowed: false, checkId: 'target-direct-bridge-active',
+    });
+    assert.match(response.json.message, /BRIDGE активна/);
+    assert.equal(f.frames.length, 1);
+    clean(f);
+});
+
+test('a tainted active BRIDGE reply is unknown, not a no-write receipt', async t => {
+    const f = fixture(t);
+    f.result = [70, '', 'DIRECT_MAIN_REATTEST_REFUSED BRIDGE_ACTIVE\nprivate fixture message'];
+    const response = await f.send();
+    assert.equal(response.status, 503);
+    assert.deepEqual(response.json.error, { code: unknown, retryAllowed: false });
+    assert.equal(f.deletes, 0);
+    assert.equal(f.frames.length, 1);
+});
+
+for (const [kind, frame] of [['generic', noWrite], ['active BRIDGE', 'DIRECT_MAIN_REATTEST_REFUSED BRIDGE_ACTIVE\n']])
+for (const failure of ['channel disposal', 'lock release', 'authority changed']) test(`exact ${kind} refusal with ${failure} unconfirmed stays unknown`, async t => {
+    const f = fixture(t);
+    f.result = [70, '', frame];
     if (failure === 'channel disposal') f.closeFailure = true;
     if (failure === 'lock release') f.failDelete = true;
     if (failure === 'authority changed') f.afterStdin = () => { f.link.rebuildApplyEpoch = '2'.repeat(32); };

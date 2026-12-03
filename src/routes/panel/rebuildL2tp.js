@@ -338,6 +338,8 @@ const mainRefusal = 'REBUILD_L2TP_MAIN_REATTEST_REFUSED';
 const mainDirectChecks = new Map([
     ['target-direct-reattest', ['REBUILD_L2TP_DIRECT_MAIN_REATTEST_REFUSED',
         'Реле отказало в подтверждении MAIN без записи метаданных. Точная причина не подтверждена. Проверьте состояние реле и завершение cutover; не запускайте Apply автоматически.']],
+    ['target-direct-bridge-active', ['REBUILD_L2TP_DIRECT_MAIN_REATTEST_REFUSED',
+        'Реле не обновило TCP-пин: служба BRIDGE активна, а квитанция хранит общий отпечаток MAIN и BRIDGE. Записи не было. Не запускайте Apply автоматически.']],
     ['neighbor-direct-check', ['REBUILD_L2TP_DIRECT_MAIN_REATTEST_CHECK_REFUSED',
         'Внутренняя проверка DIRECT на реле в этой топологии завершилась отказом. Подтверждение MAIN не запускалось, записи не было. Проверьте состояние реле; не запускайте Apply автоматически.']],
 ]);

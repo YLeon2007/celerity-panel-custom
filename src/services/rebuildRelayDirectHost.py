@@ -4735,7 +4735,7 @@ def checked_installed_policy(backup, kind, *, removing=False, exact_flags=False)
     return live
 
 
-def reattest_sample(request, backup):
+def reattest_sample(request, backup, *, observe_main_tcp=None):
     bad = RUNTIME_FOREIGN_CHANGE
     d, token = request['network'], request['backupId']
     epoch = boot()
@@ -4797,7 +4797,9 @@ def reattest_sample(request, backup):
     if applied is None:
         need(set(map(tuple, before['sockets'])) <= set(map(tuple, sockets)), bad)
     else:
-        need(apply_tcp_pin(rows, x, infos.get(B)) == applied['tcp'], bad)
+        tcp = apply_tcp_pin(rows, x, infos.get(B))
+        if observe_main_tcp is None:
+            need(tcp == applied['tcp'], bad)
         apply_udp_check(records, rows, x, infos.get(B), d['tproxyPort'])
     split = sidecar and applied is None
     handoff_pid = infos[B]['MainPID'] if split else xpid
@@ -4831,6 +4833,14 @@ def reattest_sample(request, backup):
         confirmed_bridge = unit(B)
         need(xray_accounts_match(confirmed_bridge, old[B])
              and (applied is None or apply_bridge_state(confirmed_bridge, sidecar) == applied['bridgeUnit']), bad)
+        if applied is not None and observe_main_tcp is not None:
+            need(confirmed_bridge == b, bad)
+            if tcp != applied['tcp'] and not sidecar:
+                # Inactivity alone does not account for an escaped BRIDGE process.
+                need(all(owners for _, _, _, owners in rows), bad)
+                for pid in {p for _, _, _, owners in rows for p in owners} - {xpid}:
+                    need(os.readlink('/proc/' + pid + '/exe').removesuffix(' (deleted)') != XRAY, bad)
+            observe_main_tcp(tcp, confirmed_bridge)
     return (dict(boot=epoch, invocations=invocations, pids=pids), infos, processes, connections[1], policy,
             sorted((proto, addr, number, owners) for proto, addr, number, owners in rows
                    if number in (port, d['tproxyPort'], 1701, 500, 4500)))
@@ -4874,6 +4884,26 @@ def reattest_runtime(request, lock_fd):
     return {'ok': True, 'backupId': request['backupId']}
 
 
+def main_loaded_after_file(x, ticks, generation):
+    # Bound proc birth from both the live clocks and systemd's timestamp at
+    # launch. A later forward clock step must not make an old process new.
+    stamp = command('/usr/bin/busctl', '--no-pager', 'get-property', 'org.freedesktop.systemd1',
+                    '/org/freedesktop/systemd1/unit/xray_2eservice', 'org.freedesktop.systemd1.Service',
+                    'ExecMainStartTimestamp', 'ExecMainStartTimestampMonotonic')
+    words = re.fullmatch(rb't ([1-9][0-9]{0,19})\nt ([1-9][0-9]{0,19})\n', stamp)
+    hz = os.sysconf('SC_CLK_TCK')
+    need(words is not None and hz > 0 and ticks > 0, 'RUNTIME_UNPROVED')
+    now, mono, elapsed = time.time_ns(), time.monotonic_ns(), time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    start = ticks * 10**9 // hz
+    lag = int(words[2]) * 1000 - (start - (elapsed - mono))
+    need(0 <= lag < 10**9, 'RUNTIME_UNPROVED')
+    born = min(now - elapsed + start, int(words[1]) * 1000 - lag)
+    st = os.lstat('/proc/' + x['MainPID'] + '/root' + MAIN)
+    need(stat.S_ISREG(st.st_mode) and [st.st_dev, st.st_ino, st.st_ctime_ns] == generation
+         and 0 < st.st_ctime_ns <= born <= now
+         and reattest_process(x['MainPID'], x) == ticks, 'RUNTIME_UNPROVED')
+
+
 def reattest_main(request):
     global REATTEST_ENTERED
     bad = 'ROLLBACK_DRIFT'
@@ -4904,6 +4934,7 @@ def reattest_main(request):
                       and not {'reloadPending', 'rollbackTail'}.intersection(journal))
                  and set(applied) == {'nodeId', 'files', 'bridgeActive', 'bridgeUnit', 'tcp'}
                  and set(applied['files']) == {'main', 'bridge'} and type(applied['bridgeActive']) is bool
+                 and re.fullmatch(r'[a-f0-9]{64}', applied['tcp'])
                  and type(runtime['pids']) is list and runtime['boot'] == boot(), bad)
             prior, old_generation = applied['files']['main']
             current = file_pin(*apply_profile_read(MAIN))
@@ -4913,8 +4944,6 @@ def reattest_main(request):
                  and len(old_generation) == 3 and all(type(n) is int and n >= 0 for n in old_generation)
                  and encode(current[0]) == encode({**prior, 'data': request['appliedMain']}), bad)
             candidate = {**backup, 'currentApply': {**applied, 'files': {**applied['files'], 'main': current}}}
-            updated = entry(encode(candidate))
-            need(len(raw(updated)) <= 2 * MAX_FILE, bad)
             parents = {os.path.dirname(p) for p in (*operation_files(backup['after']).values(), BRIDGE, PPP_PATH, XL_BOOT)}
             prefixes = {os.path.dirname(p): os.path.basename(p) + '.rebuild-' for p in (MAIN, BRIDGE)}
 
@@ -4940,35 +4969,57 @@ def reattest_main(request):
             def sample():
                 require_network_observers()
                 need(ppp_device() is True and ppp_registered(), bad)
-                # This is the normal argv/users/listener proof, not a claim
-                # that the running Xray loaded every on-disk route byte.
-                observed = reattest_sample(request, candidate)
-                epoch = observed[0]
+                tcp = []
+                observed = reattest_sample(request, candidate, observe_main_tcp=lambda pin, b: tcp.append((pin, b)))
+                epoch, infos, starts = observed[:3]
                 need(epoch['boot'] == runtime['boot'] and epoch['invocations'][1:] == runtime['invocations'][1:]
-                     and epoch['pids'][1:] == runtime['pids'][1:] and observed[4]['nft'] == runtime['nft'], bad)
-                return observed
+                     and epoch['pids'][1:] == runtime['pids'][1:] and observed[4]['nft'] == runtime['nft']
+                     and len(tcp) == 1, bad)
+                return observed, tcp[0]
+
+            def confirm_tcp(witness):
+                observed, (pin, b) = witness
+                if pin != applied['tcp']:
+                    if applied['bridgeActive'] or b['ActiveState'] == 'active':
+                        raise MainReattestRefusal('BRIDGE_ACTIVE')
+                    # No process/cgroup of the pinned BRIDGE unit can own a
+                    # listener. Never replace a combined pin with BRIDGE live.
+                    need(rollback_quiescent(b) and b.get('ControlGroup') == '' and b.get('Job') == '', bad)
+                    x = observed[1][X]
+                    main_loaded_after_file(x, observed[2][x['MainPID']], current[1])
 
             bridge = boundary(record, generation)
             first = sample()
-            need(boundary(record, generation) == bridge, bad)
-            if current == [prior, old_generation]:
-                need(sample() == first, bad)
+            need(first[1][1] == bridge and boundary(record, generation) == bridge, bad)
+            confirm_tcp(first)
+            updated = entry(encode({**candidate, 'currentApply': {**candidate['currentApply'], 'tcp': first[1][0]}}))
+            need(len(raw(updated)) <= 2 * MAX_FILE, bad)
+
+            def confirm_sample():
+                observed = sample()
+                need(observed == first, bad)
+                confirm_tcp(observed)
+
+            if updated == record:
+                confirm_sample()
                 # Matching bytes may be visible after a lost directory fsync.
                 sync_rollback_receipt(path, record)
                 need(boundary(record, generation) == bridge, bad)
             else:
                 def staged_check(fd, stage):
-                    need(directory_pin(os.fstat(fd)) == dirs[1] and sample() == first, bad)
+                    need(directory_pin(os.fstat(fd)) == dirs[1], bad)
+                    confirm_sample()
                     need(boundary(record, generation, stage) == bridge, bad)
 
                 # The stage itself is a possible write. No refusal frame is
                 # allowed from this point, even if the CAS never renames it.
                 REATTEST_ENTERED = True
                 installed = write(path, record, updated, generation=generation, witness=True, staged_check=staged_check)
-                need(installed is not None and sample() == first, bad)
+                need(installed is not None, bad)
+                confirm_sample()
                 need(boundary(updated, installed) == bridge, bad)
     except (Refusal, OSError, ValueError, KeyError, TypeError, IndexError) as error:
-        if REATTEST_ENTERED or isinstance(error, BlockingIOError) or time.monotonic() >= DEADLINE:
+        if REATTEST_ENTERED or isinstance(error, (BlockingIOError, MainReattestRefusal)) or time.monotonic() >= DEADLINE:
             raise
         raise MainReattestRefusal() from None
     return {'ok': True, 'backupId': token}
@@ -8288,7 +8339,8 @@ def main():
         if action == 'reattest-main':
             if REATTEST_ENTERED or type(error) is not MainReattestRefusal or time.monotonic() >= DEADLINE:
                 return 75
-            print('DIRECT_MAIN_REATTEST_REFUSED', file=sys.stderr)
+            print('DIRECT_MAIN_REATTEST_REFUSED BRIDGE_ACTIVE' if str(error) == 'BRIDGE_ACTIVE'
+                  else 'DIRECT_MAIN_REATTEST_REFUSED', file=sys.stderr)
             return 70
         if (action == 'reconcile-install' or REATTEST_ENTERED or REMOVE_ENTERED or CHAP_ENTERED or NETWORK_UPGRADE_ENTERED
                 or NATIVE_PREPARING or CLEANUP_ENTERED or str(error) == 'IN_FLIGHT'):

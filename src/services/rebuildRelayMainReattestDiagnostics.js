@@ -5,8 +5,8 @@
 const checks = new WeakMap();
 const mainReattestCheckId = error => checks.get(error);
 
-function targetDirectRefusal(error) {
-    checks.set(error, 'target-direct-reattest');
+function targetDirectRefusal(error, check) {
+    checks.set(error, check);
     return error;
 }
 
