@@ -56,6 +56,39 @@ function terminal(channel, code = 0) {
     channel.stderr.emit('end');
 }
 
+test('only original DIRECT and MAIN Apply sockets get protocol keepalives; closure still revokes them', async t => {
+    const seen = [];
+    t.mock.method(Client.prototype, 'connect', function(config) {
+        seen.push(config);
+        this._sock = { destroy() {} };
+        this.emit('ready');
+        return this;
+    });
+    t.mock.method(Client.prototype, 'end', function() { this.emit('end'); });
+    const node = { ip: '192.0.2.10', ssh: { port: 22, username: 'fixture', password: 'fixture-only' } };
+    const pin = { expectedHostKeySha256: 'a'.repeat(64), expectedEndpoint: { ip: node.ip, port: 22, username: 'fixture' } };
+    for (const [method, options, keepalive] of [
+        ['connectDirectOnce', pin, true], ['connectApplyOnce', undefined, true],
+        ['connectObserverOnce', undefined, false], ['connectDirect', undefined, false],
+    ]) {
+        const ssh = new NodeSSH(node, options);
+        ssh.usePool = false;
+        try {
+            const exec = await ssh[method](method === 'connectObserverOnce' ? () => true : 1000);
+            const cfg = seen.at(-1);
+            assert.equal(cfg.keepaliveInterval, keepalive ? 12000 : undefined, method);
+            assert.equal(cfg.keepaliveCountMax, keepalive ? 3 : undefined, method);
+            if (keepalive) {
+                assert.equal(exec.verifyConnection(), true);
+                ssh.directClient.emit('end');
+                assert.throws(() => exec.verifyConnection(), /no longer active/);
+                await assert.rejects(exec('true'), /no longer active/);
+            }
+        } finally { ssh.disconnect(); }
+    }
+    assert.equal(seen.length, 4); // In particular, a failed original socket never redials.
+});
+
 test('held exec serializes JSON lines, verifies each frame and joins terminal evidence', async t => {
     const f = await fixture(t);
     const gates = [Promise.withResolvers(), Promise.withResolvers()];

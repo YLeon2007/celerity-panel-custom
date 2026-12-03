@@ -374,8 +374,8 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
     const reserve = stores.get(journal);
     if (!reserve || !['verifyFence', 'capture', 'dispatch', 'verify', 'prove', 'verifyTerminal', 'observe']
         .every(method => typeof adapter?.[method] === 'function')) throw invalid();
-    async function checkFence(ctx) {
-        try { return await adapter.verifyFence(ctx) === true; } catch { return false; }
+    async function checkFence(ctx, diagnostic) {
+        try { return await adapter.verifyFence(ctx, diagnostic) === true; } catch { return false; }
     }
 
     const history = ({ confirmed, restored }) => ({ confirmed, restored });
@@ -470,9 +470,17 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
         if (duplicate || !receipt || returned !== receipt || !await checkFence(phaseCtx)
             || (window && (phaseFailed || duplicate))) return 'unknown';
         let confirmed;
-        try { confirmed = pin(await adapter.verify(phaseCtx, nativeReply)); } catch { return 'unknown'; }
-        if (!await checkFence(phaseCtx) || (window && (phaseFailed || duplicate))) return 'unknown';
-        tx.record({ type: 'ack', confirmed });
+        try { confirmed = pin(await adapter.verify(phaseCtx, nativeReply)); }
+        catch {
+            if (window) require('./rebuildMainFenceChecks').logMainFenceCheck('pre-ack-confirmation');
+            return 'unknown';
+        }
+        if (!await checkFence(phaseCtx, window ? 'pre-ack' : undefined) || (window && (phaseFailed || duplicate))) return 'unknown';
+        try { tx.record({ type: 'ack', confirmed }); }
+        catch (err) {
+            if (window) require('./rebuildMainFenceChecks').logMainFenceCheck('pre-ack-journal-append');
+            throw err;
+        }
         return 'ack';
     }
 

@@ -50,10 +50,18 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
     t.after(() => fs.rmSync(root, { recursive: true }));
     for (const dir of ['journal', 'artifacts']) fs.mkdirSync(path.join(root, dir), { mode: 0o700 });
     const journal = createFileCutoverJournal({ directory: path.join(root, 'journal') });
-    const artifacts = createCutoverArtifactStore({ directory: path.join(root, 'artifacts'), key: randomBytes(32) });
+    const artifactStore = createCutoverArtifactStore({ directory: path.join(root, 'artifacts'), key: randomBytes(32) });
+    const artifacts = { ...artifactStore, seal(ctx, side, bytes) {
+        const pin = artifactStore.seal(ctx, side, bytes);
+        if (side === 'confirmed') {
+            confirmationSealed = true;
+            if (fault === 'pre-ack-peer') peerLost = true;
+        }
+        return pin;
+    } };
     const events = [], counts = { open: 0, begin: 0, write: 0, commit: 0, abort: 0, invalidate: 0 };
     const receiptsById = new Map();
-    let lock, stored = desired.map(clone), scope, releaseFinished = 0;
+    let lock, stored = desired.map(clone), scope, releaseFinished = 0, confirmationSealed = false;
     const match = q => lock && Object.entries(q).every(([k, v]) => k === '$expr' ?
         (assert.equal(v.$eq[0], '$$ROOT'), BSON.serialize(lock).equals(BSON.serialize(v.$eq[1].$literal))) : lock[k] === v);
     const locks = makeLocks({
@@ -176,15 +184,19 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                 return n === id(1) && (peerLost || fault === 'post-release-peer' && releaseFinished)
                     ? 'connection' : undefined;
             },
-            async readMainSha256() { return sha(bytes(current.get(n).data)); }, async verify(target, digest) {
+            async readMainSha256() { return sha(bytes(current.get(n).data)); }, async verify(target, digest, plan, note) {
                 assert.equal(target, n); assert.equal(digest, sha(n));
+                if (n === id(1) && fault?.startsWith('pre-ack-peer') && peerLost) {
+                    note?.('connection');
+                    throw Error('fixture-private original socket');
+                }
                 return !(n === id(1) && (fault === 'peer' || peerLost ||
                     fault === 'post-release-peer' && releaseFinished));
         } }]));
         return { before: fault === 'admission-profile' ? before.map((p, i) => i ? p :
             { ...p, config: { ...p.config, log: { loglevel: 'error' } } }) : before, peers, journal, artifacts,
             async verifyFence(plan) { scope = plan.scope; return true; },
-            async openWindow(n, { verifyBeforeFrame, verifyCommittedRelease }) {
+            async openWindow(n, { verifyOwner, verifyBeforeFrame, verifyCommittedRelease }) {
                 if (mounted !== 'stock') assert.notEqual(n, id(1), 'untouched portal must not have a writer');
                 assert(fenced()); counts.open++;
                 let staged, held = false, releasing = false;
@@ -192,6 +204,12 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                     if (action === 'release' && state().status === 'applied') assert.equal(await verifyCommittedRelease(), true);
                     else {
                         assert.equal(await verifyCommittedRelease(), undefined);
+                        if (fault === 'pre-ack-peer-owner' && action === 'check' && confirmationSealed) {
+                            events.push('pre-ack-owner-check');
+                            peerLost = true;
+                            // The stock transport asks for the owner proof first.
+                            await verifyOwner();
+                        }
                         assert(await verifyBeforeFrame());
                     }
                     if (action === 'hold') {
@@ -296,6 +314,32 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
         lock: () => lock, stored: () => stored.map(clone), releaseFinished: () => releaseFinished,
         draftExit(exit) { stored[0].rebuildExit = exit; stored[0].rebuildDesiredEdited = true; },
         driftPublication() { stored[0].rebuildApplyEpoch = 'e'.repeat(32); } };
+}
+
+for (const fault of ['pre-ack-peer', 'pre-ack-peer-owner']) {
+    test(`loss of a peer after sealing confirmed logs the pre-ACK predicate (${fault})`, async t => {
+        const lines = [];
+        t.mock.method(require('../../utils/logger'), 'warn', line => lines.push(line));
+        const f = fixture(t, fault);
+        await assert.rejects(f.service.applySerialMain(anchor), unknown);
+        assert(!lines.some(line => line.includes('fixture-private')));
+        const records = lines.filter(line => line.startsWith('{"event":"rebuild.main_pre_ack.peer_refused"')).map(JSON.parse);
+        assert.deepEqual(records, [
+            { event: 'rebuild.main_pre_ack.peer_refused', checkId: 'panel-peer-authority',
+                nodeTail: id(1).slice(-4), predicate: 'connection' },
+        ]);
+        assert.equal(f.events.includes('pre-ack-owner-check'), fault === 'pre-ack-peer-owner');
+        assert.equal(lines.some(line => line.includes('"checkId":"pre-ack-held-frames"')), fault === 'pre-ack-peer-owner');
+        const state = f.state();
+        assert.equal(state.status, 'unknown');
+        assert.equal(state.pending.checkpoint, 'agent-reconcile');
+        assert.equal(state.confirmed.length, 0);
+        assert.equal(state.terminalProof, null);
+        assert.equal(f.counts.begin, 0);
+        assert.equal(f.counts.commit, 0);
+        assert.equal(f.lock().allowStaleUnlock, false);
+        assert.deepEqual(f.stored(), links);
+    });
 }
 
 test('real replica set proves exact business BSON after independent post-commit health writes', { skip: !process.env.C3_MONGOD }, async t => {

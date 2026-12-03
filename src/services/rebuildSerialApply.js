@@ -13,7 +13,7 @@ const { isKcp, isReverse, unverified } = require('./rebuildReverseLinkHealth');
 const { storedExit } = require('./rebuildExit');
 const { planSerialScopedTransition } = require('./rebuildTransitActivationPlan');
 const { runJournaledMainApply } = require('./rebuildTransitMainApply');
-const { logMainFenceCheck } = require('./rebuildMainFenceChecks');
+const { logMainFenceCheck, logPreAckPeer } = require('./rebuildMainFenceChecks');
 const { transactOnce, AcknowledgedCommitCleanupError } = require('./rebuildRelayInstallTransaction');
 const { createMainPublicationEvidence, mainPublicationImage: image } = require('./rebuildMainPublicationEvidence');
 const { logTerminalCheck, logTerminalPeer, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
@@ -150,15 +150,25 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                 }
                 await locked();
                 const fenced = async (plan, diagnostic) => {
-                    const verify = diagnostic === 'terminal' ? check : diagnostic === 'sync' ? async (id, fn) => {
+                    const preAck = diagnostic === 'pre-ack';
+                    const verify = diagnostic === 'terminal' ? check : diagnostic === 'sync' || preAck ? async (id, fn) => {
                         try { return await fn(); }
-                        catch (err) { logMainFenceCheck(id); throw err; }
+                        catch (err) { logMainFenceCheck(preAck ? `pre-ack-${id}` : id); throw err; }
                     } : (_, fn) => fn();
                     await verify('panel-lock-authority', locked);
                     await verify('panel-provider-authority', async () => need(await verifyFence(plan) === true));
                     await verify('panel-peer-authority', async () => {
-                        for (const [node, peer] of pinned) need(await peer.verify(node, peer.digest, plan,
-                            diagnostic === 'terminal' ? issue => logTerminalPeer(node, issue) : undefined) === true);
+                        for (const [node, peer] of pinned) {
+                            let predicate;
+                            try {
+                                const note = diagnostic === 'terminal' ? issue => logTerminalPeer(node, issue)
+                                    : preAck ? issue => { predicate = issue; } : undefined;
+                                need(await peer.verify(node, peer.digest, plan, note) === true);
+                            } catch (err) {
+                                if (preAck) logPreAckPeer(node, predicate);
+                                throw err;
+                            }
+                        }
                     });
                     await verify('panel-lock-authority', locked);
                     return true;

@@ -17,4 +17,14 @@ async function fenceProbe(checkId, fn) {
     catch (err) { logMainFenceCheck(checkId); throw err; }
 }
 
-module.exports = { logMainFenceCheck, fenceFact, fenceProbe };
+const preAckPeerChecks = new Set(['closed', 'attested', 'runtimeUnsafe', 'binding', 'connection']);
+function logPreAckPeer(nodeId, predicate) {
+    if (typeof nodeId !== 'string' || !/^[a-f0-9]{24}(?![\s\S])/.test(nodeId)) return;
+    try { require('../utils/logger').warn(JSON.stringify({
+        event: 'rebuild.main_pre_ack.peer_refused', checkId: 'panel-peer-authority',
+        nodeTail: nodeId.slice(-4), predicate: preAckPeerChecks.has(predicate) ? predicate : 'verify',
+    })); }
+    catch { /* Diagnostics must not change the outcome. */ }
+}
+
+module.exports = { logMainFenceCheck, fenceFact, fenceProbe, logPreAckPeer };

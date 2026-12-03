@@ -180,22 +180,23 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         need(fact(state, ctx), 'REBUILD_MAIN_AUTHORITY_UNPROVED');
         return state;
     }
-    const fenced = async (ctx, diagnose = false) => {
-        let checkId = 'sync-window-revoked-before';
-        const tested = value => diagnose ? fenceFact(checkId, value) : value;
+    const fenced = async (ctx, diagnostic) => {
+        let checkId = 'revoked-before';
+        const windowCheck = () => `${diagnostic}-window-${checkId}`;
+        const tested = value => diagnostic ? fenceFact(windowCheck(), value) : value;
         try {
             if (!tested(!revoked)) return false;
-            checkId = 'sync-window-node-locks-before';
+            checkId = 'node-locks-before';
             if (!tested(ownsNodes())) return false;
-            checkId = 'sync-window-reservation';
+            checkId = 'reservation';
             if (!tested(await reservation.verify() === true)) return false;
-            checkId = 'sync-window-authority';
-            if (!tested(await verifyFence(ctx.plan, diagnose ? 'sync' : undefined) === true)) return false;
-            checkId = 'sync-window-revoked-after';
+            checkId = 'authority';
+            if (!tested(await verifyFence(ctx.plan, diagnostic) === true)) return false;
+            checkId = 'revoked-after';
             if (!tested(!revoked)) return false;
-            checkId = 'sync-window-node-locks-after';
+            checkId = 'node-locks-after';
             return tested(ownsNodes());
-        } catch (err) { if (diagnose) logMainFenceCheck(checkId); throw err; }
+        } catch (err) { if (diagnostic) logMainFenceCheck(windowCheck()); throw err; }
     };
     function seal(ctx, side, data) { return artifacts.seal(ctx, side, data); }
     function pub(ctx, side) { return `publication-${ctx.direction}-${side}`; }
@@ -212,9 +213,9 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     const hosts = new Map();
     let acquired;
     const lockError = 'REBUILD_MAIN_LOCK_UNPROVED';
-    async function frame(host, ctx, action, fields, checkpoint) {
+    async function frame(host, ctx, action, fields, checkpoint, diagnostic) {
         need(host.channel && !host.closed && !host.failed && !host.flight, lockError);
-        const flight = host.flight = { ctx, action, checkpoint };
+        const flight = host.flight = { ctx, action, checkpoint, diagnostic };
         try { return await request(host.channel, action, fields); }
         catch (err) {
             host.failed = true;
@@ -224,7 +225,8 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         }
         finally { if (host.flight === flight) host.flight = undefined; }
     }
-    const control = async (host, action, ctx = { plan }) => need(await frame(host, ctx, action) === null, lockError);
+    const control = async (host, action, ctx = { plan }, diagnostic) =>
+        need(await frame(host, ctx, action, undefined, undefined, diagnostic) === null, lockError);
     function acquire(ctx) {
         return acquired ??= (async () => {
             for (const nodeId of writerRoster) {
@@ -232,7 +234,7 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                 const host = { nodeId };
                 hosts.set(nodeId, host);
                 host.channel = await openWindow(nodeId, { maxFrameBytes: MAX_FRAME, plan,
-                    verifyOwner: () => fenced(ctx), async verifyBeforeFrame() {
+                    verifyOwner: () => fenced(ctx, host.flight?.diagnostic), async verifyBeforeFrame() {
                         const flight = host.flight;
                         if (!flight || host.failed || host.closed) return false;
                         const { ctx: next, checkpoint } = flight;
@@ -240,7 +242,7 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                         const pending = state.pending;
                         if (checkpoint && (active?.host !== host || pending?.step.id !== next.step.id ||
                             pending.direction !== next.direction || pending.checkpoint !== checkpoint)) return false;
-                        return await fenced(next) && host.flight === flight && current(next).head === state.head;
+                        return await fenced(next, flight.diagnostic) && host.flight === flight && current(next).head === state.head;
                     }, async verifyCommittedRelease() {
                         const flight = host.flight;
                         const head = committedReleaseHead;
@@ -263,10 +265,18 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         need(await fenced(ctx), lockError);
         return true;
     }
-    async function confirmIdlePeers(ctx) {
+    async function confirmIdlePeers(ctx, diagnostic) {
         // The active peer checks its original flock inside each phase. Never
         // interleave a check frame into that peer's step state machine.
-        for (const host of hosts.values()) if (active?.host !== host) await control(host, 'check', ctx);
+        for (const host of hosts.values()) if (active?.host !== host) {
+            try { await control(host, 'check', ctx, diagnostic); }
+            catch (err) {
+                // A nested owner check can have refused a different peer.
+                // Report this phase, not the frame recipient as the culprit.
+                if (diagnostic === 'pre-ack') logMainFenceCheck('pre-ack-held-frames');
+                throw err;
+            }
+        }
     }
     async function terminalFence(ctx) {
         await check('terminal-node-authority', () => need(!revoked && ownsNodes(), lockError));
@@ -341,12 +351,12 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     }
     let verified;
     const executor = createScopedCutoverExecutor({ journal, adapter: {
-        async verifyFence(ctx) {
-            if (!await fenced(ctx)) return false;
+        async verifyFence(ctx, diagnostic) {
+            if (!await fenced(ctx, diagnostic)) return false;
             try {
                 await acquire(ctx);
-                await confirmIdlePeers(ctx);
-                return await fenced(ctx);
+                await confirmIdlePeers(ctx, diagnostic);
+                return await fenced(ctx, diagnostic);
             } catch (err) {
                 if (err?.code === 'SSH_HELD_DRAIN_UNCONFIRMED') reservation.blockHandback();
                 remember(ctx, err);
@@ -416,9 +426,9 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                                 fenceFact('sync-journal-step', state.pending?.step.id === ctx.step.id) &&
                                 fenceFact('sync-journal-direction', state.pending.direction === ctx.direction) &&
                                 fenceFact('sync-journal-checkpoint', state.pending.checkpoint === 'agent-reconcile') &&
-                                await fenced(current, true) &&
+                                await fenced(current, 'sync') &&
                                 await fenceProbe('sync-agent-endpoint', async () => await verifyAgentEndpoint(nodeId, target, settled, current) === true) &&
-                                await fenced(current, true) &&
+                                await fenced(current, 'sync') &&
                                 fenceFact('sync-journal-head', readSyncJournal('sync-journal-reread')?.head === state.head);
                         };
                         let payloadProofs = 0, provedUsers;

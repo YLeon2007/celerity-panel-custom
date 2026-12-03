@@ -191,7 +191,7 @@ class NodeSSH {
             if (allow && await allow() !== true) throw new Error('SSH observation is no longer admitted');
             checkDeadline();
             opening = true;
-            client = await this._openDirectClient(signal);
+            client = await this._openDirectClient(signal, hold);
             checkDeadline();
             this.directClient = this.#verifiedDirectClient = client;
             // A machine-attested sequence must use this client, not whichever
@@ -316,7 +316,7 @@ class NodeSSH {
     /**
      * One handshake attempt. Resolves with a ready Client or rejects.
      */
-    _openDirectClient(signal) {
+    _openDirectClient(signal, keepOriginal = false) {
         return new Promise((resolve, reject) => {
             const client = new Client();
 
@@ -325,6 +325,10 @@ class NodeSSH {
                 port: this.node.ssh?.port || 22,
                 username: this.node.ssh?.username || 'root',
                 readyTimeout: getDirectReadyTimeoutMs(),
+                // Held DIRECT/MAIN capabilities cannot reconnect. Keep the
+                // original SSH transport live through idle gaps, and let ssh2
+                // report a dead connection normally (no replacement client).
+                ...(keepOriginal && { keepaliveInterval: 12000, keepaliveCountMax: 3 }),
                 ...sshPool.hostKeyConfig(this.node, this.#hostKeyOptions),
             };
             let rejectedKey = false;
