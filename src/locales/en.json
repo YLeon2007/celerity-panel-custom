@@ -2505,6 +2505,7 @@
       "installCleanupFailed": "L2TP installation was recorded, but cleanup could not be confirmed. Do not retry installation.",
       "canInstallAgain": "You can install again if the updated relay row offers Install.",
       "installRecoveryUnconfirmed": "Cleanup of the interrupted installation could not be confirmed. Do not start a new installation.",
+      "installRecoveryRecheck": "Cleanup is not confirmed. After the row updates, choose Check and continue if the button is available. Do not start a new installation.",
       "installRecoveryNoState": "No interrupted installation data was found for this relay.",
       "rateLimited": "Too many requests. Wait before trying again.",
       "uncertain": "The outcome is uncertain. Checking the current state; do not retry.",

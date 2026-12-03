@@ -30,7 +30,7 @@ test('localized recovery is rendered only for an eligible installing card and an
         assert.ok(html.includes(`>${ejs.escapeXML(copy.refresh)}<`));
         const status = lang === 'zh-CN' ? require('../../../locales/en.json').rebuildL2tp.status : copy.status;
         assert.ok(html.includes(`>${ejs.escapeXML(status.installing)}<`));
-        for (const message of ['working', 'canInstallAgain', 'installRecoveryUnconfirmed', 'installRecoveryNoState']) {
+        for (const message of ['working', 'canInstallAgain', 'installRecoveryUnconfirmed', 'installRecoveryRecheck', 'installRecoveryNoState']) {
             assert.equal(typeof copy.messages[message], 'string');
             assert.ok(html.includes(ejs.escapeXML(copy.messages[message])));
         }
@@ -181,9 +181,28 @@ test('empty recovery reports a refresh-only result, not permission to reinstall'
     assert.equal(f.calls.length, 1);
 });
 
+test('bound 503 RECHECK shows the fixed explanation on the row and refreshes without repeating POST', async () => {
+    const f = await launch();
+    const code = 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK';
+    f.recovery.click();
+    f.resolve({ ok: false, status: 503, json: async () => ({ nodeId: id,
+        error: { code, retryAllowed: false, message: 'PRIVATE' } }) });
+    await f.next();
+    for (const status of [f.status, f.rowStatus]) {
+        assert.match(status.textContent, /Очистка не подтверждена.*«Проверить и продолжить»/);
+        assert.doesNotMatch(status.textContent, /PRIVATE|Можно установить заново/);
+    }
+    assert.ok(f.recovery.disabled && f.install.disabled);
+    f.recovery.click();
+    assert.deepEqual(f.calls.map(([path, options]) => [path, options.method]), [[url, 'POST'], ['/panel/l2tp', 'GET']]);
+});
+
 test('unavailable, malformed, ambiguous or misbound responses never show permission to reinstall', async () => {
     for (const response of [() => Promise.reject(new Error('PRIVATE')),
         () => ({ ok: false, status: 503, json: async () => ({ error: { message: 'PRIVATE' } }) }),
+        () => ({ ok: false, status: 503, json: async () => ({ nodeId: 'b'.repeat(24), error: {
+            code: 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK', retryAllowed: false, message: 'PRIVATE',
+        } }) }),
         () => ({ ok: true, json: async () => { throw new Error('PRIVATE'); } }),
         () => ({ ok: true, json: async () => ({ ...receipt, nodeId: 'b'.repeat(24) }) }),
         () => ({ ok: true, json: async () => ({ ...receipt, error: { outcome: 'unknown' }, detail: 'PRIVATE' }) })]) {

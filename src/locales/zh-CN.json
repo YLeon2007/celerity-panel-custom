@@ -349,6 +349,7 @@
       "working": "正在处理…",
       "canInstallAgain": "若更新后的中继行提供安装操作，可以重新安装。",
       "installRecoveryUnconfirmed": "无法确认已中断安装的清理是否完成。请勿重新安装。",
+      "installRecoveryRecheck": "清理尚未确认。列表行更新后，如果按钮可用，请点击“检查并继续”。请勿重新安装。",
       "installRecoveryNoState": "未找到此中继的中断安装数据。",
       "reconcileManualBlock": "当前中继身份不允许继续核对。未完成的记录已保留，供人工排查。请勿重试变更、重新确认授权或编辑该记录。",
       "accountPreEffectBlocked": "此请求未在中继上启动写入。操作记录已保存。请勿重新提交变更。",

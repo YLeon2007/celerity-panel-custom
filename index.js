@@ -293,9 +293,17 @@ app.use(express.static(path.join(__dirname, 'public'), {
 // Sanitize error details from 500 responses in production
 app.use((req, res, next) => {
     const originalJson = res.json.bind(res);
+    const recoveryNode = req.method === 'POST'
+        ? /^\/panel\/rebuild\/relays\/([a-f0-9]{24})\/l2tp\/install\/recover$/.exec(req.originalUrl)?.[1] : undefined;
     res.json = function(body) {
         if (res.statusCode >= 500 && process.env.NODE_ENV !== 'development') {
-            body = { error: 'Internal Server Error' };
+            const recheck = 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK';
+            // Project the one safe recovery signal; never forward a backend message or details.
+            body = res.statusCode === 503 && recoveryNode && body?.nodeId === recoveryNode
+                && body.error?.code === recheck && body.error.retryAllowed === false
+                && body.error.outcome === undefined && body.outcome === undefined
+                ? { error: { code: recheck, retryAllowed: false }, nodeId: recoveryNode }
+                : { error: 'Internal Server Error' };
         }
         return originalJson(body);
     };

@@ -37,7 +37,7 @@ function request(app, url, { method = 'POST', session, sessionID, headers, raw =
     });
 }
 
-function mount(t, { enabled = true } = {}) {
+function mount(t, { enabled = true, productionErrors = false } = {}) {
     const config = require('../../../../config');
     const Settings = require('../../../models/settingsModel');
     const { invalidateOnboardingCache } = require('../helpers');
@@ -87,6 +87,15 @@ function mount(t, { enabled = true } = {}) {
     app.use(require('cors')({ origin: 'http://fixture.invalid', credentials: true }));
     app.use(express.json());
     app.use(i18nMiddleware);
+    if (productionErrors) {
+        const source = require('node:fs').readFileSync(resolve(__dirname, '../../../../index.js'), 'utf8');
+        const sanitizer = source.split('// Sanitize error details from 500 responses in production\n')[1]?.split('\n\n')[0];
+        assert.ok(sanitizer?.startsWith('app.use('));
+        require('node:vm').runInNewContext(sanitizer, { app, process: { env: { NODE_ENV: 'production' } } });
+        app.post('/fixture/unrelated', (_req, res) => res.status(503).json({ nodeId: id, error: {
+            code: 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK', retryAllowed: false, detail: privateFixture,
+        } }));
+    }
     app.use('/panel', require('../index').createPanelRouter({
         l2tpRateLimiter: (_req, _res, next) => { f.limits++; next(); },
         rebuildL2tpOverview: { overview: async () => {
@@ -108,6 +117,20 @@ function checked(response, status) {
     assert.ok(!response.body.includes(privateFixture), 'response exposed private backend data');
     return response;
 }
+
+test('production wire preserves only the bound fixed 503 RECHECK; unrelated failures stay sanitized', async t => {
+    const f = mount(t, { productionErrors: true });
+    const code = 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK';
+    f.failure = Object.assign(new Error(privateFixture), { code, retryAllowed: false, detail: privateFixture });
+    const response = checked(await f.send(), 503);
+    assert.deepEqual(JSON.parse(response.body), { error: { code, retryAllowed: false }, nodeId: id });
+    f.failure = new Error(privateFixture);
+    assert.deepEqual(JSON.parse(checked(await f.send(), 503).body), { error: 'Internal Server Error' });
+    const unrelated = await f.send('/fixture/unrelated');
+    assert.equal(unrelated.status, 503);
+    assert.deepEqual(JSON.parse(unrelated.body), { error: 'Internal Server Error' });
+    assert.equal(f.calls.length, 2);
+});
 
 test('render, refresh, view queries and non-POST methods never construct or invoke a recovery writer', async t => {
     const f = mount(t);
