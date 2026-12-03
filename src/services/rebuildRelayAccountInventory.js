@@ -122,7 +122,7 @@ function sourcePool(row) {
     return { first, last, lo, hi };
 }
 
-function installedSource(row) {
+function installedSourcePool(row) {
     if (row.status !== 'installed' || row.desiredState !== 'installed') throw fail('ACCOUNT_SOURCE_BUSY');
     if (!hexId(row._id) || row.routingMode !== FOLLOW_RELAY_MODE || row.routingVersion !== FOLLOW_RELAY_VERSION
         || row.routeGroup != null || row.operationId != null || !empty(row.activePathKey)
@@ -131,9 +131,14 @@ function installedSource(row) {
         || !exactToken(row.rebuildMachineId, /^[a-f0-9]{32}$/)
         || !exactToken(row.rebuildInstallToken, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/)
         || !exactToken(row.backupId, /^[a-f0-9]{32}$/) || row.secretRevision !== 1
-        || typeof row.pskEncrypted !== 'string' || !row.pskEncrypted
         || !(row.installedAt instanceof Date) || !Number.isFinite(row.installedAt.getTime())) throw inventoryInvalid();
     return sourcePool(row);
+}
+
+function installedSource(row) {
+    if (row.status !== 'installed' || row.desiredState !== 'installed') throw fail('ACCOUNT_SOURCE_BUSY');
+    if (typeof row.pskEncrypted !== 'string' || !row.pskEncrypted) throw inventoryInvalid();
+    return installedSourcePool(row);
 }
 
 async function enrollSource(env, relayGrantStore, snapshot, id, state, readNode) {
@@ -163,16 +168,94 @@ async function enrollSource(env, relayGrantStore, snapshot, id, state, readNode)
     } };
 }
 
-function validateAccount(row, pool, logins, addresses) {
+function validateAccountAddress(row, pool, logins, addresses) {
     if (!hexId(row._id) || !validLogin(row.login) || !isIPv4(row.ip) || typeof row.enabled !== 'boolean'
-        || typeof row.passwordEncrypted !== 'string' || !row.passwordEncrypted || logins.has(row.login)
-        || addresses.has(row.ip) || ipv4(row.ip) < pool.lo || ipv4(row.ip) > pool.hi) throw inventoryInvalid();
+        || logins.has(row.login) || addresses.has(row.ip) || ipv4(row.ip) < pool.lo || ipv4(row.ip) > pool.hi) throw inventoryInvalid();
+}
+
+function validateAccountSync(row) {
     if (row.syncStatus !== 'synced' || row.syncOperationId != null || !Number.isSafeInteger(row.desiredRevision)
         || row.desiredRevision < 1 || row.desiredRevision !== row.appliedRevision) throw fail('ACCOUNT_SOURCE_BUSY');
 }
 
+function validateAccount(row, pool, logins, addresses) {
+    if (typeof row.passwordEncrypted !== 'string' || !row.passwordEncrypted) throw inventoryInvalid();
+    validateAccountAddress(row, pool, logins, addresses);
+    validateAccountSync(row);
+}
+
 // Absence is legacy inherit. A present malformed policy is not inherit.
 const accountExit = row => Object.hasOwn(row, 'rebuildExit') ? normalizeAccountExit(row.rebuildExit) : null;
+
+const previewAccountFields = Object.freeze({ _id: 1, relayNode: 1, login: 1, ip: 1, enabled: 1, rebuildExit: 1,
+    syncStatus: 1, syncOperationId: 1, desiredRevision: 1, appliedRevision: 1 });
+const RELAY_ACCOUNT_EXIT_STATE_FIELDS = '_id node status desiredState routingMode routingVersion routeGroup activePathKey operationId'
+    + ' appliedTopologyRevision pppDriftQueueFence replacementFence clientCidr localAddress poolStart poolEnd'
+    + ' backupId secretRevision installedAt rebuildMachineId rebuildInstallToken';
+const accountsPerRelay = 2048;
+
+// Preview only. Pass the component's original majority-read installedStates
+// Map (not the synthesized follow-relay composer rows), openTransports' captured
+// bindings, and the held verifyApply callback after openTransports returns.
+// The caller's guarded panel lock also checks the pending account-writer fence.
+async function readRelayAccountExits(L2tpUser, { states, bindings, verifyLock }) {
+    const verify = async () => {
+        if (typeof verifyLock !== 'function' || await verifyLock() === false) {
+            throw Object.assign(new Error('REBUILD_LOCK_LOST'), { code: 'REBUILD_LOCK_LOST' });
+        }
+    };
+    await verify();
+    if (!(states instanceof Map) || !(bindings instanceof Map)) throw inventoryInvalid();
+    const sources = new Map(), machineIds = new Set();
+    for (const id of [...states.keys()].sort()) {
+        const state = states.get(id);
+        if (!hexId(id) || hexId(state?.node) !== id) throw inventoryInvalid();
+        const binding = bindings.get(id);
+        // Classic rows and the standalone ENV singleton have no account-exit writer.
+        if (state.routingMode === ROUTE_GROUP_MODE || binding?.listMode === false
+            || (state.routingMode == null && state.routingVersion == null && unowned(state))) continue;
+        const pool = installedSourcePool(state);
+        if (binding?.listMode !== true || binding.binding?.nodeId !== id
+            || binding.binding.machineId !== state.rebuildMachineId) throw fail('ACCOUNT_SOURCE_NOT_ENROLLED');
+        if (machineIds.has(state.rebuildMachineId) || [...sources.values()].some(source =>
+            pool.first <= source.pool.last && pool.last >= source.pool.first)) throw inventoryInvalid();
+        machineIds.add(state.rebuildMachineId);
+        sources.set(id, { state, pool, logins: new Set(), addresses: new Set(), rows: [] });
+    }
+    if (sources.size === 0) return new Map();
+
+    // Read plain BSON objects with an inclusion allowlist, no Mongoose
+    // hydration/defaults or query casting. Detect malformed stored refs.
+    const limit = sources.size * accountsPerRelay + 1;
+    let replicas;
+    try {
+        replicas = await L2tpUser.db.collection(L2tpUser.collection.name).find({ relayNode: { $in: typedRefs(sources.keys()) } }, {
+            projection: previewAccountFields, collation: { locale: 'simple' }, limit,
+            readPreference: 'primary', readConcern: { level: 'majority' }, maxTimeMS: 5000, timeoutMS: 5000,
+        }).toArray();
+    } catch { throw fail('ACCOUNT_INVENTORY_UNAVAILABLE'); }
+    await verify();
+    if (!Array.isArray(replicas) || replicas.length >= limit) throw inventoryInvalid();
+    for (const row of replicas) {
+        const source = sources.get(hexId(row?.relayNode));
+        if (!source || typeof row.relayNode !== typeof source.state.node || source.rows.length >= accountsPerRelay) {
+            throw inventoryInvalid();
+        }
+        const { pool, logins, addresses } = source;
+        validateAccountAddress(row, pool, logins, addresses);
+        validateAccountSync(row);
+        if (row.login === bootstrap && (!row.enabled || row.ip !== source.state.poolStart)) throw inventoryInvalid();
+        logins.add(row.login);
+        addresses.add(row.ip);
+        const exit = accountExit(row);
+        // Disabled accounts still own their IP; their saved pin does not bind a listener.
+        source.rows.push({ ipAddress: row.ip, exit: row.enabled ? exit : null });
+    }
+    return new Map([...sources].map(([id, { logins, rows }]) => {
+        if (!logins.has(bootstrap)) throw inventoryInvalid();
+        return [id, rows.sort((a, b) => ipv4(a.ipAddress) - ipv4(b.ipAddress))];
+    }));
+}
 
 // Remove needs the selected installation's physical preimage, not the
 // logical account set inherited by another relay. Keep disabled rows in the
@@ -282,4 +365,5 @@ async function resolveAccountSources({ nodeId, rows, env, relayGrantStore, snaps
     return { occupied, allocations, inherited, prechecks };
 }
 
-module.exports = { resolveAccountSources, inspectAccountSources, projectRelayChap, isDormantClassicState, readClassicOperations, accountExit };
+module.exports = { resolveAccountSources, inspectAccountSources, projectRelayChap, isDormantClassicState, readClassicOperations,
+    accountExit, readRelayAccountExits, RELAY_ACCOUNT_EXIT_STATE_FIELDS };

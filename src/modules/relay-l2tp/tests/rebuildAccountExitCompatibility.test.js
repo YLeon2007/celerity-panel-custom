@@ -41,6 +41,31 @@ test('additive account exit has no legacy default, no boolean coercion and rejec
     assert.equal(new User({ ...row, rebuildExit: exit }).validateSync(), undefined);
 });
 
+test('actual Mongo-bound account projections and whole-field updates distinguish missing, null and a pin', async t => {
+    const values = [row, { ...row, rebuildExit: null }, { ...row, rebuildExit: exit }];
+    const find = t.mock.method(User.collection, 'find', (_filter, { projection }) => ({ toArray: async () => {
+        const inclusive = Object.values(projection).includes(1);
+        return values.map(value => Object.fromEntries(Object.entries(value).filter(([field]) => inclusive
+            ? field === '_id' || projection[field] === 1 : projection[field] !== 0)));
+    } }));
+    const updates = t.mock.method(User.collection, 'updateMany', async () => ({ acknowledged: true, matchedCount: 1 }));
+    const defaultRead = await User.find({}).lean();
+    assert.ok(defaultRead.every(value => !Object.hasOwn(value, 'rebuildExit') && !Object.hasOwn(value, 'passwordEncrypted')));
+    const overview = await User.find({}).select('_id relayNode ip rebuildExit').lean();
+    assert.deepEqual(find.mock.calls[1].arguments[1].projection, { _id: 1, relayNode: 1, ip: 1, rebuildExit: 1 });
+    assert.deepEqual(overview.map(value => Object.hasOwn(value, 'rebuildExit')), [false, true, true]);
+    assert.deepEqual(overview.map(accountExit), [null, null, exit]);
+    for (const selector of [{ ...exit, nodeId: row._id }, { ...exit, relayGeo: 'false' }, { ...exit, extra: true }]) {
+        await assert.rejects(User.updateMany({ _id: row._id }, { $set: { rebuildExit: selector } }, { runValidators: true }),
+            err => err.name === 'ValidationError' && !!err.errors.rebuildExit);
+    }
+    assert.equal(updates.mock.callCount(), 0);
+    for (const selector of [null, exit]) {
+        await User.updateMany({ _id: row._id }, { $set: { rebuildExit: selector } }, { runValidators: true });
+    }
+    assert.deepEqual(updates.mock.calls.map(call => call.arguments[1].$set.rebuildExit), [null, exit]);
+});
+
 test('actual historical v1.6.47 account model and CHAP projection ignore the additive field', () => {
     assert.equal(execFileSync('git', ['rev-parse', 'v1.6.47^{commit}'], { cwd: root, encoding: 'utf8' }).trim(), base);
     const original = historical('src/modules/relay-l2tp/models/l2tpUserModel.js', new Mongoose());

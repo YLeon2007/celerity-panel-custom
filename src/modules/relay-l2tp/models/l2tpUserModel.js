@@ -38,7 +38,9 @@ const l2tpUserSchema = new mongoose.Schema({
     enabled: { type: Boolean, default: true },
     comment: { type: String, default: '' },
     // Relay-local desired policy. No default/backfill or coercion; CHAP identity
-    // and sync revisions are independent of this selector.
+    // and sync revisions are independent of this selector. Mixed validators do
+    // not guard dotted updates or native writes: only the locked Rebuild store
+    // writes this field, validating and replacing the whole value.
     rebuildExit: {
         type: mongoose.Schema.Types.Mixed,
         select: false,
