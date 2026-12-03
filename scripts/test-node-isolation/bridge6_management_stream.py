@@ -35,6 +35,7 @@ async def relay_streams(reader, other, peer, writer):
                 at = now()
                 remaining(at)
                 deadline = at + _IDLE_SECONDS
+            remaining(now())
             if destination.can_write_eof():
                 destination.write_eof()
         except _IdleTimeout:
@@ -49,6 +50,7 @@ async def relay_streams(reader, other, peer, writer):
         while not joined.done():
             await asyncio.wait({joined}, timeout=remaining(now()))
         await joined
+        remaining(now())
     finally:
         for task in copiers:
             if not task.done():

@@ -109,6 +109,16 @@ class CarrierTest(unittest.IsolatedAsyncioTestCase):
             await relay
         self.assertFalse(b.busy or d.busy)
 
+    async def test_eof_at_idle_cutoff_does_not_report_clean_shutdown(self):
+        a, b, c, d, relay = self.pipe()
+        await self.tick()
+        self.now += 360
+        a.feed_eof()
+        c.feed_eof()
+        with self.assertRaises(TimeoutError):
+            await relay
+        self.assertFalse(b.eof or d.eof)
+
     async def test_cancel_drains_both_copiers(self):
         a, b, c, d, relay = self.pipe()
         for reader, writer in ((a, b), (c, d)):
