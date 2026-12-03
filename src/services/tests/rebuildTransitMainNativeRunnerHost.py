@@ -41,6 +41,20 @@ class NativeRunnerHost(unittest.TestCase):
         self.assertEqual([row[2] for row in seen], [16384, 0, 16384, 65536, 0, 0])
         self.assertTrue(all(0 < row[1] <= 5 for row in seen))
 
+    def test_real_local_child_timeout_is_distinct_from_journal_error(self):
+        journal = host._JOURNAL + ('_SYSTEMD_INVOCATION_ID=' + 'a' * 32,)
+        launch = host._exchange
+        for body, cause in [('import time; time.sleep(10)', subprocess.TimeoutExpired),
+                            ('import os,time; os.close(1); os.close(2); time.sleep(10)', subprocess.TimeoutExpired),
+                            ('import sys; sys.stderr.write("fixture-private-stderr")', subprocess.SubprocessError)]:
+            def exchange(_, data, **options):
+                return launch(('/usr/bin/python3', '-IB', '-c', body), data, **options)
+            with self.subTest(body=body), patch.object(host, '_exchange', side_effect=exchange):
+                with self.assertRaises(cause) as ctx:
+                    host._run(time.monotonic() + 2, journal, 0.4)
+                self.assertIs(type(ctx.exception), cause)
+                self.assertNotIn('fixture-private-stderr', str(ctx.exception))
+
     def test_bad_command_expiry_and_late_success_are_not_retryable(self):
         with patch.object(host, '_exchange') as exchange, patch.object(host.time, 'monotonic', return_value=10):
             for argv, budget in ((('/usr/bin/systemctl', 'stop', '--job-mode=replace', '--', UNIT), 25),

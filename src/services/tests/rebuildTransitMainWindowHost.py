@@ -209,6 +209,57 @@ class Host(unittest.TestCase):
         self.assertCode('REBUILD_AGENT_RECONCILE_UNPROVED', self.guard.wait_reconciled)
         self.assertEqual(self.guard.phase, 'reconcile-unconfirmed')
 
+    def test_reconcile_identifies_the_first_failed_predicate_without_retry(self):
+        terminal = '[main] Startup stats discarded (cold-start reset)\n'
+        denied = ('[main] Preserving Xray config and runtime', '[main] Startup config flush:',
+                  '[main] Startup config reflush:', '[main] Stale Xray config on startup, restarting',
+                  '[store] Preserving users and Xray config until full /sync',
+                  '[main] Startup stats discard failed:')
+        cases = [('unit-changed', 'agent', {}), ('xray-changed', 'xray', {}),
+                 ('unit-error', 'agent', OSError('private')), ('xray-error', 'xray', OSError('private')),
+                 ('journal-timeout', 'journal', subprocess.TimeoutExpired('private', 4)),
+                 ('journal-error', 'journal', UnicodeError('private')), ('lines-limit', 'journal', [''] * 128),
+                 ('terminal-count', 'journal', terminal.splitlines() * 2),
+                 *[(f'denied:{i}', 'journal', [msg + ' private']) for i, msg in enumerate(denied)],
+                 ('unit-changed', 'after-agent', {}), ('xray-changed', 'after-xray', {}),
+                 ('deadline', '', None), ('deadline', 'late-agent', None)]
+        for check, cut, value in cases:
+            with self.subTest(check=check, cut=cut):
+                wnd = m.AgentWindow(self.manager, clock=lambda: self.manager.now, sleep=self.manager.sleep)
+                wnd.phase, wnd._new, wnd._xray = 'started', {'InvocationID': 'a' * 32}, {'InvocationID': 'b' * 32}
+                self.manager.now = 0
+                calls = []
+
+                def read(name, original, timeout):
+                    self.assertGreater(timeout, 0)
+                    self.assertLessEqual(timeout, min(4, 85 - self.manager.now))
+                    calls.append(name)
+                    if name == 'late-agent':
+                        self.manager.now = 85
+                    if name != cut:
+                        return original
+                    if isinstance(value, Exception):
+                        raise value
+                    return original if cut == 'late-agent' else value
+
+                def unit(timeout):
+                    after = 'journal' in calls and cut in ('after-agent', 'after-xray', 'late-agent')
+                    return read('late-agent' if after and cut == 'late-agent' else 'after-agent' if after else 'agent', wnd._new, timeout)
+
+                wnd._unit = unit
+                wnd._main_unit = lambda timeout: read('after-xray' if 'journal' in calls else 'xray', wnd._xray, timeout)
+                wnd._journal = lambda _, timeout: read('journal', [] if not cut else terminal.splitlines(), timeout)
+                with self.assertRaises(m.WindowError) as ctx:
+                    wnd.wait_reconciled()
+                self.assertEqual((ctx.exception.code, ctx.exception.check_id), ('REBUILD_AGENT_RECONCILE_UNPROVED', check))
+                self.assertNotIn('private', str(ctx.exception))
+                self.assertEqual(wnd.phase, 'reconcile-unconfirmed')
+                if cut:
+                    self.assertEqual(calls.count(cut), 1)
+                    self.assertEqual(calls[-1], cut)
+                else:
+                    self.assertEqual(self.manager.now, 85)
+
     def test_publish_cas_preserves_file_metadata_and_witnesses_own_inode(self):
         self.main.chmod(0o640)
         self.guard.quiesce()

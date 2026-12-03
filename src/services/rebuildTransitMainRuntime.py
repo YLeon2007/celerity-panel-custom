@@ -189,6 +189,10 @@ def _receipt(raw, counts, routes):
               and all(type(v) is int and v == count for v in row.values()))
 
 
+class _CommandDeadline(WindowError):
+    """Local child timed out; preserve type, never attach argv or output."""
+
+
 def _remaining(deadline):
     remaining = deadline - time.monotonic()
     _need(remaining > 0)
@@ -202,9 +206,17 @@ def _exchange(argv, data, *, timeout, limit, end=None):
     _need(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL)
     since = time.monotonic()
     deadline = min(since + timeout, end) if end is not None else since + timeout
-    _need(deadline > since)
+    if not deadline > since:
+        raise _CommandDeadline(RUNTIME)
     io_end = deadline - min(0.5, (deadline - since) / 2)
-    _remaining(io_end)  # Never start after the original deadline.
+
+    def remaining():
+        left = io_end - time.monotonic()
+        if not left > 0:
+            raise _CommandDeadline(RUNTIME)
+        return left
+
+    remaining()  # Never start after the original deadline.
     child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              close_fds=True, env={'LC_ALL': 'C'}, cwd='/', bufsize=0)
     try:
@@ -222,9 +234,9 @@ def _exchange(argv, data, *, timeout, limit, end=None):
             streams.register(errors, selectors.EVENT_READ, errors)
             output = bytearray()
             while streams.get_map():
-                events = streams.select(_remaining(io_end))
+                events = streams.select(remaining())
                 for event, _ in events:
-                    _remaining(io_end)
+                    remaining()
                     pipe = event.data
                     try:
                         if pipe is writer:
@@ -244,8 +256,11 @@ def _exchange(argv, data, *, timeout, limit, end=None):
                     else:
                         _need(pipe is reader and len(output) + len(block) <= limit)
                         output.extend(block)
-            _need(not pending and child.wait(timeout=_remaining(io_end)) == 0)
-        _remaining(io_end)
+            try:
+                _need(not pending and child.wait(timeout=remaining()) == 0)
+            except subprocess.TimeoutExpired:
+                raise _CommandDeadline(RUNTIME) from None
+        remaining()
         return bytes(output)
     finally:
         if child.poll() is None:

@@ -12,6 +12,7 @@ const {INVALID_KCP_LINK_SETTINGS}=require('../services/cascadeDraftTransport');
 const {saveRebuildDraft}=require('../services/rebuildDraftLink');
 const {exitRefusalForError,PORTAL_EXIT_INVALID}=require('../services/rebuildExit');
 const {authorityReason,projectManagerChecks}=require('../services/rebuildMainManagerChecks');
+const {reconcileReason,projectReconcileCheck}=require('../services/rebuildMainReconcileChecks');
 const fail=code=>Object.assign(new Error(code),{code});
 const errorField=(error,key)=>{try{return error?.[key];}catch{return undefined;}};
 const ownValue=(obj,key)=>Object.getOwnPropertyDescriptor(obj,key)?.value;
@@ -22,7 +23,7 @@ const objectId=id=>typeof id==='string'&&/^[a-f\d]{24}(?![\s\S])/i.test(id);
 const mainCutoverPhases=new Set(['agent-stop','main-publication','xray-restart','agent-start','agent-reconcile']);
 const mainCutoverReasons=new Set([
     'REBUILD_AGENT_STOP_UNCONFIRMED','REBUILD_AGENT_EXCLUSION_UNPROVED','REBUILD_AGENT_START_UNCONFIRMED',
-    'REBUILD_AGENT_RECONCILE_UNPROVED','REBUILD_MAIN_PUBLICATION_UNCONFIRMED','REBUILD_MAIN_RESTART_UNCONFIRMED',
+    reconcileReason,'REBUILD_MAIN_PUBLICATION_UNCONFIRMED','REBUILD_MAIN_RESTART_UNCONFIRMED',
     'REBUILD_MAIN_RUNTIME_UNPROVED','REBUILD_MAIN_LOCK_UNPROVED',authorityReason,
     'REBUILD_MAIN_WIRE_SETTLEMENT','REBUILD_CUTOVER_ARTIFACT_UNPROVED','REBUILD_MAIN_CAS_UNPROVED',
     'REBUILD_NODE_USER_SYNC_UNCONFIRMED','REBUILD_NODE_USER_SYNC_PREPARE_FAILED','REBUILD_NODE_USER_SYNC_FENCE_UNPROVED',
@@ -60,7 +61,7 @@ function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
             reason:live?liveScopedTransitionUnavailable:'guarded-preflight',
             message:live?t('network.rebuildPreview.liveScopedTransitionUnavailable',lang):copy('guardedPreflight')};
     }
-    let phase=null,reason=null,checks;
+    let phase=null,reason=null,checks,checkId;
     try {
         const failure=ownValue(error,'failure');
         if(failure){
@@ -68,10 +69,11 @@ function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
             phase=mainCutoverPhases.has(rawPhase)?rawPhase:null;
             reason=mainCutoverReasons.has(rawReason)?rawReason:null;
             if(reason===authorityReason)checks=projectManagerChecks(ownValue(failure,'checks'));
+            if(reason===reconcileReason&&phase==='agent-reconcile')checkId=projectReconcileCheck(ownValue(failure,'checkId'));
         }
     }catch{/* Unreadable metadata still means an unknown outcome. */}
     const [outcome,label]=outcomes[code];
-    return {code,outcome,retryAllowed:false,...(outcome==='not-dispatched'&&{handbackConfirmed:true}),failure:{phase,reason,...(checks&&{checks})},
+    return {code,outcome,retryAllowed:false,...(outcome==='not-dispatched'&&{handbackConfirmed:true}),failure:{phase,reason,...(checks&&{checks}),...(checkId&&{checkId})},
         message:[copy(label),outcome==='unknown'&&phase&&copy(`phase.${phase}`),reason&&copy(`reason.${reason}`),
             checks&&`(${checks.join(', ')})`].filter(Boolean).join(' ')};
 }

@@ -46,6 +46,8 @@ def fixture(root, fault, seconds, held=False):
         if timeout <= 0:
             raise subprocess.TimeoutExpired(argv, timeout)
         command = argv[1]
+        if argv[0] == '/usr/bin/journalctl' and fault == 'reconcile-journal-timeout' and manager.active and manager.generation > 1:
+            raise subprocess.TimeoutExpired('fixture-private-command', timeout, stderr=b'fixture-private-stderr')
         if command == 'restart':
             assert argv == ['/usr/bin/systemctl', 'restart', '--job-mode=fail', '--', 'xray.service']
             manager.xray_generation += 1

@@ -4,6 +4,7 @@ const { isDeepStrictEqual: equal, TextDecoder } = require('node:util');
 const { createScopedCutoverExecutor, readMainCutover, cutoverPhaseOrder } = require('./rebuildTransitCutoverJournal');
 const { cutoverOwner, nodeLockVerifier } = require('./rebuildLocks');
 const { authorityReason, projectManagerChecks } = require('./rebuildMainManagerChecks');
+const { reconcileReason, projectReconcileCheck } = require('./rebuildMainReconcileChecks');
 const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 const { logMainFenceCheck, fenceFact, fenceProbe } = require('./rebuildMainFenceChecks');
 
@@ -89,7 +90,7 @@ function stockSyncIsNoop(data, managed, flows, users) {
 }
 const alwaysUnknown = new Set([
     'REBUILD_AGENT_STOP_UNCONFIRMED', 'REBUILD_AGENT_EXCLUSION_UNPROVED', 'REBUILD_AGENT_START_UNCONFIRMED',
-    'REBUILD_AGENT_RECONCILE_UNPROVED', 'REBUILD_MAIN_PUBLICATION_UNCONFIRMED', 'REBUILD_MAIN_RESTART_UNCONFIRMED',
+    reconcileReason, 'REBUILD_MAIN_PUBLICATION_UNCONFIRMED', 'REBUILD_MAIN_RESTART_UNCONFIRMED',
     'REBUILD_MAIN_RUNTIME_UNPROVED', 'REBUILD_MAIN_LOCK_UNPROVED', authorityReason,
     'REBUILD_MAIN_WIRE_SETTLEMENT', 'REBUILD_CUTOVER_ARTIFACT_UNPROVED',
     'REBUILD_NODE_USER_SYNC_UNCONFIRMED', 'REBUILD_NODE_USER_SYNC_PREPARE_FAILED', 'REBUILD_NODE_USER_SYNC_FENCE_UNPROVED', drift,
@@ -97,6 +98,7 @@ const alwaysUnknown = new Set([
     ...directReceiptReasons,
 ]);
 const wireChecks = new WeakMap();
+const wireReconcileChecks = new WeakMap();
 // Only private DIRECT receipt diagnostics, never attached to a returned error.
 const directChecks = new Set([
     'install-owner', 'runtime-boot', 'profile-pin', 'ppp-observer', 'runtime-sample', 'runtime-epoch',
@@ -110,6 +112,16 @@ async function request(channel, action, fields) {
         try { require('../utils/logger').warn(JSON.stringify({ event: 'rebuild.direct_receipt.refused', action, checkId: response.checkId })); }
         catch { /* Diagnostics do not change the refusal or its settlement. */ }
         throw error(response.reason);
+    }
+    if (action === 'reconcile' && own(response, ['ok', 'reason', 'checkId']) && response.ok === false && response.reason === reconcileReason) {
+        const checkId = projectReconcileCheck(response.checkId);
+        if (checkId) {
+            const refusal = error(reconcileReason);
+            wireReconcileChecks.set(refusal, checkId);
+            try { require('../utils/logger').warn(JSON.stringify({ event: 'rebuild.main_reconcile.refused', action, checkId })); }
+            catch { /* Diagnostics do not change the refusal or its settlement. */ }
+            throw refusal;
+        }
     }
     if (own(response, ['ok', 'reason', 'checks']) && response.ok === false && response.reason === authorityReason) {
         const checks = projectManagerChecks(response.checks);
@@ -220,7 +232,7 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         catch (err) {
             host.failed = true;
             // The journal may reduce a failed check to its outcome without the exception.
-            if (wireChecks.has(err)) remember(ctx, err);
+            if (wireChecks.has(err) || wireReconcileChecks.has(err)) remember(ctx, err);
             throw err;
         }
         finally { if (host.flight === flight) host.flight = undefined; }
@@ -347,7 +359,8 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         try { phase = current(ctx).pending?.checkpoint ?? null; } catch { /* Journal authority lost. */ }
         const reason = alwaysUnknown.has(err?.code) ? err.code : 'REBUILD_MAIN_PROOF_UNCONFIRMED';
         const checks = reason === authorityReason && wireChecks.get(err);
-        failure = Object.freeze({ phase, reason, ...(checks && { checks }) });
+        const checkId = reason === reconcileReason && phase === 'agent-reconcile' && wireReconcileChecks.get(err);
+        failure = Object.freeze({ phase, reason, ...(checks && { checks }), ...(checkId && { checkId }) });
     }
     let verified;
     const executor = createScopedCutoverExecutor({ journal, adapter: {

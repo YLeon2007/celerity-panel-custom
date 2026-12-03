@@ -274,6 +274,31 @@ test('joined MAIN wire: allowlisted DIRECT check IDs go only to the panel log', 
         assert.equal(f.store.copy().allowStaleUnlock, false);
     }
 });
+test('joined MAIN wire: native reconcile check reaches panel without accepting private diagnostics', async t => {
+    const loggerPath = require.resolve('../../utils/logger');
+    const previous = require.cache[loggerPath], logs = [];
+    require.cache[loggerPath] = { exports: { warn: json => logs.push(JSON.parse(json)) } };
+    t.after(() => { if (previous) require.cache[loggerPath] = previous; else delete require.cache[loggerPath]; });
+    const reason = 'REBUILD_AGENT_RECONCILE_UNPROVED';
+    const checkId = 'journal-timeout';
+    for (const [options, expectedReason, expectedId] of [
+        [{ fault: 'reconcile-journal-timeout' }, reason, checkId],
+        [{ refusalReply: { ok: false, reason } }, reason],
+        [{ refusalReply: { ok: false, reason, checkId: 'denied:6' } }, 'REBUILD_MAIN_PROOF_UNCONFIRMED'],
+        [{ refusalReply: { ok: false, reason, checkId, stderr: 'fixture-private-marker' } }, 'REBUILD_MAIN_PROOF_UNCONFIRMED'],
+        [{ refusalAction: 'start', refusalReply: { ok: false, reason, checkId } }, 'REBUILD_MAIN_PROOF_UNCONFIRMED'],
+    ]) {
+        logs.length = 0;
+        const f = fixture(t, { refusalAction: 'reconcile', ...options });
+        const phase = options.refusalAction === 'start' ? 'agent-start' : 'agent-reconcile';
+        await assert.rejects(f.run(), { code: 'REBUILD_MAIN_CUTOVER_UNRESOLVED', retryAllowed: false,
+            failure: { phase, reason: expectedReason, ...(expectedId && { checkId: expectedId }) } });
+        assert.deepEqual(logs.filter(log => log.event === 'rebuild.main_reconcile.refused'),
+            expectedId ? [{ event: 'rebuild.main_reconcile.refused', action: 'reconcile', checkId }] : []);
+        assert.equal(f.store.copy().allowStaleUnlock, false);
+        assert.equal(f.state().pending.checkpoint, phase);
+    }
+});
 test('joined MAIN wire: initial hold refusal preserves check IDs and releases after local close', async t => {
     const reason = 'REBUILD_MAIN_AUTHORITY_UNPROVED', checks = ['xray.service:PartOf'];
     const f = fixture(t, { refusalAction: 'hold', refusalReply: { ok: false, reason, checks } });

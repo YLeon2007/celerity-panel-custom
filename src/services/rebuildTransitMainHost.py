@@ -12,7 +12,7 @@ import stat
 import subprocess
 import time
 
-from rebuildTransitMainRuntime import MainRuntimeObserver, _exchange
+from rebuildTransitMainRuntime import MainRuntimeObserver, _CommandDeadline, _exchange
 from rebuildTransitMainSession import AUTHORITY, DIRECT_LOCK, LOCK, START, STOP, RESTART, HostMainFlock, HostMainSession
 from rebuildTransitMainWindow import (
     AGENT_EMPTY, EXPECTED_EXEC, INVOCATION, MAIN_SYSTEMD_DEPENDENCIES, PROPERTIES, SMALL_FILE, UNIT, XRAY,
@@ -85,6 +85,9 @@ def _run(deadline, argv, timeout):
         value = _exchange(args, b'', timeout=min(timeout, remaining), limit=size, end=deadline).decode('utf-8')
         if time.monotonic() < deadline:
             return value
+    except _CommandDeadline:
+        if args[0] == _JOURNAL[0]:
+            raise subprocess.TimeoutExpired('journalctl', timeout) from None
     except (OSError, subprocess.SubprocessError, UnicodeError, WindowError):
         pass
     # Do not attach journal, manager output or child argv. A killed local

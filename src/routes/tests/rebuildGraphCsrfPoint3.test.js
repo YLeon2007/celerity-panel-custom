@@ -557,6 +557,19 @@ test('Rebuild cutover HTTP projects only public fields; the guard is a distinct 
             assert.deepEqual(await post(lang), { error: { code: mainUnresolved, outcome: 'unknown', retryAllowed: false,
                 failure: { phase, reason }, message: [labels.unknown, labels.phase[phase], labels.reason[reason]].join(' ') } });
         }
+        const reconcile = 'REBUILD_AGENT_RECONCILE_UNPROVED';
+        for (const [phase, reason, checkId, accepted] of [
+            ['agent-reconcile', reconcile, 'journal-timeout', true],
+            ['agent-reconcile', reconcile, 'denied:5', true],
+            ['agent-reconcile', reconcile, 'denied:6', false],
+            ['agent-reconcile', reconcile, 'deadline\n', false],
+            ['agent-reconcile', reconcile, privateText, false],
+            ['agent-start', reconcile, 'unit-changed', false],
+            ['agent-reconcile', 'REBUILD_AGENT_START_UNCONFIRMED', 'unit-changed', false],
+        ]) {
+            failure = cutoverFault({ phase, reason, checkId, stderr: privateText });
+            assert.deepEqual((await post(lang)).error.failure, { phase, reason, ...(accepted && { checkId }) });
+        }
         for (const [reason, message] of Object.entries(labels.reason)) {
             failure = cutoverFault({ phase: null, reason });
             assert.deepEqual(await post(lang), { error: { code: mainUnresolved, outcome: 'unknown', retryAllowed: false,

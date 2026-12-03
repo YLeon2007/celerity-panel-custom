@@ -13,7 +13,7 @@ import re
 import stat
 import subprocess
 import time
-from typing import NamedTuple
+from typing import NamedTuple, NoReturn
 from uuid import uuid4
 
 UNIT = 'cc-agent.service'
@@ -44,6 +44,15 @@ DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 SMALL_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 MAX_MAIN = 8 * 1024 * 1024
 MAIN_DRIFT = 'REBUILD_MAIN_CAS_UNPROVED'
+RECONCILE_UNPROVED = 'REBUILD_AGENT_RECONCILE_UNPROVED'
+RECONCILE_DENIED = ('[main] Preserving Xray config and runtime', '[main] Startup config flush:',
+                    '[main] Startup config reflush:', '[main] Stale Xray config on startup, restarting',
+                    '[store] Preserving users and Xray config until full /sync',
+                    '[main] Startup stats discard failed:')
+RECONCILE_CHECKS = frozenset({
+    'unit-changed', 'xray-changed', 'unit-error', 'xray-error', 'journal-timeout', 'journal-error',
+    'lines-limit', 'terminal-count', 'deadline', *(f'denied:{i}' for i in range(len(RECONCILE_DENIED))),
+})
 
 
 class MainImage(NamedTuple):
@@ -442,33 +451,56 @@ class AgentWindow:
         self.phase = 'started'
 
     def wait_reconciled(self):
-        require(self.phase == 'started' and self._new is not None, 'REBUILD_AGENT_WINDOW_STATE')
+        new = self._new
+        if self.phase != 'started' or new is None:
+            raise WindowError('REBUILD_AGENT_WINDOW_STATE')
         self.phase = 'reconcile-unconfirmed'
         terminal = '[main] Startup stats discarded (cold-start reset)'
-        denied = ('[main] Preserving Xray config and runtime', '[main] Startup config flush:',
-                  '[main] Startup config reflush:', '[main] Stale Xray config on startup, restarting',
-                  '[store] Preserving users and Xray config until full /sync',
-                  '[main] Startup stats discard failed:')
+
         # The known agent waits 3 s + 15 s before the reflush, with up to 60 s
         # for the final RPC. An active unit or a 5–10 s sleep is not settlement.
         deadline = self._clock() + 85
-        try:
-            while self._clock() < deadline:
-                def timeout():
-                    remaining = deadline - self._clock()
-                    require(remaining > 0)
-                    return min(4, remaining)
+        def refuse(check) -> NoReturn:
+            raise WindowError(RECONCILE_UNPROVED, check_id=check) from None
 
-                require(self._unit(timeout()) == self._new and self._main_unit(timeout()) == self._xray)
-                lines = self._journal(self._new['InvocationID'], timeout())
-                require(len(lines) < 128 and not any(msg in line for line in lines for msg in denied))
-                receipts = sum(line.endswith(terminal) for line in lines)
-                if receipts:
-                    require(receipts == 1 and self._main_unit(timeout()) == self._xray
-                            and self._unit(timeout()) == self._new and self._clock() < deadline)
-                    self.phase = 'reconciled'
-                    return
-                self._sleep(max(0, min(0.25, deadline - self._clock())))
-        except (OSError, UnicodeError, subprocess.SubprocessError, WindowError):
-            pass
-        raise WindowError('REBUILD_AGENT_RECONCILE_UNPROVED') from None
+        def read(fn, error_id, *args):
+            remaining = deadline - self._clock()
+            if not remaining > 0:
+                refuse('deadline')
+            try:
+                return fn(*args, min(4, remaining))
+            except subprocess.TimeoutExpired:
+                refuse('journal-timeout' if error_id == 'journal-error' else error_id)
+            except (OSError, UnicodeError, subprocess.SubprocessError, WindowError):
+                refuse(error_id)
+
+        def unit():
+            if read(self._unit, 'unit-error') != new:
+                refuse('unit-changed')
+
+        def xray():
+            if read(self._main_unit, 'xray-error') != self._xray:
+                refuse('xray-changed')
+
+        while self._clock() < deadline:
+            unit()
+            xray()
+            lines = read(self._journal, 'journal-error', new['InvocationID'])
+            if len(lines) >= 128:
+                refuse('lines-limit')
+            for line in lines:
+                for i, msg in enumerate(RECONCILE_DENIED):
+                    if msg in line:
+                        refuse(f'denied:{i}')
+            receipts = sum(line.endswith(terminal) for line in lines)
+            if receipts:
+                if receipts != 1:
+                    refuse('terminal-count')
+                xray()
+                unit()
+                if not self._clock() < deadline:
+                    refuse('deadline')
+                self.phase = 'reconciled'
+                return
+            self._sleep(max(0, min(0.25, deadline - self._clock())))
+        refuse('deadline')

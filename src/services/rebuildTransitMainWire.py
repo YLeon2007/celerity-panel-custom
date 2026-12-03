@@ -15,7 +15,8 @@ import select
 from threading import Lock
 import time
 
-from rebuildTransitMainWindow import MAIN_DRIFT, MAX_MAIN, ManagerScopeError, WindowError, require
+from rebuildTransitMainWindow import (MAIN_DRIFT, MAX_MAIN, RECONCILE_CHECKS, RECONCILE_UNPROVED,
+                                      ManagerScopeError, WindowError, require)
 
 REQUEST = 'REBUILD_MAIN_WIRE_REQUEST'
 PHASE = 'REBUILD_MAIN_WIRE_PHASE'
@@ -36,7 +37,7 @@ _REASONS = frozenset({
     'REBUILD_MAIN_PUBLICATION_UNCONFIRMED', 'REBUILD_MAIN_RESTART_UNCONFIRMED',
     'REBUILD_AGENT_EXCLUSION_UNPROVED', 'REBUILD_AGENT_MANAGED_PROFILE_UNPROVED',
     'REBUILD_AGENT_WINDOW_STATE', 'REBUILD_AGENT_STOP_UNCONFIRMED',
-    'REBUILD_AGENT_START_UNCONFIRMED', 'REBUILD_AGENT_RECONCILE_UNPROVED',
+    'REBUILD_AGENT_START_UNCONFIRMED', RECONCILE_UNPROVED,
 })
 _FIELDS = {
     'read': (), 'stop': (), 'capture': ('target',),
@@ -380,9 +381,11 @@ class HostMainWire:
                     refusal = {'ok': False, 'reason': code if type(code) is str and code in _REASONS else UNKNOWN}
                     if isinstance(error, ManagerScopeError):
                         refusal['checks'] = error.checks  # fixed property identifiers, not systemctl values
-                    elif type(error) is WindowError and refusal['reason'] == 'REBUILD_DIRECT_RECEIPT_UNPROVED':
+                    elif type(error) is WindowError:
+                        allowed = {RECONCILE_UNPROVED: RECONCILE_CHECKS,
+                                   'REBUILD_DIRECT_RECEIPT_UNPROVED': _DIRECT_CHECKS}.get(refusal['reason'], ())
                         check = error.check_id
-                        if type(check) is str and check in _DIRECT_CHECKS:
+                        if type(check) is str and check in allowed:
                             refusal['checkId'] = check
                     channel.send(refusal)
                     return 1
