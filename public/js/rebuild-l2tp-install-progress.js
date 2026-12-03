@@ -9,12 +9,14 @@
         const expected = `/panel/rebuild/relays/${nodeId}/l2tp/install/progress`;
         if (root.dataset.progressUrl !== expected) return;
         const label = root.querySelector('[data-progress-text]'), bar = root.querySelector('progress');
+        const percentage = root.querySelector('[data-progress-percent]');
         const words = JSON.parse(root.dataset.progressWords);
         const controller = new AbortController();
         let active = true, pending = false, last = 0;
         function show(stage, percent) {
             label.textContent = words[stage];
             bar.value = percent;
+            if (percentage) percentage.textContent = `${percent}%`;
         }
         show(consented === true ? 'foreignCleanup' : 'preflight', 0);
         root.hidden = false;
@@ -42,6 +44,7 @@
             clearInterval(timer);
             controller.abort();
             root.hidden = true;
+            show('preflight', 0);
         };
     }
     window.rebuildL2tpInstallProgress = Object.freeze({ start });

@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const vm = require('node:vm');
+const ejs = require('ejs');
 const { handler } = require('../../routes/panel/rebuildRelayInstallProgress');
 const { progressWire } = require('../rebuildInstallProgressWire');
 const { publicProgress } = require('../rebuildInstallProgress');
@@ -59,13 +60,30 @@ test('only bounded, ordered, action-scoped SSH progress is consumed', () => {
     assert.equal(marks.length, 2);
 });
 
-test('local progress UI polls GET at 2 s only while its POST owner is active', async () => {
+test('rendered install progress includes the stage, bar and visible percentage only while active', async () => {
+    const partial = join(__dirname, '../../../views/partials/rebuild-l2tp-install-progress.ejs');
+    const { rebuildL2tp: { installProgress: words } } = require('../../locales/ru.json');
+    const render = installProgress => ejs.renderFile(partial, {
+        relay: { id, installProgress }, relayPath: id => `/panel/rebuild/relays/${id}/l2tp`,
+        l: key => words[key.split('.')[1]],
+    });
+    const idle = await render(null);
+    assert.match(idle, /<div data-install-progress[^>]*\bhidden\s*>/);
+    assert.match(idle, /<span data-progress-percent>0%<\/span>/);
+
+    const active = await render(progress('preparePackages', 35));
+    assert.doesNotMatch(active, /<div data-install-progress[^>]*\bhidden\s*>/);
+    assert.ok(active.includes(`<span data-progress-text role="status">${words.preparePackages}</span>`));
+    assert.match(active, /<progress max="100" value="35"[^>]*><\/progress>\s*<span data-progress-percent>35%<\/span>/);
+});
+
+test('local progress UI keeps the percentage, stage and bar in sync while its POST owner is active', async () => {
     let tick, cleared = 0, read, payload;
-    const label = {}, bar = {}, page = { querySelector: () => root };
+    const label = {}, percentage = {}, bar = {}, page = { querySelector: () => root };
     const url = `/panel/rebuild/relays/${id}/l2tp/install/progress`;
     const root = { hidden: true, isConnected: true, dataset: { progressUrl: url,
-        progressWords: JSON.stringify({ preflight: 'Preflight', preparePackages: 'Packages', unknown: 'Unknown' }) },
-        querySelector: q => q === 'progress' ? bar : label };
+        progressWords: JSON.stringify({ preflight: 'Preflight', preparePackages: 'Packages', foreignCleanup: 'Cleanup' }) },
+        querySelector: q => ({ '[data-progress-text]': label, '[data-progress-percent]': percentage, progress: bar })[q] };
     const window = {};
     vm.runInNewContext(readFileSync(join(__dirname, '../../../public/js/rebuild-l2tp-install-progress.js'), 'utf8'), {
         window, AbortController, setInterval: (callback, delay) => { assert.equal(delay, 2000); tick = callback; return 17; },
@@ -73,23 +91,30 @@ test('local progress UI polls GET at 2 s only while its POST owner is active', a
         fetch: async (path, options) => { assert.equal(path, url); read = options; return { ok: true, json: async () => payload }; },
     });
     const stop = window.rebuildL2tpInstallProgress.start(page, id);
+    const displayed = () => [label.textContent, bar.value, percentage.textContent];
     assert.equal(root.hidden, false);
-    assert.equal(label.textContent, 'Preflight');
+    assert.deepEqual(displayed(), ['Preflight', 0, '0%']);
     payload = { nodeId: id, installProgress: { stage: 'preparePackages', percent: 45, at: at.toISOString() } };
     await tick();
     assert.equal(read.method, 'GET');
     assert.equal(read.cache, 'no-store');
-    assert.equal(bar.value, 45);
+    assert.deepEqual(displayed(), ['Packages', 45, '45%']);
     payload.installProgress.percent = 30;
     await tick();
-    assert.equal(bar.value, 45);
+    assert.deepEqual(displayed(), ['Packages', 45, '45%']);
     payload.installProgress = { stage: 'installed', percent: 100, at: at.toISOString() };
     await tick();
-    assert.equal(bar.value, 45, 'the synchronous POST owns completion');
+    assert.deepEqual(displayed(), ['Packages', 45, '45%'], 'the synchronous POST owns completion');
     stop();
     assert.equal(read.signal.aborted, true);
     assert.equal(cleared, 1);
     assert.equal(root.hidden, true);
+    assert.deepEqual(displayed(), ['Preflight', 0, '0%']);
+
+    const stopConsented = window.rebuildL2tpInstallProgress.start(page, id, true);
+    assert.equal(root.hidden, false);
+    assert.deepEqual(displayed(), ['Cleanup', 0, '0%']);
+    stopConsented();
 });
 
 for (const [locale, topology] of [['ru', 'Сначала создайте и примените связь релея с бриджем'],
