@@ -603,7 +603,7 @@ async function refreshMatrix({ terminal, route, id, otherId, csrf, words, snapsh
     };
     const flush = async () => { for (let i = 0; i < 24; i++) await Promise.resolve(); };
     const loaded = new Promise(resolve => window.addEventListener('load', resolve, { once: true }));
-    const calls = [], reads = [], timers = new Map();
+    const calls = [], reads = [], previews = [], timers = new Map();
     let time = 0, nextTimer = 0;
     const tick = async target => {
         for (;;) {
@@ -632,6 +632,10 @@ async function refreshMatrix({ terminal, route, id, otherId, csrf, words, snapsh
         check(options.mode === 'same-origin' && options.credentials === 'same-origin' && options.redirect === 'error'
             && options.cache === 'no-store', 'wrong transport options');
         if (options.method === 'GET') {
+            if (url === `/panel/nodes/${id}`) {
+                check(!options.body && options.headers.Accept === 'text/html' && !options.headers[nonceHeader], 'unsafe preview request');
+                const wait = defer(); previews.push(wait); return wait.promise;
+            }
             check(url === '/panel/l2tp' && !options.body && options.headers.Accept === 'text/html', 'unsafe refresh request');
             const wait = defer(); reads.push({ wait, options, time }); return wait.promise;
         }
@@ -647,8 +651,94 @@ async function refreshMatrix({ terminal, route, id, otherId, csrf, words, snapsh
     const model = status => ({ status, executionMode: 'rebuild' });
     const table = () => $('[aria-labelledby="rebuild-l2tp-accounts"]');
     const priorTable = table();
+    if (terminal.startsWith('matrixRemoveOverview')) {
+        const path = `/panel/nodes/${id}`;
+        const root = $('#rebuild-l2tp');
+        const oldView = $('[data-l2tp-view]');
+        const link = $(`#relay-${id} [data-remove-link]`);
+        const sibling = $(`#relay-${otherId} [data-install-url]`);
+        const confirm = () => $('dialog[open] [data-l2tp-remove] [value="confirm"]');
+        const submitAgain = button => button.form.dispatchEvent(new SubmitEvent('submit', { cancelable: true, submitter: button }));
+        const preview = (markup = snapshots.preview) => ({ ...html(markup), url: `http://fixture.invalid${path}` });
+        link.click(); link.click();
+        check(previews.length === 1 && calls.length === 0 && !window.navigation, 'Remove did not read the dedicated preview in place');
+        check(sibling.disabled && oldView.isConnected, 'overview not locked while loading preview');
+        previews[0].resolve(preview()); await flush();
+        const button = confirm();
+        check(button && button.closest('dialog').textContent.includes('Fixture preview') && calls.length === 0,
+            'dedicated count summary and explicit confirmation not shown');
+        check(!$('#not-in-fragment') && !window.badInsertion, 'preview inserted unrelated layout');
+        if (terminal === 'matrixRemoveOverviewCancel') {
+            const cancel = button.form.querySelector('[value="cancel"]');
+            check(document.activeElement === cancel, 'confirmation initially focused the destructive button');
+            cancel.click(); await flush();
+            check(!confirm() && !sibling.disabled && document.activeElement === link, 'cancel did not restore the overview');
+            check(submitAgain(button) === false && oldView.isConnected && calls.length === 0 && reads.length === 0
+                && !window.navigation, 'canceled confirmation could still dispatch');
+            link.click();
+            const wrongTarget = snapshots.preview.replace(`data-node-id="${id}"`, `data-node-id="${otherId}"`);
+            previews[1].resolve(preview(wrongTarget)); await flush();
+            check(!confirm() && calls.length === 0, 'preview for a different relay granted confirmation');
+            return;
+        }
+        button.form.requestSubmit(button); submitAgain(button);
+        check(calls.length === 1 && button.disabled && calls[0].url.endsWith(`/${id}/l2tp/remove`), 'Remove was not single-shot');
+        check(calls[0].options.body.toString() === `decision=confirm&ticket=${'1'.repeat(64)}`, 'Remove did not use the exact preview ticket');
+        const token = calls[0].options.headers[nonceHeader];
+        check(/^[a-f0-9]{32}$/.test(token), 'missing operation correlation');
+        if (terminal === 'matrixRemoveOverview') {
+            respond({ ...model('not_installed'), nodeId: id }); await flush();
+            check(reads.length === 1 && !reads[0].options.headers[nonceHeader] && oldView.isConnected && sibling.disabled,
+                'did not wait for a fresh authenticated overview after acknowledgement');
+            reads[0].wait.resolve(html(snapshots.after.replace(/data-csrf="[^"]*"/, 'data-csrf="wrong"')));
+            await flush();
+            check(oldView.isConnected && sibling.disabled, 'mismatched session replaced the overview');
+            await tick(2000);
+            reads[1].wait.resolve(html(snapshots.after));
+        } else if (terminal === 'matrixRemoveOverviewCleanup') {
+            respond({ error: { code: 'REBUILD_L2TP_REMOVED_CLEANUP_FAILED', outcome: 'removed', retryAllowed: false } }, 409);
+            await flush(); submitAgain(button);
+            check(oldView.isConnected && sibling.disabled && !$('[data-refresh]').hidden && !confirm()
+                && $('[data-action-status]').textContent === words.messages.removeCleanupFailed
+                && !window.navigation && reads.length === 0 && calls.length === 1, 'cleanup failure was treated as plain success or retried');
+            return;
+        } else {
+            post.reject(new TypeError('fixture lost confirmation')); await flush(); await tick(2000);
+            check(reads[0]?.options.headers[nonceHeader] === token && !window.navigation, 'lost confirmation omitted the original nonce');
+            const dialog = button.closest('dialog');
+            check(!dialog.dispatchEvent(new Event('cancel', { cancelable: true })) && dialog.open,
+                'cancellation unlocked the overview during an unresolved Remove');
+            reads[0].wait.resolve(html(snapshots.after, `${'f'.repeat(32)}:removed`)); await flush();
+            check(oldView.isConnected && sibling.disabled && calls.length === 1, 'unrelated receipt changed the overview');
+            await tick(4000);
+            if (terminal === 'matrixRemoveOverviewUnknown') {
+                reads[1].wait.resolve(html(snapshots.after)); await flush(); await tick(300001);
+                check(oldView.isConnected && sibling.disabled && !$('[data-refresh]').hidden
+                    && $('[data-action-status]').textContent === words.messages.observationTimeout && !window.navigation,
+                'unknown outcome did not leave the original overview locked with manual refresh');
+                link.click(); submitAgain(button);
+                check(calls.length === 1 && previews.length === 1, 'unknown outcome reopened or replayed Remove');
+                return;
+            }
+            reads[1].wait.resolve(html(snapshots.after, `${token}:removed`));
+        }
+        await flush(); submitAgain(button);
+        check(!window.navigation && root === $('#rebuild-l2tp') && !oldView.isConnected && !confirm(), 'Remove did not refresh in the same document');
+        const row = $(`#relay-${id}`);
+        check(!row.querySelector('[data-remove-link], [data-secret-url]')
+            && !row.querySelector('[data-install-url]').disabled && row.textContent.includes(words.status.not_installed),
+            'removed relay did not gain the fresh install state');
+        check(table() !== priorTable && table().textContent.includes('fixture.after') && $('[data-refresh]').hidden,
+            'fresh account overview was not applied');
+        check(calls.length === 1 && previews.length === 1 && !$('#not-in-fragment') && !window.badInsertion,
+            'Remove replayed or inserted unrelated layout');
+        return;
+    }
     if (terminal === 'matrixRemove' || terminal === 'matrixRemoveLost') {
         const button = $('[data-l2tp-remove] [value="confirm"]');
+        const cancel = button.form.querySelector('[value="cancel"]');
+        check(button.form.dispatchEvent(new SubmitEvent('submit', { cancelable: true, submitter: cancel })) && calls.length === 0,
+            'standalone Remove intercepted the native Cancel');
         button.click(); button.click();
         check(calls.length === 1 && button.disabled && calls[0].url.endsWith(`/${id}/l2tp/remove`), 'Remove was not single-shot');
         const token = calls[0].options.headers[nonceHeader];
@@ -754,6 +844,7 @@ async function refreshMatrix({ terminal, route, id, otherId, csrf, words, snapsh
 for (const [lang, terminal] of [['en', 'uncertainAccount'], ['ru', 'uncertainInstall'], ['en', 'created'], ['ru', 'admissionVisibility'],
     ...['secretPagehide', 'canceled', 'wrongLogin', 'recoveredDisable', 'recoveredPartial', 'admissionVisibility',
         'matrixInstall', 'matrixInstallLost', 'matrixTimeout', 'matrixRemove', 'matrixRemoveLost', 'matrixRecover',
+        'matrixRemoveOverview', 'matrixRemoveOverviewLost', 'matrixRemoveOverviewUnknown', 'matrixRemoveOverviewCancel', 'matrixRemoveOverviewCleanup',
         'matrixCreate', 'matrixDisable', 'matrixDisableLost', 'matrixDelete', 'matrixReconcile'].map(terminal => ['en', terminal])]) {
     const admission = terminal === 'admissionVisibility', matrix = terminal.startsWith('matrix');
     test(matrix ? `Firefox: refresh regression ${terminal}` : admission ? `Firefox: current admission approval, identity and console command copy (${lang})`
@@ -782,7 +873,12 @@ for (const [lang, terminal] of [['en', 'uncertainAccount'], ['ru', 'uncertainIns
                 cascadeLinks: [], panelDomain: '', lastInitScript: '', baseUrl: '', rebuildRemoval: {
                     summary: 'Fixture preview', ticket: '1'.repeat(64), scriptVersion: rebuildL2tpScriptVersion },
             });
-            content = card.match(/<details class="form-section" id="rebuild-l2tp-remove"[\s\S]*?<\/details>/)[0];
+            const preview = card.match(/<details class="form-section" id="rebuild-l2tp-remove"[\s\S]*?<\/details>/)[0];
+            if (terminal.startsWith('matrixRemoveOverview')) {
+                snapshots.preview = card;
+                snapshots.after = (await render(lang, { relays: [{ ...fresh, id }, fresh],
+                    accounts: [{ ...account, login: 'fixture.after' }] })).layout;
+            } else content = preview;
         }
         const input = JSON.stringify({ route, id, otherId, csrf, words, terminal, lang, snapshots }).replaceAll('<', '\\u003c');
         const home = mkdtempSync(join(tmpdir(), 'rebuild-l2tp-ui-'));

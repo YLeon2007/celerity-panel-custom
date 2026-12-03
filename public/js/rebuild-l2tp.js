@@ -99,14 +99,26 @@
             ...(token && { [observation]: token }) }, signal);
     }
 
-    function bindRemove(form) {
+    function bindRemove(form, embedded) {
         const words = JSON.parse(form.dataset.messages);
         const status = form.querySelector('[data-remove-status]');
         const refresh = form.querySelector('[data-remove-refresh]');
         let submitted = false;
+        embedded?.dialog.addEventListener('cancel', event => {
+            event.preventDefault();
+            if (!submitted) embedded.close();
+        });
         form.addEventListener('submit', async event => {
-            if (submitted || !active) { event.preventDefault(); return; }
-            if (event.submitter?.value !== 'confirm') return; // Preserve the native Cancel.
+            if (submitted || !active || (embedded && (!embedded.dialog.open || !form.isConnected))) {
+                event.preventDefault(); return;
+            }
+            if (event.submitter?.value !== 'confirm') {
+                if (embedded) {
+                    event.preventDefault();
+                    if (event.submitter?.value === 'cancel') embedded.close();
+                }
+                return; // Preserve the native Cancel on the standalone node card.
+            }
             event.preventDefault();
             submitted = true;
             const csrf = form.elements.namedItem('_csrf').value;
@@ -121,16 +133,20 @@
             const { response, data } = result ?? {};
             if (response?.ok && !noRetry(data) && !ambiguous(response, data) && data?.executionMode === 'rebuild'
                 && data.status === 'not_installed' && data.nodeId === form.dataset.nodeId) {
-                // The preview lives on the node card. Navigate by GET to the
-                // current overview instead of reopening a consumed preview.
-                location.assign(overviewUrl);
+                if (embedded) {
+                    const refreshed = await refreshAcknowledged(csrf);
+                    if (active) embedded.close('', !refreshed);
+                } else location.assign(overviewUrl);
                 return;
             }
             let message = 'requestFailed';
             if (!response || response.ok || ambiguous(response, data) || (noRetry(data) && !data?.error?.code)) {
                 status.textContent = words.uncertain;
-                if (await pollOverview(csrf, token, snapshot => snapshot.outcome === 'removed')) {
-                    if (active) location.assign(overviewUrl);
+                if (await pollOverview(csrf, token, snapshot => snapshot.outcome === 'removed' && (!embedded || applyOverview(snapshot)))) {
+                    if (active) {
+                        if (embedded) embedded.close();
+                        else location.assign(overviewUrl);
+                    }
                     return;
                 }
                 message = 'observationTimeout';
@@ -147,10 +163,114 @@
                 message = 'runtimeNetworkNotReady';
             }
             if (active) {
-                status.textContent = words[message];
-                refresh.hidden = false;
+                if (embedded) embedded.close(words[message], true);
+                else {
+                    status.textContent = words[message];
+                    refresh.hidden = false;
+                }
             }
         });
+    }
+
+    function removeDialog(preview, nodeId, csrf, name) {
+        const source = preview.querySelector('form[data-l2tp-remove]');
+        const action = `/panel/rebuild/relays/${nodeId}/l2tp/remove`;
+        const ticket = source?.querySelector('input[name="ticket"]')?.value;
+        if (!source || source.dataset.nodeId !== nodeId || source.getAttribute('action') !== action || source.method !== 'post'
+            || source.querySelector('input[name="_csrf"]')?.value !== csrf || !hex(ticket, 64)) return null;
+        const title = preview.querySelector('summary')?.textContent;
+        const summary = preview.querySelector(':scope > p')?.textContent;
+        const warning = source.querySelector(':scope > p:not([data-remove-status])')?.textContent;
+        const cancel = source.querySelector('button[value="cancel"]')?.textContent;
+        const confirm = source.querySelector('button[value="confirm"]')?.textContent;
+        if (!title || !summary || !warning || !cancel || !confirm) return null;
+
+        // Project only the dedicated preview's text and ticket. Never adopt any
+        // live markup, edit fields, submit overrides, or scripts from the node card.
+        const element = (tag, text = '') => Object.assign(document.createElement(tag), { textContent: text });
+        const dialog = element('dialog');
+        dialog.className = 'card';
+        const heading = element('h2', `${title} — ${name}`);
+        heading.id = 'rebuild-l2tp-remove-title';
+        dialog.setAttribute('aria-labelledby', heading.id);
+        const form = element('form');
+        form.method = 'post';
+        form.action = action;
+        Object.assign(form.dataset, { l2tpRemove: '', nodeId, messages: source.dataset.messages });
+        for (const [name, value] of [['_csrf', csrf], ['ticket', ticket]]) {
+            form.append(Object.assign(element('input'), { type: 'hidden', name, value }));
+        }
+        const cancelButton = Object.assign(element('button', cancel), { value: 'cancel', className: 'btn', autofocus: true });
+        const confirmButton = Object.assign(element('button', confirm), { value: 'confirm', className: 'btn btn-danger' });
+        const status = element('p');
+        status.dataset.removeStatus = '';
+        status.setAttribute('role', 'status');
+        form.append(element('p', warning), cancelButton, ' ', confirmButton, status);
+        const content = element('div');
+        content.className = 'card-body';
+        content.append(heading, element('p', summary), form);
+        dialog.append(content);
+        return { dialog, form };
+    }
+
+    function followRemoveLink(event) {
+        const link = event.currentTarget;
+        if (!isCurrent(link) || busy || flow || requireRefresh) { event.preventDefault(); return; }
+        if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        const row = link.closest('tr');
+        const nodeId = row?.id.slice('relay-'.length);
+        const path = `/panel/nodes/${nodeId}`;
+        if (!hex(nodeId, 24) || row.id !== `relay-${nodeId}` || link.getAttribute('href') !== `${path}#rebuild-l2tp-remove`) return;
+        event.preventDefault();
+        void openRemove(link, nodeId, path, row.querySelector('th')?.textContent || nodeId);
+    }
+
+    async function openRemove(link, nodeId, path, name) {
+        lockForAction();
+        status.textContent = words.working;
+        const csrf = page.dataset.csrf;
+        let modal, failure = words.requestFailed;
+        try {
+            const response = await fetch(path, { ...requestOptions, method: 'GET', signal: AbortSignal.timeout(30_000),
+                headers: { Accept: 'text/html' } });
+            if (response.status === 429) failure = words.rateLimited;
+            if (response.status === 200 && !response.redirected && response.url === new URL(path, location.origin).href
+                && /^text\/html(?:;|$)/i.test(response.headers.get('content-type') || '')
+                && /(?:^|,)\s*no-store\s*(?:,|$)/i.test(response.headers.get('cache-control') || '')) {
+                const template = document.createElement('template');
+                template.innerHTML = await response.text();
+                const preview = template.content.querySelector('#rebuild-l2tp-remove');
+                if (preview && csrf && isCurrent(link)) modal = removeDialog(preview, nodeId, csrf, name);
+            }
+            if (modal) {
+                const { dialog, form } = modal;
+                bindRemove(form, { dialog, close(message = '', locked = false) {
+                    dialog.close();
+                    dialog.remove();
+                    busy = false;
+                    requireRefresh = locked;
+                    status.textContent = message || (locked ? words.refreshFailed : '');
+                    updateMutations();
+                    if (locked) refresh.focus();
+                    else if (isCurrent(link)) link.focus();
+                    else page.querySelector(`#relay-${nodeId} [data-install-url]`)?.focus();
+                } });
+                page.append(dialog);
+                dialog.showModal();
+                status.textContent = '';
+                return;
+            }
+        } catch { modal?.dialog.remove(); }
+        if (!isCurrent(link)) return;
+        // Blocked/redirected previews keep the dedicated page as an explicit
+        // fallback for its diagnostics. Don't automatically repeat its GET.
+        const fallback = document.createElement('a');
+        fallback.href = link.href;
+        fallback.textContent = link.textContent;
+        status.replaceChildren(`${failure} `, fallback);
+        busy = false;
+        updateMutations();
+        fallback.focus();
     }
 
     function bindSecret(widget) {
@@ -955,9 +1075,7 @@
         });
 
         for (const button of admissionButtons) button.addEventListener('click', () => openAdmission?.(button));
-        for (const link of removeLinks) link.addEventListener('click', event => {
-            if (!isCurrent(link) || busy || flow || requireRefresh) event.preventDefault();
-        });
+        for (const link of removeLinks) link.addEventListener('click', followRemoveLink);
         for (const button of installs) button.addEventListener('click', () => {
             if (!isCurrent(button)) return;
             const { installUrl, nodeId } = button.dataset;
