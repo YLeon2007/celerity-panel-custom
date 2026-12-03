@@ -144,7 +144,7 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
             } };
         },
     };
-    const Link = { db, find: () => query(stored), collection: {
+    const Link = { db, find: filter => query(filter._id ? stored.filter(row => filter._id.$in.some(id => row._id.equals(id))) : stored), collection: {
         find(filter, opts) {
             assert.deepEqual(filter, { $or: [{ active: true }, { rebuildDelete: true }] });
             assert.equal(opts.raw, true);

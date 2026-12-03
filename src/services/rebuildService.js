@@ -345,9 +345,17 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const applied=appliedLink(link);
                 if(!isDeepStrictEqual({...receipt,listener:String(receipt.listener)},
                     {...applied,listener:String(applied.listener)}))return;
+                if(!isDeepStrictEqual(storedExit(link.rebuildExit)??null,storedExit(link.rebuildAppliedExit)??null))return;
+                // The marker is excluded from the full inventory and Preview token.
+                // Read just the marker under the existing locks; no marker means no write.
+                const [badge]=await Link.find({_id:{$in:[link._id]}}).select('_id rebuildDesiredEdited').lean();
+                if(badge?.rebuildDesiredEdited!==true)return;
+                await verifyApply();
+                const selector=key=>Object.hasOwn(link,key)?{$eq:link[key],$exists:true}:{$exists:false};
                 const result=await Link.updateOne({_id:link._id,active:true,rebuildDelete:{$ne:true},lifecycle:null,
+                    rebuildExit:selector('rebuildExit'),rebuildAppliedExit:selector('rebuildAppliedExit'),
                     updatedAt:link.updatedAt,rebuildDesiredEdited:true},{$set:{rebuildDesiredEdited:false}},{timestamps:false});
-                if(result.acknowledged!==true)throw fail('REBUILD_LINK_CHANGED');
+                if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
             },
             assertExitsUnused:checkExitRemoval,
             async build(ids,links,retirement){

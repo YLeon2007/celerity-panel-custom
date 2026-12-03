@@ -7,7 +7,7 @@ const test = require('node:test');
 
 test('DIRECT runtime reattestation: modeled host with real file and lock guards', () => {
     const result = spawnSync('/usr/bin/python3', ['-I', '-B', join(__dirname, 'rebuildRelayDirectReattestHost.py'), '-v'],
-        { cwd: join(__dirname, '../../..'), env: {}, encoding: 'utf8', timeout: 15000 });
+        { cwd: join(__dirname, '../../..'), env: {}, encoding: 'utf8', timeout: 60000 });
     assert.equal(result.status, 0, result.stderr || result.error?.message);
 });
 

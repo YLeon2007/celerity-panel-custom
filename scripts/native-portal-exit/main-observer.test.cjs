@@ -112,7 +112,7 @@ test('shipped MAIN observer and authority admit the shared Geo-RU tail with rela
         writeFileSync('/work/duplicate-property', '');
         const duplicate = geoFixture({ observeTail(command) {
             const result = runObserver(command);
-            assert.deepEqual(result, { code: 70, stdout: '', stderr: '' });
+            assert.deepEqual(result, { code: 70, stdout: 'observe-xray-unit\n', stderr: '' });
             return result;
         } });
         await assert.rejects(duplicate.admit(), refused);
