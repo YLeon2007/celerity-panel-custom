@@ -9,6 +9,8 @@ const { encrypt, decrypt } = require('../modules/relay-l2tp/services/secretBoxSe
 const { FOLLOW_RELAY_MODE, FOLLOW_RELAY_VERSION } = require('../modules/relay-l2tp/domain/l2tpRoutingSelection');
 const { accountError: fail, RelayAccountsError, createRebuildRelayAccountsStore } = require('./rebuildRelayAccountsStore');
 const { logicalAccount, sameAccounts } = require('./rebuildRelayDirectory');
+const { accountExit } = require('./rebuildRelayAccountInventory');
+const { normalizeAccountExit, resolveAccountExit } = require('../modules/relay-l2tp/domain/rebuildAccountExit');
 const { sameRelayBinding } = require('./rebuildRelayAuthorization');
 const { readRelayAuthority, captureRelayEffect, identityChanged, isIdentityChanged, isGrantAuthorityError } = require('./rebuildRelayEffectAuthority');
 const { isInspectionReason } = require('./rebuildRelayInspection');
@@ -120,6 +122,13 @@ function makePlans({ states, users, nodes, bindings, grants }, action, login, pa
         }))) throw fail('ACCOUNT_CONFLICT');
         logical ??= byLogin;
         const before = byLogin.get(login);
+        if (action === 'exit') {
+            // Keep the entire existing cohort admission, without producing
+            // a new CHAP projection or provisioning an IP.
+            if (!before) throw fail('ACCOUNT_CONFLICT');
+            plans.push({ binding, first, last, before });
+            continue;
+        }
         let candidate, after;
         if (action === 'create') {
             if (before) throw fail('ACCOUNT_CONFLICT');
@@ -223,8 +232,8 @@ const revokeReceipt = result => fields(result, ['changed', 'complete', 'sessions
 const inspectionReceipt = (result, revokedLogin, sameProjection) => fields(result, ['projection', 'activeTargetSessions'])
     && (sameProjection ? result.projection === 'both' : ['original', 'desired'].includes(result.projection))
     && int(result.activeTargetSessions, 0, revokedLogin ? Number.MAX_SAFE_INTEGER : 0);
-function createRebuildRelayAccounts({ Node, State, L2tpUser, locks, env = process.env, relayGrantStore, resolveRelayBinding,
-    createRelayDirect, store = createRebuildRelayAccountsStore({ Node, State, L2tpUser }) }) {
+function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = process.env, relayGrantStore, resolveRelayBinding,
+    createRelayDirect, store = createRebuildRelayAccountsStore({ Link, Node, State, L2tpUser }) }) {
     const allow = () => {
         let enabled;
         try { enabled = validateRebuildMode(env); } catch { /* Strict/classic conflict. */ }
@@ -580,8 +589,70 @@ function createRebuildRelayAccounts({ Node, State, L2tpUser, locks, env = proces
             throw primary ?? (completed ? fail('CLEANUP_FAILED', { retryAllowed: false }) : safe(error));
         }
     }
+    async function setExit(input) {
+        allow();
+        if (!fields(input, ['relayId', 'login', 'exit']) || !matches(idPattern, input.relayId) || !matches(loginPattern, input.login)) {
+            throw fail('INVALID_REQUEST');
+        }
+        const { relayId, login } = input;
+        const exit = normalizeAccountExit(input.exit);
+        if (typeof resolveRelayBinding !== 'function') throw fail('UNAVAILABLE');
+        const key = env.ENCRYPTION_KEY, listMode = Object.hasOwn(env, operatorList), list = env[operatorList];
+        const installEnabled = env.C3_REBUILD_L2TP_INSTALL_ENABLED, chainApply = env.C3_REBUILD_CHAIN_APPLY === '1';
+        if (typeof key !== 'string' || key.length < 32) throw fail('CREDENTIAL_KEY_INVALID');
+        let written = false;
+        try {
+            return await locks.run(async verifyLock => {
+                const authority = async () => {
+                    allow();
+                    if (typeof verifyLock !== 'function' || await verifyLock() === false) {
+                        throw Object.assign(new Error('REBUILD_LOCK_LOST'), { code: 'REBUILD_LOCK_LOST' });
+                    }
+                    allow();
+                    if (env.ENCRYPTION_KEY !== key || env.C3_REBUILD_L2TP_INSTALL_ENABLED !== installEnabled
+                        || (env.C3_REBUILD_CHAIN_APPLY === '1') !== chainApply
+                        || !relayGrantStore && (Object.hasOwn(env, operatorList) !== listMode || env[operatorList] !== list)) {
+                        throw fail('CHANGED');
+                    }
+                };
+                await authority();
+                await store.assertNoPending();
+                const ids = installedIds(await store.states());
+                if (!ids.includes(relayId)) throw fail('NOT_OWNED');
+                return withNodes(ids, async () => {
+                    const inventory = inventoryFor(ids, login, authority);
+                    const baseline = await inventory.load();
+                    if (!baseline.listMode) throw fail('OPERATOR_LIST_REQUIRED');
+                    const plans = makePlans(baseline, 'exit', login, undefined, key);
+                    validateDirectory(baseline, ids[0]);
+                    const { before } = plans.find(plan => plan.binding.nodeId === relayId);
+                    const previous = accountExit(before);
+                    const verifyAuthority = async () => {
+                        await store.assertNoPending();
+                        await inventory.check(baseline);
+                        await authority();
+                    };
+                    if (exit !== null) resolveAccountExit(await store.exitGraph(relayId), relayId, exit, { chainApply });
+                    const changed = !equal(exit, previous);
+                    if (changed) {
+                        await store.setExit({ before, exit, verifyAuthority });
+                        written = true;
+                    } else await verifyAuthority();
+                    return { executionMode: 'rebuild', status: 'saved', relayId, login, ip: before.ip, exit, changed };
+                });
+            });
+        } catch (error) {
+            // A rejected lock handback cannot turn an acknowledged DB write
+            // into a safe retry. No remote action ran in either case.
+            if (written) throw fail('CLEANUP_FAILED', { retryAllowed: false });
+            if (['INVALID', 'UNREACHABLE', 'CHAIN_DISABLED', 'GRAPH_INVALID', 'AMBIGUOUS', 'UNSUPPORTED']
+                .some(suffix => error?.code === `REBUILD_L2TP_ACCOUNTS_EXIT_${suffix}`)) throw fail(error.code.slice('REBUILD_L2TP_ACCOUNTS_'.length));
+            throw safe(error);
+        }
+    }
+
     return Object.freeze({ create: input => run('create', input), disable: input => run('disable', input),
-        delete: input => run('delete', input), reconcile: () => run() });
+        delete: input => run('delete', input), reconcile: () => run(), setExit });
 }
 
 module.exports = { createRebuildRelayAccounts };

@@ -7,6 +7,7 @@ const { decrypt } = require('../modules/relay-l2tp/services/secretBoxService');
 const { ipv4, occupiedRange, validLogin } = require('./rebuildRelayBackendDesired');
 const { captureRelayEffect, identityChanged, isIdentityChanged } = require('./rebuildRelayEffectAuthority');
 const { logicalAccount, sameAccounts } = require('./rebuildRelayDirectory');
+const { normalizeAccountExit } = require('../modules/relay-l2tp/domain/rebuildAccountExit');
 
 const fail = code => Object.assign(new Error(`REBUILD_L2TP_${code}`), { code: `REBUILD_L2TP_${code}` });
 const inventoryInvalid = () => fail('ACCOUNT_INVENTORY_INVALID');
@@ -170,6 +171,9 @@ function validateAccount(row, pool, logins, addresses) {
         || row.desiredRevision < 1 || row.desiredRevision !== row.appliedRevision) throw fail('ACCOUNT_SOURCE_BUSY');
 }
 
+// Absence is legacy inherit. A present malformed policy is not inherit.
+const accountExit = row => Object.hasOwn(row, 'rebuildExit') ? normalizeAccountExit(row.rebuildExit) : null;
+
 // Remove needs the selected installation's physical preimage, not the
 // logical account set inherited by another relay. Keep disabled rows in the
 // projection: DIRECT validates their login/IP ownership, but renders no row.
@@ -278,4 +282,4 @@ async function resolveAccountSources({ nodeId, rows, env, relayGrantStore, snaps
     return { occupied, allocations, inherited, prechecks };
 }
 
-module.exports = { resolveAccountSources, inspectAccountSources, projectRelayChap, isDormantClassicState, readClassicOperations };
+module.exports = { resolveAccountSources, inspectAccountSources, projectRelayChap, isDormantClassicState, readClassicOperations, accountExit };

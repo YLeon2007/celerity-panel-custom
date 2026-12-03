@@ -631,7 +631,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     const relayRemoval=createRebuildRelayRemove({Link,Node,State,L2tpUser,locks:guardedLocks,withHeldLock,env,relayGrantStore,createRelayDirect});
     const relayRetire=createRebuildRelayRetire({Link,Node,State,L2tpUser,env,sync,relayGrantStore,locks:guardedLocks,gate,
         retireGraph,checkRetireExits,verifyLinks:verifyRetireLinks,sameProtectedTarget,removal:relayRemoval,guard:guardRetireRemove});
-    const relayAccounts=()=>createRebuildRelayAccounts({Node,State,L2tpUser,locks,env,relayGrantStore,resolveRelayBinding,createRelayDirect});
+    const relayAccounts=()=>createRebuildRelayAccounts({Link,Node,State,L2tpUser,locks,env,relayGrantStore,resolveRelayBinding,createRelayDirect});
     // The stock provider only joins a confirmed ordinary Apply and does not
     // register a separate public dispatcher. The env opt-in gates runGraph.
     const stockSerialAvailable=serialMainAuthority===undefined&&connect===createTransport;
@@ -647,6 +647,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         createRelayAccount: input=>relayAccounts().create(input),
         disableRelayAccount: input=>relayAccounts().disable(input),
         deleteRelayAccount: input=>relayAccounts().delete(input),
+        setRelayAccountExit: input=>relayAccounts().setExit(input),
         // Reconciliation must acquire the account writer's lock itself; the
         // general mutation guard intentionally refuses a pending account fence.
         reconcileRelayAccounts: ()=>relayAccounts().reconcile()};

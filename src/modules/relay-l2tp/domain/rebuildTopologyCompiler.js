@@ -232,4 +232,4 @@ function compileRebuildGraph({ nodes, links, affectedNodeIds }) {
     return { nodeIds, byNodeId: orderedNodes, byLinkId: orderedLinks };
 }
 
-module.exports = { compileRebuildGraph, rebuildId, requireRebuild, normalizeRebuildExit, PORTAL_EXIT_AMBIGUOUS };
+module.exports = { compileRebuildGraph, rebuildId, requireRebuild, normalizeRebuildExit, PORTAL_EXIT_AMBIGUOUS, exitResolver };

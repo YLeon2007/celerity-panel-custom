@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { normalizeAccountExit } = require('../domain/rebuildAccountExit');
 
 const LOGIN_PATTERN = /^[A-Za-z0-9._@-]{1,64}$/;
 const SYNC_STATUSES = ['pending', 'syncing', 'synced', 'error', 'delete_pending'];
@@ -36,6 +37,18 @@ const l2tpUserSchema = new mongoose.Schema({
     },
     enabled: { type: Boolean, default: true },
     comment: { type: String, default: '' },
+    // Relay-local desired policy. No default/backfill or coercion; CHAP identity
+    // and sync revisions are independent of this selector.
+    rebuildExit: {
+        type: mongoose.Schema.Types.Mixed,
+        select: false,
+        validate: {
+            validator(value) {
+                try { normalizeAccountExit(value); return true; } catch { return false; }
+            },
+            message: 'Invalid Rebuild account exit',
+        },
+    },
 
     desiredRevision: { type: Number, default: 0 },
     appliedRevision: { type: Number, default: 0 },

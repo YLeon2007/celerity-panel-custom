@@ -13,6 +13,7 @@ const { mountAdmission, admissionPath, validAdmissionJson, reject: rejectAdmissi
     validNodeId, validActor, grantEffectStatus, identityChanged } = require('./rebuildRelayAdmission');
 const { retirePath, validRetireJson, rejectRetire, mountRetire } = require('./rebuildRelayRetire');
 const { observe, readObservation, header, rebuildL2tpScriptVersion } = require('./rebuildL2tpObservation');
+const { exitPath, invalidAccountRequest } = require('./rebuildRelayAccounts');
 
 const pagePath = /^\/l2tp$/;
 const accountPath = /^\/rebuild\/relays\/l2tp\/accounts\/reveal$/;
@@ -28,6 +29,16 @@ const jsonString = String.raw`"(?:[^"\\]|\\.)*"`;
 const accountJson = new RegExp(String.raw`^\s*\{\s*${jsonString}\s*:\s*${jsonString}\s*\}\s*$`);
 const emptyJson = /^\s*\{\s*\}\s*$/;
 const csrfField = String.raw`"_csrf"\s*:\s*"[A-Za-z0-9_-]{43}"`;
+const exitNode = String.raw`"nodeId"\s*:\s*${jsonString}`;
+const exitGeo = String.raw`"relayGeo"\s*:\s*(?:true|false)`;
+const exitObject = String.raw`\{\s*(?:${exitNode}\s*,\s*${exitGeo}|${exitGeo}\s*,\s*${exitNode})\s*\}`;
+const exitField = String.raw`"(relayId|login|exit|_csrf)"\s*:\s*(?:${jsonString}|null|${exitObject})`;
+const exitJson = new RegExp(String.raw`^\s*\{\s*${exitField}(?:\s*,\s*${exitField}){2,3}\s*\}$`);
+function validExitJson(text) {
+    if (!exitJson.test(text)) return false;
+    const keys = [...text.matchAll(new RegExp(exitField, 'g'))].map(match => match[1]);
+    return new Set(keys).size === keys.length && ['relayId', 'login', 'exit'].every(key => keys.includes(key));
+}
 const confirmField = String.raw`"confirm"\s*:\s*true`;
 const mainReattestJson = new RegExp(String.raw`^\s*\{\s*(?:${confirmField}(?:\s*,\s*${csrfField})?|${csrfField}\s*,\s*${confirmField})\s*\}\s*$`);
 const csrfToken = /^[A-Za-z0-9_-]{43}(?![\s\S])/;
@@ -67,6 +78,7 @@ const parseScopedJson = express.json({
         const path = req.path.slice('/panel'.length);
         const valid = admissionPath.test(path) ? validAdmissionJson(path, bytes)
             : retirePath.test(path) ? validRetireJson(path, bytes)
+                : exitPath.test(path) ? validExitJson(bytes.toString('utf8'))
                 : (accountPath.test(path) ? accountJson : mainReattestPath.test(path) ? mainReattestJson : emptyJson).test(bytes.toString('utf8'));
         if (!valid) throw new Error('Invalid rebuild L2TP request');
     },
@@ -82,14 +94,16 @@ function rebuildL2tpIngress(req, res, next) {
     const retire = retirePath.test(path);
     const installRecovery = installRecoveryPath.test(path);
     const mainReattest = mainReattestPath.test(path);
-    if (!admission && !retire && !reconcile && !installRecovery && !mainReattest && !accountPath.test(path) && !pskPath.test(path)) return next();
+    const exit = exitPath.test(path);
+    if (!admission && !retire && !reconcile && !installRecovery && !mainReattest && !exit && !accountPath.test(path) && !pskPath.test(path)) return next();
     res.set('Cache-Control', 'no-store');
     if (req.method !== 'POST') return next();
     const reject = () => admission ? rejectAdmission(res)
         : retire ? rejectRetire(res) : installRecovery || mainReattest ? invalidRecovery(res)
-            : reconcile ? revealError(res, 400, reconcileInvalid) : invalidRequest(res);
+            : exit ? revealError(res, 400, invalidAccountRequest)
+                : reconcile ? revealError(res, 400, reconcileInvalid) : invalidRequest(res);
     if (req.url.includes('?') || !req.is('application/json') || req.get('content-length') === '0') return reject();
-    if ((admission || retire || installRecovery || mainReattest) && !req.get('content-length') && !req.get('transfer-encoding')) return reject();
+    if ((admission || retire || installRecovery || mainReattest || exit) && !req.get('content-length') && !req.get('transfer-encoding')) return reject();
     return parseScopedJson(req, res, err => err ? reject() : next());
 }
 
@@ -161,7 +175,7 @@ function revealInput(isAccount) {
 }
 
 function mountNoStore(router) {
-    router.all([accountPath, pskPath, reconcilePath, admissionPath, effectPath, retirePath, installRecoveryPath, mainReattestPath], noStore);
+    router.all([accountPath, pskPath, reconcilePath, admissionPath, effectPath, retirePath, installRecoveryPath, mainReattestPath, exitPath], noStore);
     router.get(pagePath, (req, res, next) => req.method === 'GET' ? noStore(req, res, next) : next());
 }
 
@@ -399,6 +413,17 @@ function createRoutes(service, admission) {
     return {
         mountNoStore,
         mountOverview: (router, exposePanelCsrfToken) => mountOverview(router, getOverview, exposePanelCsrfToken),
+        readAccountExits: async (req, res) => {
+            if (req.url.includes('?')) return revealError(res, 400, invalidAccountRequest);
+            if (!isRebuildEnabled()) return revealError(res, 409, 'REBUILD_L2TP_ACCOUNTS_DISABLED');
+            try {
+                const { accounts, accountsPending, canManageAccounts } = await getOverview().overview();
+                return res.json({ accounts: accounts.map(({ login, enabled, consistent, addresses }) => ({ login, enabled, consistent,
+                    addresses: addresses.map(({ id, ip, exit, exitInvalid }) => ({ id, ip, ...(exitInvalid ? { exitInvalid: true } : { exit }) })),
+                })),
+                    accountsPending, canManageAccounts });
+            } catch { return revealError(res, 503, 'REBUILD_L2TP_ACCOUNTS_PERSISTENCE_UNAVAILABLE'); }
+        },
         mountReconcile: (router, limiter) => mountReconcile(router, getOverview, reconcile, limiter),
         mountReveals: router => mountReveals(router, getOverview),
         mountInstallRecovery,

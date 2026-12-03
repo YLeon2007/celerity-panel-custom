@@ -8,7 +8,7 @@ const { resolveRelayBinding: defaultResolveBinding, normalizeRelayBinding, parse
 const { createRelayGrantStore } = require('./rebuildRelayGrantStore');
 const { assertNoPendingRelayAccounts } = require('./rebuildRelayAccountsStore');
 const { readDirectory, sameAccounts, collectionName: accountsCollection } = require('./rebuildRelayDirectory');
-const { inspectAccountSources, isDormantClassicState, readClassicOperations } = require('./rebuildRelayAccountInventory');
+const { inspectAccountSources, isDormantClassicState, readClassicOperations, accountExit } = require('./rebuildRelayAccountInventory');
 const { FOLLOW_RELAY_MODE, FOLLOW_RELAY_VERSION } = require('../modules/relay-l2tp/domain/l2tpRoutingSelection');
 const { decrypt } = require('../modules/relay-l2tp/services/secretBoxService');
 const { publicProgress } = require('./rebuildInstallProgress');
@@ -310,7 +310,7 @@ function createRebuildL2tpOverview({ Node = require('../models/hyNodeModel'),
         let grantProblem = null;
         const cards = Promise.resolve(findNodes());
         const [nodes, states, rows, authority] = await Promise.all([
-            cards, read(State.find({}), `${stateFields} installProgress`), read(L2tpUser.find({}), userFields),
+            cards, read(State.find({}), `${stateFields} installProgress`), read(L2tpUser.find({}), `${userFields} rebuildExit`),
             cards.then(nodes => readAuthority({ nodeIds: nodes.filter(row => eligible(row, true)).map(row => String(row._id)) }))
                 .catch(error => { grantProblem = error.code; return null; }),
         ]);
@@ -434,12 +434,16 @@ function createRebuildL2tpOverview({ Node = require('../models/hyNodeModel'),
             });
             if (!visible.length) continue;
             const consistent = inventoryOk && replicasAgree(copies, cohort, list);
+            const addresses = visible.filter(row => isIPv4(row.ip)).map(row => {
+                const address = { id: String(row.relayNode), ip: row.ip };
+                try { return { ...address, exit: accountExit(row) }; }
+                catch { return { ...address, exitInvalid: true }; }
+            }).sort((a, b) => compare(a.id, b.id));
             accounts.push({ login, enabled: visible.every(row => row.enabled === true),
                 // GET can establish membership, sync and enabled agreement,
                 // but intentionally cannot compare the encrypted envelopes.
                 consistent, canRevealPassword: consistent && hasKey(),
-                addresses: visible.filter(row => isIPv4(row.ip)).map(row => ({ id: String(row.relayNode), ip: row.ip }))
-                    .sort((a, b) => compare(a.id, b.id)) });
+                addresses });
         }
         if (directory && !rows.length && scope?.states.length === 0
             && (list || !authority || (directory.accounts.length === 1 && matches(idPattern, config[legacyId])))) {

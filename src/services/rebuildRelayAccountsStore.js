@@ -5,6 +5,9 @@ const { FOLLOW_RELAY_MODE, FOLLOW_RELAY_VERSION } = require('../modules/relay-l2
 const { transactOnce } = require('./rebuildRelayInstallTransaction');
 const { collectionName: COLLECTION, readDirectory, writeDirectory, logicalAccount } = require('./rebuildRelayDirectory');
 const { inspectAccountSources, isDormantClassicState, readClassicOperations } = require('./rebuildRelayAccountInventory');
+const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+const { normalizeAccountExit } = require('../modules/relay-l2tp/domain/rebuildAccountExit');
+const { componentFor } = require('./rebuildCoordinator');
 const singleton = { _id: 'pending' };
 const readOptions = { readPreference: 'primary', readConcern: { level: 'majority' }, maxTimeMS: 5000 };
 
@@ -39,7 +42,7 @@ const requireOne = (result, counter) => {
     if (result?.acknowledged !== true || result[counter] !== 1) throw accountError('CHANGED');
 };
 
-function createRebuildRelayAccountsStore({ Node, State, L2tpUser }) {
+function createRebuildRelayAccountsStore({ Link, Node, State, L2tpUser }) {
     const db = L2tpUser.db;
     if (Node.db !== db || State.db !== db) throw accountError('PERSISTENCE_UNAVAILABLE');
     const fence = () => db.collection(COLLECTION);
@@ -91,8 +94,37 @@ function createRebuildRelayAccountsStore({ Node, State, L2tpUser }) {
             const nodes = await read(Node.find({ _id: { $in: ids } })
                 .select('ip ssh active type cascadeRole useCustomConfig').sort({ _id: 1 }), session);
             const users = await read(L2tpUser.find({ $or: [{ relayNode: { $in: ids } }, { login }] })
-                .select('+passwordEncrypted').sort({ relayNode: 1, login: 1, _id: 1 }), session);
+                .select('+passwordEncrypted +rebuildExit').sort({ relayNode: 1, login: 1, _id: 1 }), session);
             return { nodes, users, directory: await readDirectory(db, session) };
+        },
+        async exitGraph(relayId) {
+            if (!Link || Link.db !== db) throw accountError('PERSISTENCE_UNAVAILABLE');
+            try {
+                const links = await read(Link.find({ active: true, rebuildDelete: { $ne: true }, 'lifecycle.state': { $ne: 'deleting' } })
+                    .select('portalNode bridgeNode active rebuildDelete lifecycle mode tunnelProtocol tunnelTransport tunnelUuid tunnelPort priority geoRouting rebuildExit'));
+                const affectedNodeIds = componentFor(links, [relayId]);
+                const nodes = await read(Node.find({ _id: { $in: affectedNodeIds } }).select('cascadeRole type active useCustomConfig'));
+                return compileRebuildGraph({ nodes, links, affectedNodeIds });
+            } catch { throw accountError('EXIT_GRAPH_INVALID'); }
+        },
+        async setExit({ before, exit, verifyAuthority }) {
+            const rebuildExit = normalizeAccountExit(exit);
+            // Compare the exact BSON preimage (including absent/null, IP,
+            // sync and credentials) at the guarded dispatch boundary.
+            const filter = { _id: before._id, $expr: { $eq: ['$$ROOT', { $literal: before }] } };
+            const coll = db.collection(L2tpUser.collection.name);
+            await verifyAuthority();
+            let result;
+            try {
+                // _id limits this non-retryable, no-upsert write to one row.
+                result = await coll.updateMany(filter, { $set: { rebuildExit } }, {
+                    collation: { locale: 'simple' }, writeConcern: { w: 'majority' }, timeoutMS: 5000,
+                });
+            } catch { throw accountError('EXIT_WRITE_UNCONFIRMED', { retryAllowed: false, outcome: 'unknown' }); }
+            if (result?.acknowledged === true && result.matchedCount === 0) throw accountError('CHANGED');
+            if (result?.acknowledged !== true || result.matchedCount !== 1 || result.modifiedCount !== 1) {
+                throw accountError('EXIT_WRITE_UNCONFIRMED', { retryAllowed: false, outcome: 'unknown' });
+            }
         },
         async begin(intent) {
             // Commit the actual pending intent before any host write. A

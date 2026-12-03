@@ -3,6 +3,9 @@
 const { createRebuildService } = require('../../services/rebuildService');
 const { identityChanged, grantEffectStatus, validNodeId } = require('./rebuildRelayAdmission');
 const { observe } = require('./rebuildL2tpObservation');
+const { isIPv4 } = require('node:net');
+const { isDeepStrictEqual } = require('node:util');
+const { normalizeAccountExit } = require('../../modules/relay-l2tp/domain/rebuildAccountExit');
 
 const methods = Object.freeze({ create: 'createRelayAccount', disable: 'disableRelayAccount', delete: 'deleteRelayAccount' });
 const statuses = Object.freeze({ create: 'created', disable: 'disabled', delete: 'deleted' });
@@ -16,6 +19,40 @@ const rejected = new Set(['REBUILD_L2TP_ACCOUNTS_DISABLED', 'REBUILD_L2TP_ACCOUN
     'REBUILD_L2TP_ACCOUNTS_POOL_EXHAUSTED', 'REBUILD_L2TP_ACCOUNTS_PREFLIGHT_REFUSED', 'REBUILD_L2TP_ACCOUNTS_CHANGED',
     'REBUILD_L2TP_ACCOUNTS_OPERATOR_LIST_REQUIRED', 'REBUILD_BUSY', 'REBUILD_LOCK_LOST']);
 const invalid = 'REBUILD_L2TP_ACCOUNTS_INVALID_REQUEST';
+const exitPath = /^\/rebuild\/relays\/l2tp\/accounts\/exit\/?$/i;
+const exitRejected = new Set(['UNREACHABLE', 'CHAIN_DISABLED', 'GRAPH_INVALID', 'AMBIGUOUS', 'UNSUPPORTED']
+    .map(suffix => `REBUILD_L2TP_ACCOUNTS_EXIT_${suffix}`));
+const loginPattern = /^[A-Za-z0-9._@-]{1,64}(?![\s\S])/;
+
+function accountExitHandler(service = () => require('../../services/rebuildService').createRebuildService()) {
+    return async (req, res) => {
+        const body = req.body;
+        const bad = code => res.status(400).json({ error: { code } });
+        if (req.url.includes('?') || !req.is('application/json') || !body || typeof body !== 'object' || Array.isArray(body)
+            || Object.keys(body).some(key => !['relayId', 'login', 'exit', '_csrf'].includes(key)) || !Object.hasOwn(body, 'exit')
+            || !validNodeId(body.relayId) || typeof body.login !== 'string' || !loginPattern.test(body.login)) return bad(invalid);
+        let exit;
+        try { exit = normalizeAccountExit(body.exit); } catch (error) { return bad(error.code); }
+        const { relayId, login } = body;
+        const fallback = () => res.status(409).json({ error: { code: 'REBUILD_L2TP_ACCOUNTS_FAILED', retryAllowed: false } });
+        try {
+            const result = await service().setRelayAccountExit({ relayId, login, exit });
+            if (result?.executionMode !== 'rebuild' || result.status !== 'saved' || result.relayId !== relayId || result.login !== login
+                || !isIPv4(result.ip) || typeof result.changed !== 'boolean' || !isDeepStrictEqual(result.exit, exit)) return fallback();
+            return res.json({ executionMode: 'rebuild', status: 'saved', relayId, login, ip: result.ip, exit, changed: result.changed });
+        } catch (error) {
+            const { code } = error ?? {};
+            if (code === 'REBUILD_L2TP_ACCOUNTS_EXIT_WRITE_UNCONFIRMED') {
+                return res.status(409).json({ error: { code, retryAllowed: false, outcome: 'unknown' } });
+            }
+            if (blocked.has(code)) return res.status(409).json({ error: { code, retryAllowed: false } });
+            if (rejected.has(code) || exitRejected.has(code)) return res.status(409).json({ error: { code } });
+            const status = grantEffectStatus(code) || (unavailable.has(code) ? 503 : 0);
+            if (status) return res.status(status).json({ error: { code } });
+            return fallback();
+        }
+    };
+}
 
 function accountHandler(action, service = createRebuildService) {
     if (!Object.hasOwn(methods, action)) throw new TypeError('Unknown relay account action');
@@ -68,4 +105,4 @@ function accountHandler(action, service = createRebuildService) {
     };
 }
 
-module.exports = { accountHandler };
+module.exports = { accountHandler, accountExitHandler, exitPath, invalidAccountRequest: invalid };

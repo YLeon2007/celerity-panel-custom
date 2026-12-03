@@ -241,6 +241,8 @@ function grantRow(binding) {
 
 test('overview uses real model projections, showing only safe relay and per-relay account data', async t => {
     const f = fixture(t);
+    const picked = { nodeId: idC, relayGeo: false };
+    f.users.find(row => String(row.relayNode) === idB).rebuildExit = picked;
     f.cards.push({ ...f.cards[0], _id: oid('d'), cascadeRole: 'portal' });
     const result = await f.service.overview();
     const relay = (id, i, status, canInstall, canRemove, canRevealPsk) => ({ id, name: `Relay ${i}`, ip: `192.0.2.${i}`,
@@ -249,13 +251,16 @@ test('overview uses real model projections, showing only safe relay and per-rela
     assert.deepEqual(result, {
         relays: [relay(idA, 1, 'installed', false, true, true), relay(idB, 2, 'installed', false, true, true),
             relay(idC, 3, 'not_installed', true, false, false)],
-        accounts: [{ login, enabled: true, consistent: true, canRevealPassword: true, addresses: [{ id: idA, ip: '10.66.0.11' }, { id: idB, ip: '10.66.1.11' }] }],
+        accounts: [{ login, enabled: true, consistent: true, canRevealPassword: true,
+            addresses: [{ id: idA, ip: '10.66.0.11', exit: null }, { id: idB, ip: '10.66.1.11', exit: picked }] }],
         canManageAccounts: true,
         accountsPending: false,
         canReconcileAccounts: false,
         grantProblem: null,
     });
     assert.equal(f.decipher.mock.callCount(), 0);
+    f.users.find(row => String(row.relayNode) === idB).rebuildExit = { ...picked, relayGeo: 'false', other: 'fixture-invalid-value' };
+    assert.deepEqual((await f.service.overview()).accounts[0].addresses[1], { id: idB, ip: '10.66.1.11', exitInvalid: true });
     for (const { fields } of f.queries) {
         for (const field of ['pskEncrypted', 'passwordEncrypted', 'pskHint', 'ssh', 'ssh.password', 'ssh.privateKey', 'comment', 'xray']) {
             assert.equal(Object.hasOwn(fields, field), false, `ordinary read selected ${field}`);
@@ -492,7 +497,7 @@ test('explicit [] masks singleton variables; unset uses legacy, while either acc
     const readDbInventory = async () => {
         const view = await read();
         assert.equal(view.relays[0].grantSource, 'db');
-        assert.deepEqual(view.accounts[0].addresses, [{ id: idA, ip: f.users[0].ip }]);
+        assert.deepEqual(view.accounts[0].addresses, [{ id: idA, ip: f.users[0].ip, exit: null }]);
         assert.equal(view.canManageAccounts, true);
         assert.equal((await f.service.revealPassword(login)) === password, true);
     };
@@ -752,7 +757,8 @@ test('disabled list replicas can agree without sharing a relay IP or sync revisi
     f.users.push({ ...a, _id: oid('d'), login: 'subscriber', ip: '10.66.0.12', enabled: false, desiredRevision: 2, appliedRevision: 2 },
         { ...b, _id: oid('e'), login: 'subscriber', ip: '10.66.1.17', enabled: false, desiredRevision: 3, appliedRevision: 3 });
     assert.deepEqual((await f.service.overview()).accounts[1], {
-        login: 'subscriber', enabled: false, consistent: true, canRevealPassword: true, addresses: [{ id: idA, ip: '10.66.0.12' }, { id: idB, ip: '10.66.1.17' }],
+        login: 'subscriber', enabled: false, consistent: true, canRevealPassword: true,
+        addresses: [{ id: idA, ip: '10.66.0.12', exit: null }, { id: idB, ip: '10.66.1.17', exit: null }],
     });
     assert.equal(await f.service.revealPassword('subscriber') === password, true);
     assert.equal(f.decipher.mock.callCount(), 1);
@@ -800,7 +806,7 @@ test('overview excludes classic account addresses and reveal is not inferred fro
     delete f.states[1].rebuildInstallToken;
     const result = await f.service.overview();
     assert.equal(result.canManageAccounts, false);
-    assert.deepEqual(result.accounts, [{ login, enabled: true, consistent: false, canRevealPassword: false, addresses: [{ id: idA, ip: '10.66.0.11' }] }]);
+    assert.deepEqual(result.accounts, [{ login, enabled: true, consistent: false, canRevealPassword: false, addresses: [{ id: idA, ip: '10.66.0.11', exit: null }] }]);
     assert.equal(result.relays[1].status, 'installed');
     assert.equal(result.relays[1].canRemove, false);
     assert.equal(result.relays[1].canRevealPsk, false);

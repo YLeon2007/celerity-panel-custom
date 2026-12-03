@@ -3,10 +3,80 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { assertNoPendingRelayAccounts, createRebuildRelayAccountsStore } = require('../rebuildRelayAccountsStore');
+const { resolveAccountExit } = require('../../modules/relay-l2tp/domain/rebuildAccountExit');
 
 const code = suffix => ({ code: `REBUILD_L2TP_ACCOUNTS_${suffix}` });
 const intent = { intentId: 'original', action: 'create', login: 'fixture-account' };
 const item = { _id: 'user-on-a', syncOperationId: null, ip: '10.255.16.11' };
+
+test('account exit reads the current desired component and refuses incomplete node inventory', async () => {
+    const [relay, bridge, unrelated] = 'abc'.split('').map(id => id.repeat(24));
+    const mkNode = (_id, cascadeRole) => ({ _id, cascadeRole, active: true, type: 'xray' });
+    let nodes = [mkNode(relay, 'relay'), mkNode(bridge, 'bridge')];
+    const link = { _id: 'd'.repeat(24), active: true, portalNode: relay, bridgeNode: bridge,
+        tunnelPort: 10086, tunnelUuid: '00000000-0000-4000-8000-000000000001' };
+    const query = (rows, fields) => ({
+        select(value) { for (const field of fields) assert.ok(value.split(' ').includes(field)); return this; },
+        read(value) { assert.equal(value, 'primary'); return this; },
+        readConcern(value) { assert.equal(value, 'majority'); return this; },
+        maxTimeMS(value) { assert.equal(value, 5000); return this; },
+        lean() { return this; },
+        then(resolve) { resolve(rows); },
+    });
+    const db = {};
+    const Node = { db, find(filter) {
+        assert.deepEqual(filter, { _id: { $in: [relay, bridge] } });
+        return query(nodes, ['cascadeRole', 'type', 'active', 'useCustomConfig']);
+    } };
+    const Link = { db, find(filter) {
+        assert.deepEqual(filter, { active: true, rebuildDelete: { $ne: true }, 'lifecycle.state': { $ne: 'deleting' } });
+        return query([link, { ...link, _id: 'e'.repeat(24), portalNode: unrelated, bridgeNode: 'f'.repeat(24) }],
+            ['portalNode', 'bridgeNode', 'rebuildExit', 'geoRouting', 'tunnelUuid', 'tunnelPort']);
+    } };
+    const store = createRebuildRelayAccountsStore({ Link, Node, State: { db }, L2tpUser: { db } });
+    const graph = await store.exitGraph(relay);
+    assert.deepEqual(graph.nodeIds, [relay, bridge]);
+    assert.equal(resolveAccountExit(graph, relay, { nodeId: bridge, relayGeo: false }).defaultLink.id, link._id);
+    nodes = nodes.slice(0, 1);
+    await assert.rejects(store.exitGraph(relay), code('EXIT_GRAPH_INVALID'));
+});
+
+test('account exit native write uses guarded single-row full BSON CAS and never retries an uncertain acknowledgement', async () => {
+    const exit = { nodeId: 'b'.repeat(24), relayGeo: false };
+    const before = { ...item, relayNode: 'a'.repeat(24), login: 'fixture-account', desiredRevision: 2, appliedRevision: 2 };
+    let row = { ...before }, checks = 0, calls = 0, loseAck = false;
+    const db = { collection(name) {
+        assert.equal(name, 'l2tpusers');
+        return { async updateMany(filter, update, options) {
+            calls++;
+            assert.equal(checks, calls);
+            assert.deepEqual(options, { collation: { locale: 'simple' }, writeConcern: { w: 'majority' }, timeoutMS: 5000 });
+            const { $eq } = filter.$expr;
+            assert.deepEqual([filter._id, $eq[0]], [before._id, '$$ROOT']);
+            assert.deepEqual(Object.keys(update.$set), ['rebuildExit']);
+            if (JSON.stringify(row) !== JSON.stringify($eq[1].$literal)) return { acknowledged: true, matchedCount: 0 };
+            row = { ...row, ...update.$set };
+            if (loseAck) throw new Error('fixture driver acknowledgement lost');
+            return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+        } };
+    } };
+    const store = createRebuildRelayAccountsStore({ Node: { db }, State: { db }, L2tpUser: { db, collection: { name: 'l2tpusers' } } });
+    const verifyAuthority = async () => { checks++; };
+    const save = (before, value = exit) => store.setExit({ before, exit: value, verifyAuthority });
+    await assert.rejects(store.setExit({ before, exit, verifyAuthority: async () => { throw new Error('lock lost'); } }), /lock lost/);
+    row.ip = '10.255.16.12';
+    await assert.rejects(save(before), code('CHANGED'));
+    assert.equal(Object.hasOwn(row, 'rebuildExit'), false);
+    row = { ...before, rebuildExit: null };
+    await assert.rejects(save(before), code('CHANGED'), 'null is not the missing original field');
+    row = { ...before };
+    await save(before);
+    assert.deepEqual(row, { ...before, rebuildExit: exit });
+    loseAck = true;
+    await assert.rejects(save(row, null), { ...code('EXIT_WRITE_UNCONFIRMED'), retryAllowed: false, outcome: 'unknown' });
+    assert.deepEqual(row, { ...before, rebuildExit: null });
+    assert.equal(calls, 4);
+});
 
 function fixture() {
     let pending, users = [], directory;

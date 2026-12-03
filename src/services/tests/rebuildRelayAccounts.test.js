@@ -7,6 +7,7 @@ const { createRebuildRelayAccounts } = require('../rebuildRelayAccounts');
 const { resolveRelayBinding } = require('../rebuildRelayAuthorization');
 const { accountError, createRebuildRelayAccountsStore } = require('../rebuildRelayAccountsStore');
 const { encrypt, decrypt } = require('../../modules/relay-l2tp/services/secretBoxService');
+const { compileRebuildGraph } = require('../../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 
 const A = 'a'.repeat(24), B = 'b'.repeat(24), C = 'c'.repeat(24);
 const key = 'unit-fixture-key-'.repeat(3);
@@ -213,6 +214,48 @@ function fixture({ shared = false, single = false, legacy = false, disabled = fa
 
 const effects = f => f.events.filter(x => /^(check:|intent$|sync:|publish$|settle$)/.test(x));
 const noWrites = f => assert.deepEqual(effects(f).filter(x => !x.startsWith('check:')), []);
+
+test('desired exit edits one enrolled replica and keeps its reserved IP, revisions, credentials and CHAP untouched', async () => {
+    const f = fixture({ shared: true });
+    const { store } = f.deps;
+    const before = structuredClone(f.users), hosts = structuredClone(f.hosts);
+    const bridge = { _id: C, active: true, type: 'xray', cascadeRole: 'bridge' };
+    const edge = (id, source, target) => ({ id, source, target, tunnelUuid: '00000000-0000-4000-8000-000000000001', tunnelPort: 1234 });
+    const relay = f.rows.map(row => row.node);
+    let links = [edge('a-b', A, B), edge('b-c', B, C)];
+    store.exitGraph = async () => compileRebuildGraph({ nodes: [...relay, bridge], links });
+    let writes = 0;
+    store.setExit = async ({ before, exit, verifyAuthority }) => {
+        await verifyAuthority();
+        assert.ok(equal(before, f.users.find(row => row._id === before._id)));
+        f.users.find(row => row._id === before._id).rebuildExit = exit;
+        writes++;
+    };
+    f.deps.createRelayDirect = () => assert.fail('desired-only path reached DIRECT');
+    const service = f.restart();
+    const input = { relayId: A, login: credentials.login, exit: { nodeId: C, relayGeo: false } };
+    await assert.rejects(service.setExit({ ...input, ip: '10.255.16.12' }), code('INVALID_REQUEST'));
+    await assert.rejects(service.setExit({ ...input, relayId: C }), code('NOT_OWNED'));
+    await assert.rejects(service.setExit({ ...input, login: 'not-reserved' }), code('ACCOUNT_CONFLICT'));
+    await assert.rejects(service.setExit(input), code('EXIT_CHAIN_DISABLED'));
+    f.env.C3_REBUILD_CHAIN_APPLY = 'true';
+    await assert.rejects(service.setExit(input), code('EXIT_CHAIN_DISABLED'));
+    f.env.C3_REBUILD_CHAIN_APPLY = '1';
+    f.pending = { _id: 'pending' };
+    await assert.rejects(service.setExit(input), code('BLOCKED'));
+    f.pending = undefined;
+    assert.equal(writes, 0);
+    assert.deepEqual(await service.setExit(input), { ...input, executionMode: 'rebuild', status: 'saved', ip: ip(0, 11), changed: true });
+    assert.ok(equal(f.users, before.map(row => row.relayNode === A && row.login === credentials.login ? { ...row, rebuildExit: input.exit } : row)));
+    assert.equal((await service.setExit(input)).changed, false);
+    links = [];
+    await assert.rejects(service.setExit(input), code('EXIT_UNREACHABLE'));
+    assert.equal((await service.setExit({ ...input, exit: null })).exit, null, 'inherit does not require a surviving path');
+    assert.equal(writes, 2);
+    assert.equal(f.users.find(row => row.relayNode === A && row.login === credentials.login).ip, ip(0, 11));
+    assert.ok(equal(f.hosts, hosts));
+    noWrites(f);
+});
 
 function addClassic(f) {
     const operation = { _id: 'e'.repeat(24), node: C, status: 'succeeded' };

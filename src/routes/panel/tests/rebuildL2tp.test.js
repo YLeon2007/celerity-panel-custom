@@ -71,7 +71,7 @@ async function mount(t, { rebuild = true, ingress = false, realView = false } = 
         async overview() {
             state.calls.push(['overview']);
             if (state.overviewFailure) throw new Error(marker);
-            return { relays: [], accounts: realView ? [] : [{ login }], canManageAccounts: false,
+            return { relays: [], accounts: state.accountRows ?? (realView ? [] : [{ login }]), canManageAccounts: false,
                 accountsPending: state.pending === true,
                 canReconcileAccounts: state.pending === true && Object.hasOwn(process.env, listKey) };
         },
@@ -120,6 +120,14 @@ async function mount(t, { rebuild = true, ingress = false, realView = false } = 
             if (state.reconcileFailure) throw new Error(marker);
             return state.recoveryReceipt ?? { secret: marker };
         },
+        async setRelayAccountExit(input) {
+            state.calls.push(['exit', input]);
+            if (state.exitFailure) throw Object.assign(new Error(marker), { code: state.exitFailure });
+            const ip = '10.255.16.12';
+            state.accountRows = [{ login: input.login, enabled: true, consistent: true,
+                addresses: [{ id: input.relayId, ip, exit: input.exit }], private: marker }];
+            return { ...input, ip, executionMode: 'rebuild', status: 'saved', changed: true, private: marker };
+        },
     }));
     app.use('/panel', rebuild ? createPanelRouter({ rebuildL2tpOverview: service }) : panelRouter);
     app.use((req, res) => res.status(404).send('Not found'));
@@ -165,6 +173,39 @@ function safe(response, expected, label) {
     status(response, expected, label);
     assert.doesNotMatch(response.text + JSON.stringify([...response.headers]), new RegExp(marker), label);
 }
+
+test('account exit GET and JSON POST are session-only, no-store and reject changes to the reserved IP', async t => {
+    const { request, postRaw, signIn, state } = await mount(t, { ingress: true });
+    const path = '/panel/rebuild/relays/l2tp/accounts/exit', auth = await signIn();
+    const input = { relayId: id, login, exit: { nodeId: 'b'.repeat(24), relayGeo: true } };
+    safe(await request(path, { headers: { 'x-api-key': 'fixture-key' } }), 302);
+    safe(await request(path, { method: 'POST', json: input }), 302);
+    safe(await request(path, { method: 'POST', auth: { ...auth, csrf: 'wrong' }, json: input }), 403);
+    state.onboarded = false;
+    helpers.invalidateOnboardingCache();
+    safe(await request(path, { auth }), 302);
+    state.onboarded = true;
+    helpers.invalidateOnboardingCache();
+    for (const [url, body] of [[path + '?', JSON.stringify(input)], [path, JSON.stringify({ ...input, ip: '10.255.16.13' })],
+        [path, JSON.stringify({ ...input, exit: { nodeId: input.exit.nodeId } })],
+        [path, JSON.stringify(input).replace('"relayGeo":true', '"relayGeo":false,"relayGeo":true')],
+        [path, JSON.stringify(input).replace('"exit":', '"exit":null,"exit":')]]) {
+        safe(await postRaw(url, auth, body), 400);
+    }
+    assert.deepEqual(state.calls, []);
+    const saved = await request(path, { auth, method: 'POST', json: input });
+    safe(saved, 200);
+    assert.deepEqual(JSON.parse(saved.text), { ...input, ip: '10.255.16.12', executionMode: 'rebuild', status: 'saved', changed: true });
+    assert.equal(saved.headers.get('ratelimit-limit'), '10');
+    const read = await request(path, { auth: await signIn() });
+    safe(read, 200);
+    assert.deepEqual(JSON.parse(read.text), { accounts: [{ login, enabled: true, consistent: true,
+        addresses: [{ id, ip: '10.255.16.12', exit: input.exit }] }], accountsPending: false, canManageAccounts: false });
+    state.exitFailure = 'REBUILD_L2TP_ACCOUNTS_EXIT_WRITE_UNCONFIRMED';
+    const uncertain = await request(path, { auth, method: 'POST', json: { ...input, exit: null } });
+    safe(uncertain, 409);
+    assert.deepEqual(JSON.parse(uncertain.text), { error: { code: state.exitFailure, retryAllowed: false, outcome: 'unknown' } });
+});
 
 test('only exact authenticated, onboarded GET /panel/l2tp renders the rebuild overview', async t => {
     const { request, signIn, state } = await mount(t);
