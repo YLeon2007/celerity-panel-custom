@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.6.48 — Выход для учётки L2TP / Per-account L2TP exits
+
+### RU
+
+- Для учётки L2TP можно выбрать напрямую связанный с релеем шлюз, с гео-маршрутами релея или без них, либо сохранить общий маршрут («Наследовать»).
+- Между подготовленными выходами можно переключаться без разрыва L2TP и перезапуска Xray. «Переключить сразу» закрывает только подходящие TCP-соединения этой учётки после проверки применения. Первый и последний выходные профили требуют обычного применения профилей.
+- Межрелейный выход и применение индивидуального выхода при активной развилке в компоненте не поддерживаются. Для старой сетевой установки релея сначала нужен обычный Apply. Перед удалением учётки с выходом верните и примените «Наследовать».
+- Упакованный помощник DIRECT передаётся через stdin в том же SSH-соединении, с проверкой размера и SHA-256. [Заметки для оператора](docs/release-v1.6.48.ru.md).
+
+### EN
+
+- An L2TP account can select a directly linked bridge, with or without the relay's geo routing, or inherit the relay's existing default.
+- Switching between prepared exits does not disconnect L2TP or restart Xray. **Switch now** closes only matching TCP connections for that account after verification. The first and last exit profiles require a regular profile Apply.
+- Multi-relay account exits and account-exit Apply in a component with an active scoped branch are not supported. Legacy relay layouts require a regular Apply first. Accounts with an assigned exit must return to **Inherit** before deletion.
+- The packaged DIRECT helper is sent over stdin on the same SSH connection, with length and SHA-256 validation. [Release notes](docs/release-v1.6.48.md).
+
 ## v1.6.47 — Переаттестация релея и развилка
 
 - Панель может подтвердить текущую конфигурацию MAIN/TCP релея L2TP без перезапуска, если файл совпадает с опубликованным и выполняются проверки живого Xray. Переустанавливать L2TP не нужно.
