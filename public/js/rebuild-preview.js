@@ -340,7 +340,7 @@
             const reachableLabel = oneLine(applyNodeName);
             const names = { offline: oneLine(skippedEndpoints[0].name) || skipped[0], reachable: reachableLabel || applyNodeId };
             const text = template => template.replace(/\{(offline|reachable)\}/g, (_, key) => names[key]);
-            return { mode, token, applyNodeId, reachableLabel, text, ...panelPlanConsent(plan, copy) };
+            return { mode, token, applyNodeId, reachableLabel, skippedNodeId: skipped[0], text, ...panelPlanConsent(plan, copy) };
         }
         const count = mode === 'ordinary' ? 0 : 2;
         if (skipped.length !== count ||
@@ -394,7 +394,7 @@
         await Promise.all([refreshRemovedLink(linkId), showRefusal(warning, copy.title)]);
     }
 
-    async function applyReachableNode({ applyNodeId: nodeId, reachableLabel }, csrf, lookupNode, labels) {
+    async function applyReachableNode({ applyNodeId: nodeId, reachableLabel, skippedNodeId }, csrf, lookupNode, labels) {
         const changed = 'followupSessionChanged', unconfirmed = 'followupUnconfirmed';
         const sessionChanged = () => window._networkCsrfToken !== csrf;
         const hasTarget = report => validReportShape(report) && report.nodes.some(node => node.nodeId === nodeId);
@@ -402,6 +402,8 @@
             if (sessionChanged()) return changed;
             const { status, data: report } = await cascadeJson('/rebuild/preview', { method: 'POST', csrf, body: { nodeId } });
             if (sessionChanged() || csrfRejected(status, report)) return changed;
+            if (status === 409 && report?.error?.code === 'REBUILD_COMPONENT_SSH_UNAVAILABLE' &&
+                report.error.nodeId === skippedNodeId && labels.removeUnreachable?.followupPeerUnavailable) return 'followupPeerUnavailable';
             if (status !== 200 || !hasTarget(report) || Object.hasOwn(report, 'error')) return unconfirmed;
 
             const expectedPreview = report.previewId;

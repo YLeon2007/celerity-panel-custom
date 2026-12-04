@@ -7,6 +7,7 @@ const { Socket } = require('node:net');
 const { i18nMiddleware } = require('../../middleware/i18n');
 const { routerForRebuild } = require('../../routes/cascadeRebuild');
 const { createRebuildService } = require('../rebuildService');
+const { createTransport } = require('../rebuildTransport');
 const { makeLocks } = require('../rebuildLocks');
 const { issuePanelCsrfToken } = require('../../routes/panel/csrf');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
@@ -63,7 +64,7 @@ function fixture(t, mode = 'forward', unlink = false) {
             return rows.map(row => Object.fromEntries(keys.filter(k => Object.hasOwn(row, k)).map(k => [k, row[k]])));
         },
     });
-    let onProfileRead;
+    let onProfileRead, probeTransport;
     const nodeRows = inventory.filter(n => n.type === 'xray');
     const profiles = new Map(composeRebuildProfiles({ nodes: nodeRows, links: unlink ? rows : [], usersByNode })
         .map(p => [`${p.nodeId}:${p.profile}`, p.config]));
@@ -86,6 +87,7 @@ function fixture(t, mode = 'forward', unlink = false) {
         connect: node => {
             assert.ok(owner, 'stock Apply owner must cover profile reads as well as writes');
             connections.push(node._id);
+            if (probeTransport && node._id === probeTransport.nodeId) return createTransport(node, probeTransport.SSH);
             return { close() {}, requireSupportedCore: async () => '26.11.9',
                 read: async profile => { onProfileRead?.(); return structuredClone(profiles.get(`${node._id}:${profile}`)); },
                 async checkActivation(options) { onActivation?.(options); },
@@ -120,10 +122,43 @@ function fixture(t, mode = 'forward', unlink = false) {
         });
     }
     return { inventory, hyCard, rows, states, reads, operations, connections, request, onRead(fn) { onProfileRead = fn; },
+        useProbeTransport(nodeId, SSH) { probeTransport = { nodeId, SSH }; },
         env, profiles, users, userReads, extraPortal, onActivation(fn) { onActivation = fn; }, get owner() { return owner; },
         preview: (linkId = anchor, lang, remove) => request('/rebuild/preview', { linkId, remove, xrayVersion: '99.9.9' }, lang),
         apply: (expectedPreview, lang) => request('/topology/deploy', { linkId: anchor, expectedPreview }, lang) };
 }
+test('mounted follow-up Preview identifies a still-connected peer it cannot reach by SSH, without business writes', async t => {
+    const f = fixture(t, 'forward', true);
+    f.env.C3_REBUILD_REMOVE_UNREACHABLE = '1';
+    const before = structuredClone(f.profiles);
+    const beforeRows = structuredClone(f.rows);
+    const url = '/rebuild/preview';
+    const selected = { nodeId: target };
+    const healthy = await f.request(url, selected);
+    assert.equal(healthy.status, 200);
+    assert.deepEqual(healthy.body.nodes.map(n => n.nodeId), [source, target]);
+    f.useProbeTransport(source, class {
+        async connect() { throw Object.assign(new Error('/private/transport'), { level: 'client-timeout' }); }
+        exec() { assert.fail('no SSH command before a connection'); }
+    });
+    assert.deepEqual(await f.request(url, selected, 'ru'), {
+        status: 409, body: { error: { code: 'REBUILD_COMPONENT_SSH_UNAVAILABLE', nodeId: source } },
+    });
+    assert.deepEqual(await f.preview(), { status: 409, body: { error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN' } } });
+    assert.deepEqual(await f.request('/topology/deploy', { ...selected, expectedPreview: healthy.body.previewId }),
+        { status: 409, body: { error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN' } } });
+    f.useProbeTransport(source, class {
+        async connect() {}
+        disconnect() {}
+        async exec() { return { code: 0, stdout: 'not an Xray version' }; }
+    });
+    assert.deepEqual(await f.request(url, selected), { status: 409, body: { error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN' } } });
+    assert.deepEqual(f.profiles, before);
+    assert.deepEqual(f.rows, beforeRows);
+    assert.deepEqual(f.operations, []);
+    assert.equal(f.owner, undefined);
+});
+
 test('mounted node Preview/Apply scopes the stock writer after an isolated link is unlinked', async t => {
     const f = fixture(t, 'forward', true);
     const preview = '/rebuild/preview', deploy = '/topology/deploy';

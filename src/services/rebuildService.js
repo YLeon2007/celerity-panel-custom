@@ -2,7 +2,7 @@
 const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled}=require('./rebuildMode');
 const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview}=require('./rebuildCoordinator');
-const {checkNeighborRefusal}=require('./rebuildNeighborRefusal');
+const {checkNeighborRefusal,componentSshUnavailable,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {withNodes,makeLocks,nodeLockVerifier,persistUnreachableIntent}=require('./rebuildLocks');
 const {composeRebuildProfiles,composeRebuildProfilesWithAccountExits}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {resolveAccountExit}=require('../modules/relay-l2tp/domain/rebuildAccountExit');
@@ -324,6 +324,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const preflight=async(id,fn)=>{
             try{return await fn();}
             catch(error){
+                if(nodeSelected&&req.preview===true&&id!==req.nodeId&&error?.code===componentSshUnavailable){
+                    throw componentPreviewSshRefusal(id);
+                }
                 if(retire&&id!==req.nodeId&&(networkErrors.has(error?.code)||error?.code==='REBUILD_L2TP_SSH_CONNECT_FAILED')){
                     throw Object.assign(fail('REBUILD_NEIGHBOR_UNAVAILABLE'),{nodeId:id,
                         detail:error.code==='REBUILD_L2TP_SSH_CONNECT_FAILED'?'REBUILD_L2TP_SSH_CONNECT_FAILED':'REBUILD_TRANSPORT_UNREACHABLE'});
@@ -467,8 +470,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const coreIdentities=new Map(), endpointVersions=new Map();
                 for(const id of ids){
                     const transport=transports.get(id);
-                    if(!realityIds.has(id)){await preflight(id,()=>transport.requireSupportedCore());continue;}
-                    const identity=await preflight(id,()=>transport.requireSupportedCoreIdentity?.());
+                    const args=nodeSelected&&req.preview===true&&id!==req.nodeId?[{reportSshFailure:true}]:[];
+                    if(!realityIds.has(id)){await preflight(id,()=>transport.requireSupportedCore(...args));continue;}
+                    const identity=await preflight(id,()=>transport.requireSupportedCoreIdentity?.(...args));
                     if(typeof identity?.buildDigest!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(identity.buildDigest))throw fail('REBUILD_XRAY_VERSION_UNKNOWN');
                     coreIdentities.set(id,[identity.version,identity.buildDigest]);
                     endpointVersions.set(id,identity.version);

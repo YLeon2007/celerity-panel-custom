@@ -1745,6 +1745,7 @@
       "followupLinkDeleted": "链路已从面板移除。",
       "followupApplied": "已应用 {reachable} 的配置。",
       "followupUnconfirmed": "未能确认 {reachable} 的配置已应用。请先检查当前配置，再尝试应用。请勿重复移除链路。",
+      "followupPeerUnavailable": "面板无法通过 SSH 连接到服务器“{offline}”。该服务器仍参与此组件的其他链路，无法应用配置。未更改任何服务器设置。",
       "followupSessionChanged": "面板会话已变更或过期。请重新登录并检查 {reachable} 的配置。请勿重复移除链路。",
       "panelOnlyDeleted": "已仅从面板移除链路，两个节点均未更改。",
       "applyUnknown": "未能确认配置应用结果。请先核对节点和面板状态，不要重复执行移除。",

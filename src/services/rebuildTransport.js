@@ -10,6 +10,7 @@ const {CONNECT_TIMEOUT_MS,MAX_MAIN_PROOF_BYTES}=require('./rebuildSshLimits');
 const {heldOptions}=require('./sshHeldExec');
 const {noteDirectCheckRefusal}=require('./rebuildRelayMainReattestDiagnostics');
 const {SS_COMMAND,MAX_SS_BYTES}=require('./rebuildAccountPortPreview');
+const {componentSshUnavailable}=require('./rebuildNeighborRefusal');
 const fail=code=>Object.assign(new Error(code),{code});
 const profileBytes=config=>JSON.stringify(config);
 const profileSha256=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -251,12 +252,16 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             return reply;
         }finally{active=false;accountMapBusy=false;}
     }
-    async function requireSupportedCoreIdentity(){
+    async function requireSupportedCoreIdentity({reportSshFailure=false}={}){
         // Probe the exact binary used by the checked units, not a cached DB
         // value or the agent's PATH. Do not include remote output in errors.
         let output;
         try {output=await check('/usr/local/bin/xray version');} catch(error) {
             if(isIdentityChanged(error)||isGrantAuthorityError(error))throw error;
+            // Fresh ordinary transport has not completed ssh.connect(); no
+            // version command has run. This is a Preview diagnostic, never
+            // reachability proof for Remove or permission to skip the peer.
+            if(reportSshFailure&&!authority&&!connected&&!closed&&!runtimeUnsafe)throw fail(componentSshUnavailable);
             throw fail('REBUILD_XRAY_VERSION_UNKNOWN');
         }
         const match=typeof output==='string' && /^Xray (\d{1,4}\.\d{1,4}\.\d{1,4})(?=\s|$)/.exec(output);
@@ -267,7 +272,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         // making the remote banner part of a public report or error.
         return {version,buildDigest:createHash('sha256').update(output).digest('hex')};
     }
-    async function requireSupportedCore(){return (await requireSupportedCoreIdentity()).version;}
+    async function requireSupportedCore(options){return (await requireSupportedCoreIdentity(options)).version;}
     async function stagePair(pair,account=false){
         for(const {profile,config} of pair){
             const path=paths[profile],file=temp(profile),dir=path.slice(0,path.lastIndexOf('/')),unit=services[profile];

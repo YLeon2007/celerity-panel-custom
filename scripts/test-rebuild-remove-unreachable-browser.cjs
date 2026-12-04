@@ -348,7 +348,25 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             await finish();
             assert.deepEqual(requests, [postPreview, confirm(), nodePreview]);
         });
+        for (const [map, lang, refusal] of [
+            [true, 'ru', `Панель не смогла подключиться по SSH к серверу «${marker}». Он участвует в других связях компонента, поэтому применить конфигурацию нельзя. Настройки серверов не менялись.`],
+            [false, 'en', `The panel could not connect to server “${marker}” over SSH. The server is part of other links in this component, so the configuration cannot be applied. No server settings were changed.`],
+            [false, 'zh-CN', `面板无法通过 SSH 连接到服务器“${marker}”。该服务器仍参与此组件的其他链路，无法应用配置。未更改任何服务器设置。`],
+        ]) {
+            await tcase.test(`follow-up identifies the unreachable component peer (${lang})`, async () => {
+                await startFollowup(map, lang, { nodePreview: { status: 409,
+                    data: { error: { code: 'REBUILD_COMPONENT_SSH_UNAVAILABLE', nodeId: source, message: 'RAW_SSH_DETAIL' } } } });
+                await browser.click(followup);
+                await waitForResult(`${words(lang).followupLinkDeleted} ${refusal}`);
+                assert.equal(await browser.evaluate(`document.querySelector('${apply}').hidden`), true);
+                assert.equal(await browser.evaluate('!!document.querySelector("[data-fixture-injected]")'), false);
+                assert.equal(await browser.evaluate(`${warning}.includes('RAW_SSH_DETAIL')`), false);
+                await finish();
+                assert.deepEqual(requests, [postPreview, confirm(), nodePreview]);
+            });
+        }
         for (const [name, options, before, after] of [
+            ['wrong unavailable peer', { nodePreview: { status: 409, data: { error: { code: 'REBUILD_COMPONENT_SSH_UNAVAILABLE', nodeId: target } } } }],
             ['wrong node', { nodePreview: { status: 200, data: { ...ordinaryReport(ordinaryToken), nodes: ordinaryReport(ordinaryToken).nodes.slice(0, 1) } } }],
             ['malformed report', { nodePreview: { status: 200, data: { allowed: true, previewId: ordinaryToken, nodes: [{ nodeId: target }] } } }],
             ['session changed before Preview', {}, true],

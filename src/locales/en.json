@@ -1587,6 +1587,7 @@
       "followupLinkDeleted": "Link removed from the panel.",
       "followupApplied": "Configuration applied for {reachable}.",
       "followupUnconfirmed": "Apply for {reachable} was not confirmed. Check the current configuration before trying Apply again. Do not repeat the removal.",
+      "followupPeerUnavailable": "The panel could not connect to server “{offline}” over SSH. The server is part of other links in this component, so the configuration cannot be applied. No server settings were changed.",
       "followupSessionChanged": "The panel session changed or expired. Sign in again and check the configuration of {reachable}. Do not repeat the removal.",
       "panelOnlyDeleted": "Link removed from the panel only. Neither node was changed.",
       "applyUnknown": "Apply was not confirmed. Do not repeat the removal; reconcile the node and panel state first.",
