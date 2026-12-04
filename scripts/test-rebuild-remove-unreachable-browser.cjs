@@ -293,9 +293,9 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         for (const [map, lang, mode, kind, expected] of [
             [true, 'ru', 'one-side', 'relay-exit-retained', `L2TP-релей ${relayName}: после применения учётки пойдут по оставшемуся маршруту релея.`],
             [false, 'ru', 'one-side', 'relay-exit-lost', `L2TP-релей ${relayName}: после применения учётки останутся без выхода в интернет, пока не будет добавлена новая связь.`],
-            [false, 'ru', 'panel-only', 'relay-draft-unchanged', `L2TP-релей ${relayName}: связь не применялась. Удаление черновика не изменит действующий маршрут учёток.`],
-            [true, 'zh-CN', 'panel-only', 'relay-draft-unchanged', `L2TP 中继 ${relayName}：此链路从未应用。删除草稿不会改变账号当前使用的路由。`],
-            [false, 'en', 'ordinary', 'relay-exit-retained', `L2TP relay ${relayName}: after the configuration is applied, accounts will use the relay’s remaining route.`],
+            [false, 'ru', 'panel-only', 'relay-draft-unchanged', `L2TP-релей ${relayName}: применение этой связи не записано в панели. Удаление черновика не изменит настройки на узлах.`],
+            [true, 'zh-CN', 'panel-only', 'relay-draft-unchanged', `L2TP 中继 ${relayName}：面板没有此链路的应用记录。删除草稿不会更改节点上的配置。`],
+            [false, 'en', 'one-side', 'relay-exit-retained', `L2TP relay ${relayName}: after the configuration is applied, accounts will use the relay’s remaining route.`],
         ]) {
             await tcase.test(`L2TP warning ${kind} before ${mode} confirmation (${map ? 'map' : 'card'}, ${lang})`, async () => {
                 const warnings = [

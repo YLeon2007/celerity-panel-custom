@@ -1735,7 +1735,7 @@
       "warnings": {
         "relay-exit-retained": "L2TP 中继 {name}：应用配置后，账号将使用此中继剩余的路由。",
         "relay-exit-lost": "L2TP 中继 {name}：应用配置后，账号将无法访问互联网，直到添加新链路。",
-        "relay-draft-unchanged": "L2TP 中继 {name}：此链路从未应用。删除草稿不会改变账号当前使用的路由。"
+        "relay-draft-unchanged": "L2TP 中继 {name}：面板没有此链路的应用记录。删除草稿不会更改节点上的配置。"
       },
       "confirmPanelOnly": "仅从面板移除",
       "skipped": "不会更改的节点",

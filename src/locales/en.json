@@ -1577,7 +1577,7 @@
       "warnings": {
         "relay-exit-retained": "L2TP relay {name}: after the configuration is applied, accounts will use the relay’s remaining route.",
         "relay-exit-lost": "L2TP relay {name}: after the configuration is applied, accounts will lose internet access until a new link is added.",
-        "relay-draft-unchanged": "L2TP relay {name}: this link was never applied. Removing the draft will not change the route currently used by accounts."
+        "relay-draft-unchanged": "L2TP relay {name}: the panel has no record of this link being applied. Removing the draft will not change settings on the nodes."
       },
       "confirmPanelOnly": "Remove from panel only",
       "skipped": "Nodes that will not be changed",

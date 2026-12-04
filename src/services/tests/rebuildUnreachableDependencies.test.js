@@ -148,7 +148,7 @@ test('applied sole exit is lost; a real lower-priority fallback is retained, and
     const unappliedFallback = { ...fallback, rebuildApplied: null, status: 'pending' };
     for (const [links, warnings] of [
         [[applied(selected)], [warning('relay-exit-lost')]],
-        [[applied(selected), unappliedFallback], [warning('relay-exit-lost')]],
+        [[applied(selected), unappliedFallback], [warning('relay-exit-retained')]],
         [[applied(selected), fallback], [warning('relay-exit-retained')]],
         [[applied(selected, 300), fallback], []],
     ]) {
@@ -219,6 +219,13 @@ test('a sparse state for an explicitly applied limb cannot establish steady stat
     ]);
 });
 
+test('a missing selected receipt cannot prove either an applied relay block or a draft', async () => {
+    const historical = applied(selected);
+    delete historical.rebuildApplied;
+    await assert.rejects(assessment([historical], [{ ...relayState, status: 'removing' }]).scan(scoped), unavailable);
+    await assert.rejects(assessment([historical]).scan.inspectLinkRemoval(scoped), unavailable);
+});
+
 test('a fallback without an exact applied receipt cannot promise an exit', async () => {
     const fallback = applied(row(ingress, relay, other), 200);
     delete fallback.rebuildApplied;
@@ -237,7 +244,7 @@ test('nodeDelete retains the original installed and desired-state guard and neve
 
 test('stock absence, explicit null, empty map and password-only directory are not dependencies', async () => {
     const { scan, calls } = harness({ [refs.Link]: [selected, row(other, oid(81), oid(82), { active: false, rebuildApplied: null })],
-        [refs.State]: [{ _id: oid(12), node: relay, rebuildAppliedAccountMap: [] }],
+        [refs.State]: [{ _id: oid(12), node: relay, status: 'not_installed', rebuildAppliedAccountMap: [] }],
         [refs.L2tpUser]: [{ _id: oid(13), relayNode: relay, rebuildExit: null, passwordEncrypted: secret }],
         [directory]: [{ _id: 'directory', accounts: [{ id: String(exit), passwordEncrypted: secret }] }],
         [groups]: [{ _id: oid(15), paths: [{ linkIds: [] }] }],

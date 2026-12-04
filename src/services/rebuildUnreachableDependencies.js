@@ -126,11 +126,13 @@ function paths(edges, selected, applied = false) {
     };
 }
 
-// Undefined is legacy/possibly applied. Only explicit null proves a draft.
-const hasApplied = edge => !edge.unapplied;
+// Absence is legacy/unknown. Only a matching receipt proves application, and
+// only explicit null identifies an unpublished draft.
+const hasApplied = edge => validReceipt(edge.row.rebuildApplied)
+    && edge.listener === (edge.row.rebuildApplied.mode === 'reverse' ? edge.from : edge.to);
 // A persisted selector also conservatively roots the existing dependency
 // checks, but it is not evidence of an applied physical limb.
-const hasAppliedReference = edge => hasApplied(edge) || !!edge.applied;
+const hasAppliedReference = edge => !edge.unapplied || !!edge.applied;
 const settledStatus = new Set(['deployed', 'online', 'offline']);
 const steadyState = status => status === 'installed' || status === 'not_installed';
 
@@ -142,17 +144,23 @@ async function relayRoutes({ relayIds, links, selected, nodes, readCards }) {
         if (!outgoing.has(edge.from)) outgoing.set(edge.from, []);
         outgoing.get(edge.from).push(edge);
     }
-    const scope = new Set(relayIds), baseline = [];
+    const scope = new Set(relayIds), baseline = [], desired = [];
     for (const from of scope) for (const edge of outgoing.get(from) ?? []) {
-        if (!hasApplied(edge)) continue;
         const row = edge.row;
+        const desiredSurvivor = edge.id !== selected.id && edge.active && !edge.deleted;
+        if (!desiredSurvivor && edge.unapplied) continue;
+        requireProof(nodes.has(edge.to) && edge.canonical[0] === edge.from && edge.canonical[1] === edge.to);
+        scope.add(edge.to);
+        // Ordinary Apply builds from all surviving desired rows, including an
+        // alternative not yet applied. It is not evidence for the old path.
+        if (desiredSurvivor) desired.push({ _id: edge.id, source: edge.from, target: edge.to,
+            mode: row.mode, tunnelProtocol: row.tunnelProtocol, priority: row.priority, geoRouting: row.geoRouting });
+        if (edge.unapplied) continue;
         const receipt = row.rebuildApplied;
-        requireProof(nodes.has(edge.to) && edge.canonical[0] === edge.from && edge.canonical[1] === edge.to
-            && row.active === true && !edge.deleted && row.lifecycle == null
+        requireProof(row.active === true && !edge.deleted && row.lifecycle == null
             && (settledStatus.has(row.status) && row.rebuildDesiredEdited === undefined
                 || (settledStatus.has(row.status) || row.status === 'pending') && row.rebuildDesiredEdited === false)
-            && validReceipt(receipt) && edge.listener === (receipt.mode === 'reverse' ? edge.from : edge.to));
-        scope.add(edge.to);
+            && hasApplied(edge));
         // The physical receipt doesn't carry old priority or geo policy;
         // only settled policy fields may supplement it.
         baseline.push({ _id: edge.id, source: edge.from, target: edge.to,
@@ -164,12 +172,12 @@ async function relayRoutes({ relayIds, links, selected, nodes, readCards }) {
     requireProof(relayIds.every(nodeId => (cards.get(nodeId).role ?? cards.get(nodeId).cascadeRole) === 'relay'));
     const inventory = [...cards.values()];
     const before = compileRebuildGraph({ nodes: inventory, links: baseline });
-    const after = compileRebuildGraph({ nodes: inventory, links: baseline.filter(edge => edge._id !== selected.id) });
+    const after = compileRebuildGraph({ nodes: inventory, links: desired });
     // Match the stock order, including closed geo branches and priority ties.
     // Like the compiler's shadow test, use literal selector classes, not
     // speculative overlap inside Xray geodata and domain matching.
     const selectors = { domains: new Set(), geoip: new Set() };
-    for (const edge of before.byLinkId.values()) for (const [key, set] of Object.entries(selectors)) {
+    for (const edge of [...before.byLinkId.values(), ...after.byLinkId.values()]) for (const [key, set] of Object.entries(selectors)) {
         for (const value of edge[key] ?? []) set.add(value);
     }
     requireProof(selectors.domains.size + selectors.geoip.size <= 2048);
@@ -195,7 +203,7 @@ async function relayRoutes({ relayIds, links, selected, nodes, readCards }) {
             retainsExit ||= next.exit;
             changed ||= old.exit !== next.exit || old.path.length !== next.path.length || old.path.some((id, i) => id !== next.path[i]);
         }
-        return [nodeId, { usesSelected, changed: changed && (hadExit || retainsExit), retainsExit, card: cards.get(nodeId) }];
+        return [nodeId, { usesSelected, changed: usesSelected && changed && (hadExit || retainsExit), retainsExit, card: cards.get(nodeId) }];
     }));
 }
 
@@ -284,7 +292,7 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
         const add = (kind, id) => blockers.set(`${kind}:${id}`, { kind, id });
         const links = (await read(collection(Link), 'portalNode bridgeNode source target active rebuildDelete lifecycle '
             + 'geoRouting rebuildExit rebuildAppliedExit rebuildApplied tunnelUuid'
-            + (nodeDelete ? '' : ' status priority rebuildDesiredEdited')))
+            + (nodeDelete ? '' : ' status priority rebuildDesiredEdited mode tunnelProtocol')))
             .map(row => nodeDelete ? link(row) : { ...link(row), row });
         requireProof(new Set(links.map(edge => edge.id)).size === links.length);
         let selected, desiredPaths, appliedPaths;
@@ -366,12 +374,8 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
                         add('relay-state', state);
                     }
                 } else {
-                    // Keep the historical no-claim case for sparse legacy
-                    // rows, but never infer steady status for an applied receipt.
-                    const sparseLegacy = !selected.receipt && selected.row.status === undefined && row.status === undefined
-                        && row.desiredState === undefined && row.routingMode === undefined && !group && !operation;
                     relayStates.push({ state, owner, group, operation, activePathKey: row.activePathKey,
-                        status: sparseLegacy ? 'not_installed' : row.status, routingMode: row.routingMode, routingVersion: row.routingVersion });
+                        status: row.status, routingMode: row.routingMode, routingVersion: row.routingVersion });
                 }
             }
         }
@@ -488,8 +492,11 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
             };
             const warn = (kind, card) => warnings.push({ kind, nodeId: card._id, nodeName: plainName(card.name) || card._id });
             const candidates = relayStates.filter(relay => selected.ends.has(relay.owner) || appliedPaths.upstream.has(relay.owner) || groups.has(relay.group));
+            const unsettled = relay => unfinished.has(relay.operation) || !steadyState(relay.status);
+            if (!selected.unapplied && !hasApplied(selected) && !blockers.size) {
+                requireProof(!candidates.some(relay => unsettled(relay) || relay.operation || withWarnings && relay.status === 'installed'));
+            }
             if (hasApplied(selected)) {
-                const unsettled = relay => unfinished.has(relay.operation) || !steadyState(relay.status);
                 for (const relay of candidates) if (selected.ends.has(relay.owner) && unsettled(relay)) add('relay-state', relay.state);
                 try {
                     requireProof(new Set(candidates.map(relay => relay.owner)).size === candidates.length);
@@ -539,7 +546,7 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
                     // not replace its explanation with an advisory read error.
                     if (!blockers.size) throw error;
                 }
-            } else if (withWarnings && !blockers.size) {
+            } else if (selected.unapplied && withWarnings && !blockers.size) {
                 const sources = candidates.filter(relay => relay.owner === selected.from);
                 requireProof(sources.length <= 1);
                 if (sources[0]?.status === 'installed') {

@@ -257,7 +257,7 @@
     // without changing the stock null-or-confirmed-ID result.
     async function confirmReport(options, onStop = undefined) {
         const labels = window._networkRebuildPreviewI18n;
-        const { report, removing, lookupNode, relayWarning } = options ?? {};
+        const { report, removing, lookupNode } = options ?? {};
         const stop = message => { onStop?.(message); return null; };
         if (!labels || typeof removing !== 'boolean' || typeof lookupNode !== 'function' || !validReportShape(report)) {
             return stop(labels?.unavailable);
@@ -278,7 +278,6 @@
         if (allowed && !isPreviewId(previewId)) {
             return stop(labels.unavailable);
         }
-        if (allowed && removing && relayWarning) text.warning = [text.warning, relayWarning].filter(Boolean).join('\n\n');
         const title = allowed ? (removing ? labels.removeTitle : labels.deployTitle) : labels.refused;
         const applyLabel = removing ? labels.remove : labels.apply;
         const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel }, labels);
@@ -361,7 +360,7 @@
             skipped.some(node => !publicId(node?.nodeId) || !['source', 'target'].includes(node.side)) ||
             new Set(skipped.map(node => node.side)).size !== count || new Set(skipped.map(node => node.nodeId)).size !== count) return null;
         if (mode === 'ordinary') {
-            return plan.allowed === false || dependencies.length || Object.hasOwn(plan, 'token') ? null : { mode, relayWarning };
+            return plan.allowed === false || dependencies.length || Object.hasOwn(plan, 'token') ? null : { mode };
         }
         const consent = panelPlanConsent(plan, copy);
         return { mode, token, relayWarning, ...consent, details: [linkId,
@@ -377,7 +376,7 @@
             details: section(copy.dependencies, remaining, copy), blocked: remaining.length > 0 };
     }
 
-    async function removeOrdinary(linkId, csrf, lookupNode, copy, relayWarning) {
+    async function removeOrdinary(linkId, csrf, lookupNode, copy) {
         try {
             const { status, data: report } = await cascadeJson('/rebuild/preview', { method: 'POST', csrf, body: { linkId, remove: true } });
             if (status !== 200 || !report || Object.hasOwn(report, 'error')) {
@@ -385,7 +384,7 @@
                 await showRefusal(refusal?.message || copy.refused, refusal?.title);
                 return;
             }
-            const expectedPreview = await confirmReport({ report, removing: true, lookupNode, relayWarning });
+            const expectedPreview = await confirmReport({ report, removing: true, lookupNode });
             if (!expectedPreview) return;
             if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged);
             let key = 'confirmUnknown';
@@ -481,7 +480,7 @@
             if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged);
             if (!plan) return await showRefusal(removalWarning(copy, 'refused', refusal), copy.title);
             if (plan.mode === 'ordinary') {
-                return await removeOrdinary(linkId, csrf, lookupNode, copy, plan.relayWarning);
+                return await removeOrdinary(linkId, csrf, lookupNode, copy);
             }
             const oneSide = plan.mode === 'one-side';
             const notice = oneSide ? plan.text(copy.oneSideWarning) : copy.panelOnlyWarning;
