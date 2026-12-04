@@ -134,21 +134,30 @@ function profilePreview(before, after, profile, protectBridge = false) {
 const runRebuild = (d, req) => runGraph(d, req);
 const runRetireGraph = (d, req) => runGraph(d, req, true);
 async function runGraph(d, req, retire = false) {
+    // The public node selector is narrower than the trusted internal node seed.
+    const nodeSelected=!retire&&req.nodeSelection===true;
+    if(nodeSelected&&(!req.nodeId||req.linkId!==undefined||req.remove))throw fail('REBUILD_INVALID_REQUEST');
+    if(nodeSelected&&!req.preview&&req.expectedPreview?.length!==128)throw fail('REBUILD_PREVIEW_REQUIRED');
     return d.global(async(verify = async()=>{})=>{
-        const inventory=await d.links(), anchor=inventory.find(row=>id(row)===req.linkId);
+        const inventory=await d.links(), explicitAnchor=inventory.find(row=>id(row)===req.linkId);
         const confirmedLinks=!req.preview && req.expectedPreview?.length===128;
-        if (!anchor && !req.nodeId) {
+        if (!explicitAnchor && !req.nodeId) {
             if(req.remove&&req.linkId)await d.assertExitsUnused?.([req.linkId]);
             throw fail(confirmedLinks?'REBUILD_LINK_CHANGED':'REBUILD_LINK_NOT_FOUND');
         }
         const retirement=retire?retirementScope(inventory,req.nodeId):null;
-        const lockedNodes=retirement?.nodes ?? componentFor(inventory,anchor?ends(anchor):[req.nodeId]);
+        const seeds=explicitAnchor?ends(explicitAnchor):[req.nodeId];
+        const lockedNodes=retirement?.nodes ?? componentFor(inventory,seeds);
         const nodes=retire&&req.mode==='abandon'?lockedNodes.filter(n=>n!==req.nodeId):lockedNodes;
         return d.withNodes(lockedNodes,async()=>{
             const scope=new Set(nodes), scopedRows=rows=>rows.filter(row=>ends(row).every(n=>scope.has(n)));
             const links=retirement?.links ?? scopedRows(inventory);
+            // Resolve an existing anchor from the selected component under the
+            // original Apply owner, not via the router's Full Sync lock/reentry.
+            const anchor=nodeSelected?links.filter(row=>row.active===true&&!row.rebuildDelete)
+                .sort((a,b)=>id(a).localeCompare(id(b)))[0]:explicitAnchor;
             const removed=retirement?.incident ?? links.filter(row=>row.rebuildDelete===true || req.remove && id(row)===req.linkId);
-            if(removed.length)await d.assertExitsUnused?.(removed.map(id),retire?req.nodeId:undefined);
+            if(!nodeSelected&&removed.length)await d.assertExitsUnused?.(removed.map(id),retire?req.nodeId:undefined);
             // Bind both the working rows and the profiles to the opaque token.
             // Separate digests let Apply identify row drift before composing.
             const linkVersion=fingerprintLinks(links);
@@ -156,7 +165,7 @@ async function runGraph(d, req, retire = false) {
             if(confirmedLinks && !req.expectedPreview.startsWith(linkVersion)) {
                 throw fail('REBUILD_LINK_CHANGED');
             }
-            if(links.some(row=>row.lifecycle)) throw fail('REBUILD_CONFLICTING_LINK_LIFECYCLE');
+            if(links.some(row=>row.lifecycle||nodeSelected&&row.rebuildDelete)) throw fail('REBUILD_CONFLICTING_LINK_LIFECYCLE');
             if(retire)checkRetirementLinks(links);
             const removedSet=new Set(removed);
             const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
@@ -164,8 +173,9 @@ async function runGraph(d, req, retire = false) {
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
             const survivor=retire?createHmac('sha256',previewKey):null;
-            const binding=[linkVersion,req.linkId,!!req.remove,removed.map(id).sort(),desired.map(id).sort()];
+            const binding=[linkVersion,nodeSelected?(anchor?id(anchor):null):req.linkId,!!req.remove,removed.map(id).sort(),desired.map(id).sort()];
             if(retire)binding.push('retire',req.nodeId,req.mode);
+            if(nodeSelected)binding.push('node',req.nodeId,lockedNodes);
             fingerprint.update(JSON.stringify(binding));
             survivor?.update(JSON.stringify(['retire-survivors',binding]));
             // Even if the profiles are byte-identical, both REALITY endpoints
@@ -223,7 +233,7 @@ async function runGraph(d, req, retire = false) {
             const scoped=liveScoped||desiredScoped||!!transit?.blocked;
             // An account transition cannot borrow scoped activation, removal
             // or retirement authority. File equality alone is not preparation.
-            const accountPlan=accountScope&&!scoped&&!protectedChanged&&!retire&&!req.remove&&!removed.length&&!kcpVersions?.length
+            const accountPlan=accountScope&&!scoped&&!protectedChanged&&!retire&&!nodeSelected&&!req.remove&&!removed.length&&!kcpVersions?.length
                 ? planAccountApply(preimages,candidates,accountMaps) : undefined;
             let accountActivation;
             if(accountPlan){
@@ -247,7 +257,7 @@ async function runGraph(d, req, retire = false) {
             // refused, or a handler/rule/BRIDGE may have drifted. Compare the
             // complete observed profile roster to the composed desired image.
             const scopedNoOp=liveScoped&&desiredScoped&&exactProfiles&&!protectedChanged&&!retire&&!req.remove&&!removed.length;
-            const transitPreimages=!accountScope&&scoped&&!scopedNoOp&&typeof transit?.planRestarts==='function' ? preimages : null;
+            const transitPreimages=!nodeSelected&&!accountScope&&scoped&&!scopedNoOp&&typeof transit?.planRestarts==='function' ? preimages : null;
             let mainSteps=[];
             if(transitPreimages&&!protectedChanged){
                 const counts=new Map();
@@ -276,20 +286,20 @@ async function runGraph(d, req, retire = false) {
             if(survivor)result.survivorPreview=linkVersion+survivor.digest('hex');
             const stale=req.expectedPreview!==undefined && req.expectedPreview!==result.previewId;
             if(d.nodeRole&&!scopedNoOp&&(req.preview||!result.allowed||stale))addExitImpacts(report,links,observedMain,candidates,d.nodeRole,d.nodeName,!!req.remove,transit);
-            async function checkKcpSnapshot(){
-                if(!kcpVersions?.length)return;
+            async function checkSnapshot(){
+                if(!nodeSelected&&!kcpVersions?.length)return;
                 const fresh=await d.links();
                 const freshRetirement=retire?retirementScope(fresh,req.nodeId):null;
-                const scopeNow=freshRetirement?.nodes??componentFor(fresh,ends(anchor));
+                const scopeNow=freshRetirement?.nodes??componentFor(fresh,seeds);
                 const rows=freshRetirement?.links??scopedRows(fresh);
                 if(!equal(scopeNow,lockedNodes)||fingerprintLinks(rows)!==linkVersion)throw fail('REBUILD_LINK_CHANGED');
-                await d.checkKcpAdmission();
+                if(kcpVersions?.length)await d.checkKcpAdmission();
             }
             if(req.preview){
-                await checkKcpSnapshot();
+                await checkSnapshot();
                 if(d.checkActivation&&!accountActivation){await verify(); await d.checkActivation(nodes,retirement,{transitBlocked:scoped,
                     ...(accountExitPreviewOnly&&{accountExitPreviewOnly:true})});}
-                await checkKcpSnapshot();
+                await checkSnapshot();
                 if(scopedNoOp)await verify();
                 return result;
             }
@@ -309,9 +319,9 @@ async function runGraph(d, req, retire = false) {
                 // No legacy activation check (it can repair runtime metadata),
                 // staging, key persistence, settlement, or cache invalidation.
                 // The token was rebuilt from fresh reads under the same locks.
-                await checkKcpSnapshot();
+                await checkSnapshot();
                 await verify();
-                await d.clearRevertedDraft?.(anchor);
+                if(explicitAnchor)await d.clearRevertedDraft?.(explicitAnchor);
                 return result;
             }
             if(serial){
@@ -321,15 +331,17 @@ async function runGraph(d, req, retire = false) {
                 // lock callback. The route classifies it only after handback.
                 return outcome.status==='applied'?result:{...result,allowed:false,status:outcome.status,failure:outcome.failure};
             }
-            await checkKcpSnapshot();
+            await checkSnapshot();
             await d.checkActivation?.(nodes,retirement);
             // Re-read after potentially slow host checks, before stage writes.
-            await checkKcpSnapshot();
+            await checkSnapshot();
             if(d.stagePair) for(const [nodeId,pair] of pairs) { await verify(); await d.stagePair(nodeId,pair); }
+            if(nodeSelected)await checkSnapshot();
             await d.prepareActivation?.(nodes);
+            if(nodeSelected)await checkSnapshot();
             await verify();
             await d.persistKeys?.(verify);
-            if(req.remove && !anchor?.rebuildDelete) await d.markDelete?.(req.linkId);
+            if(req.remove && !explicitAnchor?.rebuildDelete) await d.markDelete?.(req.linkId);
             // A connection loss is reported as failure even if only a restart
             // was missed. Never skip an unchanged profile pair on a retry.
             for(const [nodeId,pair] of pairs) { await verify(); await d.putPair(nodeId,pair); }

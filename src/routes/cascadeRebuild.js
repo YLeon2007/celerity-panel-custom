@@ -139,7 +139,7 @@ function formatOperationRefusal(req,res,error){
 }
 // Mounted ONLY in rebuild, behind regular requireAuth. API key credentials are
 // scope checked; session writes also need the panel's actual CSRF token.
-function routerForRebuild({service=createRebuildService(),Link=require('../models/cascadeLinkModel'),Node=require('../models/hyNodeModel')}={}){
+function routerForRebuild({env=process.env,service=createRebuildService({env}),Link=require('../models/cascadeLinkModel'),Node=require('../models/hyNodeModel')}={}){
  const router=express.Router(), write=[requireScope('nodes:write'),(req,res,next)=>req.apiKey?next():requirePanelCsrf(req,res,next)], read=requireScope('nodes:read');
  const wrap=fn=>async(req,res)=>{
     const outcome={};
@@ -158,9 +158,18 @@ function routerForRebuild({service=createRebuildService(),Link=require('../model
             .json({error:refusal??{code},...(outcome.linkId?{desiredSaved:true,linkId:outcome.linkId}:{}),...(preview?{preview}:{}),...(fingerprintIssue?{fingerprintIssue}:{})});
     }
  };
- const run=async(req,preview=false,remove=false)=>{const linkId=req.params.id??req.body?.linkId??req.body?.domainLinkId;
+ const run=async(req,preview=false,remove=false,allowNode=false)=>{
+  const body=req.body, expectedPreview=body?.expectedPreview;
+  if(body&&Object.hasOwn(body,'nodeId')){
+    if(!allowNode||!req.is('application/json')||Object.getPrototypeOf(body)!==Object.prototype||!objectId(body.nodeId)||
+        Object.keys(body).some(key=>key!=='nodeId'&&(preview||key!=='expectedPreview')))throw fail('REBUILD_INVALID_REQUEST');
+    if(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1')throw fail('REBUILD_NODE_SELECTION_DISABLED');
+    if(!preview&&expectedPreview===undefined)throw fail('REBUILD_PREVIEW_REQUIRED');
+    if(!preview&&(typeof expectedPreview!=='string'||!/^[a-f0-9]{128}(?![\s\S])/.test(expectedPreview)))throw fail('REBUILD_INVALID_REQUEST');
+    return service.execute({nodeId:body.nodeId.toLowerCase(),nodeSelection:true,preview,expectedPreview});
+  }
+  const linkId=req.params.id??body?.linkId??body?.domainLinkId;
   if(linkId!==undefined&&!objectId(linkId))throw fail('REBUILD_INVALID_REQUEST');
-  const expectedPreview=req.body?.expectedPreview;
   if(!preview && expectedPreview===undefined)throw fail('REBUILD_PREVIEW_REQUIRED');
   // Accept the previous format only so a pre-restart token gets a stale-preview conflict.
   if(expectedPreview!==undefined && (typeof expectedPreview!=='string'||!/^(?:[a-f0-9]{64}|[a-f0-9]{128})$/.test(expectedPreview)))throw fail('REBUILD_INVALID_REQUEST');
@@ -209,9 +218,9 @@ function routerForRebuild({service=createRebuildService(),Link=require('../model
     const result=await service.locks.releaseCutover(req.body.releaseTicket);
     return {...result,message:t('network.rebuildPreview.mainCutover.lock.released',detectLanguage(req))};
  }));
- router.post('/rebuild/preview',...write,wrap(req=>run(req,true,req.body?.remove===true)));
+ router.post('/rebuild/preview',...write,wrap(req=>run(req,true,req.body?.remove===true,true)));
  for(const p of ['/topology/deploy','/links/:id/deploy','/chain/deploy'])router.post(p,...write,wrap(async (req,outcome)=>{
-    const result=await run(req);
+    const result=await run(req,false,false,p==='/topology/deploy');
     // Also outside the owning callback for unscoped Apply.
     if(result.status==='rolled-back'||result.status==='not-dispatched'){
         outcome.noDispatchConfirmed=noDispatchHandedBack(result);

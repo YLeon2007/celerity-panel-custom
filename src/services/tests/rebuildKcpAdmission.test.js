@@ -7,6 +7,8 @@ const { Socket } = require('node:net');
 const { i18nMiddleware } = require('../../middleware/i18n');
 const { routerForRebuild } = require('../../routes/cascadeRebuild');
 const { createRebuildService } = require('../rebuildService');
+const { makeLocks } = require('../rebuildLocks');
+const { issuePanelCsrfToken } = require('../../routes/panel/csrf');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const generator = require('../configGenerator');
 const Link = require('../../models/cascadeLinkModel');
@@ -15,7 +17,7 @@ test.after(() => require.cache[require.resolve('../sshPoolService')]?.exports.cl
 const id = i => String(i).padStart(24, '0');
 const [source, target, anchor, hy, exit, downstream] = [1, 2, 3, 4, 5, 6].map(id);
 const port = 40123;
-function fixture(t, mode = 'forward') {
+function fixture(t, mode = 'forward', unlink = false) {
     t.mock.method(generator, 'buildPanelInlineCertificate', () => null);
     const inventory = [source, target, exit].map((_id, i) => ({ _id, active: true, type: 'xray',
         cascadeRole: i === 0 ? 'portal' : i === 1 ? 'relay' : 'bridge', ip: `192.0.2.${i + 1}`,
@@ -29,9 +31,29 @@ function fixture(t, mode = 'forward') {
         tunnelUuid: `00000000-0000-4000-8000-${_id.slice(-12)}`, ...extra });
     const rows = [edge(anchor, source, target, { tunnelTransport: 'kcp' }),
         edge(downstream, target, exit, { tunnelPort: port + 1 })];
-    const operations = [], reads = [], connections = [], states = [];
+    const operations = [], reads = [], connections = [], states = [], userReads = [];
+    const env = { C3_REBUILD_ENABLED: 'true' };
+    const extraPortal = id(7);
+    if (unlink) {
+        // Replace the transit leg with a separate component that must stay untouched.
+        inventory.push({ ...inventory[0], _id: extraPortal, ip: '192.0.2.7' });
+        rows[1] = edge(downstream, extraPortal, exit, { tunnelPort: port + 1 });
+    }
+    const users = [{ userId: 'fixture', xrayUuid: '12345678-1111-4111-a111-123456789abc' }];
+    const usersByNode = new Map(unlink ? [[target, users]] : []);
+    let owner, onActivation;
+    const locks = makeLocks({
+        async insertOne(row) { assert.equal(owner, undefined); owner = row; },
+        async findOne({ token }) { return owner?.token === token ? owner : null; },
+        async deleteMany({ _id, token }) {
+            assert.equal(owner?._id, _id); assert.equal(owner?.token, token); owner = undefined;
+            return { acknowledged: true, deletedCount: 1 };
+        },
+    });
+    const effect = (...args) => { assert.ok(owner); operations.push(args); };
     const query = (fn, hook = () => {}) => ({
         select(fields) { this.fields = fields; return this; },
+        sort() { return this; },
         read() { return this; }, readConcern() { return this; },
         async lean() {
             hook(this.fields);
@@ -43,48 +65,158 @@ function fixture(t, mode = 'forward') {
     });
     let onProfileRead;
     const nodeRows = inventory.filter(n => n.type === 'xray');
-    const standalone = new Map(composeRebuildProfiles({ nodes: nodeRows, links: [] })
+    const profiles = new Map(composeRebuildProfiles({ nodes: nodeRows, links: unlink ? rows : [], usersByNode })
         .map(p => [`${p.nodeId}:${p.profile}`, p.config]));
     const Node = { find: filter => query(() => inventory.filter(row => (!filter._id || filter._id.$in.includes(row._id))
         && (!filter.type || row.type === filter.type) && (!filter.active || row.active)), fields => reads.push(fields)) };
+    const linkStore = {
+        find: filter => query(() => filter._id ? rows.filter(l => filter._id.$in.includes(l._id))
+            : rows.filter(l => l.active === true || l.rebuildDelete === true)),
+        db: { async transaction(fn) { assert.ok(unlink, 'unexpected transaction'); effect('settle'); await fn({}); } },
+        updateOne: async () => assert.fail('unexpected link write'),
+        deleteMany: async () => assert.fail('unexpected link deletion'),
+    };
     const service = createRebuildService({
-        Node,
-        Link: { find: filter => query(() => filter._id ? rows.filter(l => filter._id.$in.includes(l._id)) : rows),
-            db: { transaction: async () => assert.fail('unexpected transaction') },
-            updateOne: async () => assert.fail('unexpected link write') },
+        Node, Link: linkStore,
         State: { find: filter => query(() => states.filter(row => filter.node.$in.includes(row.node))) },
-        sync: { _getUsersForNode: async () => [] },
-        env: { C3_REBUILD_ENABLED: 'true' }, locks: { run: fn => fn(async () => {}) },
+        sync: { async _getUsersForNode(node) { userReads.push(node._id); return structuredClone(usersByNode.get(node._id) || []); } },
+        env, locks,
+        cache: { async invalidateAllSubscriptions() { effect('invalidate'); } },
         assertNoRelayAccountIntent: async () => {},
         connect: node => {
+            assert.ok(owner, 'stock Apply owner must cover profile reads as well as writes');
             connections.push(node._id);
             return { close() {}, requireSupportedCore: async () => '26.11.9',
-                read: async profile => { onProfileRead?.(); return structuredClone(standalone.get(`${node._id}:${profile}`)); },
-                stagePair: async () => { operations.push('stage'); throw Error('stage must never be reached'); },
-                putPair: async () => { operations.push('put'); throw Error('put must never be reached'); } };
+                read: async profile => { onProfileRead?.(); return structuredClone(profiles.get(`${node._id}:${profile}`)); },
+                async checkActivation(options) { onActivation?.(options); },
+                async stagePair() { effect('stage', node._id); assert.ok(unlink, 'unexpected stage'); },
+                async putPair(pair) {
+                    effect('put', node._id); assert.ok(unlink, 'unexpected put');
+                    for (const p of pair) profiles.set(`${node._id}:${p.profile}`, structuredClone(p.config));
+                } };
         },
     });
     const app = express();
+    const session = { authenticated: true }, csrf = issuePanelCsrfToken({ session });
     app.use(express.json(), i18nMiddleware, (req, res, next) => {
-        req.apiKey = { scopes: ['nodes:write'] }; next();
+        if (!unlink) req.apiKey = { scopes: ['nodes:write'] };
+        else if (req.get('x-csrf-token') !== 'anonymous') req.session = session;
+        next();
     });
-    app.use('/api/cascade', routerForRebuild({ service, Node, Link }));
-    function request(path, input, lang = 'en', method = 'POST') {
+    const router = routerForRebuild({ service, Node, Link: unlink ? linkStore : Link, env });
+    if (unlink) app.use('/api/cascade', require('../../middleware/auth'), router);
+    else app.use('/api/cascade', router);
+    function request(path, input, lang = 'en', method = 'POST', token = csrf) {
         const body = JSON.stringify(input);
         return new Promise(resolve => {
             const req = new IncomingMessage(new Socket());
             Object.assign(req, { url: `/api/cascade${path}`, method, complete: true,
-                headers: { 'accept-language': lang, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)) } });
+                headers: { host: 'panel.fixture', origin: 'http://panel.fixture', 'x-csrf-token': token,
+                    'accept-language': lang, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)) } });
             req.push(body); req.push(null);
             const res = new ServerResponse(req);
-            res.end = bytes => resolve({ status: res.statusCode, body: JSON.parse(bytes) });
+            res.end = bytes => resolve({ status: res.statusCode, body: String(bytes).startsWith('{') ? JSON.parse(bytes) : String(bytes) });
             app(req, res);
         });
     }
     return { inventory, hyCard, rows, states, reads, operations, connections, request, onRead(fn) { onProfileRead = fn; },
+        env, profiles, users, userReads, extraPortal, onActivation(fn) { onActivation = fn; }, get owner() { return owner; },
         preview: (linkId = anchor, lang, remove) => request('/rebuild/preview', { linkId, remove, xrayVersion: '99.9.9' }, lang),
         apply: (expectedPreview, lang) => request('/topology/deploy', { linkId: anchor, expectedPreview }, lang) };
 }
+test('mounted node Preview/Apply scopes the stock writer after an isolated link is unlinked', async t => {
+    const f = fixture(t, 'forward', true);
+    const preview = '/rebuild/preview', deploy = '/topology/deploy';
+    const refused = async (path, input, status, code, ...options) => {
+        const result = await f.request(path, input, ...options);
+        assert.equal(result.status, status, JSON.stringify(result.body));
+        if (code) assert.equal(result.body.error?.code, code);
+        assert.deepEqual(f.operations, []);
+        assert.equal(f.owner, undefined);
+    };
+    async function checked() {
+        const { status, body } = await f.request(preview, { nodeId: target });
+        assert.equal(status, 200, JSON.stringify(body));
+        assert.match(body.previewId, /^[a-f0-9]{128}$/);
+        assert.deepEqual(f.operations, []);
+        assert.equal(f.owner, undefined);
+        return body;
+    }
+    await refused(preview, { nodeId: target }, 409, 'REBUILD_NODE_SELECTION_DISABLED');
+    f.env.C3_REBUILD_REMOVE_UNREACHABLE = '1';
+    await refused(preview, { nodeId: target }, 403, undefined, 'en', 'POST', 'wrong');
+    await refused(preview, { nodeId: target }, 401, undefined, 'en', 'POST', 'anonymous');
+    for (const extra of [{ linkId: anchor }, { domainLinkId: null }, { remove: true }]) {
+        await refused(preview, { nodeId: target, ...extra }, 400, 'REBUILD_INVALID_REQUEST');
+    }
+    await refused(preview, { nodeId: `${target}\n` }, 400, 'REBUILD_INVALID_REQUEST');
+    await refused(deploy, { nodeId: target }, 428, 'REBUILD_PREVIEW_REQUIRED');
+    await refused('/chain/deploy', { nodeId: target }, 400, 'REBUILD_INVALID_REQUEST');
+    await refused(`/links/${anchor}`, { nodeId: target }, 400, 'REBUILD_INVALID_REQUEST', 'en', 'DELETE');
+    assert.deepEqual(f.connections, []);
+
+    const connected = await checked(); // Active mKCP component, selected by its listener.
+    assert.equal(connected.allowed, true);
+    assert.deepEqual(connected.nodes.map(n => n.nodeId), [source, target]);
+    await refused(deploy, { nodeId: source, expectedPreview: connected.previewId }, 409, 'REBUILD_PREVIEW_CHANGED');
+    await refused(deploy, { linkId: anchor, expectedPreview: connected.previewId }, 409, 'REBUILD_PREVIEW_CHANGED');
+    const fromLink = await f.preview();
+    assert.equal(fromLink.status, 200);
+    await refused(deploy, { nodeId: target, expectedPreview: fromLink.body.previewId }, 409, 'REBUILD_PREVIEW_CHANGED');
+    // Row drift must also be caught when it does not change the node roster.
+    f.onRead(() => { f.onRead(undefined); f.rows[0].tunnelPort++; });
+    await refused(deploy, { nodeId: target, expectedPreview: connected.previewId }, 409, 'REBUILD_LINK_CHANGED');
+    f.rows[0].tunnelPort--;
+    f.rows[0].rebuildDelete = true;
+    await refused(preview, { nodeId: target }, 409, 'REBUILD_CONFLICTING_LINK_LIFECYCLE');
+    delete f.rows[0].rebuildDelete;
+
+    // Model the acknowledged panel-only unlink, leaving both host files intact.
+    const [unlinked] = f.rows.splice(0, 1);
+    const untouchedLink = structuredClone(f.rows[0]);
+    await refused(deploy, { nodeId: target, expectedPreview: connected.previewId }, 409, 'REBUILD_LINK_CHANGED');
+    f.connections.length = f.userReads.length = 0;
+    const before = structuredClone(f.profiles);
+    const survivor = await checked();
+    assert.equal(survivor.allowed, true);
+    assert.deepEqual(survivor.nodes.map(n => n.nodeId), [target]);
+    assert.deepEqual(f.profiles, before);
+    const apply = { nodeId: target, expectedPreview: survivor.previewId };
+    delete f.env.C3_REBUILD_REMOVE_UNREACHABLE;
+    await refused(deploy, apply, 409, 'REBUILD_NODE_SELECTION_DISABLED');
+    f.env.C3_REBUILD_REMOVE_UNREACHABLE = '1';
+    const main = f.profiles.get(`${target}:main`);
+    const client = main.inbounds.find(i => i.settings?.clients?.some(c => c.id === f.users[0].xrayUuid));
+    assert.ok(client);
+    client.port++;
+    assert.equal((await checked()).allowed, false);
+    await refused(deploy, apply, 409, 'REBUILD_CLIENT_CHANGE');
+    client.port--;
+
+    f.onActivation(options => {
+        assert.equal(options.readOnly, true);
+        assert.equal(options.reattestRuntime, false);
+        f.rows.push(unlinked);
+    });
+    await refused(deploy, apply, 409, 'REBUILD_LINK_CHANGED');
+    f.onActivation(undefined);
+    f.rows.pop();
+    const result = await f.request(deploy, apply);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(result.body.previewId, survivor.previewId);
+    assert.equal(result.body.status, 'succeeded');
+    assert.deepEqual(f.operations, [['stage', target], ['put', target], ['settle'], ['invalidate']]);
+    assert.ok(f.connections.length > 0 && f.connections.every(nodeId => nodeId === target));
+    assert.deepEqual(f.userReads, f.connections);
+    assert.deepEqual(f.profiles.get(`${target}:main`).inbounds.find(i => i.tag === client.tag), client);
+    assert.notDeepEqual(f.profiles.get(`${target}:main`), before.get(`${target}:main`));
+    for (const nodeId of [source, exit, f.extraPortal]) for (const profile of ['main', 'bridge']) {
+        assert.deepEqual(f.profiles.get(`${nodeId}:${profile}`), before.get(`${nodeId}:${profile}`));
+    }
+    assert.deepEqual(f.rows, [untouchedLink]);
+    assert.equal(f.owner, undefined);
+});
+
 const expectDenied = (reply, code) => {
     assert.equal(reply.status, 409);
     assert.deepEqual(Object.keys(reply.body), ['error']);

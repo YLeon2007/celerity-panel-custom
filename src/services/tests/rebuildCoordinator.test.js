@@ -106,6 +106,11 @@ test('live scoped removal with no desired channels can join a proven serial plan
     steps=[step];
     await assert.rejects(runRebuild(d,{...req,expectedPreview:blocked.previewId}),{code:'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE'});
     transit.serial=true;
+    const nodeReq={nodeId:'r',nodeSelection:true};
+    const byNode=await runRebuild(d,{...nodeReq,preview:true});
+    assert.equal(byNode.allowed,false);
+    assert.ok(byNode.nodes.every(n=>n.mainRestartCount===undefined));
+    await assert.rejects(runRebuild(d,{...nodeReq,expectedPreview:byNode.previewId}),{code:'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE'});
     const preview=await runRebuild(d,{...req,preview:true});
     assert.equal(preview.allowed,true);
     assert.equal(preview.nodes.find(n=>n.nodeId==='r').mainRestartCount,1);

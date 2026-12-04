@@ -160,6 +160,12 @@ for (const mode of ['reverse', 'forward']) test(`real composer and coordinator: 
             stagePair: never, prepareActivation: never, persistKeys: never, putPair: never, finish: never, activateSerial: never,
         };
         const req = { nodeId: hex(1) };
+        const byNode = { ...req, nodeSelection: true };
+        const nodePreview = await runRebuild(deps, { ...byNode, preview: true });
+        assert.equal(nodePreview.allowed, false);
+        await assert.rejects(runRebuild(deps, { ...byNode, expectedPreview: nodePreview.previewId }),
+            { code: 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY' });
+        assert.deepEqual(admissions, []);
         const preview = await runRebuild(deps,{...req,preview:true});
         assert.equal(preview.allowed, true, `${mode} ${kind} must be admitted`);
         assert.deepEqual(activations, []);

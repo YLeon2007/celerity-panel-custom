@@ -291,7 +291,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     }
     async function runGraph(req,alreadyHeld,retire=false,settledRelay){
         gate();const transports=new Map(), bindings=new Map(), roles=new Map();let prepared,states,verifyLock,verifyBinding,settlementSession,retainApply;
-        const serialEligible=env.C3_REBUILD_CHAIN_APPLY==='1'&&(!!serial||stockSerialAvailable)&&!retire&&!req.remove&&(req.preview===true||req.expectedPreview?.length===128);
+        const nodeSelected=!retire&&req.nodeSelection===true;
+        // A node selector is for the ordinary pair writer, not consent to an
+        // anchor-bound account write or a serial MAIN/agent window. Those
+        // submodes still require the existing explicit-link flow.
+        const serialEligible=env.C3_REBUILD_CHAIN_APPLY==='1'&&(!!serial||stockSerialAvailable)&&!retire&&!nodeSelected&&!req.remove&&(req.preview===true||req.expectedPreview?.length===128);
         let stockInputs, accountPorts, accountExits;
         const accountNetworkProofs=new Map();
         const readAccountNetwork=async transport=>{
@@ -301,7 +305,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         };
         // Account transitions use ordinary Apply's owner, not the already-held
         // Full Sync path or a new global stale-unlock policy.
-        const accountAuthority=alreadyHeld===undefined&&!retire&&!req.remove&&!settledRelay&&hasAccountMapReceiver()&&
+        const accountAuthority=alreadyHeld===undefined&&!retire&&!nodeSelected&&!req.remove&&!settledRelay&&hasAccountMapReceiver()&&
             Boolean(State.schema?.path(accountMapField))&&(req.preview===true||req.expectedPreview?.length===128);
         const baseline=new Map(), inventoryNames=new Map();
         let kcpAdmission;
@@ -355,7 +359,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             retainApply=retain;
             return fn(verifyApply);
         },serialEligible&&!req.preview?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>usingTransports(transports,fn)),
-            links:retire?observedLinks:()=>Link.find({$or:[{active:true},{rebuildDelete:true}]},null,fullLinkRead).lean(),
+            links:retire?observedLinks:()=>{
+                const query=Link.find({$or:[{active:true},{rebuildDelete:true}]},null,fullLinkRead);
+                return (nodeSelected?query.read('primary').readConcern('majority'):query).lean();
+            },
             async clearRevertedDraft(link){
                 // The coordinator proved the whole component matches the live profiles.
                 // Only clear the confirmed link's UI marker, not another draft or health.
@@ -731,10 +738,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     // read/compared above and must pass the host's strict
                     // under-flock reattestation; keep checks on every peer.
                     if(settledRelay?.id===id)continue;
-                    // An mKCP refusal must not follow even a runtime metadata
-                    // repair. Make the existing relay preflight read-only until admission passes.
+                    // Do not let a metadata repair precede a node-scope or
+                    // mKCP refusal. In particular, node Preview has no repair authority.
                     try{await preflight(id,()=>transports.get(id).checkActivation?.({
-                        readOnly:!!req.preview||!!kcpAdmission,reattestRuntime:!settledRelay&&!kcpAdmission&&!transitBlocked&&!accountExitPreviewOnly,
+                        readOnly:!!req.preview||nodeSelected||!!kcpAdmission,reattestRuntime:!nodeSelected&&!settledRelay&&!kcpAdmission&&!transitBlocked&&!accountExitPreviewOnly,
                     }));}
                     catch(error){
                         if(req.preview&&(!retire||id!==req.nodeId)&&inventoryNames.has(id)){
