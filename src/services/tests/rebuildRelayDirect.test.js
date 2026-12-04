@@ -74,11 +74,14 @@ test('the exact SSH command shell and Python stdin reject invalid framing locall
     class SSH {
         connect() {}
         disconnect() {}
-        exec(command) {
+        exec(command, { stdin }) {
             // Malformed identity is rejected even under root, before reading
             // machine identity or invoking any host-side commands.
+            const json = unframeDirectStdin(command, stdin);
+            const prefix = stdin.subarray(0, stdin.length - Buffer.byteLength(json));
             const result = spawnSync('/bin/sh', ['-c', command], {
-                input: '{"action":"preflight","machineId":"invalid"}', encoding: 'utf8', timeout: 5000,
+                input: Buffer.concat([prefix, Buffer.from('{"action":"preflight","machineId":"invalid"}')]),
+                encoding: 'utf8', timeout: 5000,
             });
             assert.equal(result.status, 70, result.stderr || result.error?.message);
             assert.equal(result.stdout, '');

@@ -33,7 +33,7 @@ function fixture(reply, override = {}) {
             assert.equal(timeout, 12000);
             assert.deepEqual(JSON.parse(unframeDirectStdin(command, stdin)), { action: 'session-count', machineId, ...request });
             if (reply instanceof Error) throw reply;
-            return typeof reply === 'function' ? reply(command) : reply;
+            return typeof reply === 'function' ? reply(command, stdin) : reply;
         }
     }
     return { remote: createRelayDirect({ node, env: { ...env, ...override }, SSH: attested(SSH, machineId) }), calls };
@@ -85,10 +85,12 @@ test('session count errors never become zero or expose raw transport data', asyn
 });
 
 test('real local shell and Python dispatch accept framing and sanitize refusal', async () => {
-    const { remote } = fixture(command => {
+    const { remote } = fixture((command, stdin) => {
         // Deliberately omit machineId so dispatch refuses before any host reads.
+        const json = unframeDirectStdin(command, stdin);
+        const prefix = stdin.subarray(0, stdin.length - Buffer.byteLength(json));
         const r = spawnSync('/bin/sh', ['-c', command], {
-            input: '{"action":"session-count"}', encoding: 'utf8', timeout: 12000,
+            input: Buffer.concat([prefix, Buffer.from('{"action":"session-count"}')]), encoding: 'utf8', timeout: 12000,
         });
         assert.ifError(r.error);
         assert.equal(r.status, 70);
