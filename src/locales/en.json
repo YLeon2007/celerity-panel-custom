@@ -1574,6 +1574,11 @@
       "title": "Remove unreachable link",
       "oneSideWarning": "Server {offline} is unreachable. The link will be removed from the panel. Its settings on the reachable server {reachable} will remain until the next time that server’s configuration is applied.",
       "panelOnlyWarning": "Remove from the panel only? Neither node will be changed. The link could still be active if both nodes return with their old configuration.",
+      "warnings": {
+        "relay-exit-retained": "L2TP relay {name}: after the configuration is applied, accounts will use the relay’s remaining route.",
+        "relay-exit-lost": "L2TP relay {name}: after the configuration is applied, accounts will lose internet access until a new link is added.",
+        "relay-draft-unchanged": "L2TP relay {name}: this link was never applied. Removing the draft will not change the route currently used by accounts."
+      },
       "confirmPanelOnly": "Remove from panel only",
       "skipped": "Nodes that will not be changed",
       "source": "Source",

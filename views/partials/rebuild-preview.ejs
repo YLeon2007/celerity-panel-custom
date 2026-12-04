@@ -46,6 +46,9 @@ if (locals.canRemoveUnreachable === true) {
     previewLabels.removeUnreachable.nodeDeletedHandback = t('nodes.rebuildNodeDeleteHandbackUnconfirmed');
     previewLabels.removeUnreachable.reasons = removal?.reasons;
     previewLabels.removeUnreachable.dependencyKinds = removal?.dependencyKinds;
+    previewLabels.removeUnreachable.warnings = Object.fromEntries([
+        'relay-exit-retained', 'relay-exit-lost', 'relay-draft-unchanged',
+    ].map(kind => [kind, t('network.removeUnreachable.warnings.' + kind)]));
 }
 previewLabels.lang = typeof lang === 'string' ? lang : 'en';
 previewLabels.cancel = t('common.cancel');
@@ -103,4 +106,4 @@ previewLabels.close = t('common.close');
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
-<script src="/js/rebuild-preview.js?v=b8f2f9e26bc81b6c"></script>
+<script src="/js/rebuild-preview.js?v=06545f7f5f48aae1"></script>

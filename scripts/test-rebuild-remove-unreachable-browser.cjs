@@ -289,6 +289,61 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         assert.equal(pageReads, 1);
         assert.deepEqual(errors, []);
 
+        const relayName = `Relay $& ${marker}`;
+        for (const [map, lang, mode, kind, expected] of [
+            [true, 'ru', 'one-side', 'relay-exit-retained', `L2TP-релей ${relayName}: после применения учётки пойдут по оставшемуся маршруту релея.`],
+            [false, 'ru', 'one-side', 'relay-exit-lost', `L2TP-релей ${relayName}: после применения учётки останутся без выхода в интернет, пока не будет добавлена новая связь.`],
+            [false, 'ru', 'panel-only', 'relay-draft-unchanged', `L2TP-релей ${relayName}: связь не применялась. Удаление черновика не изменит действующий маршрут учёток.`],
+            [true, 'zh-CN', 'panel-only', 'relay-draft-unchanged', `L2TP 中继 ${relayName}：此链路从未应用。删除草稿不会改变账号当前使用的路由。`],
+            [false, 'en', 'ordinary', 'relay-exit-retained', `L2TP relay ${relayName}: after the configuration is applied, accounts will use the relay’s remaining route.`],
+        ]) {
+            await tcase.test(`L2TP warning ${kind} before ${mode} confirmation (${map ? 'map' : 'card'}, ${lang})`, async () => {
+                const warnings = [
+                    { kind, nodeId: target, nodeName: `  Relay\n$& \u202e${marker}  ` },
+                    { kind: 'constructor', nodeId: target, nodeName: 'inherited kind' },
+                    { kind: 'panelOnlyWarning', nodeId: target, nodeName: 'unrelated copy key' },
+                    null,
+                ];
+                reset(mode, { inactive: !map, preview: { status: 200, data: { ...previewBody(mode), warnings } } });
+                await open({ map, lang });
+                if (map) await openMapEdge(); else await openCard();
+                const button = map ? mapLink : cardLink;
+                const beforeConsent = mode === 'ordinary' ? [postPreview, ['POST', normalPreview, { linkId, remove: true }]] : [postPreview];
+                const checkPreview = async () => {
+                    await browser.click(button); await browser.wait(visibleDialog);
+                    const notice = mode === 'one-side' ? oneSideWarning : mode === 'panel-only' ? words(lang).panelOnlyWarning : '';
+                    assert.equal(await browser.evaluate(warning), [notice, expected].filter(Boolean).join('\n\n'));
+                    assert.equal(await browser.evaluate('!!document.querySelector("[data-fixture-injected]")'), false);
+                    assert.equal(await browser.evaluate(followupVisible), false);
+                    assert.equal(await browser.evaluate(`document.querySelector('${apply}:not([hidden])')?.textContent`),
+                        mode === 'ordinary' ? t('network.rebuildPreview.remove', lang) : words(lang).confirmPanelOnly);
+                    if (mode !== 'ordinary') assert.ok((await browser.evaluate(details)).includes(`${words(lang).dependencies}\n${words(lang).none}`));
+                };
+                await checkPreview();
+                assert.deepEqual(requests, beforeConsent);
+                if (map && mode === 'one-side') {
+                    await finish();
+                    assert.deepEqual(requests, beforeConsent, 'Cancel sends no mutation');
+                    await checkPreview();
+                }
+                const beforeReads = reads;
+                await browser.click(apply);
+                await browser.wait(map ? '!document.querySelector(".nmc-pill[data-link]")' : `!document.querySelector(${JSON.stringify(cardLink)})`);
+                assert.ok(reads > beforeReads, 'link disappears after readback');
+                assert.equal(pageReads, 1, 'readback does not reload the page');
+                const result = mode === 'one-side' ? oneSideDeleted : mode === 'panel-only' ? words(lang).panelOnlyDeleted :
+                    t('network.map.rebuild.removed', lang);
+                await waitForResult(result);
+                assert.equal(await browser.evaluate(warning), result, 'result does not retain Preview warnings');
+                await finish();
+                const mutation = mode === 'ordinary' ? ['DELETE', normalDelete, { expectedPreview: ordinaryToken }] :
+                    mode === 'one-side' ? confirm() : confirm({ token, panelOnly: true });
+                assert.deepEqual(requests, [...(map && mode === 'one-side' ? [postPreview] : []), ...beforeConsent, mutation],
+                    'exactly one removal; closing the result does not apply configuration');
+                assert.deepEqual(errors, []);
+            });
+        }
+
         const startFollowup = async (map, lang, options = {}) => {
             reset('one-side', { ...options, applyNodeId: target });
             await open({ map, lang });
@@ -453,10 +508,13 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         }
 
         const hiddenDependencyMessage = 'private-dependency-fixture';
-        const blocked = { ...previewBody('one-side'), changes: [], dependencies: [{ kind: 'route-group', id: target, message: hiddenDependencyMessage }] };
+        const blocked = { ...previewBody('one-side'),
+            warnings: [{ kind: 'relay-exit-lost', nodeId: target, nodeName: relayName }],
+            dependencies: [{ kind: 'route-group', id: target, message: hiddenDependencyMessage }] };
         delete blocked.token;
         reset('one-side', { preview: { status: 200, data: blocked } });
         await open({ map: true }); await openMapEdge(); await browser.click(mapLink); await waitForResult(words('en').refused);
+        assert.equal(await browser.evaluate(warning), `${words('en').refused} ${words('en').reasons.REBUILD_UNREACHABLE_IN_USE}`);
         assert.equal(await browser.evaluate(`document.querySelector('${apply}').hidden`), true);
         assert.ok(await browser.evaluate(`${details}.includes('Route group · ${target}') && !${details}.includes(${JSON.stringify(hiddenDependencyMessage)})`));
         assert.deepEqual(requests, [postPreview]);

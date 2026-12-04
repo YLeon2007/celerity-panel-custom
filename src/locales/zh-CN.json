@@ -1732,6 +1732,11 @@
       "title": "移除不可达链路",
       "oneSideWarning": "服务器 {offline} 不可达。链路将从面板移除。可达服务器 {reachable} 上的链路设置将保留至下次应用该服务器的配置。",
       "panelOnlyWarning": "仅从面板移除？两个节点均不会更改。如果两端带着旧配置恢复，链路可能仍然可用。",
+      "warnings": {
+        "relay-exit-retained": "L2TP 中继 {name}：应用配置后，账号将使用此中继剩余的路由。",
+        "relay-exit-lost": "L2TP 中继 {name}：应用配置后，账号将无法访问互联网，直到添加新链路。",
+        "relay-draft-unchanged": "L2TP 中继 {name}：此链路从未应用。删除草稿不会改变账号当前使用的路由。"
+      },
       "confirmPanelOnly": "仅从面板移除",
       "skipped": "不会更改的节点",
       "source": "源节点",
