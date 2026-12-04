@@ -116,7 +116,7 @@
         return { details: details.join('\n\n'), warning: warnings.join('\n\n'), protectedChanged };
     }
 
-    async function showRebuildPreview({ title, warning, details, allowed, applyLabel }, labels) {
+    async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel }, labels) {
         const dialog = document.getElementById('rebuildPreview');
         // Never replace a pending question with a different Preview.
         if (previewDialogPending || dialog?.open) return false;
@@ -126,7 +126,7 @@
             return window.confirm(text);
         }
         const get = suffix => document.getElementById('rebuildPreview' + suffix);
-        const warningElement = get('Warning'), apply = get('Apply'), cancel = get('Cancel');
+        const warningElement = get('Warning'), apply = get('Apply'), cancel = get('Cancel'), followup = get('Followup');
         get('Title').textContent = title;
         get('Details').textContent = details;
         warningElement.textContent = warning;
@@ -134,6 +134,10 @@
         apply.textContent = applyLabel;
         apply.hidden = !allowed;
         cancel.textContent = allowed ? labels.cancel : labels.close;
+        if (followup) {
+            followup.textContent = followupLabel || '';
+            followup.hidden = !followupLabel;
+        }
         previewDialogPending = true;
         try {
             const approved = new Promise(resolve => {
@@ -145,12 +149,21 @@
                     accepted = true;
                     dialog.close();
                 };
+                if (followupLabel && followup) followup.onclick = () => {
+                    if (!dialog.open) return;
+                    accepted = true;
+                    dialog.close();
+                };
                 dialog.showModal();
                 get('Body').scrollTop = 0;
             });
             return await approved;
         } finally {
             dialog.onclose = apply.onclick = cancel.onclick = null;
+            if (followup) {
+                followup.onclick = null;
+                followup.hidden = true;
+            }
             previewDialogPending = false;
         }
     }
@@ -240,8 +253,8 @@
             details: '', allowed: false, applyLabel: labels.apply }, labels);
     }
 
-    // Only the legacy map supplies onStop, to retain its localized toast (and
-    // saved-draft prefix). Both maps use the same null-or-confirmed-ID result.
+    // onStop lets callers distinguish a dismissal from a refused report
+    // without changing the stock null-or-confirmed-ID result.
     async function confirmReport(options, onStop = undefined) {
         const labels = window._networkRebuildPreviewI18n;
         const { report, removing, lookupNode } = options ?? {};
@@ -262,7 +275,7 @@
         if (report.noChanges === true && !removing) text.details = [labels.scopedNoChanges, text.details].filter(Boolean).join('\n\n');
         const allowed = report.allowed && report.accountExitPreviewOnly !== true && !text.protectedChanged && report.transitBlocked !== true &&
             !report.nodes.some(node => node.routingServiceRequired === true);
-        if (allowed && (typeof previewId !== 'string' || ![64, 128].includes(previewId.length) || /[^a-f0-9]/.test(previewId))) {
+        if (allowed && !isPreviewId(previewId)) {
             return stop(labels.unavailable);
         }
         const title = allowed ? (removing ? labels.removeTitle : labels.deployTitle) : labels.refused;
@@ -302,6 +315,8 @@
     }
     const cascadeJson = (path, options) => panelJson(cascade + path, options);
     const isPreviewId = id => typeof id === 'string' && /^(?:[a-f0-9]{64}|[a-f0-9]{128})(?![\s\S])/.test(id);
+    const csrfRejected = (status, data) => status === 403 &&
+        ['CSRF_TOKEN_INVALID', 'CSRF_ORIGIN_INVALID', 'CSRF_AUTH_REQUIRED'].includes(data?.code);
 
     // Only the ordinary coordinator's pre-write stale check attaches a fresh
     // allowed report. The same bare code can occur after dispatch.
@@ -322,9 +337,10 @@
             if (skipped.length !== 1 || !publicId(skipped[0]) || !publicId(applyNodeId) ||
                 skipped[0].toLowerCase() === applyNodeId.toLowerCase() || !Array.isArray(skippedEndpoints) ||
                 skippedEndpoints.length !== 1 || skippedEndpoints[0]?.nodeId !== skipped[0]) return null;
-            const names = { offline: oneLine(skippedEndpoints[0].name) || skipped[0], reachable: oneLine(applyNodeName) || applyNodeId };
+            const reachableLabel = oneLine(applyNodeName);
+            const names = { offline: oneLine(skippedEndpoints[0].name) || skipped[0], reachable: reachableLabel || applyNodeId };
             const text = template => template.replace(/\{(offline|reachable)\}/g, (_, key) => names[key]);
-            return { mode, token, applyNodeId, text, ...panelPlanConsent(plan, copy) };
+            return { mode, token, applyNodeId, reachableLabel, text, ...panelPlanConsent(plan, copy) };
         }
         const count = mode === 'ordinary' ? 0 : 2;
         if (skipped.length !== count ||
@@ -371,10 +387,61 @@
         }
     }
 
-    async function showRemovalResult(linkId, key, copy, code, warning = removalWarning(copy, key, code)) {
-        if (!['ordinaryStale', 'confirmRefused'].includes(key)) removalResults.set(linkId, key);
+    async function showRemovalResult(linkId, key, copy, code) {
+        const warning = removalWarning(copy, key, code);
+        if (!['ordinaryStale', 'confirmRefused'].includes(key)) removalResults.set(linkId, warning);
         // Readback cannot certify the mutation or hide the result if it fails.
         await Promise.all([refreshRemovedLink(linkId), showRefusal(warning, copy.title)]);
+    }
+
+    async function applyReachableNode({ applyNodeId: nodeId, reachableLabel }, csrf, lookupNode, labels) {
+        const changed = 'followupSessionChanged', unconfirmed = 'followupUnconfirmed';
+        const sessionChanged = () => window._networkCsrfToken !== csrf;
+        const hasTarget = report => validReportShape(report) && report.nodes.some(node => node.nodeId === nodeId);
+        try {
+            if (sessionChanged()) return changed;
+            const { status, data: report } = await cascadeJson('/rebuild/preview', { method: 'POST', csrf, body: { nodeId } });
+            if (sessionChanged() || csrfRejected(status, report)) return changed;
+            if (status !== 200 || !hasTarget(report) || Object.hasOwn(report, 'error')) return unconfirmed;
+
+            const expectedPreview = report.previewId;
+            let stop;
+            const approved = await confirmReport({ report, removing: false, lookupNode: id => {
+                const node = lookupNode(id);
+                return id === nodeId && reachableLabel ? { ...node, label: reachableLabel } : node;
+            } }, message => { stop = message; });
+            if (sessionChanged()) return changed;
+            if (approved === null && stop === labels.cancelled) return null;
+            if (!isPreviewId(expectedPreview) || approved !== expectedPreview) return unconfirmed;
+
+            const result = await cascadeJson('/topology/deploy', { method: 'POST', csrf, timeout: 120000,
+                body: { nodeId, expectedPreview } });
+            const { data } = result;
+            if (csrfRejected(result.status, data)) return changed;
+            if (result.status === 200 && data?.executionMode === 'rebuild' && data.status === 'succeeded' &&
+                data.allowed === true && data.previewId === expectedPreview && hasTarget(data) && !Object.hasOwn(data, 'error')) {
+                return 'followupApplied';
+            }
+        } catch (_) { /* An unusable reply cannot authorize another POST. */ }
+        return sessionChanged() ? changed : unconfirmed;
+    }
+
+    async function showOneSideResult(linkId, plan, csrf, lookupNode, labels, copy) {
+        const deleted = plan.text(copy.oneSideDeleted);
+        removalResults.set(linkId, deleted);
+        const readback = refreshRemovedLink(linkId);
+        try {
+            const followup = await showRebuildPreview({ title: copy.title, warning: deleted,
+                details: plan.text(copy.followupQuestion), allowed: false, followupLabel: plan.text(copy.followupButton) }, labels);
+            if (followup !== true) return;
+            const result = await applyReachableNode(plan, csrf, lookupNode, labels);
+            if (result === null) return;
+            const message = `${copy.followupLinkDeleted} ${plan.text(copy[result])}`;
+            removalResults.set(linkId, message);
+            await Promise.all([result === 'followupApplied' && refreshRemovedLink(linkId), showRefusal(message, copy.title)]);
+        } finally {
+            await readback;
+        }
     }
 
     // The plan is server-owned: never infer reachability from telemetry, and
@@ -385,8 +452,8 @@
         removingUnreachable = true;
         try {
             const csrf = window._networkCsrfToken;
+            if (removalResults.has(linkId)) return await showRefusal(removalResults.get(linkId), copy.title);
             if (!panelToken(csrf)) return await showRefusal(copy.sessionChanged);
-            if (removalResults.has(linkId)) return await showRefusal(copy[removalResults.get(linkId)], copy.title);
             if (ordinaryOnly) return await removeOrdinary(linkId, csrf, lookupNode, copy);
             const path = `/rebuild/links/${linkId}/remove-unreachable`;
             let plan, refusal;
@@ -421,8 +488,8 @@
                 else if (status === 409 && ['REBUILD_PREVIEW_CHANGED', 'REBUILD_UNREACHABLE_TOKEN_INVALID',
                     'REBUILD_UNREACHABLE_IN_USE', 'REBUILD_UNREACHABLE_DISABLED', 'REBUILD_DISABLED', 'REBUILD_BUSY'].includes(code)) key = 'confirmRefused';
             } catch (_) { /* A lost or unusable Confirm reply is also uncertain. */ }
-            await showRemovalResult(linkId, key, copy, key === 'confirmRefused' ? code : undefined,
-                oneSide && key === 'panelOnlyDeleted' ? plan.text(copy.oneSideDeleted) : undefined);
+            if (oneSide && key === 'panelOnlyDeleted') await showOneSideResult(linkId, plan, csrf, lookupNode, labels, copy);
+            else await showRemovalResult(linkId, key, copy, key === 'confirmRefused' ? code : undefined);
         } finally {
             removingUnreachable = false;
         }
@@ -528,7 +595,7 @@
                     } else if (status === 409 && ['REBUILD_NODE_DELETE_UNAVAILABLE', 'REBUILD_NODE_HAS_LINKS',
                         'REBUILD_NODE_RETIRE_REQUIRED', 'REBUILD_LOCK_LOST', 'REBUILD_L2TP_NODE_WRITE_BLOCKED',
                         'REBUILD_L2TP_ACCOUNTS_BLOCKED', 'REBUILD_ACCOUNT_EXIT_ASSIGNED', 'REBUILD_BUSY'].includes(data?.code)) key = 'nodeRefused';
-                    else if (status === 403 && ['CSRF_TOKEN_INVALID', 'CSRF_ORIGIN_INVALID', 'CSRF_AUTH_REQUIRED'].includes(data?.code)) key = 'sessionChanged';
+                    else if (csrfRejected(status, data)) key = 'sessionChanged';
                 } catch (_) { /* No acknowledgement is not a refusal. */ }
 
                 const deleted = key === 'nodeDeleted' || key === 'nodeDeletedHandback';

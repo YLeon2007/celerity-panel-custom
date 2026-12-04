@@ -22,6 +22,7 @@ const reachableName = 'Portal $& <b data-fixture-injected>Y</b>';
 const base = `/api/cascade/rebuild/links/${linkId}/remove-unreachable`;
 const nodePage = `/panel/nodes/${source}`;
 const normalPreview = '/api/cascade/rebuild/preview', normalDelete = `/api/cascade/links/${linkId}`;
+const nodeDeploy = '/api/cascade/topology/deploy';
 const incident = id => `/panel/nodes/${id}/incident-links`;
 const sourceNode = { _id: source, name: 'Portal', type: 'xray', cascadeRole: 'portal', active: true, groups: [] };
 const targetNode = { ...sourceNode, _id: target, name: 'Relay', cascadeRole: 'relay' };
@@ -31,6 +32,7 @@ const graph = {
 };
 const modal = 'document.getElementById("rebuildPreview")';
 const apply = '#rebuildPreviewApply', close = '#rebuildPreviewCancel';
+const followup = '#rebuildPreviewFollowup';
 const visibleDialog = `${modal}.open`;
 const warning = 'document.getElementById("rebuildPreviewWarning").textContent';
 const details = 'document.getElementById("rebuildPreviewDetails").textContent';
@@ -51,18 +53,19 @@ const ordinaryReport = previewId => ({ allowed: true, previewId,
     nodes: [source, target].map(nodeId => ({ nodeId, profiles: [{ profile: 'main', change: 'replace',
         protectedChanged: false, sections: ['routing'] }] })) });
 
-test('rendered node cards and shipped map share one unreachable-link workflow', { timeout: 100000 }, async () => {
+test('rendered node cards and shipped map share one unreachable-link workflow', { timeout: 150000 }, async tcase => {
     assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
     assert.ok(process.env.TMPDIR);
     const scratch = mkdtempSync(path.join(process.env.TMPDIR, 'unreachable-browser-'));
     const browser = new Firefox();
     const requests = [], errors = [];
-    let scenario, present, reads, pageReads, holdRead, waiting, reply, nodePresent, releaseConfirm;
+    const readbacks = [];
+    let scenario, present, reads, pageReads, holdRead, waiting, reply, nodePresent, releaseConfirm, applied;
     const nodeReads = [];
     const reset = (mode, response) => {
         scenario = mode; present = true; reads = 0; pageReads = 0; holdRead = false; waiting = releaseConfirm = null; reply = response;
-        nodePresent = true;
-        requests.length = errors.length = nodeReads.length = 0;
+        nodePresent = true; applied = false;
+        requests.length = errors.length = nodeReads.length = readbacks.length = 0;
     };
     const server = createServer(async (req, res) => {
         const send = (data, status = 200, type = 'application/json') => {
@@ -89,12 +92,14 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             }
             if (route === '/api/cascade/topology' && req.method === 'GET') {
                 reads++;
+                if (applied) readbacks.push(route);
                 return send({ ...graph, edges: present && !reply?.inactive ? graph.edges : [] });
             }
             if ([incident(source), incident(target)].includes(route) && req.method === 'GET') {
                 reads++;
+                if (applied) readbacks.push(route);
                 if (holdRead) await new Promise(resolve => { waiting = resolve; });
-                const links = present ? [{ id: linkId, source, target, name: 'Stored inactive link', active: false }] : [];
+                const links = present || reply?.staleIncident ? [{ id: linkId, source, target, name: 'Stored inactive link', active: false }] : [];
                 if (reply?.reference && present) links.push({ id: '4'.repeat(24), source: target, target: '5'.repeat(24),
                     name: 'Stored listener reference', active: true });
                 return send({ nodeId: route.split('/')[3], links, truncated: false });
@@ -150,6 +155,24 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                 return send({ outcome: 'panel-only', deleted: linkId,
                     ...(scenario === 'one-side' && { applyNodeId: reply?.applyNodeId ?? source }) });
             }
+            if (route === normalPreview && Object.hasOwn(body, 'nodeId')) {
+                if (reply?.nodePreview) return send(reply.nodePreview.data, reply.nodePreview.status);
+                const report = ordinaryReport(ordinaryToken);
+                if (!reply?.component) report.nodes = report.nodes.filter(n => n.nodeId === body.nodeId);
+                return send(report);
+            }
+            if (route === nodeDeploy) {
+                assert.equal(req.method, 'POST');
+                assert.equal(present, false);
+                if (reply?.dropDeploy) {
+                    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 100 });
+                    return res.write('{', () => res.destroy());
+                }
+                if (reply?.nodeDeploy) return send(reply.nodeDeploy.data, reply.nodeDeploy.status);
+                applied = true;
+                return send({ executionMode: 'rebuild', status: 'succeeded', allowed: true, previewId: ordinaryToken,
+                    nodes: ordinaryReport(ordinaryToken).nodes.filter(n => n.nodeId === body.nodeId) });
+            }
             if (route === normalPreview) return send({ allowed: true, previewId: ordinaryToken,
                 nodes: [source, target].map(nodeId => ({ nodeId, profiles: ['main', 'bridge'].map(profile => ({
                     profile, change: 'replace', protectedChanged: false, sections: ['routing'],
@@ -196,6 +219,11 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         const postPreview = ['POST', `${base}/preview`, {}];
         const confirm = (body = { token }) => ['POST', `${base}/confirm`, body];
         const waitForResult = text => browser.wait(`${visibleDialog} && ${warning}.includes(${JSON.stringify(text)})`);
+        const followupVisible = `!!document.querySelector('${followup}:not([hidden])')`;
+        const finish = async () => {
+            await browser.click(close);
+            await browser.wait(`!${visibleDialog} && !C3RebuildPreview.isRemovingUnreachable()`);
+        };
         const oneSideWarning = `Сервер ${marker} недоступен. Связь будет удалена из панели. На доступном сервере ${reachableName} её настройки останутся до следующего применения конфигурации ${reachableName}.`;
         const oneSideDeleted = `Связь удалена только из панели. Ни один узел не изменён. На сервере ${reachableName} настройки связи останутся до следующего применения конфигурации ${reachableName}.`;
 
@@ -257,9 +285,107 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         assert.equal(await browser.evaluate(`document.querySelector('${apply}').hidden`), true);
         await browser.wait('!document.querySelector(".nmc-pill[data-link]")');
         await browser.click(close); await browser.wait(`!${visibleDialog} && !C3RebuildPreview.isRemovingUnreachable()`);
-        assert.deepEqual(requests, [postPreview, confirm()], 'no host write follows acknowledged one-sided removal');
+        assert.deepEqual(requests, [postPreview, confirm()], 'closing the optional prompt sends no node request');
         assert.equal(pageReads, 1);
         assert.deepEqual(errors, []);
+
+        const startFollowup = async (map, lang, options = {}) => {
+            reset('one-side', { ...options, applyNodeId: target });
+            await open({ map, lang });
+            if (map) await openMapEdge(); else await openCard();
+            await browser.click(map ? mapLink : cardLink); await browser.wait(visibleDialog);
+            assert.equal(await browser.evaluate(followupVisible), false, 'not offered before removal ACK');
+            await browser.click(apply);
+            await waitForResult(words(lang).oneSideDeleted.replaceAll('{reachable}', () => reachableName));
+            assert.deepEqual(requests, [postPreview, confirm()], 'the ACK itself sends neither node Preview nor Deploy');
+            assert.equal(await browser.evaluate(`document.querySelector('${apply}').hidden`), true);
+            assert.equal(await browser.evaluate(followupVisible), true, 'dedicated follow-up offered after the exact ACK');
+            assert.equal(await browser.evaluate(`document.querySelector('${followup}').textContent`),
+                ({ en: 'Apply ', ru: 'Применить ', 'zh-CN': '应用 ' })[lang] + reachableName);
+            if (lang === 'ru') assert.equal(await browser.evaluate(details), `Применить ${reachableName} сейчас?`);
+            assert.equal(await browser.evaluate('!!document.querySelector("[data-fixture-injected]")'), false);
+        };
+        const nodePreview = ['POST', normalPreview, { nodeId: target }];
+        const deploy = ['POST', nodeDeploy, { nodeId: target, expectedPreview: ordinaryToken }];
+        const stockPreview = async lang => {
+            await browser.click(followup);
+            await browser.wait(`${visibleDialog} && document.querySelector('${apply}').textContent === ${JSON.stringify(t('network.rebuildPreview.apply', lang))}`);
+            assert.equal(await browser.evaluate(followupVisible), false);
+            assert.deepEqual(requests, [postPreview, confirm(), nodePreview], 'only the stock report can authorize Deploy');
+        };
+        for (const [map, lang] of [[true, 'en'], [false, 'ru']]) {
+            await tcase.test(`explicit scoped Apply success and readback (${map ? 'map' : 'card'})`, async () => {
+                await startFollowup(map, lang, { component: map });
+                await stockPreview(lang);
+                await browser.click(apply);
+                await waitForResult(words(lang).followupApplied.replace('{reachable}', () => reachableName));
+                await finish();
+                assert.deepEqual(requests, [postPreview, confirm(), nodePreview, deploy]);
+                assert.ok(readbacks.includes(map ? '/api/cascade/topology' : incident(source)), 'fresh GET after successful Deploy');
+                assert.equal(await browser.evaluate(map ? '!document.querySelector(".nmc-pill[data-link]")' :
+                    `!document.querySelector(${JSON.stringify(cardLink)})`), true);
+                assert.equal(pageReads, 1);
+                assert.deepEqual(errors, []);
+            });
+        }
+        await tcase.test('dismiss optional prompt or stock confirmation without dispatch', async () => {
+            await startFollowup(false, 'zh-CN');
+            await finish();
+            assert.deepEqual(requests, [postPreview, confirm()]);
+            await startFollowup(true, 'en');
+            await stockPreview('en');
+            await finish();
+            assert.deepEqual(requests, [postPreview, confirm(), nodePreview]);
+        });
+        await tcase.test('stock report refuses protected changes even when the report says allowed', async () => {
+            const data = ordinaryReport(ordinaryToken);
+            data.nodes[1].profiles[0].protectedChanged = true;
+            await startFollowup(false, 'en', { nodePreview: { status: 200, data } });
+            await stockPreview('en');
+            assert.equal(await browser.evaluate(`document.querySelector('${apply}').hidden`), true);
+            await browser.click(close);
+            await waitForResult(words('en').followupUnconfirmed.replace('{reachable}', () => reachableName));
+            await finish();
+            assert.deepEqual(requests, [postPreview, confirm(), nodePreview]);
+        });
+        for (const [name, options, before, after] of [
+            ['wrong node', { nodePreview: { status: 200, data: { ...ordinaryReport(ordinaryToken), nodes: ordinaryReport(ordinaryToken).nodes.slice(0, 1) } } }],
+            ['malformed report', { nodePreview: { status: 200, data: { allowed: true, previewId: ordinaryToken, nodes: [{ nodeId: target }] } } }],
+            ['session changed before Preview', {}, true],
+            ['session changed during stock consent', {}, false, true],
+            ['stale Deploy', { staleIncident: true, nodeDeploy: { status: 409,
+                data: { error: { code: 'REBUILD_PREVIEW_CHANGED', message: marker }, preview: ordinaryReport('b'.repeat(128)) } } }],
+            ['server rejected CSRF', { nodeDeploy: { status: 403, data: { code: 'CSRF_TOKEN_INVALID' } } }],
+            ['lost Deploy acknowledgement', { dropDeploy: true }],
+        ]) {
+            await tcase.test(`separate Apply failure: ${name}`, async () => {
+                await startFollowup(false, 'en', options);
+                const rotate = () => browser.evaluate('window._networkCsrfToken = "B".repeat(43)');
+                const dispatched = [postPreview, confirm()];
+                if (!before) dispatched.push(nodePreview);
+                if (before) await rotate();
+                if (after || options.nodeDeploy || options.dropDeploy) {
+                    await stockPreview('en');
+                    if (after) await rotate(); else dispatched.push(deploy);
+                    await browser.click(apply);
+                } else await browser.click(followup);
+                const sessionChanged = before || after || options.nodeDeploy?.status === 403;
+                const advisory = words('en')[sessionChanged ? 'followupSessionChanged' : 'followupUnconfirmed'].replace('{reachable}', () => reachableName);
+                await waitForResult(advisory);
+                assert.match(await browser.evaluate(warning), /^Link removed from the panel\./);
+                assert.equal(await browser.evaluate(followupVisible), false);
+                assert.equal(await browser.evaluate(`${warning}.includes(${JSON.stringify(marker)})`), false);
+                await finish();
+                if (options.staleIncident) {
+                    await browser.click(cardLink);
+                    await waitForResult(advisory);
+                    assert.equal(await browser.evaluate(followupVisible), false, 'a stale row cannot reopen the follow-up');
+                    await finish();
+                }
+                assert.deepEqual(requests, dispatched, 'failed Apply never repeats unlink, Preview or Deploy');
+                assert.deepEqual(errors, []);
+            });
+        }
 
         reset('panel-only');
         await open({ map: true, lang: 'zh-CN' }); await verifyAsset('network/dist/index.js'); await openMapEdge();
@@ -267,6 +393,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         assert.equal(await browser.evaluate(warning), words('zh-CN').panelOnlyWarning);
         assert.equal(await browser.evaluate(`document.querySelector('${apply}').textContent`), words('zh-CN').confirmPanelOnly);
         await browser.click(apply); await waitForResult(words('zh-CN').panelOnlyDeleted);
+        assert.equal(await browser.evaluate(followupVisible), false);
         assert.deepEqual(requests, [postPreview, confirm({ token, panelOnly: true })]);
         await browser.wait('!document.querySelector(".nmc-pill[data-link]")');
         assert.equal(pageReads, 1);
@@ -276,6 +403,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             [{ confirm: { status: 409, data: { error: { code: 'REBUILD_UNREACHABLE_SETTLEMENT_UNKNOWN', message: marker } } } }, 'settlementUnknown', 'card'],
             [{ drop: true }, 'confirmUnknown', 'card'],
             [{ confirm: { status: 200, data: { outcome: 'panel-only', deleted: linkId, applyNodeId: target } } }, 'confirmUnknown', 'map'],
+            [{ confirm: { status: 200, data: { outcome: 'panel-only', deleted: target, applyNodeId: source } } }, 'confirmUnknown', 'card'],
         ]) {
             reset('one-side', reply);
             await open({ map: surface === 'map' });
@@ -285,6 +413,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             const before = reads;
             await browser.evaluate(`(() => { const b = document.querySelector('${apply}'); b.click(); b.click(); return true; })()`);
             await waitForResult(words('en')[key]);
+            assert.equal(await browser.evaluate(followupVisible), false, 'unconfirmed removal never offers Apply');
             assert.equal(await browser.evaluate(`${warning}.includes(${JSON.stringify(marker)})`), false);
             assert.equal(await browser.evaluate(`document.querySelector('${apply}').hidden`), true);
             assert.deepEqual(requests, [postPreview, confirm()]);

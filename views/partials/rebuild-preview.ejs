@@ -36,6 +36,7 @@ if (locals.canRemoveUnreachable === true) {
         'changes', 'dependencies', 'none', 'panelOnlyDeleted', 'applyUnknown', 'settlementUnknown', 'confirmUnknown',
         'refused', 'confirmRefused', 'sessionChanged', 'loading', 'noLinks', 'readFailed', 'cleanupUnconfirmed', 'otherDependency',
         'ordinaryStale', 'inactive', 'referenceOnly', 'truncated', 'nodeUnknown', 'nodeDeleted',
+        'followupQuestion', 'followupButton', 'followupLinkDeleted', 'followupApplied', 'followupUnconfirmed', 'followupSessionChanged',
     ].map(key => [key, t('network.removeUnreachable.' + key)]));
     previewLabels.removeUnreachable.ordinaryDeleted = t('network.map.rebuild.removed');
     previewLabels.removeUnreachable.nodeDeleteTitle = t('nodes.confirmDelete');
@@ -93,9 +94,12 @@ previewLabels.close = t('common.close');
     <div class="rebuild-preview-actions">
         <button type="button" class="btn btn-outline" id="rebuildPreviewCancel" autofocus></button>
         <button type="button" class="btn btn-primary" id="rebuildPreviewApply" hidden></button>
+        <% if (locals.canRemoveUnreachable === true) { %>
+        <button type="button" class="btn btn-primary" id="rebuildPreviewFollowup" hidden></button>
+        <% } %>
     </div>
 </dialog>
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
-<script src="/js/rebuild-preview.js?v=963806aa38367b4f"></script>
+<script src="/js/rebuild-preview.js?v=2246d75e76c67b66"></script>
