@@ -79,6 +79,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
     const reality = option('reality', 'REALITY');
     const security = select('tunnelSecurity', [reality, option('tls', 'TLS'), option('none', label('securityNone'))]);
     const wsHint = h('div.hint', { hidden: true }, label('wsHint'));
+    const kcpRealityHint = h('div.hint', { 'data-kcp-reality-hint': '', hidden: true }, t('kcpRealityUnavailable'));
     const tls = h('input.nm-input', { name: 'tlsServerName', type: 'text', maxlength: 253, required: true,
         autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' });
     const tlsField = field('tlsServerName', tls, h('div.hint', null, label('tlsHint')));
@@ -97,13 +98,13 @@ export function renderCreateForm(container, { store, actions, source, target, ed
     const advanced = h('details.nm-adv', { open: editing },
         h('summary', null, label('more')),
         field('name', name), field('port', port, portHint), field('protocol', protocol),
-        field('transport', transport), field('security', security, wsHint), tlsField, kcpFields);
+        field('transport', transport), field('security', security, [wsHint, kcpRealityHint]), tlsField, kcpFields);
     const fields = h('fieldset.nm-insp-body', { style: { border: '0', margin: '0', minWidth: '0' } },
         field('from', from), field('to', to), editing
             ? h('div.hint', { id: 'nm-edit-endpoints-hint' }, editLabel('endpointsHint')) : availability,
         h('div.nm-field', null, h('div', null, label('how')),
             h('div.nm-seg', { role: 'group', 'aria-label': label('how') }, modeButtons), mode, modeHint),
-        exitField, advanced, status);
+        exitField, advanced);
     const submit = h('button.nm-btn.primary.block', { type: 'submit' });
     const close = h('button.nm-btn.ghost.icon.sm', { type: 'button', 'aria-label': t('map.close') }, icon('x'));
     const cancel = h('button.nm-btn.ghost', { type: 'button' }, label('cancel'));
@@ -111,7 +112,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         style: { display: 'flex', flexDirection: 'column', flex: '1', minHeight: '0' } },
         h('div.nm-insp-head', null, h('div.nm-avatar.edge', null, icon(editing ? 'edit' : 'link-plus')),
             h('div.nm-insp-title', null, h('h3', null, formLabel('title')), h('div.sub', null, formLabel('sub'))), close),
-        fields, h('div.nm-insp-foot', null, submit, cancel));
+        fields, h('div.nm-insp-foot', null, status, submit, cancel));
     container.append(form);
 
     let optionKey;
@@ -206,6 +207,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         wsHint.hidden = transport.value !== 'ws';
         tlsField.hidden = tls.disabled = security.value !== 'tls';
         kcpFields.hidden = kcpFields.disabled = transport.value !== 'kcp';
+        kcpRealityHint.hidden = kcpFields.hidden;
     }
 
     function updateControls() {
@@ -366,6 +368,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
     }, eventOptions);
     form.addEventListener('invalid', event => {
         if (advanced.contains(event.target)) advanced.open = true;
+        if (kcpFields.contains(event.target)) showStatus('badKcp');
     }, { ...eventOptions, capture: true });
     form.addEventListener('submit', onSubmit, eventOptions);
     if (editing) {

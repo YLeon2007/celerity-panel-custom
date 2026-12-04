@@ -1804,6 +1804,7 @@
     "kcpHeaderNone": "No camouflage",
     "kcpHeaderWechat": "WeChat Video",
     "kcpInvalidLink": "Check the mKCP field values. Use None or TLS, not REALITY.",
+    "kcpRealityUnavailable": "REALITY is unavailable with mKCP. Choose None or TLS.",
     "rebuildCoreTooOld": "An Xray core on the selected topology is too old. Update the affected node before applying.",
     "rebuildCoreVersionUnknown": "Could not verify the Xray core version on the selected topology. Check the affected nodes before applying.",
     "editLink": "Edit link",

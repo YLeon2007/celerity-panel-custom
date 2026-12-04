@@ -530,7 +530,7 @@
         return job;
     }
 
-    async function handleDraftMutationResponse(response, expectedKind, expectedLinkId) {
+    async function handleDraftMutationResponse(response, expectedKind, expectedLinkId, onKcpRefusal) {
         const payload = await response.json().catch(() => ({}));
         await stopOnApplyFailure(response, payload);
         const refusal = fingerprintRefusal(response.status, payload);
@@ -540,8 +540,12 @@
                 || 'Изменения сохранены; принятие применения не подтверждено. Обновите топологию.') + ' ' : '')
             + (neighbor || refusal || describeTopologyError(payload, 'HTTP ' + response.status));
         if (response.status === 409) {
+            // The editor formats this exact refusal from page-local copy.
+            // Never surface a free-form response message here.
+            const shown = payload.desiredSaved !== true && payload.error?.code === 'REBUILD_L2TP_KCP_LISTENER_UNSUPPORTED'
+                && onKcpRefusal?.();
             await loadTopology();
-            showToast((i18n.networkError || 'Error') + ': ' + errorMessage, 'error');
+            if (!shown) showToast((i18n.networkError || 'Error') + ': ' + errorMessage, 'error');
             if (refusal && payload.desiredSaved === true) return { fingerprintApplyRefused: true };
             return null;
         }
@@ -588,6 +592,10 @@
         document.getElementById('modalClose').addEventListener('click', closeModal);
         document.getElementById('modalCancel').addEventListener('click', closeModal);
         document.getElementById('addLinkForm').addEventListener('submit', onAddLinkSubmit);
+        document.getElementById('addLinkForm').addEventListener('input', () => setKcpFormStatus(''));
+        document.getElementById('addLinkForm').addEventListener('invalid', event => {
+            if (event.target.closest('#kcpSection')) setKcpFormStatus(i18n.kcpInvalidLink);
+        }, true);
         document.querySelector('#addLinkForm [name="autoDeploy"]')?.addEventListener('change', updateLinkSubmitIntent);
 
         // Mode switcher
@@ -1487,6 +1495,8 @@
         const kcp = transport === 'kcp';
         const section = document.getElementById('kcpSection');
         if (section) section.hidden = section.disabled = !kcp;
+        const hint = form.querySelector('[data-kcp-reality-hint]');
+        if (hint) hint.hidden = !kcp;
         const security = form.tunnelSecurity;
         const reality = [...(security.options || [])].find(option => option.value === 'reality');
         const blocked = kcp || (!rebuild && transport === 'ws');
@@ -1496,9 +1506,19 @@
         if (realitySection) realitySection.style.display = security.value === 'reality' ? '' : 'none';
     }
 
+    function setKcpFormStatus(message, scroll = false) {
+        const alert = document.getElementById('kcpFormStatus');
+        if (!alert) return false;
+        alert.textContent = message || '';
+        alert.hidden = !message;
+        if (message && scroll) alert.scrollIntoView({ block: 'nearest' });
+        return Boolean(message);
+    }
+
     let oldMapEditSecurityOption;
     async function openAddLinkModal({ editing = false } = {}) {
         const generation = ++linkModalGeneration;
+        setKcpFormStatus('');
         resetPortWarning('main');
         const modal       = document.getElementById('addLinkModal');
         const portalSelect = document.getElementById('selectPortal');
@@ -1944,6 +1964,8 @@
         }
 
         data.expectedTopologyRevision = topologyRevision;
+        const generation = linkModalGeneration;
+        setKcpFormStatus('');
         btn.disabled = true;
         btn.innerHTML = '<i class="ti ti-loader-2 spin"></i>';
 
@@ -1958,7 +1980,13 @@
                 headers,
                 body: JSON.stringify(data),
             }, sessionToken);
-            const savedSnapshot = await handleDraftMutationResponse(res, linkId ? 'link.apply' : 'link.create', linkId || undefined);
+            const savedSnapshot = await handleDraftMutationResponse(res, linkId ? 'link.apply' : 'link.create', linkId || undefined, () => {
+                if (!rebuild || data.tunnelTransport !== 'kcp' || generation !== linkModalGeneration
+                    || form.tunnelTransport.value !== 'kcp' || !document.getElementById('addLinkModal')?.classList.contains('active')) return false;
+                const listenerId = data.mode === 'forward' ? data.bridgeNodeId : data.portalNodeId;
+                return setKcpFormStatus(i18n.rebuildKcpL2tpListenerUnsupported?.replace('{nodeName}',
+                    () => _allNodes.get(listenerId)?.label || listenerId), true);
+            });
             if (!savedSnapshot) return;
             pendingCreateRequests[requestScope] = null;
             closeModal();

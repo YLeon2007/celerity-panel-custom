@@ -1948,6 +1948,7 @@
     "kcpHeaderNone": "无伪装",
     "kcpHeaderWechat": "微信视频",
     "kcpInvalidLink": "请检查 mKCP 参数。请选择无安全层或 TLS，不要使用 REALITY。",
+    "kcpRealityUnavailable": "mKCP 不支持 REALITY。请选择无安全层或 TLS。",
     "rebuildCoreTooOld": "所选拓扑中有节点的 Xray 核心版本过旧。请升级相关节点后再应用。",
     "rebuildCoreVersionUnknown": "无法验证所选拓扑中的 Xray 核心版本。请检查相关节点后再应用。",
     "editLink": "编辑链路",

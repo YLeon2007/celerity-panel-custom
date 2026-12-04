@@ -1804,6 +1804,7 @@
     "kcpHeaderNone": "Без маскировки",
     "kcpHeaderWechat": "Видео WeChat",
     "kcpInvalidLink": "Проверьте параметры mKCP. Используйте TLS или отсутствие защиты вместо REALITY.",
+    "kcpRealityUnavailable": "REALITY недоступен для mKCP. Выберите TLS или отсутствие защиты.",
     "rebuildCoreTooOld": "Версия Xray на одной из выбранных нод устарела. Обновите её перед применением.",
     "rebuildCoreVersionUnknown": "Не удалось проверить версию Xray в выбранной топологии. Проверьте ноды перед применением.",
     "editLink": "Редактировать связь",
