@@ -311,7 +311,8 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                 const beforeConsent = mode === 'ordinary' ? [postPreview, ['POST', normalPreview, { linkId, remove: true }]] : [postPreview];
                 const checkPreview = async () => {
                     await browser.click(button); await browser.wait(visibleDialog);
-                    const notice = mode === 'one-side' ? oneSideWarning : mode === 'panel-only' ? words(lang).panelOnlyWarning : '';
+                    const notice = mode === 'one-side' ? words(lang).oneSideWarning
+                        .replaceAll('{offline}', () => marker).replaceAll('{reachable}', () => reachableName) : words(lang).panelOnlyWarning;
                     assert.equal(await browser.evaluate(warning), [notice, expected].filter(Boolean).join('\n\n'));
                     assert.equal(await browser.evaluate('!!document.querySelector("[data-fixture-injected]")'), false);
                     assert.equal(await browser.evaluate(followupVisible), false);
@@ -331,8 +332,8 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                 await browser.wait(map ? '!document.querySelector(".nmc-pill[data-link]")' : `!document.querySelector(${JSON.stringify(cardLink)})`);
                 assert.ok(reads > beforeReads, 'link disappears after readback');
                 assert.equal(pageReads, 1, 'readback does not reload the page');
-                const result = mode === 'one-side' ? oneSideDeleted : mode === 'panel-only' ? words(lang).panelOnlyDeleted :
-                    t('network.map.rebuild.removed', lang);
+                const result = mode === 'one-side' ? words(lang).oneSideDeleted.replaceAll('{reachable}', () => reachableName)
+                    : words(lang).panelOnlyDeleted;
                 await waitForResult(result);
                 assert.equal(await browser.evaluate(warning), result, 'result does not retain Preview warnings');
                 await finish();
