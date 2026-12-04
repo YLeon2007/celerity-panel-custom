@@ -35,8 +35,12 @@ if (locals.canRemoveUnreachable === true) {
         'title', 'oneSideWarning', 'panelOnlyWarning', 'confirmOneSide', 'confirmPanelOnly', 'skipped', 'source', 'target',
         'changes', 'dependencies', 'none', 'deleted', 'panelOnlyDeleted', 'applyUnknown', 'settlementUnknown', 'confirmUnknown',
         'refused', 'confirmRefused', 'sessionChanged', 'loading', 'noLinks', 'readFailed', 'cleanupUnconfirmed', 'otherDependency',
+        'ordinaryStale', 'inactive', 'referenceOnly', 'truncated', 'nodeUnknown', 'nodeDeleted',
     ].map(key => [key, t('network.removeUnreachable.' + key)]));
     previewLabels.removeUnreachable.ordinaryDeleted = t('network.map.rebuild.removed');
+    previewLabels.removeUnreachable.nodeDeleteTitle = t('nodes.confirmDelete');
+    previewLabels.removeUnreachable.nodeBlocked = t('nodes.rebuildNodeDependenciesInUse');
+    previewLabels.removeUnreachable.nodeRefused = t('nodes.rebuildNodeProofUnavailable');
     previewLabels.removeUnreachable.reasons = removal?.reasons;
     previewLabels.removeUnreachable.dependencyKinds = removal?.dependencyKinds;
 }
@@ -93,4 +97,4 @@ previewLabels.close = t('common.close');
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
-<script src="/js/rebuild-preview.js?v=8972f390ba6db1b0"></script>
+<script src="/js/rebuild-preview.js?v=d2393ffa5fc69387"></script>

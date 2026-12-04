@@ -1758,10 +1758,15 @@
         "REBUILD_UNREACHABLE_TOKEN_INVALID": "此预览已失效。",
         "REBUILD_PREVIEW_CHANGED": "预览后，链路或其移除计划已发生变化。",
         "REBUILD_XRAY_VERSION_UNKNOWN": "无法验证可达节点上的 Xray 版本。",
-        "REBUILD_DISABLED": "此移除选项未启用。"
+        "REBUILD_DISABLED": "此移除选项未启用。",
+        "REBUILD_UNREACHABLE_DISABLED": "此移除选项未启用。"
       },
       "dependencyKinds": {
         "link-removal-pending": "待完成的链路移除",
+        "incident-link": "关联链路",
+        "relay-account": "中继账户",
+        "relay-enrollment": "中继注册",
+        "relay-grant": "中继授权",
         "portal-desired-exit": "已配置的入口节点出口",
         "portal-applied-exit": "已应用的入口节点出口",
         "dependent-link": "依赖此链路的其他链路",
@@ -1779,7 +1784,14 @@
       },
       "sessionChanged": "面板会话已更改或过期，请重新登录后再移除链路。",
       "loading": "正在读取链路…",
-      "noLinks": "拓扑图中没有显示此节点的级联链路。",
+      "noLinks": "面板中未找到与此节点关联的已存储链路。",
+      "incidentTitle": "关联链路",
+      "inactive": "在面板中未启用",
+      "referenceOnly": "已存储的引用；无法从此节点执行移除",
+      "truncated": "仅显示前 100 条记录。",
+      "ordinaryStale": "预览已变化，移除在应用前被拒绝。请查看刷新后的列表，必要时重新生成预览。",
+      "nodeUnknown": "无法确认节点是否已删除。请先核对面板状态，不要重复删除。",
+      "nodeDeleted": "已从面板删除节点。",
       "readFailed": "无法读取链路。请重新打开此区域以重试读取。"
     },
     "rebuildPreview": {

@@ -253,6 +253,8 @@ app.use((req, res, next) => {
 });
 
 app.use(cookieParser());
+// Card inventory must not enter panel settings initialization or CSRF/onboarding middleware.
+if (rebuildEnabled) require('./src/routes/panel/rebuildIncidentLinks').mount(app);
 // Session-only; mount before API-key handling in both classic and Rebuild.
 cascadeTopologyClients.mountClientsRoute(app);
 app.use(i18nMiddleware);

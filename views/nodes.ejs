@@ -6,7 +6,7 @@ const panelToken = typeof csrfToken === 'string' ? csrfToken : '';
 const canRebuildLinks = Boolean(typeof c3Rebuild !== 'undefined' && c3Rebuild === true && panelToken);
 const canRemoveUnreachable = canRebuildLinks && locals.c3RemoveUnreachable === true;
 const canManageLinks = modernMap && canRebuildLinks;
-const mapAssetRevision = '4e57e3025a6e143f';
+const mapAssetRevision = '6aaeabff9b070e56';
 const nodeMetaLabels = {
     transportTitle: t('nodes.nodeMetaTransport'),
     securityTitle: t('nodes.nodeMetaSecurity'),
@@ -286,7 +286,7 @@ function nodeMetaFor(node) {
                                 <% if (node.type !== 'virtual' && (ipProtocolCount || {})[node.ip] < 2) { %>
                                 <a href="/panel/nodes/add?cloneFrom=<%= node._id %>" class="btn-icon" title="<%= t('nodes.addPairedProtocol') %>"><i class="ti ti-plug-connected"></i></a>
                                 <% } %>
-                                <%- include('partials/node-delete-button', { node, deleteClass: 'btn-icon btn-icon-danger' }) %>
+                                <%- include('partials/node-delete-button', { node, canReviewDelete: canRemoveUnreachable, deleteClass: 'btn-icon btn-icon-danger' }) %>
                             </div>
                             <% if (canRemoveUnreachable && node.type === 'xray') { %>
                                 <%- include('partials/node-unreachable-links', { node }) %>
@@ -399,7 +399,7 @@ function nodeMetaFor(node) {
                         <% if (node.type !== 'virtual' && (ipProtocolCount || {})[node.ip] < 2) { %>
                         <a href="/panel/nodes/add?cloneFrom=<%= node._id %>" class="btn btn-sm" title="<%= t('nodes.addPairedProtocol') %>" aria-label="<%= t('nodes.addPairedProtocol') %>"><i class="ti ti-plug-connected"></i></a>
                         <% } %>
-                        <%- include('partials/node-delete-button', { node, deleteClass: 'btn btn-sm btn-danger' }) %>
+                        <%- include('partials/node-delete-button', { node, canReviewDelete: canRemoveUnreachable, deleteClass: 'btn btn-sm btn-danger' }) %>
                     </div>
                     <% if (canRemoveUnreachable && node.type === 'xray') { %>
                         <%- include('partials/node-unreachable-links', { node }) %>
@@ -1411,7 +1411,7 @@ function loadNetworkScripts() {
         'https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.30.4/cytoscape.min.js',
         'https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js',
         'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js',
-        window._c3Rebuild ? '/js/network.js?v=2bfdc3f075585a2d' : '/js/network.min.js?v=ceb598cb633c877f'
+        window._c3Rebuild ? '/js/network.js?v=2d9f27890650892f' : '/js/network.min.js?v=ceb598cb633c877f'
     ];
 
     let idx = 0;

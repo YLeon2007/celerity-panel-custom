@@ -16,11 +16,12 @@ const { Firefox } = require('../browser-assets-wave8/firefox-bidi.cjs');
 
 const root = path.resolve(__dirname, '..');
 const [source, target, linkId] = ['1', '2', '3'].map(n => n.repeat(24));
-const csrf = 'A'.repeat(43), token = 'f'.repeat(64), ordinaryToken = 'a'.repeat(64);
+const csrf = 'A'.repeat(43), token = 'f'.repeat(64), ordinaryToken = 'a'.repeat(128);
 const marker = '<img data-fixture-injected src="/unexpected">';
 const base = `/api/cascade/rebuild/links/${linkId}/remove-unreachable`;
 const nodePage = `/panel/nodes/${source}`;
 const normalPreview = '/api/cascade/rebuild/preview', normalDelete = `/api/cascade/links/${linkId}`;
+const incident = id => `/panel/nodes/${id}/incident-links`;
 const sourceNode = { _id: source, name: 'Portal', type: 'xray', cascadeRole: 'portal', active: true, groups: [] };
 const targetNode = { ...sourceNode, _id: target, name: 'Relay', cascadeRole: 'relay' };
 const graph = {
@@ -34,6 +35,7 @@ const warning = 'document.getElementById("rebuildPreviewWarning").textContent';
 const details = 'document.getElementById("rebuildPreviewDetails").textContent';
 const card = `#nodesTable [data-remove-unreachable-node="${source}"]`;
 const cardLink = `${card} [data-remove-unreachable-link]`;
+const nodeDelete = `#nodesTable [data-delete-rebuild-node="${source}"]`;
 const mapLink = '.nm-insp [data-remove-unreachable-link]';
 const previewBody = mode => ({ linkId, mode, ...(mode === 'ordinary' ? {} : { token }),
     skipped: mode === 'ordinary' ? [] : [
@@ -43,6 +45,9 @@ const previewBody = mode => ({ linkId, mode, ...(mode === 'ordinary' ? {} : { to
     changes: mode === 'one-side' ? [{ role: 'bridge', profile: 'bridge', type: 'inbound', tag: 'owned-inbound', secret: 'private-config-fixture' }] : [],
     dependencies: [],
 });
+const ordinaryReport = previewId => ({ allowed: true, previewId,
+    nodes: [source, target].map(nodeId => ({ nodeId, profiles: [{ profile: 'main', change: 'replace',
+        protectedChanged: false, sections: ['routing'] }] })) });
 
 test('rendered node cards and shipped map share one unreachable-link workflow', { timeout: 100000 }, async () => {
     assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
@@ -80,14 +85,30 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             }
             if (route === '/api/cascade/topology' && req.method === 'GET') {
                 reads++;
+                return send({ ...graph, edges: present && !reply?.inactive ? graph.edges : [] });
+            }
+            if ([incident(source), incident(target)].includes(route) && req.method === 'GET') {
+                reads++;
                 if (holdRead) await new Promise(resolve => { waiting = resolve; });
-                return send({ ...graph, edges: present ? graph.edges : [] });
+                const links = present ? [{ id: linkId, source, target, name: 'Stored inactive link', active: false }] : [];
+                if (reply?.reference && present) links.push({ id: '4'.repeat(24), source: target, target: '5'.repeat(24),
+                    name: 'Stored listener reference', active: true });
+                return send({ nodeId: route.split('/')[3], links, truncated: false });
             }
             if (req.method === 'GET' && /^\/(js|css|img)\//.test(route)) {
                 try {
                     return send(readFileSync(path.join(root, 'public', route)), 200,
                         route.endsWith('.js') ? 'text/javascript' : route.endsWith('.css') ? 'text/css' : 'image/svg+xml');
                 } catch (_) { return send('', 404, 'text/plain'); }
+            }
+            if (route === `/api/nodes/${source}` && req.method === 'DELETE') {
+                requests.push(['DELETE', route]);
+                if (reply?.nodeUnknown) return send({ code: 'REBUILD_NODE_DELETE_COMMIT_UNKNOWN', retryAllowed: false }, 409);
+                if (reply?.nodeDeleted) return send({ success: true });
+                return send({ code: 'REBUILD_NODE_DEPENDENCIES_IN_USE', error: marker, dependencies: [
+                    { kind: 'incident-link', id: linkId }, { kind: 'account-desired-exit', id: target },
+                    { kind: marker, id: marker },
+                ] }, 409);
             }
             assert.equal(req.headers['x-csrf-token'], csrf);
             assert.match(req.headers.origin, /^http:\/\/127\.0\.0\.1:/);
@@ -113,6 +134,11 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                     profile, change: 'replace', protectedChanged: false, sections: ['routing'],
                 })) })) });
             if (route === normalDelete && req.method === 'DELETE') {
+                if (reply?.ordinaryError) return send(reply.ordinaryError, 409);
+                if (reply?.ordinaryHang) {
+                    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 100 });
+                    return res.write('{');
+                }
                 present = false;
                 return send({ executionMode: 'rebuild', allowed: true, previewId: ordinaryToken, deleted: linkId });
             }
@@ -150,23 +176,30 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         const confirm = (body = { token }) => ['POST', `${base}/confirm`, body];
         const waitForResult = text => browser.wait(`${visibleDialog} && ${warning}.includes(${JSON.stringify(text)})`);
 
-        reset('ordinary');
-        await open({ map: true, enabled: false }); await openMapEdge();
-        assert.equal(await browser.evaluate(`!!document.querySelector(${JSON.stringify(mapLink)})`), false);
-        assert.equal(await browser.evaluate('!!document.querySelector("[data-remove-unreachable-node]")'), false);
-        assert.equal(await browser.evaluate(`(() => {
+        const markOrdinaryRemove = () => browser.evaluate(`(() => {
             const btn = Array.from(document.querySelectorAll('.nm-link-actions button')).find(b => b.textContent === ${JSON.stringify(t('network.map.linkActions.remove', 'en'))});
             if (!btn) return false;
             btn.id = 'fixture-ordinary-remove'; return true;
-        })()`), true, 'ordinary Remove is still available');
+        })()`);
+        const ordinaryRemove = '#fixture-ordinary-remove';
+
+        reset('ordinary');
+        await open({ map: true, enabled: false }); await openMapEdge();
+        assert.equal(await browser.evaluate(`!!document.querySelector(${JSON.stringify(mapLink)})`), false);
+        assert.equal(await browser.evaluate('!!document.querySelector("[data-remove-unreachable-node], [data-delete-rebuild-node]")'), false);
+        assert.equal(await markOrdinaryRemove(), true, 'ordinary Remove is still available');
         await browser.click('#fixture-ordinary-remove'); await browser.wait(visibleDialog);
         await browser.click(apply); await browser.wait('!document.querySelector(".nmc-pill[data-link]")');
         assert.deepEqual(requests, [['POST', normalPreview, { linkId, remove: true }], ['DELETE', normalDelete, { expectedPreview: ordinaryToken }]]);
         await open({ edit: true, enabled: false });
         assert.equal(await browser.evaluate('!!document.querySelector("[data-remove-unreachable-node]")'), false);
 
-        reset('one-side');
+        reset('one-side', { inactive: true, reference: true });
         await open({ lang: 'ru' }); await openCard(); await verifyAsset('rebuild-preview.js');
+        assert.equal(reads, 1, 'closed map is not the card source');
+        assert.ok(await browser.evaluate(`document.querySelector(${JSON.stringify(cardLink)}).textContent.includes('Stored inactive link')`));
+        assert.ok(await browser.evaluate(`document.querySelector(${JSON.stringify(card)}).innerText.includes(${JSON.stringify(words('ru').referenceOnly)})`));
+        assert.equal(await browser.evaluate(`document.querySelectorAll(${JSON.stringify(cardLink)}).length`), 1);
         await browser.click(cardLink); await browser.wait(visibleDialog);
         assert.equal(await browser.evaluate(warning), words('ru').oneSideWarning);
         assert.ok(await browser.evaluate(`${details}.includes(${JSON.stringify(marker)}) && ${details}.includes('inbound') && ${details}.includes('owned-inbound')`));
@@ -179,13 +212,12 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         const priorReads = reads;
         holdRead = true;
         await browser.click(apply);
-        await browser.wait(`!${visibleDialog}`);
+        await waitForResult(words('ru').deleted);
         assert.deepEqual(requests, [postPreview, postPreview, confirm()]);
         for (let i = 0; i < 30 && !waiting; i++) await new Promise(resolve => setTimeout(resolve, 50));
         assert.ok(waiting, 'card readback began before the result');
         holdRead = false; waiting();
-        await waitForResult(words('ru').deleted);
-        assert.equal(await browser.evaluate(`!!document.querySelector(${JSON.stringify(cardLink)})`), false);
+        await browser.wait(`document.querySelector(${JSON.stringify(card)}).innerText.includes(${JSON.stringify(words('ru').noLinks)})`);
         assert.ok(reads > priorReads); assert.equal(pageReads, 1);
 
         reset('panel-only');
@@ -195,7 +227,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         assert.equal(await browser.evaluate(`document.querySelector('${apply}').textContent`), words('zh-CN').confirmPanelOnly);
         await browser.click(apply); await waitForResult(words('zh-CN').panelOnlyDeleted);
         assert.deepEqual(requests, [postPreview, confirm({ token, panelOnly: true })]);
-        assert.equal(await browser.evaluate('!!document.querySelector(".nmc-pill[data-link]")'), false);
+        await browser.wait('!document.querySelector(".nmc-pill[data-link]")');
         assert.equal(pageReads, 1);
 
         for (const [code, key, surface] of [
@@ -215,7 +247,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             assert.equal(await browser.evaluate(`document.querySelector('${apply}').hidden`), true);
             assert.deepEqual(requests, [postPreview, confirm()]);
             assert.ok(reads > before); assert.equal(pageReads, 1);
-            await browser.click(close); await browser.wait(`!${visibleDialog}`);
+            await browser.click(close); await browser.wait(`!${visibleDialog} && !C3RebuildPreview.isRemovingUnreachable()`);
             await browser.click(button); await waitForResult(words('en')[key]);
             assert.deepEqual(requests, [postPreview, confirm()], 'no repeat after an unknown result');
         }
@@ -264,6 +296,63 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             assert.equal(pageReads, 1);
         }
 
+        for (const [map, frame, expected] of [
+            [false, { ordinaryError: { error: { code: 'REBUILD_PREVIEW_CHANGED' }, preview: ordinaryReport('b'.repeat(128)) } }, 'ordinaryStale'],
+            [true, { ordinaryError: { error: { code: 'REBUILD_PREVIEW_CHANGED' } } }, 'confirmUnknown'],
+            [false, { ordinaryHang: true }, 'confirmUnknown'],
+        ]) {
+            reset('ordinary', frame); await open({ map });
+            // Shorten only the confirm timer against a real stalled response body.
+            if (frame.ordinaryHang) await browser.evaluate(`(() => {
+                const timeout = AbortSignal.timeout;
+                AbortSignal.timeout = ms => timeout(ms === 120000 ? 500 : ms);
+            })()`);
+            if (map) { await openMapEdge(); assert.equal(await markOrdinaryRemove(), true); } else await openCard();
+            const button = map ? ordinaryRemove : cardLink;
+            await browser.click(button); await browser.wait(visibleDialog);
+            await browser.click(apply); await waitForResult(words('en')[expected]);
+            const once = [...(map ? [] : [postPreview]), ['POST', normalPreview, { linkId, remove: true }],
+                ['DELETE', normalDelete, { expectedPreview: ordinaryToken }]];
+            assert.deepEqual(requests, once);
+            await browser.click(close); await browser.wait(`!${visibleDialog} && !C3RebuildPreview.isRemovingUnreachable()`);
+            if (map) { await openMapEdge(); assert.equal(await markOrdinaryRemove(), true); }
+            await browser.click(button);
+            if (expected === 'confirmUnknown') {
+                await waitForResult(words('en').confirmUnknown);
+                assert.deepEqual(requests, once);
+            } else {
+                await browser.wait(`${visibleDialog} && !document.querySelector('${apply}').hidden`);
+                assert.deepEqual(requests, [...once, postPreview, ['POST', normalPreview, { linkId, remove: true }]]);
+            }
+        }
+
+        for (const nodeUnknown of [false, true]) {
+            reset('one-side', { nodeUnknown }); await open();
+            await browser.click(nodeDelete); await browser.wait(visibleDialog);
+            await browser.click(apply);
+            await waitForResult(nodeUnknown ? words('en').nodeUnknown : t('nodes.rebuildNodeDependenciesInUse', 'en'));
+            const once = [['DELETE', `/api/nodes/${source}`]];
+            assert.deepEqual(requests, once);
+            if (!nodeUnknown) {
+                assert.ok(await browser.evaluate(`${details}.includes('Incident link · ${linkId}') && ${details}.includes('Configured account exit · ${target}')`));
+                assert.equal(await browser.evaluate(`${details}.includes(${JSON.stringify(marker)})`), false);
+            }
+            await browser.click(close); await browser.wait(`!${visibleDialog} && !C3RebuildPreview.isRemovingUnreachable()`);
+            await browser.wait(`!!document.querySelector(${JSON.stringify(cardLink)})`);
+            await browser.click(nodeUnknown ? nodeDelete : cardLink);
+            if (nodeUnknown) await waitForResult(words('en').nodeUnknown); else await browser.wait(visibleDialog);
+            assert.deepEqual(requests, nodeUnknown ? once : [...once, postPreview]);
+            assert.equal(pageReads, 1);
+        }
+
+        reset('ordinary', { nodeDeleted: true });
+        present = false;
+        await open(); await browser.click(nodeDelete); await browser.wait(visibleDialog);
+        await browser.click(apply); await waitForResult(words('en').nodeDeleted);
+        assert.equal(await browser.evaluate(`!document.querySelector(${JSON.stringify(nodeDelete)})`), true);
+        assert.deepEqual(requests, [['DELETE', `/api/nodes/${source}`]]);
+        assert.equal(pageReads, 1);
+
         reset('one-side');
         const editCard = `[data-remove-unreachable-node="${source}"]`;
         const editLink = `${editCard} [data-remove-unreachable-link]`;
@@ -280,7 +369,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         }
         await browser.click(editLink); await browser.wait(visibleDialog);
         await browser.click(apply); await waitForResult(words('en').deleted);
-        assert.equal(await browser.evaluate(`!!document.querySelector('${editLink}, [data-node-cascade-link]')`), false);
+        await browser.wait(`!document.querySelector('${editLink}, [data-node-cascade-link]')`);
         assert.deepEqual(requests, [postPreview, confirm()]);
         assert.equal(pageReads, 1);
 

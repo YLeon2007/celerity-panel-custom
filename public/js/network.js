@@ -662,9 +662,10 @@
         showLoading(true);
         setEmptyState(false);
         try {
+            const readOptions = rebuild ? { signal: AbortSignal.timeout(20000), cache: 'no-store', redirect: 'error' } : undefined;
             const [topologyRes, linksRes] = await Promise.all([
-                fetch('/api/cascade/topology'),
-                fetch('/api/cascade/links'),
+                fetch('/api/cascade/topology', readOptions),
+                fetch('/api/cascade/links', readOptions),
             ]);
             if (!topologyRes.ok) throw new Error('HTTP ' + topologyRes.status);
             if (!linksRes.ok) throw new Error('HTTP ' + linksRes.status);
@@ -1334,7 +1335,7 @@
             button.textContent = action.title;
             button.onclick = () => {
                 if (document.getElementById('btnDelete')?.disabled) return;
-                return preview.removeUnreachable({ linkId: lid, ordinary: () => deleteCascadeLink(lid) });
+                return preview.removeUnreachable({ linkId: lid, lookupNode: id => _allNodes.get(id) });
             };
             document.querySelector('#nodeInfoBody .info-actions')?.appendChild(button);
         }
@@ -2242,6 +2243,9 @@
     };
 
     async function deleteCascadeLink(linkId) {
+        if (rebuild && window._networkRebuildPreviewI18n?.removeUnreachable && window.C3RebuildPreview?.removeUnreachable) {
+            return window.C3RebuildPreview.removeUnreachable({ linkId, lookupNode: id => _allNodes.get(id), ordinaryOnly: true });
+        }
         const pending = deleteTombstones.get(linkId);
         if (pending?.jobId) {
             showToast((pending.reconcile ? (i18n.reconcileRequired || 'Ожидает сверки')

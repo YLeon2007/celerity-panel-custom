@@ -91,7 +91,7 @@
 
 <%# ========== Cascade Links (edit only, xray) ========== %>
 <% if (node?._id && node.type === 'xray') { %>
-<div class="card mt-3">
+<div class="card mt-3" data-node-cascade-links="<%= node._id %>">
     <div class="card-header">
         <h2><i class="ti ti-topology-star-3" style="margin-right:6px"></i> <%= t('nodes.cascadeLinks') %></h2>
         <% if (cascadeLinks && cascadeLinks.length > 0) { %>

@@ -1600,10 +1600,15 @@
         "REBUILD_UNREACHABLE_TOKEN_INVALID": "The preview is no longer valid.",
         "REBUILD_PREVIEW_CHANGED": "The link or its removal plan changed since preview.",
         "REBUILD_XRAY_VERSION_UNKNOWN": "Could not verify the reachable node's Xray version.",
-        "REBUILD_DISABLED": "This removal option is not enabled."
+        "REBUILD_DISABLED": "This removal option is not enabled.",
+        "REBUILD_UNREACHABLE_DISABLED": "This removal option is not enabled."
       },
       "dependencyKinds": {
         "link-removal-pending": "Pending link removal",
+        "incident-link": "Incident link",
+        "relay-account": "Relay account",
+        "relay-enrollment": "Relay enrollment",
+        "relay-grant": "Relay grant",
         "portal-desired-exit": "Configured portal exit",
         "portal-applied-exit": "Applied portal exit",
         "dependent-link": "Dependent link",
@@ -1621,7 +1626,14 @@
       },
       "sessionChanged": "The panel session changed or expired. Sign in again before removing a link.",
       "loading": "Reading links…",
-      "noLinks": "No cascade links shown for this node.",
+      "noLinks": "No stored incident links found for this node.",
+      "incidentTitle": "Incident links",
+      "inactive": "Inactive in the panel",
+      "referenceOnly": "Stored reference; no removal action from this node",
+      "truncated": "Only the first 100 entries are shown.",
+      "ordinaryStale": "Removal was refused before Apply because the preview changed. Review the refreshed list and start a new preview if needed.",
+      "nodeUnknown": "Node deletion could not be confirmed. Do not repeat it until the panel state has been reconciled.",
+      "nodeDeleted": "Node deleted from the panel.",
       "readFailed": "Could not read links. Reopen this section to try the read again."
     },
     "rebuildPreview": {

@@ -241,6 +241,10 @@ export function createActions(store) {
     async function applySelection(edgeId, operation) {
         const linkId = selectedLinkId(edgeId);
         if (!linkId) return false;
+        if (operation === 'remove' && window._networkRebuildPreviewI18n?.removeUnreachable &&
+            typeof window.C3RebuildPreview?.removeUnreachable === 'function') {
+            return run(() => window.C3RebuildPreview.removeUnreachable({ linkId, lookupNode, ordinaryOnly: true }), false);
+        }
         return run((markWrite, refuse) => runExistingLink(linkId, operation, markWrite, refuse), false);
     }
 
@@ -346,9 +350,7 @@ export function createActions(store) {
             const edge = store.index.links.get(edgeId);
             const preview = window.C3RebuildPreview;
             if (!linkId || edge.isInternetEdge || edge.isCdnEdge || typeof preview?.removeUnreachable !== 'function') return false;
-            return run((markWrite, refuse) => preview.removeUnreachable({ linkId,
-                ordinary: () => runExistingLink(linkId, 'remove', markWrite, refuse),
-            }), false);
+            return run(() => preview.removeUnreachable({ linkId, lookupNode }), false);
         },
         checkHealth,
         createAndDeploy,
