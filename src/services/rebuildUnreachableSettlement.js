@@ -9,6 +9,7 @@ const timeoutMS = 5000;
 const invalid = 'REBUILD_UNREACHABLE_SETTLEMENT_INVALID';
 const unavailable = 'REBUILD_UNREACHABLE_SETTLEMENT_UNAVAILABLE';
 const changed = 'REBUILD_LINK_CHANGED';
+const consentChanged = 'REBUILD_PREVIEW_CHANGED';
 const inUse = 'REBUILD_UNREACHABLE_IN_USE';
 
 class Refusal extends Error {
@@ -35,10 +36,10 @@ function decodeExact(bytes) {
     throw new Refusal(invalid);
 }
 
-async function guard(check, code, onError = code) {
+async function guard(check, code, onError = code, allowedRefusal = code) {
     let result;
     try { result = await check(); }
-    catch (error) { throw new Refusal(error?.code === code ? code : onError); }
+    catch (error) { throw new Refusal([code, allowedRefusal].includes(error?.code) ? error.code : onError); }
     if (result === false) throw new Refusal(code);
     requireThat(result === undefined || result === true, onError);
 }
@@ -59,7 +60,8 @@ function checkedCount(reply) {
 // writers of dependencies (Mongo snapshot reads do not exclude phantoms).
 // Both guards are read-only and resolve true or undefined on success.
 // assertUnused(session) uses this same session and returns false (or throws
-// REBUILD_UNREACHABLE_IN_USE) on dependency drift; other errors fail closed.
+// REBUILD_UNREACHABLE_IN_USE) on dependency drift, or throws
+// REBUILD_PREVIEW_CHANGED on advisory drift; other errors fail closed.
 // verify() checks the original lock/fence and throws or returns false on loss.
 // Caller owns retention after unknown COMMIT or an earlier possible remote
 // effect. Never retry it.
@@ -91,7 +93,7 @@ function createUnreachableSettlement({ Link }) {
             requireThat(db && typeof name === 'string' && name.length > 0 && name !== auditCollection, unavailable);
             const links = db.collection(name);
             await transactOnce(Link, Link, async session => {
-                await guard(() => assertUnused(session), inUse, unavailable);
+                await guard(() => assertUnused(session), inUse, unavailable, consentChanged);
                 const current = await links.findOne({ _id }, { session, raw: true, timeoutMS });
                 // The full-document predicate alone can conflate BSON numeric
                 // types. Raw equality pins every byte; a write to this same

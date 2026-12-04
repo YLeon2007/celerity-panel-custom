@@ -161,6 +161,19 @@ run('dependency drift is refused in the settlement snapshot before any mutation'
     await f.noWrite();
 });
 
+run('warning drift in the native settlement snapshot aborts before mutation', async f => {
+    const changed = { code: 'REBUILD_PREVIEW_CHANGED' };
+    await f.dependents.insertOne({ link: _id, advisoryChanged: true });
+    await assert.rejects(f.apply({ async assertUnused(session) {
+        assert.equal(session.inTransaction(), true);
+        const row = await f.dependents.findOne({ link: _id }, { session });
+        if (row?.advisoryChanged) throw Object.assign(new Error('advisory changed'), changed);
+        return true;
+    } }), changed);
+    f.expectCommands('find', 'abortTransaction');
+    await f.noWrite();
+});
+
 run('unverified dependency reads fail closed without exposing the cause', async f => {
     await assert.rejects(f.apply({ assertUnused() { throw new Error(secret); } }), error =>
         error.code === unavailable.code && error.message === unavailable.code && error.cause === undefined);

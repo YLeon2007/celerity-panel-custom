@@ -5,6 +5,9 @@ const { APPLIED_ACCOUNT_MAP, validAppliedAccountMap } = require('./rebuildAccoun
 const { collectionName: accountsDirectory } = require('./rebuildRelayDirectory');
 const { GRANTS, RETIRED, legacyBinding } = require('./rebuildRelayGrantStore');
 const { relayListKey, parseRelayBindingList } = require('./rebuildRelayAuthorization');
+const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+const { FOLLOW_RELAY_MODE, selectL2tpRoutingMode } = require('../modules/relay-l2tp/domain/l2tpRoutingSelection');
+const { plainName, validReceipt } = require('./rebuildExit');
 
 const UNAVAILABLE = 'REBUILD_UNREACHABLE_DEPENDENCIES_UNAVAILABLE';
 const fail = code => Object.assign(new Error(code), { code });
@@ -123,8 +126,82 @@ function paths(edges, selected, applied = false) {
     };
 }
 
+// Undefined is legacy/possibly applied. Only explicit null proves a draft.
+const hasApplied = edge => !edge.unapplied;
+// A persisted selector also conservatively roots the existing dependency
+// checks, but it is not evidence of an applied physical limb.
+const hasAppliedReference = edge => hasApplied(edge) || !!edge.applied;
+const settledStatus = new Set(['deployed', 'online', 'offline']);
+const steadyState = status => status === 'installed' || status === 'not_installed';
+
+// PPP uses the outgoing shared policy, not a portal ingress selector. Account
+// and legacy group policies keep their separate dependency checks.
+async function relayRoutes({ relayIds, links, selected, nodes, readCards }) {
+    const outgoing = new Map();
+    for (const edge of links) {
+        if (!outgoing.has(edge.from)) outgoing.set(edge.from, []);
+        outgoing.get(edge.from).push(edge);
+    }
+    const scope = new Set(relayIds), baseline = [];
+    for (const from of scope) for (const edge of outgoing.get(from) ?? []) {
+        if (!hasApplied(edge)) continue;
+        const row = edge.row;
+        const receipt = row.rebuildApplied;
+        requireProof(nodes.has(edge.to) && edge.canonical[0] === edge.from && edge.canonical[1] === edge.to
+            && row.active === true && !edge.deleted && row.lifecycle == null
+            && (settledStatus.has(row.status) && row.rebuildDesiredEdited === undefined
+                || (settledStatus.has(row.status) || row.status === 'pending') && row.rebuildDesiredEdited === false)
+            && validReceipt(receipt) && edge.listener === (receipt.mode === 'reverse' ? edge.from : edge.to));
+        scope.add(edge.to);
+        // The physical receipt doesn't carry old priority or geo policy;
+        // only settled policy fields may supplement it.
+        baseline.push({ _id: edge.id, source: edge.from, target: edge.to,
+            mode: receipt.mode, tunnelProtocol: receipt.protocol,
+            priority: row.priority, geoRouting: row.geoRouting });
+    }
+    const cards = await readCards(scope);
+    requireProof([...cards.values()].every(card => card.type === 'xray' && card.active === true && !card.useCustomConfig));
+    requireProof(relayIds.every(nodeId => (cards.get(nodeId).role ?? cards.get(nodeId).cascadeRole) === 'relay'));
+    const inventory = [...cards.values()];
+    const before = compileRebuildGraph({ nodes: inventory, links: baseline });
+    const after = compileRebuildGraph({ nodes: inventory, links: baseline.filter(edge => edge._id !== selected.id) });
+    // Match the stock order, including closed geo branches and priority ties.
+    // Like the compiler's shadow test, use literal selector classes, not
+    // speculative overlap inside Xray geodata and domain matching.
+    const selectors = { domains: new Set(), geoip: new Set() };
+    for (const edge of before.byLinkId.values()) for (const [key, set] of Object.entries(selectors)) {
+        for (const value of edge[key] ?? []) set.add(value);
+    }
+    requireProof(selectors.domains.size + selectors.geoip.size <= 2048);
+    function trace(graph, nodeId, key, value) {
+        let node = graph.byNodeId.get(nodeId);
+        const path = [];
+        while (!node.isExit) {
+            const geo = key && node.hasExit && node.geoLinks.find(edge => edge[key].includes(value));
+            const edge = geo || node.defaultLink;
+            if (!edge || geo && !graph.byNodeId.get(edge.target).hasExit) break;
+            path.push(edge.id);
+            node = graph.byNodeId.get(edge.target);
+        }
+        return { path, exit: node.isExit };
+    }
+    const conditions = [[], ...Object.entries(selectors).flatMap(([key, set]) => [...set].map(value => [key, value]))];
+    return new Map(relayIds.map(nodeId => {
+        let usesSelected = false, changed = false, hadExit = false, retainsExit = false;
+        for (const args of conditions) {
+            const old = trace(before, nodeId, ...args), next = trace(after, nodeId, ...args);
+            usesSelected ||= old.path.includes(selected.id);
+            hadExit ||= old.exit;
+            retainsExit ||= next.exit;
+            changed ||= old.exit !== next.exit || old.path.length !== next.path.length || old.path.some((id, i) => id !== next.path[i]);
+        }
+        return [nodeId, { usesSelected, changed: changed && (hadExit || retainsExit), retainsExit, card: cards.get(nodeId) }];
+    }));
+}
+
 const notTerminal = (path, values) => ({ $expr: { $not: [{ $in: [`$${path}`, values] }] } });
 const commonTerminal = ['succeeded', 'failed', 'rolled_back'];
+const l2tpTerminal = [...commonTerminal, 'cancelled'];
 // Terminal status is not proof of release. Only a scalar false or a genuinely
 // absent legacy marker can make a terminal row historical; never use a query
 // predicate that treats array members as scalar equality.
@@ -144,13 +221,15 @@ const modelNames = {
 
 /**
  * Returns getDependencies({ linkId, nodeIds, session? }) -> Promise<Blocker[]>.
- * nodeIds is the two stored physical endpoints, in either order. `[]` means a
+ * nodeIds includes both physical endpoints (and the stock graph scope). `[]` means a
  * complete observed census. Any unproved read or ambiguous BSON rejects with
  * REBUILD_UNREACHABLE_DEPENDENCIES_UNAVAILABLE, never with driver error detail.
  * A Blocker is a stable {kind,id} with a normalized ObjectId. Global
  * singleton blockers use the requested link/node ID; remote admissions use their
  * resource node ID (not the admission token). No login, address, host
  * snapshot or credentials are returned.
+ * inspectLinkRemoval takes the same inputs and returns { dependencies, warnings }
+ * for the stock Preview and Confirm; getDependencies keeps its array API.
  *
  * getDependencies.assertNodeDeleteDependencies({nodeId,session?}) resolves
  * undefined when clear, or throws REBUILD_NODE_DEPENDENCIES_IN_USE with
@@ -165,7 +244,7 @@ const modelNames = {
  * Mongo snapshot transactions alone do not prevent dependency insert phantoms.
  */
 function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = process.env, ...models }) {
-    async function scan({ linkId, nodeIds, session, nodeDelete }) {
+    async function scan({ linkId, nodeIds, session, nodeDelete, withWarnings = false }) {
         const connection = Link?.db;
         requireProof(connection?.db && [Node, State, L2tpUser].every(model => model?.db === connection));
         function collection(model) {
@@ -204,11 +283,13 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
         const blockers = new Map();
         const add = (kind, id) => blockers.set(`${kind}:${id}`, { kind, id });
         const links = (await read(collection(Link), 'portalNode bridgeNode source target active rebuildDelete lifecycle '
-            + 'geoRouting rebuildExit rebuildAppliedExit rebuildApplied tunnelUuid')).map(link);
+            + 'geoRouting rebuildExit rebuildAppliedExit rebuildApplied tunnelUuid'
+            + (nodeDelete ? '' : ' status priority rebuildDesiredEdited')))
+            .map(row => nodeDelete ? link(row) : { ...link(row), row });
         requireProof(new Set(links.map(edge => edge.id)).size === links.length);
-        let desiredPaths, appliedPaths;
+        let selected, desiredPaths, appliedPaths;
         if (!nodeDelete) {
-            const selected = links.find(edge => edge.id === targetId);
+            selected = links.find(edge => edge.id === targetId);
             requireProof(selected && selected.canonical.every(endpoint => nodes.has(endpoint)));
             for (const edge of links) {
                 requireProof(edge.from && edge.to && edge.from !== edge.to && !edge.ambiguous);
@@ -217,11 +298,10 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
                 if (edge.receipt) requireProof(edge.ends.size === 2 && edge.listener);
             }
             const desired = links.filter(edge => edge.active && !edge.deleted);
-            const hasApplied = edge => !edge.unapplied || !!edge.applied;
             desiredPaths = paths(desired, selected);
             // The applied receipt does not store the previous geo policy.
             // A draft geo edit cannot exclude a formerly unrestricted path.
-            appliedPaths = paths(links.filter(hasApplied), selected, true);
+            appliedPaths = paths(links.filter(hasAppliedReference), selected, true);
             for (const edge of links) {
                 if (edge.id === targetId) {
                     if (edge.deleted) add('link-removal-pending', edge.id);
@@ -238,7 +318,7 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
                 const shared = edge.identities.some(identity => selected.identities.includes(identity));
                 const usesStockRoute = !pinnedDesired && !pinnedApplied &&
                     ((edge.active && !edge.deleted && !edge.desired && desiredPaths.upstream.has(edge.to))
-                    || (hasApplied(edge) && !edge.applied && appliedPaths.upstream.has(edge.to)));
+                    || (hasAppliedReference(edge) && !edge.applied && appliedPaths.upstream.has(edge.to)));
                 if (shared || usesStockRoute) add('dependent-link', edge.id);
             }
         } else {
@@ -250,10 +330,15 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
             }
         }
 
-        const groups = new Set();
+        const groups = new Set(), groupPaths = new Map();
         for (const row of await read(names.RouteGroup, 'paths')) {
             const groupId = id(row._id);
-            const members = list(row.paths).flatMap(path => list(record(path).linkIds).map(id));
+            const paths = list(row.paths).map(path => ({ key: record(path).pathKey, links: list(path.linkIds).map(id) }));
+            const members = paths.flatMap(path => path.links);
+            if (!nodeDelete) {
+                requireProof(!groupPaths.has(groupId));
+                groupPaths.set(groupId, paths);
+            }
             if (members.includes(targetId) || (nodeDelete && links.some(edge => members.includes(edge.id) && edge.ends.has(node)))) {
                 groups.add(groupId);
                 add('route-group', groupId); // disabled paths and inactive rows still reference the link
@@ -261,7 +346,9 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
         }
         const usedRelays = new Set([...nodes, ...(desiredPaths?.upstream ?? []), ...(appliedPaths?.upstream ?? [])]);
         const affectedOperations = new Set();
-        for (const row of await read(collection(State), `node status desiredState routeGroup operationId ${APPLIED_ACCOUNT_MAP}`)) {
+        const relayStates = [];
+        for (const row of await read(collection(State), `node status desiredState routeGroup operationId ${APPLIED_ACCOUNT_MAP}`
+            + (nodeDelete ? '' : ' routingMode routingVersion activePathKey'))) {
             const state = id(row._id), owner = id(row.node), group = ref(row.routeGroup);
             if (Object.hasOwn(row, APPLIED_ACCOUNT_MAP)) {
                 const map = row[APPLIED_ACCOUNT_MAP];
@@ -274,8 +361,17 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
             if (usedRelays.has(owner)) {
                 const operation = ref(row.operationId);
                 if (operation) affectedOperations.add(operation);
-                if ((row.status !== undefined && row.status !== 'not_installed') || row.desiredState === 'installed' || (nodeDelete && group)) {
-                    add('relay-state', state);
+                if (nodeDelete) {
+                    if ((row.status !== undefined && row.status !== 'not_installed') || row.desiredState === 'installed' || (nodeDelete && group)) {
+                        add('relay-state', state);
+                    }
+                } else {
+                    // Keep the historical no-claim case for sparse legacy
+                    // rows, but never infer steady status for an applied receipt.
+                    const sparseLegacy = !selected.receipt && selected.row.status === undefined && row.status === undefined
+                        && row.desiredState === undefined && row.routingMode === undefined && !group && !operation;
+                    relayStates.push({ state, owner, group, operation, activePathKey: row.activePathKey,
+                        status: sparseLegacy ? 'not_installed' : row.status, routingMode: row.routingMode, routingVersion: row.routingVersion });
                 }
             }
         }
@@ -333,9 +429,13 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
                 return matchesLinks(linkIds) || matchesNodes(nodeIds) || groups.has(ref(row.groupId)) || groups.has(ref(installed.groupId))
                     || (!linkIds.length && !nodeIds.length);
             });
+        const unfinished = new Set();
         await pending(names.L2tpOperation, 'l2tp-operation', 'node routeGroupId plan.nextHopNodeId plan.relayId plan.routeGroupId',
-            notTerminal('status', [...commonTerminal, 'cancelled']), row => matchesNodes([id(row.node), ...refs(row.plan ?? {}, ['relayId', 'nextHopNodeId'])])
-                || groups.has(ref(row.routeGroupId)) || groups.has(ref(row.plan?.routeGroupId)) || affectedOperations.has(id(row._id)));
+            notTerminal('status', l2tpTerminal), row => {
+                if (!nodeDelete) unfinished.add(id(row._id));
+                return matchesNodes([id(row.node), ...refs(row.plan ?? {}, ['relayId', 'nextHopNodeId'])])
+                    || groups.has(ref(row.routeGroupId)) || groups.has(ref(row.plan?.routeGroupId)) || affectedOperations.has(id(row._id));
+            });
         await pending(names.RemoteAdmission, 'remote-admission', 'nodeId', notTerminal('phase', ['completed']),
             row => matchesNodes([row.nodeId]), row => id(row.nodeId));
 
@@ -373,7 +473,85 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
                 if (!retired.some(row => id(row._id) === node)) add('relay-enrollment', node);
             }
         }
-        return [...blockers.values()].sort((a, b) => compare(a.kind, b.kind) || compare(a.id, b.id));
+        const warnings = [];
+        if (!nodeDelete) {
+            const readCards = async scope => {
+                const cards = new Map();
+                for (const row of await read(collection(Node), 'name role cascadeRole type active useCustomConfig',
+                    { _id: { $in: [...scope].map(value => new ObjectId(value)) } })) {
+                    const nodeId = id(row._id);
+                    requireProof(scope.has(nodeId) && !cards.has(nodeId));
+                    cards.set(nodeId, { ...row, _id: nodeId });
+                }
+                requireProof(cards.size === scope.size);
+                return cards;
+            };
+            const warn = (kind, card) => warnings.push({ kind, nodeId: card._id, nodeName: plainName(card.name) || card._id });
+            const candidates = relayStates.filter(relay => selected.ends.has(relay.owner) || appliedPaths.upstream.has(relay.owner) || groups.has(relay.group));
+            if (hasApplied(selected)) {
+                const unsettled = relay => unfinished.has(relay.operation) || !steadyState(relay.status);
+                for (const relay of candidates) if (selected.ends.has(relay.owner) && unsettled(relay)) add('relay-state', relay.state);
+                try {
+                    requireProof(new Set(candidates.map(relay => relay.owner)).size === candidates.length);
+                    const routed = [], usesGroupPath = new Set();
+                    for (const relay of candidates) {
+                        const nonEndpointCheck = !selected.ends.has(relay.owner) && (unsettled(relay) || relay.operation);
+                        const advisory = withWarnings && !blockers.size && relay.status === 'installed' && appliedPaths.upstream.has(relay.owner);
+                        if (!nonEndpointCheck && !advisory) continue;
+                        if (selectL2tpRoutingMode(relay) === FOLLOW_RELAY_MODE) {
+                            if (appliedPaths.upstream.has(relay.owner)) routed.push(relay);
+                        } else {
+                            const paths = groupPaths.get(relay.group);
+                            requireProof(paths);
+                            // A legacy group is not a follow-relay graph. Only
+                            // its recorded active path can root relay-state.
+                            const active = paths.filter(path => path.key === relay.activePathKey);
+                            requireProof(typeof relay.activePathKey === 'string' && relay.activePathKey && active.length === 1);
+                            if (active[0].links.includes(selected.id)) usesGroupPath.add(relay.owner);
+                        }
+                    }
+                    const routes = routed.length ? await relayRoutes({ relayIds: routed.map(relay => relay.owner),
+                        links, selected, nodes, readCards }) : new Map();
+                    const terminalRefs = new Set();
+                    for (const relay of candidates) {
+                        const route = routes.get(relay.owner);
+                        if (selected.ends.has(relay.owner) || route?.usesSelected || usesGroupPath.has(relay.owner)) {
+                            if (unsettled(relay)) add('relay-state', relay.state);
+                            else if (relay.operation) terminalRefs.add(relay.operation);
+                        }
+                    }
+                    if (!blockers.size && terminalRefs.size) {
+                        const seen = new Set();
+                        const keys = [...terminalRefs].flatMap(key => [new ObjectId(key), new RegExp(`^${key}$`, 'i')]);
+                        for (const row of await read(names.L2tpOperation, 'status', { _id: { $in: keys } })) {
+                            const key = id(row._id);
+                            requireProof(terminalRefs.has(key) && !seen.has(key) && l2tpTerminal.includes(row.status));
+                            seen.add(key);
+                        }
+                        requireProof(seen.size === terminalRefs.size);
+                    }
+                    if (!blockers.size) for (const relay of routed) {
+                        const route = routes.get(relay.owner);
+                        if (route.changed) warn(route.retainsExit ? 'relay-exit-retained' : 'relay-exit-lost', route.card);
+                    }
+                } catch (error) {
+                    // An independent dependency already vetoes removal; do
+                    // not replace its explanation with an advisory read error.
+                    if (!blockers.size) throw error;
+                }
+            } else if (withWarnings && !blockers.size) {
+                const sources = candidates.filter(relay => relay.owner === selected.from);
+                requireProof(sources.length <= 1);
+                if (sources[0]?.status === 'installed') {
+                    const cards = await readCards(new Set([selected.from]));
+                    const card = cards.get(selected.from);
+                    requireProof((card.role ?? card.cascadeRole) === 'relay');
+                    warn('relay-draft-unchanged', card);
+                }
+            }
+        }
+        const dependencies = [...blockers.values()].sort((a, b) => compare(a.kind, b.kind) || compare(a.id, b.id));
+        return withWarnings ? { dependencies, warnings: warnings.sort((a, b) => compare(a.nodeId, b.nodeId)) } : dependencies;
     }
 
     async function getDependencies(args) {
@@ -381,6 +559,10 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
         catch { throw fail(UNAVAILABLE); }
     }
     getDependencies.getDependencies = getDependencies;
+    getDependencies.inspectLinkRemoval = async args => {
+        try { return await scan({ linkId: args.linkId, nodeIds: args.nodeIds, session: args.session, nodeDelete: false, withWarnings: true }); }
+        catch { throw fail(UNAVAILABLE); }
+    };
     getDependencies.assertNodeDeleteDependencies = async args => {
         let dependencies;
         try { dependencies = await scan({ nodeIds: [args.nodeId], session: args.session, nodeDelete: true }); }

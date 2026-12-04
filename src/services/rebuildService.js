@@ -857,7 +857,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             unreachable=createUnreachableFlow({locks:guardedLocks,
                 gate:()=>{gate();if(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1')throw fail('REBUILD_UNREACHABLE_DISABLED');},
                 snapshot:createUnreachableSnapshot({Link,Node}),probe:probeUnreachableEndpoint,
-                getDependencies:createUnreachableDependencies({Link,Node,State,L2tpUser,env}),
+                getDependencies:createUnreachableDependencies({Link,Node,State,L2tpUser,env}).inspectLinkRemoval,
                 // No host adapter: Confirm settles panel rows only. Any stock
                 // Preview/Apply on a reachable node is a separate action.
                 settle:createUnreachableSettlement({Link}),

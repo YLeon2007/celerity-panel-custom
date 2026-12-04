@@ -266,6 +266,48 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
             phases: ['settlement-intent', 'settled', 'settlement-intent', 'settled', 'settlement-intent', 'settled'] });
         assert.equal(await audits.countDocuments(), 1);
         assert.equal(invalidations, 3);
+
+        // Pin the real installed state and physical receipt. Only the panel
+        // rows may change; no host has a configured/reachable writer here.
+        const State = require('../../modules/relay-l2tp/models/relayL2tpStateModel');
+        const states = db.collection(State.collection.name);
+        const relayState = { _id: id('7'), node: portal, status: 'installed', desiredState: 'installed',
+            routingMode: 'follow-relay', routingVersion: 1, rebuildAppliedAccountMap: [] };
+        await nodes.updateOne({ _id: portal }, { $set: { cascadeRole: 'relay' } });
+        await states.insertOne(relayState);
+        await links.insertOne({ ...row, status: 'pending', rebuildApplied: null });
+        const draft = await post(socket, 'preview', {});
+        assert.equal(draft.status, 200, JSON.stringify(draft.body));
+        assert.deepEqual(draft.body.dependencies, []);
+        assert.deepEqual(draft.body.warnings, [{ kind: 'relay-draft-unchanged', nodeId: String(portal), nodeName: 'fixture-P' }]);
+        assert.match(draft.body.token, /^[a-f0-9]{64}$/);
+        assert.equal((await post(socket, 'confirm', { token: draft.body.token, panelOnly: true, warnings: draft.body.warnings })).status, 400);
+        // Change only advisory authority, not the link or card consent image.
+        await states.updateOne({ _id: relayState._id }, { $set: { status: 'not_installed' } });
+        assert.deepEqual((await post(socket, 'confirm', { token: draft.body.token, panelOnly: true })).body,
+            { error: { code: 'REBUILD_PREVIEW_CHANGED' } });
+        assert.equal(await links.countDocuments(), 1);
+        assert.equal(await locks.countDocuments(), 0);
+        assert.equal(events.commit, 3);
+
+        await states.updateOne({ _id: relayState._id }, { $set: { status: 'installed' } });
+        const uuid = '87591698-e715-4343-b7b5-f47f33783a10';
+        await links.updateOne({ _id: link }, { $set: { status: 'offline', tunnelUuid: uuid, tunnelPort: 20443,
+            rebuildApplied: { listener: bridge, mode: 'forward', protocol: 'vless', port: 20443, uuid } } });
+        const applied = await post(socket, 'preview', {});
+        assert.equal(applied.status, 200, JSON.stringify(applied.body));
+        assert.deepEqual(applied.body.dependencies, []);
+        assert.deepEqual(applied.body.warnings, [{ kind: 'relay-exit-lost', nodeId: String(portal), nodeName: 'fixture-P' }]);
+        const nodeBefore = await nodes.find({}).sort({ _id: 1 }).toArray();
+        assert.deepEqual((await post(socket, 'confirm', { token: applied.body.token, panelOnly: true })).body,
+            { outcome: 'panel-only', deleted: String(link) });
+        assert.equal(await links.countDocuments(), 0);
+        assert.equal(await locks.countDocuments(), 0);
+        assert.deepEqual(await states.findOne({ _id: relayState._id }), relayState);
+        assert.deepEqual(await nodes.find({}).sort({ _id: 1 }).toArray(), nodeBefore);
+        assert.equal(await audits.countDocuments(), 2);
+        assert.equal(events.commit, 4);
+        assert.equal(invalidations, 4);
     } finally {
         await new Promise(resolve => server.close(resolve));
         rmSync(dir, { recursive: true });

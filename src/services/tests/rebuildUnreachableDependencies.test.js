@@ -115,6 +115,126 @@ function harness(seed = {}, env = {}) {
 }
 const blocker = (kind, id) => ({ kind, id: String(id).toLowerCase() });
 
+const relayState = { _id: oid(21), node: relay, status: 'installed', desiredState: 'installed',
+    routingMode: 'follow-relay', routingVersion: 1 };
+const card = (_id, name, cascadeRole) => ({ _id, name, cascadeRole, type: 'xray', active: true, password: secret });
+const cards = [card(relay, 'Relay A', 'relay'), card(exit, 'Bridge', 'bridge'), card(other, 'Fallback', 'bridge'),
+    card(secondRelay, 'Relay B', 'relay'), card(portal, 'Portal', 'portal')];
+const applied = (link, priority = 100) => ({ ...link, priority, active: true, status: 'offline', mode: 'reverse',
+    rebuildApplied: { mode: 'reverse', protocol: 'vless', listener: link.portalNode, port: 20443, uuid: String(link._id) } });
+const draft = { ...selected, active: true, status: 'pending', rebuildApplied: null };
+const assessment = (links, state = [relayState], extra = {}) => harness({ [refs.Link]: links, [refs.State]: state, [refs.Node]: cards, ...extra });
+const warning = (kind, nodeId = relay, nodeName = 'Relay A') => ({ kind, nodeId: String(nodeId), nodeName });
+const scoped = { ...wants, nodeIds: cards.map(row => row._id) };
+
+test('never-applied draft at an installed source only reports draft unchanged; another installed relay in the component does not root it', async () => {
+    const f = assessment([draft, applied(row(ingress, relay, other)), applied(row(reroute, secondRelay, other))],
+        [relayState, { ...relayState, _id: oid(22), node: secondRelay }]);
+    assert.deepEqual(await f.scan(scoped), []);
+    assert.deepEqual(await f.scan.inspectLinkRemoval(scoped), { dependencies: [], warnings: [warning('relay-draft-unchanged')] });
+    const connected = assessment([draft, applied(row(ingress, relay, other)), applied(row(reroute, secondRelay, other))],
+        [{ ...relayState, node: secondRelay }]);
+    assert.deepEqual(await connected.scan.inspectLinkRemoval(scoped), { dependencies: [], warnings: [] });
+});
+
+test('never-applied draft still has independent protected checks (dependent-link, route-group and pending operation)', async () => {
+    const f = assessment([draft, applied(row(ingress, portal, relay))], [{ ...relayState, status: 'installing', operationId: oid(51) }],
+        { [groups]: [{ _id: oid(50), paths: [{ linkIds: [linkId] }] }], [jobs]: [{ _id: oid(51), node: relay, status: 'running' }] });
+    assert.deepEqual(await f.scan(scoped), [blocker('dependent-link', ingress), blocker('l2tp-operation', oid(51)), blocker('route-group', oid(50))]);
+});
+
+test('applied sole exit is lost; a real lower-priority fallback is retained, and removing an unused fallback has no warning', async () => {
+    const fallback = applied(row(ingress, relay, other), 200);
+    const unappliedFallback = { ...fallback, rebuildApplied: null, status: 'pending' };
+    for (const [links, warnings] of [
+        [[applied(selected)], [warning('relay-exit-lost')]],
+        [[applied(selected), unappliedFallback], [warning('relay-exit-lost')]],
+        [[applied(selected), fallback], [warning('relay-exit-retained')]],
+        [[applied(selected, 300), fallback], []],
+    ]) {
+        const { scan } = assessment(links);
+        assert.deepEqual(await scan(scoped), []);
+        assert.deepEqual(await scan.inspectLinkRemoval(scoped), { dependencies: [], warnings });
+    }
+});
+
+test('geo-only selected exit warns only for an applicable unshadowed branch', async () => {
+    const geoRouting = { enabled: true, domains: ['example'], geoip: [] };
+    const geo = { ...applied(selected), geoRouting };
+    const fallback = applied(row(ingress, relay, other), 90);
+    assert.deepEqual(await assessment([geo, fallback]).scan.inspectLinkRemoval(scoped), {
+        dependencies: [], warnings: [warning('relay-exit-retained')],
+    });
+    assert.deepEqual(await assessment([geo, { ...fallback, geoRouting }]).scan.inspectLinkRemoval(scoped), {
+        dependencies: [], warnings: [],
+    });
+});
+
+test('transitional state blocks for either physical end or a selected applied route, not a merely possible upstream route', async () => {
+    const state = blocker('relay-state', relayState._id);
+    for (const node of [relay, exit]) {
+        assert.deepEqual(await assessment([applied(selected)], [{ ...relayState, node, status: 'removing' }]).scan(scoped), [state]);
+    }
+    const transit = applied(row(ingress, secondRelay, relay), 200);
+    const preferred = applied(row(reroute, secondRelay, other), 100);
+    const upstream = [{ ...relayState, node: secondRelay, status: 'installing' }];
+    // The independent dependent-link blocker is deliberately not overridden.
+    assert.deepEqual(await assessment([applied(selected), transit, preferred], upstream).scan(scoped), [blocker('dependent-link', ingress)]);
+    assert.deepEqual(await assessment([applied(selected), transit], upstream).scan(scoped), [blocker('dependent-link', ingress), state]);
+    assert.deepEqual(await assessment([applied(selected)], [{ ...relayState, status: 'not_installed' }]).scan(scoped), []);
+});
+
+test('an unfinished referenced operation adds relay-state plus the original operation blocker; terminal history does neither', async () => {
+    const operationId = oid(51), state = [{ ...relayState, operationId }];
+    for (const status of ['running', ['succeeded'], 'succeeded', 'failed', 'rolled_back', 'cancelled']) {
+        const { scan } = assessment([applied(selected)], state, { [jobs]: [{ _id: operationId, node: secondRelay, status }] });
+        assert.deepEqual(await scan(scoped), status !== 'running' && !Array.isArray(status) ? [] :
+            [blocker('l2tp-operation', operationId), blocker('relay-state', relayState._id)]);
+    }
+    await assert.rejects(assessment([applied(selected)], state).scan(scoped), unavailable);
+});
+
+test('unsettled route fields or missing node inventory are not evidence for an applied warning', async () => {
+    await assert.rejects(assessment([{ ...applied(selected), rebuildDesiredEdited: true }]).scan.inspectLinkRemoval(scoped), unavailable);
+    await assert.rejects(assessment([applied(selected)], [relayState], { [refs.Node]: [cards[0]] }).scan.inspectLinkRemoval(scoped), unavailable);
+});
+
+test('follow-relay uses stock choices despite a retained group reference; legacy state without group authority is unproved', async () => {
+    const active = applied(selected);
+    assert.deepEqual(await assessment([active], [{ ...relayState, routeGroup: oid(50) }]).scan.inspectLinkRemoval(scoped), {
+        dependencies: [], warnings: [warning('relay-exit-lost')],
+    });
+    const { routingMode, routingVersion, ...legacy } = relayState;
+    await assert.rejects(assessment([active], [legacy]).scan.inspectLinkRemoval(scoped), unavailable);
+    const group = { _id: oid(50), paths: [{ pathKey: 'primary', linkIds: [linkId] }] };
+    const grouped = { ...legacy, node: secondRelay, routeGroup: group._id, activePathKey: 'primary', status: 'removing' };
+    assert.deepEqual(await assessment([active], [grouped], { [groups]: [group] }).scan(scoped), [
+        blocker('relay-state', grouped._id), blocker('route-group', group._id),
+    ]);
+});
+
+test('a sparse state for an explicitly applied limb cannot establish steady status', async () => {
+    assert.deepEqual(await assessment([applied(selected)], [{ _id: relayState._id, node: relay }]).scan(scoped), [
+        blocker('relay-state', relayState._id),
+    ]);
+});
+
+test('a fallback without an exact applied receipt cannot promise an exit', async () => {
+    const fallback = applied(row(ingress, relay, other), 200);
+    delete fallback.rebuildApplied;
+    await assert.rejects(assessment([applied(selected), fallback]).scan.inspectLinkRemoval(scoped), unavailable);
+});
+
+test('nodeDelete retains the original installed and desired-state guard and never reads warning cards', async () => {
+    for (const row of [relayState, { ...relayState, status: 'not_installed' }]) {
+        const { scan, calls } = assessment([], [row]);
+        await assert.rejects(scan.assertNodeDeleteDependencies({ nodeId: relay }), {
+            code: nodeInUse, dependencies: [blocker('relay-state', row._id)],
+        });
+        assert.ok(!calls.some(call => call.name === refs.Node));
+    }
+});
+
 test('stock absence, explicit null, empty map and password-only directory are not dependencies', async () => {
     const { scan, calls } = harness({ [refs.Link]: [selected, row(other, oid(81), oid(82), { active: false, rebuildApplied: null })],
         [refs.State]: [{ _id: oid(12), node: relay, rebuildAppliedAccountMap: [] }],
@@ -133,6 +253,13 @@ test('applied portal selector survives desired removal, inactive ingress and abs
     const { scan } = harness({ [refs.Link]: [selected, row(ingress, portal, relay,
         { active: false, rebuildExit: null, rebuildAppliedExit: pin })] });
     assert.deepEqual(await scan(wants), [blocker('portal-applied-exit', ingress)]);
+});
+
+test('a legacy applied selector continues to root other guards without proving a physical limb', async () => {
+    const { scan } = harness({ [refs.Link]: [selected, row(ingress, secondRelay, relay,
+        { active: false, rebuildApplied: null, rebuildAppliedExit: { nodeId: other } })],
+    [refs.L2tpUser]: [{ _id: oid(44), relayNode: secondRelay, rebuildExit: pin }] });
+    assert.deepEqual(await scan(wants), [blocker('account-desired-exit', oid(44))]);
 });
 
 test('desired portal path crosses transit and includes requested geo suffix', async () => {

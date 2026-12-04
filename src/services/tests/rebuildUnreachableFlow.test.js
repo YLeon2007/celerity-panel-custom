@@ -84,7 +84,8 @@ function fixture(status = ['reachable', 'unreachable'], { withoutHost = false } 
             assert.equal(id, linkId);
             assert.deepEqual(nodeIds, [...f.ids].sort());
             f.events.push(session ? 'dependencies-in-txn' : 'dependencies');
-            return session && f.fail.txnBlockers ? f.fail.txnBlockers : f.blockers;
+            const dependencies = session && f.fail.txnBlockers ? f.fail.txnBlockers : f.blockers;
+            return f.warnings ? { dependencies, warnings: session && f.fail.txnWarnings ? f.fail.txnWarnings : f.warnings } : dependencies;
         },
         openHost: withoutHost ? undefined : async (node, { verify, graph, linkId: id }) => {
             const nodeId = node._id, role = nodeId === source ? 'relay' : 'bridge';
@@ -157,6 +158,36 @@ function noWrite(f) {
     assert.equal(f.owner, null);
     assert.equal(f.linked, true);
 }
+
+test('warning DTO is allowlisted and bound to the token through locked Confirm', async () => {
+    const f = fixture(['unreachable', 'unreachable'], { withoutHost: true });
+    const warning = { kind: 'relay-exit-lost', nodeId: source, nodeName: 'Relay' };
+    f.warnings = [{ ...warning, private: privateValue }];
+    const report = await f.preview();
+    assert.deepEqual(report.warnings, [warning]);
+    await refuses(f.confirm(report.token, { panelOnly: true, warnings: [] }), 'REBUILD_INVALID_REQUEST');
+    f.warnings = [{ ...warning, kind: 'relay-exit-retained' }];
+    await refuses(f.confirm(report.token, { panelOnly: true }), changed);
+    await refuses(f.confirm(report.token, { panelOnly: true }), gone);
+    noWrite(f);
+    const fresh = await f.preview();
+    assert.deepEqual(await f.confirm(fresh.token, { panelOnly: true }), { outcome: 'panel-only', deleted: linkId });
+    assert.equal(f.effects, 0);
+});
+
+test('warning drift in the settlement callback does not commit, even with no new blockers', async () => {
+    const f = fixture(['unreachable', 'unreachable'], { withoutHost: true });
+    f.warnings = [{ kind: 'relay-draft-unchanged', nodeId: source, nodeName: 'Relay' }];
+    const report = await f.preview();
+    assert.equal(report.warnings[0].kind, 'relay-draft-unchanged');
+    f.fail.txnWarnings = [];
+    await refuses(f.confirm(report.token, { panelOnly: true }), changed);
+    assert.equal(f.linked, true);
+    assert.equal(f.effects, 0);
+    assert.equal(f.owner, null);
+    assert.equal(f.calls.invalidate, 0);
+    assert.deepEqual(f.intent.map(row => row.phase), ['settlement-intent', 'refused']);
+});
 
 test('both reachable: ordinary response, no plan/authority/Remove', async () => {
     const f = fixture(['reachable', 'reachable'], { withoutHost: true });

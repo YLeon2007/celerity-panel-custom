@@ -167,4 +167,4 @@ async function refusePinnedPortals(Node, rows) {
 }
 
 module.exports = { inputExit, storedExit, sameExit, exitDto, validateExit, assertExitsUnused, exitRefusalForError,
-    assertPortalSourceExitsUnused, plainName, id, PORTAL_EXIT_INVALID };
+    assertPortalSourceExitsUnused, plainName, id, validReceipt, PORTAL_EXIT_INVALID };

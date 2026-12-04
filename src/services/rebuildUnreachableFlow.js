@@ -39,7 +39,7 @@ const text = (value, max) => typeof value === 'string' && value.length > 0 && va
     value.isWellFormed() && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
 const roster = (items, max) => Array.isArray(items) && items.length <= max;
 const nodeIdOf = value => value instanceof ObjectId ? value.toHexString() : value;
-const settlementRefusals = new Set(['REBUILD_LINK_CHANGED', inUse, lost,
+const settlementRefusals = new Set(['REBUILD_LINK_CHANGED', changed, inUse, lost,
     'REBUILD_UNREACHABLE_SETTLEMENT_INVALID', 'REBUILD_UNREACHABLE_SETTLEMENT_UNAVAILABLE']);
 const hostRefusals = new Set([lost, changed, inUse, 'REBUILD_DISABLED', 'REBUILD_XRAY_VERSION_UNKNOWN',
     'REBUILD_L2TP_BINDING_MISMATCH', 'REBUILD_L2TP_BINDING_CHANGED', 'REBUILD_MAIN_AUTHORITY_UNPROVED',
@@ -119,6 +119,19 @@ function dependenciesView(rows) {
         }
         return view;
     });
+}
+
+const WARNING_KINDS = new Set(['relay-exit-retained', 'relay-exit-lost', 'relay-draft-unchanged']);
+function warningsView(rows, nodeIds) {
+    need(roster(rows, MAX_ROWS), dependenciesUnproved);
+    const seen = new Set();
+    return Array.from(rows, row => {
+        need(plain(row) && WARNING_KINDS.has(row.kind) && match(ID, row.nodeId) && nodeIds.includes(row.nodeId)
+            && !seen.has(row.nodeId) && text(row.nodeName, 128), dependenciesUnproved);
+        const { kind, nodeId, nodeName } = row;
+        seen.add(nodeId);
+        return { kind, nodeId, nodeName };
+    }).sort((a, b) => a.nodeId.localeCompare(b.nodeId));
 }
 
 function inspectPlan(plan, nodeId) {
@@ -208,8 +221,14 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
         return { skipped, mode: ['ordinary', 'one-side', 'panel-only'][skipped.length],
             reachable: skipped.length === 1 ? scope.ends.find(end => end.nodeId !== skipped[0].nodeId) : undefined };
     }
-    async function blockers(linkId, scope, session) {
-        try { return dependenciesView(await getDependencies({ linkId, nodeIds: scope.nodeIds, session })); }
+    async function dependenciesFor(linkId, scope, session) {
+        try {
+            const result = await getDependencies({ linkId, nodeIds: scope.nodeIds, session });
+            // Older injected scanners return only the dependency array.
+            if (Array.isArray(result)) return { dependencies: dependenciesView(result), warnings: [] };
+            need(plain(result), dependenciesUnproved);
+            return { dependencies: dependenciesView(result.dependencies), warnings: warningsView(result.warnings, scope.nodeIds) };
+        }
         catch { fail(dependenciesUnproved); }
     }
     async function readHost(side, scope, linkId, verify, use, onCloseLost) {
@@ -247,7 +266,9 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                     skippedEndpoints: skipped.map(({ nodeId, name }) => ({ nodeId, name })),
                     applyNodeId: reachable.nodeId, applyNodeName: reachable.name }) };
             if (mode === 'ordinary') return report;
-            report.dependencies = await blockers(linkId, scope);
+            const { dependencies, warnings } = await dependenciesFor(linkId, scope);
+            report.dependencies = dependencies;
+            if (warnings.length) report.warnings = warnings;
             if (report.dependencies.length) return report;
             const verify = async () => {
                 need((await capture(linkId)).consentSha256 === scope.consentSha256, changed);
@@ -263,7 +284,8 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
             // Never store a host/channel, profile, inventory card, or BSON in a ticket.
             const token = randomBytes(32).toString('hex');
             tickets.set(token, { principal, expires: now + TTL_MS, linkId, mode, nodeIds: scope.nodeIds,
-                consentSha256: scope.consentSha256, skipped: skippedIds, applyNodeId: reachable?.nodeId, planSha256: plan?.planSha256 });
+                consentSha256: scope.consentSha256, warningsSha256: pin(warnings), skipped: skippedIds,
+                applyNodeId: reachable?.nodeId, planSha256: plan?.planSha256 });
             return { ...report, token };
         } finally { previews--; }
     }
@@ -296,7 +318,12 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                     await verify();
                     return scope;
                 };
-                const unused = async (scope, session) => (await blockers(linkId, scope, session)).length === 0;
+                const unused = async (scope, session) => {
+                    const { dependencies, warnings } = await dependenciesFor(linkId, scope, session);
+                    if (dependencies.length) return false;
+                    need(pin(warnings) === ticket.warningsSha256, changed);
+                    return true;
+                };
                 try {
                     freshTicket();
                     const scope = await checkedCapture(undefined, scope => scope.consentSha256 === ticket.consentSha256);
