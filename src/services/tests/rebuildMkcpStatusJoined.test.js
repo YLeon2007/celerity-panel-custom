@@ -8,6 +8,7 @@ const { mongo: { BSON }, Types: { ObjectId } } = require('mongoose');
 const { request } = require('./helpers/rebuildPanelRequest');
 const Link = require('../../models/cascadeLinkModel');
 const Node = require('../../models/hyNodeModel');
+const State = require('../../modules/relay-l2tp/models/relayL2tpStateModel');
 const cascade = require('../cascadeService');
 const mcp = require('../../mcp/tools/cascade');
 const router = require('../../routes/cascade');
@@ -48,7 +49,7 @@ test('real Apply settlement publishes only mKCP configuration state through REST
         portalNode: nodes[i]._id, bridgeNode: nodes[i + 1]._id, status: 'pending', active: true,
         tunnelPort: 43119 + i, tunnelUuid: `00000000-0000-4000-8000-00000000000${i}`, tunnelProtocol: 'vless',
         tunnelTransport: 'kcp', tunnelSecurity: 'none', tunnelEncryption: 'none', rebuildApplied: null }));
-    for (const [model, records] of [[Link, rows], [Node, nodes]]) {
+    for (const [model, records] of [[Link, rows], [Node, nodes], [State, []]]) {
         t.mock.method(model.collection, 'find', (filter, options) => ({ toArray: async () => find(records, filter, options) }));
         t.mock.method(model.collection, 'findOne', async (filter, options) => find(records, filter, options)[0] ?? null);
     }
@@ -70,7 +71,7 @@ test('real Apply settlement publishes only mKCP configuration state through REST
         return { acknowledged: true, matchedCount: 0, modifiedCount: 0 };
     });
     const profiles = new Map(nodes.map(node => [String(node._id), { main: JSON.parse(generateXrayConfigWithApi(node, [])), bridge: null }]));
-    const service = createRebuildService({ Link, Node, State: { find: () => ({ select() { return this; }, lean: async () => [] }) },
+    const service = createRebuildService({ Link, Node, State,
         env: { C3_REBUILD_ENABLED: 'true', PANEL_DOMAIN: 'panel.fixture.invalid' },
         locks: { run: work => work(async () => {}) }, assertNoRelayAccountIntent: async () => {},
         sync: { _getUsersForNode: async () => [] }, cache: { invalidateAllSubscriptions: async () => {} },

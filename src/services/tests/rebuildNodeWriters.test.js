@@ -112,16 +112,38 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
         async findOneAndDelete(filter, options) { observe('delete', options); return copy(matching(filter)[0]); },
     });
     fixture(User, { async updateMany(_, __, options) { observe('user unlink', options); return { acknowledged: true }; } });
-    fixture(State, { async findOne({ node }, options) {
+    const relayRefs = { $in: [rows[1]._id, relayId] };
+    function assertRawExitRead(options) {
+        assert.ok(held, 'raw exit dependency reads must hold Apply');
+        assert.deepEqual(options, { maxTimeMS: 5000, readPreference: 'primary', readConcern: { level: 'majority' },
+            collation: { locale: 'simple' }, projection: { _id: 1 } });
+    }
+    fixture(State, { async findOne(filter, options) {
+        // No applied account-exit map in this fixture; this raw existence
+        // check is separate from the Mongoose ownership read below.
+        if (Object.hasOwn(filter, '$expr')) {
+            assertRawExitRead(options);
+            assert.deepEqual(filter, { node: relayRefs, rebuildAppliedAccountMap: { $exists: true },
+                $expr: { $ne: ['$rebuildAppliedAccountMap', []] } });
+            return null;
+        }
+        const { node } = filter;
         assert.ok(held, 'ownership read must hold Apply');
         assert.equal(options.readConcern.level, 'majority');
         assert.equal(options.readPreference.mode, 'primary');
         if (relayState instanceof Error) throw relayState;
         return String(node) === relayId && relayState ? { status: relayState, desiredState: 'installed' } : null;
     } });
-    fixture(Account, { async countDocuments() { return 2; }, async findOne({ relayNode: { $in: [relayNode] } }) {
+    fixture(Account, { async countDocuments() { return 2; }, async findOne(filter, options) {
         assert.ok(held);
-        return String(relayNode) === relayId && replica ? { _id: rows[1]._id } : null;
+        if (Object.hasOwn(filter, '$expr')) {
+            assertRawExitRead(options);
+            assert.deepEqual(filter, { relayNode: relayRefs,
+                $expr: { $not: [{ $in: [{ $type: '$rebuildExit' }, ['missing', 'null']] }] } });
+            return null; // A replica, when present, inherits its exit.
+        }
+        assert.deepEqual(filter, { relayNode: relayRefs });
+        return replica ? { _id: rows[1]._id } : null;
     } });
     for (const method of ['setupXrayNode', 'setupXrayNodeWithAgent', 'setupNode', 'startNodeRuntime', 'stopNodeRuntime', 'connectSSH']) {
         t.mock.method(setup, method, async () => { observe(method); return { success: true }; });
