@@ -1593,6 +1593,7 @@
       "otherDependency": "Другая зависимость",
       "reasons": {
         "REBUILD_UNREACHABLE_MAIN_HOST_AUTHORITY_UNPROVED": "Не удалось подтвердить право на изменение профиля MAIN на доступном узле.",
+        "REBUILD_UNREACHABLE_HOST_UNSUPPORTED": "Удаление только с доступного узла в этой версии недоступно. Изменений нет.",
         "REBUILD_UNREACHABLE_HOST_AUTHORITY_UNPROVED": "Не удалось подтвердить право на изменение доступного узла.",
         "REBUILD_UNREACHABLE_IN_USE": "От этой связи всё ещё зависят другие ресурсы.",
         "REBUILD_UNREACHABLE_DEPENDENCIES_UNAVAILABLE": "Не удалось проверить зависимости связи.",

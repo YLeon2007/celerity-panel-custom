@@ -1751,6 +1751,7 @@
       "otherDependency": "其他依赖项",
       "reasons": {
         "REBUILD_UNREACHABLE_MAIN_HOST_AUTHORITY_UNPROVED": "无法确认是否有权更改可达节点上的 MAIN 配置。",
+        "REBUILD_UNREACHABLE_HOST_UNSUPPORTED": "此版本不支持仅从可达节点移除链路。未进行任何更改。",
         "REBUILD_UNREACHABLE_HOST_AUTHORITY_UNPROVED": "无法确认是否有权更改可达节点。",
         "REBUILD_UNREACHABLE_IN_USE": "其他资源仍依赖此链路。",
         "REBUILD_UNREACHABLE_DEPENDENCIES_UNAVAILABLE": "无法核实链路的依赖关系。",

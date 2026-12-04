@@ -117,7 +117,10 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                     nodePresent = false;
                     return send({ success: true, warning: 'REBUILD_LOCK_RELEASE_UNCONFIRMED', retryAllowed: false, message: marker });
                 }
-                if (reply?.nodeUnknown) return send({ code: 'REBUILD_NODE_DELETE_COMMIT_UNKNOWN', retryAllowed: false }, 409);
+                if (reply?.nodeUnknown) {
+                    if (reply.committedWithoutReply) nodePresent = false;
+                    return send({ code: 'REBUILD_NODE_DELETE_COMMIT_UNKNOWN', retryAllowed: false }, 409);
+                }
                 if (reply?.nodeDeleted) return send({ success: true });
                 return send({ code: 'REBUILD_NODE_DEPENDENCIES_IN_USE', error: marker, dependencies: [
                     { kind: 'incident-link', id: linkId }, { kind: 'account-desired-exit', id: target },
@@ -380,6 +383,19 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         assert.deepEqual(nodeReads, [`/api/nodes/${source}/status`]);
         waiting();
         await browser.click(close); await browser.wait(`!${visibleDialog} && !C3RebuildPreview.isRemovingUnreachable()`);
+        assert.deepEqual(requests, [['DELETE', `/api/nodes/${source}`]]);
+        assert.equal(pageReads, 1);
+
+        reset('ordinary', { nodeUnknown: true, committedWithoutReply: true, holdNodeRead: true });
+        present = false;
+        await open(); await browser.click(nodeDelete); await browser.wait(visibleDialog);
+        await browser.click(apply); await waitForResult(words('en').nodeUnknown);
+        await browser.wait(`!!document.querySelector('${nodeRows(source)}')`);
+        assert.deepEqual(nodeReads, [`/api/nodes/${source}/status`]);
+        waiting();
+        await browser.wait(`!document.querySelector('${nodeRows(source)}')`);
+        assert.equal(await browser.evaluate(`document.querySelectorAll('${nodeRows(target)}').length`), 2);
+        await waitForResult(words('en').nodeUnknown);
         assert.deepEqual(requests, [['DELETE', `/api/nodes/${source}`]]);
         assert.equal(pageReads, 1);
 

@@ -126,6 +126,8 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
             connection.on('authentication', ctx => { auth++; ctx.reject(); });
         });
         ssh.listen(0, '127.0.0.1');
+        const restoredIp = '192.0.2.243';
+        let addressAdded = false;
         try {
             await once(ssh, 'listening');
             await nodes.updateOne({ _id: portal }, { $set: { ip: '127.0.0.1', ssh: { port: ssh.address().port }, cascadeRole: 'relay' } });
@@ -147,8 +149,35 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
             assert.equal(auth, 0);
             assert.equal(await links.countDocuments(), 1);
             assert.equal(await locks.countDocuments(), 0);
-        } finally {
+
+            // Keep the DB snapshot and Preview token intact. Only the
+            // fixture's reachability changes: a loopback address and SSH
+            // listener appear after the panel-only ticket was issued.
+            const sshPort = ssh.address().port;
+            await nodes.updateOne({ _id: bridge }, { $set: { ip: restoredIp } });
+            const stale = await post(socket, 'preview', {});
+            assert.equal(stale.status, 200);
+            assert.equal(stale.body.mode, 'panel-only');
+            assert.match(stale.body.token, /^[a-f0-9]{64}$/);
             await new Promise(resolve => ssh.close(resolve));
+            execFileSync('/usr/sbin/ip', ['addr', 'add', `${restoredIp}/32`, 'dev', 'lo'], { timeout: 1000 });
+            addressAdded = true;
+            ssh.listen(sshPort, restoredIp);
+            await once(ssh, 'listening');
+            const refused = await post(socket, 'confirm', { token: stale.body.token, panelOnly: true });
+            assert.equal(refused.status, 409);
+            assert.equal(refused.body.error.code, 'REBUILD_PREVIEW_CHANGED');
+            assert.equal(connections, 3);
+            assert.equal(auth, 0);
+            assert.equal(await links.countDocuments(), 1);
+            assert.equal(await locks.countDocuments(), 0);
+            assert.equal(await audits.countDocuments(), 0);
+            assert.equal(events.commit, 0);
+        } finally {
+            try { await new Promise(resolve => ssh.close(resolve)); }
+            finally {
+                if (addressAdded) execFileSync('/usr/sbin/ip', ['addr', 'del', `${restoredIp}/32`, 'dev', 'lo'], { timeout: 1000 });
+            }
             await nodes.updateOne({ _id: portal }, { $set: { ip: '192.0.2.1', cascadeRole: 'portal' }, $unset: { ssh: '' } });
             await nodes.updateOne({ _id: bridge }, { $set: { ip: '192.0.2.2' }, $unset: { ssh: '' } });
         }

@@ -1593,6 +1593,7 @@
       "otherDependency": "Other dependency",
       "reasons": {
         "REBUILD_UNREACHABLE_MAIN_HOST_AUTHORITY_UNPROVED": "Could not verify authority to change MAIN on the reachable node.",
+        "REBUILD_UNREACHABLE_HOST_UNSUPPORTED": "Removal from just the reachable node is not available in this version. Nothing was changed.",
         "REBUILD_UNREACHABLE_HOST_AUTHORITY_UNPROVED": "Could not verify authority to change the reachable node.",
         "REBUILD_UNREACHABLE_IN_USE": "Other resources still depend on this link.",
         "REBUILD_UNREACHABLE_DEPENDENCIES_UNAVAILABLE": "Could not verify the link's dependencies.",
