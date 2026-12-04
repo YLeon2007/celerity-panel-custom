@@ -3,8 +3,9 @@ const modernMap = typeof useModernMap !== 'undefined' && useModernMap;
 const openMap = typeof nodesMapQuery !== 'undefined' && Boolean(nodesMapQuery);
 const rebuildClassicMap = typeof c3Rebuild !== 'undefined' && c3Rebuild && !modernMap && openMap;
 const panelToken = typeof csrfToken === 'string' ? csrfToken : '';
-const canManageLinks = Boolean(modernMap && typeof c3Rebuild !== 'undefined' && c3Rebuild === true && panelToken);
-const mapAssetRevision = 'fb378b4054c7de16';
+const canRemoveUnreachable = Boolean(typeof c3Rebuild !== 'undefined' && c3Rebuild === true && panelToken);
+const canManageLinks = modernMap && canRemoveUnreachable;
+const mapAssetRevision = '4e57e3025a6e143f';
 const nodeMetaLabels = {
     transportTitle: t('nodes.nodeMetaTransport'),
     securityTitle: t('nodes.nodeMetaSecurity'),
@@ -286,6 +287,9 @@ function nodeMetaFor(node) {
                                 <% } %>
                                 <%- include('partials/node-delete-button', { node, deleteClass: 'btn-icon btn-icon-danger' }) %>
                             </div>
+                            <% if (canRemoveUnreachable && node.type === 'xray') { %>
+                                <%- include('partials/node-unreachable-links', { node }) %>
+                            <% } %>
                         </td>
                     </tr>
                     <% }); %>
@@ -396,6 +400,9 @@ function nodeMetaFor(node) {
                         <% } %>
                         <%- include('partials/node-delete-button', { node, deleteClass: 'btn btn-sm btn-danger' }) %>
                     </div>
+                    <% if (canRemoveUnreachable && node.type === 'xray') { %>
+                        <%- include('partials/node-unreachable-links', { node }) %>
+                    <% } %>
                 </div>
             <% }); %>
         </div>
@@ -1403,7 +1410,7 @@ function loadNetworkScripts() {
         'https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.30.4/cytoscape.min.js',
         'https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js',
         'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js',
-        window._c3Rebuild ? '/js/network.js?v=2d30496fc3d4513d' : '/js/network.min.js?v=ceb598cb633c877f'
+        window._c3Rebuild ? '/js/network.js?v=2bfdc3f075585a2d' : '/js/network.min.js?v=ceb598cb633c877f'
     ];
 
     let idx = 0;

@@ -324,6 +324,7 @@
                 if (data?.csrfRequired !== true || typeof token !== 'string' || token.length !== 43
                     || !/^[A-Za-z0-9_-]+$/.test(token) || token === rejectedToken) return false;
                 csrfToken = token;
+                window._networkCsrfToken = token;
                 return true;
             })().catch(() => false).finally(() => {
                 clearTimeout(timeout);
@@ -635,6 +636,9 @@
 
         setInterval(refreshStatuses, 30000);
         if (rebuild) document.addEventListener('visibilitychange', expireReverseDisplay);
+        if (rebuild) window.C3RebuildPreview?.onRemoveReadback?.(async () => {
+            if (await loadTopology()) closeInfoModal();
+        });
 
         if (typeof ResizeObserver !== 'undefined') {
             new ResizeObserver(function () { if (cy) cy.resize(); })
@@ -1317,7 +1321,23 @@
             '<p class="info-hint">' + escHtml(syncDomainScope) + '</p>' +
             (domainSyncAnchorError(lid)
                 ? '<p class="info-hint">' + escHtml(domainSyncAnchorError(lid)) + '</p>' : ''));
-        if (rebuild) expireReverseDisplay();
+        if (rebuild) {
+            expireReverseDisplay();
+            const action = previewLabels?.removeUnreachable;
+            const preview = window.C3RebuildPreview;
+            if (!action || typeof preview?.removeUnreachable !== 'function' || !/^[a-f0-9]{24}$/i.test(lid || '') ||
+                !csrfToken || d.isCdnEdge) return;
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'btn btn-sm btn-danger';
+            button.dataset.removeUnreachableLink = lid;
+            button.textContent = action.title;
+            button.onclick = () => {
+                if (document.getElementById('btnDelete')?.disabled) return;
+                return preview.removeUnreachable({ linkId: lid, ordinary: () => deleteCascadeLink(lid) });
+            };
+            document.querySelector('#nodeInfoBody .info-actions')?.appendChild(button);
+        }
     }
 
     function linkStateFields(d) {
@@ -2218,6 +2238,10 @@
     };
 
     window._cascadeDelete = async function (linkId) {
+        if (!window.C3RebuildPreview?.isRemovingUnreachable?.()) return deleteCascadeLink(linkId);
+    };
+
+    async function deleteCascadeLink(linkId) {
         const pending = deleteTombstones.get(linkId);
         if (pending?.jobId) {
             showToast((pending.reconcile ? (i18n.reconcileRequired || 'Ожидает сверки')
@@ -2272,7 +2296,7 @@
             }
             showToast((i18n.networkError || 'Error') + ': ' + err.message, 'error');
         } finally { resetActionLoading(); }
-    };
+    }
 
     window._cascadeEdit = async function (linkId) {
         try {

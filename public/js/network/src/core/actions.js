@@ -110,7 +110,7 @@ export function createActions(store) {
     let openedEdit = null;
 
     async function run(task, onBusy) {
-        if (busy) return onBusy;
+        if (busy || window.C3RebuildPreview?.isRemovingUnreachable?.()) return onBusy;
         busy = true;
         let needsRefresh = false;
         const refresh = () => {
@@ -229,17 +229,19 @@ export function createActions(store) {
         return true;
     }
 
+    async function runExistingLink(linkId, operation, markWrite, refuse) {
+        let client;
+        try { client = createRebuildClient(); } catch (err) {
+            await refuse(refusalInfo(err).message || t('map.rebuild.previewUnavailable'));
+            return false;
+        }
+        return previewAndWrite(client, linkId, operation, markWrite, refuse);
+    }
+
     async function applySelection(edgeId, operation) {
         const linkId = selectedLinkId(edgeId);
         if (!linkId) return false;
-        return run(async (markWrite, refuse) => {
-            let client;
-            try { client = createRebuildClient(); } catch (err) {
-                await refuse(refusalInfo(err).message || t('map.rebuild.previewUnavailable'));
-                return false;
-            }
-            return previewAndWrite(client, linkId, operation, markWrite, refuse);
-        }, false);
+        return run((markWrite, refuse) => runExistingLink(linkId, operation, markWrite, refuse), false);
     }
 
     async function saveAndDeploy(body, markWrite, refuse, binding = null) {
@@ -339,6 +341,15 @@ export function createActions(store) {
         deploy: edgeId => applySelection(edgeId, 'deploy'),
         deployChain: edgeId => applySelection(edgeId, 'deployChain'),
         remove: edgeId => applySelection(edgeId, 'remove'),
+        removeUnreachable(edgeId) {
+            const linkId = selectedLinkId(edgeId);
+            const edge = store.index.links.get(edgeId);
+            const preview = window.C3RebuildPreview;
+            if (!linkId || edge.isInternetEdge || edge.isCdnEdge || typeof preview?.removeUnreachable !== 'function') return false;
+            return run((markWrite, refuse) => preview.removeUnreachable({ linkId,
+                ordinary: () => runExistingLink(linkId, 'remove', markWrite, refuse),
+            }), false);
+        },
         checkHealth,
         createAndDeploy,
         loadEdit,

@@ -271,5 +271,185 @@
         return allowed && accepted === true ? previewId : stop(allowed ? labels.cancelled : title);
     }
 
-    window.C3RebuildPreview = Object.freeze({ confirmReport, showRefusal, describeApplyFailure });
+    const cascade = '/api/cascade';
+    const panelToken = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}(?![\s\S])/.test(value);
+    const readbacks = new Set();
+    const removalResults = new Map();
+    let removingUnreachable = false;
+    const onRemoveReadback = listener => readbacks.add(listener);
+    const refreshRemovedLink = linkId => Promise.allSettled([...readbacks].map(read => Promise.resolve().then(() => read(linkId))));
+    const removalCopy = () => window._networkRebuildPreviewI18n?.removeUnreachable;
+
+    function planLines(rows, fields) {
+        if (rows.length > 50) return null;
+        const lines = rows.map(row => fields.map(field => oneLine(row?.[field])).filter(Boolean).join(' · '));
+        return lines.every(Boolean) ? lines : null;
+    }
+
+    function section(title, lines, copy) {
+        return `${title}\n${lines.length ? lines.map(line => `• ${line}`).join('\n') : copy.none}`;
+    }
+
+    async function cascadeJson(path, { method = 'GET', csrf, body } = {}) {
+        const url = new URL(cascade + path, window.location.origin).href;
+        const response = await fetch(url, {
+            method, mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
+            headers: { Accept: 'application/json', ...(body && { 'Content-Type': 'application/json', 'x-csrf-token': csrf }) },
+            ...(body && { body: JSON.stringify(body) }),
+            ...((method === 'GET' || path.endsWith('/preview')) && { signal: AbortSignal.timeout(30000) }),
+        });
+        if (response.redirected || response.url !== url || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') || '')) {
+            throw new Error('Unexpected cascade response');
+        }
+        return { status: response.status, data: await response.json() };
+    }
+
+    function renderPlan(plan, linkId, copy) {
+        if (!plan || Object.hasOwn(plan, 'error') || plan.linkId !== linkId ||
+            !['ordinary', 'one-side', 'panel-only'].includes(plan.mode) ||
+            ![plan.skipped, plan.changes, plan.dependencies].every(Array.isArray)) return null;
+        const { mode, skipped, changes, dependencies, token } = plan;
+        const count = mode === 'ordinary' ? 0 : mode === 'one-side' ? 1 : 2;
+        if (skipped.length !== count || (mode === 'panel-only' && changes.length) ||
+            skipped.some(node => !publicId(node?.nodeId) || !['source', 'target'].includes(node.side)) ||
+            new Set(skipped.map(node => node.side)).size !== count || new Set(skipped.map(node => node.nodeId)).size !== count) return null;
+        if (mode === 'ordinary') return plan.allowed === false ? null : { mode };
+        const plannedChanges = planLines(changes, ['name', 'nodeName', 'role', 'profile', 'action', 'section', 'kind', 'tag', 'label']);
+        const remaining = planLines(dependencies, ['kind', 'name', 'label', 'id']);
+        if (!plannedChanges || !remaining) return null;
+        const allowed = plan.allowed !== false && typeof token === 'string' && token.trim().length > 0;
+        const details = [linkId,
+            section(copy.skipped, skipped.map(node => `${copy[node.side]}: ${oneLine(node.name) || node.nodeId}`), copy),
+            section(copy.changes, plannedChanges, copy),
+            section(copy.dependencies, remaining, copy),
+        ].join('\n\n');
+        return { mode, token, allowed, details };
+    }
+
+    // A card can open the same normal Rebuild Remove preview without booting
+    // a map renderer. It uses the standard endpoint and exact normal token.
+    async function removeOrdinaryFromCard(linkId, csrf, lookupNode, copy) {
+        try {
+            const { status, data: report } = await cascadeJson('/rebuild/preview', { method: 'POST', csrf, body: { linkId, remove: true } });
+            if (status !== 200 || !report || Object.hasOwn(report, 'error')) {
+                const refusal = describeApplyFailure(status, report?.error);
+                await showRefusal(refusal?.message || copy.refused, refusal?.title);
+                return;
+            }
+            const expectedPreview = await confirmReport({ report, removing: true, lookupNode });
+            if (!expectedPreview) return;
+            if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged);
+            let key = 'confirmUnknown';
+            try {
+                const { status, data } = await cascadeJson(`/links/${linkId}`, { method: 'DELETE', csrf, body: { expectedPreview } });
+                if (status === 200 && data?.executionMode === 'rebuild' && data.allowed === true && data.deleted === linkId &&
+                    data.previewId === expectedPreview && !Object.hasOwn(data, 'error')) key = 'ordinaryDeleted';
+            } catch (_) { /* A lost reply does not prove that Remove was not dispatched. */ }
+            removalResults.set(linkId, key);
+            await refreshRemovedLink(linkId);
+            await showRefusal(copy[key], copy.title);
+        } catch (_) {
+            await showRefusal(copy.refused);
+        }
+    }
+
+    // The plan is server-owned: never infer reachability from telemetry, and
+    // never reinterpret a refusal as permission to run normal or panel-only Remove.
+    async function removeUnreachable({ linkId, ordinary, lookupNode }) {
+        const copy = removalCopy(), labels = window._networkRebuildPreviewI18n;
+        if (!copy || !publicId(linkId) || removingUnreachable || previewDialogPending || document.getElementById('rebuildPreview')?.open) return;
+        removingUnreachable = true;
+        try {
+            const csrf = window._networkCsrfToken;
+            if (!panelToken(csrf)) return await showRefusal(copy.sessionChanged);
+            if (removalResults.has(linkId)) return await showRefusal(copy[removalResults.get(linkId)], copy.title);
+            const path = `/rebuild/links/${linkId}/remove-unreachable`;
+            let plan;
+            try {
+                const { status, data } = await cascadeJson(`${path}/preview`, { method: 'POST', csrf, body: {} });
+                if (status === 200) plan = renderPlan(data, linkId, copy);
+            } catch (_) { /* A failed preview never supplies authority. */ }
+            if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged);
+            if (!plan) return await showRefusal(copy.refused, copy.title);
+            if (plan.mode === 'ordinary') {
+                return await (ordinary ? ordinary() : removeOrdinaryFromCard(linkId, csrf, lookupNode, copy));
+            }
+            const panelOnly = plan.mode === 'panel-only';
+            const approved = await showRebuildPreview({ title: copy.title, details: plan.details, allowed: plan.allowed,
+                warning: plan.allowed ? copy[panelOnly ? 'panelOnlyWarning' : 'oneSideWarning'] : copy.refused,
+                applyLabel: copy[panelOnly ? 'confirmPanelOnly' : 'confirmOneSide'] }, labels);
+            if (!approved) return;
+            if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged);
+            let key = 'confirmUnknown';
+            try {
+                const { status, data } = await cascadeJson(`${path}/confirm`, { method: 'POST', csrf,
+                    body: { token: plan.token, ...(panelOnly && { panelOnly: true }) } });
+                if (status === 200 && data?.deleted === linkId && data.outcome === (panelOnly ? 'panel-only' : 'deleted') &&
+                    !Object.hasOwn(data, 'error')) key = panelOnly ? 'panelOnlyDeleted' : 'deleted';
+                else if (status === 409 && data?.error?.code === 'REBUILD_UNREACHABLE_APPLY_UNKNOWN') key = 'applyUnknown';
+                else if (status === 409 && data?.error?.code === 'REBUILD_UNREACHABLE_SETTLEMENT_UNKNOWN') key = 'settlementUnknown';
+                else if (status >= 400 && status < 500) key = 'confirmRefused';
+            } catch (_) { /* A lost or unusable Confirm reply is also uncertain. */ }
+            if (key !== 'confirmRefused') removalResults.set(linkId, key);
+            await refreshRemovedLink(linkId);
+            // Readback can change the selection or remove the invoking control;
+            // it cannot change the meaning of the operation's response.
+            await showRefusal(copy[key], copy.title);
+        } finally {
+            removingUnreachable = false;
+        }
+    }
+
+    function installRemovalCards() {
+        const cards = [...document.querySelectorAll('[data-remove-unreachable-node]')];
+        if (!cards.length) return;
+        const copy = removalCopy();
+        let generation = 0;
+        async function refreshCards(removedId) {
+            const open = cards.filter(card => card.open);
+            if (!open.length) return;
+            const read = ++generation;
+            const replace = (card, text) => card.querySelector('[data-remove-unreachable-list]').replaceChildren(text);
+            open.forEach(card => replace(card, copy.loading));
+            try {
+                const { status, data } = await cascadeJson('/topology');
+                if (status !== 200 || !Array.isArray(data?.nodes) || !Array.isArray(data.edges)) throw new Error('No topology');
+                if (generation !== read) return;
+                const nodes = new Map(data.nodes.map(({ data: node }) => [node.id, { label: node.label, role: node.cascadeRole }]));
+                const links = data.edges.map(edge => edge.data).filter(edge => publicId(edge?.linkId) &&
+                    edge.id === `link-${edge.linkId}` && publicId(edge.source) && publicId(edge.target) &&
+                    edge.source !== edge.target && !edge.isInternetEdge && !edge.isCdnEdge);
+                if (removedId && !data.edges.some(edge => edge?.data?.linkId === removedId)) {
+                    for (const row of document.querySelectorAll(`[data-node-cascade-link="${removedId}"]`)) {
+                        const container = row.closest('.card');
+                        row.remove();
+                        const count = container?.querySelector('[data-node-cascade-link-count]');
+                        if (count) count.textContent = String(container.querySelectorAll('[data-node-cascade-link]').length);
+                    }
+                }
+                for (const card of open) {
+                    const id = card.dataset.removeUnreachableNode;
+                    const buttons = links.filter(edge => edge.source === id || edge.target === id).map(edge => {
+                        const btn = document.createElement('button');
+                        btn.type = 'button';
+                        btn.className = 'btn btn-sm btn-outline';
+                        btn.dataset.removeUnreachableLink = edge.linkId;
+                        const name = id => oneLine(nodes.get(id)?.label) || id;
+                        btn.textContent = `${copy.title}: ${name(edge.source)} → ${name(edge.target)}`;
+                        btn.onclick = () => removeUnreachable({ linkId: edge.linkId, lookupNode: key => nodes.get(key) });
+                        return btn;
+                    });
+                    card.querySelector('[data-remove-unreachable-list]').replaceChildren(...(buttons.length ? buttons : [copy.noLinks]));
+                }
+            } catch (_) {
+                if (generation === read) open.forEach(card => replace(card, copy.readFailed));
+            }
+        }
+        cards.forEach(card => card.addEventListener('toggle', () => { if (card.open) refreshCards(); }));
+        onRemoveReadback(refreshCards);
+    }
+
+    window.C3RebuildPreview = Object.freeze({ confirmReport, showRefusal, describeApplyFailure,
+        removeUnreachable, onRemoveReadback, isRemovingUnreachable: () => removingUnreachable });
+    if (typeof document.querySelectorAll === 'function' && removalCopy()) installRemovalCards();
 })();

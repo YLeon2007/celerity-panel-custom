@@ -95,12 +95,15 @@
     <div class="card-header">
         <h2><i class="ti ti-topology-star-3" style="margin-right:6px"></i> <%= t('nodes.cascadeLinks') %></h2>
         <% if (cascadeLinks && cascadeLinks.length > 0) { %>
-        <span class="badge badge-secondary"><%= cascadeLinks.length %></span>
+        <span class="badge badge-secondary" data-node-cascade-link-count><%= cascadeLinks.length %></span>
         <% } %>
         <a href="/panel/nodes" onclick="switchNodesViewNetwork(); return false;" class="btn btn-sm" style="margin-left:auto">
             <i class="ti ti-map-2"></i> <%= t('nodes.goToNetworkMap') %>
         </a>
     </div>
+    <% if (locals.c3Rebuild === true && locals.csrfToken) { %>
+    <div class="card-body"><%- include('../node-unreachable-links', { node }) %></div>
+    <% } %>
     <% if (cascadeLinks && cascadeLinks.length > 0) { %>
     <div class="card-body no-padding">
         <table class="table cascade-links-table">
@@ -119,7 +122,7 @@
                     const isPortal = link.portalNode && link.portalNode._id.toString() === node._id.toString();
                     const statusClass = link.status === 'online' ? 'success' : (link.status === 'error' ? 'danger' : (link.status === 'deployed' ? 'info' : 'warning'));
                 %>
-                <tr>
+                <tr data-node-cascade-link="<%= link._id %>">
                     <td><strong><%= link.name %></strong></td>
                     <td>
                         <% if (link.portalNode) { %>

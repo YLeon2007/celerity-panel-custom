@@ -29,6 +29,12 @@ previewLabels.fingerprint = Object.fromEntries([
 previewLabels.neighbor = Object.fromEntries(['neighborRefused', 'neighborUnknown', 'neighborRuntimeForeignChange', 'neighborNetworkNotReady']
     .map(key => [key, t('nodes.retireRelay.' + key)]));
 previewLabels.bridgePlaceholderUnproved = t('network.bridgePlaceholderUnproved');
+previewLabels.removeUnreachable = Object.fromEntries([
+    'title', 'oneSideWarning', 'panelOnlyWarning', 'confirmOneSide', 'confirmPanelOnly', 'skipped', 'source', 'target',
+    'changes', 'dependencies', 'none', 'deleted', 'panelOnlyDeleted', 'applyUnknown', 'settlementUnknown', 'confirmUnknown',
+    'refused', 'confirmRefused', 'sessionChanged', 'loading', 'noLinks', 'readFailed',
+].map(key => [key, t('network.removeUnreachable.' + key)]));
+previewLabels.removeUnreachable.ordinaryDeleted = t('network.map.rebuild.removed');
 previewLabels.lang = typeof lang === 'string' ? lang : 'en';
 previewLabels.cancel = t('common.cancel');
 previewLabels.close = t('common.close');
@@ -82,4 +88,4 @@ previewLabels.close = t('common.close');
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
-<script src="/js/rebuild-preview.js?v=e7cbaf8d59138947"></script>
+<script src="/js/rebuild-preview.js?v=c1733b7c815e653a"></script>

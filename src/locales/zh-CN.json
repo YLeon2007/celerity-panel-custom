@@ -1724,6 +1724,30 @@
     "diskThresholdsHint": "发送 host.disk_low / host.disk_critical / host.disk_recovered 事件。"
   },
   "network": {
+    "removeUnreachable": {
+      "title": "移除不可达链路",
+      "oneSideWarning": "不可达节点会保留旧配置。可达端将不再为此链路提供服务。不可达节点恢复后，需要单独清理其配置。",
+      "panelOnlyWarning": "仅从面板移除？两个节点均不会更改。如果两端带着旧配置恢复，链路可能仍然可用。",
+      "confirmOneSide": "移除链路",
+      "confirmPanelOnly": "仅从面板移除",
+      "skipped": "不会更改的节点",
+      "source": "源节点",
+      "target": "目标节点",
+      "changes": "可达端的计划变更",
+      "dependencies": "剩余依赖",
+      "none": "无",
+      "deleted": "已移除链路。如跳过了不可达节点，仍需单独清理该节点。",
+      "panelOnlyDeleted": "已仅从面板移除链路，两个节点均未更改。",
+      "applyUnknown": "未能确认配置应用结果。请先核对节点和面板状态，不要重复执行移除。",
+      "settlementUnknown": "面板未能确认移除已完成。请先核对面板状态，不要重复执行移除。",
+      "confirmUnknown": "移除结果未知。在核对状态之前，不要重复执行移除。",
+      "refused": "没有可用的安全移除方案，未确认移除。",
+      "confirmRefused": "移除请求被拒绝。请先检查当前状态，再重新预览。",
+      "sessionChanged": "面板会话已更改或过期，请重新登录后再移除链路。",
+      "loading": "正在读取链路…",
+      "noLinks": "拓扑图中没有显示此节点的级联链路。",
+      "readFailed": "无法读取链路。请重新打开此区域以重试读取。"
+    },
     "rebuildPreview": {
       "portalExitRelayGeoOn": "俄罗斯流量将经由中继的网关。",
       "portalExitRelayGeoOff": "俄罗斯流量将不再经由中继的网关。",
