@@ -6,6 +6,7 @@ const {addExitImpacts,hasObservedScopedTransit}=require('./rebuildPreviewExitImp
 const {hasReverseObservationEmail}=require('./rebuildReverseIdentity');
 const {refuseStaleKcpPreview}=require('./rebuildKcpAdmission');
 const {hasAccountProfile,planAccountApply}=require('./rebuildAccountApply');
+const {summarize}=require('./rebuildClientChanges');
 // The preview fingerprint is opaque and expires when the panel restarts.
 const previewKey=randomBytes(32);
 const fail = code => Object.assign(new Error(code), {code});
@@ -20,6 +21,10 @@ function previewRefusal(code, preview) {
 const previewForError = error => publicPreviews.get(error);
 const id = obj => String(obj?._id ?? obj);
 const ends = row => [id(row.portalNode), id(row.bridgeNode)];
+const incidentTo = (row, nodeId) => [...ends(row), ...[row.source,row.target,row.rebuildApplied?.listener]
+    .filter(value=>value!=null).map(id)].includes(nodeId);
+const unappliedDraft = row => row.rebuildApplied===null && !row.lifecycle && !row.rebuildDelete &&
+    !row.rebuildApplyEpoch && !row.rebuildAppliedMainSha256 && !row.rebuildKcpApplied && !row.rebuildAppliedExit;
 function fingerprintLinks(links) {
     const digest=createHmac('sha256',previewKey).update('rebuild-link-rows\0');
     for(const row of [...links].sort((a,b)=>id(a).localeCompare(id(b)))) {
@@ -138,6 +143,10 @@ async function runGraph(d, req, retire = false) {
     const nodeSelected=!retire&&req.nodeSelection===true;
     if(nodeSelected&&(!req.nodeId||req.linkId!==undefined||req.remove))throw fail('REBUILD_INVALID_REQUEST');
     if(nodeSelected&&!req.preview&&req.expectedPreview?.length!==128)throw fail('REBUILD_PREVIEW_REQUIRED');
+    const accepts=Object.hasOwn(req,'acceptClientChanges');
+    if(accepts&&(retire||req.preview||req.remove||req.expectedPreview?.length!==128||
+        (!nodeSelected&&!req.linkId)||typeof req.acceptClientChanges!=='string'||
+        !/^[a-f0-9]{64}(?![\s\S])/.test(req.acceptClientChanges)))throw fail('REBUILD_INVALID_REQUEST');
     return d.global(async(verify = async()=>{})=>{
         const inventory=await d.links(), explicitAnchor=inventory.find(row=>id(row)===req.linkId);
         const confirmedLinks=!req.preview && req.expectedPreview?.length===128;
@@ -147,11 +156,22 @@ async function runGraph(d, req, retire = false) {
         }
         const retirement=retire?retirementScope(inventory,req.nodeId):null;
         const seeds=explicitAnchor?ends(explicitAnchor):[req.nodeId];
-        const lockedNodes=retirement?.nodes ?? componentFor(inventory,seeds);
+        const singletonFor=async rows=>nodeSelected&&rows.filter(row=>incidentTo(row,req.nodeId)).every(unappliedDraft)
+            && !!(await d.installedDirectSingleton?.(req.nodeId));
+        const singleton=await singletonFor(inventory);
+        const scopeFor=(rows,one)=>one?[req.nodeId]:componentFor(rows,seeds);
+        const lockedNodes=retirement?.nodes ?? scopeFor(inventory,singleton);
         const nodes=retire&&req.mode==='abandon'?lockedNodes.filter(n=>n!==req.nodeId):lockedNodes;
         return d.withNodes(lockedNodes,async()=>{
-            const scope=new Set(nodes), scopedRows=rows=>rows.filter(row=>ends(row).every(n=>scope.has(n)));
-            const links=retirement?.links ?? scopedRows(inventory);
+            const scope=new Set(nodes), scopedRows=rows=>rows.filter(row=>ends(row).every(n=>scope.has(n))&&
+                (!nodeSelected||row.active!==false||row.rebuildDelete));
+            const inputs=rows=>singleton?rows.filter(row=>incidentTo(row,req.nodeId)):scopedRows(rows);
+            const links=retirement?.links ?? (singleton?[]:scopedRows(inventory));
+            const checkInactive=rows=>{
+                if(nodeSelected&&!singleton&&rows.some(row=>row.active===false&&!unappliedDraft(row)&&
+                    nodes.some(node=>incidentTo(row,node))))throw fail('REBUILD_CONFLICTING_LINK_LIFECYCLE');
+            };
+            checkInactive(inventory);
             // Resolve an existing anchor from the selected component under the
             // original Apply owner, not via the router's Full Sync lock/reentry.
             const anchor=nodeSelected?links.filter(row=>row.active===true&&!row.rebuildDelete)
@@ -160,7 +180,7 @@ async function runGraph(d, req, retire = false) {
             if(!nodeSelected&&removed.length)await d.assertExitsUnused?.(removed.map(id),retire?req.nodeId:undefined);
             // Bind both the working rows and the profiles to the opaque token.
             // Separate digests let Apply identify row drift before composing.
-            const linkVersion=fingerprintLinks(links);
+            const linkVersion=fingerprintLinks(retirement?links:inputs(inventory));
             if(retirement)retirement.version=linkVersion;
             if(confirmedLinks && !req.expectedPreview.startsWith(linkVersion)) {
                 throw fail('REBUILD_LINK_CHANGED');
@@ -169,13 +189,13 @@ async function runGraph(d, req, retire = false) {
             if(retire)checkRetirementLinks(links);
             const removedSet=new Set(removed);
             const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
-            const {candidates,coreIdentities,kcpVersions,transit,accountNetwork,accountMaps}=await d.build(nodes,desired,retirement);
+            const {candidates,coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority}=await d.build(nodes,desired,retirement,singleton);
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
             const survivor=retire?createHmac('sha256',previewKey):null;
             const binding=[linkVersion,nodeSelected?(anchor?id(anchor):null):req.linkId,!!req.remove,removed.map(id).sort(),desired.map(id).sort()];
             if(retire)binding.push('retire',req.nodeId,req.mode);
-            if(nodeSelected)binding.push('node',req.nodeId,lockedNodes);
+            if(nodeSelected)binding.push('node',req.nodeId,lockedNodes,singleton);
             fingerprint.update(JSON.stringify(binding));
             survivor?.update(JSON.stringify(['retire-survivors',binding]));
             // Even if the profiles are byte-identical, both REALITY endpoints
@@ -191,13 +211,14 @@ async function runGraph(d, req, retire = false) {
                 fingerprint.update(JSON.stringify(['mkcp-health-versions',kcpVersions]));
                 survivor?.update(JSON.stringify(['mkcp-health-versions',kcpVersions]));
             }
-            const preimages=[];
+            const preimages=[], clientChanges=[], clientPatch=[];
+            let safeClients=true, singletonCompatible=true;
             let accountScope=false;
             let exactProfiles=true;
             for(const nodeId of nodes){
                 const pair=candidates.filter(p=>p.nodeId===nodeId); pairs.set(nodeId,pair);
                 if(pair.length!==2||new Set(pair.map(p=>p.profile)).size!==2||!pair.every(p=>['main','bridge'].includes(p.profile)))throw fail('REBUILD_INCOMPLETE_PROFILES');
-                const profiles=[];
+                const profiles=[], inbounds=[];
                 for(const p of pair){
                     const before=await d.read(nodeId,p.profile,true);
                     preimages.push({nodeId,profile:p.profile,config:before});
@@ -206,7 +227,22 @@ async function runGraph(d, req, retire = false) {
                     // Unlike ordinary Apply, retirement replaces every peer
                     // pair even if its links split off or all disappear.
                     const diff=profilePreview(before,p.config,p.profile,retire);
-                    if(p.publishedKeyMismatch)diff.protectedChanged=true;
+                    if(p.publishedKeyMismatch||p.publishedKeyMismatchTags?.length)diff.protectedChanged=true;
+                    // BRIDGE drift cannot ride on the new MAIN exception.
+                    const clients=summarize(protectedInterfaces(before??{inbounds:[]}),protectedInterfaces(p.config),p.publishedKeyMismatchTags);
+                    if(singleton){
+                        // A node selection may ignore never-applied draft edges,
+                        // but cannot erase old topology or migrate an unknown
+                        // DIRECT layout. The ordinary writer still stages both.
+                        singletonCompatible&&=p.profile==='main' ? clients.matchesProfile(before,p.config)
+                            : equal(before,p.config)||before===null&&!p.config.inbounds.length&&p.config.outbounds.every(o=>o.protocol==='blackhole');
+                    }
+                    inbounds.push(...clients.inbounds);
+                    if(p.profile==='main'&&clients.patch.length)clientPatch.push([nodeId,clients.patch]);
+                    const agentApi=config=>[config?.api,config?.inbounds?.filter(i=>i.tag==='API_INBOUND')];
+                    safeClients&&=clients.admissible&&!p.publishedKeyMismatch&&(p.profile==='main'
+                        ? equal(agentApi(before),agentApi(p.config))
+                        : !clients.inbounds.length);
                     profiles.push(diff);
                     const proof=[nodeId,p.profile,before,p.config,diff.protectedChanged];
                     fingerprint.update(JSON.stringify(proof));
@@ -216,6 +252,7 @@ async function runGraph(d, req, retire = false) {
                             protectedInterfaces(before),protectedInterfaces(p.config),diff.protectedChanged]));
                     }
                 }
+                if(inbounds.length)clientChanges.push({nodeId,nodeName:d.nodeName?.(nodeId)??'',inbounds});
                 const entry={nodeId,profiles};
                 const network=accountNetwork?.get(nodeId);
                 if(network || accountMaps?.has(nodeId) || pair.some(p=>hasAccountProfile(p.config)) ||
@@ -278,24 +315,36 @@ async function runGraph(d, req, retire = false) {
             const transitBlocked=scoped&&!serial&&!scopedNoOp;
             if(serial)fingerprint.update(JSON.stringify(['scoped-main-v1',mainSteps.map(({nodeId,phase,kind})=>[nodeId,phase,kind])]));
             if(scopedNoOp)fingerprint.update('scoped-no-op-v1');
-            const result={allowed:!accountExitPreviewOnly&&!transitBlocked&&!protectedChanged&&!routingNodes.size,nodes:report,previewId:linkVersion+fingerprint.digest('hex')};
+            if(clientPatch.length&&clientAuthority!==undefined)fingerprint.update(linkSnapshotBytes({clientAuthority}));
+            const previewId=linkVersion+fingerprint.digest('hex');
+            const admissible=protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
+                !scoped&&!accountScope&&!routingNodes.size&&singletonCompatible&&(nodeSelected||!!explicitAnchor)&&clientAuthority!==false;
+            const consent=admissible?createHmac('sha256',previewKey).update('rebuild-client-patch-v1\0')
+                .update(previewId).update(linkSnapshotBytes({clientPatch})).digest('hex'):undefined;
+            const stale=req.expectedPreview!==undefined&&req.expectedPreview!==previewId;
+            const clientAccepted=accepts&&!stale&&consent!==undefined&&req.acceptClientChanges===consent;
+            const result={allowed:!accountExitPreviewOnly&&!transitBlocked&&singletonCompatible&&(!protectedChanged||clientAccepted)&&!routingNodes.size,nodes:report,previewId};
+            if(clientChanges.length)result.clientChanges=clientChanges;
+            if(admissible&&!clientAccepted)Object.assign(result,{clientChangesConfirmable:true,acceptClientChanges:consent});
             if(accountExitPreviewOnly)result.accountExitPreviewOnly=true;
             if(transitBlocked)result.transitBlocked=true;
             if(transitBlocked&&liveScoped)result.transitRefusal=liveScopedTransitionUnavailable;
             if((scopedNoOp&&!accountScope)||accountActivation&&accountPlan.kind==='unchanged')result.noChanges=true;
             if(survivor)result.survivorPreview=linkVersion+survivor.digest('hex');
-            const stale=req.expectedPreview!==undefined && req.expectedPreview!==result.previewId;
             if(d.nodeRole&&!scopedNoOp&&(req.preview||!result.allowed||stale))addExitImpacts(report,links,observedMain,candidates,d.nodeRole,d.nodeName,!!req.remove,transit);
             async function checkSnapshot(){
-                if(!nodeSelected&&!kcpVersions?.length)return;
+                if(!nodeSelected&&!kcpVersions?.length&&!clientAccepted)return;
                 const fresh=await d.links();
+                checkInactive(fresh);
                 const freshRetirement=retire?retirementScope(fresh,req.nodeId):null;
-                const scopeNow=freshRetirement?.nodes??componentFor(fresh,seeds);
-                const rows=freshRetirement?.links??scopedRows(fresh);
-                if(!equal(scopeNow,lockedNodes)||fingerprintLinks(rows)!==linkVersion)throw fail('REBUILD_LINK_CHANGED');
+                const singletonNow=await singletonFor(fresh);
+                const scopeNow=freshRetirement?.nodes??scopeFor(fresh,singletonNow);
+                const rows=freshRetirement?.links??inputs(fresh);
+                if(singletonNow!==singleton||!equal(scopeNow,lockedNodes)||fingerprintLinks(rows)!==linkVersion)throw fail('REBUILD_LINK_CHANGED');
                 if(kcpVersions?.length)await d.checkKcpAdmission();
             }
             if(req.preview){
+                if(req.clientConfirmationOnly&&!protectedChanged&&!scoped&&!accountScope)throw fail('REBUILD_NODE_SELECTION_DISABLED');
                 await checkSnapshot();
                 if(d.checkActivation&&!accountActivation){await verify(); await d.checkActivation(nodes,retirement,{transitBlocked:scoped,
                     ...(accountExitPreviewOnly&&{accountExitPreviewOnly:true})});}
@@ -303,9 +352,16 @@ async function runGraph(d, req, retire = false) {
                 if(scopedNoOp)await verify();
                 return result;
             }
+            if(req.clientConfirmationOnly&&!accepts&&!protectedChanged&&!scoped&&!accountScope)throw fail('REBUILD_NODE_SELECTION_DISABLED');
+            if(admissible&&accepts&&stale){
+                if(kcpVersions?.length)refuseStaleKcpPreview();
+                throw previewRefusal('REBUILD_PREVIEW_CHANGED',result);
+            }
             if(!result.allowed)throw previewRefusal(accountExitPreviewOnly?'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY':result.transitRefusal?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':
                 routingNodes.size?'REBUILD_MAIN_ROUTING_SERVICE_REQUIRED':
-                transitBlocked?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':'REBUILD_CLIENT_CHANGE',result);
+                transitBlocked?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':
+                !protectedChanged&&!singletonCompatible?'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED':'REBUILD_CLIENT_CHANGE',result);
+            if(accepts&&!clientAccepted)throw previewRefusal('REBUILD_PREVIEW_CHANGED',{...result,allowed:false});
             if(stale&&kcpVersions?.length)refuseStaleKcpPreview();
             if(stale)throw previewRefusal('REBUILD_PREVIEW_CHANGED',result);
             await verify();
@@ -332,13 +388,24 @@ async function runGraph(d, req, retire = false) {
                 return outcome.status==='applied'?result:{...result,allowed:false,status:outcome.status,failure:outcome.failure};
             }
             await checkSnapshot();
-            await d.checkActivation?.(nodes,retirement);
+            await d.checkActivation?.(nodes,retirement,clientAccepted?{clientAccepted:true}:undefined);
+            const checkClientPreimages=async()=>{
+                if(!clientAccepted)return;
+                await verify();
+                await d.checkClientAuthority?.();
+                for(const {nodeId,profile,config} of preimages){
+                    if(!equal(await d.read(nodeId,profile,true),config))throw fail('REBUILD_PREVIEW_CHANGED');
+                }
+            };
             // Re-read after potentially slow host checks, before stage writes.
             await checkSnapshot();
+            await checkClientPreimages();
             if(d.stagePair) for(const [nodeId,pair] of pairs) { await verify(); await d.stagePair(nodeId,pair); }
-            if(nodeSelected)await checkSnapshot();
+            if(nodeSelected||clientAccepted)await checkSnapshot();
+            await checkClientPreimages();
             await d.prepareActivation?.(nodes);
-            if(nodeSelected)await checkSnapshot();
+            if(nodeSelected||clientAccepted)await checkSnapshot();
+            await checkClientPreimages();
             await verify();
             await d.persistKeys?.(verify);
             if(req.remove && !explicitAnchor?.rebuildDelete) await d.markDelete?.(req.linkId);
@@ -348,7 +415,7 @@ async function runGraph(d, req, retire = false) {
             for(const [nodeId,pair] of pairs) for(const p of pair) {
                 if(!equal(await d.read(nodeId,p.profile,false,p.config),p.config))throw fail('REBUILD_READBACK_MISMATCH');
             }
-            await verify(); await d.finish({nodes,desired,removed,retirement,candidates});return result;
+            await verify(); await d.finish({nodes,desired,removed,retirement,candidates,clientAccepted});return result;
         });
     });
 }

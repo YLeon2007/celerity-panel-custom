@@ -178,6 +178,7 @@ test('mounted node Preview/Apply scopes the stock writer after an isolated link 
         return body;
     }
     await refused(preview, { nodeId: target }, 409, 'REBUILD_NODE_SELECTION_DISABLED');
+    assert.deepEqual(f.connections.splice(0), [source, target]); // read-only client-change census
     f.env.C3_REBUILD_REMOVE_UNREACHABLE = '1';
     await refused(preview, { nodeId: target }, 403, undefined, 'en', 'POST', 'wrong');
     await refused(preview, { nodeId: target }, 401, undefined, 'en', 'POST', 'anonymous');

@@ -158,22 +158,30 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             .json({error:refusal??{code},...(outcome.linkId?{desiredSaved:true,linkId:outcome.linkId}:{}),...(preview?{preview}:{}),...(fingerprintIssue?{fingerprintIssue}:{})});
     }
  };
- const run=async(req,preview=false,remove=false,allowNode=false)=>{
+ const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false)=>{
   const body=req.body, expectedPreview=body?.expectedPreview;
+  const consent=body&&Object.hasOwn(body,'acceptClientChanges');
+  if(consent&&(!allowConsent||preview||remove||!req.is('application/json')||Object.getPrototypeOf(body)!==Object.prototype||
+      typeof expectedPreview!=='string'||!/^[a-f0-9]{128}(?![\s\S])/.test(expectedPreview)||
+      typeof body.acceptClientChanges!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(body.acceptClientChanges)))throw fail('REBUILD_INVALID_REQUEST');
+  const confirmation=consent?{acceptClientChanges:body.acceptClientChanges}:{};
   if(body&&Object.hasOwn(body,'nodeId')){
     if(!allowNode||!req.is('application/json')||Object.getPrototypeOf(body)!==Object.prototype||!objectId(body.nodeId)||
-        Object.keys(body).some(key=>key!=='nodeId'&&(preview||key!=='expectedPreview')))throw fail('REBUILD_INVALID_REQUEST');
-    if(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1')throw fail('REBUILD_NODE_SELECTION_DISABLED');
+        Object.keys(body).some(key=>key!=='nodeId'&&(preview||!['expectedPreview','acceptClientChanges'].includes(key))))throw fail('REBUILD_INVALID_REQUEST');
     if(!preview&&expectedPreview===undefined)throw fail('REBUILD_PREVIEW_REQUIRED');
     if(!preview&&(typeof expectedPreview!=='string'||!/^[a-f0-9]{128}(?![\s\S])/.test(expectedPreview)))throw fail('REBUILD_INVALID_REQUEST');
-    return service.execute({nodeId:body.nodeId.toLowerCase(),nodeSelection:true,preview,expectedPreview});
+    return service.execute({nodeId:body.nodeId.toLowerCase(),nodeSelection:true,preview,expectedPreview,
+        ...(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1'&&{clientConfirmationOnly:true}),...confirmation});
   }
   const linkId=req.params.id??body?.linkId??body?.domainLinkId;
   if(linkId!==undefined&&!objectId(linkId))throw fail('REBUILD_INVALID_REQUEST');
   if(!preview && expectedPreview===undefined)throw fail('REBUILD_PREVIEW_REQUIRED');
   // Accept the previous format only so a pre-restart token gets a stale-preview conflict.
   if(expectedPreview!==undefined && (typeof expectedPreview!=='string'||!/^(?:[a-f0-9]{64}|[a-f0-9]{128})$/.test(expectedPreview)))throw fail('REBUILD_INVALID_REQUEST');
-  if(linkId)return service.execute({linkId:linkId.toLowerCase(),preview,remove,expectedPreview});
+  if (consent && (!linkId || Object.keys(body).some(key=>!['linkId','domainLinkId','expectedPreview','acceptClientChanges'].includes(key)) ||
+      [body.linkId,body.domainLinkId].some(value=>value!==undefined && (!objectId(value)||value.toLowerCase()!==linkId.toLowerCase()))))
+      throw fail('REBUILD_INVALID_REQUEST');
+  if(linkId)return service.execute({linkId:linkId.toLowerCase(),preview,remove,expectedPreview,...confirmation});
   // Unscoped Apply is only unambiguous if the DB contains one component.
   if(remove)throw fail('REBUILD_INVALID_REQUEST');
   return service.locks.run(async verify=>{const all=await Link.find({active:true}).select('_id portalNode bridgeNode').sort({_id:1}).lean();if(!all.length)throw fail('REBUILD_LINK_NOT_FOUND');const seen=new Set(componentFor(all,[String(all[0].portalNode)]));if(all.some(l=>!seen.has(String(l.portalNode))))throw fail('REBUILD_SELECT_COMPONENT');return service.execute({linkId:String(all[0]._id),preview,remove,expectedPreview},verify);});};
@@ -220,7 +228,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  }));
  router.post('/rebuild/preview',...write,wrap(req=>run(req,true,req.body?.remove===true,true)));
  for(const p of ['/topology/deploy','/links/:id/deploy','/chain/deploy'])router.post(p,...write,wrap(async (req,outcome)=>{
-    const result=await run(req,false,false,p==='/topology/deploy');
+    const result=await run(req,false,false,p==='/topology/deploy',p!=='/chain/deploy');
     // Also outside the owning callback for unscoped Apply.
     if(result.status==='rolled-back'||result.status==='not-dispatched'){
         outcome.noDispatchConfirmed=noDispatchHandedBack(result);

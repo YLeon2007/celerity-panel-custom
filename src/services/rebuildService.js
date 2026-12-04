@@ -31,7 +31,8 @@ const {appliedLink}=require('./rebuildAppliedLink');
 const {assertExitsUnused,storedExit,plainName}=require('./rebuildExit');
 const {isReverse,isKcp,kcpApplyFingerprint,unverified}=require('./rebuildReverseLinkHealth');
 const {transactOnce,AcknowledgedCommitCleanupError}=require('./rebuildRelayInstallTransaction');
-const {createPrivateKey,createPublicKey,randomBytes}=require('node:crypto');
+const {randomBytes}=require('node:crypto');
+const {publicFromPrivate}=require('./rebuildClientChanges');
 const {PRIVATE_KEY_SELECT}=require('../utils/vlessEncryption');
 const fail=code=>Object.assign(new Error(code),{code});
 const cleanupStores=new WeakMap();
@@ -55,20 +56,17 @@ function hasRetiredIngress(value){
 }
 // Subscriptions publish a separate X25519 public key. It never appears in
 // the server JSON, so comparing MAIN before/after cannot catch a DB-only edit.
-const x25519Prefix=Buffer.from('302e020100300506032b656e04220420','hex');
-function inconsistentPublishedKey(node){
-    if(node.cascadeRole!=='portal')return false;
+function inconsistentKeyTags(node){
     const xray=node.xray||{};
-    return [xray,...(xray.extraInbounds||[])].some(inbound=>{
+    const mismatched=inbound=>{
         if((inbound.security||'reality')!=='reality')return false;
-        try {
-            const raw=Buffer.from(inbound.realityPrivateKey,'base64url');
-            if(raw.length!==32 || raw.toString('base64url')!==inbound.realityPrivateKey)return true;
-            const secret=createPrivateKey({key:Buffer.concat([x25519Prefix,raw]),format:'der',type:'pkcs8'});
-            return createPublicKey(secret).export({format:'jwk'}).x!==inbound.realityPublicKey;
-        } catch {return true;}
-    });
+        const derived=publicFromPrivate(inbound.realityPrivateKey);
+        return !derived||derived!==inbound.realityPublicKey;
+    };
+    return [xray,...(xray.extraInbounds||[])].flatMap((inbound,i)=>mismatched(inbound)
+        ? [i ? inbound.inboundTag : (inbound.inboundTag||'vless-in')] : []);
 }
+const inconsistentPublishedKey=node=>node.cascadeRole==='portal'&&inconsistentKeyTags(node).length>0;
 function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=require('../models/hyNodeModel'),
     State=require('../modules/relay-l2tp/models/relayL2tpStateModel'),sync=require('./syncService'),locks=makeLocks(),connect=createTransport,
     connectBoundRelay=createBoundRelayTransport,
@@ -296,7 +294,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         // anchor-bound account write or a serial MAIN/agent window. Those
         // submodes still require the existing explicit-link flow.
         const serialEligible=env.C3_REBUILD_CHAIN_APPLY==='1'&&(!!serial||stockSerialAvailable)&&!retire&&!nodeSelected&&!req.remove&&(req.preview===true||req.expectedPreview?.length===128);
-        let stockInputs, accountPorts, accountExits;
+        let stockInputs, accountPorts, accountExits, checkClientAuthority;
         const accountNetworkProofs=new Map();
         const readAccountNetwork=async transport=>{
             const proof=await transport.checkAccountNetwork();
@@ -363,7 +361,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             return fn(verifyApply);
         },serialEligible&&!req.preview?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>usingTransports(transports,fn)),
             links:retire?observedLinks:()=>{
-                const query=Link.find({$or:[{active:true},{rebuildDelete:true}]},null,fullLinkRead);
+                const query=Link.find(nodeSelected?{}:{$or:[{active:true},{rebuildDelete:true}]},null,fullLinkRead);
                 return (nodeSelected?query.read('primary').readConcern('majority'):query).lean();
             },
             async clearRevertedDraft(link){
@@ -387,8 +385,13 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
             },
             assertExitsUnused:checkExitRemoval,
-            async build(ids,links,retirement){
-                const nodes=ids.length?await Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT}`).lean():[];
+            async installedDirectSingleton(id){
+                const state=(await installedStates([id],{})).get(id);
+                return hasDirectLifecycle(state)&&state.routeGroup==null&&state.routingMode==='follow-relay'&&state.routingVersion===1;
+            },
+            async build(ids,links,retirement,singleton){
+                const readNodes=()=>Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT}`).lean();
+                const nodes=ids.length?await readNodes():[];
                 if(nodes.length!==ids.length||nodes.some(n=>n.type!=='xray'||!n.active||n.useCustomConfig))throw fail('REBUILD_NODE_UNSUPPORTED');
                 for(const node of nodes)inventoryNames.set(String(node._id),node.name);
                 if(retire){
@@ -538,7 +541,22 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     throw fail('REBUILD_CLIENT_CHANGE');
                 }
                 await verifyTunnelTrust(prepared,panelTls,transports);
-                const mismatched=new Set(nodes.filter(inconsistentPublishedKey).map(n=>String(n._id)));
+                const mismatched=new Map(nodes.map(n=>[String(n._id),inconsistentKeyTags(n)]));
+                const selectedNodes=rows=>[...rows].sort((a,b)=>String(a._id).localeCompare(String(b._id)));
+                checkClientAuthority=async()=>{
+                    if(!isDeepStrictEqual(selectedNodes(await readNodes()),selectedNodes(nodes)))throw fail('REBUILD_PREVIEW_CHANGED');
+                    const current=await installedStates(ids,{});
+                    if(!isDeepStrictEqual(current,states)||!isDeepStrictEqual(await readRelayAccountExits(L2tpUser,
+                        {states:current,bindings,verifyLock}),accountExitsByRelay))throw fail('REBUILD_L2TP_STATE_TRANSITION');
+                    for(const node of nodes){
+                        const users=(await sync._getUsersForNode(node)).filter(u=>u.xrayUuid);
+                        const credentials=rows=>rows.map(u=>[u.userId,u.xrayUuid]).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
+                        if(!isDeepStrictEqual(credentials(users),credentials(usersByNode.get(String(node._id)))))throw fail('REBUILD_PREVIEW_CHANGED');
+                    }
+                };
+                const clientAuthority=[...states.values()].every(state=>hasDirectLifecycle(state)&&state.routeGroup==null&&
+                    state.routingMode==='follow-relay'&&state.routingVersion===1) && (!singleton||states.size===1)
+                    ? ids.map(id=>[id,states.get(id)??null,bindings.get(id)?.generation??null,bindings.get(id)?.binding??null]) : false;
                 if(transit?.blocked||withdrawal){
                     const keysSettled=prepared.every((link,i)=>!Object.hasOwn(link,'_rebuildVless')||Object.hasOwn(links[i],keyEnvelopeField));
                     transit.serial=serialEligible&&keysSettled;
@@ -553,7 +571,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         }
                     };
                 }
-                return {coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,candidates:candidates.map(p=>p.profile==='main'&&mismatched.has(p.nodeId)?{...p,publishedKeyMismatch:true}:p)};
+                return {coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority,candidates:candidates.map(p=>{
+                    if(p.profile!=='main')return p;
+                    const tags=mismatched.get(p.nodeId).filter(tag=>p.config.inbounds.some(i=>i.tag===tag&&i.protocol==='vless'));
+                    return tags.length?{...p,publishedKeyMismatchTags:tags}:p;
+                })};
             },
             async checkAccountPorts(plan){
                 if(settledRelay)return;
@@ -733,7 +755,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const provider=require('./rebuildMainAuthority').createSerialMainAuthority({...stockInputs,confirmation});
                 return makeSerial(provider)(req.linkId,joined);
             },
-            async checkActivation(ids,retirement,{transitBlocked=false,accountExitPreviewOnly=false}={}){
+            checkClientAuthority:()=>checkClientAuthority(),
+            async checkActivation(ids,retirement,{transitBlocked=false,accountExitPreviewOnly=false,clientAccepted=false}={}){
                 if(retire)await checkLinks(retirement);
                 for(const id of ids)await preflight(id,()=>transports.get(id).verifyIdentity?.());
                 for(const id of ids){
@@ -745,7 +768,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     // Do not let a metadata repair precede a node-scope or
                     // mKCP refusal. In particular, node Preview has no repair authority.
                     try{await preflight(id,()=>transports.get(id).checkActivation?.({
-                        readOnly:!!req.preview||nodeSelected||!!kcpAdmission,reattestRuntime:!nodeSelected&&!settledRelay&&!kcpAdmission&&!transitBlocked&&!accountExitPreviewOnly,
+                        readOnly:!!req.preview||nodeSelected||clientAccepted||!!kcpAdmission,reattestRuntime:!nodeSelected&&!clientAccepted&&!settledRelay&&!kcpAdmission&&!transitBlocked&&!accountExitPreviewOnly,
                     }));}
                     catch(error){
                         if(req.preview&&(!retire||id!==req.nodeId)&&inventoryNames.has(id)){
@@ -764,7 +787,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             },
             stagePair:(id,pair)=>{if(retire)req.onEffect?.();return transports.get(id).stagePair(pair);},
             putPair:(id,pair)=>transports.get(id).putPair(pair),
-            async finish({desired,removed,retirement,candidates}){
+            async finish({desired,removed,retirement,candidates,clientAccepted}){
                 // Same compact bytes staged by transport; publish only after activation and readback.
                 const mainPins=new Map(candidates.filter(p=>p.profile==='main').map(p=>[p.nodeId,
                     profileSha256(profileBytes(p.config))]));
@@ -805,7 +828,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     catch(error){if(error instanceof AcknowledgedCommitCleanupError){req.onCommit?.();throw fail('REBUILD_GRAPH_COMMITTED_CLEANUP_FAILED');}throw error;}
                     req.onCommit?.();
                 }else await Link.db.transaction(settle);
-                try{await cache.invalidateAllSubscriptions();require('./cascadeService')._invalidateTopologyCache();}
+                try{
+                    // Grouped subscriptions also use the cached node roster.
+                    if(clientAccepted)await cache.invalidateNodes?.();
+                    await cache.invalidateAllSubscriptions();require('./cascadeService')._invalidateTopologyCache();
+                }
                 catch(error){if(retire)throw fail('REBUILD_GRAPH_COMMITTED_CLEANUP_FAILED');throw error;}
             }
         },req);
