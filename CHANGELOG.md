@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.6.49 — Удаление связи с недоступным сервером / Remove a link with an unreachable endpoint
+
+### RU
+
+- При `C3_REBUILD_REMOVE_UNREACHABLE=1` можно удалить связь из панели на карте или в карточке узла, если один или оба конца недоступны. Удаление и запись аудита атомарны; конфигурации на узлах не меняются.
+- Если доступен один конец, после удаления панель предлагает штатный предпросмотр его компонента. Apply требует отдельного подтверждения. Зависимые связи, выходы порталов и учёток по-прежнему блокируют удаление. При неизвестном исходе не повторяйте операцию.
+- Чтобы удалить карточку узла, сначала удалите каждую из его связей, затем подтвердите удаление карточки отдельно. Изменения порядка остановки и запуска `cc-agent` в выпуск не входят.
+
+### EN
+
+- With `C3_REBUILD_REMOVE_UNREACHABLE=1`, the map and node card can remove a link from the panel when one or both endpoints are unreachable. Removal and its audit record are atomic and do not modify host configurations.
+- When one endpoint remains reachable, confirmed removal offers the regular Preview for its component. Apply requires separate confirmation. Dependent links and portal or account exits still prevent removal. Do not repeat an operation with an unknown outcome.
+- Remove each incident link before confirming node deletion separately. This release does not change the `cc-agent` stop/start sequence.
+
 ## v1.6.48 — Выход для учётки L2TP / Per-account L2TP exits
 
 ### RU
