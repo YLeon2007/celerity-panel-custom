@@ -350,7 +350,9 @@ for name, stock, candidate, *relays in f['cases']:
     try:
         record = {'data': h['b64'](candidate.encode())}
         relay = relays[0] if relays else {'node': f['node'], 'tproxyPort': f['tproxy']}
-        clean, _, _ = h['subtract_follow_relay'](record, h['unique_profile'](record), None, relay['node'], relay['tproxyPort'])
+        clean, _, _, account_ports = h['subtract_follow_relay'](
+            record, h['unique_profile'](record), None, relay['node'], relay['tproxyPort'])
+        assert account_ports == [], 'portal-only fixture must not own account listeners'
         owned = h['transit_inbounds'](h['unique_profile'](record), h['apply_transit'](record))
         if name.startswith('chain-'):
             assert sum(26000 <= port < 32000 for port in owned.values()) == int(name.endswith('-listener')) * 2

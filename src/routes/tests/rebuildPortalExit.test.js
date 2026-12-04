@@ -20,6 +20,41 @@ const choose = (nodeId, relayGeo = true) => ({ nodeId, relayGeo });
 const bson = value => BSON.deserialize(BSON.serialize(value));
 const create = { name: 'Portal tunnel', portalNodeId: ids.portal, bridgeNodeId: ids.relay, tunnelSecurity: 'none' };
 
+// Evaluate the computed retirement card projection against the fixture's BSON
+// row; normal Mongoose field selection cannot produce its typed authority image.
+function projectRetireCard(expr, vars) {
+    if (typeof expr === 'string' && expr.startsWith('$$')) {
+        return expr.slice(2).split('.').reduce((row, key) => row?.[key], vars);
+    }
+    if (Array.isArray(expr)) return expr.map(value => projectRetireCard(value, vars));
+    if (expr === null || typeof expr !== 'object') return expr;
+    const evaluate = value => projectRetireCard(value, vars);
+    if (expr.$cond) return evaluate(expr.$cond[evaluate(expr.$cond[0]) ? 1 : 2]);
+    if (expr.$in) {
+        const [value, choices] = evaluate(expr.$in);
+        return choices.includes(value);
+    }
+    if (expr.$isArray) return Array.isArray(evaluate(expr.$isArray));
+    if (expr.$map) {
+        const { input, as, in: item } = expr.$map;
+        return evaluate(input).map(value => projectRetireCard(item, { ...vars, [as]: value }));
+    }
+    if (expr.$type) {
+        const value = evaluate(expr.$type);
+        if (value === undefined) return 'missing';
+        if (value === null) return 'null';
+        if (Array.isArray(value)) return 'array';
+        if (value instanceof ObjectId) return 'objectId';
+        if (typeof value === 'number') return value === (value | 0) ? 'int' : 'double';
+        return typeof value === 'boolean' ? 'bool' : typeof value;
+    }
+    return Object.fromEntries(Object.entries(expr).flatMap(([key, expression]) => {
+        assert.ok(!key.startsWith('$'), `unsupported fixture projection: ${key}`);
+        const value = evaluate(expression);
+        return value === undefined ? [] : [[key, value]];
+    }));
+}
+
 function fixture(t, { transport = false, createRelayDirect, serialMainAuthority } = {}) {
     const nodes = ['portal', 'relay', 'bridge', 'otherBridge'].map((name, i) => ({
         _id: new ObjectId(ids[name]), type: 'xray', active: true, name, cascadeRole: name.endsWith('Bridge') ? 'bridge' : name,
@@ -45,7 +80,6 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority 
             finally { held = false; }
         } },
         env, createRelayDirect, serialMainAuthority,
-        assertNoRelayAccountIntent: async () => {},
         cache: { invalidateAllSubscriptions: async () => {} },
         sync: { _getUsersForNode: async () => [] },
         connect(node) {
@@ -77,9 +111,25 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority 
     const read = (docs, filter, options) => {
         const apply = require('mongoose/lib/helpers/projection/applyProjection');
         const projection = options?.projection;
-        return docs.filter(row => matches(row, filter)).map(row => apply(bson(row),
-            Object.values(projection ?? {}).includes(1) ? { _id: 1, ...projection } : projection));
+        return docs.filter(row => matches(row, filter)).map(row => {
+            const projected = options?.raw && projection?.image
+                ? { _id: row._id, image: projectRetireCard(projection.image, { ROOT: row }) }
+                : apply(bson(row), Object.values(projection ?? {}).includes(1) ? { _id: 1, ...projection } : projection);
+            return options?.raw ? BSON.serialize(projected) : projected;
+        });
     };
+    // Empty raw stores for the account intent/directory, grants and retired IDs.
+    // Keep both the ordinary writer fence and Retire's own fence read active.
+    t.mock.method(Node.db.collection('c3_rebuild_relay_accounts'), 'findOne', async filter => {
+        assert.ok(['pending', 'directory'].includes(filter._id));
+        assert.deepEqual(Object.keys(filter), ['_id']);
+        return null;
+    });
+    t.mock.method(Node.db.collection('c3_rebuild_l2tp_relay_grants'), 'find', () => ({ toArray: async () => [] }));
+    t.mock.method(Node.db.collection('c3_rebuild_l2tp_retired_relays'), 'findOne', async filter => {
+        assert.deepEqual(filter, { _id: ids.relay });
+        return null;
+    });
     for (const [model, docs] of [[Link, rows], [Node, nodes], [require('../../models/settingsModel'), []],
         [require('../../modules/relay-l2tp/models/relayL2tpStateModel'), []],
         [require('../../modules/relay-l2tp/models/cascadeTopologyStateModel'), []],
@@ -634,11 +684,6 @@ test('Install inventory joins the settled pick to its existing MAIN proof and re
     const liveMain = profiles.get(ids.relay).main;
     assert.ok(liveMain.routing.rules.some(r => r.ruleTag?.startsWith('rebuild-policy-portal-')));
     snapshotPin = profileSha256(profileBytes(liveMain));
-    const db = require('../../modules/relay-l2tp/models/l2tpUserModel').db;
-    t.mock.method(db, 'collection', name => {
-        assert.equal(name, 'c3_rebuild_relay_accounts');
-        return { findOne: async () => null };
-    });
     Object.assign(env, { C3_REBUILD_L2TP_INSTALL_ENABLED: 'true', C3_REBUILD_L2TP_RELAY_ID: ids.relay,
         C3_REBUILD_L2TP_RELAY_MACHINE_ID: 'a'.repeat(32) });
     const writes = update.mock.callCount();
