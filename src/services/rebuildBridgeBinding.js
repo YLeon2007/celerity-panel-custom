@@ -76,7 +76,7 @@ async function observeVerifiedBridgeBinding({ Node, nodeId }) {
                 _id, ownerGeneration, proofId, ip, port, username, machineId, sshHostKeySha256])) });
         };
     } catch { /* Do not leak card, commands or native diagnostics. */ }
-    try { await transport?.close(); }
+    try { if (transport) need(await transport.close() === true); }
     catch { throw fail('REBUILD_BRIDGE_BINDING_CLOSE_UNCONFIRMED'); }
     if (finish) try { return await finish(); } catch { /* Closing read was not confirmed. */ }
     throw fail();

@@ -4,10 +4,10 @@ const assert = require('node:assert/strict');
 const { generateKeyPairSync, randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const { test } = require('node:test');
-const { Server, utils } = require('ssh2');
+const { Client, Server, utils } = require('ssh2');
 const { mongo: { BSON, ObjectId } } = require('mongoose');
 const { observeVerifiedBridgeBinding } = require('../rebuildBridgeBinding');
-const { createMainApplyTransport, profileSha256 } = require('../rebuildTransport');
+const { createBridgeBindingTransport, createMainApplyTransport, profileSha256 } = require('../rebuildTransport');
 const { makeLocks, withNodes } = require('../rebuildLocks');
 Object.assign(process.env, { PANEL_DOMAIN: 'panel.invalid', ACME_EMAIL: 'fixture@panel.invalid',
     ENCRYPTION_KEY: 'fixture-only-encryption-key-do-not-use', SESSION_SECRET: 'fixture-session' });
@@ -18,6 +18,7 @@ const nodeId = 'a'.repeat(24), machineId = 'b'.repeat(32);
 const readMachine = '/usr/bin/head -c 34 /etc/machine-id';
 const testContext = 'test.infograd.online';
 const refused = { code: 'REBUILD_BRIDGE_BINDING_UNPROVED' };
+const closeUnconfirmed = { code: 'REBUILD_BRIDGE_BINDING_CLOSE_UNCONFIRMED' };
 const copy = row => BSON.deserialize(BSON.serialize(row));
 
 function fixture(endpoint, sshHostKeySha256) {
@@ -120,9 +121,17 @@ test('native BRIDGE enrollment and original stock Apply writer on real loopback 
         assert.deepEqual(last().commands, [readMachine]);
         assert.ok(last().auth.includes('password'));
     });
-    await t.test('observer returns an opaque enrollment generation; one authenticated socket, only two machine reads', async () => {
+    await t.test('observer returns an opaque generation only after the original authenticated socket closes', async t => {
         const f = make(), count = peers.length;
+        const connect = Client.prototype.connect;
+        let localCloses = 0;
+        t.mock.method(Client.prototype, 'connect', function (...args) {
+            const result = connect.apply(this, args);
+            this._sock.once('close', () => { localCloses++; });
+            return result;
+        });
         const result = await f.run();
+        assert.equal(localCloses, 1);
         await last().closed;
         assert.deepEqual(Object.keys(result), ['generation']);
         assert.match(result.generation, /^[a-f0-9]{64}$/);
@@ -185,6 +194,95 @@ test('native BRIDGE enrollment and original stock Apply writer on real loopback 
         assert.equal(peers.length, count + 1);
         assert.deepEqual(last().auth, []);
         assert.deepEqual(last().commands, []);
+    });
+    await t.test('failed pinned admission waits for the original local close event', async t => {
+        const f = make(), count = peers.length;
+        f.grants[0].nodeIdentity.sshHostKeySha256 = 'f'.repeat(64);
+        const connect = Client.prototype.connect;
+        let closeSeen = false;
+        t.mock.method(Client.prototype, 'connect', function (...args) {
+            const result = connect.apply(this, args);
+            this._sock.once('close', () => { closeSeen = true; });
+            return result;
+        });
+        await assert.rejects(f.run(), refused);
+        assert.equal(closeSeen, true, 'refusal must follow the original socket close event');
+        await last().closed;
+        assert.equal(peers.length, count + 1);
+        assert.deepEqual(last().auth, []);
+        assert.deepEqual(last().commands, []);
+    });
+    await t.test('failed pinned admission with failed destroy refuses unconfirmed cleanup', async t => {
+        const f = make(), count = peers.length;
+        f.grants[0].nodeIdentity.sshHostKeySha256 = 'f'.repeat(64);
+        const connect = Client.prototype.connect;
+        let failures = 0;
+        t.mock.method(Client.prototype, 'connect', function (...args) {
+            const result = connect.apply(this, args), socket = this._sock, destroy = socket.destroy;
+            t.mock.method(socket, 'destroy', function (...args) {
+                if (++failures === 1) {
+                    destroy.apply(this, args);
+                    throw new Error('fixture destroy acknowledgement lost');
+                }
+                return destroy.apply(this, args);
+            });
+            return result;
+        });
+        await assert.rejects(f.run(), closeUnconfirmed);
+        await last().closed;
+        assert.ok(failures > 0);
+        assert.equal(peers.length, count + 1);
+        assert.deepEqual(last().auth, []);
+        assert.deepEqual(last().commands, []);
+    });
+    await t.test('BRIDGE close failure is sticky across concurrent and later calls', async t => {
+        const f = make(), count = peers.length;
+        const bridge = createBridgeBindingTransport(f.card, f.grants[0].nodeIdentity, async () => true);
+        assert.deepEqual(Object.keys(bridge).sort(), ['attest', 'close', 'verify']);
+        await bridge.attest();
+        assert.equal(await bridge.verify(), true);
+        const end = Client.prototype.end;
+        let requests = 0;
+        t.mock.method(Client.prototype, 'end', function (...args) {
+            requests++;
+            end.apply(this, args);
+            throw new Error('fixture close acknowledgement lost');
+        });
+        const first = bridge.close(), concurrent = bridge.close();
+        let firstError;
+        await Promise.all([
+            assert.rejects(first, error => { firstError = error; return true; }),
+            assert.rejects(concurrent),
+        ]);
+        await assert.rejects(bridge.close(), error => error === firstError);
+        await assert.rejects(bridge.verify());
+        await assert.rejects(bridge.attest());
+        await last().closed;
+        assert.equal(requests, 1);
+        assert.equal(peers.length, count + 1);
+        assert.deepEqual(last().commands, [readMachine, readMachine]);
+    });
+    await t.test('authenticated observation refuses if the original socket close is not witnessed', async t => {
+        const f = make(), count = peers.length;
+        const connect = Client.prototype.connect;
+        let originalSocket, deliverClose;
+        t.mock.method(Client.prototype, 'connect', function (...args) {
+            const result = connect.apply(this, args);
+            const socket = originalSocket = this._sock, emit = socket.emit;
+            t.mock.method(socket, 'emit', function (event, ...args) {
+                if (event === 'close') { deliverClose = () => emit.call(this, event, ...args); return true; }
+                return emit.call(this, event, ...args);
+            });
+            return result;
+        });
+        try {
+            await assert.rejects(f.run(), closeUnconfirmed);
+            assert.equal(originalSocket?.destroyed, true);
+            assert.equal(typeof deliverClose, 'function');
+        } finally { deliverClose?.(); }
+        await last().closed;
+        assert.equal(peers.length, count + 1);
+        assert.deepEqual(last().commands, [readMachine, readMachine]);
     });
     for (const [label, fault, cmds] of [
         ['machine mismatch at admission', () => 'e'.repeat(32), 1],

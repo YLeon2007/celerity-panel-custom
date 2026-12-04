@@ -86,6 +86,44 @@ function closePinnedSocket(client, socket) {
     });
 }
 
+// BRIDGE only: witness the original socket from dial, including before ready.
+// Neither Client.end() / destroy() returning nor socket.destroyed proves close.
+function watchBridgeSocket(client, socket) {
+    let failed = false;
+    const onError = () => { failed = true; };
+    const closed = new Promise(resolve => {
+        socket.on('error', onError).once('close', hadError => {
+            socket.off('error', onError);
+            resolve(hadError === false && socket.destroyed);
+        });
+    });
+    return async graceful => {
+        let clean = false, timer;
+        const deadline = performance.now() + 5000;
+        // Admission protocol errors do not imply failed socket cleanup.
+        // A new client error during graceful close does.
+        if (graceful) client.on('error', onError);
+        try {
+            if (client._sock !== socket) throw new Error();
+            if (!socket.destroyed) {
+                if (graceful && !socket.readableEnded && !socket.writableEnded) client.end();
+                else socket.destroy();
+            }
+            clean = await Promise.race([closed, new Promise(resolve => { timer = setTimeout(resolve, 5000, false); })])
+                && !failed && client._sock === socket && performance.now() < deadline;
+        } catch { /* A late clean close must not erase a failed close request. */ }
+        finally {
+            clearTimeout(timer);
+            if (graceful) client.off('error', onError);
+            if (!clean && !socket.destroyed) {
+                try { socket.destroy(); } catch { /* Best effort on the original socket only. */ }
+            }
+        }
+        if (!clean) throw new Error('SSH BRIDGE disposal unconfirmed');
+        return true;
+    };
+}
+
 class NodeSSH {
     #hostKeyOptions;
     #verifiedDirectClient = null;
@@ -149,6 +187,54 @@ class NodeSSH {
         return this.#connectDirectOnce(timeout, true, allow);
     }
 
+    // A fresh BRIDGE read session owns its dial even if admission never reaches
+    // ready. It has no caller-selected command, stdin, or held writer channel.
+    bridgeBindingSession(timeout, allow) {
+        if (typeof allow !== 'function') throw new Error('SSH BRIDGE admission requires a verifier');
+        let started = false, exec, dispose, closing;
+        const live = () => {
+            if (closing || exec?.verifyConnection() !== true) throw new Error('SSH BRIDGE session is not live');
+            return true;
+        };
+        const close = () => closing ??= Promise.resolve().then(async () => {
+            if (!started) return true;
+            this.#pendingDirect?.abort();
+            this.#oneShotExec = null;
+            const client = this.directClient;
+            try { return dispose ? await dispose(Boolean(exec)) : true; }
+            finally {
+                if (this.directClient === client) this.directClient = null;
+                if (this.#verifiedDirectClient === client) this.#verifiedDirectClient = null;
+                exec = undefined;
+            }
+        });
+        return Object.freeze({
+            open: async () => {
+                if (started || closing) throw new Error('SSH BRIDGE admission already used');
+                started = true;
+                try {
+                    const pinned = await this.#connectDirectOnce(timeout, true, allow, true, (client, socket) => {
+                        dispose = watchBridgeSocket(client, socket);
+                    });
+                    if (closing) throw new Error('SSH BRIDGE admission closed');
+                    exec = pinned;
+                    live();
+                } catch (error) {
+                    // Keep the admission failure; close() retains its own
+                    // result so the observer can distinguish cleanup refusal.
+                    try { await close(); } catch { /* Sticky, checked by caller. */ }
+                    throw error;
+                }
+            },
+            async readMachineId() {
+                live();
+                return exec('/usr/bin/head -c 34 /etc/machine-id', { timeout: 10000, maxOutputBytes: 34 });
+            },
+            verifyConnection: live,
+            close,
+        });
+    }
+
     // Ordinary MAIN Apply retains the same card-based authentication policy
     // as legacy Apply. If its caller provided a DB pin it still governs KEX.
     async connectApplyOnce(timeout) {
@@ -165,7 +251,7 @@ class NodeSSH {
         return command => exec(command, { timeout: 8500, maxOutputBytes: 8192 });
     }
 
-    async #connectDirectOnce(timeout, requirePin, allow, hold = requirePin) {
+    async #connectDirectOnce(timeout, requirePin, allow, hold = requirePin, captureBridgeSocket) {
         sshPool.hostKeyOptions(this.node, this.#hostKeyOptions);
         if (this.usePool || (requirePin && !this.#hostKeyOptions) || this.#pendingDirect || this.directClient) {
             throw new Error(requirePin ? 'SSH one-shot admission requires a fresh pinned direct client'
@@ -191,7 +277,7 @@ class NodeSSH {
             if (allow && await allow() !== true) throw new Error('SSH observation is no longer admitted');
             checkDeadline();
             opening = true;
-            client = await this._openDirectClient(signal, hold);
+            client = await this._openDirectClient(signal, hold, captureBridgeSocket);
             checkDeadline();
             this.directClient = this.#verifiedDirectClient = client;
             // A machine-attested sequence must use this client, not whichever
@@ -209,8 +295,8 @@ class NodeSSH {
                 }
             };
             const exec = (command, options, verify) => this.#exec(command, options, verify, assertConnection);
-            if (hold) {
-                Object.defineProperty(exec, 'verifyConnection', { value() { assertConnection(); return true; } });
+            if (hold) Object.defineProperty(exec, 'verifyConnection', { value() { assertConnection(); return true; } });
+            if (hold && !captureBridgeSocket) {
                 Object.defineProperty(exec, 'dispose', { value: async () => {
                     try {
                         assertConnection();
@@ -248,7 +334,7 @@ class NodeSSH {
             client.on('end', revoke).on('close', revoke).on('error', revoke);
             return this.#oneShotExec = exec;
         } catch (error) {
-            discardPendingClient(client);
+            if (!captureBridgeSocket) discardPendingClient(client);
             throw error;
         } finally {
             clearTimeout(timer);
@@ -316,7 +402,7 @@ class NodeSSH {
     /**
      * One handshake attempt. Resolves with a ready Client or rejects.
      */
-    _openDirectClient(signal, keepOriginal = false) {
+    _openDirectClient(signal, keepOriginal = false, captureBridgeSocket) {
         return new Promise((resolve, reject) => {
             const client = new Client();
 
@@ -364,7 +450,7 @@ class NodeSSH {
                 const onReady = () => { if (cleanup()) resolve(client); };
                 const onError = error => {
                     if (!cleanup()) return; // Revoke readiness before destroying the pending socket.
-                    discardPendingClient(client);
+                    if (!captureBridgeSocket) discardPendingClient(client);
                     reject(rejectedKey ? Object.assign(new Error('SSH host key changed'), { code: 'SSH_HOST_KEY_MISMATCH' }) : error);
                 };
                 const onClosed = () => onError(new Error('SSH closed before ready'));
@@ -373,6 +459,11 @@ class NodeSSH {
                 signal.addEventListener('abort', onAbort, { once: true });
                 if (signal.aborted) return onAbort();
                 try { client.connect(config); } catch (error) { onError(error); }
+                finally {
+                    // ssh2 sets _sock in connect(), before asynchronous socket
+                    // events. Capture it even if connect() threw after setup.
+                    if (captureBridgeSocket && client._sock) captureBridgeSocket(client, client._sock);
+                }
                 return;
             }
 

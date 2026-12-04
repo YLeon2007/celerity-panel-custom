@@ -64,8 +64,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         await authority.verify();
         if(closed)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
         try{
-            if(authority.bridgeBinding)execPinned=await ssh.connectDirectOnce(CONNECT_TIMEOUT_MS,authority.verify);
-            else if(authority.mainApply&&!authority.relay&&!authority.unreachable)execPinned=await ssh.connectApplyOnce(CONNECT_TIMEOUT_MS);
+            if(authority.mainApply&&!authority.relay&&!authority.unreachable)execPinned=await ssh.connectApplyOnce(CONNECT_TIMEOUT_MS);
             else execPinned=await ssh.connectDirectOnce(CONNECT_TIMEOUT_MS);
         }catch(error){
             if(authority.merged && error?.code==='SSH_HOST_KEY_MISMATCH')throw identityChanged();
@@ -444,7 +443,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     }
     async function close(){
         if(closed)return;
-        if(authority?.unreachable||authority?.bridgeBinding){
+        if(authority?.unreachable){
             closed=true;
             if(execPinned)try{await execPinned.dispose();}finally{ssh.disconnect();}
             else if(attestationStarted)ssh.disconnect();
@@ -482,7 +481,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             if(issue)refuse(issue);
             return true;
         }, observeMain:command=>run(command,{timeout:12000,maxOutputBytes:65536})}),
-        ...((authority?.merged||authority?.bridgeBinding)&&{verifyIdentity}),
+        ...(authority?.merged&&{verifyIdentity}),
         ...(authority?.relay&&{observeAccountPorts}),
         readExact:(profile,sha256)=>read(profile,sha256,true),
         ...(accountReceiver&&{observeApplyAccountMap:input=>accountMapRpc(false,input),applyAccountMap:input=>accountMapRpc(true,input)}),
@@ -515,12 +514,42 @@ function createMainApplyTransport(node,{machineId,sshHostKeySha256},verify){
     const sshOptions=sshHostKeySha256===null?undefined:{expectedHostKeySha256:sshHostKeySha256,expectedEndpoint:{ip,port,username}};
     return createTransport(target,undefined,{mainApply:true,machineId,sshOptions,verify,verifyMainBinding:verify});
 }
-// Use the stock pinned SSH and machine-ID check, without exposing a writer.
+// BRIDGE admission is not an Apply transport. Only the two fixed machine-ID
+// reads and verified disposal of their original pinned session are available.
 function createBridgeBindingTransport(node,{machineId,sshHostKeySha256},verify){
     const {ip,ssh:{port,username}}=node;
-    const {attest,close,verifyMainConnection,verifyIdentity}=createTransport(node,undefined,{bridgeBinding:true,mainApply:true,machineId,
-        sshOptions:{expectedHostKeySha256:sshHostKeySha256,expectedEndpoint:{ip,port,username}},verify,verifyMainBinding:verify});
-    return Object.freeze({attest,close,async verify(){await verifyIdentity();return verifyMainConnection();}});
+    const NodeSSH=require('./nodeSSH');
+    const ssh=new NodeSSH(node,{expectedHostKeySha256:sshHostKeySha256,expectedEndpoint:{ip,port,username}});
+    ssh.usePool=false;
+    const check=async()=>{if(await verify()!==true)throw fail('REBUILD_BRIDGE_BINDING_UNPROVED');};
+    const session=ssh.bridgeBindingSession(CONNECT_TIMEOUT_MS,async()=>{await check();return true;});
+    let started=false, attested=false;
+    async function readIdentity(){
+        const result=await session.readMachineId();
+        if(result?.code!==0||result.stderr!==''||![machineId,`${machineId}\n`].includes(result.stdout))
+            throw fail('REBUILD_BRIDGE_BINDING_UNPROVED');
+    }
+    return Object.freeze({
+        async attest(){
+            if(started)throw fail('REBUILD_BRIDGE_BINDING_UNPROVED');
+            started=true;
+            await check();
+            await session.open();
+            await check();
+            await readIdentity();
+            await check();
+            attested=session.verifyConnection();
+        },
+        async verify(){
+            if(!attested)throw fail('REBUILD_BRIDGE_BINDING_UNPROVED');
+            session.verifyConnection();
+            await check();
+            await readIdentity();
+            await check();
+            return session.verifyConnection();
+        },
+        close:session.close,
+    });
 }
 function createUnreachableTransport(node,{machineId,sshHostKeySha256},verify,SSH){
     const {ip}=node,port=node.ssh?.port??22,username=node.ssh?.username??'root';
