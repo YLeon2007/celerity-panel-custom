@@ -45,14 +45,22 @@ function mount() {
     assert.ok(start > 0 && end > start);
     new Function('app', entry.slice(start, end))(app);
     app.get('/api/nodes/sanitizer-control', (_req, res) => res.status(503).json({ error: marker }));
-    app.use('/api/nodes', require('../../middleware/auth'), require('../nodes'));
+    const authMiddleware = require('../../middleware/auth');
+    const { routerForRebuild } = require('../cascadeRebuild');
+    const { createRebuildService } = require('../../services/rebuildService');
+    const service = createRebuildService({ cache: { async invalidateAllSubscriptions() {} } });
+    require('../panel/rebuildIncidentLinks').mount(app);
+    app.use('/api/cascade', authMiddleware, routerForRebuild({ service }));
+    app.use('/api/nodes', authMiddleware, require('../nodes'));
     require('../../services/sshPoolService').cleanupTimer.unref();
     return { app, headers: { host, origin, cookie, 'x-csrf-token': token } };
 }
 
-function call(socketPath, id, headers, method = 'DELETE') {
+function call(socketPath, path, headers, method, body) {
     return new Promise((resolve, reject) => {
-        const req = request({ socketPath, path: `/api/nodes/${id}`, method, headers, agent: false }, res => {
+        const bytes = body === undefined ? undefined : JSON.stringify(body);
+        if (bytes !== undefined) headers = { ...headers, 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes) };
+        const req = request({ socketPath, path, method, headers, agent: false }, res => {
             const chunks = [];
             res.on('data', chunk => chunks.push(chunk));
             res.on('error', reject);
@@ -66,7 +74,7 @@ function call(socketPath, id, headers, method = 'DELETE') {
         });
         req.setTimeout(10_000, () => req.destroy(new Error('fixture HTTP deadline')));
         req.on('error', reject);
-        req.end();
+        req.end(bytes);
     });
 }
 
@@ -187,7 +195,7 @@ test('native Mongo stock bare node DELETE', { skip: !parent, timeout: 48_000 }, 
         const commands = monitor(client);
         server = app.listen(socketPath);
         await once(server, 'listening');
-        const send = (id, h = headers, method = 'DELETE') => call(socketPath, id, h, method);
+        const send = (id, h = headers, method = 'DELETE') => call(socketPath, `/api/nodes/${id}`, h, method);
         const nodes = observer.collection(nodeName), users = observer.collection(userName);
         const owner = () => observer.collection(lockName).findOne({ _id: 'apply' }, read);
         const contender = () => makeLocks(observer.collection(lockName)).run(() => assert.fail('competing writer was admitted'));
@@ -299,6 +307,136 @@ test('native Mongo stock bare node DELETE', { skip: !parent, timeout: 48_000 }, 
             await fixture.check(false);
             assert.deepEqual(await observer.collection(linkName).findOne({ _id: incident._id }, read), incident);
             cache(false);
+        });
+
+        await t.test('each scoped link settles and audits separately before an explicit guarded node DELETE', async st => {
+            const cache = cacheFixture(st);
+            const fixture = await seed();
+            const otherPeer = { ...peer, _id: new ObjectId(), name: 'fixture-second-peer', ip: '192.0.2.3' };
+            await nodes.insertOne(otherPeer, write);
+            const links = observer.collection(linkName);
+            const audits = observer.collection('c3_rebuild_unreachable_removal_audit');
+            await observer.createCollection(audits.collectionName);
+            const [first, second] = [peer, otherPeer].map((end, index) => ({
+                _id: new ObjectId(), portalNode: fixture.id, bridgeNode: end._id,
+                name: `fixture-link-${index}`, mode: 'forward', active: index === 0,
+            }));
+            await links.insertMany([first, second], write);
+            const roster = async (...rows) => {
+                const result = await call(socketPath, `/panel/nodes/${fixture.id}/incident-links`, headers, 'GET');
+                assert.equal(result.status, 200);
+                assert.equal(result.headers['cache-control'], 'no-store');
+                assert.deepEqual(result.body, { nodeId: String(fixture.id), truncated: false,
+                    links: rows.map(row => ({ id: String(row._id), source: String(row.portalNode), target: String(row.bridgeNode),
+                        name: row.name, active: row.active })) });
+            };
+            const action = (row, stage, body = {}) => call(socketPath,
+                `/api/cascade/rebuild/links/${row._id}/remove-unreachable/${stage}`, headers, 'POST', body);
+            async function expectBlocked(...dependencies) {
+                const result = await send(fixture.id);
+                assert.equal(result.status, 409);
+                assert.equal(result.body.code, 'REBUILD_NODE_DEPENDENCIES_IN_USE');
+                assert.deepEqual(result.body.dependencies, dependencies);
+                await fixture.check(false);
+                assert.equal(await owner(), null);
+                cache(false);
+                assert.ok(!commands.some(row => row.name === 'findAndModify' || row.command.update === userName));
+            }
+            const incident = row => ({ kind: 'incident-link', id: String(row._id) });
+            async function preview(row, dependencies = []) {
+                const result = await action(row, 'preview');
+                assert.equal(result.status, 200, JSON.stringify(result.body));
+                assert.equal(result.body.mode, 'panel-only');
+                assert.equal(result.body.linkId, String(row._id));
+                assert.deepEqual(result.body.dependencies, dependencies);
+                assert.deepEqual(result.body.changes, []);
+                if (dependencies.length) assert.equal(result.body.token, undefined);
+                else assert.match(result.body.token, /^[a-f0-9]{64}$/);
+                return result.body.token;
+            }
+            async function settle(row, token, expectedCount) {
+                const start = commands.length;
+                const result = await action(row, 'confirm', { token, panelOnly: true });
+                assert.equal(result.status, 200, JSON.stringify(result.body));
+                assert.deepEqual(result.body, { outcome: 'panel-only', deleted: String(row._id) });
+                assert.equal(await links.findOne({ _id: row._id }, read), null);
+                assert.equal(await audits.countDocuments({}, read), expectedCount);
+                const audit = await audits.findOne({ linkId: String(row._id) }, read);
+                assert.equal(audit?.mode, 'panel-only');
+                assert.equal(audit.operator, 'fixture');
+                assert.deepEqual(audit.skipped, [String(row.portalNode), String(row.bridgeNode)]);
+                assert.deepEqual(audit.completed, []);
+                const log = commands.slice(start);
+                const settlement = log.filter(row => row.command.delete === linkName || row.command.insert === audits.collectionName
+                    || row.name === 'commitTransaction');
+                assert.deepEqual(settlement.map(row => row.name), ['delete', 'insert', 'commitTransaction']);
+                const commit = settlement.at(-1).command;
+                assert.equal(commit.writeConcern.w, 'majority');
+                for (const { command, reply } of settlement) {
+                    assert.equal(command.autocommit, false);
+                    assert.deepEqual(command.lsid, commit.lsid);
+                    assert.equal(String(command.txnNumber), String(commit.txnNumber));
+                    assert.equal(reply?.ok, 1);
+                }
+                assert.equal(await owner(), null);
+                await fixture.check(false); // Neither Confirm nor readback deletes the card.
+            }
+
+            await roster(first, second);
+            await expectBlocked(incident(first), incident(second));
+            const firstToken = await preview(first);
+            assert.equal(await audits.countDocuments({}, read), 0);
+            assert.equal(commits().length, 0);
+            await settle(first, firstToken, 1);
+            await roster(second);
+            await expectBlocked(incident(second));
+
+            const oldTicket = await preview(second);
+            const groups = observer.collection('cascaderoutegroups');
+            const group = { _id: new ObjectId(), paths: [{ linkIds: [second._id] }] };
+            await groups.insertOne(group, write);
+            const refused = await action(second, 'confirm', { token: oldTicket, panelOnly: true });
+            assert.equal(refused.status, 409);
+            assert.equal(refused.body.error.code, 'REBUILD_UNREACHABLE_IN_USE');
+            const groupBlocker = { kind: 'route-group', id: String(group._id) };
+            await preview(second, [groupBlocker]);
+            assert.deepEqual(await links.findOne({ _id: second._id }, read), second);
+            assert.equal(await audits.countDocuments({}, read), 1);
+            assert.equal(commits().length, 1);
+            await expectBlocked(incident(second), groupBlocker);
+
+            // Model an explicit resolution of the group policy, not a side effect of deletion.
+            await groups.deleteOne({ _id: group._id }, write);
+            const replay = await action(second, 'confirm', { token: oldTicket, panelOnly: true });
+            assert.equal(replay.status, 409);
+            assert.equal(replay.body.error.code, 'REBUILD_UNREACHABLE_TOKEN_INVALID');
+            await settle(second, await preview(second), 2);
+            await roster();
+            assert.ok(!commands.some(row => row.name === 'findAndModify' || row.command.update === userName));
+
+            // The empty inventory is display only; a current writer still has priority.
+            await makeLocks(observer.collection(lockName)).run(async () => {
+                const held = await owner();
+                assert.ok(held?.token);
+                const blocked = await send(fixture.id);
+                assert.equal(blocked.status, 409);
+                assert.equal(blocked.body.code, 'REBUILD_BUSY');
+                assert.deepEqual(await owner(), held);
+                await fixture.check(false);
+                cache(false);
+            });
+
+            commands.length = 0;
+            const response = await send(fixture.id);
+            assert.equal(response.status, 200);
+            assert.deepEqual(response.body, { success: true, message: 'Нода удалена' });
+            verifyRelease(verifyCommit(fixture.id));
+            assert.equal(await owner(), null);
+            await fixture.check(true);
+            assert.deepEqual(await nodes.findOne({ _id: otherPeer._id }, read), otherPeer);
+            assert.equal(await audits.countDocuments({}, read), 2);
+            cache(true);
+            await statusGone(fixture.id);
         });
 
         await t.test('clean delete commits node and user pull, releases singleton, and invalidates cache', async st => {
