@@ -847,12 +847,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 gate:()=>{gate();if(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1')throw fail('REBUILD_UNREACHABLE_DISABLED');},
                 snapshot:createUnreachableSnapshot({Link,Node}),probe:probeUnreachableEndpoint,
                 getDependencies:createUnreachableDependencies({Link,Node,State,L2tpUser,env}),
-                async openHost(node){
-                    // One reachable end must use ordinary Apply once qualified.
-                    // The isolated writer is not a fallback, even under opt-in.
-                    if((node.role??node.cascadeRole)==='relay')throw fail('REBUILD_UNREACHABLE_MAIN_HOST_AUTHORITY_UNPROVED');
-                    throw fail('REBUILD_UNREACHABLE_HOST_UNSUPPORTED');
-                },
+                // No host adapter: Confirm settles panel rows only. Any stock
+                // Preview/Apply on a reachable node is a separate action.
                 settle:createUnreachableSettlement({Link}),
                 persistIntent:(record,{retain})=>persistUnreachableIntent(retain,record),
                 async invalidate(){try{await cache.invalidateAllSubscriptions();}finally{require('./cascadeService')._invalidateTopologyCache();}},

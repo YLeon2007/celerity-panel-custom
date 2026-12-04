@@ -161,7 +161,9 @@ function inspectPlan(plan, nodeId) {
  * after locked capture only exact inputs are accepted. If any of these cannot
  * be proved, snapshot throws. All dependency writers must honor the exclusion.
  * probe returns exactly 'reachable' or 'unreachable' after disposing its own
- * observer. openHost is read-only until apply; it owns cleanup if open fails
+ * observer. Without openHost, removal is panel-only and a reachable endpoint
+ * is returned only as a hint for a separate stock Preview/Apply.
+ * An injected openHost is read-only until apply; it owns cleanup if open fails
  * (report HOST_CLOSE_UNCONFIRMED if that cleanup is not acknowledged).
  * Its plan may also pin a SHA-256 `generation` for the exact host preimage.
  * Host apply MUST await beforeEffect() before first possible mutating dispatch
@@ -178,8 +180,10 @@ function inspectPlan(plan, nodeId) {
  */
 function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, openHost, settle, invalidate,
     persistIntent, clock = () => performance.now() }) {
-    if (![locks?.run, gate, snapshot, probe, getDependencies, openHost, settle, invalidate, persistIntent, clock]
-        .every(fn => typeof fn === 'function')) throw new TypeError('Incomplete unreachable removal adapters');
+    if (![locks?.run, gate, snapshot, probe, getDependencies, settle, invalidate, persistIntent, clock]
+        .every(fn => typeof fn === 'function') || (openHost !== undefined && typeof openHost !== 'function')) {
+        throw new TypeError('Incomplete unreachable removal adapters');
+    }
     const tickets = new Map();
     let previews = 0;
 
@@ -237,7 +241,11 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
             await enabled();
             const scope = await capture(linkId);
             const { mode, skipped, reachable } = await classify(scope);
-            const report = { mode, linkId, skipped, changes: [], dependencies: [] };
+            const skippedIds = skipped.map(end => end.nodeId);
+            const report = { mode, linkId, skipped, changes: [], dependencies: [],
+                ...(!openHost && reachable && { skipped: skippedIds,
+                    skippedEndpoints: skipped.map(({ nodeId, name }) => ({ nodeId, name })),
+                    applyNodeId: reachable.nodeId, applyNodeName: reachable.name }) };
             if (mode === 'ordinary') return report;
             report.dependencies = await blockers(linkId, scope);
             if (report.dependencies.length) return report;
@@ -246,7 +254,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                 await enabled();
                 return true;
             };
-            const plan = reachable ? await readHost(reachable, scope, linkId, verify, (_, observed) => observed) : undefined;
+            const plan = openHost && reachable ? await readHost(reachable, scope, linkId, verify, (_, observed) => observed) : undefined;
             if (plan) report.changes = plan.changes;
             await verify();
             const now = clock();
@@ -255,7 +263,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
             // Never store a host/channel, profile, inventory card, or BSON in a ticket.
             const token = randomBytes(32).toString('hex');
             tickets.set(token, { principal, expires: now + TTL_MS, linkId, mode, nodeIds: scope.nodeIds,
-                consentSha256: scope.consentSha256, skipped: skipped.map(end => end.nodeId), planSha256: plan?.planSha256 });
+                consentSha256: scope.consentSha256, skipped: skippedIds, applyNodeId: reachable?.nodeId, planSha256: plan?.planSha256 });
             return { ...report, token };
         } finally { previews--; }
     }
@@ -297,10 +305,15 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                     const current = session => checkedCapture(session, value => value.scopeSha256 === scope.scopeSha256);
                     const { mode, skipped, reachable } = await classify(scope);
                     const skippedIds = skipped.map(end => end.nodeId);
-                    need(mode === ticket.mode && skippedIds.every((id, i) => id === ticket.skipped[i]), changed);
+                    need(mode === ticket.mode && reachable?.nodeId === ticket.applyNodeId &&
+                        skippedIds.length === ticket.skipped.length && skippedIds.every((id, i) => id === ticket.skipped[i]), changed);
                     need(await unused(await current()), inUse);
+                    const writerEnd = openHost && reachable;
+                    // For settlement and audit, `skipped` means no host cleanup
+                    // was done, not that the endpoint was necessarily offline.
+                    const cleanupSkipped = writerEnd ? skippedIds : scope.ends.map(end => end.nodeId);
                     const operation = Object.freeze({ version: 1, operationId: randomUUID(), action: 'remove-unreachable',
-                        linkId, nodeIds: ticket.nodeIds, skipped: Object.freeze(skippedIds), mode,
+                        linkId, nodeIds: ticket.nodeIds, skipped: Object.freeze(cleanupSkipped), mode: writerEnd ? mode : 'panel-only',
                         beforeSha256: scope.beforeSha256, scopeSha256: scope.scopeSha256,
                         ...(ticket.planSha256 && { planSha256: ticket.planSha256 }) });
                     const record = async (next, { auditId, beforePublish } = {}) => {
@@ -312,7 +325,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                         await verify();
                     };
                     const verifyHost = async () => { await current(); return true; };
-                    if (reachable) await readHost(reachable, scope, linkId, verifyHost, async (host, plan) => {
+                    if (writerEnd) await readHost(writerEnd, scope, linkId, verifyHost, async (host, plan) => {
                         need(plan.planSha256 === ticket.planSha256, changed);
                         let live = true, task, granted = false, duplicate = false;
                         const mayGrant = () => {
@@ -352,27 +365,28 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                             await task?.catch(() => {});
                         }
                     }, () => { closeUnconfirmed = true; });
-                    if (reachable) phase = 'applied';
+                    if (writerEnd) phase = 'applied';
                     need(await unused(await current()), inUse);
-                    await record('settlement-intent', { beforePublish: reachable ? undefined : freshTicket });
+                    await record('settlement-intent', { beforePublish: writerEnd ? undefined : freshTicket });
                     let ack;
                     try {
-                        ack = await settle({ before: scope.before, skipped: [...skippedIds],
-                            completed: reachable ? [reachable.nodeId] : [], operator: actor, verify,
+                        ack = await settle({ before: scope.before, skipped: [...cleanupSkipped],
+                            completed: writerEnd ? [writerEnd.nodeId] : [], operator: actor, verify,
                             assertUnused: session => unusedInTransaction(session) });
                     } catch (error) {
                         if (error?.code === commitCleanup) { committed = true; fail(commitCleanup); }
-                        if (!reachable && settlementRefusals.has(error?.code)) {
+                        if (!writerEnd && settlementRefusals.has(error?.code)) {
                             await record('refused');
                             return { refusal: error.code }; // Require acknowledged lock deletion before exposing it.
                         }
                         fail(settlementUnknown);
                     }
-                    need(ack?.removed === true && ack.mode === (reachable ? 'one-sided' : 'panel-only') && match(UUID, ack.auditId),
+                    need(ack?.removed === true && ack.mode === (writerEnd ? 'one-sided' : 'panel-only') && match(UUID, ack.auditId),
                         settlementUnknown);
                     committed = true;
                     await record('settled', { auditId: ack.auditId });
-                    return { outcome: reachable ? 'deleted' : 'panel-only', deleted: linkId };
+                    return { outcome: writerEnd ? 'deleted' : 'panel-only', deleted: linkId,
+                        ...(!writerEnd && reachable && { applyNodeId: reachable.nodeId }) };
 
                     async function unusedInTransaction(session) {
                         need(session != null, scopeUnproved);

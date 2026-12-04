@@ -59,6 +59,7 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
     require('../../services/sshPoolService').cleanupTimer.unref();
     const Link = require('../../models/cascadeLinkModel');
     const Node = require('../../models/hyNodeModel');
+    const L2tpUser = require('../../modules/relay-l2tp/models/l2tpUserModel');
     const dbName = 'unreachable_mounted_fixture';
     await mongoose.connect(`mongodb://127.0.0.1:${port}/${dbName}?directConnection=true`, {
         autoCreate: false, autoIndex: false, monitorCommands: true, serverSelectionTimeoutMS: 1000,
@@ -71,8 +72,8 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
     const events = { commit: 0, audit: 0, delete: 0, phases: [] };
     client.on('commandStarted', ({ commandName, command }) => {
         if (commandName === 'commitTransaction') events.commit++;
-        if (commandName === 'delete' && command.delete === links.collectionName) events.delete++;
-        if (commandName === 'insert' && command.insert === audits.collectionName) events.audit++;
+        if (command.autocommit === false && commandName === 'delete' && command.delete === links.collectionName) events.delete++;
+        if (command.autocommit === false && commandName === 'insert' && command.insert === audits.collectionName) events.audit++;
         if (commandName === 'update' && command.update === locks.collectionName) {
             for (const update of command.updates) {
                 const phase = update.u?.$set?.removeUnreachable?.phase;
@@ -115,46 +116,95 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
         assert.equal((await post(socket, 'preview', {}, { 'x-fixture-api-key': '1' })).status, 403);
         assert.equal((await post(socket, 'preview', { panelOnly: true })).status, 400);
 
-        // Real credential-free SSH classification, but no host execution:
-        // the live relay's MAIN path lacks a safe native writer.
+        // The SSH fixture supports credential-free liveness only. Neither
+        // endpoint has Xray version metadata or a host writer.
         const { Server } = require('ssh2');
         const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-        let connections = 0, auth = 0;
+        let connections = 0, auth = 0, sessions = 0;
         const ssh = new Server({ hostKeys: [privateKey.export({ format: 'pem', type: 'pkcs1' })] }, connection => {
             connections++;
             connection.on('error', () => {});
             connection.on('authentication', ctx => { auth++; ctx.reject(); });
+            connection.on('session', accept => { sessions++; accept(); });
         });
         ssh.listen(0, '127.0.0.1');
         const restoredIp = '192.0.2.243';
         let addressAdded = false;
         try {
             await once(ssh, 'listening');
-            await nodes.updateOne({ _id: portal }, { $set: { ip: '127.0.0.1', ssh: { port: ssh.address().port }, cascadeRole: 'relay' } });
-            const main = await post(socket, 'preview', {});
-            assert.equal(main.status, 409);
-            assert.equal(main.body.error.code, 'REBUILD_UNREACHABLE_MAIN_HOST_AUTHORITY_UNPROVED');
-            assert.equal(main.body.token, undefined);
-            assert.equal(connections, 1);
-            assert.equal(auth, 0);
-            assert.equal(await links.countDocuments(), 1);
-            assert.equal(await locks.countDocuments(), 0);
+            for (const [online, offline, onlineName, offlineName, offlineIp] of [
+                [portal, bridge, 'fixture-P', 'fixture-B', '192.0.2.1'],
+                [bridge, portal, 'fixture-B', 'fixture-P', '192.0.2.2'],
+            ]) {
+                const connectsBefore = connections;
+                await nodes.updateOne({ _id: online }, { $set: { ip: '127.0.0.1', ssh: { port: ssh.address().port } } });
+                const single = await post(socket, 'preview', {});
+                assert.equal(single.status, 200, JSON.stringify(single.body));
+                assert.equal(single.cache, 'no-store');
+                assert.match(single.body.token, /^[a-f0-9]{64}$/);
+                assert.deepEqual(single.body, { mode: 'one-side', linkId: String(link), token: single.body.token,
+                    skipped: [String(offline)], skippedEndpoints: [{ nodeId: String(offline), name: offlineName }],
+                    applyNodeId: String(online), applyNodeName: onlineName, changes: [], dependencies: [] });
+                assert.equal(connections, connectsBefore + 1);
+                const before = await links.findOne({ _id: link }, { raw: true });
+                const nodeBefore = await nodes.find({}).sort({ _id: 1 }).toArray();
+                assert.equal(await locks.countDocuments(), 0);
+                assert.equal((await post(socket, 'confirm', { token: single.body.token, panelOnly: true })).status, 409);
+                assert.equal((await post(socket, 'confirm', { token: single.body.token, applyNodeId: String(offline) })).status, 400);
+                assert.deepEqual(await links.findOne({ _id: link }, { raw: true }), before);
+                const result = await post(socket, 'confirm', { token: single.body.token });
+                assert.equal(result.status, 200, JSON.stringify(result.body));
+                assert.deepEqual(result.body, { outcome: 'panel-only', deleted: String(link), applyNodeId: String(online) });
+                assert.equal((await post(socket, 'confirm', { token: single.body.token })).status, 409);
+                assert.equal(connections, connectsBefore + 2, 'only Preview and locked Confirm liveness');
+                assert.equal(auth, 0);
+                assert.equal(sessions, 0);
+                assert.equal(await locks.countDocuments(), 0);
+                assert.equal(await links.countDocuments(), 0);
+                assert.deepEqual(await nodes.find({}).sort({ _id: 1 }).toArray(), nodeBefore);
+                const [audit] = await audits.find({}).toArray();
+                assert.equal(audit.mode, 'panel-only');
+                assert.deepEqual(audit.skipped, [String(portal), String(bridge)]);
+                assert.deepEqual(audit.completed, []);
+                assert.equal(audit.linkId, String(link));
+                assert.equal(audit.operator, 'fixture-admin');
+                await audits.deleteOne({ _id: audit._id });
+                await links.insertOne(row);
+                await nodes.updateOne({ _id: online }, { $set: { ip: offlineIp }, $unset: { ssh: '' } });
+            }
+
+            // A b -> b6 transit leg is not removable while preserved ingress
+            // depends on it. Explicit portal and disabled account exits also veto.
+            const upstream = id('4'), ingress = id('5'), account = id('6');
+            const accounts = db.collection(L2tpUser.collection.name);
+            const sshPort = ssh.address().port;
+            await nodes.updateOne({ _id: portal }, { $set: { ip: '127.0.0.1', ssh: { port: sshPort }, cascadeRole: 'relay' } });
+            await nodes.insertOne({ _id: upstream, name: 'fixture-ingress', type: 'xray', cascadeRole: 'portal', active: true, ip: '192.0.2.3' });
+            await links.insertOne({ _id: ingress, name: 'fixture-ingress-to-b', portalNode: upstream, bridgeNode: portal, active: true });
+            const expectBlockers = async dependencies => {
+                const preview = await post(socket, 'preview', {});
+                assert.equal(preview.status, 200, JSON.stringify(preview.body));
+                assert.equal(preview.body.mode, 'one-side');
+                assert.deepEqual(preview.body.dependencies, dependencies);
+                assert.equal(preview.body.token, undefined);
+                assert.equal(await links.countDocuments({ _id: link }), 1);
+            };
+            await expectBlockers([{ kind: 'dependent-link', id: String(ingress) }]);
+            const exit = { nodeId: bridge, relayGeo: false };
+            await links.updateOne({ _id: ingress }, { $set: { rebuildExit: exit, rebuildAppliedExit: exit } });
+            await accounts.insertOne({ _id: account, relayNode: portal, enabled: false, rebuildExit: exit });
+            await expectBlockers([{ kind: 'account-desired-exit', id: String(account) },
+                { kind: 'portal-applied-exit', id: String(ingress) }, { kind: 'portal-desired-exit', id: String(ingress) }]);
+            await accounts.deleteOne({ _id: account });
+            await links.deleteOne({ _id: ingress });
+            await nodes.deleteOne({ _id: upstream });
             await nodes.updateOne({ _id: portal }, { $set: { ip: '192.0.2.1', cascadeRole: 'portal' }, $unset: { ssh: '' } });
-            await nodes.updateOne({ _id: bridge }, { $set: { ip: '127.0.0.1', ssh: { port: ssh.address().port } } });
-            const reachableBridge = await post(socket, 'preview', {});
-            assert.equal(reachableBridge.status, 409);
-            assert.equal(reachableBridge.body.error.code, 'REBUILD_UNREACHABLE_HOST_UNSUPPORTED');
-            assert.equal(reachableBridge.body.token, undefined);
-            assert.equal(connections, 2);
-            assert.equal(auth, 0);
-            assert.equal(await links.countDocuments(), 1);
-            assert.equal(await locks.countDocuments(), 0);
 
             // Keep the DB snapshot and Preview token intact. Only the
             // fixture's reachability changes: a loopback address and SSH
             // listener appear after the panel-only ticket was issued.
-            const sshPort = ssh.address().port;
-            await nodes.updateOne({ _id: bridge }, { $set: { ip: restoredIp } });
+            const connectsBefore = connections;
+            await nodes.updateOne({ _id: bridge }, { $set: { ip: restoredIp, ssh: { port: sshPort } } });
             const stale = await post(socket, 'preview', {});
             assert.equal(stale.status, 200);
             assert.equal(stale.body.mode, 'panel-only');
@@ -167,12 +217,13 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
             const refused = await post(socket, 'confirm', { token: stale.body.token, panelOnly: true });
             assert.equal(refused.status, 409);
             assert.equal(refused.body.error.code, 'REBUILD_PREVIEW_CHANGED');
-            assert.equal(connections, 3);
+            assert.equal(connections, connectsBefore + 1);
             assert.equal(auth, 0);
+            assert.equal(sessions, 0);
             assert.equal(await links.countDocuments(), 1);
             assert.equal(await locks.countDocuments(), 0);
             assert.equal(await audits.countDocuments(), 0);
-            assert.equal(events.commit, 0);
+            assert.equal(events.commit, 2);
         } finally {
             try { await new Promise(resolve => ssh.close(resolve)); }
             finally {
@@ -193,7 +244,7 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
         assert.deepEqual(preview.body.changes, []);
         assert.equal(await locks.countDocuments(), 0);
         assert.equal(await audits.countDocuments(), 0);
-        assert.equal(events.commit, 0);
+        assert.equal(events.commit, 2);
         const confirm = { token: preview.body.token, panelOnly: true };
         assert.equal((await post(socket, 'confirm', confirm, { 'x-fixture-session': 'other' })).status, 409);
         assert.equal(await links.countDocuments(), 1);
@@ -211,9 +262,10 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
         assert.equal(audit.linkId, String(link));
         assert.equal((await post(socket, 'confirm', confirm)).status, 409);
         assert.equal((await post(socket, 'preview', {})).status, 404);
-        assert.deepEqual(events, { commit: 1, audit: 1, delete: 1, phases: ['settlement-intent', 'settled'] });
+        assert.deepEqual(events, { commit: 3, audit: 3, delete: 3,
+            phases: ['settlement-intent', 'settled', 'settlement-intent', 'settled', 'settlement-intent', 'settled'] });
         assert.equal(await audits.countDocuments(), 1);
-        assert.equal(invalidations, 1);
+        assert.equal(invalidations, 3);
     } finally {
         await new Promise(resolve => server.close(resolve));
         rmSync(dir, { recursive: true });

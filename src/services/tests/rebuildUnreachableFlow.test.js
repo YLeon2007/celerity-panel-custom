@@ -31,7 +31,7 @@ const refuses = (promise, code) => assert.rejects(promise, e => {
 });
 const deferred = () => Promise.withResolvers();
 
-function fixture(status = ['reachable', 'unreachable']) {
+function fixture(status = ['reachable', 'unreachable'], { withoutHost = false } = {}) {
     const f = { status: [...status], events: [], revision: 'initial', ids: [source, target], before: bson(), blockers: [],
         main: image(privateValue), bridge: image('baseline-bridge'), next: image('candidate'), generation: sha('generation'), now: 0, effects: 0,
         owner: null, unlocked: [], intent: [], linked: true, fail: {}, calls: { probe: [], open: [], settle: [], invalidate: 0 } };
@@ -86,7 +86,7 @@ function fixture(status = ['reachable', 'unreachable']) {
             f.events.push(session ? 'dependencies-in-txn' : 'dependencies');
             return session && f.fail.txnBlockers ? f.fail.txnBlockers : f.blockers;
         },
-        openHost: async (node, { verify, graph, linkId: id }) => {
+        openHost: withoutHost ? undefined : async (node, { verify, graph, linkId: id }) => {
             const nodeId = node._id, role = nodeId === source ? 'relay' : 'bridge';
             assert.equal(id, linkId);
             assert.equal(graph.links[0]._id, id);
@@ -159,7 +159,7 @@ function noWrite(f) {
 }
 
 test('both reachable: ordinary response, no plan/authority/Remove', async () => {
-    const f = fixture(['reachable', 'reachable']);
+    const f = fixture(['reachable', 'reachable'], { withoutHost: true });
     assert.deepEqual(await f.preview(), { mode: 'ordinary', linkId, skipped: [], changes: [], dependencies: [] });
     assert.deepEqual(f.calls.probe, [[source, false], [target, false]]);
     assert.deepEqual(f.calls.open, []);
@@ -217,18 +217,19 @@ const transitions = [
     ['panel→side', ['unreachable', 'unreachable'], ['unreachable', 'reachable']],
     ['panel→ordinary', ['unreachable', 'unreachable'], ['reachable', 'reachable']],
     ['same count, opposite side', ['reachable', 'unreachable'], ['unreachable', 'reachable']],
+    ['side→ambiguous', ['reachable', 'unreachable'], ['reachable', error('ECONNREFUSED')], 'REBUILD_UNREACHABLE_PROBE_UNCONFIRMED'],
 ];
-for (const [label, before, after] of transitions) {
-    test(`reachability drift ${label}: burn ticket, never open for Confirm`, async () => {
-        const f = fixture(before);
+for (const [label, before, after, expected = changed] of transitions) {
+    test(`reachability drift ${label}: burn ticket without settlement`, async () => {
+        const f = fixture(before, { withoutHost: true });
         const p = await f.preview();
         f.status = after;
         const consent = p.mode === 'panel-only' ? { panelOnly: true } : {};
-        await refuses(f.confirm(p.token, consent), changed);
+        await refuses(f.confirm(p.token, consent), expected);
         noWrite(f);
         f.status = before;
         await refuses(f.confirm(p.token, consent), gone);
-        assert.equal(f.calls.open.length, p.mode === 'panel-only' ? 0 : 1);
+        assert.deepEqual(f.calls.open, []);
     });
 }
 
@@ -484,15 +485,26 @@ test('revokes and drains a detached beforeEffect while scope read is pending', a
     assert.ok(f.owner);
 });
 
-test('panel-only with a blocker arriving in the settlement session records a clean refusal', async () => {
-    const f = fixture(['unreachable', 'unreachable']), p = await f.preview();
+test('one-side with a blocker arriving in the settlement session records a clean refusal', async () => {
+    const f = fixture(['reachable', 'unreachable'], { withoutHost: true }), p = await f.preview();
     f.fail.txnBlockers = [{ kind: 'account-desired-exit', id: extra }];
-    await refuses(f.confirm(p.token, { panelOnly: true }), 'REBUILD_UNREACHABLE_IN_USE');
+    await refuses(f.confirm(p.token), 'REBUILD_UNREACHABLE_IN_USE');
     assert.equal(f.linked, true);
     assert.equal(f.owner, null);
     assert.equal(f.calls.invalidate, 0);
     assert.deepEqual(f.calls.open, []);
     assert.deepEqual(f.intent.map(r => r.phase), ['settlement-intent', 'refused']);
+});
+
+test('one-side with unacknowledged lock handback does not return an Apply hint', async () => {
+    const f = fixture(['reachable', 'unreachable'], { withoutHost: true }), p = await f.preview();
+    f.fail.unlock = true;
+    await refuses(f.confirm(p.token), cleanupFailed);
+    assert.equal(f.linked, false);
+    assert.equal(f.calls.invalidate, 1);
+    assert.deepEqual(f.intent.map(r => r.phase), ['settlement-intent', 'settled']);
+    assert.ok(f.owner);
+    await refuses(f.confirm(p.token), gone);
 });
 
 test('same in-transaction blocker after proven host isolation retains intent and refuses handback', async () => {
@@ -584,17 +596,19 @@ function modelMongo(f, fault) {
 
 for (const fault of [null, 'short-audit', 'commit-ack']) {
     test(`joins one-shot settlement (${fault ?? 'acknowledged'}) without host dispatch`, async () => {
-        const f = fixture(['unreachable', 'unreachable']), db = modelMongo(f, fault), p = await f.preview();
-        const confirmation = f.confirm(p.token, { panelOnly: true });
+        const f = fixture(['reachable', 'unreachable'], { withoutHost: true });
+        const db = modelMongo(f, fault), p = await f.preview();
+        const confirmation = f.confirm(p.token);
         if (fault) await refuses(confirmation, fault === 'short-audit' ? 'REBUILD_UNREACHABLE_SETTLEMENT_UNAVAILABLE' : settlementUnknown);
-        else assert.deepEqual(await confirmation, { outcome: 'panel-only', deleted: linkId });
+        else assert.deepEqual(await confirmation, { outcome: 'panel-only', deleted: linkId, applyNodeId: source });
         assert.deepEqual(db.events, ['find', 'delete', 'audit', fault === 'short-audit' ? 'abort' : 'commit', 'end']);
         assert.equal(f.linked, fault === 'short-audit');
         assert.equal(db.audit.length, fault === 'short-audit' ? 0 : 1);
         assert.equal(!!f.owner, fault === 'commit-ack');
+        assert.equal(f.calls.invalidate, fault ? 0 : 1);
         assert.deepEqual(f.calls.open, []);
         assert.equal(f.effects, 0);
-        await refuses(f.confirm(p.token, { panelOnly: true }), gone);
+        await refuses(f.confirm(p.token), gone);
         assert.equal(f.calls.settle.length, 1);
     });
 }
