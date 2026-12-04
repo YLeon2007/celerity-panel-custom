@@ -119,7 +119,7 @@ async function run() {
         await browser.start(out);
         engine = browser.session.capabilities;
         async function expectDrawer(l, classic = false) {
-            const title = classic ? '#nodeInfoModal.active #nodeInfoTitleText' : '.nm-insp h3';
+            const title = classic ? '#nodeInfoModal.active #nodeInfoTitleText' : '.nm-insp.open h3';
             const body = classic ? '#nodeInfoBody' : '.nm-insp-body';
             await browser.wait(`document.querySelector(${q(title)})?.textContent.trim() === ${q(l.label)}`, 1600);
             const text = await browser.evaluate(`document.querySelector(${q(body)}).textContent`);
@@ -127,9 +127,23 @@ async function run() {
             return text;
         }
         async function closeDrawer(classic = false) {
-            await browser.click(classic ? '#nodeInfoClose' : '.nm-insp-head button:last-child');
-            await browser.wait(classic ? '!document.querySelector("#nodeInfoModal.active")' : '!document.querySelector(".nm-insp.open")');
-            await sleep(320);
+            if (classic) {
+                await browser.click('#nodeInfoClose');
+                await browser.wait('!document.querySelector("#nodeInfoModal.active")');
+                await sleep(320);
+                return;
+            }
+            // The title mounts before the slide-in ends. Scrolling the moving
+            // close button into view can pan the overflow-hidden map body.
+            await browser.wait(`(() => {
+                const drawer = document.querySelector('.nm-insp.open');
+                return drawer && getComputedStyle(drawer).transform === 'none';
+            })()`, 2500);
+            await browser.click('.nm-insp.open .nm-insp-head button:last-child');
+            await browser.wait(`(() => {
+                const drawer = document.querySelector('.nm-insp');
+                return !drawer.classList.contains('open') && getComputedStyle(drawer).visibility === 'hidden';
+            })()`, 2500);
         }
         async function capture(name) {
             if (process.env.EDGE_SCREENSHOTS !== '1') return;
@@ -219,10 +233,9 @@ async function run() {
                 await capture(`${kind}-geo`);
                 for (const l of links) {
                     const group = selector('.nmo', l.id);
-                    row.arcs[l.linkId] = await browser.evaluate(js(svgGeometry, `${group} .arc`, `${group} .arc-hit`));
-                }
-                for (const l of links) {
-                    const geometry = row.arcs[l.linkId];
+                    // Hit-test the current screen coordinates after the previous
+                    // drawer has closed, not a snapshot from before any clicks.
+                    const geometry = row.arcs[l.linkId] = await browser.evaluate(js(svgGeometry, `${group} .arc`, `${group} .arc-hit`));
                     assert.ok(geometry.length > 0 && geometry.stroke !== 'none' && geometry.point, `no exposed hit arc for ${l.label}`);
                     await browser.pointer(...geometry.point);
                     await expectDrawer(l);
