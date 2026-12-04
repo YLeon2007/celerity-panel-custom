@@ -148,7 +148,9 @@ function createUnreachableHost({ SSH, prepareLink, panelTls } = {}) {
                 && profileBytes(candidate) === subtraction.candidate.bridge.bytes, 'BRIDGE_RUNTIME_UNSUPPORTED');
             await guarded(verify);
         } catch (cause) {
-            try { await close(); } catch { /* Preserve primary refusal. */ }
+            // No caller owns this channel yet. Preserve unconfirmed disposal
+            // as the outcome so Confirm keeps its original writer fence.
+            await close();
             const ownReason = cause?.code?.startsWith?.('REBUILD_UNREACHABLE_') && cause.code.slice('REBUILD_UNREACHABLE_'.length);
             const known = plannerCodes.has(ownReason) || ['HOST_AUTHORITY_UNPROVED', 'BRIDGE_RUNTIME_UNSUPPORTED'].includes(ownReason);
             throw error(known ? ownReason : 'HOST_PREFLIGHT_UNPROVED');

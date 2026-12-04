@@ -190,6 +190,15 @@ test('MAIN, reverse BRIDGE, missing dependencies or enrolled pins do not constru
     await assert.rejects(open(f.nodes[1], options), mistake('HOST_AUTHORITY_UNPROVED'));
 });
 
+test('failed read-only open does not hide unconfirmed SSH disposal', async t => {
+    const f = await fixture(t);
+    Object.assign(f.flags, { badMachine: true, failClose: true });
+    await assert.rejects(f.open(), error => errorIsPrivate(error, 'HOST_CLOSE_UNCONFIRMED'));
+    assert.deepEqual(f.trace, ['attest', 'disconnect']);
+    assert.deepEqual(f.effects(), []);
+    assert.deepEqual(f.disk(), f.files);
+});
+
 for (const [name, alter] of [
     ['machine mismatch', f => { f.flags.badMachine = true; }],
     ['DIRECT lifecycle vault', f => fs.mkdirSync(f.p('vault'))],
