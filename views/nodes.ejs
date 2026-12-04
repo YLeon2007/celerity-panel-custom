@@ -3,8 +3,9 @@ const modernMap = typeof useModernMap !== 'undefined' && useModernMap;
 const openMap = typeof nodesMapQuery !== 'undefined' && Boolean(nodesMapQuery);
 const rebuildClassicMap = typeof c3Rebuild !== 'undefined' && c3Rebuild && !modernMap && openMap;
 const panelToken = typeof csrfToken === 'string' ? csrfToken : '';
-const canRemoveUnreachable = Boolean(typeof c3Rebuild !== 'undefined' && c3Rebuild === true && panelToken);
-const canManageLinks = modernMap && canRemoveUnreachable;
+const canRebuildLinks = Boolean(typeof c3Rebuild !== 'undefined' && c3Rebuild === true && panelToken);
+const canRemoveUnreachable = canRebuildLinks && locals.c3RemoveUnreachable === true;
+const canManageLinks = modernMap && canRebuildLinks;
 const mapAssetRevision = '4e57e3025a6e143f';
 const nodeMetaLabels = {
     transportTitle: t('nodes.nodeMetaTransport'),
@@ -952,7 +953,7 @@ function nodeMetaFor(node) {
 
 <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
 <% // Both map implementations use this single page-level dialog and script. %>
-<%- include('partials/rebuild-preview', { modernMap }) %>
+<%- include('partials/rebuild-preview', { modernMap, canRemoveUnreachable }) %>
 <% if (nodes.some(node => node.cascadeRole === 'relay')) { %>
 <%- include('partials/rebuild-relay-retire') %>
 <% } %>

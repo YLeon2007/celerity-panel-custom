@@ -1043,6 +1043,7 @@ const render = (res, template, data = {}) => {
         locales: res.locals.locales,
         csrfToken: res.locals.csrfToken || '',
         c3Rebuild: res.locals.c3Rebuild === true,
+        c3RemoveUnreachable: res.locals.c3Rebuild === true && process.env.C3_REBUILD_REMOVE_UNREACHABLE === '1',
     };
 
     const content = compiledTemplate({

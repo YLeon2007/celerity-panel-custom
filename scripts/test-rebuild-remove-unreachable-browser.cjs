@@ -16,7 +16,7 @@ const { Firefox } = require('../browser-assets-wave8/firefox-bidi.cjs');
 
 const root = path.resolve(__dirname, '..');
 const [source, target, linkId] = ['1', '2', '3'].map(n => n.repeat(24));
-const csrf = 'A'.repeat(43), token = 'opaque.fixture-token', ordinaryToken = 'a'.repeat(64);
+const csrf = 'A'.repeat(43), token = 'f'.repeat(64), ordinaryToken = 'a'.repeat(64);
 const marker = '<img data-fixture-injected src="/unexpected">';
 const base = `/api/cascade/rebuild/links/${linkId}/remove-unreachable`;
 const nodePage = `/panel/nodes/${source}`;
@@ -40,8 +40,8 @@ const previewBody = mode => ({ linkId, mode, ...(mode === 'ordinary' ? {} : { to
         { nodeId: target, side: 'target', name: marker },
         ...(mode === 'panel-only' ? [{ nodeId: source, side: 'source', name: 'Portal' }] : []),
     ],
-    changes: mode === 'one-side' ? [{ nodeId: source, label: 'Remove owned inbound', secret: 'private-config-fixture' }] : [],
-    dependencies: mode === 'one-side' ? [{ label: 'Other route' }] : [],
+    changes: mode === 'one-side' ? [{ role: 'bridge', profile: 'bridge', type: 'inbound', tag: 'owned-inbound', secret: 'private-config-fixture' }] : [],
+    dependencies: [],
 });
 
 test('rendered node cards and shipped map share one unreachable-link workflow', { timeout: 100000 }, async () => {
@@ -69,6 +69,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                 const edit = route === nodePage;
                 const html = await ejs.renderFile(path.join(root, edit ? 'views/node-form.ejs' : 'views/nodes.ejs'), {
                     lang, t: key => t(key, lang), locales: getLocale(lang), c3Rebuild: !url.searchParams.has('classic'),
+                    c3RemoveUnreachable: url.searchParams.get('unreachable') === '1',
                     csrfToken: csrf, useModernMap: !url.searchParams.has('classic'), nodesMapQuery: url.searchParams.get('map'),
                     nodes: [sourceNode, targetNode], groups: [], linksCount: 1, ipProtocolCount: {}, loadBalancingEnabled: false,
                     node: sourceNode, error: null, panelDomain: '', panelAcmeEmail: '', lastInitScript: '', candidateNodes: [], baseUrl: '',
@@ -122,14 +123,19 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
     try {
         await once(server, 'listening');
         await browser.start(scratch);
-        const open = async ({ map = false, lang = 'en', classic = false } = {}) => {
-            await browser.navigate(`http://127.0.0.1:${server.address().port}/panel/nodes?lang=${lang}${map ? '&map=modern' : ''}${classic ? '&classic' : ''}`);
+        const open = async ({ map = false, lang = 'en', classic = false, enabled = true, edit = false } = {}) => {
+            await browser.navigate(`http://127.0.0.1:${server.address().port}${edit ? nodePage : '/panel/nodes'}?lang=${lang}${map ? '&map=modern' : ''}${classic ? '&classic' : ''}${enabled ? '&unreachable=1' : ''}`);
         };
         const words = lang => getLocale(lang).network.removeUnreachable;
         const verifyAsset = async name => {
             const file = `js/${name}`;
-            const revision = createHash('sha256').update(readFileSync(path.join(root, 'public', file))).digest('hex').slice(0, 16);
+            const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+            const expected = digest(readFileSync(path.join(root, 'public', file)));
+            const revision = expected.slice(0, 16);
             assert.equal(await browser.evaluate(`[...document.scripts].some(s => new URL(s.src || location.href).pathname + new URL(s.src || location.href).search === ${JSON.stringify(`/${file}?v=${revision}`)})`), true);
+            const response = await fetch(`http://127.0.0.1:${server.address().port}/${file}?v=${revision}`);
+            assert.equal(response.status, 200);
+            assert.equal(digest(Buffer.from(await response.arrayBuffer())), expected);
         };
         const openCard = async () => {
             assert.equal(await browser.evaluate(`${JSON.stringify(card)} && !!document.querySelector(${JSON.stringify(card)})`), true, 'real node-card link affordance');
@@ -144,11 +150,26 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         const confirm = (body = { token }) => ['POST', `${base}/confirm`, body];
         const waitForResult = text => browser.wait(`${visibleDialog} && ${warning}.includes(${JSON.stringify(text)})`);
 
+        reset('ordinary');
+        await open({ map: true, enabled: false }); await openMapEdge();
+        assert.equal(await browser.evaluate(`!!document.querySelector(${JSON.stringify(mapLink)})`), false);
+        assert.equal(await browser.evaluate('!!document.querySelector("[data-remove-unreachable-node]")'), false);
+        assert.equal(await browser.evaluate(`(() => {
+            const btn = Array.from(document.querySelectorAll('.nm-link-actions button')).find(b => b.textContent === ${JSON.stringify(t('network.map.linkActions.remove', 'en'))});
+            if (!btn) return false;
+            btn.id = 'fixture-ordinary-remove'; return true;
+        })()`), true, 'ordinary Remove is still available');
+        await browser.click('#fixture-ordinary-remove'); await browser.wait(visibleDialog);
+        await browser.click(apply); await browser.wait('!document.querySelector(".nmc-pill[data-link]")');
+        assert.deepEqual(requests, [['POST', normalPreview, { linkId, remove: true }], ['DELETE', normalDelete, { expectedPreview: ordinaryToken }]]);
+        await open({ edit: true, enabled: false });
+        assert.equal(await browser.evaluate('!!document.querySelector("[data-remove-unreachable-node]")'), false);
+
         reset('one-side');
         await open({ lang: 'ru' }); await openCard(); await verifyAsset('rebuild-preview.js');
         await browser.click(cardLink); await browser.wait(visibleDialog);
         assert.equal(await browser.evaluate(warning), words('ru').oneSideWarning);
-        assert.ok(await browser.evaluate(`${details}.includes(${JSON.stringify(marker)}) && ${details}.includes('Remove owned inbound') && ${details}.includes('Other route')`));
+        assert.ok(await browser.evaluate(`${details}.includes(${JSON.stringify(marker)}) && ${details}.includes('inbound') && ${details}.includes('owned-inbound')`));
         assert.equal(await browser.evaluate('!!document.querySelector("[data-fixture-injected]")'), false);
         assert.equal(await browser.evaluate(`${details}.includes('private-config-fixture')`), false);
         await browser.click(close);
@@ -199,19 +220,34 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             assert.deepEqual(requests, [postPreview, confirm()], 'no repeat after an unknown result');
         }
 
-        reset('one-side', { preview: { status: 409, data: { ...previewBody('ordinary'), error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN', message: marker } } } });
-        await open(); await openCard(); await browser.click(cardLink); await waitForResult(words('en').refused);
-        assert.deepEqual(requests, [postPreview]);
-        assert.equal(await browser.evaluate(`document.querySelector('${apply}').hidden`), true);
+        for (const [code, reason] of [
+            ['REBUILD_UNREACHABLE_MAIN_HOST_AUTHORITY_UNPROVED', 'Could not verify authority to change MAIN on the reachable node.'],
+            ['PRIVATE_UNKNOWN_REFUSAL', ''],
+        ]) {
+            reset('one-side', { preview: { status: 409, data: { error: { code, message: marker } } } });
+            await open(); await openCard(); await browser.click(cardLink); await waitForResult(words('en').refused);
+            assert.equal(await browser.evaluate(warning), [words('en').refused, reason].filter(Boolean).join(' '));
+            assert.deepEqual(requests, [postPreview]);
+            assert.equal(await browser.evaluate(`document.querySelector('${apply}').hidden`), true);
+        }
 
-        const tokenless = previewBody('panel-only');
-        delete tokenless.token;
-        reset('panel-only', { preview: { status: 200, data: tokenless } });
-        await open(); await openCard(); await browser.click(cardLink); await waitForResult(words('en').refused);
+        const hiddenDependencyMessage = 'private-dependency-fixture';
+        const blocked = { ...previewBody('one-side'), changes: [], dependencies: [{ kind: 'route-group', id: target, message: hiddenDependencyMessage }] };
+        delete blocked.token;
+        reset('one-side', { preview: { status: 200, data: blocked } });
+        await open({ map: true }); await openMapEdge(); await browser.click(mapLink); await waitForResult(words('en').refused);
         assert.equal(await browser.evaluate(`document.querySelector('${apply}').hidden`), true);
+        assert.ok(await browser.evaluate(`${details}.includes('Route group · ${target}') && !${details}.includes(${JSON.stringify(hiddenDependencyMessage)})`));
         assert.deepEqual(requests, [postPreview]);
 
-        reset('one-side', { confirm: { status: 409, data: { error: { code: 'REBUILD_UNREACHABLE_PREVIEW_CHANGED' } } } });
+        for (const token of [undefined, 'opaque.fixture-token', 'A'.repeat(64), `${'a'.repeat(64)}\n`]) {
+            reset('panel-only', { preview: { status: 200, data: { ...previewBody('panel-only'), token } } });
+            await open(); await openCard(); await browser.click(cardLink); await waitForResult(words('en').refused);
+            assert.equal(await browser.evaluate(`document.querySelector('${apply}').hidden`), true);
+            assert.deepEqual(requests, [postPreview]);
+        }
+
+        reset('one-side', { confirm: { status: 409, data: { error: { code: 'REBUILD_PREVIEW_CHANGED' } } } });
         await open(); await openCard(); await browser.click(cardLink); await browser.wait(visibleDialog);
         await browser.click(apply); await waitForResult(words('en').confirmRefused);
         assert.deepEqual(requests, [postPreview, confirm()]);
@@ -231,10 +267,12 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         reset('one-side');
         const editCard = `[data-remove-unreachable-node="${source}"]`;
         const editLink = `${editCard} [data-remove-unreachable-link]`;
-        await browser.navigate(`http://127.0.0.1:${server.address().port}${nodePage}`);
+        await open({ edit: true });
         assert.deepEqual(errors, [], 'render the node detail template');
         await verifyAsset('rebuild-preview.js');
-        await browser.click(`${editCard} summary`);
+        // The list already tests the summary click. Open the detail disclosure
+        // through the native property (which queues the real toggle event).
+        await browser.evaluate(`document.querySelector('${editCard}').open = true`);
         try { await browser.wait(`!!document.querySelector('${editLink}')`, 3000); }
         catch (error) {
             const state = await browser.evaluate(`(() => { const el = document.querySelector('${editCard}'); return [el.open, el.innerText, typeof window.C3RebuildPreview, typeof window._networkCsrfToken]; })()`);

@@ -170,6 +170,35 @@ test('Rebuild defaults to modern with its session CSRF and the shared preview di
     assert.equal(boot(page.body, { blockedStorage: true }).mapOpen(), false);
 });
 
+test('mounted node list and edit page render unreachable removal only with the exact Rebuild opt-in', async t => {
+    const previous = process.env.C3_REBUILD_REMOVE_UNREACHABLE;
+    t.after(() => {
+        if (previous === undefined) delete process.env.C3_REBUILD_REMOVE_UNREACHABLE;
+        else process.env.C3_REBUILD_REMOVE_UNREACHABLE = previous;
+    });
+    const node = new HyNode({ _id: '1'.repeat(24), type: 'xray', name: 'Fixture portal', ip: '192.0.2.1', cascadeRole: 'portal' });
+    const chain = value => ({ select() { return this; }, populate() { return this; }, lean() { return this; },
+        sort() { return this; }, then(resolve, reject) { return Promise.resolve(value).then(resolve, reject); } });
+    let rebuild = true;
+    const { get } = mount(t, true, (_req, res) => { res.locals.c3Rebuild = rebuild; });
+    t.mock.method(HyNode, 'find', () => chain([node]));
+    t.mock.method(HyNode, 'findById', () => chain(node));
+    t.mock.method(Link, 'find', () => chain([]));
+    for (const [mode, flag, expected] of [[true, undefined, false], [true, 'true', false], [true, '1', true], [false, '1', false]]) {
+        rebuild = mode;
+        if (flag === undefined) delete process.env.C3_REBUILD_REMOVE_UNREACHABLE;
+        else process.env.C3_REBUILD_REMOVE_UNREACHABLE = flag;
+        const list = await get('/panel/nodes?map=modern');
+        const edit = await get(`/panel/nodes/${node._id}`);
+        for (const page of [list, edit]) {
+            assert.equal(page.status, 200);
+            assert.equal(page.body.includes('data-remove-unreachable-node='), expected);
+            assert.equal(page.body.includes('"removeUnreachable":'), expected);
+        }
+        if (mode) assert.match(tagId(list.body, 'networkRoot'), /data-link-actions="true"/);
+    }
+});
+
 test('map URLs open the tab, redirects preserve accepted flags, and Classic cannot opt into modern', async t => {
     const { app, get } = mount(t, true);
     for (const [suffix, query] of [['', 'view=network'], ['?map=classic', 'map=classic'], ['?map=modern', 'map=modern'],

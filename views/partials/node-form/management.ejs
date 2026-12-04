@@ -101,7 +101,7 @@
             <i class="ti ti-map-2"></i> <%= t('nodes.goToNetworkMap') %>
         </a>
     </div>
-    <% if (locals.c3Rebuild === true && locals.csrfToken) { %>
+    <% if (locals.c3Rebuild === true && locals.c3RemoveUnreachable === true && locals.csrfToken) { %>
     <div class="card-body"><%- include('../node-unreachable-links', { node }) %></div>
     <% } %>
     <% if (cascadeLinks && cascadeLinks.length > 0) { %>

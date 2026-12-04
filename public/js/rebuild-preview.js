@@ -280,11 +280,8 @@
     const refreshRemovedLink = linkId => Promise.allSettled([...readbacks].map(read => Promise.resolve().then(() => read(linkId))));
     const removalCopy = () => window._networkRebuildPreviewI18n?.removeUnreachable;
 
-    function planLines(rows, fields) {
-        if (rows.length > 50) return null;
-        const lines = rows.map(row => fields.map(field => oneLine(row?.[field])).filter(Boolean).join(' · '));
-        return lines.every(Boolean) ? lines : null;
-    }
+    const fixedLabel = (labels, key) => labels && typeof key === 'string' && Object.hasOwn(labels, key) ? labels[key] : '';
+    const removalWarning = (copy, key, code) => [copy[key], fixedLabel(copy.reasons, code)].filter(Boolean).join(' ');
 
     function section(title, lines, copy) {
         return `${title}\n${lines.length ? lines.map(line => `• ${line}`).join('\n') : copy.none}`;
@@ -307,23 +304,31 @@
     function renderPlan(plan, linkId, copy) {
         if (!plan || Object.hasOwn(plan, 'error') || plan.linkId !== linkId ||
             !['ordinary', 'one-side', 'panel-only'].includes(plan.mode) ||
-            ![plan.skipped, plan.changes, plan.dependencies].every(Array.isArray)) return null;
+            ![plan.skipped, plan.changes, plan.dependencies].every(rows => Array.isArray(rows) && rows.length <= 50)) return null;
         const { mode, skipped, changes, dependencies, token } = plan;
         const count = mode === 'ordinary' ? 0 : mode === 'one-side' ? 1 : 2;
         if (skipped.length !== count || (mode === 'panel-only' && changes.length) ||
             skipped.some(node => !publicId(node?.nodeId) || !['source', 'target'].includes(node.side)) ||
             new Set(skipped.map(node => node.side)).size !== count || new Set(skipped.map(node => node.nodeId)).size !== count) return null;
-        if (mode === 'ordinary') return plan.allowed === false ? null : { mode };
-        const plannedChanges = planLines(changes, ['name', 'nodeName', 'role', 'profile', 'action', 'section', 'kind', 'tag', 'label']);
-        const remaining = planLines(dependencies, ['kind', 'name', 'label', 'id']);
-        if (!plannedChanges || !remaining) return null;
-        const allowed = plan.allowed !== false && typeof token === 'string' && token.trim().length > 0;
+        if (mode === 'ordinary') {
+            return plan.allowed === false || dependencies.length || changes.length || Object.hasOwn(plan, 'token') ? null : { mode };
+        }
+        const plannedChanges = changes.map(row => {
+            if (!['relay', 'bridge'].includes(row?.role) || !['main', 'bridge'].includes(row.profile) ||
+                !['inbound', 'outbound', 'routing-rule'].includes(row.type)) return '';
+            return [row.role, row.profile, row.type, oneLine(row.tag), oneLine(row.outboundTag),
+                ...(Array.isArray(row.inboundTags) ? row.inboundTags.slice(0, 50).map(oneLine) : [])].filter(Boolean).join(' · ');
+        });
+        const remaining = dependencies.map(row => [fixedLabel(copy.dependencyKinds, row?.kind) || copy.otherDependency,
+            publicId(row?.id) ? row.id : ''].filter(Boolean).join(' · '));
+        const allowed = plan.allowed !== false && dependencies.length === 0 && plannedChanges.every(Boolean) &&
+            (mode !== 'one-side' || changes.length > 0) && typeof token === 'string' && token.length === 64 && !/[^a-f0-9]/.test(token);
         const details = [linkId,
             section(copy.skipped, skipped.map(node => `${copy[node.side]}: ${oneLine(node.name) || node.nodeId}`), copy),
-            section(copy.changes, plannedChanges, copy),
+            section(copy.changes, plannedChanges.filter(Boolean), copy),
             section(copy.dependencies, remaining, copy),
         ].join('\n\n');
-        return { mode, token, allowed, details };
+        return { mode, token, allowed, details, blocked: remaining.length > 0 };
     }
 
     // A card can open the same normal Rebuild Remove preview without booting
@@ -364,37 +369,41 @@
             if (!panelToken(csrf)) return await showRefusal(copy.sessionChanged);
             if (removalResults.has(linkId)) return await showRefusal(copy[removalResults.get(linkId)], copy.title);
             const path = `/rebuild/links/${linkId}/remove-unreachable`;
-            let plan;
+            let plan, refusal;
             try {
                 const { status, data } = await cascadeJson(`${path}/preview`, { method: 'POST', csrf, body: {} });
                 if (status === 200) plan = renderPlan(data, linkId, copy);
+                else refusal = data?.error?.code;
             } catch (_) { /* A failed preview never supplies authority. */ }
             if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged);
-            if (!plan) return await showRefusal(copy.refused, copy.title);
+            if (!plan) return await showRefusal(removalWarning(copy, 'refused', refusal), copy.title);
             if (plan.mode === 'ordinary') {
                 return await (ordinary ? ordinary() : removeOrdinaryFromCard(linkId, csrf, lookupNode, copy));
             }
             const panelOnly = plan.mode === 'panel-only';
             const approved = await showRebuildPreview({ title: copy.title, details: plan.details, allowed: plan.allowed,
-                warning: plan.allowed ? copy[panelOnly ? 'panelOnlyWarning' : 'oneSideWarning'] : copy.refused,
+                warning: plan.allowed ? copy[panelOnly ? 'panelOnlyWarning' : 'oneSideWarning'] :
+                    removalWarning(copy, 'refused', plan.blocked ? 'REBUILD_UNREACHABLE_IN_USE' : undefined),
                 applyLabel: copy[panelOnly ? 'confirmPanelOnly' : 'confirmOneSide'] }, labels);
             if (!approved) return;
             if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged);
-            let key = 'confirmUnknown';
+            let key = 'confirmUnknown', code;
             try {
                 const { status, data } = await cascadeJson(`${path}/confirm`, { method: 'POST', csrf,
                     body: { token: plan.token, ...(panelOnly && { panelOnly: true }) } });
+                code = data?.error?.code;
                 if (status === 200 && data?.deleted === linkId && data.outcome === (panelOnly ? 'panel-only' : 'deleted') &&
                     !Object.hasOwn(data, 'error')) key = panelOnly ? 'panelOnlyDeleted' : 'deleted';
-                else if (status === 409 && data?.error?.code === 'REBUILD_UNREACHABLE_APPLY_UNKNOWN') key = 'applyUnknown';
-                else if (status === 409 && data?.error?.code === 'REBUILD_UNREACHABLE_SETTLEMENT_UNKNOWN') key = 'settlementUnknown';
+                else if (status === 409 && code === 'REBUILD_UNREACHABLE_APPLY_UNKNOWN') key = 'applyUnknown';
+                else if (status === 409 && code === 'REBUILD_UNREACHABLE_SETTLEMENT_UNKNOWN') key = 'settlementUnknown';
+                else if (status === 409 && code === 'REBUILD_UNREACHABLE_COMMITTED_CLEANUP_FAILED') key = 'cleanupUnconfirmed';
                 else if (status >= 400 && status < 500) key = 'confirmRefused';
             } catch (_) { /* A lost or unusable Confirm reply is also uncertain. */ }
             if (key !== 'confirmRefused') removalResults.set(linkId, key);
             await refreshRemovedLink(linkId);
             // Readback can change the selection or remove the invoking control;
             // it cannot change the meaning of the operation's response.
-            await showRefusal(copy[key], copy.title);
+            await showRefusal(removalWarning(copy, key, key === 'confirmRefused' ? code : undefined), copy.title);
         } finally {
             removingUnreachable = false;
         }

@@ -229,9 +229,9 @@ Object.assign(locals, {
 
 <%- include('partials/node-form/management') %>
 
-<% if (node && node._id && node.type === 'xray' && locals.c3Rebuild === true && locals.csrfToken) { %>
+<% if (node && node._id && node.type === 'xray' && locals.c3Rebuild === true && locals.c3RemoveUnreachable === true && locals.csrfToken) { %>
 <script>window._networkCsrfToken = <%- JSON.stringify(csrfToken).replace(/</g, '\\u003c') %>;</script>
-<%- include('partials/rebuild-preview') %>
+<%- include('partials/rebuild-preview', { canRemoveUnreachable: true }) %>
 <% } %>
 
 <%- include('partials/node-form/scripts') %>
