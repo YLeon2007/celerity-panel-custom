@@ -15,7 +15,7 @@ const { buildSync } = require('esbuild');
 const { render } = require('ejs');
 const i18n = require('../src/middleware/i18n');
 
-async function exercise(labels) {
+async function exercise(labels, checkApply) {
     const expect = (result, message) => { if (!result) throw new Error(message); };
     const until = async (check, message) => {
         for (let i = 0; i < 100; i++) {
@@ -31,18 +31,18 @@ async function exercise(labels) {
     }, position: { x: i * 200, y: 0 } }));
     let row = { _id: id, portalNode: source, bridgeNode: target, active: true, name: 'Fixture', mode: 'forward',
         tunnelPort: 24443, tunnelTransport: 'tcp', tunnelProtocol: 'vless', tunnelSecurity: 'none' };
-    let pending = false;
+    let pending = false, operationId, checks = 0, applies = 0;
     const puts = [], mutations = [];
     // file:// has an opaque origin. Adapt only the URL base; no request goes
     // to any socket. Exercise the real API client and its reply checks.
     window.URL = class extends URL {
         constructor(input, base) { super(input, base === 'null' ? 'https://panel.invalid' : base); }
     };
-    window.fetch = async (input, { method, body }) => {
+    window.fetch = async (input, { method, body, headers }) => {
         const url = new URL(input, 'https://panel.invalid');
         expect(url.origin === 'https://panel.invalid', 'unexpected request origin');
-        const reply = data => ({ ok: true, status: 200, url: url.href, headers: new Headers({ 'Content-Type': 'application/json' }),
-            json: async () => structuredClone(data) });
+        const reply = (data, status = 200) => ({ ok: status === 200, status, url: url.href,
+            headers: new Headers({ 'Content-Type': 'application/json' }), json: async () => structuredClone(data) });
         if (method !== 'GET') mutations.push(`${method} ${url.pathname}`);
         if (method === 'GET' && url.pathname === '/api/cascade/topology') return reply({ nodes, edges: [{ data: {
             ...row, id: edgeId, linkId: id, source, target, label: row.name,
@@ -58,8 +58,21 @@ async function exercise(labels) {
         }
         if (method === 'POST' && url.pathname === '/api/cascade/rebuild/preview') return reply({
             allowed: true, previewId: 'b'.repeat(128), nodes: [source, target].map(nodeId => ({ nodeId,
-                profiles: [{ profile: 'main', change: 'replace', protectedChanged: false, sections: ['routing'] }] })),
+                profiles: (checkApply ? ['main', 'bridge'] : ['main']).map(profile => ({ profile, change: 'replace',
+                    protectedChanged: false, sections: ['routing'] })) })),
         });
+        if (checkApply && method === 'POST' && url.pathname === `${detail}/deploy`) {
+            operationId = new Headers(headers).get('X-Rebuild-Operation-Id');
+            expect(/^[a-f0-9-]{36}$/.test(operationId), 'missing Apply operation ID');
+            const { expectedPreview } = JSON.parse(body);
+            expect(expectedPreview === 'b'.repeat(128), 'changed preview token');
+            if (++applies === 1) return { ...reply(null), json: async () => { throw new SyntaxError('truncated JSON'); } };
+            return reply({ operationId, applyOutcome: 'not-dispatched', error: { code: 'REBUILD_LISTENER_COLLISION',
+                listenerCollision: { port: 24443, nodeName: 'Node 2', inboundTag: 'subscriber-in' } } }, 409);
+        }
+        if (checkApply && method === 'GET' && url.pathname === `/api/cascade/rebuild/operations/${operationId}`) {
+            return ++checks === 1 ? reply({}, 404) : reply({ operationId, status: 'succeeded' });
+        }
         throw new Error('unexpected fixture fetch');
     };
     window.startMap();
@@ -105,6 +118,47 @@ async function exercise(labels) {
     };
     await until(() => q(`.nmc-pill[data-link="${edgeId}"]`), 'missing Chains link');
     q(`.nmc-pill[data-link="${edgeId}"]`).click();
+    if (checkApply) {
+        const activate = () => {
+            const button = [...document.querySelectorAll('.nm-insp button')].find(el => el.textContent.trim() === labels.deploy);
+            expect(button && !button.disabled, 'missing usable Deploy action');
+            button.click();
+        };
+        const apply = q('#rebuildPreviewApply'), lookup = q('#rebuildPreviewLookup');
+        const cancel = q('#rebuildPreviewCancel'), title = q('#rebuildPreviewTitle');
+        const close = async () => {
+            const closed = new Promise(resolve => dialog.addEventListener('close', () => setTimeout(resolve, 0), { once: true }));
+            cancel.click();
+            await closed;
+        };
+        const visibleAction = el => {
+            const r = el.getBoundingClientRect();
+            return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el;
+        };
+        activate();
+        await until(() => dialog.open && !apply.hidden, 'missing confirmable Preview');
+        apply.click();
+        await until(() => dialog.open && title.textContent === labels.unknown, 'no unknown Apply dialog');
+        expect(visibleAction(lookup) && apply.hidden && !checks, 'unknown dialog is not read-only or checked automatically');
+        expect(q('#rebuildPreviewDetails').textContent.includes(operationId), 'missing original operation ID');
+        await close();
+        activate();
+        await until(() => dialog.open && title.textContent === labels.unknown, 're-entry did not preserve the unknown verdict');
+        lookup.click();
+        await until(() => checks === 1 && !lookup.disabled, 'first lookup did not finish');
+        expect(title.textContent === labels.unknown && apply.hidden, 'missing status was treated as terminal');
+        lookup.click();
+        await until(() => title.textContent === labels.confirmed, 'matching status did not confirm Apply');
+        expect(applies === 1 && apply.hidden, 'status lookup replayed Apply');
+        await close();
+        activate();
+        await until(() => dialog.open && !apply.hidden, 'new explicit Apply did not request consent');
+        apply.click();
+        await until(() => dialog.open && title.textContent === labels.refused, 'typed refusal did not preserve its disposition');
+        expect(q('#rebuildPreviewWarning').textContent === labels.collision && lookup.hidden && applies === 2,
+            'specific collision refusal was lost');
+        return;
+    }
     await edit();
     // Wait out the inspector's slide-in before checking viewport hit-testing.
     await new Promise(resolve => setTimeout(resolve, 250));
@@ -144,7 +198,9 @@ async function exercise(labels) {
         ? 'POST /api/cascade/rebuild/preview' : `PUT ${detail}`)), 'unexpected mutation or Apply');
 }
 
-test('Firefox source: existing-link VLESS encryption, draft writes and reopen', { timeout: 20000 }, async () => {
+for (const [feature, lang] of [['existing-link VLESS encryption, draft writes and reopen', 'ru'],
+    ['unknown Apply, read-only lookup and specific refusal', 'zh-CN']]) test(`Firefox source: ${feature}`, { timeout: 20000 }, async () => {
+    const checkApply = lang === 'zh-CN';
     assert.match(execFileSync('ip', ['-o', 'link', 'show'], { encoding: 'utf8' }).trim(), /^1: lo: .*state DOWN[^\n]*$/);
     for (const family of ['-4', '-6']) assert.equal(execFileSync('ip', [family, 'route', 'show', 'default'], { encoding: 'utf8' }), '');
     const scratch = mkdtempSync(path.join(tmpdir(), 'edit-encryption-'));
@@ -153,7 +209,6 @@ test('Firefox source: existing-link VLESS encryption, draft writes and reopen', 
     writeFileSync(path.join(profile, 'user.js'), 'user_pref("browser.dom.window.dump.enabled", true);\n');
     const root = path.resolve(__dirname, '..');
     const read = file => readFileSync(path.join(root, file), 'utf8');
-    const lang = 'ru';
     const tr = key => i18n.t(key, lang);
     const partial = name => {
         const file = `views/partials/${name}.ejs`;
@@ -164,15 +219,19 @@ test('Firefox source: existing-link VLESS encryption, draft writes and reopen', 
         write: false, format: 'iife', external: ['./views/graph.js', './views/geo.js'] }).outputFiles[0].text;
     const script = js => `<script>${js.replace(/<\/script/gi, '<\\/script')}</script>`;
     const labels = { edit: tr('network.map.edit.open'), unchanged: tr('network.map.edit.noChanges'),
-        encryption: tr('network.tunnelEncryption'), hint: tr('network.tunnelEncryptionHint') };
+        encryption: tr('network.tunnelEncryption'), hint: tr('network.tunnelEncryptionHint'),
+        deploy: tr('network.map.linkActions.deploy'), unknown: tr('network.rebuildPreview.applyUnknownTitle'),
+        confirmed: tr('network.rebuildPreview.applyConfirmed'), refused: tr('network.rebuildPreview.refused'),
+        collision: tr('network.rebuildPreview.listenerCollisionNamed').replace('{port}', 24443)
+            .replace('{nodeName}', 'Node 2').replace('{inboundTag}', 'subscriber-in') };
     const fixture = path.join(scratch, 'fixture.html');
-    writeFileSync(fixture, `<!doctype html><html lang="ru"><meta charset="utf-8">
+    writeFileSync(fixture, `<!doctype html><html lang="${lang}"><meta charset="utf-8">
         <style>${read('public/css/network-map.css')}</style><body><section id="viewNetwork">
         <div id="networkToolbar">${partial('network-map-toolbar')}</div>${partial('network-map')}</section>
         ${partial('rebuild-preview')}<div id="toast" class="toast"></div>
         ${script(read('public/js/app.js'))}${script(read('public/js/rebuild-preview.js'))}
         ${script(`window.startMap = () => { ${bundle}\n};`)}
-        ${script(`(${exercise.toString()})(${JSON.stringify(labels)}).then(() => dump('FIXTURE PASS\\n'),
+        ${script(`(${exercise.toString()})(${JSON.stringify(labels)}, ${checkApply}).then(() => dump('FIXTURE PASS\\n'),
             err => dump('FIXTURE FAIL: ' + err.message + '\\n'));`)}</body></html>`);
     try {
         const child = spawn('firefox-esr', ['--headless', '--no-remote', '--profile', profile, pathToFileURL(fixture).href], {

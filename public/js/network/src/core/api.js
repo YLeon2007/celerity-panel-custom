@@ -103,11 +103,12 @@ export function createRebuildClient() {
         if (window._networkCsrfToken !== token) throw new SessionChanged();
     };
 
-    async function request(path, method, body) {
+    async function request(path, method, body, operationId) {
         const url = new URL(CASCADE + path, window.location.origin);
         const write = method !== 'GET';
         const headers = { Accept: 'application/json' };
         if (write) Object.assign(headers, { 'Content-Type': 'application/json', 'x-csrf-token': token });
+        if (operationId) headers['X-Rebuild-Operation-Id'] = operationId;
         const json = write ? JSON.stringify(body) : undefined;
         assertSession();
         // Rebuild is synchronous server-side and may span several nodes;
@@ -125,11 +126,11 @@ export function createRebuildClient() {
         return data;
     }
 
-    function apply(path, method, expectedPreview, fields, acceptClientChanges) {
+    function apply(path, method, expectedPreview, fields, acceptClientChanges, operationId) {
         if (!isPreviewId(expectedPreview)) throw new Error('Invalid preview ID');
         if (acceptClientChanges !== undefined && (typeof acceptClientChanges !== 'string' ||
             !/^[a-f0-9]{64}(?![\s\S])/.test(acceptClientChanges))) throw new Error('Invalid client change consent');
-        return request(path, method, { ...fields, expectedPreview, ...(acceptClientChanges !== undefined && { acceptClientChanges }) });
+        return request(path, method, { ...fields, expectedPreview, ...(acceptClientChanges !== undefined && { acceptClientChanges }) }, operationId);
     }
 
     return Object.freeze({
@@ -138,10 +139,10 @@ export function createRebuildClient() {
             if (!isObjectId(linkId)) throw new Error('Invalid cascade link ID');
             return request('/rebuild/preview', 'POST', { linkId, ...(removing === true && { remove: true }) });
         },
-        deploy: (id, expectedPreview, consent) => apply(`${linkPath(id)}/deploy`, 'POST', expectedPreview, undefined, consent),
-        deployChain(id, expectedPreview, consent) {
+        deploy: (id, expectedPreview, consent, operationId) => apply(`${linkPath(id)}/deploy`, 'POST', expectedPreview, undefined, consent, operationId),
+        deployChain(id, expectedPreview, consent, operationId) {
             if (!isObjectId(id)) throw new Error('Invalid cascade link ID');
-            return apply('/chain/deploy', 'POST', expectedPreview, { linkId: id }, consent);
+            return apply('/chain/deploy', 'POST', expectedPreview, { linkId: id }, consent, operationId);
         },
         remove: (id, expectedPreview) => apply(linkPath(id), 'DELETE', expectedPreview),
         checkHealth: id => request(`${linkPath(id)}/health`, 'GET'),

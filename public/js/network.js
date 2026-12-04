@@ -356,6 +356,10 @@
         const unavailable = previewLabels?.unavailable || 'Preview unavailable.';
         const preview = window.C3RebuildPreview;
         if (!previewLabels || !preview) throw new RebuildPreviewStopped(unavailable);
+        if (payload.remove !== true && preview.applyPending?.()) {
+            await preview.showApplyUnknown();
+            throw new RebuildApplyStopped();
+        }
         if (report === undefined) {
             const response = await fetchTopologyWrite('/api/cascade/rebuild/preview', { method: 'POST',
                 headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }, sessionToken);
@@ -2063,12 +2067,45 @@
         const scope = 'apply:' + linkId;
         const headers = linkId ? createRequestHeaders({ ...payload, autoDeploy: true,
             desiredVersion: _allLinks.find(link => link._id === linkId)?.desiredVersion }, scope) : { 'Content-Type': 'application/json' };
-        const res = await fetchTopologyWrite('/api/cascade/topology/deploy', {
-            method: 'POST',
-            headers: rebuild ? headers : { ...headers, 'x-csrf-token': csrfToken },
-            body: JSON.stringify(payload),
-        }, sessionToken);
-        const data = await res.json().catch(() => ({}));
+        const dialog = rebuild ? window.C3RebuildPreview : null;
+        const operationId = dialog?.beginApply?.();
+        if (operationId === null) {
+            await dialog.showApplyUnknown();
+            throw new RebuildApplyStopped();
+        }
+        let res, data;
+        try {
+            res = await fetchTopologyWrite('/api/cascade/topology/deploy', {
+                method: 'POST',
+                headers: rebuild ? { ...headers, ...(operationId && { 'X-Rebuild-Operation-Id': operationId }) }
+                    : { ...headers, 'x-csrf-token': csrfToken },
+                body: JSON.stringify(payload),
+            }, sessionToken);
+            data = operationId ? (isJson(res) ? await res.json() : null) : await res.json().catch(() => ({}));
+        } catch (err) {
+            if (!operationId || err instanceof TopologyCsrfRejection) {
+                dialog?.finishApply?.(operationId);
+                throw err;
+            }
+        }
+        if (operationId) {
+            if (res?.status === 200 && dialog.applySucceeded(data, operationId, payload.expectedPreview)) {
+                dialog.finishApply(operationId);
+                return data;
+            }
+            if (dialog.applyRefused(res?.status, data, operationId)) {
+                dialog.finishApply(operationId);
+                if (data.error.code === 'REBUILD_APPLY_STATUS_FULL') {
+                    await dialog.showRefusal(previewLabels.applyStatusFull);
+                    throw new RebuildApplyStopped();
+                }
+            } else {
+                const detail = dialog.describeApplyFailure(res?.status, data?.error)?.message
+                    || topologyCauseText(data?.error?.code);
+                await Promise.all([loadTopology(), dialog.showApplyUnknown(operationId, detail, loadTopology)]);
+                throw new RebuildApplyStopped();
+            }
+        }
         await stopOnApplyFailure(res, data);
         if (res.status === 409) {
             await loadTopology();

@@ -1839,6 +1839,13 @@
           "flow": "流控模式"
         }
       },
+      "applyUnknownTitle": "结果未知",
+      "applyUnknownWarning": "应用结果尚未确认。请勿再次应用。请检查原操作的状态和拓扑。",
+      "lookupOperation": "检查状态",
+      "operationId": "操作 ID",
+      "applyConfirmed": "已确认应用",
+      "applyNotDispatched": "应用未下发",
+      "applyStatusFull": "状态记录已满，无法启动应用。",
       "listenerCollision": "该端口已被占用。请选择其他端口。",
       "listenerCollisionNamed": "服务器“{nodeName}”上的端口 {port} 已被占用（{inboundTag}）。请选择其他端口。",
       "portalExitRelayGeoOn": "俄罗斯流量将经由中继的网关。",

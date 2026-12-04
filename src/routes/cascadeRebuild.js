@@ -35,6 +35,10 @@ const fail=code=>Object.assign(new Error(code),{code});
 const errorField=(error,key)=>{try{return error?.[key];}catch{return undefined;}};
 const ownValue=(obj,key)=>Object.getOwnPropertyDescriptor(obj,key)?.value;
 const settledMain=error=>{try{return ownValue(error,'settledMain')===true;}catch{return false;}};
+const applyId=id=>typeof id==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])$/.test(id);
+const applySession=req=>!req.apiKey&&req.session?.authenticated===true&&typeof req.sessionID==='string'&&!!req.sessionID
+    &&typeof req.session.adminUsername==='string'&&!!req.session.adminUsername&&originMatchesHost(req)&&[undefined,'same-origin'].includes(req.get('Sec-Fetch-Site'));
+const applyStatusLimit=512, applyStatusTtl=15*60*1000;
 const objectId=id=>typeof id==='string'&&/^[a-f\d]{24}(?![\s\S])/i.test(id);
 // Public projection of rebuildTransitMainApply's failure, not of its wire,
 // journal record, or nested exception. Missing details never change outcome.
@@ -156,6 +160,14 @@ function formatOperationRefusal(req,res,error){
 // scope checked; session writes also need the panel's actual CSRF token.
 function routerForRebuild({env=process.env,service=createRebuildService({env}),Link=require('../models/cascadeLinkModel'),Node=require('../models/hyNodeModel')}={}){
  const router=express.Router(), write=[requireScope('nodes:write'),(req,res,next)=>req.apiKey?next():requirePanelCsrf(req,res,next)], read=requireScope('nodes:read');
+ // Short-lived, session-bound acknowledgements only. No writes, progress,
+ // persistence or recovery authority from this lookup. Active IDs are never
+ // evicted while their original request may still be running.
+ const applyStatuses=new Map();
+ const pruneApplyStatuses=()=>{
+    const now=Date.now();
+    for(const [id,row] of applyStatuses)if(row.expires<=now)applyStatuses.delete(id);
+ };
  const wrap=fn=>async(req,res)=>{
     const outcome={};
     try{res.json(await fn(req,outcome));}catch(e){
@@ -169,8 +181,20 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             ??exitRefusalForError(e)??formatOperationRefusal(req,res,e)??neighborRefusalForError(e);
         const preview=previewForError(e);
         const fingerprintIssue=fingerprintIssueForError(e,code);
-        res.status(code==='REBUILD_PREVIEW_REQUIRED'?428:code==='REBUILD_LINK_NOT_FOUND'?404:(['REBUILD_INVALID_REQUEST',PORTAL_EXIT_INVALID,INVALID_KCP_LINK_SETTINGS].includes(code))?400:409)
-            .json({error:refusal??(code===listenerCollisionCode?formatListenerCollision(req,res,e):{code}),...(outcome.linkId?{desiredSaved:true,linkId:outcome.linkId}:{}),...(preview?{preview}:{}),...(fingerprintIssue?{fingerprintIssue}:{})});
+        const error=refusal??(code===listenerCollisionCode?formatListenerCollision(req,res,e):{code});
+        // A generic 4xx or a late lock/transport error is not a no-dispatch receipt.
+        if(outcome.applyRow&&(refusal?.outcome==='not-dispatched'||preview||listenerCollisionForError(e)||fingerprintIssue
+            ||code==='REBUILD_PREVIEW_REQUIRED'||code==='REBUILD_NODE_SELECTION_DISABLED'
+            ||(!req.body?.nodeId&&operationRefusalForError(e)))){
+            outcome.applyRow.status='not-dispatched';
+        }
+        const status=code==='REBUILD_APPLY_STATUS_FULL'?429:code==='REBUILD_PREVIEW_REQUIRED'?428:code==='REBUILD_LINK_NOT_FOUND'?404:
+            (['REBUILD_INVALID_REQUEST',PORTAL_EXIT_INVALID,INVALID_KCP_LINK_SETTINGS].includes(code))?400:409;
+        res.status(status).json({error,...(outcome.operationId&&{operationId:outcome.operationId,
+            applyOutcome:outcome.applyRow?.status??outcome.applyOutcome??'unknown'}),
+            ...(outcome.linkId?{desiredSaved:true,linkId:outcome.linkId}:{}),...(preview?{preview}:{}),...(fingerprintIssue?{fingerprintIssue}:{})});
+    }finally{
+        if(outcome.applyRow)outcome.applyRow.expires=Date.now()+applyStatusTtl;
     }
  };
  const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false)=>{
@@ -241,15 +265,42 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     const result=await service.locks.releaseCutover(req.body.releaseTicket);
     return {...result,message:t('network.rebuildPreview.mainCutover.lock.released',detectLanguage(req))};
  }));
+ router.get('/rebuild/operations/:id',lockNoStore,read,(req,res)=>{
+    if(!applySession(req))return res.sendStatus(403);
+    const id=req.params.id;
+    const row=applyId(id)?applyStatuses.get(id):null;
+    if(!row||row.expires<=Date.now()||row.sessionId!==req.sessionID||row.actor!==req.session.adminUsername)return res.sendStatus(404);
+    return res.json({operationId:id,status:row.status});
+ });
  router.post('/rebuild/preview',...write,wrap(req=>run(req,true,req.body?.remove===true,true)));
  for(const p of ['/topology/deploy','/links/:id/deploy','/chain/deploy'])router.post(p,...write,wrap(async (req,outcome)=>{
+    const id=req.get('X-Rebuild-Operation-Id');
+    if(id!==undefined){
+        if(!applyId(id)||!applySession(req))throw fail('REBUILD_INVALID_REQUEST');
+        outcome.operationId=id;
+        pruneApplyStatuses();
+        if(applyStatuses.has(id))throw fail('REBUILD_APPLY_ID_IN_USE');
+        if(applyStatuses.size>=applyStatusLimit){
+            outcome.applyOutcome='not-dispatched';
+            throw fail('REBUILD_APPLY_STATUS_FULL');
+        }
+        applyStatuses.set(id,outcome.applyRow={sessionId:req.sessionID,actor:req.session.adminUsername,status:'unknown',expires:Infinity});
+    }
     const result=await run(req,false,false,p==='/topology/deploy',p!=='/chain/deploy');
     // Also outside the owning callback for unscoped Apply.
     if(result.status==='rolled-back'||result.status==='not-dispatched'){
         outcome.noDispatchConfirmed=noDispatchHandedBack(result);
         throw Object.assign(fail(result.status==='rolled-back'?'REBUILD_MAIN_CUTOVER_ROLLED_BACK':'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED'),{failure:result.failure});
     }
-    return {executionMode:'rebuild',status:'succeeded',...result};
+    const reply={executionMode:'rebuild',status:'succeeded',...result};
+    if(outcome.applyRow){
+        if(reply.executionMode==='rebuild'&&reply.status==='succeeded'&&reply.allowed===true
+            &&typeof reply.previewId==='string'&&reply.previewId===req.body?.expectedPreview&&!Object.hasOwn(reply,'error')){
+            outcome.applyRow.status='succeeded';
+        }
+        reply.operationId=id;
+    }
+    return reply;
  }));
  router.delete('/links/:id',...write,wrap(async req=>({executionMode:'rebuild',deleted:req.params.id,...(await run(req,false,true))})));
  const save=editing=>(req,outcome)=>saveRebuildDraft({service,Link,Node,

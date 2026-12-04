@@ -119,7 +119,9 @@ export function createActions(store) {
             return store.refreshAfterWrite();
         };
         // Start readback even if the operator leaves the refusal dialog open.
-        const refuse = (message, title) => Promise.all([refresh(), showRefusal(message, title)]);
+        const refuse = (message, title, operationId) => Promise.all([refresh(), operationId
+            ? window.C3RebuildPreview.showApplyUnknown(operationId, message, () => store.refreshAfterWrite())
+            : showRefusal(message, title)]);
         try {
             return await task(() => { needsRefresh = true; }, refuse);
         } finally {
@@ -179,6 +181,10 @@ export function createActions(store) {
             return false;
         }
         const removing = operation === 'remove';
+        if (!removing && dialog.applyPending?.()) {
+            await dialog.showApplyUnknown();
+            return false;
+        }
         let report;
         try {
             report = await client.preview(linkId, removing);
@@ -220,19 +226,38 @@ export function createActions(store) {
             await refuse(t('map.edit.unavailable'));
             return false;
         }
+        const operationId = removing ? undefined : dialog.beginApply?.();
+        if (operationId === null) {
+            await dialog.showApplyUnknown();
+            return false;
+        }
         try {
             client.assertSession();
             markWrite();
-            const reply = await client[operation](linkId, token, consent);
+            const reply = await client[operation](linkId, token, consent, operationId);
+            if (operationId && !dialog.applySucceeded(reply, operationId, token)) throw new Error('Unconfirmed Rebuild Apply');
             if (reply?.executionMode !== 'rebuild' || reply.allowed !== true || reply.previewId !== token
                 || Object.hasOwn(reply, 'error') || (removing ? reply.deleted !== linkId : reply.status !== 'succeeded')) {
                 throw new Error('Unconfirmed Rebuild write');
             }
         } catch (err) {
             const info = refusalInfo(err);
-            await refuse(info.message || t('map.rebuild.writeUnconfirmed'), info.title);
+            if (operationId && !(err instanceof SessionChanged) && !err.csrfRejected
+                && !dialog.applyRefused(err.status, err.body, operationId)) {
+                await refuse(info.message, undefined, operationId);
+                return false;
+            }
+            dialog.finishApply?.(operationId);
+            const labels = window._networkRebuildPreviewI18n;
+            const code = err.body?.error?.code;
+            const message = code === 'REBUILD_APPLY_STATUS_FULL' ? labels?.applyStatusFull
+                : code === 'REBUILD_REALITY_FINGERPRINT_UNSUPPORTED' ? labels?.fingerprint?.refused
+                    : info.message || (operationId && typeof code === 'string' ? `${labels?.applyNotDispatched} (${code})` : null);
+            await refuse(message || t('map.rebuild.writeUnconfirmed'),
+                info.title || (!removing && !operationId && !info.message ? labels?.applyUnknownTitle : undefined));
             return false;
         }
+        dialog.finishApply?.(operationId);
         toast(removing ? t('map.rebuild.removed') : t('map.rebuild.applied'));
         return true;
     }
@@ -257,6 +282,10 @@ export function createActions(store) {
     }
 
     async function saveAndDeploy(body, markWrite, refuse, binding = null) {
+        if (window.C3RebuildPreview?.applyPending?.()) {
+            await window.C3RebuildPreview.showApplyUnknown();
+            return draftResult('not_saved');
+        }
         if (typeof window.C3RebuildPreview?.confirmReport !== 'function') {
             await refuse(t('map.rebuild.previewUnavailable'));
             return draftResult('not_saved');

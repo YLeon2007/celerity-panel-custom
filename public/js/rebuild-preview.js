@@ -163,7 +163,7 @@
         return { details: details.join('\n\n'), warning: warnings.join('\n\n'), protectedChanged };
     }
 
-    async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel, explicit }, labels) {
+    async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel, explicit, lookup }, labels) {
         const dialog = document.getElementById('rebuildPreview');
         // Never replace a pending question with a different Preview.
         if (previewDialogPending || dialog?.open) return false;
@@ -174,6 +174,12 @@
         }
         const get = suffix => document.getElementById('rebuildPreview' + suffix);
         const warningElement = get('Warning'), apply = get('Apply'), cancel = get('Cancel'), followup = get('Followup');
+        const lookupButton = get('Lookup');
+        if (lookupButton) {
+            lookupButton.textContent = labels.lookupOperation;
+            lookupButton.hidden = !lookup;
+            lookupButton.disabled = false;
+        }
         get('Title').textContent = title;
         get('Details').textContent = details;
         warningElement.textContent = warning;
@@ -201,6 +207,22 @@
                     accepted = true;
                     dialog.close();
                 };
+                if (lookup && lookupButton) {
+                    const check = async () => {
+                        if (!dialog.open || lookupButton.disabled) return;
+                        lookupButton.disabled = true;
+                        try {
+                            const current = () => dialog.open && lookupButton.onclick === check;
+                            const result = await lookup(current);
+                            if (!result || !current()) return;
+                            get('Title').textContent = result;
+                            warningElement.hidden = lookupButton.hidden = true;
+                        } finally {
+                            if (lookupButton.onclick === check) lookupButton.disabled = false;
+                        }
+                    };
+                    lookupButton.onclick = check;
+                }
                 dialog.showModal();
                 if (explicit) cancel.focus?.();
                 get('Body').scrollTop = 0;
@@ -208,6 +230,7 @@
             return await approved;
         } finally {
             dialog.onclose = apply.onclick = cancel.onclick = null;
+            if (lookupButton) lookupButton.onclick = null;
             if (followup) {
                 followup.onclick = null;
                 followup.hidden = true;
@@ -355,6 +378,10 @@
         if (allowed && !isPreviewId(previewId)) {
             return stop(labels.unavailable);
         }
+        if (!removing && applyAttempt) {
+            await showApplyUnknown();
+            return stop(labels.applyUnknownTitle);
+        }
         const title = allowed ? (removing ? labels.removeTitle : labels.deployTitle) : labels.refused;
         if (clientLines) text.warning = [copy.warning, text.warning].filter(Boolean).join('\n\n');
         const applyLabel = optIn ? copy.review : removing ? labels.remove : labels.apply;
@@ -395,11 +422,12 @@
         return `${title}\n${lines.length ? lines.map(line => `• ${line}`).join('\n') : copy.none}`;
     }
 
-    async function panelJson(path, { method = 'GET', csrf, body, timeout = 30000, signal } = {}) {
+    async function panelJson(path, { method = 'GET', csrf, body, timeout = 30000, signal, operationId } = {}) {
         const url = new URL(path, window.location.origin).href;
         const response = await fetch(url, {
             method, mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
-            headers: { Accept: 'application/json', ...(body && { 'Content-Type': 'application/json' }), ...(csrf && { 'x-csrf-token': csrf }) },
+            headers: { Accept: 'application/json', ...(body && { 'Content-Type': 'application/json' }), ...(csrf && { 'x-csrf-token': csrf }),
+                ...(operationId && { 'X-Rebuild-Operation-Id': operationId }) },
             ...(body && { body: JSON.stringify(body) }),
             signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
         });
@@ -409,9 +437,51 @@
         return { status: response.status, data: await response.json() };
     }
     const cascadeJson = (path, options) => panelJson(cascade + path, options);
+    // One outstanding Apply per page. This is an observation, not a retry
+    // ticket. getRandomValues also works when randomUUID is unavailable on HTTP.
+    let applyAttempt;
+    function beginApply() {
+        if (applyAttempt) return null;
+        const crypto = window.crypto;
+        if (!crypto?.getRandomValues) return undefined;
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        bytes[6] = (bytes[6] & 15) | 64;
+        bytes[8] = (bytes[8] & 63) | 128;
+        const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+        const id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+        applyAttempt = { id };
+        return id;
+    }
+    function finishApply(id) {
+        if (applyAttempt?.id === id) applyAttempt = undefined;
+    }
+    const applyRefused = (status, data, id) => [400, 404, 409, 428, 429].includes(status)
+        && data?.operationId === id && data.applyOutcome === 'not-dispatched' && typeof data?.error?.code === 'string';
+    const applySucceeded = (data, id, expectedPreview) => data?.operationId === id && data.executionMode === 'rebuild'
+        && data.status === 'succeeded' && data.allowed === true && data.previewId === expectedPreview && !Object.hasOwn(data, 'error');
+    async function showApplyUnknown(id, detail, readback) {
+        const labels = window._networkRebuildPreviewI18n;
+        const attempt = applyAttempt;
+        if (id && attempt?.id === id) Object.assign(attempt, { detail, readback, unknown: true });
+        if (!attempt?.unknown || !labels) return;
+        await showRebuildPreview({ title: labels.applyUnknownTitle,
+            warning: [labels.applyUnknownWarning, attempt.detail].filter(Boolean).join(' '),
+            details: `${labels.operationId}: ${attempt.id}`, allowed: false, lookup: async current => {
+                let reply;
+                try { reply = await cascadeJson(`/rebuild/operations/${attempt.id}`, { timeout: 5000 }); }
+                catch (_) { return; }
+                if (!current() || applyAttempt !== attempt || reply.status !== 200
+                    || reply.data?.operationId !== attempt.id || Object.keys(reply.data).length !== 2) return;
+                const status = reply.data.status;
+                if (status !== 'succeeded' && status !== 'not-dispatched') return;
+                finishApply(attempt.id);
+                if (attempt.readback) void Promise.resolve().then(attempt.readback).catch(() => {});
+                return status === 'succeeded' ? labels.applyConfirmed : labels.applyNotDispatched;
+            } }, labels);
+    }
     const isPreviewId = id => typeof id === 'string' && /^(?:[a-f0-9]{64}|[a-f0-9]{128})(?![\s\S])/.test(id);
-    const csrfRejected = (status, data) => status === 403 &&
-        ['CSRF_TOKEN_INVALID', 'CSRF_ORIGIN_INVALID', 'CSRF_AUTH_REQUIRED'].includes(data?.code);
+    const csrfRejected = (status, data) => status === 403 && data?.error === 'CSRF validation failed' && Object.keys(data).length === 2 &&
+        ['CSRF_TOKEN_INVALID', 'CSRF_ORIGIN_INVALID', 'CSRF_AUTH_REQUIRED'].includes(data.code);
 
     // Only the ordinary coordinator's pre-write stale check attaches a fresh
     // allowed report. The same bare code can occur after dispatch.
@@ -492,6 +562,7 @@
 
     async function applyReachableNode({ applyNodeId: nodeId, reachableLabel, skippedNodeId }, csrf, lookupNode, labels) {
         const changed = 'followupSessionChanged', unconfirmed = 'followupUnconfirmed';
+        let operationId;
         const sessionChanged = () => window._networkCsrfToken !== csrf;
         const hasTarget = report => validReportShape(report) && report.nodes.some(node => node.nodeId === nodeId);
         try {
@@ -512,16 +583,25 @@
             if (approved === null && stop === labels.cancelled) return null;
             if (!isPreviewId(expectedPreview) || approved !== expectedPreview) return unconfirmed;
 
+            operationId = beginApply();
+            if (operationId === null) return unconfirmed;
             const result = await cascadeJson('/topology/deploy', { method: 'POST', csrf, timeout: 120000,
-                body: { nodeId, expectedPreview } });
+                body: { nodeId, expectedPreview }, operationId });
             const { data } = result;
-            if (csrfRejected(result.status, data)) return changed;
+            if (csrfRejected(result.status, data)) { finishApply(operationId); return changed; }
             if (result.status === 200 && data?.executionMode === 'rebuild' && data.status === 'succeeded' &&
-                data.allowed === true && data.previewId === expectedPreview && hasTarget(data) && !Object.hasOwn(data, 'error')) {
+                data.allowed === true && data.previewId === expectedPreview && hasTarget(data) && !Object.hasOwn(data, 'error')
+                && (!operationId || applySucceeded(data, operationId, expectedPreview))) {
+                finishApply(operationId);
                 return 'followupApplied';
             }
+            if (operationId && applyRefused(result.status, data, operationId)) {
+                finishApply(operationId);
+                return { denial: data.error.code === 'REBUILD_APPLY_STATUS_FULL' ? labels.applyStatusFull
+                    : describeApplyFailure(result.status, data.error)?.message || `${labels.applyNotDispatched} (${data.error.code})` };
+            }
         } catch (_) { /* An unusable reply cannot authorize another POST. */ }
-        return sessionChanged() ? changed : unconfirmed;
+        return operationId ? { operationId } : sessionChanged() ? changed : unconfirmed;
     }
 
     async function showOneSideResult(linkId, plan, csrf, lookupNode, labels, copy) {
@@ -534,7 +614,13 @@
             if (followup !== true) return;
             const result = await applyReachableNode(plan, csrf, lookupNode, labels);
             if (result === null) return;
-            const message = `${copy.followupLinkDeleted} ${plan.text(copy[result])}`;
+            if (result?.operationId) {
+                removalResults.set(linkId, `${copy.followupLinkDeleted} ${plan.text(copy.followupUnconfirmed)}`);
+                await Promise.all([refreshRemovedLink(linkId),
+                    showApplyUnknown(result.operationId, copy.followupLinkDeleted, () => refreshRemovedLink(linkId))]);
+                return;
+            }
+            const message = `${copy.followupLinkDeleted} ${result?.denial || plan.text(copy[result])}`;
             removalResults.set(linkId, message);
             await Promise.all([result === 'followupApplied' && refreshRemovedLink(linkId), showRefusal(message, copy.title)]);
         } finally {
@@ -803,6 +889,7 @@
     }
 
     window.C3RebuildPreview = Object.freeze({ confirmReport, confirmDeploy, showRefusal, describeApplyFailure,
+        beginApply, finishApply, applyRefused, applySucceeded, showApplyUnknown, applyPending: () => !!applyAttempt,
         removeUnreachable, onRemoveReadback, isRemovingUnreachable: () => removingUnreachable });
     if (typeof document.querySelectorAll === 'function') {
         const copy = window._networkRebuildPreviewI18n?.clientChanges;

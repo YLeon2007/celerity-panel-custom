@@ -8,7 +8,7 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
-const { createHash } = require('node:crypto');
+const { createHash, webcrypto, randomUUID } = require('node:crypto');
 const { render } = require('../panel/helpers');
 const express = require('express');
 const auth = require('../../middleware/auth');
@@ -32,8 +32,9 @@ const previewId = 'b'.repeat(64);
 const csrf = code => ({ error: 'CSRF validation failed', code });
 
 // Real Express dispatch and auth/CSRF guards, no sockets listening or connecting.
-function makeApp(previewFailure, deployFailure, locks) {
-    const browser = { authenticated: true }, other = { authenticated: true };
+function makeApp(previewFailure, deployFailure, locks, deployResult = async () => ({})) {
+    const browser = { authenticated: true, adminUsername: 'fixture' }, other = { ...browser };
+    const otherActor = { ...browser, adminUsername: 'different-actor' };
     const stale = issuePanelCsrfToken({ session: browser });
     const fresh = issuePanelCsrfToken({ session: other });
     const calls = [];
@@ -42,7 +43,7 @@ function makeApp(previewFailure, deployFailure, locks) {
         if (input.preview && previewFailure) throw previewFailure;
         if (input.preview) return { allowed: true, previewId, nodes: [] };
         if (deployFailure) throw deployFailure;
-        return {};
+        return deployResult(input);
     } };
     const app = express();
     app.set('trust proxy', 1);
@@ -50,7 +51,18 @@ function makeApp(previewFailure, deployFailure, locks) {
     app.use((req, res, next) => {
         // Model the entry's CORS header and the already-resolved authentication state.
         res.set('Access-Control-Allow-Origin', 'https://cors.example.invalid');
-        if (['fixture=session', 'fixture=both'].includes(req.headers.cookie)) req.session = browser;
+        if (['fixture=session', 'fixture=both'].includes(req.headers.cookie)) {
+            req.session = browser;
+            req.sessionID = 'main-session';
+        }
+        if (req.headers.cookie === 'fixture=other') {
+            req.session = other;
+            req.sessionID = 'another-session';
+        }
+        if (req.headers.cookie === 'fixture=other-actor') {
+            req.session = otherActor;
+            req.sessionID = 'main-session';
+        }
         if (['fixture=api', 'fixture=both'].includes(req.headers.cookie)) req.apiKey = { scopes: ['nodes:read'] };
         if (req.headers.cookie === 'fixture=api-write') req.apiKey = { scopes: ['nodes:read', 'nodes:write'] };
         next();
@@ -83,7 +95,7 @@ function response(url, body, status = 200, options = {}) {
 
 // Render the complete templates; only the DOM/Cytoscape APIs and Fetch are
 // modelled. Missing rendered IDs are not filled in by the harness.
-function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () => true, useModernMap = false } = {}) {
+function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () => true, useModernMap = false, trackApply = false } = {}) {
     let html;
     render({ locals: { t: key => t(key, lang), locales: require(`../../locales/${lang}.json`), lang, csrfToken, c3Rebuild: rebuild },
         render(layout, data) { assert.equal(layout, 'layout'); html = data.content; },
@@ -149,6 +161,7 @@ function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () =>
         },
     });
     context.window = context;
+    if (trackApply) context.crypto = webcrypto;
     runAsset = src => {
         resources.push(src);
         if (/^\/js\/(network|rebuild-preview|rebuild-apply-lock)\.js\?/.test(src)) {
@@ -1117,4 +1130,124 @@ test('listener collision: unsafe or missing context never surfaces config or raw
         const error = { code: collisionCode, listenerCollision, message: '<private config>' };
         assert.equal(ui.context.C3RebuildPreview.describeApplyFailure(409, error)?.message, fallback);
     }
+});
+
+const operationPath = '/api/cascade/rebuild/operations/';
+const applyHeaders = (op, token) => ({ cookie: 'fixture=session', origin,
+    'content-type': 'application/json', 'x-csrf-token': token, 'x-rebuild-operation-id': op });
+const validDeploy = { allowed: true, previewId, nodes: [] };
+
+test('Apply status is read-only and session/actor bound; duplicate IDs cannot dispatch', async () => {
+    const entered = Promise.withResolvers(), result = Promise.withResolvers();
+    const app = makeApp(undefined, undefined, undefined, () => { entered.resolve(); return result.promise; });
+    const id = randomUUID();
+    const post = (operation = id, token = app.stale) => app.request(deployPath, { method: 'POST',
+        body: JSON.stringify({ linkId, expectedPreview: previewId }), headers: applyHeaders(operation, token) });
+    const get = (operation = id, headers = {}) => app.request(operationPath + operation,
+        { headers: { cookie: 'fixture=session', ...headers } });
+    assert.equal((await post(id, app.fresh)).status, 403);
+    assert.equal((await post('invalid')).status, 400);
+    assert.equal((await get()).status, 404);
+    assert.equal(app.calls.length, 0);
+    const apply = post();
+    await entered.promise;
+    const pending = await get();
+    assert.equal(pending.headers.get('cache-control'), 'no-store');
+    assert.equal(pending.headers.has('access-control-allow-origin'), false);
+    assert.deepEqual(await pending.json(), { operationId: id, status: 'unknown' });
+    assert.equal((await get(id, { cookie: 'fixture=other' })).status, 404);
+    assert.equal((await get(id, { cookie: 'fixture=other-actor' })).status, 404);
+    assert.equal((await get(id, { cookie: 'fixture=api' })).status, 403);
+    assert.equal((await get(id, { origin: 'https://foreign.invalid' })).status, 403);
+    assert.equal((await get(id, { 'sec-fetch-site': 'same-site' })).status, 403);
+    assert.equal((await post()).status, 409);
+    assert.equal(app.calls.length, 1);
+    result.resolve(validDeploy);
+    assert.deepEqual(await (await apply).json(), { executionMode: 'rebuild', status: 'succeeded', operationId: id, ...validDeploy });
+    assert.deepEqual(await (await get()).json(), { operationId: id, status: 'succeeded' });
+    assert.equal((await post()).status, 409);
+    assert.equal(app.calls.length, 1);
+});
+
+test('Apply status distinguishes typed predispatch denial from an ambiguous 409', async () => {
+    for (const [failure, expected] of [[listenerCollision(), 'not-dispatched'],
+        [Object.assign(new Error('private fixture detail'), { code: 'REBUILD_PREVIEW_CHANGED' }), 'unknown'],
+        [Object.assign(new Error('private fixture detail'), { code: 'REBUILD_READBACK_MISMATCH' }), 'unknown']]) {
+        const app = makeApp(undefined, failure);
+        const id = randomUUID();
+        const reply = await app.request(deployPath, { method: 'POST', headers: applyHeaders(id, app.stale),
+            body: JSON.stringify({ linkId, expectedPreview: previewId }) });
+        assert.equal(reply.status, 409);
+        const body = await reply.json();
+        assert.equal(body.applyOutcome, expected);
+        assert.equal(body.operationId, id);
+        assert.equal(body.error.code, failure.code);
+        assert.doesNotMatch(JSON.stringify(body), /private fixture detail/);
+        assert.deepEqual(await (await app.request(operationPath + id, { headers: { cookie: 'fixture=session' } })).json(),
+            { operationId: id, status: expected });
+        assert.equal(app.calls.length, 1);
+    }
+});
+
+test('unconfirmed Apply with noChanges cannot be looked up as succeeded', async () => {
+    const app = makeApp(undefined, undefined, undefined, async () => ({ ...validDeploy, noChanges: true,
+        previewId: 'c'.repeat(128) }));
+    const id = randomUUID();
+    const reply = await app.request(deployPath, { method: 'POST', headers: applyHeaders(id, app.stale),
+        body: JSON.stringify({ linkId, expectedPreview: previewId }) });
+    assert.equal(reply.status, 200);
+    assert.deepEqual(await (await app.request(operationPath + id, { headers: { cookie: 'fixture=session' } })).json(),
+        { operationId: id, status: 'unknown' });
+    assert.equal(app.calls.length, 1);
+});
+
+test('classic Rebuild lost Apply body shows unknown, checks only the original ID and never replays', async () => {
+    const app = makeApp(undefined, undefined, undefined, async () => validDeploy);
+    const lang = 'ru', labels = require(`../../locales/${lang}.json`).network.rebuildPreview;
+    let check = 0, operationId, opens = 0;
+    const ui = mount('network', lang, app.stale, true, async call => {
+        if (call.pathname === deployPath) {
+            assert.equal(operationId, undefined);
+            operationId = call.headers['X-Rebuild-Operation-Id'];
+            const actual = await dispatch(app, call);
+            assert.equal((await actual.json()).operationId, operationId);
+            return response(call.url, '{');
+        }
+        if (call.pathname.startsWith(operationPath)) {
+            assert.equal(call.method, 'GET');
+            assert.equal(call.pathname, operationPath + operationId);
+            if (++check === 1) return response(call.url, {}, 404);
+            if (check === 2) return response(call.url, { operationId: randomUUID(), status: 'succeeded' });
+        }
+        return dispatch(app, call);
+    }, { onDialog: () => { opens++; }, trackApply: true });
+    const get = suffix => ui.document.getElementById('rebuildPreview' + suffix);
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const run = () => ui.context._cascadeDeploy(linkId);
+    const first = run();
+    await tick();
+    get('Apply').onclick();
+    await tick();
+    assert.equal(opens, 2);
+    assert.equal(get('Title').textContent, labels.applyUnknownTitle);
+    assert.equal(get('Details').textContent, `${labels.operationId}: ${operationId}`);
+    assert.equal(get('Apply').hidden, true);
+    assert.ok(ui.requests.some(call => call.pathname === '/api/cascade/topology'));
+    get('Cancel').onclick();
+    await first;
+    const second = run();
+    await tick();
+    assert.equal(opens, 3);
+    for (let i = 0; i < 2; i++) {
+        await get('Lookup').onclick();
+        assert.equal(get('Title').textContent, labels.applyUnknownTitle);
+    }
+    await get('Lookup').onclick();
+    assert.equal(get('Title').textContent, labels.applyConfirmed);
+    assert.equal(get('Apply').hidden, true);
+    get('Cancel').onclick();
+    await second;
+    assert.equal(check, 3);
+    assert.equal(app.calls.filter(call => !call.preview).length, 1);
+    assert.equal(ui.requests.filter(call => call.pathname === deployPath).length, 1);
 });

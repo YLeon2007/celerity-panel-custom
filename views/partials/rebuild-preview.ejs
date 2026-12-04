@@ -10,6 +10,7 @@ const previewKeys = [
     'accountExitRestart', 'accountExitXrayUnchanged', 'accountExitPreviewOnly',
     'accountExitPortCollision', 'accountExitPortsUnconfirmed', 'accountExitGeoChainUnsupported', 'accountExitPlainChainUnverified',
     'accountExitLayoutLegacy', 'listenerCollision', 'listenerCollisionNamed',
+    'applyUnknownTitle', 'applyUnknownWarning', 'lookupOperation', 'operationId', 'applyConfirmed', 'applyNotDispatched', 'applyStatusFull',
 ];
 const previewLabels = Object.fromEntries(previewKeys.map(key => [key, t('network.rebuildPreview.' + key)]));
 const clientKey = 'network.rebuildPreview.clientChanges.';
@@ -108,6 +109,7 @@ previewLabels.close = t('common.close');
     <div class="rebuild-preview-actions">
         <button type="button" class="btn btn-outline" id="rebuildPreviewCancel" autofocus></button>
         <button type="button" class="btn btn-primary" id="rebuildPreviewApply" hidden></button>
+        <button type="button" class="btn btn-outline" id="rebuildPreviewLookup" hidden></button>
         <% if (locals.canRemoveUnreachable === true) { %>
         <button type="button" class="btn btn-primary" id="rebuildPreviewFollowup" hidden></button>
         <% } %>
@@ -116,4 +118,4 @@ previewLabels.close = t('common.close');
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
-<script src="/js/rebuild-preview.js?v=f2024e9f7ee463a4"></script>
+<script src="/js/rebuild-preview.js?v=93e2482fa1f3807e"></script>

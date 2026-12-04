@@ -1681,6 +1681,13 @@
           "flow": "Режим потока (flow)"
         }
       },
+      "applyUnknownTitle": "Исход неизвестен",
+      "applyUnknownWarning": "Применение не подтверждено. Не повторяйте его. Проверьте статус исходной операции и топологию.",
+      "lookupOperation": "Проверить статус",
+      "operationId": "ID операции",
+      "applyConfirmed": "Применение подтверждено",
+      "applyNotDispatched": "Применение не было запущено",
+      "applyStatusFull": "Применение не запущено: хранилище статусов заполнено.",
       "listenerCollision": "Порт уже занят. Выберите другой порт",
       "listenerCollisionNamed": "Порт {port} на сервере «{nodeName}» уже занят ({inboundTag}). Выберите другой порт",
       "portalExitRelayGeoOn": "Ру-трафик пойдёт через шлюз релея.",

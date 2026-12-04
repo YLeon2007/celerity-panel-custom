@@ -1681,6 +1681,13 @@
           "flow": "Flow"
         }
       },
+      "applyUnknownTitle": "Outcome unknown",
+      "applyUnknownWarning": "Apply was not confirmed. Do not apply again. Check the original operation's status and the topology.",
+      "lookupOperation": "Check status",
+      "operationId": "Operation ID",
+      "applyConfirmed": "Apply confirmed",
+      "applyNotDispatched": "Apply was not dispatched",
+      "applyStatusFull": "Apply could not start because status tracking is full.",
       "listenerCollision": "The port is already in use. Choose a different port.",
       "listenerCollisionNamed": "Port {port} on server “{nodeName}” is already in use ({inboundTag}). Choose a different port.",
       "portalExitRelayGeoOn": "RU traffic will use the relay gateway.",
