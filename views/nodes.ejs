@@ -552,6 +552,9 @@ function nodeMetaFor(node) {
                             <option value="tls">TLS</option>
                             <option value="reality"<% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %> selected<% } %>>REALITY</option>
                         </select>
+                        <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
+                        <div class="form-hint" data-kcp-reality-hint hidden><%= t('network.kcpRealityUnavailable') %></div>
+                        <% } %>
                     </div>
                 </div>
 
@@ -1283,6 +1286,7 @@ window._networkI18n = {
     <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
     kcpTransport: <%- JSON.stringify(t('network.kcpTransport')) %>,
     kcpInvalidLink: <%- JSON.stringify(t('network.kcpInvalidLink')) %>,
+    rebuildKcpL2tpListenerUnsupported: <%- JSON.stringify(t('network.rebuildKcpL2tpListenerUnsupported')) %>,
     classicKcpRebuildOnly: <%- JSON.stringify(t('network.classicKcpRebuildOnly')) %>,
     rebuildCoreTooOld: <%- JSON.stringify(t('network.rebuildCoreTooOld')) %>,
     rebuildCoreVersionUnknown: <%- JSON.stringify(t('network.rebuildCoreVersionUnknown')) %>,
@@ -1415,7 +1419,7 @@ function loadNetworkScripts() {
         'https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.30.4/cytoscape.min.js',
         'https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js',
         'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js',
-        window._c3Rebuild ? '/js/network.js?v=93e1aefa481387c4' : '/js/network.min.js?v=ceb598cb633c877f'
+        window._c3Rebuild ? '/js/network.js?v=e9c603dc77eeebc8' : '/js/network.min.js?v=ceb598cb633c877f'
     ];
 
     let idx = 0;

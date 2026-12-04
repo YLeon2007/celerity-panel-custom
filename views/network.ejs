@@ -109,6 +109,9 @@
                             <option value="tls">TLS</option>
                             <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %><option value="reality" selected>REALITY</option><% } %>
                         </select>
+                        <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
+                        <div class="form-hint" data-kcp-reality-hint hidden><%= t('network.kcpRealityUnavailable') %></div>
+                        <% } %>
                     </div>
                 </div>
                 <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
@@ -143,6 +146,7 @@ window._networkCsrfToken = <%- JSON.stringify(typeof csrfToken === 'string' ? cs
 window._networkI18n = {
     kcpTransport: <%- JSON.stringify(t('network.kcpTransport')) %>,
     kcpInvalidLink: <%- JSON.stringify(t('network.kcpInvalidLink')) %>,
+    rebuildKcpL2tpListenerUnsupported: <%- JSON.stringify(t('network.rebuildKcpL2tpListenerUnsupported')) %>,
     classicKcpRebuildOnly: <%- JSON.stringify(t('network.classicKcpRebuildOnly')) %>,
     portCheckChecking: <%- JSON.stringify(t('network.portCheckChecking')) %>,
     portCheckOccupied: <%- JSON.stringify(t('network.portCheckOccupied')) %>,
@@ -173,5 +177,5 @@ window._networkI18n = {
 };
 </script>
 <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
-<script src="/js/network.js?v=93e1aefa481387c4"></script>
+<script src="/js/network.js?v=e9c603dc77eeebc8"></script>
 <% } else { %><script src="/js/network.min.js?v=ceb598cb633c877f"></script><% } %>
