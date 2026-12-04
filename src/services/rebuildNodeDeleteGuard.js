@@ -22,11 +22,11 @@ async function assertNoIncidentLinks(Link, id, session) {
     if (link !== null) throw fail('REBUILD_NODE_HAS_LINKS');
 }
 
-async function assertNoRelayEnrollment(Node, L2tpUser, id, env = process.env) {
+async function assertNoRelayEnrollment(Node, L2tpUser, id, env = process.env, session) {
     let managed;
     try {
         id = String(id).toLowerCase();
-        const options = { ...readOptions(), projection: { _id: 1 } };
+        const options = { ...readOptions(session), projection: { _id: 1 } };
         const configured = Object.hasOwn(env, relayListKey)
             ? parseRelayBindingList(env[relayListKey], unavailable, { checkUniqueness: false }).some(row => row.nodeId === id)
             : legacyBinding(env)?.nodeId === id;
@@ -60,4 +60,49 @@ async function assertRelayDeleteExitsClear(State, L2tpUser, id, session, readFai
         $expr: { $not: [{ $in: [{ $type: '$rebuildExit' }, ['missing', 'null']] }] } });
 }
 
-module.exports = { assertNoIncidentLinks, assertNoRelayEnrollment, assertRelayDeleteExitsClear };
+const blockerKinds = new Set([
+    'account-applied-map', 'account-desired-exit', 'incident-link', 'l2tp-operation', 'portal-applied-exit',
+    'portal-desired-exit', 'relay-account', 'relay-accounts-pending', 'relay-enrollment', 'relay-grant', 'relay-state',
+    'remote-admission', 'route-group', 'topology-attempt', 'topology-intent', 'topology-operation', 'topology-reservation',
+]);
+const publicId = /^[a-f0-9]{24}(?![\s\S])/;
+const publicReasons = Object.freeze({
+    REBUILD_NODE_DEPENDENCIES_IN_USE: 'nodes.rebuildNodeDependenciesInUse',
+    REBUILD_NODE_DELETE_UNAVAILABLE: 'nodes.rebuildNodeProofUnavailable',
+    REBUILD_NODE_DELETE_COMMIT_UNKNOWN: 'nodes.rebuildNodeDeleteCommitUnknown',
+});
+
+// Only this path can publish the scanner's blockers, never arbitrary errors
+// (including native errors and their causes), rows, or an actor/session ID.
+class StockNodeDeleteRefusal extends Error {
+    constructor(code, dependencies) {
+        super(code);
+        this.code = code;
+        this.dependencies = dependencies;
+    }
+}
+
+async function assertStockNodeDependencies(models, nodeId, session) {
+    const { createUnreachableDependencies } = require('./rebuildUnreachableDependencies');
+    try {
+        await createUnreachableDependencies(models).assertNodeDeleteDependencies({ nodeId, session });
+    } catch (error) {
+        if (error?.code === 'REBUILD_NODE_DEPENDENCIES_IN_USE' && Array.isArray(error.dependencies) && error.dependencies.length &&
+            error.dependencies.every(row => blockerKinds.has(row?.kind) && typeof row.id === 'string' && publicId.test(row.id))) {
+            throw new StockNodeDeleteRefusal(error.code, error.dependencies.map(({ kind, id }) => ({ kind, id })));
+        }
+        throw new StockNodeDeleteRefusal('REBUILD_NODE_DELETE_UNAVAILABLE');
+    }
+}
+
+function describeStockNodeDeleteError(error, t) {
+    if (!(error instanceof StockNodeDeleteRefusal) || !Object.hasOwn(publicReasons, error.code)) return null;
+    // A safety refusal, not a server crash. This typed response survives the
+    // normal production 5xx sanitizer without creating an exception to it.
+    return { status: 409, code: error.code, message: t(publicReasons[error.code]),
+        ...(error.dependencies && { dependencies: error.dependencies }),
+        ...(error.code === 'REBUILD_NODE_DELETE_COMMIT_UNKNOWN' && { retryAllowed: false }) };
+}
+
+module.exports = { assertNoIncidentLinks, assertNoRelayEnrollment, assertRelayDeleteExitsClear,
+    assertStockNodeDependencies, StockNodeDeleteRefusal, describeStockNodeDeleteError };

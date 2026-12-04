@@ -1,11 +1,12 @@
 'use strict';
 
-const { isRebuildEnabled } = require('./rebuildMode');
-const { makeLocks, withNode } = require('./rebuildLocks');
+const { isRebuildEnabled, validateRebuildMode } = require('./rebuildMode');
+const { makeLocks, withNode, nodeLockVerifier } = require('./rebuildLocks');
 const { t: translate } = require('../middleware/i18n');
 const { readAccountCount, formatRelayCounts } = require('./rebuildRelayCounts');
 const { assertNoPendingRelayAccounts } = require('./rebuildRelayAccountsStore');
-const { assertNoIncidentLinks, assertNoRelayEnrollment, assertRelayDeleteExitsClear } = require('./rebuildNodeDeleteGuard');
+const { assertNoIncidentLinks, assertNoRelayEnrollment, assertRelayDeleteExitsClear, assertStockNodeDependencies,
+    StockNodeDeleteRefusal, describeStockNodeDeleteError } = require('./rebuildNodeDeleteGuard');
 const { ACCOUNT_EXIT_ASSIGNED, ACCOUNT_EXIT_ASSIGNED_KEY, APPLIED_ACCOUNT_MAP } = require('./rebuildAccountExitGuard');
 const { assertExitsUnused, assertPortalSourceExitsUnused, exitRefusalForError } = require('./rebuildExit');
 const { isPristine } = require('./rebuildRelayBackendStore');
@@ -29,13 +30,18 @@ const reasons = Object.freeze({
 });
 const fail = code => Object.assign(new Error(code), { code });
 const primary = query => query.read('primary').readConcern('majority').maxTimeMS(5000);
+const stockDeleteGuardCodes = new Set([
+    WRITE_BLOCKED, 'REBUILD_LOCK_LOST', 'REBUILD_BUSY', 'REBUILD_LOCK_RELEASE_UNCONFIRMED',
+    'REBUILD_NODE_HAS_LINKS', 'REBUILD_NODE_RETIRE_REQUIRED', 'REBUILD_L2TP_ACCOUNTS_BLOCKED', ACCOUNT_EXIT_ASSIGNED,
+]);
 
-async function relayRoleBlock(nodeId, preview, code = BLOCKED, bareDelete = false) {
+async function relayRoleBlock(nodeId, preview, code = BLOCKED, bareDelete = false, session) {
     let state;
     try {
         const State = require('../modules/relay-l2tp/models/relayL2tpStateModel');
         const fields = bareDelete ? `+pskEncrypted +rebuildInstallToken +rebuildMachineId +${APPLIED_ACCOUNT_MAP}` : 'status desiredState';
-        state = await primary(State.findOne({ node: nodeId }).select(fields)).lean();
+        const query = State.findOne({ node: nodeId }).select(fields);
+        state = await (session ? query.session(session).maxTimeMS(5000) : primary(query)).lean();
     } catch {
         return fail(UNAVAILABLE);
     }
@@ -61,18 +67,76 @@ async function relayRoleBlock(nodeId, preview, code = BLOCKED, bareDelete = fals
 const currentWrites = new WeakMap();
 const nodeWriteVerifier = node => currentWrites.get(node);
 
-async function withNodeWriterFence(write) {
+async function withNodeWriterFence(write, lockOptions) {
     if (!isRebuildEnabled()) return write({}, async () => {});
     const Node = require('../models/hyNodeModel');
-    return makeLocks().run(async verify => {
+    return makeLocks().run(async (verify, retain) => {
         await verify();
         await assertNoPendingRelayAccounts(Node.db);
-        return write({ writeConcern: { w: 'majority' } }, verify);
+        return write({ writeConcern: { w: 'majority' } }, verify, retain);
+    }, lockOptions);
+}
+
+async function withStockNodeDeleteProof(nodeId, write, select) {
+    const unavailable = () => new StockNodeDeleteRefusal('REBUILD_NODE_DELETE_UNAVAILABLE');
+    if (typeof nodeId !== 'string' || !/^[a-f0-9]{24}(?![\s\S])/i.test(nodeId)) throw unavailable();
+    const id = nodeId.toLowerCase();
+    // This is the stock single-Rebuild-panel writer contract. Refuse a known
+    // incompatible classic/strict writer mode. The singleton cannot exclude
+    // an independent classic process, a restore, or direct writes to Mongo.
+    try { if (!validateRebuildMode()) throw unavailable(); }
+    catch { throw unavailable(); }
+
+    const Node = require('../models/hyNodeModel');
+    const User = require('../models/hyUserModel');
+    const Link = require('../models/cascadeLinkModel');
+    const State = require('../modules/relay-l2tp/models/relayL2tpStateModel');
+    const L2tpUser = require('../modules/relay-l2tp/models/l2tpUserModel');
+    const { transactOnce, AcknowledgedCommitCleanupError } = require('./rebuildRelayInstallTransaction');
+    return withNodeWriterFence((_options, verify, retain) => withNode(id, async () => {
+        const ownsNode = nodeLockVerifier(id);
+        const verifyHeld = async () => {
+            if (!ownsNode() || await verify() === false || !ownsNode()) throw fail('REBUILD_LOCK_LOST');
+        };
+        let committing = false, result;
+        try {
+            return await transactOnce(Node, User, async session => {
+                await verifyHeld();
+                const query = Node.findById(id).session(session).maxTimeMS(5000);
+                if (select) query.select(select);
+                const node = await query;
+                if (!node) return null;
+                // A fresh raw census in the settlement snapshot, never a card
+                // link list. No nested Rebuild service invocation/reacquisition.
+                await assertStockNodeDependencies({ Link, Node, State, L2tpUser }, id, session);
+                if (node.cascadeRole === 'relay') await assertRelayDeleteExitsClear(State, L2tpUser, id, session);
+                await assertNoIncidentLinks(Link, id, session);
+                const block = await relayRoleBlock(id, undefined, WRITE_BLOCKED, true, session);
+                if (block) throw block;
+                await assertNoRelayEnrollment(Node, L2tpUser, id, process.env, session);
+                await verifyHeld();
+                result = await write({ session }, node, verifyHeld);
+                await verifyHeld();
+                return result;
+            }, () => { committing = true; });
+        } catch (error) {
+            // Cleanup after a known majority commit cannot revoke the result.
+            if (error instanceof AcknowledgedCommitCleanupError) return result;
+            if (committing) {
+                retain();
+                throw new StockNodeDeleteRefusal('REBUILD_NODE_DELETE_COMMIT_UNKNOWN');
+            }
+            throw error;
+        }
+    }), { allowStaleUnlock: false }).catch(error => {
+        if (error instanceof StockNodeDeleteRefusal || stockDeleteGuardCodes.has(error?.code)) throw error;
+        throw unavailable();
     });
 }
 
 async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval = false, fullSetup = false, select } = {}) {
     if (!isRebuildEnabled()) return write({}, undefined, async () => {});
+    if (bareDelete && process.env.C3_REBUILD_REMOVE_UNREACHABLE === '1') return withStockNodeDeleteProof(nodeId, write, select);
     // Same singleton and lock ordering as Apply / Install / Remove. Never
     // admit from a route's previously loaded card or from a pending read made
     // outside the lock. Keep it held through host actions and related writes.
@@ -101,6 +165,21 @@ async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval
 async function assertRelayNodeWritable(nodeId, code = WRITE_BLOCKED, bareDelete = false) {
     const block = await relayRoleBlock(nodeId, undefined, code, bareDelete);
     if (block) throw block;
+}
+
+async function deleteStockNode(nodeId) {
+    const Node = require('../models/hyNodeModel');
+    const User = require('../models/hyUserModel');
+    return withNodeWrite(nodeId, async (options, current, verify) => {
+        const deleted = await Node.findByIdAndDelete(options.session ? current._id : nodeId, options);
+        if (options.session && !deleted) throw new StockNodeDeleteRefusal('REBUILD_NODE_DELETE_UNAVAILABLE');
+        if (deleted) {
+            await verify();
+            const pull = await User.updateMany({ nodes: deleted._id }, { $pull: { nodes: deleted._id } }, options);
+            if (options.session && pull?.acknowledged !== true) throw new StockNodeDeleteRefusal('REBUILD_NODE_DELETE_UNAVAILABLE');
+        }
+        return deleted;
+    }, { bareDelete: true });
 }
 
 async function assertRelaySetupAllowed(node) {
@@ -160,6 +239,8 @@ async function assertNodeEditAllowed(node, updates, sshUpdates = {}) {
 }
 
 function describeRoleError(error, t = translate) {
+    const stockDelete = describeStockNodeDeleteError(error, t);
+    if (stockDelete) return stockDelete;
     const code = error?.code;
     const exit = exitRefusalForError(error);
     if (exit) return { status: 409, ...exit, message: `Exit is in use by: ${exit.portalNames.join(', ')}` };
@@ -174,4 +255,4 @@ function describeRoleError(error, t = translate) {
         ...(error.retryAllowed === false && { retryAllowed: false }) };
 }
 
-module.exports = { relayRoleBlock, withNodeWriterFence, withNodeWrite, nodeWriteVerifier, assertNodeEditAllowed, assertNodeExitsUnused, assertRelaySetupAllowed, describeRoleError };
+module.exports = { relayRoleBlock, withNodeWriterFence, withNodeWrite, deleteStockNode, nodeWriteVerifier, assertNodeEditAllowed, assertNodeExitsUnused, assertRelaySetupAllowed, describeRoleError };

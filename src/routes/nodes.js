@@ -23,7 +23,7 @@ const { checkVlessEncryption, hasEncryptionState, sanitizeEncryptionInput, settl
     vlessEditCAS, vlessEditConflict } = require('./panel/helpers');
 const { redactNode } = vless;
 const { isXrayBridge, setupXrayForRole } = require('../services/xrayNodeAutoSetup');
-const { withNodeWrite, assertNodeEditAllowed, assertNodeExitsUnused, describeRoleError } = require('../services/rebuildRelayRoleGuard');
+const { withNodeWrite, deleteStockNode, assertNodeEditAllowed, assertNodeExitsUnused, describeRoleError } = require('../services/rebuildRelayRoleGuard');
 
 function sendNodeWriteConflict(res, error) {
     const conflict = describeRoleError(error, res.locals.t);
@@ -588,14 +588,7 @@ router.put('/:id', requireScope('nodes:write'), async (req, res) => {
  */
 router.delete('/:id', requireScope('nodes:write'), async (req, res) => {
     try {
-        const node = await withNodeWrite(req.params.id, async (options, _current, verify) => {
-            const deleted = await HyNode.findByIdAndDelete(req.params.id, options);
-            if (deleted) {
-                await verify();
-                await HyUser.updateMany({ nodes: deleted._id }, { $pull: { nodes: deleted._id } }, options);
-            }
-            return deleted;
-        }, { bareDelete: true });
+        const node = await deleteStockNode(req.params.id);
         if (!node) return res.status(404).json({ error: 'Node not found' });
 
         // Инвалидируем кэш

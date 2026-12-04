@@ -15,7 +15,7 @@ const cache = require('../../services/cacheService');
 const cryptoService = require('../../services/cryptoService');
 const logger = require('../../utils/logger');
 const { isXrayBridge, setupXrayForRole } = require('../../services/xrayNodeAutoSetup');
-const { withNodeWrite, assertNodeEditAllowed, describeRoleError } = require('../../services/rebuildRelayRoleGuard');
+const { withNodeWrite, deleteStockNode, assertNodeEditAllowed, describeRoleError } = require('../../services/rebuildRelayRoleGuard');
 
 async function invalidateNodesCache() {
     await cache.invalidateNodes();
@@ -603,14 +603,7 @@ async function manageNodeAction(args, emit, translate) {
 
         case 'delete': {
             if (!id) throw new Error('id is required for delete');
-            const node = await withNodeWrite(id, async (options, _current, verify) => {
-                const deleted = await HyNode.findByIdAndDelete(id, options);
-                if (deleted) {
-                    await verify();
-                    await HyUser.updateMany({ nodes: deleted._id }, { $pull: { nodes: deleted._id } }, options);
-                }
-                return deleted;
-            }, { bareDelete: true });
+            const node = await deleteStockNode(id);
             if (!node) return { error: `Node '${id}' not found`, code: 404 };
             await invalidateNodesCache();
             logger.info(`[MCP] Deleted node ${node.name}`);

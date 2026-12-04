@@ -1,0 +1,262 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const express = require('express');
+const { request } = require('node:http');
+const { mkdtempSync, rmSync, readFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { mongo: { BSON, ObjectId }, connection } = require('mongoose');
+const Node = require('../../models/hyNodeModel');
+const Users = require('../../models/hyUserModel');
+const Link = require('../../models/cascadeLinkModel');
+const State = require('../../modules/relay-l2tp/models/relayL2tpStateModel');
+const Account = require('../../modules/relay-l2tp/models/l2tpUserModel');
+const ApiKey = require('../../models/apiKeyModel');
+const requireAuth = require('../../middleware/auth');
+require('../../services/sshPoolService').cleanupTimer.unref();
+const cache = require('../../services/cacheService');
+const helpers = require('../../utils/helpers');
+const { makeLocks, nodeLockVerifier } = require('../../services/rebuildLocks');
+const { GRANTS } = require('../../services/rebuildRelayGrantStore');
+const id = digit => new ObjectId(digit.repeat(24));
+const target = id('a'), peer = id('b'), linkId = id('c'), accountId = id('d'), stateId = id('e'), opId = id('f');
+const key = String(target);
+const marker = 'fixture-private-do-not-project';
+const dto = (kind, id) => ({ kind, id: String(id) });
+const query = value => {
+    const q = { then: (ok, fail) => Promise.resolve(value).then(ok, fail), lean: async () => value };
+    for (const method of ['read', 'readConcern', 'maxTimeMS', 'select', 'session']) q[method] = () => q;
+    return q;
+};
+
+async function fixture(t, fn) {
+    const env = { ...process.env };
+    process.env.C3_REBUILD_ENABLED = 'true';
+    process.env.C3_REBUILD_REMOVE_UNREACHABLE = '1';
+    t.after(() => { for (const k of ['C3_REBUILD_ENABLED', 'C3_REBUILD_REMOVE_UNREACHABLE']) {
+        if (env[k] === undefined) delete process.env[k]; else process.env[k] = env[k];
+    } });
+    let lock, inTransaction = false, card = { _id: target, name: 'Fixture' }, staged = [], reads = 0;
+    const rows = new Map(), effects = [];
+    const f = { rows, effects, get reads() { return reads; }, get locked() { return !!lock; }, get card() { return card; } };
+    const store = {
+        async insertOne(row) { if (lock) throw Object.assign(new Error(marker), { code: 11000 }); lock = row; return { acknowledged: true }; },
+        async findOne(filter) { return lock && (!filter.token || lock.token === filter.token) ? lock : null; },
+        async deleteMany({ token }) {
+            if (token !== lock?.token) return { acknowledged: true, deletedCount: 0 };
+            lock = undefined;
+            return { acknowledged: true, deletedCount: 1 };
+        },
+    };
+    const held = () => assert.ok(lock && nodeLockVerifier(key)(), 'original singleton and canonical node lock must still be held');
+    const client = { db(name) {
+        assert.equal(name, 'admin');
+        return { async command(command, { session: s }) {
+            held(); assert.equal(s, session); assert.equal(command.commitTransaction, 1);
+            await f.beforeCommit?.();
+            effects.push('commit');
+            for (const apply of staged) apply();
+            if (f.loseCommit) throw new Error(marker);
+            return { ok: 1 };
+        } };
+    } };
+    const session = { client, transaction: { transition() { inTransaction = false; } },
+        startTransaction(options) { this.transaction.options = options; inTransaction = true; staged = []; },
+        inTransaction: () => inTransaction, async abortTransaction() { inTransaction = false; staged = []; },
+        async endSession() { held(); },
+    };
+    t.mock.method(connection, 'startSession', async () => { held(); return session; });
+    t.mock.method(connection, 'getClient', () => client);
+    const none = async () => null;
+    function collection(name) {
+        if (name === 'c3_rebuild_locks') return store;
+        return { findOne: none, find(_filter, options) {
+            held(); reads++;
+            assert.equal(options.session, session);
+            assert.ok(inTransaction && options.raw);
+            return (async function* () {
+                if (f.badRead === name) throw new Error(marker);
+                for (const row of rows.get(name) ?? []) {
+                    yield BSON.serialize(Object.fromEntries(Object.entries(row).filter(([k]) => options.projection[k])));
+                }
+                if (f.replaceLockAtRead === name) lock = { ...lock, token: 'replacement' };
+            })();
+        } };
+    }
+    const txDb = { collection };
+    t.mock.method(connection, 'collection', collection);
+    const oldDb = connection.db;
+    connection.db = txDb;
+    t.after(() => { connection.db = oldDb; });
+    t.mock.method(Link.collection, 'findOne', async () => f.oldIncident ?? null);
+    t.mock.method(State, 'findOne', () => query(f.oldState ?? null));
+    t.mock.method(State.collection, 'findOne', none);
+    t.mock.method(Account.collection, 'findOne', async () => f.oldAccount ?? null);
+    t.mock.method(Node, 'findById', () => query(card));
+    t.mock.method(Node, 'findByIdAndDelete', async (_id, options) => {
+        if (process.env.C3_REBUILD_ENABLED === 'true') held();
+        effects.push('delete');
+        if (options.session) { assert.equal(options.session, session); staged.push(() => { card = null; }); }
+        else { const old = card; card = null; return old; }
+        return card;
+    });
+    t.mock.method(Users, 'updateMany', async (_filter, _update, options) => {
+        if (process.env.C3_REBUILD_ENABLED === 'true') held();
+        effects.push('pull');
+        if (options.session) assert.equal(options.session, session);
+        if (f.failPull) throw new Error(marker);
+        return { acknowledged: true };
+    });
+    t.mock.method(helpers, 'invalidateNodesCache', async () => effects.push('invalidate'));
+    t.mock.method(ApiKey, 'findByKey', async () => ({ _id: peer, scopes: f.scopes ?? [], keyPrefix: 'fixture', rateLimit: 100 }));
+    t.mock.method(ApiKey, 'findByIdAndUpdate', async () => {});
+    t.mock.method(cache, 'checkApiKeyRateLimit', async () => ({ allowed: true }));
+
+    const app = express();
+    // Use the shipping 5xx response-transform before the mounted API router.
+    const entry = readFileSync(join(__dirname, '../../../index.js'), 'utf8');
+    const start = entry.indexOf('app.use((req, res, next) => {', entry.indexOf('// Sanitize error details from 500 responses'));
+    const end = entry.indexOf("app.set('view engine'", start);
+    assert.ok(start > 0 && end > start);
+    new Function('app', entry.slice(start, end))(app);
+    app.use((req, _res, next) => {
+        if (req.headers.cookie === 'fixture=session') req.session = { authenticated: true, adminUsername: marker };
+        next();
+    });
+    const route = require.resolve('../nodes');
+    delete require.cache[route];
+    t.after(() => { delete require.cache[route]; });
+    app.use('/api/nodes', requireAuth, require(route));
+    const dir = mkdtempSync(join(tmpdir(), 'nd-'));
+    const socketPath = join(dir, 'http');
+    const server = await new Promise((resolve, reject) => {
+        const server = app.listen(socketPath, () => resolve(server));
+        server.once('error', reject);
+    });
+    f.call = (headers = { cookie: 'fixture=session' }, nodeId = key) => new Promise((resolve, reject) => {
+        const req = request({ socketPath, path: `/api/nodes/${nodeId}`, method: 'DELETE', headers, agent: false }, res => {
+            let body = ''; res.setEncoding('utf8'); res.on('data', bytes => { body += bytes; });
+            res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(body) }));
+        });
+        req.on('error', reject); req.end();
+    });
+    f.contender = () => makeLocks(store).run(() => assert.fail('competing writer entered'));
+    try { await fn(f); }
+    finally {
+        await new Promise(resolve => server.close(resolve));
+        rmSync(dir, { recursive: true });
+    }
+}
+
+test('stock card/API refuses fresh raw link, portal exit, account, and operation references with safe IDs', { timeout: 5000 }, t => fixture(t, async f => {
+    const legacy = readFileSync(join(__dirname, '../../../views/partials/node-delete-button.ejs'), 'utf8');
+    const page = readFileSync(join(__dirname, '../../../views/nodes.ejs'), 'utf8');
+    assert.match(legacy, /onclick="deleteNode\('/);
+    assert.match(page, /function deleteNode\(id\)[\s\S]*?fetch\(`\/api\/nodes\/\$\{id\}`, \{\s*method: 'DELETE'/);
+    f.rows.set(Link.collection.name, [{ _id: linkId, portalNode: peer, bridgeNode: id('7'), active: false, rebuildDelete: true,
+        rebuildApplied: { listener: target, uuid: marker }, rebuildExit: { nodeId: target }, rebuildAppliedExit: { nodeId: target }, kcpPassword: marker }]);
+    f.rows.set(Account.collection.name, [{ _id: accountId, relayNode: peer, rebuildExit: { nodeId: target, relayGeo: true }, login: marker }]);
+    f.rows.set(State.collection.name, [{ _id: stateId, node: peer, rebuildAppliedAccountMap: [{ ipAddress: '192.0.2.1', port: 10000 }] }]);
+    f.rows.set('topologyoperations', [{ _id: opId, resourceNodeIds: [target], diagnostic: marker }]);
+    const result = await f.call();
+    assert.equal(result.status, 409);
+    assert.equal(result.body.code, 'REBUILD_NODE_DEPENDENCIES_IN_USE');
+    assert.deepEqual(result.body.dependencies, [dto('account-applied-map', stateId), dto('account-desired-exit', accountId),
+        dto('incident-link', linkId), dto('portal-applied-exit', linkId), dto('portal-desired-exit', linkId), dto('topology-operation', opId)]);
+    assert.ok(!JSON.stringify(result).includes(marker));
+    assert.ok(!JSON.stringify(result).includes('192.0.2.1'));
+    const mcp = await require('../../mcp/tools/nodes').manageNode({ action: 'delete', id: key });
+    assert.equal(mcp.code, 409);
+    assert.equal(mcp.reason, result.body.code);
+    assert.deepEqual(mcp.dependencies, result.body.dependencies);
+    assert.ok(!JSON.stringify(mcp).includes(marker));
+    assert.deepEqual(f.effects, []);
+    assert.equal(f.locked, false);
+}));
+
+test('real guards preserve session and scoped API auth, while clear retry holds the original lock through commit', { timeout: 5000 }, t => fixture(t, async f => {
+    assert.equal((await f.call({})).status, 401);
+    assert.equal((await f.call({ 'x-api-key': 'fixture-key' })).status, 403);
+    assert.equal(f.reads, 0);
+    f.scopes = ['nodes:write'];
+    f.oldIncident = { _id: linkId };
+    f.rows.set(Link.collection.name, [{ _id: linkId, portalNode: target, bridgeNode: peer }]);
+    const first = await f.call();
+    assert.equal(first.body.code, 'REBUILD_NODE_DEPENDENCIES_IN_USE');
+    f.rows.clear(); f.oldIncident = null;
+    f.beforeCommit = async () => {
+        assert.ok(f.card, 'card still present before commit');
+        await assert.rejects(f.contender(), { code: 'REBUILD_BUSY' });
+    };
+    const result = await f.call({ 'x-api-key': 'fixture-key' }, key.toUpperCase());
+    assert.equal(result.status, 200);
+    assert.equal(result.body.success, true);
+    assert.deepEqual(f.effects, ['delete', 'pull', 'commit', 'invalidate']);
+    assert.equal(f.card, null);
+    assert.equal(f.locked, false);
+}));
+
+test('failed proof and a pre-COMMIT write error refuse without deleting the card', { timeout: 5000 }, t => fixture(t, async f => {
+    f.badRead = Link.collection.name;
+    let result = await f.call();
+    assert.equal(result.body.code, 'REBUILD_NODE_DELETE_UNAVAILABLE');
+    assert.ok(!JSON.stringify(result).includes(marker));
+    assert.deepEqual(f.effects, []);
+    assert.equal(f.locked, false);
+    f.badRead = undefined;
+    f.failPull = true;
+    result = await f.call();
+    assert.equal(result.body.code, 'REBUILD_NODE_DELETE_UNAVAILABLE');
+    assert.ok(!JSON.stringify(result).includes(marker));
+    assert.deepEqual(f.effects, ['delete', 'pull']);
+    assert.ok(f.card);
+    assert.equal(f.locked, false);
+}));
+
+test('loss of the original writer lock invalidates an otherwise empty dependency scan', { timeout: 5000 }, t => fixture(t, async f => {
+    f.replaceLockAtRead = GRANTS;
+    assert.equal((await f.call()).body.code, 'REBUILD_LOCK_LOST');
+    assert.deepEqual(f.effects, []);
+    assert.ok(f.card);
+    assert.equal(f.locked, true, 'must not release a different generation');
+}));
+
+test('lost COMMIT acknowledgement has no replay and retains the writer fence', { timeout: 5000 }, t => fixture(t, async f => {
+    f.loseCommit = true;
+    const result = await f.call();
+    assert.equal(result.body.code, 'REBUILD_NODE_DELETE_COMMIT_UNKNOWN');
+    assert.equal(result.body.retryAllowed, false);
+    assert.ok(!JSON.stringify(result).includes(marker));
+    assert.deepEqual(f.effects, ['delete', 'pull', 'commit']);
+    assert.equal(f.locked, true);
+    assert.equal((await f.call()).body.code, 'REBUILD_BUSY');
+    assert.deepEqual(f.effects, ['delete', 'pull', 'commit']);
+}));
+
+test('a conflicting writer mode refuses before beginning a dependency proof', { timeout: 5000 }, t => fixture(t, async f => {
+    const previous = process.env.L2TP_EXECUTION_ENABLED;
+    process.env.L2TP_EXECUTION_ENABLED = 'true';
+    t.after(() => { if (previous === undefined) delete process.env.L2TP_EXECUTION_ENABLED; else process.env.L2TP_EXECUTION_ENABLED = previous; });
+    const result = await f.call();
+    assert.equal(result.body.code, 'REBUILD_NODE_DELETE_UNAVAILABLE');
+    assert.equal(f.reads, 0);
+    assert.deepEqual(f.effects, []);
+    assert.equal(f.locked, false);
+}));
+
+test('flag-off bare delete and the classic path keep the legacy guards and persistence', { timeout: 5000 }, t => fixture(t, async f => {
+    process.env.C3_REBUILD_REMOVE_UNREACHABLE = 'true';
+    f.oldIncident = { _id: linkId };
+    assert.equal((await f.call()).body.code, 'REBUILD_NODE_HAS_LINKS');
+    f.oldIncident = null; f.oldAccount = { _id: accountId };
+    assert.equal((await f.call()).body.code, 'REBUILD_NODE_RETIRE_REQUIRED');
+    assert.deepEqual(f.effects, []);
+    assert.equal(f.reads, 0);
+    process.env.C3_REBUILD_REMOVE_UNREACHABLE = '1';
+    process.env.C3_REBUILD_ENABLED = 'false';
+    assert.equal((await f.call()).status, 200);
+    assert.deepEqual(f.effects, ['delete', 'pull', 'invalidate']);
+    assert.equal(f.reads, 0);
+}));
