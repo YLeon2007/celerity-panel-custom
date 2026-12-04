@@ -58,10 +58,20 @@ function singleAccountMapChange(before, after) {
 // predecessor and the live TCP+UDP sockets of its original MAIN invocation.
 function profileEntrances(config) {
     if (!plain(config) || !Array.isArray(config.inbounds) || !Array.isArray(config.outbounds) || !Array.isArray(config.routing?.rules)) return;
+    const targets = new Set(config.outbounds.map(row => row?.tag).filter(tag => typeof tag === 'string'));
     const inlets = new Map(), ports = new Set(), allPorts = new Set(), allTags = new Set(), ruleTags = new Set();
     for (const row of config.inbounds) {
         if (!plain(row) || typeof row.tag !== 'string' || allTags.has(row.tag)) return;
         allTags.add(row.tag);
+        // A native VLESS reverse listener exposes the client's reverse tag as
+        // an outbound target. The dialer's settings.reverse.tag is an ingress.
+        if (row.protocol === 'vless' && Array.isArray(row.settings?.clients)) {
+            for (const client of row.settings.clients) {
+                if (plain(client) && plain(client.reverse) && typeof client.reverse.tag === 'string' && client.reverse.tag) {
+                    targets.add(client.reverse.tag);
+                }
+            }
+        }
         if (!row.tag.startsWith(inletPrefix)) { allPorts.add(row.port); continue; }
         const { tag, port } = row;
         if (!/^[a-f0-9]{24}(?:-no-geo)?(?![\s\S])/.test(tag.slice(inletPrefix.length)) || !portOK(port) || ports.has(port) ||
@@ -82,7 +92,7 @@ function profileEntrances(config) {
         const [tag] = inbound;
         const outlet = inlets.get(tag);
         if (!tagged || !outlet || !Array.isArray(rule.inboundTag) || inbound.length !== 1 || rule.type !== 'field' ||
-            typeof rule.outboundTag !== 'string' || !config.outbounds.some(o => o?.tag === rule.outboundTag) || ruleTags.has(rule.ruleTag)) return;
+            typeof rule.outboundTag !== 'string' || !targets.has(rule.outboundTag) || ruleTags.has(rule.ruleTag)) return;
         const prefix = rulePrefix + tag.slice(inletPrefix.length) + '-';
         if (!rule.ruleTag.startsWith(prefix)) return;
         const suffix = rule.ruleTag.slice(prefix.length);

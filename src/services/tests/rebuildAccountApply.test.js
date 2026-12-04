@@ -128,6 +128,61 @@ test('real composer: prepare two direct bridges, move a third account, return to
     }
 });
 
+for (const mode of ['reverse', 'forward']) test(`real composer and coordinator: ${mode} exit with a non-dialing anchor`, async () => {
+    const links = [{ ...source.links[0], mode }, source.links[1]];
+    const account = (i, selected) => ({ ipAddress: `10.255.16.${2+i}`,
+        exit: selected ? { nodeId: hex(2), relayGeo: false } : null });
+    // A switches; B holds the ingress; C never has an override.
+    const render = (A, B) => composeRebuildProfilesWithAccountExits({ ...source, links, resolveAccountExit,
+        accountExitsByRelay: { [hex(1)]: [account(0,A), account(1,B), account(2,false)] } });
+    const stock = render(false,false), anchor = render(false,true), both = render(true,true);
+    const owner = image => image.profiles.find(p => p.nodeId === hex(1) && p.profile === 'main').config;
+    const config = owner(anchor);
+    const target = config.routing.rules.find(r => r.ruleTag?.startsWith('rebuild-account-exit-') && r.ruleTag.endsWith('-default')).outboundTag;
+    assert.equal(config.outbounds.some(o => o.tag === target), mode === 'forward');
+    assert.equal(config.inbounds.some(i => i.protocol === 'vless' && i.port === links[0].tunnelPort &&
+        i.settings.clients?.some(c => c.reverse?.tag === target)), mode === 'reverse');
+    assert.deepEqual(ordered(anchor).map(e => e.ipAddress), [account(1).ipAddress]);
+    assert.deepEqual(ordered(both).map(e => e.ipAddress), [account(0).ipAddress, account(1).ipAddress]);
+    const never = () => assert.fail('no legacy or serial scoped writer');
+    for (const [before, after, kind] of [[stock,anchor,'profiles'],[anchor,both,'map-only'],[both,anchor,'map-only'],
+        [anchor,both,'map-only'],[both,anchor,'map-only'],[anchor,stock,'profiles']]) {
+        const admissions = [], activations = [];
+        const deps = {
+            global: fn => fn(async () => {}), withNodes: (_ids,fn) => fn(), links: async () => links,
+            read: async (id,profile) => before.profiles.find(p => p.nodeId === id && p.profile === profile).config,
+            build: async () => ({ candidates: after.profiles,
+                accountMaps: new Map([[hex(1), { before: ordered(before), after: ordered(after) }]]) }),
+            async admitAccountApply({plan}) {
+                admissions.push(plan);
+                return {generation: predecessor, async activate() { activations.push(plan); }};
+            },
+            stagePair: never, prepareActivation: never, persistKeys: never, putPair: never, finish: never, activateSerial: never,
+        };
+        const req = { nodeId: hex(1) };
+        const preview = await runRebuild(deps,{...req,preview:true});
+        assert.equal(preview.allowed, true, `${mode} ${kind} must be admitted`);
+        assert.deepEqual(activations, []);
+        await runRebuild(deps,{...req,expectedPreview:preview.previewId});
+        const transition = actualPlan(before,after);
+        assert.equal(transition.kind, kind);
+        assert.deepEqual(admissions, [transition,transition]);
+        assert.deepEqual(activations, [transition]);
+        assert.equal(transition.beforeMainSha256 === transition.afterMainSha256, kind === 'map-only');
+        assert.equal(transition.addedPorts.length + transition.removedPorts.length, Number(kind === 'profiles'));
+        if (kind === 'map-only') assert.equal(JSON.stringify(before.profiles), JSON.stringify(after.profiles));
+        else assert.deepEqual(transition.beforeProfileMap, []);
+    }
+    if (mode === 'reverse') {
+        for (const mutate of [i => { delete i.settings.clients[0].reverse; }, i => { i.protocol = 'vmess'; },
+            i => { i.settings.clients = { 0: i.settings.clients[0] }; }]) {
+            const alteredStock = structuredClone(stock), alteredAnchor = structuredClone(anchor);
+            for (const image of [alteredStock,alteredAnchor]) mutate(owner(image).inbounds.find(i => i.port === links[0].tunnelPort));
+            assert.equal(actualPlan(alteredStock,alteredAnchor), undefined);
+        }
+    }
+});
+
 test('coordinator: no receiver or stale generation cannot dispatch; map-only bypasses every legacy writer', async () => {
     const old = compose(2,3,2), next = compose(2,3,3), trace = [];
     let desired = next, generation;
