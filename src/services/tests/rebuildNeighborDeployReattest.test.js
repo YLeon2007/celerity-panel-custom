@@ -26,6 +26,7 @@ const NodeSSH = require('../nodeSSH');
 const { createRebuildService } = require('../rebuildService');
 const { makeLocks } = require('../rebuildLocks');
 const { neighborRefusalForError } = require('../rebuildNeighborRefusal');
+const { previewForError } = require('../rebuildCoordinator');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { rebuildApplyMachineGuard } = require('./helpers/rebuildApplyMachineGuard');
 const net = require('node:net');
@@ -84,7 +85,7 @@ async function fixture(t) {
     const base = (node, profile) => JSON.stringify(baseline.find(p => p.nodeId === node && p.profile === profile).config);
     for (const state of states) await host(state.node, 'seed', state, base(state.node, 'main'), null);
     const exitFiles = new Map([[MAIN, base(exit, 'main')], [BRIDGE, base(exit, 'bridge')]]);
-    const trace = [], settlement = [];
+    const trace = [], settlement = [], hooks = {};
     let held;
     const locks = makeLocks({
         async insertOne(row) { assert.equal(held, undefined); held = row; },
@@ -121,6 +122,7 @@ async function fixture(t) {
             await beforeStdin?.();
             const result = await host(node, 'direct', stdin);
             trace.push({ node, action: request.action, request, result });
+            if (request.action === 'check-apply-network') hooks.afterCheck?.(node);
             return result;
         }
         for (const [path, unit] of [[MAIN, 'xray'], [BRIDGE, 'xray-bridge']]) {
@@ -200,6 +202,8 @@ async function fixture(t) {
     } } }, assertNoRelayAccountIntent: async () => assert.ok(held),
     sync: { async _getUsersForNode() { return []; } }, cache: { async invalidateAllSubscriptions() {} } });
     const preview = () => service.execute({ linkId: neighbor._id, preview: true });
+    const confirm = report => service.execute({ linkId: neighbor._id, expectedPreview: report.previewId,
+        acceptClientChanges: report.acceptClientChanges });
     const deploy = async (beforeApply = async () => {}) => {
         const report = await preview();
         assert.equal(report.allowed, true);
@@ -207,7 +211,7 @@ async function fixture(t) {
         await beforeApply(report);
         return service.execute({ linkId: neighbor._id, expectedPreview: report.previewId });
     };
-    return { first, second, exit, installed, neighbor, existing, host, trace, settlement, preview, deploy };
+    return { first, second, exit, installed, neighbor, existing, host, trace, settlement, preview, deploy, confirm, nodes, hooks };
 }
 
 function assertPublished(f, node, snapshot) {
@@ -272,6 +276,63 @@ test('neighboring-link deploy publishes every installed participant; reboot is r
             assert.notDeepEqual(after.files[profile][1], before.files[profile][1]);
         }
     }
+});
+
+test('confirmable explicit-link Preview never repairs installed runtime metadata', { timeout: 15000 }, async t => {
+    const f = await fixture(t);
+    f.nodes[0].port = 8443;
+    const report = await f.preview();
+    assert.equal(report.allowed, false);
+    assert.equal(report.clientChangesConfirmable, true);
+
+    await f.host(f.first, 'reboot');
+    const before = await f.host(f.first, 'snapshot');
+    f.trace.length = 0;
+    const refusal = await f.preview().then(() => null, error => error);
+    assert.deepEqual(f.trace.map(({ node, action, result }) => [node, action, result?.code]), [
+        [f.first, 'check-apply-network', 70],
+    ]);
+    assert.equal(f.trace[0].result.stderr, 'DIRECT_RUNTIME_REATTEST_REQUIRED\n');
+    assert.equal(refusal?.code, 'REBUILD_L2TP_DIRECT_RUNTIME_REATTEST_REQUIRED');
+    assert.deepEqual(await f.host(f.first, 'snapshot'), before);
+    assert.deepEqual(f.settlement, []);
+});
+
+test('explicit-link client consent binds the displayed node name and rechecks the card before staging', { timeout: 15000 }, async t => {
+    const f = await fixture(t);
+    const node = f.nodes[0];
+    node.port = 8443;
+    node.name = ' <Fixture\u200b 1> ';
+    const report = await f.preview();
+    assert.equal(report.clientChangesConfirmable, true);
+    assert.deepEqual(report.clientChanges, [{ nodeId: f.first, nodeName: 'Fixture 1', inbounds: [
+        { tag: 'vless-in', port: 8443, changes: [{ field: 'port', before: 443, after: 8443 }] },
+    ] }]);
+    node.name = 'Fixture 1';
+    assert.deepEqual(await f.preview(), report); // same displayed detail despite raw spelling change
+
+    node.name = '<Renamed>'; // no link or profile change
+    const renamed = await f.preview();
+    assert.deepEqual(renamed.nodes, report.nodes);
+    assert.equal(renamed.clientChanges[0].nodeName, 'Renamed');
+    assert.equal(renamed.previewId.slice(0, 64), report.previewId.slice(0, 64));
+    assert.notEqual(renamed.previewId, report.previewId);
+    assert.notEqual(renamed.acceptClientChanges, report.acceptClientChanges);
+    f.trace.length = 0;
+    await assert.rejects(f.confirm(report), error => {
+        assert.equal(error.code, 'REBUILD_PREVIEW_CHANGED');
+        assert.deepEqual(previewForError(error), renamed);
+        return true;
+    });
+    assert.deepEqual(f.trace, []);
+
+    // A rename after the fresh report is built must also veto Confirm.
+    f.hooks.afterCheck = id => { if (id === f.first) node.name = 'Renamed during check'; };
+    await assert.rejects(f.confirm(renamed), { code: 'REBUILD_PREVIEW_CHANGED' });
+    assert.deepEqual(f.trace.map(({ node, action, result }) => [node, action, result?.code]), [
+        [f.first, 'check-apply-network', 0], [f.second, 'check-apply-network', 0],
+    ]);
+    assert.deepEqual(f.settlement, []);
 });
 
 test('legacy-shaped receipt after deploy and reboot refuses without adopting live files', { timeout: 15000 }, async t => {

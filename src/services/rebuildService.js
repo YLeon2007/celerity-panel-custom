@@ -544,6 +544,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const mismatched=new Map(nodes.map(n=>[String(n._id),inconsistentKeyTags(n)]));
                 const selectedNodes=rows=>[...rows].sort((a,b)=>String(a._id).localeCompare(String(b._id)));
                 checkClientAuthority=async()=>{
+                    // Includes the names used to build the consent report.
                     if(!isDeepStrictEqual(selectedNodes(await readNodes()),selectedNodes(nodes)))throw fail('REBUILD_PREVIEW_CHANGED');
                     const current=await installedStates(ids,{});
                     if(!isDeepStrictEqual(current,states)||!isDeepStrictEqual(await readRelayAccountExits(L2tpUser,
@@ -756,7 +757,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 return makeSerial(provider)(req.linkId,joined);
             },
             checkClientAuthority:()=>checkClientAuthority(),
-            async checkActivation(ids,retirement,{transitBlocked=false,accountExitPreviewOnly=false,clientAccepted=false}={}){
+            async checkActivation(ids,retirement,{transitBlocked=false,accountExitPreviewOnly=false,clientConsentPreview=false,clientAccepted=false}={}){
                 if(retire)await checkLinks(retirement);
                 for(const id of ids)await preflight(id,()=>transports.get(id).verifyIdentity?.());
                 for(const id of ids){
@@ -765,10 +766,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     // read/compared above and must pass the host's strict
                     // under-flock reattestation; keep checks on every peer.
                     if(settledRelay?.id===id)continue;
-                    // Do not let a metadata repair precede a node-scope or
-                    // mKCP refusal. In particular, node Preview has no repair authority.
+                    // Node and consent previews have no repair authority.
+                    // Preserve legacy repair for unrelated eligible link previews.
                     try{await preflight(id,()=>transports.get(id).checkActivation?.({
-                        readOnly:!!req.preview||nodeSelected||clientAccepted||!!kcpAdmission,reattestRuntime:!nodeSelected&&!clientAccepted&&!settledRelay&&!kcpAdmission&&!transitBlocked&&!accountExitPreviewOnly,
+                        readOnly:!!req.preview||nodeSelected||clientAccepted||!!kcpAdmission,
+                        reattestRuntime:!nodeSelected&&!clientConsentPreview&&!clientAccepted&&!settledRelay&&!kcpAdmission&&!transitBlocked&&!accountExitPreviewOnly,
                     }));}
                     catch(error){
                         if(req.preview&&(!retire||id!==req.nodeId)&&inventoryNames.has(id)){

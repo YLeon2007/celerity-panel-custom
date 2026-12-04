@@ -316,9 +316,12 @@ async function runGraph(d, req, retire = false) {
             if(serial)fingerprint.update(JSON.stringify(['scoped-main-v1',mainSteps.map(({nodeId,phase,kind})=>[nodeId,phase,kind])]));
             if(scopedNoOp)fingerprint.update('scoped-no-op-v1');
             if(clientPatch.length&&clientAuthority!==undefined)fingerprint.update(linkSnapshotBytes({clientAuthority}));
-            const previewId=linkVersion+fingerprint.digest('hex');
             const admissible=protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
                 !scoped&&!accountScope&&!routingNodes.size&&singletonCompatible&&(nodeSelected||!!explicitAnchor)&&clientAuthority!==false;
+            // Bind exactly the safe detail shown to the operator, including
+            // node names, alongside the private patch (which binds previewId).
+            if(admissible)fingerprint.update(JSON.stringify(['rebuild-client-changes-v1',clientChanges]));
+            const previewId=linkVersion+fingerprint.digest('hex');
             const consent=admissible?createHmac('sha256',previewKey).update('rebuild-client-patch-v1\0')
                 .update(previewId).update(linkSnapshotBytes({clientPatch})).digest('hex'):undefined;
             const stale=req.expectedPreview!==undefined&&req.expectedPreview!==previewId;
@@ -347,6 +350,7 @@ async function runGraph(d, req, retire = false) {
                 if(req.clientConfirmationOnly&&!protectedChanged&&!scoped&&!accountScope)throw fail('REBUILD_NODE_SELECTION_DISABLED');
                 await checkSnapshot();
                 if(d.checkActivation&&!accountActivation){await verify(); await d.checkActivation(nodes,retirement,{transitBlocked:scoped,
+                    ...(admissible&&{clientConsentPreview:true}),
                     ...(accountExitPreviewOnly&&{accountExitPreviewOnly:true})});}
                 await checkSnapshot();
                 if(scopedNoOp)await verify();
