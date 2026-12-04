@@ -4,7 +4,7 @@ const { constants: fsFlags, promises: fs } = require('node:fs');
 const { join } = require('node:path');
 const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
-const { createGunzip, gzipSync } = require('node:zlib');
+const { createGunzip } = require('node:zlib');
 const { REBUILD_LOCK_COLLECTION } = require('./rebuildLocks');
 const { checkGzip } = require('./backupRestoreGzip');
 const { bsonReader } = require('./backupRestoreBson');
@@ -27,6 +27,27 @@ const nameField = bytes => {
 };
 function invalid() {
     return Object.assign(new Error('Unsupported or invalid panel backup archive'), { code: 'BACKUP_RESTORE_INVALID_ARCHIVE' });
+}
+
+function parseMetadata(text) {
+    const metadata = JSON.parse(text);
+    // In valid JSON only a property name is followed by a colon. Scan complete
+    // string tokens (including escapes) and object braces, never string content.
+    const objects = [];
+    for (const [, key, colon, brace] of text.matchAll(/("(?:[^"\\]|\\.)*")([\t\r\n ]*:)?|([{}])/g)) {
+        if (brace === '{') {
+            if (objects.length >= 128) throw invalid();
+            objects.push(new Set());
+        } else if (brace === '}') {
+            objects.pop();
+        } else if (colon) {
+            const decoded = JSON.parse(key);
+            const keys = objects.at(-1);
+            if (keys.has(decoded)) throw invalid();
+            keys.add(decoded);
+        }
+    }
+    return metadata;
 }
 
 function archiveByteLimit() {
@@ -180,7 +201,7 @@ async function stageArchive(archive, dbName, dbDir) {
                                     else text.push(chunk);
                                 });
                                 if (reader) reader.finish();
-                                else meta = JSON.parse(utf8.decode(Buffer.concat(text, unpacked)));
+                                else meta = parseMetadata(utf8.decode(Buffer.concat(text, unpacked)));
                             } finally { await file.close(); }
                             if (metadata) {
                                 // Metadata may name the collection; it may not
@@ -193,8 +214,8 @@ async function stageArchive(archive, dbName, dbDir) {
                                     (Object.hasOwn(meta, 'options') && (!meta.options || typeof meta.options !== 'object' ||
                                         Array.isArray(meta.options) || Object.keys(meta.options).some(key =>
                                             ['viewon', 'timeseries', 'encryptedfields'].includes(key.toLowerCase()))))) throw invalid();
-                                // Normalize duplicate keys before handing metadata to a second parser.
-                                await fs.writeFile(dst, gzipSync(JSON.stringify(meta)), { flag: 'w' });
+                                // Keep the exact validated bytes: reserialization
+                                // can reorder integer-like compound index keys.
                             }
                         }
                     }

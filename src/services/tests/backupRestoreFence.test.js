@@ -67,7 +67,9 @@ async function fixture(t, body, reducedLimit) {
     connection.db = { databaseName: dbName };
     t.after(() => { connection.db = oldDb; });
     const observeInput = async (args, callback) => {
-        state.dispatch.push({ leafs: fs.readdirSync(args.at(-1)).sort(), row: structuredClone(row), args });
+        const leafs = fs.readdirSync(args.at(-1)).sort();
+        const metadata = leafs.includes('ordinary.metadata.json.gz') ? fs.readFileSync(join(args.at(-1), 'ordinary.metadata.json.gz')) : null;
+        state.dispatch.push({ leafs, row: structuredClone(row), args, metadata });
         await state.pause?.promise;
         callback();
     };
@@ -130,6 +132,27 @@ async function fixture(t, body, reducedLimit) {
 }
 
 const hasCode = code => e => e.code === code && !e.message.includes(marker);
+
+test('restore preserves original metadata bytes and ordered compound index keys', async t => fixture(t, async f => {
+    const original = gzipSync(String.raw`{"indexes":[{"key":{"z":{"$numberInt":"1"},"0":{"$numberInt":"-1"}},"name":"z_1_0_-1"}],"collectionName":"ordinary","options":{"validator":{"label":"} \" {"}},"type":"collection"}`);
+    fs.writeFileSync(join(f.dump, 'ordinary.metadata.json.gz'), original);
+    f.pack();
+    await f.restore();
+    assert.deepEqual(f.state.dispatch[0].metadata, original);
+}));
+
+test('restore rejects ambiguous metadata before admission instead of rewriting it', async t => fixture(t, async f => {
+    for (const input of [
+        String.raw`{"collectionName":"ordinary","collection\u004eame":"ordinary"}`,
+        String.raw`{"collectionName":"ordinary","indexes":[{"key":{"0":1,"\u0030":-1}}]}`,
+    ]) {
+        fs.writeFileSync(join(f.dump, 'ordinary.metadata.json.gz'), gzipSync(input));
+        f.pack();
+        await assert.rejects(f.restore(), hasCode('BACKUP_RESTORE_INVALID_ARCHIVE'));
+        assert.equal(f.state.inserts, 0);
+        assert.equal(f.state.dispatch.length, 0);
+    }
+}));
 
 test('existing Rebuild owner blocks historical upload before destructive dispatch', async t => fixture(t, async f => {
     await f.locks.run(async () => {
