@@ -194,8 +194,24 @@ test('an unfinished referenced operation adds relay-state plus the original oper
     await assert.rejects(assessment([applied(selected)], state).scan(scoped), unavailable);
 });
 
-test('unsettled route fields or missing node inventory are not evidence for an applied warning', async () => {
-    await assert.rejects(assessment([{ ...applied(selected), rebuildDesiredEdited: true }]).scan.inspectLinkRemoval(scoped), unavailable);
+test('removing an applied default exit warns about partial loss when only the geo branch survives', async () => {
+    const geo = { ...applied(row(ingress, relay, other)), geoRouting: { enabled: true, domains: ['example'], geoip: [] } };
+    assert.deepEqual(await assessment([applied(selected), geo]).scan.inspectLinkRemoval(scoped), {
+        dependencies: [], warnings: [warning('relay-exit-partial')],
+    });
+});
+
+test('an unapplied edit on a proven limb leaves a warning, not a veto for a steady relay or a false route promise', async () => {
+    const edited = { ...applied(selected), status: 'pending', rebuildDesiredEdited: true };
+    assert.deepEqual(await assessment([edited]).scan.inspectLinkRemoval(scoped), {
+        dependencies: [], warnings: [warning('relay-exit-uncertain')],
+    });
+    assert.deepEqual(await assessment([edited], [{ ...relayState, status: 'removing' }]).scan.inspectLinkRemoval(scoped), {
+        dependencies: [blocker('relay-state', relayState._id)], warnings: [],
+    });
+});
+
+test('missing node inventory still fails closed', async () => {
     await assert.rejects(assessment([applied(selected)], [relayState], { [refs.Node]: [cards[0]] }).scan.inspectLinkRemoval(scoped), unavailable);
 });
 

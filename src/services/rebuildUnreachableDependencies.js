@@ -145,6 +145,7 @@ async function relayRoutes({ relayIds, links, selected, nodes, readCards }) {
         outgoing.get(edge.from).push(edge);
     }
     const scope = new Set(relayIds), baseline = [], desired = [];
+    const editedSources = new Set(), appliedIncoming = new Map();
     for (const from of scope) for (const edge of outgoing.get(from) ?? []) {
         const row = edge.row;
         const desiredSurvivor = edge.id !== selected.id && edge.active && !edge.deleted;
@@ -158,9 +159,15 @@ async function relayRoutes({ relayIds, links, selected, nodes, readCards }) {
         if (edge.unapplied) continue;
         const receipt = row.rebuildApplied;
         requireProof(row.active === true && !edge.deleted && row.lifecycle == null
-            && (settledStatus.has(row.status) && row.rebuildDesiredEdited === undefined
-                || (settledStatus.has(row.status) || row.status === 'pending') && row.rebuildDesiredEdited === false)
             && hasApplied(edge));
+        if (!appliedIncoming.has(edge.to)) appliedIncoming.set(edge.to, []);
+        appliedIncoming.get(edge.to).push(from);
+        if (row.rebuildDesiredEdited === true && (settledStatus.has(row.status) || row.status === 'pending')) {
+            editedSources.add(from);
+            continue;
+        }
+        requireProof(settledStatus.has(row.status) && row.rebuildDesiredEdited === undefined
+            || (settledStatus.has(row.status) || row.status === 'pending') && row.rebuildDesiredEdited === false);
         // The physical receipt doesn't carry old priority or geo policy;
         // only settled policy fields may supplement it.
         baseline.push({ _id: edge.id, source: edge.from, target: edge.to,
@@ -173,6 +180,11 @@ async function relayRoutes({ relayIds, links, selected, nodes, readCards }) {
     const inventory = [...cards.values()];
     const before = compileRebuildGraph({ nodes: inventory, links: baseline });
     const after = compileRebuildGraph({ nodes: inventory, links: desired });
+    // A draft edit doesn't invalidate the physical receipt, but that receipt
+    // doesn't encode the old geo/priority. Don't infer the old path for any
+    // relay that could reach an edited row from its applied graph.
+    const uncertain = new Set();
+    for (const from of editedSources) for (const node of closure(from, appliedIncoming)) uncertain.add(node);
     // Match the stock order, including closed geo branches and priority ties.
     // Like the compiler's shadow test, use literal selector classes, not
     // speculative overlap inside Xray geodata and domain matching.
@@ -195,15 +207,19 @@ async function relayRoutes({ relayIds, links, selected, nodes, readCards }) {
     }
     const conditions = [[], ...Object.entries(selectors).flatMap(([key, set]) => [...set].map(value => [key, value]))];
     return new Map(relayIds.map(nodeId => {
-        let usesSelected = false, changed = false, hadExit = false, retainsExit = false;
+        const card = cards.get(nodeId);
+        if (uncertain.has(nodeId)) return [nodeId, { uncertain: true, card }];
+        let usesSelected = false, changed = false, hadExit = false, anyExit = false, allExit = true;
         for (const args of conditions) {
             const old = trace(before, nodeId, ...args), next = trace(after, nodeId, ...args);
             usesSelected ||= old.path.includes(selected.id);
             hadExit ||= old.exit;
-            retainsExit ||= next.exit;
+            anyExit ||= next.exit;
+            allExit &&= next.exit;
             changed ||= old.exit !== next.exit || old.path.length !== next.path.length || old.path.some((id, i) => id !== next.path[i]);
         }
-        return [nodeId, { usesSelected, changed: usesSelected && changed && (hadExit || retainsExit), retainsExit, card: cards.get(nodeId) }];
+        return [nodeId, { usesSelected, changed: usesSelected && changed && (hadExit || anyExit),
+            warning: allExit ? 'relay-exit-retained' : anyExit ? 'relay-exit-partial' : 'relay-exit-lost', card }];
     }));
 }
 
@@ -522,6 +538,7 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
                     const terminalRefs = new Set();
                     for (const relay of candidates) {
                         const route = routes.get(relay.owner);
+                        if (route?.uncertain && !selected.ends.has(relay.owner)) requireProof(!unsettled(relay) && !relay.operation);
                         if (selected.ends.has(relay.owner) || route?.usesSelected || usesGroupPath.has(relay.owner)) {
                             if (unsettled(relay)) add('relay-state', relay.state);
                             else if (relay.operation) terminalRefs.add(relay.operation);
@@ -539,7 +556,8 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
                     }
                     if (!blockers.size) for (const relay of routed) {
                         const route = routes.get(relay.owner);
-                        if (route.changed) warn(route.retainsExit ? 'relay-exit-retained' : 'relay-exit-lost', route.card);
+                        if (route.uncertain) warn('relay-exit-uncertain', route.card);
+                        else if (route.changed) warn(route.warning, route.card);
                     }
                 } catch (error) {
                     // An independent dependency already vetoes removal; do

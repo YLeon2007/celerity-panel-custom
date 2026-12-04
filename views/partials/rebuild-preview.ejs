@@ -47,7 +47,7 @@ if (locals.canRemoveUnreachable === true) {
     previewLabels.removeUnreachable.reasons = removal?.reasons;
     previewLabels.removeUnreachable.dependencyKinds = removal?.dependencyKinds;
     previewLabels.removeUnreachable.warnings = Object.fromEntries([
-        'relay-exit-retained', 'relay-exit-lost', 'relay-draft-unchanged',
+        'relay-exit-retained', 'relay-exit-lost', 'relay-exit-partial', 'relay-exit-uncertain', 'relay-draft-unchanged',
     ].map(kind => [kind, t('network.removeUnreachable.warnings.' + kind)]));
 }
 previewLabels.lang = typeof lang === 'string' ? lang : 'en';

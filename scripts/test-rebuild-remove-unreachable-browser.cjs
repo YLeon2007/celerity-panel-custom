@@ -296,6 +296,8 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             [false, 'ru', 'panel-only', 'relay-draft-unchanged', `L2TP-релей ${relayName}: применение этой связи не записано в панели. Удаление черновика не изменит настройки на узлах.`],
             [true, 'zh-CN', 'panel-only', 'relay-draft-unchanged', `L2TP 中继 ${relayName}：面板没有此链路的应用记录。删除草稿不会更改节点上的配置。`],
             [false, 'en', 'one-side', 'relay-exit-retained', `L2TP relay ${relayName}: after the configuration is applied, accounts will use the relay’s remaining route.`],
+            [true, 'en', 'one-side', 'relay-exit-partial', `L2TP relay ${relayName}: after the configuration is applied, accounts will reach only destinations with a remaining route. Other traffic will be blocked.`],
+            [false, 'zh-CN', 'one-side', 'relay-exit-uncertain', `L2TP 中继 ${relayName}：由于存在未应用的修改，无法确定账号能否继续访问互联网。请在应用配置前检查中继路由。`],
         ]) {
             await tcase.test(`L2TP warning ${kind} before ${mode} confirmation (${map ? 'map' : 'card'}, ${lang})`, async () => {
                 const warnings = [

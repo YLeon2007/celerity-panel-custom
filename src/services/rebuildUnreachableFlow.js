@@ -121,7 +121,7 @@ function dependenciesView(rows) {
     });
 }
 
-const WARNING_KINDS = new Set(['relay-exit-retained', 'relay-exit-lost', 'relay-draft-unchanged']);
+const WARNING_KINDS = new Set(['relay-exit-retained', 'relay-exit-lost', 'relay-exit-partial', 'relay-exit-uncertain', 'relay-draft-unchanged']);
 function warningsView(rows, nodeIds) {
     need(roster(rows, MAX_ROWS), dependenciesUnproved);
     const seen = new Set();
