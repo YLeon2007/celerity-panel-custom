@@ -77,6 +77,13 @@ function mongoFixture(t, classicNeighbor, topologyCut) {
         if (key === '$or') return value.some(part => match(row, part));
         if (key === '$nor') return !value.some(part => match(row, part));
         if (key === '$expr') {
+            // Raw deletion guards match stored values before projecting the _id.
+            if (equal(value, { $ne: ['$rebuildAppliedAccountMap', []] })) {
+                return !bsonEqual(row.rebuildAppliedAccountMap, []);
+            }
+            if (equal(value, { $not: [{ $in: [{ $type: '$rebuildExit' }, ['missing', 'null']] }] })) {
+                return Object.hasOwn(row, 'rebuildExit') && row.rebuildExit !== null;
+            }
             const [image, literal] = value.$eq;
             if (image === '$$ROOT') return bsonEqual(row, literal.$literal);
             // Recovery v2 excludes only the top-level advisory field.
