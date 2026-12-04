@@ -201,6 +201,13 @@ test('removing an applied default exit warns about partial loss when only the ge
     });
 });
 
+test('removing an applied default exit does not count the PPP-blocked private geo branch as internet egress', async () => {
+    const geo = { ...applied(row(ingress, relay, other)), geoRouting: { enabled: true, domains: [], geoip: ['private'] } };
+    assert.deepEqual(await assessment([applied(selected), geo]).scan.inspectLinkRemoval(scoped), {
+        dependencies: [], warnings: [warning('relay-exit-lost')],
+    });
+});
+
 test('an unapplied edit on a proven limb leaves a warning, not a veto for a steady relay or a false route promise', async () => {
     const edited = { ...applied(selected), status: 'pending', rebuildDesiredEdited: true };
     assert.deepEqual(await assessment([edited]).scan.inspectLinkRemoval(scoped), {

@@ -190,7 +190,11 @@ async function relayRoutes({ relayIds, links, selected, nodes, readCards }) {
     // speculative overlap inside Xray geodata and domain matching.
     const selectors = { domains: new Set(), geoip: new Set() };
     for (const edge of [...before.byLinkId.values(), ...after.byLinkId.values()]) for (const [key, set] of Object.entries(selectors)) {
-        for (const value of edge[key] ?? []) set.add(value);
+        for (const value of edge[key] ?? []) {
+            // protections() in l2tpFollowRelay blocks this exact class before
+            // the shared routing rules. It is not an internet exit for PPP.
+            if (key !== 'geoip' || value !== 'geoip:private') set.add(value);
+        }
     }
     requireProof(selectors.domains.size + selectors.geoip.size <= 2048);
     function trace(graph, nodeId, key, value) {
