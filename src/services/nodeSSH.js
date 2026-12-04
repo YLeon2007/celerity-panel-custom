@@ -145,8 +145,8 @@ class NodeSSH {
     }
 
     /** One pinned admission, including time spent in the direct-slot queue. */
-    async connectDirectOnce(timeout) {
-        return this.#connectDirectOnce(timeout, true);
+    async connectDirectOnce(timeout, allow) {
+        return this.#connectDirectOnce(timeout, true, allow);
     }
 
     // Ordinary MAIN Apply retains the same card-based authentication policy

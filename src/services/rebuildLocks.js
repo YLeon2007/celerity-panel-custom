@@ -94,6 +94,17 @@ function withNodes(ids, fn) {
 // Single active panel. No TTL index: only the owning invocation or an explicit
 // observed-token operator action can remove this singleton.
 const active=new Set(), releasingCutovers=new Set(), rowId='apply', staleMs=120000;
+// Bind internal observers to the existing writer generation; never acquire,
+// transfer or export its token for an observation.
+const applyWriter = new AsyncLocalStorage();
+function applyWriterVerifier(db) {
+    const owner = applyWriter.getStore();
+    if (!owner || !owner.sameDb(db)) throw error('REBUILD_LOCK_LOST');
+    return async () => {
+        if (applyWriter.getStore() !== owner) throw error('REBUILD_LOCK_LOST');
+        await owner.verify(lockRead);
+    };
+}
 function mongoStore(){return require('mongoose').connection.collection(lockName);}
 function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=MAIN_CUTOVER_JOURNAL_DIR}={}) {
     const sameDb = db => db?.collection(lockName) === store;
@@ -149,11 +160,16 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                 throw error('REBUILD_LOCK_LOST');
             } finally { checks--; }
         };
-        const verify=async()=>{
+        const verifyCurrent=async options=>{
             if(cutoverPhase)return verifyCutover();
-            if(!live || lost || !(await store.findOne({_id:rowId,token})) || !live || lost || cutoverPhase)
+            if(!live || lost)throw error('REBUILD_LOCK_LOST');
+            const current=await store.findOne({_id:rowId,token},options);
+            // Mongo scalar equality also matches array elements; the bounded
+            // observer must prove the exact original scalar generation.
+            if(!current || (options && (current._id!==rowId || current.token!==token)) || !live || lost || cutoverPhase)
                 throw error('REBUILD_LOCK_LOST');
         };
+        const verify=()=>verifyCurrent();
         const timer=setInterval(()=>{
             if (!heartbeat && !cutoverPhase) {
                 const nextBeat=beat();
@@ -274,7 +290,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         try {
             // A lifecycle with unconfirmed settlement must not delete its
             // exclusion record on unwind. The token is never transferred.
-            callbackResult=await fn(verify,retain);
+            callbackResult=await applyWriter.run({sameDb,verify:verifyCurrent},()=>fn(verify,retain));
             completed=true;
             return callbackResult;
         } finally {
@@ -449,4 +465,4 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
     return {run,runRestore,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed};
 }
 const assertAgentWriterAllowed = async nodeId => makeLocks().assertAgentWriterAllowed(nodeId);
-module.exports={withNode,withNodes,nodeLockVerifier,makeLocks,installOwner,cutoverOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent,REBUILD_LOCK_COLLECTION:lockName};
+module.exports={withNode,withNodes,nodeLockVerifier,applyWriterVerifier,makeLocks,installOwner,cutoverOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent,REBUILD_LOCK_COLLECTION:lockName};

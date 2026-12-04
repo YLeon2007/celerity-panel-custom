@@ -107,6 +107,78 @@ const missingInstanceAuthority = async (challenge, work) => {
 function newStore(authority = goodAuthority) {
     return new contract.TopologyExecutionBindingStore({ executionContext: PROD, withVerifiedAuthority: authority, ...models });
 }
+
+test('stock BRIDGE card and native preEnroll join the pinned Rebuild observer', async t => {
+    const env = { PANEL_DOMAIN: PROD.hostIdentity, ACME_EMAIL: 'fixture@panel.invalid',
+        ENCRYPTION_KEY: 'fixture-only-encryption-key-do-not-use', SESSION_SECRET: 'fixture-session' };
+    const previous = Object.keys(env).map(k => [k, process.env[k]]);
+    t.after(() => {
+        for (const [k, v] of previous) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+        }
+    });
+    Object.assign(process.env, env);
+    const { generateKeyPairSync } = require('node:crypto');
+    const { once } = require('node:events');
+    const { Server, utils } = require('ssh2');
+    const { observeVerifiedBridgeBinding } = require('../../../services/rebuildBridgeBinding');
+    const { makeLocks, withNodes } = require('../../../services/rebuildLocks');
+    const cryptoService = require('../../../services/cryptoService');
+    require('../../../services/sshPoolService').cleanupTimer.unref();
+
+    const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ format: 'pem', type: 'pkcs1' });
+    const identity = { machineId: IDENTITY.machineId,
+        sshHostKeySha256: createHash('sha256').update(utils.parseKey(key).getPublicSSH()).digest('hex') };
+    const commands = [], peers = new Set();
+    let connections = 0;
+    const ssh = new Server({ hostKeys: [key] }, client => {
+        connections++;
+        peers.add(client);
+        client.on('error', () => {});
+        client.once('close', () => peers.delete(client));
+        client.on('authentication', ctx => {
+            if (ctx.method === 'password' && ctx.username === 'fixture' && ctx.password === 'dummy-password') ctx.accept();
+            else ctx.reject(['password']);
+        });
+        client.on('ready', () => client.on('session', session => session().on('exec', (accept, reject, { command }) => {
+            commands.push(command);
+            if (command !== '/usr/bin/head -c 34 /etc/machine-id') return reject();
+            const channel = accept();
+            channel.exit(0);
+            channel.end(`${identity.machineId}\n`);
+        })));
+    });
+    ssh.listen(0, '127.0.0.1');
+    try {
+        await once(ssh, 'listening');
+        const endpoint = { ip: '127.0.0.1', port: ssh.address().port, username: 'fixture' };
+        const { enrollment } = await setup(goodAuthority, { endpoint });
+        await models.HyNode.updateOne({ _id: NODE }, { $set: { cascadeRole: 'bridge', 'ssh.password': cryptoService.encrypt('dummy-password') },
+            $unset: { 'ssh.privateKey': '' } });
+        await models.Owner.collection.updateOne({}, { $set: { profile: 'xray-bridge', nodeIdentity: identity } });
+        const producer = newStore((challenge, work) => {
+            const proof = evidence(challenge);
+            return work({ ...proof, physicalIdentity: identity,
+                connectionAttestation: { ...proof.connectionAttestation, endpoint, physicalIdentity: identity } });
+        });
+        await producer.preEnroll(freeze({ ...enrollment, targetProfile: 'xray-bridge', nodeIdentity: identity }));
+        // The observer reads only the durable physical alias; it does not
+        // borrow permission from the topology owner synthesized by setup().
+        await models.Owner.collection.deleteMany({});
+        const store = connection.collection('c3_rebuild_locks');
+        const generation = await makeLocks(store).run(() => withNodes([NODE], () =>
+            observeVerifiedBridgeBinding({ Node: models.HyNode, nodeId: NODE })));
+        assert.match(generation.generation, /^[a-f0-9]{64}$/);
+        assert.equal(connections, 1);
+        assert.deepEqual(commands, Array(2).fill('/usr/bin/head -c 34 /etc/machine-id'));
+        assert.equal(await store.countDocuments(), 0);
+    } finally {
+        for (const peer of peers) peer.end();
+        await new Promise(resolve => ssh.close(resolve));
+    }
+});
+
 async function assembled(store, { onResolved, onBootstrap, localRunner, onCommand, executionContext = PROD } = {}) {
     const { TopologyOperationExecutor } = require('../services/topologyOperationExecutor');
     const { TopologyNodeExecutionResolver } = require('../services/topologyNodeExecutionResolver');

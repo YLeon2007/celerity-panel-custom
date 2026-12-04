@@ -137,9 +137,20 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
             assert.equal(auth, 0);
             assert.equal(await links.countDocuments(), 1);
             assert.equal(await locks.countDocuments(), 0);
+            await nodes.updateOne({ _id: portal }, { $set: { ip: '192.0.2.1', cascadeRole: 'portal' }, $unset: { ssh: '' } });
+            await nodes.updateOne({ _id: bridge }, { $set: { ip: '127.0.0.1', ssh: { port: ssh.address().port } } });
+            const reachableBridge = await post(socket, 'preview', {});
+            assert.equal(reachableBridge.status, 409);
+            assert.equal(reachableBridge.body.error.code, 'REBUILD_UNREACHABLE_HOST_UNSUPPORTED');
+            assert.equal(reachableBridge.body.token, undefined);
+            assert.equal(connections, 2);
+            assert.equal(auth, 0);
+            assert.equal(await links.countDocuments(), 1);
+            assert.equal(await locks.countDocuments(), 0);
         } finally {
             await new Promise(resolve => ssh.close(resolve));
             await nodes.updateOne({ _id: portal }, { $set: { ip: '192.0.2.1', cascadeRole: 'portal' }, $unset: { ssh: '' } });
+            await nodes.updateOne({ _id: bridge }, { $set: { ip: '192.0.2.2' }, $unset: { ssh: '' } });
         }
 
         const preview = await post(socket, 'preview', {});

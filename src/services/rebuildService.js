@@ -842,33 +842,16 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             const {createUnreachableSnapshot}=require('./rebuildUnreachableSnapshot');
             const {probeUnreachableEndpoint}=require('./rebuildUnreachableProbe');
             const {createUnreachableDependencies}=require('./rebuildUnreachableDependencies');
-            const {createUnreachableHost}=require('./rebuildUnreachableHost');
             const {createUnreachableSettlement}=require('./rebuildUnreachableSettlement');
-            const host=createUnreachableHost({panelTls:panelTLS,async prepareLink(row){
-                const input={...row};delete input.rebuildDesiredEdited;
-                const [prepared]=await prepareLinks(Link,[input],{env,privateInventory:true});
-                return prepared;
-            }});
-            const requireReplicaPrimary=async()=>{
-                // The host cannot be cleaned first and then discover that
-                // panel-only/one-sided settlement is impossible on standalone.
-                let hello;
-                try{hello=await Link.db.getClient().db('admin').command({hello:1},
-                    {readPreference:'primary',timeoutMS:5000});}catch{/* Unconfirmed is not ready. */}
-                if(hello?.ok!==1||hello.isWritablePrimary!==true||typeof hello.setName!=='string'||!hello.setName||
-                    !Number.isInteger(hello.logicalSessionTimeoutMinutes)||hello.logicalSessionTimeoutMinutes<1||
-                    !Number.isInteger(hello.maxWireVersion)||hello.maxWireVersion<9)throw fail('REBUILD_UNREACHABLE_SETTLEMENT_UNAVAILABLE');
-            };
             unreachable=createUnreachableFlow({locks:guardedLocks,
                 gate:()=>{gate();if(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1')throw fail('REBUILD_UNREACHABLE_DISABLED');},
                 snapshot:createUnreachableSnapshot({Link,Node}),probe:probeUnreachableEndpoint,
                 getDependencies:createUnreachableDependencies({Link,Node,State,L2tpUser,env}),
-                async openHost(...args){
-                    await requireReplicaPrimary();
-                    const channel=await host.open(...args);
-                    return {plan:channel.plan,close:channel.close,async apply({beforeEffect,verify}){
-                        return channel.apply({verify,async beforeEffect(){await requireReplicaPrimary();await beforeEffect();}});
-                    }};
+                async openHost(node){
+                    // One reachable end must use ordinary Apply once qualified.
+                    // The isolated writer is not a fallback, even under opt-in.
+                    if((node.role??node.cascadeRole)==='relay')throw fail('REBUILD_UNREACHABLE_MAIN_HOST_AUTHORITY_UNPROVED');
+                    throw fail('REBUILD_UNREACHABLE_HOST_UNSUPPORTED');
                 },
                 settle:createUnreachableSettlement({Link}),
                 persistIntent:(record,{retain})=>persistUnreachableIntent(retain,record),

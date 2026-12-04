@@ -1115,4 +1115,6 @@ class TopologyExecutionBindingStore {
         return this.#binding('terminal', expected, work);
     }
 }
-module.exports = { TopologyExecutionBindingStore, enrollmentRuntimeBootId: liveBoot, acceptedExecutionEnrollment, handbackReentryEvidence, partialReservationMember };
+// Validation of the permanent physical alias alone, not of the current config
+// owner. Callers needing execution authority must use the held store scopes.
+module.exports = { TopologyExecutionBindingStore, checkedEnrollment, enrollmentRuntimeBootId: liveBoot, acceptedExecutionEnrollment, handbackReentryEvidence, partialReservationMember };
