@@ -15,6 +15,25 @@ const cardProjection = Object.fromEntries([
     'machineId', 'sshHostKeySha256', 'xray.apiPort', 'xray.inboundTag', 'xray.extraInbounds.inboundTag', 'xray.extraInbounds.port',
 ].map(field => [field, 1]));
 
+function consentLink(raw, row) {
+    // Exact raw authority is kept separately. Across operator think time,
+    // only the documented health publications may change without re-consent.
+    // Never equate pending/error/retiring with the applied display statuses.
+    if (row.active !== true || row.rebuildDelete === true || row.lifecycle != null ||
+        row.tunnelTransport === 'kcp' || Object.hasOwn(row, 'rebuildKcpApplied') ||
+        !['deployed', 'online', 'offline'].includes(row.status) ||
+        !(row.mode == null || row.mode === 'reverse' || row.mode === 'forward')) return raw;
+    const link = BSON.deserialize(raw, { promoteValues: false, bsonRegExp: true });
+    // Canonicalize only health-owned top-level fields. Keep dates used by
+    // business writers (including updatedAt), key order, BSON types and unknown fields.
+    link.status = 'deployed';
+    delete link.lastHealthCheck;
+    delete link.latencyMs;
+    delete link.lastError;
+    if (row.mode === 'reverse') delete link.rebuildReverseObservation;
+    return BSON.serialize(link);
+}
+
 function adjacency(row) {
     const pair = [id(row.portalNode), id(row.bridgeNode)];
     need(pair.every(validId) && pair[0] !== pair[1]);
@@ -89,11 +108,18 @@ function createUnreachableSnapshot({ Link, Node }) {
             // The digest is bound to private BSON bytes, via a process-local
             // key, so a ticket/intent never stores any credentials or profiles.
             const pin = createHmac('sha256', pinKey).update('unreachable-snapshot-v1\0');
+            const consent = createHmac('sha256', pinKey).update('unreachable-consent-v1\0');
             for (const rows of [inventory, rawLinks, rawNodes]) {
                 pin.update(`${rows.length}:`);
-                for (const { raw } of rows) pin.update(`${raw.length}:`).update(raw);
+                consent.update(`${rows.length}:`);
+                for (const { raw, row } of rows) {
+                    pin.update(`${raw.length}:`).update(raw);
+                    const bytes = rows === rawLinks ? consentLink(raw, row) : raw;
+                    consent.update(`${bytes.length}:`).update(bytes);
+                }
             }
             return { linkId, before, nodeIds: [...scope].sort(), inputDigest: pin.digest('hex'),
+                consentDigest: consent.digest('hex'),
                 graph: { links: inventory.map(({ row }) => current.get(id(row._id))?.row ?? row), nodes: [...cards.values()] },
                 ends: pair.map((nodeId, index) => ({ nodeId, name: cards.get(nodeId).name, side: index === 0 ? 'source' : 'target', node: cards.get(nodeId) })) };
         } catch (error) {

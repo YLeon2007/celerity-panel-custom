@@ -1,0 +1,231 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createHash, randomUUID } = require('node:crypto');
+const { readlinkSync } = require('node:fs');
+const { networkInterfaces } = require('node:os');
+const { mongo: { BSON, ObjectId } } = require('mongoose');
+const { fixture } = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture');
+const { makeLocks, persistUnreachableIntent } = require('../rebuildLocks');
+const { createUnreachableFlow } = require('../rebuildUnreachableFlow');
+const { createUnreachableSnapshot } = require('../rebuildUnreachableSnapshot');
+const { createUnreachableSettlement } = require('../rebuildUnreachableSettlement');
+
+const auth = { actor: 'fixture.admin' };
+const image = bytes => ({ bytes, sha256: createHash('sha256').update(bytes).digest('hex') });
+const run = (name, fn) => test(name, {
+    timeout: 25_000, skip: !process.env.C3_MONGOD && 'requires an owned mongod in a private loopback namespace',
+}, async t => {
+    assert.match(process.env.C3_UNREACHABLE_PARENT_NETNS ?? '', /^net:\[\d+\]$/);
+    assert.notEqual(readlinkSync('/proc/self/ns/net'), process.env.C3_UNREACHABLE_PARENT_NETNS);
+    assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
+    const old = [process.env.C3_REBUILD_ENABLED, process.env.C3_REBUILD_REMOVE_UNREACHABLE];
+    process.env.C3_REBUILD_ENABLED = 'true';
+    process.env.C3_REBUILD_REMOVE_UNREACHABLE = '1';
+    t.after(() => ['C3_REBUILD_ENABLED', 'C3_REBUILD_REMOVE_UNREACHABLE'].forEach((key, i) => {
+        if (old[i] === undefined) delete process.env[key];
+        else process.env[key] = old[i];
+    }));
+    const db = fixture();
+    t.after(() => db.stop());
+    await db.start();
+    const { CascadeLink: Link, HyNode: Node } = db.models;
+    const cascade = require('../cascadeService');
+    t.mock.method(require('../webhookService'), 'emit', () => {});
+    const [portalNode, bridgeNode, otherNode, _id, reverseId] = Array.from({ length: 5 }, () => new ObjectId());
+    await Node.collection.insertMany([portalNode, bridgeNode, otherNode].map((_id, i) => ({
+        _id, ip: `127.0.0.${i + 1}`, name: `fixture-${i}`, active: true, type: 'xray', cascadeRole: i === 0 ? 'relay' : 'bridge',
+        xray: { agentToken: 'fixture-token' },
+    })));
+    const raw = { _id, portalNode, bridgeNode, name: 'forward', mode: 'forward', active: true, status: 'deployed',
+        tunnelPort: 13001, tunnelTransport: 'tcp', tunnelUuid: randomUUID(), updatedAt: new Date(1) };
+    const reverse = { ...raw, _id: reverseId, name: 'reverse', bridgeNode: otherNode, mode: 'reverse', status: 'online',
+        tunnelPort: 13002, tunnelUuid: randomUUID(), tunnelSecurity: 'reality', tunnelProtocol: 'vless', latencyMs: 5 };
+    reverse.rebuildApplied = { listener: portalNode, mode: 'reverse', protocol: 'vless', port: reverse.tunnelPort, uuid: reverse.tunnelUuid };
+    await Link.collection.insertMany([raw, reverse]);
+    const linkId = String(_id);
+    const locks = makeLocks();
+    const lockStore = db.connection.collection('c3_rebuild_locks');
+    const owner = () => lockStore.findOne({ _id: 'apply' });
+    const read = (_id = raw._id) => Link.collection.findOne({ _id }, { raw: true });
+    const readFields = async _id => BSON.deserialize(await read(_id));
+    const check = async (_id = raw._id) => cascade.healthCheckLink(await Link.findById(_id));
+    const edit = fields => Link.collection.updateOne({ _id }, fields);
+    const audit = db.connection.db.collection('c3_rebuild_unreachable_removal_audit');
+    await audit.createIndex({ linkId: 1 });
+    await fn({ db, Link, Node, cascade, linkId, raw, reverseId, locks, lockStore, owner, read, readFields, check, edit, audit,
+        build(overrides = {}) {
+            return createUnreachableFlow({
+                locks, gate() {}, snapshot: createUnreachableSnapshot({ Link, Node }),
+                probe: async node => node._id.equals(portalNode) ? 'reachable' : 'unreachable',
+                getDependencies: async () => [],
+                settle: createUnreachableSettlement({ Link }),
+                persistIntent: (record, { retain }) => persistUnreachableIntent(retain, record),
+                invalidate() {},
+                async openHost(node) {
+                    return { plan: { nodeId: String(node._id), changes: [{ role: 'relay', profile: 'main', type: 'outbound' }],
+                        baseline: { main: image('before'), bridge: image('same') },
+                        candidate: { main: image('after'), bridge: image('same') } },
+                    async apply({ beforeEffect }) { await beforeEffect(); return true; }, async close() {} };
+                },
+                ...overrides,
+            });
+        },
+    }, t);
+});
+
+run('ordinary telemetry across Preview, Confirm host work and settlement preserves the exact raw CAS', async (f, t) => {
+    const { cascade, linkId, read, readFields, check, owner, reverseId } = f;
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    let blockTcp = true;
+    t.mock.method(cascade, '_measureTcpLatency', async () => {
+        if (blockTcp) { entered.resolve(); await release.promise; }
+        return 12;
+    });
+    const agent = t.mock.method(require('../syncService'), 'readRebuildReverseObservation', async (_node, path) => {
+        const url = new URL(path, 'http://127.0.0.1');
+        return { status: 200, headers: { 'content-type': 'application/json' }, data: JSON.stringify({
+            version: 1, linkId: String(reverseId), port: 13002, challenge: url.searchParams.get('challenge'), established: true,
+        }) };
+    });
+    let settlementBefore, confirmBytes, confirmReverse, hostChecks = 0;
+    const settle = createUnreachableSettlement({ Link: f.Link });
+    const flow = f.build({
+        async openHost(node) {
+            return { plan: { nodeId: String(node._id), changes: [{ role: 'relay', profile: 'main', type: 'outbound' }],
+                baseline: { main: image('before'), bridge: image('same') },
+                candidate: { main: image('after'), bridge: image('same') } },
+            async apply({ beforeEffect, verify }) {
+                await beforeEffect();
+                await cascade.healthCheckRebuildReverse();
+                assert.equal(agent.mock.callCount(), 2, 'reverse probe runs, but only final publication contends');
+                await cascade.healthCheckAll(); // Forward cron and bulk clearOldReverseHealth.
+                assert.equal(await check(reverseId), false); // Manual clear + reverse observation.
+                assert.equal(await check(), false);
+                assert.deepEqual(await read(), confirmBytes);
+                assert.deepEqual(await read(reverseId), confirmReverse);
+                assert.equal(await verify(), true);
+                hostChecks++;
+                return true;
+            }, async close() {} };
+        },
+        async settle(input) {
+            settlementBefore = input.before;
+            return settle({ ...input, assertUnused: async session => {
+                assert.equal(await input.assertUnused(session), true); // Pins real transaction snapshot.
+                assert.equal(await check(), false);
+                assert.deepEqual(await read(), confirmBytes);
+                return true;
+            } });
+        },
+    });
+    const inflight = check();
+    await entered.promise;
+    const before = await read();
+    try {
+        assert.equal(await owner(), null, 'TCP I/O has no Rebuild lock');
+        const preview = await flow.preview(linkId, auth);
+        blockTcp = false;
+        release.resolve();
+        assert.equal(await inflight, true);
+        assert.equal((await readFields()).status, 'online');
+        await cascade.healthCheckAll();
+        assert.equal((await readFields(reverseId)).status, 'deployed', 'legacy cleanup actually published');
+        await cascade.healthCheckRebuildReverse();
+        assert.equal((await readFields(reverseId)).rebuildReverseObservation.established, true);
+        // Ensure the cleanup's in-Confirm path has an actual row to change.
+        await f.Link.collection.updateOne({ _id: reverseId }, { $set: { latencyMs: 8 } });
+        confirmBytes = await read();
+        confirmReverse = await read(reverseId);
+        assert.notDeepEqual(confirmBytes, before);
+        assert.deepEqual(await flow.confirm(linkId, { ...auth, token: preview.token }), { outcome: 'deleted', deleted: linkId });
+        assert.equal(hostChecks, 1);
+        assert.deepEqual(settlementBefore, confirmBytes, 'native delete used full fresh raw bytes, including telemetry');
+        assert.equal(BSON.deserialize(settlementBefore).updatedAt.getTime(), f.raw.updatedAt.getTime(), 'telemetry never rewrites revision');
+        assert.equal(await read(), null);
+        assert.equal(await f.audit.countDocuments({ linkId }), 1);
+        assert.equal(await owner(), null);
+    } finally { release.resolve(); await inflight; }
+});
+
+run('business, typed BSON and non-applied status drift still invalidate consent', async f => {
+    const flow = f.build();
+    const before = await f.read();
+    for (const [key, value] of [
+        ['status', 'pending'], ['status', 'error'], ['updatedAt', new Date(2)], ['tunnelPort', new BSON.Double(f.raw.tunnelPort)],
+        ['createdAt', new Date(3)], ['rebuildApplied', null], ['rebuildDesiredEdited', true],
+    ]) {
+        const p = await flow.preview(f.linkId, auth);
+        await f.edit({ $set: { [key]: value } });
+        assert.notDeepEqual(await f.read(), before, key);
+        await assert.rejects(flow.confirm(f.linkId, { ...auth, token: p.token }), { code: 'REBUILD_PREVIEW_CHANGED' }, key);
+        await f.Link.collection.replaceOne({ _id: f.raw._id }, BSON.deserialize(before, { promoteValues: false }));
+    }
+    assert.equal(await f.audit.countDocuments(), 0);
+    assert.equal(await f.owner(), null);
+});
+
+run('a writer bypassing exclusion after Confirm capture cannot refresh the raw CAS', async f => {
+    let writes = 0;
+    const flow = f.build({
+        async settle(input) {
+            // Change only advisory data after acknowledged host Apply and
+            // settlement intent, before the transaction pins its snapshot.
+            const ack = await f.edit({ $set: { lastHealthCheck: new Date(5) } });
+            writes += ack.modifiedCount;
+            return createUnreachableSettlement({ Link: f.Link })(input);
+        },
+    });
+    const preview = await flow.preview(f.linkId, auth);
+    await assert.rejects(flow.confirm(f.linkId, { ...auth, token: preview.token }), { code: 'REBUILD_UNREACHABLE_SETTLEMENT_UNKNOWN' });
+    assert.equal(writes, 1);
+    assert.equal((await f.readFields()).lastHealthCheck.getTime(), 5);
+    assert.equal(await f.audit.countDocuments(), 0);
+    assert.equal((await f.owner()).removeUnreachable.phase, 'settlement-intent');
+});
+
+run('publication loss is not a probe failure or a clean busy skip; feature-off keeps the legacy path', async (f, t) => {
+    const { cascade, Link, lockStore, owner, check, readFields, edit } = f;
+    t.mock.method(cascade, '_measureTcpLatency', async () => 12);
+    // Both samples read the same already-online row; only the first may
+    // publish even though status and business revision stay identical.
+    await edit({ $set: { status: 'online', lastHealthCheck: new Date(4) } });
+    const stale = await Link.findById(f.raw._id);
+    assert.equal(await check(), true);
+    assert.equal(await cascade.healthCheckLink(stale), false);
+    const beforeStatusChange = await Link.findById(f.raw._id);
+    await edit({ $set: { status: 'pending' } });
+    assert.equal(await cascade.healthCheckLink(beforeStatusChange), false);
+    assert.equal((await readFields()).status, 'pending');
+    await edit({ $set: { status: 'deployed' } });
+    const original = Link.updateOne;
+    const update = t.mock.method(Link, 'updateOne', async (...args) => {
+        const result = await original.apply(Link, args);
+        assert.equal(result.matchedCount, 1);
+        throw new Error('synthetic lost publication ACK');
+    });
+    await assert.rejects(check(), { code: 'REBUILD_HEALTH_PUBLICATION_UNCONFIRMED' });
+    assert.equal(update.mock.callCount(), 1, 'no fallback status:error write');
+    assert.ok(await owner(), 'original exclusion remains after an ambiguous write');
+    assert.equal((await readFields()).status, 'online');
+    update.mock.restore();
+    await lockStore.deleteMany({ _id: 'apply' }); // Owned fixture disposal only.
+
+    const deleteMany = lockStore.deleteMany;
+    const dropAck = t.mock.method(lockStore, 'deleteMany', async (...args) => {
+        await deleteMany.apply(lockStore, args);
+        throw new Error('synthetic lost release ACK');
+    });
+    await assert.rejects(check(), { code: 'REBUILD_LOCK_RELEASE_UNCONFIRMED' });
+    assert.equal(dropAck.mock.callCount(), 1);
+    assert.equal(await owner(), null, 'readback absence does not upgrade lost release ACK');
+    dropAck.mock.restore();
+
+    await edit({ $set: { status: 'deployed', updatedAt: new Date(1) } });
+    process.env.C3_REBUILD_REMOVE_UNREACHABLE = 'true'; // Not the strict opt-in.
+    await f.locks.run(async () => {
+        assert.equal(await check(), true, 'legacy health does not contend on Rebuild lock');
+        assert.ok((await readFields()).updatedAt.getTime() > 1, 'legacy timestamps are unchanged');
+    });
+});

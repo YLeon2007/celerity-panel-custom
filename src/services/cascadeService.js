@@ -24,6 +24,7 @@ const webhook = require('./webhookService');
 const { isRebuildEnabled } = require('./rebuildMode');
 const { CLASSIC_KCP_REBUILD_ONLY, CLASSIC_KCP_MESSAGE, assertClassicTunnelTransport } = require('../utils/cascadeTransport');
 const { clearOldReverseHealth, hasKcpStatus, projectLinkHealth, createReverseObserver } = require('./rebuildReverseLinkHealth');
+const { serializeLinkHealth, publishLinkHealth, publicationFailed, checkedHealthWrite } = require('./rebuildLinkHealthPublication');
 const { trackLegacyCascadeUndeploy } = require('../modules/relay-l2tp/services/legacyCascadeUndeploy');
 
 // Only reuse Classic entries produced by this version's public projection.
@@ -1372,32 +1373,52 @@ class CascadeService {
 
         const tunnelPort = link.tunnelPort || 10086;
 
-        try {
-            const [healthy, latencyMs] = await Promise.all([
-                isForward
-                    ? this._measureTcpLatency(checkNode.ip, tunnelPort).then(ms => ms !== null)
-                    : this._checkTunnel(checkNode, tunnelPort),
-                this._measureTcpLatency(checkNode.ip, tunnelPort),
-            ]);
-
+        const sample = () => Promise.all([
+            isForward
+                ? this._measureTcpLatency(checkNode.ip, tunnelPort).then(ms => ms !== null)
+                : this._checkTunnel(checkNode, tunnelPort),
+            this._measureTcpLatency(checkNode.ip, tunnelPort),
+        ]);
+        const fields = (healthy, latencyMs, at) => ({
+            status: healthy ? 'online' : 'offline', lastHealthCheck: at,
+            lastError: healthy ? '' : (isForward ? 'Bridge unreachable on tunnel port' : 'No ESTABLISHED tunnel connections'),
+            latencyMs,
+        });
+        const notify = (healthy, latencyMs, newStatus) => {
             const prevStatus = link.status;
-            const newStatus  = healthy ? 'online' : 'offline';
-
-            const result = await CascadeLink.updateOne(filter, {
-                $set: {
-                    status:          newStatus,
-                    lastHealthCheck: new Date(),
-                    lastError:       healthy ? '' : (isForward ? 'Bridge unreachable on tunnel port' : 'No ESTABLISHED tunnel connections'),
-                    latencyMs:       latencyMs,
-                },
-            });
-
-            if (result.matchedCount !== 1) return false;
             if (prevStatus !== newStatus) {
                 const event = healthy ? 'cascade.online' : 'cascade.offline';
                 webhook.emit(event, { linkId: link._id, name: link.name });
                 logger.info(`[Cascade] Link ${link.name}: ${prevStatus} -> ${newStatus}, latency=${latencyMs}ms`);
             }
+        };
+        if (rebuild && serializeLinkHealth()) {
+            // Keep updatedAt as a desired-write fence. lastHealthCheck now
+            // provides the independent ordering fence between TCP samples.
+            const previous = link.lastHealthCheck ?? null;
+            filter.lastHealthCheck = previous;
+            let update, healthy, latencyMs;
+            const timestamp = () => new Date(Math.max(Date.now(), previous ? +previous + 1 : 0));
+            try {
+                [healthy, latencyMs] = await sample();
+                update = fields(healthy, latencyMs, timestamp());
+            } catch (error) {
+                update = { status: 'error', lastError: error.message, lastHealthCheck: timestamp() };
+            }
+            // Never turn a publication/lock failure into a second health write.
+            const result = await publishLinkHealth(async () => checkedHealthWrite(await CascadeLink.updateOne(filter,
+                { $set: update }, { timestamps: false, maxTimeMS: 2000 })));
+            if (result?.matchedCount !== 1 || update.status === 'error') return false;
+            notify(healthy, latencyMs, update.status);
+            return healthy;
+        }
+        try {
+            const [healthy, latencyMs] = await sample();
+
+            const update = fields(healthy, latencyMs, new Date());
+            const result = await CascadeLink.updateOne(filter, { $set: update });
+            if (result.matchedCount !== 1) return false;
+            notify(healthy, latencyMs, update.status);
 
             return healthy;
         } catch (error) {
@@ -1427,7 +1448,9 @@ class CascadeService {
         const CONCURRENCY = 5;
         for (let i = 0; i < links.length; i += CONCURRENCY) {
             const batch = links.slice(i, i + CONCURRENCY);
-            await Promise.allSettled(batch.map(l => this.healthCheckLink(l)));
+            const results = await Promise.allSettled(batch.map(l => this.healthCheckLink(l)));
+            const failed = serializeLinkHealth() && results.find(result => result.status === 'rejected' && publicationFailed(result.reason));
+            if (failed) throw failed.reason;
         }
 
         await this._invalidateTopologyCache();

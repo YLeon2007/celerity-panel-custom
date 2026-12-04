@@ -2,6 +2,7 @@
 
 const { createHash, randomBytes } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
+const { serializeLinkHealth, publishLinkHealth, publicationFailed, checkedHealthWrite } = require('./rebuildLinkHealthPublication');
 
 const appliedStatuses = ['deployed', 'online', 'offline'];
 const isReverse = link => (link.mode ?? 'reverse') === 'reverse';
@@ -144,14 +145,15 @@ function createReverseObserver({ Link, Node, request }) {
         const now = Date.now();
         established = established && now >= +observedAt && now < +observedAt + maxAgeMs;
         const exact = key => Object.hasOwn(row, key) ? row[key] : { $exists: false };
-        const result = await Link.updateOne({ ...tupleFilter,
+        const write = () => Link.updateOne({ ...tupleFilter,
             _id: row._id, portalNode: row.portalNode, bridgeNode: row.bridgeNode,
             updatedAt: row.updatedAt, rebuildApplyEpoch: exact('rebuildApplyEpoch'),
             tunnelPort: row.tunnelPort, tunnelUuid: row.tunnelUuid, tunnelEncryption: exact('tunnelEncryption'),
             rebuildApplied: row.rebuildApplied, rebuildReverseObservation: exact('rebuildReverseObservation'),
         }, { $set: { rebuildReverseObservation: { version: 1, generation: target.generation, observedAt, established } } },
         { timestamps: false, runValidators: true, maxTimeMS: timeoutMs });
-        return result.matchedCount === 1 && established;
+        const result = serializeLinkHealth() ? await publishLinkHealth(async () => checkedHealthWrite(await write())) : await write();
+        return result?.matchedCount === 1 && established;
     }
 
     function sample(row) {
@@ -185,7 +187,9 @@ function createReverseObserver({ Link, Node, request }) {
                 if (!rows.length && cursor) rows = await page({});
                 cursor = rows.at(-1)?._id;
                 for (let i = 0; i < rows.length; i += concurrency) {
-                    await Promise.allSettled(rows.slice(i, i + concurrency).map(sample));
+                    const results = await Promise.allSettled(rows.slice(i, i + concurrency).map(sample));
+                    const failed = serializeLinkHealth() && results.find(result => result.status === 'rejected' && publicationFailed(result.reason));
+                    if (failed) throw failed.reason;
                 }
             } finally { sweeping = false; }
         },
@@ -204,15 +208,21 @@ async function clearOldReverseHealth(Link, id) {
         lifecycle: null,
         status: { $in: appliedStatuses },
     };
-    const options = { timestamps: false };
+    const serialized = serializeLinkHealth();
+    const options = { timestamps: false, ...(serialized && { maxTimeMS: timeoutMs }) };
     const update = id === undefined ? Link.updateMany.bind(Link) : Link.updateOne.bind(Link);
-    const oldDraft = await update({ ...filter, rebuildApplied: { $type: 'null' } },
-        { $set: { ...unverified, status: 'pending' } }, options);
-    const other = await update({ ...filter, rebuildApplied: { $not: { $type: 'null' } },
-        $or: [{ status: { $ne: 'deployed' } }, { lastHealthCheck: { $ne: null } },
-            { latencyMs: { $ne: null } }, { lastError: { $nin: ['', null] } }],
-    }, { $set: unverified }, options);
-    return oldDraft.modifiedCount + other.modifiedCount;
+    const write = async () => {
+        const oldDraft = await update({ ...filter, rebuildApplied: { $type: 'null' } },
+            { $set: { ...unverified, status: 'pending' } }, options);
+        if (serialized) checkedHealthWrite(oldDraft);
+        const other = await update({ ...filter, rebuildApplied: { $not: { $type: 'null' } },
+            $or: [{ status: { $ne: 'deployed' } }, { lastHealthCheck: { $ne: null } },
+                { latencyMs: { $ne: null } }, { lastError: { $nin: ['', null] } }],
+        }, { $set: unverified }, options);
+        if (serialized) checkedHealthWrite(other);
+        return oldDraft.modifiedCount + other.modifiedCount;
+    };
+    return serialized ? (await publishLinkHealth(write)) ?? 0 : write();
 }
 
 module.exports = { isReverse, isKcp, hasKcpStatus, kcpApplyFingerprint, projectLinkHealth, clearOldReverseHealth,

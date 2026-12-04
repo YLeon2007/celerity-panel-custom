@@ -68,13 +68,14 @@ function request(linkId, options, confirming) {
 }
 
 function scopedSnapshot(value, linkId) {
-    const { before, nodeIds, ends, graph, revision, inputDigest } = value ?? {};
+    const { before, nodeIds, ends, graph, revision, inputDigest, consentDigest } = value ?? {};
     need(value?.linkId === linkId && Buffer.isBuffer(before) && before.length >= 5 && before.length <= 1024 * 1024 &&
         roster(ends, 2) && ends.length === 2 && roster(nodeIds, MAX_SCOPE) && nodeIds.length >= 2 &&
         roster(graph?.nodes, MAX_INVENTORY) && roster(graph?.links, MAX_INVENTORY) &&
         (revision !== undefined || inputDigest !== undefined) &&
         (revision === undefined || text(revision, 256) || Number.isSafeInteger(revision) && revision >= 0) &&
-        (inputDigest === undefined || match(SHA, inputDigest)), scopeUnproved);
+        (inputDigest === undefined || match(SHA, inputDigest)) &&
+        (consentDigest === undefined || match(SHA, inputDigest) && match(SHA, consentDigest)), scopeUnproved);
     const ids = [...nodeIds].sort();
     need(ids.every(id => match(ID, id)) && new Set(ids).size === ids.length, scopeUnproved);
     const sortedEnds = ['source', 'target'].map(side => {
@@ -95,9 +96,12 @@ function scopedSnapshot(value, linkId) {
     // `revision`/`inputDigest` pins the complete private inputs, not just the
     // anchor's display revision. Independently bind the exact raw CAS operand.
     const beforeSha256 = sha(bytes);
-    const scopeSha256 = pin([linkId, ids, sortedEnds.map(({ nodeId, side, name }) => [nodeId, side, name]),
-        revision ?? null, inputDigest ?? null, beforeSha256]);
-    return { before: bytes, beforeSha256, scopeSha256, nodeIds: Object.freeze(ids), ends: sortedEnds, graph };
+    const identity = [linkId, ids, sortedEnds.map(({ nodeId, side, name }) => [nodeId, side, name]), revision ?? null];
+    const scopeSha256 = pin([...identity, inputDigest ?? null, beforeSha256]);
+    // The stock consent digest already includes the selected link. This pin
+    // is used only before the first locked capture, never as a CAS operand.
+    const consentSha256 = consentDigest === undefined ? scopeSha256 : pin([...identity, consentDigest]);
+    return { before: bytes, beforeSha256, scopeSha256, consentSha256, nodeIds: Object.freeze(ids), ends: sortedEnds, graph };
 }
 
 function dependenciesView(rows) {
@@ -152,8 +156,10 @@ function inspectPlan(plan, nodeId) {
  * and optional session ID are server-supplied; route validates the raw body.
  * snapshot must provide complete, bounded and read-only admission inputs, and
  * a pinned revision/inputDigest covering the inventory, endpoint identities,
- * probe inputs and planner inputs, including for panel-only. If any of these
- * cannot be proved, it throws. All dependency writers must honor the exclusion.
+ * probe inputs and planner inputs, including for panel-only. An optional
+ * consentDigest covers the same inputs except allowlisted health observations;
+ * after locked capture only exact inputs are accepted. If any of these cannot
+ * be proved, snapshot throws. All dependency writers must honor the exclusion.
  * probe returns exactly 'reachable' or 'unreachable' after disposing its own
  * observer. openHost is read-only until apply; it owns cleanup if open fails
  * (report HOST_CLOSE_UNCONFIRMED if that cleanup is not acknowledged).
@@ -236,7 +242,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
             report.dependencies = await blockers(linkId, scope);
             if (report.dependencies.length) return report;
             const verify = async () => {
-                need((await capture(linkId)).scopeSha256 === scope.scopeSha256, changed);
+                need((await capture(linkId)).consentSha256 === scope.consentSha256, changed);
                 await enabled();
                 return true;
             };
@@ -249,7 +255,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
             // Never store a host/channel, profile, inventory card, or BSON in a ticket.
             const token = randomBytes(32).toString('hex');
             tickets.set(token, { principal, expires: now + TTL_MS, linkId, mode, nodeIds: scope.nodeIds,
-                scopeSha256: scope.scopeSha256, skipped: skipped.map(end => end.nodeId), planSha256: plan?.planSha256 });
+                consentSha256: scope.consentSha256, skipped: skipped.map(end => end.nodeId), planSha256: plan?.planSha256 });
             return { ...report, token };
         } finally { previews--; }
     }
@@ -275,17 +281,20 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                     fail(lost);
                 };
                 const freshTicket = () => need(clock() < ticket.expires, invalidToken);
-                const current = async session => {
+                const checkedCapture = async (session, compare) => {
                     await verify();
                     const scope = await capture(linkId, session);
-                    need(scope.scopeSha256 === ticket.scopeSha256, changed);
+                    need(compare(scope), changed);
                     await verify();
                     return scope;
                 };
                 const unused = async (scope, session) => (await blockers(linkId, scope, session)).length === 0;
                 try {
                     freshTicket();
-                    const scope = await current();
+                    const scope = await checkedCapture(undefined, scope => scope.consentSha256 === ticket.consentSha256);
+                    // Once locked, demand the full confirmed BSON image at
+                    // every host/transaction checkpoint, even for telemetry.
+                    const current = session => checkedCapture(session, value => value.scopeSha256 === scope.scopeSha256);
                     const { mode, skipped, reachable } = await classify(scope);
                     const skippedIds = skipped.map(end => end.nodeId);
                     need(mode === ticket.mode && skippedIds.every((id, i) => id === ticket.skipped[i]), changed);
