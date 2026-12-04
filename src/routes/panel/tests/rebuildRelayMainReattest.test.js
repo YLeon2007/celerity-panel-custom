@@ -8,6 +8,7 @@ const { EventEmitter } = require('node:events');
 const { Duplex } = require('node:stream');
 const { IncomingMessage, ServerResponse } = require('node:http');
 const express = require('express');
+const { Types: { ObjectId } } = require('mongoose');
 const { Client } = require('ssh2');
 test.after(() => require('../../../services/sshPoolService').closeAll());
 const { issuePanelCsrfToken } = require('../csrf');
@@ -107,6 +108,26 @@ function fixture(t) {
             },
         };
     };
+    const L2tpUser = {
+        collection: { name: 'l2tpusers' },
+        db: { collection(name) {
+            assert.equal(name, 'l2tpusers');
+            return { async findOne(filter, options) {
+                assert.ok(f.lock && !f.lock.allowStaleUnlock);
+                const relays = f.peerState ? [nodeId, bridgeId] : [nodeId];
+                assert.deepEqual(filter, {
+                    relayNode: { $in: relays.flatMap(id => [new ObjectId(id), id]) },
+                    $expr: { $not: [{ $in: [{ $type: '$rebuildExit' }, ['missing', 'null']] }] },
+                });
+                assert.deepEqual(options, {
+                    collation: { locale: 'simple' }, readPreference: 'primary', readConcern: { level: 'majority' },
+                    maxTimeMS: 5000, timeoutMS: 5000, projection: { _id: 1 },
+                });
+                // These scenarios have no stored per-account exit override.
+                return null;
+            } };
+        } },
+    };
     const service = serviceModule.createRebuildService;
     t.mock.method(serviceModule, 'createRebuildService', () => {
         f.constructs++;
@@ -118,7 +139,7 @@ function fixture(t) {
                 find: ({ _id }) => query(f.nodes.filter(n => _id.$in.includes(n._id))) },
             State: { findOne: ({ node }) => query(f.state?.node === node ? [f.state] : [], true),
                 find: ({ node }) => query([f.state, f.peerState].filter(s => s && node.$in.includes(s.node))) },
-            L2tpUser: {}, cache: {}, sync: { _getUsersForNode: async () => [] }, locks: makeLocks(store), relayGrantStore: snapshots,
+            L2tpUser, cache: {}, sync: { _getUsersForNode: async () => [] }, locks: makeLocks(store), relayGrantStore: snapshots,
             assertNoRelayAccountIntent: async () => { if (f.accountPending) throw Object.assign(Error('private'), { code: 'REBUILD_L2TP_ACCOUNTS_BLOCKED' }); },
             compose: input => {
                 assert.ok(f.previewProfiles && f.lock);
