@@ -63,7 +63,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         attestationStarted=true;
         await authority.verify();
         if(closed)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
-        try{execPinned=await (authority.mainApply&&!authority.relay?ssh.connectApplyOnce(CONNECT_TIMEOUT_MS):ssh.connectDirectOnce(CONNECT_TIMEOUT_MS));}catch(error){
+        try{execPinned=await (authority.mainApply&&!authority.relay&&!authority.unreachable?ssh.connectApplyOnce(CONNECT_TIMEOUT_MS):ssh.connectDirectOnce(CONNECT_TIMEOUT_MS));}catch(error){
             if(authority.merged && error?.code==='SSH_HOST_KEY_MISMATCH')throw identityChanged();
             throw fail('REBUILD_L2TP_SSH_CONNECT_FAILED');
         }
@@ -440,11 +440,33 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     }
     async function close(){
         if(closed)return;
+        if(authority?.unreachable){
+            closed=true;
+            if(execPinned)try{await execPinned.dispose();}finally{ssh.disconnect();}
+            else if(attestationStarted)ssh.disconnect();
+            return;
+        }
         try{if(!accountProfileUsed)await clearStages();}
         finally{closed=true;if(connected||attestationStarted)ssh.disconnect();}
     }
     return {read,readMainSha256,requireSupportedCore,requireSupportedCoreIdentity,stagePair:pair=>stagePair(pair),putPair:()=>putPair(),close,checkMainRoutingService,
         ...(authority&&{attest}),
+        ...(authority?.unreachable&&{async unreachableExec(command,options,{verify,beforeEffect}={}){
+            if(beforeEffect===undefined ? options?.stdin!==undefined
+                : typeof beforeEffect!=='function'||typeof options?.stdin!=='string')throw fail('REBUILD_LOCK_LOST');
+            const live=()=>{if(mainConnectionIssue())throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');};
+            const guard=async()=>{
+                live();
+                await authority.verify();
+                if(verify&&await verify()===false)throw fail('REBUILD_LOCK_LOST');
+                live();
+            };
+            await guard();
+            if(beforeEffect){await beforeEffect();live();}
+            const reply=await execPinned(command,options,beforeEffect?guard:undefined);
+            await guard();
+            return reply;
+        }}),
         ...(authority?.verifyMainBinding&&{openMainWindow}),
         ...(authority?.mainApply&&{mainConnectionIssue,async verifyMainConnection(note){
             const refuse=issue=>{note?.(issue);throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');};
@@ -489,4 +511,12 @@ function createMainApplyTransport(node,{machineId,sshHostKeySha256},verify){
     const sshOptions=sshHostKeySha256===null?undefined:{expectedHostKeySha256:sshHostKeySha256,expectedEndpoint:{ip,port,username}};
     return createTransport(target,undefined,{mainApply:true,machineId,sshOptions,verify,verifyMainBinding:verify});
 }
-module.exports={createTransport,createBoundRelayTransport,createMainApplyTransport,profileBytes,profileSha256,hasAccountMapReceiver};
+function createUnreachableTransport(node,{machineId,sshHostKeySha256},verify,SSH){
+    const {ip}=node,port=node.ssh?.port??22,username=node.ssh?.username??'root';
+    const target={...node,ssh:{...node.ssh,port,username}};
+    const {attest,unreachableExec,close}=createTransport(target,SSH,{unreachable:true,mainApply:true,machineId,verify,
+        sshOptions:{expectedHostKeySha256:sshHostKeySha256,expectedEndpoint:{ip,port,username}}});
+    return Object.freeze({attest,unreachableExec,close});
+}
+module.exports={createTransport,createBoundRelayTransport,createMainApplyTransport,createUnreachableTransport,
+    profileBytes,profileSha256,hasAccountMapReceiver};
