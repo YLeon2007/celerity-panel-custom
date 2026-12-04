@@ -134,7 +134,7 @@ function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () =>
         elements: () => ({ remove() {}, unselect() {} }),
         add(elements) { drawn.push(elements); }, fit() {},
     });
-    const context = vm.createContext({ document, URL, AbortController, setTimeout() {}, clearTimeout() {}, setInterval() {},
+    const context = vm.createContext({ document, URL, AbortController, AbortSignal, setTimeout() {}, clearTimeout() {}, setInterval() {},
         MutationObserver: class { observe() {} },
         location: { origin }, sessionStorage: { getItem: () => 'network', removeItem() {} }, cytoscape,
         confirm: message => { confirmations.push(message); return confirm(message); },

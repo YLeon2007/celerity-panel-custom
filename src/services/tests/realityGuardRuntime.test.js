@@ -190,6 +190,8 @@ function fixture(options = {}) {
         syncService: { clearXrayClientConnections: () => effects.push('client-connections-cleared') },
         mongoose: { models: {}, disconnect: async () => effects.push('db-close') },
         l2tpRootLifecycle: { stop: async () => {} },
+        // This entry slice has no backup service import or admitted restore.
+        backupService: { stopRestoreWrites: async () => {} },
         sshPool: { beginDrain: () => effects.push('ssh-drain'), closeAll: () => effects.push('ssh-close-all') },
         cacheService: { isConnected: () => true, redis: { quit: async () => effects.push('cache-close') } },
     };
