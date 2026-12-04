@@ -182,10 +182,12 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const preview=previewForError(e);
         const fingerprintIssue=fingerprintIssueForError(e,code);
         const error=refusal??(code===listenerCollisionCode?formatListenerCollision(req,res,e):{code});
-        // A generic 4xx or a late lock/transport error is not a no-dispatch receipt.
-        if(outcome.applyRow&&(refusal?.outcome==='not-dispatched'||preview||listenerCollisionForError(e)||fingerprintIssue
+        // Track local validation separately from errors thrown by the writer.
+        // Node-selected and consented Apply can recheck mKCP after staging or
+        // preparation; the diagnostic's type alone does not prove its phase.
+        if(outcome.applyRow&&(!outcome.applyStarted||refusal?.outcome==='not-dispatched'||preview||listenerCollisionForError(e)||fingerprintIssue
             ||code==='REBUILD_PREVIEW_REQUIRED'||code==='REBUILD_NODE_SELECTION_DISABLED'
-            ||(!req.body?.nodeId&&operationRefusalForError(e)))){
+            ||(!outcome.lateKcpCheck&&operationRefusalForError(e)))){
             outcome.applyRow.status='not-dispatched';
         }
         const status=code==='REBUILD_APPLY_STATUS_FULL'?429:code==='REBUILD_PREVIEW_REQUIRED'?428:code==='REBUILD_LINK_NOT_FOUND'?404:
@@ -197,8 +199,11 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         if(outcome.applyRow)outcome.applyRow.expires=Date.now()+applyStatusTtl;
     }
  };
- const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false)=>{
+ const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false,outcome)=>{
   const body=req.body, expectedPreview=body?.expectedPreview;
+  const startingApply=lateKcpCheck=>{
+    if(outcome){outcome.applyStarted=true;outcome.lateKcpCheck=lateKcpCheck;}
+  };
   const consent=body&&Object.hasOwn(body,'acceptClientChanges');
   if(consent&&(!allowConsent||preview||remove||!req.is('application/json')||Object.getPrototypeOf(body)!==Object.prototype||
       typeof expectedPreview!=='string'||!/^[a-f0-9]{128}(?![\s\S])/.test(expectedPreview)||
@@ -209,6 +214,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         Object.keys(body).some(key=>key!=='nodeId'&&(preview||!['expectedPreview','acceptClientChanges'].includes(key))))throw fail('REBUILD_INVALID_REQUEST');
     if(!preview&&expectedPreview===undefined)throw fail('REBUILD_PREVIEW_REQUIRED');
     if(!preview&&(typeof expectedPreview!=='string'||!/^[a-f0-9]{128}(?![\s\S])/.test(expectedPreview)))throw fail('REBUILD_INVALID_REQUEST');
+    startingApply(true);
     return service.execute({nodeId:body.nodeId.toLowerCase(),nodeSelection:true,preview,expectedPreview,
         ...(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1'&&{clientConfirmationOnly:true}),...confirmation});
   }
@@ -220,9 +226,13 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
   if (consent && (!linkId || Object.keys(body).some(key=>!['linkId','domainLinkId','expectedPreview','acceptClientChanges'].includes(key)) ||
       [body.linkId,body.domainLinkId].some(value=>value!==undefined && (!objectId(value)||value.toLowerCase()!==linkId.toLowerCase()))))
       throw fail('REBUILD_INVALID_REQUEST');
-  if(linkId)return service.execute({linkId:linkId.toLowerCase(),preview,remove,expectedPreview,...confirmation});
+  if(linkId){
+    startingApply(consent);
+    return service.execute({linkId:linkId.toLowerCase(),preview,remove,expectedPreview,...confirmation});
+  }
   // Unscoped Apply is only unambiguous if the DB contains one component.
   if(remove)throw fail('REBUILD_INVALID_REQUEST');
+  startingApply(false);
   return service.locks.run(async verify=>{const all=await Link.find({active:true}).select('_id portalNode bridgeNode').sort({_id:1}).lean();if(!all.length)throw fail('REBUILD_LINK_NOT_FOUND');const seen=new Set(componentFor(all,[String(all[0].portalNode)]));if(all.some(l=>!seen.has(String(l.portalNode))))throw fail('REBUILD_SELECT_COMPONENT');return service.execute({linkId:String(all[0]._id),preview,remove,expectedPreview},verify);});};
  // The transfer-drafts token route is disabled in rebuild. Reread the same
  // panel-session token used by the page and write guard, never an API-key token.
@@ -286,7 +296,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         }
         applyStatuses.set(id,outcome.applyRow={sessionId:req.sessionID,actor:req.session.adminUsername,status:'unknown',expires:Infinity});
     }
-    const result=await run(req,false,false,p==='/topology/deploy',p!=='/chain/deploy');
+    const result=await run(req,false,false,p==='/topology/deploy',true,outcome);
     // Also outside the owning callback for unscoped Apply.
     if(result.status==='rolled-back'||result.status==='not-dispatched'){
         outcome.noDispatchConfirmed=noDispatchHandedBack(result);

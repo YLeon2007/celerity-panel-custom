@@ -95,7 +95,8 @@ function response(url, body, status = 200, options = {}) {
 
 // Render the complete templates; only the DOM/Cytoscape APIs and Fetch are
 // modelled. Missing rendered IDs are not filled in by the harness.
-function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () => true, useModernMap = false, trackApply = false } = {}) {
+function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () => true, useModernMap = false,
+    trackApply = false, sessionStorage = { getItem: () => 'network', removeItem() {} } } = {}) {
     let html;
     render({ locals: { t: key => t(key, lang), locales: require(`../../locales/${lang}.json`), lang, csrfToken, c3Rebuild: rebuild },
         render(layout, data) { assert.equal(layout, 'layout'); html = data.content; },
@@ -150,7 +151,7 @@ function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () =>
     });
     const context = vm.createContext({ document, URL, AbortController, AbortSignal, setTimeout() {}, clearTimeout() {}, setInterval() {},
         MutationObserver: class { observe() {} },
-        location: { origin }, sessionStorage: { getItem: () => 'network', removeItem() {} }, cytoscape,
+        location: { origin }, sessionStorage, cytoscape,
         confirm: message => { confirmations.push(message); return confirm(message); },
         alert: message => { alerts.push(message); },
         fetch: async (url, init = {}) => {
@@ -758,7 +759,7 @@ const profile = (profile, sections, options = {}) => ({ profile, change: section
     sections, protectedChanged: false, ...options });
 
 async function mountPreview(view, lang, { exitImpact, protectedChanged = false, allowed = !protectedChanged,
-    native = true, approve = true, reportId = previewId, clientChanges } = {}) {
+    native = true, approve = true, reportId = previewId, clientChanges, deploy } = {}) {
     const opened = Promise.withResolvers();
     const nodes = [
         { nodeId: portalId, role: 'portal', exitImpact, profiles: [profile('main', ['inbounds', 'routing'], { protectedChanged }),
@@ -768,12 +769,14 @@ async function mountPreview(view, lang, { exitImpact, protectedChanged = false, 
         { nodeId: relayId, profiles: [profile('main', []), profile('bridge', [])] },
         { nodeId: unknownId, profiles: [profile('main', ['routing', 'reverse', 'dns']), profile('bridge', [])] },
     ];
-    const ui = mount(view, lang, 'fixture', true, ({ pathname, url, method }) => {
+    const ui = mount(view, lang, deploy?.stale ?? 'fixture', true, call => {
+        const { pathname, url, method } = call;
         if (pathname === '/api/cascade/topology') return response(url, { edges: [], nodes: [
             [portalId, portalLabel, 'portal'], [gatewayId, 'West Exit', 'bridge'], [relayId, 'Middle', 'relay'],
         ].map(([id, label, cascadeRole]) => ({ data: { id, label, cascadeRole }, position: { x: 0, y: 0 } })) });
         if (pathname === '/api/cascade/links' && !method) return response(url, { links: [], topologyRevision: 7, deployedRevision: 6 });
         if (pathname === previewPath) return response(url, { allowed, nodes, previewId: reportId, ...clientChanges });
+        if (pathname === deployPath && deploy) return dispatch(deploy, call);
         assert.ok(pathname === removePath && method === 'DELETE' || pathname === deployPath && method === 'POST');
         return response(url, { executionMode: 'rebuild', deleted: linkId, status: 'succeeded', allowed: true, previewId: reportId });
     }, { onDialog: native ? opened.resolve : undefined, confirm: () => approve });
@@ -783,8 +786,9 @@ async function mountPreview(view, lang, { exitImpact, protectedChanged = false, 
 }
 
 test('Classic Deploy sends the two Preview-bound tokens only after its explicit client-change confirmation', async () => {
-    const consent = 'e'.repeat(64), lang = 'ru';
-    const ui = await mountPreview('network', lang, { protectedChanged: true, clientChanges: {
+    const consent = 'e'.repeat(64), reportId = 'b'.repeat(128), lang = 'ru';
+    const deploy = makeApp(undefined, undefined, undefined, async () => ({ allowed: true, previewId: reportId }));
+    const ui = await mountPreview('network', lang, { reportId, deploy, protectedChanged: true, clientChanges: {
         acceptClientChanges: consent, clientChangesConfirmable: true,
         clientChanges: [{ nodeId: portalId, nodeName: 'Portal', inbounds: [
             { tag: 'vless-main', port: 443, changes: [{ field: 'port', before: 443, after: 8443 }] },
@@ -803,8 +807,9 @@ test('Classic Deploy sends the two Preview-bound tokens only after its explicit 
     ui.get('Apply').onclick({ detail: 1 });
     await action;
     assert.deepEqual(ui.writes().map(call => call.pathname), [previewPath, deployPath]);
-    assert.deepEqual(JSON.parse(ui.writes()[1].body), { expectedTopologyRevision: 7, linkId,
-        expectedPreview: previewId, acceptClientChanges: consent });
+    const selection = { linkId, expectedPreview: reportId, acceptClientChanges: consent };
+    assert.deepEqual(JSON.parse(ui.writes()[1].body), selection);
+    assert.deepEqual(deploy.calls, [{ ...selection, preview: false, remove: false }]);
 });
 
 const copy = {
@@ -1250,4 +1255,135 @@ test('classic Rebuild lost Apply body shows unknown, checks only the original ID
     assert.equal(check, 3);
     assert.equal(app.calls.filter(call => !call.preview).length, 1);
     assert.equal(ui.requests.filter(call => call.pathname === deployPath).length, 1);
+});
+
+test('typed mKCP diagnostics do not certify no dispatch on paths with late admission checks', async () => {
+    const { refuseStaleKcpPreview } = require('../../services/rebuildKcpAdmission');
+    const digest = 'b'.repeat(128), consent = 'c'.repeat(64);
+    for (const [selector, expected] of [[{ linkId }, 'not-dispatched'],
+        [{ linkId, acceptClientChanges: consent }, 'unknown'], [{ nodeId: linkId }, 'unknown']]) {
+        const app = makeApp(undefined, undefined, undefined, () => refuseStaleKcpPreview());
+        const id = randomUUID();
+        const reply = await app.request(deployPath, { method: 'POST', headers: applyHeaders(id, app.stale),
+            body: JSON.stringify({ ...selector, expectedPreview: digest }) });
+        assert.equal(reply.status, 409);
+        const body = await reply.json();
+        assert.equal(body.error.code, 'REBUILD_PREVIEW_CHANGED');
+        assert.equal(body.applyOutcome, expected);
+        assert.deepEqual(await (await app.request(operationPath + id, { headers: { cookie: 'fixture=session' } })).json(),
+            { operationId: id, status: expected });
+        assert.equal(app.calls.length, 1);
+    }
+});
+
+test('chain Apply accepts only explicit link-bound consent and tracks validation refusals', async () => {
+    const expectedPreview = 'b'.repeat(128), acceptClientChanges = 'c'.repeat(64);
+    const app = makeApp(undefined, undefined, undefined, async () => ({ ...validDeploy, previewId: expectedPreview }));
+    const chainPath = '/api/cascade/chain/deploy';
+    const confirm = (body, id = randomUUID(), token = app.stale, path = chainPath) => app.request(path, {
+        method: 'POST', headers: applyHeaders(id, token), body: JSON.stringify(body),
+    });
+    const consent = { expectedPreview, acceptClientChanges };
+    assert.equal((await confirm({ ...consent, linkId }, randomUUID(), app.fresh)).status, 403);
+    for (const body of [consent, { ...consent, nodeId: linkId }, { ...consent, linkId, domainLinkId: 'd'.repeat(24) },
+        { ...consent, linkId, acceptClientChanges: 'malformed' }, { linkId: 'malformed', expectedPreview }]) {
+        const id = randomUUID();
+        const reply = await confirm(body, id);
+        assert.equal(reply.status, 400);
+        assert.deepEqual(await reply.json(), { error: { code: 'REBUILD_INVALID_REQUEST' }, operationId: id, applyOutcome: 'not-dispatched' });
+        assert.deepEqual(await (await app.request(operationPath + id, { headers: { cookie: 'fixture=session' } })).json(),
+            { operationId: id, status: 'not-dispatched' });
+    }
+    assert.equal(app.calls.length, 0);
+    assert.equal((await confirm({ ...consent, linkId })).status, 200);
+    assert.equal((await confirm({ ...consent, linkId }, randomUUID(), app.stale, deployPath)).status, 200);
+    assert.deepEqual(app.calls, Array(2).fill({ linkId, preview: false, remove: false, ...consent }));
+});
+
+test('reload retains only the Apply ID and a missing receipt never reopens Rebuild writes', async t => {
+    const original = makeApp(undefined, undefined, undefined, async () => validDeploy);
+    const restarted = makeApp();
+    const values = new Map();
+    const sessionStorage = { getItem: key => values.get(key) ?? null,
+        setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) };
+    const lang = 'en', labels = require(`../../locales/${lang}.json`).network.rebuildPreview;
+    let operationId, available = false;
+    const open = send => mount('network', lang, original.stale, true, send, { onDialog() {}, trackApply: true, sessionStorage });
+    const firstPage = open(async call => {
+        const res = await dispatch(original, call);
+        if (call.pathname !== deployPath) return res;
+        operationId = (await res.json()).operationId;
+        return response(call.url, '{');
+    });
+    const get = (page, suffix) => page.document.getElementById('rebuildPreview' + suffix);
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const first = firstPage.context._cascadeDeploy(linkId);
+    await tick();
+    get(firstPage, 'Apply').onclick();
+    await tick();
+    assert.match(operationId, /^[0-9a-f-]{36}$/);
+    assert.deepEqual([...values.values()], [operationId]);
+    get(firstPage, 'Cancel').onclick();
+    await first;
+
+    const reloaded = open(call => dispatch(available ? original : restarted, call));
+    assert.equal(get(reloaded, 'Title').textContent, labels.applyUnknownTitle);
+    assert.equal(get(reloaded, 'Apply').hidden, true);
+    assert.equal(get(reloaded, 'Details').textContent, `${labels.operationId}: ${operationId}`);
+    assert.equal(reloaded.requests.filter(call => call.pathname.startsWith(operationPath)).length, 0);
+    await get(reloaded, 'Lookup').onclick();
+    assert.equal(get(reloaded, 'Title').textContent, labels.applyUnknownTitle);
+    assert.deepEqual([...values.values()], [operationId]);
+    get(reloaded, 'Cancel').onclick();
+    await tick();
+    const remove = reloaded.context._cascadeDelete(linkId);
+    await tick();
+    assert.equal(get(reloaded, 'Title').textContent, labels.applyUnknownTitle);
+    get(reloaded, 'Cancel').onclick();
+    await remove;
+
+    // Exercise the modern transport source without rebuilding the map bundle.
+    const { createRebuildClient } = await import('../../../public/js/network/src/core/api.js');
+    t.mock.method(global, 'fetch', () => assert.fail('pending modern client made a request'));
+    Object.defineProperty(global, 'window', { value: reloaded.context, configurable: true });
+    t.after(() => { delete global.window; });
+    const blocked = createRebuildClient().deployChain(linkId, previewId, undefined, operationId);
+    const denial = assert.rejects(blocked, /Apply remains unresolved/);
+    assert.equal(get(reloaded, 'Title').textContent, labels.applyUnknownTitle);
+    get(reloaded, 'Cancel').onclick();
+    await denial;
+
+    const tryAgain = reloaded.context._cascadeDeploy(linkId);
+    await tick();
+    assert.equal(get(reloaded, 'Title').textContent, labels.applyUnknownTitle);
+    available = true;
+    await get(reloaded, 'Lookup').onclick();
+    assert.equal(get(reloaded, 'Title').textContent, labels.applyConfirmed);
+    assert.equal(get(reloaded, 'Apply').hidden, true);
+    get(reloaded, 'Cancel').onclick();
+    await tryAgain;
+    assert.equal(reloaded.context.C3RebuildPreview.applyPending(), false);
+    assert.equal(values.size, 0);
+    assert.deepEqual(reloaded.requests.filter(call => call.method).map(call => [call.method, call.pathname]),
+        Array(2).fill(['GET', operationPath + operationId]));
+    assert.equal(restarted.calls.length, 0);
+    assert.equal(original.calls.filter(call => !call.preview).length, 1);
+});
+
+test('client consent shows the full destination and distinguishes duplicate node names', async () => {
+    const ui = mount('network', 'en', '', true, () => assert.fail('unexpected request'), { onDialog() {} });
+    const [a, b] = ['1', '2'].map(prefix => prefix + '0'.repeat(23));
+    const host = [63, 63, 63, 61].map(size => 'a'.repeat(size)).join('.');
+    const before = `${host}:443`, after = `${host}:65535`;
+    const report = { allowed: false, previewId: 'a'.repeat(128), acceptClientChanges: 'b'.repeat(64), clientChangesConfirmable: true,
+        nodes: [a, b].map(nodeId => ({ nodeId, profiles: [{ change: 'replace', protectedChanged: true, sections: ['inbounds'] }] })),
+        clientChanges: [a, b].map(nodeId => ({ nodeId, nodeName: 'Duplicate name', inbounds: [{ tag: 'clients', port: 443,
+            changes: [{ field: 'dest', before, after }] }] })),
+    };
+    const pending = ui.context.C3RebuildPreview.confirmDeploy({ report, removing: false, lookupNode: () => null });
+    const details = ui.document.getElementById('rebuildPreviewDetails').textContent;
+    assert.ok(details.includes(`${before} → ${after}`));
+    for (const id of [a, b]) assert.ok(details.includes(`Duplicate name (#${id})`));
+    ui.document.getElementById('rebuildPreviewCancel').onclick();
+    assert.equal(await pending, null);
 });

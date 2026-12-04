@@ -334,8 +334,13 @@
         return csrfRead;
     }
 
-    async function fetchTopologyWrite(path, options, sentToken = csrfToken) {
+    async function fetchTopologyWrite(path, options, sentToken = csrfToken, operationId) {
         if (!rebuild) return fetch(path, options);
+        const preview = window.C3RebuildPreview;
+        if (preview?.applyPending?.(operationId)) {
+            await preview.showApplyUnknown();
+            throw new RebuildApplyStopped();
+        }
         const response = await fetchInPanel(path, { ...options, headers: { ...options.headers, 'x-csrf-token': sentToken } });
         if (response.status !== 403 || !isJson(response)) return response;
         const payload = await response.clone().json().catch(() => null);
@@ -356,7 +361,7 @@
         const unavailable = previewLabels?.unavailable || 'Preview unavailable.';
         const preview = window.C3RebuildPreview;
         if (!previewLabels || !preview) throw new RebuildPreviewStopped(unavailable);
-        if (payload.remove !== true && preview.applyPending?.()) {
+        if (preview.applyPending?.()) {
             await preview.showApplyUnknown();
             throw new RebuildApplyStopped();
         }
@@ -2063,7 +2068,12 @@
         if (domainLinkId) payload.domainLinkId = domainLinkId;
         // A concurrent reread applies to a new action, not to a workflow that
         // has already started under an older session token.
-        if (rebuild) Object.assign(payload, await rebuildPreview(payload, report, sessionToken));
+        if (rebuild) {
+            Object.assign(payload, await rebuildPreview(payload, report, sessionToken));
+            // The Rebuild consent contract binds the link selector and Preview,
+            // not the Classic topology revision, which the route rejects here.
+            if (payload.acceptClientChanges !== undefined) delete payload.expectedTopologyRevision;
+        }
         const scope = 'apply:' + linkId;
         const headers = linkId ? createRequestHeaders({ ...payload, autoDeploy: true,
             desiredVersion: _allLinks.find(link => link._id === linkId)?.desiredVersion }, scope) : { 'Content-Type': 'application/json' };
@@ -2080,7 +2090,7 @@
                 headers: rebuild ? { ...headers, ...(operationId && { 'X-Rebuild-Operation-Id': operationId }) }
                     : { ...headers, 'x-csrf-token': csrfToken },
                 body: JSON.stringify(payload),
-            }, sessionToken);
+            }, sessionToken, operationId);
             data = operationId ? (isJson(res) ? await res.json() : null) : await res.json().catch(() => ({}));
         } catch (err) {
             if (!operationId || err instanceof TopologyCsrfRejection) {

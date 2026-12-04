@@ -19,7 +19,12 @@
         if (value == null || value === '') return '—';
         if (field === 'port') return validPort(value) ? String(value) : null;
         if (field === 'tag') return oneLine(value) || null;
-        if (['dest', 'sni', 'flow'].includes(field)) {
+        if (field === 'dest') {
+            // The host alone can be 253 characters; keep the complete port.
+            const match = typeof value === 'string' && /^(?:\[[0-9a-fA-F:.]{1,251}\]|[a-zA-Z0-9.-]{1,253}):(\d{1,5})(?![\s\S])/.exec(value);
+            return match && validPort(Number(match[1])) ? value : null;
+        }
+        if (['sni', 'flow'].includes(field)) {
             const pattern = field === 'flow' ? /^[\w.-]{0,40}(?![\s\S])/u : /^[\w.*:\[\]-]{1,253}(?![\s\S])/u;
             const list = Array.isArray(value) ? value : [value];
             return list.length <= 32 && list.every(item => typeof item === 'string' && pattern.test(item))
@@ -75,13 +80,20 @@
         let protectedChanged = false;
         let mainRestart = false;
         const listFormat = typeof Intl.ListFormat === 'function' ? new Intl.ListFormat(labels.lang) : null;
+        const names = new Map(), nameCounts = new Map();
         nodes.forEach((node, index) => {
             const inventory = lookupNode(node.nodeId);
-            // Render the name as a single line even in the plain-text fallback.
-            const label = typeof inventory?.label === 'string'
-                ? inventory.label.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, ' ').trim() : '';
+            const label = [clientChanges?.get(node.nodeId)?.name, inventory?.label].map(oneLine)
+                .find(value => value && value.toLowerCase() !== node.nodeId.toLowerCase());
+            const name = label || labels.unknownNode.replace('{number}', index + 1);
+            names.set(node, { name, inventory });
+            const key = name.toLowerCase();
+            nameCounts.set(key, (nameCounts.get(key) || 0) + 1);
+        });
+        nodes.forEach(node => {
+            const { name: baseName, inventory } = names.get(node);
             const client = clientChanges?.get(node.nodeId);
-            const name = client?.name || (label && label !== node.nodeId ? label : labels.unknownNode.replace('{number}', index + 1));
+            const name = nameCounts.get(baseName.toLowerCase()) > 1 && publicId(node.nodeId) ? `${baseName} (#${node.nodeId})` : baseName;
             const role = previewRoles.includes(node.role) ? node.role
                 : previewRoles.includes(inventory?.role) ? inventory.role : 'standalone';
             const changed = node.profiles.filter(profile => profile.change !== 'unchanged');
@@ -379,7 +391,7 @@
         if (allowed && !isPreviewId(previewId)) {
             return stop(labels.unavailable);
         }
-        if (!removing && applyAttempt) {
+        if (applyAttempt) {
             await showApplyUnknown();
             return stop(labels.applyUnknownTitle);
         }
@@ -438,11 +450,23 @@
         return { status: response.status, data: await response.json() };
     }
     const cascadeJson = (path, options) => panelJson(cascade + path, options);
-    // One outstanding Apply per page. This is an observation, not a retry
-    // ticket. getRandomValues also works when randomUUID is unavailable on HTTP.
-    let applyAttempt;
+    const pendingApplyKey = 'c3.rebuild.pendingApply';
+    const isOperationId = id => typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/.test(id);
+    // The tab retains only the non-secret lookup ID, not the selector, consent,
+    // session token or request. A restored ID can never be used to submit Apply.
+    function storedApplyId() {
+        try {
+            const id = window.sessionStorage?.getItem(pendingApplyKey);
+            if (isOperationId(id)) return id;
+        } catch (_) { /* Storage unavailable; only the in-page guard is available. */ }
+    }
+    const restoredId = storedApplyId();
+    let applyAttempt = restoredId ? { id: restoredId, unknown: true } : undefined;
+    const applyPending = currentId => !!applyAttempt && (applyAttempt.unknown === true || currentId !== applyAttempt.id);
+
     function beginApply() {
         if (applyAttempt) return null;
+        // getRandomValues also works when randomUUID is unavailable on HTTP.
         const crypto = window.crypto;
         if (!crypto?.getRandomValues) return undefined;
         const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -451,10 +475,15 @@
         const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
         const id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
         applyAttempt = { id };
+        try { window.sessionStorage?.setItem(pendingApplyKey, id); }
+        catch (_) { /* The in-page guard remains active. */ }
         return id;
     }
     function finishApply(id) {
-        if (applyAttempt?.id === id) applyAttempt = undefined;
+        if (!applyAttempt || applyAttempt.id !== id) return;
+        applyAttempt = undefined;
+        try { if (storedApplyId() === id) window.sessionStorage.removeItem(pendingApplyKey); }
+        catch (_) { /* A stale stored ID cannot authorize any write. */ }
     }
     const applyRefused = (status, data, id) => [400, 404, 409, 428, 429].includes(status)
         && data?.operationId === id && data.applyOutcome === 'not-dispatched' && typeof data?.error?.code === 'string';
@@ -634,6 +663,7 @@
     async function removeUnreachable({ linkId, ordinaryOnly = false, lookupNode = () => null }) {
         const copy = removalCopy(), labels = window._networkRebuildPreviewI18n;
         if (!copy || !publicId(linkId) || removingUnreachable || previewDialogPending || document.getElementById('rebuildPreview')?.open) return;
+        if (applyAttempt) return showApplyUnknown();
         removingUnreachable = true;
         try {
             const csrf = window._networkCsrfToken;
@@ -659,6 +689,7 @@
                     removalWarning(copy, 'refused', plan.blocked ? 'REBUILD_UNREACHABLE_IN_USE' : undefined),
                 applyLabel: copy.confirmPanelOnly }, labels);
             if (!approved) return;
+            if (applyAttempt) return await showApplyUnknown();
             if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged);
             let key = 'confirmUnknown', code;
             try {
@@ -755,6 +786,7 @@
         deleteButtons.forEach(button => button.addEventListener('click', async () => {
             const nodeId = button.dataset.deleteRebuildNode;
             if (!publicId(nodeId) || removingUnreachable || previewDialogPending || document.getElementById('rebuildPreview')?.open) return;
+            if (applyAttempt) return showApplyUnknown();
             const labels = window._networkRebuildPreviewI18n;
             removingUnreachable = true;
             try {
@@ -763,6 +795,7 @@
                 if (!panelToken(csrf)) return await showRefusal(copy.sessionChanged, copy.nodeDeleteTitle);
                 if (!await showRebuildPreview({ title: copy.nodeDeleteTitle, details: nodeId, allowed: true,
                     warning: '', applyLabel: labels.remove }, labels)) return;
+                if (applyAttempt) return await showApplyUnknown();
                 if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged, copy.nodeDeleteTitle);
                 const path = `/api/nodes/${nodeId}`;
                 let key = 'nodeUnknown', dependencies = [];
@@ -880,7 +913,7 @@
                     body: { ...selector, ...approval }, operationId, timeout: 120000 });
                 if (csrfRejected(appliedStatus, data)) { finishApply(operationId); return setStatus(copy.sessionChanged); }
                 const refused = operationId && applyRefused(appliedStatus, data, operationId);
-                if (refused || ordinaryStale(appliedStatus, data, approval.expectedPreview)) {
+                if (refused || !operationId && ordinaryStale(appliedStatus, data, approval.expectedPreview)) {
                     finishApply(operationId);
                     if (data?.error?.code === 'REBUILD_PREVIEW_CHANGED') return setStatus(copy.previewChanged);
                     const failure = describeApplyFailure(appliedStatus, data?.error);
@@ -907,11 +940,12 @@
     }
 
     window.C3RebuildPreview = Object.freeze({ confirmReport, confirmDeploy, showRefusal, describeApplyFailure,
-        beginApply, finishApply, applyRefused, applySucceeded, showApplyUnknown, applyPending: () => !!applyAttempt,
+        beginApply, finishApply, applyRefused, applySucceeded, showApplyUnknown, applyPending,
         removeUnreachable, onRemoveReadback, isRemovingUnreachable: () => removingUnreachable });
     if (typeof document.querySelectorAll === 'function') {
         const copy = window._networkRebuildPreviewI18n?.clientChanges;
         if (copy) installNodeSettingsCards(copy);
         if (removalCopy()) installRemovalCards();
     }
+    if (restoredId) void showApplyUnknown();
 })();

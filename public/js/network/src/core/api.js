@@ -106,6 +106,12 @@ export function createRebuildClient() {
     async function request(path, method, body, operationId) {
         const url = new URL(CASCADE + path, window.location.origin);
         const write = method !== 'GET';
+        const preview = window.C3RebuildPreview;
+        // Health GET can record an observation; topology and edit reads stay available.
+        if ((write || path.endsWith('/health')) && preview?.applyPending?.(operationId)) {
+            await preview.showApplyUnknown();
+            throw new Error('Previous Rebuild Apply remains unresolved');
+        }
         const headers = { Accept: 'application/json' };
         if (write) Object.assign(headers, { 'Content-Type': 'application/json', 'x-csrf-token': token });
         if (operationId) headers['X-Rebuild-Operation-Id'] = operationId;
