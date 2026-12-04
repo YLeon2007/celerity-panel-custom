@@ -1681,6 +1681,8 @@
           "flow": "Flow"
         }
       },
+      "listenerCollision": "The port is already in use. Choose a different port.",
+      "listenerCollisionNamed": "Port {port} on server “{nodeName}” is already in use ({inboundTag}). Choose a different port.",
       "portalExitRelayGeoOn": "RU traffic will use the relay gateway.",
       "portalExitRelayGeoOff": "RU traffic will no longer use the relay gateway.",
       "portalExitChange": "Default exit: {before} → {after}.",

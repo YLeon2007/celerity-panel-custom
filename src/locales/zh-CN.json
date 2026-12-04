@@ -1839,6 +1839,8 @@
           "flow": "流控模式"
         }
       },
+      "listenerCollision": "该端口已被占用。请选择其他端口。",
+      "listenerCollisionNamed": "服务器“{nodeName}”上的端口 {port} 已被占用（{inboundTag}）。请选择其他端口。",
       "portalExitRelayGeoOn": "俄罗斯流量将经由中继的网关。",
       "portalExitRelayGeoOff": "俄罗斯流量将不再经由中继的网关。",
       "portalExitChange": "默认出口：{before} → {after}。",

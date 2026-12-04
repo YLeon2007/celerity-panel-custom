@@ -7,6 +7,7 @@ const { assertRealityFingerprint } = require('../../../services/rebuildRealityFi
 const { reverseObservationEmail } = require('../../../services/rebuildReverseIdentity');
 const { CASCADE_TRANSPORTS, isKcpTransport, isKcpSecurity, xrayListenerProtocols } = require('../../../utils/cascadeTransport');
 const { compileRebuildGraph, rebuildId, requireRebuild } = require('../domain/rebuildTopologyCompiler');
+const { listenerCollisionError } = require('../domain/rebuildListenerCollision');
 const { planAccountExitChannels, collectOccupiedAccountPorts, attachAccountExits } = require('./rebuildAccountExitComposition');
 
 const REBUILD_POLICY_RULE_PREFIX = 'rebuild-policy-';
@@ -170,8 +171,8 @@ function addPolicy(config, tags, { geoLinks, defaultLink }, graph, prefix, { res
     return rules;
 }
 
-function assertProfileOwnership(main, bridge) {
-    const sockets = new Set();
+function assertProfileOwnership(main, bridge, node) {
+    const sockets = new Map();
     // Generated listeners are wildcard or loopback, so the wildcard owns the
     // corresponding loopback socket even across MAIN and BRIDGE processes.
     for (const inbound of [...main.inbounds, ...bridge.inbounds]) {
@@ -179,8 +180,8 @@ function assertProfileOwnership(main, bridge) {
         requireRebuild(validPort(inbound.port) && protocols.length, 'REBUILD_INVALID_LISTENER');
         for (const protocol of protocols) {
             const socket = `${protocol}:${inbound.port}`;
-            requireRebuild(!sockets.has(socket), 'REBUILD_LISTENER_COLLISION');
-            sockets.add(socket);
+            if (sockets.has(socket)) throw listenerCollisionError(inbound.port, node.name, sockets.get(socket));
+            sockets.set(socket, inbound.tag);
         }
     }
     for (const config of [main, bridge]) {
@@ -276,7 +277,7 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
                 occupiedPorts: occupied.get(nodeId) ?? [], addPolicy: (config, tags, policy, prefix) =>
                     addPolicy(config, tags, policy, graph, prefix, { resolveDomains: false }) }));
         }
-        assertProfileOwnership(main, bridge);
+        assertProfileOwnership(main, bridge, entry.node);
         // These are complete generated profiles, not fragment merges. Their
         // ownership check above knows the socket protocol, unlike the classic
         // fragment composer's address/port-only duplicate check.

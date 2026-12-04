@@ -8,6 +8,21 @@ const {componentFor,previewForError,liveScopedTransitionUnavailable}=require('..
 const {neighborRefusalForError}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
 const {detectLanguage,t}=require('../middleware/i18n');
+const {listenerCollisionCode,listenerCollisionForError}=require('../modules/relay-l2tp/domain/rebuildListenerCollision');
+function formatListenerCollision(req,res,error){
+    const {port,nodeName,inboundTag}=listenerCollisionForError(error)??{};
+    const lang=res.locals.lang||detectLanguage(req);
+    const code=listenerCollisionCode;
+    if(Number.isInteger(port)&&port>0&&port<=65535&&typeof nodeName==='string'&&nodeName.length<=160
+        &&nodeName.trim()===nodeName&&/^[\p{L}\p{M}\p{N} ._()#–—-]+(?![\s\S])/u.test(nodeName)
+        &&typeof inboundTag==='string'&&/^[a-zA-Z0-9_.-]{1,64}(?![\s\S])/.test(inboundTag)){
+        const listenerCollision={port,nodeName,inboundTag};
+        const message=t('network.rebuildPreview.listenerCollisionNamed',lang)
+            .replace(/\{(port|nodeName|inboundTag)\}/g,(_,key)=>listenerCollision[key]);
+        return {code,message,listenerCollision};
+    }
+    return {code,message:t('network.rebuildPreview.listenerCollision',lang)};
+}
 const {INVALID_KCP_LINK_SETTINGS}=require('../services/cascadeDraftTransport');
 const {saveRebuildDraft}=require('../services/rebuildDraftLink');
 const {exitRefusalForError,PORTAL_EXIT_INVALID}=require('../services/rebuildExit');
@@ -155,7 +170,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const preview=previewForError(e);
         const fingerprintIssue=fingerprintIssueForError(e,code);
         res.status(code==='REBUILD_PREVIEW_REQUIRED'?428:code==='REBUILD_LINK_NOT_FOUND'?404:(['REBUILD_INVALID_REQUEST',PORTAL_EXIT_INVALID,INVALID_KCP_LINK_SETTINGS].includes(code))?400:409)
-            .json({error:refusal??{code},...(outcome.linkId?{desiredSaved:true,linkId:outcome.linkId}:{}),...(preview?{preview}:{}),...(fingerprintIssue?{fingerprintIssue}:{})});
+            .json({error:refusal??(code===listenerCollisionCode?formatListenerCollision(req,res,e):{code}),...(outcome.linkId?{desiredSaved:true,linkId:outcome.linkId}:{}),...(preview?{preview}:{}),...(fingerprintIssue?{fingerprintIssue}:{})});
     }
  };
  const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false)=>{

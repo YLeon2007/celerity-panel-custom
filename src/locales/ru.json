@@ -1681,6 +1681,8 @@
           "flow": "Режим потока (flow)"
         }
       },
+      "listenerCollision": "Порт уже занят. Выберите другой порт",
+      "listenerCollisionNamed": "Порт {port} на сервере «{nodeName}» уже занят ({inboundTag}). Выберите другой порт",
       "portalExitRelayGeoOn": "Ру-трафик пойдёт через шлюз релея.",
       "portalExitRelayGeoOff": "Ру-трафик больше не пойдёт через шлюз релея.",
       "portalExitChange": "Выход по умолчанию: {before} → {after}.",

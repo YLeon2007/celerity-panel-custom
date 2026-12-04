@@ -17,6 +17,8 @@ const { issuePanelCsrfToken } = require('../panel/csrf');
 const { routerForRebuild } = require('../cascadeRebuild');
 const { fixture: retainedCutover } = require('../../services/tests/helpers/rebuildRetainedMainFixture');
 
+const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+
 const root = path.resolve(__dirname, '../../..');
 const assetUrl = file => `/js/${file}?v=` + createHash('sha256')
     .update(readFileSync(path.join(root, 'public/js', file))).digest('hex').slice(0, 16);
@@ -1054,4 +1056,65 @@ test('unknown phase stays inspect-only; a lost release ACK never yields retry co
     assert.equal(good.row(), null, 'delete may have committed');
     await get('Release').onclick();
     assert.deepEqual(paths, [lockPath, lockPath, releasePath]);
+});
+
+const collisionCode = 'REBUILD_LISTENER_COLLISION';
+function listenerCollision(name = 'Сервер 2', inboundTag = 'subscriber-in', port = 24443) {
+    const nodes = ['portal', 'bridge'].map((cascadeRole, i) => ({ _id: String(i + 1).repeat(24),
+        name: i ? name : 'Portal 1', ip: `192.0.2.${i + 1}`, type: 'xray', cascadeRole,
+        port: i ? 24443 : 24444, xray: { security: 'none', inboundTag: i ? inboundTag : 'vless-in' } }));
+    try {
+        composeRebuildProfiles({ nodes, bridgesWithClientInbound: new Set([nodes[1]._id]), links: [{
+            _id: linkId, portalNode: nodes[0]._id, bridgeNode: nodes[1]._id, mode: 'forward',
+            tunnelPort: port, tunnelUuid: 'fixture-private-tunnel-uuid', tunnelEncryption: 'none',
+        }] });
+    } catch (error) {
+        assert.equal(error.code, collisionCode);
+        return error;
+    }
+    assert.fail('expected the stock composer to reject the duplicate listener');
+}
+
+for (const [lang, message] of Object.entries({
+    ru: 'Порт 24443 на сервере «Сервер 2» уже занят (subscriber-in). Выберите другой порт',
+    en: 'Port 24443 on server “Сервер 2” is already in use (subscriber-in). Choose a different port.',
+    'zh-CN': '服务器“Сервер 2”上的端口 24443 已被占用（subscriber-in）。请选择其他端口。',
+})) test(`listener collision (${lang}): mounted Preview and Apply expose the occupying inbound`, async () => {
+    const error = listenerCollision();
+    const expected = { code: collisionCode, message, listenerCollision: { port: 24443, nodeName: 'Сервер 2', inboundTag: 'subscriber-in' } };
+    for (const duringPreview of [true, false]) {
+        const app = duringPreview ? makeApp(error) : makeApp(undefined, error);
+        let refused;
+        const ui = mount('nodes', lang, app.stale, true, async call => {
+            const reply = await dispatch(app, { ...call, headers: { ...call.headers, 'Accept-Language': lang } });
+            if (call.pathname === (duringPreview ? previewPath : deployPath)) refused = reply.clone();
+            return reply;
+        });
+        await ui.context._cascadeDeploy(linkId);
+        assert.equal(refused?.status, 409);
+        assert.deepEqual(await refused.json(), { error: expected });
+        assert.ok(ui.alerts.some(text => text.includes(message)), ui.alerts.join("\n"));
+        assert.deepEqual(app.calls.map(call => call.preview), duringPreview ? [true] : [true, false]);
+        // This is also the formatter used by the shipped map on all three actions.
+        assert.equal(ui.context.C3RebuildPreview.describeApplyFailure(409, { ...expected, message: '<private config>' })?.message, message);
+    }
+});
+
+test('listener collision: unsafe or missing context never surfaces config or raw messages', async () => {
+    const fallback = 'Порт уже занят. Выберите другой порт';
+    const details = { port: 24443, nodeName: 'Forged name', inboundTag: 'forged-tag' };
+    const forged = Object.assign(new Error('<private config>'), { code: collisionCode, listenerCollision: details });
+    for (const error of [forged, listenerCollision('<unsafe name>'), listenerCollision('Server 2', 'unsafe\ntag')]) {
+        const app = makeApp(error);
+        const reply = await app.request(previewPath, { method: 'POST', body: JSON.stringify({ linkId }),
+            headers: { cookie: 'fixture=session', origin, 'content-type': 'application/json', 'x-csrf-token': app.stale } });
+        assert.equal(reply.status, 409);
+        assert.deepEqual(await reply.json(), { error: { code: collisionCode, message: fallback } });
+    }
+    const ui = mount('nodes', 'ru', 'fixture', true, () => assert.fail('presentation must not fetch'));
+    for (const listenerCollision of [undefined, { ...details, port: '24443' }, { ...details, port: 65536 },
+        { ...details, nodeName: 'Unsafe\u202eLabel' }, { ...details, inboundTag: '<unsafe>' }]) {
+        const error = { code: collisionCode, listenerCollision, message: '<private config>' };
+        assert.equal(ui.context.C3RebuildPreview.describeApplyFailure(409, error)?.message, fallback);
+    }
 });

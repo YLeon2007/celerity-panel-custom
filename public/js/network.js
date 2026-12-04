@@ -540,13 +540,16 @@
 
     async function handleDraftMutationResponse(response, expectedKind, expectedLinkId, onKcpRefusal) {
         const payload = await response.json().catch(() => ({}));
-        await stopOnApplyFailure(response, payload);
+        // A collision from the embedded Preview does not undo a saved draft.
+        const savedCollision = payload.desiredSaved === true && payload.error?.code === 'REBUILD_LISTENER_COLLISION'
+            && window.C3RebuildPreview?.describeApplyFailure(response.status, payload.error)?.message;
+        if (!savedCollision) await stopOnApplyFailure(response, payload);
         const refusal = fingerprintRefusal(response.status, payload);
         const neighbor = neighborRefusal(response.status, payload?.error);
         const errorMessage = (payload.desiredSaved === true
             ? ((refusal && fingerprintLabels?.savedNotApplied) || i18n.savedApplyUnconfirmed
                 || 'Изменения сохранены; принятие применения не подтверждено. Обновите топологию.') + ' ' : '')
-            + (neighbor || refusal || describeTopologyError(payload, 'HTTP ' + response.status));
+            + (savedCollision || neighbor || refusal || describeTopologyError(payload, 'HTTP ' + response.status));
         if (response.status === 409) {
             // The editor formats this exact refusal from page-local copy.
             // Never surface a free-form response message here.

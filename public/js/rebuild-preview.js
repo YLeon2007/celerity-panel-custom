@@ -249,6 +249,18 @@
         const labels = window._networkRebuildPreviewI18n;
         const copy = labels?.mainCutover;
         if (status !== 409 || !labels) return null;
+        if (error?.code === 'REBUILD_LISTENER_COLLISION') {
+            const { port, nodeName, inboundTag } = error.listenerCollision ?? {};
+            let message = labels.listenerCollision;
+            if (Number.isInteger(port) && port > 0 && port <= 65535
+                && typeof nodeName === 'string' && nodeName.length <= 160 && nodeName.trim() === nodeName
+                && /^[\p{L}\p{M}\p{N} ._()#–—-]+(?![\s\S])/u.test(nodeName)
+                && typeof inboundTag === 'string' && /^[a-zA-Z0-9_.-]{1,64}(?![\s\S])/.test(inboundTag)) {
+                const fields = { port, nodeName, inboundTag };
+                message = labels.listenerCollisionNamed?.replace(/\{(port|nodeName|inboundTag)\}/g, (_, key) => fields[key]) || message;
+            }
+            return { title: labels.refused, message: message || labels.unavailable };
+        }
         if (error?.code === 'REBUILD_ACCOUNT_EXIT_LAYOUT_LEGACY' && error.retryAllowed === false) {
             return { title: labels.refused, message: labels.accountExitLayoutLegacy || labels.unavailable };
         }

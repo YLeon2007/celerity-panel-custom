@@ -9,7 +9,7 @@ const previewKeys = [
     'mainRestartCount', 'mainRestartWarning', 'routingServiceRequired',
     'accountExitRestart', 'accountExitXrayUnchanged', 'accountExitPreviewOnly',
     'accountExitPortCollision', 'accountExitPortsUnconfirmed', 'accountExitGeoChainUnsupported', 'accountExitPlainChainUnverified',
-    'accountExitLayoutLegacy',
+    'accountExitLayoutLegacy', 'listenerCollision', 'listenerCollisionNamed',
 ];
 const previewLabels = Object.fromEntries(previewKeys.map(key => [key, t('network.rebuildPreview.' + key)]));
 const clientKey = 'network.rebuildPreview.clientChanges.';
