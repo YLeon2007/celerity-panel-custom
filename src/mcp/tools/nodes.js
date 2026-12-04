@@ -603,11 +603,10 @@ async function manageNodeAction(args, emit, translate) {
 
         case 'delete': {
             if (!id) throw new Error('id is required for delete');
-            const node = await deleteStockNode(id);
+            const { node, handback } = await deleteStockNode(id);
             if (!node) return { error: `Node '${id}' not found`, code: 404 };
-            await invalidateNodesCache();
             logger.info(`[MCP] Deleted node ${node.name}`);
-            return { success: true, message: `Node '${node.name}' deleted` };
+            return { success: true, message: `Node '${node.name}' deleted`, ...handback };
         }
 
         case 'sync': {

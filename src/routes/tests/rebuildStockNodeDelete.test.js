@@ -3,6 +3,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const express = require('express');
+const sessionMiddleware = require('express-session');
+const { sign } = require('cookie-signature');
+const cors = require('cors');
 const { request } = require('node:http');
 const { mkdtempSync, rmSync, readFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
@@ -15,15 +18,21 @@ const State = require('../../modules/relay-l2tp/models/relayL2tpStateModel');
 const Account = require('../../modules/relay-l2tp/models/l2tpUserModel');
 const ApiKey = require('../../models/apiKeyModel');
 const requireAuth = require('../../middleware/auth');
+const { issuePanelCsrfToken } = require('../panel/csrf');
 require('../../services/sshPoolService').cleanupTimer.unref();
 const cache = require('../../services/cacheService');
-const helpers = require('../../utils/helpers');
 const { makeLocks, nodeLockVerifier } = require('../../services/rebuildLocks');
 const { GRANTS } = require('../../services/rebuildRelayGrantStore');
 const id = digit => new ObjectId(digit.repeat(24));
 const target = id('a'), peer = id('b'), linkId = id('c'), accountId = id('d'), stateId = id('e'), opId = id('f');
 const key = String(target);
 const marker = 'fixture-private-do-not-project';
+const origin = 'http://fixture.invalid';
+const sessionSecret = 'node-delete-fixture-signature';
+const cookie = `connect.sid=${encodeURIComponent(`s:${sign('node-delete-fixture', sessionSecret)}`)}`;
+const signedSession = { authenticated: true, adminUsername: 'fixture', cookie: { path: '/' } };
+const csrfToken = issuePanelCsrfToken({ session: signedSession });
+const browserHeaders = { cookie, host: 'fixture.invalid', origin, 'x-csrf-token': csrfToken };
 const dto = (kind, id) => ({ kind, id: String(id) });
 const query = value => {
     const q = { then: (ok, fail) => Promise.resolve(value).then(ok, fail), lean: async () => value };
@@ -38,15 +47,19 @@ async function fixture(t, fn) {
     t.after(() => { for (const k of ['C3_REBUILD_ENABLED', 'C3_REBUILD_REMOVE_UNREACHABLE']) {
         if (env[k] === undefined) delete process.env[k]; else process.env[k] = env[k];
     } });
-    let lock, inTransaction = false, card = { _id: target, name: 'Fixture' }, staged = [], reads = 0;
-    const rows = new Map(), effects = [];
-    const f = { rows, effects, get reads() { return reads; }, get locked() { return !!lock; }, get card() { return card; } };
+    let lock, inTransaction = false, card = { _id: target, name: 'Fixture' }, staged = [], reads = 0, releaseAttempts = 0;
+    const rows = new Map(), effects = [], invalidations = [];
+    const f = { rows, effects, invalidations, get reads() { return reads; }, get lock() { return lock; }, get locked() { return !!lock; },
+        get card() { return card; }, get releaseAttempts() { return releaseAttempts; } };
     const store = {
         async insertOne(row) { if (lock) throw Object.assign(new Error(marker), { code: 11000 }); lock = row; return { acknowledged: true }; },
         async findOne(filter) { return lock && (!filter.token || lock.token === filter.token) ? lock : null; },
         async deleteMany({ token }) {
+            releaseAttempts++;
             if (token !== lock?.token) return { acknowledged: true, deletedCount: 0 };
+            if (f.loseRelease === 'before') throw new Error(marker);
             lock = undefined;
+            if (f.loseRelease === 'after') throw new Error(marker);
             return { acknowledged: true, deletedCount: 1 };
         },
     };
@@ -65,7 +78,7 @@ async function fixture(t, fn) {
     const session = { client, transaction: { transition() { inTransaction = false; } },
         startTransaction(options) { this.transaction.options = options; inTransaction = true; staged = []; },
         inTransaction: () => inTransaction, async abortTransaction() { inTransaction = false; staged = []; },
-        async endSession() { held(); },
+        async endSession() { held(); if (f.failEndSession) throw new Error(marker); },
     };
     t.mock.method(connection, 'startSession', async () => { held(); return session; });
     t.mock.method(connection, 'getClient', () => client);
@@ -109,22 +122,30 @@ async function fixture(t, fn) {
         if (f.failPull) throw new Error(marker);
         return { acknowledged: true };
     });
-    t.mock.method(helpers, 'invalidateNodesCache', async () => effects.push('invalidate'));
+    t.mock.method(cache, 'invalidateNodes', async () => {
+        invalidations.push('nodes');
+        effects.push('invalidate');
+        if (f.failInvalidate) throw new Error(marker);
+    });
+    t.mock.method(cache, 'invalidateAllSubscriptions', async () => invalidations.push('subscriptions'));
+    t.mock.method(cache, 'invalidateDashboardCounts', async () => invalidations.push('dashboard counts'));
     t.mock.method(ApiKey, 'findByKey', async () => ({ _id: peer, scopes: f.scopes ?? [], keyPrefix: 'fixture', rateLimit: 100 }));
     t.mock.method(ApiKey, 'findByIdAndUpdate', async () => {});
     t.mock.method(cache, 'checkApiKeyRateLimit', async () => ({ allowed: true }));
 
     const app = express();
+    app.use(cors({ origin, credentials: true }), express.json(), express.urlencoded({ extended: true }));
+    const sessionStore = new sessionMiddleware.MemoryStore();
+    sessionStore.set('node-delete-fixture', signedSession);
+    app.use(sessionMiddleware({ store: sessionStore, secret: sessionSecret, resave: false, saveUninitialized: false }));
     // Use the shipping 5xx response-transform before the mounted API router.
     const entry = readFileSync(join(__dirname, '../../../index.js'), 'utf8');
     const start = entry.indexOf('app.use((req, res, next) => {', entry.indexOf('// Sanitize error details from 500 responses'));
     const end = entry.indexOf("app.set('view engine'", start);
     assert.ok(start > 0 && end > start);
     new Function('app', entry.slice(start, end))(app);
-    app.use((req, _res, next) => {
-        if (req.headers.cookie === 'fixture=session') req.session = { authenticated: true, adminUsername: marker };
-        next();
-    });
+    app.get('/api/nodes/sanitizer-control', (_req, res) => res.status(503).json({ error: marker }));
+
     const route = require.resolve('../nodes');
     delete require.cache[route];
     t.after(() => { delete require.cache[route]; });
@@ -135,10 +156,10 @@ async function fixture(t, fn) {
         const server = app.listen(socketPath, () => resolve(server));
         server.once('error', reject);
     });
-    f.call = (headers = { cookie: 'fixture=session' }, nodeId = key) => new Promise((resolve, reject) => {
-        const req = request({ socketPath, path: `/api/nodes/${nodeId}`, method: 'DELETE', headers, agent: false }, res => {
+    f.call = (headers = browserHeaders, nodeId = key, method = 'DELETE') => new Promise((resolve, reject) => {
+        const req = request({ socketPath, path: `/api/nodes/${nodeId}`, method, headers, agent: false }, res => {
             let body = ''; res.setEncoding('utf8'); res.on('data', bytes => { body += bytes; });
-            res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(body) }));
+            res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(body), headers: res.headers }));
         });
         req.on('error', reject); req.end();
     });
@@ -219,6 +240,52 @@ test('real guards preserve session and scoped API auth, while clear retry holds 
     assert.equal(f.locked, false);
 }));
 
+test('session DELETE requires panel CSRF before lock admission', { timeout: 5000 }, t => fixture(t, async f => {
+    assert.equal((await f.call({ cookie })).body.code, 'CSRF_TOKEN_INVALID');
+    assert.equal((await f.call({ ...browserHeaders, origin: 'http://elsewhere.invalid' })).body.code, 'CSRF_ORIGIN_INVALID');
+    assert.equal((await f.call({ ...browserHeaders, 'x-csrf-token': 'wrong', 'x-api-key': 'fixture-key' })).body.code, 'CSRF_TOKEN_INVALID');
+    assert.equal(f.reads, 0);
+    assert.equal(f.releaseAttempts, 0);
+    assert.deepEqual(f.effects, []);
+}));
+
+const handbackWarning = 'REBUILD_LOCK_RELEASE_UNCONFIRMED';
+for (const when of ['before', 'after']) {
+    test(`acknowledged DELETE stays successful with lock release reply lost ${when} removal`, { timeout: 5000 }, t => fixture(t, async f => {
+        f.loseRelease = when;
+        f.failEndSession = when === 'after';
+        f.failInvalidate = when === 'after';
+        const response = await f.call();
+        assert.equal(response.status, 200);
+        assert.deepEqual(response.body, { success: true, message: 'Нода удалена', warning: handbackWarning, retryAllowed: false });
+        assert.equal(f.card, null);
+        assert.equal(f.releaseAttempts, 1);
+        assert.deepEqual(f.effects, ['delete', 'pull', 'commit', 'invalidate']);
+        assert.deepEqual(f.invalidations, ['nodes', 'subscriptions', 'dashboard counts']);
+        assert.equal(f.locked, when === 'before');
+        if (f.locked) {
+            assert.equal(f.lock.allowStaleUnlock, false);
+            await assert.rejects(f.contender(), { code: 'REBUILD_BUSY' });
+        }
+        const read = await f.call(browserHeaders, `${key}/status`, 'GET');
+        assert.equal(read.status, 404);
+        assert.equal(read.headers['cache-control'], 'no-store');
+        assert.deepEqual((await f.call(browserHeaders, 'sanitizer-control', 'GET')).body, { error: 'Internal Server Error' });
+        assert.deepEqual(f.effects, ['delete', 'pull', 'commit', 'invalidate']);
+    }));
+}
+
+test('MCP reports the same committed result and invalidates the cache on handback failure', { timeout: 5000 }, t => fixture(t, async f => {
+    f.loseRelease = 'before';
+    const result = await require('../../mcp/tools/nodes').manageNode({ action: 'delete', id: key });
+    assert.deepEqual(result, { success: true, message: "Node 'Fixture' deleted", warning: handbackWarning, retryAllowed: false });
+    assert.equal(f.card, null);
+    assert.equal(f.lock.allowStaleUnlock, false);
+    assert.equal(f.releaseAttempts, 1);
+    assert.deepEqual(f.effects, ['delete', 'pull', 'commit', 'invalidate']);
+    assert.deepEqual(f.invalidations, ['nodes', 'subscriptions', 'dashboard counts']);
+}));
+
 test('failed proof and a pre-COMMIT write error refuse without deleting the card', { timeout: 5000 }, t => fixture(t, async f => {
     f.badRead = Link.collection.name;
     let result = await f.call();
@@ -252,6 +319,10 @@ test('lost COMMIT acknowledgement has no replay and retains the writer fence', {
     assert.ok(!JSON.stringify(result).includes(marker));
     assert.deepEqual(f.effects, ['delete', 'pull', 'commit']);
     assert.equal(f.locked, true);
+    assert.equal(f.lock.allowStaleUnlock, false);
+    assert.equal(f.releaseAttempts, 0);
+    assert.deepEqual(f.invalidations, []);
+    assert.equal((await f.call(browserHeaders, `${key}/status`, 'GET')).status, 404);
     assert.equal((await f.call()).body.code, 'REBUILD_BUSY');
     assert.deepEqual(f.effects, ['delete', 'pull', 'commit']);
 }));
@@ -265,6 +336,18 @@ test('a conflicting writer mode refuses before beginning a dependency proof', { 
     assert.equal(f.reads, 0);
     assert.deepEqual(f.effects, []);
     assert.equal(f.locked, false);
+}));
+
+test('flag-off Rebuild keeps stock writes but does not recast a confirmed delete as a handback failure', { timeout: 5000 }, t => fixture(t, async f => {
+    process.env.C3_REBUILD_REMOVE_UNREACHABLE = 'true';
+    f.loseRelease = 'before';
+    const response = await f.call({ cookie });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.warning, handbackWarning);
+    assert.equal(response.body.retryAllowed, false);
+    assert.equal(f.card, null);
+    assert.equal(f.releaseAttempts, 1);
+    assert.deepEqual(f.effects, ['delete', 'pull', 'invalidate']);
 }));
 
 test('flag-off bare delete and the classic path keep the legacy guards and persistence', { timeout: 5000 }, t => fixture(t, async f => {

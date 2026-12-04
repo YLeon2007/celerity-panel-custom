@@ -4,6 +4,10 @@ const { Types: { ObjectId } } = require('mongoose');
 const { relayListKey, parseRelayBindingList } = require('./rebuildRelayAuthorization');
 const { GRANTS, RETIRED, legacyBinding } = require('./rebuildRelayGrantStore');
 const { APPLIED_ACCOUNT_MAP, AccountExitAssignedError } = require('./rebuildAccountExitGuard');
+const { isRebuildEnabled } = require('./rebuildMode');
+
+const stockNodeDeleteProofEnabled = () => isRebuildEnabled() && process.env.C3_REBUILD_REMOVE_UNREACHABLE === '1';
+const nodeDeleteHandbackWarning = Object.freeze({ warning: 'REBUILD_LOCK_RELEASE_UNCONFIRMED', retryAllowed: false });
 
 const fail = code => Object.assign(new Error(code), { code });
 const unavailable = () => fail('REBUILD_NODE_DELETE_UNAVAILABLE');
@@ -106,4 +110,5 @@ function describeStockNodeDeleteError(error, t) {
 }
 
 module.exports = { assertNoIncidentLinks, assertNoRelayEnrollment, assertRelayDeleteExitsClear,
-    assertStockNodeDependencies, StockNodeDeleteRefusal, describeStockNodeDeleteError };
+    assertStockNodeDependencies, StockNodeDeleteRefusal, describeStockNodeDeleteError,
+    stockNodeDeleteProofEnabled, nodeDeleteHandbackWarning };

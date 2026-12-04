@@ -498,13 +498,19 @@
             removingUnreachable = true;
             try {
                 if (nodeResults.has(nodeId)) return await showRefusal(copy[nodeResults.get(nodeId)], copy.nodeDeleteTitle);
+                const csrf = window._networkCsrfToken;
+                if (!panelToken(csrf)) return await showRefusal(copy.sessionChanged, copy.nodeDeleteTitle);
                 if (!await showRebuildPreview({ title: copy.nodeDeleteTitle, details: nodeId, allowed: true,
                     warning: '', applyLabel: labels.remove }, labels)) return;
+                if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged, copy.nodeDeleteTitle);
+                const path = `/api/nodes/${nodeId}`;
                 let key = 'nodeUnknown', dependencies = [];
                 try {
-                    const { status, data } = await panelJson(`/api/nodes/${nodeId}`, { method: 'DELETE' });
-                    if (status === 200 && data?.success === true && !Object.hasOwn(data, 'error')) key = 'nodeDeleted';
-                    else if (status === 409 && data?.code === 'REBUILD_NODE_DEPENDENCIES_IN_USE' && Array.isArray(data.dependencies)) {
+                    const { status, data } = await panelJson(path, { method: 'DELETE', csrf });
+                    if (status === 200 && data?.success === true && !Object.hasOwn(data, 'error')) {
+                        if (data.warning === 'REBUILD_LOCK_RELEASE_UNCONFIRMED' && data.retryAllowed === false) key = 'nodeDeletedHandback';
+                        else if (!Object.hasOwn(data, 'warning')) key = 'nodeDeleted';
+                    } else if (status === 409 && data?.code === 'REBUILD_NODE_DEPENDENCIES_IN_USE' && Array.isArray(data.dependencies)) {
                         key = 'nodeBlocked';
                         dependencies = data.dependencies.slice(0, 100).flatMap(row => {
                             const label = fixedLabel(copy.dependencyKinds, row?.kind);
@@ -512,20 +518,32 @@
                         });
                         if (data.dependencies.length > 100) dependencies.push(copy.truncated);
                     } else if (status === 409 && ['REBUILD_NODE_DELETE_UNAVAILABLE', 'REBUILD_NODE_HAS_LINKS',
-                        'REBUILD_NODE_RETIRE_REQUIRED', 'REBUILD_BUSY'].includes(data?.code)) key = 'nodeRefused';
+                        'REBUILD_NODE_RETIRE_REQUIRED', 'REBUILD_LOCK_LOST', 'REBUILD_L2TP_NODE_WRITE_BLOCKED',
+                        'REBUILD_L2TP_ACCOUNTS_BLOCKED', 'REBUILD_ACCOUNT_EXIT_ASSIGNED', 'REBUILD_BUSY'].includes(data?.code)) key = 'nodeRefused';
+                    else if (status === 403 && ['CSRF_TOKEN_INVALID', 'CSRF_ORIGIN_INVALID', 'CSRF_AUTH_REQUIRED'].includes(data?.code)) key = 'sessionChanged';
                 } catch (_) { /* No acknowledgement is not a refusal. */ }
 
-                if (key === 'nodeUnknown' || key === 'nodeDeleted') nodeResults.set(nodeId, key);
-                if (key === 'nodeDeleted') {
+                const deleted = key === 'nodeDeleted' || key === 'nodeDeletedHandback';
+                const removeRow = () => {
                     for (const match of document.querySelectorAll(`[data-delete-rebuild-node="${nodeId}"]`)) {
                         match.closest('.node-row, .mobile-node-card')?.remove();
                     }
+                };
+                if (key === 'nodeUnknown' || deleted) nodeResults.set(nodeId, key);
+                if (deleted) {
+                    removeRow();
                 } else {
                     const card = button.closest('.node-row, .mobile-node-card')?.querySelector('[data-remove-unreachable-node]');
                     if (card) card.open = true;
                 }
+                const readback = ['nodeUnknown', 'nodeDeletedHandback'].includes(key)
+                    ? panelJson(`${path}/status`, { timeout: 10000 }).then(({ status, data }) => {
+                        // Presence is independent of the originating COMMIT or
+                        // release ACK. Readback may update the row, not the verdict.
+                        if (status === 404 && data?.error === 'Node not found') removeRow();
+                    }).catch(() => {}) : null;
                 await Promise.all([refreshRemovedLink(), showRebuildPreview({ title: copy.nodeDeleteTitle,
-                    warning: copy[key], details: dependencies.join('\n'), allowed: false }, labels)]);
+                    warning: copy[key], details: dependencies.join('\n'), allowed: false }, labels), readback]);
             } finally {
                 removingUnreachable = false;
             }

@@ -55,10 +55,12 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
     const scratch = mkdtempSync(path.join(process.env.TMPDIR, 'unreachable-browser-'));
     const browser = new Firefox();
     const requests = [], errors = [];
-    let scenario, present, reads, pageReads, holdRead, waiting, reply;
+    let scenario, present, reads, pageReads, holdRead, waiting, reply, nodePresent;
+    const nodeReads = [];
     const reset = (mode, response) => {
         scenario = mode; present = true; reads = 0; pageReads = 0; holdRead = false; waiting = null; reply = response;
-        requests.length = errors.length = 0;
+        nodePresent = true;
+        requests.length = errors.length = nodeReads.length = 0;
     };
     const server = createServer(async (req, res) => {
         const send = (data, status = 200, type = 'application/json') => {
@@ -95,6 +97,11 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                     name: 'Stored listener reference', active: true });
                 return send({ nodeId: route.split('/')[3], links, truncated: false });
             }
+            if (route === `/api/nodes/${source}/status` && req.method === 'GET') {
+                nodeReads.push(route);
+                if (reply?.holdNodeRead) await new Promise(resolve => { waiting = resolve; });
+                return nodePresent ? send({ status: 'online' }) : send({ error: 'Node not found' }, 404);
+            }
             if (req.method === 'GET' && /^\/(js|css|img)\//.test(route)) {
                 try {
                     return send(readFileSync(path.join(root, 'public', route)), 200,
@@ -103,6 +110,13 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             }
             if (route === `/api/nodes/${source}` && req.method === 'DELETE') {
                 requests.push(['DELETE', route]);
+                // Keep the loss-injection seam aligned with the real session route.
+                if (reply?.nodeHandback) {
+                    assert.equal(req.headers['x-csrf-token'], csrf);
+                    assert.match(req.headers.origin, /^http:\/\/127\.0\.0\.1:/);
+                    nodePresent = false;
+                    return send({ success: true, warning: 'REBUILD_LOCK_RELEASE_UNCONFIRMED', retryAllowed: false, message: marker });
+                }
                 if (reply?.nodeUnknown) return send({ code: 'REBUILD_NODE_DELETE_COMMIT_UNKNOWN', retryAllowed: false }, 409);
                 if (reply?.nodeDeleted) return send({ success: true });
                 return send({ code: 'REBUILD_NODE_DEPENDENCIES_IN_USE', error: marker, dependencies: [
@@ -350,6 +364,22 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         await open(); await browser.click(nodeDelete); await browser.wait(visibleDialog);
         await browser.click(apply); await waitForResult(words('en').nodeDeleted);
         assert.equal(await browser.evaluate(`!document.querySelector(${JSON.stringify(nodeDelete)})`), true);
+        assert.deepEqual(requests, [['DELETE', `/api/nodes/${source}`]]);
+        assert.equal(pageReads, 1);
+
+        reset('ordinary', { nodeHandback: true, holdNodeRead: true });
+        await open({ lang: 'ru' }); await browser.click(nodeDelete); await browser.wait(visibleDialog);
+        await browser.click(apply);
+        const handbackCopy = 'Узел удалён из панели. Освобождение блокировки не подтверждено. Не повторяйте удаление; обратитесь к администратору.';
+        await waitForResult(handbackCopy);
+        const nodeRows = id => `:is(.node-row, .mobile-node-card)[data-id="${id}"]`;
+        await browser.wait(`!document.querySelector('${nodeRows(source)}')`);
+        assert.equal(await browser.evaluate(`document.querySelectorAll('${nodeRows(target)}').length`), 2);
+        assert.equal(await browser.evaluate(`${warning}.includes(${JSON.stringify(marker)})`), false);
+        assert.equal(await browser.evaluate(`document.querySelector('${apply}').hidden`), true);
+        assert.deepEqual(nodeReads, [`/api/nodes/${source}/status`]);
+        waiting();
+        await browser.click(close); await browser.wait(`!${visibleDialog} && !C3RebuildPreview.isRemovingUnreachable()`);
         assert.deepEqual(requests, [['DELETE', `/api/nodes/${source}`]]);
         assert.equal(pageReads, 1);
 

@@ -6,7 +6,7 @@ const { t: translate } = require('../middleware/i18n');
 const { readAccountCount, formatRelayCounts } = require('./rebuildRelayCounts');
 const { assertNoPendingRelayAccounts } = require('./rebuildRelayAccountsStore');
 const { assertNoIncidentLinks, assertNoRelayEnrollment, assertRelayDeleteExitsClear, assertStockNodeDependencies,
-    StockNodeDeleteRefusal, describeStockNodeDeleteError } = require('./rebuildNodeDeleteGuard');
+    StockNodeDeleteRefusal, describeStockNodeDeleteError, stockNodeDeleteProofEnabled, nodeDeleteHandbackWarning } = require('./rebuildNodeDeleteGuard');
 const { ACCOUNT_EXIT_ASSIGNED, ACCOUNT_EXIT_ASSIGNED_KEY, APPLIED_ACCOUNT_MAP } = require('./rebuildAccountExitGuard');
 const { assertExitsUnused, assertPortalSourceExitsUnused, exitRefusalForError } = require('./rebuildExit');
 const { isPristine } = require('./rebuildRelayBackendStore');
@@ -77,7 +77,7 @@ async function withNodeWriterFence(write, lockOptions) {
     }, lockOptions);
 }
 
-async function withStockNodeDeleteProof(nodeId, write, select) {
+async function withStockNodeDeleteProof(nodeId, write, select, onDeleteAcknowledged) {
     const unavailable = () => new StockNodeDeleteRefusal('REBUILD_NODE_DELETE_UNAVAILABLE');
     if (typeof nodeId !== 'string' || !/^[a-f0-9]{24}(?![\s\S])/i.test(nodeId)) throw unavailable();
     const id = nodeId.toLowerCase();
@@ -118,7 +118,7 @@ async function withStockNodeDeleteProof(nodeId, write, select) {
                 result = await write({ session }, node, verifyHeld);
                 await verifyHeld();
                 return result;
-            }, () => { committing = true; });
+            }, () => { committing = true; }, () => onDeleteAcknowledged?.(result));
         } catch (error) {
             // Cleanup after a known majority commit cannot revoke the result.
             if (error instanceof AcknowledgedCommitCleanupError) return result;
@@ -134,9 +134,9 @@ async function withStockNodeDeleteProof(nodeId, write, select) {
     });
 }
 
-async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval = false, fullSetup = false, select } = {}) {
+async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval = false, fullSetup = false, select, onDeleteAcknowledged } = {}) {
     if (!isRebuildEnabled()) return write({}, undefined, async () => {});
-    if (bareDelete && process.env.C3_REBUILD_REMOVE_UNREACHABLE === '1') return withStockNodeDeleteProof(nodeId, write, select);
+    if (bareDelete && stockNodeDeleteProofEnabled()) return withStockNodeDeleteProof(nodeId, write, select, onDeleteAcknowledged);
     // Same singleton and lock ordering as Apply / Install / Remove. Never
     // admit from a route's previously loaded card or from a pending read made
     // outside the lock. Keep it held through host actions and related writes.
@@ -170,16 +170,36 @@ async function assertRelayNodeWritable(nodeId, code = WRITE_BLOCKED, bareDelete 
 async function deleteStockNode(nodeId) {
     const Node = require('../models/hyNodeModel');
     const User = require('../models/hyUserModel');
-    return withNodeWrite(nodeId, async (options, current, verify) => {
-        const deleted = await Node.findByIdAndDelete(options.session ? current._id : nodeId, options);
-        if (options.session && !deleted) throw new StockNodeDeleteRefusal('REBUILD_NODE_DELETE_UNAVAILABLE');
-        if (deleted) {
-            await verify();
-            const pull = await User.updateMany({ nodes: deleted._id }, { $pull: { nodes: deleted._id } }, options);
-            if (options.session && pull?.acknowledged !== true) throw new StockNodeDeleteRefusal('REBUILD_NODE_DELETE_UNAVAILABLE');
+    let acknowledged, node, handback;
+    try {
+        node = await withNodeWrite(nodeId, async (options, current, verify) => {
+            const deleted = await Node.findByIdAndDelete(options.session ? current._id : nodeId, options);
+            if (options.session && !deleted) throw new StockNodeDeleteRefusal('REBUILD_NODE_DELETE_UNAVAILABLE');
+            if (deleted) {
+                await verify();
+                const pull = await User.updateMany({ nodes: deleted._id }, { $pull: { nodes: deleted._id } }, options);
+                if (options.session && pull?.acknowledged !== true) throw new StockNodeDeleteRefusal('REBUILD_NODE_DELETE_UNAVAILABLE');
+                if (!options.session && pull?.acknowledged === true) acknowledged = deleted;
+            }
+            return deleted;
+        }, { bareDelete: true, onDeleteAcknowledged: deleted => { acknowledged = deleted; } });
+    } catch (error) {
+        // In the transactional branch only the original majority COMMIT ACK
+        // proves deletion, not a staged write, row absence or a lock error.
+        // In stock Rebuild mode, both non-transactional writes must have ACKed.
+        if (!acknowledged || error?.code !== nodeDeleteHandbackWarning.warning) throw error;
+        node = acknowledged;
+        handback = nodeDeleteHandbackWarning;
+        require('../utils/logger').warn('[Node delete] Committed; Rebuild lock release unconfirmed');
+    }
+    if (node) {
+        try { await require('../utils/helpers').invalidateNodesCache(); }
+        catch {
+            // A cache-side failure cannot turn a confirmed deletion into a retry.
+            require('../utils/logger').error('[Node delete] Cache invalidation failed after deletion');
         }
-        return deleted;
-    }, { bareDelete: true });
+    }
+    return { node, handback };
 }
 
 async function assertRelaySetupAllowed(node) {

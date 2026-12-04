@@ -41,6 +41,7 @@ if (locals.canRemoveUnreachable === true) {
     previewLabels.removeUnreachable.nodeDeleteTitle = t('nodes.confirmDelete');
     previewLabels.removeUnreachable.nodeBlocked = t('nodes.rebuildNodeDependenciesInUse');
     previewLabels.removeUnreachable.nodeRefused = t('nodes.rebuildNodeProofUnavailable');
+    previewLabels.removeUnreachable.nodeDeletedHandback = t('nodes.rebuildNodeDeleteHandbackUnconfirmed');
     previewLabels.removeUnreachable.reasons = removal?.reasons;
     previewLabels.removeUnreachable.dependencyKinds = removal?.dependencyKinds;
 }
@@ -97,4 +98,4 @@ previewLabels.close = t('common.close');
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
-<script src="/js/rebuild-preview.js?v=d2393ffa5fc69387"></script>
+<script src="/js/rebuild-preview.js?v=085883ffd556bb05"></script>

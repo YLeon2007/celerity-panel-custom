@@ -554,6 +554,7 @@
     "rebuildNodeDependenciesInUse": "节点仍有依赖项。请先解除依赖，再删除节点。",
     "rebuildNodeProofUnavailable": "无法验证节点依赖项或排除并发写入，已阻止删除节点。",
     "rebuildNodeDeleteCommitUnknown": "无法确认节点是否已删除。请勿重试；请检查节点状态并联系管理员。",
+    "rebuildNodeDeleteHandbackUnconfirmed": "节点已从面板删除，但无法确认锁是否已释放。请勿重试删除；请联系管理员。",
     "rebuildRoleChanged": "节点角色已变更，请刷新表单后重试。",
     "rebuildRoleBusy": "rebuild 锁正被占用或已丢失，请等待当前操作完成后重试。",
     "roleStandalone": "普通独立节点",

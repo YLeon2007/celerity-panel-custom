@@ -378,6 +378,7 @@
     "rebuildNodeDependenciesInUse": "Node deletion is blocked by existing dependencies. Resolve them before deleting the node.",
     "rebuildNodeProofUnavailable": "Node deletion is blocked because its dependencies or writer exclusion could not be verified.",
     "rebuildNodeDeleteCommitUnknown": "Node deletion could not be confirmed. Do not retry; check the node and contact an administrator.",
+    "rebuildNodeDeleteHandbackUnconfirmed": "Node deleted from the panel. Lock release could not be confirmed. Do not retry deletion; contact an administrator.",
     "rebuildRoleChanged": "The node role changed. Refresh the form and try again.",
     "rebuildRoleBusy": "The rebuild lock is busy or was lost. Try again after the current operation finishes.",
     "roleStandalone": "Regular standalone node",

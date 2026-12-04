@@ -24,6 +24,8 @@ const { checkVlessEncryption, hasEncryptionState, sanitizeEncryptionInput, settl
 const { redactNode } = vless;
 const { isXrayBridge, setupXrayForRole } = require('../services/xrayNodeAutoSetup');
 const { withNodeWrite, deleteStockNode, assertNodeEditAllowed, assertNodeExitsUnused, describeRoleError } = require('../services/rebuildRelayRoleGuard');
+const { stockNodeDeleteProofEnabled } = require('../services/rebuildNodeDeleteGuard');
+const { requirePanelCsrf } = require('./panel/csrf');
 
 function sendNodeWriteConflict(res, error) {
     const conflict = describeRoleError(error, res.locals.t);
@@ -586,21 +588,19 @@ router.put('/:id', requireScope('nodes:write'), async (req, res) => {
 /**
  * DELETE /nodes/:id - Удалить ноду
  */
-router.delete('/:id', requireScope('nodes:write'), async (req, res) => {
+router.delete('/:id', requireScope('nodes:write'), (req, res, next) => {
+    if (stockNodeDeleteProofEnabled() && req.session?.authenticated) return requirePanelCsrf(req, res, next);
+    next();
+}, async (req, res) => {
     try {
-        const node = await deleteStockNode(req.params.id);
+        const { node, handback } = await deleteStockNode(req.params.id);
         if (!node) return res.status(404).json({ error: 'Node not found' });
-
-        // Инвалидируем кэш
-        await invalidateNodesCache();
-        
         logger.info(`[Nodes API] Deleted node ${node.name}`);
-        
-        res.json({ success: true, message: 'Нода удалена' });
+        res.json({ success: true, message: 'Нода удалена', ...handback });
     } catch (error) {
         if (sendNodeWriteConflict(res, error)) return;
-        logger.error(`[Nodes API] Delete error: ${error.message}`);
-        res.status(500).json({ error: error.message });
+        logger.error('[Nodes API] Delete failed');
+        res.status(500).json({ error: 'Failed to delete node' });
     }
 });
 
@@ -609,7 +609,12 @@ router.delete('/:id', requireScope('nodes:write'), async (req, res) => {
  */
 router.get('/:id/status', requireScope('nodes:read'), async (req, res) => {
     try {
-        const node = await HyNode.findById(req.params.id).select('name status lastError onlineUsers lastSync');
+        const query = HyNode.findById(req.params.id).select('name status lastError onlineUsers lastSync');
+        if (stockNodeDeleteProofEnabled()) {
+            res.set('Cache-Control', 'no-store');
+            query.read('primary').readConcern('majority').maxTimeMS(5000);
+        }
+        const node = await query;
         
         if (!node) {
             return res.status(404).json({ error: 'Node not found' });
