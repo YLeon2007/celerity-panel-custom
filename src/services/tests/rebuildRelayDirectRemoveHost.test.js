@@ -2,6 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const { spawn, spawnSync } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const { createHash } = require('node:crypto');
@@ -78,7 +79,9 @@ if 'command' in f:
     limits = ['1s', '9s'] if joined_epoch else ['1s', '22s'] if scenario == 'retire-active' else ['4s', '125s']
     assert argv[:-1] == ['/usr/bin/timeout', '-k', *limits,
                          '/usr/bin/python3', '-I', '-B', '-c']
-    exec(compile(argv[-1], '<DIRECT command>', 'exec'), h)
+    replay_direct_stdin = runpy.run_path(str(Path(source).parent / 'tests/helpers/rebuildDirectStdinReplay.py'))['replay_direct_stdin']
+    with replay_direct_stdin(f.get('packed')):
+        exec(compile(argv[-1], '<DIRECT command>', 'exec'), h)
 else:
     exec(compile(Path(source).read_bytes(), source, 'exec'), h)
 def forbidden_signal(*args):
@@ -1602,8 +1605,9 @@ for (const epoch of ['reboot', 'reboot-legacy', 'xl2tpd-restart']) {
             disconnect() {}
             async exec(command, { stdin }, verify) {
                 await verify();
-                actions.push(JSON.parse(stdin).action);
-                let frame = { command, stdin };
+                const request = unframeDirectStdin(command, stdin);
+                actions.push(JSON.parse(request).action);
+                let frame = { command, stdin: request, packed: Buffer.isBuffer(stdin) ? stdin.toString('base64') : undefined };
                 if (!worker) {
                     frame = { ...frame, old, installed, network, backupId, nodeId, machineId };
                     worker = spawn('/usr/bin/python3', ['-I', '-B', '-c', fixture,
@@ -1678,7 +1682,8 @@ test('active retirement through the emitted DIRECT helper', async t => {
                 async exec(command, { stdin }, verify) {
                     assert.ok(currentUsers.every(user => !command.includes(user.password)));
                     await verify();
-                    let frame = { command, stdin };
+                    let frame = { command, stdin: unframeDirectStdin(command, stdin),
+                        packed: Buffer.isBuffer(stdin) ? stdin.toString('base64') : undefined };
                     if (!worker) {
                         frame = { ...frame, old, installed, network, backupId, nodeId, machineId, retirement, unproved, successful };
                         worker = spawn('/usr/bin/python3', ['-I', '-B', '-c', fixture,
@@ -1760,11 +1765,13 @@ test('inspectChap uses a full pinned transport and host frame without writes or 
                     const dir = mkdtempSync(join(process.cwd(), '.direct-inspect-fixture-'));
                     try {
                         assert.ok(!command.includes(alice.password) && !command.includes(bob.password));
-                        assert.deepEqual(JSON.parse(stdin), { action: 'inspect-chap', machineId, ...installation,
+                        const request = unframeDirectStdin(command, stdin);
+                        assert.deepEqual(JSON.parse(request), { action: 'inspect-chap', machineId, ...installation,
                             currentUsers, desiredUsers, ...(revokedLogin && { revokedLogin }) });
                         const result = spawnSync('/usr/bin/python3', ['-I', '-B', '-c', fixture,
                             join(__dirname, '../rebuildRelayDirectHost.py'), dir, 'chap-inspect-active'], {
-                            input: JSON.stringify({ old, installed, network, backupId, nodeId, machineId, observation, command, stdin }),
+                            input: JSON.stringify({ old, installed, network, backupId, nodeId, machineId, observation, command, stdin: request,
+                                packed: Buffer.isBuffer(stdin) ? stdin.toString('base64') : undefined }),
                             encoding: 'utf8', timeout: 10000, env: {},
                         });
                         assert.equal(result.status, 0, result.stderr || result.error?.message);

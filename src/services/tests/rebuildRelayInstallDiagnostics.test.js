@@ -2,6 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin, pythonDirectStdinReplay } = require('./helpers/unframeDirectStdin');
 const { spawnSync } = require('node:child_process');
 const { createHash, webcrypto } = require('node:crypto');
 const { readFileSync } = require('node:fs');
@@ -41,8 +42,9 @@ const root = join(__dirname, '../../..');
 // no manager/kernel/network command is allowed to run. The exception includes a
 // private filename so the producer's exception path is exercised, not fabricated.
 const hostPreflight = String.raw`
+${pythonDirectStdinReplay}
 import contextlib, io, json, re, shlex, stat, sys, types
-command, request = json.load(sys.stdin)
+command, request, packed = json.load(sys.stdin)
 argv = shlex.split(command)
 assert argv[:-1] == ['/usr/bin/timeout', '-k', '4s', '125s', '/usr/bin/python3', '-I', '-B', '-c']
 faults = []
@@ -52,7 +54,8 @@ def no_host_dispatch(event, _):
         raise AssertionError('non-modeled host dispatch')
 sys.addaudithook(no_host_dispatch)
 host = {'__name__': 'fixture_host'}
-exec(compile(argv[-1], '<DIRECT command>', 'exec'), host)
+with replay_direct_stdin(packed):
+    exec(compile(argv[-1], '<DIRECT command>', 'exec'), host)
 assert json.loads(request)['action'] == 'preflight'
 assert re.fullmatch(r'[a-f0-9]{32}', json.loads(request)['machineId'])
 host['os'].geteuid = lambda: 0
@@ -304,12 +307,13 @@ test('closed diagnostics reach the authenticated API and the localized install c
         connect() {}
         disconnect() {}
         exec(command, { stdin }) {
-            const { action, backupId } = JSON.parse(stdin);
+            const { action, backupId } = JSON.parse(unframeDirectStdin(command, stdin));
             log.push(action);
             if (action === 'preflight') {
                 if (scenario === 'host-preflight') {
                     const result = spawnSync('/usr/bin/python3', ['-I', '-B', '-c', hostPreflight], {
-                        input: JSON.stringify([command, stdin]), encoding: 'utf8', env: {}, timeout: 5000,
+                        input: JSON.stringify([command, unframeDirectStdin(command, stdin),
+                            Buffer.isBuffer(stdin) ? stdin.toString('base64') : null]), encoding: 'utf8', env: {}, timeout: 5000,
                     });
                     assert.deepEqual([result.status, result.stdout, result.stderr], [70, '', 'DIRECT_PREREQUISITE\n']);
                     return { code: result.status, stdout: result.stdout, stderr: result.stderr };
@@ -539,9 +543,9 @@ test('package diagnostics reach the authenticated route and localized Install co
     class SSH {
         connect() {}
         disconnect() {}
-        async exec(_command, { stdin }, verify) {
+        async exec(command, { stdin }, verify) {
             await verify();
-            const input = JSON.parse(stdin);
+            const input = JSON.parse(unframeDirectStdin(command, stdin));
             const { action, backupId } = input;
             if (action === 'prove-applied-main') return ok({ applied: input.appliedMain === snapshot.mainSha256 });
             if (action === packageWrite) {
@@ -652,9 +656,9 @@ test('fresh L2TP conflicts reach only the authenticated Install refusal envelope
     class SSH {
         connect() {}
         disconnect() {}
-        async exec(_command, { stdin }, verify) {
+        async exec(command, { stdin }, verify) {
             await verify();
-            actions.push(JSON.parse(stdin).action);
+            actions.push(JSON.parse(unframeDirectStdin(command, stdin)).action);
             return result;
         }
     }
@@ -720,9 +724,9 @@ test('late L2TP conflict preserves Install cleanup authority and never calls rol
     class SSH {
         connect() {}
         disconnect() {}
-        async exec(_command, { stdin }, verify) {
+        async exec(command, { stdin }, verify) {
             await verify();
-            const { action, backupId } = JSON.parse(stdin);
+            const { action, backupId } = JSON.parse(unframeDirectStdin(command, stdin));
             actions.push(action);
             if (action === 'preflight') return ok(ready);
             if (action === 'prepare') return ok(snapshot);
@@ -769,9 +773,9 @@ test('authenticated Install returns scoped consent, then consumes it only agains
     class SSH {
         connect() {}
         disconnect() {}
-        async exec(_command, { stdin }, verify) {
+        async exec(command, { stdin }, verify) {
             await verify();
-            const frame = JSON.parse(stdin);
+            const frame = JSON.parse(unframeDirectStdin(command, stdin));
             actions.push(frame.action);
             assert.equal(frame.foreignCleanup, undefined, 'stale consent must not reach the confirmed host path');
             return refusal(`DIRECT_${foreign} ${keys.join(',')} ${digest} ${cleanable.join(',')}\n`);

@@ -2,7 +2,7 @@
 
 const { isDeepStrictEqual: equal } = require('node:util');
 const { mongo: { BSON }, Types: { ObjectId } } = require('mongoose');
-const { assertNoIncidentLinks } = require('./rebuildNodeDeleteGuard');
+const { assertNoIncidentLinks, assertRelayDeleteExitsClear } = require('./rebuildNodeDeleteGuard');
 const { assertNoPendingRelayAccounts } = require('./rebuildRelayAccountsStore');
 const { isPristine } = require('./rebuildRelayBackendStore');
 const { inspectAccountSources, readClassicOperations } = require('./rebuildRelayAccountInventory');
@@ -118,6 +118,8 @@ function createRetireStore({ Link, Node, State, L2tpUser, env = process.env }) {
         if (expectedNode !== undefined && node !== expectedNode) return null;
         const card = unpack(node)?.image?.value;
         if (card?.type?.value !== 'xray' || card.cascadeRole?.value !== 'relay') throw stateConflict();
+        // Also covers Abandon and runs again in the graph settlement session.
+        await assertRelayDeleteExitsClear(State, L2tpUser, id, session, unavailable);
         const states = await many(State.collection, { node: refs }, session, 1);
         const accounts = await many(L2tpUser.collection, { relayNode: refs }, session, 2048);
         const grants = db.collection(GRANTS), retired = db.collection(RETIRED);

@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const { spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { once } = require('node:events');
@@ -114,9 +115,10 @@ async function fixture(t) {
         if (command === '/usr/local/bin/xray version') return ok('Xray 26.3.27\n');
         if (command.startsWith('/usr/bin/timeout -k 4s 125s /usr/bin/python3 -I -B -c ')) {
             assert.ok(state && !accepts);
-            const request = JSON.parse(opts.stdin);
+            const stdin = unframeDirectStdin(command, opts.stdin);
+            const request = JSON.parse(stdin);
             await beforeStdin?.();
-            const result = await host(node, 'direct', opts.stdin);
+            const result = await host(node, 'direct', stdin);
             trace.push({ node, action: request.action, request, result });
             return result;
         }

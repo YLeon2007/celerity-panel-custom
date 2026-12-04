@@ -5,7 +5,8 @@ const { makeLocks, withNode } = require('./rebuildLocks');
 const { t: translate } = require('../middleware/i18n');
 const { readAccountCount, formatRelayCounts } = require('./rebuildRelayCounts');
 const { assertNoPendingRelayAccounts } = require('./rebuildRelayAccountsStore');
-const { assertNoIncidentLinks, assertNoRelayEnrollment } = require('./rebuildNodeDeleteGuard');
+const { assertNoIncidentLinks, assertNoRelayEnrollment, assertRelayDeleteExitsClear } = require('./rebuildNodeDeleteGuard');
+const { ACCOUNT_EXIT_ASSIGNED, ACCOUNT_EXIT_ASSIGNED_KEY, APPLIED_ACCOUNT_MAP } = require('./rebuildAccountExitGuard');
 const { assertExitsUnused, assertPortalSourceExitsUnused, exitRefusalForError } = require('./rebuildExit');
 const { isPristine } = require('./rebuildRelayBackendStore');
 const { PROTECTED: VLESS_PROTECTED, UNAVAILABLE: VLESS_UNAVAILABLE } = require('./rebuildClientConfigOwnership');
@@ -22,6 +23,7 @@ const reasons = Object.freeze({
     REBUILD_NODE_HAS_LINKS: 'nodes.rebuildNodeHasLinks',
     REBUILD_NODE_RETIRE_REQUIRED: 'nodes.rebuildNodeRetireRequired',
     REBUILD_NODE_DELETE_UNAVAILABLE: 'nodes.rebuildNodeDeleteUnavailable',
+    [ACCOUNT_EXIT_ASSIGNED]: ACCOUNT_EXIT_ASSIGNED_KEY,
     [VLESS_PROTECTED]: 'nodes.xrayVlessEncProtected',
     [VLESS_UNAVAILABLE]: 'nodes.xrayVlessEncOwnershipUnavailable',
 });
@@ -32,7 +34,7 @@ async function relayRoleBlock(nodeId, preview, code = BLOCKED, bareDelete = fals
     let state;
     try {
         const State = require('../modules/relay-l2tp/models/relayL2tpStateModel');
-        const fields = bareDelete ? '+pskEncrypted +rebuildInstallToken +rebuildMachineId' : 'status desiredState';
+        const fields = bareDelete ? `+pskEncrypted +rebuildInstallToken +rebuildMachineId +${APPLIED_ACCOUNT_MAP}` : 'status desiredState';
         state = await primary(State.findOne({ node: nodeId }).select(fields)).lean();
     } catch {
         return fail(UNAVAILABLE);
@@ -76,10 +78,15 @@ async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval
     // outside the lock. Keep it held through host actions and related writes.
     const Node = require('../models/hyNodeModel');
     return withNodeWriterFence((options, verify) => withNode(nodeId, async () => {
-        if (bareDelete) await assertNoIncidentLinks(require('../models/cascadeLinkModel'), nodeId);
         const query = primary(Node.findById(nodeId));
         if (select) query.select(select);
         const node = await query;
+        if (bareDelete) {
+            if (node?.cascadeRole === 'relay') await assertRelayDeleteExitsClear(
+                require('../modules/relay-l2tp/models/relayL2tpStateModel'),
+                require('../modules/relay-l2tp/models/l2tpUserModel'), nodeId);
+            await assertNoIncidentLinks(require('../models/cascadeLinkModel'), nodeId);
+        }
         if (!node) return null;
         if (fullSetup) await assertRelaySetupAllowed(node);
         else if (requireRemoval || bareDelete) await assertRelayNodeWritable(nodeId, WRITE_BLOCKED, bareDelete);

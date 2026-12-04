@@ -316,6 +316,32 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
         driftPublication() { stored[0].rebuildApplyEpoch = 'e'.repeat(32); } };
 }
 
+test('standalone serial entry refuses an account exit before even admitting host authority', async t => {
+    const f = fixture(t);
+    const id = f.stored()[0].bridgeNode;
+    let probe = 0;
+    const service = f.make(() => assert.fail('must not admit host authority'), createRebuildService, {
+        State: { db: f.db, find: () => query([{ node: id, routingMode: 'follow-relay', routingVersion: 1,
+            status: 'installed', desiredState: 'installed' }]) },
+        L2tpUser: { collection: { name: 'l2tpusers' }, db: { collection(name) {
+            assert.equal(name, 'l2tpusers');
+            return { async findOne(filter, options) {
+                assert.ok(nodeLockVerifier(String(id))());
+                assert.ok(f.lock());
+                assert.deepEqual(filter.relayNode.$in.map(String), [String(id), String(id)]);
+                assert.deepEqual(options.projection, { _id: 1 });
+                probe++;
+                return { _id: new ObjectId() };
+            } };
+        } } },
+    });
+    await assert.rejects(service.applySerialMain(anchor), { code: 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY' });
+    assert.equal(probe, 1);
+    assert.equal(f.counts.open, 0);
+    assert.equal(f.counts.commit, 0);
+    assert.equal(f.lock(), null);
+});
+
 for (const fault of ['pre-ack-peer', 'pre-ack-peer-owner']) {
     test(`loss of a peer after sealing confirmed logs the pre-ACK predicate (${fault})`, async t => {
         const lines = [];

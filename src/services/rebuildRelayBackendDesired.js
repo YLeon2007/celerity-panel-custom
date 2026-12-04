@@ -17,7 +17,7 @@ function occupiedRange(cidr) {
     return [first, first + size - 1];
 }
 
-function makeDesired(nodeId, occupied, controlPlaneAddresses, key, { inherited, allocations = [] } = {}) {
+function makeDesired(nodeId, occupied, controlPlaneAddresses, key, { inherited, allocations = [], appliedAccountIps } = {}) {
     if (typeof key !== 'string' || key.length < 32) throw fail('REBUILD_L2TP_CREDENTIAL_KEY_INVALID');
     const ranges = occupied.map(row => occupiedRange(row.clientCidr));
     for (const address of controlPlaneAddresses) {
@@ -49,6 +49,9 @@ function makeDesired(nodeId, occupied, controlPlaneAddresses, key, { inherited, 
     }
     if (inherited?.length === 0) throw fail('REBUILD_L2TP_ACCOUNT_INVENTORY_INVALID');
     if (nextAddresses.length < (inherited?.length ?? 1)) throw fail('REBUILD_L2TP_ACCOUNT_POOL_EXHAUSTED');
+    if (appliedAccountIps && nextAddresses.slice(0, inherited?.length ?? 1).some(ip => appliedAccountIps.has(ip))) {
+        throw fail('REBUILD_L2TP_ACCOUNT_INVENTORY_INVALID');
+    }
     let accounts;
     if (inherited) {
         try {

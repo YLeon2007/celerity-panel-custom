@@ -74,7 +74,7 @@ assert [r['chain']['name'] for r in rows if 'chain' in r] == ['prerouting', 'inp
 maps = [r['map'] for r in rows if 'map' in r]
 if account_rows:
     m, = maps
-    assert (m['name'], m['type'], m['map']) == ('account_tproxy_ports', 'ipv4_addr', 'inet_service')
+    assert (m['name'], m['type'], m['map']) == ('acct', 'ipv4_addr', 'inet_service')
     assert sorted(m['elem']) == sorted([r['ipAddress'], r['port']] for r in account_rows)
 else:
     assert maps == []
@@ -88,18 +88,22 @@ assert rows == json.loads(run('nft', '-j', '-s', '-a', 'list', 'table', 'inet', 
 if payload['packetProbe']:
     # Both ends stay inside this fixture. Packet sockets put synthetic PPP
     # source addresses on the wire without creating any routes outside it.
-    run('ip', 'link', 'add', 'ppp-fixture', 'type', 'veth', 'peer', 'name', 'client-fixture')
-    run('ip', 'address', 'add', '10.255.1.1/24', 'dev', 'ppp-fixture')
-    run('ip', 'link', 'set', 'ppp-fixture', 'up')
-    run('ip', 'link', 'set', 'client-fixture', 'up')
+    for n, account in enumerate(account_rows):
+        ppp, peer = f'ppp-fixture{n}', f'client{n}'
+        run('ip', 'link', 'add', ppp, 'type', 'veth', 'peer', 'name', peer)
+        run('ip', 'address', 'add', f'10.255.1.{n+1}/32', 'peer', account['ipAddress'] + '/32', 'dev', ppp)
+        run('ip', 'link', 'set', ppp, 'up')
+        run('ip', 'link', 'set', peer, 'up')
+    unselected = '10.255.1.22'
+    run('ip', 'route', 'add', unselected + '/32', 'dev', 'ppp-fixture1')
     links = {x['ifname']: bytes.fromhex(x['address'].replace(':', '')) for x in json.loads(run('ip', '-j', 'link', 'show'))}
 
     with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as client:
-        client.bind(('client-fixture', 0))
-
-        def send(ip, i):
+        def send(ip, i, interface):
+            ppp, peer = f'ppp-fixture{interface}', f'client{interface}'
+            client.bind((peer, 0))
             msg = str(i).encode()
-            ethernet = links['ppp-fixture'] + links['client-fixture'] + b'\x08\x00'
+            ethernet = links[ppp] + links[peer] + b'\x08\x00'
             header = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 28 + len(msg), i, 0, 64, 17, 0,
                                  socket.inet_aton(ip), socket.inet_aton('192.0.2.89'))
             checksum = sum(struct.unpack('!10H', header))
@@ -116,27 +120,42 @@ if payload['packetProbe']:
                 listeners[p] = listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 listener.setsockopt(socket.SOL_IP, socket.IP_TRANSPARENT, 1)
                 listener.bind(('0.0.0.0', p))
-            unselected = '10.255.1.22'
             for i, (src, p) in enumerate([(r['ipAddress'], r['port']) for r in account_rows] + [(unselected, int(port))]):
-                msg = send(src, i)
+                msg = send(src, i, min(i, 1))
                 ready, _, _ = select.select(list(listeners.values()), [], [], 1)
                 assert ready == [listeners[p]], (src, p)
                 assert ready[0].recvfrom(16) == (msg, (src, 42000 + i))
             missing = account_rows[0]
+            send(missing['ipAddress'], 3, 1)
+            assert not select.select(list(listeners.values()), [], [], 0.2)[0], 'mapped source passed from the wrong peer'
+            run('ip', 'route', 'del', missing['ipAddress'] + '/32', 'dev', 'ppp-fixture0')
+            send(missing['ipAddress'], 4, 0)
+            assert not select.select(list(listeners.values()), [], [], 0.2)[0], 'mapped source passed without a peer route'
+            # Characterize legitimate re-assignment with a stale element: FIB
+            # binds the current peer route, not the identity of a PPP session.
+            run('ip', 'route', 'add', missing['ipAddress'] + '/32', 'dev', 'ppp-fixture1')
+            msg = send(missing['ipAddress'], 7, 1)
+            assigned = listeners[missing['port']]
+            assert select.select(list(listeners.values()), [], [], 1)[0] == [assigned]
+            assert assigned.recvfrom(16) == (msg, (missing['ipAddress'], 42007))
+            send(missing['ipAddress'], 8, 0)
+            assert not select.select(list(listeners.values()), [], [], 0.2)[0], 'former peer still matched after reassignment'
+            run('ip', 'route', 'del', missing['ipAddress'] + '/32', 'dev', 'ppp-fixture1')
+            run('ip', 'route', 'add', missing['ipAddress'] + '/32', 'dev', 'ppp-fixture0')
             listeners.pop(missing['port']).close()
-            send(missing['ipAddress'], 3)
+            send(missing['ipAddress'], 5, 0)
             assert not select.select(list(listeners.values()), [], [], 0.2)[0], 'selected source fell through to the default'
-            msg = send(unselected, 4)
+            msg = send(unselected, 6, 1)
             fallback = listeners[int(port)]
             assert select.select(list(listeners.values()), [], [], 1)[0] == [fallback]
-            assert fallback.recvfrom(16) == (msg, (unselected, 42004))
+            assert fallback.recvfrom(16) == (msg, (unselected, 42006))
         finally:
             for listener in listeners.values():
                 listener.close()
 
 if account_rows:
     ip = account_rows[0]['ipAddress']
-    run('nft', 'delete', 'element', 'inet', table, 'account_tproxy_ports', '{', ip, '}')
+    run('nft', 'delete', 'element', 'inet', table, 'acct', '{', ip, '}')
     try:
         unit['main']()
     except (ValueError, KeyError):

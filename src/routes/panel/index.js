@@ -15,7 +15,7 @@ const {
 const { checkIpWhitelist, requireAuth, requireOnboarding, render } = require('./helpers');
 const { issuePanelCsrfToken, requirePanelCsrf } = require('./csrf');
 const { submitRemoval, cancelRemoval } = require('./rebuildRelayRemove');
-const { accountHandler, accountExitHandler, exitPath } = require('./rebuildRelayAccounts');
+const { accountHandler } = require('./rebuildRelayAccounts');
 
 const authRoutes = require('./auth');
 const wizardRoutes = require('./wizard');
@@ -78,6 +78,7 @@ function createPanelRouter({
     router.use('/', exposePanelCsrfToken);
 
     rebuildL2tp?.mountReveals(router);
+    rebuildL2tp?.mountAccountExits(router, injectedL2tpRateLimiter);
     rebuildL2tp?.mountAdmission(router, injectedL2tpRateLimiter);
     rebuildL2tp?.mountRetire(router, injectedL2tpRateLimiter);
     rebuildL2tp?.mountInstallRecovery(router, injectedL2tpRateLimiter);
@@ -102,8 +103,7 @@ function createPanelRouter({
 
     if (rebuildEnabled) {
         router.get(installProgress.path, requireAuth, requireOnboarding, installProgress.handler());
-        router.get(exitPath, requireAuth, requireOnboarding, rebuildL2tp.readAccountExits);
-        router.post(exitPath, requireAuth, requireOnboarding, requirePanelCsrf, injectedL2tpRateLimiter, accountExitHandler());
+
         // Same panel IP whitelist, authenticated session, onboarding, CSRF and
         // rate limiter as the stock installer. No API-key-only install route.
         router.post('/rebuild/relays/:id/l2tp/install', requireAuth, requireOnboarding,

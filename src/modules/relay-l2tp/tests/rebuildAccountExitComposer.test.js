@@ -61,6 +61,11 @@ const digest = profiles => createHash('sha256').update(JSON.stringify(profiles))
 // witness. Assert exact array/config bytes, not just the transparent suffix.
 const v1647Digest = '388a175bf6d20d31b8271183ca63e344f9b8346be53157a246bbffe151648447';
 
+test('B: even an injected resolver cannot allow chained Geo through an existing portal channel', () => {
+    assert.throws(() => make([row(20, pick(8))], { chainApply: true }),
+        { code: 'REBUILD_ACCOUNT_EXIT_GEO_CHAIN_UNSUPPORTED' });
+});
+
 test('frozen v1.6.47 source profile witness', () => {
     const got = digest(composeRebuildProfiles(source));
     assert.equal(got, v1647Digest);
@@ -108,42 +113,37 @@ test('mixed same-relay account pins union by exit and keep the inherited geo/def
     assert.equal(route(main, 'API_INBOUND'), 'API');
     assert.equal(route(cfg(profiles, 6, 'bridge'), 'fwd-hop-0000000e', 'geoip:private'), 'block');
     for (const { ipAddress } of rows) assert.ok(!JSON.stringify(profiles).includes(ipAddress));
+    const stockMain = cfg(composeRebuildProfiles(source), 3);
+    assert.deepEqual({ ...main, inbounds: main.inbounds.filter(i => !inbounds.includes(i)),
+        routing: { ...main.routing, rules: main.routing.rules.filter(r => !r.inboundTag?.some(t => inbounds.some(i => i.tag === t))) } },
+    stockMain, 'strip only added ingress/rules to recover the complete stock MAIN');
     const untouched = p => p.nodeId !== id(3) || p.profile !== 'main';
     assert.deepEqual(profiles.filter(untouched), composeRebuildProfiles(source).filter(untouched));
     assert.deepEqual(composeRebuildProfiles({ ...source, accountExitsByRelay: new Map([[id(3), rows]]), resolveAccountExit }), profiles);
 });
 
-test('a selected relay branch requires the flag and reuses an existing portal channel with the same terminal policy', () => {
-    assert.throws(() => make([row(20, pick(8))]), { code: 'REBUILD_L2TP_ACCOUNTS_EXIT_CHAIN_DISABLED' });
+test('an existing portal Geo channel stays intact and does not make a chained account selection eligible', () => {
     const existing = composeRebuildProfiles(source);
-    const { profiles } = make([row(20, pick(8))], { chainApply: true });
-    const head = cfg(profiles, 3);
+    const head = cfg(existing, 3), tail = cfg(existing, 4);
     const fromPortal = route(head, 'fwd-hop-0000000b');
     assert.match(fromPortal, /^rebuild-rp-egress-/);
     assert.notEqual(fromPortal, 'rebuild-rp-egress-0000000c');
-    assert.equal(route(head, tag(8)), fromPortal);
-    assert.equal(accountInbounds(head)[0].sniffing.routeOnly, false, 'carry domain across the reverse hop');
-    const tailIngress = fromPortal.replace('-egress-', '-ingress-');
-    const tail = cfg(profiles, 4);
-    assert.equal(route(tail, tailIngress, 'full:tail.invalid'), 'rebuild-rp-egress-00000011');
-    assert.equal(route(tail, tailIngress, 'geoip:us'), 'rebuild-rp-egress-00000011');
-    assert.equal(route(tail, tailIngress, 'full:tail-closed.invalid'), 'block');
-    assert.equal(route(tail, tailIngress), 'fwd-00000010');
-    assert.deepEqual(tail, cfg(existing, 4));
-    assert.equal(head.inbounds.length, cfg(existing, 3).inbounds.length + 1);
+    const ingress = fromPortal.replace('-egress-', '-ingress-');
+    assert.equal(route(tail, ingress, 'full:tail.invalid'), 'rebuild-rp-egress-00000011');
+    assert.equal(route(tail, ingress), 'fwd-00000010');
+    assert.throws(() => make([row(20, pick(8, false))], { chainApply: true }),
+        { code: 'REBUILD_ACCOUNT_EXIT_PLAIN_CHAIN_UNVERIFIED' });
+    assert.deepEqual(composeRebuildProfiles(source), existing);
 });
 
-test('a new selected branch uses a dedicated channel only for a divergent suffix', () => {
-    const { profiles } = make([row(20, pick(8, false)), row(21, pick(7, true))], { chainApply: true });
-    const head = cfg(profiles, 3);
-    const tail = cfg(profiles, 4);
-    assert.equal(route(head, tag(7)), 'rebuild-rp-egress-0000000c');
-    const portal = route(head, 'fwd-hop-0000000b');
-    const account = route(head, tag(8));
-    assert.notEqual(account, portal);
-    assert.notEqual(account, 'rebuild-rp-egress-0000000c');
-    assert.equal(route(tail, account.replace('-egress-', '-ingress-'), 'full:tail.invalid'), 'fwd-00000010');
-    assert.equal(route(tail, portal.replace('-egress-', '-ingress-'), 'full:tail.invalid'), 'rebuild-rp-egress-00000011');
+test('plain chained selections cannot synthesize a new channel or rely on an unverified stock suffix', () => {
+    const noTailGeo = source.links.filter(l => ![id(17), id(20)].includes(l._id));
+    assert.equal(route(cfg(composeRebuildProfiles({ ...source, links: noTailGeo }), 4), 'rebuild-rp-ingress-0000000c'),
+        'rebuild-rp-egress-0000000f', 'the stock suffix really is plain');
+    assert.throws(() => make([row(21, pick(7, false))], { links: noTailGeo, chainApply: true }),
+        { code: 'REBUILD_ACCOUNT_EXIT_PLAIN_CHAIN_UNVERIFIED' });
+    assert.throws(() => make([row(20, pick(8, false))], { chainApply: false }),
+        { code: 'REBUILD_L2TP_ACCOUNTS_EXIT_CHAIN_DISABLED' });
 });
 
 test('same exit keeps separate geo and no-geo policy, with only the source map changing when accounts move', () => {
@@ -185,25 +185,9 @@ test('same exit keeps separate geo and no-geo policy, with only the source map c
     ]);
 });
 
-test('same chained exit splits terminal policy without replacing an equivalent portal channel', () => {
-    const rows = [row(70, pick(8, false)), row(71, pick(8))];
-    assert.throws(() => make(rows), { code: 'REBUILD_L2TP_ACCOUNTS_EXIT_CHAIN_DISABLED' });
-    const { profiles } = make(rows, { chainApply: true });
-    const head = cfg(profiles, 3), tail = cfg(profiles, 4);
-    const [primary, alternate] = accountInbounds(head);
-    assert.deepEqual([primary.tag, alternate.tag], [tag(8), `${tag(8)}-no-geo`]);
-    const geoWire = route(head, primary.tag), plainWire = route(head, alternate.tag);
-    assert.equal(geoWire, route(head, 'fwd-hop-0000000b'));
-    assert.notEqual(plainWire, geoWire);
-    assert.equal(primary.sniffing.routeOnly, false);
-    assert.equal(alternate.sniffing.routeOnly, true);
-    const geoIngress = geoWire.replace('-egress-', '-ingress-');
-    const plainIngress = plainWire.replace('-egress-', '-ingress-');
-    assert.equal(route(tail, geoIngress, 'full:tail.invalid'), 'rebuild-rp-egress-00000011');
-    assert.equal(route(tail, geoIngress, 'full:tail-closed.invalid'), 'block');
-    for (const selector of ['full:tail.invalid', 'geoip:us', 'full:tail-closed.invalid']) {
-        assert.equal(route(tail, plainIngress, selector), 'fwd-00000010');
-    }
+test('a direct override cannot mask a chained Geo refusal in the same account batch', () => {
+    assert.throws(() => make([row(70, pick(5, false)), row(71, pick(8))], { chainApply: true }),
+        { code: 'REBUILD_ACCOUNT_EXIT_GEO_CHAIN_UNSUPPORTED' });
 });
 
 test('equivalent same-exit choices share the canonical inlet even when every account toggles relayGeo', () => {

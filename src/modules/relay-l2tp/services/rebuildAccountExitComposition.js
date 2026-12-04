@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { isIP } = require('node:net');
 const { rebuildId, requireRebuild } = require('../domain/rebuildTopologyCompiler');
+const { assertAccountExitPath } = require('../domain/rebuildAccountExit');
 const { buildTransitChannels } = require('./rebuildTransitChannels');
 
 // Below the usual ephemeral range and separate from scoped channels (26000–31999)
@@ -58,8 +59,9 @@ function planAccountExitChannels(graph, { accountExitsByRelay, chainApply, resol
             if (row.exit == null) continue;
             requireRebuild(typeof resolveAccountExit === 'function', 'REBUILD_ACCOUNT_EXIT_RESOLVER_REQUIRED');
             const policy = projectedPolicy(graph, relayId, resolveAccountExit(graph, relayId, row.exit, { chainApply }));
-            requireRebuild(policy.path.length === 1 || chainApply === true, 'REBUILD_L2TP_ACCOUNTS_EXIT_CHAIN_DISABLED');
             const relayGeo = row.exit.relayGeo !== false;
+            requireRebuild(policy.defaultLink.target === row.exit.nodeId, POLICY);
+            assertAccountExitPath(policy.path, relayGeo, chainApply);
             requireRebuild(relayGeo || !policy.geoLinks.length, POLICY);
             const exitId = policy.defaultLink.target;
             if (!picks.has(exitId)) picks.set(exitId, { path: policy.path });
@@ -129,24 +131,25 @@ function allocatePort(relayId, key, reserved) {
 }
 
 function attachAccountExits({ nodeId, plans, main, bridge, sharedPolicy, subscriberDenies,
-    occupiedPorts, channels, addPolicy }) {
+    occupiedPorts, addPolicy }) {
     const reserved = new Set([...occupiedPorts, ...[...main.inbounds, ...bridge.inbounds].map(i => i.port)]);
     // attachLocalFollowRelay already validated and emitted these exact guards;
     // reuse their selectors, not just an approximation of private addresses.
     const guards = main.routing.rules.filter(rule => rule.outboundTag === 'rebuild-l2tp-block'
         && rule.inboundTag?.length === 1 && rule.inboundTag[0] === 'rebuild-relay-ingress');
     requireRebuild(guards.some(rule => rule.ip?.includes('geoip:private')), POLICY);
+
     const firstShared = main.routing.rules.indexOf(sharedPolicy[0]);
     requireRebuild(firstShared >= 0, POLICY);
     const start = main.routing.rules.length;
     const rows = [];
-    for (const { key, seed, localPolicy, addresses } of plans) {
+    for (const { key, localPolicy, addresses } of plans) {
         const tag = `relay-l2tp-x-${key}`;
         const prefix = `rebuild-account-exit-${key}-`;
         const port = allocatePort(nodeId, key, reserved);
         main.inbounds.push({ tag, listen: '0.0.0.0', port, protocol: 'dokodemo-door',
             settings: { network: 'tcp,udp', followRedirect: true }, streamSettings: { sockopt: { tproxy: 'tproxy' } },
-            sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: !channels.carryFrom.has(seed.id) } });
+            sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: true } });
         for (const [kind, rules] of [['guard', guards], ['deny', subscriberDenies]]) {
             for (const [i, rule] of rules.entries()) {
                 main.routing.rules.push({ ...rule, inboundTag: [tag], ruleTag: `${prefix}${kind}-${i}` });

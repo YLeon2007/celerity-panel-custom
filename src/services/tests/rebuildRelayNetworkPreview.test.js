@@ -68,8 +68,8 @@ test('mixed account map is deterministic, scoped, pinned, and keeps the default 
     assert.match(nft, /elements = \{ 10\.255\.1\.4 : 12346, 10\.255\.1\.21 : 12347 \}/);
     const rules = nft.split('\n').filter(line => line.includes('ip saddr') && line.includes('meta l4proto'));
     const scope = '        iifname "ppp*" ip saddr 10.255.1.0/24 meta l4proto { tcp, udp } ';
-    assert.deepEqual(rules, [scope + 'tproxy ip to :ip saddr map @account_tproxy_ports meta mark set 77 accept',
-        scope + 'ip saddr @account_tproxy_ports drop',
+    assert.deepEqual(rules, [scope + 'fib saddr . iif oif exists tproxy ip to :ip saddr map @acct meta mark set 77 accept',
+        scope + 'ip saddr @acct drop',
         scope + 'tproxy ip to :12345 meta mark set 77 accept']);
     assert.match(nft, /th dport \{ 12345, 12346, 12347 \} drop/);
     const stock = renderNetworkCandidate(input).nft;

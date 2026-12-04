@@ -2,6 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const { spawnSync } = require('node:child_process');
 const { createRelayDirect } = require('../rebuildRelayDirect');
 const attested = require('./helpers/rebuildRelayDirectWire');
@@ -30,7 +31,7 @@ function fixture(reply, override = {}) {
             assert.ok(Buffer.byteLength(command) + 1 <= 128 * 1024, 'fits Linux MAX_ARG_STRLEN');
             assert.ok(!command.includes(backupId) && !command.includes(machineId));
             assert.equal(timeout, 12000);
-            assert.deepEqual(JSON.parse(stdin), { action: 'session-count', machineId, ...request });
+            assert.deepEqual(JSON.parse(unframeDirectStdin(command, stdin)), { action: 'session-count', machineId, ...request });
             if (reply instanceof Error) throw reply;
             return typeof reply === 'function' ? reply(command) : reply;
         }

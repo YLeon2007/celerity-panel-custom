@@ -13,7 +13,9 @@ const { mountAdmission, admissionPath, validAdmissionJson, reject: rejectAdmissi
     validNodeId, validActor, grantEffectStatus, identityChanged } = require('./rebuildRelayAdmission');
 const { retirePath, validRetireJson, rejectRetire, mountRetire } = require('./rebuildRelayRetire');
 const { observe, readObservation, header, rebuildL2tpScriptVersion } = require('./rebuildL2tpObservation');
-const { exitPath, invalidAccountRequest } = require('./rebuildRelayAccounts');
+const { exitPath, accountExitHandler, invalidAccountRequest } = require('./rebuildRelayAccounts');
+const { ACCOUNT_EXIT_ASSIGNED } = require('../../services/rebuildAccountExitGuard');
+const { accountExitAssignedResponse } = require('./rebuildAccountExitRefusal');
 
 const pagePath = /^\/l2tp$/;
 const accountPath = /^\/rebuild\/relays\/l2tp\/accounts\/reveal$/;
@@ -192,7 +194,8 @@ function mountOverview(router, getOverview, exposePanelCsrfToken) {
                 // Read the request-bound witness before loading the overview. A
                 // completion during the GET cannot vouch for an earlier snapshot.
                 const outcome = req.url === '/l2tp' && readObservation(req);
-                const model = await getOverview().overview();
+                const model = await getOverview().overview({ includeAccountExitChoices: hasSessionId(req)
+                    && req.query.view !== 'only' && changedRelayId === null });
                 if (outcome) res.set(header, `${req.headers[header]}:${outcome}`);
                 return renderPage(res, { ...model, changedRelayId,
                     canRequestInstallRecovery: hasSessionId(req) && validActor(req.session.adminUsername) && req.query.view !== 'only',
@@ -283,6 +286,7 @@ function mountReconcile(router, getOverview, reconcile, limiter) {
             // A host refusal is diagnostic only while the pending fence still
             // exists. Busy, lost replies and unclassified outcomes stay pending.
             if (await hasPendingAccounts()) {
+                if (failureCode === ACCOUNT_EXIT_ASSIGNED) return accountExitAssignedResponse(req, res, { retryAllowed: false });
                 if (outcomeUnknown) return res.status(409).json({ error: { code: reconcileUnknown, outcome: 'unknown', retryAllowed: false } });
                 if (identityBlocked || failureCode === reconcileBlocked || failureCode === identityChanged) return manualBlock();
                 if (foreignChange) return res.status(409).json({ error: { code: runtimeForeignChange, retryAllowed: false } });
@@ -331,6 +335,9 @@ function mountInstallRecovery(router, limiter) {
             acknowledge('can_install_again');
             return res.json({ executionMode: 'rebuild', status: 'can_install_again', nodeId });
         } catch (error) {
+            if (error?.code === ACCOUNT_EXIT_ASSIGNED && error.outcome === undefined) {
+                return accountExitAssignedResponse(req, res, { retryAllowed: false });
+            }
             if (error?.retryAllowed === false && error.outcome === undefined && !error.remoteOutcomeUncertain) {
                 if (error.code === 'REBUILD_L2TP_INSTALL_RECOVERY_NO_STATE') {
                     return res.status(409).json({ error: { code: error.code, retryAllowed: false } });
@@ -413,16 +420,19 @@ function createRoutes(service, admission) {
     return {
         mountNoStore,
         mountOverview: (router, exposePanelCsrfToken) => mountOverview(router, getOverview, exposePanelCsrfToken),
-        readAccountExits: async (req, res) => {
-            if (req.url.includes('?')) return revealError(res, 400, invalidAccountRequest);
-            if (!isRebuildEnabled()) return revealError(res, 409, 'REBUILD_L2TP_ACCOUNTS_DISABLED');
-            try {
-                const { accounts, accountsPending, canManageAccounts } = await getOverview().overview();
-                return res.json({ accounts: accounts.map(({ login, enabled, consistent, addresses }) => ({ login, enabled, consistent,
-                    addresses: addresses.map(({ id, ip, exit, exitInvalid }) => ({ id, ip, ...(exitInvalid ? { exitInvalid: true } : { exit }) })),
-                })),
-                    accountsPending, canManageAccounts });
-            } catch { return revealError(res, 503, 'REBUILD_L2TP_ACCOUNTS_PERSISTENCE_UNAVAILABLE'); }
+        mountAccountExits(router, limiter) {
+            const onboarded = requireCompletedOnboarding(res => revealError(res, 503, 'REBUILD_L2TP_ACCOUNTS_PERSISTENCE_UNAVAILABLE'));
+            router.post(exitPath, requireAuth, requireSessionId, requirePanelCsrf, onboarded, limiter, accountExitHandler());
+            router.get(exitPath, requireAuth, requireSessionId, onboarded, async (req, res) => {
+                if (req.url.includes('?')) return revealError(res, 400, invalidAccountRequest);
+                if (!isRebuildEnabled()) return revealError(res, 409, 'REBUILD_L2TP_ACCOUNTS_DISABLED');
+                try {
+                    const { accounts, accountsPending, canManageAccounts } = await getOverview().overview();
+                    return res.json({ accounts: accounts.map(({ login, enabled, consistent, addresses }) => ({ login, enabled, consistent,
+                        addresses: addresses.map(({ id, ip, exit, exitInvalid }) => ({ id, ip, ...(exitInvalid ? { exitInvalid: true } : { exit }) })),
+                    })), accountsPending, canManageAccounts });
+                } catch { return revealError(res, 503, 'REBUILD_L2TP_ACCOUNTS_PERSISTENCE_UNAVAILABLE'); }
+            });
         },
         mountReconcile: (router, limiter) => mountReconcile(router, getOverview, reconcile, limiter),
         mountReveals: router => mountReveals(router, getOverview),

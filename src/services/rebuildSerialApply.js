@@ -17,6 +17,7 @@ const { logMainFenceCheck, logPreAckPeer } = require('./rebuildMainFenceChecks')
 const { transactOnce, AcknowledgedCommitCleanupError } = require('./rebuildRelayInstallTransaction');
 const { createMainPublicationEvidence, mainPublicationImage: image } = require('./rebuildMainPublicationEvidence');
 const { logTerminalCheck, logTerminalPeer, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
+const { field: accountMapField, hasAccountProfile } = require('./rebuildAccountApply');
 
 const MAX = 128;
 const inventoryLimit = 2048;
@@ -50,7 +51,7 @@ function publication(link, roles, pins) {
 // In-process seam only. Ordinary Apply joins its already admitted transports;
 // untouched peers supply read-only identity and MAIN digests, never a writer.
 // The provider proves preserved routes and agent reconciliation on touched MAINs.
-function createSerialApply({ Link, Node, State, env, locks, gate, compose, readStates, publishedKeyMismatch, invalidate, admit, syncNodeUsers }) {
+function createSerialApply({ Link, Node, State, env, locks, gate, compose, readStates, publishedKeyMismatch, invalidate, admit, syncNodeUsers, hasStoredAccountExit }) {
     return async (linkId, joined) => {
         gate();
         need(typeof linkId === 'string' && id.test(linkId), 'REBUILD_INVALID_REQUEST');
@@ -104,6 +105,9 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                     need(await verify() !== false && nodeFences.every(owns => owns()) && env.ENCRYPTION_KEY === root);
                 };
                 await locked();
+                need(![...states.values()].some(row => Object.hasOwn(row, accountMapField)), 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY');
+                if (!confirmation) need(typeof hasStoredAccountExit === 'function' && !await hasStoredAccountExit(states, locked),
+                    'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY');
                 const copy = row => unpack(BSON.serialize(row));
                 // These are private, read-only composition inputs. No host
                 // writer may be opened by admit(); that belongs to the adapter.
@@ -111,6 +115,7 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                     links: links.map(copy), states: new Map([...states].map(([n, row]) => [n, copy(row)])), verify: locked });
                 const { before, profiles, peers, journal, artifacts, verifyFence, openWindow, verifySnapshot,
                     verifyAgentEndpoint, readAgentManagedFlows, prove, verifyTerminal, observe } = authority ?? {};
+                if (Array.isArray(before)) need(!before.some(row => hasAccountProfile(row.config)), 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY');
                 need(journal && artifacts && peers instanceof Map && peers.size === ids.length &&
                     ids.every(n => isSha(peers.get(n)?.authoritySha256) && typeof peers.get(n)?.verify === 'function') &&
                     new Set(ids.map(n => peers.get(n).authoritySha256)).size === ids.length &&
@@ -125,6 +130,7 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                 }));
                 const composition = { ...profiles, nodes, links: prepared, affectedNodeIds: ids, followRelayStates: [...states.values()] };
                 const after = compose(composition);
+                need(!after.some(row => hasAccountProfile(row.config)), 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY');
                 if (confirmation) {
                     const configs = rows => new Map(rows.map(p => [`${p.nodeId}:${p.profile}`, p.config]));
                     need(Array.isArray(before) && before.length === confirmation.before.length &&

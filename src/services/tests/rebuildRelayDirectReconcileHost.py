@@ -20,6 +20,7 @@ request = frame['wire']
 old = frame.get('old')
 HOST = pathlib.Path(__file__).resolve().parents[1] / 'rebuildRelayDirectHost.py'
 NETWORK_FIXTURE = runpy.run_path(str(HOST.parent / 'tests/helpers/rebuildRelayNetworkFixture.py'))
+replay_direct_stdin = runpy.run_path(str(HOST.parent / 'tests/helpers/rebuildDirectStdinReplay.py'))['replay_direct_stdin']
 
 
 def deny_native(event, args):
@@ -295,8 +296,10 @@ def snapshot():
 with tempfile.TemporaryDirectory(prefix='rebuild-host-recovery-', dir=os.getcwd()) as temp:
     root = pathlib.Path(temp)
     os.umask(0o077)
-    h = load(source)
-    legacy = load(old or source)
+    with replay_direct_stdin(frame.get('packed')):
+        h = load(source)
+    with replay_direct_stdin(None if old else frame.get('packed')):
+        legacy = load(old or source)
     h['NETWORK_RUN'] = legacy['NETWORK_RUN'] = str(root / 'run')
     XL, IKE, X, B, NET = (h[k] for k in ('XL', 'IKE', 'X', 'B', 'NET_UNIT'))
     units = {name: dict(LoadState='not-found' if name == NET else 'loaded', UnitFileState='disabled',

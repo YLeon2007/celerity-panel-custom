@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { compileRebuildGraph } = require('../domain/rebuildTopologyCompiler');
-const { normalizeAccountExit, resolveAccountExit } = require('../domain/rebuildAccountExit');
+const { normalizeAccountExit, resolveAccountExit, accountExitChoices } = require('../domain/rebuildAccountExit');
 
 const [relay, peer, direct, terminal, geo, foreign] = 'abcdef'.split('').map(id => id.repeat(24));
 const nodes = [relay, peer, direct, terminal, geo, foreign].map((_id, i) => ({ _id, active: true,
@@ -38,7 +38,10 @@ test('account resolver uses the directed compiler path and exposes the terminal 
     assert.equal(resolveAccountExit(compiled, relay, pick(geo)).defaultLink.id, 'geo');
     assert.throws(() => resolveAccountExit(compiled, relay, pick(terminal)), code('CHAIN_DISABLED'));
     assert.throws(() => resolveAccountExit(compiled, relay, pick(terminal), { chainApply: '1' }), code('CHAIN_DISABLED'));
-    assert.deepEqual(resolveAccountExit(compiled, relay, pick(terminal), chain).path.map(edge => edge.id), ['to-peer', 'terminal']);
+    assert.throws(() => resolveAccountExit(compiled, relay, pick(terminal), chain),
+        { code: 'REBUILD_ACCOUNT_EXIT_PLAIN_CHAIN_UNVERIFIED' });
+    for (const options of [{}, chain]) assert.throws(() => resolveAccountExit(compiled, relay, pick(terminal, true), options),
+        { code: 'REBUILD_ACCOUNT_EXIT_GEO_CHAIN_UNSUPPORTED' });
     for (const [source, target] of [[peer, direct], [relay, foreign], [relay, peer], [relay, relay]]) {
         assert.throws(() => resolveAccountExit(compiled, source, pick(target), chain), code('UNREACHABLE'));
     }
@@ -54,9 +57,7 @@ test('account resolver refuses absent, foreign, shadowed transit, ambiguous and 
     for (const override of [{ rebuildDelete: true }, { lifecycle: { state: 'deleting' } }, { geoRouting: region }]) {
         assert.throws(() => choose(graph(revise('to-peer', override))), code('UNREACHABLE'));
     }
-    for (const override of [{ tunnelTransport: 'mkcp' }, { tunnelUuid: undefined }]) {
-        assert.throws(() => choose(graph(revise('to-peer', override))), code('UNSUPPORTED'));
-    }
+
     for (const override of [{ tunnelPort: undefined }, { tunnelUuid: undefined }]) {
         assert.throws(() => resolveAccountExit(graph(revise('direct', override)), relay, pick(direct)), code('GRAPH_INVALID'));
     }
@@ -65,4 +66,17 @@ test('account resolver refuses absent, foreign, shadowed transit, ambiguous and 
     const geoTransit = graph(revise('to-peer', { geoRouting: region }));
     assert.throws(() => resolveAccountExit(geoTransit, relay, pick(direct, true), chain), code('UNSUPPORTED'));
     assert.equal(resolveAccountExit(geoTransit, relay, pick(direct)).geoLinks.length, 0);
+});
+
+test('selector choices reflect directed reachability and prefer a direct branch to the same bridge', () => {
+    const choices = accountExitChoices(graph(), relay, chain);
+    assert.deepEqual(choices.filter(row => row.nodeId === direct), [false, true].map(relayGeo => ({
+        nodeId: direct, name: direct, relayGeo, reason: null,
+    })));
+    assert.deepEqual(choices.filter(row => row.nodeId === terminal).map(row => [row.relayGeo, row.reason]), [
+        [false, 'accountExitPlainChainUnverified'], [true, 'accountExitGeoChainUnsupported'],
+    ]);
+    assert.ok(!choices.some(row => row.nodeId === foreign));
+    const withDirect = graph([...links, edge('shorter', relay, terminal)]);
+    assert.deepEqual(accountExitChoices(withDirect, relay, chain).filter(c => c.nodeId === terminal).map(c => c.reason), [null, null]);
 });

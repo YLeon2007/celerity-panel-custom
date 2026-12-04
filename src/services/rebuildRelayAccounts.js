@@ -9,8 +9,9 @@ const { encrypt, decrypt } = require('../modules/relay-l2tp/services/secretBoxSe
 const { FOLLOW_RELAY_MODE, FOLLOW_RELAY_VERSION } = require('../modules/relay-l2tp/domain/l2tpRoutingSelection');
 const { accountError: fail, RelayAccountsError, createRebuildRelayAccountsStore } = require('./rebuildRelayAccountsStore');
 const { logicalAccount, sameAccounts } = require('./rebuildRelayDirectory');
-const { accountExit } = require('./rebuildRelayAccountInventory');
-const { normalizeAccountExit, resolveAccountExit } = require('../modules/relay-l2tp/domain/rebuildAccountExit');
+const { accountExit, sameAccountRelay } = require('./rebuildRelayAccountInventory');
+const { AccountExitAssignedError, hasDesiredAccountExit } = require('./rebuildAccountExitGuard');
+const { normalizeAccountExit, resolveAccountExit, GEO_CHAIN_UNSUPPORTED, PLAIN_CHAIN_UNVERIFIED } = require('../modules/relay-l2tp/domain/rebuildAccountExit');
 const { sameRelayBinding } = require('./rebuildRelayAuthorization');
 const { readRelayAuthority, captureRelayEffect, identityChanged, isIdentityChanged, isGrantAuthorityError } = require('./rebuildRelayEffectAuthority');
 const { isInspectionReason } = require('./rebuildRelayInspection');
@@ -31,7 +32,7 @@ const int = (v, lo, hi) => Number.isSafeInteger(v) && v >= lo && v <= hi;
 const ipv4 = ip => isIPv4(ip) ? ip.split('.').reduce((n, s) => n * 256 + Number(s), 0) : NaN;
 const address = n => [24, 16, 8, 0].map(shift => (n >>> shift) & 255).join('.');
 const by = key => (a, b) => String(a[key]).localeCompare(String(b[key]));
-const safe = e => e instanceof RelayAccountsError ? e
+const safe = e => e instanceof RelayAccountsError || e instanceof AccountExitAssignedError ? e
     : ['REBUILD_BUSY', 'REBUILD_LOCK_LOST'].includes(e?.code) || isIdentityChanged(e) || isGrantAuthorityError(e)
         ? Object.assign(new Error(e.code), { code: e.code, ...(e.retryAllowed === false && { retryAllowed: false }),
             ...(e.outcome === 'unknown' && { outcome: 'unknown' }),
@@ -85,7 +86,7 @@ async function bindingFor(resolve, env, state, node, pinned = false) {
     return Object.freeze({ nodeId, host, port, username, machineId, sshHostKeySha256 });
 }
 
-function makePlans({ states, users, nodes, bindings, grants }, action, login, password, key, escrow) {
+function makePlans({ states, users, nodes, bindings, grants, appliedAccountIps }, action, login, password, key, escrow) {
     const cohort = new Map(states.map(s => [String(s.node), []]));
     for (const user of users) {
         const group = cohort.get(String(user.relayNode));
@@ -125,7 +126,7 @@ function makePlans({ states, users, nodes, bindings, grants }, action, login, pa
         if (action === 'exit') {
             // Keep the entire existing cohort admission, without producing
             // a new CHAP projection or provisioning an IP.
-            if (!before) throw fail('ACCOUNT_CONFLICT');
+            if (!before || accounts.some(row => !sameAccountRelay(row.relayNode, state.node))) throw fail('ACCOUNT_CONFLICT');
             plans.push({ binding, first, last, before });
             continue;
         }
@@ -136,6 +137,7 @@ function makePlans({ states, users, nodes, bindings, grants }, action, login, pa
             while (ips.has(next)) next += 1;
             if (next > end || accounts.length >= 2048) throw fail('POOL_EXHAUSTED', { nodeId });
             const ip = address(next);
+            if (appliedAccountIps.has(ip)) throw fail('ACCOUNT_CONFLICT');
             candidate = Object.freeze({ login, password, ipAddress: ip, enabled: true });
             after = { relayNode: nodeId, login, ip, enabled: true, passwordEncrypted, desiredRevision: 1,
                 appliedRevision: 1, syncStatus: 'synced' };
@@ -144,6 +146,9 @@ function makePlans({ states, users, nodes, bindings, grants }, action, login, pa
                 throw fail('ACCOUNT_CONFLICT');
             }
             shared ??= before;
+            if (action === 'delete' && (hasDesiredAccountExit(before) || appliedAccountIps.has(before.ip))) {
+                throw new AccountExitAssignedError();
+            }
             if (action === 'disable' && before.enabled) {
                 const revision = before.desiredRevision + 1;
                 if (!Number.isSafeInteger(revision)) throw fail('ACCOUNT_CONFLICT');
@@ -240,14 +245,15 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
         if (enabled !== true) throw fail('DISABLED');
     };
 
-    function inventoryFor(ids, login, authority) {
+    function inventoryFor(ids, login, authority, includeApplied = false) {
         const readDatabase = async session => {
-            const states = (await store.states(session)).sort(by('node'));
+            const inventory = await store.states(session, includeApplied);
+            const states = (includeApplied ? inventory.states : inventory).sort(by('node'));
             if (!equal(installedIds(states), ids)) throw fail('CHANGED');
             const { nodes, users, directory } = await store.inventory(ids, login, session);
             nodes.sort(by('_id')); users.sort(by('_id'));
             if (!equal(nodes.map(n => String(n._id)), ids)) throw relayGrantStore ? identityChanged() : fail('BINDING_MISMATCH');
-            return { states, nodes, users, directory };
+            return { states, nodes, users, directory, ...(includeApplied && { appliedAccountIps: inventory.appliedAccountIps }) };
         };
         const load = async () => {
             await authority();
@@ -303,7 +309,7 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
             const ids = installedIds(await store.states());
             if (!equal(intent.relays.map(row => row?.nodeId), ids)) throw relayGrantStore ? identityChanged() : fail('CHANGED');
             return await withNodes(ids, () => withRemotes(async (track, closeAll) => {
-                const inventory = inventoryFor(ids, login, authority);
+                const inventory = inventoryFor(ids, login, authority, action === 'create' || action === 'delete');
                 const baseline = await inventory.load();
                 if (!baseline.listMode) throw fail('OPERATOR_LIST_REQUIRED');
                 if (relayGrantStore && baseline.bindings.some((binding, i) => baseline.grants[i].generation !== intent.relays[i]?.grantGeneration
@@ -416,6 +422,9 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
                     relayCount: ids.length, recovered: true, ...(revokedLogin && { sessionsTerminated }) } };
             }));
         } catch (error) {
+            if (phase === 'BLOCKED' && error instanceof AccountExitAssignedError) {
+                throw Object.assign(error, { retryAllowed: false });
+            }
             // An original member's pin/endpoint/generation no longer joins the
             // frozen intent. Do not reinterpret it under the current grant or
             // direct the operator to reconfirm it while the intent is pending.
@@ -478,7 +487,7 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
                     await store.assertNoPending();
                     const ids = installedIds(await store.states());
                     return await withNodes(ids, () => withRemotes(async (track, closeAll) => {
-                        const inventory = inventoryFor(ids, login, authority);
+                        const inventory = inventoryFor(ids, login, authority, action === 'create' || action === 'delete');
                         const baseline = await inventory.load();
                         const plans = makePlans(baseline, action, login, password, key);
                         const revokedLogin = action === 'create' ? undefined : login;
@@ -626,14 +635,19 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
                     const plans = makePlans(baseline, 'exit', login, undefined, key);
                     validateDirectory(baseline, ids[0]);
                     const { before } = plans.find(plan => plan.binding.nodeId === relayId);
-                    const previous = accountExit(before);
+                    // Routing refuses malformed stored selectors. The operator
+                    // can still replace or clear one via the exact raw-row CAS.
+                    let previous;
+                    try { previous = accountExit(before); } catch (error) {
+                        if (error?.code !== 'REBUILD_L2TP_ACCOUNTS_EXIT_INVALID') throw error;
+                    }
                     const verifyAuthority = async () => {
                         await store.assertNoPending();
                         await inventory.check(baseline);
                         await authority();
                     };
                     if (exit !== null) resolveAccountExit(await store.exitGraph(relayId), relayId, exit, { chainApply });
-                    const changed = !equal(exit, previous);
+                    const changed = previous === undefined || !equal(exit, previous);
                     if (changed) {
                         await store.setExit({ before, exit, verifyAuthority });
                         written = true;
@@ -645,6 +659,9 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
             // A rejected lock handback cannot turn an acknowledged DB write
             // into a safe retry. No remote action ran in either case.
             if (written) throw fail('CLEANUP_FAILED', { retryAllowed: false });
+            if ([GEO_CHAIN_UNSUPPORTED, PLAIN_CHAIN_UNVERIFIED].includes(error?.code)) {
+                throw Object.assign(new Error(error.code), { code: error.code });
+            }
             if (['INVALID', 'UNREACHABLE', 'CHAIN_DISABLED', 'GRAPH_INVALID', 'AMBIGUOUS', 'UNSUPPORTED']
                 .some(suffix => error?.code === `REBUILD_L2TP_ACCOUNTS_EXIT_${suffix}`)) throw fail(error.code.slice('REBUILD_L2TP_ACCOUNTS_'.length));
             throw safe(error);

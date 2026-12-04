@@ -1647,6 +1647,15 @@
         }
       },
       "mainRestartCount": "MAIN restarts in plan: {count}",
+      "accountExitRestart": "L2TP exits: the Xray configuration changes and requires a restart.",
+      "accountExitXrayUnchanged": "L2TP exits: Xray profiles match. A map-only change needs no Xray restart, but the installed nft map has not been verified.",
+      "accountExitPreviewOnly": "L2TP exit changes are preview-only for now. Apply is disabled.",
+      "accountExitGeoChainUnsupported": "Geo splitting for an exit behind another relay is not supported yet — choose an exit without Geo or a direct exit from this relay",
+      "accountExitPlainChainUnverified": "An exit without Geo behind another relay has not been verified — choose a direct exit from this relay or inherit its route",
+      "accountExitUnavailable": "This exit option is unavailable",
+      "accountExitPortCollision": "Preview blocked: proposed L2TP TPROXY port {port} is already in use on the relay ({protocol}). No alternate port was selected.",
+      "accountExitPortsUnconfirmed": "Preview blocked: could not verify TCP and UDP listeners on the relay. L2TP TPROXY port availability is unknown.",
+      "accountExitLayoutLegacy": "Run a regular relay Apply first",
       "routingServiceRequired": "Run a regular Apply that updates MAIN on this node to enable route checks. A users-only sync is not enough.",
       "mainRestartWarning": "Active connections will be interrupted on the listed nodes if the plan is applied or rolled back. MAIN services restart one at a time; affected portals are switched last on Apply.",
       "portalExitGeo": "Geo routes",
@@ -2355,6 +2364,15 @@
     "modalSubtitle": "A file backup, MongoDB dump, and ROLLBACK.sh will be created before updating."
   },
   "rebuildL2tp": {
+    "accountExit": {
+      "label": "Account exit",
+      "inherit": "Inherit the relay route",
+      "geo": "With Geo",
+      "plain": "Without Geo",
+      "unavailable": "Saved exit unavailable",
+      "draftHint": "Changes only the account draft, not the active route.",
+      "saved": "Exit draft saved. The active route has not changed."
+    },
     "title": "L2TP/IPsec relays",
     "relays": "Relays",
     "relay": "Relay",
@@ -2499,6 +2517,7 @@
       "requestFailed": "The panel rejected the request.",
       "runtimeForeignChange": "The relay’s L2TP configuration was changed outside the panel",
       "runtimeNetworkNotReady": "The relay server is not ready: the panel could not verify its network state.",
+      "accountExitAssigned": "First set the account’s exit back to “Follow relay” and apply the change",
       "installRefused": "L2TP installation was refused. Check the relay prerequisites.",
       "installBusy": "Another relay or shared-account operation is in progress. Wait for it to finish.",
       "installRolledBack": "L2TP installation failed and was rolled back.",

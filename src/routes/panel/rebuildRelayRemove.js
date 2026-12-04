@@ -5,6 +5,8 @@ const { isRebuildEnabled } = require('../../services/rebuildMode');
 const { runtimeForeignChange, networkNotReadyDetails, isNetworkNotReady } = require('../../services/rebuildRelayRuntimeRefusal');
 const { validNodeId, identityChanged, grantConflict, grantUnavailable, grantEffectStatus } = require('./rebuildRelayAdmission');
 const { observe } = require('./rebuildL2tpObservation');
+const { ACCOUNT_EXIT_ASSIGNED } = require('../../services/rebuildAccountExitGuard');
+const { accountExitAssignedResponse } = require('./rebuildAccountExitRefusal');
 
 // One-use, process-local tickets. A restart evicts them; keys and the private
 // estimates never enter the session store. This panel has one active instance.
@@ -118,6 +120,7 @@ async function handleRemoval(req, res, decision) {
         acknowledge('removed');
         return html ? res.redirect(303, '/panel/l2tp') : res.json({ executionMode: 'rebuild', status: 'not_installed', nodeId: id });
     } catch (error) {
+        if (error?.code === ACCOUNT_EXIT_ASSIGNED && error.outcome === undefined) return accountExitAssignedResponse(req, res, error);
         const code = publicCodes.has(error?.code) || isNetworkNotReady(error) || grantEffectStatus(error?.code)
             ? error.code : 'REBUILD_L2TP_REMOVE_FAILED';
         return conflict(code, error);

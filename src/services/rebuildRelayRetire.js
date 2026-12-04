@@ -8,6 +8,7 @@ const { mongo: { BSON }, Types: { ObjectId } } = require('mongoose');
 const { createRetireStore, readNode, probeCard } = require('./rebuildRelayRetireStore');
 const { isPristine, createStore } = require('./rebuildRelayBackendStore');
 const { inspectAccountSources } = require('./rebuildRelayAccountInventory');
+const { APPLIED_ACCOUNT_MAP } = require('./rebuildAccountExitGuard');
 const { collectionName: DIRECTORY, logicalAccount, readDirectory } = require('./rebuildRelayDirectory');
 const { GRANTS, authorityKeys } = require('./rebuildRelayGrantStore');
 const { readRelayAuthority, captureRelayEffect, identityChanged } = require('./rebuildRelayEffectAuthority');
@@ -37,7 +38,7 @@ const sameFixedImage = (a, b) => ['node', 'grants', 'config'].every(key => equal
 // unknown ones), the projected node authority and grant must remain byte-for-byte unchanged.
 const removedFields = ['clientCidr', 'tproxyPort', 'fwmark', 'routeTable', 'pskEncrypted', 'pskHint', 'secretRevision',
     'localAddress', 'poolStart', 'poolEnd', 'dnsServers', 'mtu', 'mru', 'backupId', 'routingMode', 'routingVersion',
-    'rebuildInstallToken', 'rebuildMachineId', 'installedAt', 'lastVerifiedAt', 'lastSyncAt'];
+    'rebuildInstallToken', 'rebuildMachineId', 'installedAt', 'lastVerifiedAt', 'lastSyncAt', APPLIED_ACCOUNT_MAP];
 function removedState(before, after) {
     if (!before || !after) return false;
     const options = { promoteValues: false, bsonRegExp: true };
@@ -175,8 +176,10 @@ function createRebuildRelayRetire({ Link, Node, State, L2tpUser, env, sync, rela
         if (states.length > 1 || accounts.length > 2048) throw unavailable();
         return { ...fixed, state: states[0] ?? null, accounts, directory };
     }
-    async function initial(id) {
-        const snapshot = await target().capture(id), before = await image(id);
+    async function initial(id, verify) {
+        const snapshot = await target().capture(id);
+        await checkRetireExits(id, verify);
+        const before = await image(id);
         if (!target().matchesNode(snapshot, before.node)) throw changed();
         const node = probeCard(before.node), state = decode(before.state);
         if (String(node._id) !== id || node.type !== 'xray' || node.cascadeRole !== 'relay'
@@ -231,8 +234,7 @@ function createRebuildRelayRetire({ Link, Node, State, L2tpUser, env, sync, rela
         if (!validId(nodeId)) throw fail('REBUILD_INVALID_REQUEST');
         const { estimate, resume } = await locks.run(async (verify, retain) => {
             if (typeof retain !== 'function') throw fail('REBUILD_LOCK_LOST');
-            await checkRetireExits(nodeId, verify);
-            const data = await initial(nodeId);
+            const data = await initial(nodeId, verify);
             const { mode, unavailableSince } = await classify(nodeId, data);
             const graph = await retireGraph({ nodeId, mode, preview: true }, verify);
             let l2tp = null;

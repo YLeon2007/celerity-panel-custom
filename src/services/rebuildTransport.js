@@ -9,6 +9,7 @@ const {identityChanged,isIdentityChanged,isGrantAuthorityError}=require('./rebui
 const {CONNECT_TIMEOUT_MS,MAX_MAIN_PROOF_BYTES}=require('./rebuildSshLimits');
 const {heldOptions}=require('./sshHeldExec');
 const {noteDirectCheckRefusal}=require('./rebuildRelayMainReattestDiagnostics');
+const {SS_COMMAND,MAX_SS_BYTES}=require('./rebuildAccountPortPreview');
 const fail=code=>Object.assign(new Error(code),{code});
 const profileBytes=config=>JSON.stringify(config);
 const profileSha256=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -17,6 +18,13 @@ const readMachineId='/usr/bin/head -c 34 /etc/machine-id';
 const readArchitecture='/usr/bin/uname -m';
 const proofArchitectures=new Map([['x86_64\n',['amd64',62]],['aarch64\n',['arm64',183]]]);
 const proofs=new Map();
+
+const accountMapReceiver=()=>{
+    const direct=require('./rebuildRelayDirect');
+    return (direct.accountMapProtocol===1||direct.supportsAccountProfileApply?.()===true)&&typeof direct.observeApplyAccountMap==='function'&&
+        typeof direct.applyAccountMap==='function'?direct:undefined;
+};
+const hasAccountMapReceiver=()=>Boolean(accountMapReceiver());
 
 const applyActions={check:'check-apply-network',prepare:'prepare-apply-network',
     verify_before_restart:'verify-apply-network',publish:'publish-apply-profiles',
@@ -39,9 +47,9 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     // one direct client from machine-ID attestation through cleanup, with no replay.
     if(authority)ssh.usePool=false;
     const temp=profile=>`${paths[profile]}.rebuild-${token}.json`;
-    async function attestMachine(){
+    async function attestMachine(pinned=authority.mainApply){
         let result;
-        try{result=await (authority.mainApply?execPinned(readMachineId,{timeout:10000,maxOutputBytes:34}):ssh.exec(readMachineId,{timeout:10000}));}
+        try{result=await (pinned?execPinned(readMachineId,{timeout:10000,maxOutputBytes:34}):ssh.exec(readMachineId,{timeout:10000}));}
         catch{throw fail(authority.merged?'REBUILD_L2TP_SSH_CONNECT_FAILED':'REBUILD_L2TP_MACHINE_ID_MISMATCH');}
         if(result?.code!==0 || result.stderr!==''){
             throw fail(authority.merged?'REBUILD_L2TP_SSH_CONNECT_FAILED':'REBUILD_L2TP_MACHINE_ID_MISMATCH');
@@ -144,9 +152,11 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         onExec?.();
         return execute ? execute(command,options) : authority?.mainApply ? execPinned(command,options) : ssh.exec(command,options);
     }
-    async function check(command,stdin,write=false) {
+    async function check(command,stdin,write=false,account=false) {
         const guarded=authority?.machineId!=null&&write;
-        const result=await run(guarded?guardMutation(authority.machineId,command):command,{timeout:60000,...(stdin===undefined?{}:{stdin})},write);
+        const cmd=guarded?guardMutation(authority.machineId,command):command;
+        const options={timeout:60000,...(stdin===undefined?{}:{stdin})};
+        const result=await (account ? runAccount(cmd,options) : run(cmd,options,write));
         // This refusal only describes this command, not earlier Apply effects.
         if(guarded&&result?.code===guardExit&&result.stdout===''){
             if(result.stderr===`${machineMismatch}\n`)throw authority.merged?identityChanged():fail('REBUILD_L2TP_MACHINE_ID_MISMATCH');
@@ -154,12 +164,15 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         }
         if(result?.code!==0)throw fail('REBUILD_NODE_COMMAND_FAILED');return result.stdout;
     }
-    async function read(profile,expectedMainSha256){
+    async function read(profile,expectedSha256,exact=false,alternateSha256,observeSha256){
         if(!Object.hasOwn(paths,profile))throw fail('REBUILD_INVALID_PROFILE');
         return readClassicProfile({exec:async command=>{
             const result=await run(command,authority?{timeout:60000}:undefined);
-            if(profile==='main'&&expectedMainSha256!==undefined&&result?.code===0&&
-                (typeof result.stdout!=='string'||profileSha256(result.stdout)!==expectedMainSha256))throw fail('REBUILD_READBACK_MISMATCH');
+            if((exact||profile==='main'&&expectedSha256!==undefined)&&result?.code===0){
+                const sha=typeof result.stdout==='string'?profileSha256(result.stdout):null;
+                if((exact&&result.stderr!=='')||sha===null||sha!==expectedSha256&&sha!==alternateSha256)throw fail('REBUILD_READBACK_MISMATCH');
+                observeSha256?.(sha);
+            }
             return result;
         }},paths[profile],{allowAbsent:profile==='bridge'});
     }
@@ -170,6 +183,70 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             !/^[a-f0-9]{64}\n(?![\s\S])/.test(result.stdout))throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
         if(authority)await authority.verify();
         return result.stdout.slice(0,64);
+    }
+    async function observeAccountPorts(){
+        // Only the attested client holds the host key and endpoint. No
+        // reconnection or fallback to the general-purpose SSH executor.
+        const verify=async()=>{
+            if(closed||!attested||runtimeUnsafe||await authority.verify()===false||execPinned.verifyConnection()!==true)
+                throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
+        };
+        await verify();
+        await attestMachine(true);
+        await verify();
+        const reply=await execPinned(SS_COMMAND,{timeout:5000,maxOutputBytes:MAX_SS_BYTES});
+        await attestMachine(true);
+        await verify();
+        return reply;
+    }
+    const accountReceiver=authority?.relay&&authority?.installation&&authority?.verifyMainBinding&&accountMapReceiver();
+    const accountProfiles=accountReceiver?.supportsAccountProfileApply?.()===true;
+    async function verifyAccountConnection(){
+        if(mainConnectionIssue())throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
+        await authority.verifyMainBinding();
+        if(mainConnectionIssue())throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
+    }
+    async function runAccount(command,options){
+        await verifyAccountConnection();
+        await attestMachine(true);
+        await verifyAccountConnection();
+        const reply=await execPinned(command,options,Object.hasOwn(options,'stdin')?verifyAccountConnection:undefined);
+        await verifyAccountConnection();
+        return reply;
+    }
+    let accountMapBusy=false, accountMapWriteUsed=false;
+    async function accountMapRpc(write,input){
+        const refused=()=>fail('REBUILD_L2TP_APPLY_NETWORK_REFUSED');
+        if(accountMapBusy||write&&accountMapWriteUsed)throw refused();
+        accountMapBusy=true;
+        let active=true;
+        let calls=0;
+        const verify=async()=>{
+            const live=()=>{
+                if(!active||mainConnectionIssue())throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
+            };
+            live();
+            if(await authority.verifyMainBinding()===false)throw refused();
+            live();
+        };
+        const run=async(command,options)=>{
+            if(!active||++calls!==1)throw refused();
+            if(write)accountMapWriteUsed=true;
+            await verify();
+            await attestMachine(true);
+            await verify();
+            // The fixed DIRECT codec owns the request. stdin may be binary
+            // compressed preamble + JSON; forward it intact on this exec.
+            const result=await execPinned(command,options,verify);
+            await verify();
+            return result;
+        };
+        try{
+            const reply=await (write?accountReceiver.applyAccountMap:accountReceiver.observeApplyAccountMap)(
+                run,authority.machineId,authority.installation,input);
+            if(calls!==1)throw refused();
+            return reply;
+        }finally{active=false;accountMapBusy=false;}
     }
     async function requireSupportedCoreIdentity(){
         // Probe the exact binary used by the checked units, not a cached DB
@@ -188,30 +265,32 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         return {version,buildDigest:createHash('sha256').update(output).digest('hex')};
     }
     async function requireSupportedCore(){return (await requireSupportedCoreIdentity()).version;}
-    async function stagePair(pair){
+    async function stagePair(pair,account=false){
         for(const {profile,config} of pair){
             const path=paths[profile],file=temp(profile),dir=path.slice(0,path.lastIndexOf('/')),unit=services[profile];
             // Never replace a custom executable, config path or symlink silently.
-            const state=(await check(`systemctl show -p LoadState --value ${unit}.service`)).trim();
+            const state=(await check(`systemctl show -p LoadState --value ${unit}.service`,undefined,false,account)).trim();
             if(state!=='loaded' && !(profile==='bridge'&&state==='not-found'))throw fail('REBUILD_SERVICE_LAYOUT');
             if(state==='loaded'){
-                const start=await check(`systemctl show -p ExecStart --value ${unit}.service`);
+                const start=await check(`systemctl show -p ExecStart --value ${unit}.service`,undefined,false,account);
                 if(!start.includes('path=/usr/local/bin/xray ;') || !start.includes(` -config ${path} ;`))throw fail('REBUILD_SERVICE_LAYOUT');
             }
             const active=profile==='main'||config.inbounds.length>0||config.outbounds.some(o=>o.protocol==='vless' && o.settings?.reverse?.tag);
             attemptedStage=true;
             const bytes=profileBytes(config);
-            await check(`set -eu; umask 077; test ! -L ${dir}; test ! -L ${path}; if ! test -d ${dir}; then install -d -m 0755 ${dir}; fi; (set -C; cat > ${file}); /usr/local/bin/xray run -test -config ${file} >/dev/null 2>&1`,bytes,true);
+            const layout=account?`test -d ${dir}; test -f ${path}`:`if ! test -d ${dir}; then install -d -m 0755 ${dir}; fi`;
+            await check(`set -eu; umask 077; test ! -L ${dir}; test ! -L ${path}; ${layout}; (set -C; cat > ${file}); /usr/local/bin/xray run -test -config ${file} >/dev/null 2>&1`,bytes,true,account);
             staged.set(profile,{active,state,sha256:profileSha256(bytes)});
         }
     }
     let networkProof;
     // DIRECT checks the machine ID within its own command under its host flock.
-    async function relayNetwork(phase,proof,{readOnly=false,reattestRuntime=false,publication}={}){
+    async function relayNetwork(phase,proof,{readOnly=false,reattestRuntime=false,publication,account=false}={}){
         let failureClass='local_check';
         const observePinned=phase==='check'&&typeof execPinned==='function' ? execPinned : undefined;
         const observe=async(cmd,options)=>{
-            const result=await run(cmd,options,['prepare','publish','restart','verify_after_restart'].includes(phase),()=>{failureClass='ssh_no_reply';},observePinned);
+            const result=await (account ? runAccount(cmd,options) :
+                run(cmd,options,['prepare','publish','restart','verify_after_restart'].includes(phase),()=>{failureClass='ssh_no_reply';},observePinned));
             // Record only what the caller observed, not a guess about host writes.
             // A clean exit still needs the existing DIRECT decoder's exact receipt.
             const status=result?.code;
@@ -223,7 +302,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         };
         // Read-only probes default to no writes. The fenced panel Preview
         // may opt into this one metadata repair, never activation writes.
-        const runtime=observePinned&&(!readOnly||reattestRuntime===true) ? {
+        const runtime=!account&&observePinned&&(!readOnly||reattestRuntime===true) ? {
             nodeId: String(node._id??''),
             async run(command,options){
                 // This is a metadata write, not a second read. Requalify the
@@ -263,7 +342,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         } : undefined;
         try {
             return await require('./rebuildRelayDirect').applyRelayNetwork(observe,authority.machineId,
-                authority.installation,applyActions[phase],proof,authority.merged,runtime,publication);
+                authority.installation,applyActions[phase],proof,authority.merged,runtime,publication,account);
         } catch(error) {
             if(runtime&&(error?.remoteOutcomeUncertain||isIdentityChanged(error)))runtimeUnsafe=true;
             // Only the existing decoder can confirm a refusal. A guard error or an
@@ -272,7 +351,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
                 && (['REBUILD_L2TP_APPLY_NETWORK_REFUSED','REBUILD_L2TP_DIRECT_RUNTIME_REATTEST_REQUIRED'].includes(error?.code)
                     ||isIdentityChanged(error)))noteDirectCheckRefusal(error);
             if(failureClass==='unrecognized_exit_70' && (['REBUILD_L2TP_APPLY_NETWORK_REFUSED',
-                'REBUILD_L2TP_APPLY_BRIDGE_PLACEHOLDER_UNPROVED'].includes(error?.code)||isIdentityChanged(error)))failureClass='direct_refusal';
+                'REBUILD_L2TP_APPLY_BRIDGE_PLACEHOLDER_UNPROVED','REBUILD_ACCOUNT_EXIT_LAYOUT_LEGACY'].includes(error?.code)||isIdentityChanged(error)))failureClass='direct_refusal';
             try { require('../utils/logger').warn(JSON.stringify({event:'rebuild.apply_network.failure',phase,failureClass})); }
             catch { /* Logging must never replace the original outcome. */ }
             throw error;
@@ -281,18 +360,27 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     async function prepareActivation(){
         networkProof=await relayNetwork('prepare');
     }
-    async function putPair(){
+    async function putPair(accountMap){
         if(staged.size!==2)throw fail('REBUILD_PAIR_NOT_STAGED');
         const side=staged.get('bridge');
+        const account=accountMap!==undefined;
+        if(account&&(!accountProfiles||side.active))throw fail('REBUILD_L2TP_APPLY_NETWORK_REFUSED');
         let bridgeUnchanged=false;
         if(authority?.installation){
             if(!networkProof)throw fail('REBUILD_L2TP_APPLY_NETWORK_REFUSED');
-            await relayNetwork('verify_before_restart',networkProof);
+            await relayNetwork('verify_before_restart',networkProof,{account});
             const published=await relayNetwork('publish',networkProof,{publication:{nodeId:String(node._id),stageId:token,
                 profiles:Object.fromEntries(['main','bridge'].map(key=>[key,staged.get(key).sha256])),
-                bridgeUnit:generateBridgeSystemdService(),bridgeActive:side.active}});
+                bridgeUnit:generateBridgeSystemdService(),bridgeActive:side.active,...(account&&{accountMap})},account});
             networkProof=published.proof;
             bridgeUnchanged=published.bridgeUnchanged===true;
+        }
+        if(account){
+            if(!bridgeUnchanged)throw fail('REBUILD_L2TP_APPLY_NETWORK_REFUSED');
+            // No panel-side systemctl writes in the account-only scope.
+            await relayNetwork('restart',networkProof,{account});
+            await relayNetwork('verify_after_restart',networkProof,{account});
+            return;
         }
         // Release the previous socket owner before moving any listener between
         // services; enable both effective profiles for a normal unattended boot.
@@ -318,6 +406,22 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         else if(side.state==='loaded'&&!bridgeUnchanged) await check('systemctl disable xray-bridge.service',undefined,true);
         if(authority?.installation)await relayNetwork('verify_after_restart',networkProof);
     }
+    let accountProfileUsed=false;
+    async function clearStages(account=false){
+        if(!connected||!attemptedStage)return;
+        await check(`rm -f -- ${temp('main')} ${temp('bridge')}`,undefined,true,account);
+        attemptedStage=false;
+    }
+    async function applyAccountProfiles(pair,{before,after,proof}){
+        if(!accountProfiles||accountProfileUsed||staged.size||attemptedStage)throw fail('REBUILD_L2TP_APPLY_NETWORK_REFUSED');
+        accountProfileUsed=true;
+        networkProof=await relayNetwork('prepare',undefined,{account:true});
+        if(networkProof!==proof)throw fail('REBUILD_PREVIEW_CHANGED');
+        await stagePair(pair,true);
+        await putPair({before,after});
+        // DIRECT's settled map observer rejects all remaining stage names.
+        await clearStages(true);
+    }
     async function checkMainRoutingService(config){
         const api=config?.inbounds?.filter(row=>row.tag==='API_INBOUND');
         const port=api?.length===1&&api[0].listen==='127.0.0.1'&&api[0].protocol==='dokodemo-door'&&api[0].port;
@@ -336,10 +440,10 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     }
     async function close(){
         if(closed)return;
-        try{if(connected&&attemptedStage)await check(`rm -f -- ${temp('main')} ${temp('bridge')}`,undefined,true);}
+        try{if(!accountProfileUsed)await clearStages();}
         finally{closed=true;if(connected||attestationStarted)ssh.disconnect();}
     }
-    return {read,readMainSha256,requireSupportedCore,requireSupportedCoreIdentity,stagePair,putPair,close,checkMainRoutingService,
+    return {read,readMainSha256,requireSupportedCore,requireSupportedCoreIdentity,stagePair:pair=>stagePair(pair),putPair:()=>putPair(),close,checkMainRoutingService,
         ...(authority&&{attest}),
         ...(authority?.verifyMainBinding&&{openMainWindow}),
         ...(authority?.mainApply&&{mainConnectionIssue,async verifyMainConnection(note){
@@ -353,6 +457,17 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             return true;
         }, observeMain:command=>run(command,{timeout:12000,maxOutputBytes:65536})}),
         ...(authority?.merged&&{verifyIdentity}),
+        ...(authority?.relay&&{observeAccountPorts}),
+        readExact:(profile,sha256)=>read(profile,sha256,true),
+        ...(accountReceiver&&{observeApplyAccountMap:input=>accountMapRpc(false,input),applyAccountMap:input=>accountMapRpc(true,input)}),
+        ...(accountReceiver&&{checkAccountNetwork:()=>relayNetwork('check',undefined,{readOnly:true,account:true})}),
+        ...(accountProfiles&&{applyAccountProfiles}),
+        ...(accountProfiles&&{async readStockAccountMain(config){
+            const bytes=profileBytes(config);
+            let sha;
+            const observed=await read('main',profileSha256(bytes),true,profileSha256(bytes+'\n'),value=>{sha=value;});
+            return {observed,sha};
+        }}),
         ...(authority?.installation&&{checkActivation:options=>relayNetwork('check',undefined,options),prepareActivation}),
         readTunnelCertificate:()=>check(READ_CHAIN),verifyTunnelCertificate:input=>check(VERIFY_CHAIN,input)};
 }
@@ -374,4 +489,4 @@ function createMainApplyTransport(node,{machineId,sshHostKeySha256},verify){
     const sshOptions=sshHostKeySha256===null?undefined:{expectedHostKeySha256:sshHostKeySha256,expectedEndpoint:{ip,port,username}};
     return createTransport(target,undefined,{mainApply:true,machineId,sshOptions,verify,verifyMainBinding:verify});
 }
-module.exports={createTransport,createBoundRelayTransport,createMainApplyTransport,profileBytes,profileSha256};
+module.exports={createTransport,createBoundRelayTransport,createMainApplyTransport,profileBytes,profileSha256,hasAccountMapReceiver};

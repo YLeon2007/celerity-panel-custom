@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const test = require('node:test');
 const { spawnSync } = require('node:child_process');
 const { createRebuildRelayAdmission } = require('../rebuildRelayAdmission');
@@ -196,7 +197,7 @@ test('explicit installed key rotation dispatches only the pinned read-only owner
         async exec(command, { stdin }) {
             assert.match(command, /^\/usr\/bin\/timeout .* \/usr\/bin\/python3 -I -B -c /);
             assert.ok(!command.includes(newPin) && !command.includes('fixture-only'));
-            const request = JSON.parse(stdin);
+            const request = JSON.parse(unframeDirectStdin(command, stdin));
             requests.push(request);
             assert.equal(request.action, 'check-apply-network', 'no mutating host action');
             return { code: 0, stderr: '', stdout: `${JSON.stringify({ ok: true, backupId: installed.backupId, proof: pin })}\n` };

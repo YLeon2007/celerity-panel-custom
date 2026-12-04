@@ -3,7 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Types: { ObjectId } } = require('mongoose');
-const { inspectAccountSources, isDormantClassicState, readClassicOperations, readRelayAccountExits } = require('../rebuildRelayAccountInventory');
+const { inspectAccountSources, isDormantClassicState, readClassicOperations, readRelayAccountExits,
+    resolveAccountSources } = require('../rebuildRelayAccountInventory');
 const { createStore, isPristine } = require('../rebuildRelayBackendStore');
 const { makeDesired } = require('../rebuildRelayBackendDesired');
 
@@ -22,6 +23,29 @@ const operation = (status, overrides) => ({ _id: pointer, node: neighbor, status
 const inspect = (state, classicOperations, users = []) => inspectAccountSources({ nodeId: targetId, listMode: true,
     rows: { states: Array.isArray(state) ? state : [state], users, ...(classicOperations !== undefined && { classicOperations }) } });
 const terminal = ['succeeded', 'failed', 'cancelled', 'rolled_back'];
+
+test('first Install rejects its chosen IP in persisted applied inventory, without seeking an alternate IP', async () => {
+    const key = 'synthetic'.repeat(4);
+    const { desired } = makeDesired(targetId, [], [], key);
+    const states = [classic({ rebuildAppliedAccountMap: [{ ipAddress: desired.poolStart, port: 12346 }] })];
+    const inventory = await resolveAccountSources({ nodeId: targetId, rows: { states, users: [], classicOperations: [operation('succeeded')] },
+        listMode: true, key, readNode: () => assert.fail('no relay transport or node lookup expected') });
+    assert.ok(inventory.appliedAccountIps.has(desired.poolStart));
+    assert.throws(() => makeDesired(targetId, inventory.occupied, [], key, inventory), invalid);
+});
+
+test('settled State map is optional, private and validates the whole IP and port projection', () => {
+    const State = require('../../modules/relay-l2tp/models/relayL2tpStateModel');
+    const field = 'rebuildAppliedAccountMap';
+    const doc = value => new State({ node: neighbor, ...value });
+    assert.equal(Object.hasOwn(doc().toObject(), field), false);
+    assert.equal(State.schema.path(field).options.select, false);
+    const row = { ipAddress: '10.66.0.11', port: 12346 };
+    for (const map of [[], [row]]) assert.equal(doc({ [field]: map }).validateSync(), undefined);
+    for (const map of [null, row, [row, row], [{ ...row, port: '12346' }], [{ ...row, private: true }]]) {
+        assert.ok(doc({ [field]: map }).validateSync()?.errors[field]);
+    }
+});
 
 test('settled historical classic neighbors with terminal operations do not reserve the overlapping pool', () => {
     const fixtureKey = 'synthetic'.repeat(4);
@@ -98,11 +122,26 @@ const admitted = state => ({ listMode: true, binding: { nodeId: String(state.nod
 const replica = (digit, patch) => ({ ...bootstrap, _id: oid(digit), login: `fixture-${digit}`, ip: `10.77.0.1${digit}`, ...patch });
 
 function previewInventory(rows, { states = new Map([[source, owned()]]), bindings = new Map([[source, admitted(owned())]]),
-    onVerify, onFind, readError } = {}) {
+    onVerify, onFind, readError, directory = null } = {}) {
     const calls = [];
     const model = { collection: { name: 'l2tpusers' }, db: { collection(name) {
+        if (name === 'c3_rebuild_relay_accounts') return { async findOne(filter, options) {
+            calls.push('directory');
+            assert.deepEqual(filter, { _id: 'directory' });
+            assert.deepEqual(options.projection, { _id: 1, version: 1, generation: 1,
+                'accounts.id': 1, 'accounts.login': 1, 'accounts.enabled': 1 });
+            return directory;
+        } };
         assert.equal(name, 'l2tpusers');
-        return { find(filter, options) {
+        return { async findOne({$expr, ...scope}, options) {
+            calls.push('probe');
+            assert.deepEqual($expr, {$not:[{$in:[{$type:'$rebuildExit'},['missing','null']]}]});
+            assert.deepEqual(options.projection, {_id: 1});
+            assert.deepEqual(options.readConcern, {level: 'majority'});
+            if(readError)throw readError;
+            const row=rows.find(r=>matches(r,scope)&&Object.hasOwn(r,'rebuildExit')&&r.rebuildExit!==null);
+            return row?{_id:row._id}:null;
+        }, find(filter, options) {
             calls.push('read');
             assert.equal(options.readPreference, 'primary');
             assert.deepEqual(options.readConcern, { level: 'majority' });
@@ -126,10 +165,12 @@ test('Preview reads only bound modern installed replicas, preserves both geo pol
     const modern = owned(), singleton = owned({ node: oid('8') });
     const second = owned({ node: oid('7'), rebuildMachineId: '8'.repeat(32), clientCidr: '10.88.0.0/24',
         localAddress: '10.88.0.1', poolStart: '10.88.0.10', poolEnd: '10.88.0.250' });
+    const firstRows = [{ ...bootstrap, rebuildExit: pin }, replica('1', {}), replica('2', { rebuildExit: { ...pin, relayGeo: false } }),
+        replica('3', { enabled: false, rebuildExit: pin }), replica('4', { rebuildExit: null })];
+    const secondRows = firstRows.map(({ rebuildExit, ...row }, i) => ({ ...row, _id: oid('abcde'[i]),
+        relayNode: second.node, ip: `10.88.0.${10+i}` }));
     const f = previewInventory([
-        replica('4', { rebuildExit: null }), { ...bootstrap, rebuildExit: pin }, replica('3', { enabled: false, rebuildExit: pin }),
-        replica('2', { rebuildExit: { ...pin, relayGeo: false } }), replica('1', {}),
-        { ...bootstrap, _id: oid('e'), relayNode: second.node, ip: second.poolStart },
+        ...firstRows, ...secondRows,
         { ...bootstrap, relayNode: singleton.node, rebuildExit: pin }, { ...bootstrap, relayNode: neighbor, rebuildExit: pin },
         { ...bootstrap, relayNode: oid('f'), rebuildExit: pin },
     ], { states: new Map([[String(neighbor), classic({ status: 'installed', desiredState: 'installed' })], [source, modern],
@@ -141,23 +182,35 @@ test('Preview reads only bound modern installed replicas, preserves both geo pol
             assert.equal(options.limit, 4097);
         },
     });
-    assert.deepEqual([...await f.read()], [[String(second.node), [{ ipAddress: second.poolStart, exit: null }]], [source, [
+    assert.deepEqual([...await f.read()], [[String(second.node), secondRows.map(row => ({ ipAddress: row.ip, exit: null }))], [source, [
         { ipAddress: bootstrap.ip, exit: pin }, { ipAddress: '10.77.0.11', exit: null },
         { ipAddress: '10.77.0.12', exit: { ...pin, relayGeo: false } }, { ipAddress: '10.77.0.13', exit: null },
         { ipAddress: '10.77.0.14', exit: null },
     ]]]);
-    assert.deepEqual(f.calls, ['verify', 'read', 'verify']);
+    assert.deepEqual(f.calls, ['verify', 'probe', 'verify', 'read', 'directory', 'verify']);
+});
+
+test('Preview checks raw selector types and the public directory before using a pin', async () => {
+    const malformed = { ...bootstrap, rebuildExit: [null] };
+    await assert.rejects(previewInventory([malformed]).read(), { code: 'REBUILD_L2TP_ACCOUNTS_EXIT_INVALID' });
+    const pinned = { ...bootstrap, rebuildExit: pin };
+    const directory = { _id: 'directory', version: 1, generation: '12345678-1234-4123-8123-123456781234',
+        accounts: [{ id: String(bootstrap._id), login: bootstrap.login, enabled: true }] };
+    assert.equal((await previewInventory([pinned], { directory }).read()).size, 1);
+    await assert.rejects(previewInventory([pinned, replica('1', {})], { directory }).read(),
+        { code: 'REBUILD_L2TP_ACCOUNT_SOURCE_CONFLICT' });
 });
 
 test('Preview refuses uncertain ownership, stale replicas and invalid policies instead of silently inheriting', async () => {
+    const pinned = { ...bootstrap, rebuildExit: pin };
     for (const state of [owned({ replacementFence: 1 }), owned({ status: 'installing' }), owned({ installedAt: null }),
         owned({ rebuildMachineId: 'e'.repeat(32) })]) {
-        const f = previewInventory([bootstrap], { states: new Map([[source, state]]) });
+        const f = previewInventory([pinned], { states: new Map([[source, state]]) });
         await assert.rejects(f.read(), err => ['REBUILD_L2TP_ACCOUNT_SOURCE_BUSY', 'REBUILD_L2TP_ACCOUNT_INVENTORY_INVALID',
             'REBUILD_L2TP_ACCOUNT_SOURCE_NOT_ENROLLED'].includes(err.code));
-        assert.deepEqual(f.calls, ['verify']);
+        assert.deepEqual(f.calls, ['verify', 'probe', 'verify']);
     }
-    await assert.rejects(previewInventory([bootstrap], { bindings: new Map() }).read(), { code: 'REBUILD_L2TP_ACCOUNT_SOURCE_NOT_ENROLLED' });
+    await assert.rejects(previewInventory([pinned], { bindings: new Map() }).read(), { code: 'REBUILD_L2TP_ACCOUNT_SOURCE_NOT_ENROLLED' });
     const lockLost = { code: 'REBUILD_LOCK_LOST' };
     await assert.rejects(previewInventory([bootstrap], { onVerify: () => false }).read(), lockLost);
     await assert.rejects(previewInventory([bootstrap], { onVerify: step => step !== 3 }).read(), lockLost);
@@ -165,10 +218,10 @@ test('Preview refuses uncertain ownership, stale replicas and invalid policies i
         { code: 'REBUILD_L2TP_ACCOUNT_INVENTORY_UNAVAILABLE', message: 'REBUILD_L2TP_ACCOUNT_INVENTORY_UNAVAILABLE' });
     for (const row of [replica('1', { ip: bootstrap.ip }), replica('1', { ip: '10.77.0.254', enabled: false }),
         replica('1', { relayNode: source }), replica('1', { relayNode: [sourceId] })]) {
-        await assert.rejects(previewInventory([bootstrap, row]).read(), invalid);
+        await assert.rejects(previewInventory([pinned, row]).read(), invalid);
     }
-    await assert.rejects(previewInventory([]).read(), invalid);
-    await assert.rejects(previewInventory([bootstrap, replica('1', { syncStatus: 'pending' })]).read(), busy);
+    assert.deepEqual(await previewInventory([]).read(), new Map());
+    await assert.rejects(previewInventory([pinned, replica('1', { syncStatus: 'pending' })]).read(), busy);
     await assert.rejects(previewInventory([bootstrap, replica('1', { rebuildExit: { ...pin, relayGeo: 'false' } })]).read(),
         { code: 'REBUILD_L2TP_ACCOUNTS_EXIT_INVALID' });
     const legacy = previewInventory([bootstrap], { states: new Map(), bindings: new Map() });
@@ -177,9 +230,9 @@ test('Preview refuses uncertain ownership, stale replicas and invalid policies i
     const nullMode = classic({ status: 'installed', desiredState: 'installed', routingMode: null });
     const legacyState = previewInventory([bootstrap], { states: new Map([[String(neighbor), nullMode]]) });
     assert.deepEqual(await legacyState.read(), new Map());
-    assert.deepEqual(legacyState.calls, ['verify']);
+    assert.deepEqual(legacyState.calls, ['verify', 'probe', 'verify']);
     const overlap = owned({ node: neighbor, rebuildMachineId: 'a'.repeat(32) });
-    await assert.rejects(previewInventory([], { states: new Map([[source, owned()], [String(neighbor), overlap]]),
+    await assert.rejects(previewInventory([pinned], { states: new Map([[source, owned()], [String(neighbor), overlap]]),
         bindings: new Map([[source, admitted(owned())], [String(neighbor), admitted(overlap)]]) }).read(), invalid);
 });
 

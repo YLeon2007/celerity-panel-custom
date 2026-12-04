@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const { IncomingMessage, ServerResponse } = require('node:http');
 const { Duplex } = require('node:stream');
 const { EventEmitter } = require('node:events');
@@ -84,6 +85,14 @@ const fields = (row, projection) => {
 const matches = (row, filter) => Object.entries(filter).every(([key, value]) => {
     if (key === '$or') return value.some(item => matches(row, item));
     if (key === '$expr') {
+        if (value.$ne) {
+            assert.deepEqual(value.$ne, ['$rebuildAppliedAccountMap', []]);
+            return !Array.isArray(row.rebuildAppliedAccountMap) || row.rebuildAppliedAccountMap.length > 0;
+        }
+        if (value.$not) {
+            assert.deepEqual(value.$not, [{ $in: [{ $type: '$rebuildExit' }, ['missing', 'null']] }]);
+            return row.rebuildExit != null;
+        }
         assert.ok(Object.hasOwn(value.$eq?.[1] ?? {}, '$literal'), 'CAS must treat the expected image as data');
         return expression(value, { ROOT: row });
     }
@@ -295,7 +304,8 @@ function fixture(t, { installed = true, realSshAdmission = false } = {}) {
             const profile = command.includes(BRIDGE) ? 'bridge' : 'main'; mark('read', id, profile);
             return ok(JSON.stringify(f.profiles.get(`${id}:${profile}`)));
         }
-        if (options?.stdin?.startsWith('{"action":"check-apply-network"')) {
+        if (command.startsWith('/usr/bin/timeout -k ') &&
+            JSON.parse(unframeDirectStdin(command, options.stdin)).action === 'check-apply-network') {
             mark('activation', id);
             return f.activationFrame ?? ok(`${JSON.stringify({ ok: true, backupId, proof: census })}\n`);
         }
@@ -524,6 +534,24 @@ test('abandon remains panel-only even if the target would respond again at confi
     f.trace.length = 0;
     assert.deepEqual(await send('confirm', { ticket: preview.ticket, decision: 'abandon' }), [200, { nodeId: id, status: 'deleted' }]);
     noTarget(f);
+});
+
+test('mounted list retirement refuses desired-only preview and applied-only Abandon confirmation', async t => {
+    const f = fixture(t), send = http(t, f);
+    const blocked = [409, { error: { code: 'REBUILD_ACCOUNT_EXIT_ASSIGNED', message:
+        'Сначала верните учётке выход “как у релея” и примените' } }];
+    f.data.accounts[0].rebuildExit = { nodeId: exit, relayGeo: false };
+    assert.deepEqual(await send('preview'), blocked);
+    noEffects(f);
+    delete f.data.accounts[0].rebuildExit;
+    f.agentError = fault('ECONNREFUSED'); f.sshError = fault('EHOSTUNREACH');
+    const [status, { preview }] = await send('preview');
+    assert.equal(status, 200);
+    assert.equal(preview.mode, 'abandon');
+    f.data.states[0].rebuildAppliedAccountMap = [{ ipAddress: f.data.accounts[0].ip, port: 12346 }];
+    f.trace.length = 0;
+    assert.deepEqual(await send('confirm', { ticket: preview.ticket, decision: 'abandon' }), blocked);
+    noTarget(f); noEffects(f);
 });
 
 test('abandon with changed local evidence refuses without probing, even via the route stale handler', async t => {

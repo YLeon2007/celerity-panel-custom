@@ -8,6 +8,7 @@ const { inspectAccountSources, isDormantClassicState, readClassicOperations } = 
 const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const { normalizeAccountExit } = require('../modules/relay-l2tp/domain/rebuildAccountExit');
 const { componentFor } = require('./rebuildCoordinator');
+const { APPLIED_ACCOUNT_MAP, collectAppliedAccountIps } = require('./rebuildAccountExitGuard');
 const singleton = { _id: 'pending' };
 const readOptions = { readPreference: 'primary', readConcern: { level: 'majority' }, maxTimeMS: 5000 };
 
@@ -42,6 +43,17 @@ const requireOne = (result, counter) => {
     if (result?.acknowledged !== true || result[counter] !== 1) throw accountError('CHANGED');
 };
 
+async function readAccountExitGraph({ Link, Node }, relayId) {
+    if (!Link || Link.db !== Node.db) throw accountError('PERSISTENCE_UNAVAILABLE');
+    try {
+        const links = await read(Link.find({ active: true, rebuildDelete: { $ne: true }, 'lifecycle.state': { $ne: 'deleting' } })
+            .select('portalNode bridgeNode active rebuildDelete lifecycle mode tunnelProtocol tunnelTransport tunnelUuid tunnelPort priority geoRouting rebuildExit'));
+        const affectedNodeIds = componentFor(links, [relayId]);
+        const nodes = await read(Node.find({ _id: { $in: affectedNodeIds } }).select('name cascadeRole type active useCustomConfig'));
+        return compileRebuildGraph({ nodes, links, affectedNodeIds });
+    } catch { throw accountError('EXIT_GRAPH_INVALID'); }
+}
+
 function createRebuildRelayAccountsStore({ Link, Node, State, L2tpUser }) {
     const db = L2tpUser.db;
     if (Node.db !== db || State.db !== db) throw accountError('PERSISTENCE_UNAVAILABLE');
@@ -60,12 +72,15 @@ function createRebuildRelayAccountsStore({ Link, Node, State, L2tpUser }) {
             try { return await fence().findOne(singleton, readOptions); }
             catch { throw accountError('PERSISTENCE_UNAVAILABLE'); }
         },
-        async states(session) {
+        async states(session, includeApplied = false) {
             // Read the unfiltered scope: even an absent row can have a new
             // operation or duplicate another member's identity.
-            const states = await read(State.find({}).select('+rebuildInstallToken +rebuildMachineId').sort({ node: 1, _id: 1 }), session);
+            const fields = `+rebuildInstallToken +rebuildMachineId${includeApplied ? ` +${APPLIED_ACCOUNT_MAP}` : ''}`;
+            const states = await read(State.find({}).select(fields).sort({ node: 1, _id: 1 }), session);
+            const result = cohort => includeApplied ? { states: cohort,
+                appliedAccountIps: collectAppliedAccountIps(states, () => accountError('ACCOUNT_CONFLICT')) } : cohort;
             const classicStates = states.filter(isDormantClassicState);
-            if (!classicStates.length) return states;
+            if (!classicStates.length) return result(states);
             const classicIds = new Set(classicStates.map(row => String(row.node)));
             const cohort = states.filter(row => !classicIds.has(String(row.node)));
             if (states.length - cohort.length !== classicIds.size) throw accountError('NOT_OWNED');
@@ -87,7 +102,7 @@ function createRebuildRelayAccountsStore({ Link, Node, State, L2tpUser }) {
                 }
                 throw error;
             }
-            return cohort;
+            return result(cohort);
         },
         async inventory(ids, login, session) {
             // Sequential queries also support reuse within a single transaction.
@@ -97,16 +112,7 @@ function createRebuildRelayAccountsStore({ Link, Node, State, L2tpUser }) {
                 .select('+passwordEncrypted +rebuildExit').sort({ relayNode: 1, login: 1, _id: 1 }), session);
             return { nodes, users, directory: await readDirectory(db, session) };
         },
-        async exitGraph(relayId) {
-            if (!Link || Link.db !== db) throw accountError('PERSISTENCE_UNAVAILABLE');
-            try {
-                const links = await read(Link.find({ active: true, rebuildDelete: { $ne: true }, 'lifecycle.state': { $ne: 'deleting' } })
-                    .select('portalNode bridgeNode active rebuildDelete lifecycle mode tunnelProtocol tunnelTransport tunnelUuid tunnelPort priority geoRouting rebuildExit'));
-                const affectedNodeIds = componentFor(links, [relayId]);
-                const nodes = await read(Node.find({ _id: { $in: affectedNodeIds } }).select('cascadeRole type active useCustomConfig'));
-                return compileRebuildGraph({ nodes, links, affectedNodeIds });
-            } catch { throw accountError('EXIT_GRAPH_INVALID'); }
-        },
+        exitGraph: relayId => readAccountExitGraph({ Link, Node }, relayId),
         async setExit({ before, exit, verifyAuthority }) {
             const rebuildExit = normalizeAccountExit(exit);
             // Compare the exact BSON preimage (including absent/null, IP,
@@ -181,4 +187,4 @@ function createRebuildRelayAccountsStore({ Link, Node, State, L2tpUser }) {
     };
 }
 
-module.exports = { accountError, RelayAccountsError, assertNoPendingRelayAccounts, createRebuildRelayAccountsStore };
+module.exports = { accountError, RelayAccountsError, assertNoPendingRelayAccounts, createRebuildRelayAccountsStore, readAccountExitGraph };

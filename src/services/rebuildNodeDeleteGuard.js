@@ -3,6 +3,7 @@
 const { Types: { ObjectId } } = require('mongoose');
 const { relayListKey, parseRelayBindingList } = require('./rebuildRelayAuthorization');
 const { GRANTS, RETIRED, legacyBinding } = require('./rebuildRelayGrantStore');
+const { APPLIED_ACCOUNT_MAP, AccountExitAssignedError } = require('./rebuildAccountExitGuard');
 
 const fail = code => Object.assign(new Error(code), { code });
 const unavailable = () => fail('REBUILD_NODE_DELETE_UNAVAILABLE');
@@ -40,4 +41,23 @@ async function assertNoRelayEnrollment(Node, L2tpUser, id, env = process.env) {
     if (managed) throw fail('REBUILD_NODE_RETIRE_REQUIRED');
 }
 
-module.exports = { assertNoIncidentLinks, assertNoRelayEnrollment };
+async function assertRelayDeleteExitsClear(State, L2tpUser, id, session, readFailed = unavailable) {
+    const refs = { $in: [new ObjectId(id), String(id).toLowerCase()] };
+    const options = { ...readOptions(session), collation: { locale: 'simple' }, projection: { _id: 1 } };
+    const check = async (model, filter) => {
+        let hit;
+        try { hit = await model.collection.findOne(filter, options); }
+        catch { throw readFailed(); }
+        if (hit === null) return;
+        if (!hit || Object.getPrototypeOf(hit) !== Object.prototype || !Object.hasOwn(hit, '_id')) throw readFailed();
+        // The server already classified the stored BSON. Project only a
+        // witness so BSON Undefined cannot be decoded as JS inheritance.
+        throw new AccountExitAssignedError();
+    };
+    await check(State, { node: refs, [APPLIED_ACCOUNT_MAP]: { $exists: true },
+        $expr: { $ne: [`$${APPLIED_ACCOUNT_MAP}`, []] } });
+    await check(L2tpUser, { relayNode: refs,
+        $expr: { $not: [{ $in: [{ $type: '$rebuildExit' }, ['missing', 'null']] }] } });
+}
+
+module.exports = { assertNoIncidentLinks, assertNoRelayEnrollment, assertRelayDeleteExitsClear };

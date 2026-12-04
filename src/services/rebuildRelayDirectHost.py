@@ -47,6 +47,7 @@ NFT_FILE = NFT_DIR + '/ingress.nft'
 VAULT = '/var/lib/celerity-rebuild-l2tp-direct'
 XL, IKE, X, B = 'xl2tpd.service', 'strongswan-starter.service', 'xray.service', 'xray-bridge.service'
 XRAY_DROPIN_NAME = '10-donot_touch_single_conf.conf'
+ACCOUNT_GUARD_DROPIN = '95-celerity-account-ingress.conf'
 # Exact files emitted by prepareAccessCommand in xraySetupRuntime.js.
 XRAY_SETUP_DROPINS = {
     '90-celerity-config-access.conf': b'# Managed by Celerity Xray setup\n[Service]\nSupplementaryGroups=xray\n',
@@ -1638,9 +1639,10 @@ def working(info):
             and int(info.get('MainPID', '0')) > 0 and bool(info.get('InvocationID', '').strip('0')))
 
 
-def no_hooks(info):
-    return all(not info.get(k) for k in ('ExecStartPre', 'ExecStartPost', 'ExecStop', 'ExecStopPost',
-                                         'RootDirectory', 'RootImage')) and info.get('PrivateNetwork') == 'no'
+def no_hooks(info, *, account_guard=False):
+    return (all(not info.get(k) for k in ('ExecStartPost', 'ExecStop', 'ExecStopPost', 'RootDirectory', 'RootImage'))
+            and info.get('PrivateNetwork') == 'no'
+            and (not info.get('ExecStartPre') or account_guard and account_guard_loaded(info)))
 
 
 def xray_dropin(info, path, argv):
@@ -1658,7 +1660,7 @@ def xray_dropin(info, path, argv):
     except (OSError, Refusal):
         raise Refusal(bad) from None
 
-    need(isinstance(loaded, str) and all(n == XRAY_DROPIN_NAME or n in XRAY_SETUP_DROPINS for n in names)
+    need(isinstance(loaded, str) and all(n in (XRAY_DROPIN_NAME, ACCOUNT_GUARD_DROPIN) or n in XRAY_SETUP_DROPINS for n in names)
          and sorted(loaded.split(' ') if loaded else []) == [folder + '/' + n for n in names], bad)
     if not names:
         return
@@ -1667,15 +1669,18 @@ def xray_dropin(info, path, argv):
     prefix = '{ path=' + XRAY + ' ; argv[]=' + ' '.join(argv) + ' ; '
     need(re.fullmatch(re.escape(prefix) + r'ignore_errors=no ; start_time=\[[^\[\]{};\r\n]+\] ; '
                       r'stop_time=\[[^\[\]{};\r\n]+\] ; pid=[0-9]+ ; code=[^ ;{}\r\n]+ ; status=[^ ;{}\r\n]+ \}',
-                      info.get('ExecStart', '')) is not None and no_hooks(info)
+                      info.get('ExecStart', '')) is not None and no_hooks(info, account_guard=True)
          and not any(info.get(k) for k in ('ExecCondition', 'ExecReload', 'Environment', 'EnvironmentFiles',
                                            'PassEnvironment', 'UnsetEnvironment'))
          and info.get('WorkingDirectory') in ('', '/') and info.get('KillMode') == 'control-group', bad)
     try:
         for name in names:
-            record = read(folder + '/' + name, 16384)
+            record = read(folder + '/' + name, 65536 if name == ACCOUNT_GUARD_DROPIN else 16384)
             need(record is not None and record['mode'] == 0o644 and record['gid'] == 0, bad)
             data = raw(record)
+            if name == ACCOUNT_GUARD_DROPIN:
+                need(account_guard_loaded(info), bad)
+                continue
             if name != XRAY_DROPIN_NAME:
                 need(data == XRAY_SETUP_DROPINS[name], bad)
                 continue
@@ -1702,7 +1707,7 @@ def xray_argv(info, path=MAIN):
     argv = [XRAY, 'run', '-config', path]
     xray_dropin(info, path, argv)
     prefix = '{ path=' + XRAY + ' ; argv[]=' + ' '.join(argv) + ' ;'
-    need(working(info) and info.get('ExecStart', '').startswith(prefix) and no_hooks(info)
+    need(working(info) and info.get('ExecStart', '').startswith(prefix) and no_hooks(info, account_guard=path == MAIN)
          and not info.get('Environment') and not info.get('EnvironmentFiles')
          and info.get('WorkingDirectory') in ('', '/') and info.get('KillMode') == 'control-group', 'PREREQUISITE')
     pid = info['MainPID']
@@ -2582,6 +2587,365 @@ ExecStart=/usr/sbin/ip -4 rule add priority {PRIORITY} from {d['clientCidr']} fw
 ''').encode()
 
 
+# Only the new layout uses this codec. Leave the historical renderers and
+# their boot sources byte-exact. Guard ports come from the installed listener
+# roster, never from the mutable element contents.
+ACCOUNT_MAP_CODEC = r'''
+import ipaddress
+import re
+
+MAX_ACCOUNT_ROWS = 2048
+
+def map_ports(d, ports):
+    require(type(ports) is list and 0 < len(ports) <= 768
+            and all(type(p) is int and 32000 <= p < 32768 and p != d['tproxyPort'] for p in ports)
+            and ports == sorted(set(ports)))
+    return ports
+
+def map_rows(d, ports, rows):
+    require(type(rows) is list and len(rows) <= MAX_ACCOUNT_ROWS)
+    network = ipaddress.IPv4Network(d['clientCidr'])
+    result = {}
+    for row in rows:
+        require(type(row) is list and len(row) == 2 and type(row[0]) is str
+                and len(row[0]) <= 15 and type(row[1]) is int and row[1] in ports)
+        ip = ipaddress.IPv4Address(row[0])
+        require(str(ip) == row[0] and network.network_address < ip < network.broadcast_address and ip not in result)
+        result[ip] = row
+    return [result[ip] for ip in sorted(result)]
+
+def replace_one(text, old, new):
+    require(text.count(old) == 1)
+    return text.replace(old, new)
+
+def map_image(stock, d, ports, rows):
+    entries = ', '.join('%s : %d' % (ip, p) for ip, p in rows)
+    elements = '        elements = { ' + entries + ' }\n' if entries else ''
+    text = replace_one(stock.decode('ascii'), '    chain prerouting {',
+                       '    map acct {\n        type ipv4_addr : inet_service;\n' + elements + '    }\n    chain prerouting {')
+    scope = '        iifname "ppp*" ip saddr %s meta l4proto { tcp, udp } ' % d['clientCidr']
+    action = ' meta mark set %d accept' % d['fwmark']
+    fallback = scope + 'tproxy ip to :%d' % d['tproxyPort'] + action
+    text = replace_one(text, fallback, scope + 'fib saddr . iif oif exists tproxy ip to :ip saddr map @acct'
+                       + action + '\n' + scope + 'ip saddr @acct drop\n' + fallback)
+    return replace_one(text, 'th dport %d drop' % d['tproxyPort'],
+                       'th dport { ' + ', '.join(map(str, sorted([d['tproxyPort'], *ports]))) + ' } drop').encode('ascii')
+
+def map_disk_rows(stock, d, ports, policy):
+    prefix = b'        elements = { '
+    found = [line for line in policy.splitlines() if line.startswith(prefix)]
+    rows = []
+    if found:
+        line, = found
+        require(len(line) <= 30 * MAX_ACCOUNT_ROWS and line.endswith(b' }'))
+        for item in line[len(prefix):-2].decode('ascii').split(', '):
+            ip, port = item.split(' : ')
+            require(0 < len(port) <= 5 and port.isdecimal())
+            rows.append([ip, int(port)])
+    rows = map_rows(d, ports, rows)
+    require(policy == map_image(stock, d, ports, rows))
+    return rows
+
+def map_stage(leaf, name):
+    return name.startswith(leaf + '.rebuild-')
+
+
+def map_settled(backup):
+    require(re.fullmatch(r'installed(?:-chap-v2:[a-f0-9]{32})?', backup['phase']) is not None
+            and not {'applyPending', 'networkUpgrade'}.intersection(backup))
+    if 'foreignJournal' in backup:
+        j = backup['foreignJournal']
+        require(j['installSettled'] is True and not {'reloadPending', 'rollbackTail'}.intersection(j))
+
+
+def map_main_pin(backup):
+    if 'currentApply' in backup:
+        return backup['currentApply']['files']['main']
+    return [backup['after']['main'], backup['runtime']['files']['main']]
+
+def map_nft_pin(backup):
+    return [backup['after']['nft'], backup['runtime']['files']['nft']]
+'''
+
+
+def account_map_policy_source():
+    pre, _, rest = NETWORK_POLICY_SOURCE.partition('    tables = nft_rows(run,')
+    table_check, _, rest = rest.partition('    common = dict(')
+    grammar, _, rest = rest.partition('    chains, rules, table =')
+    walk, _, tail = rest.partition('    require(table == dict(family=')
+    observe = '\ndef observe_policy(' + tail.split('\ndef observe_policy(', 1)[1]
+    walk = replace_map_source(walk, "        elif key == 'chain':", """        elif key == 'map':
+            require(account_map is None)
+            account_map = value
+        elif key == 'chain':""")
+    return pre + '    common = dict(' + grammar + '''    ports, rows = d['accountMapPorts'], d['accountRows']
+    selected = dict(map=dict(key=src['match']['left'], data='@acct'))
+    rpf = match(dict(fib=dict(result='oif', flags=['saddr', 'iif'])), True)
+    expected['prerouting'][:0] = [
+        [ppp, src, l4, rpf, dict(tproxy=dict(family='ip', port=selected)), expected['prerouting'][0][-2], accept],
+        [ppp, src, l4, payload('ip', 'saddr', '@acct'), drop],
+    ]
+    expected['input'][2][1] = payload('th', 'dport', dict(set=sorted([port, *ports])))
+    table_image = dict(family='inet', name=name, comment=token)
+    chain_image = {key: dict(common, name=key, type='filter', hook=key, prio=prio, policy='accept')
+                   for key, prio in hooks.items()}
+    digest = sha(canonical([table_image, chain_image, expected, rows]))
+    if run is None:
+        return digest
+''' + '    tables = nft_rows(run,' + table_check + '    account_map = None\n    chains, rules, table =' + walk + '''    require(type(account_map) is dict)
+    elements = account_map.pop('elem', [])
+    # libnftables can print protocol numbers without /etc/protocols.
+    numeric_l4 = canonical(meta('l4proto', dict(set=[6, 17])))
+    rules = {c: [[l4 if canonical(e) == numeric_l4 else e for e in r] for r in rs] for c, rs in rules.items()}
+    require(canonical(account_map) == canonical(dict(common, name='acct', type='ipv4_addr', map='inet_service'))
+            and canonical(map_rows(d, ports, elements)) == canonical(rows)
+            and table == table_image and canonical(chains) == canonical(chain_image) and canonical(rules) == canonical(expected))
+    return digest
+''' + observe + ACCOUNT_MAP_CODEC
+
+
+def replace_map_source(text, old, new):
+    assert text.count(old) == 1
+    return text.replace(old, new)
+
+
+_ACCOUNT_MAP: dict[str, Any] = {}
+exec(account_map_policy_source(), _ACCOUNT_MAP)
+
+
+ACCOUNT_MAP_BOOT = r'''
+import fcntl
+from contextlib import ExitStack
+
+def safe_dir(path, private):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    fd = os.open('/', flags)
+    try:
+        for leaf in path[1:].split('/'):
+            child = os.open(leaf, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            st = os.fstat(fd)
+            require(st.st_uid == 0 and not st.st_mode & 0o022)
+        require(not private or (st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o700))
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+def pinned_file(fd, leaf, maximum):
+    with os.fdopen(os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as f:
+        st = os.fstat(f.fileno())
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and not st.st_mode & 0o7022
+                and not os.listxattr(f.fileno()))
+        data = f.read(maximum + 1)
+        generation = [st.st_dev, st.st_ino, st.st_ctime_ns]
+        end = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+        require(0 < len(data) == st.st_size <= maximum and os.fstat(f.fileno()).st_ctime_ns == st.st_ctime_ns
+                and generation == [end.st_dev, end.st_ino, end.st_ctime_ns])
+        pin = dict(data=sha(data), mode=stat.S_IMODE(st.st_mode), gid=st.st_gid)
+        if st.st_uid:
+            pin['uid'] = st.st_uid
+        return data, [pin, generation]
+
+def main():
+    import shlex
+    token, vault_path, nft_file, net_file, main_file, name, cidr, mark, table, priority, port, witness, roster = sys.argv[1:]
+    d = dict(clientCidr=cidr, fwmark=int(mark), routeTable=int(table), tproxyPort=int(port))
+    early = roster.startswith('/')
+    system, net_leaf = os.path.split(net_file)
+    nft_dir, nft_leaf = os.path.split(nft_file)
+    main_dir, main_leaf = os.path.split(main_file)
+    owner = vault_path + '/' + token
+    specs = [(system, False), (vault_path, True), (owner, True), (nft_dir, False), (main_dir, False)]
+    with ExitStack() as stack:
+        fds = []
+        for path, private in specs:
+            fd = safe_dir(path, private)
+            stack.callback(os.close, fd)
+            fds.append(fd)
+        system_fd, vault, owner_fd, directory, profile_dir = fds
+        locked = True
+        try:
+            fcntl.flock(system_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            require(early)
+            locked = False  # The Apply writer holds it while restarting MAIN.
+        if early:
+            folder, leaf = os.path.split(roster)
+            guard_fd = safe_dir(folder, False)
+            stack.callback(os.close, guard_fd)
+
+        def snapshot():
+            require(witness_absent(witness))
+            for idx, (fd, (path, private)) in enumerate(zip(fds, specs)):
+                checked = safe_dir(path, private)
+                try:
+                    require(os.path.samestat(os.fstat(fd), os.fstat(checked)))
+                finally:
+                    os.close(checked)
+                with os.scandir(fd) as entries:
+                    for count, item in enumerate(entries):
+                        require(count < 4096 and not item.name.startswith('.direct-')
+                                and (idx != 1 or item.name not in ('foreign-cleanup.pending', 'package-preparation.pending'))
+                                and (idx != 2 or item.name == 'manifest.json')
+                                and (idx != 4 or not locked or not map_stage(main_leaf, item.name)))
+            manifest, gen = pinned_file(owner_fd, 'manifest.json', 32 * 1024 * 1024)
+            require(gen[0] == dict(data=sha(manifest), mode=0o600, gid=0))
+            backup = json.loads(manifest)
+            require(canonical(backup) == manifest and backup['backupId'] == token
+                    and canonical(backup['network']) == canonical(d))
+            with open('/etc/machine-id', 'rb') as f:
+                machine = re.fullmatch(rb'([a-f0-9]{32})\n?', f.read(34))
+            require(machine is not None and machine[1].decode('ascii') == backup['machineId'])
+            policy, nft_pin = pinned_file(directory, nft_leaf, 1024 * 1024)
+            net, net_pin = pinned_file(system_fd, net_leaf, 65536)
+            _, main_pin = pinned_file(profile_dir, main_leaf, 16 * 1024 * 1024)
+            if early:
+                guard, guard_pin = pinned_file(guard_fd, leaf, 65536)
+                path_info = os.stat(roster, follow_symlinks=False)
+                require(guard_pin[1] == [path_info.st_dev, path_info.st_ino, path_info.st_ctime_ns])
+                starts = [line.removeprefix('ExecStartPre=+') for line in guard.decode('ascii').splitlines()
+                          if line.startswith('ExecStartPre=+/')]
+            else:
+                guard_pin = None
+                starts = [line[10:] for line in net.decode('ascii').splitlines() if line.startswith('ExecStart=')]
+            require(len(starts) == 1 and shlex.split(starts[0]) == sys.orig_argv)
+            require(nft_pin[0] == dict(data=sha(policy), mode=0o644, gid=0)
+                    and canonical(net_pin) == canonical([backup['after']['net'], backup['runtime']['files']['net']])
+                    and net_pin[0] == dict(data=sha(net), mode=0o644, gid=0))
+            if not locked:
+                require(backup['phase'] == 'apply-profiles-pending')
+                pending = backup['applyPending']
+                # Contention alone is not a controlled restart. Reuse the
+                # existing durable attempt marker written before systemctl.
+                require(pending['accountRestart'] is None)
+                account = pending['accountMap']
+                require(canonical(main_pin) == canonical(pending['files']['main'])
+                        and canonical(nft_pin) == canonical(account['nft'])
+                        and canonical(guard_pin) == canonical(account['guard']))
+                ports = map_ports(d, sorted(set(backup.get('accountMapPorts', [])) | set(account['ports'])))
+            else:
+                map_settled(backup)
+                ports = map_ports(d, backup['accountMapPorts'])
+                require(early or roster == ','.join(map(str, ports)))
+                require(not early or canonical(guard_pin) == canonical(backup['accountGuard']))
+                require(canonical(main_pin) == canonical(map_main_pin(backup))
+                        and canonical(nft_pin) == canonical(map_nft_pin(backup)))
+            rows = map_disk_rows(STOCK_POLICY, d, ports, policy)
+            require(locked or canonical(rows) == canonical(account['before']))
+            projected = dict(d, accountMapPorts=ports, accountRows=rows)
+            digest = firewall(None, projected, token, name)
+            require(not locked or backup['runtime']['nft'] == digest)
+            return gen, nft_pin, net_pin, main_pin, guard_pin, policy, projected, digest
+
+        durable = snapshot()
+        policy, projected, digest = durable[-3:]
+        desired = dict(nft=digest, route=True, rule=True)
+        def observe():
+            return observe_policy(run, projected, token, name, int(priority))
+        live = observe()
+        require(snapshot() == durable)
+        if live != desired:
+            require(locked and not any(live.values()))
+            run('/usr/sbin/nft', '-f', '-', data=policy)
+            require(firewall(run, projected, token, name) == digest and snapshot() == durable)
+            run('/usr/sbin/ip', '-4', 'route', 'add', 'local', '0.0.0.0/0', 'dev', 'lo', 'table', table)
+            run('/usr/sbin/ip', '-4', 'rule', 'add', 'priority', priority, 'from', cidr, 'fwmark', mark, 'table', table)
+        require(observe() == desired and snapshot() == durable)
+'''
+
+
+def account_map_unit(d, sidecar, token, ports):
+    stock = managed_nft_bytes(d, token)
+    stock_unit = network_unit(d, sidecar, backup_id=token, nft_sha256=digest(stock))
+    header = stock_unit.split(b'ExecStart=', 1)[0]
+    return header + b'ExecStart=' + account_boot_command(d, token, ','.join(map(str, ports))) + b'\n'
+
+
+def account_boot_command(d, token, selector):
+    start = network_unit_start().decode()
+    common = start[start.index('\nimport stat\n'):start.index('\ndef read(path, mode, limit):')]
+    footer = start[start.index('\ntry:\n    main()\n'):]
+    code = (account_map_policy_source() + common + '\nSTOCK_POLICY = ' + repr(managed_nft_bytes(d, token)) + '\n' + ACCOUNT_MAP_BOOT + footer).encode().hex()
+    args = (token, VAULT, NFT_FILE, NET, MAIN, TABLE, d['clientCidr'], d['fwmark'], d['routeTable'],
+            PRIORITY, d['tproxyPort'], network_witness_path(token), selector)
+    return (f'/usr/bin/python3 -I -B -S -c "exec(bytes.fromhex(\'{code}\'))" ' + ' '.join(map(str, args))).encode()
+
+
+def account_guard_path():
+    return f'{SYSTEM}/{X}.d/{ACCOUNT_GUARD_DROPIN}'
+
+
+def account_guard_record(d, token):
+    return entry(b'[Unit]\nAfter=nftables.service\n[Service]\nExecStartPre=+' +
+                 account_boot_command(d, token, account_guard_path()) + b'\n', 0o644)
+
+
+def account_guard_loaded(info, expected=None):
+    path = account_guard_path()
+    if path not in (info.get('DropInPaths') or '').split() or 'nftables.service' not in info.get('After', '').split():
+        return False
+    record = read(path, 65536)
+    if record is None:
+        return False
+    try:
+        line = raw(record).decode('ascii').splitlines()[-1].removeprefix('ExecStartPre=+')
+        argv = shlex.split(line)
+        token, cidr, mark, table, port = (argv[i] for i in (6, 12, 13, 14, 16))
+        d = routing(dict(clientCidr=cidr, fwmark=int(mark), routeTable=int(table), tproxyPort=int(port)))
+        match = re.fullmatch(r'\{ path=/usr/bin/python3 ; argv\[\]=([^{}]+) ; ignore_errors=no ;[^{}]*\}',
+                             info.get('ExecStartPre', ''))
+        return (re.fullmatch(r'[0-9a-f]{32}', token) is not None and record == account_guard_record(d, token)
+                and (expected is None or expected == file_pin(record, remove_generation(path)))
+                and match is not None and match[1] in (' '.join(argv), line))
+    except (ValueError, KeyError, IndexError, Refusal):
+        return False
+
+
+def render_account_map_layout(d, token, sidecar, ports, rows):
+    """Render a policy with the validated MAIN roster, even with no elements."""
+    d = routing(d)
+    ports = _ACCOUNT_MAP['map_ports'](d, ports)
+    rows = _ACCOUNT_MAP['map_rows'](d, ports, rows)
+    policy = _ACCOUNT_MAP['map_image'](managed_nft_bytes(d, token), d, ports, rows)
+    return policy, account_map_unit(d, sidecar, token, ports), account_map_hash(d, token, ports, rows)
+
+
+def account_map_hash(d, token, ports, rows):
+    return _ACCOUNT_MAP['firewall'](None, dict(d, accountMapPorts=ports, accountRows=rows), token, TABLE)
+
+
+def account_wire_rows(d, ports, value):
+    invalid = 'CANDIDATE_INVALID'
+    need(type(value) is list and len(value) <= _ACCOUNT_MAP['MAX_ACCOUNT_ROWS'] and
+         all(type(r) is dict and set(r) == {'ipAddress', 'port'} for r in value), invalid)
+    pairs = [[r['ipAddress'], r['port']] for r in value]
+    try:
+        need(_ACCOUNT_MAP['map_rows'](d, ports, pairs) == pairs, invalid)
+    except ValueError:
+        raise Refusal(invalid) from None
+    return pairs
+
+
+def account_policy(d, token, backup, nft):
+    bad = 'ROLLBACK_DRIFT'
+    record, generation = nft
+    ports = _ACCOUNT_MAP['map_ports'](d, backup['accountMapPorts'])
+    need(record is not None and record == entry(raw(record), 0o644)
+         and encode(file_pin(record, generation)) == encode(_ACCOUNT_MAP['map_nft_pin'](backup)), bad)
+    rows = _ACCOUNT_MAP['map_disk_rows'](managed_nft_bytes(d, token), d, ports, raw(record))
+    need(backup['runtime']['nft'] == account_map_hash(d, token, ports, rows), bad)
+    return ports, rows
+
+
+def account_policy_live(d, token, ports, rows, run=None):
+    need(network_witness_absent(network_witness_path(token)), 'ROLLBACK_DRIFT')
+    observed = _ACCOUNT_MAP['observe_policy'](command if run is None else run, dict(d, accountMapPorts=ports, accountRows=rows),
+                                              token, TABLE, PRIORITY)
+    need(observed == dict(nft=account_map_hash(d, token, ports, rows), rule=True, route=True), 'ROLLBACK_DRIFT')
+
+
 def nft_marker(data, token):
     return data.startswith(f'create table inet {TABLE} {{\n    comment "{token}"\n'.encode())
 
@@ -2616,6 +2980,8 @@ def read_manifest(token):
 
 def bound_manifest(request):
     path, record, value = read_manifest(request['backupId'])
+    # Install verification/inversion is not the map-layout lifecycle.
+    need('accountMapPorts' not in value, 'ROLLBACK_DRIFT')
     need(value['machineId'] == request['machineId'] and value['backupId'] == request['backupId'] and
          value['network'] == request['network'] and digest(encode(value['before'])) == request['baseline']
          and value['before'].get('boot') == boot(), 'ROLLBACK_DRIFT')
@@ -3432,6 +3798,8 @@ CHAP_ACTIONS = ('check-chap', 'sync-chap', 'inspect-chap', 'read-chap-generation
 CHAP_GENERATION_PREFIX = 'installed-chap-v2:'
 APPLY_NETWORK_ACTIONS = ('check-apply-network', 'prepare-apply-network', 'verify-apply-network', 'restart-apply-network',
                          'publish-apply-profiles', 'finalize-apply-profiles')
+ACCOUNT_LAYOUT_CHECKS = ('check-apply-network', 'prepare-apply-network')
+ACCOUNT_EXIT_LAYOUT_LEGACY = 'ACCOUNT_EXIT_LAYOUT_LEGACY'
 APPLY_PROFILES_PHASE = 'apply-profiles-pending'
 # generateBridgeSystemdService at 5adbf1e5 (427 bytes): only this exact fragment may be created.
 APPLY_BRIDGE_UNIT_SHA = '8419e3b8dc8345ed8f7c1ce585a1e8bd6300134d040fef2de70535aee773696a'
@@ -4044,10 +4412,12 @@ def unique_profile(record):
 FOLLOW_RELAY_SOCKS = 'rebuild-relay-ingress'
 FOLLOW_RELAY_HOP = 'rebuild-l2tp-handoff'
 FOLLOW_RELAY_BLOCK = 'rebuild-l2tp-block'
+FOLLOW_RELAY_ACCOUNT = 'relay-l2tp-x-'
+FOLLOW_RELAY_ACCOUNT_RULE = 'rebuild-account-exit-'
 
 
 def follow_relay_reserved(value, shared=False):
-    return isinstance(value, str) and (value.startswith('relay-l2tp-')
+    return isinstance(value, str) and (value.startswith(('relay-l2tp-', FOLLOW_RELAY_ACCOUNT_RULE))
         or value in (FOLLOW_RELAY_HOP, FOLLOW_RELAY_BLOCK) or (not shared and value == FOLLOW_RELAY_SOCKS))
 
 
@@ -4077,6 +4447,22 @@ def follow_relay_tproxy(tag, port):
 
 def follow_relay_hop(port):
     return dict(tag=FOLLOW_RELAY_HOP, protocol='socks', settings={'servers': [dict(address='127.0.0.1', port=port)]})
+
+
+def follow_relay_account_ports(inbounds, tproxy, handoff, *, bad='CANDIDATE_INVALID') -> list[int]:
+    """Validate the account inlet rows and return their sorted fixed port roster."""
+    tags, ports = set(), set()
+    for inbound in inbounds:
+        tag, port = inbound.get('tag'), inbound.get('port')
+        need(type(tag) is str and re.fullmatch(FOLLOW_RELAY_ACCOUNT + r'[a-f0-9]{24}(?:-no-geo)?', tag)
+             and tag not in tags and type(port) is int and 32000 <= port < 32768
+             and port not in (tproxy, handoff) and port not in ports, bad)
+        expected = follow_relay_tproxy(tag, port)
+        expected['sniffing'] = dict(enabled=True, destOverride=['http', 'tls', 'quic'], routeOnly=True)
+        need(encode(inbound) == encode(expected), bad)
+        tags.add(tag)
+        ports.add(port)
+    return sorted(ports)
 
 
 def follow_relay_guard(rule, scope):
@@ -4151,11 +4537,50 @@ def validate_portal_rules(current, rules, shared_scope, targets):
     need(pending is None, bad)
 
 
-def subtract_follow_relay(main, current, side, node_id, tproxy):
+def validate_account_rules(accounts, rules, guards, denies, targets):
+    # attachAccountExits emits one contiguous block per inlet, immediately
+    # before shared policy: exact copies, scoped geo, then one default.
+    bad = 'CANDIDATE_INVALID'
+    cursor = 0
+    for tag in accounts:
+        key = tag.removeprefix(FOLLOW_RELAY_ACCOUNT)
+        prefix = FOLLOW_RELAY_ACCOUNT_RULE + key + '-'
+        for kind, originals in (('guard', guards), ('deny', denies)):
+            for i, original in enumerate(originals):
+                need(cursor < len(rules) and encode(rules[cursor]) == encode({
+                    **original, 'inboundTag': [tag], 'ruleTag': f'{prefix}{kind}-{i}'}), bad)
+                cursor += 1
+        previous = (-1, '')
+        while cursor < len(rules):
+            rule = rules[cursor]
+            cursor += 1
+            label = rule['ruleTag']
+            need(label.startswith(prefix) and rule.get('inboundTag') == [tag] and rule.get('type') == 'field', bad)
+            target = rule.get('outboundTag')
+            need(type(target) is str and targets.get(target) in ('blackhole', 'vless', 'vmess', 'native'), bad)
+            fields = set(rule) - {'type', 'ruleTag', 'inboundTag', 'outboundTag'}
+            suffix = label[len(prefix):]
+            if suffix == 'default':
+                need(not fields, bad)
+                break
+            geo = re.fullmatch(r'geo-(0|[1-9][0-9]{0,8})-(domain|ip)', suffix)
+            need(geo is not None and not key.endswith('-no-geo'), bad)
+            index, selector = int(geo[1]), geo[2]
+            values = rule.get(selector)
+            need((index == previous[0] + 1 or (index, previous[1], selector) == (previous[0], 'domain', 'ip'))
+                 and fields == {selector} and type(values) is list and values
+                 and all(type(v) is str and v and not follow_relay_reserved(v) for v in values), bad)
+            previous = (index, selector)
+        else:
+            raise Refusal(bad)
+    need(cursor == len(rules), bad)
+
+
+def subtract_follow_relay(main, current, side, node_id, tproxy) -> tuple[dict, int, str, list[int]]:
     # Inverse of attachLocalFollowRelay, against CURRENT, not the install
-    # preimage. Recognize the two fixed listeners, two outbounds and precisely
-    # scoped guards. Only canonical shared policy / subscriber denies may lose
-    # an inboundTag entry. Never convert a singleton into an unscoped rule.
+    # preimage. Remove only canonical account listeners and their own rule
+    # blocks in addition to the stock fragments. Only canonical shared policy
+    # and subscriber denies may lose an inboundTag entry.
     ppp, socks, hop, block = ('relay-l2tp-' + node_id, FOLLOW_RELAY_SOCKS, FOLLOW_RELAY_HOP, FOLLOW_RELAY_BLOCK)
     port = 18000 + int(digest(f'cascade-path-ingress:{node_id}:follow-relay-v1'.encode())[:8], 16) % 2000
     bad = 'CANDIDATE_INVALID'
@@ -4164,15 +4589,19 @@ def subtract_follow_relay(main, current, side, node_id, tproxy):
     reserved = follow_relay_reserved
     ppp_in = follow_relay_tproxy(ppp, tproxy)
     own_in = [i for i in current['inbounds'] if reserved(i.get('tag'))]
-    need([i.get('tag') for i in own_in] == [ppp, socks] and encode(own_in[0]) == encode(ppp_in), bad)
+    need([i.get('tag') for i in own_in[:2]] == [ppp, socks] and encode(own_in[0]) == encode(ppp_in), bad)
     route_only = own_in[1].get('sniffing', {}).get('routeOnly')
     need(type(route_only) is bool, bad)
     socks_in = dict(tag=socks, port=port, listen='127.0.0.1', protocol='socks',
                     settings=dict(auth='noauth', udp=True, ip='127.0.0.1'),
                     sniffing=dict(enabled=True, destOverride=['http', 'tls', 'quic'], routeOnly=route_only))
     need(encode(own_in[1]) == encode(socks_in), bad)
+    accounts = own_in[2:]
+    account_ports = follow_relay_account_ports(accounts, tproxy, port)
+    if accounts:
+        need(current['inbounds'][-len(own_in):] == own_in, bad)
     current['inbounds'] = [i for i in current['inbounds'] if not reserved(i.get('tag'))]
-    need(not follow_relay_port_conflict(current['inbounds'] + (side['inbounds'] if side else []), (port, tproxy))
+    need(not follow_relay_port_conflict(current['inbounds'] + (side['inbounds'] if side else []), (port, tproxy, *account_ports))
          and not follow_relay_refs(side), bad)
 
     outbounds = current['outbounds']
@@ -4188,6 +4617,8 @@ def subtract_follow_relay(main, current, side, node_id, tproxy):
     policy = {}
     portal = []
     kept = []
+    account_rules, deny_rules, socks_guards = [], [], []
+    first_account = first_shared = None
     handoff = 0
     plain = {'type', 'inboundTag', 'outboundTag'}
     tags = [i.get('tag') for i in current['inbounds']]
@@ -4208,12 +4639,17 @@ def subtract_follow_relay(main, current, side, node_id, tproxy):
             if tag is not None:
                 need(type(tag) is str and tag not in targets and i.get('protocol') == 'vless', bad)
                 targets[tag] = 'native'
-    for rule in rules:
+    for position, rule in enumerate(rules):
         scope, target = rule.get('inboundTag', []), rule.get('outboundTag')
         need(scope == [] or strings(scope), bad)
         label = rule.get('ruleTag', '')
         need(type(label) is str, bad)
-        if label.startswith(('rebuild-policy-portal-', 'rebuild-policy-transit-')):
+        if label.startswith(FOLLOW_RELAY_ACCOUNT_RULE):
+            need(accounts and not policy, bad)
+            if first_account is None:
+                first_account = position
+            account_rules.append(rule)
+        elif label.startswith(('rebuild-policy-portal-', 'rebuild-policy-transit-')):
             need(not policy, bad)
             portal.append(rule)
             kept.append(rule)
@@ -4222,7 +4658,11 @@ def subtract_follow_relay(main, current, side, node_id, tproxy):
             handoff += 1
         elif scope in ([ppp], [socks]) and target == block:
             guards[scope[0]].append(follow_relay_guard(rule, scope[0]))
+            if scope == [socks]:
+                socks_guards.append(rule)
         elif label.startswith('rebuild-policy-'):
+            if first_shared is None:
+                first_shared = position
             selector = re.fullmatch(r'rebuild-policy-geo-\d+-(ip|domain)', label)
             keys = plain | {'ruleTag'}
             if selector:
@@ -4240,11 +4680,15 @@ def subtract_follow_relay(main, current, side, node_id, tproxy):
                  and set(rule) <= plain | {'ip', 'domain', 'ruleTag'} and rule.get('type') == 'field'
                  and all(strings(rule[k]) for k in ('ip', 'domain') if k in rule)
                  and len(set(scope)) == len(scope) and targets.get(target) == 'blackhole', bad)
+            deny_rules.append(rule)
             kept.append({**rule, 'inboundTag': scope[:-1]})
         else:
             kept.append(rule)
     need(handoff == 1 and guards[ppp] == guards[socks] and [key for key, _ in guards[ppp]] in (['ip'], ['domain', 'ip'])
          and 'rebuild-policy-default' in policy and all(v == policy['rebuild-policy-default'] for v in policy.values()), bad)
+    if accounts:
+        need(first_account is not None and first_shared == first_account + len(account_rules), bad)
+        validate_account_rules([row['tag'] for row in accounts], account_rules, socks_guards, deny_rules, targets)
     if portal:
         # Match the install suffix after removing the appended PPP handoff.
         need(list(policy)[-1] == 'rebuild-policy-default'
@@ -4257,7 +4701,7 @@ def subtract_follow_relay(main, current, side, node_id, tproxy):
          and not current['routing'].get('balancers'), bad)
     candidate = (json.dumps(current, allow_nan=False, separators=(',', ':')) + '\n').encode()
     need(len(candidate) <= MAX_FILE, bad)
-    return {'main': {**main, 'data': b64(candidate)}}, port, X
+    return {'main': {**main, 'data': b64(candidate)}}, port, X, account_ports
 
 
 def invert_installed_split(main, side, node_id, tproxy, backup):
@@ -4357,7 +4801,9 @@ def removal_profiles(main, side, node_id, tproxy, backup, units, main_generation
     # Current MAIN owns the handoff after canonical Apply, even with a split
     # install receipt. Do not use that receipt to restore BRIDGE in this case.
     if any(i.get('tag') == FOLLOW_RELAY_SOCKS for i in current['inbounds']):
-        profiles, port, owner = subtract_follow_relay(main, current, bridge, node_id, tproxy)
+        profiles, port, owner, account_ports = subtract_follow_relay(main, current, bridge, node_id, tproxy)
+        # Stock removal does not own an account-map layout.
+        need(not account_ports, 'CANDIDATE_INVALID')
         if (backup.get('currentApply') is None and main_generation == backup['runtime']['files']['main']
                 and after_match(main, backup['after']['main'])):
             # The subtraction edits current in place. Only when it is exactly
@@ -4707,6 +5153,12 @@ def reattest_files(backup):
     for key, path in paths.items():
         generation = remove_generation(path)
         record = read(path)
+        if key == 'nft' and 'accountMapPorts' in backup:
+            _ACCOUNT_MAP['map_settled'](backup)
+            account_policy(backup['network'], backup['backupId'], backup, (record, generation))
+            need(remove_generation(path) == generation, bad)
+            records[key] = record
+            continue
         if applied is not None and key in ('main', 'bridge'):
             expected = applied['files'][key]
         else:
@@ -4714,6 +5166,16 @@ def reattest_files(backup):
         need(encode(file_pin(record, generation)) == encode(expected) and remove_generation(path) == generation, bad)
         records[key] = record
     return records
+
+
+def reattest_account_policy(backup, record=None):
+    d, token = backup['network'], backup['backupId']
+    nft = apply_profile_read(NFT_FILE)
+    need(record is None or nft[0] == record, RUNTIME_FOREIGN_CHANGE)
+    ports, rows = account_policy(d, token, backup, nft)
+    account_policy_live(d, token, ports, rows)
+    need(apply_profile_read(NFT_FILE) == nft, RUNTIME_FOREIGN_CHANGE)
+    return file_pin(*nft)
 
 
 def checked_installed_policy(backup, kind, *, removing=False, exact_flags=False):
@@ -4763,7 +5225,11 @@ def reattest_sample(request, backup, *, observe_main_tcp=None):
     infos = {name: unit(name) for name in names}
     old = before['units']
     x, xl, ike, net = (infos[name] for name in RUNTIME_UNITS[:-1])
-    kind = network_kind(records['net'], d, 'bridge' in after, token, after['nft']['data'])
+    ports = backup.get('accountMapPorts', [])
+    kind = 'mapped' if ports else network_kind(records['net'], d, 'bridge' in after, token, after['nft']['data'])
+    if ports:
+        need(applied is not None and records['net'] == entry(account_map_unit(d, 'bridge' in after, token, ports), 0o644)
+             and account_guard_loaded(x, backup['accountGuard']), bad)
     need(network_unit_loaded(net, kind == 'requires', records['net']), bad)
     need(removal_native(xl, XL, before, installed=True) and removal_native(ike, IKE, before, installed=True)
          and set(xl['Requires'].split()) >= {NET_UNIT, IKE} and set(xl['After'].split()) >= {NET_UNIT, IKE}, bad)
@@ -4776,8 +5242,11 @@ def reattest_sample(request, backup, *, observe_main_tcp=None):
     for name in (X, B) if sidecar and applied is None else (X,):
         info = infos[name]
         enabled = 'enabled' if applied is not None else old[name].get('UnitFileState')
-        need(info.get('UnitFileState') == enabled
-             and all(info.get(key) == old[name].get(key) for key in ('FragmentPath', 'DropInPaths'))
+        dropins = (info.get('DropInPaths') or '').split()
+        if ports and name == X:
+            dropins.remove(account_guard_path())
+        need(info.get('UnitFileState') == enabled and info.get('FragmentPath') == old[name].get('FragmentPath')
+             and sorted(dropins) == sorted((old[name].get('DropInPaths') or '').split())
              and (xray_accounts_match(info, old[X]) if name == X else info.get('User') == 'nobody')
              and not any(info.get(key) for key in ('ExecCondition', 'PassEnvironment', 'UnsetEnvironment')), bad)
     need(all(info.get('ActiveState') == 'active' and info.get('SubState') == ('exited' if name == NET_UNIT else 'running')
@@ -4804,7 +5273,8 @@ def reattest_sample(request, backup, *, observe_main_tcp=None):
     split = sidecar and applied is None
     handoff_pid = infos[B]['MainPID'] if split else xpid
     profile = unique_profile(records['main'])
-    tproxy = [i for i in profile['inbounds'] if i.get('tag', '').startswith('relay-l2tp-')]
+    tproxy = [i for i in profile['inbounds'] if i.get('tag', '').startswith('relay-l2tp-')
+              and not (ports and i['tag'].startswith('relay-l2tp-x-'))]
     # The c83c995 manifest did not store a separate panel node ID. Bind the
     # request to the node tag in the authenticated installed MAIN profile.
     need(len(tproxy) == 1 and tproxy[0]['tag'] == 'relay-l2tp-' + request['nodeId']
@@ -4817,6 +5287,10 @@ def reattest_sample(request, backup, *, observe_main_tcp=None):
     listeners = [(proto, address, owners) for proto, address, number, owners in rows if number == d['tproxyPort']]
     need({proto for proto, _, _ in listeners} == {'tcp', 'udp'}
          and all(address in ('0.0.0.0', '*', '[::]') and owners == [xpid] for _, address, owners in listeners), bad)
+    if ports:
+        account_map_listeners(d, ports, records['main'], records.get('bridge'))
+        verify_account_tproxy_listeners(rows, xpid, ports, bad=bad)
+        main_loaded_after_file(x, processes[xpid], applied['files']['main'][1])
     vpn_listener_ownership(rows, infos, require_xl_listener=True)
     for _, _, number, owners in rows:
         if number in (500, 4500):
@@ -4826,7 +5300,8 @@ def reattest_sample(request, backup, *, observe_main_tcp=None):
     connections = re.search(rb'^Connections:[ \t]*\n(.*?)^Security Associations ', status, re.M | re.S)
     need(connections is not None and connections[1].strip()
          and all(line.lstrip().startswith(b'celerity-l2tp:') for line in connections[1].splitlines() if line.strip()), bad)
-    policy = checked_installed_policy(backup, kind, exact_flags=True)
+    policy = (reattest_account_policy(backup, records['nft']) if ports else
+              checked_installed_policy(backup, kind, exact_flags=True))
     no_jobs(UNITS)
     need(all(unit(name) == info for name, info in infos.items()) and epoch == boot(), bad)
     if check_idle_bridge or applied is not None:
@@ -4843,7 +5318,7 @@ def reattest_sample(request, backup, *, observe_main_tcp=None):
             observe_main_tcp(tcp, confirmed_bridge)
     return (dict(boot=epoch, invocations=invocations, pids=pids), infos, processes, connections[1], policy,
             sorted((proto, addr, number, owners) for proto, addr, number, owners in rows
-                   if number in (port, d['tproxyPort'], 1701, 500, 4500)))
+                   if number in (port, d['tproxyPort'], 1701, 500, 4500) or number in ports))
 
 
 def reattest_runtime(request, lock_fd):
@@ -4873,7 +5348,14 @@ def reattest_runtime(request, lock_fd):
             replacement = entry(encode({**backup, 'runtime': {**runtime, **epoch}}))
             need(len(raw(replacement)) <= 2 * MAX_FILE, bad)
             REATTEST_ENTERED = True
-            write(path, record, replacement, generation=manifest_generation)
+            def mapped_boundary(*_):
+                need(reattest_account_policy(backup) == first[4] and unit(X) == first[1][X]
+                     and account_guard_loaded(first[1][X], backup['accountGuard'])
+                     and boot() == epoch['boot'] and install_lock_identity(lock_fd) == lock_id, bad)
+
+            # Refresh only runtime identity; never adopt a new table file pin.
+            write(path, record, replacement, generation=manifest_generation,
+                  staged_check=mapped_boundary if 'accountMapPorts' in backup else None)
             need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
     except (BlockingIOError, subprocess.TimeoutExpired):
         raise
@@ -4972,8 +5454,11 @@ def reattest_main(request):
                 tcp = []
                 observed = reattest_sample(request, candidate, observe_main_tcp=lambda pin, b: tcp.append((pin, b)))
                 epoch, infos, starts = observed[:3]
+                policy = observed[4]
+                nft_matches = (encode(policy) == encode(_ACCOUNT_MAP['map_nft_pin'](candidate))
+                               if 'accountMapPorts' in candidate else policy['nft'] == runtime['nft'])
                 need(epoch['boot'] == runtime['boot'] and epoch['invocations'][1:] == runtime['invocations'][1:]
-                     and epoch['pids'][1:] == runtime['pids'][1:] and observed[4]['nft'] == runtime['nft']
+                     and epoch['pids'][1:] == runtime['pids'][1:] and nft_matches
                      and len(tcp) == 1, bad)
                 return observed, tcp[0]
 
@@ -5045,27 +5530,42 @@ def verify_apply_handoff(rows, units, xpid, *, main_only=False):
     verify_socks_handoff(rows, handoff.get('port'), xpid if main else xray_argv(units[B], BRIDGE))
 
 
-def apply_network_snapshot(d, token, backup, record, generation, *, listeners_required=True, handoff_check=True):
+def apply_network_snapshot(d, token, backup, record, generation, *, listeners_required=True, handoff_check=True,
+                           account_layout=False):
     bad = 'ROLLBACK_DRIFT'
     before, runtime = runtime_before(backup), backup['runtime']
-    kind = network_kind(record, d, 'bridge' in backup['after'], token, backup['after']['nft']['data'])
+    mapped = 'accountMapPorts' in backup
+    account = backup.get('applyPending', {}).get('accountMap')
+    if mapped:
+        need(record == entry(account_map_unit(d, 'bridge' in backup['after'], token, backup['accountMapPorts']), 0o644), bad)
+        kind = 'mapped'
+    else:
+        kind = network_kind(record, d, 'bridge' in backup['after'], token, backup['after']['nft']['data'])
     legacy = kind == 'requires'
     need(read(NET, 65536) == record and remove_generation(NET) == generation, bad)
     for key in ('drop', 'nft'):
+        if (mapped or account is not None) and key == 'nft':
+            continue
         p = NAMES[key]
         need(after_match(read(p), backup['after'][key]) and remove_generation(p) == runtime['files'][key], bad)
     removal_boot(before, backup, runtime)
     no_jobs(UNITS)
     units = {n: unit(n) for n in UNITS}
-    removal_units(units, before, runtime, False, legacy, record if kind == 'pinned' else None)
+    removal_units(units, before, runtime, False, legacy,
+                  record if kind in ('pinned', 'mapped') or (account_layout and legacy) else None)
     xpid = xray_argv(units[X])
+    guard = account['guard'] if account is not None else backup.get('accountGuard')
+    if mapped or account is not None:
+        need(guard is not None and account_guard_loaded(units[X], guard), bad)
+    else:
+        need(ACCOUNT_GUARD_DROPIN not in units[X].get('DropInPaths', '') and read(account_guard_path(), 65536) is None, bad)
     # A sidecar may be stopped by putPair even if its replacement will be
     # empty. Neither it nor MAIN may propagate stop outside the old exact edge.
     for name in (X, B):
         info = units[name]
         if name == B and info['LoadState'] == 'not-found':
             continue
-        need(info['LoadState'] == 'loaded' and info['NeedDaemonReload'] == 'no' and no_hooks(info)
+        need(info['LoadState'] == 'loaded' and info['NeedDaemonReload'] == 'no' and no_hooks(info, account_guard=name == X)
              and not any(info.get(k) for k in ('ExecCondition', 'ExecReload'))
              and (name == X or not info.get('DropInPaths'))
              and set(info['RequiredBy'].split()) == ({NET_UNIT} if name == X and legacy else set())
@@ -5091,7 +5591,14 @@ def apply_network_snapshot(d, token, backup, record, generation, *, listeners_re
             if listeners_required or str(error) != 'RUNTIME_UNPROVED':
                 raise
             ready = False
-    policy = checked_installed_policy(backup, kind, removing=True)
+    if mapped or account is not None:
+        nft = apply_profile_read(NFT_FILE)
+        ports, elements = (pending_account_policy(d, token, backup, account, nft) if account is not None
+                           else account_apply_preimage(d, token, backup, nft))
+        account_policy_live(d, token, ports, elements)
+        need(apply_profile_read(NFT_FILE) == nft, bad)
+    else:
+        checked_installed_policy(backup, kind, removing=True)
     no_jobs(UNITS)
     return legacy, [[units[n][key] for key in ('InvocationID', 'MainPID', 'ControlGroup')] for n in vpn], units[X]['InvocationID'], ready
 
@@ -5176,14 +5683,33 @@ def apply_tcp_pin(rows, *units):
     return digest(encode([removal_xray_sockets(tcp, u['MainPID']) if u is not None and working(u) else [] for u in units]))
 
 
+def verify_account_tproxy_listeners(rows, pid, ports, *, bad='RUNTIME_UNPROVED'):
+    if not ports:
+        return
+    need(type(pid) is str and re.fullmatch(r'[1-9][0-9]*', pid), bad)
+    ports = set(ports)
+    expected = {(proto, port) for port in ports for proto in ('tcp', 'udp')}
+    seen = set()
+    for proto, address, port, owners in rows:
+        if port in ports:
+            pair = (proto, port)
+            need(pair in expected and pair not in seen and owners == [pid]
+                 and address in ('0.0.0.0', '*', '[::]'), bad)
+            seen.add(pair)
+    need(seen == expected, bad)
+
+
 def apply_udp_check(records, rows, main, bridge, tproxy):
     # Do not pin outbound ephemeral UDP tuples. Require every supported fixed
     # endpoint from the authenticated config, in addition to the separate
     # VPN, TPROXY and SOCKS listener checks.
     profile = unique_profile(records['main'])
     handoff = next(i['port'] for i in profile['inbounds'] if i['tag'] == FOLLOW_RELAY_SOCKS)
+    accounts = [i for i in profile['inbounds'] if i['tag'].startswith(FOLLOW_RELAY_ACCOUNT)]
+    account_ports = follow_relay_account_ports(accounts, tproxy, handoff)
+    verify_account_tproxy_listeners(rows, main['MainPID'], account_ports)
     profile['inbounds'] = [i for i in profile['inbounds'] if not follow_relay_reserved(i['tag'])]
-    reserved = {500, 4500, 1701, tproxy, handoff}
+    reserved = {500, 4500, 1701, tproxy, handoff, *account_ports}
     endpoints = removal_udp_endpoints(entry(encode(profile)))
     removal_main_sockets(rows, main['MainPID'], reserved, endpoints)
     if bridge is not None and working(bridge):
@@ -5214,6 +5740,52 @@ def read_apply_profiles(pins):
         need(encode(file_pin(record, generation)) == encode(pins[key]), 'ROLLBACK_DRIFT')
         records[key] = record
     return records
+
+
+def apply_account_ports(record, side, node, d):
+    profile = unique_profile(record)
+    expects = any(i['tag'].startswith('relay-l2tp-x-') for i in profile['inbounds'])
+    validated = subtract_follow_relay(record, profile, side, node, d['tproxyPort'])
+    # The MAIN validator appends its sorted owned ports to its legacy return.
+    # The old validator is sufficient only where there are no account inlets.
+    need(len(validated) == 4 or not expects, 'CANDIDATE_INVALID')
+    ports = validated[3] if len(validated) == 4 else []
+    if ports:
+        _ACCOUNT_MAP['map_ports'](d, ports)
+    need(type(ports) is list and bool(ports) == expects, 'CANDIDATE_INVALID')
+    return ports
+
+
+def account_apply_preimage(d, token, backup, nft):
+    if 'accountMapPorts' in backup:
+        return account_policy(d, token, backup, nft)
+    stock = managed_nft_bytes(d, token)
+    need(nft[0] == entry(stock, 0o644) and nft[1] == backup['runtime']['files']['nft'], 'ROLLBACK_DRIFT')
+    return [], []
+
+
+def pending_account_policy(d, token, backup, account, nft):
+    ports = sorted(set(backup.get('accountMapPorts', [])) | set(account['ports']))
+    rows = account['before']
+    policy = _ACCOUNT_MAP['map_image'](managed_nft_bytes(d, token), d, ports, rows)
+    need(nft[0] == entry(policy, 0o644) and file_pin(*nft) == account['nft'], 'ROLLBACK_DRIFT')
+    return ports, rows
+
+
+def account_apply_owner(d, ports, excluded, invocation, main=None, *, wait=False):
+    bad = 'RUNTIME_UNPROVED'
+    x = unit(X)
+    need(x['InvocationID'] == invocation and x['PrivateNetwork'] == 'no' and working(x), bad)
+    pid = xray_argv(x)
+    ticks = reattest_process(pid, x)
+    need(unit(X) == x, bad)
+    if not account_socket_ready(sock_rows(), [d['tproxyPort'], *ports], excluded, pid):
+        need(wait, bad)
+        return None
+    if main is not None:
+        main_loaded_after_file(x, ticks, main)
+    need(unit(X) == x and reattest_process(pid, x) == ticks, bad)
+    return [invocation, pid, ticks]
 
 
 def publish_apply_profiles(request, path, manifest, backup, live):
@@ -5260,9 +5832,13 @@ def publish_apply_profiles(request, path, manifest, backup, live):
         plan[key] = file_pin(replacements[key], [10**20 - 1] * 3)
     node = request['nodeId']
     pins = unique_profile(before['main'][0])['inbounds']
-    need([i.get('tag') for i in pins if i.get('tag', '').startswith('relay-l2tp-')] == ['relay-l2tp-' + node], bad)
+    need([i.get('tag') for i in pins if i.get('tag', '').startswith('relay-l2tp-')
+          and not ('accountMap' in request and i['tag'].startswith('relay-l2tp-x-'))] == ['relay-l2tp-' + node], bad)
     side = unique_profile(replacements['bridge'])
-    subtract_follow_relay(replacements['main'], unique_profile(replacements['main']), side, node, request['network']['tproxyPort'])
+    d, token = request['network'], request['backupId']
+    ports = apply_account_ports(replacements['main'], side, node, d)
+    # Stock Apply must not expose account listeners through stock nft.
+    need('accountMap' in request or not ports and 'accountMapPorts' not in backup, 'CANDIDATE_INVALID')
     transit_inbounds(unique_profile(replacements['main']), apply_transit(replacements['main']))
     active = bool(side['inbounds'] or any(o.get('protocol') == 'vless' and o.get('settings', {}).get('reverse', {}).get('tag')
                                          for o in side['outbounds']))
@@ -5276,6 +5852,33 @@ def publish_apply_profiles(request, path, manifest, backup, live):
         old_unit = apply_bridge_state(info, installed is not None and installed['bridgeActive'])
         need(old_unit == (None if installed is None else installed['bridgeUnit']), bad)
     bridge_unchanged = classic and not active
+    account = None
+    if 'accountMap' in request:
+        # Scope this writer to a MAIN-only listener transition, not a topology
+        # or BRIDGE change. The panel binds the full images to approved Preview.
+        need(not active and before['bridge'][0] == replacements['bridge'], bad)
+        bridge_unchanged = True
+        nft = apply_profile_read(NFT_FILE)
+        old_ports, rows = account_apply_preimage(d, token, backup, nft)
+        need(old_ports == apply_account_ports(before['main'][0], side, node, d), bad)
+        account_map_listeners(d, old_ports, before['main'][0], before['bridge'][0])
+        account_map_listeners(d, ports, replacements['main'], replacements['bridge'])
+        frame = request['accountMap']
+        prior = account_wire_rows(d, old_ports, frame['before'])
+        desired = account_wire_rows(d, ports, frame['after'])
+        missing = sorted(set(old_ports) - set(ports))
+        added = sorted(set(ports) - set(old_ports))
+        need((bool(added) != bool(missing)) and rows == prior
+             and not any(p in missing for _, p in rows) and sorted({p for _, p in desired}) == ports, bad)
+        if old_ports:
+            account_policy_live(d, token, old_ports, rows)
+        else:
+            need(all(pinned_network_projection(d, token, False).values()), bad)
+        owner = account_apply_owner(d, old_ports, added, live, before['main'][1])
+        need(apply_profile_read(NFT_FILE) == nft, bad)
+        account = dict(before=prior, after=desired, ports=ports, nft=file_pin(*nft), owner=owner)
+    else:
+        need(not ports and 'accountMapPorts' not in backup, 'CANDIDATE_INVALID')
     if bridge_unchanged:
         need(replacements['bridge'] == before['bridge'][0], BRIDGE_PLACEHOLDER_UNPROVED)
         plan['bridge'] = file_pin(*before['bridge'])
@@ -5289,6 +5892,8 @@ def publish_apply_profiles(request, path, manifest, backup, live):
     need(new_unit is None or digest(raw(new_unit)) == APPLY_BRIDGE_UNIT_SHA, bad)
     pending: dict[str, Any] = dict(phase=backup['phase'], nodeId=node, bridgeActive=active, bridgeUnit=old_unit,
                    mainInvocation=live, files=plan)
+    if account is not None:
+        pending['accountMap'] = account
     if new_unit is not None:
         pending['bridgeUnit'] = file_pin(new_unit, [10**20 - 1] * 3)
     journal = {**backup, 'phase': APPLY_PROFILES_PHASE, 'applyPending': pending}
@@ -5299,14 +5904,47 @@ def publish_apply_profiles(request, path, manifest, backup, live):
     need(generation is not None and len(raw(proof)) <= 2 * MAX_FILE and time.monotonic() < DEADLINE, bad)
     NETWORK_UPGRADE_ENTERED = True
     journal_generation = write(path, manifest, proof, generation=generation, witness=True)
+    if account is not None:
+        guard_path = account_guard_path()
+        guard = account_guard_record(d, token)
+        if not old_ports:
+            # Only account-enabled MAIN needs an early ingress hook. Do not
+            # move or rewrite the stock NET unit or its :12345 boot ordering.
+            mkdir(os.path.dirname(guard_path), 0o755, exist_ok=True)
+            guard_gen = write(guard_path, None, guard, witness=True)
+            sc('daemon-reload', wait=12)
+        else:
+            guard_gen = remove_generation(guard_path)
+            need(file_pin(guard, guard_gen) == backup['accountGuard'], bad)
+        account['guard'] = file_pin(guard, guard_gen)
+        need(account_guard_loaded(unit(X), account['guard']), bad)
+    if account is not None and added:
+        # Block direct ingress to new wildcard sockets before MAIN can read
+        # the file. Keep the old elements until successor ownership is proved.
+        need(apply_profile_read(NFT_FILE) == nft, bad)
+        need(account_apply_owner(d, old_ports, added, live, before['main'][1]) == owner, bad)
+        guarded = _ACCOUNT_MAP['map_image'](managed_nft_bytes(d, token), d, ports, rows)
+        candidate = entry(guarded, 0o644)
+        guard_nft_gen = write(NFT_FILE, nft[0], candidate, generation=nft[1], witness=True)
+        account['nft'] = file_pin(candidate, guard_nft_gen)
+        replace_account_policy(guarded)
+        account_policy_live(d, token, ports, rows)
     for key, target in (('bridge', BRIDGE), ('main', MAIN)):
         record, generation = before[key]
         if placeholder and key == 'bridge':
             need(same_placeholder() and time.monotonic() < DEADLINE, bad)
-            if bridge_unchanged:
-                need(apply_profile_read(target) == before[key], bad)
-                continue
-        observed = write(target, record, replacements[key], generation=generation, witness=True)
+        if key == 'bridge' and bridge_unchanged:
+            need(apply_profile_read(target) == before[key], bad)
+            continue
+        def check_guard(*_):
+            current = apply_profile_read(NFT_FILE)
+            guarded_ports, guarded_rows = pending_account_policy(d, token, backup, account, current)
+            need(account_guard_loaded(unit(X), account['guard']), bad)
+            account_policy_live(d, token, guarded_ports, guarded_rows)
+            need(apply_profile_read(NFT_FILE) == current, bad)
+
+        observed = write(target, record, replacements[key], generation=generation, witness=True,
+                         staged_check=check_guard if account is not None and key == 'main' else None)
         pending['files'][key] = file_pin(replacements[key], observed)
     if new_unit is not None:
         pending['bridgeUnit'] = file_pin(new_unit, write(unit_path, None, new_unit, witness=True))
@@ -5333,8 +5971,39 @@ def apply_network(request, action):
     # runs the old generation and BRIDGE may be stopped. The caller checked
     # the old handoff before publishing; check MAIN after its restart and the
     # effective pair in the final verify, never join new files to old sockets.
+    account_layout = request.get('account') is True
     legacy, stable, main_invocation, _ = apply_network_snapshot(
-        d, token, backup, record, generation, handoff_check=action != 'restart-apply-network')
+        d, token, backup, record, generation, handoff_check=action != 'restart-apply-network',
+        account_layout=account_layout)
+    if legacy and account_layout:
+        # Requires is a specific read-only refusal, not an alias for a stale
+        # or unknown generation. Account preparation never upgrades NET.
+        require_machine(request['machineId'])
+        check_runtime_boot(backup)
+        need(read(path, 2 * MAX_FILE) == manifest and apply_profile_read(NET) == (record, generation), 'ROLLBACK_DRIFT')
+        need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
+        raise Refusal(ACCOUNT_EXIT_LAYOUT_LEGACY)
+    account = pending.get('accountMap') if pending is not None else None
+    need('accountMapPorts' not in backup or account is not None
+         or action not in ('restart-apply-network', 'finalize-apply-profiles'), 'RUNTIME_UNPROVED')
+    nft = None
+    old_ports, added, removed = [], [], []
+    if account is not None or 'accountMapPorts' in backup:
+        nft = apply_profile_read(NFT_FILE)
+        if account is not None:
+            pending_account_policy(d, token, backup, account, nft)
+            old_ports = backup.get('accountMapPorts', [])
+            added = sorted(set(account['ports']) - set(old_ports))
+            removed = sorted(set(old_ports) - set(account['ports']))
+        else:
+            old_ports, rows = account_apply_preimage(d, token, backup, nft)
+            _ACCOUNT_MAP['map_settled'](backup)
+            main = apply_profile_read(MAIN)
+            need(encode(file_pin(*main)) == encode(_ACCOUNT_MAP['map_main_pin'](backup)), 'ROLLBACK_DRIFT')
+            account_map_listeners(d, old_ports, main[0], None)
+            check_runtime_unit_epoch(backup['runtime'], X, unit(X))
+            account_apply_owner(d, old_ports, [], main_invocation, main[1])
+        need(apply_profile_read(NFT_FILE) == nft, 'ROLLBACK_DRIFT')
     if legacy and action == 'prepare-apply-network':
         replacement = entry(network_unit(d, 'bridge' in backup['after']), 0o644)
         pin = digest(raw(replacement))
@@ -5358,20 +6027,51 @@ def apply_network(request, action):
         need(read(path, 2 * MAX_FILE) == manifest, 'ROLLBACK_DRIFT')
         legacy = False
     need(action != 'prepare-apply-network' or not legacy, 'RUNTIME_UNPROVED')
-    proof = digest(encode([digest(raw(manifest)), generation, stable]))
+    def apply_proof(receipt, attempted=False):
+        payload = raw(receipt)
+        if attempted:
+            # Bind the exact successor separately in the existing pending
+            # receipt while preserving the caller's publication proof.
+            value = json.loads(payload)
+            del value['applyPending']['accountRestart']
+            payload = encode(value)
+        pins = [digest(payload), generation, stable]
+        if nft is not None:
+            pins.append(file_pin(*nft))
+        return digest(encode(pins))
+
+    attempted = account is not None and 'accountRestart' in pending
+    successor = pending['accountRestart'] if attempted else None
+    proof = apply_proof(manifest, attempted)
     if finalizing or action in ('verify-apply-network', 'restart-apply-network', 'publish-apply-profiles'):
         need(not legacy and proof == request['proof'], 'RUNTIME_UNPROVED')
     bridge_unchanged = False
     if action == 'publish-apply-profiles':
         manifest, bridge_unchanged = publish_apply_profiles(request, path, manifest, backup, main_invocation)
-        proof = digest(encode([digest(raw(manifest)), generation, stable]))
+        if 'accountMap' in request:
+            nft = apply_profile_read(NFT_FILE)
+        proof = apply_proof(manifest)
     if action == 'restart-apply-network':
         # Final effective-graph observation and the actual restart share the
         # DIRECT flock; no manager reload or separate SSH channel intervenes.
         need(pending is None or main_invocation == pending['mainInvocation'], 'RUNTIME_UNPROVED')
         if pending is not None:
             read_apply_profiles(pending['files'])
+        if account is not None:
+            need(not attempted, 'RUNTIME_UNPROVED')
+            predecessor = account_apply_owner(d, old_ports, added, main_invocation)
+            need(predecessor == account['owner'], 'RUNTIME_UNPROVED')
+            manifest_generation = remove_generation(path)
+            need(manifest_generation is not None and time.monotonic() < DEADLINE, 'ROLLBACK_DRIFT')
         NETWORK_UPGRADE_ENTERED = True
+        if account is not None:
+            pending['accountRestart'] = None
+            attempt_receipt = entry(encode(backup))
+            manifest_generation = write(path, manifest, attempt_receipt, generation=manifest_generation, witness=True)
+            manifest = attempt_receipt
+            read_apply_profiles(pending['files'])
+            need(account_apply_owner(d, old_ports, added, main_invocation) == predecessor
+                 and apply_profile_read(NFT_FILE) == nft and time.monotonic() < DEADLINE, 'RUNTIME_UNPROVED')
         sc('restart', X, wait=45)
         until = min(DEADLINE, time.monotonic() + 6)
         while True:
@@ -5379,9 +6079,19 @@ def apply_network(request, action):
                 d, token, backup, record, generation, listeners_required=False)
             need(not new_legacy and new_stable == stable and active_invocation != main_invocation, 'RUNTIME_UNPROVED')
             need(time.monotonic() < until, 'RUNTIME_UNPROVED')
+            if account is not None and ready:
+                successor = account_apply_owner(d, account['ports'], removed, active_invocation,
+                                                pending['files']['main'][1], wait=True)
+                ready = successor is not None
             if ready:
                 break
             time.sleep(0.2)
+        if account is not None:
+            need(successor is not None and predecessor is not None and successor[1:] != predecessor[1:], 'RUNTIME_UNPROVED')
+            pending['accountRestart'] = successor
+            read_apply_profiles(pending['files'])
+            need(apply_profile_read(NFT_FILE) == nft, 'ROLLBACK_DRIFT')
+            write(path, manifest, entry(encode(backup)), generation=manifest_generation, witness=True)
     if finalizing:
         if pending is None:
             raise Refusal('ROLLBACK_DRIFT')
@@ -5411,15 +6121,306 @@ def apply_network(request, action):
             'nodeId': pending['nodeId'], 'files': pending['files'], 'bridgeActive': pending['bridgeActive'],
             'bridgeUnit': b_state, 'tcp': tcp}}
         del finished['applyPending']
+        if account is not None:
+            need(nft is not None and successor is not None, 'RUNTIME_UNPROVED')
+            def owner():
+                need(account_apply_owner(d, account['ports'], removed, main_invocation,
+                                         pending['files']['main'][1]) == successor, 'RUNTIME_UNPROVED')
+
+            owner()
+            need(read(path, 2 * MAX_FILE) == manifest and remove_generation(path) == manifest_generation
+                 and apply_profile_read(NFT_FILE) == nft, 'ROLLBACK_DRIFT')
+            publish_account_network(backup, finished, account, nft, record, generation, stable, successor, owner)
+            read_apply_profiles(pending['files'])
         replacement = entry(encode(finished))
         need(len(raw(replacement)) <= 2 * MAX_FILE, 'ROLLBACK_DRIFT')
-        write(path, manifest, replacement, generation=manifest_generation)
+        if account is None:
+            write(path, manifest, replacement, generation=manifest_generation)
+        else:
+            write(path, manifest, replacement, generation=manifest_generation, witness=True,
+                  staged_check=lambda *_: owner())
     return {'ok': True, 'backupId': token, 'proof': proof, **({'bridgeUnchanged': True} if bridge_unchanged else {})}
+
+
+def replace_account_policy(policy):
+    batch = f'delete table inet {TABLE}\n'.encode() + policy
+    command('/usr/sbin/nft', '-f', '-', data=batch, quiet=True)
+
+
+def publish_account_network(backup, finished, account, nft, record, generation, stable, successor, owner):
+    bad = 'ROLLBACK_DRIFT'
+    d, token = backup['network'], backup['backupId']
+    ports, rows = account['ports'], account['after']
+    sidecar = 'bridge' in backup['after']
+    stock = managed_nft_bytes(d, token)
+    if ports:
+        policy, unit_bytes, mapped_hash = render_account_map_layout(d, token, sidecar, ports, rows)
+        finished['accountMapPorts'] = ports
+        finished['accountGuard'] = account['guard']
+    else:
+        policy = stock
+        unit_bytes = network_unit(d, sidecar, backup_id=token, nft_sha256=digest(stock))
+
+        finished.pop('accountMapPorts')
+        finished.pop('accountGuard', None)
+    candidate, net = entry(policy, 0o644), entry(unit_bytes, 0o644)
+    need(time.monotonic() < DEADLINE and apply_profile_read(NET) == (record, generation)
+         and apply_profile_read(NFT_FILE) == nft, bad)
+    # MAIN now runs the successor and withdrawn sockets have gone. Only now
+    # narrow either copy of the guard. The resident NET invocation stays put.
+    owner()
+    replace_account_policy(policy)
+
+    def observe():
+        if ports:
+            account_policy_live(d, token, ports, rows)
+            return mapped_hash
+        live = pinned_network_projection(d, token, False)
+        need(all(live.values()), bad)
+        return live['nft']
+
+    live_hash = observe()
+    nft_generation = write(NFT_FILE, nft[0], candidate, generation=nft[1], witness=True)
+    net_generation = write(NET, record, net, generation=generation, witness=True)
+    if not ports:
+        write(account_guard_path(), account_guard_record(d, token), None, generation=account['guard'][1])
+    sc('daemon-reload', wait=12)
+    after = dict(backup['after'], nft=file_pin(candidate, nft_generation)[0], net=file_pin(net, net_generation)[0])
+    runtime = {**backup['runtime'], 'files': dict(backup['runtime']['files'], nft=nft_generation, net=net_generation),
+               'nft': live_hash}
+    invocation, pid, _ = successor
+    runtime['invocations'] = [invocation, *runtime['invocations'][1:]]
+    if 'pids' in runtime:
+        runtime['pids'] = [pid, *runtime['pids'][1:]]
+    finished.update(after=after, runtime=runtime)
+    need(apply_network_snapshot(d, token, finished, net, net_generation)[:3] == (False, stable, invocation)
+         and apply_profile_read(NFT_FILE) == (candidate, nft_generation) and observe() == live_hash
+         and time.monotonic() < DEADLINE, bad)
+    owner()
 
 
 def file_pin(record: Any, generation):
     need(record is not None and generation is not None, 'ROLLBACK_DRIFT')
     return [{**record, 'data': digest(raw(record))}, generation]
+
+
+ACCOUNT_MAP_ACTIONS = ('observe-apply-account-map', 'apply-account-map')
+
+
+def account_socket_ready(rows, ports, excluded, pid):
+    need(not any(port in excluded for _, _, port, _ in rows), 'RUNTIME_UNPROVED')
+    sockets = [(p, a, port, owners) for p, a, port, owners in rows if port in ports]
+    pairs = {(p, port) for p, _, port, _ in sockets}
+    need(len(sockets) == len(pairs) and all(p in ('tcp', 'udp') and a in ('0.0.0.0', '*', '[::]')
+                                         and owners == [pid] for p, a, _, owners in sockets), 'RUNTIME_UNPROVED')
+    return pairs == {(p, port) for p in ('tcp', 'udp') for port in ports}
+
+
+def account_map_listeners(d, ports, main, bridge):
+    bad = 'ACCOUNT_MAP_UNPROVED'
+    owned, other, stock = {}, [], []
+    for inbound in unique_profile(main)['inbounds']:
+        tag, port = inbound['tag'], inbound['port']
+        if not tag.startswith('relay-l2tp-x-'):
+            other.append(inbound)
+            if tag.startswith('relay-l2tp-'):
+                stock.append(inbound)
+            continue
+        need(re.fullmatch(r'relay-l2tp-x-[a-f0-9]{24}(?:-no-geo)?', tag) and type(port) is int
+             and port in ports and port not in owned, bad)
+        expected = follow_relay_tproxy(tag, port)
+        expected['sniffing'] = dict(enabled=True, destOverride=['http', 'tls', 'quic'], routeOnly=True)
+        need(encode(inbound) == encode(expected), bad)
+        owned[port] = tag
+    need(sorted(owned) == ports and len(set(owned.values())) == len(ports)
+         and len(stock) == 1 and re.fullmatch(r'relay-l2tp-[a-f0-9]{24}', stock[0]['tag'])
+         and encode(stock[0]) == encode(follow_relay_tproxy(stock[0]['tag'], d['tproxyPort'])), bad)
+    other.remove(stock[0])
+    if bridge is not None:
+        side = unique_profile(bridge)['inbounds']
+        need(not any(i['tag'].startswith('relay-l2tp-') for i in side), bad)
+        other.extend(side)
+    need(not follow_relay_port_conflict(other, [d['tproxyPort'], *ports]), bad)
+
+
+def account_map_wire(request):
+    global NETWORK_UPGRADE_ENTERED
+    bad, invalid = 'ACCOUNT_MAP_UNPROVED', 'CANDIDATE_INVALID'
+    changing = request['action'] == 'apply-account-map'
+    keys = {'action', 'machineId', 'backupId', 'network', 'profileSha256'}
+    pins = (('machineId', 32), ('backupId', 32), ('profileSha256', 64))
+    if changing:
+        keys |= {'before', 'after', 'generation'}
+        pins += (('generation', 64),)
+    need(set(request) == keys and all(type(request[k]) is str and re.fullmatch(r'[a-f0-9]{%d}' % size, request[k])
+                                     for k, size in pins), invalid)
+    d = routing(request['network'])
+    token, machine = request['backupId'], request['machineId']
+    path = manifest_path(token)
+    owner = os.path.dirname(path)
+    bridge_dir = os.path.dirname(BRIDGE)
+    folders = (SYSTEM, VAULT, owner, NFT_DIR, os.path.dirname(MAIN), bridge_dir)
+    profile_stages = [(os.path.dirname(p), os.path.basename(p) + '.rebuild-') for p in (MAIN, BRIDGE)]
+
+    with directory(SYSTEM) as fd:
+        fcntl.flock(fd, (fcntl.LOCK_EX if changing else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        lock_id = install_lock_identity(fd)
+        require_machine(machine)
+        _, original, backup, _ = owned_installation(request)
+        need('accountMapPorts' in backup, 'ACCOUNT_MAP_UNSUPPORTED')
+        _ACCOUNT_MAP['map_settled'](backup)
+        ports = _ACCOUNT_MAP['map_ports'](d, backup['accountMapPorts'])
+        runtime = backup['runtime']
+        applied = backup.get('currentApply')
+        bridge_pin = (applied['files']['bridge'] if applied is not None else
+                      [backup['after']['bridge'], runtime['files']['bridge']] if 'bridge' in backup['after'] else None)
+
+        def files(stage=None):
+            require_machine(machine)
+            check_runtime_boot(backup)
+            foreign_no_pending()
+            package_no_pending()
+            dirs = []
+            for folder in dict.fromkeys(folders):
+                private = folder in (VAULT, owner)
+                if folder == bridge_dir and folder != os.path.dirname(MAIN) and directory_absent(folder):
+                    need(bridge_pin is None, bad)
+                    dirs.append(None)
+                    continue
+                recovery_scan(folder, lambda n: (folder, n) != stage and (
+                    n != 'manifest.json' if folder == owner else n.startswith('.direct-') or
+                    any(parent == folder and n.startswith(prefix) for parent, prefix in profile_stages)), private=private)
+                with directory(folder, private=private) as held:
+                    dirs.append(directory_pin(os.fstat(held)))
+            pinned = []
+            for target, limit in ((path, 2 * MAX_FILE), (NFT_FILE, 1024 * 1024), (NET, 65536),
+                                  (MAIN, MAX_FILE), (BRIDGE, MAX_FILE)):
+                gen = remove_generation(target)
+                rec = read(target, limit)
+                need((gen is None) == (rec is None) and remove_generation(target) == gen, bad)
+                pinned.append((rec, gen))
+            need(install_lock_identity(fd) == lock_id and time.monotonic() < DEADLINE, bad)
+            return dirs, pinned
+
+        first = files()
+        dirs, (manifest, nft, net, main, bridge) = first
+        need(manifest[0] == original == entry(encode(backup)), bad)
+        need(encode(file_pin(*net)) == encode([backup['after']['net'], runtime['files']['net']]), bad)
+        need(net[0] == entry(account_map_unit(d, 'bridge' in backup['after'], token, ports), 0o644)
+             and encode(file_pin(*main)) == encode(_ACCOUNT_MAP['map_main_pin'](backup))
+             and digest(raw(main[0])) == request['profileSha256'], bad)
+        if bridge_pin is not None:
+            need(encode(file_pin(*bridge)) == encode(bridge_pin), bad)
+        else:
+            need(bridge[0] is None or bridge[0] == backup['before'].get('bridge') and canonical_empty_bridge(bridge[0]), bad)
+            if 'emptyBridgeGeneration' in backup['before']:
+                need(encode(bridge[1]) == encode(backup['before']['emptyBridgeGeneration']), bad)
+        account_map_listeners(d, ports, main[0], bridge[0])
+        stock = managed_nft_bytes(d, token)
+        _, rows = account_policy(d, token, backup, nft)
+
+        if changing:
+            before, after = (account_wire_rows(d, ports, request[k]) for k in ('before', 'after'))
+            old, new = dict(before), dict(after)
+            delta = [ip for ip in old.keys() | new.keys() if old.get(ip) != new.get(ip)]
+            need(len(delta) == 1, invalid)
+            need(before == rows, bad)
+            ip, = delta
+            batch = ''
+            if ip in old:
+                batch += f'delete element inet {TABLE} acct {{ {ip} }}\n'
+            if ip in new:
+                batch += f'add element inet {TABLE} acct {{ {ip} : {new[ip]} }}\n'
+
+        def live(elements):
+            no_jobs(UNITS)
+            x, n = unit(X), unit(NET_UNIT)
+            need(n['PrivateNetwork'] == 'no' and (n['ActiveState'], n['SubState']) == ('active', 'exited')
+                 and network_unit_loaded(n, False, net[0]) and working(x) and x['SubState'] == 'running'
+                 and x['PrivateNetwork'] == 'no', bad)
+            check_runtime_unit_epoch(runtime, NET_UNIT, n)
+            check_runtime_unit_epoch(runtime, X, x)
+            pid = xray_argv(x)
+            ticks = reattest_process(pid, x)
+            main_loaded_after_file(x, ticks, main[1])
+            sockets = sorted((p, a, port, owners) for p, a, port, owners in sock_rows()
+                             if port == d['tproxyPort'] or port in ports)
+            need(account_socket_ready(sockets, [d['tproxyPort'], *ports], [], pid), bad)
+            handles = []
+
+            def run(*args):
+                data = command(*args, quiet=True)
+                if args == ('/usr/sbin/nft', '-j', '-s', '-a', 'list', 'table', 'inet', TABLE):
+                    handles.extend((k, v['handle']) for row in json.loads(data)['nftables']
+                                   for k, v in row.items() if k != 'metainfo')
+                return data
+
+            account_policy_live(d, token, ports, elements, run)
+            need(handles, bad)
+            no_jobs(UNITS)
+            need(unit(X) == x and unit(NET_UNIT) == n and reattest_process(pid, x) == ticks, bad)
+            return x, n, ticks, sockets, handles
+
+        anchor = live(rows)
+
+        def map_generation(receipt, table):
+            # Bind both installed generations, including the manifest written
+            # by this Apply, even when later publications restore the same rows.
+            return digest(encode(['apply-account-map-v1', machine, token, installed_boot(backup), lock_id, dirs,
+                                  receipt[1], net[1], main[1], bridge[1], file_pin(*table), anchor]))
+
+        generation = map_generation(manifest, nft)
+        need(files() == first, bad)
+        if not changing:
+            need(live(rows) == anchor and files() == first, bad)
+        else:
+            new_nft = entry(_ACCOUNT_MAP['map_image'](stock, d, ports, after), 0o644)
+            mapped_hash = account_map_hash(d, token, ports, after)
+
+            def receipt(table_gen):
+                pin, _ = file_pin(new_nft, table_gen)
+                return entry(encode({**backup, 'after': {**backup['after'], 'nft': pin},
+                                     'runtime': {**runtime, 'nft': mapped_hash,
+                                                 'files': {**runtime['files'], 'nft': table_gen}}}))
+
+            # Bound the successor receipt before effects (three 64-bit stat fields).
+            need(len(raw(receipt([10**20 - 1] * 3))) <= 2 * MAX_FILE, bad)
+
+            def boundary(receipt, table, stage=None):
+                need(files(stage) == (dirs, [receipt, table, net, main, bridge]), bad)
+
+            need(live(rows) == anchor, bad)
+            boundary(manifest, nft)
+            need(generation == request['generation'], bad)
+            NETWORK_UPGRADE_ENTERED = True
+            command('/usr/sbin/nft', '-f', '-', data=batch.encode('ascii'), quiet=True)
+            need(live(after) == anchor, bad)
+
+            def before_table_rename(_, name):
+                need(live(after) == anchor, bad)
+                boundary(manifest, nft, (NFT_DIR, name))
+
+            table_gen = write(NFT_FILE, nft[0], new_nft, generation=nft[1],
+                              staged_check=before_table_rename)
+            table = (new_nft, table_gen)
+            successor = receipt(table_gen)
+
+            # The file is fsynced first. Until this exact receipt is published,
+            # no settled observer or boot reader may accept the new file.
+            def before_manifest_rename(_, name):
+                need(live(after) == anchor, bad)
+                boundary(manifest, table, (owner, name))
+
+            receipt_gen = write(path, manifest[0], successor, generation=manifest[1],
+                                staged_check=before_manifest_rename)
+            settled = (successor, receipt_gen)
+            need(live(after) == anchor, bad)
+            boundary(settled, table)
+            rows = after
+            generation = map_generation(settled, table)
+            need(generation != request['generation'], bad)
+        return dict(ok=True, backupId=token, profileSha256=request['profileSha256'],
+                    rows=[dict(ipAddress=ip, port=p) for ip, p in rows], generation=generation)
 
 
 def chap_preconditions(request):
@@ -5433,9 +6434,17 @@ def chap_preconditions(request):
         if key in ('main', 'bridge', 'chap'):
             continue
         generation = remove_generation(file)
-        records[key] = read(file)
-        need(after_match(records[key], backup['after'][key]) and generation == runtime['files'][key]
-             and remove_generation(file) == generation, bad)
+        if key == 'nft' and 'accountMapPorts' in backup:
+            _ACCOUNT_MAP['map_settled'](backup)
+            records[key] = read(file, 1024 * 1024)
+            ports, rows = account_policy(backup['network'], backup['backupId'], backup, (records[key], generation))
+            account_policy_live(backup['network'], backup['backupId'], ports, rows)
+            need(remove_generation(file) == generation
+                 and read(file, 1024 * 1024) == records[key] and remove_generation(file) == generation, bad)
+        else:
+            records[key] = read(file)
+            need(after_match(records[key], backup['after'][key]) and generation == runtime['files'][key]
+                 and remove_generation(file) == generation, bad)
     check_swan_profile(backup, records.get('swan'), bad)
     pool = chap_pool(raw(records['lns']), request['network']['clientCidr'])
     current_rows, current_logins = chap_user_rows(request['currentUsers'], pool)
@@ -5624,6 +6633,7 @@ def observe_removal(request, *, quiescent=False, active=False, remove_intent=Non
     bad = 'ROLLBACK_DRIFT'
     token, d = request['backupId'], request['network']
     path, manifest, backup, intent = owned_installation(request, remove_intent=remove_intent)
+    need('accountMapPorts' not in backup, bad)
     module_owner = module_boot_owner(backup)
     check_module_boot_owner(module_owner)
     before, runtime = runtime_before(backup), backup['runtime']
@@ -8100,6 +9110,8 @@ def dispatch(request: dict[str, Any]):
     CLEANUP_ENTERED = False
     if action == 'reattest-main':
         return reattest_main(request)
+    if action in ACCOUNT_MAP_ACTIONS:
+        return account_map_wire(request)
     cleanup = request.get('foreignCleanup')
     if 'foreignCleanup' in request:
         need(action in FRESH_ACTIONS and type(cleanup) is dict and set(cleanup) == {'digest', 'fixXrayUnitMode', 'at'}
@@ -8173,11 +9185,17 @@ def dispatch(request: dict[str, Any]):
             foreign_no_pending()
         if action in APPLY_NETWORK_ACTIONS:
             keys = {'action', 'machineId', 'backupId', 'network'}
+            if action in ACCOUNT_LAYOUT_CHECKS and 'account' in request:
+                keys.add('account')
+                need(request['account'] is True, 'CANDIDATE_INVALID')
             if action in ('verify-apply-network', 'restart-apply-network', 'publish-apply-profiles', 'finalize-apply-profiles'):
                 keys.add('proof')
                 need(re.fullmatch(r'[a-f0-9]{64}', request['proof']), 'CANDIDATE_INVALID')
             if action == 'publish-apply-profiles':
                 keys |= {'nodeId', 'stageId', 'profiles', 'bridgeUnit'}
+                if 'accountMap' in request:
+                    keys.add('accountMap')
+                    need(type(request['accountMap']) is dict and set(request['accountMap']) == {'before', 'after'}, 'CANDIDATE_INVALID')
                 need(re.fullmatch(r'[a-f0-9]{24}', request['nodeId'])
                      and re.fullmatch(r'[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}', request['stageId'])
                      and type(request['profiles']) is dict and set(request['profiles']) == {'main', 'bridge'}
@@ -8309,14 +9327,18 @@ def main():
         need(0 < len(wire) <= MAX_REQUEST, 'CANDIDATE_INVALID')
         request = json.loads(wire)
         action = request.get('action') if type(request) is dict else None
-        if action in ('preflight', 'prove-applied-main', 'prepare-packages', 'reconcile-install', 'reattest-runtime', 'reattest-main') \
-                or type(request) is dict and 'foreignCleanup' in request:
+        account_publication = action == 'publish-apply-profiles' and 'accountMap' in request
+        account_layout = action in ACCOUNT_LAYOUT_CHECKS and 'account' in request
+        if action in ('preflight', 'prove-applied-main', 'prepare-packages', 'reconcile-install', 'reattest-runtime', 'reattest-main') + ACCOUNT_MAP_ACTIONS \
+                or account_publication or account_layout or type(request) is dict and 'foreignCleanup' in request:
             def exact(condition):
                 if not condition and action == 'reattest-main':
                     raise MainReattestRefusal()
                 need(condition, 'CANDIDATE_INVALID')
 
-            if action not in ('prepare', 'check', 'install'):
+            if action in ACCOUNT_MAP_ACTIONS or account_publication:
+                exact(len(wire) <= 256 * 1024)
+            elif action not in ('prepare', 'check', 'install'):
                 exact(len(wire) <= 1024)
 
             def unique_fields(pairs):
@@ -8329,6 +9351,8 @@ def main():
                 DEADLINE = PACKAGE_PREPARE_DEADLINE
             need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
         result = dispatch(request)
+        if action in ACCOUNT_MAP_ACTIONS:
+            need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
         if action in ('prepare-packages', 'reconcile-install', 'reattest-runtime', 'reattest-main') or action == 'preflight' and 'packagePreparation' in result:
             need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
     except subprocess.TimeoutExpired:

@@ -200,7 +200,7 @@ Object.assign(locals, {
             <p><%= rebuildRemoval.summary %></p>
             <% if (rebuildRemoval.ticket && typeof csrfToken !== 'undefined' && csrfToken) { %>
                 <% const removeMessages = Object.fromEntries(['working', 'uncertain', 'observationTimeout',
-                    'requestFailed', 'rateLimited', 'removeCleanupFailed', 'runtimeForeignChange', 'runtimeNetworkNotReady']
+                    'requestFailed', 'rateLimited', 'removeCleanupFailed', 'runtimeForeignChange', 'runtimeNetworkNotReady', 'accountExitAssigned']
                     .map(key => [key, t(`rebuildL2tp.messages.${key}`)])); %>
                 <form method="POST" action="/panel/rebuild/relays/<%= node._id %>/l2tp/remove" data-l2tp-remove
                       data-node-id="<%= node._id %>" data-messages="<%= JSON.stringify(removeMessages) %>">

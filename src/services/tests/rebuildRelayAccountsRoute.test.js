@@ -141,6 +141,19 @@ test('stock rebuild account POSTs require panel auth, onboarding, CSRF and the s
     assert.equal(install.status, 429);
     assert.deepEqual(calls, ['create', 'disable', 'delete', 'create', 'create', 'disable', 'disable', 'delete', 'delete', ...Array(7).fill('disable')]);
 
+    failure = 'REBUILD_ACCOUNT_EXIT_ASSIGNED';
+    for (const [language, message] of [
+        ['ru', 'Сначала верните учётке выход “как у релея” и примените'],
+        ['en', 'First set the account’s exit back to “Follow relay” and apply the change'],
+        ['zh-CN', '请先将账户出口改回“跟随中继”，然后应用更改'],
+    ]) {
+        const refused = await send('delete', { ...authorized, ip: '192.0.2.17',
+            headers: { ...authorized.headers, 'accept-language': language } });
+        assert.equal(refused.status, 409);
+        assert.deepEqual(JSON.parse(refused.body), { error: { code: failure, message } });
+    }
+    failure = undefined;
+
     const recoveryPeer = { ...authorized, ip: '192.0.2.14' };
     for (const [action, , status, httpStatus] of actions) {
         const count = sessionsTerminated => action === 'create' ? {} : { sessionsTerminated, sessionsTerminatedScope: 'request' };

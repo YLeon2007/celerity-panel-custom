@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const attested = require('./helpers/rebuildRelayDirectWire');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { Types, mongo } = require('mongoose');
@@ -187,8 +188,8 @@ async function sharedFixture(t, { singleton = false } = {}) {
     class SSH {
         connect() {}
         disconnect() {}
-        async exec(_, { stdin }) {
-            const frame = JSON.parse(stdin);
+        async exec(command, { stdin }) {
+            const frame = JSON.parse(unframeDirectStdin(command, stdin));
             if (!equal(frame.currentUsers, expectedUsers)) throw new Error('incorrect DB-derived CHAP proof');
             frames.push(frame);
             assert.equal(frame.nodeId, id);
@@ -525,8 +526,8 @@ test('list Remove requires card corroboration and a preview from the same bindin
     class SSH {
         connect() {}
         disconnect() {}
-        exec(_, { stdin }) {
-            const { action, machineId: machine, expectedCensus } = JSON.parse(stdin);
+        exec(command, { stdin }) {
+            const { action, machineId: machine, expectedCensus } = JSON.parse(unframeDirectStdin(command, stdin));
             actions.push(action);
             assert.equal(machine, row.machineId);
             if (action === 'remove') assert.equal(expectedCensus, '3'.repeat(64));
@@ -564,8 +565,8 @@ test('final host refusal restores only the exact reservation; unknown outcomes r
     class SSH {
         connect() {}
         disconnect() {}
-        async exec(_, { stdin }) {
-            const frame = JSON.parse(stdin);
+        async exec(command, { stdin }) {
+            const frame = JSON.parse(unframeDirectStdin(command, stdin));
             calls.push(frame.action);
             if (frame.action === 'remove') {
                 assert.equal(frame.expectedCensus, census);

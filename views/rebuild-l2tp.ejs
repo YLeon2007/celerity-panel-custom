@@ -10,6 +10,7 @@ const actionableOverview = available && !pending && !topProblem && !removalMessa
 const mismatch = typeof changedRelayId !== 'undefined' && changedRelayId;
 const eligible = pending && !topProblem && !removalMessage && typeof canReconcileAccounts !== 'undefined' && canReconcileAccounts === true;
 const reconcile = eligible && (typeof reconcileViewOnly === 'undefined' || !reconcileViewOnly);
+const exitEditable = typeof reconcileViewOnly === 'undefined' || !reconcileViewOnly;
 const relayStatuses = new Set(['not_installed', 'queued', 'preflight', 'installing', 'installed',
     'degraded', 'drifted', 'removing', 'error', 'role_lost']);
 const validId = id => typeof id === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(id);
@@ -17,6 +18,9 @@ const validLogin = login => typeof login === 'string' && /^[A-Za-z0-9._@-]{1,64}
 const relayNames = new Map(relays.map(({ id, name }) => [id, name]));
 const relayPath = id => `/panel/rebuild/relays/${id}/l2tp`;
 const accountPath = '/panel/rebuild/relays/l2tp/accounts';
+const exitOption = ({ nodeId, relayGeo }) => `${nodeId}:${relayGeo ? 'geo' : 'plain'}`;
+const exitHints = new Set(['accountExitGeoChainUnsupported', 'accountExitPlainChainUnverified', 'accountExitUnavailable']);
+const exitHint = key => t(`network.rebuildPreview.${key}`);
 const admissionMessages = ['granted', 'revoked', 'checkUnavailable', 'recoveryIneligible',
     'challengeInvalid', 'identityChanged', 'envReadOnly', 'grantConflict', 'grantUnavailable', 'blocked',
     'conflictField', 'conflictSources', 'legacySingletonInUse'];
@@ -30,7 +34,7 @@ const problemText = problem => l(`admission.${problemKeys.get(problem) ?? 'grant
 const messages = ['working', 'revealFailed', 'copyFailed', 'copied', 'invalidLogin', 'cryptoUnavailable', 'requestFailed',
     'rateLimited', 'uncertain', 'observationTimeout', 'refreshFailed', 'refreshRequired', 'installed', 'created', 'disabled', 'deleted', 'canceled', 'requestClosures',
     'reconcileSettled', 'reconcileStillPending', 'reconcileUnconfirmed', 'reconcileInspectionUnproved',
-    'reconcileManualBlock', 'accountPreEffectBlocked', 'accountReconcileRequired', 'runtimeForeignChange', 'runtimeNetworkNotReady',
+    'reconcileManualBlock', 'accountPreEffectBlocked', 'accountReconcileRequired', 'runtimeForeignChange', 'runtimeNetworkNotReady', 'accountExitAssigned',
     'reconcileHostInspection', 'reconcileChapProjection', 'reconcilePppInspection', 'reconcilePidfdGetfdEperm', 'reconcileInspectReadback',
     'installRefused', 'installBusy', 'installRolledBack', 'installCleanupFailed', 'canInstallAgain', 'installRecoveryUnconfirmed', 'installRecoveryRecheck', 'installRecoveryNoState',
     'installStopped', 'installCanceled', 'installAwaitingCleanup', 'checkingResult'];
@@ -71,6 +75,9 @@ function secretControl(kind, url, index, login) {
     #rebuild-l2tp [data-review][hidden] { display: none; }
 </style>
 <div id="rebuild-l2tp" data-csrf="<%= csrfToken %>" data-account-url="<%= accountPath %>"
+     data-exit-geo-refusal="<%= exitHint('accountExitGeoChainUnsupported') %>"
+     data-exit-plain-refusal="<%= exitHint('accountExitPlainChainUnverified') %>"
+     data-exit-saved="<%= l('accountExit.saved') %>"
      data-install-checks="<%= JSON.stringify({ ...(typeof installChecks === 'undefined' ? {} : installChecks),
          FOREIGN_CONFIG_RESTORED: l('installChecks.FOREIGN_CONFIG_RESTORED') }) %>"
      data-admission-messages="<%= JSON.stringify({ ...Object.fromEntries(admissionMessages.map(key => [key, l(`admission.${key}`)])),
@@ -216,8 +223,33 @@ function secretControl(kind, url, index, login) {
                             <th scope="row"><code><%= account.login %></code></th>
                             <td>
                                 <ul class="rebuild-addresses">
-                                    <% account.addresses.forEach(({ id, ip }) => { %>
-                                        <li><%= relayNames.get(id) || id %>: <code><%= ip %></code></li>
+                                    <% account.addresses.forEach(({ id, ip, exit, exitInvalid, exitChoices }) => {
+                                        const showSelector = actionable && exitEditable && Array.isArray(exitChoices) && validId(id);
+                                        const current = exit && validId(exit.nodeId) ? exitOption(exit) : exitInvalid || exit ? 'unavailable' : 'inherit';
+                                        const unavailable = current !== 'inherit' && !exitChoices?.some(choice => exitOption(choice) === current);
+                                        const hints = showSelector ? [...new Set(exitChoices.map(choice => choice.reason).filter(key => exitHints.has(key)))] : [];
+                                        const hintId = `account-exit-hint-${index}-${id}`;
+                                    %>
+                                        <li><%= relayNames.get(id) || id %>: <code><%= ip %></code>
+                                            <% if (showSelector && (exitChoices.length || current !== 'inherit')) { %>
+                                                <form method="post" data-account-exit data-login="<%= account.login %>" data-relay-id="<%= id %>">
+                                                    <label><%= l('accountExit.label') %>
+                                                        <select aria-describedby="<%= hintId %>">
+                                                            <option value="inherit"<% if (current === 'inherit') { %> selected<% } %>><%= l('accountExit.inherit') %></option>
+                                                            <% if (unavailable) { %><option value="unavailable" selected disabled><%= l('accountExit.unavailable') %></option><% } %>
+                                                            <% for (const choice of exitChoices) { %>
+                                                                <option value="<%= exitOption(choice) %>"<% if (choice.reason !== null) { %> disabled<% } %><% if (current === exitOption(choice)) { %> selected<% } %>><%= choice.name %> — <%= l(choice.relayGeo ? 'accountExit.geo' : 'accountExit.plain') %></option>
+                                                            <% } %>
+                                                        </select>
+                                                    </label>
+                                                    <button type="submit" class="btn btn-sm btn-secondary" disabled><%= t('common.save') %></button>
+                                                    <div id="<%= hintId %>" class="text-muted">
+                                                        <% for (const hint of hints) { %><div><%= exitHint(hint) %></div><% } %>
+                                                        <small><%= l('accountExit.draftHint') %></small>
+                                                    </div>
+                                                </form>
+                                            <% } %>
+                                        </li>
                                     <% }); %>
                                 </ul>
                             </td>

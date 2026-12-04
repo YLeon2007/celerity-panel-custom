@@ -583,6 +583,18 @@ test('Both map modes display page-local live-scoped refusal and scoped no-op cop
     }
 });
 
+test('both Preview map loaders show localized account exit refusals, not arbitrary server text', async () => {
+    for (const lang of ['en', 'ru', 'zh-CN']) for (const modern of [false, true]) {
+        const copy = require(`../../locales/${lang}.json`).network.rebuildPreview;
+        for (const [code, key] of [['REBUILD_ACCOUNT_EXIT_GEO_CHAIN_UNSUPPORTED', 'accountExitGeoChainUnsupported'],
+            ['REBUILD_ACCOUNT_EXIT_PLAIN_CHAIN_UNVERIFIED', 'accountExitPlainChainUnverified']]) {
+            const { failure } = await previewDisplay({}, modern, lang, {}, { code, message: 'UNTRUSTED_SERVER_MESSAGE' });
+            assert.equal(failure.title, require('../../middleware/i18n').t('network.rebuildPreview.refused', lang));
+            assert.equal(failure.message, copy[key]);
+        }
+    }
+});
+
 test('Preview text names both channels even with the same gateway name and keeps legacy default-only output unchanged', async () => {
     const channel = { before: publicTarget(first, 'Gateway'), after: publicTarget(second, 'Gateway') };
     for (const modern of [false, true]) {

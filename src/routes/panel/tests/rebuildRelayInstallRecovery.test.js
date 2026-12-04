@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('../../../services/tests/helpers/unframeDirectStdin');
 const Module = require('node:module');
 const { Duplex } = require('node:stream');
 const { IncomingMessage, ServerResponse } = require('node:http');
@@ -418,7 +419,7 @@ test('mounted default Install and Recovery preserve the reservation on zero disp
                     return true;
                 };
                 channel.end = done => {
-                    const wire = JSON.parse(Buffer.concat(chunks));
+                    const wire = JSON.parse(unframeDirectStdin(command, Buffer.concat(chunks)));
                     seen.push(wire.action);
                     queueMicrotask(() => {
                         done();

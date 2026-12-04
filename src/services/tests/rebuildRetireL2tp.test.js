@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const { createRebuildRelayRemove } = require('../rebuildRelayRemove');
 const { createRelayDirect } = require('../rebuildRelayDirect');
 const { makeLocks } = require('../rebuildLocks');
@@ -54,6 +55,12 @@ function fixture() {
     };
     f.directory = null;
     const User = {
+        collection: { findOne: async (filter, { projection }) => {
+            assert.equal(filter.relayNode.$in[1], id);
+            assert.equal(filter.relayNode.$in[0].toHexString(), id);
+            assert.deepEqual(projection, { _id: 1 });
+            return (!f.removed && user.rebuildExit != null) || f.stringAccount ? { _id: user._id } : null;
+        } },
         find: () => query(() => f.removed ? [] : [user]),
         countDocuments: () => ({ read: () => ({ readConcern: () => ({ maxTimeMS: async () => f.removed ? 0 : 1 }) }) }),
         deleteMany: async () => { f.writes.push('delete-account'); f.removed = true; return { acknowledged: true, deletedCount: 1 }; },
@@ -62,6 +69,15 @@ function fixture() {
         } }) },
     };
     const State = {
+        collection: { findOne: async (filter, { projection }) => {
+            assert.equal(filter.node.$in[1], id);
+            assert.equal(filter.node.$in[0].toHexString(), id);
+            assert.deepEqual(projection, { _id: 1 });
+            const current = f.readState?.(state) ?? state;
+            const map = current.rebuildAppliedAccountMap;
+            return (Object.hasOwn(current, 'rebuildAppliedAccountMap') && (!Array.isArray(map) || map.length)) || f.stringState
+                ? { _id: state._id } : null;
+        } },
         findOne: () => query(() => f.readState?.(state) ?? state),
         updateMany: async (filter, update) => {
             if (f.readState && JSON.stringify(filter.$expr?.$eq?.[1].$literal) !== JSON.stringify(f.readState(state))) {
@@ -75,8 +91,8 @@ function fixture() {
     class Wire {
         connect() {}
         disconnect() {}
-        async exec(_, { stdin }, verify) {
-            const request = JSON.parse(stdin);
+        async exec(command, { stdin }, verify) {
+            const request = JSON.parse(unframeDirectStdin(command, stdin));
             if (request.action === 'remove') f.beforeRemoveStdin?.();
             await verify();
             assert.ok(lock);
@@ -96,6 +112,39 @@ function fixture() {
         unwired: createRebuildRelayRemove(deps), held: fn => boundLocks.run(fn),
         actions: () => f.frames.map(input => input.action), acquisitions: () => acquisitions, lock: () => lock });
 }
+
+test('standalone Remove refuses desired-only or applied-only exits before dispatch, including after a genuine preview', async () => {
+    for (const kind of ['desired', 'applied']) {
+        const f = fixture();
+        const preview = await f.service.previewRemoveRelay(id);
+        assert.equal(preview.confirmable, true);
+        f.frames.length = 0;
+        if (kind === 'desired') f.user.rebuildExit = { nodeId: 'c'.repeat(24), relayGeo: false };
+        else {
+            f.user.rebuildExit = null;
+            f.state.rebuildAppliedAccountMap = [{ ipAddress: f.user.ip, port: 12346 }];
+        }
+        const blocked = { code: 'REBUILD_ACCOUNT_EXIT_ASSIGNED' };
+        await assert.rejects(f.service.previewRemoveRelay(id), blocked);
+        await assert.rejects(f.service.confirmRemoveRelay(id, preview), blocked);
+        await assert.rejects(f.service.removeRelay(id), blocked);
+        assert.deepEqual(f.frames, []);
+        assert.deepEqual(f.writes, []);
+    }
+});
+
+test('standalone Remove emits identical legacy frames with inheritance and an explicitly empty settled map', async () => {
+    const stock = fixture(), f = fixture();
+    const baseline = await stock.service.previewRemoveRelay(id);
+    assert.equal((await stock.service.confirmRemoveRelay(id, baseline)).status, 'not_installed');
+    f.user.rebuildExit = null;
+    f.state.rebuildAppliedAccountMap = [];
+    const preview = await f.service.previewRemoveRelay(id);
+    assert.equal(preview.confirmable, true);
+    assert.equal((await f.service.confirmRemoveRelay(id, preview)).status, 'not_installed');
+    assert.equal(JSON.stringify(f.frames), JSON.stringify(stock.frames));
+    assert.equal(Object.hasOwn(f.state, 'rebuildAppliedAccountMap'), false);
+});
 
 test('retirement is an already-held path with no lock reentry and an opaque idle proof', async () => {
     const f = fixture();
@@ -222,4 +271,17 @@ test('retirement checks the inventory again at DIRECT stdin handoff, including t
     assert.equal(f.state.status, 'removing');
     assert.equal(f.removed, false);
     assert.ok(f.lock());
+});
+
+test('Remove refuses string-BSON desired and applied records outside the typed CHAP projection', async () => {
+    for (const addition of [
+        { stringAccount: { relayNode: id, rebuildExit: { nodeId: 'b'.repeat(24), relayGeo: false } } },
+        { stringState: { node: id, rebuildAppliedAccountMap: [{ ipAddress: '10.5.0.10', port: 32000 }] } },
+    ]) {
+        const f = Object.assign(fixture(), addition);
+        await assert.rejects(f.held(verify => f.service.previewRetireL2tp(id, verify)),
+            { code: 'REBUILD_ACCOUNT_EXIT_ASSIGNED' });
+        assert.deepEqual(f.frames, []);
+        assert.deepEqual(f.writes, []);
+    }
 });

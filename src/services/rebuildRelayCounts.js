@@ -1,6 +1,7 @@
 'use strict';
 
 const { isNetworkObservationRequired, isRuntimeForeignChange } = require('./rebuildRelayRuntimeRefusal');
+const { ACCOUNT_EXIT_ASSIGNED } = require('./rebuildAccountExitGuard');
 
 const validCount = value => Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
 function validCensus(value) {
@@ -45,7 +46,7 @@ async function readSessionCensus(remote, input, retirement = false, verifyLock) 
             return Object.freeze({ activeSessions, activeIpsec, census, ...(retirement && { activeClients }) });
         }
     } catch (error) {
-        if (error?.code === 'REBUILD_L2TP_IDENTITY_CHANGED' || error?.remoteOutcomeUncertain === true
+        if (error?.code === 'REBUILD_L2TP_IDENTITY_CHANGED' || error?.code === ACCOUNT_EXIT_ASSIGNED || error?.remoteOutcomeUncertain === true
             || isNetworkObservationRequired(error) || (!retirement && isRuntimeForeignChange(error))) throw error;
         // Unavailable, not zero.
     }

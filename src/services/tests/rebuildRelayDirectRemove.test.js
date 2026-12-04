@@ -2,6 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const { createRelayDirect } = require('../rebuildRelayDirect');
 const attested = require('./helpers/rebuildRelayDirectWire');
 
@@ -24,7 +25,7 @@ function fixture(handler = () => undefined, expectedCensus) {
         connect() { assert.equal(this.usePool, false); calls.push('connect'); }
         disconnect() {}
         async exec(command, { stdin }) {
-            const input = JSON.parse(stdin);
+            const input = JSON.parse(unframeDirectStdin(command, stdin));
             calls.push(input.action);
             assert.ok(!command.includes(backupId));
             assert.deepEqual(input, { action: input.action, machineId, ...request, ...(input.action === 'remove' ? {

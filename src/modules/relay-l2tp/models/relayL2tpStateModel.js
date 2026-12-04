@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const { ROUTE_GROUP_MODE, FOLLOW_RELAY_MODE, FOLLOW_RELAY_VERSION } = require('../domain/l2tpRoutingSelection');
+const { validAppliedAccountMap } = require('../../../services/rebuildAccountExitGuard');
 
 const { stages, validPercent } = require('../../../services/rebuildInstallProgress');
 const strictType = test => value => {
@@ -94,6 +95,9 @@ const relayL2tpStateSchema = new mongoose.Schema({
     managedVersion: { type: String, default: '' },
     configFingerprint: { type: String, default: '' },
     backupId: { type: String, default: '' },
+    // Settled only by Apply against this exact installation/backup. Missing
+    // means legacy/no overrides; never synthesize an array on old documents.
+    rebuildAppliedAccountMap: { type: mongoose.Schema.Types.Mixed, select: false, validate: validAppliedAccountMap },
     // Rebuild-only first-install ownership. Keep it across follow-relay Apply;
     // backupId is an ownership witness, not permission to restore an old MAIN.
     rebuildInstallToken: { type: String, select: false },

@@ -4,7 +4,7 @@ const { createHash } = require('node:crypto');
 const { isIPv4 } = require('node:net');
 const base = require('./rebuildRelayNetworkPreviewBase.json');
 
-const MAP = 'account_tproxy_ports';
+const MAP = 'acct';
 const MAX_ACCOUNTS = 2048; // Same bound as DIRECT's CHAP account projection.
 const own = (o, k) => Object.hasOwn(o, k);
 const record = o => o !== null && typeof o === 'object' && [null, Object.prototype].includes(Object.getPrototypeOf(o));
@@ -73,8 +73,9 @@ function accountStart(source) {
     require(sha(canonical(ordered)) == d['accountMapSha'])
     selected = dict(map=dict(key=src['match']['left'], data='@${MAP}'))
     scoped = [ppp, src, l4]
+    rpf = dict(match=dict(op='==', left=dict(fib=dict(result='oif', flags=['saddr', 'iif'])), right=True))
     expected['prerouting'][:0] = [
-        [*scoped, dict(tproxy=dict(family='ip', port=selected)), expected['prerouting'][0][-2], accept],
+        [*scoped, rpf, dict(tproxy=dict(family='ip', port=selected)), expected['prerouting'][0][-2], accept],
         [*scoped, payload('ip', 'saddr', '@${MAP}'), drop],
     ]
     ports = sorted({port, *(e[1] for e in elements)})
@@ -120,9 +121,9 @@ function renderNetworkCandidate(input) {
         const scope = `        iifname "ppp*" ip saddr ${network.clientCidr} meta l4proto { tcp, udp } `;
         const action = ` meta mark set ${network.fwmark} accept`;
         const fallback = scope + `tproxy ip to :${network.tproxyPort}` + action;
-        // A miss falls through to the unchanged default. A selected address
-        // whose listener is missing must not use that other account's policy.
-        nft = replaceOne(nft, fallback, scope + `tproxy ip to :ip saddr map @${MAP}` + action + '\n'
+        // The peer /32 must be reachable back via the incoming PPP interface.
+        // Mapped traffic that fails strict RPF or TPROXY must not fall through.
+        nft = replaceOne(nft, fallback, scope + `fib saddr . iif oif exists tproxy ip to :ip saddr map @${MAP}` + action + '\n'
             + scope + `ip saddr @${MAP} drop\n` + fallback);
         const ports = [...new Set([network.tproxyPort, ...rows.map(([, port]) => port)])].sort((a, b) => a - b);
         if (ports.length > 1) nft = replaceOne(nft, `th dport ${network.tproxyPort} drop`, `th dport { ${ports.join(', ')} } drop`);

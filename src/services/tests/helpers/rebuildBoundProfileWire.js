@@ -1,5 +1,6 @@
 'use strict';
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./unframeDirectStdin');
 const { EventEmitter } = require('node:events');
 const { createHash } = require('node:crypto');
 const { Client } = require('ssh2');
@@ -40,7 +41,7 @@ function bindProfileWire(replace, endpoint, machineId, createFixture) {
                 if (command === '/usr/bin/head -c 34 /etc/machine-id') return ok(machineId + '\n');
                 if (accepts) assert.ok(accepts(machineId));
                 if (command.startsWith('/usr/bin/timeout -k ') && fixture.relayNetwork) {
-                    const request = JSON.parse(stdin);
+                    const request = JSON.parse(unframeDirectStdin(command, stdin));
                     assert.equal(request.machineId, machineId);
                     return ok(JSON.stringify({ ok: true, backupId: request.backupId, proof: await fixture.relayNetwork(request) }) + '\n');
                 }
@@ -70,7 +71,7 @@ function bindProfileWire(replace, endpoint, machineId, createFixture) {
                 assert.fail('unexpected bound profile command');
             } catch (error) { stream.emit('error', error); }
         }
-        stream.end = done => { ended = true; done(); queueMicrotask(() => run(Buffer.concat(chunks).toString('utf8'))); };
+        stream.end = done => { ended = true; done(); queueMicrotask(() => run(Buffer.concat(chunks))); };
         ready(null, stream);
         queueMicrotask(() => { if (!ended) void run(); });
     });

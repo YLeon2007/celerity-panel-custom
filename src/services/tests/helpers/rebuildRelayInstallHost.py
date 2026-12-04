@@ -1,5 +1,6 @@
 """Local SSH endpoint for DIRECT install and removal. Never calls host commands."""
 import argparse
+import base64
 import fcntl
 import hashlib
 import io
@@ -7,33 +8,70 @@ import json
 import os
 from pathlib import Path
 
+import re
 import runpy
 import shlex
 import stat
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, run as native_child
 import sys
+import tempfile
 from types import SimpleNamespace
 from typing import Any
+import zlib
 
 parser = argparse.ArgumentParser()
 parser.add_argument('root', type=Path)
 parser.add_argument('scenario')
+parser.add_argument('--sshd', action='store_true')
 args = parser.parse_args()
 root, scenario = args.root, args.scenario
-line = sys.stdin.buffer.readline()
-command_line = shlex.split(json.loads(line))
-wire = sys.stdin.buffer.read()
+sshd = args.sshd
+native_network = sshd and not json.loads(Path('/fixture/scope.json').read_bytes())['modeledNetwork']
+if sshd:
+    assert root == Path('/tmp/account-relay') and (root / 'manager.json').is_file()
+    command_line = shlex.split(os.environ['SSH_ORIGINAL_COMMAND'])
+else:
+    command_line = shlex.split(json.loads(sys.stdin.buffer.readline()))
+bundle = json.loads(Path(__file__).resolve().parents[2].joinpath('rebuildRelayDirectPayload.json').read_bytes())
+size = bundle['directSize']
+payload = sys.stdin.buffer.read(size + 2**20 + 1)
+assert len(payload) <= size + 2**20
+wire = payload
+loader = re.fullmatch(r'exec\(__import__\("zlib"\)\.decompress\(__import__\("base64"\)\.b64decode\("([A-Za-z0-9+/]+={0,2})"\)\)\)', command_line[-1])
+if loader:
+    digest = bundle['sha256']
+    script = zlib.decompress(base64.b64decode(loader[1], validate=True))
+    assert script.startswith(b'import hashlib,lzma,os,re,select,sys,time,types\ndef _c3_take(n,h):\n')
+    assert f'\n _c3_packed=_c3_take({size},"{digest}")\n'.encode() in script
+    assert len(payload) > size and hashlib.sha256(payload[:size]).hexdigest() == digest
+    wire = payload[size:]
+    assert wire.startswith(b'{')
+    # The actual loader uses os.read(0) on the packed stream. Rewind with a
+    # real descriptor, not TextIO, and hand the verified JSON to main below.
+    with tempfile.TemporaryFile(dir='/tmp' if sshd else None) as replay:
+        replay.write(payload)
+        replay.seek(0)
+        os.dup2(replay.fileno(), 0)
 request = json.loads(wire)
 timeout = {'session-count': ['1s', '9s'], 'prepare-packages': ['4s', '220s']}.get(request['action'], ['4s', '125s'])
 assert command_line[:-1] == ['/usr/bin/timeout', '-k', *timeout, '/usr/bin/python3', '-I', '-B', '-c']
 state_path = root / 'manager.json'
 s = json.loads(state_path.read_text())
 network_fixture = runpy.run_path(str(Path(__file__).with_name('rebuildRelayNetworkFixture.py')))
+lifecycle_native = runpy.run_path(str(Path(__file__).with_name('rebuildJoinedAccountNative.py'))) if sshd else None
 h: dict[str, Any] = {'__name__': 'direct_fixture'}
 package_stock = scenario.startswith('package-stock-')
 native_stock = scenario.startswith('native-stock-') or package_stock
 
 def no_host_dispatch(event, args):
+    if sshd:
+        # Only this fixture's direct native command wrapper may spawn a child.
+        if event == 'subprocess.Popen' and native_dispatch[0] is not None and list(args[1]) == native_dispatch[0]:
+            return
+        if event == 'socket.__new__' and native_dispatch[0] == ['fixture-xray'] and args[1:3] == (1, 1):
+            return
+        if event == 'socket.connect' and native_dispatch[0] == ['fixture-xray'] and args[1] == '/tmp/account-native.sock':
+            return
     if event in {'subprocess.Popen', 'os.system', 'os.posix_spawn', 'os.exec', 'os.fork'} or event.startswith('socket.'):
         s.setdefault('faults', []).append(event)
         raise AssertionError('non-modeled host dispatch')
@@ -48,6 +86,7 @@ def no_host_dispatch(event, args):
             assert_host_lock()
             s.setdefault('nativeCreates', []).append(request['action'])
 
+native_dispatch: list[list[str] | None] = [None]
 sys.addaudithook(no_host_dispatch)
 exec(compile(command_line[-1], '<DIRECT command>', 'exec'), h)
 if s.get('syntheticSwan'):
@@ -117,7 +156,7 @@ class LocalOS:
         assert name in ('O_RDONLY', 'O_NOFOLLOW', 'O_NONBLOCK', 'O_WRONLY', 'O_CREAT', 'O_EXCL', 'O_DIRECTORY',
                         'fdopen', 'listxattr', 'mkdir', 'rmdir', 'fsync', 'close', 'fchmod', 'link',
                         'replace', 'unlink', 'listdir', 'scandir', 'umask', 'major', 'minor', 'symlink', 'uname', 'getpid',
-                        'get_blocking', 'set_blocking', 'write'), name
+                        'get_blocking', 'set_blocking', 'write', 'sysconf'), name
         return getattr(os, name)
 
     def readlink(self, path, *, dir_fd=None):
@@ -164,6 +203,8 @@ class LocalOS:
         return SimpleNamespace(st_uid=STOCK_UID, st_gid=STOCK_UID)
 
     def lstat(self, path):
+        if sshd and s.get('nativeXray') and path == f"/proc/{s['nativeXray']['pid']}/root{MAIN}":
+            return os.lstat(f"/proc/{s['nativeXray']['pid']}/root{backing(MAIN)}")
         if path == '/dev/ppp':
             if scenario in ('ppp-both', 'ppp-device-missing') and ('ppp_generic' not in s['modules'] or scenario == 'ppp-device-missing'):
                 raise FileNotFoundError(path)
@@ -179,6 +220,9 @@ class LocalOS:
     def fchown(self, fd, uid, gid):
         assert os.readlink('/proc/self/fd/' + str(fd)).startswith(str(root) + '/')
         assert uid in (0, STOCK_UID) and gid in (0, STOCK_UID)
+        if native_network:
+            # The separate native pre-start process reads real file metadata.
+            os.fchown(fd, uid, gid)
         s['owners'][str(os.fstat(fd).st_ino)] = [uid, gid]
 
 
@@ -210,6 +254,14 @@ def stock_open(path, mode='r'):
         return backing(path).open(mode)
     if native_stock and path in ('/etc/os-release', '/usr/lib/os-release'):
         return backing(path).open(mode)
+    if sshd and (x := s.get('nativeXray')) and s['units'][X]['MainPID'] == str(x['pid']):
+        proc = f"/proc/{x['pid']}"
+        if path == proc + '/stat' and mode == 'rb':
+            return open(path, mode)
+        if path == proc + '/cgroup' and mode == 'r':
+            # The child is real; systemd/cgroup affiliation is modeled.
+            assert os.path.samefile(proc + '/exe', '/usr/local/bin/xray')
+            return io.StringIO('0::' + s['units'][X]['ControlGroup'] + '\n')
     modules = sorted(active_observers())
     facts = {'/etc/machine-id': s['machine'] + '\n', '/proc/devices': 'Character devices:\n' +
              ('108 ppp\n' if 'ppp_generic' in s['modules'] else '') + 'Block devices:\n',
@@ -274,6 +326,21 @@ def reloaded():
     units[XL]['Requires'] = NET + ' ' + IKE if units[XL]['DropInPaths'] else ''
     units[XL]['After'] = units[XL]['Requires']
     units[XL]['UnitFileState'] = 'enabled' if backing(h['XL_BOOT']).is_symlink() else 'disabled'
+    if native_network and 'account_guard_path' in h:
+        path = h['account_guard_path']()
+        base = s['original'][X]
+        s.pop('accountGuardArgv', None)
+        units[X].update({k: base.get(k, '') for k in ('After', 'DropInPaths', 'ExecStartPre')})
+        if backing(path).exists():
+            unit_section, order, service_section, start_pre = backing(path).read_text().splitlines()
+            assert (unit_section, order, service_section) == ('[Unit]', 'After=nftables.service', '[Service]')
+            assert start_pre.startswith('ExecStartPre=+') and not units[X]['ExecStartPre']
+            argv = shlex.split(start_pre.removeprefix('ExecStartPre=+'))
+            assert argv[:5] == ['/usr/bin/python3', '-I', '-B', '-S', '-c'] and argv[-1] == path
+            units[X].update(After=' '.join(filter(None, (units[X]['After'], 'nftables.service'))),
+                            DropInPaths=' '.join(filter(None, (units[X]['DropInPaths'], path))),
+                            ExecStartPre=exec_property(argv[0], ' '.join(argv)))
+            s['accountGuardArgv'] = argv
 
 
 def stop(name):
@@ -292,6 +359,14 @@ def start(name):
                 MainPID='0' if name == NET else str(pid), InvocationID=f'{pid:032x}')
     if name in XRAY_PATHS:
         s['running'][name] = json.loads(backing(XRAY_PATHS[name]).read_bytes())
+        if sshd and name == X:
+            native_dispatch[0] = ['fixture-xray']
+            try:
+                assert lifecycle_native is not None
+                s['nativeXray'] = lifecycle_native['call']('restart')
+                info['MainPID'] = str(s['nativeXray']['pid'])
+            finally:
+                native_dispatch[0] = None
     elif name == IKE:
         s['nextPid'] += 1
         s['charonPid'] = str(s['nextPid'])
@@ -356,12 +431,48 @@ def stock_unit_properties(name):
     return info
 
 
+def native_run(argv, data=None):
+    assert sshd and native_dispatch[0] is None
+    native_dispatch[0] = list(argv)
+    try:
+        return native_child(argv, input=data, capture_output=True, timeout=6, cwd='/',
+                            env={'PATH': '/usr/bin:/usr/sbin', 'LC_ALL': 'C', 'XRAY_LOCATION_ASSET': '/assets'})
+    finally:
+        native_dispatch[0] = None
+
+
+def native_account_guard(argv):
+    assert native_network and argv == s['accountGuardArgv']
+    assert_host_lock()
+    # Same inode/flock, exact unit argv, fixture-only mount aliases. The
+    # startup guard should only observe live policy while Apply owns the lock.
+    mounts = [(str(backing(p)), p) for p in (SYSTEM, h['VAULT'], h['NFT_DIR'], str(Path(MAIN).parent))]
+    mounts += [(p, p) for p in ('/etc/machine-id', '/etc/protocols')]
+    witness_dir = h['NETWORK_RUN']
+    if Path(witness_dir).exists():
+        mounts.append((witness_dir, witness_dir))
+    # Host /usr's owner is unmapped here. Build namespace-owned ancestors
+    # and bind only the runtime leaves, without changing any host metadata.
+    runtime = [(p, p) for p in ('/usr/bin', '/usr/sbin', '/usr/lib', '/usr/lib64')]
+    launch = ['/usr/bin/bwrap', '--die-with-parent', '--chdir', '/',
+              '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64', '--dev', '/dev',
+              *(part for src, dst in runtime + mounts for part in ('--ro-bind', src, dst)),
+              '--cap-add', 'CAP_NET_ADMIN', '--']
+    return native_run([*launch, *argv])
+
+
 def run(argv, **kwargs):
     prog, *v = argv
     def reply(value: bytes | str = b'', code=0):
         return SimpleNamespace(returncode=code, stdout=value if isinstance(value, bytes) else value.encode(), stderr=b'')
     def js(value):
         return reply(json.dumps(value))
+    if sshd and prog == '/usr/bin/busctl' and v == ['--no-pager', 'get-property', 'org.freedesktop.systemd1',
+            '/org/freedesktop/systemd1/unit/xray_2eservice', 'org.freedesktop.systemd1.Service',
+            'ExecMainStartTimestamp', 'ExecMainStartTimestampMonotonic']:
+        x = s['nativeXray']
+        assert str(x['pid']) == s['units'][X]['MainPID']
+        return reply(f"t {x['launchRealtimeUs']}\nt {x['launchMonotonicUs']}\n")
     if native_stock and prog == '/usr/bin/dpkg-divert':
         assert v in (['--truename', XL_INIT], ['--truename', XL_DEFAULT], ['--truename', SYSV_GENERATOR])
         return reply(v[1] + '\n')
@@ -436,6 +547,10 @@ def run(argv, **kwargs):
                                  'ExecStop', 'ExecStopPost', 'EnvironmentFiles'}
                     continue
                 value = info.get(k, '')
+                if native_network and rest[2] == X and k == 'ExecStart':
+                    argv = f'{h["XRAY"]} run -config {MAIN}'
+                    if value == f'{{ path={h["XRAY"]} ; argv[]={argv} ; }}':
+                        value = exec_property(h['XRAY'], argv)
                 rows.extend(f'{k}={entry}\n' for entry in (value if isinstance(value, list) else [value]))
             if native_stock and rest[2] == XL and info.get('FragmentPath') == XL_NATIVE and not info.get('DropInPaths'):
                 s.setdefault('nativeReadback', []).append(request['action'])
@@ -458,6 +573,11 @@ def run(argv, **kwargs):
                 return reply(code=1)
             reloaded()
         elif action == 'restart' and len(rest) == 1 and rest[0] in (X, B, IKE):
+            if native_network and rest == [X] and (argv := s.get('accountGuardArgv')):
+                pre = native_account_guard(argv)
+                s.setdefault('accountGuardWaits', []).append(pre.returncode)
+                if pre.returncode != 0 or pre.stdout or pre.stderr:
+                    return reply(code=1)
             if rest == [X] and s['units'][NET]['ActiveState'] == 'active' and X in s['units'][NET]['Requires'].split():
                 stop(XL)
                 stop(NET)
@@ -475,6 +595,24 @@ def run(argv, **kwargs):
             if rest == [NET] or kind != 'pinned':
                 assert (rest == [NET]) == (kind == 'pinned')
                 assert not s['rule'] and not s['route'] and s['nft'] is None
+                if native_network:
+                    # Run the emitted NET start command with the exact
+                    # product-owned policy path mounted in this namespace.
+                    starts = [shlex.split(line.removeprefix('ExecStart=')) for line in backing(h['NET']).read_text().splitlines()
+                              if line.startswith('ExecStart=')]
+                    assert kind == 'pinned' and len(starts) == 1 and starts[0][:3] == ['/usr/bin/python3', '-I', '-B']
+                    child = native_run(starts[0])
+                    s['netBoot'] = {'exit': child.returncode}
+                    if child.returncode:
+                        # Diagnostic only: do not change bytes supplied to any
+                        # native observer, and do not persist raw table comments.
+                        observed = native_run(['/usr/sbin/nft', '-j', '-s', '-a', 'list', 'table', 'inet', h['TABLE']])
+                        if not observed.returncode:
+                            rows = json.loads(observed.stdout)['nftables']
+                            l4 = [m.get('right') for row in rows for expr in row.get('rule', {}).get('expr', [])
+                                  if (m := expr.get('match', {})).get('left') == {'meta': {'key': 'l4proto'}}]
+                            s['netBoot']['numericL4Proto'] = l4 == [{'set': [6, 17]}] * 2
+                    assert child.returncode == 0 and not child.stderr, s['netBoot']
                 s['rule'] = dict(priority=h['PRIORITY'], src=d['clientCidr'], table=str(d['routeTable']), fwmark=hex(d['fwmark']))
                 s['route'] = dict(type='local', dst='default', dev='lo', table=str(d['routeTable']), scope='254')
                 s['nft'] = token
@@ -532,6 +670,14 @@ def run(argv, **kwargs):
         observe_net('inet_diag', 'tcp_diag', 'udp_diag')
         return reply(''.join(f'{p} LISTEN 0 0 {a}:{n} *:* users:(("fixture",pid={pid},fd=3))\n' for p, a, n, pid in sockets()))
     if prog == '/usr/sbin/ip':
+        if native_network and (v[:5] in (['-j', '-N', '-4', 'rule', 'show'], ['-j', '-N', '-4', 'route', 'show']) or
+                     v[:3] in (['-4', 'rule', 'del'], ['-4', 'route', 'del'])):
+            result = native_run(argv)
+            if result.returncode == 0 and v[:3] == ['-4', 'rule', 'del']:
+                s['rule'] = None
+            if result.returncode == 0 and v[:3] == ['-4', 'route', 'del']:
+                s['route'] = None
+            return result
         if v == ['-j', '-details', 'link', 'show']:
             return js([{'ifname': 'lo', 'link_type': 'loopback'}])
         if v == ['-j', '-N', '-4', 'rule', 'show']:
@@ -559,6 +705,11 @@ def run(argv, **kwargs):
             return reply()
     if prog == '/usr/sbin/nft':
         observe_net('nfnetlink', 'nf_tables')
+        if native_network:
+            result = native_run(argv, kwargs.get('input'))
+            if result.returncode == 0 and v == ['delete', 'table', 'inet', h['TABLE']]:
+                s['nft'] = None
+            return result
         table = dict(table=dict(family='inet', name=h['TABLE'], comment=s['nft']))
         if v == ['-j', 'list', 'tables']:
             own = network_fixture['nft_rows'](request['network'], s['nft'])[1:2] if s['nft'] else []
@@ -606,6 +757,8 @@ def run(argv, **kwargs):
         assert v[-1] in ('stdin:', MAIN, BRIDGE)
         candidate = json.loads(kwargs['input'] if v[-1] == 'stdin:' else backing(v[-1]).read_bytes())
         assert isinstance(candidate['inbounds'], list)
+        if sshd:
+            return native_run([h['XRAY'], 'run', '-test', '-format', 'json', '-config', 'stdin:'], h['encode'](candidate))
         return reply()
     raise AssertionError('unexpected command: ' + repr(argv))
 
@@ -735,14 +888,32 @@ def observe_refusal(condition, code):
 
 h['need'] = observe_refusal
 s['lastRefusal'] = None
+errors = []
+def trace_host_exception(frame, event, value):
+    if frame.f_code.co_filename == '<DIRECT host>':
+        if event == 'exception' and len(errors) < 80:
+            cls, exc, tb = value
+            if cls not in (StopIteration, GeneratorExit, FileNotFoundError):
+                errors.append([frame.f_code.co_name, frame.f_lineno, cls.__name__])
+        return trace_host_exception
+    return None
 try:
     sys.stdin = io.TextIOWrapper(io.BytesIO(wire))
+    if sshd:
+        sys.settrace(trace_host_exception)
     status = h['main']()
     if package_stock and status == 0 and request['action'] == 'prepare-packages':
         if check_package_timing is not None:
             check_package_timing()
         package_model.readback(packages, s)
 finally:
+    if sshd:
+        sys.settrace(None)
     s['sockets'] = sockets()
+    if sshd:
+        frame = {'action': request['action'], 'exit': locals().get('status'), 'refusal': s['lastRefusal']}
+        if frame['exit'] != 0:
+            frame.update(errors=errors[-12:], nativeBoot=s.get('netBoot'), faults=s.get('faults'))
+        s.setdefault('lifecycleFrames', []).append(frame)
     state_path.write_text(json.dumps(s))
 sys.exit(status)

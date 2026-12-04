@@ -24,6 +24,8 @@ git -C "$root" archive "$source_commit" src views public/js/rebuild-relay-retire
 # A committed controller overlay is just a different Git archive here. Only
 # these runner-owned files come from the invoking checkout, no other live tree.
 cp -- "$here/fixture.cjs" "$here/integration.cjs" "$here/online.cjs" "$stage/source/scripts/"
+# This test-only helper is owned by online.cjs, even against older source archives.
+cp -- "$root/src/services/tests/helpers/unframeDirectStdin.js" "$stage/source/src/services/tests/helpers/"
 printf 'source_commit=%s mode=%s\n' "$source_commit" "$mode"
 sha256sum -- "$stage/source/scripts/"*.cjs "$MONGOD" "$node"
 # Only explicit local inputs and system libraries are visible. No host /etc,

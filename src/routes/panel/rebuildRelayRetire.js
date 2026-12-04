@@ -6,6 +6,8 @@ const { requireAuth } = require('./helpers');
 const { validNodeId, validActor } = require('./rebuildRelayAdmission');
 const { exitRefusalForError } = require('../../services/rebuildExit');
 const { neighborRefusalForError } = require('../../services/rebuildNeighborRefusal');
+const { ACCOUNT_EXIT_ASSIGNED } = require('../../services/rebuildAccountExitGuard');
+const { accountExitAssignedResponse } = require('./rebuildAccountExitRefusal');
 
 const retirePath = /^\/rebuild\/relays\/[^/]+\/retire\/(?:preview|confirm)$/;
 const invalid = 'REBUILD_RETIRE_INVALID_REQUEST';
@@ -80,6 +82,7 @@ async function sendPreview(req, res, nodeId, replacing = false) {
         const body = replacing ? { error: { code: changed }, preview } : { preview };
         return res.status(replacing ? 409 : 200).type('application/json').end(JSON.stringify(body));
     } catch (error) {
+        if (error?.code === ACCOUNT_EXIT_ASSIGNED && error.outcome === undefined) return accountExitAssignedResponse(req, res, error);
         if (isRefreshableChange(error)) return respondError(res, 409, changed);
         const refusal = exitRefusalForError(error) ?? neighborRefusalForError(error);
         if (refusal) return res.status(409).json({ error: refusal });
@@ -110,6 +113,7 @@ async function confirm(req, res, nodeId) {
         const result = await getService().confirmRetireRelay(nodeId, entry.estimate, entry.decision);
         if (result?.nodeId === nodeId && result.status === 'deleted') return res.json({ nodeId, status: 'deleted' });
     } catch (error) {
+        if (error?.code === ACCOUNT_EXIT_ASSIGNED && error.outcome === undefined) return accountExitAssignedResponse(req, res, error);
         // Abandon confirmation must not probe the target, even on refusal.
         // A replacement online preview never retries confirm.
         if (isRefreshableChange(error)) {

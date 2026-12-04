@@ -5,6 +5,7 @@ const {linkSnapshotBytes}=require('./rebuildLinkSnapshot');
 const {addExitImpacts,hasObservedScopedTransit}=require('./rebuildPreviewExitImpact');
 const {hasReverseObservationEmail}=require('./rebuildReverseIdentity');
 const {refuseStaleKcpPreview}=require('./rebuildKcpAdmission');
+const {hasAccountProfile,planAccountApply}=require('./rebuildAccountApply');
 // The preview fingerprint is opaque and expires when the panel restarts.
 const previewKey=randomBytes(32);
 const fail = code => Object.assign(new Error(code), {code});
@@ -159,7 +160,7 @@ async function runGraph(d, req, retire = false) {
             if(retire)checkRetirementLinks(links);
             const removedSet=new Set(removed);
             const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
-            const {candidates,coreIdentities,kcpVersions,transit}=await d.build(nodes,desired,retirement);
+            const {candidates,coreIdentities,kcpVersions,transit,accountNetwork,accountMaps}=await d.build(nodes,desired,retirement);
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
             const survivor=retire?createHmac('sha256',previewKey):null;
@@ -181,6 +182,7 @@ async function runGraph(d, req, retire = false) {
                 survivor?.update(JSON.stringify(['mkcp-health-versions',kcpVersions]));
             }
             const preimages=[];
+            let accountScope=false;
             let exactProfiles=true;
             for(const nodeId of nodes){
                 const pair=candidates.filter(p=>p.nodeId===nodeId); pairs.set(nodeId,pair);
@@ -204,17 +206,48 @@ async function runGraph(d, req, retire = false) {
                             protectedInterfaces(before),protectedInterfaces(p.config),diff.protectedChanged]));
                     }
                 }
-                report.push({nodeId,profiles});
+                const entry={nodeId,profiles};
+                const network=accountNetwork?.get(nodeId);
+                if(network || accountMaps?.has(nodeId) || pair.some(p=>hasAccountProfile(p.config)) ||
+                    preimages.some(p=>p.nodeId===nodeId&&hasAccountProfile(p.config))){
+                    accountScope=true;
+                    fingerprint.update(JSON.stringify(['l2tp-account-network-v1',nodeId,network??null]));
+                    entry.accountExitChange='xray-restart';
+                }
+                report.push(entry);
             }
+
             const protectedChanged=report.some(n=>n.profiles.some(p=>p.protectedChanged));
             const liveScoped=hasObservedScopedTransit(observedMain,links);
             const desiredScoped=transit?.after?.length>0;
             const scoped=liveScoped||desiredScoped||!!transit?.blocked;
+            // An account transition cannot borrow scoped activation, removal
+            // or retirement authority. File equality alone is not preparation.
+            const accountPlan=accountScope&&!scoped&&!protectedChanged&&!retire&&!req.remove&&!removed.length&&!kcpVersions?.length
+                ? planAccountApply(preimages,candidates,accountMaps) : undefined;
+            let accountActivation;
+            if(accountPlan){
+                fingerprint.update(JSON.stringify(['l2tp-account-apply-v1',accountPlan]));
+                if(d.admitAccountApply){
+                    await verify();
+                    accountActivation=await d.admitAccountApply({plan:accountPlan,links,nodes,linkVersion,preimages,candidates});
+                    if(accountActivation)fingerprint.update(JSON.stringify(['l2tp-account-proof-v1',accountActivation.generation]));
+                }
+            }
+            if(accountScope&&req.preview&&!retire&&!req.remove)await d.checkAccountPorts?.(
+                accountActivation ? accountPlan : undefined);
+            if(accountScope&&exactProfiles){
+                for(const entry of report)if(entry.accountExitChange){
+                    if(accountActivation&&entry.nodeId===accountPlan.nodeId)entry.accountExitChange='xray-unchanged';
+                    else delete entry.accountExitChange; // no claim of live listener ownership
+                }
+            }
+            const accountExitPreviewOnly=accountScope&&!accountActivation;
             // An empty planner delta is not evidence: a planner may have
             // refused, or a handler/rule/BRIDGE may have drifted. Compare the
             // complete observed profile roster to the composed desired image.
             const scopedNoOp=liveScoped&&desiredScoped&&exactProfiles&&!protectedChanged&&!retire&&!req.remove&&!removed.length;
-            const transitPreimages=scoped&&!scopedNoOp&&typeof transit?.planRestarts==='function' ? preimages : null;
+            const transitPreimages=!accountScope&&scoped&&!scopedNoOp&&typeof transit?.planRestarts==='function' ? preimages : null;
             let mainSteps=[];
             if(transitPreimages&&!protectedChanged){
                 const counts=new Map();
@@ -235,10 +268,11 @@ async function runGraph(d, req, retire = false) {
             const transitBlocked=scoped&&!serial&&!scopedNoOp;
             if(serial)fingerprint.update(JSON.stringify(['scoped-main-v1',mainSteps.map(({nodeId,phase,kind})=>[nodeId,phase,kind])]));
             if(scopedNoOp)fingerprint.update('scoped-no-op-v1');
-            const result={allowed:!transitBlocked&&!protectedChanged&&!routingNodes.size,nodes:report,previewId:linkVersion+fingerprint.digest('hex')};
+            const result={allowed:!accountExitPreviewOnly&&!transitBlocked&&!protectedChanged&&!routingNodes.size,nodes:report,previewId:linkVersion+fingerprint.digest('hex')};
+            if(accountExitPreviewOnly)result.accountExitPreviewOnly=true;
             if(transitBlocked)result.transitBlocked=true;
             if(transitBlocked&&liveScoped)result.transitRefusal=liveScopedTransitionUnavailable;
-            if(scopedNoOp)result.noChanges=true;
+            if((scopedNoOp&&!accountScope)||accountActivation&&accountPlan.kind==='unchanged')result.noChanges=true;
             if(survivor)result.survivorPreview=linkVersion+survivor.digest('hex');
             const stale=req.expectedPreview!==undefined && req.expectedPreview!==result.previewId;
             if(d.nodeRole&&!scopedNoOp&&(req.preview||!result.allowed||stale))addExitImpacts(report,links,observedMain,candidates,d.nodeRole,d.nodeName,!!req.remove,transit);
@@ -253,17 +287,23 @@ async function runGraph(d, req, retire = false) {
             }
             if(req.preview){
                 await checkKcpSnapshot();
-                if(d.checkActivation){await verify(); await d.checkActivation(nodes,retirement,{transitBlocked:scoped});}
+                if(d.checkActivation&&!accountActivation){await verify(); await d.checkActivation(nodes,retirement,{transitBlocked:scoped,
+                    ...(accountExitPreviewOnly&&{accountExitPreviewOnly:true})});}
                 await checkKcpSnapshot();
                 if(scopedNoOp)await verify();
                 return result;
             }
-            if(!result.allowed)throw previewRefusal(result.transitRefusal?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':
+            if(!result.allowed)throw previewRefusal(accountExitPreviewOnly?'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY':result.transitRefusal?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':
                 routingNodes.size?'REBUILD_MAIN_ROUTING_SERVICE_REQUIRED':
                 transitBlocked?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':'REBUILD_CLIENT_CHANGE',result);
             if(stale&&kcpVersions?.length)refuseStaleKcpPreview();
             if(stale)throw previewRefusal('REBUILD_PREVIEW_CHANGED',result);
             await verify();
+            if(accountActivation){
+                if(!confirmedLinks)throw fail('REBUILD_PREVIEW_REQUIRED');
+                if(accountPlan.kind!=='unchanged')await accountActivation.activate();
+                return result;
+            }
             if(scopedNoOp){
                 if(!confirmedLinks)throw fail('REBUILD_PREVIEW_REQUIRED');
                 // No legacy activation check (it can repair runtime metadata),

@@ -11,6 +11,7 @@ const { appliedLink } = require('../src/services/rebuildAppliedLink');
 const { encrypt } = require('../src/modules/relay-l2tp/services/secretBoxService');
 const { composeRebuildProfiles } = require('../src/modules/relay-l2tp/services/rebuildTopologyComposer');
 const { rebuildApplyMachineGuard } = require('../src/services/tests/helpers/rebuildApplyMachineGuard');
+const { unframeDirectStdin } = require('../src/services/tests/helpers/unframeDirectStdin');
 const { inactiveClassicRelay, operations } = require('../src/services/tests/helpers/rebuildRelayClassicLifecycleFixture');
 
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -79,7 +80,7 @@ function installedPeer({ binding, collections, relay }, initialCount) {
                 const stream = new EventEmitter(), chunks = [];
                 stream.stderr = new EventEmitter();
                 stream.write = bytes => { chunks.push(Buffer.from(bytes)); return true; };
-                stream.end = done => { done(); queueMicrotask(() => run(Buffer.concat(chunks).toString('utf8'))); };
+                stream.end = done => { done(); queueMicrotask(() => run(Buffer.concat(chunks))); };
                 stream.destroy = () => {};
                 const reply = (stdout = '', code = 0, stderr = '') => {
                     if (stdout) stream.emit('data', stdout);
@@ -95,7 +96,7 @@ function installedPeer({ binding, collections, relay }, initialCount) {
                             return reply(`${machineId}\n`);
                         }
                         if (directCall) {
-                            const request = JSON.parse(stdin);
+                            const request = JSON.parse(unframeDirectStdin(command, stdin));
                             const { action, ...input } = request;
                             assert.deepEqual([input.machineId, input.backupId, input.network], [machineId, backupId, network]);
                             assert.equal(directCall[1], action === 'retirement-count' ? '-k 1s 22s' : '-k 4s 125s');

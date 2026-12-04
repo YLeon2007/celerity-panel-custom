@@ -672,6 +672,22 @@ test('shipped preview does not render unknown enums, arbitrary messages, or old 
     assert.equal(describeApplyFailure(409, { ...notDispatched, handbackConfirmed: true }).message, labels.notDispatched);
 });
 
+test('legacy account layout Preview is localized and close-only, without submitting Apply', async () => {
+    const lang = 'ru';
+    const legacy = Object.assign(new Error(privateText), { code: 'REBUILD_ACCOUNT_EXIT_LAYOUT_LEGACY' });
+    const opened = Promise.withResolvers();
+    const app = makeApp(legacy);
+    const ui = mount('nodes', lang, app.stale, true, call => dispatch(app, call), { onDialog: opened.resolve });
+    const action = ui.context._cascadeDeploy(linkId);
+    const dialog = await openedBy({ ...ui, opened: opened.promise }, action);
+    const get = suffix => ui.document.getElementById('rebuildPreview' + suffix);
+    assert.equal(get('Warning').textContent, 'Сначала выполните обычное применение релея');
+    assert.equal(get('Apply').hidden, true);
+    dialog.close();
+    await action;
+    assert.deepEqual(ui.requests.map(call => call.pathname), [previewPath]);
+});
+
 test('Rebuild guard at preview stays close-only and never submits Apply', async () => {
     const lang = 'ru';
     const opened = Promise.withResolvers();
@@ -689,6 +705,36 @@ test('Rebuild guard at preview stays close-only and never submits Apply', async 
     assert.deepEqual(ui.requests.map(call => call.pathname), [previewPath]);
     assert.deepEqual(app.calls.map(call => call.preview), [true]);
 });
+
+for (const [view, lang, protocol] of [['nodes', 'ru', 'tcp'], ['network', 'zh-CN', 'udp'], ['network', 'en', null]]) {
+    test(`account-port D: ${view}/${lang} Preview refusal is localized and close-only`, async () => {
+        const opened = Promise.withResolvers();
+        const marker = '<raw-observer-diagnostic>';
+        const code = protocol ? 'REBUILD_L2TP_ACCOUNT_PORT_COLLISION' : 'REBUILD_L2TP_ACCOUNT_PORTS_UNCONFIRMED';
+        const port = 32327;
+        const ui = mount(view, lang, 'fixture', true, call => {
+            assert.equal(call.pathname, previewPath);
+            assert.equal(call.method, 'POST');
+            return response(call.url, { error: { code, protocol, port, message: marker } }, 409);
+        }, { onDialog: opened.resolve });
+        const action = ui.context._cascadeDeploy(linkId);
+        const dialog = await openedBy({ ...ui, opened: opened.promise }, action);
+        const get = suffix => ui.document.getElementById('rebuildPreview' + suffix);
+        const expected = protocol ? t('network.rebuildPreview.accountExitPortCollision', lang)
+            .replace('{protocol}', protocol.toUpperCase()).replace('{port}', port)
+            : t('network.rebuildPreview.accountExitPortsUnconfirmed', lang);
+        assert.equal(get('Warning').textContent, expected);
+        assert.notEqual(get('Warning').textContent, marker);
+        assert.equal(get('Warning').innerHTML, undefined);
+        assert.equal(get('Apply').hidden, true);
+        get('Apply').onclick();
+        assert.ok(dialog.open);
+        get('Cancel').onclick();
+        await action;
+        assert.deepEqual(ui.requests.map(call => call.pathname), [previewPath]);
+        assert.ok(ui.resources.includes(assetUrl('rebuild-preview.js')));
+    });
+}
 
 const portalId = 'c'.repeat(24), gatewayId = 'd'.repeat(24), relayId = 'e'.repeat(24), unknownId = 'f'.repeat(24);
 const portalLabel = 'North <b>Harbor</b>\n$& {name}', cleanPortalLabel = 'North <b>Harbor</b> $& {name}';

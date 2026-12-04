@@ -1,14 +1,20 @@
 'use strict';
 const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled}=require('./rebuildMode');
-const {runRebuild,runRetireGraph,retirementScope,fingerprintLinks,hasProtectedClientInbound,profilePreview}=require('./rebuildCoordinator');
+const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview}=require('./rebuildCoordinator');
 const {checkNeighborRefusal}=require('./rebuildNeighborRefusal');
-const {withNodes,makeLocks}=require('./rebuildLocks');
-const {composeRebuildProfiles}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
+const {withNodes,makeLocks,nodeLockVerifier}=require('./rebuildLocks');
+const {composeRebuildProfiles,composeRebuildProfilesWithAccountExits}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
+const {resolveAccountExit}=require('../modules/relay-l2tp/domain/rebuildAccountExit');
+const {readRelayAccountExits,hasStoredAccountExit,RELAY_ACCOUNT_EXIT_STATE_FIELDS}=require('./rebuildRelayAccountInventory');
+const {renderNetworkCandidate}=require('./rebuildRelayNetworkPreview');
+const {checkAccountPorts}=require('./rebuildAccountPortPreview');
+const {ACCOUNT_EXIT_LAYOUT_LEGACY}=require('./rebuildRelayDirect');
+const {field:accountMapField,validatedAccountMap,observedAccountMap,singleAccountMapChange,applyAccountMapOnce,publishAccountMap,applyAccountOnce,prepareAccountMapSettlement}=require('./rebuildAccountApply');
 const {compileRebuildGraph}=require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const {buildTransitChannels}=require('../modules/relay-l2tp/services/rebuildTransitChannels');
 const {planSerialScopedTransition}=require('./rebuildTransitActivationPlan');
-const {createTransport,createBoundRelayTransport,createMainApplyTransport,profileBytes,profileSha256}=require('./rebuildTransport');
+const {createTransport,createBoundRelayTransport,createMainApplyTransport,profileBytes,profileSha256,hasAccountMapReceiver}=require('./rebuildTransport');
 const {verifyTunnelTrust}=require('./rebuildTunnelTls');
 const {assertRealityFingerprint,realityEndpoints}=require('./rebuildRealityFingerprint');
 const {readKcpAdmission,kcpListenerId,hasDirectLifecycle,assertKcpVersionsUnchanged}=require('./rebuildKcpAdmission');
@@ -111,7 +117,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     const panelTLS=()=>{const cert=require('./configGenerator').buildPanelInlineCertificate();return {...cert,serverName:cert?.domain||env.PANEL_DOMAIN};};
     async function installedStates(ids, readOptions){
         const states=new Map(), seen=new Set();
-        const query=State.find({node:{$in:ids}}).select('node status desiredState routingMode routingVersion routeGroup activePathKey clientCidr tproxyPort fwmark routeTable backupId secretRevision +rebuildMachineId +rebuildInstallToken');
+        const visible=RELAY_ACCOUNT_EXIT_STATE_FIELDS.replace(' rebuildMachineId rebuildInstallToken','');
+        const query=State.find({node:{$in:ids}}).select(`${visible} tproxyPort fwmark routeTable ${accountMapField} +rebuildMachineId +rebuildInstallToken`);
         if(readOptions){
             if(readOptions.session)query.session(readOptions.session);
             else query.read('primary').readConcern('majority');
@@ -124,6 +131,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             if(row.status==='not_installed'&&row.desiredState!=='installed')continue;
             if(row.status!=='installed'||row.desiredState!=='installed')throw fail('REBUILD_L2TP_STATE_TRANSITION');
             if(row.routingMode && !['follow-relay','route-group'].includes(row.routingMode))throw fail('REBUILD_L2TP_MODE');
+            if(Object.hasOwn(row,accountMapField)&&!validatedAccountMap(row[accountMapField]))throw fail('REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY');
             states.set(id,row);
         }
         return states;
@@ -284,7 +292,17 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     async function runGraph(req,alreadyHeld,retire=false,settledRelay){
         gate();const transports=new Map(), bindings=new Map(), roles=new Map();let prepared,states,verifyLock,verifyBinding,settlementSession,retainApply;
         const serialEligible=env.C3_REBUILD_CHAIN_APPLY==='1'&&(!!serial||stockSerialAvailable)&&!retire&&!req.remove&&(req.preview===true||req.expectedPreview?.length===128);
-        let stockInputs;
+        let stockInputs, accountPorts, accountExits;
+        const accountNetworkProofs=new Map();
+        const readAccountNetwork=async transport=>{
+            const proof=await transport.checkAccountNetwork();
+            if(typeof proof!=='string'||!/^[a-f0-9]{64}(?![\s\S])$/.test(proof))throw fail('REBUILD_L2TP_APPLY_NETWORK_REFUSED');
+            return proof;
+        };
+        // Account transitions use ordinary Apply's owner, not the already-held
+        // Full Sync path or a new global stale-unlock policy.
+        const accountAuthority=alreadyHeld===undefined&&!retire&&!req.remove&&!settledRelay&&hasAccountMapReceiver()&&
+            Boolean(State.schema?.path(accountMapField))&&(req.preview===true||req.expectedPreview?.length===128);
         const baseline=new Map(), inventoryNames=new Map();
         let kcpAdmission;
         const keyRoot=retire?env.ENCRYPTION_KEY:undefined;
@@ -315,7 +333,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 throw fail('REBUILD_L2TP_BASELINE_MISMATCH');
             }
             if(p==='main'){
-                const installed=states.get(id);const ingress=(current?.inbounds||[]).filter(i=>i.tag?.startsWith('relay-l2tp-'));
+                const installed=states.get(id);const ingress=(current?.inbounds||[]).filter(i=>i.tag?.startsWith('relay-l2tp-')
+                    &&(!installed||!i.tag?.startsWith('relay-l2tp-x-')));
                 if(ingress.length || installed){if(ingress.length!==1 || !installed || ingress[0].port!==installed.tproxyPort || ingress[0].tag!==`relay-l2tp-${installed.routeGroup||id}` || ingress[0].protocol!=='dokodemo-door' || ingress[0].settings?.followRedirect!==true || ingress[0].streamSettings?.sockopt?.tproxy!=='tproxy')throw fail('REBUILD_L2TP_BASELINE_MISMATCH');}
             }
             return current;
@@ -413,7 +432,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 if(!req.preview&&!serialEligible&&transit?.blocked&&req.expectedPreview?.length!==128)
                     throw fail('REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE');
                 const stockMain=(transit?.blocked||withdrawal)&&serialEligible&&!serial;
-                states=await installedStates(ids,stockMain?{}:undefined);
+                states=await installedStates(ids,{});
                 const kcpLinks=links.filter(link=>link.tunnelTransport==='kcp');
                 let kcpVersions;
                 if(kcpLinks.length){
@@ -424,6 +443,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 if(retire&&!req.preview&&states.has(req.nodeId))throw fail('REBUILD_L2TP_STATE_TRANSITION');
                 verifyBinding=await openTransports(nodes,states,transports,bindings,verifyLock,preflight,stockMain);
+                const accountExitsByRelay=await readRelayAccountExits(L2tpUser,{states,bindings,verifyLock});
+                accountExits=accountExitsByRelay;
+                if(accountExitsByRelay.size)await verifyApply();
                 // Read peers before the core helper (which deliberately
                 // collapses execution errors and malformed banners together).
                 if(retire)for(const id of ids){
@@ -463,7 +485,38 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 const composition={nodes,links:prepared,dialerVersions:endpointVersions,affectedNodeIds:ids,usersByNode,bridgesWithClientInbound,panelTls,followRelayStates,controlPlaneAddresses};
                 if(stockMain&&!req.preview)stockInputs={env,transports,bindings,composition,admittedNodes:nodes,admittedStates:states,verifyApply};
-                const candidates=compose(composition);
+                let candidates,accountNetwork;
+                accountPorts=new Map();
+                if([...accountExitsByRelay.values()].some(rows=>rows.some(row=>row.exit!==null))){
+                    const result=composeRebuildProfilesWithAccountExits({...composition,accountExitsByRelay,resolveAccountExit,
+                        chainApply:env.C3_REBUILD_CHAIN_APPLY==='1'});
+                    candidates=result.profiles;
+                    accountPorts=result.accountPortMapByRelay;
+                    accountNetwork=new Map();
+                    for(const [id,accountMap] of result.accountPortMapByRelay){
+                        const {clientCidr,tproxyPort,fwmark,routeTable,backupId}=states.get(id);
+                        const input={network:{clientCidr,tproxyPort,fwmark,routeTable},backupId,accountMap};
+                        const direct=renderNetworkCandidate(input), split=renderNetworkCandidate({...input,sidecar:true});
+                        accountNetwork.set(id,[direct.accountMapCount,direct.nftSha256,direct.netSha256,split.netSha256]);
+                    }
+                }else candidates=compose(composition);
+                const accountMaps=new Map();
+                for(const [id,state] of states){
+                    const before=state[accountMapField]??[], after=accountPorts.get(id)??[];
+                    if(Object.hasOwn(state,accountMapField)||after.length)accountMaps.set(id,{before,after});
+                }
+                // Check every account relay before Preview's listener census or
+                // any Apply admission, even when no account writer can be armed.
+                if(!retire&&!req.remove&&!settledRelay)for(const [id] of accountMaps){
+                    const transport=transports.get(id);
+                    if(typeof transport?.checkAccountNetwork!=='function')continue;
+                    try{accountNetworkProofs.set(id,await readAccountNetwork(transport));}
+                    catch(error){
+                        if(error?.code===ACCOUNT_EXIT_LAYOUT_LEGACY)throw error;
+                        // Unconfirmed is not legacy. Without a proof this relay
+                        // cannot acquire account Apply authority.
+                    }
+                }
                 if(settledRelay){
                     const ownMain=candidates.filter(p=>p.nodeId===settledRelay.id&&p.profile==='main');
                     if(ownMain.length!==1||profileSha256(profileBytes(ownMain[0].config))!==settledRelay.appliedMain)
@@ -489,7 +542,142 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         }
                     };
                 }
-                return {coreIdentities,kcpVersions,transit,candidates:candidates.map(p=>p.profile==='main'&&mismatched.has(p.nodeId)?{...p,publishedKeyMismatch:true}:p)};
+                return {coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,candidates:candidates.map(p=>p.profile==='main'&&mismatched.has(p.nodeId)?{...p,publishedKeyMismatch:true}:p)};
+            },
+            async checkAccountPorts(plan){
+                if(settledRelay)return;
+                for(const [id,rows] of accountPorts??[]){
+                    const pending=plan?.nodeId===id?rows.filter(row=>plan.addedPorts.includes(row.port)):rows;
+                    if(pending.length)await checkAccountPorts(pending,transports.get(id));
+                }
+            },
+            async admitAccountApply({plan,links,nodes,linkVersion,preimages,candidates}){
+                if(!accountAuthority||typeof retainApply!=='function'||!State.db||State.db!==Link.db)return;
+                const {nodeId,before,after,beforeMainSha256,afterMainSha256,beforeProfileMap}=plan;
+                const transport=transports.get(nodeId), state=states.get(nodeId);
+                if(!hasDirectLifecycle(state)||state.routingMode!=='follow-relay'||state.routingVersion!==1||
+                    bindings.get(nodeId)?.listMode!==true||roles.get(nodeId)!=='relay'||
+                    typeof transport?.observeApplyAccountMap!=='function'||typeof transport?.applyAccountMap!=='function'||
+                    typeof transport?.checkAccountNetwork!=='function')return;
+                const {backupId}=state, profiles=plan.kind==='profiles';
+                const pair=candidates.filter(row=>row.nodeId===nodeId);
+                if(profiles){
+                    const side=pair.find(row=>row.profile==='bridge')?.config;
+                    if(typeof transport.applyAccountProfiles!=='function'||!side||side.inbounds.length||
+                        side.outbounds.some(o=>o.protocol==='vless'&&o.settings?.reverse?.tag)||
+                        plan.addedPorts.length+plan.removedPorts.length!==1||!singleAccountMapChange(before,after)||
+                        (plan.removedPorts.length&&!singleAccountMapChange(before,beforeProfileMap)))return;
+                }
+                // An empty, explicitly stored field is not a stock installation.
+                if(!before.length&&Object.hasOwn(state,accountMapField))return;
+                if(!links.every((row,i)=>{
+                    const applied=row.rebuildApplied;
+                    return row.active===true&&applied&&isDeepStrictEqual({...applied,listener:String(applied.listener)},
+                        {...appliedLink(row),listener:String(appliedLink(row).listener)})&&
+                        isDeepStrictEqual(storedExit(row.rebuildExit)??null,storedExit(row.rebuildAppliedExit)??null)&&
+                        (!Object.hasOwn(prepared[i], '_rebuildVless')||Object.hasOwn(row,keyEnvelopeField));
+                }))return;
+                const nodesHeld=nodes.map(nodeLockVerifier);
+                const verify=async()=>{
+                    if(!nodesHeld.every(held=>held()))throw fail('REBUILD_LOCK_LOST');
+                    await verifyApply();
+                    if(!nodesHeld.every(held=>held()))throw fail('REBUILD_LOCK_LOST');
+                };
+                const observe=input=>transport.observeApplyAccountMap(input);
+                const checkMap=async(rows,profileSha256)=>{
+                    const proof=await observe({rows,profileSha256});
+                    if(!observedAccountMap(proof,rows,profileSha256,backupId))throw fail('REBUILD_L2TP_APPLY_NETWORK_REFUSED');
+                    return proof;
+                };
+                const checkNetwork=()=>readAccountNetwork(transport);
+                const firstAccountProfile=profiles&&!before.length;
+                let stockMainSha256;
+                const checkProfiles=async(roster=preimages)=>{
+                    for(const row of roster){
+                        const {nodeId:peerId,profile,config}=row;
+                        const peer=transports.get(peerId);
+                        if(config===null||typeof peer?.readExact!=='function')throw fail('REBUILD_PREVIEW_CHANGED');
+                        if(firstAccountProfile&&roster===preimages&&peerId===nodeId&&profile==='main'){
+                            // The stock Install writer appends exactly one LF.
+                            const {observed,sha}=await peer.readStockAccountMain(config);
+                            if(!isDeepStrictEqual(observed,config)||
+                                (stockMainSha256!==undefined&&stockMainSha256!==sha))throw fail('REBUILD_PREVIEW_CHANGED');
+                            stockMainSha256=sha;
+                        }else if(!isDeepStrictEqual(await peer.readExact(profile,profileSha256(profileBytes(config))),config)){
+                            throw fail('REBUILD_PREVIEW_CHANGED');
+                        }
+                    }
+                };
+                const snapshot=async()=>{
+                    await verify();
+                    const all=await observedLinks();
+                    const anchor=all.find(row=>String(row._id)===req.linkId&&row.active===true);
+                    if(!anchor||!isDeepStrictEqual(componentFor(all,[anchor.portalNode,anchor.bridgeNode]),nodes)||
+                        fingerprintLinks(all.filter(row=>(row.active===true||row.rebuildDelete===true)&&
+                            [row.portalNode,row.bridgeNode].every(id=>nodes.includes(String(id)))))!==linkVersion)throw fail('REBUILD_LINK_CHANGED');
+                    const fresh=await installedStates(nodes,{});
+                    if(!isDeepStrictEqual(fresh,states)||!isDeepStrictEqual(
+                        await readRelayAccountExits(L2tpUser,{states:fresh,bindings,verifyLock}),accountExits))
+                        throw fail('REBUILD_L2TP_STATE_TRANSITION');
+                    await verify();
+                };
+                let proof;
+                const networkProof=accountNetworkProofs.get(nodeId);
+                if(!networkProof)return;
+                try{
+                    await snapshot();
+                    await checkProfiles();
+                    if(await checkNetwork()!==networkProof)return;
+                    // No map observer on stock. Its exact network, MAIN and
+                    // original listener owner are requalified by publication.
+                    if(before.length){
+                        proof=await checkMap(before,beforeMainSha256);
+                        if(await checkNetwork()!==networkProof)return;
+                    }
+                    await verify();
+                }catch(error){if(error?.code===ACCOUNT_EXIT_LAYOUT_LEGACY)throw error;return;}
+                let used=false;
+                const authority=nodes.map(id=>{
+                    const bound=bindings.get(id);
+                    return [id,states.get(id)??null,bound?.binding??null,bound?.generation??null,accountExits.get(id)??null];
+                });
+                return {generation:[backupId,networkProof,stockMainSha256??null,proof?.generation??null,authority],async activate(){
+                    if(used)throw fail('REBUILD_L2TP_APPLY_NETWORK_REFUSED');
+                    used=true;
+                    await snapshot();
+                    const publish=await prepareAccountMapSettlement(State,state,after);
+                    const boundary={retain:retainApply,verify,
+                        settle:apply=>publish(snapshot,async()=>{
+                            await checkProfiles();
+                            if(proof&&(await checkMap(before,beforeMainSha256)).generation!==proof.generation)
+                                throw fail('REBUILD_PREVIEW_CHANGED');
+                            if(await checkNetwork()!==networkProof)throw fail('REBUILD_PREVIEW_CHANGED');
+                            if(profiles&&plan.addedPorts.length)await checkAccountPorts(after.filter(row=>plan.addedPorts.includes(row.port)),transport);
+                            await apply();
+                            await checkProfiles(profiles?candidates:preimages);
+                        }),
+                        // Disposal is inside the retained effect region;
+                        // a failure cannot unwind the unresolved owner lock.
+                        dispose:()=>closeTransports(transports),
+                    };
+                    if(!profiles)return applyAccountMapOnce({...boundary,plan,proof,backupId,
+                        mutate:input=>transport.applyAccountMap(input),observe});
+                    await applyAccountOnce({...boundary,async dispatch(assertActive){
+                        let preparedProof=networkProof;
+                        if(plan.removedPorts.length){
+                            await publishAccountMap({before,after:beforeProfileMap,profileSha256:beforeMainSha256,
+                                proof,backupId,mutate:input=>transport.applyAccountMap(input),observe,assertActive});
+                            await checkProfiles();
+                            preparedProof=await checkNetwork();
+                            await snapshot();
+                        }
+                        await assertActive();
+                        await transport.applyAccountProfiles(pair,{before:beforeProfileMap,after,proof:preparedProof});
+                        await assertActive();
+                        if(after.length)await checkMap(after,afterMainSha256);
+                        else await checkNetwork(); // exact stock layout after last withdrawal
+                    }});
+                }};
             },
             nodeRole:id=>roles.get(id),
             nodeName:id=>plainName(inventoryNames.get(id)),
@@ -534,7 +722,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const provider=require('./rebuildMainAuthority').createSerialMainAuthority({...stockInputs,confirmation});
                 return makeSerial(provider)(req.linkId,joined);
             },
-            async checkActivation(ids,retirement,{transitBlocked=false}={}){
+            async checkActivation(ids,retirement,{transitBlocked=false,accountExitPreviewOnly=false}={}){
                 if(retire)await checkLinks(retirement);
                 for(const id of ids)await preflight(id,()=>transports.get(id).verifyIdentity?.());
                 for(const id of ids){
@@ -546,7 +734,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     // An mKCP refusal must not follow even a runtime metadata
                     // repair. Make the existing relay preflight read-only until admission passes.
                     try{await preflight(id,()=>transports.get(id).checkActivation?.({
-                        readOnly:!!req.preview||!!kcpAdmission,reattestRuntime:!settledRelay&&!kcpAdmission&&!transitBlocked,
+                        readOnly:!!req.preview||!!kcpAdmission,reattestRuntime:!settledRelay&&!kcpAdmission&&!transitBlocked&&!accountExitPreviewOnly,
                     }));}
                     catch(error){
                         if(req.preview&&(!retire||id!==req.nodeId)&&inventoryNames.has(id)){
@@ -637,6 +825,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     const stockSerialAvailable=serialMainAuthority===undefined&&connect===createTransport;
     const makeSerial=admit=>require('./rebuildSerialApply').createSerialApply({
         Link,Node,State,env,locks:guardedLocks,gate,compose,readStates:(ids,session)=>installedStates(ids,{session}),
+        hasStoredAccountExit:(states,verify)=>hasStoredAccountExit(L2tpUser,states,verify),
         syncNodeUsers:(id,options)=>sync.syncRebuildNodeUsersAfterResume(id,options),
         publishedKeyMismatch:inconsistentPublishedKey,admit,
         async invalidate(){await cache.invalidateAllSubscriptions();await require('./cascadeService')._invalidateTopologyCache();},

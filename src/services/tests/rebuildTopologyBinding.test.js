@@ -2,6 +2,8 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { EventEmitter } = require('node:events');
+const { IncomingMessage, ServerResponse } = require('node:http');
+const { Socket } = require('node:net');
 const { createHash, randomUUID } = require('node:crypto');
 const ssh2 = require('ssh2');
 
@@ -35,7 +37,7 @@ const query = fn => ({ select() { return this; }, sort() { return this; }, read(
     readConcern() { return this; }, session() { return this; }, async lean() { return structuredClone(fn()); } });
 const profileRead = path => `if test -f ${path}; then cat ${path}; elif test ! -e ${path}; then printf 'C3_CLASSIC_PROFILE_ABSENT'; else exit 1; fi`;
 
-function fixture(t, { injected = false, relayCount = 2, ordinaryRelay = false, merged = false } = {}) {
+function fixture(t, { injected = false, relayCount = 2, ordinaryRelay = false, merged = false, accountPreview = false } = {}) {
     const nodes = ['bridge', 'relay', 'relay'].slice(0, 1 + relayCount).map((role, i) => ({
         _id: objectId(i + 1), ip: `node${i}.fixture.invalid`, active: true, type: 'xray', cascadeRole: role,
         sshHostKeySha256: 'f'.repeat(64), ssh: { port: 2222 + i, username: 'root', password: 'fixture-auth',
@@ -60,7 +62,7 @@ function fixture(t, { injected = false, relayCount = 2, ordinaryRelay = false, m
         C3_REBUILD_L2TP_SSH_SHA256: bindings[0]?.sshHostKeySha256 };
     const setList = rows => { env.C3_REBUILD_L2TP_RELAYS_JSON = JSON.stringify(rows); };
     setList(bindings);
-    const effects = [], sessions = [], probes = [], commands = [], poolRequests = [], overrides = {};
+    const effects = [], sessions = [], probes = [], commands = [], poolRequests = [], overrides = {}, accounts = [];
     let lock;
     const locks = makeLocks({
         async insertOne(row) { assert.equal(lock, undefined); lock = row; },
@@ -99,7 +101,8 @@ function fixture(t, { injected = false, relayCount = 2, ordinaryRelay = false, m
                 stream.stderr = new EventEmitter();
                 const dispatch = input => {
                     const finish = (status, stdout = '', stderr = '') => {
-                        stream.emit('data', Buffer.from(stdout)); stream.stderr.emit('data', Buffer.from(stderr)); stream.emit('close', status);
+                        stream.emit('data', Buffer.from(stdout)); stream.stderr.emit('data', Buffer.from(stderr));
+                        stream.stderr.emit('end'); stream.emit('close', status);
                     };
                     if (accepts) {
                         assert.ok(session.pinned);
@@ -110,6 +113,12 @@ function fixture(t, { injected = false, relayCount = 2, ordinaryRelay = false, m
                         probes.push(session); return finish(0, `${host.machine}\n`);
                     }
                     if (command === '/usr/local/bin/xray version') return finish(0, 'Xray 26.3.27\n');
+                    if (command === '/usr/bin/ss -Hltnu' && overrides.listeners) {
+                        assert.equal(input, undefined);
+                        assert.equal(session.pinned, true);
+                        assert.equal(host.id, nodes[1]._id);
+                        return finish(...overrides.listeners());
+                    }
                     if (command === READ_CHAIN || command === VERIFY_CHAIN) return finish(1);
                     for (const [path, unit] of [[MAIN, 'xray'], [BRIDGE, 'xray-bridge']]) {
                         if (command === profileRead(path)) { overrides.onRead?.(host.id,path); return finish(0, JSON.stringify(host.files[path])); }
@@ -166,6 +175,39 @@ function fixture(t, { injected = false, relayCount = 2, ordinaryRelay = false, m
         } };
     } } : undefined;
     const service = createRebuildService({ env, locks, grantDb, ...transportOverrides, assertNoRelayAccountIntent: async () => inLock(),
+        ...(accountPreview && { connectBoundRelay(...args) {
+            const relay = require('../rebuildTransport').createBoundRelayTransport(...args);
+            relay.checkActivation = async opts => {
+                inLock();
+                assert.equal(opts.readOnly, true);
+                if (accounts.some(row => row.rebuildExit)) assert.equal(opts.reattestRuntime, false);
+            };
+            if (overrides.accountNetwork) relay.checkAccountNetwork = async () => {
+                inLock();
+                return overrides.accountNetwork();
+            };
+            return relay;
+        } }),
+        L2tpUser: { collection: { name: 'l2tpusers' }, db: { collection(name) {
+            if (name === 'c3_rebuild_relay_accounts') return { async findOne(filter, options) {
+                inLock();
+                assert.deepEqual(filter, { _id: 'directory' });
+                assert.equal(options.readConcern.level, 'majority');
+                return null;
+            } };
+            assert.equal(name,'l2tpusers');
+            return { async findOne(filter,options) {
+                inLock();
+                assert.deepEqual(filter.$expr,{$not:[{$in:[{$type:'$rebuildExit'},['missing','null']]}]});
+                assert.deepEqual(options.projection,{_id:1});
+                return accounts.find(row => row.rebuildExit != null) ?? null;
+            }, find(filter, options) {
+                inLock();
+                assert.deepEqual(filter.relayNode.$in.map(String), [nodes[1]._id, nodes[1]._id]);
+                assert.equal(options.readConcern.level, 'majority');
+                return { async toArray() { return structuredClone(accounts); } };
+            } };
+        } } },
         Node: { find: ({ _id }) => query(() => nodes.filter(n => _id.$in.includes(n._id))),
             findOne: ({ _id }) => query(() => nodes.find(n => n._id === _id)) },
         State: { find: ({ node }) => query(() => states.filter(s => node.$in.includes(s.node))),
@@ -183,10 +225,198 @@ function fixture(t, { injected = false, relayCount = 2, ordinaryRelay = false, m
             { nodeId, profile: 'bridge', config: blank() },
         ]),
     });
-    return { service, request, nodes, states, hosts, bindings, grants, env, setList, effects, sessions, probes, commands, poolRequests, overrides, links };
+    return { service, request, nodes, states, hosts, bindings, grants, env, setList, effects, sessions, probes, commands, poolRequests, overrides, links, accounts };
 }
 
 const assertNoWrites = f => assert.deepEqual(f.effects.filter(([type]) => type !== 'injected-stock'), []);
+
+function accountFixture(t, chained = false) {
+    const f = fixture(t, { relayCount: chained ? 2 : 1, ordinaryRelay: chained, merged: true, accountPreview: true });
+    const [bridge, relay] = f.nodes;
+    if (chained) {
+        f.links[0].bridgeNode = f.nodes[2]._id;
+        f.links[1].bridgeNode = bridge._id;
+        f.states.pop();
+        f.grants.pop();
+        f.hosts[2].files[MAIN].inbounds = [];
+    }
+    for (const n of f.nodes) Object.assign(n, { port: 23456, xray: { security: 'none', transport: 'tcp' } });
+    for (const [i, link] of f.links.entries()) Object.assign(link, {
+        tunnelUuid: `00000000-0000-4000-8000-00000000000${i + 1}`, tunnelEncryption: 'none',
+    });
+    Object.assign(f.states[0], { routingVersion: 1, rebuildMachineId: f.hosts[1].machine,
+        rebuildInstallToken: randomUUID(), installedAt: new Date(0), secretRevision: 1,
+        backupId: 'b'.repeat(32), clientCidr: '10.91.0.0/24', localAddress: '10.91.0.1',
+        poolStart: '10.91.0.2', poolEnd: '10.91.0.50', fwmark: 77, routeTable: 101 });
+    for (const [i, login] of ['relay-bootstrap', 'fixture-private-login'].entries()) f.accounts.push({
+        _id: objectId(20 + i), relayNode: relay._id, login, ip: `10.91.0.${2 + i}`,
+        enabled: true, syncStatus: 'synced', desiredRevision: 1, appliedRevision: 1,
+        ...(i && { rebuildExit: { nodeId: bridge._id, relayGeo: false } }),
+    });
+    // Independent exact allocation witness: no other planned port is in this range.
+    const offset = createHash('sha256').update(`rebuild-account-tproxy-v1:${relay._id}:${bridge._id}`).digest().readUInt32BE() % 768;
+    return { ...f, port: 32000 + offset };
+}
+
+// Real Express parsing, route and CSRF; feed HTTP frames without opening a socket.
+function previewRequest(f, lang = 'ru', path = '/rebuild/preview', data = f.request) {
+    const express = require('express');
+    const { routerForRebuild } = require('../../routes/cascadeRebuild');
+    const { issuePanelCsrfToken } = require('../../routes/panel/csrf');
+    const session = { authenticated: true };
+    const app = express();
+    app.use(express.json(), (req, res, next) => { req.session = session; next(); });
+    app.use(require('../../middleware/auth'), routerForRebuild({ service: f.service, Link: {}, Node: {} }));
+    return new Promise(resolve => {
+        const bytes = JSON.stringify(data);
+        const req = new IncomingMessage(new Socket());
+        Object.assign(req, { url: path, method: 'POST', complete: true, headers: {
+            host: 'panel.fixture.invalid', origin: 'http://panel.fixture.invalid', 'accept-language': lang,
+            'content-type': 'application/json', 'content-length': String(Buffer.byteLength(bytes)),
+            'x-csrf-token': issuePanelCsrfToken({ session }),
+        } });
+        req.push(bytes);
+        req.push(null);
+        const res = new ServerResponse(req);
+        res.end = body => resolve({ status: res.statusCode, body: JSON.parse(body) });
+        app(req, res);
+    });
+}
+
+const observed = f => f.commands.filter(row => row.command === '/usr/bin/ss -Hltnu');
+
+test('B: ordinary HTTP Preview blocks a stored chained Geo selector with fixed RU/EN/ZH copy', async t => {
+    const f = accountFixture(t, true);
+    f.accounts[1].rebuildExit.relayGeo = true;
+    const before = structuredClone(f.accounts);
+    for (const [lang, message] of [
+        ['ru', 'Geo-разделение для выхода за другим релеем пока не поддерживается — выберите выход без Geo или прямой выход релея'],
+        ['en', 'Geo splitting for an exit behind another relay is not supported yet — choose an exit without Geo or a direct exit from this relay'],
+        ['zh-CN', '暂不支持经过另一中继的出口进行 Geo 分流 — 请选择不带 Geo 的出口或当前中继的直连出口'],
+    ]) {
+        f.env.C3_REBUILD_CHAIN_APPLY = lang === 'en' ? '1' : '0';
+        assert.deepEqual(await previewRequest(f, lang), { status: 409, body: { error: {
+            code: 'REBUILD_ACCOUNT_EXIT_GEO_CHAIN_UNSUPPORTED', message,
+        } } });
+    }
+    f.accounts[1].rebuildExit.relayGeo = false;
+    f.env.C3_REBUILD_CHAIN_APPLY = '1';
+    assert.deepEqual(await previewRequest(f, 'en'), { status: 409, body: { error: {
+        code: 'REBUILD_ACCOUNT_EXIT_PLAIN_CHAIN_UNVERIFIED',
+        message: 'An exit without Geo behind another relay has not been verified — choose a direct exit from this relay or inherit its route',
+    } } });
+    f.accounts[1].rebuildExit.relayGeo = true;
+    assert.deepEqual(f.accounts, before);
+    assert.equal(observed(f).length, 0);
+    assertNoWrites(f);
+});
+const inventory = (protocol, port, addr = '*') => `${protocol} ${protocol === 'tcp' ? 'LISTEN' : 'UNCONN'} 0 0 ${addr}:${port} *:*\n`;
+
+test('account network: confirmed Requires refuses Preview and Apply; drift and unknown are not legacy', async t => {
+    const f = accountFixture(t);
+    const legacy = 'REBUILD_ACCOUNT_EXIT_LAYOUT_LEGACY';
+    const normal = 'a'.repeat(64);
+    let result = normal, reads = 0;
+    f.overrides.accountNetwork = () => {
+        reads++;
+        if (result === normal) return result;
+        throw Object.assign(new Error('private observation details'), { code: result });
+    };
+    f.overrides.listeners = () => [0, ''];
+    const before = structuredClone([f.links, f.states, f.accounts, f.hosts.map(h => h.files)]);
+    const current = await previewRequest(f, 'ru');
+    assert.equal(current.status, 200);
+    assert.equal(reads, 1);
+    const observedPorts = observed(f).length;
+    result = legacy;
+    for (const [lang, message] of [
+        ['ru', 'Сначала выполните обычное применение релея'],
+        ['en', 'Run a regular relay Apply first'],
+        ['zh-CN', '请先执行常规的中继应用'],
+    ]) {
+        const refusal = { status: 409, body: { error: { code: legacy, retryAllowed: false, message } } };
+        assert.deepEqual(await previewRequest(f, lang), refusal);
+        assert.deepEqual(await previewRequest(f, lang, '/topology/deploy', { ...f.request,
+            expectedPreview: current.body.previewId }), refusal);
+    }
+    assert.equal(reads, 7);
+    assert.equal(observed(f).length, observedPorts, 'layout refusal precedes listener census');
+    for (const code of ['REBUILD_L2TP_APPLY_NETWORK_REFUSED', 'REBUILD_L2TP_APPLY_NETWORK_OUTCOME_UNKNOWN']) {
+        result = code;
+        const confirm = await previewRequest(f, 'en', '/topology/deploy', { ...f.request, expectedPreview: current.body.previewId });
+        assert.equal(confirm.status, 409);
+        assert.equal(confirm.body.error.code, 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY');
+    }
+    assert.deepEqual([f.links, f.states, f.accounts, f.hosts.map(h => h.files)], before);
+    assertNoWrites(f);
+    assert.ok(f.sessions.filter(session => session.id === f.nodes[1]._id).every(session => session.pinned && session.closed));
+});
+
+for (const [protocol, lang, addr] of [['tcp', 'ru', '0.0.0.0'], ['udp', 'zh-CN', '[::1]']]) {
+    test(`account-port D: ordinary HTTP Preview refuses exact ${protocol} allocation`, async t => {
+        const f = accountFixture(t);
+        // Even an exact-looking configured account inlet is not listener ownership.
+        f.hosts[1].files[MAIN].inbounds.push({ tag: `relay-l2tp-x-${f.nodes[0]._id}`,
+            port: f.port, listen: '0.0.0.0', protocol: 'dokodemo-door', settings: { network: 'tcp,udp', followRedirect: true },
+            streamSettings: { sockopt: { tproxy: 'tproxy' } } });
+        f.overrides.listeners = () => [0, inventory(protocol, f.port, addr)];
+        const { status, body } = await previewRequest(f, lang);
+        assert.equal(status, 409, JSON.stringify(body));
+        const copy = require(`../../locales/${lang}.json`).network.rebuildPreview.accountExitPortCollision;
+        assert.equal(typeof copy, 'string');
+        assert.deepEqual(body, { error: { code: 'REBUILD_L2TP_ACCOUNT_PORT_COLLISION', protocol, port: f.port,
+            message: copy.replace('{protocol}', protocol.toUpperCase()).replace('{port}', f.port) } });
+        assert.deepEqual(observed(f).map(({ session }) => [session.id, session.pinned, session.closed]), [[f.nodes[1]._id, true, true]]);
+        assertNoWrites(f);
+    });
+}
+
+test('account-port D: noncollision preserves exact plan and cannot be confirmed; no override does not observe', async t => {
+    const f = accountFixture(t);
+    f.overrides.listeners = () => [0, inventory('tcp', f.port + 1) + inventory('udp', 31111)];
+    const first = await previewRequest(f, 'en');
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.body.allowed, false);
+    assert.equal(first.body.accountExitPreviewOnly, true);
+    assert.equal(first.body.nodes.find(node => node.nodeId === f.nodes[1]._id).accountExitChange, 'xray-restart');
+    f.overrides.listeners = () => [0, ''];
+    assert.deepEqual(await previewRequest(f, 'en'), first, 'unrelated sockets must not change the exact plan');
+    f.accounts[1].ip = '10.91.0.4';
+    const mapChanged = await previewRequest(f, 'en');
+    assert.equal(mapChanged.status, 200);
+    assert.notEqual(mapChanged.body.previewId, first.body.previewId, 'nft map bytes must bind the preview token');
+    assert.deepEqual(mapChanged.body.nodes, first.body.nodes, 'a map-only change keeps the Xray plan');
+    assert.ok(!JSON.stringify(first.body).includes('10.91.0.3'));
+    const confirm = await previewRequest(f, 'en', '/topology/deploy', { ...f.request, expectedPreview: first.body.previewId });
+    assert.equal(confirm.status, 409);
+    assert.equal(confirm.body.error.code, 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY');
+    assert.equal(confirm.body.preview?.allowed, false);
+    assert.equal(observed(f).length, 3);
+    delete f.accounts[1].rebuildExit;
+    const legacy = await previewRequest(f, 'en');
+    assert.equal(legacy.status, 200, JSON.stringify(legacy.body));
+    assert.equal(legacy.body.allowed, true);
+    assert.equal(observed(f).length, 3);
+    assertNoWrites(f);
+});
+
+for (const [name, reply] of [
+    ['ambiguous inventory', port => [0, inventory('tcp', port + 1) + 'private-observer-diagnostic\n']],
+    ['stderr', port => [0, inventory('tcp', port + 1), 'private-observer-diagnostic']],
+    ['missing exit status', () => [null, '']],
+    ['nonzero exit status', () => [1, '']],
+    ['excess output', () => [0, 'x'.repeat(1024 * 1024 + 1)]],
+    ['machine changed during read', (port, f) => { f.hosts[1].machine = machine(9); return [0, '']; }],
+]) test(`account-port D: ${name} fails closed and keeps raw evidence private`, async t => {
+    const f = accountFixture(t);
+    f.overrides.listeners = () => reply(f.port, f);
+    const copy = require('../../locales/en.json').network.rebuildPreview.accountExitPortsUnconfirmed;
+    assert.deepEqual(await previewRequest(f, 'en'), { status: 409, body: { error: {
+        code: 'REBUILD_L2TP_ACCOUNT_PORTS_UNCONFIRMED', message: copy,
+    } } });
+    assert.equal(observed(f).length, 1);
+    assertNoWrites(f);
+});
 
 test('ordinary non-L2TP Apply does not read the grant database', async t => {
     const f = fixture(t, { relayCount: 0, merged: true });

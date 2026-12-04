@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { appliedLink } = require('../rebuildAppliedLink');
 const { Types, mongo } = require('mongoose');
@@ -24,6 +25,16 @@ const projectedCopy = (value, promoteValues = true) => mongo.BSON.deserialize(mo
 const sameBson = (a, b) => mongo.BSON.serialize(a).equals(mongo.BSON.serialize(b));
 const matches = (row, where) => Object.entries(where).every(([key, value]) => {
     if (key === '$expr') {
+        if (Object.hasOwn(value, '$ne')) {
+            assert.deepEqual(value, { $ne: ['$rebuildAppliedAccountMap', []] });
+            return !equal(row.rebuildAppliedAccountMap, []);
+        }
+        if (Object.hasOwn(value, '$not')) {
+            // Exact raw inventory probe. Unlike $ne:null, BSON $type treats
+            // an array containing null as an array, not as an inherited exit.
+            assert.deepEqual(value, { $not: [{ $in: [{ $type: '$rebuildExit' }, ['missing', 'null']] }] });
+            return Object.hasOwn(row, 'rebuildExit') && row.rebuildExit !== null;
+        }
         const [image, expected] = value.$eq;
         if (image !== '$$ROOT') {
             assert.deepEqual(image, { $arrayToObject: { $filter: { input: { $objectToArray: '$$ROOT' }, as: 'field',
@@ -74,18 +85,32 @@ function bind(t, model, data, traces, progress) {
                 rows.push(copy(update.$setOnInsert));
                 return { acknowledged: true, upsertedCount: 1, matchedCount: 0 };
             }
+            const before = index === -1 ? null : mongo.BSON.serialize(rows[index]);
             if (index !== -1 && Array.isArray(update)) {
                 rows[index] = update[0].$replaceWith.$literal;
             } else if (index !== -1) {
                 Object.assign(rows[index], copy(update.$set ?? {}));
                 for (const key of Object.keys(update.$unset ?? {})) delete rows[index][key];
             }
-            return { acknowledged: true, matchedCount: Number(index !== -1), upsertedCount: 0 };
+            const modifiedCount = Number(before !== null && !before.equals(mongo.BSON.serialize(rows[index])));
+            return { acknowledged: true, matchedCount: Number(index !== -1), modifiedCount, upsertedCount: 0 };
         };
         return handlers[kind] ? handlers[kind]({ update, apply }) : apply();
     };
-    t.mock.method(model.collection, 'findOne', async (where, { projection, session } = {}) => project(
-        selectRows(session).find(row => matches(row, where)), projection));
+    t.mock.method(model.collection, 'findOne', async (where, options = {}) => {
+        const { projection, session, raw } = options;
+        const row = selectRows(session).find(value => matches(value, where));
+        if (raw === true) {
+            assert.equal(model, State);
+            assert.deepEqual(Object.keys(where), ['_id']);
+            assert.ok(where._id instanceof Types.ObjectId);
+            assert.deepEqual(options, { raw: true, timeoutMS: 5000, ...(session ? { session } : {
+                readPreference: 'primary', readConcern: { level: 'majority' },
+            }) });
+            return row ? mongo.BSON.serialize(row) : null;
+        }
+        return project(row, projection);
+    });
     t.mock.method(model.collection, 'find', (where, { projection, limit, session, sort, promoteValues } = {}) => ({
         toArray: async () => {
             const rows = selectRows(session).filter(row => matches(row, where));
@@ -797,7 +822,7 @@ test('Install passes the pinned source and persisted projection to real DIRECT, 
         async exec(command, { stdin }) {
             assert.ok(f.lockHeld);
             assert.equal(sent, undefined);
-            sent = JSON.parse(stdin);
+            sent = JSON.parse(unframeDirectStdin(command, stdin));
             return { code: 70, stderr: 'DIRECT_CHAP_REFUSED\n', stdout: '' };
         }
     }
@@ -1088,7 +1113,10 @@ function accountIntentFixture(t, f) {
     return { writes, get pending() { return pending; } };
 }
 
-joined({ fixture, sessionFixture, accountIntentFixture, id, oid, machineId, decrypt });
+const fixtureApi = { fixture, sessionFixture, accountIntentFixture, id, oid, machineId, decrypt };
+if (process.env.C3_JOINED_ACCOUNT_LIFECYCLE === '1') {
+    require('./helpers/rebuildJoinedAccountLifecycle.cjs')(fixtureApi);
+} else joined(fixtureApi);
 
 // Reuse the joined wire, Python host and Debian model. This adapter seeds
 // the companion Xray/manager state and disposable host-side test inputs.
@@ -1193,7 +1221,8 @@ function emptyIndexHost(t, f, scenario) {
     const sharedArchives = () => tree('/var/cache/apt/archives');
     const indexes = () => fs.readdirSync(path('/var/lib/apt/lists')).filter(name => !['lock', 'partial', 'auxfiles'].includes(name)).sort();
     return { id, relay, key, pin: sha256(key), machineId, applyHandlers: new Map(), read, packages, aptConfig, indexes, capture, sharedArchives,
-        exists: name => fs.existsSync(path(name)), execute: (command, stdin) => python('rebuildRelayInstallHost.py', `${JSON.stringify(command)}\n${stdin}`) };
+        exists: name => fs.existsSync(path(name)), execute: (command, stdin, raw = stdin) =>
+            python('rebuildRelayInstallHost.py', Buffer.concat([Buffer.from(`${JSON.stringify(command)}\n`), Buffer.from(raw)])) };
 }
 
 for (const outcome of ['ok', 'foreign-source', 'bad-keyring', 'untrusted', 'acquisition', 'incomplete', 'tampered', 'plan']) {
@@ -1216,13 +1245,13 @@ for (const outcome of ['ok', 'foreign-source', 'bad-keyring', 'untrusted', 'acqu
             assert.ok(host.exists('/var/cache/apt/archives/fixture-cached.deb'));
             assert.ok(host.exists('/var/cache/apt/archives/partial/fixture-partial.deb'));
         }
-        host.execute = (command, stdin) => {
+        host.execute = (command, stdin, raw) => {
             assert.ok(f.lockHeld);
             const request = JSON.parse(stdin);
             if (request.action === 'prove-applied-main') {
                 assert.deepEqual(request, { action: 'prove-applied-main', machineId, appliedMain });
                 assert.deepEqual([events, f.states, f.users], [[], [], []]);
-                const result = execute(command, stdin);
+                const result = execute(command, stdin, raw);
                 assert.equal(result.status, 0);
                 assert.deepEqual(JSON.parse(result.stdout), { applied: true });
                 mainProofs.push(replies.length);
@@ -1244,7 +1273,7 @@ for (const outcome of ['ok', 'foreign-source', 'bad-keyring', 'untrusted', 'acqu
                     packagePreparation: proof, appliedMain, progress: true });
                 assert.deepEqual(host.indexes(), []);
             }
-            const result = execute(command, stdin);
+            const result = execute(command, stdin, raw);
             const model = host.read('manager.json');
             assert.deepEqual(model.faults ?? [], [], 'closed DIRECT command model');
             assert.deepEqual(host.aptConfig(), config, 'APT source/config generations must not change');
@@ -1449,7 +1478,7 @@ function admissionEffects(t, { twoRelays = false, useGrantDb = false } = {}) {
         stream.end = done => {
             done();
             queueMicrotask(() => {
-                const input = JSON.parse(Buffer.concat(chunks));
+                const input = JSON.parse(unframeDirectStdin(command, Buffer.concat(chunks)));
                 const { action, backupId, machineId: expected, currentUsers, desiredUsers } = input;
                 if (action === 'prove-applied-main') proofFrames.push([host.binding.nodeId, f.states.length, input.appliedMain]);
                 else frames.push([host.binding.nodeId, action]);

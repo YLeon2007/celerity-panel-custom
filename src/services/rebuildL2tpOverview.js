@@ -6,7 +6,8 @@ const { Types: { ObjectId } } = require('mongoose');
 const { resolveRelayBinding: defaultResolveBinding, normalizeRelayBinding, parseRelayBindingList, sameRelayBinding,
     relayInstallEnabled, relayBindingFields, relayListKey: relayList } = require('./rebuildRelayAuthorization');
 const { createRelayGrantStore } = require('./rebuildRelayGrantStore');
-const { assertNoPendingRelayAccounts } = require('./rebuildRelayAccountsStore');
+const { assertNoPendingRelayAccounts, readAccountExitGraph } = require('./rebuildRelayAccountsStore');
+const { accountExitChoices } = require('../modules/relay-l2tp/domain/rebuildAccountExit');
 const { readDirectory, sameAccounts, collectionName: accountsCollection } = require('./rebuildRelayDirectory');
 const { inspectAccountSources, isDormantClassicState, readClassicOperations, accountExit } = require('./rebuildRelayAccountInventory');
 const { FOLLOW_RELAY_MODE, FOLLOW_RELAY_VERSION } = require('../modules/relay-l2tp/domain/l2tpRoutingSelection');
@@ -160,7 +161,7 @@ function replicasAgree(rows, cohort, listMode, ciphertext = false) {
     });
 }
 
-function createRebuildL2tpOverview({ Node = require('../models/hyNodeModel'),
+function createRebuildL2tpOverview({ Node = require('../models/hyNodeModel'), Link = require('../models/cascadeLinkModel'),
     State = require('../modules/relay-l2tp/models/relayL2tpStateModel'),
     L2tpUser = require('../modules/relay-l2tp/models/l2tpUserModel'), env = process.env,
     resolveRelayBinding = defaultResolveBinding, relayGrantStore = createRelayGrantStore({ db: Node.db, env }) } = {}) {
@@ -306,7 +307,7 @@ function createRebuildL2tpOverview({ Node = require('../models/hyNodeModel'),
         return { endpoints, claimed, busy, pristine: new Set(pristine.map(row => String(row._id))) };
     }
 
-    async function overview() {
+    async function overview({ includeAccountExitChoices = false } = {}) {
         let grantProblem = null;
         const cards = Promise.resolve(findNodes());
         const [nodes, states, rows, authority] = await Promise.all([
@@ -457,8 +458,23 @@ function createRebuildL2tpOverview({ Node = require('../models/hyNodeModel'),
                 grantProblem = error.code === identityChanged ? identityChanged : grantUnavailable;
                 return false;
             });
-        return { relays, accounts, accountsPending, grantProblem, canReconcileAccounts,
-            canManageAccounts: list && hasKey() && inventoryOk && accounts.every(row => row.consistent) };
+        const canManageAccounts = list && hasKey() && inventoryOk && accounts.every(row => row.consistent);
+        if (canManageAccounts && includeAccountExitChoices && !grantProblem) {
+            const choicesByRelay = new Map();
+            for (const address of accounts.flatMap(row => row.addresses)) {
+                if (!owned.has(address.id)) continue;
+                if (!choicesByRelay.has(address.id)) {
+                    let choices = [];
+                    try {
+                        const graph = await readAccountExitGraph({ Link, Node }, address.id);
+                        choices = accountExitChoices(graph, address.id, { chainApply: env.C3_REBUILD_CHAIN_APPLY === '1' });
+                    } catch { /* Cannot offer explicit choices; clearing a saved override is still safe. */ }
+                    choicesByRelay.set(address.id, choices);
+                }
+                address.exitChoices = choicesByRelay.get(address.id);
+            }
+        }
+        return { relays, accounts, accountsPending, grantProblem, canReconcileAccounts, canManageAccounts };
     }
 
     function passwordCohort(states, nodes, authority, list) {

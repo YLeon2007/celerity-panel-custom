@@ -6,8 +6,9 @@ const { ROUTE_GROUP_MODE, FOLLOW_RELAY_MODE, FOLLOW_RELAY_VERSION } = require('.
 const { decrypt } = require('../modules/relay-l2tp/services/secretBoxService');
 const { ipv4, occupiedRange, validLogin } = require('./rebuildRelayBackendDesired');
 const { captureRelayEffect, identityChanged, isIdentityChanged } = require('./rebuildRelayEffectAuthority');
-const { logicalAccount, sameAccounts } = require('./rebuildRelayDirectory');
+const { logicalAccount, readDirectory, sameAccounts } = require('./rebuildRelayDirectory');
 const { normalizeAccountExit } = require('../modules/relay-l2tp/domain/rebuildAccountExit');
+const { collectAppliedAccountIps } = require('./rebuildAccountExitGuard');
 
 const fail = code => Object.assign(new Error(`REBUILD_L2TP_${code}`), { code: `REBUILD_L2TP_${code}` });
 const inventoryInvalid = () => fail('ACCOUNT_INVENTORY_INVALID');
@@ -85,6 +86,7 @@ function validateClassicOperations({ nodes, pointers }, rows) {
 // Native read: Mongoose would cast string query operands to ObjectId. Query
 // both spellings to detect a persisted type mismatch, never to authorize one.
 const typedRefs = ids => [...ids].flatMap(hex => [new ObjectId(hex), hex]);
+const sameAccountRelay = (left, right) => !!hexId(right) && hexId(left) === hexId(right) && typeof left === typeof right;
 
 // Pass the same states to this reader and inspectAccountSources, with the
 // returned array as rows.classicOperations. [] is a completed observation
@@ -193,6 +195,31 @@ const RELAY_ACCOUNT_EXIT_STATE_FIELDS = '_id node status desiredState routingMod
     + ' appliedTopologyRevision pppDriftQueueFence replacementFence clientCidr localAddress poolStart poolEnd'
     + ' backupId secretRevision installedAt rebuildMachineId rebuildInstallToken';
 const accountsPerRelay = 2048;
+const majority = { collation: { locale: 'simple' }, readPreference: 'primary',
+    readConcern: { level: 'majority' }, maxTimeMS: 5000, timeoutMS: 5000 };
+
+async function probeAccountExit(L2tpUser, scope, verify) {
+    if (!scope.length) return null;
+    let db, coll, active;
+    try {
+        db = L2tpUser.db;
+        coll = db.collection(L2tpUser.collection.name);
+        // Query $ne:null has array-element matching semantics. Only actual
+        // BSON null and a missing field qualify for the legacy fast path.
+        active = await coll.findOne({ relayNode: { $in: typedRefs(scope) },
+            $expr: { $not: [{ $in: [{ $type: '$rebuildExit' }, ['missing', 'null']] }] } },
+            { ...majority, projection: { _id: 1 } });
+    } catch { throw fail('ACCOUNT_INVENTORY_UNAVAILABLE'); }
+    await verify();
+    if (active === null) return null;
+    if (!hexId(active?._id)) throw inventoryInvalid();
+    return { db, coll, active };
+}
+
+async function hasStoredAccountExit(L2tpUser, states, verify) {
+    await verify();
+    return !!await probeAccountExit(L2tpUser, [...states.keys()].sort(), verify);
+}
 
 // Preview only. Pass the component's original majority-read installedStates
 // Map (not the synthesized follow-relay composer rows), openTransports' captured
@@ -206,6 +233,14 @@ async function readRelayAccountExits(L2tpUser, { states, bindings, verifyLock })
     };
     await verify();
     if (!(states instanceof Map) || !(bindings instanceof Map)) throw inventoryInvalid();
+    // Zero overrides are a legacy path, including old DIRECT states that
+    // never had per-account pool/revision metadata. Do not validate a source
+    // as a modern account writer until the raw inventory shows a selector.
+    const scope = [...states.keys()].filter(id => states.get(id).routingMode !== ROUTE_GROUP_MODE
+        && bindings.get(id)?.listMode !== false).sort();
+    const probe = await probeAccountExit(L2tpUser, scope, verify);
+    if (!probe) return new Map();
+    const { db, coll, active } = probe;
     const sources = new Map(), machineIds = new Set();
     for (const id of [...states.keys()].sort()) {
         const state = states.get(id);
@@ -220,25 +255,28 @@ async function readRelayAccountExits(L2tpUser, { states, bindings, verifyLock })
         if (machineIds.has(state.rebuildMachineId) || [...sources.values()].some(source =>
             pool.first <= source.pool.last && pool.last >= source.pool.first)) throw inventoryInvalid();
         machineIds.add(state.rebuildMachineId);
-        sources.set(id, { state, pool, logins: new Set(), addresses: new Set(), rows: [] });
+        sources.set(id, { state, pool, logins: new Set(), addresses: new Set(), rows: [], directoryRows: [] });
     }
-    if (sources.size === 0) return new Map();
+    if (sources.size === 0) throw inventoryInvalid();
 
     // Read plain BSON objects with an inclusion allowlist, no Mongoose
     // hydration/defaults or query casting. Detect malformed stored refs.
     const limit = sources.size * accountsPerRelay + 1;
-    let replicas;
+    let replicas, directory;
     try {
-        replicas = await L2tpUser.db.collection(L2tpUser.collection.name).find({ relayNode: { $in: typedRefs(sources.keys()) } }, {
-            projection: previewAccountFields, collation: { locale: 'simple' }, limit,
-            readPreference: 'primary', readConcern: { level: 'majority' }, maxTimeMS: 5000, timeoutMS: 5000,
+        replicas = await coll.find({ relayNode: { $in: typedRefs(sources.keys()) } }, {
+            ...majority, projection: previewAccountFields, limit,
         }).toArray();
-    } catch { throw fail('ACCOUNT_INVENTORY_UNAVAILABLE'); }
+        directory = await readDirectory(db, undefined, true);
+    } catch (error) {
+        if (error?.code === 'REBUILD_L2TP_ACCOUNT_SOURCE_CONFLICT') throw error;
+        throw fail('ACCOUNT_INVENTORY_UNAVAILABLE');
+    }
     await verify();
     if (!Array.isArray(replicas) || replicas.length >= limit) throw inventoryInvalid();
     for (const row of replicas) {
         const source = sources.get(hexId(row?.relayNode));
-        if (!source || typeof row.relayNode !== typeof source.state.node || source.rows.length >= accountsPerRelay) {
+        if (!source || !sameAccountRelay(row.relayNode, source.state.node) || source.rows.length >= accountsPerRelay) {
             throw inventoryInvalid();
         }
         const { pool, logins, addresses } = source;
@@ -250,9 +288,14 @@ async function readRelayAccountExits(L2tpUser, { states, bindings, verifyLock })
         const exit = accountExit(row);
         // Disabled accounts still own their IP; their saved pin does not bind a listener.
         source.rows.push({ ipAddress: row.ip, exit: row.enabled ? exit : null });
+        source.directoryRows.push({ login: row.login, enabled: row.enabled });
     }
-    return new Map([...sources].map(([id, { logins, rows }]) => {
+    if (!replicas.some(row => hexId(row._id) === hexId(active._id) && row.rebuildExit != null)) throw inventoryInvalid();
+    let expected = directory?.accounts;
+    return new Map([...sources].map(([id, { logins, rows, directoryRows }]) => {
         if (!logins.has(bootstrap)) throw inventoryInvalid();
+        if (expected && !sameAccounts(expected, directoryRows, false)) throw fail('ACCOUNT_SOURCE_CONFLICT');
+        expected ??= directoryRows;
         return [id, rows.sort((a, b) => ipv4(a.ipAddress) - ipv4(b.ipAddress))];
     }));
 }
@@ -339,6 +382,7 @@ function inspectAccountSources({ nodeId, rows, listMode }) {
 
 async function resolveAccountSources({ nodeId, rows, env, relayGrantStore, snapshot, key, readNode, listMode, machineId }) {
     const { sources, occupied, allocations, legacy, machineIds } = inspectAccountSources({ nodeId, rows, listMode });
+    const appliedAccountIps = collectAppliedAccountIps(rows.states, inventoryInvalid);
     if (machineIds.has(machineId)) throw inventoryInvalid();
     const catalog = rows.directory?.accounts;
     if (catalog && legacy && !sameAccounts(catalog, legacy)) throw fail('ACCOUNT_SOURCE_CONFLICT');
@@ -362,8 +406,8 @@ async function resolveAccountSources({ nodeId, rows, env, relayGrantStore, snaps
     const shared = catalog ?? legacy;
     const inherited = shared && [...shared].sort((a, b) => a.login === bootstrap ? -1 : b.login === bootstrap ? 1
         : (a.login > b.login) - (a.login < b.login));
-    return { occupied, allocations, inherited, prechecks };
+    return { occupied, allocations, inherited, prechecks, appliedAccountIps };
 }
 
 module.exports = { resolveAccountSources, inspectAccountSources, projectRelayChap, isDormantClassicState, readClassicOperations,
-    accountExit, readRelayAccountExits, RELAY_ACCOUNT_EXIT_STATE_FIELDS };
+    accountExit, readRelayAccountExits, hasStoredAccountExit, sameAccountRelay, RELAY_ACCOUNT_EXIT_STATE_FIELDS };

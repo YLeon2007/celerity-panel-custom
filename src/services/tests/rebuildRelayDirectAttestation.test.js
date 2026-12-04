@@ -2,6 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin, pythonDirectStdinReplay } = require('./helpers/unframeDirectStdin');
 const { spawnSync } = require('node:child_process');
 const { createRelayDirect } = require('../rebuildRelayDirect');
 const { readSessionCensus } = require('../rebuildRelayCounts');
@@ -42,7 +43,7 @@ function fixture(observations, respond) {
                 if (result instanceof Error) throw result;
                 return result;
             }
-            const payload = JSON.parse(options.stdin);
+            const payload = JSON.parse(unframeDirectStdin(command, options.stdin));
             calls.push(`open:${payload.action}`);
             await verify?.();
             calls.push(`stdin:${payload.action}`);
@@ -115,13 +116,14 @@ test('census never exposes a tainted or unproved identity refusal as a changed m
 });
 
 test('the packed host independently checks machine ID under its real flock before actions and on census readback', async () => {
-    let packed;
+    let packed, frame;
     class SSH {
         async connectDirectOnce() {
             return (command, options) => {
                 if (command === '/usr/bin/head -c 34 /etc/machine-id') return machine();
                 packed = command;
-                assert.equal(JSON.parse(options.stdin).action, 'session-count');
+                frame = options.stdin;
+                assert.equal(JSON.parse(unframeDirectStdin(command, options.stdin)).action, 'session-count');
                 return reply(counts);
             };
         }
@@ -131,11 +133,13 @@ test('the packed host independently checks machine ID under its real flock befor
     assert.deepEqual(await remote.readSessionCount({ ...binding, currentUsers: [user] }), counts);
     await remote.close();
     const harness = String.raw`
+${pythonDirectStdinReplay}
 import contextlib, fcntl, io, json, os, shlex, sys, tempfile
-command, stdin = json.load(sys.stdin)
+command, stdin, packed = json.load(sys.stdin)
 base = json.loads(stdin)
 scope = {'__name__': 'fixture'}
-exec(shlex.split(command)[-1], scope)
+with replay_direct_stdin(packed):
+    exec(shlex.split(command)[-1], scope)
 expected = base['machineId'].encode('ascii')
 changed = b'e' * 32
 
@@ -221,7 +225,8 @@ with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as root:
         invoke(action, [expected, changed], 70, '', refusal)
 `;
     const result = spawnSync('/usr/bin/python3', ['-I', '-B', '-c', harness], {
-        input: JSON.stringify([packed, JSON.stringify({ action: 'session-count', machineId, ...binding, currentUsers: [user] })]),
+        input: JSON.stringify([packed, JSON.stringify({ action: 'session-count', machineId, ...binding, currentUsers: [user] }),
+            Buffer.isBuffer(frame) ? frame.toString('base64') : null]),
         encoding: 'utf8', timeout: 5000,
     });
     assert.ifError(result.error);

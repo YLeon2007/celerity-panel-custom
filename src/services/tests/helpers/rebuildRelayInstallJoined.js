@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./unframeDirectStdin');
 const { createHash } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { Client } = require('ssh2');
@@ -65,17 +66,17 @@ function seedNativeStock(put, root, generated) {
     }
 }
 
-module.exports = ({ fixture, sessionFixture, accountIntentFixture, id, oid, machineId, decrypt, wireOnly = false }) => {
-    if (!wireOnly) test.after(() => require.cache[require.resolve('../../sshPoolService')]?.exports.closeAll());
+module.exports = ({ fixture, sessionFixture, accountIntentFixture, id, oid, machineId, decrypt, wireOnly = false, seedOnly = false }) => {
+    if (!wireOnly && !seedOnly) test.after(() => require.cache[require.resolve('../../sshPoolService')]?.exports.closeAll());
 
     function seedHost(t, f, relay, machineId, scenario, { preEnabled = false, idleIke = false, subscribers = [], lifecycle = false,
-        mainUid = 65534, cohort = false, freshDeploy = false } = {}) {
+        mainUid = 65534, cohort = false, freshDeploy = false, lifecycleStand } = {}) {
         f.removeDefaultLink();
         const id = String(relay._id);
         const number = f.nodes.indexOf(relay);
         const packageStock = scenario.startsWith('package-stock-');
         const nativeStock = scenario.startsWith('native-stock-') || packageStock;
-        const root = fs.mkdtempSync(join(nativeStock ? tmpdir() : process.cwd(), '.relay-install-join-'));
+        const root = lifecycleStand?.root ?? fs.mkdtempSync(join(nativeStock ? tmpdir() : process.cwd(), '.relay-install-join-'));
         t.after(() => fs.rmSync(root, { recursive: true, force: true }));
         const put = (file, bytes, mode = 0o600) => {
             const path = join(root, file);
@@ -114,6 +115,7 @@ module.exports = ({ fixture, sessionFixture, accountIntentFixture, id, oid, mach
                 realityDest: 'test.invalid:443', realitySni: ['test.invalid'], realityShortIds: ['0123abcd'],
                 realityPrivateKey: 'fixture-private', realityPublicKey: 'fixture-public' });
         }
+        lifecycleStand?.topology(relay, exit, f.links[0]);
         const usersByNode = { [id]: subscribers };
         const dialerVersions = new Map(f.nodes.map(node => [String(node._id), '26.3.27'])); // Matches the apply-wire fixture.
         const generated = composeRebuildProfiles({ nodes: f.nodes, links: f.links, usersByNode, dialerVersions });
@@ -318,6 +320,11 @@ module.exports = ({ fixture, sessionFixture, accountIntentFixture, id, oid, mach
             const exitMain = generated.find(row => row.nodeId === String(exit._id) && row.profile === 'main').config;
             const exitBridge = generated.find(row => row.nodeId === String(exit._id) && row.profile === 'bridge').config;
             const firstPeer = addPeer(exit, 'peer', exitMain, freshDeploy ? null : exitBridge);
+            if (lifecycleStand) {
+                const peer = f.nodes.find(node => node.ip === '127.0.0.6');
+                addPeer(peer, 'peer2', generated.find(row => row.nodeId === String(peer._id) && row.profile === 'main').config,
+                    generated.find(row => row.nodeId === String(peer._id) && row.profile === 'bridge').config);
+            }
             if (freshDeploy) {
                 f.firstExit = { peer: firstPeer, path: join(root, 'peer', bridgePath) };
                 const nextExit = { ...exit, _id: oid('f'.repeat(24)), ip: '192.0.2.100' };
@@ -327,7 +334,7 @@ module.exports = ({ fixture, sessionFixture, accountIntentFixture, id, oid, mach
                 f.links[0].status = 'pending';
             }
         }
-        const execute = (command, stdin) => {
+        const execute = (command, stdin, raw = stdin) => {
             const request = JSON.parse(stdin);
             const { action } = request;
             lastDirectAction = action;
@@ -378,7 +385,7 @@ module.exports = ({ fixture, sessionFixture, accountIntentFixture, id, oid, mach
             }
             beforeDirectAction?.(action);
             const result = spawnSync('/usr/bin/python3', ['-I', '-B', join(__dirname, 'rebuildRelayInstallHost.py'), root, scenario],
-                { input: JSON.stringify(command) + '\n' + stdin, env: {}, encoding: 'utf8', timeout: 10000, maxBuffer: 4 * 1024 * 1024 });
+                { input: Buffer.concat([Buffer.from(`${JSON.stringify(command)}\n`), Buffer.from(raw)]), env: {}, encoding: 'utf8', timeout: 10000, maxBuffer: 4 * 1024 * 1024 });
             assert.ok(!result.error && [0, 70, 75].includes(result.status), 'local DIRECT harness exit: ' + (result.error?.code ?? result.status));
             assert.deepEqual(records().faults ?? [], [], 'closed DIRECT command model');
             // Observe the decline separately from the Install-only progress
@@ -457,29 +464,30 @@ module.exports = ({ fixture, sessionFixture, accountIntentFixture, id, oid, mach
             const stream = new EventEmitter(), chunks = [];
             stream.stderr = new EventEmitter();
             stream.write = chunk => { chunks.push(Buffer.from(chunk)); return true; };
-            const execute = stdin => {
+            const execute = raw => {
                 if (!direct) {
                     const host = routes.get(peer.ip);
                     assert.equal(peer.pinned, Boolean(host));
                     if (command === '/usr/bin/head -c 34 /etc/machine-id') {
-                        assert.ok(host && stdin === undefined);
+                        assert.ok(host && raw === undefined);
                         peer.observed = true;
                         return { status: 0, stdout: `${host.machineId}\n`, stderr: '' };
                     }
                     assert.ok(applyHandlers.has(peer.ip));
                     const guarded = rebuildApplyMachineGuard(command);
                     if (guarded.accepts) assert.ok(peer.pinned && guarded.accepts(host.machineId));
-                    return applyHandlers.get(peer.ip)(guarded.command, stdin);
+                    return applyHandlers.get(peer.ip)(guarded.command, raw?.toString('utf8'));
                 }
                 const host = routes.get(peer.ip);
                 assert.ok(peer.pinned && host);
+                const stdin = String(unframeDirectStdin(command, raw));
                 const { action } = JSON.parse(stdin);
                 if (!action.endsWith('-apply-network') && !action.endsWith('-apply-profiles')) {
                     assert.equal(peer.observed, true, 'DIRECT payload requires attestation on this client');
                     peer.observed = false;
                 }
                 if (action !== 'prove-applied-main') frames.push([host.id, action]);
-                return host.execute(command, stdin);
+                return host.execute(command, stdin, raw);
             };
             let ended = false;
             const finish = stdin => {
@@ -498,7 +506,7 @@ module.exports = ({ fixture, sessionFixture, accountIntentFixture, id, oid, mach
                 if (ended) return;
                 ended = true;
                 done();
-                queueMicrotask(() => finish(Buffer.concat(chunks).toString('utf8')));
+                queueMicrotask(() => finish(Buffer.concat(chunks)));
             };
             if (direct) routes.get(peer.ip)?.beforeChannel?.(chunks);
             ready(null, stream);
@@ -517,6 +525,7 @@ module.exports = ({ fixture, sessionFixture, accountIntentFixture, id, oid, mach
         return frames;
     }
 
+    if (seedOnly) return seedHost;
     if (wireOnly) return wire;
 
     test('joined DIRECT wire waits for stdin EOF and completes only once', async t => {

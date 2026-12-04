@@ -4,6 +4,7 @@ const retireKeys = ['loading', 'onlineZero', 'onlineForce', 'offlineSince', 'off
     'neighborRefused', 'neighborUnknown', 'neighborRuntimeForeignChange', 'neighborNetworkNotReady',
     'outcomeUnconfirmed', 'newPreviewRequired', 'forceRequired', 'deleting'];
 const retireMessages = Object.fromEntries(retireKeys.map(key => [key, t(`nodes.retireRelay.${key}`)]));
+retireMessages.accountExitAssigned = t('rebuildL2tp.messages.accountExitAssigned');
 %>
 <style>
     #relay-retire-dialog { position: fixed; color: inherit; width: min(36rem, calc(100% - 2rem)); overflow: auto; }
@@ -24,4 +25,4 @@ const retireMessages = Object.fromEntries(retireKeys.map(key => [key, t(`nodes.r
         <button type="button" class="btn btn-danger" data-retire-confirm hidden disabled></button>
     </div>
 </dialog>
-<script src="/js/rebuild-relay-retire.js?v=5" defer></script>
+<script src="/js/rebuild-relay-retire.js?v=6" defer></script>

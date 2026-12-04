@@ -169,7 +169,13 @@ function buildFiles(d, profiles, backupId) {
     }).map(([name, value]) => [name, Buffer.from(value).toString('base64')]));
 }
 
-let directScript;
+let directBundle;
+const DIRECT_ARGV_MAX = 128 * 1024; // Linux single shell argument, including NUL.
+const DIRECT_MAP_INLINE_MAX = 120 * 1024;
+const DIRECT_PACKED_MAX = 512 * 1024;
+const DIRECT_SOURCE_MAX = 4 * 1024 * 1024;
+const DIRECT_REQUEST_MAX = 25 * 1024 * 1024;
+const directShellLimits = new Set(['-k 1s 22s', '-k 1s 9s', '-k 4s 220s', '-k 4s 125s']);
 // The SSH exec string (no PTY) and
 // POSIX single quotes preserve this ASCII alphabet verbatim. Exclude NUL,
 // CR/LF, EOF/DEL and both layers' quote/escape characters.
@@ -194,6 +200,7 @@ function encodeDirectBytes(bytes) {
 }
 
 function bundleDirectScript() {
+    if (directBundle) return directBundle;
     const sha = bytes => createHash('sha256').update(bytes).digest('hex');
     const names = ['../modules/relay-l2tp/node-artifacts/l2tp/ensure-xl2tpd-unit.py', 'rebuildRelayStockRuntime.py',
         'rebuildRelayPackageGuard.py', 'rebuildRelayReplacement.py', 'rebuildRelayDirectHost.py'];
@@ -201,10 +208,10 @@ function bundleDirectScript() {
     const payload = readFileSync(join(__dirname, 'rebuildRelayDirectPayload.xz'));
     // The legacy SSH exec argument keeps its exact original section. The
     // extra MAIN section is not encoded into that length-limited argument.
-    requireThat(Number.isSafeInteger(manifest.directSize) && manifest.directSize > 0 &&
+    requireThat(integer(manifest.directSize, 1, DIRECT_PACKED_MAX) &&
         manifest.directSize + manifest.main?.size === payload.length, 'DIRECT_BUNDLE_INVALID');
     const compressed = payload.subarray(0, manifest.directSize);
-    requireThat(manifest.sources.length === names.length && sha(compressed) === manifest.sha256, 'DIRECT_BUNDLE_INVALID');
+    requireThat(manifest.sources?.length === names.length && sha(compressed) === manifest.sha256, 'DIRECT_BUNDLE_INVALID');
     const dictionary = Object.entries(manifest.dictionary ?? {});
     requireThat(dictionary.length > 0 && dictionary.length <= 64 && dictionary.every(([key, value]) =>
         /^(?:16[1-9]|17[0-6]|21[1-9]|2[2-4]\d|25[0-5])$/.test(key) && typeof value === 'string' && /^[ \n!-~]{1,65}$/.test(value)),
@@ -223,23 +230,24 @@ function bundleDirectScript() {
     names.forEach((name, i) => {
         const source = readFileSync(join(__dirname, name));
         const saved = manifest.sources[i];
-        requireThat(saved.path === name && source.length === saved.size && sha(source) === saved.sha256, 'DIRECT_BUNDLE_INVALID');
+        requireThat(saved?.path === name && source.length === saved.size && sha(source) === saved.sha256, 'DIRECT_BUNDLE_INVALID');
         joined.update(source);
         offsets.push(offsets.at(-1) + source.length);
     });
+    const total = offsets.at(-1);
+    requireThat(integer(total, 1, DIRECT_SOURCE_MAX), 'DIRECT_BUNDLE_INVALID');
+    const sourceSha = joined.digest('hex');
     const load = (key, index, name, filename) =>
         `${key}=_c3_load(${index},"${name}","${filename}")`;
-    const bootstrap = [
-        'import lzma,functools,hashlib,re,sys,types',
-        `_c3_digits={chr(c):i for i,c in enumerate(c for c in range(1,128) if c not in ${JSON.stringify(directExcluded)})}`,
-        '_c3_chunk=lambda chunk:functools.reduce(lambda n,c:n*120+_c3_digits[c],chunk,0).to_bytes(120,"big")',
-        `_c3_sources=lzma.decompress(b"".join(_c3_chunk(_c3_payload[i:i+139]) for i in range(0,len(_c3_payload),139))[:${compressed.length}],memlimit=16777216)`,
+    const restore = [
         `_c3_dict={160+i:b"\\n"+b"    "*i for i in range(1,17)}`,
         `_c3_dict.update(zip([*range(211,226),*range(227,256)],map(str.encode,${JSON.stringify(words.map(([, v]) => v))})))`,
         '_c3_pattern=bytes(_c3_dict)',
         '_c3_sources=re.sub(b"["+_c3_pattern+b"]",lambda m:_c3_dict[m[0][0]],_c3_sources)',
         `_c3_offsets=${JSON.stringify(offsets)}`,
-        `hashlib.sha256(_c3_sources).hexdigest()=="${joined.digest('hex')}" or sys.exit(75)`,
+        `hashlib.sha256(_c3_sources).hexdigest()=="${sourceSha}" or sys.exit(75)`,
+    ];
+    const modules = [
         '_c3_bytes=lambda n:_c3_sources[_c3_offsets[n]:_c3_offsets[n+1]]',
         '_c3_compile=lambda n,filename:compile(_c3_bytes(n),filename,"exec")',
         'def _c3_load(n,name,path):',
@@ -250,19 +258,72 @@ function bundleDirectScript() {
         load('C3_PACKAGE_GUARD', 2, 'c3_package_guard', '/__c3_direct__/services/rebuildRelayPackageGuard.py'),
         load('C3_REPLACEMENT', 3, 'c3_foreign_replacement', '/__c3_direct__/services/rebuildRelayReplacement.py'),
         'exec(_c3_compile(4,"<DIRECT host>"))',
-    ].join('\n');
-    // Keep the static loader inside the same Linux shell argv budget as the payload.
-    const loader = deflateSync(bootstrap, { level: 9 }).toString('base64');
-    return `_c3_payload="${encodeDirectBytes(compressed)}"\nexec(__import__("zlib").decompress(__import__("base64").b64decode("${loader}")))`;
+    ];
+    const loader = lines => {
+        const script = deflateSync(lines.join('\n'), { level: 9 }).toString('base64');
+        return `exec(__import__("zlib").decompress(__import__("base64").b64decode("${script}")))`;
+    };
+    const legacyLoader = loader([
+        'import lzma,functools,hashlib,re,sys,types',
+        `_c3_digits={chr(c):i for i,c in enumerate(c for c in range(1,128) if c not in ${JSON.stringify(directExcluded)})}`,
+        '_c3_chunk=lambda chunk:functools.reduce(lambda n,c:n*120+_c3_digits[c],chunk,0).to_bytes(120,"big")',
+        `_c3_sources=lzma.decompress(b"".join(_c3_chunk(_c3_payload[i:i+139]) for i in range(0,len(_c3_payload),139))[:${compressed.length}],memlimit=16777216)`,
+        ...restore, ...modules,
+    ]);
+    // As with MAIN, consume only the known binary prefix from fd 0, without
+    // buffered readahead into the unchanged JSON/EOF that the host reads next.
+    // Authenticate compressed bytes before decompressing or running any module.
+    const stdinLoader = loader([
+        'import hashlib,lzma,os,re,select,sys,time,types',
+        'def _c3_take(n,h):',
+        ' b=bytearray();end=time.monotonic()+45',
+        ' while len(b)<n:',
+        '  left=end-time.monotonic()',
+        '  if left<=0 or not select.select([0],[],[],left)[0]: sys.exit(75)',
+        '  chunk=os.read(0,min(65536,n-len(b)))',
+        '  if not chunk: sys.exit(75)',
+        '  b.extend(chunk)',
+        ' if time.monotonic()>=end or hashlib.sha256(b).hexdigest()!=h: sys.exit(75)',
+        ' return b',
+        'try:',
+        ` _c3_packed=_c3_take(${compressed.length},"${manifest.sha256}")`,
+        ' _c3_xz=lzma.LZMADecompressor(format=lzma.FORMAT_XZ,memlimit=16777216)',
+        ` _c3_sources=_c3_xz.decompress(_c3_packed,max_length=${total + 1})`,
+        ` if not _c3_xz.eof or _c3_xz.unused_data or len(_c3_sources)>${total}: sys.exit(75)`,
+        ...restore.map(line => ` ${line}`),
+        ` if len(_c3_sources)!=${total}: sys.exit(75)`,
+        'except Exception:',
+        ' sys.exit(75)',
+        ...modules,
+    ]);
+    return directBundle = { legacyLoader, stdinLoader, compressed };
 }
 
-function directCommand(limits) {
-    // Only static local source enters shell argv; all request data uses stdin.
-    directScript ??= bundleDirectScript();
-    const command = `/usr/bin/timeout ${limits} /usr/bin/python3 -I -B -c '${directScript}'`;
-    // The whole command is also an argument to the remote shell. Count its NUL.
-    requireThat(Buffer.byteLength(command) + 1 <= 128 * 1024, 'DIRECT_COMMAND_TOO_LARGE');
-    return command;
+const receiverCommand = (limits, script) => `/usr/bin/timeout ${limits} /usr/bin/python3 -I -B -c '${script}'`;
+const legacyDirectScript = (data, loader) => `_c3_payload="${data}"\n${loader}`;
+const argvBytes = command => Buffer.byteLength(command) + 1;
+function directBundleSizes(limits) {
+    requireThat(directShellLimits.has(limits), 'DIRECT_COMMAND_INVALID');
+    const { legacyLoader, stdinLoader, compressed } = bundleDirectScript();
+    const encodedBytes = Math.ceil(compressed.length / 120) * 139;
+    return { packedBytes: compressed.length, encodedBytes,
+        legacyArgvBytes: argvBytes(receiverCommand(limits, legacyDirectScript('', legacyLoader))) + encodedBytes,
+        stdinArgvBytes: argvBytes(receiverCommand(limits, stdinLoader)) };
+}
+
+// Call with the existing pinned, guarded executor. Never retry on the other
+// framing after dispatch: refusal/loss has the caller's unchanged disposition.
+function directRequest(limits, request, { mapApply = false } = {}) {
+    const size = typeof request === 'string' ? Buffer.byteLength(request) : 0;
+    requireThat(integer(size, 1, DIRECT_REQUEST_MAX), 'INSTALL_INPUT_INVALID');
+    const sizes = directBundleSizes(limits);
+    const bundle = bundleDirectScript();
+    const framed = sizes.legacyArgvBytes > DIRECT_ARGV_MAX || (mapApply && sizes.encodedBytes > DIRECT_MAP_INLINE_MAX);
+    if (!framed) bundle.encoded ??= encodeDirectBytes(bundle.compressed);
+    const command = receiverCommand(limits, framed ? bundle.stdinLoader : legacyDirectScript(bundle.encoded, bundle.legacyLoader));
+    requireThat(argvBytes(command) <= DIRECT_ARGV_MAX, 'DIRECT_COMMAND_TOO_LARGE');
+    const stdin = framed ? Buffer.concat([bundle.compressed, Buffer.from(request)]) : request;
+    return { command, stdin };
 }
 
 let mainFingerprintCommand;
@@ -468,8 +529,8 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
         await attestMachine(count ? 5000 : CONNECT_TIMEOUT_MS);
         await checkBinding();
         requireThat(!closed && !poisoned, 'DIRECT_CLOSED');
-        const stdin = JSON.stringify({ action, machineId, ...params, ...(telemetry && { progress: true }) });
-        requireThat(Buffer.byteLength(stdin) <= 25 * 1024 * 1024, 'INSTALL_INPUT_INVALID');
+        const request = JSON.stringify({ action, machineId, ...params, ...(telemetry && { progress: true }) });
+        requireThat(Buffer.byteLength(request) <= DIRECT_REQUEST_MAX, 'INSTALL_INPUT_INVALID');
         let identityRefusal, localReadVeto;
         const verifyBeforeStdin = async () => {
             try {
@@ -495,7 +556,7 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
             : packageWrite ? PACKAGE_PREPARE_TIMEOUT : TIMEOUT;
         let result;
         try {
-            const command = directCommand(shellLimits);
+            const { command, stdin } = directRequest(shellLimits, request);
             if (dispatch) dispatch.possible = true;
             result = await execPinned(command, {
                 stdin, timeout,
@@ -728,8 +789,8 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
             await connect(CONNECT_TIMEOUT_MS);
             requireThat(typeof execPinned.dispose === 'function', 'DIRECT_UNAVAILABLE');
             await attestMachine(CONNECT_TIMEOUT_MS);
-            const command = directCommand('-k 4s 125s');
-            const stdin = JSON.stringify({ action: 'reattest-main', machineId, backupId, nodeId, network, appliedMain });
+            const { command, stdin } = directRequest('-k 4s 125s', JSON.stringify({ action: 'reattest-main', machineId,
+                backupId, nodeId, network, appliedMain }));
             let result, veto;
             try {
                 possible = true;
@@ -957,7 +1018,9 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
     });
 }
 
-async function applyRelayNetwork(run, machineId, state, action, proof, merged = false, runtime, publication) {
+const ACCOUNT_EXIT_LAYOUT_LEGACY = 'REBUILD_ACCOUNT_EXIT_LAYOUT_LEGACY';
+
+async function applyRelayNetwork(run, machineId, state, action, proof, merged = false, runtime, publication, account = false) {
     const invalid = 'APPLY_NETWORK_NOT_OWNED';
     const { backupId, rebuildMachineId, clientCidr, tproxyPort, fwmark, routeTable } = state;
     requireThat(rebuildMachineId === machineId && backupId?.length === 32 && tokenMatches(TOKEN, backupId)
@@ -966,17 +1029,29 @@ async function applyRelayNetwork(run, machineId, state, action, proof, merged = 
     const network = removeNetwork({ clientCidr, tproxyPort, fwmark, routeTable }, invalid);
     const publishing = action === 'publish-apply-profiles';
     const finalizing = action === 'finalize-apply-profiles';
+    const accountLayout = account && ['check-apply-network', 'prepare-apply-network'].includes(action);
     if (publishing) requireThat(publication && publication.nodeId === String(state.node ?? '')
         && tokenMatches(/^[a-f0-9]{24}$/, publication.nodeId), invalid);
+    let accountMap;
+    if (publishing && Object.hasOwn(publication, 'accountMap')) {
+        const frame = publication.accountMap;
+        const { validatedAccountMap } = require('./rebuildAccountApply');
+        requireThat(frame && Object.getPrototypeOf(frame) === Object.prototype && Reflect.ownKeys(frame).length === 2
+            && Object.hasOwn(frame, 'before') && Object.hasOwn(frame, 'after') && publication.bridgeActive === false, invalid);
+        const before = validatedAccountMap(frame.before), after = validatedAccountMap(frame.after);
+        requireThat(before && after, invalid);
+        accountMap = { before, after };
+    }
     const unknown = () => fail('APPLY_NETWORK_OUTCOME_UNKNOWN', publishing || finalizing
         || ['prepare-apply-network', 'restart-apply-network'].includes(action));
     const read = async () => {
         let result;
         try {
-            result = await run(directCommand('-k 4s 125s'), { timeout: TIMEOUT,
-                stdin: JSON.stringify({ action, machineId, backupId, network, ...(proof !== undefined && { proof }),
-                    ...(publishing && { nodeId: publication.nodeId, stageId: publication.stageId,
-                        profiles: publication.profiles, bridgeUnit: publication.bridgeUnit }) }) });
+            const { command, stdin } = directRequest('-k 4s 125s', JSON.stringify({ action, machineId, backupId, network,
+                ...(accountLayout && { account: true }), ...(proof !== undefined && { proof }), ...(publishing && { nodeId: publication.nodeId,
+                    stageId: publication.stageId, profiles: publication.profiles, bridgeUnit: publication.bridgeUnit,
+                    ...(accountMap && { accountMap }) }) }), { mapApply: !!accountMap });
+            result = await run(command, { timeout: TIMEOUT, stdin });
         } catch (error) { if (isIdentityChanged(error)) throw error; throw unknown(); }
         // Pipeline Verify is bound to a previous proof and can follow live
         // writes. Do not change its epoch or replay any part of activation.
@@ -991,18 +1066,22 @@ async function applyRelayNetwork(run, machineId, state, action, proof, merged = 
             : networkObservationFrame(result) ? networkObservationRequired : undefined;
         if (reason) throw Object.assign(fail('APPLY_NETWORK_REFUSED'), { reason });
     };
-    const reattest = action === 'check-apply-network' && typeof runtime?.run === 'function' ? async () => {
+    const reattest = !accountLayout && action === 'check-apply-network' && typeof runtime?.run === 'function' ? async () => {
         const { nodeId } = runtime;
         requireThat(nodeId?.length === 24 && tokenMatches(/^[a-f0-9]{24}$/, nodeId)
             && String(state.node ?? '') === nodeId, 'APPLY_NETWORK_NOT_OWNED');
         const uncertain = () => fail('APPLY_NETWORK_OUTCOME_UNKNOWN', true);
-        const response = await runtime.run(directCommand('-k 4s 125s'), { timeout: TIMEOUT, maxOutputBytes: 256,
-            stdin: JSON.stringify({ action: 'reattest-runtime', machineId, nodeId, backupId, network }) });
+        const { command, stdin } = directRequest('-k 4s 125s', JSON.stringify({ action: 'reattest-runtime', machineId,
+            nodeId, backupId, network }));
+        const response = await runtime.run(command, { timeout: TIMEOUT, maxOutputBytes: 256, stdin });
         if (runtimeIdentityFrame(response)) throw identityChanged();
         checkObservationRefusal(response);
         if (!runtimeAck(response, backupId)) throw uncertain();
     } : undefined;
     const result = await readWithRuntimeReattestation(read, reattest);
+    if (accountLayout && result?.code === 70 && result.stdout === '' && result.stderr === 'DIRECT_ACCOUNT_EXIT_LAYOUT_LEGACY\n') {
+        throw Object.assign(new Error(ACCOUNT_EXIT_LAYOUT_LEGACY), { code: ACCOUNT_EXIT_LAYOUT_LEGACY });
+    }
     if (merged && result?.code === 70 && result.stdout === '' && result.stderr === 'DIRECT_IDENTITY\n') throw identityChanged();
     if (publishing && result?.code === 70 && result.stdout === '' && result.stderr === 'DIRECT_BRIDGE_PLACEHOLDER_UNPROVED\n') {
         throw fail('APPLY_BRIDGE_PLACEHOLDER_UNPROVED');
@@ -1021,4 +1100,67 @@ async function applyRelayNetwork(run, machineId, state, action, proof, merged = 
     return publishing ? reply : reply.proof;
 }
 
-module.exports = { createRelayDirect, applyRelayNetwork, installRecoveryWasNotSent, bundledMainFingerprintCommand, bundledMainReceiverCommand };
+async function accountMapRequest(run, machineId, state, input, write) {
+    const invalid = 'APPLY_NETWORK_REFUSED';
+    const { validatedAccountMap, singleAccountMapChange } = require('./rebuildAccountApply');
+    const { backupId, rebuildMachineId, rebuildInstallToken, clientCidr, tproxyPort, fwmark, routeTable } = state ?? {};
+    requireThat(tokenMatches(TOKEN, machineId) && machineId.length === 32 && rebuildMachineId === machineId
+        && tokenMatches(TOKEN, backupId) && backupId.length === 32
+        && tokenMatches(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/, rebuildInstallToken), invalid);
+    const network = removeNetwork({ clientCidr, tproxyPort, fwmark, routeTable }, invalid);
+    const keys = write ? ['profileSha256', 'before', 'after', 'generation'] : ['profileSha256', 'rows'];
+    requireThat(input && Object.getPrototypeOf(input) === Object.prototype && Reflect.ownKeys(input).length === keys.length
+        && keys.every(key => Object.hasOwn(input, key)), invalid);
+    const { profileSha256, generation } = input;
+    const validPin = pin => tokenMatches(PIN, pin) && pin.length === 64;
+    requireThat(validPin(profileSha256) && (!write || validPin(generation)), invalid);
+    const [base, bits] = network.clientCidr.split('/');
+    const first = ipv4(base), last = first + 2 ** (32 - Number(bits)) - 1;
+    const rows = value => {
+        const ordered = validatedAccountMap(value);
+        requireThat(ordered && ordered.every(row => {
+            const ip = ipv4(row.ipAddress);
+            return ip > first && ip < last && row.port !== tproxyPort;
+        }), invalid);
+        // Membership in the fixed listener roster is proved by the host, not by the rows.
+        return ordered;
+    };
+    const before = write ? rows(input.before) : undefined;
+    const expected = rows(write ? input.after : input.rows);
+    if (write) requireThat(singleAccountMapChange(before, expected), invalid);
+    const action = write ? 'apply-account-map' : 'observe-apply-account-map';
+    const request = JSON.stringify({ action, machineId, backupId, network, profileSha256,
+        ...(write && { before, after: expected, generation }) });
+    requireThat(Buffer.byteLength(request) <= 256 * 1024, invalid);
+    const { command, stdin } = directRequest('-k 4s 125s', request, { mapApply: true });
+    const ack = next => ({ ok: true, backupId, profileSha256, rows: expected, generation: next });
+    const unconfirmed = () => write ? Object.assign(fail('APPLY_NETWORK_OUTCOME_UNKNOWN', true), { retryAllowed: false }) : fail(invalid);
+    try {
+        const maxOutputBytes = Buffer.byteLength(installReplyFrame(ack('0'.repeat(64))));
+        const result = await run(command, { stdin, timeout: TIMEOUT, maxOutputBytes });
+        if (result?.code !== 0 || result.stderr !== '' || typeof result.stdout !== 'string' ||
+            Buffer.byteLength(result.stdout) !== maxOutputBytes) throw unconfirmed();
+        const next = JSON.parse(result.stdout)?.generation;
+        // Rebuild the sole accepted wire image from independent pins and the
+        // validated generation. Byte equality rejects duplicate/extra fields.
+        if (!validPin(next) || (write && next === generation) || result.stdout !== installReplyFrame(ack(next))) throw unconfirmed();
+        return ack(next);
+    } catch { throw unconfirmed(); }
+}
+
+// Qualify the shipped receiver, not just the presence of these JS codecs.
+// An older or not-yet-repacked host must keep ordinary Apply preview-only.
+function supportsAccountProfileApply() {
+    try {
+        const host = require('./rebuildRelayDirectPayload.json').sources?.at(-1);
+        if (host?.sha256 !== 'd0aedc7b052ce4aced4aa701e79e771caeba92fc1d4cee0011eefe031edd5a70') return false;
+        bundleDirectScript();
+        return true;
+    } catch { return false; }
+}
+const observeApplyAccountMap = (run, machineId, state, input) => accountMapRequest(run, machineId, state, input, false);
+const applyAccountMap = (run, machineId, state, input) => accountMapRequest(run, machineId, state, input, true);
+
+module.exports = { createRelayDirect, applyRelayNetwork, installRecoveryWasNotSent, bundledMainFingerprintCommand,
+    observeApplyAccountMap, applyAccountMap, supportsAccountProfileApply,
+    bundledMainReceiverCommand, directRequest, directBundleSizes, ACCOUNT_EXIT_LAYOUT_LEGACY };

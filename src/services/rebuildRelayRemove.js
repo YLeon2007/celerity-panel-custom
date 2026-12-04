@@ -7,6 +7,8 @@ const { readRelayAuthority, captureRelayEffect, isIdentityChanged, identityChang
 const { sameRelayBinding } = require('./rebuildRelayAuthorization');
 const { read, createStore } = require('./rebuildRelayBackendStore');
 const { projectRelayChap, inspectAccountSources } = require('./rebuildRelayAccountInventory');
+const { assertRelayAccountExitsClear, ACCOUNT_EXIT_ASSIGNED, APPLIED_ACCOUNT_MAP } = require('./rebuildAccountExitGuard');
+const { assertRelayDeleteExitsClear } = require('./rebuildNodeDeleteGuard');
 const { readDirectory, writeDirectory, checkDirectory, logicalAccount, sameAccounts } = require('./rebuildRelayDirectory');
 const { transactOnce, AcknowledgedCommitCleanupError } = require('./rebuildRelayInstallTransaction');
 const { readAccountCount, readSessionCensus } = require('./rebuildRelayCounts');
@@ -47,16 +49,16 @@ const safe = (error, fallback = 'REBUILD_L2TP_REMOVE_FAILED') => Object.assign(f
 const write = { writeConcern: { w: 'majority' }, timestamps: false };
 const defaultDriver = options => require('./rebuildRelayDirect').createRelayDirect(options);
 const nodeFields = 'ip domain active type cascadeRole useCustomConfig ssh';
-const stateFields = '+pskEncrypted +rebuildInstallToken +rebuildMachineId';
+const stateFields = `+pskEncrypted +rebuildInstallToken +rebuildMachineId +${APPLIED_ACCOUNT_MAP}`;
 const networkKeys = ['clientCidr', 'tproxyPort', 'fwmark', 'routeTable'];
 const installedFields = [...networkKeys, 'pskEncrypted', 'pskHint', 'secretRevision', 'localAddress', 'poolStart', 'poolEnd',
     'dnsServers', 'mtu', 'mru', 'backupId', 'routingMode', 'routingVersion', 'rebuildInstallToken', 'rebuildMachineId',
     'installedAt', 'lastVerifiedAt', 'lastSyncAt'];
 const stateKeys = [...installedFields, '_id', 'node', 'status', 'desiredState', 'updatedAt', 'routeGroup', 'activePathKey',
-    'operationId', 'appliedTopologyRevision', 'pppDriftQueueFence', 'replacementFence', 'lastErrorCode', 'lastError'];
+    'operationId', 'appliedTopologyRevision', 'pppDriftQueueFence', 'replacementFence', 'lastErrorCode', 'lastError', APPLIED_ACCOUNT_MAP];
 const accountKeys = ['_id', 'relayNode', 'login', 'ip', 'enabled', 'passwordEncrypted', 'desiredRevision', 'appliedRevision',
     'syncStatus', 'syncOperationId', 'createdAt', 'updatedAt', 'lastSyncedAt', 'createdBy', 'updatedBy', 'comment',
-    'lastErrorCode', 'lastError', '__v'];
+    'lastErrorCode', 'lastError', '__v', 'rebuildExit'];
 const unsetInstalled = Object.fromEntries(installedFields.map(key => [key, '']));
 const exact = (row, keys) => Object.fromEntries(keys.map(key => [key, Object.hasOwn(row, key)
     ? { $eq: row[key], ...(row[key] === null && { $exists: true }) } : { $exists: false }]));
@@ -163,13 +165,18 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
                         }
                         await authority();
                     };
+                    // The ownership/CHAP path below stays typed. Check raw
+                    // references separately to fence historical string rows.
+                    const checkExits = session => assertRelayDeleteExitsClear(State, User, id, session, () => fail(NOT_OWNED));
+                    const User = L2tpUser ?? require('../modules/relay-l2tp/models/l2tpUserModel');
+                    await checkExits();
                     const state = await read(State.findOne({ node: id }).select(stateFields));
+                    assertRelayAccountExitsClear([state], []);
                     if (relayGrantStore && state?.rebuildMachineId != null && state.rebuildMachineId !== machineId) throw identityChanged();
                     const network = installedNetwork(state, id, machineId);
-                    const User = L2tpUser ?? require('../modules/relay-l2tp/models/l2tpUserModel');
                     // One overflow row is enough to refuse an inventory too
                     // large for DIRECT. Never dispatch a partial projection.
-                    const users = session => read(User.find({ relayNode: id }).select('+passwordEncrypted')
+                    const users = session => read(User.find({ relayNode: id }).select('+passwordEncrypted +rebuildExit')
                         .limit(2049).maxTimeMS(5000), session);
                     const getState = session => read(State.findOne({ _id: state._id, node: id }).select(stateFields), session);
                     const stateFence = exact(state, stateKeys);
@@ -177,6 +184,7 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
                     try { rows = await users(); }
                     catch (error) { if (phase !== 'preview') throw error; }
                     const accounts = rows && orderedAccounts(rows);
+                    assertRelayAccountExitsClear([], accounts ?? []);
                     if (proof && (!equal(proof.node, node) || !equal(proof.stateFence, stateFence)
                         || (heldLock && !equal(proof.state, state))
                         || !equal(proof.accounts, accounts))) throw fail(PREVIEW_CHANGED);
@@ -187,11 +195,13 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
                     } catch { if (phase !== 'preview') throw fail(NOT_OWNED); }
 
                     const checkInventory = async (expected, accounts, session) => {
+                        await checkExits(session);
                         // Mongo transactions cannot issue concurrent operations on one session.
                         const [currentNode, currentState, currentRows] = session
                             ? [await getNode(session), await getState(session), accounts && await users(session)]
                             : await Promise.all([getNode(), getState(), accounts && users()]);
                         if (bound) await bound.check(currentNode ?? null);
+                        assertRelayAccountExitsClear([currentState], currentRows ?? []);
                         if (!equal(currentNode, node) || !currentState || !equal(exact(currentState, stateKeys), exact(expected, stateKeys))
                             || (heldLock && !equal(currentState, expected))
                             || (accounts && !equal(orderedAccounts(currentRows), accounts))) throw fail(CHANGED);
@@ -219,6 +229,7 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
                             }
                         } catch (error) {
                             if (isIdentityChanged(error) || error?.remoteOutcomeUncertain === true
+                                || error?.code === ACCOUNT_EXIT_ASSIGNED
                                 || (!heldLock && (isRuntimeForeignChange(error) || isNetworkObservationRequired(error)))) throw error;
                             // Unavailable, not zero.
                         }
@@ -423,7 +434,8 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
                             }
                             const current = await checkInventory(reservation, [], session);
                             const finished = await State.updateMany(heldLock ? exactDocument(current, 'node') : exact(reservation, stateKeys), {
-                                $set: { status: 'not_installed', updatedAt: new Date() }, $unset: unsetInstalled,
+                                $set: { status: 'not_installed', updatedAt: new Date() }, $unset: Object.hasOwn(current, APPLIED_ACCOUNT_MAP)
+                                    ? { ...unsetInstalled, [APPLIED_ACCOUNT_MAP]: '' } : unsetInstalled,
                             }, options);
                             if (finished?.acknowledged !== true || finished.matchedCount !== 1) throw fail(CHANGED);
                             if (session) await authority();

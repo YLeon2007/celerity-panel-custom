@@ -13,6 +13,9 @@ const {saveRebuildDraft}=require('../services/rebuildDraftLink');
 const {exitRefusalForError,PORTAL_EXIT_INVALID}=require('../services/rebuildExit');
 const {authorityReason,projectManagerChecks}=require('../services/rebuildMainManagerChecks');
 const {reconcileReason,projectReconcileCheck}=require('../services/rebuildMainReconcileChecks');
+const {portRefusalForError}=require('../services/rebuildAccountPortPreview');
+const {ACCOUNT_EXIT_LAYOUT_LEGACY}=require('../services/rebuildRelayDirect');
+const {GEO_CHAIN_UNSUPPORTED,PLAIN_CHAIN_UNVERIFIED,accountExitReason}=require('../modules/relay-l2tp/domain/rebuildAccountExit');
 const fail=code=>Object.assign(new Error(code),{code});
 const errorField=(error,key)=>{try{return error?.[key];}catch{return undefined;}};
 const ownValue=(obj,key)=>Object.getOwnPropertyDescriptor(obj,key)?.value;
@@ -33,6 +36,17 @@ const mainCutoverReasons=new Set([
     'REBUILD_DIRECT_RECEIPT_WRITER_EXCLUSION_UNPROVED','REBUILD_DIRECT_RECEIPT_FINAL_UNPROVED',
     'REBUILD_DIRECT_RECEIPT_WRITE_UNCONFIRMED',
 ]);
+function formatAccountPortRefusal(req,res,error){
+    const ports=portRefusalForError(error);
+    if(ports){
+        const lang=res.locals.lang||detectLanguage(req);
+        const message=ports.code==='REBUILD_L2TP_ACCOUNT_PORT_COLLISION'
+            ?t('network.rebuildPreview.accountExitPortCollision',lang)
+                .replace('{protocol}',ports.protocol.toUpperCase()).replace('{port}',ports.port)
+            :t('network.rebuildPreview.accountExitPortsUnconfirmed',lang);
+        return {...ports,message};
+    }
+}
 function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
     if(code==='REBUILD_MAIN_ROUTING_SERVICE_REQUIRED')return {code,outcome:'not-dispatched',retryAllowed:false,
         message:t('network.rebuildPreview.routingServiceRequired',res.locals.lang||detectLanguage(req))};
@@ -132,7 +146,12 @@ function routerForRebuild({service=createRebuildService(),Link=require('../model
     try{res.json(await fn(req,outcome));}catch(e){
         const rawCode=errorField(e,'code');
         const code=rawCode===INVALID_KCP_LINK_SETTINGS?rawCode:typeof rawCode==='string'&&rawCode!=='REBUILD_RETIRE_NEIGHBOR_REFUSED'&&/^(?:REBUILD_|L2TP_FOLLOW_RELAY_)[A-Z0-9_]+(?![\s\S])/.test(rawCode)?rawCode:'REBUILD_FAILED';
-        const refusal=formatTransitRefusal(req,res,e,code,outcome)??exitRefusalForError(e)??formatOperationRefusal(req,res,e)??neighborRefusalForError(e);
+        const accountKey=[GEO_CHAIN_UNSUPPORTED,PLAIN_CHAIN_UNVERIFIED].includes(code)?accountExitReason(code):null;
+        const refusal=(code===ACCOUNT_EXIT_LAYOUT_LEGACY?{code,retryAllowed:false,
+            message:t('network.rebuildPreview.accountExitLayoutLegacy',res.locals.lang||detectLanguage(req))}:undefined)
+            ??(accountKey?{code,message:t(`network.rebuildPreview.${accountKey}`,res.locals.lang||detectLanguage(req))}:undefined)
+            ??formatAccountPortRefusal(req,res,e)??formatTransitRefusal(req,res,e,code,outcome)
+            ??exitRefusalForError(e)??formatOperationRefusal(req,res,e)??neighborRefusalForError(e);
         const preview=previewForError(e);
         const fingerprintIssue=fingerprintIssueForError(e,code);
         res.status(code==='REBUILD_PREVIEW_REQUIRED'?428:code==='REBUILD_LINK_NOT_FOUND'?404:(['REBUILD_INVALID_REQUEST',PORTAL_EXIT_INVALID,INVALID_KCP_LINK_SETTINGS].includes(code))?400:409)

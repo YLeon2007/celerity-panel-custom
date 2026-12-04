@@ -1,0 +1,24 @@
+# DIRECT account Apply: panel/receiver contract (proposed v1)
+
+This is not a rollout recipe. The panel classifier distinguishes two cases, but the stock receiver in the baseline does not implement these RPCs. A missing receiver, schema, or proof keeps the account transition preview-only.
+
+## Map-only
+
+One installed, enrolled follow-relay v1 source, already applied direct-exit topology, no added or deleted links or protected changes. Every observed MAIN and BRIDGE must match the newly composed image byte for byte, not merely on parsed JSON. Every applied and desired row is an ordered `{ipAddress,port}` and all referenced ports must belong to account inbounds in exactly that MAIN. Exact file bytes still do not prove the original Xray invocation owns the listeners. Do not dispatch without a bound host observation of those listeners.
+
+The sibling-owned DIRECT decoder may export `accountMapProtocol === 1`, `observeApplyAccountMap(run, machineId, state, input)` and `applyAccountMap(run, machineId, state, input)` only once both actions are actually supported by the shipped, source-attested receiver. Use the existing DIRECT machine/installation/network identity envelope and writer exclusion. Each RPC is one pinned, fenced, bounded stdin request. No fallback or auto-reattest write.
+
+| Action | Panel input (in addition to installation binding) | Validated reply projection |
+| --- | --- | --- |
+| `observe-apply-account-map` | `{mainSha256}` | `{generation,mainSha256,rows}` after exact durable and live map agreement and exact active MAIN/listener proof |
+| `apply-account-map` | `{before,after,mainSha256,generation}` | `{generation,mainSha256,rows}` with a new generation, exact desired rows and the same MAIN digest |
+
+Digests and generations are lowercase 64-hex strings. `mainSha256` hashes the exact installed MAIN bytes, written by the panel as compact JSON, with no extra newline. `rows` are unique by IPv4, numerically ordered, and bounded. The observation generation must be stable for one exact settled state, installation and Xray invocation, and must change on publication (including an ABA back to earlier rows). Compare the exact generation, ordered before rows and MAIN digest again under the original host lock before effects. Prove the original active MAIN invocation and its exact TCP and UDP listener ownership before adding any element. Proof of port occupancy, a config-file read alone, or an unknown/resampled writer outcome is not sufficient. Publish and settle through the existing DIRECT Apply boundary; a map-only write must not stage profiles or reload/restart Xray. Reject unrecognized fields, partial frames, unexpected stderr, uncertain exit, or missing/incomplete receiver proof. The panel consumes the decoded reply, not raw host output.
+
+After an ACK, independently observe the same after-image and generation. Under the protected Apply lock, update only optional `L2tpState.rebuildAppliedAccountMap` with the original state image CAS in the existing one-shot majority transaction boundary; verify in-session and independently after commit. The field is absent on the stock path and after a fully withdrawn map. Missing or uncertain ACK allows only read-only observation. Even an exact after-image does not authorize replay, settlement from a lost ACK, or release of the retained lock. The schema and destructive/account-IP reuse guards belong to the sibling change; they are integration prerequisites.
+
+## Ordinary Apply boundary (classified, not enabled here)
+
+For a new entrance, first qualify the preimage, publish/restart only the owning MAIN through ordinary DIRECT Apply, and prove the exact new active TCP+UDP listener before adding a map element. For an entrance losing its last reference, remove and read back the withdrawing element(s) before any listener removal. Only the additional transparent inlet and its ingress-scoped rules may differ; subtracting them must recover identical compact legacy profile bytes. Other MAINs and all BRIDGEs must remain byte-identical. A profile transition still needs the account-aware DIRECT publication/restart journal and runtime receipt; the stock writer does not prove that ordering and must not be used as a fallback.
+
+A valid preparation plan, once the ordinary path is implemented, uses distinct directly reachable exits A and B and three enabled accounts. Assign anchor accounts to A and B one at a time, applying each addition. With both anchors still present, moving the third account A → B → inherited has identical MAIN/BRIDGE bytes and only changes the map. Clearing B's anchor then A's anchor exercises last-reference withdrawals and restores the stock output. Removing an anchor while another reference remains is not a last-reference transition. Concurrent add/remove, orphan listeners, unverified chain/scoped activation, and topology/profile drift are not admitted.

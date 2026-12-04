@@ -7,6 +7,7 @@ const { resolve } = require('node:path');
 const { renderFile } = require('ejs');
 const { Types } = require('mongoose');
 const Node = require('../../models/hyNodeModel');
+const Link = require('../../models/cascadeLinkModel');
 const State = require('../../modules/relay-l2tp/models/relayL2tpStateModel');
 const User = require('../../modules/relay-l2tp/models/l2tpUserModel');
 const { FOLLOW_RELAY_MODE, FOLLOW_RELAY_VERSION } = require('../../modules/relay-l2tp/domain/l2tpRoutingSelection');
@@ -79,9 +80,9 @@ function fixture(t, { legacy = false } = {}) {
         enabled: true, ip: states[i].poolStart, syncStatus: 'synced', desiredRevision: 1, appliedRevision: 1,
         passwordEncrypted, updatedAt: stamp, createdAt: stamp, lastSyncedAt: stamp, comment: 'fixture-private-comment' }));
     const queries = [];
-    const f = { cards, bindings, states, users, env, queries, grants: [], audit: [], pending: false, fenceReads: 0, retiredReads: [],
+    const f = { cards, bindings, states, users, links: [], env, queries, grants: [], audit: [], pending: false, fenceReads: 0, retiredReads: [],
         busy: { l2tpoperations: [], remoteadmissions: [], nodeoperationlocks: [], c3_rebuild_locks: [] } };
-    for (const [model, rows] of [[Node, cards], [State, states], [User, users]]) {
+    for (const [model, rows] of [[Node, cards], [State, states], [User, users], [Link, f.links]]) {
         const get = (filter, options) => {
             if (!options.session?.inTransaction()) {
                 assert.equal(options.readPreference.mode ?? options.readPreference, 'primary');
@@ -225,6 +226,7 @@ function fixture(t, { legacy = false } = {}) {
     const resolver = require('../rebuildRelayAuthorization').resolveRelayBinding;
     const onFixtureDb = Model => ({ db, schema: Model.schema, find: Model.find.bind(Model), findOne: Model.findOne.bind(Model) });
     f.makeOverview = options => createRebuildL2tpOverview({ Node: onFixtureDb(Node), State: onFixtureDb(State), L2tpUser: onFixtureDb(User),
+        Link: onFixtureDb(Link),
         ...options, env, resolveRelayBinding(currentEnv, id, node) {
         assert.deepEqual(Object.keys(node).sort(), ['_id', 'cascadeRole', 'ip', 'name', 'ssh']);
         assert.deepEqual(Object.keys(node.ssh).sort(), ['port', 'username']);
@@ -266,6 +268,28 @@ test('overview uses real model projections, showing only safe relay and per-rela
             assert.equal(Object.hasOwn(fields, field), false, `ordinary read selected ${field}`);
         }
     }
+});
+
+test('L2TP selector reads directed exit eligibility from the actual model projections', async t => {
+    const f = fixture(t);
+    f.env.C3_REBUILD_CHAIN_APPLY = '1';
+    for (const [hex, name] of [['d', 'Local exit'], ['e', 'Peer exit'], ['f', 'Other exit']]) {
+        f.cards.push({ ...f.cards[0], _id: oid(hex), cascadeRole: 'bridge', name });
+    }
+    for (const [hex, source, target] of [['1', 'a', 'd'], ['2', 'a', 'b'], ['3', 'b', 'e']]) {
+        f.links.push({ _id: oid(hex), portalNode: oid(source), bridgeNode: oid(target), active: true, mode: 'reverse',
+            tunnelProtocol: 'vless', tunnelPort: 14000 + Number(hex), tunnelUuid: crypto.randomUUID(), priority: Number(hex) });
+    }
+    await f.service.overview();
+    assert.ok(!f.queries.some(query => query.model === Link), 'ordinary read-only API does not load selector data');
+    const result = await f.service.overview({ includeAccountExitChoices: true });
+    const local = [false, true].map(relayGeo => ({ nodeId: String(oid('d')), name: 'Local exit', relayGeo, reason: null }));
+    const peer = [false, true].map(relayGeo => ({ nodeId: String(oid('e')), name: 'Peer exit', relayGeo, reason: null }));
+    assert.deepEqual(result.accounts[0].addresses.map(row => row.exitChoices), [[...local,
+        { ...peer[0], reason: 'accountExitPlainChainUnverified' }, { ...peer[1], reason: 'accountExitGeoChainUnsupported' }], peer]);
+    assert.equal(f.queries.filter(query => query.model === Link).length, 2);
+    assert.deepEqual(f.probes, []);
+    assert.equal(f.decipher.mock.callCount(), 0);
 });
 
 test('install affordance reflects static node eligibility, state and residual account rows', async t => {

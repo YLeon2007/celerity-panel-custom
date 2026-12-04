@@ -35,6 +35,7 @@ const { formatRelayCounts } = require('../../services/rebuildRelayCounts');
 const { runtimeForeignChange, isNetworkNotReady, networkObservationRequired } = require('../../services/rebuildRelayRuntimeRefusal');
 const { canPreviewRemoval, issueRemovalTicket, identityReviewUrl, admitPreview } = require('./rebuildRelayRemove');
 const { rebuildL2tpScriptVersion } = require('./rebuildL2tpObservation');
+const { ACCOUNT_EXIT_ASSIGNED, ACCOUNT_EXIT_ASSIGNED_KEY } = require('../../services/rebuildAccountExitGuard');
 const { identityChanged } = require('./rebuildRelayAdmission');
 
 const {
@@ -681,11 +682,13 @@ router.get('/nodes/:id', async (req, res) => {
         const preview = canPreviewRemoval(req);
         if (preview || rebuild) res.set('Cache-Control', 'no-store');
         let reviewIdentity = false, unconfirmedRemoval = false, runtimeBlock = null;
+        let accountExitAssigned = false;
         const roleBlock = isRebuildEnabled() && node.cascadeRole === 'relay'
             ? await relayRoleBlock(node._id, preview ? async id => {
                 if (!await admitPreview(req, res)) return;
                 try { return await require('../../services/rebuildService').createRebuildService().previewRemoveRelay(id); }
                 catch (error) {
+                    accountExitAssigned = error?.code === ACCOUNT_EXIT_ASSIGNED;
                     unconfirmedRemoval = error?.outcome === 'unknown'
                         || (error?.code === identityChanged && error.retryAllowed === false);
                     reviewIdentity = error?.code === identityChanged && !unconfirmedRemoval;
@@ -706,7 +709,7 @@ router.get('/nodes/:id', async (req, res) => {
             scriptVersion: rebuildL2tpScriptVersion(),
             runtimeBlock,
             hint: runtimeBlock === 'runtimeNetworkNotReady' ? `rebuildL2tp.installChecks.${networkObservationRequired}` : null,
-            blocked: runtimeBlock ? `rebuildL2tp.messages.${runtimeBlock}`
+            blocked: accountExitAssigned ? ACCOUNT_EXIT_ASSIGNED_KEY : runtimeBlock ? `rebuildL2tp.messages.${runtimeBlock}`
                 : roleBlock.counts.activeSessions > 0 ? 'nodes.rebuildRemoveBusy'
                 : roleBlock.counts.activeIpsec > 0 ? 'nodes.rebuildRemoveIpsecBusy'
                     : (roleBlock.counts.activeSessions === null || roleBlock.counts.activeIpsec === null

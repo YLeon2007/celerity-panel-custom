@@ -150,7 +150,7 @@ function addLinkArtifacts(config, entry, projected) {
     }
 }
 
-function addPolicy(config, tags, { geoLinks, defaultLink }, graph, prefix) {
+function addPolicy(config, tags, { geoLinks, defaultLink }, graph, prefix, { resolveDomains = true } = {}) {
     const rules = [];
     function add(suffix, outboundTag, selector) {
         const rule = { type: 'field', ruleTag: `${prefix}${suffix}`,
@@ -163,7 +163,7 @@ function addPolicy(config, tags, { geoLinks, defaultLink }, graph, prefix) {
         if (link.domains.length) add(`geo-${index}-domain`, tag, { domain: link.domains });
         if (link.geoip.length) {
             add(`geo-${index}-ip`, tag, { ip: link.geoip });
-            config.routing.domainStrategy = 'IPOnDemand';
+            if (resolveDomains) config.routing.domainStrategy = 'IPOnDemand';
         }
     }
     add('default', defaultLink ? egressTag(defaultLink) : 'block');
@@ -273,8 +273,8 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
         if (plans) {
             requireRebuild(installed.length === 1, 'REBUILD_ACCOUNT_EXIT_NOT_INSTALLED');
             accountPortMapByRelay.set(nodeId, attachAccountExits({ nodeId, plans, main, bridge, sharedPolicy, subscriberDenies,
-                occupiedPorts: occupied.get(nodeId) ?? [], channels, addPolicy: (config, tags, policy, prefix) =>
-                    addPolicy(config, tags, policy, graph, prefix) }));
+                occupiedPorts: occupied.get(nodeId) ?? [], addPolicy: (config, tags, policy, prefix) =>
+                    addPolicy(config, tags, policy, graph, prefix, { resolveDomains: false }) }));
         }
         assertProfileOwnership(main, bridge);
         // These are complete generated profiles, not fragment merges. Their

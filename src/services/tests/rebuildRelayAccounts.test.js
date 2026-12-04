@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { createRebuildRelayAccounts } = require('../rebuildRelayAccounts');
 const { resolveRelayBinding } = require('../rebuildRelayAuthorization');
@@ -244,12 +245,18 @@ test('desired exit edits one enrolled replica and keeps its reserved IP, revisio
     f.pending = { _id: 'pending' };
     await assert.rejects(service.setExit(input), code('BLOCKED'));
     f.pending = undefined;
+    await assert.rejects(service.setExit({ ...input, exit: { ...input.exit, relayGeo: true } }),
+        { code: 'REBUILD_ACCOUNT_EXIT_GEO_CHAIN_UNSUPPORTED' });
+    await assert.rejects(service.setExit(input), { code: 'REBUILD_ACCOUNT_EXIT_PLAIN_CHAIN_UNVERIFIED' });
+    assert.deepEqual(f.users, before);
     assert.equal(writes, 0);
+    links.push(edge('a-c', A, C));
     assert.deepEqual(await service.setExit(input), { ...input, executionMode: 'rebuild', status: 'saved', ip: ip(0, 11), changed: true });
     assert.ok(equal(f.users, before.map(row => row.relayNode === A && row.login === credentials.login ? { ...row, rebuildExit: input.exit } : row)));
     assert.equal((await service.setExit(input)).changed, false);
     links = [];
     await assert.rejects(service.setExit(input), code('EXIT_UNREACHABLE'));
+    f.rows[0].state.rebuildAppliedAccountMap = [{ ipAddress: ip(0, 11), port: 12346 }];
     assert.equal((await service.setExit({ ...input, exit: null })).exit, null, 'inherit does not require a surviving path');
     assert.equal(writes, 2);
     assert.equal(f.users.find(row => row.relayNode === A && row.login === credentials.login).ip, ip(0, 11));
@@ -266,6 +273,28 @@ function addClassic(f) {
     f.classicOperations.push(operation);
     return { operation, state };
 }
+
+test('delete refuses desired-only and applied-only exits, including disabled replicas', async () => {
+    for (const kind of ['desired', 'applied']) {
+        const f = fixture({ shared: true, disabled: true });
+        const target = f.users.find(row => row.relayNode === B && row.login === credentials.login);
+        target.rebuildExit = kind === 'desired' ? { nodeId: C, relayGeo: false } : null;
+        if (kind === 'applied') f.rows[1].state.rebuildAppliedAccountMap = [{ ipAddress: target.ip, port: 12346 }];
+        const before = structuredClone(f.users);
+        await assert.rejects(f.service.delete({ login: credentials.login }), { code: 'REBUILD_ACCOUNT_EXIT_ASSIGNED' });
+        assert.deepEqual(f.users, before);
+        assert.equal(f.pending, undefined);
+        assert.ok(!f.events.some(x => x.startsWith('connect:')));
+    }
+});
+
+test('allocator refuses its chosen free IP if it appears in another relay’s applied map', async () => {
+    const f = fixture();
+    addClassic(f).state.rebuildAppliedAccountMap = [{ ipAddress: ip(0, 11), port: 12346 }];
+    await assert.rejects(f.service.create(credentials), code('ACCOUNT_CONFLICT'));
+    assert.equal(f.pending, undefined);
+    assert.ok(!f.events.some(x => x.startsWith('connect:')));
+});
 
 test('terminal classic neighbor does not join an account write or its settlement snapshot', async () => {
     const f = fixture({ fault(step, _, f) {
@@ -813,9 +842,9 @@ test('mounted reconcile reports only a bounded DIRECT inspection refusal while i
         class SSH {
             async connect() { connects++; }
             disconnect() { calls.push('close'); }
-            async exec(_command, { stdin }, verifyBeforeStdin) {
+            async exec(command, { stdin }, verifyBeforeStdin) {
                 await verifyBeforeStdin();
-                calls.push(JSON.parse(stdin).action);
+                calls.push(JSON.parse(unframeDirectStdin(command, stdin)).action);
                 lockLost = mode === 'lost Apply ownership';
                 return wire;
             }
@@ -881,6 +910,20 @@ test('all-original legacy revocation cancels just the intent, without signaling 
     assert.deepEqual([f.users, f.directory, f.hosts, f.sessions], original);
     assert.equal(f.pending, undefined);
     assert.deepEqual(recoveryEffects(f), [...fencePass, 'cancel']);
+});
+
+test('pending delete recovery retains its reservation and IP on a desired-only or applied-only exit', async () => {
+    for (const kind of ['desired', 'applied']) {
+        const f = fixture({ shared: true, other: true });
+        f.pending = releasedIntent(f, 'delete');
+        const target = f.users.find(row => row.relayNode === B && row.login === credentials.login);
+        if (kind === 'desired') target.rebuildExit = { nodeId: C, relayGeo: false };
+        else f.rows[1].state.rebuildAppliedAccountMap = [{ ipAddress: target.ip, port: 12346 }];
+        const before = structuredClone([f.pending, f.users]);
+        await assert.rejects(f.service.reconcile(), { code: 'REBUILD_ACCOUNT_EXIT_ASSIGNED', retryAllowed: false });
+        assert.deepEqual([f.pending, f.users], before);
+        assert.deepEqual(recoveryEffects(f), []);
+    }
 });
 
 test('late B writer between first inspection and fence makes recovery converge instead of cancel', async () => {

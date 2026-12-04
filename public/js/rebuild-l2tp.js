@@ -158,6 +158,7 @@
                 return;
             }
             else if (data?.error?.outcome === 'removed') message = 'removeCleanupFailed';
+            else if (response.status === 409 && data?.error?.code === 'REBUILD_ACCOUNT_EXIT_ASSIGNED') message = 'accountExitAssigned';
             else if (data?.error?.code === 'REBUILD_L2TP_RUNTIME_FOREIGN_CHANGE') message = 'runtimeForeignChange';
             else if (data?.error?.code === 'REBUILD_L2TP_HOST_NOT_READY' && data.error.check === 'NETWORK_OBSERVATION_REQUIRED') {
                 message = 'runtimeNetworkNotReady';
@@ -373,7 +374,7 @@
     const refresh = page.querySelector('[data-refresh]');
     const review = page.querySelector('[data-review]');
     const dialog = page.querySelector('[data-admission-dialog]');
-    const expected = { install: 'installed', create: 'created', disable: 'disabled', delete: 'deleted' };
+    const expected = { install: 'installed', create: 'created', disable: 'disabled', delete: 'deleted', exit: 'saved' };
     const installOutcomes = new Map([
         ['refused', 'installRefused'], ['busy', 'installBusy'], ['rolled_back', 'installRolledBack'],
         ['unknown', 'uncertain'], ['installed', 'installCleanupFailed'],
@@ -765,6 +766,8 @@
                 message = 'rateLimited';
             } else if (response.status === 409 && data?.error?.code === 'REBUILD_L2TP_RECONCILE_DISABLED') {
                 message = 'recoveryIneligible';
+            } else if (response.status === 409 && data?.error?.code === 'REBUILD_ACCOUNT_EXIT_ASSIGNED') {
+                message = 'accountExitAssigned';
             } else if (response.status === 409 && data?.error?.code === 'REBUILD_L2TP_RUNTIME_FOREIGN_CHANGE'
                 && data.error.retryAllowed === false && data.error.outcome === undefined && data.outcome === undefined) {
                 message = 'runtimeForeignChange';
@@ -896,10 +899,10 @@
         lockForAction();
         setActionStatus(words.working, nodeId);
         const csrf = page.dataset.csrf;
-        let token = nonce();
+        let token = action === 'exit' ? null : nonce();
         let result = 'uncertain', note = '';
         const revocation = action === 'disable' || action === 'delete';
-        const accepted = action === 'install' ? [expected[action]] : [expected[action], 'canceled'];
+        const accepted = action === 'install' || action === 'exit' ? [expected[action]] : [expected[action], 'canceled'];
         let unknown = true;
         try {
             let response, data;
@@ -935,7 +938,7 @@
             const { code, outcome, check } = data?.error ?? {};
             const blocked = noRetry(data);
             if (response.ok && !blocked && !unknown) {
-                const canceled = action !== 'install' && data?.status === 'canceled' && data.recovered === true
+                const canceled = accepted.includes('canceled') && data?.status === 'canceled' && data.recovered === true
                     && (!revocation || (data.sessionsTerminated === 0 && data.sessionsTerminatedScope === 'request'));
                 if (data?.executionMode === 'rebuild' && (data.status === expected[action] || canceled) && match(data)) {
                     result = data.status;
@@ -943,6 +946,13 @@
                     if (revocation && data.recovered === true) note = closureNote(data, data.sessionsTerminated);
                     clearSecrets();
                 }
+            } else if (response.status === 409 && !unknown && code === 'REBUILD_ACCOUNT_EXIT_ASSIGNED') {
+                result = 'accountExitAssigned';
+                requireRefresh = blocked;
+            } else if (action === 'exit' && response.status === 409 && !unknown &&
+                ['REBUILD_ACCOUNT_EXIT_GEO_CHAIN_UNSUPPORTED', 'REBUILD_ACCOUNT_EXIT_PLAIN_CHAIN_UNVERIFIED'].includes(code)) {
+                result = code === 'REBUILD_ACCOUNT_EXIT_GEO_CHAIN_UNSUPPORTED' ? 'exitGeoRefusal' : 'exitPlainRefusal';
+                requireRefresh = true;
             } else if (response.status === 409 && blocked && !unknownOutcome(data) && accountBlocks.has(code)) {
                 result = accountBlocks.get(code);
                 requireRefresh = true;
@@ -982,7 +992,9 @@
             }
         } catch { /* A lost response is not proof that the mutation failed. */ }
         if (!active) return;
-        let message = (words[result] ?? admissionWords[result]) + note;
+        const exitCopy = action === 'exit' && { saved: page.dataset.exitSaved, exitGeoRefusal: page.dataset.exitGeoRefusal,
+            exitPlainRefusal: page.dataset.exitPlainRefusal };
+        let message = (exitCopy?.[result] ?? words[result] ?? admissionWords[result]) + note;
         if (action === 'install' && !accepted.includes(result) && !unknown
             && !['uncertain', 'installCleanupFailed', 'installRolledBack', 'identityChanged'].includes(result)) {
             message = words.installStopped.replace('{reason}', () => message);
@@ -1016,6 +1028,8 @@
             else if (response.status === 503 && data?.error?.code === 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK'
                 && data.nodeId === nodeId && data.error.retryAllowed === false
                 && data.error.outcome === undefined && data.outcome === undefined) message = 'installRecoveryRecheck';
+            else if (response.status === 409 && data?.error?.code === 'REBUILD_ACCOUNT_EXIT_ASSIGNED'
+                && data.error.outcome === undefined && data.outcome === undefined) message = 'accountExitAssigned';
             else if (response.status === 409 && data?.error?.code === 'REBUILD_L2TP_INSTALL_RECOVERY_NO_STATE'
                 && data.error.retryAllowed === false && data.error.outcome === undefined && data.outcome === undefined) {
                 message = 'installRecoveryNoState';
@@ -1050,10 +1064,11 @@
         installs = page.querySelectorAll('[data-install-url]');
         installRecoveries = page.querySelectorAll('[data-install-recovery-url]');
         accountButtons = page.querySelectorAll('[data-account-action]');
+        const exitForms = Array.from(page.querySelectorAll('[data-account-exit]'));
         admissionButtons = page.querySelectorAll('[data-admission-action]');
         removeLinks = page.querySelectorAll('[data-remove-link]');
         recover = page.querySelector('[data-reconcile]');
-        mutations = [...installs, ...installRecoveries, ...accountButtons,
+        mutations = [...installs, ...installRecoveries, ...accountButtons, ...exitForms.map(form => form.querySelector('button')),
             ...[form?.querySelector('button[type="submit"]'), recover].filter(Boolean)];
         relayControls = Array.from(page.querySelectorAll('[data-relay-control]'), wrapper => {
             const control = wrapper.firstElementChild;
@@ -1088,6 +1103,19 @@
             if (!isCurrent(button) || busy || flow || requireRefresh) return;
             const { accountAction: action, login, confirm } = button.dataset;
             if (action === 'disable' || (action === 'delete' && window.confirm(`${confirm}\n${login}`))) accountAction(action, login);
+        });
+        for (const exitForm of exitForms) exitForm.addEventListener('submit', event => {
+            event.preventDefault();
+            if (!isCurrent(exitForm) || busy || flow || requireRefresh) return;
+            const option = exitForm.querySelector('select').selectedOptions[0];
+            if (!option || option.disabled) return;
+            const [nodeId, variant, extra] = option.value.split(':');
+            if (option.value !== 'inherit' && (!hex(nodeId, 24) || !['geo', 'plain'].includes(variant) || extra !== undefined)) return;
+            const { relayId, login } = exitForm.dataset;
+            const exit = option.value === 'inherit' ? null : { nodeId, relayGeo: variant === 'geo' };
+            void mutate('exit', `${page.dataset.accountUrl}/exit`, { relayId, login, exit }, data =>
+                data.relayId === relayId && data.login === login && typeof data.changed === 'boolean'
+                && (exit === null ? data.exit === null : data.exit?.nodeId === exit.nodeId && data.exit?.relayGeo === exit.relayGeo));
         });
         form?.addEventListener('submit', event => {
             event.preventDefault();

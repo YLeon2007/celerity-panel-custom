@@ -97,6 +97,7 @@
     }
 
     function refusal(code) {
+        if (code === 'REBUILD_ACCOUNT_EXIT_ASSIGNED') return 'accountExitAssigned';
         if (code === 'REBUILD_NEIGHBOR_UNAVAILABLE') return 'neighborUnavailable';
         if (code === 'REBUILD_RETIRE_PROTECTED_CHANGE') return 'protectedChange';
         if (code === 'REBUILD_RETIRE_CONFIRMATION_REQUIRED' || code === 'REBUILD_RETIRE_DECISION_REQUIRED') return 'newPreviewRequired';

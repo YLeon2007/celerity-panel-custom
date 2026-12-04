@@ -5,7 +5,10 @@ const { identityChanged, grantEffectStatus, validNodeId } = require('./rebuildRe
 const { observe } = require('./rebuildL2tpObservation');
 const { isIPv4 } = require('node:net');
 const { isDeepStrictEqual } = require('node:util');
-const { normalizeAccountExit } = require('../../modules/relay-l2tp/domain/rebuildAccountExit');
+const { normalizeAccountExit, accountExitReason, GEO_CHAIN_UNSUPPORTED, PLAIN_CHAIN_UNVERIFIED } = require('../../modules/relay-l2tp/domain/rebuildAccountExit');
+const { detectLanguage, t } = require('../../middleware/i18n');
+const { ACCOUNT_EXIT_ASSIGNED } = require('../../services/rebuildAccountExitGuard');
+const { accountExitAssignedResponse } = require('./rebuildAccountExitRefusal');
 
 const methods = Object.freeze({ create: 'createRelayAccount', disable: 'disableRelayAccount', delete: 'deleteRelayAccount' });
 const statuses = Object.freeze({ create: 'created', disable: 'disabled', delete: 'deleted' });
@@ -42,6 +45,8 @@ function accountExitHandler(service = () => require('../../services/rebuildServi
             return res.json({ executionMode: 'rebuild', status: 'saved', relayId, login, ip: result.ip, exit, changed: result.changed });
         } catch (error) {
             const { code } = error ?? {};
+            const key = [GEO_CHAIN_UNSUPPORTED, PLAIN_CHAIN_UNVERIFIED].includes(code) && accountExitReason(code);
+            if (key) return res.status(409).json({ error: { code, message: t(`network.rebuildPreview.${key}`, res.locals.lang || detectLanguage(req)) } });
             if (code === 'REBUILD_L2TP_ACCOUNTS_EXIT_WRITE_UNCONFIRMED') {
                 return res.status(409).json({ error: { code, retryAllowed: false, outcome: 'unknown' } });
             }
@@ -83,6 +88,7 @@ function accountHandler(action, service = createRebuildService) {
         } catch (error) {
             const { code } = error ?? {};
             const grantStatus = grantEffectStatus(code);
+            if (code === ACCOUNT_EXIT_ASSIGNED) return accountExitAssignedResponse(req, res, error);
             if (grantStatus) {
                 if (code === identityChanged && error.retryAllowed !== false && error.outcome !== 'unknown') {
                     return res.status(grantStatus).json({ error: { code, outcome: 'refused',

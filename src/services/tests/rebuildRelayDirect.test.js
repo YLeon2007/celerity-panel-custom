@@ -2,6 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin, pythonDirectStdinReplay } = require('./helpers/unframeDirectStdin');
 const { createHash } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { existsSync, readFileSync, readlinkSync } = require('node:fs');
@@ -44,7 +45,7 @@ function fixture(handler = () => {}) {
         async connect() { assert.equal(this.usePool, false); calls.push('connect'); }
         disconnect() { calls.push('close'); }
         async exec(command, options) {
-            const input = JSON.parse(options.stdin);
+            const input = JSON.parse(unframeDirectStdin(command, options.stdin));
             assert.ok(options.timeout > 0 && options.timeout <= 150000);
             assert.ok(Buffer.byteLength(command) + 1 <= 128 * 1024, 'fits Linux MAX_ARG_STRLEN');
             assert.ok(!command.includes(desired.psk) && !command.includes(desired.users[0].password));
@@ -96,8 +97,9 @@ test('DIRECT bootstrap compiles the five exact repo sources without loading them
         '../../modules/relay-l2tp/node-artifacts/l2tp/ensure-xl2tpd-unit.py',
     ].map(file => sha(readFileSync(join(__dirname, file))));
     const probe = String.raw`
+${pythonDirectStdinReplay}
 import hashlib, json, os, shlex, sys
-command, request, expected = json.load(sys.stdin)
+command, request, expected, packed = json.load(sys.stdin)
 assert os.getcwd() == '/' and '' not in sys.path and '/' not in sys.path
 argv = shlex.split(command)
 assert len(command.encode('utf-8')) + 1 <= 128 * 1024
@@ -117,7 +119,8 @@ def audit(event, args):
         raise AssertionError('unexpected external source or dispatch')
 sys.addaudithook(audit)
 host = {'__name__': 'fixture_host'}
-exec(compile(argv[-1], '<DIRECT command>', 'exec'), host)
+with replay_direct_stdin(packed):
+    exec(compile(argv[-1], '<DIRECT command>', 'exec'), host)
 assert not faults, faults
 assert sorted(digest for digest in sources if digest in expected) == sorted(expected), 'missing or duplicated source'
 for name, function in [('C3_STOCK_RUNTIME', 'verify_package'), ('C3_STOCK_ENSURE', 'ensure')]:
@@ -132,7 +135,8 @@ assert len({scope['__name__'] for scope in scopes}) == len(scopes)
         disconnect() {}
         exec(command, { stdin }) {
             const result = spawnSync('/usr/bin/python3', ['-I', '-B', '-c', probe], {
-                input: JSON.stringify([command, stdin, fingerprints]), encoding: 'utf8', timeout: 5000, cwd: '/', env: {},
+                input: JSON.stringify([command, unframeDirectStdin(command, stdin), fingerprints,
+                    Buffer.isBuffer(stdin) ? stdin.toString('base64') : null]), encoding: 'utf8', timeout: 5000, cwd: '/', env: {},
             });
             // Check outside the driver's exception sanitizer.
             outcome = [result.status, result.stdout, result.stderr || result.error?.message || ''];
@@ -155,7 +159,7 @@ test('DIRECT selects a longer exec ceiling only for the one-shot package receive
         connect() {}
         disconnect() {}
         async exec(command, { stdin, timeout, maxOutputBytes }, verify) {
-            const request = JSON.parse(stdin);
+            const request = JSON.parse(unframeDirectStdin(command, stdin));
             calls.push([request.action, timeout, maxOutputBytes, command.split(' ').slice(1, 4)]);
             assert.ok(Buffer.byteLength(command) + 1 <= 128 * 1024);
             await verify();

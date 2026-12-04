@@ -2,6 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const { createRelayDirect } = require('../rebuildRelayDirect');
 const { readSessionCensus } = require('../rebuildRelayCounts');
 const { createTransport } = require('../rebuildTransport');
@@ -42,7 +43,7 @@ function fixture(respond, { check = async () => {}, machine = () => machineId } 
                 assert.ok(!command.includes(user.password));
                 assert.equal(typeof verify, 'function');
                 await verify();
-                const payload = JSON.parse(options.stdin);
+                const payload = JSON.parse(unframeDirectStdin(command, options.stdin));
                 assert.equal(payload.machineId, machineId);
                 actions.push(payload);
                 if (payload.action === 'reattest-runtime') {
@@ -240,7 +241,7 @@ function boundFixture(respond, { verify = async () => {}, actualMachine = machin
                     assert.equal(options.stdin, undefined);
                     return { ...observedMachine, stdout: actualMachine };
                 }
-                const payload = JSON.parse(options.stdin);
+                const payload = JSON.parse(unframeDirectStdin(command, options.stdin));
                 if (payload.action === 'reattest-runtime') {
                     assert.equal(typeof guard, 'function');
                     await guard();
@@ -252,7 +253,7 @@ function boundFixture(respond, { verify = async () => {}, actualMachine = machin
         }
         async exec(command, options) {
             if (command === '/usr/bin/head -c 34 /etc/machine-id') return observedMachine;
-            rawActions.push(JSON.parse(options.stdin).action);
+            rawActions.push(JSON.parse(unframeDirectStdin(command, options.stdin)).action);
             return required;
         }
         disconnect() {}

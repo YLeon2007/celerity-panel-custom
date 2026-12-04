@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createTransport } = require('../rebuildTransport');
 const logger = require('../../utils/logger');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 
 const machineId = '1'.repeat(32), backupId = '2'.repeat(32), proof = '3'.repeat(64), published = '4'.repeat(64);
 const nodeId = '5'.repeat(24);
@@ -19,6 +20,50 @@ const ok = { code: 0, stdout: JSON.stringify({ ok: true, backupId, proof }) + '\
 const privateText = 'private-fixture.invalid/session=must-not-appear';
 const lost = () => { throw Object.assign(new Error(privateText), { code: privateText }); };
 const frame = { code: 70, stdout: '', stderr: 'DIRECT_RUNTIME_UNPROVED\n' };
+
+test('account layout check and prepare send account-only frames and stop before staging', async t => {
+    const legacy = { code: 70, stdout: '', stderr: 'DIRECT_ACCOUNT_EXIT_LAYOUT_LEGACY\n' };
+    const code = 'REBUILD_ACCOUNT_EXIT_LAYOUT_LEGACY';
+    const results = [
+        [legacy, code],
+        [{ ...legacy, stderr: 'DIRECT_ROLLBACK_DRIFT\n' }, refused],
+        [{ ...legacy, stdout: 'not empty' }, unknown],
+        [{ ...legacy, code: 75 }, unknown],
+        [ok, null],
+        [legacy, code],
+    ];
+    const requests = [];
+    const machine = '/usr/bin/head -c 34 /etc/machine-id';
+    t.mock.method(logger, 'warn', () => {});
+    class SSH {
+        async connectDirectOnce() {
+            return Object.assign(async (command, options, verify) => {
+                if (command === machine) return { code: 0, stdout: `${machineId}\n`, stderr: '' };
+                assert.match(command, /^\/usr\/bin\/timeout -k 4s 125s /);
+                assert.equal(typeof verify, 'function');
+                await verify();
+                requests.push(JSON.parse(unframeDirectStdin(command, options.stdin)));
+                return results[requests.length - 1][0];
+            }, { verifyConnection: () => true });
+        }
+        exec() { assert.fail('must use the original pinned client'); }
+        disconnect() {}
+    }
+    const peer = createTransport({ _id: nodeId }, SSH, { machineId, installation, merged: true, relay: true, mainApply: true,
+        verify: async () => {}, verifyMainBinding: async () => {} });
+    t.after(() => peer.close());
+    await peer.attest();
+    for (const [, reason] of results.slice(0, -1)) {
+        if (reason) await assert.rejects(peer.checkAccountNetwork(), { code: reason });
+        else assert.equal(await peer.checkAccountNetwork(), proof);
+    }
+    await assert.rejects(peer.applyAccountProfiles([], { before: [], after: [], proof }), { code });
+    const { clientCidr, tproxyPort, fwmark, routeTable } = installation;
+    assert.deepEqual(requests, results.map((_, i) => ({
+        action: i === results.length - 1 ? 'prepare-apply-network' : 'check-apply-network',
+        machineId, backupId, network: { clientCidr, tproxyPort, fwmark, routeTable }, account: true,
+    })));
+});
 
 // Actual bound Apply methods and DIRECT decoder; the SSH double never runs a command.
 async function exercise(t, at, respond, expectedClass, code, options = {}) {
@@ -38,7 +83,8 @@ async function exercise(t, at, respond, expectedClass, code, options = {}) {
             const bridgeCommand = /(?:^|; )(systemctl (?:stop|disable|enable) xray-bridge\.service\b.*)$/.exec(cmd);
             if (bridgeCommand) bridgeCommands.push(bridgeCommand[1]);
             if (!cmd.startsWith('/usr/bin/timeout ')) return { code: 0, stdout: '', stderr: '' };
-            const request = JSON.parse(opts.stdin), { action } = request;
+            const request = JSON.parse(unframeDirectStdin(cmd, opts.stdin)), { action } = request;
+            assert.equal(Object.hasOwn(request, 'account'), false);
             seen.push(action);
             if (action === 'publish-apply-profiles') {
                 assert.equal(request.nodeId, nodeId);
@@ -124,8 +170,8 @@ test('preview checks project an exact runtime refusal without ever sending reatt
     t.mock.method(logger, 'warn', () => {});
     class SSH {
         async connectDirectOnce() {
-            return async (_cmd, options) => {
-                const action = JSON.parse(options.stdin).action;
+            return async (command, options) => {
+                const action = JSON.parse(unframeDirectStdin(command, options.stdin)).action;
                 actions.push(action);
                 assert.equal(action, 'check-apply-network');
                 return { code: 70, stdout, stderr };

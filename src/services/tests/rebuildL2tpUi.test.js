@@ -31,6 +31,12 @@ const fresh = { id: otherId, name: 'East', ip: '192.0.2.43', status: 'not_instal
 const account = { login: 'alice.test', enabled: true, consistent: true, canRevealPassword: true, password: 'SERVER-ONLY-PASSWORD',
     addresses: [{ id, ip: '10.66.0.42' }, { id: otherId, ip: '10.67.0.42' }] };
 const unsafeAccount = { login: hostile, enabled: false, consistent: false, addresses: [{ id, ip: hostile }] };
+const directExitId = 'c'.repeat(24), peerExitId = 'd'.repeat(24);
+const exitAccount = { ...account, addresses: [{ ...account.addresses[0], exit: { nodeId: peerExitId, relayGeo: true }, exitChoices: [
+    { nodeId: peerExitId, name: 'Peer exit', relayGeo: true, reason: 'accountExitGeoChainUnsupported' },
+    { nodeId: peerExitId, name: 'Peer exit', relayGeo: false, reason: 'accountExitPlainChainUnverified' },
+    { nodeId: directExitId, name: hostile, relayGeo: false, reason: null },
+] }] };
 
 async function render(lang, overrides) {
     const translate = key => t(key, lang);
@@ -60,7 +66,21 @@ test('rebuild L2TP SSR composes with layout and does not serialize private or un
 test('a read-only singleton exposes password reveal but no account mutation controls', async () => {
     const { content } = await render('en', { canManageAccounts: false, accounts: [{ ...account, login: 'relay-bootstrap' }] });
     assert.ok(content.includes(`${route}/l2tp/accounts/reveal`));
-    assert.doesNotMatch(content, /data-create|data-account-action|SERVER-ONLY-PASSWORD/);
+    assert.doesNotMatch(content, /data-create|data-account-action|data-account-exit|SERVER-ONLY-PASSWORD/);
+});
+
+test('L2TP selector renders server-disabled choices, safe labels and localized hints only on actionable pages', async () => {
+    for (const lang of ['ru', 'en', 'zh-CN']) {
+        const { content } = await render(lang, { accounts: [exitAccount] });
+        assert.match(content, new RegExp(`value="${peerExitId}:geo" disabled selected`));
+        assert.match(content, new RegExp(`value="${peerExitId}:plain" disabled`));
+        assert.match(content, new RegExp(`value="${directExitId}:plain">&#34;&gt;&lt;img`));
+        assert.ok(content.includes(`>${t('network.rebuildPreview.accountExitGeoChainUnsupported', lang)}<`));
+    }
+    for (const flags of [{ canManageAccounts: false }, { accountsPending: true }, { reconcileViewOnly: true }]) {
+        const { content } = await render('ru', { accounts: [exitAccount], ...flags });
+        assert.doesNotMatch(content, /<form[^>]*data-account-exit/);
+    }
 });
 
 test('pending offers manual recovery and hides mutation and reveal controls in RU and EN', async () => {
@@ -651,6 +671,44 @@ async function refreshMatrix({ terminal, route, id, otherId, csrf, words, snapsh
     const model = status => ({ status, executionMode: 'rebuild' });
     const table = () => $('[aria-labelledby="rebuild-l2tp-accounts"]');
     const priorTable = table();
+    if (terminal.startsWith('matrixExit')) {
+        const form = $('[data-account-exit]'), select = form.querySelector('select'), button = form.querySelector('button');
+        const submit = () => form.dispatchEvent(new SubmitEvent('submit', { cancelable: true, submitter: button }));
+        check(select.value.endsWith(':geo') && select.selectedOptions[0].disabled, 'saved unsupported exit is not visibly disabled');
+        submit();
+        check(calls.length === 0, 'disabled option dispatched a POST');
+        const [, direct] = Array.from(select.options).filter(option => !option.disabled);
+        check(direct && direct.value.endsWith(':plain'), 'direct no-Geo option unavailable');
+        select.value = direct.value;
+        button.click(); submit();
+        check(calls.length === 1 && reads.length === 0, 'save not dispatched exactly once');
+        const [{ url, options }] = calls;
+        const body = JSON.parse(options.body);
+        const exit = { nodeId: direct.value.split(':')[0], relayGeo: false };
+        check(url === `${accounts}/exit` && JSON.stringify(body) === JSON.stringify({ relayId: id, login: 'alice.test', exit })
+            && !options.headers[nonceHeader], 'wrong draft POST');
+        if (terminal === 'matrixExitRefused') {
+            respond({ error: { code: 'REBUILD_ACCOUNT_EXIT_GEO_CHAIN_UNSUPPORTED', message: 'UNTRUSTED_SERVER_MESSAGE' } }, 409);
+            await flush();
+            const page = $('#rebuild-l2tp');
+            check(button.disabled && !page.querySelector('[data-refresh]').hidden && page.textContent.includes(page.dataset.exitGeoRefusal)
+                && !page.textContent.includes('UNTRUSTED_SERVER_MESSAGE'), 'typed stale refusal not shown or controls unlocked');
+            submit();
+            check(calls.length === 1 && reads.length === 0, 'refused draft was retried');
+            return;
+        }
+        respond({ ...model('saved'), ...body, changed: true, ip: '10.66.0.42' });
+        await flush();
+        check(reads.length === 1 && button.disabled, 'acknowledged draft did not request readback');
+        reads[0].wait.resolve(html(snapshots.after));
+        await flush();
+        const freshForm = $('[data-account-exit]');
+        check(!form.isConnected && freshForm.querySelector('select').value === direct.value
+            && !freshForm.querySelector('button').disabled && document.body.textContent.includes(words.accountExit.saved), 'draft not refreshed');
+        submit();
+        check(calls.length === 1, 'detached form replayed the write');
+        return;
+    }
     if (terminal.startsWith('matrixRemoveOverview')) {
         const path = `/panel/nodes/${id}`;
         const root = $('#rebuild-l2tp');
@@ -842,6 +900,7 @@ async function refreshMatrix({ terminal, route, id, otherId, csrf, words, snapsh
 }
 
 for (const [lang, terminal] of [['en', 'uncertainAccount'], ['ru', 'uncertainInstall'], ['en', 'created'], ['ru', 'admissionVisibility'],
+    ['ru', 'matrixExitSaved'], ['ru', 'matrixExitRefused'],
     ...['secretPagehide', 'canceled', 'wrongLogin', 'recoveredDisable', 'recoveredPartial', 'admissionVisibility',
         'matrixInstall', 'matrixInstallLost', 'matrixTimeout', 'matrixRemove', 'matrixRemoveLost', 'matrixRecover',
         'matrixRemoveOverview', 'matrixRemoveOverviewLost', 'matrixRemoveOverviewUnknown', 'matrixRemoveOverviewCancel', 'matrixRemoveOverviewCleanup',
@@ -853,6 +912,7 @@ for (const [lang, terminal] of [['en', 'uncertainAccount'], ['ru', 'uncertainIns
     }, async () => {
         let { content } = await render(lang, terminal === 'matrixRecover' ? { canRequestInstallRecovery: true,
             relays: [installed, { ...fresh, status: 'installing', grantSource: 'db', canRecoverInstall: true }] }
+            : terminal.startsWith('matrixExit') ? { accounts: [exitAccount] }
             : terminal === 'matrixReconcile' ? { accountsPending: true, canReconcileAccounts: true }
             : admission ? { relays: [
             { ...installed, grantSource: 'db', canReconfirm: true, canRevoke: true },
@@ -879,6 +939,11 @@ for (const [lang, terminal] of [['en', 'uncertainAccount'], ['ru', 'uncertainIns
                 snapshots.after = (await render(lang, { relays: [{ ...fresh, id }, fresh],
                     accounts: [{ ...account, login: 'fixture.after' }] })).layout;
             } else content = preview;
+        }
+        if (terminal === 'matrixExitSaved') {
+            const [address] = exitAccount.addresses;
+            snapshots.after = (await render(lang, { accounts: [{ ...exitAccount,
+                addresses: [{ ...address, exit: { nodeId: directExitId, relayGeo: false } }] }] })).layout;
         }
         const input = JSON.stringify({ route, id, otherId, csrf, words, terminal, lang, snapshots }).replaceAll('<', '\\u003c');
         const home = mkdtempSync(join(tmpdir(), 'rebuild-l2tp-ui-'));

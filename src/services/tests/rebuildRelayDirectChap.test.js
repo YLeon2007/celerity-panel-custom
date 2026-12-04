@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const { createRelayDirect } = require('../rebuildRelayDirect');
 const attested = require('./helpers/rebuildRelayDirectWire');
 
@@ -23,7 +24,7 @@ function driver(respond = () => accepted) {
         disconnect() {}
         async exec(command, { stdin }, verifyBeforeStdin) {
             assert.ok(!command.includes(row.password));
-            const input = JSON.parse(stdin);
+            const input = JSON.parse(unframeDirectStdin(command, stdin));
             assert.equal(typeof verifyBeforeStdin, 'function');
             await verifyBeforeStdin();
             seen.push(input);

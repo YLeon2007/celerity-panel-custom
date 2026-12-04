@@ -31,7 +31,7 @@ const effects = /data-create|data-account-action|data-secret-url|data-install-ur
 
 test.after(() => require('../../../services/sshPoolService').closeAll());
 
-async function mount(t, { rebuild = true, ingress = false, realView = false } = {}) {
+async function mount(t, { rebuild = true, ingress = false, realView = false, l2tpRateLimiter } = {}) {
     const originalMode = process.env.C3_REBUILD_ENABLED;
     const originalList = process.env[listKey];
     process.env.C3_REBUILD_ENABLED = String(rebuild);
@@ -129,7 +129,7 @@ async function mount(t, { rebuild = true, ingress = false, realView = false } = 
             return { ...input, ip, executionMode: 'rebuild', status: 'saved', changed: true, private: marker };
         },
     }));
-    app.use('/panel', rebuild ? createPanelRouter({ rebuildL2tpOverview: service }) : panelRouter);
+    app.use('/panel', rebuild ? createPanelRouter({ rebuildL2tpOverview: service, l2tpRateLimiter }) : panelRouter);
     app.use((req, res) => res.status(404).send('Not found'));
     app.use((err, req, res, next) => res.status(500).send('Unexpected fixture error'));
     const server = app.listen(0, '127.0.0.1');
@@ -186,6 +186,11 @@ test('account exit GET and JSON POST are session-only, no-store and reject chang
     safe(await request(path, { auth }), 302);
     state.onboarded = true;
     helpers.invalidateOnboardingCache();
+    state.onboardingFailure = true;
+    safe(await request(path, { auth }), 503);
+    safe(await request(path, { auth, method: 'POST', json: input }), 503);
+    assert.deepEqual(state.calls, []);
+    state.onboardingFailure = false;
     for (const [url, body] of [[path + '?', JSON.stringify(input)], [path, JSON.stringify({ ...input, ip: '10.255.16.13' })],
         [path, JSON.stringify({ ...input, exit: { nodeId: input.exit.nodeId } })],
         [path, JSON.stringify(input).replace('"relayGeo":true', '"relayGeo":false,"relayGeo":true')],
@@ -205,6 +210,20 @@ test('account exit GET and JSON POST are session-only, no-store and reject chang
     const uncertain = await request(path, { auth, method: 'POST', json: { ...input, exit: null } });
     safe(uncertain, 409);
     assert.deepEqual(JSON.parse(uncertain.text), { error: { code: state.exitFailure, retryAllowed: false, outcome: 'unknown' } });
+});
+
+test('saving a refused chained Geo account exit returns only the public localized reason', async t => {
+    // Independent limiter store: every fixture connects from the same IP.
+    const l2tpRateLimiter = require('express-rate-limit')({ windowMs: 60_000, max: 10, standardHeaders: true, legacyHeaders: false });
+    const { request, signIn, state } = await mount(t, { ingress: true, l2tpRateLimiter });
+    state.exitFailure = 'REBUILD_ACCOUNT_EXIT_GEO_CHAIN_UNSUPPORTED';
+    const response = await request('/panel/rebuild/relays/l2tp/accounts/exit', {
+        auth: await signIn(), method: 'POST', headers: { 'Accept-Language': 'ru-RU' },
+        json: { relayId: id, login, exit: { nodeId: 'b'.repeat(24), relayGeo: true } },
+    });
+    safe(response, 409);
+    assert.deepEqual(JSON.parse(response.text), { error: { code: state.exitFailure,
+        message: 'Geo-разделение для выхода за другим релеем пока не поддерживается — выберите выход без Geo или прямой выход релея' } });
 });
 
 test('only exact authenticated, onboarded GET /panel/l2tp renders the rebuild overview', async t => {

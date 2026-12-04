@@ -250,6 +250,15 @@
     "logsDisconnected": "已断开"
   },
   "rebuildL2tp": {
+    "accountExit": {
+      "label": "账号出口",
+      "inherit": "继承中继路由",
+      "geo": "启用 Geo",
+      "plain": "不启用 Geo",
+      "unavailable": "已保存的出口不可用",
+      "draftHint": "仅更改账号草稿，不更改当前路由。",
+      "saved": "出口草稿已保存。当前路由未更改。"
+    },
     "installProgress": {
       "label": "安装进度",
       "preflight": "正在检查链路和已应用的配置",
@@ -346,6 +355,7 @@
       "installCleanupFailed": "L2TP 安装已记录，但无法确认清理已完成。请勿重复安装。",
       "runtimeForeignChange": "中继上的 L2TP 配置已在面板之外被更改",
       "runtimeNetworkNotReady": "中继服务器尚未就绪：面板无法核实其网络状态。",
+      "accountExitAssigned": "请先将账户出口改回“跟随中继”，然后应用更改",
       "working": "正在处理…",
       "canInstallAgain": "若更新后的中继行提供安装操作，可以重新安装。",
       "installRecoveryUnconfirmed": "无法确认已中断安装的清理是否完成。请勿重新安装。",
@@ -1795,6 +1805,15 @@
         }
       },
       "mainRestartCount": "计划重启 MAIN 次数：{count}",
+      "accountExitRestart": "L2TP 出口：Xray 配置有变更，需要重启。",
+      "accountExitXrayUnchanged": "L2TP 出口：Xray 配置一致。仅修改映射无需重启 Xray，但尚未核对已安装的 nft 映射。",
+      "accountExitPreviewOnly": "L2TP 出口变更目前仅供预览，无法应用。",
+      "accountExitGeoChainUnsupported": "暂不支持经过另一中继的出口进行 Geo 分流 — 请选择不带 Geo 的出口或当前中继的直连出口",
+      "accountExitPlainChainUnverified": "尚未验证经过另一中继的不带 Geo 的出口 — 请选择当前中继的直连出口或继承其路由",
+      "accountExitUnavailable": "此出口选项不可用",
+      "accountExitPortCollision": "预览已阻止：中继节点上的计划 L2TP TPROXY 端口 {port} 已被占用（{protocol}）。未选择其他端口。",
+      "accountExitPortsUnconfirmed": "预览已阻止：无法核实中继节点的 TCP 和 UDP 监听套接字，L2TP TPROXY 端口可用性未知。",
+      "accountExitLayoutLegacy": "请先执行常规的中继应用",
       "routingServiceRequired": "请对该节点执行更新 MAIN 的常规应用，以启用路由检查。仅同步用户无法启用此功能。",
       "mainRestartWarning": "应用或回滚此计划时，所列节点的现有连接会中断。MAIN 服务逐个重启；应用时，受影响的门户最后切换。",
       "portalExitGeo": "地理路由",

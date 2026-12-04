@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('../../../services/tests/helpers/unframeDirectStdin');
 const { createHash } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { Duplex } = require('node:stream');
@@ -213,7 +214,7 @@ function fixture(t) {
         channel.close = () => {};
         channel.end = done => {
             done();
-            const frame = JSON.parse(Buffer.concat(chunks));
+            const frame = JSON.parse(unframeDirectStdin(command, Buffer.concat(chunks)));
             if (f.realPreviewCheck && frame.action === 'check-apply-network') {
                 (f.checkFrames ??= []).push(frame);
                 if (f.checkResult instanceof Error) return channel.emit('error', f.checkResult);

@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const { canInstallRelay, resolveRelayBinding } = require('../rebuildRelayAuthorization');
 const { createRelayDirect } = require('../rebuildRelayDirect');
 const attested = require('./helpers/rebuildRelayDirectWire');
@@ -85,8 +86,8 @@ test('DIRECT uses only operator endpoint and pin, plus allowlisted card credenti
             }
             connect() { assert.equal(this.usePool, false); }
             disconnect() {}
-            exec(_, { stdin }) {
-                const frame = JSON.parse(stdin);
+            exec(command, { stdin }) {
+                const frame = JSON.parse(unframeDirectStdin(command, stdin));
                 calls.push(frame);
                 return { code: 0, stderr: '', stdout: `${JSON.stringify({ machineId: row.machineId, ppp: true, masked: false, unitsLoaded: true })}\n` };
             }

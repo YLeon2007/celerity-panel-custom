@@ -9,6 +9,7 @@ const { assertNoPendingRelayAccounts } = require('./rebuildRelayAccountsStore');
 const { installRecoveryWasNotSent } = require('./rebuildRelayDirect');
 const { BLOCKED, changed, createRecoveryStore, grantIdentity, plain, validActor } = require('./rebuildRelayInstallRecoveryStore');
 const { transactOnce, AcknowledgedCommitCleanupError } = require('./rebuildRelayInstallTransaction');
+const { AccountExitAssignedError } = require('./rebuildAccountExitGuard');
 
 const UNCONFIRMED = 'REBUILD_L2TP_INSTALL_RECOVERY_UNCONFIRMED';
 const RECHECK = 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK';
@@ -138,6 +139,7 @@ function createRebuildRelayInstallRecovery({ Node, State, L2tpUser, locks, env, 
             if (commitAttempted && error instanceof AcknowledgedCommitCleanupError) {
                 throw fail('REBUILD_L2TP_INSTALL_RECOVERY_CLEANUP_FAILED');
             }
+            if (!mayHaveDispatched && !stagedClaim && error instanceof AccountExitAssignedError) throw error;
             throw fail(mayHaveDispatched || (stagedClaim && !held) ? UNCONFIRMED : BLOCKED);
         }
     };

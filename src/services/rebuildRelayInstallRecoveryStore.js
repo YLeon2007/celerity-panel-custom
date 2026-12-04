@@ -4,6 +4,7 @@ const { createHash, createHmac } = require('node:crypto');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { mongo: { BSON }, Types } = require('mongoose');
 const { FOLLOW_RELAY_MODE, FOLLOW_RELAY_VERSION } = require('../modules/relay-l2tp/domain/l2tpRoutingSelection');
+const { assertRelayAccountExitsClear } = require('./rebuildAccountExitGuard');
 
 const BLOCKED = 'REBUILD_L2TP_INSTALL_RECOVERY_BLOCKED';
 const changed = () => Object.assign(new Error(BLOCKED), { code: BLOCKED });
@@ -54,6 +55,8 @@ function createRecoveryStore(State, User) {
         const state = await snapshot(nodeId, session);
         checkState(state, nodeId, backupId, machineId);
         const copies = await scoped(users, 'relayNode', nodeId, maxCopies + 1, session);
+        // Only provisional, routing-free installations may be rolled back.
+        assertRelayAccountExitsClear([state], copies);
         if (!copies.length || copies.length > maxCopies || copies.some(row => !idEq(row.relayNode, nodeId)
             || !(row._id instanceof Types.ObjectId) || row.syncStatus !== 'pending' || Number(row.appliedRevision) !== 0)) throw changed();
         return { state, copies };

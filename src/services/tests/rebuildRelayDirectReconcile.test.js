@@ -2,6 +2,7 @@
 
 const { after, test } = require('node:test');
 const assert = require('node:assert/strict');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const { spawnSync } = require('node:child_process');
 const { join } = require('node:path');
 const { createRelayDirect } = require('../rebuildRelayDirect');
@@ -33,11 +34,11 @@ function fixture(response, { connectError = false, observed = machineId, request
                 assert.ok(Buffer.byteLength(command) + 1 <= 128 * 1024);
                 await beforeStdin();
                 counts.dispatch++;
-                const wire = JSON.parse(options.stdin);
+                const wire = JSON.parse(unframeDirectStdin(command, options.stdin));
                 assert.match(wire.challenge, /^[a-f0-9]{32}$/);
                 assert.deepEqual(wire, { action: 'reconcile-install', machineId, ...request, challenge: wire.challenge });
                 assert.ok(options.maxOutputBytes <= 256);
-                return response({ nodeId, backupId, machineId, challenge: wire.challenge }, command, wire);
+                return response({ nodeId, backupId, machineId, challenge: wire.challenge }, command, wire, options.stdin);
             };
         }
         disconnect() { counts.disconnect++; }
@@ -105,9 +106,10 @@ for (const [result, cases] of Object.entries(scenarios)) {
         if (old) assert.equal(old.status, 0, old.stderr);
         const request = scenario === 'missing' ? input : { ...input, packagePreparation: 'd'.repeat(64) };
         let fixtureError;
-        const { remote, counts } = fixture((_, command, wire) => {
+        const { remote, counts } = fixture((_, command, wire, stdin) => {
             const host = spawnSync('/usr/bin/python3', ['-I', '-B', join(__dirname, 'rebuildRelayDirectReconcileHost.py')], {
-                input: JSON.stringify({ command, wire, scenario, old: old?.stdout }), encoding: 'utf8', timeout: 5000, env: {},
+                input: JSON.stringify({ command, wire, scenario, old: old?.stdout,
+                    packed: Buffer.isBuffer(stdin) ? stdin.toString('base64') : undefined }), encoding: 'utf8', timeout: 5000, env: {},
             });
             fixtureError = host.stderr || host.error?.message || '';
             if (host.status !== 0) throw Error('local host fixture failed');

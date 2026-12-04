@@ -1,6 +1,6 @@
 'use strict';
 const test=require('node:test'), assert=require('node:assert/strict');
-const {runRebuild,componentFor,profilePreview}=require('../rebuildCoordinator');
+const {runRebuild,componentFor,profilePreview,previewForError}=require('../rebuildCoordinator');
 const links=[['l','p','r'],['m','r','b'],['n','b','c'],['x','x','y']].map(([_id,portalNode,bridgeNode])=>({_id,portalNode,bridgeNode}));
 const client={tag:'custom',protocol:'vless',port:443,settings:{clients:[{id:'not-a-public-value',email:'foo'}]},streamSettings:{realitySettings:{serverNames:['private.invalid'],privateKey:'private-config-text'}}};
 function fixture(){const trace=[], store=new Map(),configs=new Map();let locked=false;
@@ -38,6 +38,45 @@ test('the link fingerprint depends on values, not array layout or object identit
     const a={items:packed,binary:[sample,sample]}, b={binary:[Buffer.from(sample),Buffer.from(sample)],items:holey};
     assert.deepEqual(a,b);
     assert.ok(linkSnapshotBytes(a).equals(linkSnapshotBytes(b)));
+});
+
+test('account exit Preview binds the network candidate but cannot dispatch either transition',async()=>{
+    const {d,store,configs,trace}=fixture();
+    for(const id of ['b','c','p','r'])store.set(id,structuredClone(configs.get(id)));
+    const readOnly=[];
+    d.checkActivation=async(_ids,_retirement,options)=>readOnly.push(options);
+    for(const effect of ['stagePair','prepareActivation','persistKeys','markDelete','activateSerial'])
+        d[effect]=async()=>assert.fail(effect);
+    const config=configs.get('r')[0].config;
+    config.inbounds.push({tag:'relay-l2tp-x-'+'a'.repeat(24),port:32001,protocol:'dokodemo-door'});
+    let accountNetwork=new Map([['r',[1,'nftCandidate','netCandidate','splitNetCandidate']]]);
+    const build=d.build;
+    d.build=async(...args)=>({...await build(...args),accountNetwork});
+    const req={linkId:'m'};
+    const see=async expected=>{
+        const preview=await runRebuild(d,{...req,preview:true});
+        assert.equal(preview.allowed,false);
+        assert.equal(preview.accountExitPreviewOnly,true);
+        assert.equal(preview.nodes.find(n=>n.nodeId==='r').accountExitChange,expected);
+        assert.ok(!JSON.stringify(preview).includes('nftCandidate'));
+        await assert.rejects(runRebuild(d,{...req,expectedPreview:preview.previewId}),e=>
+            e.code==='REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY'&&previewForError(e).previewId===preview.previewId);
+        return preview.previewId;
+    };
+    await see('xray-restart');
+    store.set('r',structuredClone(configs.get('r')));
+    const old=await see(undefined); // same JSON is not active ownership
+    accountNetwork=new Map([['r',[1,'nftCandidateOther','netCandidate','splitNetCandidate']]]);
+    assert.notEqual(await see(undefined),old);
+    configs.get('b')[1].config.routing.rules.push({tag:'non-map-change'});
+    await see('xray-restart');
+    configs.get('b')[1].config.routing.rules.pop();
+    config.inbounds.pop();
+    accountNetwork=new Map();
+    await see('xray-restart');
+    assert.deepEqual(trace.filter(e=>!e.startsWith('build:')),[]);
+    assert.equal(readOnly.length,5);
+    assert.ok(readOnly.every(options=>options.accountExitPreviewOnly===true));
 });
 
 test('live scoped removal with no desired channels can join a proven serial plan only with authority and confirmation', async () => {

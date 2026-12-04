@@ -8,6 +8,7 @@ const { transactOnce, AcknowledgedCommitCleanupError, ReservationOutcomeUnknownE
 const { readDirectory, checkDirectory, writeDirectory, logicalAccount } = require('./rebuildRelayDirectory');
 const { createRecoveryStore, plain } = require('./rebuildRelayInstallRecoveryStore');
 const { readClassicOperations } = require('./rebuildRelayAccountInventory');
+const { APPLIED_ACCOUNT_MAP, hasAppliedAccountExits } = require('./rebuildAccountExitGuard');
 
 const { validPercent } = require('./rebuildInstallProgress');
 const fail = code => Object.assign(new Error(code), { code });
@@ -20,16 +21,17 @@ const read = (query, session) => session ? query.session(session).lean() : query
 const updateOnce = (model, filter, update, options) => model.updateMany(filter, update, options);
 const deleteOnce = (model, filter, options) => model.deleteMany(filter, options);
 
-const privateStateFields = '+pskEncrypted +rebuildInstallToken +rebuildMachineId';
+const privateStateFields = `+pskEncrypted +rebuildInstallToken +rebuildMachineId +${APPLIED_ACCOUNT_MAP}`;
 const accountKeys = ['_id', 'relayNode', 'login', 'ip', 'passwordEncrypted', 'enabled', 'desiredRevision', 'appliedRevision',
     'syncStatus', 'syncOperationId', 'lastSyncedAt', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy', 'comment',
-    'lastError', 'lastErrorCode'];
+    'lastError', 'lastErrorCode', 'rebuildExit'];
 const emptyFields = ['pskEncrypted', 'pskHint', 'backupId', 'managedVersion', 'configFingerprint', 'rebuildInstallToken',
     'rebuildMachineId', 'activePathKey', 'routeGroup', 'routingVersion', 'operationId', 'installedAt', 'lastVerifiedAt',
     'lastSyncAt', 'appliedTopologyRevision'];
 const zeroFields = ['secretRevision', 'pppDriftQueueFence', 'replacementFence'];
 function isPristine(row) {
     return row == null || (row.status === 'not_installed' && row.desiredState === 'absent'
+        && !hasAppliedAccountExits(row)
         && [undefined, null, 'route-group'].includes(row.routingMode)
         && zeroFields.every(key => row[key] == null || row[key] === 0)
         && emptyFields.every(key => row[key] == null || row[key] === ''));
@@ -70,7 +72,8 @@ function createStore(State, User, listMode) {
         };
         const initialProgress = { stage: 'reserve', percent: 10, at: now };
         const key = { _id: stateId, node: nodeId };
-        const fence = { ...key, ...exact({ ...prior, ...fields }, [...Object.keys(fields), ...zeroFields, ...emptyFields]) };
+        const ownershipFields = [...Object.keys(fields), ...zeroFields, ...emptyFields, APPLIED_ACCOUNT_MAP];
+        const fence = { ...key, ...exact({ ...prior, ...fields }, ownershipFields) };
         const replicas = accounts.map(account => ({ _id: new Types.ObjectId(), relayNode: new Types.ObjectId(nodeId),
             ...account, appliedRevision: 0, syncStatus: 'pending', createdAt: now, updatedAt: now }));
         const reservation = { nodeId, fence, fields, prior, replicas, directory: sourceSnapshot.directory, inherited };
@@ -86,7 +89,7 @@ function createStore(State, User, listMode) {
             if (!session) reservationMayPersist = true;
             const options = writeIn(session);
             if (prior) {
-                const before = exact(prior, [...Object.keys(fields), ...zeroFields, ...emptyFields]);
+                const before = exact(prior, ownershipFields);
                 requireOne(await updateOnce(State, { ...key, ...before }, { $set: { ...fields, installProgress: initialProgress } }, options), 'matchedCount');
             } else {
                 // The unique node index excludes any independently created row.
@@ -119,7 +122,7 @@ function createStore(State, User, listMode) {
     async function verifyReservation({ nodeId, fence, replicas, directory }, session) {
         await checkDirectory(User.db, directory, session);
         if (!(await read(State.findOne(fence).select('_id'), session))) throw fail(STATE_CHANGED);
-        const rows = await read(User.find({ relayNode: nodeId }).select('+passwordEncrypted').limit(replicas.length + 1), session);
+        const rows = await read(User.find({ relayNode: nodeId }).select('+passwordEncrypted +rebuildExit').limit(replicas.length + 1), session);
         const byRowId = new Map(rows.map(row => [String(row._id), row]));
         if (rows.length !== replicas.length || replicas.some(row => {
             const current = byRowId.get(String(row._id));

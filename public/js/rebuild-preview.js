@@ -50,6 +50,8 @@
             const lines = [name + ' — ' + labels[role] + ': ' + summary,
                 settingsChanged ? labels.settingsChanged : labels.settingsUnchanged];
             if (node.routingServiceRequired === true && labels.routingServiceRequired) lines.push(labels.routingServiceRequired);
+            if (node.accountExitChange === 'xray-restart' && labels.accountExitRestart) lines.push(labels.accountExitRestart);
+            if (node.accountExitChange === 'xray-unchanged' && labels.accountExitXrayUnchanged) lines.push(labels.accountExitXrayUnchanged);
             if (labels.mainRestartCount && Number.isSafeInteger(node.mainRestartCount) && node.mainRestartCount > 0) {
                 mainRestart = true;
                 lines.push(labels.mainRestartCount.replace('{count}', node.mainRestartCount));
@@ -186,6 +188,22 @@
         const labels = window._networkRebuildPreviewI18n;
         const copy = labels?.mainCutover;
         if (status !== 409 || !labels) return null;
+        if (error?.code === 'REBUILD_ACCOUNT_EXIT_LAYOUT_LEGACY' && error.retryAllowed === false) {
+            return { title: labels.refused, message: labels.accountExitLayoutLegacy || labels.unavailable };
+        }
+        if (error?.code === 'REBUILD_ACCOUNT_EXIT_GEO_CHAIN_UNSUPPORTED' || error?.code === 'REBUILD_ACCOUNT_EXIT_PLAIN_CHAIN_UNVERIFIED') {
+            const message = error.code === 'REBUILD_ACCOUNT_EXIT_GEO_CHAIN_UNSUPPORTED'
+                ? labels.accountExitGeoChainUnsupported : labels.accountExitPlainChainUnverified;
+            return { title: labels.refused, message: message || labels.unavailable };
+        }
+        if (error?.code === 'REBUILD_L2TP_ACCOUNT_PORTS_UNCONFIRMED' || error?.code === 'REBUILD_L2TP_ACCOUNT_PORT_COLLISION') {
+            const { protocol, port } = error;
+            const collision = error.code === 'REBUILD_L2TP_ACCOUNT_PORT_COLLISION' && ['tcp', 'udp'].includes(protocol)
+                && Number.isSafeInteger(port) && port > 0 && port <= 65535;
+            const message = collision ? labels.accountExitPortCollision?.replace('{protocol}', protocol.toUpperCase()).replace('{port}', port)
+                : labels.accountExitPortsUnconfirmed;
+            return { title: labels.refused, message: message || labels.unavailable };
+        }
         if (error?.code === 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE' && error.outcome === 'not-dispatched' &&
             error.retryAllowed === false && error.reason === 'live-scoped-transition-unavailable') {
             return { title: labels.refused, message: labels.liveScopedTransitionUnavailable };
@@ -233,13 +251,16 @@
         }
         const { previewId } = report;
         const text = rebuildPreviewText(report.nodes, removing, lookupNode, labels, report.transitBlocked === true);
+        if (report.accountExitPreviewOnly === true && labels.accountExitPreviewOnly) {
+            text.warning = [labels.accountExitPreviewOnly, text.warning].filter(Boolean).join('\n');
+        }
         if (report.transitBlocked === true) {
             const reason = report.transitRefusal === 'live-scoped-transition-unavailable'
                 ? labels.liveScopedTransitionUnavailable : labels.transitBlocked;
             text.warning = [text.warning, reason].filter(Boolean).join('\n\n');
         }
         if (report.noChanges === true && !removing) text.details = [labels.scopedNoChanges, text.details].filter(Boolean).join('\n\n');
-        const allowed = report.allowed && !text.protectedChanged && report.transitBlocked !== true &&
+        const allowed = report.allowed && report.accountExitPreviewOnly !== true && !text.protectedChanged && report.transitBlocked !== true &&
             !report.nodes.some(node => node.routingServiceRequired === true);
         if (allowed && (typeof previewId !== 'string' || ![64, 128].includes(previewId.length) || /[^a-f0-9]/.test(previewId))) {
             return stop(labels.unavailable);
