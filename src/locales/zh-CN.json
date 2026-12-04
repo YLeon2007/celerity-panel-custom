@@ -1730,9 +1730,8 @@
   "network": {
     "removeUnreachable": {
       "title": "移除不可达链路",
-      "oneSideWarning": "不可达节点会保留旧配置。可达端将不再为此链路提供服务。不可达节点恢复后，需要单独清理其配置。",
+      "oneSideWarning": "服务器 {offline} 不可达。链路将从面板移除。可达服务器 {reachable} 上的链路设置将保留至下次应用该服务器的配置。",
       "panelOnlyWarning": "仅从面板移除？两个节点均不会更改。如果两端带着旧配置恢复，链路可能仍然可用。",
-      "confirmOneSide": "移除链路",
       "confirmPanelOnly": "仅从面板移除",
       "skipped": "不会更改的节点",
       "source": "源节点",
@@ -1740,7 +1739,7 @@
       "changes": "可达端的计划变更",
       "dependencies": "剩余依赖",
       "none": "无",
-      "deleted": "已移除链路。如跳过了不可达节点，仍需单独清理该节点。",
+      "oneSideDeleted": "已仅从面板移除链路，两个节点均未更改。服务器 {reachable} 上的链路设置将保留至下次应用该服务器的配置。",
       "panelOnlyDeleted": "已仅从面板移除链路，两个节点均未更改。",
       "applyUnknown": "未能确认配置应用结果。请先核对节点和面板状态，不要重复执行移除。",
       "settlementUnknown": "面板未能确认移除已完成。请先核对面板状态，不要重复执行移除。",

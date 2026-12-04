@@ -32,8 +32,8 @@ previewLabels.bridgePlaceholderUnproved = t('network.bridgePlaceholderUnproved')
 if (locals.canRemoveUnreachable === true) {
     const removal = typeof locales !== 'undefined' ? locales?.network?.removeUnreachable : undefined;
     previewLabels.removeUnreachable = Object.fromEntries([
-        'title', 'oneSideWarning', 'panelOnlyWarning', 'confirmOneSide', 'confirmPanelOnly', 'skipped', 'source', 'target',
-        'changes', 'dependencies', 'none', 'deleted', 'panelOnlyDeleted', 'applyUnknown', 'settlementUnknown', 'confirmUnknown',
+        'title', 'oneSideWarning', 'oneSideDeleted', 'panelOnlyWarning', 'confirmPanelOnly', 'skipped', 'source', 'target',
+        'changes', 'dependencies', 'none', 'panelOnlyDeleted', 'applyUnknown', 'settlementUnknown', 'confirmUnknown',
         'refused', 'confirmRefused', 'sessionChanged', 'loading', 'noLinks', 'readFailed', 'cleanupUnconfirmed', 'otherDependency',
         'ordinaryStale', 'inactive', 'referenceOnly', 'truncated', 'nodeUnknown', 'nodeDeleted',
     ].map(key => [key, t('network.removeUnreachable.' + key)]));
@@ -98,4 +98,4 @@ previewLabels.close = t('common.close');
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
-<script src="/js/rebuild-preview.js?v=085883ffd556bb05"></script>
+<script src="/js/rebuild-preview.js?v=963806aa38367b4f"></script>

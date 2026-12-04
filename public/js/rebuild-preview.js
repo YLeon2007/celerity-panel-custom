@@ -314,31 +314,37 @@
     function renderPlan(plan, linkId, copy) {
         if (!plan || Object.hasOwn(plan, 'error') || plan.linkId !== linkId ||
             !['ordinary', 'one-side', 'panel-only'].includes(plan.mode) ||
-            ![plan.skipped, plan.changes, plan.dependencies].every(rows => Array.isArray(rows) && rows.length <= 50)) return null;
-        const { mode, skipped, changes, dependencies, token } = plan;
-        const count = mode === 'ordinary' ? 0 : mode === 'one-side' ? 1 : 2;
-        if (skipped.length !== count || (mode === 'panel-only' && changes.length) ||
+            ![plan.skipped, plan.changes, plan.dependencies].every(rows => Array.isArray(rows) && rows.length <= 50) ||
+            plan.changes.length !== 0) return null;
+        const { mode, skipped, dependencies, token } = plan;
+        if (mode === 'one-side') {
+            const { skippedEndpoints, applyNodeId, applyNodeName } = plan;
+            if (skipped.length !== 1 || !publicId(skipped[0]) || !publicId(applyNodeId) ||
+                skipped[0].toLowerCase() === applyNodeId.toLowerCase() || !Array.isArray(skippedEndpoints) ||
+                skippedEndpoints.length !== 1 || skippedEndpoints[0]?.nodeId !== skipped[0]) return null;
+            const names = { offline: oneLine(skippedEndpoints[0].name) || skipped[0], reachable: oneLine(applyNodeName) || applyNodeId };
+            const text = template => template.replace(/\{(offline|reachable)\}/g, (_, key) => names[key]);
+            return { mode, token, applyNodeId, text, ...panelPlanConsent(plan, copy) };
+        }
+        const count = mode === 'ordinary' ? 0 : 2;
+        if (skipped.length !== count ||
             skipped.some(node => !publicId(node?.nodeId) || !['source', 'target'].includes(node.side)) ||
             new Set(skipped.map(node => node.side)).size !== count || new Set(skipped.map(node => node.nodeId)).size !== count) return null;
         if (mode === 'ordinary') {
-            return plan.allowed === false || dependencies.length || changes.length || Object.hasOwn(plan, 'token') ? null : { mode };
+            return plan.allowed === false || dependencies.length || Object.hasOwn(plan, 'token') ? null : { mode };
         }
-        const plannedChanges = changes.map(row => {
-            if (!['relay', 'bridge'].includes(row?.role) || !['main', 'bridge'].includes(row.profile) ||
-                !['inbound', 'outbound', 'routing-rule'].includes(row.type)) return '';
-            return [row.role, row.profile, row.type, oneLine(row.tag), oneLine(row.outboundTag),
-                ...(Array.isArray(row.inboundTags) ? row.inboundTags.slice(0, 50).map(oneLine) : [])].filter(Boolean).join(' · ');
-        });
+        const consent = panelPlanConsent(plan, copy);
+        return { mode, token, ...consent, details: [linkId,
+            section(copy.skipped, skipped.map(node => `${copy[node.side]}: ${oneLine(node.name) || node.nodeId}`), copy),
+            section(copy.changes, [], copy), consent.details,
+        ].join('\n\n') };
+    }
+
+    function panelPlanConsent({ allowed, dependencies, token }, copy) {
         const remaining = dependencies.map(row => [fixedLabel(copy.dependencyKinds, row?.kind) || copy.otherDependency,
             publicId(row?.id) ? row.id : ''].filter(Boolean).join(' · '));
-        const allowed = plan.allowed !== false && dependencies.length === 0 && plannedChanges.every(Boolean) &&
-            (mode !== 'one-side' || changes.length > 0) && typeof token === 'string' && token.length === 64 && !/[^a-f0-9]/.test(token);
-        const details = [linkId,
-            section(copy.skipped, skipped.map(node => `${copy[node.side]}: ${oneLine(node.name) || node.nodeId}`), copy),
-            section(copy.changes, plannedChanges.filter(Boolean), copy),
-            section(copy.dependencies, remaining, copy),
-        ].join('\n\n');
-        return { mode, token, allowed, details, blocked: remaining.length > 0 };
+        return { allowed: allowed !== false && remaining.length === 0 && typeof token === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(token),
+            details: section(copy.dependencies, remaining, copy), blocked: remaining.length > 0 };
     }
 
     async function removeOrdinary(linkId, csrf, lookupNode, copy) {
@@ -365,10 +371,10 @@
         }
     }
 
-    async function showRemovalResult(linkId, key, copy, code) {
+    async function showRemovalResult(linkId, key, copy, code, warning = removalWarning(copy, key, code)) {
         if (!['ordinaryStale', 'confirmRefused'].includes(key)) removalResults.set(linkId, key);
         // Readback cannot certify the mutation or hide the result if it fails.
-        await Promise.all([refreshRemovedLink(linkId), showRefusal(removalWarning(copy, key, code), copy.title)]);
+        await Promise.all([refreshRemovedLink(linkId), showRefusal(warning, copy.title)]);
     }
 
     // The plan is server-owned: never infer reachability from telemetry, and
@@ -394,27 +400,29 @@
             if (plan.mode === 'ordinary') {
                 return await removeOrdinary(linkId, csrf, lookupNode, copy);
             }
-            const panelOnly = plan.mode === 'panel-only';
+            const oneSide = plan.mode === 'one-side';
             const approved = await showRebuildPreview({ title: copy.title, details: plan.details, allowed: plan.allowed,
-                warning: plan.allowed ? copy[panelOnly ? 'panelOnlyWarning' : 'oneSideWarning'] :
+                warning: plan.allowed ? (oneSide ? plan.text(copy.oneSideWarning) : copy.panelOnlyWarning) :
                     removalWarning(copy, 'refused', plan.blocked ? 'REBUILD_UNREACHABLE_IN_USE' : undefined),
-                applyLabel: copy[panelOnly ? 'confirmPanelOnly' : 'confirmOneSide'] }, labels);
+                applyLabel: copy.confirmPanelOnly }, labels);
             if (!approved) return;
             if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged);
             let key = 'confirmUnknown', code;
             try {
                 const { status, data } = await cascadeJson(`${path}/confirm`, { method: 'POST', csrf, timeout: 120000,
-                    body: { token: plan.token, ...(panelOnly && { panelOnly: true }) } });
+                    body: { token: plan.token, ...(!oneSide && { panelOnly: true }) } });
                 code = data?.error?.code;
-                if (status === 200 && data?.deleted === linkId && data.outcome === (panelOnly ? 'panel-only' : 'deleted') &&
-                    !Object.hasOwn(data, 'error')) key = panelOnly ? 'panelOnlyDeleted' : 'deleted';
+                if (status === 200 && data?.deleted === linkId && data.outcome === 'panel-only' &&
+                    (oneSide ? data.applyNodeId === plan.applyNodeId : !Object.hasOwn(data, 'applyNodeId')) &&
+                    !Object.hasOwn(data, 'error')) key = 'panelOnlyDeleted';
                 else if (status === 409 && code === 'REBUILD_UNREACHABLE_APPLY_UNKNOWN') key = 'applyUnknown';
                 else if (status === 409 && code === 'REBUILD_UNREACHABLE_SETTLEMENT_UNKNOWN') key = 'settlementUnknown';
                 else if (status === 409 && code === 'REBUILD_UNREACHABLE_COMMITTED_CLEANUP_FAILED') key = 'cleanupUnconfirmed';
                 else if (status === 409 && ['REBUILD_PREVIEW_CHANGED', 'REBUILD_UNREACHABLE_TOKEN_INVALID',
                     'REBUILD_UNREACHABLE_IN_USE', 'REBUILD_UNREACHABLE_DISABLED', 'REBUILD_DISABLED', 'REBUILD_BUSY'].includes(code)) key = 'confirmRefused';
             } catch (_) { /* A lost or unusable Confirm reply is also uncertain. */ }
-            await showRemovalResult(linkId, key, copy, key === 'confirmRefused' ? code : undefined);
+            await showRemovalResult(linkId, key, copy, key === 'confirmRefused' ? code : undefined,
+                oneSide && key === 'panelOnlyDeleted' ? plan.text(copy.oneSideDeleted) : undefined);
         } finally {
             removingUnreachable = false;
         }

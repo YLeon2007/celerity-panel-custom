@@ -18,6 +18,7 @@ const root = path.resolve(__dirname, '..');
 const [source, target, linkId] = ['1', '2', '3'].map(n => n.repeat(24));
 const csrf = 'A'.repeat(43), token = 'f'.repeat(64), ordinaryToken = 'a'.repeat(128);
 const marker = '<img data-fixture-injected src="/unexpected">';
+const reachableName = 'Portal $& <b data-fixture-injected>Y</b>';
 const base = `/api/cascade/rebuild/links/${linkId}/remove-unreachable`;
 const nodePage = `/panel/nodes/${source}`;
 const normalPreview = '/api/cascade/rebuild/preview', normalDelete = `/api/cascade/links/${linkId}`;
@@ -37,12 +38,13 @@ const card = `#nodesTable [data-remove-unreachable-node="${source}"]`;
 const cardLink = `${card} [data-remove-unreachable-link]`;
 const nodeDelete = `#nodesTable [data-delete-rebuild-node="${source}"]`;
 const mapLink = '.nm-insp [data-remove-unreachable-link]';
-const previewBody = mode => ({ linkId, mode, ...(mode === 'ordinary' ? {} : { token }),
-    skipped: mode === 'ordinary' ? [] : [
-        { nodeId: target, side: 'target', name: marker },
-        ...(mode === 'panel-only' ? [{ nodeId: source, side: 'source', name: 'Portal' }] : []),
+const previewBody = (mode, applyNodeId = source) => ({ linkId, mode, ...(mode === 'ordinary' ? {} : { token }),
+    skipped: mode === 'ordinary' ? [] : mode === 'one-side' ? [applyNodeId === source ? target : source] : [
+        { nodeId: target, side: 'target', name: marker }, { nodeId: source, side: 'source', name: 'Portal' },
     ],
-    changes: mode === 'one-side' ? [{ role: 'bridge', profile: 'bridge', type: 'inbound', tag: 'owned-inbound', secret: 'private-config-fixture' }] : [],
+    ...(mode === 'one-side' && { skippedEndpoints: [{ nodeId: applyNodeId === source ? target : source, name: marker }],
+        applyNodeId, applyNodeName: reachableName }),
+    changes: [],
     dependencies: [],
 });
 const ordinaryReport = previewId => ({ allowed: true, previewId,
@@ -55,10 +57,10 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
     const scratch = mkdtempSync(path.join(process.env.TMPDIR, 'unreachable-browser-'));
     const browser = new Firefox();
     const requests = [], errors = [];
-    let scenario, present, reads, pageReads, holdRead, waiting, reply, nodePresent;
+    let scenario, present, reads, pageReads, holdRead, waiting, reply, nodePresent, releaseConfirm;
     const nodeReads = [];
     const reset = (mode, response) => {
-        scenario = mode; present = true; reads = 0; pageReads = 0; holdRead = false; waiting = null; reply = response;
+        scenario = mode; present = true; reads = 0; pageReads = 0; holdRead = false; waiting = releaseConfirm = null; reply = response;
         nodePresent = true;
         requests.length = errors.length = nodeReads.length = 0;
     };
@@ -134,8 +136,9 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             const body = JSON.parse(Buffer.concat(parts).toString());
             requests.push([req.method, route, body]);
             if (route === `${base}/preview`) return reply?.preview
-                ? send(reply.preview.data, reply.preview.status) : send(previewBody(scenario));
+                ? send(reply.preview.data, reply.preview.status) : send(previewBody(scenario, reply?.applyNodeId));
             if (route === `${base}/confirm`) {
+                if (reply?.holdConfirm) await new Promise(resolve => { releaseConfirm = resolve; });
                 if (reply?.drop) {
                     // Lose the result after response headers, not before the
                     // browser's HTTP stack knows the request got a response.
@@ -144,7 +147,8 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                 }
                 if (reply?.confirm) return send(reply.confirm.data, reply.confirm.status);
                 present = false;
-                return send({ outcome: scenario === 'panel-only' ? scenario : 'deleted', deleted: linkId });
+                return send({ outcome: 'panel-only', deleted: linkId,
+                    ...(scenario === 'one-side' && { applyNodeId: reply?.applyNodeId ?? source }) });
             }
             if (route === normalPreview) return send({ allowed: true, previewId: ordinaryToken,
                 nodes: [source, target].map(nodeId => ({ nodeId, profiles: ['main', 'bridge'].map(profile => ({
@@ -192,6 +196,8 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         const postPreview = ['POST', `${base}/preview`, {}];
         const confirm = (body = { token }) => ['POST', `${base}/confirm`, body];
         const waitForResult = text => browser.wait(`${visibleDialog} && ${warning}.includes(${JSON.stringify(text)})`);
+        const oneSideWarning = `Сервер ${marker} недоступен. Связь будет удалена из панели. На доступном сервере ${reachableName} её настройки останутся до следующего применения конфигурации ${reachableName}.`;
+        const oneSideDeleted = `Связь удалена только из панели. Ни один узел не изменён. На сервере ${reachableName} настройки связи останутся до следующего применения конфигурации ${reachableName}.`;
 
         const markOrdinaryRemove = () => browser.evaluate(`(() => {
             const btn = Array.from(document.querySelectorAll('.nm-link-actions button')).find(b => b.textContent === ${JSON.stringify(t('network.map.linkActions.remove', 'en'))});
@@ -218,10 +224,9 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         assert.ok(await browser.evaluate(`document.querySelector(${JSON.stringify(card)}).innerText.includes(${JSON.stringify(words('ru').referenceOnly)})`));
         assert.equal(await browser.evaluate(`document.querySelectorAll(${JSON.stringify(cardLink)}).length`), 1);
         await browser.click(cardLink); await browser.wait(visibleDialog);
-        assert.equal(await browser.evaluate(warning), words('ru').oneSideWarning);
-        assert.ok(await browser.evaluate(`${details}.includes(${JSON.stringify(marker)}) && ${details}.includes('inbound') && ${details}.includes('owned-inbound')`));
+        assert.equal(await browser.evaluate(warning), oneSideWarning);
+        assert.equal(await browser.evaluate(`document.querySelector('${apply}').textContent`), words('ru').confirmPanelOnly);
         assert.equal(await browser.evaluate('!!document.querySelector("[data-fixture-injected]")'), false);
-        assert.equal(await browser.evaluate(`${details}.includes('private-config-fixture')`), false);
         await browser.click(close);
         await browser.wait(`!${visibleDialog}`);
         assert.deepEqual(requests, [postPreview]);
@@ -229,13 +234,32 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         const priorReads = reads;
         holdRead = true;
         await browser.click(apply);
-        await waitForResult(words('ru').deleted);
+        await waitForResult(oneSideDeleted);
         assert.deepEqual(requests, [postPreview, postPreview, confirm()]);
         for (let i = 0; i < 30 && !waiting; i++) await new Promise(resolve => setTimeout(resolve, 50));
         assert.ok(waiting, 'card readback began before the result');
         holdRead = false; waiting();
         await browser.wait(`document.querySelector(${JSON.stringify(card)}).innerText.includes(${JSON.stringify(words('ru').noLinks)})`);
         assert.ok(reads > priorReads); assert.equal(pageReads, 1);
+
+        reset('one-side', { holdConfirm: true, applyNodeId: target });
+        await open({ map: true, lang: 'ru' }); await openMapEdge();
+        await browser.click(mapLink); await waitForResult(oneSideWarning);
+        await browser.click(apply);
+        for (let i = 0; i < 30 && !releaseConfirm; i++) await new Promise(resolve => setTimeout(resolve, 50));
+        assert.ok(releaseConfirm, 'panel settlement was requested');
+        assert.deepEqual(requests, [postPreview, confirm()]);
+        assert.equal(await browser.evaluate(`${visibleDialog} || !document.querySelector('.nmc-pill[data-link]')`), false,
+            'while settlement is pending, no success dialog or optimistic row removal');
+        releaseConfirm();
+        await waitForResult(oneSideDeleted);
+        assert.equal(await browser.evaluate('!!document.querySelector("[data-fixture-injected]")'), false);
+        assert.equal(await browser.evaluate(`document.querySelector('${apply}').hidden`), true);
+        await browser.wait('!document.querySelector(".nmc-pill[data-link]")');
+        await browser.click(close); await browser.wait(`!${visibleDialog} && !C3RebuildPreview.isRemovingUnreachable()`);
+        assert.deepEqual(requests, [postPreview, confirm()], 'no host write follows acknowledged one-sided removal');
+        assert.equal(pageReads, 1);
+        assert.deepEqual(errors, []);
 
         reset('panel-only');
         await open({ map: true, lang: 'zh-CN' }); await verifyAsset('network/dist/index.js'); await openMapEdge();
@@ -247,12 +271,13 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         await browser.wait('!document.querySelector(".nmc-pill[data-link]")');
         assert.equal(pageReads, 1);
 
-        for (const [code, key, surface] of [
-            ['REBUILD_UNREACHABLE_APPLY_UNKNOWN', 'applyUnknown', 'map'],
-            ['REBUILD_UNREACHABLE_SETTLEMENT_UNKNOWN', 'settlementUnknown', 'card'],
-            [null, 'confirmUnknown', 'card'],
+        for (const [reply, key, surface] of [
+            [{ confirm: { status: 409, data: { error: { code: 'REBUILD_UNREACHABLE_APPLY_UNKNOWN', message: marker } } } }, 'applyUnknown', 'map'],
+            [{ confirm: { status: 409, data: { error: { code: 'REBUILD_UNREACHABLE_SETTLEMENT_UNKNOWN', message: marker } } } }, 'settlementUnknown', 'card'],
+            [{ drop: true }, 'confirmUnknown', 'card'],
+            [{ confirm: { status: 200, data: { outcome: 'panel-only', deleted: linkId, applyNodeId: target } } }, 'confirmUnknown', 'map'],
         ]) {
-            reset('one-side', code ? { confirm: { status: 409, data: { error: { code, message: marker } } } } : { drop: true });
+            reset('one-side', reply);
             await open({ map: surface === 'map' });
             if (surface === 'map') await openMapEdge(); else await openCard();
             const button = surface === 'map' ? mapLink : cardLink;
@@ -414,7 +439,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             throw Error(`Node card did not open: ${JSON.stringify({ state, reads, errors })}`, { cause: error });
         }
         await browser.click(editLink); await browser.wait(visibleDialog);
-        await browser.click(apply); await waitForResult(words('en').deleted);
+        await browser.click(apply); await waitForResult(words('en').oneSideDeleted.replace('{reachable}', () => reachableName));
         await browser.wait(`!document.querySelector('${editLink}, [data-node-cascade-link]')`);
         assert.deepEqual(requests, [postPreview, confirm()]);
         assert.equal(pageReads, 1);
@@ -424,6 +449,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         assert.deepEqual(errors, []);
     } finally {
         waiting?.();
+        releaseConfirm?.();
         await browser.close();
         await new Promise(resolve => server.close(resolve));
         rmSync(scratch, { recursive: true, force: true });
