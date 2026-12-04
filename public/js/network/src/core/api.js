@@ -125,9 +125,11 @@ export function createRebuildClient() {
         return data;
     }
 
-    function apply(path, method, expectedPreview, fields) {
+    function apply(path, method, expectedPreview, fields, acceptClientChanges) {
         if (!isPreviewId(expectedPreview)) throw new Error('Invalid preview ID');
-        return request(path, method, { ...fields, expectedPreview });
+        if (acceptClientChanges !== undefined && (typeof acceptClientChanges !== 'string' ||
+            !/^[a-f0-9]{64}(?![\s\S])/.test(acceptClientChanges))) throw new Error('Invalid client change consent');
+        return request(path, method, { ...fields, expectedPreview, ...(acceptClientChanges !== undefined && { acceptClientChanges }) });
     }
 
     return Object.freeze({
@@ -136,10 +138,10 @@ export function createRebuildClient() {
             if (!isObjectId(linkId)) throw new Error('Invalid cascade link ID');
             return request('/rebuild/preview', 'POST', { linkId, ...(removing === true && { remove: true }) });
         },
-        deploy: (id, expectedPreview) => apply(`${linkPath(id)}/deploy`, 'POST', expectedPreview),
-        deployChain(id, expectedPreview) {
+        deploy: (id, expectedPreview, consent) => apply(`${linkPath(id)}/deploy`, 'POST', expectedPreview, undefined, consent),
+        deployChain(id, expectedPreview, consent) {
             if (!isObjectId(id)) throw new Error('Invalid cascade link ID');
-            return apply('/chain/deploy', 'POST', expectedPreview, { linkId: id });
+            return apply('/chain/deploy', 'POST', expectedPreview, { linkId: id }, consent);
         },
         remove: (id, expectedPreview) => apply(linkPath(id), 'DELETE', expectedPreview),
         checkHealth: id => request(`${linkPath(id)}/health`, 'GET'),

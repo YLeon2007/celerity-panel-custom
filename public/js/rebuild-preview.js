@@ -11,6 +11,51 @@
     const publicId = value => typeof value === 'string' && value.length === 24 && /^[a-f0-9]+$/i.test(value);
     const channelRef = value => typeof value === 'string' && /^[a-f0-9]{8}(?![\s\S])/.test(value);
     const oneLine = value => typeof value === 'string' ? value.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, ' ').trim().slice(0, 120) : '';
+    const validPort = value => Number.isInteger(value) && value > 0 && value <= 65535;
+    const clientFields = ['tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'shortIds', 'flow'];
+
+    function clientValue(field, value) {
+        if (value == null || value === '') return '—';
+        if (field === 'port') return validPort(value) ? String(value) : null;
+        if (field === 'tag') return oneLine(value) || null;
+        if (['dest', 'sni', 'shortIds'].includes(field)) {
+            const pattern = field === 'shortIds' ? /^[a-f0-9]{0,16}(?![\s\S])/i : /^[\w.*:\[\]-]{1,253}(?![\s\S])/u;
+            const list = Array.isArray(value) ? value : [value];
+            return list.length <= 32 && list.every(item => typeof item === 'string' && pattern.test(item))
+                ? list.map(item => item || '—').join(', ') || '—' : null;
+        }
+        return typeof value === 'string' && /^[\w.-]{1,40}(?![\s\S])/.test(value) ? value : null;
+    }
+
+    function clientChangeLines(report, copy) {
+        if (!copy || !Array.isArray(report.clientChanges) || !report.clientChanges.length) return null;
+        const nodes = new Map(report.nodes.map(node => [node.nodeId, node]));
+        const lines = new Map();
+        for (const row of report.clientChanges) {
+            if (!publicId(row?.nodeId) || !nodes.has(row.nodeId) || lines.has(row.nodeId) ||
+                !Array.isArray(row.inbounds) || !row.inbounds.length) return null;
+            const inbounds = [];
+            for (const inbound of row.inbounds) {
+                if (!Array.isArray(inbound?.changes) || !inbound.changes.length) return null;
+                const seen = new Set();
+                const heading = copy.inbound.replace(/\{(tag|port)\}/g, (_, key) => key === 'tag'
+                    ? oneLine(inbound.tag) || '—' : validPort(inbound.port) ? String(inbound.port) : '—');
+                const fields = [heading];
+                for (const change of inbound.changes) {
+                    const field = change?.field;
+                    if (!clientFields.includes(field) || seen.has(field)) return null;
+                    seen.add(field);
+                    const before = field === 'keys' ? null : clientValue(field, change.before);
+                    const after = field === 'keys' ? null : clientValue(field, change.after);
+                    fields.push(`  • ${copy.fields[field]}: ${field === 'keys' ? copy.keyChanged
+                        : before === null || after === null || before === after ? copy.changed : `${before} → ${after}`}`);
+                }
+                inbounds.push(fields.join('\n'));
+            }
+            lines.set(row.nodeId, { name: oneLine(row.nodeName), inbounds });
+        }
+        return lines;
+    }
 
     function exitName(exit, lookupNode, labels) {
         if (exit === null) return labels.noPortalExit;
@@ -24,7 +69,7 @@
         return `${name} (${label ? `${label} · ${shortId}` : shortId})`;
     }
 
-    function rebuildPreviewText(nodes, removing, lookupNode, labels, transit) {
+    function rebuildPreviewText(nodes, removing, lookupNode, labels, transit, clientChanges) {
         const details = [], warnings = [];
         let protectedChanged = false;
         let mainRestart = false;
@@ -34,7 +79,8 @@
             // Render the name as a single line even in the plain-text fallback.
             const label = typeof inventory?.label === 'string'
                 ? inventory.label.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, ' ').trim() : '';
-            const name = label && label !== node.nodeId ? label : labels.unknownNode.replace('{number}', index + 1);
+            const client = clientChanges?.get(node.nodeId);
+            const name = client?.name || (label && label !== node.nodeId ? label : labels.unknownNode.replace('{number}', index + 1));
             const role = previewRoles.includes(node.role) ? node.role
                 : previewRoles.includes(inventory?.role) ? inventory.role : 'standalone';
             const changed = node.profiles.filter(profile => profile.change !== 'unchanged');
@@ -49,6 +95,7 @@
             protectedChanged ||= settingsChanged;
             const lines = [name + ' — ' + labels[role] + ': ' + summary,
                 settingsChanged ? labels.settingsChanged : labels.settingsUnchanged];
+            if (client) lines.push(...client.inbounds);
             if (node.routingServiceRequired === true && labels.routingServiceRequired) lines.push(labels.routingServiceRequired);
             if (node.accountExitChange === 'xray-restart' && labels.accountExitRestart) lines.push(labels.accountExitRestart);
             if (node.accountExitChange === 'xray-unchanged' && labels.accountExitXrayUnchanged) lines.push(labels.accountExitXrayUnchanged);
@@ -116,13 +163,13 @@
         return { details: details.join('\n\n'), warning: warnings.join('\n\n'), protectedChanged };
     }
 
-    async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel }, labels) {
+    async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel, explicit }, labels) {
         const dialog = document.getElementById('rebuildPreview');
         // Never replace a pending question with a different Preview.
         if (previewDialogPending || dialog?.open) return false;
         if (typeof dialog?.showModal !== 'function') {
             const text = [warning, title, details].filter(Boolean).join('\n\n');
-            if (!allowed) { window.alert(text); return false; }
+            if (!allowed || explicit) { window.alert(text); return false; }
             return window.confirm(text);
         }
         const get = suffix => document.getElementById('rebuildPreview' + suffix);
@@ -144,8 +191,8 @@
                 let accepted = false;
                 dialog.onclose = () => resolve(accepted);
                 cancel.onclick = () => dialog.close();
-                apply.onclick = () => {
-                    if (!allowed || !dialog.open) return;
+                apply.onclick = event => {
+                    if (!allowed || !dialog.open || (explicit && event?.detail > 1)) return;
                     accepted = true;
                     dialog.close();
                 };
@@ -155,6 +202,7 @@
                     dialog.close();
                 };
                 dialog.showModal();
+                if (explicit) cancel.focus?.();
                 get('Body').scrollTop = 0;
             });
             return await approved;
@@ -256,14 +304,25 @@
     // onStop lets callers distinguish a dismissal from a refused report
     // without changing the stock null-or-confirmed-ID result.
     async function confirmReport(options, onStop = undefined) {
+        return (await confirmPreview(options, onStop, false))?.expectedPreview ?? null;
+    }
+
+    // Only Deploy callers that understand the opt-in payload can offer it.
+    function confirmDeploy(options, onStop = undefined) {
+        return confirmPreview(options, onStop, true);
+    }
+
+    async function confirmPreview(options, onStop, deploy) {
         const labels = window._networkRebuildPreviewI18n;
         const { report, removing, lookupNode } = options ?? {};
         const stop = message => { onStop?.(message); return null; };
         if (!labels || typeof removing !== 'boolean' || typeof lookupNode !== 'function' || !validReportShape(report)) {
             return stop(labels?.unavailable);
         }
-        const { previewId } = report;
-        const text = rebuildPreviewText(report.nodes, removing, lookupNode, labels, report.transitBlocked === true);
+        const { previewId, acceptClientChanges } = report;
+        const copy = labels.clientChanges;
+        const clientLines = clientChangeLines(report, copy);
+        const text = rebuildPreviewText(report.nodes, removing, lookupNode, labels, report.transitBlocked === true, clientLines);
         if (report.accountExitPreviewOnly === true && labels.accountExitPreviewOnly) {
             text.warning = [labels.accountExitPreviewOnly, text.warning].filter(Boolean).join('\n');
         }
@@ -273,15 +332,27 @@
             text.warning = [text.warning, reason].filter(Boolean).join('\n\n');
         }
         if (report.noChanges === true && !removing) text.details = [labels.scopedNoChanges, text.details].filter(Boolean).join('\n\n');
-        const allowed = report.allowed && report.accountExitPreviewOnly !== true && !text.protectedChanged && report.transitBlocked !== true &&
-            !report.nodes.some(node => node.routingServiceRequired === true);
+        const blocked = Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||
+            Boolean(report.transitRefusal) || report.nodes.some(node => node.routingServiceRequired === true);
+        const hasClientChanges = text.protectedChanged || report.protectedChanged === true ||
+            report.nodes.some(node => node.protectedChanged === true) ||
+            (Array.isArray(report.clientChanges) && report.clientChanges.length > 0) || report.clientChangesConfirmable === true;
+        const optIn = deploy && !removing && !blocked && !!clientLines && report.clientChangesConfirmable === true &&
+            typeof acceptClientChanges === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(acceptClientChanges);
+        const allowed = !blocked && (optIn || report.allowed && !hasClientChanges);
         if (allowed && !isPreviewId(previewId)) {
             return stop(labels.unavailable);
         }
         const title = allowed ? (removing ? labels.removeTitle : labels.deployTitle) : labels.refused;
-        const applyLabel = removing ? labels.remove : labels.apply;
-        const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel }, labels);
-        return allowed && accepted === true ? previewId : stop(allowed ? labels.cancelled : title);
+        if (clientLines) text.warning = [copy.warning, text.warning].filter(Boolean).join('\n\n');
+        const applyLabel = optIn ? copy.review : removing ? labels.remove : labels.apply;
+        const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel, explicit: optIn }, labels);
+        if (!allowed || accepted !== true) return stop(allowed ? labels.cancelled : title);
+        if (optIn) {
+            const confirmed = await showRebuildPreview({ title: copy.title, ...text, allowed: true, applyLabel: copy.apply, explicit: true }, labels);
+            if (!confirmed) return stop(labels.cancelled);
+        }
+        return { expectedPreview: previewId, ...(optIn && { acceptClientChanges }) };
     }
 
     const cascade = '/api/cascade';
@@ -641,7 +712,89 @@
         }));
     }
 
-    window.C3RebuildPreview = Object.freeze({ confirmReport, showRefusal, describeApplyFailure,
+    async function readNodeStatus(nodeId, copy) {
+        try {
+            const { status, data } = await panelJson(`/api/nodes/${nodeId}/status`, { timeout: 10000 });
+            const label = fixedLabel(copy.status, data?.status);
+            if (status !== 200 || !label || Object.hasOwn(data, 'error')) return copy.readbackUnavailable;
+            const variant = data.status === 'online' ? 'success' : data.status === 'error' ? 'danger' : 'warning';
+            for (const row of document.querySelectorAll(`.node-row[data-id="${nodeId}"], .node-row-mobile[data-id="${nodeId}"]`)) {
+                row.dataset.status = data.status;
+            }
+            for (const badge of document.querySelectorAll(`[data-node-status-badge][data-node-id="${nodeId}"]`)) {
+                badge.textContent = label;
+                badge.className = `badge badge-${variant}`;
+            }
+            return copy.observed.replace('{status}', () => label);
+        } catch (_) { return copy.readbackUnavailable; }
+    }
+
+    function installNodeSettingsCards(copy) {
+        const buttons = [...document.querySelectorAll('[data-apply-node-settings]')];
+        const unresolved = new Set();
+        let busy = false;
+        const lookupNode = id => ({ label: buttons.find(button => button.dataset.applyNodeSettings === id)?.dataset.nodeName });
+        for (const button of buttons) button.addEventListener('click', async () => {
+            const nodeId = button.dataset.applyNodeSettings;
+            if (!publicId(nodeId) || busy || unresolved.has(nodeId) || removingUnreachable || previewDialogPending) return;
+            const csrf = window._networkCsrfToken;
+            const sameSession = () => window._networkCsrfToken === csrf;
+            const setStatus = message => {
+                for (const control of buttons) {
+                    if (control.dataset.applyNodeSettings !== nodeId) continue;
+                    const status = control.closest('[data-node-settings-action]')?.querySelector('[data-node-settings-status]');
+                    if (status) status.textContent = message;
+                }
+            };
+            const matchesTarget = report => validReportShape(report) && !Object.hasOwn(report, 'error') &&
+                report.nodes.some(node => node.nodeId === nodeId);
+            const selector = { nodeId };
+            let sent = false;
+            busy = true;
+            buttons.forEach(control => { control.disabled = true; });
+            setStatus('');
+            try {
+                if (!panelToken(csrf)) return setStatus(copy.sessionChanged);
+                const { status, data: report } = await cascadeJson('/rebuild/preview', { method: 'POST', csrf, body: selector });
+                if (!sameSession() || csrfRejected(status, report)) return setStatus(copy.sessionChanged);
+                if (status !== 200 || !matchesTarget(report) || report.previewId?.length !== 128 || !isPreviewId(report.previewId)) {
+                    const failure = describeApplyFailure(status, report?.error);
+                    await showRefusal(failure?.message || copy.unavailable, failure?.title);
+                    return;
+                }
+                const approval = await confirmDeploy({ report, removing: false, lookupNode });
+                if (!approval) return;
+                if (!sameSession()) return setStatus(copy.sessionChanged);
+                sent = true;
+                const { status: appliedStatus, data } = await cascadeJson('/topology/deploy', { method: 'POST', csrf,
+                    body: { ...selector, ...approval }, timeout: 120000 });
+                if (csrfRejected(appliedStatus, data)) return setStatus(copy.sessionChanged);
+                if (ordinaryStale(appliedStatus, data, approval.expectedPreview)) return setStatus(copy.previewChanged);
+                if (appliedStatus !== 200 || data?.executionMode !== 'rebuild' || data.status !== 'succeeded' ||
+                    data.allowed !== true || data.previewId !== approval.expectedPreview || !matchesTarget(data)) {
+                    unresolved.add(nodeId);
+                    return setStatus(describeApplyFailure(appliedStatus, data?.error)?.message || copy.unconfirmed);
+                }
+                setStatus(copy.applied);
+                const observed = sameSession() ? await readNodeStatus(nodeId, copy) : copy.readbackUnavailable;
+                setStatus(`${copy.applied} ${observed}`);
+            } catch (_) {
+                if (sent) {
+                    unresolved.add(nodeId);
+                    setStatus(copy.unconfirmed);
+                } else setStatus(copy.unavailable);
+            } finally {
+                busy = false;
+                buttons.forEach(control => { control.disabled = unresolved.has(control.dataset.applyNodeSettings); });
+            }
+        });
+    }
+
+    window.C3RebuildPreview = Object.freeze({ confirmReport, confirmDeploy, showRefusal, describeApplyFailure,
         removeUnreachable, onRemoveReadback, isRemovingUnreachable: () => removingUnreachable });
-    if (typeof document.querySelectorAll === 'function' && removalCopy()) installRemovalCards();
+    if (typeof document.querySelectorAll === 'function') {
+        const copy = window._networkRebuildPreviewI18n?.clientChanges;
+        if (copy) installNodeSettingsCards(copy);
+        if (removalCopy()) installRemovalCards();
+    }
 })();

@@ -743,7 +743,7 @@ const profile = (profile, sections, options = {}) => ({ profile, change: section
     sections, protectedChanged: false, ...options });
 
 async function mountPreview(view, lang, { exitImpact, protectedChanged = false, allowed = !protectedChanged,
-    native = true, approve = true, reportId = previewId } = {}) {
+    native = true, approve = true, reportId = previewId, clientChanges } = {}) {
     const opened = Promise.withResolvers();
     const nodes = [
         { nodeId: portalId, role: 'portal', exitImpact, profiles: [profile('main', ['inbounds', 'routing'], { protectedChanged }),
@@ -758,14 +758,39 @@ async function mountPreview(view, lang, { exitImpact, protectedChanged = false, 
             [portalId, portalLabel, 'portal'], [gatewayId, 'West Exit', 'bridge'], [relayId, 'Middle', 'relay'],
         ].map(([id, label, cascadeRole]) => ({ data: { id, label, cascadeRole }, position: { x: 0, y: 0 } })) });
         if (pathname === '/api/cascade/links' && !method) return response(url, { links: [], topologyRevision: 7, deployedRevision: 6 });
-        if (pathname === previewPath) return response(url, { allowed, nodes, previewId: reportId });
+        if (pathname === previewPath) return response(url, { allowed, nodes, previewId: reportId, ...clientChanges });
         assert.ok(pathname === removePath && method === 'DELETE' || pathname === deployPath && method === 'POST');
-        return response(url, { executionMode: 'rebuild', deleted: linkId, status: 'succeeded' });
+        return response(url, { executionMode: 'rebuild', deleted: linkId, status: 'succeeded', allowed: true, previewId: reportId });
     }, { onDialog: native ? opened.resolve : undefined, confirm: () => approve });
     assert.equal(await ui.refresh(), true);
     const get = suffix => ui.document.getElementById('rebuildPreview' + suffix);
     return { ...ui, opened: opened.promise, get, writes: () => ui.requests.filter(call => call.method) };
 }
+
+test('Classic Deploy sends the two Preview-bound tokens only after its explicit client-change confirmation', async () => {
+    const consent = 'e'.repeat(64), lang = 'ru';
+    const ui = await mountPreview('network', lang, { protectedChanged: true, clientChanges: {
+        acceptClientChanges: consent, clientChangesConfirmable: true,
+        clientChanges: [{ nodeId: portalId, nodeName: 'Portal', inbounds: [
+            { tag: 'vless-main', port: 443, changes: [{ field: 'port', before: 443, after: 8443 }] },
+        ] }],
+    } });
+    const action = ui.context._cascadeDeploy(linkId);
+    await openedBy(ui, action);
+    assert.deepEqual(ui.writes().map(call => call.pathname), [previewPath]);
+    assert.match(ui.get('Details').textContent, /443 → 8443/);
+    ui.get('Apply').onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(ui.writes().map(call => call.pathname), [previewPath]);
+    assert.equal(ui.get('Apply').textContent, 'Применить с изменением клиентских параметров');
+    ui.get('Apply').onclick({ detail: 2 });
+    assert.equal(ui.get('').open, true, 'a double click cannot approve the second dialog');
+    ui.get('Apply').onclick({ detail: 1 });
+    await action;
+    assert.deepEqual(ui.writes().map(call => call.pathname), [previewPath, deployPath]);
+    assert.deepEqual(JSON.parse(ui.writes()[1].body), { expectedTopologyRevision: 7, linkId,
+        expectedPreview: previewId, acceptClientChanges: consent });
+});
 
 const copy = {
     ru: {

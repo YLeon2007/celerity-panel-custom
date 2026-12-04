@@ -1652,6 +1652,35 @@
       "readFailed": "Could not read links. Reopen this section to try the read again."
     },
     "rebuildPreview": {
+      "clientChanges": {
+        "nodeAction": "Apply node settings",
+        "title": "Confirm client parameter changes",
+        "review": "Continue to confirmation",
+        "apply": "Apply with client parameter changes",
+        "warning": "Applying these changes updates subscriptions. Clients using the old settings will no longer connect; refresh their subscriptions.",
+        "inbound": "Inbound {tag} · port {port}",
+        "changed": "Changed",
+        "keyChanged": "Keys changed (values hidden)",
+        "applied": "Node settings applied.",
+        "unconfirmed": "Apply was not confirmed. Review the node before trying again.",
+        "unavailable": "Node settings preview is unavailable.",
+        "sessionChanged": "The session changed. Reload the page before applying settings.",
+        "previewChanged": "Settings changed after preview. Open a fresh preview.",
+        "observed": "Current node status: {status}.",
+        "readbackUnavailable": "Could not refresh the node status.",
+        "fields": {
+          "tag": "Inbound tag",
+          "port": "Port",
+          "protocol": "Protocol",
+          "transport": "Transport",
+          "security": "Security",
+          "dest": "Destination",
+          "sni": "Server names (SNI)",
+          "keys": "Keys",
+          "shortIds": "Short IDs",
+          "flow": "Flow"
+        }
+      },
       "portalExitRelayGeoOn": "RU traffic will use the relay gateway.",
       "portalExitRelayGeoOff": "RU traffic will no longer use the relay gateway.",
       "portalExitChange": "Default exit: {before} → {after}.",

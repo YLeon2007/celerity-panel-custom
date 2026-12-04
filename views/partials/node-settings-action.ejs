@@ -1,0 +1,8 @@
+<% if (canApplyNodeSettings) { %>
+<div data-node-settings-action>
+    <button type="button" class="btn btn-sm btn-outline" data-apply-node-settings="<%= node._id %>" data-node-name="<%= node.name %>">
+        <%= t('network.rebuildPreview.clientChanges.nodeAction') %>
+    </button>
+    <div data-node-settings-status role="status"></div>
+</div>
+<% } %>

@@ -4,6 +4,8 @@ const openMap = typeof nodesMapQuery !== 'undefined' && Boolean(nodesMapQuery);
 const rebuildClassicMap = typeof c3Rebuild !== 'undefined' && c3Rebuild && !modernMap && openMap;
 const panelToken = typeof csrfToken === 'string' ? csrfToken : '';
 const canRebuildLinks = Boolean(typeof c3Rebuild !== 'undefined' && c3Rebuild === true && panelToken);
+const canApplySettings = node => canRebuildLinks && node._id && node.type === 'xray' && node.active === true &&
+    !node.useCustomConfig && ['relay', 'portal', 'bridge'].includes(node.cascadeRole);
 const canRemoveUnreachable = canRebuildLinks && locals.c3RemoveUnreachable === true;
 const canManageLinks = modernMap && canRebuildLinks;
 const mapAssetRevision = '6aaeabff9b070e56';
@@ -288,6 +290,7 @@ function nodeMetaFor(node) {
                                 <% } %>
                                 <%- include('partials/node-delete-button', { node, canReviewDelete: canRemoveUnreachable, deleteClass: 'btn-icon btn-icon-danger' }) %>
                             </div>
+                            <%- include('partials/node-settings-action', { node, canApplyNodeSettings: canApplySettings(node) }) %>
                             <% if (canRemoveUnreachable && node.type === 'xray') { %>
                                 <%- include('partials/node-unreachable-links', { node }) %>
                             <% } %>
@@ -401,6 +404,7 @@ function nodeMetaFor(node) {
                         <% } %>
                         <%- include('partials/node-delete-button', { node, canReviewDelete: canRemoveUnreachable, deleteClass: 'btn btn-sm btn-danger' }) %>
                     </div>
+                    <%- include('partials/node-settings-action', { node, canApplyNodeSettings: canApplySettings(node) }) %>
                     <% if (canRemoveUnreachable && node.type === 'xray') { %>
                         <%- include('partials/node-unreachable-links', { node }) %>
                     <% } %>
@@ -1411,7 +1415,7 @@ function loadNetworkScripts() {
         'https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.30.4/cytoscape.min.js',
         'https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js',
         'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js',
-        window._c3Rebuild ? '/js/network.js?v=2d9f27890650892f' : '/js/network.min.js?v=ceb598cb633c877f'
+        window._c3Rebuild ? '/js/network.js?v=fd92680578fb4605' : '/js/network.min.js?v=ceb598cb633c877f'
     ];
 
     let idx = 0;

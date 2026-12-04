@@ -192,19 +192,27 @@ export function createActions(store) {
             await refuse(t('map.rebuild.previewUnavailable'));
             return false;
         }
-        // The UI can only approve this exact server-issued token. A denied
-        // report may still be rendered, but never supplies write authority.
+        // Use only the token from this report. Client changes need their own
+        // explicit, server-authorized consent in addition to the stock token.
         const token = report.previewId;
         const allowed = allowsApply(report);
-        let approved;
+        const optIn = !removing && report.clientChangesConfirmable === true && typeof dialog.confirmDeploy === 'function';
+        const consentToken = report.acceptClientChanges;
+        let approved, consent;
         try {
-            approved = await dialog.confirmReport({ report: allowed ? report : { ...report, allowed: false }, removing, lookupNode });
+            if (optIn) {
+                const result = await dialog.confirmDeploy({ report, removing, lookupNode });
+                approved = result?.expectedPreview ?? null;
+                consent = result?.acceptClientChanges;
+            } else {
+                approved = await dialog.confirmReport({ report: allowed ? report : { ...report, allowed: false }, removing, lookupNode });
+            }
         } catch (_) {
             await refuse(t('map.rebuild.previewUnavailable'));
             return false;
         }
-        if (!allowed || approved === null) return false;
-        if (approved !== token) {
+        if ((!allowed && !optIn) || approved === null) return false;
+        if (approved !== token || optIn && (consent !== consentToken || typeof consent !== 'string')) {
             await refuse(t('map.rebuild.previewUnavailable'));
             return false;
         }
@@ -215,7 +223,7 @@ export function createActions(store) {
         try {
             client.assertSession();
             markWrite();
-            const reply = await client[operation](linkId, token);
+            const reply = await client[operation](linkId, token, consent);
             if (reply?.executionMode !== 'rebuild' || reply.allowed !== true || reply.previewId !== token
                 || Object.hasOwn(reply, 'error') || (removing ? reply.deleted !== linkId : reply.status !== 'succeeded')) {
                 throw new Error('Unconfirmed Rebuild write');

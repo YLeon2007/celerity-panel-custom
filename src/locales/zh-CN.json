@@ -1810,6 +1810,35 @@
       "readFailed": "无法读取链路。请重新打开此区域以重试读取。"
     },
     "rebuildPreview": {
+      "clientChanges": {
+        "nodeAction": "应用节点设置",
+        "title": "确认客户端参数变更",
+        "review": "继续确认",
+        "apply": "应用并更改客户端参数",
+        "warning": "应用后订阅将更新。使用旧参数的客户端将无法连接，请刷新它们的订阅。",
+        "inbound": "入站 {tag} · 端口 {port}",
+        "changed": "已变更",
+        "keyChanged": "密钥已变更（不显示密钥内容）",
+        "applied": "节点设置已应用。",
+        "unconfirmed": "无法确认是否已应用。请检查节点后再试。",
+        "unavailable": "无法预览节点设置。",
+        "sessionChanged": "会话已更改。请刷新页面后再应用设置。",
+        "previewChanged": "预览后设置发生变更，请重新预览。",
+        "observed": "当前节点状态：{status}。",
+        "readbackUnavailable": "无法刷新节点状态。",
+        "fields": {
+          "tag": "入站标签",
+          "port": "端口",
+          "protocol": "协议",
+          "transport": "传输",
+          "security": "安全设置",
+          "dest": "目标地址",
+          "sni": "服务器名称（SNI）",
+          "keys": "密钥",
+          "shortIds": "短 ID",
+          "flow": "流控模式"
+        }
+      },
       "portalExitRelayGeoOn": "俄罗斯流量将经由中继的网关。",
       "portalExitRelayGeoOff": "俄罗斯流量将不再经由中继的网关。",
       "portalExitChange": "默认出口：{before} → {after}。",

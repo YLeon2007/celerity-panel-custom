@@ -227,11 +227,14 @@ Object.assign(locals, {
     </div>
 </div>
 
-<%- include('partials/node-form/management') %>
+<% const canUseRebuildNodeActions = node?._id && node.type === 'xray' && locals.c3Rebuild === true && locals.csrfToken;
+   const canApplyNodeSettings = canUseRebuildNodeActions && node.active === true && !node.useCustomConfig &&
+       ['relay', 'portal', 'bridge'].includes(node.cascadeRole); %>
+<%- include('partials/node-form/management', { canApplyNodeSettings }) %>
 
-<% if (node && node._id && node.type === 'xray' && locals.c3Rebuild === true && locals.c3RemoveUnreachable === true && locals.csrfToken) { %>
+<% if (canUseRebuildNodeActions && (canApplyNodeSettings || locals.c3RemoveUnreachable === true)) { %>
 <script>window._networkCsrfToken = <%- JSON.stringify(csrfToken).replace(/</g, '\\u003c') %>;</script>
-<%- include('partials/rebuild-preview', { canRemoveUnreachable: true }) %>
+<%- include('partials/rebuild-preview', { canRemoveUnreachable: locals.c3RemoveUnreachable === true }) %>
 <% } %>
 
 <%- include('partials/node-form/scripts') %>

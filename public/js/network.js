@@ -381,10 +381,18 @@
             }
         }
         let stopped;
-        const previewId = await preview.confirmReport({ report, removing: payload.remove === true,
-            lookupNode: id => _allNodes.get(id) }, message => { stopped = message; });
-        if (previewId === null) throw new RebuildPreviewStopped(stopped || unavailable);
-        return previewId;
+        const previewId = report?.previewId, consent = report?.acceptClientChanges;
+        const options = { report, removing: payload.remove === true, lookupNode: id => _allNodes.get(id) };
+        const onStop = message => { stopped = message; };
+        const approved = !options.removing && typeof preview.confirmDeploy === 'function'
+            ? await preview.confirmDeploy(options, onStop)
+            : await preview.confirmReport(options, onStop);
+        const { expectedPreview, acceptClientChanges } = typeof approved === 'string' ? { expectedPreview: approved } : approved ?? {};
+        if (!expectedPreview || expectedPreview !== previewId ||
+            (acceptClientChanges !== undefined && (options.removing || report?.clientChangesConfirmable !== true || consent !== acceptClientChanges))) {
+            throw new RebuildPreviewStopped(stopped || unavailable);
+        }
+        return { expectedPreview, ...(acceptClientChanges !== undefined && { acceptClientChanges }) };
     }
 
     // Do not reuse legacy chain labels: domain.reconcile excludes pending edges
@@ -2048,7 +2056,7 @@
         if (domainLinkId) payload.domainLinkId = domainLinkId;
         // A concurrent reread applies to a new action, not to a workflow that
         // has already started under an older session token.
-        if (rebuild) payload.expectedPreview = await rebuildPreview(payload, report, sessionToken);
+        if (rebuild) Object.assign(payload, await rebuildPreview(payload, report, sessionToken));
         const scope = 'apply:' + linkId;
         const headers = linkId ? createRequestHeaders({ ...payload, autoDeploy: true,
             desiredVersion: _allLinks.find(link => link._id === linkId)?.desiredVersion }, scope) : { 'Content-Type': 'application/json' };
@@ -2068,7 +2076,14 @@
             throw new Error(describeTopologyError(data, 'HTTP ' + res.status));
         }
         const job = responseJob(data, 'link.apply', linkId);
-        if (rebuild && data.executionMode === 'rebuild' && data.status === 'succeeded') return data;
+        if (rebuild && data.executionMode === 'rebuild' && data.status === 'succeeded') {
+            if (payload.acceptClientChanges !== undefined &&
+                (data.previewId !== payload.expectedPreview || data.allowed !== true || Object.hasOwn(data, 'error'))) {
+                await loadTopology();
+                throw new RebuildPreviewStopped(previewLabels.clientChanges.unconfirmed);
+            }
+            return data;
+        }
         if (res.status === 202 && job) {
             if (data.desiredSaved !== true || data.linkId !== job.linkId) throw new Error(i18n.operationUnconfirmed || 'Ответ задания не подтверждён');
             pendingCreateRequests[scope] = null;
@@ -2289,7 +2304,7 @@
         try {
             const scope = 'delete:' + linkId;
             const sessionToken = csrfToken;
-            const expectedPreview = rebuild ? await rebuildPreview({linkId,remove:true}, undefined, sessionToken) : undefined;
+            const { expectedPreview } = rebuild ? await rebuildPreview({linkId,remove:true}, undefined, sessionToken) : {};
             response = await fetchTopologyWrite('/api/cascade/links/' + linkId, {
                 method: 'DELETE',
                 headers: createRequestHeaders({ autoDeploy: true, linkId }, scope),

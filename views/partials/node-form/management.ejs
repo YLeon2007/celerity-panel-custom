@@ -8,6 +8,7 @@
         </button>
     </div>
     <div class="card-body">
+        <%- include('../node-settings-action', { node, canApplyNodeSettings: locals.canApplyNodeSettings }) %>
         <div class="node-info-grid" id="nodeInfoGrid">
             <div class="node-info-item">
                 <span class="node-info-label"><%= t('nodes.xrayVersion') %></span>
