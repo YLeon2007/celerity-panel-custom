@@ -23,6 +23,7 @@ const poolConnection = pool.getConnection;
 const { MAIN, BRIDGE } = require('../classicAppliedConfig');
 const { READ_CHAIN, VERIFY_CHAIN } = require('../rebuildTunnelTls');
 const { rebuildApplyMachineGuard } = require('./helpers/rebuildApplyMachineGuard');
+const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const NodeSSH = require('../nodeSSH'); // lazy in rebuildTransport; capture the simulated wire here
 ssh2.Client = originalClient;
 
@@ -35,6 +36,7 @@ const digest = key => createHash('sha256').update(key).digest('hex');
 const blank = () => ({ inbounds: [], outbounds: [], routing: { rules: [] } });
 const query = fn => ({ select() { return this; }, sort() { return this; }, read() { return this; },
     readConcern() { return this; }, session() { return this; }, async lean() { return structuredClone(fn()); } });
+const accountNetworkOk = backupId => [0, `${JSON.stringify({ ok: true, backupId, proof: 'a'.repeat(64) })}\n`, ''];
 const profileRead = path => `if test -f ${path}; then cat ${path}; elif test ! -e ${path}; then printf 'C3_CLASSIC_PROFILE_ABSENT'; else exit 1; fi`;
 
 function fixture(t, { injected = false, relayCount = 2, ordinaryRelay = false, merged = false, accountPreview = false } = {}) {
@@ -96,6 +98,8 @@ function fixture(t, { injected = false, relayCount = 2, ordinaryRelay = false, m
                 assert.ok(verified, 'no command after failed handshake');
                 commands.push({ session, command: frame });
                 const { command, accepts } = rebuildApplyMachineGuard(frame);
+                const direct = command.startsWith("/usr/bin/timeout -k 4s 125s /usr/bin/python3 -I -B -c '");
+                const sendsStdin = direct || command.includes('cat > ');
                 const stream = new EventEmitter();
                 // Separately model stdin and stdout directions of an ssh2 Channel.
                 stream.stderr = new EventEmitter();
@@ -119,6 +123,20 @@ function fixture(t, { injected = false, relayCount = 2, ordinaryRelay = false, m
                         assert.equal(host.id, nodes[1]._id);
                         return finish(...overrides.listeners());
                     }
+                    if (direct) {
+                        inLock();
+                        assert.ok(accountPreview && session.pinned && !accepts);
+                        assert.equal(host.id, nodes[1]._id);
+                        const payload = unframeDirectStdin(command, input);
+                        assert.equal(typeof payload, 'string', 'expected manifest-framed DIRECT stdin');
+                        const { backupId, rebuildMachineId, clientCidr, tproxyPort, fwmark, routeTable } = states[0];
+                        assert.equal(host.machine, rebuildMachineId);
+                        assert.deepEqual(JSON.parse(payload), {
+                            action: 'check-apply-network', machineId: rebuildMachineId, backupId,
+                            network: { clientCidr, tproxyPort, fwmark, routeTable }, account: true,
+                        });
+                        return finish(...(overrides.accountNetwork?.(backupId) ?? accountNetworkOk(backupId)));
+                    }
                     if (command === READ_CHAIN || command === VERIFY_CHAIN) return finish(1);
                     for (const [path, unit] of [[MAIN, 'xray'], [BRIDGE, 'xray-bridge']]) {
                         if (command === profileRead(path)) { overrides.onRead?.(host.id,path); return finish(0, JSON.stringify(host.files[path])); }
@@ -137,13 +155,18 @@ function fixture(t, { injected = false, relayCount = 2, ordinaryRelay = false, m
                     if (command.startsWith('rm -f -- ')) { effect('cleanup', host.id); host.staged.clear(); return finish(0); }
                     assert.fail('unexpected SSH command in offline profile fixture');
                 };
-                if (command.includes('cat > ')) {
-                    let input = '';
-                    stream.write = chunk => { input += chunk; return true; };
-                    stream.end = callback => { callback(); queueMicrotask(() => dispatch(input)); };
+                if (sendsStdin) {
+                    // DIRECT prepends a binary payload to the JSON request.
+                    const chunks = [];
+                    stream.write = chunk => {
+                        assert.ok(Buffer.isBuffer(chunk));
+                        chunks.push(chunk);
+                        return true;
+                    };
+                    stream.end = callback => { callback(); queueMicrotask(() => dispatch(Buffer.concat(chunks))); };
                 }
                 cb(null, stream);
-                if (!command.includes('cat > ')) queueMicrotask(() => dispatch());
+                if (!sendsStdin) queueMicrotask(() => dispatch());
             },
         };
     };
@@ -181,10 +204,6 @@ function fixture(t, { injected = false, relayCount = 2, ordinaryRelay = false, m
                 inLock();
                 assert.equal(opts.readOnly, true);
                 if (accounts.some(row => row.rebuildExit)) assert.equal(opts.reattestRuntime, false);
-            };
-            if (overrides.accountNetwork) relay.checkAccountNetwork = async () => {
-                inLock();
-                return overrides.accountNetwork();
             };
             return relay;
         } }),
@@ -315,12 +334,10 @@ const inventory = (protocol, port, addr = '*') => `${protocol} ${protocol === 't
 test('account network: confirmed Requires refuses Preview and Apply; drift and unknown are not legacy', async t => {
     const f = accountFixture(t);
     const legacy = 'REBUILD_ACCOUNT_EXIT_LAYOUT_LEGACY';
-    const normal = 'a'.repeat(64);
-    let result = normal, reads = 0;
-    f.overrides.accountNetwork = () => {
+    let refusal, reads = 0;
+    f.overrides.accountNetwork = backupId => {
         reads++;
-        if (result === normal) return result;
-        throw Object.assign(new Error('private observation details'), { code: result });
+        return refusal ?? accountNetworkOk(backupId);
     };
     f.overrides.listeners = () => [0, ''];
     const before = structuredClone([f.links, f.states, f.accounts, f.hosts.map(h => h.files)]);
@@ -328,25 +345,26 @@ test('account network: confirmed Requires refuses Preview and Apply; drift and u
     assert.equal(current.status, 200);
     assert.equal(reads, 1);
     const observedPorts = observed(f).length;
-    result = legacy;
+    refusal = [70, '', 'DIRECT_ACCOUNT_EXIT_LAYOUT_LEGACY\n'];
     for (const [lang, message] of [
         ['ru', 'Сначала выполните обычное применение релея'],
         ['en', 'Run a regular relay Apply first'],
         ['zh-CN', '请先执行常规的中继应用'],
     ]) {
-        const refusal = { status: 409, body: { error: { code: legacy, retryAllowed: false, message } } };
-        assert.deepEqual(await previewRequest(f, lang), refusal);
+        const response = { status: 409, body: { error: { code: legacy, retryAllowed: false, message } } };
+        assert.deepEqual(await previewRequest(f, lang), response);
         assert.deepEqual(await previewRequest(f, lang, '/topology/deploy', { ...f.request,
-            expectedPreview: current.body.previewId }), refusal);
+            expectedPreview: current.body.previewId }), response);
     }
     assert.equal(reads, 7);
     assert.equal(observed(f).length, observedPorts, 'layout refusal precedes listener census');
-    for (const code of ['REBUILD_L2TP_APPLY_NETWORK_REFUSED', 'REBUILD_L2TP_APPLY_NETWORK_OUTCOME_UNKNOWN']) {
-        result = code;
+    for (const reply of [[70, '', 'DIRECT_ROLLBACK_DRIFT\n'], [75, '', '']]) {
+        refusal = reply;
         const confirm = await previewRequest(f, 'en', '/topology/deploy', { ...f.request, expectedPreview: current.body.previewId });
         assert.equal(confirm.status, 409);
         assert.equal(confirm.body.error.code, 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY');
     }
+    assert.equal(reads, 9, 'both non-legacy outcomes came from the DIRECT wire');
     assert.deepEqual([f.links, f.states, f.accounts, f.hosts.map(h => h.files)], before);
     assertNoWrites(f);
     assert.ok(f.sessions.filter(session => session.id === f.nodes[1]._id).every(session => session.pinned && session.closed));

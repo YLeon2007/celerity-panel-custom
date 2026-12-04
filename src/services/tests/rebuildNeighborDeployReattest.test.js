@@ -8,6 +8,7 @@ const { once } = require('node:events');
 const { join } = require('node:path');
 const { createInterface } = require('node:readline');
 const test = require('node:test');
+const { Types: { ObjectId } } = require('mongoose');
 
 // Keep application settings, log writers, and credential storage out of the fixture.
 function fixtureModule(specifier, exports) {
@@ -182,7 +183,21 @@ async function fixture(t) {
             settlement.push(filter._id);
             return { acknowledged: true, matchedCount: 1 };
         } },
-    L2tpUser: {}, assertNoRelayAccountIntent: async () => assert.ok(held),
+    L2tpUser: { collection: { name: 'l2tpusers' }, db: { collection(name) {
+        assert.equal(name, 'l2tpusers');
+        return { async findOne(filter, options) {
+            assert.ok(held);
+            assert.deepEqual(filter, {
+                relayNode: { $in: [first, second].flatMap(node => [new ObjectId(node), node]) },
+                $expr: { $not: [{ $in: [{ $type: '$rebuildExit' }, ['missing', 'null']] }] },
+            });
+            assert.deepEqual(options, {
+                collation: { locale: 'simple' }, readPreference: 'primary', readConcern: { level: 'majority' },
+                maxTimeMS: 5000, timeoutMS: 5000, projection: { _id: 1 },
+            });
+            return null; // Neither installed relay has a stored account exit override.
+        } };
+    } } }, assertNoRelayAccountIntent: async () => assert.ok(held),
     sync: { async _getUsersForNode() { return []; } }, cache: { async invalidateAllSubscriptions() {} } });
     const preview = () => service.execute({ linkId: neighbor._id, preview: true });
     const deploy = async (beforeApply = async () => {}) => {
