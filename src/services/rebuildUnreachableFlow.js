@@ -43,7 +43,7 @@ const settlementRefusals = new Set(['REBUILD_LINK_CHANGED', inUse, lost,
     'REBUILD_UNREACHABLE_SETTLEMENT_INVALID', 'REBUILD_UNREACHABLE_SETTLEMENT_UNAVAILABLE']);
 const hostRefusals = new Set([lost, changed, inUse, 'REBUILD_DISABLED', 'REBUILD_XRAY_VERSION_UNKNOWN',
     'REBUILD_L2TP_BINDING_MISMATCH', 'REBUILD_L2TP_BINDING_CHANGED', 'REBUILD_MAIN_AUTHORITY_UNPROVED',
-    'REBUILD_UNREACHABLE_HOST_UNAVAILABLE', 'REBUILD_UNREACHABLE_HOST_UNSUPPORTED',
+    'REBUILD_UNREACHABLE_HOST_UNAVAILABLE', 'REBUILD_UNREACHABLE_HOST_UNSUPPORTED', 'REBUILD_UNREACHABLE_SETTLEMENT_UNAVAILABLE',
     ...['SCOPE_UNPROVED', 'DEPENDENCY', 'UNSUPPORTED_ROLES', 'APPLIED_UNPROVED', 'SHARED_TOPOLOGY',
         'SHARED_CREDENTIAL', 'PROJECTION_UNPROVED', 'PROFILE_UNPROVED', 'OBSERVATION_MISMATCH',
         'ARTIFACT_UNPROVED', 'LISTENER_SHARED', 'RULE_UNPROVED', 'REFERENCE_REMAINS', 'HOST_AUTHORITY_UNPROVED',
@@ -184,7 +184,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
     async function capture(linkId, session) {
         try { return scopedSnapshot(await snapshot(linkId, session ? { session } : {}), linkId); }
         catch (error) {
-            fail(error instanceof Refusal ? error.code : safeCode(error, new Set(['REBUILD_LINK_CHANGED', scopeUnproved]), scopeUnproved));
+            fail(error instanceof Refusal ? error.code : safeCode(error, new Set(['REBUILD_LINK_NOT_FOUND', 'REBUILD_LINK_CHANGED', scopeUnproved]), scopeUnproved));
         }
     }
     async function classify(scope) {

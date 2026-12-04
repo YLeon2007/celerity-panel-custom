@@ -3,7 +3,7 @@ const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled}=require('./rebuildMode');
 const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview}=require('./rebuildCoordinator');
 const {checkNeighborRefusal}=require('./rebuildNeighborRefusal');
-const {withNodes,makeLocks,nodeLockVerifier}=require('./rebuildLocks');
+const {withNodes,makeLocks,nodeLockVerifier,persistUnreachableIntent}=require('./rebuildLocks');
 const {composeRebuildProfiles,composeRebuildProfilesWithAccountExits}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {resolveAccountExit}=require('../modules/relay-l2tp/domain/rebuildAccountExit');
 const {readRelayAccountExits,hasStoredAccountExit,RELAY_ACCOUNT_EXIT_STATE_FIELDS}=require('./rebuildRelayAccountInventory');
@@ -831,7 +831,55 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         async invalidate(){await cache.invalidateAllSubscriptions();await require('./cascadeService')._invalidateTopologyCache();},
     });
     const serial=typeof serialMainAuthority==='function'&&makeSerial(serialMainAuthority);
+    let unreachable;
+    const unreachableRemoval=()=>{
+        gate();
+        // Until the remaining MAIN/node-removal paths are qualified, the
+        // explicit operator action is off by default, not a Remove fallback.
+        if(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1')throw fail('REBUILD_UNREACHABLE_DISABLED');
+        if(!unreachable){
+            const {createUnreachableFlow}=require('./rebuildUnreachableFlow');
+            const {createUnreachableSnapshot}=require('./rebuildUnreachableSnapshot');
+            const {probeUnreachableEndpoint}=require('./rebuildUnreachableProbe');
+            const {createUnreachableDependencies}=require('./rebuildUnreachableDependencies');
+            const {createUnreachableHost}=require('./rebuildUnreachableHost');
+            const {createUnreachableSettlement}=require('./rebuildUnreachableSettlement');
+            const host=createUnreachableHost({panelTls:panelTLS,async prepareLink(row){
+                const input={...row};delete input.rebuildDesiredEdited;
+                const [prepared]=await prepareLinks(Link,[input],{env,privateInventory:true});
+                return prepared;
+            }});
+            const requireReplicaPrimary=async()=>{
+                // The host cannot be cleaned first and then discover that
+                // panel-only/one-sided settlement is impossible on standalone.
+                let hello;
+                try{hello=await Link.db.getClient().db('admin').command({hello:1},
+                    {readPreference:'primary',timeoutMS:5000});}catch{/* Unconfirmed is not ready. */}
+                if(hello?.ok!==1||hello.isWritablePrimary!==true||typeof hello.setName!=='string'||!hello.setName||
+                    !Number.isInteger(hello.logicalSessionTimeoutMinutes)||hello.logicalSessionTimeoutMinutes<1||
+                    !Number.isInteger(hello.maxWireVersion)||hello.maxWireVersion<9)throw fail('REBUILD_UNREACHABLE_SETTLEMENT_UNAVAILABLE');
+            };
+            unreachable=createUnreachableFlow({locks:guardedLocks,
+                gate:()=>{gate();if(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1')throw fail('REBUILD_UNREACHABLE_DISABLED');},
+                snapshot:createUnreachableSnapshot({Link,Node}),probe:probeUnreachableEndpoint,
+                getDependencies:createUnreachableDependencies({Link,Node,State,L2tpUser,env}),
+                async openHost(...args){
+                    await requireReplicaPrimary();
+                    const channel=await host.open(...args);
+                    return {plan:channel.plan,close:channel.close,async apply({beforeEffect,verify}){
+                        return channel.apply({verify,async beforeEffect(){await requireReplicaPrimary();await beforeEffect();}});
+                    }};
+                },
+                settle:createUnreachableSettlement({Link}),
+                persistIntent:(record,{retain})=>persistUnreachableIntent(retain,record),
+                async invalidate(){try{await cache.invalidateAllSubscriptions();}finally{require('./cascadeService')._invalidateTopologyCache();}},
+            });
+        }
+        return unreachable;
+    };
     return {execute,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,reattestRelayMain,...relayRemoval,...relayRetire,
+        previewUnreachableLink:(...args)=>unreachableRemoval().preview(...args),
+        confirmUnreachableLink:(...args)=>unreachableRemoval().confirm(...args),
         ...(serial&&{applySerialMain:linkId=>serial(linkId)}),
         createRelayAccount: input=>relayAccounts().create(input),
         disableRelayAccount: input=>relayAccounts().disable(input),

@@ -183,6 +183,23 @@ function routerForRebuild({service=createRebuildService(),Link=require('../model
     service.locks.status({inspectCutover:!req.apiKey&&req.session?.authenticated===true&&originMatchesHost(req)
         && [undefined,'same-origin'].includes(req.get('Sec-Fetch-Site'))})));
  router.post('/rebuild/unlock',...write,wrap(req=>service.locks.unlock(req.body?.token)));
+ const unreachableSession=(req,res,next)=>{
+     if(req.apiKey||req.session?.authenticated!==true||typeof req.sessionID!=='string'||
+         typeof req.session.adminUsername!=='string')return res.sendStatus(403);
+     return requirePanelCsrf(req,res,next);
+ };
+ for(const action of ['preview','confirm'])router.post(`/rebuild/links/:id/remove-unreachable/${action}`,
+     lockNoStore,requireScope('nodes:write'),unreachableSession,wrap(req=>{
+         const confirm=action==='confirm';
+         const body=req.body;
+         if(!objectId(req.params.id)||!req.is('application/json')||!body||Object.getPrototypeOf(body)!==Object.prototype||
+             Object.keys(body).some(key=>!confirm||!['token','panelOnly'].includes(key))||
+             (confirm&&(!Object.hasOwn(body,'token')||typeof body.token!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(body.token)||
+                 (Object.hasOwn(body,'panelOnly')&&body.panelOnly!==true))))throw fail('REBUILD_INVALID_REQUEST');
+         const principal={actor:req.session.adminUsername,sessionId:req.sessionID};
+         return confirm?service.confirmUnreachableLink(req.params.id.toLowerCase(),{...principal, ...body})
+             :service.previewUnreachableLink(req.params.id.toLowerCase(),principal);
+     }));
  router.post('/rebuild/release-cutover',lockNoStore,requireScope('nodes:write'),(req,res,next)=>{
     if(req.apiKey)return res.sendStatus(403);
     return requirePanelCsrf(req,res,next);

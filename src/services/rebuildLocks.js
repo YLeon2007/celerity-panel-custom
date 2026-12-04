@@ -8,6 +8,12 @@ const installOwners = new WeakMap();
 const installOwner = retain => installOwners.get(retain);
 const cutoverOwners = new WeakMap();
 const cutoverOwner = retain => cutoverOwners.get(retain);
+const unreachableOwners = new WeakMap();
+const persistUnreachableIntent = async (retain, record) => {
+    const writer = unreachableOwners.get(retain);
+    if (!writer) throw error('REBUILD_LOCK_LOST');
+    return writer(record);
+};
 const noDispatchHandbacks = new WeakSet();
 const noDispatchHandedBack = result => noDispatchHandbacks.has(result);
 const lockName = 'c3_rebuild_locks';
@@ -130,8 +136,36 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                     .finally(()=>{heartbeat=undefined;});
             }
         },15000);timer.unref();
-        let completed=false, retained=false, callbackResult, noDispatchProof, terminalProof;
+        let completed=false, retained=false, callbackResult, noDispatchProof, terminalProof, unreachableRecord;
         const retain=()=>{retained=true;};
+        if (!row.allowStaleUnlock) {
+            let writing = false;
+            const phases = { 'apply-intent': ['settlement-intent'], 'settlement-intent': ['settled', 'refused'] };
+            unreachableOwners.set(retain, async record => {
+                if (!live || lost || writing || retained || cutoverPhase || reservation || handedBack ||
+                    !validGeneration(record?.operationId) || record.action !== 'remove-unreachable' ||
+                    (unreachableRecord ? unreachableRecord.operationId !== record.operationId || !phases[unreachableRecord.phase]?.includes(record.phase)
+                        : record.phase !== (record.mode === 'one-side' ? 'apply-intent' : 'settlement-intent'))) {
+                    throw error('REBUILD_LOCK_LOST');
+                }
+                writing = true;
+                try {
+                    await verify();
+                    const selector = { _id: rowId, token, allowStaleUnlock: false, cutover: { $exists: false },
+                        installRecovery: { $exists: false }, installRecoveryClaim: { $exists: false },
+                        removeUnreachable: unreachableRecord === undefined ? { $exists: false } : unreachableRecord };
+                    const ack = await store.updateMany(selector, { $set: { removeUnreachable: record } }, majority);
+                    if (!one(ack, 'matchedCount') || ack.modifiedCount !== 1) throw error('REBUILD_LOCK_LOST');
+                    unreachableRecord = record;
+                    if (!await store.findOne({ ...selector, removeUnreachable: record }, lockRead)) throw error('REBUILD_LOCK_LOST');
+                    await verify();
+                    return true;
+                } catch {
+                    retain();
+                    throw error('REBUILD_LOCK_LOST');
+                } finally { writing = false; }
+            });
+        }
         // Use the retain from the original run, including on already-held paths.
         // promote() is one-shot; only its acknowledged exact readback grants
         // verify(). settle(prove) takes a trusted original-writer proof callback:
@@ -222,6 +256,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             clearInterval(timer);
             cutoverOwners.delete(retain);
             installOwners.delete(retain);
+            unreachableOwners.delete(retain);
             let released=false;
             try {
                 // The exact singleton predicate matches at most one row. Use
@@ -241,6 +276,12 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                     await heartbeat;
                     if (!lost) await store.updateMany({ _id: rowId, token, allowStaleUnlock: false,
                         installRecovery: reservation }, { $set: { 'installRecovery.phase': 'ready' } }, majority);
+                } else if (!retained && unreachableRecord) {
+                    if (completed && !lost && ['settled', 'refused'].includes(unreachableRecord.phase)) {
+                        const result = await store.deleteMany({ _id: rowId, token, allowStaleUnlock: false,
+                            removeUnreachable: unreachableRecord }, majority);
+                        released = one(result, 'deletedCount');
+                    }
                 } else if(!retained){
                     const result=await store.deleteMany({_id:rowId,token});
                     released=result?.acknowledged===true && result.deletedCount===1;
@@ -382,4 +423,4 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
     return {run,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed};
 }
 const assertAgentWriterAllowed = async nodeId => makeLocks().assertAgentWriterAllowed(nodeId);
-module.exports={withNode,withNodes,nodeLockVerifier,makeLocks,installOwner,cutoverOwner,noDispatchHandedBack,assertAgentWriterAllowed};
+module.exports={withNode,withNodes,nodeLockVerifier,makeLocks,installOwner,cutoverOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent};

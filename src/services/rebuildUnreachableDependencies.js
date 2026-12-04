@@ -186,7 +186,7 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
             checkSession();
             return rows;
         }
-        requireProof(Array.isArray(nodeIds) && nodeIds.length === (nodeDelete ? 1 : 2));
+        requireProof(Array.isArray(nodeIds) && (nodeDelete ? nodeIds.length === 1 : nodeIds.length >= 2 && nodeIds.length <= 128));
         const nodes = new Set(nodeIds.map(id));
         requireProof(nodes.size === nodeIds.length);
         const node = nodeDelete ? nodes.values().next().value : undefined;
