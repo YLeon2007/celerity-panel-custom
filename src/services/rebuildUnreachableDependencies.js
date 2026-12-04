@@ -125,12 +125,21 @@ function paths(edges, selected, applied = false) {
 
 const notTerminal = (path, values) => ({ $expr: { $not: [{ $in: [`$${path}`, values] }] } });
 const commonTerminal = ['succeeded', 'failed', 'rolled_back'];
+// Terminal status is not proof of release. Only a scalar false or a genuinely
+// absent legacy marker can make a terminal row historical; never use a query
+// predicate that treats array members as scalar equality.
+const unsettledTopologyOperation = { $expr: { $not: [{ $and: [
+    { $in: ['$status', commonTerminal] },
+    { $or: [{ $eq: ['$heldTopologyAdmission', false] }, { $eq: [{ $type: '$heldTopologyAdmission' }, 'missing'] }] },
+] }] } };
 const fields = values => Object.fromEntries(['_id', ...values.split(' ').filter(Boolean)].map(key => [key, 1]));
 // Default collection names are those of the shipped models. Accept explicit
 // models for these collections when the caller uses a custom model binding.
 const modelNames = {
     RouteGroup: 'cascaderoutegroups', TopologyOperation: 'topologyoperations', TopologyIntent: 'topologycreateintents',
     L2tpOperation: 'l2tpoperations', RemoteAdmission: 'remoteadmissions', TopologyState: 'cascadetopologystates',
+    TopologyConfigOwner: 'topologyconfigowners', TopologyExecutionEnrollment: 'topologyexecutionenrollments',
+    NodeOperationLock: 'nodeoperationlocks',
 };
 
 /**
@@ -287,8 +296,8 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
         const matchesLinks = refs => refs.some(value => id(value) === targetId);
         const refs = (row, keys) => keys.map(key => row[key]).filter(value => value != null);
         const arrays = (row, keys) => keys.flatMap(key => list(row[key]));
-        const pending = async (name, kind, projection, status, terminals, matches, identity = row => id(row._id)) => {
-            for (const row of await read(name, projection, notTerminal(status, terminals))) {
+        const pending = async (name, kind, projection, filter, matches, identity = row => id(row._id)) => {
+            for (const row of await read(name, projection, filter)) {
                 if (matches(row)) add(kind, identity(row));
             }
         };
@@ -304,7 +313,7 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
                 }
             }
         }
-        await pending(names.TopologyIntent, 'topology-intent', 'linkId createdLinkId resourceNodeIds', 'status', ['succeeded', 'failed'], row =>
+        await pending(names.TopologyIntent, 'topology-intent', 'linkId createdLinkId resourceNodeIds', notTerminal('status', ['succeeded', 'failed']), row =>
             matchesLinks(refs(row, ['linkId', 'createdLinkId'])) || matchesNodes(list(row.resourceNodeIds)) ||
             (!row.linkId && !row.createdLinkId && !list(row.resourceNodeIds).length));
         const snapshots = ['baselineTopology', 'effectiveTopology', 'fullTopology'];
@@ -312,7 +321,7 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
         await pending(names.TopologyOperation, 'topology-operation', 'linkId oldLinkId linkIds oldPathLinkIds newPathLinkIds groupId '
             + 'ownerNodeId resourceNodeIds nodes.node installedPath.groupId installedPath.ownerNodeId '
             + `installedPath.oldPathLinkIds installedPath.newPathLinkIds pppWait.relayNode ${snapshotFields}`,
-            'status', commonTerminal, row => {
+            unsettledTopologyOperation, row => {
                 const links = snapshots.flatMap(key => list(row[key]?.links)).map(record);
                 const installed = row.installedPath ?? {};
                 const linkIds = [...refs(row, ['linkId', 'oldLinkId']), ...arrays(row, ['linkIds', 'oldPathLinkIds', 'newPathLinkIds']),
@@ -325,11 +334,34 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
                     || (!linkIds.length && !nodeIds.length);
             });
         await pending(names.L2tpOperation, 'l2tp-operation', 'node routeGroupId plan.nextHopNodeId plan.relayId plan.routeGroupId',
-            'status', [...commonTerminal, 'cancelled'], row => matchesNodes([id(row.node), ...refs(row.plan ?? {}, ['relayId', 'nextHopNodeId'])])
+            notTerminal('status', [...commonTerminal, 'cancelled']), row => matchesNodes([id(row.node), ...refs(row.plan ?? {}, ['relayId', 'nextHopNodeId'])])
                 || groups.has(ref(row.routeGroupId)) || groups.has(ref(row.plan?.routeGroupId)) || affectedOperations.has(id(row._id)));
-        await pending(names.RemoteAdmission, 'remote-admission', 'nodeId', 'phase', ['completed'], row => matchesNodes([row.nodeId]), row => id(row.nodeId));
+        await pending(names.RemoteAdmission, 'remote-admission', 'nodeId', notTerminal('phase', ['completed']),
+            row => matchesNodes([row.nodeId]), row => id(row.nodeId));
+
+        const authorityScope = nodeDelete ? nodes : usedRelays;
+        const authorityRef = { $in: [...authorityScope].flatMap(key => [new ObjectId(key), new RegExp(`^${key}$`, 'i')]) };
+        for (const row of await read(names.TopologyConfigOwner, 'node owner', { node: authorityRef })) {
+            requireProof(authorityScope.has(id(row.node)) && ['classic', 'topology'].includes(row.owner));
+            const ownerId = id(row._id);
+            // Classic inventory (including handback history) isn't ownership
+            // by topology. The separate lock/operation/alias checks still apply.
+            if (row.owner === 'topology') add('topology-config-owner', ownerId);
+        }
+        for (const row of await read(names.NodeOperationLock, 'node', { node: authorityRef })) {
+            requireProof(authorityScope.has(id(row.node)));
+            // Stock lock acquisition is insert-only, not lease-expiry takeover.
+            // Until explicitly released, even an expired row occupies the slot.
+            add('node-operation-lock', id(row._id));
+        }
 
         if (nodeDelete) {
+            for (const row of await read(names.TopologyExecutionEnrollment, 'nodeId', { nodeId: authorityRef })) {
+                requireProof(id(row.nodeId) === node && typeof row._id === 'string' && uuid.test(row._id));
+                // Handback changes config ownership, not the immutable node
+                // alias reservation. It roots the card, not a particular link.
+                add('topology-execution-enrollment', node);
+            }
             for (const row of await read(GRANTS, 'nodeId')) {
                 if (id(row.nodeId) === node) add('relay-grant', node);
             }

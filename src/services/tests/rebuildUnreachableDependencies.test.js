@@ -17,6 +17,9 @@ const intents = require('../../modules/relay-l2tp/models/topologyCreateIntentMod
 const jobs = require('../../modules/relay-l2tp/models/l2tpOperationModel').collection.name;
 const admissions = require('../../modules/relay-l2tp/models/remoteAdmissionModel').collection.name;
 const topology = require('../../modules/relay-l2tp/models/cascadeTopologyStateModel').collection.name;
+const configOwners = require('../../models/topologyConfigOwnerModel').collection.name;
+const enrollments = require('../../modules/relay-l2tp/models/topologyExecutionEnrollmentModel').collection.name;
+const operationLocks = require('../../modules/relay-l2tp/models/nodeOperationLockModel').collection.name;
 const directory = require('../rebuildRelayDirectory').collectionName;
 const { GRANTS, RETIRED } = require('../rebuildRelayGrantStore');
 const oid = n => new ObjectId(n.toString(16).padStart(24, '0'));
@@ -39,6 +42,28 @@ function project(value, paths) {
     }));
 }
 
+function matches(doc, filter) {
+    const equal = (a, b) => a instanceof ObjectId && b instanceof ObjectId ? a.equals(b) : a === b;
+    function expr(term) {
+        if (typeof term === 'string' && term.startsWith('$')) return doc[term.slice(1)];
+        if (term === null || typeof term !== 'object' || Array.isArray(term)) return term;
+        if (term.$type) return Object.hasOwn(doc, term.$type.slice(1)) ? typeof expr(term.$type) : 'missing';
+        if (term.$eq) return equal(...term.$eq.map(expr));
+        if (term.$not) return !expr(term.$not[0]);
+        if (term.$in) return expr(term.$in[1]).includes(expr(term.$in[0]));
+        if (term.$and) return term.$and.every(expr);
+        if (term.$or) return term.$or.some(expr);
+        assert.fail('unexpected aggregation expression');
+    }
+    return Object.entries(filter).every(([key, value]) => {
+        if (key === '$expr') return expr(value);
+        if (Object.hasOwn(value, '$exists')) return Object.hasOwn(doc, key) === value.$exists;
+        if (value.$in) return [doc[key]].flat().some(field => value.$in.some(candidate => candidate instanceof RegExp
+            ? typeof field === 'string' && candidate.test(field) : equal(field, candidate)));
+        return equal(doc[key], value);
+    });
+}
+
 function harness(seed = {}, env = {}) {
     let reads = 0;
     const client = {};
@@ -48,7 +73,8 @@ function harness(seed = {}, env = {}) {
     const calls = [];
     const fault = {};
     const native = { collection(name) {
-        assert.ok([...Object.values(refs), groups, operations, intents, jobs, admissions, topology, directory, GRANTS, RETIRED].includes(name));
+        assert.ok([...Object.values(refs), groups, operations, intents, jobs, admissions, topology, directory, GRANTS, RETIRED,
+            configOwners, enrollments, operationLocks].includes(name));
         return { find(filter, options) {
             assert.equal(options.raw, true);
             assert.equal(options.collation.locale, 'simple');
@@ -63,7 +89,7 @@ function harness(seed = {}, env = {}) {
                 assert.equal(options.readPreference, 'primary');
                 assert.deepEqual(options.readConcern, { level: 'majority' });
             }
-            calls.push({ name, session: options.session });
+            calls.push({ name, filter, projection: options.projection, session: options.session });
             return { async *[Symbol.asyncIterator]() {
                 assert.equal(reads++, 0, 'never overlap operations on the caller session');
                 try {
@@ -74,16 +100,7 @@ function harness(seed = {}, env = {}) {
                         return;
                     }
                     const source = (options.session?.data ?? data)[name] ?? [];
-                    const field = (doc, path) => path.split('.').reduce((value, key) => value?.[key], doc);
-                    yield* source.filter(doc => Buffer.isBuffer(doc) || Object.entries(filter).every(([key, value]) => {
-                        if (key === '$expr') {
-                            const [[path, terminal]] = value.$not.map(term => term.$in);
-                            return !terminal.includes(field(doc, path.slice(1)));
-                        }
-                        if (Object.hasOwn(value, '$exists')) return Object.hasOwn(doc, key) === value.$exists;
-                        if (value instanceof RegExp) return typeof doc[key] === 'string' && value.test(doc[key]);
-                        return doc[key] === value;
-                    })).slice(0, options.limit).map(doc => {
+                    yield* source.filter(doc => Buffer.isBuffer(doc) || matches(doc, filter)).slice(0, options.limit).map(doc => {
                         if (Buffer.isBuffer(doc)) return doc;
                         return BSON.serialize(project(doc, Object.keys(options.projection)));
                     });
@@ -179,6 +196,21 @@ test('projected operation snapshots, installed paths and malformed terminal arra
     assert.ok(observed.every(({ id }) => /^[a-f0-9]{24}$/.test(id)));
 });
 
+test('terminal topology operations still block in scope unless admission is released or a legacy marker is absent', async () => {
+    const { scan } = harness({ [operations]: [
+        { _id: oid(101), status: 'failed', heldTopologyAdmission: true, resourceNodeIds: [exit] },
+        { _id: oid(102), status: 'rolled_back', heldTopologyAdmission: true, linkId },
+        { _id: oid(103), status: 'succeeded', heldTopologyAdmission: true, nodes: [{ node: exit }] },
+        { _id: oid(104), status: 'succeeded', heldTopologyAdmission: false, resourceNodeIds: [exit] },
+        { _id: oid(105), status: 'failed', resourceNodeIds: [exit] },
+        { _id: oid(106), status: 'failed', heldTopologyAdmission: true, resourceNodeIds: [other] },
+        { _id: oid(107), status: 'succeeded', heldTopologyAdmission: [false], resourceNodeIds: [exit] },
+        { _id: oid(108), status: 'failed', heldTopologyAdmission: null, resourceNodeIds: [exit] },
+        { _id: oid(109), status: 'queued', heldTopologyAdmission: false, resourceNodeIds: [exit] },
+    ] });
+    assert.deepEqual(await scan(wants), [101, 102, 103, 107, 108, 109].map(n => blocker('topology-operation', oid(n))));
+});
+
 test('snapshot uses the identical active session all the way through and sees late rows on a fresh scan', async () => {
     const { scan, calls, session, data } = harness({ [refs.L2tpUser]: [] });
     data[refs.L2tpUser].push({ _id: other, relayNode: relay, rebuildExit: pin });
@@ -233,4 +265,73 @@ test('node guard clears after observed link deletion but blocks enrollment and u
         [refs.State]: [{ _id: oid(21), node: relay, rebuildAppliedAccountMap: [{ ipAddress: '192.0.2.3', port: 26001 }] }] });
     await assert.rejects(scan.assertNodeDeleteDependencies({ nodeId: exit }), error => error.code === nodeInUse &&
         error.dependencies.some(x => x.kind === 'account-applied-map') && error.dependencies.some(x => x.kind === 'relay-grant'));
+});
+
+test('config owners block link removal only for topology-owned resources in scope', async () => {
+    const { scan } = harness({ [configOwners]: [
+        { _id: oid(110), node: String(exit).toUpperCase(), owner: 'topology', legacyAppliedTopology: { secret } },
+        { _id: oid(111), node: relay, owner: 'classic' },
+        { _id: oid(112), node: other, owner: 'topology' },
+    ] });
+    assert.deepEqual(await scan(wants), [blocker('topology-config-owner', oid(110))]);
+});
+
+test('stock node delete observes adopted ownership, permanent enrollment and even an expired operation lock', async () => {
+    const { scan, calls, session } = harness({ [refs.Link]: [],
+        [configOwners]: [{ _id: oid(110), node: exit, owner: 'topology', originalSnapshot: { secret } }],
+        [enrollments]: [{ _id: '87591698-e715-4343-b7b5-f47f33783a11', nodeId: String(exit), endpoint: { secret } }],
+        [operationLocks]: [{ _id: oid(111), node: exit, owner: secret, leaseUntil: new Date(0), remoteUncertain: false }],
+    });
+    await assert.rejects(scan.assertNodeDeleteDependencies({ nodeId: exit, session }), error => {
+        assert.equal(error.code, nodeInUse);
+        assert.deepEqual(error.dependencies, [blocker('node-operation-lock', oid(111)),
+            blocker('topology-config-owner', oid(110)), blocker('topology-execution-enrollment', exit)]);
+        assert.ok(!JSON.stringify(error).includes(secret));
+        return true;
+    });
+    for (const [name, field, projection] of [[configOwners, 'node', { _id: 1, node: 1, owner: 1 }],
+        [enrollments, 'nodeId', { _id: 1, nodeId: 1 }], [operationLocks, 'node', { _id: 1, node: 1 }]]) {
+        const call = calls.find(call => call.name === name);
+        assert.deepEqual(call.projection, projection);
+        assert.equal(call.session, session);
+        assert.ok(matches({ [field]: String(exit).toUpperCase() }, call.filter));
+        assert.ok(!matches({ [field]: other }, call.filter));
+        assert.ok(!matches({ [field]: String(other) }, call.filter));
+    }
+});
+
+test('expired uncertain lock blocks link removal, but an enrollment alone does not own the link', async () => {
+    const { scan, calls } = harness({
+        [enrollments]: [{ _id: '87591698-e715-4343-b7b5-f47f33783a11', nodeId: String(exit) }],
+        [operationLocks]: [{ _id: oid(111), node: exit, leaseUntil: new Date(0), remoteUncertain: true },
+            { _id: oid(112), node: other, leaseUntil: new Date('2099-01-01'), remoteUncertain: true }],
+    });
+    assert.deepEqual(await scan(wants), [blocker('node-operation-lock', oid(111))]);
+    assert.ok(!calls.some(call => call.name === enrollments));
+});
+
+test('stock node delete clears for classic ownership history and unrelated authority rows', async () => {
+    const { scan, data } = harness({ [refs.Link]: [],
+        [configOwners]: [{ _id: oid(110), node: exit, owner: 'classic', lastSettledOperation: String(oid(103)) },
+            { _id: oid(111), node: other, owner: 'topology' }],
+        [enrollments]: [{ _id: '87591698-e715-4343-b7b5-f47f33783a11', nodeId: String(other) }],
+        [operationLocks]: [{ _id: oid(112), node: other, remoteUncertain: true }],
+        [operations]: [{ _id: oid(113), status: 'failed', heldTopologyAdmission: false, resourceNodeIds: [exit] }],
+    });
+    assert.equal(await scan.assertNodeDeleteDependencies({ nodeId: exit }), undefined);
+    // Handback of the profile does not retire the permanent alias reservation.
+    data[enrollments].push({ _id: '87591698-e715-4343-b7b5-f47f33783a12', nodeId: String(exit) });
+    await assert.rejects(scan.assertNodeDeleteDependencies({ nodeId: exit }), {
+        code: nodeInUse, dependencies: [blocker('topology-execution-enrollment', exit)],
+    });
+});
+
+test('scoped authority matching cannot cast malformed BSON into classic ownership or scalar references', async () => {
+    for (const [name, row] of [[configOwners, { _id: oid(110), node: exit, owner: ['classic'] }],
+        [configOwners, { _id: oid(110), node: exit }],
+        [enrollments, { _id: '87591698-e715-4343-b7b5-f47f33783a11', nodeId: [String(exit)] }],
+        [operationLocks, { _id: oid(111), node: [exit] }]]) {
+        const { scan } = harness({ [refs.Link]: [], [name]: [row] });
+        await assert.rejects(scan.assertNodeDeleteDependencies({ nodeId: exit }), { code: 'REBUILD_NODE_DELETE_UNAVAILABLE' });
+    }
 });

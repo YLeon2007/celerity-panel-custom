@@ -61,9 +61,10 @@ async function assertRelayDeleteExitsClear(State, L2tpUser, id, session, readFai
 }
 
 const blockerKinds = new Set([
-    'account-applied-map', 'account-desired-exit', 'incident-link', 'l2tp-operation', 'portal-applied-exit',
+    'account-applied-map', 'account-desired-exit', 'incident-link', 'l2tp-operation', 'node-operation-lock', 'portal-applied-exit',
     'portal-desired-exit', 'relay-account', 'relay-accounts-pending', 'relay-enrollment', 'relay-grant', 'relay-state',
-    'remote-admission', 'route-group', 'topology-attempt', 'topology-intent', 'topology-operation', 'topology-reservation',
+    'remote-admission', 'route-group', 'topology-attempt', 'topology-config-owner', 'topology-execution-enrollment',
+    'topology-intent', 'topology-operation', 'topology-reservation',
 ]);
 const publicId = /^[a-f0-9]{24}(?![\s\S])/;
 const publicReasons = Object.freeze({

@@ -176,6 +176,27 @@ test('stock card/API refuses fresh raw link, portal exit, account, and operation
     assert.equal(f.locked, false);
 }));
 
+test('stock API and MCP report durable ownership blockers, without deleting or pulling the node', { timeout: 5000 }, t => fixture(t, async f => {
+    f.rows.set('topologyoperations', [{ _id: opId, status: 'failed', heldTopologyAdmission: true, resourceNodeIds: [key] }]);
+    f.rows.set('topologyconfigowners', [{ _id: stateId, node: target, owner: 'topology', legacyAppliedTopology: marker }]);
+    f.rows.set('topologyexecutionenrollments', [{ _id: '87591698-e715-4343-b7b5-f47f33783a11', nodeId: key, endpoint: marker }]);
+    f.rows.set('nodeoperationlocks', [{ _id: accountId, node: target, owner: marker, leaseUntil: new Date(0), remoteUncertain: true }]);
+    const dependencies = [dto('node-operation-lock', accountId), dto('topology-config-owner', stateId),
+        dto('topology-execution-enrollment', target), dto('topology-operation', opId)];
+    const result = await f.call();
+    assert.equal(result.status, 409);
+    assert.equal(result.body.code, 'REBUILD_NODE_DEPENDENCIES_IN_USE');
+    assert.deepEqual(result.body.dependencies, dependencies);
+    const mcp = await require('../../mcp/tools/nodes').manageNode({ action: 'delete', id: key });
+    assert.equal(mcp.code, 409);
+    assert.equal(mcp.reason, result.body.code);
+    assert.deepEqual(mcp.dependencies, dependencies);
+    assert.ok(!JSON.stringify({ result, mcp }).includes(marker));
+    assert.deepEqual(f.effects, []);
+    assert.ok(f.card);
+    assert.equal(f.locked, false);
+}));
+
 test('real guards preserve session and scoped API auth, while clear retry holds the original lock through commit', { timeout: 5000 }, t => fixture(t, async f => {
     assert.equal((await f.call({})).status, 401);
     assert.equal((await f.call({ 'x-api-key': 'fixture-key' })).status, 403);
