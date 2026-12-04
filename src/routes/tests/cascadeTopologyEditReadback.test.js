@@ -46,6 +46,68 @@ function read(rows, filter, { projection } = {}) {
         Object.values(projection ?? {}).includes(1) ? { _id: 1, ...projection } : projection));
 }
 
+test('mounted Rebuild edit round-trips explicit tunnel encryption without backfilling sparse defaults', async t => {
+    const nodes = ['portal', 'bridge'].map((cascadeRole, i) => ({
+        _id: new ObjectId(), cascadeRole, name: cascadeRole, type: 'xray', active: true, ip: `192.0.2.${i + 1}`,
+    }));
+    const row = { _id: new ObjectId(), portalNode: nodes[0]._id, bridgeNode: nodes[1]._id, name: 'Existing',
+        active: true, status: 'pending', mode: 'forward', tunnelPort: 24443, tunnelTransport: 'tcp',
+        tunnelProtocol: 'vless', tunnelSecurity: 'none', tunnelUuid: '11111111-2222-4333-8444-555555555555' };
+    t.mock.method(Node.collection, 'find', (filter, options) => ({ toArray: async () => read(nodes, filter, options) }));
+    t.mock.method(Link.collection, 'findOne', async (filter, options) => read([row], filter, options)[0]);
+    const writes = t.mock.method(Link.collection, 'updateOne', async (filter, update) => {
+        assert.ok(matches(row, filter));
+        Object.assign(row, clone(update.$set));
+        for (const key of Object.keys(update.$unset ?? {})) delete row[key];
+        return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+    });
+    const forbidden = () => assert.fail('draft PUT/GET must not dispatch to nodes');
+    const collection = Link.db.collection.bind(Link.db);
+    t.mock.method(Link.db, 'collection', (name, ...args) => name === accountCollection ? {
+        async findOne(filter) { assert.deepEqual(filter, { _id: 'pending' }); return null; },
+    } : collection(name, ...args));
+    const service = createRebuildService({ locks: { run: fn => fn(async () => true) }, connect: forbidden });
+    const app = express();
+    app.use('/api/cascade', requireAuth, routerForRebuild({ service }));
+    app.use('/api/cascade', requireAuth, cascadeRoutes);
+    const session = { authenticated: true };
+    const headers = { 'x-csrf-token': issuePanelCsrfToken({ session }) };
+    const linkId = String(row._id);
+    const send = (method, body) => request(app, `/api/cascade/links/${linkId}`, { method, session, headers, body });
+    const detail = async () => {
+        const result = await send('GET');
+        assert.equal(result.status, 200);
+        assert.equal(result.headers['cache-control'], 'no-store');
+        return JSON.parse(result.body);
+    };
+    const save = async (patch, stored) => {
+        const n = writes.mock.callCount();
+        const result = await send('PUT', patch);
+        assert.equal(result.status, 200);
+        assert.deepEqual(JSON.parse(result.body), { executionMode: 'rebuild', desiredSaved: true, linkId, status: 'saved' });
+        assert.equal(writes.mock.callCount(), n + 1);
+        assert.equal(row.tunnelEncryption, stored);
+        const current = await detail();
+        assert.equal(current.tunnelEncryption, stored);
+        assert.equal(current.tunnelProtocol, row.tunnelProtocol);
+        assert.equal(current.name, row.name);
+        assert.equal(writes.mock.callCount(), n + 1);
+    };
+    assert.equal(Object.hasOwn(await detail(), 'tunnelEncryption'), false);
+    await save({ name: 'Renamed' }, undefined);
+    assert.equal(Object.hasOwn(row, 'tunnelEncryption'), false);
+    await save({ tunnelEncryption: 'none' }, 'none');
+    await save({ tunnelEncryption: 'vless-enc' }, 'vless-enc');
+    await save({ tunnelEncryption: 'none' }, 'none');
+    // Leaving eligibility omits the value; the server cancels a saved opt-out.
+    await save({ tunnelProtocol: 'vmess' }, 'vless-enc');
+    const refused = await send('PUT', { tunnelEncryption: 'none' });
+    assert.equal(refused.status, 400);
+    assert.equal(JSON.parse(refused.body).error.code, 'REBUILD_INVALID_REQUEST');
+    assert.equal(writes.mock.callCount(), 5);
+    assert.equal((await detail()).tunnelEncryption, 'vless-enc');
+});
+
 for (const [mode, transport, initial] of [
         ['reverse','tcp','applied'], ['reverse','kcp','applied'],
         ['reverse','tcp','legacy'], ['reverse','kcp','draft'],

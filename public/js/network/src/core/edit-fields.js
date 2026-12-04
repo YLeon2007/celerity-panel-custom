@@ -24,6 +24,9 @@ export function tlsNameOK(name) {
 }
 
 const transportOK = value => TRANSPORTS.some(([key]) => key === value);
+// Reverse links use VLESS; forward links can also use VMess, which has no toggle.
+export const allowsTunnelEncryption = (protocol, transport, security) =>
+    protocol === 'vless' && transportOK(transport) && security === 'none';
 const text = value => typeof value === 'string' && !/[\p{Cc}\p{Bidi_Control}]/u.test(value);
 const validators = {
     name: value => text(value) && value.trim().length > 0 && value.length <= 100,
@@ -32,6 +35,7 @@ const validators = {
     tunnelProtocol: value => ['vless', 'vmess'].includes(value),
     tunnelTransport: transportOK,
     tunnelSecurity: value => ['none', 'tls', 'reality'].includes(value),
+    tunnelEncryption: value => value === 'vless-enc' || value === 'none',
     tlsServerName: tlsNameOK,
     kcpHeader: value => KCP_HEADERS.includes(value),
     ...Object.fromEntries(Object.entries(KCP_NUMBERS).map(([key, [min, max]]) => [key, value => inRange(value, min, max)])),
@@ -76,6 +80,7 @@ export function editValues(edit) {
         tunnelProtocol: edit.tunnelProtocol ?? 'vless',
         tunnelTransport: edit.tunnelTransport === 'splithttp' ? 'xhttp' : edit.tunnelTransport ?? 'tcp',
         tunnelSecurity: edit.tunnelSecurity ?? 'none',
+        tunnelEncryption: edit.tunnelEncryption ?? 'vless-enc',
         tlsServerName: edit.tlsServerName ?? '',
         kcpHeader: edit.kcpHeader ?? 'none',
         ...Object.fromEntries(Object.entries(KCP_NUMBERS).map(([key, [, , fallback]]) => [key, edit[key] ?? fallback])),
@@ -100,9 +105,11 @@ export function editPatch(edit, proposed) {
     const before = editValues(edit);
     const submitted = key => Object.hasOwn(proposed, key) ? proposed[key] : before[key];
     const transport = submitted('tunnelTransport'), security = submitted('tunnelSecurity');
+    const protocol = submitted('tunnelProtocol');
     const patch = {};
     for (const key of Object.keys(validators)) {
         if (!Object.hasOwn(proposed, key) || (key === 'tlsServerName' && security !== 'tls')
+            || (key === 'tunnelEncryption' && !allowsTunnelEncryption(protocol, transport, security))
             || (isKcpField(key) && transport !== 'kcp')) continue;
         const raw = proposed[key];
         // SplitHTTP is an alias on the server, not a new write on round-trip.
@@ -121,7 +128,7 @@ export function editPatch(edit, proposed) {
     const result = writableEditFields(patch);
     if (exitPatch !== undefined) result.rebuildExit = exitPatch;
     if ((security === 'reality' && !allowsReality(transport))
-        || (submitted('tunnelProtocol') === 'vmess' && !allowsVmess(submitted('mode'), security))) throw new InvalidEditFields();
+        || (protocol === 'vmess' && !allowsVmess(submitted('mode'), security))) throw new InvalidEditFields();
     if (security === 'tls' && !tlsNameOK(result.tlsServerName ?? before.tlsServerName)) {
         throw new InvalidEditFields('badTlsName');
     }

@@ -1,5 +1,5 @@
 import { isObjectId } from '../core/api.js';
-import { DEFAULT_PORT, TRANSPORTS, KCP_HEADERS, KCP_NUMBERS, allowsReality, allowsVmess, inRange,
+import { DEFAULT_PORT, TRANSPORTS, KCP_HEADERS, KCP_NUMBERS, allowsReality, allowsVmess, allowsTunnelEncryption, inRange,
     tlsNameOK, editValues, editPatch, InvalidEditFields } from '../core/edit-fields.js';
 import { t } from '../core/i18n.js';
 import portalExit from '../core/portal-exit.js';
@@ -83,6 +83,11 @@ export function renderCreateForm(container, { store, actions, source, target, ed
     const tls = h('input.nm-input', { name: 'tlsServerName', type: 'text', maxlength: 253, required: true,
         autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' });
     const tlsField = field('tlsServerName', tls, h('div.hint', null, label('tlsHint')));
+    const encryption = editing ? h('input', { name: 'tunnelEncryption', type: 'checkbox',
+        'aria-describedby': 'nm-edit-encryption-hint', disabled: true }) : null;
+    const encryptionField = encryption && h('div.nm-field', { hidden: true },
+        h('label', null, encryption, ' ', t('tunnelEncryption')),
+        h('div.hint', { id: 'nm-edit-encryption-hint' }, t('tunnelEncryptionHint')));
     const exit = h('select.nm-input', { name: 'rebuildExitNodeId' });
     const geo = h('input', { name: 'relayGeo', type: 'checkbox', checked: true });
     const exitField = h('div.nm-field', { hidden: true },
@@ -98,7 +103,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
     const advanced = h('details.nm-adv', { open: editing },
         h('summary', null, label('more')),
         field('name', name), field('port', port, portHint), field('protocol', protocol),
-        field('transport', transport), field('security', security, [wsHint, kcpRealityHint]), tlsField, kcpFields);
+        field('transport', transport), field('security', security, [wsHint, kcpRealityHint]), encryptionField, tlsField, kcpFields);
     const fields = h('fieldset.nm-insp-body', { style: { border: '0', margin: '0', minWidth: '0' } },
         field('from', from), field('to', to), editing
             ? h('div.hint', { id: 'nm-edit-endpoints-hint' }, editLabel('endpointsHint')) : availability,
@@ -205,6 +210,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         vmess.disabled = !allowsVmess(mode.value, security.value);
         if (!editing && vmess.disabled && protocol.value === 'vmess') protocol.value = 'vless';
         wsHint.hidden = transport.value !== 'ws';
+        if (encryption) encryptionField.hidden = encryption.disabled = !allowsTunnelEncryption(protocol.value, transport.value, security.value);
         tlsField.hidden = tls.disabled = security.value !== 'tls';
         kcpFields.hidden = kcpFields.disabled = transport.value !== 'kcp';
         kcpRealityHint.hidden = kcpFields.hidden;
@@ -234,6 +240,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
             if ((control === header || Object.hasOwn(kcpInputs, key)) && kcpFields.disabled) continue;
             values[key] = control.type === 'number' ? control.valueAsNumber : control.value;
         }
+        if (!encryption.disabled) values.tunnelEncryption = encryption.checked ? 'vless-enc' : 'none';
         if (exitPair) {
             const before = edit.rebuildExit?.nodeId ?? '';
             if (before !== chosenExit || (chosenExit && relayGeo !== edit.rebuildExit?.relayGeo)) {
@@ -363,7 +370,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
             syncEndpoints();
         }
         if (event.target === geo && !geo.disabled) relayGeo = geo.checked;
-        if (event.target === transport || event.target === security) updateTransport();
+        if (event.target === transport || event.target === security || event.target === protocol) updateTransport();
         showStatus();
     }, eventOptions);
     form.addEventListener('invalid', event => {
@@ -372,7 +379,9 @@ export function renderCreateForm(container, { store, actions, source, target, ed
     }, { ...eventOptions, capture: true });
     form.addEventListener('submit', onSubmit, eventOptions);
     if (editing) {
-        for (const [key, value] of Object.entries(editValues(edit))) editControls[key].value = value;
+        const { tunnelEncryption, ...values } = editValues(edit);
+        for (const [key, value] of Object.entries(values)) editControls[key].value = value;
+        encryption.checked = tunnelEncryption === 'vless-enc';
     }
     syncEndpoints(source, target);
     updateTransport();
