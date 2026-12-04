@@ -1,0 +1,1 @@
+function c(a){let s=new Map;for(let{id:e,source:t,target:n}of a){let o=JSON.stringify(t<n?[t,n]:[n,t]);s.has(o)||s.set(o,[]),s.get(o).push(e)}let r=new Map;for(let e of s.values())e.length<2||e.sort().forEach((t,n)=>r.set(t,n-(e.length-1)/2));return r}export{c as a};
