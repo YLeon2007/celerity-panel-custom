@@ -1674,9 +1674,11 @@
           "protocol": "Protocol",
           "transport": "Transport",
           "security": "Security",
-          "dest": "Destination",
+          "dest": "Masking destination (dest)",
           "sni": "Server names (SNI)",
           "keys": "Keys",
+          "privateKey": "Private key",
+          "publicKey": "Public key",
           "shortIds": "Short IDs",
           "flow": "Flow"
         }

@@ -12,14 +12,15 @@
     const channelRef = value => typeof value === 'string' && /^[a-f0-9]{8}(?![\s\S])/.test(value);
     const oneLine = value => typeof value === 'string' ? value.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, ' ').trim().slice(0, 120) : '';
     const validPort = value => Number.isInteger(value) && value > 0 && value <= 65535;
-    const clientFields = ['tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'shortIds', 'flow'];
+    const clientFields = ['tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'privateKey', 'publicKey', 'shortIds', 'flow'];
+    const hiddenClientFields = new Set(['keys', 'privateKey', 'publicKey', 'shortIds']);
 
     function clientValue(field, value) {
         if (value == null || value === '') return '—';
         if (field === 'port') return validPort(value) ? String(value) : null;
         if (field === 'tag') return oneLine(value) || null;
-        if (['dest', 'sni', 'shortIds'].includes(field)) {
-            const pattern = field === 'shortIds' ? /^[a-f0-9]{0,16}(?![\s\S])/i : /^[\w.*:\[\]-]{1,253}(?![\s\S])/u;
+        if (['dest', 'sni', 'flow'].includes(field)) {
+            const pattern = field === 'flow' ? /^[\w.-]{0,40}(?![\s\S])/u : /^[\w.*:\[\]-]{1,253}(?![\s\S])/u;
             const list = Array.isArray(value) ? value : [value];
             return list.length <= 32 && list.every(item => typeof item === 'string' && pattern.test(item))
                 ? list.map(item => item || '—').join(', ') || '—' : null;
@@ -37,17 +38,17 @@
             const inbounds = [];
             for (const inbound of row.inbounds) {
                 if (!Array.isArray(inbound?.changes) || !inbound.changes.length) return null;
-                const seen = new Set();
                 const heading = copy.inbound.replace(/\{(tag|port)\}/g, (_, key) => key === 'tag'
                     ? oneLine(inbound.tag) || '—' : validPort(inbound.port) ? String(inbound.port) : '—');
                 const fields = [heading];
                 for (const change of inbound.changes) {
                     const field = change?.field;
-                    if (!clientFields.includes(field) || seen.has(field)) return null;
-                    seen.add(field);
-                    const before = field === 'keys' ? null : clientValue(field, change.before);
-                    const after = field === 'keys' ? null : clientValue(field, change.after);
-                    fields.push(`  • ${copy.fields[field]}: ${field === 'keys' ? copy.keyChanged
+                    if (!clientFields.includes(field)) return null;
+                    const hidden = hiddenClientFields.has(field);
+                    const before = hidden ? null : clientValue(field, change.before);
+                    const after = hidden ? null : clientValue(field, change.after);
+                    const label = copy.fields[field] || copy.fields.keys;
+                    fields.push(`  • ${label}: ${hidden ? (field === 'keys' ? copy.keyChanged : copy.changed)
                         : before === null || after === null || before === after ? copy.changed : `${before} → ${after}`}`);
                 }
                 inbounds.push(fields.join('\n'));
@@ -475,7 +476,7 @@
                 const status = reply.data.status;
                 if (status !== 'succeeded' && status !== 'not-dispatched') return;
                 finishApply(attempt.id);
-                if (attempt.readback) void Promise.resolve().then(attempt.readback).catch(() => {});
+                if (attempt.readback) void Promise.resolve().then(() => attempt.readback(status)).catch(() => {});
                 return status === 'succeeded' ? labels.applyConfirmed : labels.applyNotDispatched;
             } }, labels);
     }
@@ -829,12 +830,12 @@
 
     function installNodeSettingsCards(copy) {
         const buttons = [...document.querySelectorAll('[data-apply-node-settings]')];
-        const unresolved = new Set();
         let busy = false;
         const lookupNode = id => ({ label: buttons.find(button => button.dataset.applyNodeSettings === id)?.dataset.nodeName });
         for (const button of buttons) button.addEventListener('click', async () => {
             const nodeId = button.dataset.applyNodeSettings;
-            if (!publicId(nodeId) || busy || unresolved.has(nodeId) || removingUnreachable || previewDialogPending) return;
+            if (!publicId(nodeId) || busy || removingUnreachable || previewDialogPending) return;
+            if (applyAttempt) return showApplyUnknown();
             const csrf = window._networkCsrfToken;
             const sameSession = () => window._networkCsrfToken === csrf;
             const setStatus = message => {
@@ -847,7 +848,16 @@
             const matchesTarget = report => validReportShape(report) && !Object.hasOwn(report, 'error') &&
                 report.nodes.some(node => node.nodeId === nodeId);
             const selector = { nodeId };
-            let sent = false;
+            let sent = false, operationId;
+            const refresh = async () => {
+                const observed = sameSession() ? await readNodeStatus(nodeId, copy) : copy.readbackUnavailable;
+                setStatus(`${copy.applied} ${observed}`);
+            };
+            const unknown = async detail => {
+                setStatus(window._networkRebuildPreviewI18n.applyUnknownTitle || copy.unconfirmed);
+                if (operationId) await showApplyUnknown(operationId, detail, status => status === 'succeeded'
+                    ? refresh() : setStatus(window._networkRebuildPreviewI18n.applyNotDispatched));
+            };
             busy = true;
             buttons.forEach(control => { control.disabled = true; });
             setStatus('');
@@ -863,27 +873,35 @@
                 const approval = await confirmDeploy({ report, removing: false, lookupNode });
                 if (!approval) return;
                 if (!sameSession()) return setStatus(copy.sessionChanged);
+                operationId = beginApply();
+                if (operationId === null) return await showApplyUnknown();
                 sent = true;
                 const { status: appliedStatus, data } = await cascadeJson('/topology/deploy', { method: 'POST', csrf,
-                    body: { ...selector, ...approval }, timeout: 120000 });
-                if (csrfRejected(appliedStatus, data)) return setStatus(copy.sessionChanged);
-                if (ordinaryStale(appliedStatus, data, approval.expectedPreview)) return setStatus(copy.previewChanged);
-                if (appliedStatus !== 200 || data?.executionMode !== 'rebuild' || data.status !== 'succeeded' ||
-                    data.allowed !== true || data.previewId !== approval.expectedPreview || !matchesTarget(data)) {
-                    unresolved.add(nodeId);
-                    return setStatus(describeApplyFailure(appliedStatus, data?.error)?.message || copy.unconfirmed);
+                    body: { ...selector, ...approval }, operationId, timeout: 120000 });
+                if (csrfRejected(appliedStatus, data)) { finishApply(operationId); return setStatus(copy.sessionChanged); }
+                const refused = operationId && applyRefused(appliedStatus, data, operationId);
+                if (refused || ordinaryStale(appliedStatus, data, approval.expectedPreview)) {
+                    finishApply(operationId);
+                    if (data?.error?.code === 'REBUILD_PREVIEW_CHANGED') return setStatus(copy.previewChanged);
+                    const failure = describeApplyFailure(appliedStatus, data?.error);
+                    const labels = window._networkRebuildPreviewI18n;
+                    return setStatus(failure?.message || (data.error.code === 'REBUILD_APPLY_STATUS_FULL'
+                        ? labels.applyStatusFull : `${labels.applyNotDispatched} (${data.error.code})`));
                 }
+                if (appliedStatus !== 200 || data?.executionMode !== 'rebuild' || data.status !== 'succeeded' ||
+                    data.allowed !== true || data.previewId !== approval.expectedPreview || !matchesTarget(data) ||
+                    operationId && !applySucceeded(data, operationId, approval.expectedPreview)) {
+                    return await unknown(describeApplyFailure(appliedStatus, data?.error)?.message);
+                }
+                finishApply(operationId);
                 setStatus(copy.applied);
-                const observed = sameSession() ? await readNodeStatus(nodeId, copy) : copy.readbackUnavailable;
-                setStatus(`${copy.applied} ${observed}`);
+                await refresh();
             } catch (_) {
-                if (sent) {
-                    unresolved.add(nodeId);
-                    setStatus(copy.unconfirmed);
-                } else setStatus(copy.unavailable);
+                if (sent) await unknown();
+                else setStatus(copy.unavailable);
             } finally {
                 busy = false;
-                buttons.forEach(control => { control.disabled = unresolved.has(control.dataset.applyNodeSettings); });
+                buttons.forEach(control => { control.disabled = false; });
             }
         });
     }

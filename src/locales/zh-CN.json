@@ -1832,9 +1832,11 @@
           "protocol": "协议",
           "transport": "传输",
           "security": "安全设置",
-          "dest": "目标地址",
+          "dest": "伪装目标 (dest)",
           "sni": "服务器名称（SNI）",
           "keys": "密钥",
+          "privateKey": "私钥",
+          "publicKey": "公钥",
           "shortIds": "短 ID",
           "flow": "流控模式"
         }
