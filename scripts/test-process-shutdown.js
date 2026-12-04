@@ -44,6 +44,7 @@ function harness({ httpPending = false, httpError = null, realPool = false } = {
         process, setTimeout: timer.setTimeout, clearTimeout: timer.clearTimeout,
         logger: { info() {}, debug() {}, error(...args) { calls.push(`error:${args.join(' ')}`); }, warn() {} },
         l2tpRootLifecycle: { stop() { calls.push('worker-stop'); return drain.promise; } },
+        backupService: { async stopRestoreWrites() {} },
         cacheService: { isConnected: () => true, redis: { async quit() { calls.push('redis-quit'); } } },
         mongoose: { models: {}, async disconnect() { calls.push('mongo-disconnect'); } },
         startServer() {}, databaseReady: null, bootstrapSignal: undefined,
@@ -124,6 +125,19 @@ test('HTTP grace expiry still joins worker completion and reports an unclean shu
     h.drain.resolve(); await flush();
     assert.equal(h.calls.at(-1), 'exit:1');
     assert.equal(h.timers.size, 0);
+});
+test('HTTP grace expiry cannot bypass the restore writer drain', async () => {
+    const h = harness({ httpPending: true });
+    const restore = deferred();
+    h.context.backupService.stopRestoreWrites = () => { h.calls.push('restore-stop'); return restore.promise; };
+    h.process.emit('SIGTERM'); await flush();
+    assert.ok(h.calls.includes('restore-stop'));
+    h.drain.resolve();
+    await h.advance(10001);
+    assert.ok(h.calls.includes('http-force'));
+    assert.ok(!h.calls.includes('mongo-disconnect') && !h.calls.some(c => c.startsWith('exit:')));
+    restore.resolve(); await flush();
+    assert.deepEqual(h.calls.slice(-2), ['mongo-disconnect', 'exit:1']);
 });
 test('repeated signals and fatal exception join one drain and retain nonzero fatal status', async () => {
     const h = harness();

@@ -122,17 +122,21 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             throw unknown();
         }
         const filter = exactLock(row);
+        const notStarted = Symbol('restore child did not spawn');
+        let result;
         try {
             if (!await store.findOne(filter, cutoverRead)) throw unknown();
-            await restore();
+            result = await restore(notStarted);
             if (!await store.findOne(filter, cutoverRead)) throw unknown();
-            // Only after confirmed child completion and exact owner readback.
+            // Only after confirmed child success or a known no-spawn, and
+            // exact owner readback in either case.
             // A lost delete reply can mean it committed. Do not retry it,
             // recreate the owner, or turn a later absence into success.
             if (!one(await store.deleteMany(filter, cutoverWrite), 'deletedCount')) throw unknown();
         } catch {
             throw unknown();
         }
+        if (result === notStarted) throw error('BACKUP_RESTORE_NOT_STARTED');
     }
     const run=async (fn,{allowStaleUnlock=true}={})=>{
         const token=randomUUID(), beat=()=>new Date(clock());

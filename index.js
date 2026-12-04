@@ -1441,6 +1441,7 @@ function shutdown(signal) {
     shutdownPromise = Promise.resolve().then(async () => {
         sshPool.beginDrain();
         const cronStopped = stopCronJobs();
+        const restoreStopped = backupService.stopRestoreWrites();
         const serversClosed = Promise.all(activeServers.map(server => new Promise((resolve, reject) => {
             const grace = setTimeout(() => {
                 shutdownExitCode = 1;
@@ -1462,7 +1463,7 @@ function shutdown(signal) {
         // Stop worker admission immediately, not after HTTP keepalives or WS
         // clients close. Keep Mongo/Redis open until the supervised drain joins.
         const drains = await Promise.allSettled([
-            serversClosed, l2tpRootLifecycle.stop(), Promise.allSettled(admittedInits), cronStopped,
+            serversClosed, l2tpRootLifecycle.stop(), Promise.allSettled(admittedInits), cronStopped, restoreStopped,
         ]);
         if (expired) return;
         // SSH is a dependency of the worker drain, not an independent signal

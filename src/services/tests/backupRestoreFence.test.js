@@ -18,7 +18,7 @@ const deferred = () => Promise.withResolvers();
 const nativeExec = cp.execFile, nativeSpawn = cp.spawn;
 const marker = 'raw-fixture-error-must-not-escape';
 
-async function fixture(t, body) {
+async function fixture(t, body, reducedLimit) {
     const dir = fs.mkdtempSync(join(tmpdir(), 'restore-fence-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const dump = join(dir, 'hysteria-backup-legacy', dbName);
@@ -32,11 +32,12 @@ async function fixture(t, body) {
     function pack() { cp.execFileSync('tar', ['-czf', archive, '-C', dir, 'hysteria-backup-legacy']); }
     pack();
     let row = null;
-    const state = { dispatch: [], deletes: 0, reads: 0, child: { exit: 0, signal: null } };
+    const state = { dispatch: [], inserts: 0, deletes: 0, reads: 0, child: { exit: 0, signal: null } };
     const matches = f => row && f._id === row._id && (!f.token || f.token === row.token) &&
         (!f.$expr || JSON.stringify(row) === JSON.stringify(f.$expr.$eq[1].$literal));
     const store = {
         async insertOne(next, options) {
+            state.inserts++;
             if (row) throw Object.assign(new Error(marker), { code: 11000 });
             if (next.restore === true) assert.equal(options.writeConcern.w, 'majority');
             row = structuredClone(next);
@@ -78,10 +79,18 @@ async function fixture(t, body) {
     };
     const spawn = (cmd, args, options) => {
         if (cmd !== 'mongorestore') return nativeSpawn(cmd, args, options);
+        if (state.noBinary) {
+            state.dispatch.push({ row: structuredClone(row) });
+            return nativeSpawn(cmd, args, { ...options, env: { PATH: dir } });
+        }
         const proc = new EventEmitter();
         void observeInput(args, () => {
             if (state.child.error) proc.emit('error', new Error(marker));
-            proc.emit('close', state.child.exit, state.child.signal);
+            proc.emit('exit', state.child.exit, state.child.signal);
+            void (async () => {
+                await state.beforeClose?.promise;
+                proc.emit('close', state.child.exit, state.child.signal);
+            })();
         });
         return proc;
     };
@@ -91,7 +100,23 @@ async function fixture(t, body) {
     const instance = new Module(filename, module);
     instance.filename = filename;
     instance.paths = module.paths;
-    instance.require = id => id === 'child_process' ? { execFile, spawn } : Module.prototype.require.call(instance, id);
+    instance.require = id => {
+        if (id === 'child_process') return { execFile, spawn };
+        if (id === './backupRestoreArchive' && reducedLimit) {
+            // Exercise the real budget branches without staging GiB in CI.
+            const archiveFile = require.resolve('../backupRestoreArchive');
+            const archiveModule = new Module(archiveFile, module);
+            archiveModule.filename = archiveFile;
+            archiveModule.paths = module.paths;
+            const [name, value] = reducedLimit;
+            const declaration = new RegExp(`^const ${name} = [^;]+;`, 'gm');
+            const src = fs.readFileSync(archiveFile, 'utf8');
+            assert.equal([...src.matchAll(declaration)].length, 1);
+            archiveModule._compile(src.replace(declaration, `const ${name} = ${value};`), archiveFile);
+            return archiveModule.exports;
+        }
+        return Module.prototype.require.call(instance, id);
+    };
     instance._compile(process.env.C3_RESTORE_PARENT_BLOB ? cp.execFileSync('git', [
         'show', 'ec34c70f77c50b422301a5aa1831935f06b3bf51:src/services/backupService.js',
     ], { encoding: 'utf8' }) : fs.readFileSync(filename, 'utf8'), filename);
@@ -183,3 +208,103 @@ test('ambiguous namespace paths and garbage after a valid gzip never dispatch or
     f.pack();
     await refuse();
 }));
+
+for (const badRelease of [false, true]) {
+    test(`actual ENOENT spawn is pre-effect; ${badRelease ? 'failed' : 'confirmed'} handback is distinct`, async t => fixture(t, async f => {
+        f.state.noBinary = true;
+        f.state.badRelease = badRelease;
+        await assert.rejects(f.restore(), hasCode(badRelease ? 'BACKUP_RESTORE_UNCONFIRMED' : 'BACKUP_RESTORE_NOT_STARTED'));
+        assert.equal(f.state.dispatch.length, 1);
+        assert.equal(f.state.deletes, 1);
+        assert.deepEqual(f.getOwner(), badRelease ? f.state.dispatch[0].row : null);
+    }));
+}
+
+test('shutdown fences restore admission and joins close, not exit', async t => fixture(t, async f => {
+    f.state.beforeClose = deferred();
+    const restoring = f.restore();
+    void restoring.catch(() => {});
+    let stopped;
+    try {
+        await f.waitDispatch();
+        let drained = false;
+        stopped = f.service.stopRestoreWrites().then(() => { drained = true; });
+        const owner = f.getOwner();
+        await assert.rejects(f.restore(), hasCode('BACKUP_RESTORE_STOPPING'));
+        assert.equal(f.state.inserts, 1);
+        assert.equal(f.state.deletes, 0);
+        assert.deepEqual(f.getOwner(), owner);
+        assert.equal(drained, false);
+    } finally {
+        f.state.beforeClose.resolve();
+        await restoring;
+        await stopped;
+    }
+    assert.equal(f.getOwner(), null);
+    assert.equal(f.state.deletes, 1);
+}));
+
+test('refuses an oversized compressed archive and a FIFO before admission', async t => fixture(t, async f => {
+    fs.truncateSync(f.archive, 500 * 1024 * 1024 + 1);
+    await assert.rejects(f.restore(), hasCode('BACKUP_RESTORE_INVALID_ARCHIVE'));
+    fs.unlinkSync(f.archive);
+    cp.execFileSync('mkfifo', [f.archive]);
+    await assert.rejects(f.restore(), hasCode('BACKUP_RESTORE_INVALID_ARCHIVE'));
+    assert.equal(f.state.inserts, 0);
+    assert.deepEqual(f.state.dispatch, []);
+}));
+
+test('stock empty document and BSON length/document split across inflate chunks', async t => fixture(t, async f => {
+    const large = BSON.serialize({ filler: 'a'.repeat(16_367) });
+    assert.equal(large.length, 16_385);
+    // The second length crosses a 16 KiB inflate boundary; its payload
+    // crosses the next boundary too. Include a framed empty document.
+    const first = BSON.serialize({ filler: 'b'.repeat(16_363) });
+    assert.equal(first.length, 16_381);
+    const plain = Buffer.concat([first, large, BSON.serialize({}), BSON.serialize({ arr: [1, { n: 3 }], binary: Buffer.from([0, 1]) })]);
+    const gzip = gzipSync(plain);
+    gzip[3] = 8; // optional RFC 1952 file name (as produced by gzip tools)
+    fs.writeFileSync(join(f.dump, 'ordinary.bson.gz'), Buffer.concat([gzip.subarray(0, 10), Buffer.from('ordinary.bson\0'), gzip.subarray(10)]));
+    f.pack();
+    assert.deepEqual(await f.restore(), { success: true });
+    assert.equal(f.state.dispatch.length, 1);
+}));
+
+for (const limit of [['MAX_TAR_BYTES', 2048], ['MAX_COLLECTION_GZIP_BYTES', 20],
+    ['MAX_COLLECTION_BYTES', 21], ['MAX_SELECTED_BYTES', 100]]) {
+    test(`${limit[0]} budget refuses a valid archive before admission`, async t => fixture(t, async f => {
+        await assert.rejects(f.restore(), hasCode('BACKUP_RESTORE_INVALID_ARCHIVE'));
+        assert.equal(f.state.inserts, 0);
+        assert.deepEqual(f.state.dispatch, []);
+    }, limit));
+}
+
+const doc = BSON.serialize({ n: 1, nested: { x: true } });
+const validGzip = gzipSync(doc);
+const flip = (bytes, offset) => {
+    const copy = Buffer.from(bytes);
+    copy[offset] ^= 1;
+    return copy;
+};
+for (const [fault, contents] of Object.entries({
+    'not gzip': Buffer.from('not gzip'),
+    'gzip truncated': validGzip.subarray(0, -1),
+    'gzip CRC mismatch': flip(validGzip, validGzip.length - 8),
+    'gzip size mismatch': flip(validGzip, validGzip.length - 4),
+    'gzip suffix': Buffer.concat([validGzip, Buffer.from([0]), validGzip]),
+    'gzip extra member': Buffer.concat([validGzip, gzipSync(Buffer.alloc(0))]),
+    'BSON trailing fragment': gzipSync(Buffer.concat([doc, doc.subarray(0, 3)])),
+    'BSON overdeclared document': gzipSync(doc.subarray(0, -1)),
+    'BSON oversized document': gzipSync(Buffer.from([1, 0, 0, 1])),
+    'BSON bad terminator': gzipSync(flip(doc, doc.length - 1)),
+    'BSON invalid nested boolean': gzipSync(Buffer.from(doc).fill(2, doc.length - 3, doc.length - 2)),
+    'BSON early terminator': gzipSync(Buffer.from(doc).fill(0, 4, 5)),
+})) {
+    test(`rejects selected ${fault} before admission or dispatch`, async t => fixture(t, async f => {
+        fs.writeFileSync(join(f.dump, 'ordinary.bson.gz'), contents);
+        f.pack();
+        await assert.rejects(f.restore(), hasCode('BACKUP_RESTORE_INVALID_ARCHIVE'));
+        assert.equal(f.state.inserts, 0);
+        assert.deepEqual(f.state.dispatch, []);
+    }));
+}

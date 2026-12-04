@@ -11,6 +11,7 @@ const { tmpdir } = require('node:os');
 const { createHash } = require('node:crypto');
 const { EventEmitter, once } = require('node:events');
 const { request } = require('node:http');
+const { gunzipSync, gzipSync } = require('node:zlib');
 const express = require('express');
 const mongoose = require('mongoose');
 const { ObjectId, MongoClient } = mongoose.mongo;
@@ -108,6 +109,14 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
     assert.match(tar(historical), /c3_rebuild_locks\.metadata\.json\.gz/);
     assert.match(tar(historical), /prelude\.json\.gz/);
     const bytes = fs.readFileSync(historical);
+    const stockSizes = { archive: bytes.length, tar: gunzipSync(bytes, { maxOutputLength: 1024 * 1024 }).length,
+        largestSelectedBsonGzip: 0, selectedBson: 0 };
+    for (const file of fs.readdirSync(join(dump, dbName))) {
+        if (!file.endsWith('.bson.gz') || file === `${lockName}.bson.gz`) continue;
+        const entry = fs.readFileSync(join(dump, dbName, file));
+        stockSizes.largestSelectedBsonGzip = Math.max(stockSizes.largestSelectedBsonGzip, entry.length);
+        stockSizes.selectedBson += gunzipSync(entry, { maxOutputLength: 1024 * 1024 }).length;
+    }
 
     await lock.deleteMany({});
     await lock.insertOne({ _id: 'inert', value: 'live' });
@@ -235,6 +244,38 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
     const ownerBusy = async () => assert.rejects(makeLocks().run(() => assert.fail('writer entered')), { code: 'REBUILD_BUSY' });
     assert.equal((await post(upload, bytes, { signed: false })).status, 302);
     assert.equal((await post(stored, { source: 'local', identifier: fixtureArchive }, { signed: false })).status, 302);
+
+    // Keep the outer tar.gz genuine and corrupt only one selected stream.
+    // Assert no writer admission and no child invocation, not just exit failure.
+    const memberPath = join(dump, dbName, 'restore_business.bson.gz');
+    const originalMember = fs.readFileSync(memberPath);
+    const badCrc = Buffer.from(originalMember);
+    badCrc[badCrc.length - 8] ^= 1;
+    const malformedDoc = gunzipSync(originalMember);
+    malformedDoc[4] = 0;
+    const preflightCommands = commands.length;
+    try {
+        for (const [kind, damaged] of [
+            ['crc', badCrc],
+            ['suffix', Buffer.concat([originalMember, Buffer.from([0]), originalMember])],
+            ['document', gzipSync(malformedDoc)],
+        ]) {
+            fs.writeFileSync(memberPath, damaged);
+            cp.execFileSync('tar', ['-czf', historical, '-C', dir, 'native']);
+            const response = await (kind === 'crc' ? post(upload, fs.readFileSync(historical)) : from(kind === 'suffix' ? 'local' : 's3'));
+            assert.equal(response.status, 400, JSON.stringify(response.body));
+            assert.equal(response.body.code, 'BACKUP_RESTORE_INVALID_ARCHIVE');
+            assert.equal(commands.length, preflightCommands);
+            assert.deepEqual(childLog, []);
+            assert.equal(await readOwner(), null);
+            assert.equal((await lockInfo()).info.uuid.toString(), uuid);
+            await expectInert();
+            assert.deepEqual(await observer.collection(business.collectionName).find({}, majority).toArray(), [{ _id: 'live-row', slug: 'not in dump' }]);
+        }
+    } finally {
+        fs.writeFileSync(memberPath, originalMember);
+        fs.writeFileSync(historical, bytes);
+    }
 
     const firstTicket = await preview();
     const one = settlement = { arrived: defer(), release: defer() };
@@ -366,5 +407,5 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
     await ownerBusy();
     await expectInert();
     assert.equal((await lockInfo()).info.uuid.toString(), uuid);
-    console.log(JSON.stringify({ fixture: 'native-restore', preludeSHA256: sha(prelude), lockUUIDUnchanged: true, childLog }));
+    console.log(JSON.stringify({ fixture: 'native-restore', stockSizes, preludeSHA256: sha(prelude), lockUUIDUnchanged: true, childLog }));
 });

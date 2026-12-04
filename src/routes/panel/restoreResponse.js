@@ -10,6 +10,10 @@ function sendRestoreError(res, error) {
         return res.status(409).json({ code: 'REBUILD_BUSY', error: 'Another database or Rebuild operation holds the writer lock.' });
     case 'BACKUP_RESTORE_INVALID_ARCHIVE':
         return res.status(400).json({ code: 'BACKUP_RESTORE_INVALID_ARCHIVE', error: 'Unsupported or invalid panel backup archive.' });
+    case 'BACKUP_RESTORE_NOT_STARTED':
+        return res.status(409).json({ code: 'BACKUP_RESTORE_NOT_STARTED', error: 'The restore tool could not start. No restore changes were made.' });
+    case 'BACKUP_RESTORE_STOPPING':
+        return res.status(409).json({ code: 'BACKUP_RESTORE_STOPPING', error: 'The panel is shutting down; restore was not started.' });
     case 'BACKUP_RESTORE_UNCONFIRMED':
         logger.error('[Restore] Restore or writer-lock handback not confirmed');
         return res.status(409).json({ code: 'BACKUP_RESTORE_UNCONFIRMED', retryAllowed: false,

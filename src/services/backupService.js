@@ -14,12 +14,21 @@ const cryptoService = require('./cryptoService');
 const { tmpdir } = require('node:os');
 const { pipeline } = require('node:stream/promises');
 const { makeLocks, REBUILD_LOCK_COLLECTION } = require('./rebuildLocks');
-const { stageDump, validDatabase } = require('./backupRestoreArchive');
+const { stageDump, validDatabase, archiveByteLimit } = require('./backupRestoreArchive');
 
 const execFileAsync = promisify(execFile);
 const BACKUP_FILE_PREFIX = 'celerity-backup-';
 const LEGACY_BACKUP_FILE_PREFIXES = ['hysteria-backup-'];
 const BACKUP_FILE_PREFIXES = [BACKUP_FILE_PREFIX, ...LEGACY_BACKUP_FILE_PREFIXES];
+const restoreWriters = new Set();
+let restoreStopping = false;
+
+function stopRestoreWrites() {
+    restoreStopping = true;
+    // Join admission, the original child's close, and exact-owner handback.
+    // Read-only preflight may still be running, but can no longer dispatch.
+    return Promise.allSettled(restoreWriters);
+}
 
 // Lazy-load S3 client (only when needed)
 let s3Client = null;
@@ -480,17 +489,23 @@ async function downloadFromS3(settings, key, localPath) {
     if (!client) throw new Error('S3 client not available');
     const { GetObjectCommand } = require('@aws-sdk/client-s3');
     const response = await client.send(new GetObjectCommand({ Bucket: settings.backup.s3.bucket, Key: key }));
-    await pipeline(response.Body, fsSync.createWriteStream(localPath, { flags: 'wx', mode: 0o600 }));
+    await pipeline(response.Body, archiveByteLimit(), fsSync.createWriteStream(localPath, { flags: 'wx', mode: 0o600 }));
 }
 
-function runRestoreChild(args) {
+function runRestoreChild(args, notStarted) {
     return new Promise((resolve, reject) => {
         // Wait for close, not merely exit. Never expose tool stderr or argv (URI).
         const child = spawn('mongorestore', args, { stdio: 'ignore' });
-        let failed = false;
-        child.on('error', () => { failed = true; });
+        let spawned = false, failed = false, launchRefused = false;
+        child.once('spawn', () => { spawned = true; });
+        child.on('error', err => {
+            launchRefused = !failed && !spawned && child.pid === undefined && err.syscall === 'spawn mongorestore' &&
+                ['ENOENT', 'ENOTDIR', 'EACCES'].includes(err.code);
+            failed = true;
+        });
         child.once('close', (code, signal) => {
             if (!failed && code === 0 && signal === null) resolve();
+            else if (launchRefused && !spawned && child.pid === undefined && signal === null) resolve(notStarted);
             else reject(new Error('Restore child did not complete successfully'));
         });
     });
@@ -507,9 +522,13 @@ async function restoreArchive(archivePath) {
     try {
         const dbDir = path.join(extractDir, dbName);
         await stageDump(archivePath, dbName, dbDir);
-        await locks.runRestore(() => runRestoreChild(['--uri', config.MONGO_URI, '--drop', '--gzip',
+        if (restoreStopping) throw Object.assign(new Error('Restore admission is closed for shutdown'), { code: 'BACKUP_RESTORE_STOPPING' });
+        const writer = locks.runRestore(notStarted => runRestoreChild(['--uri', config.MONGO_URI, '--drop', '--gzip',
             '--stopOnError', '--writeConcern', '{"w":"majority"}', '--nsExclude', `${dbName}.${REBUILD_LOCK_COLLECTION}`,
-            '--db', dbName, dbDir]));
+            '--db', dbName, dbDir], notStarted));
+        restoreWriters.add(writer);
+        try { await writer; }
+        finally { restoreWriters.delete(writer); }
         return { success: true };
     } finally {
         await fs.rm(extractDir, { recursive: true, force: true }).catch(() => {});
@@ -562,6 +581,7 @@ module.exports = {
     getLocalBackupPath,
     restoreBackup,
     restoreUploadedBackup,
+    stopRestoreWrites,
     isBackupKeyForPrefix,
     shouldRunBackup,
     scheduledBackup,

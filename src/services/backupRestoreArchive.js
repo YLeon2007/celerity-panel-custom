@@ -1,12 +1,23 @@
 'use strict';
 
-const { createReadStream, promises: fs } = require('node:fs');
+const { constants: fsFlags, promises: fs } = require('node:fs');
 const { join } = require('node:path');
+const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
-const { createGunzip, gunzipSync, gzipSync } = require('node:zlib');
+const { createGunzip, gzipSync } = require('node:zlib');
 const { REBUILD_LOCK_COLLECTION } = require('./rebuildLocks');
+const { checkGzip } = require('./backupRestoreGzip');
+const { bsonReader } = require('./backupRestoreBson');
 
 const block = 512;
+const MiB = 1024 * 1024;
+// Match the stock multipart cap and bound decompression at each layer.
+const MAX_ARCHIVE_BYTES = 500 * MiB;
+const MAX_TAR_BYTES = 512 * MiB;
+const MAX_COLLECTION_GZIP_BYTES = 256 * MiB;
+const MAX_COLLECTION_BYTES = 512 * MiB;
+const MAX_SELECTED_BYTES = 1024 * MiB;
+const MAX_TAR_HEADERS = 4096;
 const zero = buffer => !buffer.some(byte => byte !== 0);
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 const nameField = bytes => {
@@ -16,6 +27,17 @@ const nameField = bytes => {
 };
 function invalid() {
     return Object.assign(new Error('Unsupported or invalid panel backup archive'), { code: 'BACKUP_RESTORE_INVALID_ARCHIVE' });
+}
+
+function archiveByteLimit() {
+    let total = 0;
+    return new Transform({
+        transform(chunk, _encoding, callback) {
+            total += chunk.length;
+            if (total > MAX_ARCHIVE_BYTES) callback(invalid());
+            else callback(null, chunk);
+        },
+    });
 }
 
 function tarNumber(bytes) {
@@ -45,19 +67,41 @@ function header(bytes) {
 // In particular neither historical lock BSON nor its metadata reaches disk
 // in the tool's input. Neither the original archive nor another DB is passed.
 async function stageDump(archivePath, dbName, dbDir) {
+    // Reject special files/symlinks. Open nonblocking so a FIFO cannot hold
+    // preflight; check and read the same descriptor even if its name changes.
+    try {
+        const archive = await fs.open(archivePath, fsFlags.O_RDONLY | fsFlags.O_NONBLOCK | fsFlags.O_NOFOLLOW);
+        try {
+            const info = await archive.stat();
+            if (!info.isFile() || info.size > MAX_ARCHIVE_BYTES) throw invalid();
+            await stageArchive(archive, dbName, dbDir);
+        } finally { await archive.close(); }
+    } catch {
+        throw invalid();
+    }
+}
+
+async function stageArchive(archive, dbName, dbDir) {
     const stream = createGunzip();
     let compressed = 0;
-    const finished = pipeline(createReadStream(archivePath), async function* (chunks) {
-        for await (const chunk of chunks) { compressed += chunk.length; yield chunk; }
-    }, stream);
+    const finished = pipeline(archive.createReadStream({ start: 0, end: MAX_ARCHIVE_BYTES, autoClose: false }),
+        archiveByteLimit(), async function* (chunks) {
+            for await (const chunk of chunks) { compressed += chunk.length; yield chunk; }
+        }, stream);
     void finished.catch(() => {});
     const chunks = stream[Symbol.asyncIterator]();
+    let tarBytes = 0, selectedBytes = 0;
+    async function nextChunk() {
+        const next = await chunks.next();
+        if (!next.done && (tarBytes += next.value.length) > MAX_TAR_BYTES) throw invalid();
+        return next;
+    }
     let pending = Buffer.alloc(0);
     async function take(size, sink) {
         const parts = [];
         while (size > 0) {
             if (!pending.length) {
-                const next = await chunks.next();
+                const next = await nextChunk();
                 if (next.done) throw invalid();
                 pending = next.value;
             }
@@ -73,11 +117,11 @@ async function stageDump(archivePath, dbName, dbDir) {
     try {
         await fs.mkdir(dbDir, { mode: 0o700 });
         for (let count = 0; ; count++) {
-            if (count >= 65536) throw invalid();
+            if (count >= MAX_TAR_HEADERS) throw invalid();
             const bytes = await take(block);
             if (zero(bytes)) {
                 if (longName || !zero(await take(block)) || !zero(pending)) throw invalid();
-                for (let entry = await chunks.next(); !entry.done; entry = await chunks.next()) {
+                for (let entry = await nextChunk(); !entry.done; entry = await nextChunk()) {
                     if (!zero(entry.value)) throw invalid();
                 }
                 await finished;
@@ -85,6 +129,7 @@ async function stageDump(archivePath, dbName, dbDir) {
                 break;
             }
             const { name, type, size } = header(bytes);
+            if (!Number.isSafeInteger(size) || size > MAX_TAR_BYTES) throw invalid();
             const padding = (block - size % block) % block;
             if (type === 76 && name === '././@LongLink' && !longName && size > 1 && size <= 4096) {
                 const value = await take(size);
@@ -117,11 +162,29 @@ async function stageDump(archivePath, dbName, dbDir) {
                             dst = join(dbDir, leaf);
                             if (!copied.has(collection)) copied.set(collection, new Set());
                             copied.get(collection).add(kind);
-                            if (kind === 'metadata.json') {
+                            const metadata = kind === 'metadata.json';
+                            if (size > (metadata ? 4 * MiB : MAX_COLLECTION_GZIP_BYTES)) throw invalid();
+                            const file = await fs.open(dst, 'wx+', 0o600);
+                            let meta;
+                            try {
+                                await take(size, part => file.writeFile(part));
+                                // Validate the exact private BSON bytes the child will see.
+                                const reader = metadata ? null : bsonReader();
+                                const text = [];
+                                let unpacked = 0;
+                                await checkGzip(file, size, chunk => {
+                                    unpacked += chunk.length;
+                                    selectedBytes += chunk.length;
+                                    if (unpacked > (metadata ? 8 * MiB : MAX_COLLECTION_BYTES) || selectedBytes > MAX_SELECTED_BYTES) throw invalid();
+                                    if (reader) reader.push(chunk);
+                                    else text.push(chunk);
+                                });
+                                if (reader) reader.finish();
+                                else meta = JSON.parse(utf8.decode(Buffer.concat(text, unpacked)));
+                            } finally { await file.close(); }
+                            if (metadata) {
                                 // Metadata may name the collection; it may not
                                 // provide an alternate namespace or a view.
-                                if (size > 4 * 1024 * 1024) throw invalid();
-                                const meta = JSON.parse(utf8.decode(gunzipSync(await take(size), { maxOutputLength: 8 * 1024 * 1024 })));
                                 if (!meta || typeof meta !== 'object' || Array.isArray(meta) ||
                                     (Object.hasOwn(meta, 'collectionName') && meta.collectionName !== collection) ||
                                     (Object.hasOwn(meta, 'type') && meta.type !== 'collection') ||
@@ -131,11 +194,7 @@ async function stageDump(archivePath, dbName, dbDir) {
                                         Array.isArray(meta.options) || Object.keys(meta.options).some(key =>
                                             ['viewon', 'timeseries', 'encryptedfields'].includes(key.toLowerCase()))))) throw invalid();
                                 // Normalize duplicate keys before handing metadata to a second parser.
-                                await fs.writeFile(dst, gzipSync(JSON.stringify(meta)), { flag: 'wx', mode: 0o600 });
-                            } else {
-                                const file = await fs.open(dst, 'wx', 0o600);
-                                try { await take(size, part => file.writeFile(part)); }
-                                finally { await file.close(); }
+                                await fs.writeFile(dst, gzipSync(JSON.stringify(meta)), { flag: 'w' });
                             }
                         }
                     }
@@ -155,4 +214,4 @@ async function stageDump(archivePath, dbName, dbDir) {
 const validDatabase = name => typeof name === 'string' && /^[A-Za-z0-9_-]+$/.test(name) &&
     !['admin', 'config', 'local'].includes(name.toLowerCase());
 
-module.exports = { stageDump, validDatabase };
+module.exports = { stageDump, validDatabase, archiveByteLimit };
