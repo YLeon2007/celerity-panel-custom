@@ -97,6 +97,32 @@ const active=new Set(), releasingCutovers=new Set(), rowId='apply', staleMs=1200
 function mongoStore(){return require('mongoose').connection.collection(lockName);}
 function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=MAIN_CUTOVER_JOURNAL_DIR}={}) {
     const sameDb = db => db?.collection(lockName) === store;
+    // DB restore is another writer of the same singleton, not a check of its
+    // status. Its namespace must be physically absent from the child's input.
+    // This owner never expires, has no heartbeat to drain, and cannot be
+    // claimed by stale unlock, Install recovery, or cutover handback.
+    async function runRestore(restore) {
+        const row = { _id: rowId, token: randomUUID(), heartbeat: new Date(clock()), allowStaleUnlock: false, restore: true };
+        const unknown = () => error('BACKUP_RESTORE_UNCONFIRMED');
+        try {
+            if ((await store.insertOne(row, majority))?.acknowledged !== true) throw unknown();
+        } catch (e) {
+            if (e?.code === 11000) throw error('REBUILD_BUSY');
+            throw unknown();
+        }
+        const filter = exactLock(row);
+        try {
+            if (!await store.findOne(filter, cutoverRead)) throw unknown();
+            await restore();
+            if (!await store.findOne(filter, cutoverRead)) throw unknown();
+            // Only after confirmed child completion and exact owner readback.
+            // A lost delete reply can mean it committed. Do not retry it,
+            // recreate the owner, or turn a later absence into success.
+            if (!one(await store.deleteMany(filter, cutoverWrite), 'deletedCount')) throw unknown();
+        } catch {
+            throw unknown();
+        }
+    }
     const run=async (fn,{allowStaleUnlock=true}={})=>{
         const token=randomUUID(), beat=()=>new Date(clock());
         // Stamp this generation at acquisition, before any Install reservation or dispatch.
@@ -420,7 +446,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             if (!ownsNode() || (row !== null && writerRoster(row?.cutoverNodes).includes(String(nodeId)))) throw blocked();
         } catch { throw blocked(); }
     }
-    return {run,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed};
+    return {run,runRestore,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed};
 }
 const assertAgentWriterAllowed = async nodeId => makeLocks().assertAgentWriterAllowed(nodeId);
-module.exports={withNode,withNodes,nodeLockVerifier,makeLocks,installOwner,cutoverOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent};
+module.exports={withNode,withNodes,nodeLockVerifier,makeLocks,installOwner,cutoverOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent,REBUILD_LOCK_COLLECTION:lockName};

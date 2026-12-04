@@ -16,6 +16,7 @@ const cache = require('../../services/cacheService');
 const backupService = require('../../services/backupService');
 const hostMetrics = require('../../services/hostMetricsService');
 const logger = require('../../utils/logger');
+const { sendRestoreError } = require('./restoreResponse');
 const classicSettings = require('../../classicSettings');
 const { backupUpload } = require('./helpers');
 
@@ -226,8 +227,7 @@ router.post('/restore', backupUpload.single('backup'), async (req, res) => {
         await backupService.restoreUploadedBackup(req.file.path, req.file.originalname);
         res.json({ success: true, message: 'База данных успешно восстановлена' });
     } catch (error) {
-        logger.error(`[Restore] Error: ${error.message}`);
-        res.status(500).json({ error: error.message });
+        sendRestoreError(res, error);
     } finally {
         await fsp.unlink(req.file.path).catch(() => {});
     }

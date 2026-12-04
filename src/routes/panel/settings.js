@@ -27,6 +27,7 @@ const updateService = require('../../services/updateService');
 const { invalidateSettingsCache } = require('../../utils/helpers');
 const config = require('../../../config');
 const logger = require('../../utils/logger');
+const { sendRestoreError } = require('./restoreResponse');
 const {
     render,
     parseBool,
@@ -1103,16 +1104,13 @@ router.post('/settings/restore-backup', async (req, res) => {
             return res.status(400).json({ error: 'S3 not configured' });
         }
         
-        logger.info(`[Restore] Starting restore from ${source}: ${identifier}`);
-        
         await backupService.restoreBackup(settings, source, identifier);
         
         logger.info(`[Restore] Completed successfully`);
         
         res.json({ success: true, message: 'Database restored successfully' });
     } catch (error) {
-        logger.error(`[Restore] Error: ${error.message}`);
-        res.status(500).json({ error: error.message });
+        sendRestoreError(res, error);
     }
 });
 

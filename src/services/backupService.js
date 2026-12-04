@@ -2,7 +2,7 @@
  * Backup Service - automatic MongoDB backups with optional S3 upload
  */
 
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const { promisify } = require('util');
 const path = require('path');
 const fs = require('fs').promises;
@@ -11,22 +11,15 @@ const crypto = require('crypto');
 const config = require('../../config');
 const logger = require('../utils/logger');
 const cryptoService = require('./cryptoService');
+const { tmpdir } = require('node:os');
+const { pipeline } = require('node:stream/promises');
+const { makeLocks, REBUILD_LOCK_COLLECTION } = require('./rebuildLocks');
+const { stageDump, validDatabase } = require('./backupRestoreArchive');
 
 const execFileAsync = promisify(execFile);
 const BACKUP_FILE_PREFIX = 'celerity-backup-';
 const LEGACY_BACKUP_FILE_PREFIXES = ['hysteria-backup-'];
 const BACKUP_FILE_PREFIXES = [BACKUP_FILE_PREFIX, ...LEGACY_BACKUP_FILE_PREFIXES];
-
-/**
- * Extract database name from MONGO_URI, fallback to 'hysteria'.
- */
-function getDbName() {
-    try {
-        return new URL(config.MONGO_URI).pathname.replace(/^\//, '') || 'hysteria';
-    } catch (_) {
-        return 'hysteria';
-    }
-}
 
 // Lazy-load S3 client (only when needed)
 let s3Client = null;
@@ -80,19 +73,27 @@ async function createBackup(settings) {
 
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const backupName = `${BACKUP_FILE_PREFIX}${timestamp}`;
-    const backupPath = path.join(backupDir, backupName);
     const archivePath = path.join(backupDir, `${backupName}.tar.gz`);
+    const staging = await fs.mkdtemp(path.join(backupDir, '.backup-'));
+    const backupPath = path.join(staging, backupName);
+    const privateArchive = path.join(staging, 'archive.tar.gz');
 
     try {
         const mongoUri = config.MONGO_URI;
 
         logger.info(`[Backup] Starting backup: ${backupName}`);
         await execFileAsync('mongodump', ['--uri', mongoUri, '--out', backupPath, '--gzip']);
-        logger.info(`[Backup] Dump created: ${backupPath}`);
-
-        await execFileAsync('tar', ['-czf', archivePath, '-C', backupDir, backupName]);
+        // Keep the legacy dump scope, but never publish operational ownership.
+        for (const entry of await fs.readdir(backupPath, { withFileTypes: true })) {
+            if (!entry.isDirectory()) continue;
+            for (const suffix of ['bson.gz', 'metadata.json.gz']) {
+                await fs.rm(path.join(backupPath, entry.name, `${REBUILD_LOCK_COLLECTION}.${suffix}`), { force: true });
+            }
+        }
+        await execFileAsync('tar', ['-czf', privateArchive, '-C', staging, backupName]);
+        await fs.chmod(privateArchive, 0o600);
+        await fs.link(privateArchive, archivePath);
         logger.info(`[Backup] Archive created: ${archivePath}`);
-
         await fs.rm(backupPath, { recursive: true });
 
         const stats = await fs.stat(archivePath);
@@ -140,12 +141,9 @@ async function createBackup(settings) {
 
     } catch (error) {
         logger.error(`[Backup] Error: ${error.message}`);
-
-        try {
-            await fs.rm(backupPath, { recursive: true }).catch(() => {});
-        } catch (e) {}
-
         throw error;
+    } finally {
+        await fs.rm(staging, { recursive: true, force: true }).catch(() => {});
     }
 }
 
@@ -477,133 +475,62 @@ function getLocalBackupPath(name) {
 /**
  * Download backup from S3 for restore
  */
-async function downloadFromS3(settings, key) {
+async function downloadFromS3(settings, key, localPath) {
     const client = getS3Client(settings);
-    if (!client) {
-        throw new Error('S3 client not available');
-    }
-    
+    if (!client) throw new Error('S3 client not available');
     const { GetObjectCommand } = require('@aws-sdk/client-s3');
-    
-    const bucket = settings.backup.s3.bucket;
-    const fileName = path.basename(key);
-    if (!fileName || fileName === '.' || fileName === '..') {
-        throw new Error('Invalid S3 key');
-    }
-    const localPath = path.join('/tmp', `celerity-s3-restore-${Date.now()}-${fileName}`);
-    await fs.mkdir(path.dirname(localPath), { recursive: true });
-    
-    logger.info(`[Backup] Downloading from S3: ${key}`);
-    
-    const response = await client.send(new GetObjectCommand({
-        Bucket: bucket,
-        Key: key,
-    }));
-    
-    const writeStream = fsSync.createWriteStream(localPath);
-    
-    await new Promise((resolve, reject) => {
-        response.Body.pipe(writeStream);
-        response.Body.on('error', reject);
-        writeStream.on('finish', resolve);
-        writeStream.on('error', reject);
+    const response = await client.send(new GetObjectCommand({ Bucket: settings.backup.s3.bucket, Key: key }));
+    await pipeline(response.Body, fsSync.createWriteStream(localPath, { flags: 'wx', mode: 0o600 }));
+}
+
+function runRestoreChild(args) {
+    return new Promise((resolve, reject) => {
+        // Wait for close, not merely exit. Never expose tool stderr or argv (URI).
+        const child = spawn('mongorestore', args, { stdio: 'ignore' });
+        let failed = false;
+        child.on('error', () => { failed = true; });
+        child.once('close', (code, signal) => {
+            if (!failed && code === 0 && signal === null) resolve();
+            else reject(new Error('Restore child did not complete successfully'));
+        });
     });
-    
-    logger.info(`[Backup] Downloaded: ${localPath}`);
-    
-    return localPath;
 }
 
-/**
- * Restore database from an extracted archive path.
- */
-async function restoreArchive(archivePath, source, identifier) {
-    const extractDir = path.join('/tmp', `restore-${Date.now()}`);
-
+async function restoreArchive(archivePath) {
+    // Use the very DB the writer routes use, including multi-host/SRV URIs.
+    const connection = require('mongoose').connection;
+    const dbName = connection.db?.databaseName;
+    if (!validDatabase(dbName)) throw Object.assign(new Error('Restore database unavailable or unsupported'),
+        { code: 'BACKUP_RESTORE_UNCONFIRMED' });
+    const locks = makeLocks(connection.collection(REBUILD_LOCK_COLLECTION));
+    const extractDir = await fs.mkdtemp(path.join(tmpdir(), 'celerity-restore-'));
     try {
-        await fs.mkdir(extractDir, { recursive: true });
-
-        await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir]);
-        logger.info(`[Restore] Archive extracted to ${extractDir}`);
-
-        const dbName = getDbName();
-
-        const findDumpPath = async (dir) => {
-            const items = await fs.readdir(dir);
-            const dbPath = path.join(dir, dbName);
-            try {
-                const stat = await fs.stat(dbPath);
-                if (stat.isDirectory()) return dir;
-            } catch {}
-            if (items.length === 1) {
-                const subPath = path.join(dir, items[0]);
-                const stat = await fs.stat(subPath);
-                if (stat.isDirectory()) return findDumpPath(subPath);
-            }
-            return dir;
-        };
-
-        const dumpPath = await findDumpPath(extractDir);
-        const dbDir = path.join(dumpPath, dbName);
-
-        try {
-            await fs.access(dbDir);
-        } catch {
-            throw new Error(`Invalid backup: ${dbName} database folder not found`);
-        }
-
-        const mongoUri = config.MONGO_URI;
-
-        logger.info(`[Restore] Starting restore from ${source}: ${identifier}`);
-        await execFileAsync('mongorestore', ['--uri', mongoUri, '--drop', '--gzip', '--db', dbName, dbDir]);
-        logger.info(`[Restore] Database restored successfully`);
-
-        await fs.rm(extractDir, { recursive: true });
-
+        const dbDir = path.join(extractDir, dbName);
+        await stageDump(archivePath, dbName, dbDir);
+        await locks.runRestore(() => runRestoreChild(['--uri', config.MONGO_URI, '--drop', '--gzip',
+            '--stopOnError', '--writeConcern', '{"w":"majority"}', '--nsExclude', `${dbName}.${REBUILD_LOCK_COLLECTION}`,
+            '--db', dbName, dbDir]));
         return { success: true };
-
-    } catch (error) {
-        try {
-            await fs.rm(extractDir, { recursive: true }).catch(() => {});
-        } catch (e) {}
-
-        throw error;
+    } finally {
+        await fs.rm(extractDir, { recursive: true, force: true }).catch(() => {});
     }
 }
 
-/**
- * Restore from backup (local or S3)
- */
 async function restoreBackup(settings, source, identifier) {
-    let archivePath;
-    let tempDownload = false;
-
     if (source === 's3') {
         if (!isBackupKeyForPrefix(identifier, settings?.backup?.s3?.prefix || 'backups')) {
             throw new Error('Invalid S3 key');
         }
-        archivePath = await downloadFromS3(settings, identifier);
-        tempDownload = true;
-    } else {
-        const safeName = path.basename(identifier);
-        if (!safeName || safeName === '.' || safeName === '..') {
-            throw new Error('Invalid backup identifier');
-        }
-        archivePath = path.join(__dirname, '../../backups', safeName);
+        const dir = await fs.mkdtemp(path.join(tmpdir(), 'celerity-s3-restore-'));
+        const archivePath = path.join(dir, 'archive.tar.gz');
         try {
-            await fs.access(archivePath);
-        } catch {
-            throw new Error('Backup file not found');
+            await downloadFromS3(settings, identifier, archivePath);
+            return await restoreArchive(archivePath);
+        } finally {
+            await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
         }
     }
-
-    try {
-        return await restoreArchive(archivePath, source, identifier);
-    } finally {
-        if (tempDownload) {
-            await fs.unlink(archivePath).catch(() => {});
-        }
-    }
+    return restoreArchive(getLocalBackupPath(identifier));
 }
 
 /**
@@ -624,14 +551,13 @@ async function restoreUploadedBackup(filePath, originalName) {
         throw new Error('Backup file not found');
     }
 
-    return restoreArchive(filePath, 'upload', safeName);
+    return restoreArchive(filePath);
 }
 
 module.exports = {
     createBackup,
     listBackups,
     listS3Backups,
-    downloadFromS3,
     getS3BackupStream,
     getLocalBackupPath,
     restoreBackup,
