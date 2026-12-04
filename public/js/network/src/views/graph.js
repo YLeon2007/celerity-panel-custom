@@ -12,6 +12,7 @@ import { createRebuildClient, isObjectId, RebuildRequestError, SessionChanged } 
 import { t } from '../core/i18n.js';
 import { h, svg, icon, clear, tip, toast } from '../ui/dom.js';
 import { ROLE_ORDER, roleName, roleTag, dot, pillContent, linkTip, nodeTip, hasUnappliedChanges, linkPillLabel } from '../ui/format.js';
+import { edgeLanes } from './edge-lanes.js';
 
 let dagreRegistered = false;
 function ensureDagre() {
@@ -65,6 +66,7 @@ export function mount(el, { store, toolbar, canSavePositions, clientConnections 
 
     const cards = new Map();
     const edges = new Map();
+    let lanes = new Map();
     let hover = null;
     let needsFit = true;
     let destroyed = false;
@@ -181,6 +183,7 @@ export function mount(el, { store, toolbar, canSavePositions, clientConnections 
         const index = store.index;
         const nodes = nodeList(index);
         const edgeData = edgeList(index);
+        lanes = edgeLanes(edgeData);
         const firstLoad = cy.nodes().length === 0;
 
         cy.batch(() => {
@@ -439,17 +442,20 @@ export function mount(el, { store, toolbar, canSavePositions, clientConnections 
         const z = cy.zoom();
         const sp = s.renderedPosition();
         const tp = tg.renderedPosition();
-        const x1 = sp.x + halfWidth(s);
+        const direction = sp.x <= tp.x ? 1 : -1;
+        const x1 = sp.x + direction * halfWidth(s);
         const y1 = sp.y;
-        const x2 = tp.x - halfWidth(tg);
+        const x2 = tp.x - direction * halfWidth(tg);
         const y2 = tp.y;
-        const dx = Math.max(40 * z, Math.abs(x2 - x1) * 0.5);
+        const dx = direction * Math.max(40 * z, Math.abs(x2 - x1) * 0.5);
         const c1 = x1 + dx;
         const c2 = x2 - dx;
+        // Separate the painted curves and their 14px hit strokes, not just the pills.
+        const bend = (lanes.get(e.id()) || 0) * 28;
         return {
-            d: `M${x1},${y1} C${c1},${y1} ${c2},${y2} ${x2},${y2}`,
+            d: `M${x1},${y1} C${c1},${y1 + bend} ${c2},${y2 + bend} ${x2},${y2}`,
             px: (x1 + 3 * c1 + 3 * c2 + x2) / 8,
-            py: (y1 + y2) / 2,
+            py: (y1 + y2) / 2 + 0.75 * bend,
         };
     }
 

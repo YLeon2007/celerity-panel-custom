@@ -13,6 +13,7 @@ import { t } from '../core/i18n.js';
 import { h, svg, icon, clear, rafThrottle, tip } from '../ui/dom.js';
 import { nodeTitle, dot, linkTip, nodeTip, count, hasUnappliedChanges, linkPillLabel } from '../ui/format.js';
 import { COUNTRY_GEO } from './geo-data.js';
+import { edgeLanes } from './edge-lanes.js';
 
 const WORLD_URL = '/vendor/world-110m.json';
 const ANTARCTICA = '010';
@@ -61,6 +62,7 @@ export function mount(el, { store, toolbar }) {
     let destroyed = false;
     let markers = new Map();
     let arcs = new Map();
+    let lanes = new Map();
     let base = new Map();
     let worldReady = false;
 
@@ -161,7 +163,7 @@ export function mount(el, { store, toolbar }) {
         return pos;
     }
 
-    function arcPath(a, b) {
+    function arcPath(a, b, lane) {
         const mx = (a[0] + b[0]) / 2;
         const my = (a[1] + b[1]) / 2;
         const dx = b[0] - a[0];
@@ -169,8 +171,9 @@ export function mount(el, { store, toolbar }) {
         const dist = Math.hypot(dx, dy) || 1;
         let nx = -dy / dist;
         let ny = dx / dist;
-        if (ny > 0) { nx = -nx; ny = -ny; }
-        const bend = Math.min(dist * 0.22, 90);
+        // Use the same normal regardless of travel direction, even for a north/south pair.
+        if (ny > 0 || (ny === 0 && nx > 0)) { nx = -nx; ny = -ny; }
+        const bend = Math.min(dist * 0.22, 90) + lane * 40;
         return `M${a[0]},${a[1]} Q${mx + nx * bend},${my + ny * bend} ${b[0]},${b[1]}`;
     }
 
@@ -264,8 +267,9 @@ export function mount(el, { store, toolbar }) {
                 g.append(editMark);
             }
             arcsG.appendChild(g);
-            arcs.set(l.id, { g, path, hit, flow, editMark, source: l.source, target: l.target });
+            arcs.set(l.id, { id: l.id, g, path, hit, flow, editMark, source: l.source, target: l.target });
         }
+        lanes = edgeLanes(arcs.values());
         el.classList.toggle('nm-calm', animated > MAX_ANIMATED);
 
         renderNoGeo(scope);
@@ -288,7 +292,7 @@ export function mount(el, { store, toolbar }) {
             const pa = pos.get(a.source);
             const pb = pos.get(a.target);
             if (!pa || !pb) continue;
-            const d = arcPath(pa, pb);
+            const d = arcPath(pa, pb, lanes.get(a.id) || 0);
             a.path.setAttribute('d', d);
             a.hit.setAttribute('d', d);
             if (a.flow) a.flow.setAttribute('d', d);
