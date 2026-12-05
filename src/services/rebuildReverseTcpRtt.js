@@ -1,7 +1,16 @@
 'use strict';
 
+const { createHmac, randomBytes } = require('node:crypto');
 const { isIP } = require('node:net');
+const { performance } = require('node:perf_hooks');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
+
+const snapshotTtl = 60_000;
+const warningTtl = 600_000;
+const maxConcurrent = 2;
+const snapshots = new Map(), active = new Map(), warnings = new Map();
+const fingerprintKey = randomBytes(32);
+const fingerprint = text => createHmac('sha256', fingerprintKey).update(text).digest('hex');
 
 const validPort = port => Number.isInteger(port) && port >= 1 && port <= 65535;
 
@@ -22,47 +31,118 @@ function socketEndpoint(endpoint) {
     return host && validPort(port) ? { host, port } : null;
 }
 
+function parseSnapshot(stdout) {
+    const ports = new Map();
+    let local, peer;
+    for (const line of stdout.split('\n')) {
+        // With a single state filter, ss can omit the State column. Reset
+        // attribution on each row; the peer port is not the listener port.
+        const row = /^\s*(?:([A-Z][A-Z0-9-]*)\s+)?\d+\s+\d+\s+(\S+)\s+(\S+)(?=\s|$)/.exec(line);
+        if (row) {
+            local = !row[1] || row[1] === 'ESTAB' ? socketEndpoint(row[2])?.port : undefined;
+            peer = local ? socketEndpoint(row[3])?.host : undefined;
+        } else if (!/^\s+\S/.test(line)) {
+            local = peer = undefined;
+        }
+        if (!peer) continue;
+        const details = row ? line.slice(row[0].length) : line;
+        const rtt = /(?:^|\s)rtt:(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)(?=\s|$)/.exec(details);
+        if (rtt) {
+            const srtt = Number(rtt[1]);
+            if (srtt > 0 && Number.isFinite(srtt) && Number.isFinite(Number(rtt[2]))) {
+                let peers = ports.get(local);
+                if (!peers) ports.set(local, peers = new Map());
+                // Preserve dialer attribution without retaining socket addresses,
+                // peer ports, raw output or unrelated TCP_INFO fields.
+                const key = fingerprint(peer);
+                if (srtt < (peers.get(key) ?? Infinity)) peers.set(key, srtt);
+            }
+        }
+        // ss -i emits one tcp_info line (or appends it inline).
+        if (!row || details.trim()) local = peer = undefined;
+    }
+    return ports;
+}
+
 function minimumSrtt(stdout, port, dialerIp) {
     const dialer = canonicalAddress(dialerIp);
     if (typeof stdout !== 'string' || !validPort(port) || !dialer) return null;
-    let eligible = false, minimum = Infinity;
-    for (const line of stdout.split('\n')) {
-        // With a single state filter, ss can omit the State column. Read the
-        // local endpoint, not the peer port, and reset attribution on every row.
-        const row = /^\s*(?:([A-Z][A-Z0-9-]*)\s+)?\d+\s+\d+\s+(\S+)\s+(\S+)(?=\s|$)/.exec(line);
-        if (row) eligible = (!row[1] || row[1] === 'ESTAB')
-            && socketEndpoint(row[2])?.port === port && socketEndpoint(row[3])?.host === dialer;
-        else if (!/^\s+\S/.test(line)) eligible = false;
-        if (!eligible) continue;
-        const details = row ? line.slice(row[0].length) : line;
-        // ss -i prints one tcp_info line (or appends it inline).
-        if (!row || details.trim()) eligible = false;
-        const rtt = /(?:^|\s)rtt:(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)(?=\s|$)/.exec(details);
-        if (!rtt) continue;
-        const srtt = Number(rtt[1]);
-        if (srtt > 0 && Number.isFinite(srtt) && Number.isFinite(Number(rtt[2]))) minimum = Math.min(minimum, srtt);
+    return parseSnapshot(stdout).get(port)?.get(fingerprint(dialer)) ?? null;
+}
+
+function captureCard(node) {
+    const { machineId, sshHostKeySha256 } = mainCardIdentity(node);
+    const { ip, ssh: { port, username, privateKey, password } } = node;
+    if (typeof ip !== 'string' || !ip || (port != null && !validPort(port))
+        || [username, privateKey, password].some(value => value != null && typeof value !== 'string')
+        || (!privateKey && !password) || (sshHostKeySha256 && (!port || !username))) throw new Error('Invalid RTT card');
+    const key = fingerprint(JSON.stringify([ip, port, username, privateKey, password, sshHostKeySha256, machineId]));
+    return { key, card: { _id: node._id, ip, ssh: { port, username, privateKey, password }, sshHostKeySha256 } };
+}
+
+function forget(map, id) {
+    clearTimeout(map.get(id)?.timer);
+    map.delete(id);
+}
+
+function remember(map, id, fields, ttl) {
+    forget(map, id);
+    const expires = performance.now() + ttl;
+    const timer = setTimeout(() => map.delete(id), ttl + 1); // Avoid early eviction from timer rounding.
+    timer.unref();
+    map.set(id, { ...fields, expires, timer });
+}
+
+function warnUnavailable(id) {
+    if (warnings.get(id)?.expires > performance.now()) return;
+    remember(warnings, id, {}, warningTtl);
+    // Never attach stderr, raw exception text, endpoints, or credentials.
+    try { require('../utils/logger').warn('[ReverseTcpRtt] SSH TCP RTT unavailable'); }
+    catch { /* Diagnostics must not block an advisory read. */ }
+}
+
+async function loadSnapshot(id, key, card) {
+    try {
+        const NodeSSH = require('./nodeSSH');
+        const { code, stdout, stderr } = await new NodeSSH(card).readTcpInfo();
+        if (code !== 0 || stderr.trim()) throw new Error('RTT snapshot unavailable');
+        const ports = parseSnapshot(stdout);
+        remember(snapshots, id, { key, ports }, snapshotTtl);
+        return ports;
+    } catch {
+        warnUnavailable(id);
+        return null;
     }
-    return Number.isFinite(minimum) ? minimum : null;
 }
 
 async function readReverseTcpRtt(node, port, dialerIp) {
-    if (!validPort(port) || !canonicalAddress(dialerIp) || (!node?.ssh?.password && !node?.ssh?.privateKey)) return null;
+    const dialer = canonicalAddress(dialerIp);
+    if (!validPort(port) || !dialer || (!node?.ssh?.password && !node?.ssh?.privateKey)) return null;
+    const id = String(node._id ?? node.id ?? '');
+    if (!id) return null;
     try {
-        const { sshHostKeySha256 } = mainCardIdentity(node);
-        // Importing NodeSSH starts the shared pool's cleanup timer. Leave it
-        // untouched when the cascade service never runs a reverse RTT probe.
-        const NodeSSH = require('./nodeSSH');
-        const ssh = new NodeSSH(node, sshHostKeySha256 ? {
-            expectedHostKeySha256: sshHostKeySha256,
-            expectedEndpoint: { ip: node.ip, port: node.ssh.port, username: node.ssh.username },
-        } : undefined);
-        // A present but malformed, conflicting or mismatched pin does not downgrade.
-        const { code, stdout, stderr } = sshHostKeySha256 ? await ssh.execObserverOnce(
-            `ss -Htni state established "( sport = :${port} )"`, { timeout: 5000, maxOutputBytes: 1024 * 1024 })
-            : await ssh.readPooledTcpInfo(port);
-        return code === 0 && !stderr.trim() ? minimumSrtt(stdout, port, dialerIp) : null;
+        const { key, card } = captureCard(node);
+        const peer = fingerprint(dialer);
+        const cached = snapshots.get(id);
+        if (cached) {
+            if (cached.key === key && performance.now() < cached.expires) return cached.ports.get(port)?.get(peer) ?? null;
+            forget(snapshots, id);
+        }
+        let pending = active.get(id);
+        if (pending && pending.key !== key) return null;
+        if (!pending) {
+            // Zero-length queue: coalesce an exact card, but shed other work
+            // under load rather than delay authenticated health publication.
+            if (active.size >= maxConcurrent) return null;
+            const work = loadSnapshot(id, key, card).finally(() => active.delete(id));
+            pending = { key, work };
+            active.set(id, pending);
+        }
+        const ports = await pending.work;
+        if (ports && captureCard(node).key === key) return ports.get(port)?.get(peer) ?? null;
+        return null;
     } catch {
-        // No raw socket addresses, SSH errors or credential-bearing context escape.
+        warnUnavailable(id);
         return null;
     }
 }

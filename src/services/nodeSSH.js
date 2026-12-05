@@ -26,7 +26,9 @@
 
 const { Client } = require('ssh2');
 const { performance } = require('node:perf_hooks');
-const sshPool = require('./sshPoolService');
+const { createHash, timingSafeEqual } = require('node:crypto');
+// An advisory-only caller must not initialize the management singleton.
+const managementPool = () => require('./sshPoolService');
 const logger = require('../utils/logger');
 const cryptoService = require('./cryptoService');
 const {
@@ -50,12 +52,12 @@ const FALLBACK_MAX_RETRIES = 2;
 
 function getDirectReadyTimeoutMs() {
     // sshPool.config.connectTimeout is stored in milliseconds (defaults 15000).
-    const t = sshPool?.config?.connectTimeout;
+    const t = managementPool().config?.connectTimeout;
     return (Number.isFinite(t) && t > 0) ? t : FALLBACK_READY_TIMEOUT_MS;
 }
 
 function getDirectMaxRetries() {
-    const r = sshPool?.config?.maxRetries;
+    const r = managementPool().config?.maxRetries;
     return (Number.isFinite(r) && r >= 0) ? r : FALLBACK_MAX_RETRIES;
 }
 
@@ -133,7 +135,7 @@ class NodeSSH {
     #pendingHeld = null;
 
     constructor(node, options) {
-        this.#hostKeyOptions = sshPool.hostKeyOptions(node, options);
+        this.#hostKeyOptions = options === undefined ? undefined : managementPool().hostKeyOptions(node, options);
         this.node = node;
         this.usePool = true;
         this.directClient = null;
@@ -143,10 +145,10 @@ class NodeSSH {
      * Connect to node via SSH (via pool or direct)
      */
     async connect() {
-        sshPool.hostKeyOptions(this.node, this.#hostKeyOptions);
+        managementPool().hostKeyOptions(this.node, this.#hostKeyOptions);
         if (this.usePool) {
             try {
-                await sshPool.getConnection(this.node, this.#hostKeyOptions);
+                await managementPool().getConnection(this.node, this.#hostKeyOptions);
                 return;
             } catch (error) {
                 // A failed pinned pool handshake must never downgrade or silently
@@ -171,7 +173,7 @@ class NodeSSH {
      * cannot saturate CPU during network instability.
      */
     async connectDirect() {
-        sshPool.hostKeyOptions(this.node, this.#hostKeyOptions);
+        managementPool().hostKeyOptions(this.node, this.#hostKeyOptions);
         if (this.#hostKeyOptions) this.disconnect();
         await NodeSSH._acquireDirectSlot();
         try {
@@ -277,75 +279,55 @@ class NodeSSH {
         }
     }
 
-    static #pooledObservations = new WeakMap();
-
-    // Only this fixed, stdin-free advisory probe may use ordinary pool trust.
-    async readPooledTcpInfo(port) {
-        if (!Number.isInteger(port) || port < 1 || port > 65535 || this.#hostKeyOptions) {
-            throw new Error('Pooled SSH observation not allowed');
+    // Advisory RTT only: a fixed command on an owned, one-use connection.
+    // No settings, management semaphore, retry, keepalive or pool borrower.
+    async readTcpInfo() {
+        if (this.#hostKeyOptions || this.#pendingDirect || this.directClient) throw new Error('RTT requires a fresh SSH client');
+        const { sshHostKeySha256: pin } = require('./rebuildMainAuthority').mainCardIdentity(this.node);
+        const { ip: host, ssh } = this.node;
+        const port = ssh?.port || 22, username = ssh?.username || 'root';
+        if (pin && (typeof host !== 'string' || !host || !Number.isSafeInteger(ssh?.port)
+            || ssh.port < 1 || ssh.port > 65535 || typeof ssh.username !== 'string' || !ssh.username)) {
+            throw new Error('Invalid pinned RTT endpoint');
         }
-        const requireNoPin = () => {
-            if (this.node.sshHostKeySha256 != null || this.node.ssh?.hostKeySha256 != null) {
-                throw new Error('Pooled SSH observation not allowed');
-            }
-        };
-        requireNoPin();
-        const deadline = performance.now() + 5000;
-        let timer;
+        const timeout = 5000;
+        const config = { host, port, username, readyTimeout: timeout };
+        if (pin) {
+            const expected = Buffer.from(pin, 'hex');
+            config.hostVerifier = key => Buffer.isBuffer(key)
+                && timingSafeEqual(createHash('sha256').update(key).digest(), expected);
+        }
+        const controller = this.#pendingDirect = new AbortController();
+        const deadline = performance.now() + timeout;
+        const timer = setTimeout(() => controller.abort(), timeout);
+        let client;
+        this.usePool = false;
         try {
-            return await Promise.race([
-                (async () => {
-                    const { client, verify } = await sshPool.borrowObserver(this.node, deadline);
-                    const assertConnection = () => { verify(); requireNoPin(); };
-                    const pending = NodeSSH.#pooledObservations;
-                    // Concurrent links on one receiver share a socket. Wait only
-                    // for a running probe, within the caller's original budget.
-                    for (let busy; (busy = pending.get(client));) {
-                        assertConnection();
-                        const remaining = Math.floor(deadline - performance.now());
-                        if (remaining < 1 || busy.settled || busy.waiters.size >= 5) {
-                            throw new Error('Pooled SSH observation already in flight');
-                        }
-                        let resolve;
-                        const promise = new Promise(wake => { resolve = wake; });
-                        busy.waiters.add(resolve);
-                        const wake = setTimeout(resolve, remaining);
-                        try { await promise; }
-                        finally { clearTimeout(wake); busy.waiters.delete(resolve); }
-                    }
-                    assertConnection();
-                    const timeout = Math.floor(deadline - performance.now());
-                    if (timeout < 1) throw new Error('SSH observation timed out');
-                    const slot = { settled: false, waiters: new Set() };
-                    pending.set(client, slot);
-                    let acknowledged = false;
-                    const acknowledge = () => {
-                        acknowledged = true;
-                        if (slot.settled) pending.delete(client);
-                    };
-                    try {
-                        return await this.#exec(`ss -Htni state established "( sport = :${port} )"`,
-                            { timeout, maxOutputBytes: 1024 * 1024 }, undefined, assertConnection, { client, acknowledge });
-                    } finally {
-                        slot.settled = true;
-                        // An unacknowledged exec retains only this one slot on
-                        // its original socket, until a late reply or socket loss.
-                        if (acknowledged) pending.delete(client);
-                        for (const wake of slot.waiters) wake();
-                        slot.waiters.clear();
-                    }
-                })(),
-                new Promise((_, reject) => {
-                    timer = setTimeout(() => reject(new Error('SSH observation timed out')), 5000);
-                }),
-            ]);
+            client = await this.#openClient(config, controller.signal);
+            this.directClient = client;
+            const socket = client._sock;
+            const assertConnection = () => {
+                controller.signal.throwIfAborted();
+                if (this.usePool || this.directClient !== client || !socket || client._sock !== socket
+                    || socket.destroyed || socket.readableEnded || socket.writableEnded || performance.now() >= deadline) {
+                    throw new Error('RTT SSH connection unavailable');
+                }
+            };
+            // Cap the command at 5s as well, without extending the observer's
+            // original five-second publication budget after a slow handshake.
+            return await this.#exec('ss -Htni state established', {
+                timeout: Math.max(1, Math.floor(deadline - performance.now())), maxOutputBytes: 1024 * 1024,
+            }, undefined, assertConnection);
         } finally {
             clearTimeout(timer);
+            this.#pendingDirect = null;
+            this.directClient = null;
+            discardPendingClient(client);
         }
     }
 
     async #connectDirectOnce(timeout, requirePin, allow, hold = requirePin, captureBridgeSocket) {
-        sshPool.hostKeyOptions(this.node, this.#hostKeyOptions);
+        managementPool().hostKeyOptions(this.node, this.#hostKeyOptions);
         if (this.usePool || (requirePin && !this.#hostKeyOptions) || this.#pendingDirect || this.directClient) {
             throw new Error(requirePin ? 'SSH one-shot admission requires a fresh pinned direct client'
                 : 'SSH one-shot observation requires a fresh direct client');
@@ -495,21 +477,24 @@ class NodeSSH {
     /**
      * One handshake attempt. Resolves with a ready Client or rejects.
      */
-    _openDirectClient(signal, keepOriginal = false, captureBridgeSocket) {
+    async _openDirectClient(signal, keepOriginal = false, captureBridgeSocket) {
+        return this.#openClient({
+            host: this.node.ip,
+            port: this.node.ssh?.port || 22,
+            username: this.node.ssh?.username || 'root',
+            readyTimeout: getDirectReadyTimeoutMs(),
+            // Held DIRECT/MAIN capabilities cannot reconnect. Keep the
+            // original SSH transport live through idle gaps, and let ssh2
+            // report a dead connection normally (no replacement client).
+            ...(keepOriginal && { keepaliveInterval: 12000, keepaliveCountMax: 3 }),
+            ...managementPool().hostKeyConfig(this.node, this.#hostKeyOptions),
+        }, signal, captureBridgeSocket);
+    }
+
+    #openClient(config, signal, captureBridgeSocket) {
         return new Promise((resolve, reject) => {
             const client = new Client();
 
-            const config = {
-                host: this.node.ip,
-                port: this.node.ssh?.port || 22,
-                username: this.node.ssh?.username || 'root',
-                readyTimeout: getDirectReadyTimeoutMs(),
-                // Held DIRECT/MAIN capabilities cannot reconnect. Keep the
-                // original SSH transport live through idle gaps, and let ssh2
-                // report a dead connection normally (no replacement client).
-                ...(keepOriginal && { keepaliveInterval: 12000, keepaliveCountMax: 3 }),
-                ...sshPool.hostKeyConfig(this.node, this.#hostKeyOptions),
-            };
             let rejectedKey = false;
             if (signal && config.hostVerifier) {
                 const verify = config.hostVerifier;
@@ -634,7 +619,7 @@ class NodeSSH {
     }
 
     #assertPinnedEndpoint() {
-        sshPool.hostKeyOptions(this.node, this.#hostKeyOptions);
+        managementPool().hostKeyOptions(this.node, this.#hostKeyOptions);
         if (this.#hostKeyOptions && !this.usePool
             && (!this.directClient || this.directClient !== this.#verifiedDirectClient)) {
             throw new Error('SSH pinned connection is not verified');
@@ -649,7 +634,7 @@ class NodeSSH {
         return this.#exec(command, options, verifyBeforeStdin);
     }
 
-    async #exec(command, options = {}, verifyBeforeStdin, assertConnection, borrowed) {
+    async #exec(command, options = {}, verifyBeforeStdin, assertConnection) {
         const guarded = !this.usePool && verifyBeforeStdin !== undefined;
         const watched = guarded || assertConnection;
         let stdinAttempted = false;
@@ -664,19 +649,16 @@ class NodeSSH {
             return error;
         };
         try { if (assertConnection) assertConnection(); else this.#assertPinnedEndpoint(); }
-        catch (error) {
-            borrowed?.acknowledge(); // No exec was issued.
-            throw asFailure(guarded ? createExecStdinError() : error);
-        }
-        if (this.usePool && !borrowed) {
-            return sshPool.exec(this.node, command, options, this.#hostKeyOptions);
+        catch (error) { throw asFailure(guarded ? createExecStdinError() : error); }
+        if (this.usePool) {
+            return managementPool().exec(this.node, command, options, this.#hostKeyOptions);
         }
 
         const includesStdin = hasExecStdin(options);
         if (guarded && (!includesStdin || !this.#hostKeyOptions || typeof verifyBeforeStdin !== 'function')) {
             throw asFailure(createExecStdinError());
         }
-        const client = borrowed?.client || this.directClient;
+        const client = this.directClient;
 
         return new Promise((resolve, reject) => {
             if (!client) {
@@ -711,8 +693,7 @@ class NodeSSH {
             const deadline = watched && execTimeout ? performance.now() + Number(execTimeout) : Infinity;
             const assertHandoff = () => {
                 if (assertConnection) assertConnection(); else this.#assertPinnedEndpoint();
-                if ((!borrowed && (this.usePool || client !== this.directClient))
-                    || performance.now() >= deadline) throw createExecStdinError();
+                if (this.usePool || client !== this.directClient || performance.now() >= deadline) throw createExecStdinError();
             };
             const timer = execTimeout ? setTimeout(() => settle(includesStdin
                 ? createExecStdinError() : new Error(`Exec timeout (${execTimeout}ms)`)), execTimeout) : undefined;
@@ -722,7 +703,6 @@ class NodeSSH {
                     client.on('end', revoke).on('close', revoke).on('error', revoke);
                 }
                 client.exec(command, (err, stream) => {
-                    borrowed?.acknowledge();
                     if (settled) {
                         discardLateExecStream(stream);
                         return;
@@ -822,7 +802,6 @@ class NodeSSH {
                     }
                 });
             } catch (error) {
-                borrowed?.acknowledge();
                 settle(includesStdin ? createExecStdinError() : error);
             }
         });
@@ -834,7 +813,7 @@ class NodeSSH {
     async writeFile(remotePath, content) {
         this.#assertPinnedEndpoint();
         if (this.usePool) {
-            return sshPool.writeFile(this.node, remotePath, content, this.#hostKeyOptions);
+            return managementPool().writeFile(this.node, remotePath, content, this.#hostKeyOptions);
         }
         
         // Legacy direct write
@@ -890,7 +869,7 @@ class NodeSSH {
     async readFile(remotePath) {
         this.#assertPinnedEndpoint();
         if (this.usePool) {
-            return sshPool.readFile(this.node, remotePath, this.#hostKeyOptions);
+            return managementPool().readFile(this.node, remotePath, this.#hostKeyOptions);
         }
         
         // Legacy direct read

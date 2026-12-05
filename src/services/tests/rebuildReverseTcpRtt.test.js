@@ -5,13 +5,16 @@ const assert = require('node:assert/strict');
 const { createHash, randomUUID, generateKeyPairSync } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { once } = require('node:events');
+const { setTimeout: pause } = require('node:timers/promises');
+const { Client, Server, utils } = require('ssh2');
 const { performance } = require('node:perf_hooks');
 const net = require('node:net');
-const { Server, utils } = require('ssh2');
 const { minimumSrtt, readReverseTcpRtt } = require('../rebuildReverseTcpRtt');
 const { createReverseObserver, projectLinkHealth } = require('../rebuildReverseLinkHealth');
 const cryptoService = require('../cryptoService');
 const pool = require('../sshPoolService');
+const NodeSSH = require('../nodeSSH');
+const logger = require('../../utils/logger');
 
 process.env.C3_REBUILD_ENABLED = 'true';
 test.after(() => pool.closeAll());
@@ -22,7 +25,7 @@ const uuid = randomUUID();
 const password = randomUUID();
 const storedPassword = cryptoService.encrypt(password);
 const peerIp = '192.0.2.2';
-const command = `ss -Htni state established "( sport = :${port} )"`;
+const command = 'ss -Htni state established';
 const sample = `0 0 192.0.2.1:${port} 192.0.2.2:51111\n\t cubic rtt:25.123/4 minrtt:1\n`;
 const positive = (path, established = true) => {
     const { searchParams } = new URL(path, 'http://localhost');
@@ -30,6 +33,12 @@ const positive = (path, established = true) => {
         version: 1, linkId, port, challenge: searchParams.get('challenge'), established,
     }) };
 };
+
+function deferred() {
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    return { promise, resolve };
+}
 
 function fixture(readLatency, role = 'relay') {
     const node = { _id: listener, ip: '192.0.2.1', cascadeRole: role, active: true, type: 'xray',
@@ -169,7 +178,7 @@ test('SSH failure or missing RTT does not change status; failed agent proof clea
 });
 
 test('re-Apply during SSH rejects the old publication, even on the exact same port', { timeout: 2000 }, async () => {
-    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const entered = deferred(), release = deferred();
     const f = fixture(() => { entered.resolve(); return release.promise; });
     const work = f.observer.manual(linkId);
     await entered.promise;
@@ -278,11 +287,9 @@ test('stock periodic sweep and health route publish latencyMs through the real M
         return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
     });
     t.mock.method(require('../syncService'), 'readRebuildReverseObservation', async (_node, path) => positive(path));
-    const ssh = t.mock.method(require('../nodeSSH').prototype, 'execObserverOnce', async function (cmd) {
+    const ssh = t.mock.method(NodeSSH.prototype, 'readTcpInfo', async function () {
         assert.equal(String(this.node._id), listener);
-        assert.equal(this.node.cascadeRole, 'relay');
         assert.ok(this.node.ssh.password === storedPassword);
-        assert.equal(cmd, command);
         return { code: 0, stdout: sample, stderr: '' };
     });
     await cascade.healthCheckRebuildReverse();
@@ -301,194 +308,335 @@ test('stock periodic sweep and health route publish latencyMs through the real M
     assert.deepEqual(Object.keys(rest).sort(), ['lastHealthCheck', 'observationExpiresAt']);
 });
 
-test('actual loopback SSH: stored pin, refusal before auth, and one deadline for the advisory RTT',
-    { timeout: 22_000 }, async t => {
-        const { privateKey: hostKey } = generateKeyPairSync('rsa', { modulusLength: 2048,
-            privateKeyEncoding: { type: 'pkcs1', format: 'pem' } });
-        const pin = createHash('sha256').update(utils.parseKey(hostKey).getPublicSSH()).digest('hex');
-        let outcome;
-        let auth = 0, passwordAuth = 0;
-        let nativePort;
-        const overflowClosed = Promise.withResolvers();
-        const delayedExec = Promise.withResolvers(), lateClosed = Promise.withResolvers();
-        const retryAuth = Promise.withResolvers();
-        let rejectFirstAuth = true;
-        const received = [], clients = new Set(), finished = [];
-        const server = new Server({ hostKeys: [hostKey] }, client => {
-            clients.add(client);
-            client.on('error', () => {});
-            finished.push(new Promise(resolve => client.once('close', () => { clients.delete(client); resolve(); })));
-            client.on('authentication', ctx => {
-                auth++;
-                if (ctx.method !== 'password') return ctx.reject(['password']);
-                passwordAuth++;
-                if (ctx.password !== password) return ctx.reject(['password']);
-                if (outcome === 'retry' && rejectFirstAuth) {
-                    rejectFirstAuth = false;
-                    retryAuth.resolve(() => ctx.reject());
-                    return;
-                }
-                // Spend a real part of the same budget before ready.
-                if (outcome === 'timeout') setTimeout(() => ctx.accept(), 1200);
-                else ctx.accept();
-            }).on('ready', () => client.on('session', accept => accept().on('exec', (acceptExec, _reject, info) => {
-                received.push(info.command);
-                if (outcome === 'timeout') return; // Do not acknowledge the exec request.
-                if (outcome === 'late ack') {
-                    delayedExec.resolve(() => {
-                        const channel = acceptExec();
-                        channel.once('close', lateClosed.resolve);
-                        channel.resume();
-                        channel.write(sample);
-                    });
-                    return;
-                }
-                const channel = acceptExec();
-                if (outcome === 'overflow') {
-                    channel.once('close', overflowClosed.resolve);
-                    channel.resume(); // ssh2 emits server close after readable end.
-                    channel.stderr.write(Buffer.alloc(1024 * 1024 + 1));
-                    return; // Only the probe's output cap can close this channel promptly.
-                }
-                if (outcome === 'native') {
-                    assert.equal(info.command, `ss -Htni state established "( sport = :${nativePort} )"`);
-                    channel.write(execFileSync('ss', ['-Htni', 'state', 'established', `( sport = :${nativePort} )`]));
-                    channel.exit(0);
-                    return channel.end();
-                }
-                if (outcome !== 'empty') channel.write(sample);
-                channel.exit(outcome === 'nonzero' ? 3 : 0);
-                channel.end();
-            })));
+// Real ssh2 on both ends. Behaviour is assigned per accepted connection so a
+// held management handshake and a complete advisory exec can overlap.
+async function sshPeer(t, script) {
+    const { privateKey: hostKey } = generateKeyPairSync('rsa', { modulusLength: 2048,
+        privateKeyEncoding: { type: 'pkcs1', format: 'pem' } });
+    const parsedKey = utils.parseKey(hostKey);
+    const pin = createHash('sha256').update(parsedKey.getPublicSSH()).digest('hex');
+    const dials = [];
+    const server = new Server({ hostKeys: [hostKey] }, client => {
+        const dial = { client, closed: deferred(), auth: [], commands: [] };
+        const behavior = script(dials.length);
+        dials.push(dial);
+        client.on('error', () => {});
+        client.once('close', dial.closed.resolve);
+        client.on('authentication', ctx => {
+            dial.auth.push(ctx.method);
+            if (ctx.method === 'password' && ctx.password === password) {
+                if (behavior.password) return behavior.password(ctx);
+                return ctx.accept();
+            }
+            if (behavior.publickey && ctx.method === 'publickey' && ctx.key.data.equals(parsedKey.getPublicSSH())) {
+                if (!ctx.signature || parsedKey.verify(ctx.blob, ctx.signature, ctx.hashAlgo) === true) return ctx.accept();
+            }
+            ctx.reject(behavior.publickey ? ['publickey'] : ['password']);
+        }).on('ready', () => client.on('session', accept => accept().on('exec', (ack, _reject, info) => {
+            dial.commands.push(info.command);
+            if (behavior.exec) return behavior.exec(ack, info);
+            const channel = ack();
+            channel.write(sample);
+            channel.exit(0);
+            channel.end();
+        })));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => { for (const { client } of dials) client.end(); return new Promise(resolve => server.close(resolve)); });
+    const card = (id = randomUUID()) => ({ _id: id, ip: '127.0.0.1',
+        ssh: { username: 'root', port: server.address().port, password: storedPassword } });
+    return { pin, hostKey, dials, card };
+}
+
+function withManagement(t) {
+    const saved = { loaded: pool.settingsLoaded, ...pool.config };
+    const { loaded, ...config } = saved;
+    pool.settingsLoaded = true;
+    Object.assign(pool.config, { enabled: true, maxRetries: 1, connectTimeout: 3000 });
+    t.after(() => {
+        for (const key of pool.connections.keys()) pool.removeConnection(key);
+        Object.assign(pool.config, config);
+        pool.settingsLoaded = loaded;
+    });
+}
+
+for (const stillConnecting of [false, true]) test(`failed advisory dial cannot replace ${stillConnecting ? 'connecting' : 'ready'} management`,
+    { timeout: 4000 }, async t => {
+        withManagement(t);
+        const advisoryAuth = deferred(), managementAuth = deferred();
+        const peer = await sshPeer(t, index => ({ password: ctx => {
+            if (index === 0) return advisoryAuth.resolve(() => ctx.reject());
+            if (index === 1) return managementAuth.resolve(() => ctx.accept());
+            ctx.accept(); // Record any unexpected extra dial without hanging the regression.
+        } }));
+        const node = peer.card();
+        const advisory = readReverseTcpRtt(node, port, peerIp);
+        (await advisoryAuth.promise)();
+        await peer.dials[0].closed.promise;
+        const management = new NodeSSH(node);
+        const connecting = management.connect();
+        const ready = await managementAuth.promise;
+        if (!stillConnecting) { ready(); await connecting; }
+        const entry = pool.connections.get(node._id);
+        assert.equal(Boolean(entry.connecting), stillConnecting);
+        // Cross exactly the historical advisory-origin 500 ms retry backoff.
+        await pause(675);
+        const count = peer.dials.length;
+        const preserved = pool.connections.get(node._id) === entry;
+        if (stillConnecting) { ready(); await connecting; }
+        const owner = pool.connections.get(node._id).client;
+        const rtt = await advisory;
+        assert.equal(preserved, true, 'management entry was replaced');
+        assert.equal(count, 2, 'a failed advisory must not dial again');
+        assert.equal(rtt, null);
+        assert.equal((await management.exec('fixture management read')).stdout, sample);
+        assert.ok(pool.connections.get(node._id).client === owner);
+        assert.deepEqual(peer.dials.map(dial => dial.commands), [[], ['fixture management read']]);
+    });
+
+test('actual management backoff remains independent while a separate advisory becomes ready', { timeout: 4000 }, async t => {
+    withManagement(t);
+    const managementAuth = deferred(), retryAuth = deferred(), advisoryExec = deferred();
+    const retrying = deferred();
+    const warn = logger.warn;
+    t.mock.method(logger, 'warn', function (message) {
+        if (message.includes('[SSHPool]') && message.includes('retry 1/1')) retrying.resolve();
+        return warn.call(this, message);
+    });
+    const peer = await sshPeer(t, index => ({ password: [ctx => managementAuth.resolve(() => ctx.reject()),
+        ctx => ctx.accept(), ctx => retryAuth.resolve(() => ctx.accept())][index], exec: index === 1 ? ack => {
+        advisoryExec.resolve(() => {
+            const channel = ack();
+            channel.exit(0);
+            channel.end(sample);
         });
+    } : undefined }));
+    const node = peer.card();
+    const management = new NodeSSH(node);
+    const connecting = management.connect();
+    (await managementAuth.promise)();
+    await retrying.promise;
+    assert.equal(pool.connections.has(node._id), false);
+    const advisory = readReverseTcpRtt(node, port, peerIp);
+    const completeExec = await advisoryExec.promise;
+    const ready = await retryAuth.promise;
+    const pending = pool.connections.get(node._id);
+    assert.ok(pending.connecting);
+    completeExec();
+    assert.equal(await advisory, 25.123);
+    await peer.dials[1].closed.promise;
+    assert.ok(pool.connections.get(node._id) === pending);
+    ready();
+    await connecting;
+    assert.equal(peer.dials.length, 3);
+    assert.equal((await management.exec('fixture management read')).stdout, sample);
+    assert.deepEqual(peer.dials.map(dial => dial.commands), [[], [command], ['fixture management read']]);
+});
+
+test('a cold RTT call never initializes the management singleton', () => {
+    const poolPath = require.resolve('../sshPoolService');
+    const rttPath = require.resolve('../rebuildReverseTcpRtt');
+    execFileSync(process.execPath, ['-e', `
+        const assert = require('node:assert/strict');
+        const { Client } = require('ssh2');
+        const [rttPath, poolPath] = process.argv.slice(1);
+        let calls = 0;
+        Client.prototype.connect = () => { calls++; throw new Error('fixture dial refusal'); };
+        (async () => {
+            assert.equal(require.cache[poolPath], undefined);
+            const { readReverseTcpRtt } = require(rttPath);
+            const node = { _id: 'fixture', ip: '127.0.0.1', ssh: { password: 'fixture-only' } };
+            assert.equal(await readReverseTcpRtt(node, 43119, '127.0.0.2'), null);
+            assert.equal(calls, 1);
+            assert.ok(!require.cache[poolPath], 'RTT initialized the management singleton');
+        })().catch(error => { process.stderr.write(error.message); process.exit(1); });
+    `, rttPath, poolPath], { timeout: 2500 });
+});
+
+test('native SSH checks stored pins before auth, uses card credentials, and never touches the pool',
+    { timeout: 8000 }, async t => {
+        const peer = await sshPeer(t, index => ({ publickey: index === 4 }));
+        const poolCalls = ['getConnection', 'loadSettings', 'createConnection', 'exec', 'removeConnection', 'hostKeyOptions', 'hostKeyConfig']
+            .map(method => t.mock.method(pool, method));
+        const originalConfig = { ...pool.config };
+        const loaded = pool.settingsLoaded;
+        const startDirect = t.mock.method(NodeSSH, '_acquireDirectSlot');
+        for (const [kind, top, nested, expected, auth, dial] of [
+            ['mismatch', '0'.repeat(64), undefined, null, [], 1],
+            ['malformed nested pin', undefined, 'not-a-pin', null, [], 0],
+            ['conflicting aliases', peer.pin, '0'.repeat(64), null, [], 0],
+            ['malformed pin', 'not-a-pin', undefined, null, [], 0],
+            ['top-level pin', peer.pin, undefined, 25.123, ['none', 'password'], 1],
+            ['nested pin', undefined, peer.pin, 25.123, ['none', 'password'], 1],
+            ['no pin', undefined, undefined, 25.123, ['none', 'password'], 1],
+            ['private key', peer.pin, undefined, 25.123, ['none', 'publickey', 'publickey'], 1],
+        ]) await t.test(kind, async () => {
+            const node = peer.card();
+            node.sshHostKeySha256 = top;
+            node.ssh.hostKeySha256 = nested;
+            if (kind === 'private key') node.ssh.privateKey = cryptoService.encrypt(peer.hostKey);
+            const before = peer.dials.length;
+            assert.equal(await readReverseTcpRtt(node, port, peerIp), expected);
+            assert.equal(peer.dials.length - before, dial);
+            if (dial) {
+                const connection = peer.dials.at(-1);
+                await connection.closed.promise;
+                assert.deepEqual(connection.auth, auth);
+                assert.deepEqual(connection.commands, expected ? [command] : []);
+            }
+        });
+        for (const call of poolCalls) assert.equal(call.mock.callCount(), 0);
+        assert.deepEqual(pool.config, originalConfig);
+        assert.equal(pool.settingsLoaded, loaded);
+        assert.equal(pool.connections.size, 0);
+        assert.equal(startDirect.mock.callCount(), 0);
+    });
+
+test('one shared receiver snapshot: all local ports, dialer matching, TTL, exact card binding', async t => {
+    let now = performance.now();
+    t.mock.method(performance, 'now', () => now);
+    const otherPort = port + 1;
+    const other = `ESTAB 0 0 [::ffff:192.0.2.1]:${otherPort} [::ffff:192.0.2.2]:51113 cubic rtt:8.2/1\n`;
+    const ssh = t.mock.method(NodeSSH.prototype, 'readTcpInfo', async () => ({ code: 0, stdout: sample + other, stderr: '' }));
+    const node = { ...fixture().node, _id: randomUUID() };
+    assert.deepEqual(await Promise.all([
+        readReverseTcpRtt(node, port, peerIp), readReverseTcpRtt(structuredClone(node), otherPort, '::ffff:c000:202'),
+        readReverseTcpRtt(node, otherPort, '192.0.2.3'), readReverseTcpRtt(node, port + 2, peerIp),
+    ]), [25.123, 8.2, null, null]);
+    assert.equal(ssh.mock.callCount(), 1);
+    now += 59_999;
+    assert.equal(await readReverseTcpRtt(node, otherPort, peerIp), 8.2);
+    assert.equal(ssh.mock.callCount(), 1);
+    now += 1;
+    assert.equal(await readReverseTcpRtt(node, port, peerIp), 25.123);
+    assert.equal(ssh.mock.callCount(), 2);
+    for (const [object, key, value] of [[node, 'ip', '192.0.2.4'], [node.ssh, 'port', 2222],
+        [node.ssh, 'username', 'fixture'], [node.ssh, 'password', cryptoService.encrypt(randomUUID())],
+        [node.ssh, 'privateKey', cryptoService.encrypt(randomUUID())], [node.ssh, 'hostKeySha256', 'b'.repeat(64)],
+        [node.ssh, 'hostKeySha256', undefined]]) {
+        const before = ssh.mock.callCount();
+        object[key] = value;
+        assert.equal(await readReverseTcpRtt(node, otherPort, peerIp), 8.2);
+        assert.equal(ssh.mock.callCount() - before, 1, `new snapshot after ${key} changed`);
+    }
+    node.ssh.hostKeySha256 = 'invalid';
+    assert.equal(await readReverseTcpRtt(node, otherPort, peerIp), null);
+    assert.equal(ssh.mock.callCount(), 9, 'invalid pin cannot use the cached no-pin snapshot');
+});
+
+test('RTT concurrency is capped at two, one per node including credential drift; saturation sheds work', async t => {
+    const hold = deferred();
+    const ssh = t.mock.method(NodeSSH.prototype, 'readTcpInfo', () => hold.promise);
+    const a = { ...fixture().node, _id: randomUUID() };
+    const b = { ...a, ssh: { ...a.ssh }, _id: randomUUID() }, c = { ...a, _id: randomUUID() };
+    const first = readReverseTcpRtt(a, port, peerIp);
+    const joined = readReverseTcpRtt(structuredClone(a), port, peerIp);
+    const second = readReverseTcpRtt(b, port, peerIp);
+    const rotated = { ...a, ssh: { ...a.ssh, password: cryptoService.encrypt(randomUUID()) } };
+    assert.equal(await readReverseTcpRtt(rotated, port, peerIp), null);
+    assert.equal(await readReverseTcpRtt(c, port, peerIp), null);
+    assert.equal(ssh.mock.callCount(), 2);
+    a.ssh.port++;
+    hold.resolve({ code: 0, stdout: sample, stderr: '' });
+    assert.deepEqual(await Promise.all([first, joined, second]), [null, 25.123, 25.123]);
+    assert.equal(ssh.mock.callCount(), 2, 'no delayed dial after load shedding');
+    assert.equal(await readReverseTcpRtt(c, port, peerIp), 25.123);
+    assert.equal(ssh.mock.callCount(), 3);
+});
+
+test('RTT errors warn at most once per node in ten minutes and never expose raw diagnostics', async t => {
+    const marker = randomUUID();
+    const warn = t.mock.method(logger, 'warn', () => {}), error = t.mock.method(logger, 'error', () => {});
+    let now = performance.now();
+    t.mock.method(performance, 'now', () => now);
+    t.mock.method(NodeSSH.prototype, 'readTcpInfo', async () => { throw new Error(marker); });
+    const a = { ...fixture().node, _id: randomUUID() }, b = { ...a, _id: randomUUID() };
+    for (const node of [a, a, b]) assert.equal(await readReverseTcpRtt(node, port, peerIp), null);
+    assert.equal(warn.mock.callCount(), 2);
+    now += 599_999;
+    assert.equal(await readReverseTcpRtt(a, port, peerIp), null);
+    assert.equal(warn.mock.callCount(), 2);
+    now += 1;
+    assert.equal(await readReverseTcpRtt(a, port, peerIp), null);
+    assert.equal(warn.mock.callCount(), 3);
+    assert.equal(error.mock.callCount(), 0);
+    assert.ok(warn.mock.calls.every(call => !JSON.stringify(call.arguments).includes(marker)));
+});
+
+test('actual SSH returns kernel TCP_INFO via one fixed read across two ports', { timeout: 5000 }, async t => {
+    const peer = await sshPeer(t, () => ({ exec: (ack, info) => {
+        assert.equal(info.command, command);
+        const channel = ack();
+        channel.write(execFileSync('ss', ['-Htni', 'state', 'established']));
+        channel.exit(0);
+        channel.end();
+    } }));
+    const ports = [];
+    for (const localAddress of ['127.0.0.2', '127.0.0.3']) {
+        const server = net.createServer();
         server.listen(0, '127.0.0.1');
         await once(server, 'listening');
-        t.after(() => { for (const client of clients) client.end(); return new Promise(resolve => server.close(resolve)); });
-        const pooled = t.mock.method(pool, 'getConnection', async () => assert.fail('unexpected pool use'));
-        for (const [kind, top, nested, expected, dial, exec] of [
-            ['mismatch', '0'.repeat(64), undefined, null, 1, 0],
-            ['malformed nested pin', undefined, 'not-a-pin', null, 0, 0],
-            ['conflicting aliases', pin, '0'.repeat(64), null, 0, 0],
-            ['malformed pin', 'not-a-pin', undefined, null, 0, 0],
-            ['top-level pin', pin, undefined, 25.123, 1, 1],
-            ['nested pin', undefined, pin, 25.123, 1, 1],
-            ['empty', pin, undefined, null, 1, 1],
-            ['nonzero', pin, undefined, null, 1, 1],
-            ['timeout', pin, undefined, null, 1, 1],
-        ]) {
-            await t.test(kind, async () => {
-                outcome = kind;
-                const f = fixture(readReverseTcpRtt);
-                f.node.ip = '127.0.0.1';
-                f.node.ssh.port = server.address().port;
-                f.node.sshHostKeySha256 = top;
-                f.node.ssh.hostKeySha256 = nested;
-                const before = { connections: finished.length, commands: received.length, auth, passwordAuth };
-                const start = performance.now();
-                assert.equal(await f.observer.manual(linkId), true);
-                const elapsed = performance.now() - start;
-                if (kind === 'timeout') assert.ok(elapsed >= 4700 && elapsed < 5700, `combined deadline: ${elapsed} ms`);
-                if (finished.length > before.connections) await finished.at(-1);
-                assert.equal(finished.length - before.connections, dial, 'fresh connections');
-                assert.equal(auth - before.auth, exec ? 2 : 0, 'authentication requests');
-                assert.equal(passwordAuth - before.passwordAuth, exec, 'password requests');
-                assert.deepEqual(received.slice(before.commands), Array(exec).fill(command));
-                const health = projectLinkHealth(f.row, true);
-                assert.equal(health.status, 'online');
-                assert.equal(health.latencyMs, expected);
-            });
-        }
-        assert.equal(pooled.mock.callCount(), 0);
-        pooled.mock.restore();
-        const Settings = require('../../models/settingsModel');
-        const settings = t.mock.method(Settings, 'findById', async id => {
-            assert.equal(id, 'settings');
-            return null;
-        });
-        const createSettings = t.mock.method(Settings, 'create', async () => assert.fail('RTT made a settings write'));
-        const previouslyLoaded = pool.settingsLoaded;
-        pool.settingsLoaded = false;
-        try {
-            outcome = 'no pin';
-            const f = fixture(readReverseTcpRtt);
-            delete f.node.ssh.hostKeySha256;
-            f.node.ip = '127.0.0.1';
-            f.node.ssh.port = server.address().port;
-            const before = { connections: finished.length, commands: received.length };
-            for (let i = 0; i < 2; i++) {
-                assert.equal(await f.observer.manual(linkId), true);
-                assert.equal(projectLinkHealth(f.row, true).latencyMs, 25.123);
-            }
-            assert.equal(settings.mock.callCount(), 2, 'a missing row stays uninitialized for ordinary management');
-            assert.equal(pool.settingsLoaded, false);
-            assert.equal(createSettings.mock.callCount(), 0);
-            assert.equal(finished.length - before.connections, 1, 'uses one ordinary pool connection');
-            assert.deepEqual(received.slice(before.commands), [command, command]);
-            assert.equal(await readReverseTcpRtt({ ...f.node, ssh: { ...f.node.ssh, port: 1 } }, port, peerIp), null);
-            assert.equal(received.length - before.commands, 2, 'old pooled endpoint cannot run the command');
-            outcome = 'no pin';
-            const simultaneous = received.length;
-            assert.deepEqual(await Promise.all([
-                readReverseTcpRtt(f.node, port, peerIp), readReverseTcpRtt(f.node, port, peerIp),
-            ]), [25.123, 25.123], 'simultaneous links on the same listener each reach the shared SSH transport');
-            assert.deepEqual(received.slice(simultaneous), [command, command]);
-            outcome = 'overflow';
-            const overflowing = performance.now();
-            assert.equal(await readReverseTcpRtt(f.node, port, peerIp), null);
-            await overflowClosed.promise;
-            assert.ok(performance.now() - overflowing < 4200, 'cap closed the channel before its deadline');
-            outcome = 'no pin';
-            assert.equal(await readReverseTcpRtt(f.node, port, peerIp), 25.123, 'overflow closed only the probe channel');
+        ports.push(server.address().port);
+        const socket = net.createConnection({ host: '127.0.0.1', port: ports.at(-1), localAddress });
+        t.after(() => { socket.destroy(); return new Promise(resolve => server.close(resolve)); });
+        await once(socket, 'connect');
+    }
+    const node = peer.card();
+    assert.ok(await readReverseTcpRtt(node, ports[0], '127.0.0.2') > 0);
+    assert.ok(await readReverseTcpRtt(node, ports[1], '127.0.0.3') > 0);
+    assert.equal(await readReverseTcpRtt(node, ports[1], '127.0.0.2'), null);
+    assert.equal(peer.dials.length, 1);
+    await peer.dials[0].closed.promise;
+    assert.deepEqual(peer.dials[0].commands, [command]);
+});
 
-            const carrier = net.createServer();
-            carrier.listen(0, '127.0.0.1');
-            await once(carrier, 'listening');
-            nativePort = carrier.address().port;
-            const peer = net.createConnection({ host: '127.0.0.1', port: nativePort, localAddress: '127.0.0.2' });
-            try {
-                await once(peer, 'connect');
-                outcome = 'native';
-                assert.ok(await readReverseTcpRtt(f.node, nativePort, '127.0.0.2') > 0, 'real pool SSH + kernel TCP_INFO');
-                assert.equal(await readReverseTcpRtt(f.node, nativePort, '127.0.0.3'), null);
-            } finally {
-                peer.destroy();
-                await new Promise(resolve => carrier.close(resolve));
-            }
-            assert.equal(finished.length - before.connections, 1);
+test('SSH errors, capped output, and missing RTT do not suppress agent publication', { timeout: 9000 }, async t => {
+    const execs = [ack => ack().end(), ack => { const c = ack(); c.exit(0); c.end(); },
+        ack => { const c = ack(); c.stderr.write('fixture stderr'); c.exit(0); c.end(sample); },
+        ack => { const c = ack(); c.exit(3); c.end(sample); },
+        ack => { const c = ack(); c.resume(); c.stderr.write(Buffer.alloc(1024 * 1024 + 1)); }];
+    const peer = await sshPeer(t, index => ({ exec: execs[index] }));
+    for (let i = 0; i < execs.length; i++) {
+        const f = fixture(readReverseTcpRtt);
+        f.node = { ...f.node, ...peer.card() };
+        // The observation fixture asserts the linked receiver id.
+        f.node._id = listener;
+        // Vary the observed SSH card to invalidate any cached empty snapshot.
+        f.node.ssh.password = cryptoService.encrypt(password);
+        const started = performance.now();
+        assert.equal(await f.observer.manual(linkId), true);
+        assert.equal(projectLinkHealth(f.row, true).latencyMs, null);
+        assert.equal(projectLinkHealth(f.row, true).status, 'online');
+        assert.equal(peer.dials.length, i + 1);
+        await peer.dials.at(-1).closed.promise;
+        assert.ok(performance.now() - started < 3600, 'failed/empty probe disposes without waiting for timeout');
+    }
+});
 
-            outcome = 'late ack';
-            const commandCount = received.length;
-            const started = performance.now();
-            const probe = readReverseTcpRtt(f.node, port, peerIp);
-            const reply = await delayedExec.promise;
-            assert.equal(await probe, null);
-            assert.ok(performance.now() - started < 5700);
-            assert.equal(await readReverseTcpRtt(f.node, port, peerIp), null);
-            assert.equal(received.length, commandCount + 1, 'never queue behind an unacknowledged exec');
-            reply();
-            await lateClosed.promise;
-            outcome = 'no pin';
-            assert.equal(await readReverseTcpRtt(f.node, port, peerIp), 25.123, 'late channel disposal permits a fresh probe');
-            assert.equal(finished.length - before.connections, 1);
-
-            pool.removeConnection(listener);
-            outcome = 'retry';
-            const retries = finished.length;
-            const first = readReverseTcpRtt(f.node, port, peerIp);
-            const rejectAuth = await retryAuth.promise;
-            pool.settingsLoaded = true; // Model ordinary startup settings having loaded.
-            const management = pool.getConnection(f.node);
-            // With the observer first, an ordinary borrower must still get
-            // the stock authentication retry, not the observer wait policy.
-            rejectAuth();
-            assert.ok((await management)._sock.writable);
-            assert.equal(await first, 25.123);
-            assert.equal(finished.length - retries, 2, 'one ordinary retry');
-        } finally {
-            pool.removeConnection(listener);
-            pool.settingsLoaded = previouslyLoaded;
-        }
-    });
+test('native SSH gives the handshake and unacknowledged exec one five-second publication bound', { timeout: 8000 }, async t => {
+    const connects = t.mock.method(Client.prototype, 'connect');
+    const execSeen = deferred();
+    const peer = await sshPeer(t, () => ({
+        password: ctx => setTimeout(() => ctx.accept(), 1200),
+        exec: () => execSeen.resolve(),
+    }));
+    const f = fixture(readReverseTcpRtt);
+    Object.assign(f.node, peer.card(listener));
+    f.node.ssh.hostKeySha256 = peer.pin;
+    const started = performance.now();
+    const probe = f.observer.manual(linkId);
+    await execSeen.promise;
+    assert.equal(await probe, true);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed >= 4700 && elapsed < 5700, `publication took ${elapsed}ms`);
+    assert.equal(connects.mock.callCount(), 1);
+    assert.equal(connects.mock.calls[0].arguments[0].readyTimeout, 5000);
+    await peer.dials[0].closed.promise;
+    assert.deepEqual(peer.dials[0].commands, [command]);
+    assert.equal(projectLinkHealth(f.row, true).status, 'online');
+    assert.equal(projectLinkHealth(f.row, true).latencyMs, null);
+});
 
 test('forward health continues to use TCP handshake latency to the bridge', async t => {
     const cascade = require('../cascadeService');
