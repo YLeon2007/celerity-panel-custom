@@ -2413,7 +2413,7 @@
                 const tracked = await window.C3RebuildProgress.track(operationId, 'delete', async () => {
                     const reply = await send();
                     return { response: reply, status: reply.status, data: isJson(reply) ? await reply.json() : null };
-                }, ({ value, error }) => error instanceof TopologyCsrfRejection ? 'failed' : dialog.deleteReceipt(value, linkId, expectedPreview));
+                }, ({ value, error }) => error instanceof TopologyCsrfRejection ? 'failed' : dialog.deleteReceipt(value, linkId, expectedPreview, operationId));
                 if (tracked.recovered || tracked.acknowledged === 'succeeded') {
                     dialog.finishApply(operationId);
                     showToast(i18n.deleteSuccess || 'Deleted');
@@ -2426,7 +2426,8 @@
                     throw new Error(describeTopologyError(tracked.value.data));
                 }
                 const { status, data } = tracked.value ?? {};
-                const detail = dialog.describeApplyFailure(status, data?.error)?.message || topologyCauseText(data?.error?.code);
+                const detail = data?.error?.code === 'REBUILD_EXIT_IN_USE' ? undefined
+                    : dialog.describeApplyFailure(status, data?.error)?.message || topologyCauseText(data?.error?.code);
                 return await Promise.all([loadTopology(), dialog.showApplyUnknown(operationId, detail, loadTopology)]);
             }
             response = await send();

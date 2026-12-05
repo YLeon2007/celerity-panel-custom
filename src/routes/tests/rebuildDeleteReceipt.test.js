@@ -96,7 +96,7 @@ for (const late of [changed, 'REBUILD_EXIT_IN_USE']) test(`ordinary DELETE recei
     assert.equal((await f.lookup(id)).status, 404);
 });
 
-async function controller(t, f, deliver) {
+async function controller(t, f, deliver, legacy = false) {
     const { createActions } = await import('../../../public/js/network/src/core/actions.js');
     const elements = new Map();
     const get = (suffix = '') => {
@@ -116,8 +116,9 @@ async function controller(t, f, deliver) {
         C3RebuildProgress: { async track(_, kind, send, classify) {
             assert.equal(kind, 'delete');
             const result = await send().then(value => ({ value }), error => ({ error }));
-            acknowledgements.push(classify(result));
-            return result;
+            const acknowledged = classify(result);
+            acknowledgements.push(acknowledged);
+            return { ...result, acknowledged };
         }, async restore() {} },
     };
     const fetch = async (url, init) => {
@@ -133,8 +134,30 @@ async function controller(t, f, deliver) {
     t.after(() => Object.assign(global, previous));
     runInNewContext(readFileSync(join(__dirname, '../../../public/js/rebuild-preview.js'), 'utf8'),
         { window, document, URL, AbortSignal, fetch });
-    const actions = createActions({ index: { links: new Map([[edgeId, {}]]), nodes: new Map() },
-        refreshAfterWrite: async () => { calls.push(['GET', topologyPath, null]); } });
+    const loadTopology = async () => { calls.push(['GET', topologyPath, null]); };
+    let actions;
+    if (legacy) {
+        // Legacy map in Rebuild, with Remove Unreachable disabled.
+        delete labels.removeUnreachable;
+        const source = readFileSync(join(__dirname, '../../../public/js/network.js'), 'utf8');
+        const extract = name => source.match(new RegExp(`    async function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?\\n    \\}`))[0];
+        const remove = runInNewContext(['rebuildPreview', 'stopOnApplyFailure', 'deleteCascadeLink'].map(extract)
+            .join('\n') + '\ndeleteCascadeLink', {
+            window, previewLabels: labels, rebuild: true, csrfToken: window._networkCsrfToken,
+            topologyRevision: undefined, _allLinks: [{ _id: linkId }], _allNodes: new Map(),
+            deleteTombstones: new Map(), sshDrawerRefusal: null,
+            i18n: {}, setActionLoading() {}, resetActionLoading() {}, loadTopology,
+            createRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+            fetchTopologyWrite: (path, init) => fetch(origin + path, init),
+            isJson: response => response.headers.get('content-type')?.startsWith('application/json'),
+            RebuildApplyStopped: class extends Error {}, RebuildPreviewStopped: class extends Error {},
+            RebuildFingerprintRefusal: class extends Error {}, TopologyCsrfRejection: class extends Error {},
+            topologyCauseText: () => undefined,
+        });
+        actions = { remove: () => remove(linkId) };
+    } else {
+        actions = createActions({ index: { links: new Map([[edgeId, {}]]), nodes: new Map() }, refreshAfterWrite: loadTopology });
+    }
     const wait = async predicate => {
         for (let i = 0; i < 200; i++) { if (predicate()) return; await tick(); }
         assert.fail('dialog or lookup did not settle');
@@ -163,6 +186,30 @@ test('ordinary DELETE UI shows the selected input only on a bound pre-dispatch r
     assert.deepEqual(f.writes, []);
     ui.dialog.close();
     assert.equal(await result, false);
+});
+
+for (const mode of ['matching', 'wrong ID', 'after publication']) test(`legacy Rebuild map DELETE: extra inbound refusal ${mode}`, async t => {
+    const f = await fixture(t);
+    const ui = await controller(t, f, (method, _path, reply) => {
+        if (method === 'DELETE' && mode === 'wrong ID') reply.body.operationId = randomUUID();
+        return reply;
+    }, true);
+    const { result } = await ui.start(() => {
+        if (mode === 'after publication') f.state.lateCode = 'REBUILD_EXIT_IN_USE';
+        else f.state.extraExit = true;
+    });
+    const matching = mode === 'matching';
+    const deletes = ui.calls.filter(([method]) => method === 'DELETE');
+    ui.dialog.close();
+    await result;
+    assert.equal(deletes.length, 1);
+    assert.deepEqual(ui.acknowledgements, [matching ? 'failed' : undefined]);
+    assert.equal(ui.get('Title').textContent, matching ? ui.labels.refused : ui.labels.applyUnknownTitle);
+    assert.equal(ui.get('Warning').textContent, matching
+        ? ui.labels.extraInboundExitInUse.replace('{tags}', 'fixture-extra') : ui.labels.deleteUnknownWarning);
+    assert.equal(ui.pending.get('c3.rebuild.pendingDelete'), matching ? undefined : deletes[0][2]);
+    assert.equal(f.writes.includes('put'), mode === 'after publication');
+    if (mode !== 'after publication') assert.deepEqual(f.writes, []);
 });
 
 for (const mode of ['matching reply', 'unbound 409', 'wrong reply ID', 'lost reply']) test(`ordinary DELETE receipt: modern UI ${mode}`, async t => {
