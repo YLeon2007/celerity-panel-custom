@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.6.51 — Состояние связей и журнал Rebuild / Link state and Rebuild journal
+
+### RU
+
+- Карта показывает единое состояние связи, время проверки и RTT reverse TCP-туннеля на слушателе. Во время паузы проверок из-за Apply сохраняется прежний цвет связи, но приглушённый и с пояснением. Это не новая проверка работоспособности.
+- Apply и удаление связи показывают этап, узел и процент; журнал содержит время, результат и безопасную причину отказа. После потери ответа панель проверяет исходную операцию по ID и не повторяет запись.
+- Добавлены тексты ошибок RU/EN/ZH и безопасные идентификаторы отказавших проверок Withdraw. Порядок остановки и запуска `cc-agent` не менялся.
+
+### EN
+
+- The map shows one link state, the last check time, and listener-side RTT for reverse TCP tunnels. When Apply pauses health publishing, the preceding edge color is retained, dimmed, and labeled as paused; it is not a fresh health check.
+- Apply and link deletion show the stage, node, and percentage. The journal records time, outcome, and a safe refusal reason. If a response is lost, the panel checks the original operation by ID without resending the write.
+- Added RU/EN/ZH error messages and safe Withdraw fence diagnostics. The `cc-agent` stop/start sequence is unchanged.
+
 ## v1.6.49 — Удаление связи с недоступным сервером / Remove a link with an unreachable endpoint
 
 ### RU
