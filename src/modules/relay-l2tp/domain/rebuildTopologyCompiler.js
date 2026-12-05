@@ -3,6 +3,7 @@
 const { isIP } = require('node:net');
 const { selectActivePath } = require('./routePolicy');
 const { normalizeRebuildExit, PORTAL_EXIT_INVALID } = require('./rebuildPortalExit');
+const { resolveExtraInboundExit } = require('../../../services/rebuildExtraInboundExits');
 
 const DEFAULT_PRIORITY = 100; // CascadeLink.priority, including old lean documents
 const ID = /^[A-Za-z0-9_-]+$/;
@@ -201,6 +202,13 @@ function compileRebuildGraph({ nodes, links, affectedNodeIds }) {
     const resolvePath = exitResolver(byNodeId, nodeIds);
     for (let i = nodeIds.length - 1; i >= 0; i--) {
         const entry = byNodeId.get(nodeIds[i]);
+        const extras = entry.node.xray?.extraInbounds;
+        if (Array.isArray(extras)) {
+            for (const [index, extra] of extras.entries()) {
+                const selected = resolveExtraInboundExit({ byNodeId, byLinkId }, entry.id, extra?.exitLinkId);
+                if (selected) (entry.extraInboundExits ??= new Map()).set(index, selected);
+            }
+        }
         entry.isExit = entry.role === 'bridge' && entry.incoming.length > 0;
         entry.geoLinks = entry.outgoing.filter(link => link.domains)
             .sort((a, b) => a.priority - b.priority || byId(a, b));

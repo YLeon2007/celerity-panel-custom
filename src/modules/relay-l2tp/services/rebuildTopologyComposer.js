@@ -11,6 +11,7 @@ const { listenerCollisionError } = require('../domain/rebuildListenerCollision')
 const { planAccountExitChannels, collectOccupiedAccountPorts, attachAccountExits } = require('./rebuildAccountExitComposition');
 
 const REBUILD_POLICY_RULE_PREFIX = 'rebuild-policy-';
+const EXTRA_INBOUND_RULE_PREFIX = 'rebuild-extra-inbound-';
 const short = entry => entry.id.slice(-8);
 const ingressTag = entry => `${entry.mode === 'reverse' ? 'rebuild-rp-ingress' : 'fwd-hop'}-${short(entry)}`;
 const egressTag = entry => `${entry.mode === 'reverse' ? 'rebuild-rp-egress' : 'fwd'}-${short(entry)}`;
@@ -262,6 +263,21 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
             if (tags.length || transit.length) sharedPolicy = addPolicy(main, [...tags, ...transit], {
                 geoLinks: entry.hasExit ? entry.geoLinks : [], defaultLink: entry.defaultLink,
             }, graph, REBUILD_POLICY_RULE_PREFIX);
+            // Reuse the shared Geo rules in place. Insert only the overrides
+            // between Geo and the shared default, without changing any other
+            // rule, the shared domain strategy, or the physical link artifacts.
+            if (entry.extraInboundExits) {
+                const defaults = [...entry.extraInboundExits].map(([index, edge]) => {
+                    // Before API and link insertion, the generator emits the
+                    // primary subscriber inbound followed by the extras in order.
+                    const tag = tags[index + 1];
+                    requireRebuild(tag !== undefined && tag === entry.node.xray.extraInbounds[index].inboundTag,
+                        'REBUILD_INVALID_INBOUND_TAG');
+                    return { type: 'field', ruleTag: `${EXTRA_INBOUND_RULE_PREFIX}${index}-default`,
+                        inboundTag: [tag], outboundTag: egressTag(edge) };
+                });
+                main.routing.rules.splice(-1, 0, ...defaults);
+            }
         }
         const installed = followRelayStates.filter(state => rebuildId(state.node) === nodeId);
         if (installed.length) {
@@ -287,4 +303,5 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
     return { profiles, accountPortMapByRelay };
 }
 
-module.exports = { composeRebuildProfiles, composeRebuildProfilesWithAccountExits, REBUILD_POLICY_RULE_PREFIX, ingressTag, egressTag };
+module.exports = { composeRebuildProfiles, composeRebuildProfilesWithAccountExits, REBUILD_POLICY_RULE_PREFIX,
+    EXTRA_INBOUND_RULE_PREFIX, ingressTag, egressTag };
