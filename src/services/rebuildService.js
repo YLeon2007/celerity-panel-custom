@@ -542,11 +542,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 await verifyTunnelTrust(prepared,panelTls,transports);
                 const mismatched=new Map(nodes.map(n=>[String(n._id),inconsistentKeyTags(n)]));
-                // A successful agent health probe advances these two timestamps
-                // even when the card and agent/core identity are unchanged.
-                // Keep every other field (including names, revisions, health
-                // state and credentials) in the repeated authority check.
-                const selectedNodes=rows=>rows.map(({agentLastSeen,updatedAt,...node})=>node)
+                // Health and stats jobs update observation timestamps and node
+                // counters independently of client configuration. Compare every
+                // other field, including card revision, health state, agent/core
+                // identity and credentials, in this repeated authority check.
+                const selectedNodes=rows=>rows.map(({agentLastSeen,updatedAt,onlineUsers,traffic,...node})=>node)
                     .sort((a,b)=>String(a._id).localeCompare(String(b._id)));
                 const admittedClientNodes=selectedNodes(nodes);
                 checkClientAuthority=async()=>{

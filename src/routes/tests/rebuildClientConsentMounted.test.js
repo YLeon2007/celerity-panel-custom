@@ -193,7 +193,11 @@ h['transit_inbounds'](h['unique_profile'](record), h['apply_transit'](record))
 for(const [label,selector,path] of [
     ['node',{nodeId:R},'/topology/deploy'],
     ['link',{linkId:M},`/links/${M}/deploy`],
-])for(const editDuringApply of [false,true])test(`mounted client consent: ${label} activation ${editDuringApply?'rejects card edit':'tolerates healthy agent tick'}`,async t=>{
+])for(const [change,description] of [
+    ['heartbeat','tolerates healthy agent tick'],['client SNI','rejects card edit'],
+    ['onlineUsers','tolerates node online count'],['traffic','tolerates node traffic accounting'],
+    ['node revision','rejects node revision drift'],['health status','rejects health transition'],
+])test(`mounted client consent: ${label} activation ${description}`,async t=>{
     const f=mount(t,{installed:true});
     const node=f.edit(R), before=structuredClone(f.profiles);
     const {status,body:report}=await f.preview(selector);
@@ -204,12 +208,16 @@ for(const [label,selector,path] of [
         delete f.hooks.activation;
         node.agentLastSeen=new Date(1000);
         node.updatedAt=new Date(1000);
-        if(editDuringApply)node.xray.realitySni=['different.fixture.invalid'];
+        if(change==='onlineUsers')f.cards.find(x=>x._id===P).onlineUsers=1;
+        if(change==='traffic')node.traffic={tx:8192,rx:8192,lastUpdate:new Date(1000)};
+        if(change==='client SNI')node.xray.realitySni=['different.fixture.invalid'];
+        if(change==='node revision')node.__v=(node.__v??0)+1;
+        if(change==='health status')node.status='offline';
     };
     const applied=await f.confirm(report,selector,{},path);
     assert.equal(f.hooks.activation,undefined);
     assert.equal(f.owner,undefined);
-    if(editDuringApply){
+    if(['client SNI','node revision','health status'].includes(change)){
         assert.equal(applied.status,409);
         assert.equal(applied.body.error.code,'REBUILD_PREVIEW_CHANGED');
         assert.deepEqual(f.trace,[]);
