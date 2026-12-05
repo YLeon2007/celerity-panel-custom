@@ -21,7 +21,8 @@ from typing import NamedTuple
 
 from rebuildTransitMainWindow import (
     AgentWindow, CGROUP_ROOT, DIR, MAIN, MAIN_DRIFT, MAX_MAIN, TAG, UNIT, XRAY,
-    MainImage, WindowError, merge_clients, parse_json, require, topology_bytes,
+    AgentConfigPin, MainImage, WindowError, agent_pin, config_transition, merge_clients, merge_rollover_clients,
+    parse_json, read_agent_config, require, topology_bytes,
 )
 
 # rebuildRelayDirectHost.py takes this directory inode's flock, not a file in it.
@@ -43,11 +44,19 @@ class XrayGeneration(NamedTuple):
 class MainSnapshot(NamedTuple):
     main: MainImage
     xray: XrayGeneration
+    agent_config: AgentConfigPin | None = None
 
 
 class MainPublication(NamedTuple):
     before: MainImage
     desired: bytes
+
+
+class AgentMainPublication(NamedTuple):
+    before: MainImage
+    desired: bytes
+    agent_before: MainImage
+    agent_desired: bytes
 
 
 class HostMainFlock:
@@ -174,7 +183,8 @@ class HostMainSession:
 
     def __init__(self, run, verify_authority, verify_runtime, managed, *,
                  main=MAIN, cgroup_root=CGROUP_ROOT, lock_dir=DIRECT_LOCK,
-                 clock=time.monotonic, sleep=time.sleep, flock=None, deadline=None):
+                 clock=time.monotonic, sleep=time.sleep, flock=None, deadline=None,
+                 agent_config=None, agent_tag=None, next_managed=None, validate_main=None, accept_agent_config=None):
         require(all(callable(f) for f in (run, verify_authority, verify_runtime)), STATE)
         require(type(managed) in (set, frozenset) and managed
                 and all(type(tag) is str and TAG.fullmatch(tag) for tag in managed),
@@ -196,6 +206,17 @@ class HostMainSession:
         self._baseline_topology = None
         self._publication = None
         self._written = None
+        self._agent_path = agent_config
+        self._agent_tag = agent_tag
+        self._next_managed = frozenset(next_managed) if next_managed is not None else None
+        self._validate_main = validate_main
+        self._accept_agent_config = accept_agent_config
+        self._agent_before = self._agent_desired = self._agent_written = None
+        self._agent_earliest_start = None
+        self._primary = self._new_flow = None
+        if agent_config is not None:
+            require(callable(validate_main) and callable(accept_agent_config) and self._next_managed
+                    and self._managed ^ self._next_managed == {agent_tag}, STATE)
         self._window = _HeldWindow(self, main=Path(main), cgroup_root=Path(cgroup_root), clock=clock, sleep=sleep)
 
     def __enter__(self):
@@ -287,6 +308,7 @@ class HostMainSession:
         command = tuple(argv)
         if command in (STOP, RESTART, START):
             self._check_authority()
+            self._check_agent_config()
             if command == STOP:
                 require(self._baseline is not None and self._window._xray is not None
                         and _generation(self._window._xray) == self._baseline.xray, RUNTIME)
@@ -304,7 +326,29 @@ class HostMainSession:
         image = self._window.read_main()
         require(self._window._main_unit() == row, RUNTIME)
         require(main is None or image == main, MAIN_DRIFT)
-        return MainSnapshot(image, _generation(row))
+        return MainSnapshot(image, _generation(row), self._check_agent_config())
+
+    def _check_agent_config(self):
+        if self._agent_before is None:
+            return None
+        actual = read_agent_config(self._agent_path)
+        require(actual == (self._agent_written or self._agent_before), MAIN_DRIFT)
+        return agent_pin(actual)
+
+    def configure_agent_config(self, tag, before_sha256, target):
+        # Negotiated only on read, before any manager command. The old file
+        # is read privately from the held host, not supplied by the caller.
+        with self._action(('ready',)):
+            require(self._baseline is None and self._agent_before is None and self._agent_path is not None
+                    and tag == self._agent_tag, STATE)
+            before = read_agent_config(self._agent_path)
+            require(agent_pin(before).sha256 == before_sha256, MAIN_DRIFT)
+            self._primary, self._new_flow = config_transition(before.data, target, tag, self._managed, self._next_managed)
+            self._agent_before, self._agent_desired = before, target
+
+    @property
+    def agent_config_pin(self):
+        return agent_pin(self._agent_written) if self._agent_written is not None else None
 
     def _check_baseline_image(self, image):
         require(topology_bytes(parse_json(image.data), self._managed) == self._baseline_topology, MAIN_DRIFT)
@@ -330,6 +374,7 @@ class HostMainSession:
             if self._state == 'reconciled':
                 self._check_started()
                 return self._sample(xray=self._window._xray, main=self._written)
+            require(self._agent_path is None or self._agent_before is not None, STATE)
             baseline = self._sample()
             topology = topology_bytes(parse_json(baseline.main.data), self._managed)
             # A missing live proof must refuse before stop. Capture repeats
@@ -353,11 +398,17 @@ class HostMainSession:
             require(fresh.xray == expected.xray, RUNTIME)
             self._check_baseline_image(fresh.main)
             candidate = parse_json(target)
-            merged = _json_bytes(merge_clients(candidate, parse_json(fresh.main.data), self._managed))
+            live = parse_json(fresh.main.data)
+            if self._agent_before is None:
+                merged = _json_bytes(merge_clients(candidate, live, self._managed))
+            else:
+                merged = _json_bytes(merge_rollover_clients(candidate, live, self._managed,
+                                     self._next_managed, self._agent_tag, self._primary, self._new_flow))
             desired = target if merged == _json_bytes(candidate) else merged
             require(len(desired) <= MAX_MAIN, MAIN_DRIFT)
             self._prove_runtime('capture', fresh)
-            self._publication = MainPublication(fresh.main, desired)
+            self._publication = (MainPublication(fresh.main, desired) if self._agent_before is None else
+                                 AgentMainPublication(fresh.main, desired, self._agent_before, self._agent_desired))
             return self._publication
 
     def publish(self, before, desired):
@@ -366,8 +417,20 @@ class HostMainSession:
             if publication is None:
                 raise WindowError(STATE)
             require(type(before) is MainImage and type(desired) is bytes
-                    and publication == (before, desired), MAIN_DRIFT)
-            self._written = self._window.publish_main(*publication)
+                    and (publication.before, publication.desired) == (before, desired), MAIN_DRIFT)
+            if isinstance(publication, MainPublication):
+                self._written = self._window.publish_main(before, desired)
+            else:
+                def validate_agent(data):
+                    return config_transition(publication.agent_before.data, data, self._agent_tag,
+                                             self._managed, self._next_managed) == (self._primary, self._new_flow)
+                self._written, self._agent_written = self._window.publish_main(before, desired, agent=(
+                    self._agent_path, publication.agent_before, publication.agent_desired,
+                    self._validate_main, validate_agent, self._accept_agent_config))
+                # The independent loaded-config proof rounds boot time down
+                # to seconds and process birth down to a clock tick. Do not
+                # dispatch a successor too soon to satisfy that stock proof.
+                self._agent_earliest_start = self._clock() + 1 + 1 / os.sysconf('SC_CLK_TCK')
             return self._written
 
     def restart(self):
@@ -384,6 +447,12 @@ class HostMainSession:
 
     def start(self):
         with self._action(('restarted',), 'started'):
+            if self._agent_earliest_start is not None:
+                require(self._deadline is None or self._agent_earliest_start < self._deadline, AUTHORITY)
+                remaining = self._agent_earliest_start - self._clock()
+                if remaining > 0:
+                    self._window._sleep(remaining)
+                require(self._clock() >= self._agent_earliest_start, AUTHORITY)
             self._window.resume()
             self._sample(xray=self._window._xray, main=self._written)
 

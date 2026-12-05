@@ -15,7 +15,7 @@ import select
 from threading import Lock
 import time
 
-from rebuildTransitMainWindow import (MAIN_DRIFT, MAX_MAIN, RECONCILE_CHECKS, RECONCILE_UNPROVED,
+from rebuildTransitMainWindow import (MAIN_DRIFT, MAX_AGENT_CONFIG, MAX_MAIN, RECONCILE_CHECKS, RECONCILE_UNPROVED, TAG,
                                       ManagerScopeError, WindowError, require)
 
 REQUEST = 'REBUILD_MAIN_WIRE_REQUEST'
@@ -52,6 +52,7 @@ _DIRECT_CHECKS = frozenset({
 _SHA256 = re.compile(r'[0-9a-f]{64}')
 _SMALL_FRAME = 1024  # including LF
 _B64_MAX = 4 * ((MAX_MAIN + 2) // 3)
+_AGENT_B64_MAX = 4 * ((MAX_AGENT_CONFIG + 2) // 3)
 _CAPTURE_FRAME = _B64_MAX + _SMALL_FRAME
 _MAX_REPLY = 2 * _B64_MAX + _SMALL_FRAME
 _CHUNK = 65536
@@ -71,7 +72,15 @@ def _image(image):
 
 
 def _snapshot(snapshot):
-    return {**_image(snapshot.main), 'xray': list(snapshot.xray)}
+    return {**_published(snapshot.main, snapshot.agent_config), 'xray': list(snapshot.xray)}
+
+
+def _published(main, agent):
+    image = _image(main)
+    if agent is not None:
+        image['agentConfig'] = {'sha256': agent.sha256, 'metadata': list(agent.metadata),
+                                'generation': [str(part) for part in agent.generation]}
+    return image
 
 
 def _pairs(pairs):
@@ -85,7 +94,7 @@ def _reject_number(_):
     raise WindowError(REQUEST)
 
 
-def _request(line, expected):
+def _request(line, expected, rollover=False):
     try:
         obj = json.loads(line.decode('utf-8'), object_pairs_hook=_pairs,
                          parse_int=_reject_number, parse_float=_reject_number, parse_constant=_reject_number)
@@ -94,18 +103,20 @@ def _request(line, expected):
     if type(obj) is not dict or type(action := obj.get('action')) is not str or action not in _FIELDS:
         raise WindowError(REQUEST)
     fields = _FIELDS[action]
+    if rollover and action == 'read':
+        fields = ('agentConfigTag', 'agentConfigBeforeSha256', 'agentConfigTarget')
     require(obj.keys() == {'action', *fields} and all(type(obj[key]) is str for key in fields), REQUEST)
     require(action in expected, PHASE)
     return obj
 
 
-def _target(value):
-    require(len(value) <= _B64_MAX, LIMIT)
+def _target(value, limit=MAX_MAIN):
+    require(len(value) <= 4 * ((limit + 2) // 3), LIMIT)
     try:
         data = base64.b64decode(value, validate=True)
     except ValueError:
         raise WindowError(REQUEST) from None
-    require(len(data) <= MAX_MAIN, LIMIT)
+    require(len(data) <= limit, LIMIT)
     require(data and _b64(data) == value, REQUEST)
     return data
 
@@ -119,10 +130,11 @@ class _TransportLost(Exception):
 
 
 class _Channel:
-    def __init__(self, read_fd, write_fd, deadline):
+    def __init__(self, read_fd, write_fd, deadline, rollover=False):
         self.read_fd = read_fd
         self.write_fd = write_fd
         self.deadline = deadline
+        self.rollover = rollover
         self.reader = select.poll()
         self.reader.register(read_fd, select.POLLIN)
         self.writer = select.poll()
@@ -167,6 +179,8 @@ class _Channel:
 
     def request(self, *actions):
         limit = _CAPTURE_FRAME if actions == ('capture',) else _SMALL_FRAME
+        if self.rollover and 'read' in actions:
+            limit += _AGENT_B64_MAX
         line = bytearray()
         while len(line) < limit:
             chunk = self._read_wait(min(_CHUNK, limit - len(line)))
@@ -177,7 +191,7 @@ class _Channel:
                 continue
             require(end == len(chunk) - 1, PHASE)
             line.extend(chunk[:end])
-            result = _request(line, actions)
+            result = _request(line, actions, self.rollover)
             # The caller must wait for this phase's reply, including verify.
             # Check already available bytes/EOF before dispatch, without waiting.
             self._peer_waiting()
@@ -187,7 +201,7 @@ class _Channel:
     def send(self, reply):
         self.remaining()
         data = memoryview(_json(reply) + b'\n')
-        require(len(data) <= _MAX_REPLY, LIMIT)
+        require(len(data) <= _MAX_REPLY + (2 * _AGENT_B64_MAX if self.rollover else 0), LIMIT)
         while data:
             self._wait(self.writer)
             try:
@@ -236,17 +250,24 @@ class HostMainWire:
     publish yields a MainImage, and stop/start yield null. Generation integers
     are decimal strings. The caller must wait for each acknowledgement before
     sending the next request, then close its input only after verify's reply.
+    In a trusted held rollover only, read adds agentConfigTag,
+    agentConfigBeforeSha256 and agentConfigTarget. Capture adds the full agent
+    preimage under before.agentConfig and wraps desired as {data,agentConfig}
+    (two base64 strings). Publish hashes those exact compact JSON objects in
+    key order; snapshots and publish ACKs carry only the agent config pin.
     Only terminal input EOF followed by successful session disposal returns 0.
     A refusal or missing acknowledgement is not no-effect or replay authority.
     """
 
-    def __init__(self, session_factory, *, on_read=None, on_capture=None, on_reconcile=None, on_verify=None, on_discard=None):
+    def __init__(self, session_factory, *, on_read=None, on_capture=None, on_reconcile=None, on_verify=None, on_discard=None,
+                 rollover=False):
         self._factory = session_factory
         self._on_read = on_read
         self._on_capture = on_capture
         self._on_reconcile = on_reconcile
         self._on_verify = on_verify
         self._on_discard = on_discard
+        self._rollover = rollover
         self._admission = Lock()
 
     def _settle(self, channel, session, callback, snapshot):
@@ -258,7 +279,13 @@ class HostMainWire:
             require(session.read() == snapshot, MAIN_DRIFT)
         channel.ok(_snapshot(snapshot))
 
-    def _exchange(self, channel, session, *, held=False):
+    def _exchange(self, channel, session, *, held=False, first=None):
+        if self._rollover:
+            if first is None:
+                raise WindowError(PHASE)
+            tag, digest = first['agentConfigTag'], first['agentConfigBeforeSha256']
+            require(TAG.fullmatch(tag) and _SHA256.fullmatch(digest), REQUEST)
+            session.configure_agent_config(tag, digest, _target(first['agentConfigTarget'], MAX_AGENT_CONFIG))
         baseline = session.read()
         if self._on_read is not None:
             require(self._on_read(session, baseline, channel.deadline) is True, SETTLEMENT)
@@ -280,15 +307,21 @@ class HostMainWire:
             require(self._on_capture(session, capture, channel.deadline) is True, SETTLEMENT)
         del baseline, target
         before = _image(capture.before)
-        channel.ok({'before': before, 'desired': _b64(capture.desired)})
+        desired = _b64(capture.desired)
+        if self._rollover:
+            before['agentConfig'] = _image(capture.agent_before)
+            desired = {'data': desired, 'agentConfig': _b64(capture.agent_desired)}
+        channel.ok({'before': before, 'desired': desired})
 
         request = channel.request('publish')
         before_hash, desired_hash = request['beforeSha256'], request['desiredSha256']
         require(_SHA256.fullmatch(before_hash) and _SHA256.fullmatch(desired_hash), REQUEST)
-        require(_digest_matches(before_hash, _json(before)) and _digest_matches(desired_hash, capture.desired), MAIN_DRIFT)
+        desired_bytes = _json(desired) if self._rollover else capture.desired
+        require(_digest_matches(before_hash, _json(before)) and _digest_matches(desired_hash, desired_bytes), MAIN_DRIFT)
         channel.remaining()
-        channel.ok(_image(session.publish(capture.before, capture.desired)))
-        del before, capture
+        written = session.publish(capture.before, capture.desired)
+        channel.ok(_published(written, session.agent_config_pin if self._rollover else None))
+        del before, capture, desired, desired_bytes, first
 
         channel.request('restart')
         channel.ok(_snapshot(session.restart()))
@@ -320,7 +353,8 @@ class HostMainWire:
             channel.ok()
             steps = 0
             while True:
-                action = channel.request('read', 'check', 'release')['action']
+                request = channel.request('read', 'check', 'release')
+                action = request['action']
                 confirm()
                 if action == 'read':
                     steps += 1
@@ -328,7 +362,7 @@ class HostMainWire:
                     # The original flock survives step cleanup, later steps,
                     # journal ACK, graph COMMIT and exact panel readback.
                     with self._factory(channel.deadline, flock) as session:
-                        complete = self._exchange(channel, session, held=True)
+                        complete = self._exchange(channel, session, held=True, first=request)
                     confirm()
                     if not complete:
                         channel.ok()
@@ -358,14 +392,14 @@ class HostMainWire:
         if not self._admission.acquire(blocking=False):  # deliberately never reopened
             return 1
         try:
-            if not math.isfinite(deadline):
+            if not math.isfinite(deadline) or (self._rollover and lock_factory is None):
                 return 1
             with ExitStack() as restore:
                 for fd in dict.fromkeys((read_fd, write_fd)):
                     if os.get_blocking(fd):
                         os.set_blocking(fd, False)
                         restore.callback(os.set_blocking, fd, True)
-                channel = _Channel(read_fd, write_fd, deadline)
+                channel = _Channel(read_fd, write_fd, deadline, self._rollover)
                 try:
                     if lock_factory is None:
                         channel.request('read')

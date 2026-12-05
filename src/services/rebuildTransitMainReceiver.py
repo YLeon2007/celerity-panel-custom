@@ -18,7 +18,8 @@ from rebuildTransitMainRuntime import (
 )
 from rebuildTransitMainSession import AUTHORITY, HostMainFlock
 from rebuildTransitMainWindow import (
-    INVOCATION, PID, TAG, WindowError, _file_generation, _file_metadata, managed_inbounds, parse_json, require,
+    AGENT_CONFIG, INVOCATION, MAX_AGENT_CONFIG, PID, TAG, WindowError, _file_generation, _file_metadata,
+    managed_inbounds, parse_json, require,
 )
 from rebuildTransitMainWire import HostMainWire
 
@@ -26,7 +27,7 @@ LIFETIME = 30 * 60
 _MACHINE = Path('/etc/machine-id')
 _BOOT = Path('/proc/sys/kernel/random/boot_id')
 _AGENT = Path('/usr/local/bin/cc-agent')
-_AGENT_CONFIG = Path('/etc/cc-agent/config.json')
+_AGENT_CONFIG = AGENT_CONFIG
 
 
 def _hex(value, size):
@@ -34,19 +35,29 @@ def _hex(value, size):
 
 
 def _bootstrap(bootstrap, direct):
-    require(type(bootstrap) is dict and bootstrap.keys() == {'machineId', 'managed', 'direct', 'routes'}, AUTHORITY)
+    keys = {'machineId', 'managed', 'direct', 'routes'}
+    require(type(bootstrap) is dict and bootstrap.keys() in (keys, keys | {'agentConfig'}), AUTHORITY)
     machine = bootstrap['machineId']
     tags = bootstrap['managed']
     grant = bootstrap['direct']
     routes = bootstrap['routes']
     require(machine is None or _hex(machine, 32), AUTHORITY)
-    require(type(tags) is list and 0 < len(tags) <= MAX_INBOUNDS
-            and all(type(tag) is str and TAG.fullmatch(tag) for tag in tags) and len(set(tags)) == len(tags), AUTHORITY)
+    tags = _tags(tags)
     require((direct is None) == (grant is None), AUTHORITY)
     if grant is not None:
         require(machine is not None and type(grant) is dict and grant.keys() == {'backupId', 'nodeId', 'network'}
                 and _hex(grant['backupId'], 32) and _hex(grant['nodeId'], 24) and type(grant['network']) is dict, AUTHORITY)
         grant = dict(backup_id=grant['backupId'], node_id=grant['nodeId'], network=direct.routing(dict(grant['network'])))
+    return machine, tags, grant, _routes(routes, tags)
+
+
+def _tags(tags):
+    require(type(tags) is list and 0 < len(tags) <= MAX_INBOUNDS
+            and all(type(tag) is str and TAG.fullmatch(tag) for tag in tags) and len(set(tags)) == len(tags), AUTHORITY)
+    return frozenset(tags)
+
+
+def _routes(routes, tags):
     require(type(routes) is list and 0 < len(routes) <= MAX_ROUTES, AUTHORITY)
     checks = []
     fields = {'inboundTag', 'network', 'targetPort', 'outboundTag'}
@@ -61,7 +72,7 @@ def _bootstrap(bootstrap, direct):
                                  route.get('targetDomain'), route.get('targetIP')))
     require(len({(r.inbound_tag, r.network, r.target_port, r.target_domain, r.target_ip) for r in checks})
             == len(checks), AUTHORITY)
-    return machine, frozenset(tags), grant, tuple(checks)
+    return tuple(checks)
 
 
 def _machine():
@@ -105,6 +116,23 @@ class _Authority:
             raise WindowError(AUTHORITY) from None
         self._live()
         return True
+
+    def advance_config(self, before, after, managed):
+        # Only the original stopped session calls this after two canonical,
+        # fsynced renames and exact readback. No arbitrary disk re-pin.
+        self._live()
+        require(self.pin is not None and self.pin[2] == (before.generation, before.metadata)
+                and before.metadata == after.metadata and before.generation[:2] != after.generation[:2]
+                and len(self.managed ^ managed) == 1, AUTHORITY)
+        raw, pin = _trusted_file(_AGENT_CONFIG, MAX_AGENT_CONFIG)
+        require(raw == after.data and pin == (after.generation, after.metadata)
+                and managed_inbounds(parse_json(raw)) == managed, AUTHORITY)
+        expected = self.pin[:2] + (pin, self.pin[3])
+        machine = _machine() if self.expected_machine is not None else None
+        require((machine, _boot(), pin, _exec_identity(_AGENT, True)) == expected, AUTHORITY)
+        self._live()
+        self.pin, self.managed = expected, managed
+        return self.check()
 
     def _loaded_agent(self, row):
         # The fixed ExecStart and manager's invocation alone do not prove
@@ -166,6 +194,14 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
             deadline = now + LIFETIME
         require(type(deadline) in (int, float) and math.isfinite(deadline) and now < deadline <= now + LIFETIME, AUTHORITY)
         machine, managed, grant, routes = _bootstrap(bootstrap, direct)
+        rollover = 'agentConfig' in bootstrap
+        if rollover:
+            selection = bootstrap['agentConfig']
+            require(grant is None and type(selection) is dict and selection.keys() == {'tag', 'managed', 'routes'}, AUTHORITY)
+            tag = selection['tag']
+            successor = _tags(selection['managed'])
+            require(type(tag) is str and TAG.fullmatch(tag) and managed ^ successor == {tag}, AUTHORITY)
+            route_sets = {managed: routes, successor: _routes(selection['routes'], successor)}
         proof = _PackagedProof(proof_bytes)
         flock = HostMainFlock()
         authority = _Authority(flock, deadline, machine, managed)
@@ -175,6 +211,15 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
 
         def factory(end, held):
             require(held is flock and end == deadline, AUTHORITY)
+            if rollover:
+                current = authority.managed
+                require(current in route_sets, AUTHORITY)
+                target = successor if current == managed else managed
+                return create_main_session(end, held, managed=current, routes_for=lambda *_: route_sets[current],
+                                           packaged_proof=proof, verify_authority=authority.check,
+                                           verify_manager_scope=authority.scope, rollover=(
+                                               _AGENT_CONFIG, tag, target, lambda *_: route_sets[target],
+                                               lambda before, after: authority.advance_config(before, after, target)))
             return create_main_session(end, held, managed=managed, routes_for=routes_for, packaged_proof=proof,
                                        verify_authority=authority.check, verify_manager_scope=authority.scope)
 
@@ -182,7 +227,7 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
             return authority.scope(end, active=True)
 
         if grant is None:
-            wire = HostMainWire(factory, on_verify=lambda _snapshot, end: verify_hold(end))
+            wire = HostMainWire(factory, on_verify=lambda _snapshot, end: verify_hold(end), rollover=rollover)
             return wire.serve_held(0, 1, deadline=deadline, lock_factory=lambda: flock, verify_hold=verify_hold)
 
         final_observer = MainRuntimeObserver(managed, routes_for, deadline=deadline, packaged_proof=proof)

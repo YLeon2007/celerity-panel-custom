@@ -6,6 +6,8 @@ stock agent, not an administrator launching another writer or manager job.
 An unconfirmed manager command is not replayable, including on SSH loss.
 """
 import copy
+from contextlib import ExitStack
+from hashlib import sha256
 import json
 import os
 import pathlib
@@ -20,6 +22,8 @@ UNIT = 'cc-agent.service'
 XRAY = 'xray.service'
 GROUP = '/system.slice/' + UNIT
 MAIN = pathlib.Path('/usr/local/etc/xray/config.json')
+AGENT_CONFIG = pathlib.Path('/etc/cc-agent/config.json')
+MAX_AGENT_CONFIG = 65536
 CGROUP_ROOT = pathlib.Path('/sys/fs/cgroup/system.slice')
 AGENT_EMPTY = tuple('DropInPaths SourcePath ExecCondition ExecStartPre ExecStartPost ExecStop ExecStopPost '
                     'TriggeredBy Triggers BoundBy PartOf ConsistsOf PropagatesStopTo StopPropagatedFrom '
@@ -44,6 +48,7 @@ DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 SMALL_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 MAX_MAIN = 8 * 1024 * 1024
 MAIN_DRIFT = 'REBUILD_MAIN_CAS_UNPROVED'
+PUBLICATION_UNKNOWN = 'REBUILD_MAIN_PUBLICATION_UNCONFIRMED'
 RECONCILE_UNPROVED = 'REBUILD_AGENT_RECONCILE_UNPROVED'
 RECONCILE_DENIED = ('[main] Preserving Xray config and runtime', '[main] Startup config flush:',
                     '[main] Startup config reflush:', '[main] Stale Xray config on startup, restarting',
@@ -66,6 +71,16 @@ class WindowError(RuntimeError):
         self.code = code
         self.check_id = check_id  # wire applies a closed, reason-scoped allowlist
         super().__init__(code)
+
+
+class AgentConfigPin(NamedTuple):
+    sha256: str
+    metadata: tuple[int, int, int]
+    generation: tuple[int, int, int]
+
+
+def agent_pin(image):
+    return AgentConfigPin(sha256(image.data).hexdigest(), image.metadata, image.generation)
 
 
 class ManagerScopeError(WindowError):
@@ -157,6 +172,45 @@ def merge_clients(target, current, managed):
     return result
 
 
+def config_transition(before, after, tag, old_tags, new_tags):
+    # Preserve all non-roster data, the primary, and retained rows/order.
+    def split(raw, tags):
+        require(type(raw) is bytes and 0 < len(raw) <= MAX_AGENT_CONFIG, MAIN_DRIFT)
+        cfg = parse_json(raw.decode('utf-8'))
+        require(managed_inbounds(cfg) == tags and type(cfg.get('inbounds')) is list, MAIN_DRIFT)
+        rows = cfg.pop('inbounds')
+        require(all(row.keys() == {'tag', 'flow'} and row['flow'] in ('', 'xtls-rprx-vision') for row in rows)
+                and rows and rows[0]['tag'] == cfg.get('inbound_tag') != tag, MAIN_DRIFT)
+        return json.dumps(cfg, sort_keys=True, allow_nan=False), rows
+    try:
+        old, a = split(before, old_tags)
+        new, b = split(after, new_tags)
+    except (UnicodeError, TypeError, ValueError, RecursionError):
+        raise WindowError(MAIN_DRIFT) from None
+    require(old == new and old_tags ^ new_tags == {tag}
+            and [row for row in a if row['tag'] != tag] == [row for row in b if row['tag'] != tag], MAIN_DRIFT)
+    return a[0]['tag'], next((row['flow'] for row in b if row['tag'] == tag), '')
+
+
+def merge_rollover_clients(target, current, old_tags, new_tags, tag, primary, flow):
+    result = copy.deepcopy(target)
+    live = client_settings(current, old_tags)
+    desired = client_settings(result, new_tags)
+    require(all(row['tag'] != tag for row in (current if tag in new_tags else result)['inbounds']), MAIN_DRIFT)
+    def retained(profile):
+        return topology_bytes({'inbounds': [row for row in profile['inbounds'] if row['tag'] in old_tags & new_tags]},
+                              old_tags & new_tags)
+    require(retained(current) == retained(result), MAIN_DRIFT)
+    for key in old_tags & new_tags:
+        desired[key]['clients'] = copy.deepcopy(live[key]['clients'])
+    if tag in new_tags:
+        rows = live[primary]['clients']
+        require(all(type(row.get(k)) is str and row[k] for row in rows for k in ('id', 'email')), MAIN_DRIFT)
+        desired[tag]['clients'] = [dict(id=row['id'], email=row['email'], level=0,
+                                       **({'flow': flow} if flow else {})) for row in rows]
+    return result
+
+
 def _state_fields(text, props, service):
     require(isinstance(text, str) and len(text) <= 16384)
     data = {}
@@ -191,11 +245,11 @@ def _file_metadata(info):
     return stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid
 
 
-def _read_main(parent, name):
+def _read_main(parent, name, limit=MAX_MAIN):
     fd = os.open(name, SMALL_FILE, dir_fd=parent)
     with os.fdopen(fd, 'rb') as source:
         before = os.fstat(fd)
-        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and 0 < before.st_size <= MAX_MAIN
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and 0 < before.st_size <= limit
                 and not before.st_mode & 0o7000 and not os.listxattr(fd), MAIN_DRIFT)
         data = source.read(before.st_size + 1)
         after = os.fstat(fd)
@@ -204,6 +258,24 @@ def _read_main(parent, name):
                 and _file_generation(before) == _file_generation(after) == _file_generation(named)
                 and _file_metadata(before) == _file_metadata(after) == _file_metadata(named), MAIN_DRIFT)
     return MainImage(data, _file_metadata(before), _file_generation(before))
+
+
+def _check_dir(path, fd):
+    held, named = os.fstat(fd), path.parent.lstat()
+    require(stat.S_ISDIR(named.st_mode) and (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino), MAIN_DRIFT)
+
+
+def read_agent_config(path):
+    try:
+        fd = os.open(path.parent, DIR)
+        try:
+            result = _read_main(fd, path.name, MAX_AGENT_CONFIG)
+            _check_dir(path, fd)
+            return result
+        finally:
+            os.close(fd)
+    except OSError:
+        raise WindowError(MAIN_DRIFT) from None
 
 
 class AgentWindow:
@@ -370,7 +442,7 @@ class AgentWindow:
     def _guard_main_rename(self):
         """No I/O here; a held session checks its absolute time budget."""
 
-    def publish_main(self, before, desired):
+    def publish_main(self, before, desired, *, agent=None):
         """One exact-generation CAS using reopened, journal-bound image bytes.
 
         Caller must authenticate both artifacts and still own host authority.
@@ -381,6 +453,8 @@ class AgentWindow:
         self._publication_entered = True
         require(type(before) is MainImage and type(desired) is bytes and 0 < len(desired) <= MAX_MAIN, MAIN_DRIFT)
         self.require_quiet()
+        if agent is not None:
+            return self._publish_pair(before, desired, *agent)
         renamed = False
         try:
             parent = os.open(self._main.parent, DIR)
@@ -427,6 +501,81 @@ class AgentWindow:
                 raise WindowError('REBUILD_MAIN_PUBLICATION_UNCONFIRMED') from None
             if isinstance(error, WindowError):
                 raise
+            raise WindowError(MAIN_DRIFT) from None
+
+    def _publish_pair(self, before, desired, path, agent_before, agent_desired, validate_main, validate_agent, accept):
+        """Stage both before entering either rename; never compensate a partial pair."""
+        entered = False
+        files = ((self._main, before, desired, MAX_MAIN), (path, agent_before, agent_desired, MAX_AGENT_CONFIG))
+        try:
+            with ExitStack() as stack:
+                stages = []
+                for file, old, data, limit in files:
+                    require(type(old) is MainImage and type(data) is bytes and 0 < len(data) <= limit, MAIN_DRIFT)
+                    parent = os.open(file.parent, DIR)
+                    stack.callback(os.close, parent)
+                    scratch = '.c3-main-' + uuid4().hex
+                    require(_read_main(parent, file.name, limit) == old, MAIN_DRIFT)
+                    fd = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 0o600, dir_fd=parent)
+                    with os.fdopen(fd, 'wb') as output:
+                        stage_id = _file_generation(os.fstat(fd))[:2]
+
+                        def clean(parent=parent, scratch=scratch, stage_id=stage_id):
+                            if entered:
+                                return  # A partial/uncertain pair is not cleanup authority.
+                            try:
+                                info = os.stat(scratch, dir_fd=parent, follow_symlinks=False)
+                            except FileNotFoundError:
+                                return
+                            require(_file_generation(info)[:2] == stage_id, MAIN_DRIFT)
+                            os.unlink(scratch, dir_fd=parent)
+                            os.fsync(parent)
+
+                        stack.callback(clean)
+                        output.write(data)
+                        output.flush()
+                        mode, uid, gid = old.metadata
+                        if _file_metadata(os.fstat(fd))[1:] != (uid, gid):
+                            os.fchown(fd, uid, gid)
+                        os.fchmod(fd, mode)
+                        os.fsync(fd)
+                        staged = MainImage(data, old.metadata, _file_generation(os.fstat(fd)))
+                    require(_read_main(parent, scratch, limit) == staged, MAIN_DRIFT)
+                    stages.append((file, parent, scratch, limit, staged))
+
+                require(validate_main(stages[0][4].data) is True and validate_agent(stages[1][4].data) is True, MAIN_DRIFT)
+                current = [before, agent_before]
+
+                def check_pair():
+                    for (p, d, _, cap, _), expected in zip(stages, current):
+                        _check_dir(p, d)
+                        require(_read_main(d, p.name, cap) == expected, MAIN_DRIFT)
+
+                for i, (file, parent, scratch, limit, staged) in enumerate(stages):
+                    self.require_quiet()
+                    # Still expect the OLD agent config, including between renames.
+                    self._check_main_dir(stages[0][1])
+                    check_pair()
+                    require(_read_main(parent, scratch, limit) == staged, MAIN_DRIFT)
+                    self._guard_main_rename()
+                    entered = True
+                    os.replace(scratch, file.name, src_dir_fd=parent, dst_dir_fd=parent)
+                    os.fsync(parent)
+                    image = _read_main(parent, file.name, limit)
+                    require(image.generation[:2] == staged.generation[:2] and image[:2] == staged[:2], MAIN_DRIFT)
+                    current[i] = image
+                self.require_quiet()
+                check_pair()
+                self._guard_main_rename()
+                require(accept(agent_before, current[1]) is True, MAIN_DRIFT)
+                self._check_main_dir(stages[0][1])
+                check_pair()
+                return tuple(current)
+        except Exception:
+            if entered:
+                self.phase = 'publication-unconfirmed'
+                raise WindowError(PUBLICATION_UNKNOWN) from None
             raise WindowError(MAIN_DRIFT) from None
 
     def join_xray_restart(self):

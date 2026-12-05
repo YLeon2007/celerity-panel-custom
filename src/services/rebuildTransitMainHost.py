@@ -244,7 +244,7 @@ def _active_invocations(deadline, states, *, changed):
 
 
 def create_main_session(deadline, flock, *, managed, verify_authority, verify_manager_scope, routes_for,
-                        packaged_proof=None):
+                        packaged_proof=None, rollover=None):
     """Join the supplied original held flock and clip all native commands."""
     require(type(deadline) in (int, float) and math.isfinite(deadline)
             and all(callable(cb) for cb in (verify_authority, verify_manager_scope)), AUTHORITY)
@@ -278,5 +278,33 @@ def create_main_session(deadline, flock, *, managed, verify_authority, verify_ma
         return result
 
     observer = MainRuntimeObserver(managed, routes_for, deadline=deadline, packaged_proof=packaged_proof)
-    session = HostMainSession(run, verify_authority, observer, managed, flock=flock, deadline=deadline)
+    options = {}
+    if rollover is not None:
+        from rebuildTransitMainRuntime import XRAY_BIN, _exchange, _exec_identity
+        from rebuildTransitMainWindow import parse_json
+        from rebuildTransitMainSession import _json_bytes
+        agent_path, tag, next_managed, next_routes_for, accept = rollover
+        successor = MainRuntimeObserver(next_managed, next_routes_for, deadline=deadline, packaged_proof=packaged_proof)
+        baseline = observer
+
+        def observer(phase, snapshot):
+            return (successor if phase in ('restart', 'reconcile') else baseline)(phase, snapshot)
+
+        def validate_main(data):
+            identity = _exec_identity(XRAY_BIN, True)
+            # Xray test can initialize file loggers even in syntax-only mode.
+            # Validate the staged profile without touching those sinks.
+            profile = parse_json(data)
+            if 'log' in profile:
+                require(type(profile['log']) is dict, AUTHORITY)
+                for key in ('access', 'error'):
+                    if key in profile['log']:
+                        profile['log'][key] = 'none'
+            _exchange((str(XRAY_BIN), 'run', '-test', '-config', 'stdin:'), _json_bytes(profile),
+                      timeout=10, limit=16384, end=deadline)
+            return _exec_identity(XRAY_BIN, True) == identity
+
+        options.update(agent_config=agent_path, agent_tag=tag, next_managed=next_managed,
+                       validate_main=validate_main, accept_agent_config=accept)
+    session = HostMainSession(run, verify_authority, observer, managed, flock=flock, deadline=deadline, **options)
     return session

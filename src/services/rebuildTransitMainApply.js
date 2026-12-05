@@ -11,7 +11,9 @@ const { mainSteps } = require('./rebuildOperationProgress');
 
 const MAX = 8 * 1024 * 1024;
 const MAX_FRAME = 8 * Math.ceil(MAX / 3) + 1024;
+const MAX_AGENT = 65536;
 const SHA = /^[a-f0-9]{64}(?![\s\S])/;
+const TAG = /^[A-Za-z0-9_.:-]{1,128}(?![\s\S])/;
 
 const bytes = value => Buffer.from(JSON.stringify(value));
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -31,22 +33,58 @@ const directReceiptReasons = [
     'REBUILD_DIRECT_RECEIPT_WRITE_UNCONFIRMED',
 ];
 const json = data => JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data));
-function raw(data) {
-    need(typeof data === 'string' && 0 < data.length && data.length <= 4 * Math.ceil(MAX / 3));
+function raw(data, limit = MAX) {
+    need(typeof data === 'string' && 0 < data.length && data.length <= 4 * Math.ceil(limit / 3));
     const decoded = Buffer.from(data, 'base64');
-    need(decoded.length <= MAX && decoded.toString('base64') === data);
+    need(decoded.length <= limit && decoded.toString('base64') === data);
     return decoded;
 }
-function image(value, withRuntime) {
-    need(own(value, ['data', 'metadata', 'generation', ...(withRuntime ? ['xray'] : [])]));
-    const { data, metadata, generation, xray } = value;
-    raw(data);
+function filePin(metadata, generation) {
     need(Array.isArray(metadata) && metadata.length === 3 && metadata.every(n => Number.isSafeInteger(n) && n >= 0));
     need(Array.isArray(generation) && generation.length === 3 && generation.every(n => match(/^(0|[1-9][0-9]{0,24})(?![\s\S])/, n)));
+    return { metadata: Object.freeze([...metadata]), generation: Object.freeze([...generation]) };
+}
+function configPin(value) {
+    need(own(value, ['sha256', 'metadata', 'generation']) && match(SHA, value.sha256));
+    return Object.freeze({ sha256: value.sha256, ...filePin(value.metadata, value.generation) });
+}
+function image(value, withRuntime, rollover = false, limit = MAX) {
+    need(own(value, ['data', 'metadata', 'generation', ...(withRuntime ? ['xray'] : []), ...(rollover ? ['agentConfig'] : [])]));
+    const { data, metadata, generation, xray, agentConfig } = value;
+    raw(data, limit);
     if (withRuntime) need(Array.isArray(xray) && xray.length === 2 && Number.isSafeInteger(xray[0]) && xray[0] > 0 &&
         match(/^[a-f0-9]{32}(?![\s\S])/, xray[1]) && !/^0+$/.test(xray[1]));
-    return Object.freeze({ data, metadata: Object.freeze([...metadata]), generation: Object.freeze([...generation]),
+    return Object.freeze({ data, ...filePin(metadata, generation), ...(rollover ? { agentConfig: configPin(agentConfig) } : {}),
         ...(withRuntime ? { xray: Object.freeze([...xray]) } : {}) });
+}
+function agentRoster(data) {
+    const cfg = json(data);
+    need(match(TAG, cfg?.inbound_tag) && Array.isArray(cfg.inbounds) && 0 < cfg.inbounds.length && cfg.inbounds.length <= 16 &&
+        cfg.inbounds.every(row => own(row, ['tag', 'flow']) && match(TAG, row.tag) && ['', 'xtls-rprx-vision'].includes(row.flow)) &&
+        cfg.inbounds[0].tag === cfg.inbound_tag && new Set(cfg.inbounds.map(row => row.tag)).size === cfg.inbounds.length, drift);
+    return { primary: cfg.inbound_tag, flows: new Map(cfg.inbounds.map(({ tag, flow }) => [tag, flow])) };
+}
+function normalizeAgentConfig(value, managed) {
+    need(own(value, ['tag', 'beforeSha256', 'after']) && match(TAG, value.tag) && match(SHA, value.beforeSha256) &&
+        Buffer.isBuffer(value.after) && 0 < value.after.length && value.after.length <= MAX_AGENT, drift);
+    const after = Buffer.from(value.after), digest = sha(after), { primary, flows } = agentRoster(after);
+    const successor = [...flows.keys()].sort(), tag = value.tag;
+    need(tag !== primary && managed.includes(primary) && managed.length <= 16 && digest !== value.beforeSha256 &&
+        equal(managed.filter(t => t !== tag), successor.filter(t => t !== tag)) && managed.includes(tag) !== successor.includes(tag), drift);
+    return { tag, beforeSha256: value.beforeSha256, after, digest, successor, flows: [...flows] };
+}
+
+function publicationBefore(value, rollover) {
+    if (!rollover) return { main: image(value, false) };
+    need(own(value, ['data', 'metadata', 'generation', 'agentConfig']));
+    const { agentConfig, ...main } = value;
+    return { main: image(main, false), agent: image(agentConfig, false, false, MAX_AGENT) };
+}
+
+function publicationDesired(value, rollover) {
+    if (!rollover) return { main: raw(value) };
+    need(own(value, ['data', 'agentConfig']));
+    return { main: raw(value.data), agent: raw(value.agentConfig, MAX_AGENT) };
 }
 function separated(data, managed) {
     const topology = json(data), byTag = new Map();
@@ -168,16 +206,26 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     const phases = cutoverPhaseOrder(transitions[0]?.phase);
     const rows = new Map(), nodeFences = new Map(roster.map(id => [id, nodeLockVerifier(id)])), steps = [];
     let rank = 0;
-    for (const { id, nodeId, phase, before, after, managed, authoritySha256 } of transitions) {
+    for (const { id, nodeId, phase, before, after, managed, authoritySha256, agentConfig } of transitions) {
         const next = phases.indexOf(phase);
         need(match(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}(?![\s\S])/, id) && !rows.has(id) && next >= rank &&
             nodeFences.has(nodeId) && match(SHA, authoritySha256) &&
             Array.isArray(managed) && managed.length > 0 && managed.length <= 64 && new Set(managed).size === managed.length &&
-            managed.every(tag => match(/^[A-Za-z0-9_.:-]{1,128}(?![\s\S])/, tag)));
+            managed.every(tag => match(TAG, tag)));
         rank = next;
         const row = { id, nodeId, phase, before: bytes(before), after: bytes(after), managed: [...managed].sort(), authoritySha256 };
         need([row.before, row.after].every(data => data.length > 0 && data.length <= MAX));
-        need(!sameTopology(row.before, row.after, row.managed));
+        if (agentConfig !== undefined) {
+            const cfg = row.agentConfig = normalizeAgentConfig(agentConfig, row.managed);
+            need(transitions.length === 1 && phase === 'prepare');
+            const absent = cfg.successor.includes(cfg.tag) ? before : after;
+            need(Array.isArray(absent?.inbounds) && !absent.inbounds.some(r => r?.tag === cfg.tag), drift);
+            const retained = (data, roster) => separated(data, roster).topology.inbounds
+                .filter(row => row?.tag !== cfg.tag && roster.includes(row?.tag));
+            need(equal(retained(row.before, row.managed), retained(row.after, cfg.successor)), drift);
+        }
+        need(!equal(separated(row.before, row.managed).topology,
+            separated(row.after, row.agentConfig?.successor ?? row.managed).topology));
         rows.set(id, row);
         steps.push(Object.freeze({ id, phase, window: 'main-agent' }));
     }
@@ -187,8 +235,9 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     const writerNodes = new Set([...rows.values()].map(row => row.nodeId));
     const writerRoster = roster.filter(nodeId => writerNodes.has(nodeId));
     const plan = Object.freeze({ scope: operationId, operationId, fenceId, steps: Object.freeze(steps),
-        planDigest: sha(bytes([roster, [...rows.values()].map(({ id, nodeId, phase, before, after, managed, authoritySha256 }) =>
-            [id, nodeId, phase, sha(before), sha(after), managed, authoritySha256])])) });
+        planDigest: sha(bytes([roster, [...rows.values()].map(({ id, nodeId, phase, before, after, managed, authoritySha256, agentConfig }) =>
+            [id, nodeId, phase, sha(before), sha(after), managed, authoritySha256,
+                ...(agentConfig ? [[agentConfig.tag, agentConfig.beforeSha256, agentConfig.digest, agentConfig.successor]] : [])])])) });
     const { steps: _, ...identity } = plan;
     const ownsNodes = () => [...nodeFences.values()].every(owns => owns());
     need(ownsNodes() && await verifyFence(plan) === true && ownsNodes(), 'REBUILD_MAIN_AUTHORITY_UNPROVED');
@@ -247,7 +296,8 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         return readConfirmed(latest);
     }
     function readConfirmed(entry) {
-        return image(json(reopen({ plan, step: entry.step }, 'confirmed', entry.confirmed ?? entry.artifacts?.confirmed)), true);
+        return image(json(reopen({ plan, step: entry.step }, 'confirmed', entry.confirmed ?? entry.artifacts?.confirmed)), true,
+            !!rows.get(entry.step.id)?.agentConfig);
     }
     const hosts = new Map();
     let acquired;
@@ -284,7 +334,8 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                 need(await fenced(ctx, undefined, note), lockError);
                 const host = { nodeId, openNote: note };
                 hosts.set(nodeId, host);
-                try { host.channel = await openWindow(nodeId, { maxFrameBytes: MAX_FRAME, plan,
+                const rollover = [...rows.values()].some(row => row.nodeId === nodeId && row.agentConfig);
+                try { host.channel = await openWindow(nodeId, { maxFrameBytes: MAX_FRAME + (rollover ? 8 * Math.ceil(MAX_AGENT / 3) : 0), plan,
                     verifyOwner: () => fenced(ctx, host.flight?.diagnostic, host.flight?.note ?? host.openNote), async verifyBeforeFrame() {
                         const flight = host.flight;
                         const note = flight?.note;
@@ -381,16 +432,24 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         await control(prior.host, 'discard-read', prior.ctx);
         active = undefined;
     }
-    async function open(ctx) {
+    async function open(ctx, inverse) {
         const row = rows.get(ctx.step.id), host = hosts.get(row?.nodeId);
         need(!active && row && host);
-        active = { row, host, ctx };
-        const baseline = image(await send(ctx, undefined, 'read'), true);
+        const rollback = ctx.direction === 'rollback', cfg = row.agentConfig;
+        const sourceManaged = rollback && cfg ? cfg.successor : row.managed;
+        const targetManaged = !rollback && cfg ? cfg.successor : row.managed;
+        const desiredAgent = cfg && (rollback ? raw(inverse?.agent?.data, MAX_AGENT) : cfg.after);
+        const beforeSha256 = cfg && (rollback ? cfg.digest : cfg.beforeSha256);
+        if (rollback && cfg) need(sha(desiredAgent) === cfg.beforeSha256, drift);
+        active = { row, host, ctx, sourceManaged, targetManaged, desiredAgent };
+        const baseline = image(await send(ctx, undefined, 'read', cfg ? { agentConfigTag: cfg.tag,
+            agentConfigBeforeSha256: beforeSha256, agentConfigTarget: desiredAgent.toString('base64') } : undefined), true, !!cfg);
         active.readAcknowledged = true;
+        if (cfg) need(baseline.agentConfig.sha256 === beforeSha256, drift);
         const latest = history(ctx, row);
         if (latest) need(equal(baseline, latest), drift);
-        const expected = ctx.direction === 'rollback' ? raw(latest?.data) : row.before;
-        need(sameTopology(raw(baseline.data), expected, row.managed), drift);
+        const expected = rollback ? raw(latest?.data) : row.before;
+        need(sameTopology(raw(baseline.data), expected, sourceManaged), drift);
         need(await verifySnapshot(row.nodeId, 'before', baseline, ctx) === true);
         active.baseline = baseline;
         return baseline;
@@ -434,23 +493,41 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
             need(target, drift);
             const capture = await send(ctx, 'agent-stop', 'capture', { target: target.toString('base64') });
             need(own(capture, ['before', 'desired']));
-            const before = image(capture.before, false), desired = raw(capture.desired), { managed } = active.row;
-            need(equal(before.metadata, active.baseline.metadata) && sameTopology(raw(before.data), raw(active.baseline.data), managed) &&
-                sameTopology(desired, target, managed) && equal(separated(desired, managed).clients, separated(raw(before.data), managed).clients), drift);
-            return { before: seal(ctx, pub(ctx, 'before'), bytes(before)), desired: seal(ctx, pub(ctx, 'desired'), desired) };
+            const { row, baseline, sourceManaged, targetManaged, desiredAgent } = active;
+            const cfg = row.agentConfig;
+            const { main: before, agent } = publicationBefore(capture.before, !!cfg);
+            const { main: desired, agent: next } = publicationDesired(capture.desired, !!cfg);
+            const source = separated(raw(before.data), sourceManaged), result = separated(desired, targetManaged);
+            need(equal(before.metadata, baseline.metadata) && sameTopology(raw(before.data), raw(baseline.data), sourceManaged) &&
+                sameTopology(desired, target, targetManaged), drift);
+            if (cfg) {
+                const { data, ...pin } = agent;
+                need(equal({ sha256: sha(raw(data, MAX_AGENT)), ...pin }, baseline.agentConfig) && next.equals(desiredAgent), drift);
+                const { primary, flows } = agentRoster(next);
+                need(targetManaged.every((tag, i) => {
+                    const j = sourceManaged.indexOf(tag);
+                    const expected = j >= 0 ? source.clients[j] : source.clients[sourceManaged.indexOf(primary)].map(({ id, email }) => ({
+                        id, email, level: 0, ...(flows.get(tag) ? { flow: flows.get(tag) } : {}),
+                    }));
+                    return equal(result.clients[i], expected);
+                }), drift);
+            } else need(equal(result.clients, source.clients), drift);
+            return { before: seal(ctx, pub(ctx, 'before'), bytes(cfg ? { ...before, agentConfig: agent } : before)),
+                desired: seal(ctx, pub(ctx, 'desired'), cfg ? bytes({ data: capture.desired.data, agentConfig: capture.desired.agentConfig }) : desired) };
         },
         async dispatch(ctx, submit) {
             verified = undefined;
+            const cfg = rows.get(ctx.step.id).agentConfig;
             try {
                 if (ctx.direction === 'rollback') {
                     progress?.inverse(displayName?.(rows.get(ctx.step.id).nodeId), order.get(ctx.step.id), steps.length);
                     const original = ctx.history.confirmed.find(entry => entry.step.id === ctx.step.id);
-                    const target = image(json(reopen(ctx, 'publication-forward-before', original?.publication?.before)), false);
-                    await open(ctx);
-                    active.target = raw(target.data);
+                    const inverse = publicationBefore(json(reopen(ctx, 'publication-forward-before', original?.publication?.before)), !!cfg);
+                    await open(ctx, inverse);
+                    active.target = raw(inverse.main.data);
                     need(sameTopology(active.target, active.row.before, active.row.managed), drift);
                 } else {
-                    need(equal(active.baseline, image(json(reopen(ctx, 'before', ctx.artifacts.before)), true)), drift);
+                    need(equal(active.baseline, image(json(reopen(ctx, 'before', ctx.artifacts.before)), true, !!cfg)), drift);
                     active.target = reopen(ctx, 'desired', ctx.artifacts.desired);
                     need(active.target.equals(active.row.after), drift);
                 }
@@ -471,20 +548,23 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                     prev = await traced('main-publication', prev, async current => {
                         const before = reopen(current, pub(current, 'before'), current.publication.before);
                         const desired = reopen(current, pub(current, 'desired'), current.publication.desired);
-                        written = image(await send(current, 'main-publication', 'publish', { beforeSha256: sha(before), desiredSha256: sha(desired) }), false);
-                        const old = image(json(before), false);
-                        need(raw(written.data).equals(desired) && equal(written.metadata, old.metadata) &&
+                        written = image(await send(current, 'main-publication', 'publish', { beforeSha256: sha(before), desiredSha256: sha(desired) }), false, !!cfg);
+                        const { main: old, agent } = publicationBefore(json(before), !!cfg);
+                        const target = cfg ? publicationDesired(json(desired), true) : { main: desired };
+                        need(raw(written.data).equals(target.main) && equal(written.metadata, old.metadata) &&
                             !equal(written.generation.slice(0, 2), old.generation.slice(0, 2)), drift);
+                        if (cfg) need(written.agentConfig.sha256 === sha(target.agent) && equal(written.agentConfig.metadata, agent.metadata) &&
+                            !equal(written.agentConfig.generation.slice(0, 2), agent.generation.slice(0, 2)), drift);
                     });
                     prev = await traced('xray-restart', prev, async current => {
-                        restarted = image(await send(current, 'xray-restart', 'restart'), true);
+                        restarted = image(await send(current, 'xray-restart', 'restart'), true, !!cfg);
                         const { xray, ...main } = restarted;
                         need(equal(main, written) && xray[1] !== active.baseline.xray[1]);
                     });
                     prev = await traced('agent-start', prev, async current =>
                         need(await send(current, 'agent-start', 'start') === null));
                     return traced('agent-reconcile', prev, async current => {
-                        const settled = image(await send(current, 'agent-reconcile', 'reconcile'), true);
+                        const settled = image(await send(current, 'agent-reconcile', 'reconcile'), true, !!cfg);
                         need(equal(settled, restarted), drift);
                         const nodeId = active.row.nodeId;
                         const readSyncJournal = checkId => {
@@ -510,7 +590,7 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                                     !await verifySyncFence(target)) return false;
                                 const flows = await fenceProbe('sync-agent-managed-flows', () => readAgentManagedFlows(nodeId, target, settled, current));
                                 let noop;
-                                try { noop = stockSyncIsNoop(raw(settled.data), active.row.managed, flows, users); }
+                                try { noop = stockSyncIsNoop(raw(settled.data), active.targetManaged, flows, users); }
                                 catch (err) { logMainFenceCheck('sync-payload-noop'); throw err; }
                                 if (!fenceFact('sync-payload-noop', noop) || !await verifySyncFence(target)) return false;
                                 provedUsers = users;
@@ -521,7 +601,7 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                         need(fenceFact('sync-zero-delta-ack', payloadProofs === 2 && own(ack, ['added', 'removed', 'errors', 'total']) &&
                             ack.errors === 0 && ack.added === 0 && ack.removed === 0 && ack.total === provedUsers.length),
                             'REBUILD_NODE_USER_SYNC_UNCONFIRMED');
-                        verified = image(await send(current, 'agent-reconcile', 'verify'), true);
+                        verified = image(await send(current, 'agent-reconcile', 'verify'), true, !!cfg);
                         need(equal(verified, settled), drift);
                         const host = active.host;
                         active = undefined;
@@ -637,4 +717,4 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     }
 }
 
-module.exports = { runJournaledMainApply };
+module.exports = { runJournaledMainApply, normalizeAgentConfig };

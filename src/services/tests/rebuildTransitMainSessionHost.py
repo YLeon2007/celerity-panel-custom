@@ -131,6 +131,44 @@ class Host(unittest.TestCase):
         self.assertEqual(self.effects(), [])
         self.assertEqual(self.main.read_bytes(), original)
 
+    def test_agent_config_rollover_uses_drained_clients_and_exact_preimage(self):
+        from hashlib import sha256
+        agent = self.main.with_name('agent.json')
+        old = b'{"inbound_tag":"vless-in","inbounds":[{"tag":"vless-in","flow":""}]}\n'
+        new = b'{"inbound_tag":"vless-in","inbounds":[{"tag":"vless-in","flow":""},{"tag":"extra","flow":""}]}'
+        agent.write_bytes(old)
+        agent.chmod(0o600)
+        late = {'id': 'late', 'email': 'late@example.invalid'}
+        retain = profile(users=[late])
+        def drain(command):
+            if command == 'stop':
+                self.main.write_bytes(json.dumps(retain).encode())
+                self.loaded_main = retain
+        self.on_command = drain
+        target = profile(users=[{'id': 'obsolete'}])
+        target['inbounds'].append({'tag': 'extra', 'protocol': 'vless', 'settings': {'clients': []}})
+        changes = []
+        with HostMainSession(self.run_model, self.authority, self.runtime, {'vless-in'}, main=self.main,
+                             cgroup_root=self.cg, lock_dir=self.lock, clock=lambda: self.manager.now,
+                             sleep=self.manager.sleep, agent_config=agent, agent_tag='extra',
+                             next_managed={'vless-in', 'extra'}, validate_main=lambda _: True,
+                             accept_agent_config=lambda before, after: not changes.append((before, after))) as session:
+            session.configure_agent_config('extra', sha256(old).hexdigest(), new)
+            original = session.read()
+            session.stop()
+            publication = session.capture(original, json.dumps(target).encode())
+            self.assertEqual(publication.agent_before.data, old)
+            session.publish(publication.before, publication.desired)
+            applied = json.loads(self.main.read_bytes())
+            self.assertEqual(applied['inbounds'][0], retain['inbounds'][0])
+            self.assertEqual(applied['inbounds'][-1]['settings']['clients'], [dict(late, level=0)])
+            self.assertEqual(agent.read_bytes(), new)
+            self.assertEqual(agent.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(len(changes), 1)
+            self.assertTrue(session.restart().agent_config)
+            session.start()
+            self.assertEqual(session.reconcile(), session.read())
+
     def test_one_directory_flock_spans_all_phases(self):
         self.assertEqual(DIRECT_LOCK, pathlib.Path('/etc/systemd/system'))
         self.assertEqual(self.competitor(), 0)

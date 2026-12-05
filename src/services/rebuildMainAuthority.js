@@ -6,6 +6,7 @@ const { isDeepStrictEqual: equal } = require('node:util');
 const { createFileCutoverJournal } = require('./rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('./rebuildTransitCutoverArtifacts');
 const { planSerialScopedTransition } = require('./rebuildTransitActivationPlan');
+const { normalizeAgentConfig } = require('./rebuildTransitMainApply');
 const { logMainFenceCheck, fenceFact, fenceProbe, fencePredicateFact } = require('./rebuildMainFenceChecks');
 
 const { PATHS } = require('./rebuildMainStorage');
@@ -141,8 +142,13 @@ def main():
     check = 'observe-agent-resample'
     assert a == unit('cc-agent.service',abin,[[abin.encode(),b'']])
     check = 'observe-encode'
-    print(json.dumps(dict(main=hashlib.sha256(data).hexdigest(),metadata=[stat.S_IMODE(s.st_mode),s.st_uid,s.st_gid],
-        generation=gen(s),xray=x[:2],agent=a[:3],agentConfig=gen(ac),token=hashlib.sha256(token.encode()).hexdigest(),tls=tls,flows=flows)))
+    result = dict(main=hashlib.sha256(data).hexdigest(),metadata=[stat.S_IMODE(s.st_mode),s.st_uid,s.st_gid],
+        generation=gen(s),xray=x[:2],agent=a[:3],agentConfig=gen(ac),token=hashlib.sha256(token.encode()).hexdigest(),tls=tls,flows=flows)
+    if len(sys.argv) == 3:
+        assert sys.argv[2] == 'agent-config-pin'
+        result['agentConfigPin'] = dict(sha256=hashlib.sha256(raw).hexdigest(),
+            metadata=[stat.S_IMODE(ac.st_mode),ac.st_uid,ac.st_gid],generation=gen(ac))
+    print(json.dumps(result))
 
 try: main()
 except Exception:
@@ -154,13 +160,13 @@ const observerChecks = ['observe-init', 'observe-xray-unit', 'observe-agent-unit
     'observe-agent-config', 'observe-listener', 'observe-agent-config-epoch', 'observe-files-resample',
     'observe-xray-resample', 'observe-agent-resample', 'observe-encode'];
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
-async function observeMain(transport, node) {
+async function observeMain(transport, node, rollover = false) {
     const { agentPort, agentTls } = agentTarget(node);
     need(fenceFact('observe-target', Number.isInteger(agentPort) && agentPort > 0 && agentPort <= 65535 &&
         typeof node.xray?.agentToken === 'string' && node.xray.agentToken));
     let result;
     try {
-        result = await transport.observeMain(`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(observeScript)} ${agentPort}`);
+        result = await transport.observeMain(`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(observeScript)} ${agentPort}${rollover ? ' agent-config-pin' : ''}`);
     } catch (err) { logMainFenceCheck('observe-transport'); throw err; }
     if (result?.code !== 0 || result.stderr !== '' || typeof result.stdout !== 'string') {
         const known = result?.code === 70 && result.stderr === '' && observerChecks.find(id => result.stdout === id || result.stdout === `${id}\n`);
@@ -175,6 +181,13 @@ async function observeMain(transport, node) {
     need(fenceFact('observe-flow-shape', Array.isArray(proof.flows) && proof.flows.length > 0 && proof.flows.length <= 16 &&
         proof.flows.every(pair => Array.isArray(pair) && pair.length === 2 && tag(pair[0]) && [null, '', 'xtls-rprx-vision'].includes(pair[1])) &&
         new Set(proof.flows.map(pair => pair[0])).size === proof.flows.length));
+    if (rollover) {
+        const pin = proof.agentConfigPin;
+        need(pin && hex(pin.sha256, 64) && equal(pin.generation, proof.agentConfig) &&
+            Array.isArray(pin.generation) && pin.generation.length === 3 &&
+            pin.generation.every(n => typeof n === 'string' && /^(0|[1-9][0-9]{0,24})(?![\s\S])/.test(n)) &&
+            Array.isArray(pin.metadata) && pin.metadata.length === 3 && pin.metadata.every(n => Number.isSafeInteger(n) && n >= 0));
+    }
     return proof;
 }
 
@@ -237,7 +250,13 @@ function bootstrapDirect(state, nodeId, machineId) {
 
 // Request-local provider: all clients were admitted by ordinary Apply, before
 // its confirmation. Never build a connector or reacquire a writer lock here.
-function createSerialMainAuthority({ env, transports, bindings, composition, admittedNodes, admittedStates, verifyApply, confirmation, stores }) {
+// Optional selectedMainTransition is the parent's already-proved single MAIN
+// step {id,nodeId,phase:'prepare',before,after,agentConfig}. The private
+// agentConfig is {tag,beforeSha256,after:Buffer}; neither bytes nor the step
+// come from a posted request. Forward the admitted peer's managed and
+// agentConfig to runJournaledMainApply, preserving its directional callbacks.
+function createSerialMainAuthority({ env, transports, bindings, composition, admittedNodes, admittedStates, verifyApply, confirmation, stores,
+    selectedMainTransition }) {
     return async ({ ids, nodes, links, states, verify }) => {
         need(env.C3_REBUILD_CHAIN_APPLY === '1' && confirmation);
         const root = env.ENCRYPTION_KEY;
@@ -253,7 +272,19 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
         await fence();
         const { before, after, coreIdentities } = confirmation;
         need(equal(states, admittedStates));
-        const steps = planSerialScopedTransition({ before, after, composition, appliedLinks: links, allowMainRestart: true });
+        // Parent has already proved this selected delta from the frozen graph
+        // and exact applied rows, under the same ordinary lock owner.
+        const selected = selectedMainTransition;
+        if (selected !== undefined) {
+            need(selected?.phase === 'prepare' && selected.agentConfig && ids.includes(selected.nodeId) && before.length === after.length);
+            const key = row => `${row.nodeId}:${row.profile}`;
+            const candidate = new Map(after.map(row => [key(row), row.config]));
+            need(candidate.size === after.length && new Set(before.map(key)).size === before.length);
+            const selectedKey = `${selected.nodeId}:main`;
+            need(before.some(row => key(row) === selectedKey) && before.every(row => key(row) === selectedKey ?
+                equal(row.config, selected.before) && equal(candidate.get(selectedKey), selected.after) : equal(row.config, candidate.get(key(row)))));
+        }
+        const steps = selected ? [selected] : planSerialScopedTransition({ before, after, composition, appliedLinks: links, allowMainRestart: true });
         need(steps.length > 0);
         const withdrawal = steps[0].phase.startsWith('withdraw-');
         const barrierEnd = withdrawal ? steps.findIndex(step => step.phase === 'withdraw-transit') : 0;
@@ -287,19 +318,28 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
                 return target === id && expected === authoritySha256 && await transport.verifyMainConnection(note) === true;
             } };
             if (own.length) {
-                const first = await observeMain(transport, node);
+                const first = await observeMain(transport, node, !!selected);
                 if (withdrawal) need(equal(await transport.read('main'), baselineMain.get(id)) &&
                     await transport.readMainSha256() === first.main);
                 const managed = first.flows.map(pair => pair[0]).sort();
                 const images = [own[0].before, ...own.map(step => step.after)];
+                const cfg = selected && normalizeAgentConfig(selected.agentConfig, managed);
                 const subscriberTags = new Set([node.xray?.inboundTag || 'vless-in',
                     ...(node.xray?.extraInbounds ?? []).map(row => row?.inboundTag)]);
-                need(managed.every(inboundTag => subscriberTags.has(inboundTag) && images.every(config =>
-                    config.inbounds.some(row => row.tag === inboundTag && row.protocol === 'vless'))));
+                const inImage = (config, inboundTag) => config.inbounds.some(row => row.tag === inboundTag && row.protocol === 'vless');
+                if (cfg) {
+                    need(!binding && !states.has(id) && first.agentConfigPin.sha256 === cfg.beforeSha256 &&
+                        first.flows.every(([, flow]) => flow !== null) &&
+                        managed.every(t => inImage(images[0], t)) && cfg.successor.every(t => inImage(images[1], t)) &&
+                        [...new Set([...managed, ...cfg.successor])].every(t => t === cfg.tag || subscriberTags.has(t)));
+                    need(await transport.readMainSha256() === first.main);
+                    peer.agentConfig = { tag: cfg.tag, beforeSha256: cfg.beforeSha256, after: Buffer.from(cfg.after) };
+                } else need(managed.every(inboundTag => subscriberTags.has(inboundTag) && images.every(config => inImage(config, inboundTag))));
                 peer.managed = managed;
                 const bootstrap = { machineId: identity.machineId, managed, direct: bootstrapDirect(states.get(id), id, identity.machineId),
-                    routes: deriveRoutes(images, managed) };
-                touched.set(id, { first, node, transport, bootstrap, latest: null });
+                    routes: deriveRoutes(cfg ? [images[0]] : images, managed) };
+                if (cfg) bootstrap.agentConfig = { tag: cfg.tag, managed: cfg.successor, routes: deriveRoutes([images[1]], cfg.successor) };
+                touched.set(id, { first, node, transport, bootstrap, latest: null, cfg });
             }
             peers.set(id, peer);
         }
@@ -308,14 +348,27 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
             artifacts: createCutoverArtifactStore({ directory: PATHS.artifacts,
                 key: Buffer.from(hkdfSync('sha256', root, 'celerity/rebuild/main/v1', 'artifacts', 32)) }),
         };
-        const hostProof = async (id, snap, target) => {
+        const hostProof = async (id, snap, target, staged) => {
             const entry = touched.get(id);
             need(fenceFact('host-entry', entry));
             need(fenceFact('host-agent-target', !target || equal(target, agentTarget(entry.node))));
             await fence();
-            const live = await observeMain(entry.transport, entry.node);
-            need(fenceFact('host-agent-config-generation', equal(live.agentConfig, entry.first.agentConfig)));
-            need(fenceFact('host-agent-flows', equal(live.flows, entry.first.flows)));
+            const live = await observeMain(entry.transport, entry.node, !!entry.cfg);
+            if (entry.cfg) {
+                need(!staged || ['forward', 'rollback'].includes(staged.direction));
+                const prior = entry.latest?.snap.agentConfig ?? entry.first.agentConfigPin;
+                const inverse = staged?.direction === 'rollback';
+                const expected = staged ? (inverse ? entry.cfg.beforeSha256 : entry.cfg.digest) : prior.sha256;
+                const flows = (staged ? !inverse : !!entry.latest?.forward) ? entry.cfg.flows : entry.first.flows;
+                need(fenceFact('host-agent-config-generation', equal(live.agentConfigPin, snap.agentConfig) &&
+                    equal(live.agentConfig, snap.agentConfig?.generation) && live.agentConfigPin.sha256 === expected &&
+                    (staged ? equal(prior.metadata, snap.agentConfig.metadata) &&
+                        !equal(prior.generation.slice(0, 2), snap.agentConfig.generation.slice(0, 2)) : equal(prior, snap.agentConfig))));
+                need(fenceFact('host-agent-flows', equal(live.flows, flows)));
+            } else {
+                need(fenceFact('host-agent-config-generation', equal(live.agentConfig, entry.first.agentConfig)));
+                need(fenceFact('host-agent-flows', equal(live.flows, entry.first.flows)));
+            }
             need(fenceFact('host-main-bytes', live.main === sha(Buffer.from(snap.data, 'base64'))));
             need(fenceFact('host-main-metadata', equal(live.metadata, snap.metadata)));
             need(fenceFact('host-main-generation', equal(live.generation, snap.generation)));
@@ -365,27 +418,28 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
                 await fence(undefined, undefined, note);
                 return entry.transport.openMainWindow({ ...options, timeout: 30 * 60 * 1000, bootstrap: entry.bootstrap });
             },
-            async verifySnapshot(id, phase, snap) {
-                const proof = await hostProof(id, snap);
+            async verifySnapshot(id, phase, snap, ctx) {
                 const entry = touched.get(id);
+                const proof = await hostProof(id, snap, undefined, phase === 'after' && entry.cfg ? ctx : undefined);
                 if (phase === 'before') {
                     need(equal(proof.agent, entry.latest?.agent ?? entry.first.agent));
                     if (withdrawal && !entry.latest) need(equal(proof, entry.first));
                     entry.sync = null;
                 } else {
                     need(phase === 'after' && entry.sync && equal(entry.sync.snap, snap) && equal(entry.sync.agent, proof.agent));
-                    entry.latest = { snap, agent: proof.agent };
+                    entry.latest = { snap, agent: proof.agent, forward: ctx?.direction === 'forward' };
                 }
                 return true;
             },
-            async verifyAgentEndpoint(id, target, snap) {
-                const live = await hostProof(id, snap, target), entry = touched.get(id);
+            async verifyAgentEndpoint(id, target, snap, ctx) {
+                const entry = touched.get(id);
+                const live = await hostProof(id, snap, target, entry.cfg ? ctx : undefined);
                 entry.sync ??= { snap, agent: live.agent };
                 return fenceFact('host-sync-snapshot', equal(entry.sync.snap, snap)) &&
                     fenceFact('host-agent-runtime', equal(entry.sync.agent, live.agent));
             },
-            async readAgentManagedFlows(id, target, snap) {
-                const live = await hostProof(id, snap, target);
+            async readAgentManagedFlows(id, target, snap, ctx) {
+                const live = await hostProof(id, snap, target, touched.get(id).cfg ? ctx : undefined);
                 const sync = touched.get(id).sync;
                 need(fenceFact('host-sync-snapshot', sync && equal(sync.snap, snap)));
                 need(fenceFact('host-agent-runtime', equal(sync.agent, live.agent)));
@@ -422,9 +476,10 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
                 for (const [id, snap] of latest) {
                     const live = await hostProof(id, snap);
                     need(equal(live.agent, touched.get(id).latest?.agent));
-                    evidence.push([id, live.main, live.generation, live.xray, live.agent]);
+                    evidence.push([id, live.main, live.generation, live.xray, live.agent,
+                        ...(touched.get(id).cfg ? [live.agentConfigPin] : [])]);
                 }
-                return { evidence: Buffer.from(JSON.stringify(['rebuild-main-live-v1', ctx.direction, evidence])),
+                return { evidence: Buffer.from(JSON.stringify([selected ? 'rebuild-main-live-v2' : 'rebuild-main-live-v1', ctx.direction, evidence])),
                     unchangedMainPins: new Map(unchangedMainPins) };
             },
             async observe() { return 'unavailable'; }, // No fresh-process recovery authority.

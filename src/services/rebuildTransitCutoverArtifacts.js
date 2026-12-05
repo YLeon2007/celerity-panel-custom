@@ -9,6 +9,7 @@ const MAX_BYTES = 8 * 1024 * 1024;
 // Only snapshots of v3 MAIN steps wrap the full raw image in base64 plus
 // metadata and generations. Keep the raw and legacy artifact limits intact.
 const MAX_MAIN_SNAPSHOT = 4 * Math.ceil(MAX_BYTES / 3) + 1024;
+const MAX_PAIRED_PUBLICATION = MAX_MAIN_SNAPSHOT + 4 * Math.ceil(65536 / 3);
 const IV_BYTES = 12, TAG_BYTES = 16, OVERHEAD = IV_BYTES + TAG_BYTES;
 const stat = { bigint: true };
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\s\S])/;
@@ -24,9 +25,9 @@ const refused = () => Object.assign(new Error('REBUILD_CUTOVER_ARTIFACT_UNPROVED
 const need = condition => { if (!condition) throw refused(); };
 const mainStep = ({ plan, step }) => step.window === 'main-agent' &&
     plan.steps?.some(entry => entry.id === step.id && entry.window === step.window);
-const byteLimit = (ctx, side) => mainStep(ctx) &&
-    ['before', 'confirmed', 'publication-forward-before', 'publication-rollback-before'].includes(side)
-    ? MAX_MAIN_SNAPSHOT : MAX_BYTES;
+const byteLimit = (ctx, side) => !mainStep(ctx) ? MAX_BYTES :
+    side.startsWith('publication-') ? MAX_PAIRED_PUBLICATION :
+    ['before', 'confirmed'].includes(side) ? MAX_MAIN_SNAPSHOT : MAX_BYTES;
 
 function associatedData({ plan, step }, side, id) {
     need(valid(LABEL, plan.scope) && valid(UUID, plan.operationId) && valid(UUID, plan.fenceId)

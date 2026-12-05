@@ -14,7 +14,7 @@ const refused = { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' };
 const directModule = require.resolve('../rebuildRelayDirect');
 require.cache[directModule] = { exports: { bundledMainReceiverCommand() { assert.fail('authority must not run the receiver'); } } };
 
-function fixture(withdrawal = false, { verifyApply = async () => {} } = {}) {
+function fixture(withdrawal = false, { verifyApply = async () => {}, rollover = false } = {}) {
     const nodes = ['portal', 'relay', 'relay', 'bridge', 'bridge'].map((cascadeRole, i) => ({ _id: id(i+1), cascadeRole,
         type: 'xray', active: true, ip: `192.0.2.${i+1}`, port: 22001+i,
         xray: { security: 'none', agentTls: false, agentToken: 'synthetic-agent-token' } }));
@@ -38,6 +38,17 @@ function fixture(withdrawal = false, { verifyApply = async () => {} } = {}) {
     const [from, composition] = withdrawal ? [addition, stock] : [stock, addition];
     const before = composeRebuildProfiles(from), after = composeRebuildProfiles(composition);
     const steps = planSerialScopedTransition({ before, after, composition, allowMainRestart: true });
+    let selectedMainTransition;
+    if (rollover) {
+        const nodeId = ids[0], tag = 'fixture-extra';
+        const original = before.find(row => row.nodeId === nodeId && row.profile === 'main').config;
+        const candidate = structuredClone(original);
+        candidate.inbounds.push({ ...structuredClone(original.inbounds.find(row => row.tag === 'vless-in')), tag, port: 22100 });
+        const config = tags => Buffer.from(JSON.stringify({ inbound_tag: 'vless-in', inbounds: tags.map(tag => ({ tag, flow: '' })) }));
+        selectedMainTransition = { id: 'selected', nodeId, phase: 'prepare', before: original, after: candidate,
+            agentConfig: { tag, beforeSha256: sha(config(['vless-in'])), after: config(['vless-in', tag]) } };
+        after.splice(0, after.length, ...before.map(row => row.nodeId === nodeId && row.profile === 'main' ? { ...row, config: candidate } : row));
+    }
     const entries = new Map(ids.map(n => {
         const data = Buffer.from(JSON.stringify(before.find(row => row.nodeId === n && row.profile === 'main').config));
         return [n, { snap: { data: data.toString('base64'), metadata: [0o640, 0, 34],
@@ -50,6 +61,8 @@ function fixture(withdrawal = false, { verifyApply = async () => {} } = {}) {
     const transports = new Map(ids.map(n => {
         const entry = entries.get(n), xray = nodes.find(node => node._id === n).xray;
         entry.flows = [xray.inboundTag ?? 'vless-in', ...(xray.extraInbounds ?? []).map(row => row.inboundTag)].map(tag => [tag, '']);
+        if (selectedMainTransition?.nodeId === n) entry.snap.agentConfig = { sha256: selectedMainTransition.agentConfig.beforeSha256,
+            metadata: [0o600, 0, 0], generation: ['9','8','7'] };
         return [n, { async verifyMainConnection() { return true; }, async readMainSha256() {
             return sha(Buffer.from(entry.snap.data, 'base64'));
         }, async read(profile) {
@@ -59,11 +72,12 @@ function fixture(withdrawal = false, { verifyApply = async () => {} } = {}) {
             entry.observationCount++;
             assert.match(command, /^exec \/usr\/bin\/timeout -k 1s 10s \/usr\/bin\/env -i LC_ALL=C \/usr\/bin\/python3 -I -B -c /);
             assert.ok(!command.includes('synthetic-agent-token'));
-            const { data, ...snap } = entry.snap;
+            const { data, agentConfig: pin, ...snap } = entry.snap;
             if (entry.reply) return entry.reply();
             return { code: 0, stderr: '', stdout: JSON.stringify({ ...snap, ...entry.observation, main: sha(Buffer.from(data, 'base64')),
                 token: sha('synthetic-agent-token'), tls: false, flows: entry.flows,
-                agent: [entry.agentPid ?? 13, '1'.repeat(32), 100], agentConfig: ['9','8',entry.agentConfig ?? '7'] }) };
+                agent: [entry.agentPid ?? 13, '1'.repeat(32), 100], agentConfig: pin?.generation ?? ['9','8',entry.agentConfig ?? '7'],
+                ...(pin ? { agentConfigPin: entry.observedAgentConfig ?? pin } : {}) }) };
         }, async openMainWindow(options) { entry.opens.push(options); return 'synthetic channel'; } }];
     }));
     const env = { C3_REBUILD_CHAIN_APPLY: '1', ENCRYPTION_KEY: 'synthetic-only'.repeat(3) };
@@ -74,9 +88,43 @@ function fixture(withdrawal = false, { verifyApply = async () => {} } = {}) {
         return pins.get(pin.id);
     } };
     const admit = createSerialMainAuthority({ env, transports, bindings, composition, admittedNodes: nodes, admittedStates: states,
-        verifyApply, confirmation: { before, after }, stores: { journal: {}, artifacts } });
-    return { admit, args: { ids, nodes, states, async verify() {} }, ids, steps, entries, states, relay, machineId, network, env, pins };
+        verifyApply, confirmation: { before, after }, stores: { journal: {}, artifacts }, selectedMainTransition });
+    return { admit, args: { ids, nodes, states, async verify() {} }, ids, steps, entries, states, relay, machineId, network, env, pins,
+        selectedMainTransition };
 }
+
+test('selected authority advances only the matching staged agent config pin and binds terminal evidence', async () => {
+    const f = fixture(false, { rollover: true }), step = f.selectedMainTransition;
+    const authority = await f.admit(f.args), id = step.nodeId, entry = f.entries.get(id);
+    const old = structuredClone(entry.snap), forward = { direction: 'forward' }, rollback = { direction: 'rollback' };
+    const target = { nodeId: id, ip: f.args.nodes[0].ip, agentTls: false, agentPort: 62080 };
+    assert.deepEqual(authority.peers.get(id).agentConfig, step.agentConfig);
+    await authority.openWindow(id, {});
+    assert.deepEqual(entry.opens[0].bootstrap.agentConfig.managed, [step.agentConfig.tag, 'vless-in']);
+    assert.equal(await authority.verifySnapshot(id, 'before', old, forward), true);
+    const current = (config, digest, inode) => ({ ...old, data: Buffer.from(JSON.stringify(config)).toString('base64'),
+        agentConfig: { ...old.agentConfig, sha256: digest, generation: ['9', inode, '10'] } });
+    Object.assign(entry, { snap: current(step.after, sha(step.agentConfig.after), '15'), agentPid: 16,
+        flows: [['vless-in', ''], [step.agentConfig.tag, '']] });
+    entry.observedAgentConfig = { ...entry.snap.agentConfig, generation: ['9','18','10'] };
+    await assert.rejects(authority.verifyAgentEndpoint(id, target, entry.snap, forward), refused);
+    delete entry.observedAgentConfig;
+    const written = structuredClone(entry.snap);
+    entry.snap.agentConfig.generation = old.agentConfig.generation;
+    await assert.rejects(authority.verifyAgentEndpoint(id, target, entry.snap, forward), refused);
+    entry.snap = written;
+    assert.equal(await authority.verifyAgentEndpoint(id, target, entry.snap, forward), true);
+    assert.equal(await authority.verifySnapshot(id, 'after', entry.snap, forward), true);
+    assert.equal(await authority.verifySnapshot(id, 'before', entry.snap, rollback), true);
+    Object.assign(entry, { snap: current(step.before, step.agentConfig.beforeSha256, '20'), agentPid: 21, flows: [['vless-in', '']] });
+    assert.equal(await authority.verifyAgentEndpoint(id, target, entry.snap, rollback), true);
+    assert.equal(await authority.verifySnapshot(id, 'after', entry.snap, rollback), true);
+    const { evidence } = await authority.verifyTerminal(rollback, new Map([[id, entry.snap]]));
+    const [codec, direction, rows] = JSON.parse(evidence);
+    assert.equal(codec, 'rebuild-main-live-v2');
+    assert.equal(direction, 'rollback');
+    assert.deepEqual(rows[0][5], entry.snap.agentConfig);
+});
 
 test('stock authority derives the native option shapes and keeps untouched peers read-only', async () => {
     const f = fixture(), authority = await f.admit(f.args);

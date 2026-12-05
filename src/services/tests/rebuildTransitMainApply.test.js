@@ -50,12 +50,23 @@ function lockStore() {
 }
 
 function fixture(t, { fault = '', loseSync = false, rejectBefore = false, rejectAgentFence = false, rotated = false, changedFlow = false,
-    replaceBeforeInverse = false, refusalAction = 'stop', refusalReply, drain } = {}) {
+    replaceBeforeInverse = false, refusalAction = 'stop', refusalReply, drain, rollover = false, remove = false,
+    inverse = false, replaceAgentBeforeInverse = false } = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'c3-main-join.'));
     const journalPath = path.join(root, 'journal'), artifactPath = path.join(root, 'artifacts');
-    const main = path.join(root, 'MAIN');
+    const main = path.join(root, 'MAIN'), agent = path.join(root, 'agent.json');
     for (const dir of [journalPath, artifactPath, path.join(root, 'slice'), path.join(root, 'lock')]) fs.mkdirSync(dir, { mode: 0o700 });
-    fs.writeFileSync(main, JSON.stringify(config('a', 'initial')), { mode: 0o640 });
+    const before = config('a', 'initial'), after = config('b', 'obsolete');
+    const plain = { tag: 'vless-in', flow: '' }, extra = { tag: 'extra', flow: 'xtls-rprx-vision' };
+    const added = { tag: extra.tag, protocol: 'vless', settings: { clients: [{ id: 'initial', email: 'fixture@example.invalid', flow: extra.flow }] } };
+    const agentBytes = rows => JSON.stringify({ inbound_tag: plain.tag, inbounds: rows });
+    const oldAgent = Buffer.from(agentBytes(remove ? [plain, extra] : [plain]) + '\n');
+    const newAgent = Buffer.from(agentBytes(remove ? [plain] : [plain, extra]));
+    if (rollover) {
+        (remove ? before : after).inbounds.push(added);
+        fs.writeFileSync(agent, oldAgent, { mode: 0o600 });
+    }
+    fs.writeFileSync(main, JSON.stringify(before), { mode: 0o640 });
     const store = lockStore(), journal = createFileCutoverJournal({ directory: journalPath });
     const fresh = () => makeLocks(store, Date.now, { cutoverJournalDirectory: journalPath });
     const locks = fresh();
@@ -70,8 +81,9 @@ function fixture(t, { fault = '', loseSync = false, rejectBefore = false, reject
     const state = () => journal.read(scope);
     const verifyLock = () => nodeLockVerifier(id)() && store.copy()?.cutover?.scope === scope;
     const opts = {
-        journal, artifacts, heldNodeIds: [id], transitions: [{ id: 'relay-a', nodeId: id, phase: 'prepare', before: config('a', 'initial'),
-            after: config('b', 'obsolete'), managed: ['vless-in'], authoritySha256: 'c'.repeat(64) }],
+        journal, artifacts, heldNodeIds: [id], transitions: [{ id: 'relay-a', nodeId: id, phase: 'prepare', before,
+            after, managed: rollover && remove ? ['extra', 'vless-in'] : ['vless-in'], authoritySha256: 'c'.repeat(64),
+            ...(rollover ? { agentConfig: { tag: 'extra', beforeSha256: hash(oldAgent), after: newAgent } } : {}) }],
         async verifyFence(plan) { scope = plan.scope; return nodeLockVerifier(id)(); },
         async openWindow(target, { verifyBeforeFrame }) {
             assert.equal(target, id);
@@ -109,6 +121,11 @@ function fixture(t, { fault = '', loseSync = false, rejectBefore = false, reject
         async verifySnapshot(target, phase, snap) {
             assert.equal(target, id);
             if (phase === 'before' && rejectBefore) return false;
+            if (rollover) {
+                const s = fs.statSync(agent, { bigint: true });
+                assert.deepEqual(snap.agentConfig, { sha256: hash(fs.readFileSync(agent)), metadata: [0o600, Number(s.uid), Number(s.gid)],
+                    generation: [s.dev, s.ino, s.ctimeNs].map(String) });
+            }
             return fs.readFileSync(main).equals(Buffer.from(snap.data, 'base64'));
         },
         async verifyAgentEndpoint(node, target) {
@@ -120,7 +137,8 @@ function fixture(t, { fault = '', loseSync = false, rejectBefore = false, reject
             assert.equal(node, id);
             assert.equal(target, id);
             assert(fs.readFileSync(main).equals(Buffer.from(snapshot.data, 'base64')));
-            return new Map([['vless-in', changedFlow ? 'xtls-rprx-vision' : '']]);
+            return new Map(rollover ? JSON.parse(fs.readFileSync(agent)).inbounds.map(({ tag, flow }) => [tag, flow]) :
+                [['vless-in', changedFlow ? 'xtls-rprx-vision' : '']]);
         },
         async syncNodeUsers(node, { verifyFence, verifyPayload }) {
             assert.equal(node, id);
@@ -136,23 +154,34 @@ function fixture(t, { fault = '', loseSync = false, rejectBefore = false, reject
             return { added: 0, removed: 0, total: 1, errors: 0 };
         },
         async prove() {
+            if (replaceAgentBeforeInverse) {
+                fs.writeFileSync(`${agent}.new`, fs.readFileSync(agent), { mode: 0o600 });
+                fs.renameSync(`${agent}.new`, agent);
+                return false;
+            }
             if (replaceBeforeInverse) {
                 const other = `${main}.identical`;
                 fs.copyFileSync(main, other);
                 fs.renameSync(other, main);
                 return false; // known transit proof failure calls for inverse
             }
-            return verifyLock();
+            return !inverse && verifyLock();
         },
         async verifyTerminal(ctx, latest) {
             assert(verifyLock());
-            assert.equal(ctx.direction, 'forward');
+            assert.equal(ctx.direction, inverse ? 'rollback' : 'forward');
             assert(fs.readFileSync(main).equals(Buffer.from(latest.get(id).data, 'base64')));
+            if (rollover) assert.equal(latest.get(id).agentConfig.sha256, hash(inverse ? oldAgent : newAgent));
             return Buffer.from('synthetic verified causal evidence');
         },
         async settle(status, pins) {
             assert(verifyLock());
-            assert.equal(status, 'applied');
+            if (inverse) {
+                assert.equal(status, 'rolled-back');
+                assert.equal(pins.get(id), hash(fs.readFileSync(main)));
+                return true;
+            }
+            assert.equal(status, 'applied'); // Inverse never publishes business state.
             assert.equal(pins.get(id), hash(fs.readFileSync(main)));
             assert.notEqual(pins.get(id), hash(JSON.stringify(config('b', 'obsolete'))));
             assert.equal(state().confirmed.length, 1);
@@ -165,14 +194,65 @@ function fixture(t, { fault = '', loseSync = false, rejectBefore = false, reject
             // Outside the node callback, only the durable singleton remains
             // held. Publication readback must not use a closed SSH reader or
             // claim that the in-memory node fence is still live.
-            assert.equal(status, 'applied');
-            assert.equal(state().status, 'applied');
+            assert.equal(status, inverse ? 'rolled-back' : 'applied');
+            assert.equal(state().status, status);
             assert.equal(store.copy()?.cutover?.scope, scope);
         },
         async observe() { assert.fail('must not auto-reconcile'); },
     };
-    return { store, main, events, state, fresh, run: () => locks.run((_, retain) => withNode(id, () => runJournaledMainApply({ ...opts, retain }))) };
+    return { store, main, agent, oldAgent, newAgent, artifacts, root, events, state, fresh,
+        run: () => locks.run((_, retain) => withNode(id, () => runJournaledMainApply({ ...opts, retain }))) };
 }
+
+const forwardFrames = ['read', 'stop', 'capture', 'publish', 'restart', 'start', 'reconcile', 'sync', 'verify'];
+
+for (const [remove, inverse] of [[false, false], [true, false], [false, true], [true, true]]) {
+    test(`joined paired publication: ${remove ? 'remove' : 'add'}, ${inverse ? 'acknowledged inverse' : 'forward'}`, async t => {
+        const f = fixture(t, { rollover: true, remove, inverse });
+        assert.equal((await f.run()).status, inverse ? 'rolled-back' : 'applied');
+        const state = f.state();
+        assert.equal(state.status, inverse ? 'rolled-back' : 'applied');
+        assert.deepEqual(f.events, [...forwardFrames, ...(inverse ? forwardFrames : []), ...(!inverse ? ['settle'] : [])]);
+        assert(fs.readFileSync(f.agent).equals(inverse ? f.oldAgent : f.newAgent));
+        const { inbounds } = JSON.parse(fs.readFileSync(f.main));
+        assert.equal(inbounds[0].settings.clients[0].id, 'drained');
+        const changed = inbounds.find(row => row.tag === 'extra');
+        assert.equal(!!changed, inverse === remove);
+        if (changed) assert.deepEqual(changed.settings.clients, [{ id: 'drained', email: 'fixture@example.invalid', level: 0, flow: 'xtls-rprx-vision' }]);
+        const ack = state.confirmed[0];
+        const pre = JSON.parse(f.artifacts.read({ plan: state.plan, step: ack.step }, 'publication-forward-before', ack.publication.before));
+        assert(Buffer.from(pre.agentConfig.data, 'base64').equals(f.oldAgent));
+        assert.equal(JSON.parse(Buffer.from(pre.data, 'base64')).inbounds[0].settings.clients[0].id, 'drained');
+        assert.equal(f.store.copy(), null);
+    });
+}
+
+for (const [fault, hasMain, hasAgent, reason] of [
+    ['pair-invalid-main', false, false, 'REBUILD_MAIN_CAS_UNPROVED'],
+    ['pair-second-rename', true, false, 'REBUILD_MAIN_PUBLICATION_UNCONFIRMED'],
+    ['pair-second-fsync', true, true, 'REBUILD_MAIN_PUBLICATION_UNCONFIRMED'],
+]) test(`joined paired publication: ${fault} retains intent without inverse`, async t => {
+    const f = fixture(t, { rollover: true, fault });
+    await assert.rejects(f.run(), err => !err.retryAllowed && err.failure?.reason === reason);
+    assert.deepEqual(f.events, forwardFrames.slice(0, 4));
+    const state = f.state();
+    assert.equal(state.pending.checkpoint, 'main-publication');
+    assert.equal(state.confirmed.length, 0);
+    assert.equal(JSON.parse(fs.readFileSync(f.main)).inbounds.some(row => row.tag === 'extra'), hasMain);
+    assert(fs.readFileSync(f.agent).equals(hasAgent ? f.newAgent : f.oldAgent));
+    const scratch = fs.readdirSync(f.root).filter(name => name.startsWith('.c3-main-'));
+    assert.equal(scratch.length, Number(fault === 'pair-second-rename'));
+    assert(f.store.copy().cutover);
+});
+
+test('joined paired publication: inverse refuses a same-byte agent generation replacement', async t => {
+    const f = fixture(t, { rollover: true, replaceAgentBeforeInverse: true });
+    await assert.rejects(f.run());
+    assert.deepEqual(f.events, [...forwardFrames, 'read']);
+    assert.equal(f.state().confirmed.length, 1);
+    assert(fs.readFileSync(f.agent).equals(f.newAgent));
+    assert(f.store.copy().cutover);
+});
 
 for (const [fault, expected, frames, retained] of [
     ['provider-false', 'panel-cutover-authority', [], false],

@@ -17,7 +17,7 @@ import rebuildTransitMainReceiver as receiver
 import rebuildTransitMainRuntime as runtime
 from rebuildTransitMainRuntimeHost import profile
 from rebuildTransitMainSession import AUTHORITY
-from rebuildTransitMainWindow import UNIT, XRAY, ManagerScopeError, WindowError
+from rebuildTransitMainWindow import UNIT, XRAY, MainImage, ManagerScopeError, WindowError
 
 ELF = b'\x7fELFprivate-fixture'
 ROUTE = dict(inboundTag='vless-in', network='tcp', targetPort=443, outboundTag='selected', targetIP='127.0.0.1')
@@ -35,6 +35,34 @@ def scope_row(name, props, **values):
 
 
 class PackagedReceiver(unittest.TestCase):
+    def test_config_advance_needs_the_exact_staged_generation_without_repinning_boot(self):
+        cfg = lambda tags: json.dumps({'inbound_tag': 'vless-in', 'inbounds': [{'tag': t, 'flow': ''} for t in tags]}).encode()
+        metadata = (0o600, 0, 0)
+        old = MainImage(cfg(['vless-in']), metadata, (1, 2, 3))
+        after = MainImage(cfg(['vless-in', 'extra']), metadata, (1, 4, 5))
+        identity = lambda img: (img.generation, img.metadata)
+        a = receiver._Authority(SimpleNamespace(check=lambda: None), time.monotonic() + 5, None, {'vless-in'})
+        with patch.object(receiver.os, 'geteuid', return_value=0), \
+             patch.object(receiver, '_trusted_file', return_value=(old.data, identity(old))) as disk, \
+             patch.object(receiver, '_exec_identity', return_value=identity(old)), \
+             patch.object(receiver, '_boot', return_value=b'old-boot') as boot:
+            self.assertTrue(a.check())
+            original = a.pin
+            disk.return_value = (after.data, identity(after))
+            with self.assertRaisesRegex(WindowError, AUTHORITY):
+                a.check()
+            boot.return_value = b'foreign-boot'
+            with self.assertRaisesRegex(WindowError, AUTHORITY):
+                a.advance_config(old, after, {'vless-in', 'extra'})
+            self.assertEqual(a.pin, original)
+            boot.return_value = b'old-boot'
+            self.assertTrue(a.advance_config(old, after, {'vless-in', 'extra'}))
+            self.assertIsNotNone(a.pin)
+            self.assertEqual(a.pin and a.pin[2], identity(after))
+            self.assertEqual(a.managed, {'vless-in', 'extra'})
+            with self.assertRaisesRegex(WindowError, AUTHORITY):
+                a.advance_config(old, after, {'vless-in', 'extra'})
+
     def test_scope_joins_inactive_pid_zero_without_a_substate_requirement(self):
         deadline = time.monotonic() + 5
         props = host._SCOPE_PROPS

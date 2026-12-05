@@ -17,7 +17,7 @@ from unittest.mock import patch
 import rebuildTransitMainSessionHost as model
 from rebuildTransitMainSession import HostMainFlock, HostMainSession, WindowError
 from rebuildTransitMainWire import HostMainWire
-from rebuildTransitMainWindow import MAX_MAIN
+from rebuildTransitMainWindow import MAX_MAIN, managed_inbounds
 
 
 def compact(value):
@@ -34,6 +34,8 @@ def target(data):
 
 def fixture(root, fault, seconds, held=False):
     main, cgroup, lock = (root / name for name in ('MAIN', 'slice', 'lock'))
+    agent = root / 'agent.json'
+    rollover = agent.exists()
     manager = model.System(cgroup)
     deadline = time.monotonic() + seconds
 
@@ -71,7 +73,12 @@ def fixture(root, fault, seconds, held=False):
             if os.environ.get('C3_SYNTHETIC_SYNC_USERS') == '1':
                 user['email'] = 'fixture@example.invalid'
             route = json.loads(main.read_bytes())['routing']['rules'][0]['outboundTag']
-            stage.write_bytes(model.config(route, [user]))
+            if rollover:
+                cfg = json.loads(main.read_bytes())
+                cfg['inbounds'][0]['settings']['clients'] = [user]
+                stage.write_bytes(compact(cfg))
+            else:
+                stage.write_bytes(model.config(route, [user]))
             stage.chmod(0o640)
             stage.replace(main)
         if command in ('stop', 'start'):
@@ -83,10 +90,16 @@ def fixture(root, fault, seconds, held=False):
         record('factory')
         if fault == 'unsafe-refusal':
             raise WindowError('REBUILD_AGENT_EXCLUSION_UNPROVED private path or config')
+        managed = {'vless-in'}
+        options = {}
+        if rollover:
+            managed = managed_inbounds(json.loads(agent.read_bytes()))
+            options = dict(agent_config=agent, agent_tag='extra', next_managed=managed ^ {'extra'},
+                           validate_main=lambda _data: fault != 'pair-invalid-main', accept_agent_config=lambda *_: True)
         return HostMainSession(runner, lambda: time.monotonic() < end,
-                               lambda phase, snap: snap.main.data == main.read_bytes(), {'vless-in'},
+                               lambda phase, snap: snap.main.data == main.read_bytes(), managed,
                                main=main, cgroup_root=cgroup, lock_dir=lock, flock=flock,
-                               clock=lambda: manager.now, sleep=manager.sleep)
+                               clock=lambda: manager.now, sleep=manager.sleep, **options)
 
     def settlement(action, snapshot, end):
         assert end == deadline and snapshot.main.data == main.read_bytes()
@@ -101,8 +114,25 @@ def fixture(root, fault, seconds, held=False):
 
     wire = HostMainWire(factory,
                         on_reconcile=lambda *args: settlement('settle-reconcile', *args),
-                        on_verify=lambda *args: settlement('settle-verify', *args))
-    if held:
+                        on_verify=lambda *args: settlement('settle-verify', *args), rollover=rollover)
+    if fault in ('pair-second-rename', 'pair-second-fsync'):
+        replace, fsync = os.replace, os.fsync
+        def cut_replace(src, dst, **kwargs):
+            if dst == agent.name and fault == 'pair-second-rename':
+                record(fault)
+                raise OSError('modeled second rename refusal')
+            replace(src, dst, **kwargs)
+        before = agent.read_bytes()
+        def cut_fsync(fd):
+            fsync(fd)
+            if fault == 'pair-second-fsync' and stat.S_ISDIR(os.fstat(fd).st_mode) and agent.read_bytes() != before:
+                record(fault)
+                raise OSError('modeled second directory sync acknowledgement loss')
+        assert held and rollover
+        with patch.object(os, 'replace', cut_replace), patch.object(os, 'fsync', cut_fsync):
+            result = wire.serve_held(0, 1, deadline=deadline, lock_factory=lambda: HostMainFlock(lock),
+                                     verify_hold=lambda end: end == deadline and time.monotonic() < end)
+    elif held:
         result = wire.serve_held(0, 1, deadline=deadline, lock_factory=lambda: HostMainFlock(lock),
                                  verify_hold=lambda end: end == deadline and time.monotonic() < end)
     elif fault == 'publication-ack':
