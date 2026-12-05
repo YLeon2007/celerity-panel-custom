@@ -89,12 +89,12 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     // arbitrary callback passed to execute().
     const heldVerifiers=new WeakMap();
     const guardedLocks = { ...locks, run: (fn,options) => locks.run((raw,retain)=>checked(raw,async()=>{
-        const verify=async()=>{
+        const verify=async note=>{
             const scope=heldVerifiers.get(verify);
-            if(!scope||await raw()===false||heldVerifiers.get(verify)!==scope)throw fail('REBUILD_LOCK_LOST');
+            if(!scope||await raw(note)===false||heldVerifiers.get(verify)!==scope)throw fail('REBUILD_LOCK_LOST');
             if(scope.fence){
                 await scope.fence();
-                if(await raw()===false||heldVerifiers.get(verify)!==scope)throw fail('REBUILD_LOCK_LOST');
+                if(await raw(note)===false||heldVerifiers.get(verify)!==scope)throw fail('REBUILD_LOCK_LOST');
             }
         };
         heldVerifiers.set(verify,{retain});
@@ -346,8 +346,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             }
             return current;
         };
-        const verifyApply=async()=>{
-            await verifyLock();
+        const verifyApply=async note=>{
+            await verifyLock(note);
             // Recheck all captured grants before the coordinator effects,
             // including persistence and writes to non-L2TP members.
             if(bindings.size){

@@ -80,7 +80,7 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
             if (lock.cutover) {
                 events.push('release');
                 if (fault === 'delete-cas') return { acknowledged: true, deletedCount: 0 };
-                if (fault === 'release-ack' || fault === 'not-dispatched-ack') return { acknowledged: false };
+                if (['release-ack', 'not-dispatched-ack', 'first-fence-ack'].includes(fault)) return { acknowledged: false };
                 if (fault === 'delete-reply') { lock = null; throw Error('fixture-private delete reply'); }
             }
             lock = null; return { acknowledged: true, deletedCount: 1 };
@@ -186,6 +186,10 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
             },
             async readMainSha256() { return sha(bytes(current.get(n).data)); }, async verify(target, digest, plan, note) {
                 assert.equal(target, n); assert.equal(digest, sha(n));
+                if (state() && n === id(1) && fault === 'first-fence-peer') {
+                    note?.('connection');
+                    throw Error('fixture-private original socket');
+                }
                 if (n === id(1) && fault?.startsWith('pre-ack-peer') && peerLost) {
                     note?.('connection');
                     throw Error('fixture-private original socket');
@@ -195,7 +199,10 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
         } }]));
         return { before: fault === 'admission-profile' ? before.map((p, i) => i ? p :
             { ...p, config: { ...p.config, log: { loglevel: 'error' } } }) : before, peers, journal, artifacts,
-            async verifyFence(plan) { scope = plan.scope; return true; },
+            async verifyFence(plan) {
+                scope = plan.scope;
+                return !(state() && ['first-fence', 'first-fence-ack'].includes(fault));
+            },
             async openWindow(n, { verifyOwner, verifyBeforeFrame, verifyCommittedRelease }) {
                 if (mounted !== 'stock') assert.notEqual(n, id(1), 'untouched portal must not have a writer');
                 assert(fenced()); counts.open++;
@@ -668,7 +675,11 @@ test('ordinary Apply rebinds the authority baseline before opening the journaled
     assert.equal(f.lock(), null);
 });
 
-for (const fault of ['not-dispatched', 'not-dispatched-ack', 'commit', 'journal-drift'])
+for (const [fault, fencePredicate] of [
+    ['not-dispatched', 'host-hold'], ['not-dispatched-ack', 'host-hold'],
+    ['first-fence', 'panel-provider-authority'], ['first-fence-ack', 'panel-provider-authority'],
+    ['first-fence-peer', 'panel-peer-connection-unproved'], ['commit', undefined], ['journal-drift', 'host-hold'],
+])
     test(`Apply route ${fault}: retry copy requires zero effects and acknowledged exact handback`, async t => {
         const f = fixture(t, fault, undefined, true);
         const initial = structuredClone(f.current);
@@ -708,7 +719,7 @@ for (const fault of ['not-dispatched', 'not-dispatched-ack', 'commit', 'journal-
         const { error } = JSON.parse(response.text);
         const retry = 'ничего не изменено, можно повторить';
         assert.equal(error.retryAllowed, false);
-        if (fault === 'not-dispatched') {
+        if (['not-dispatched', 'first-fence', 'first-fence-peer'].includes(fault)) {
             assert.equal(error.code, 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED');
             assert.equal(error.handbackConfirmed, true);
             assert(error.message.includes(retry));
@@ -720,6 +731,7 @@ for (const fault of ['not-dispatched', 'not-dispatched-ack', 'commit', 'journal-
             assert(f.lock()?.cutover);
         }
         const applied = fault === 'commit';
+        assert.equal(error.fencePredicate, fencePredicate);
         if (applied) assert.deepEqual(error.failure, { phase: null, reason: 'REBUILD_MAIN_PROOF_UNCONFIRMED' });
         assert.equal(f.counts.commit, Number(applied));
         assert.equal(f.counts.write, applied ? links.length : 0);
@@ -727,7 +739,8 @@ for (const fault of ['not-dispatched', 'not-dispatched-ack', 'commit', 'journal-
             assert.deepEqual(initial, f.current);
             assert.deepEqual(f.stored(), links);
         }
-        assert.deepEqual(f.events, ['not-dispatched', 'not-dispatched-ack'].includes(fault) ? ['release'] : []);
+        assert.deepEqual(f.events, ['not-dispatched', 'not-dispatched-ack', 'first-fence', 'first-fence-ack', 'first-fence-peer'].includes(fault)
+            ? ['release'] : []);
         if (applied || fault === 'journal-drift') {
             const phase = applied ? 'applied' : 'unavailable';
             assert.deepEqual(await f.service.locks.status({ inspectCutover: true }), { locked: true, stale: false, cutover: { phase } });

@@ -114,6 +114,19 @@ change, not a map-only change: the old map must not target the repurposed base
 port. The composer returns a matching map and profiles but does not install
 either.
 
+## Serial MAIN: fence refusal diagnostics
+
+A new v3 cutover can record an allowlisted `fencePredicate` on a fence stop.
+The same ID appears in the C3DIAG `rebuild.main_fence.refused` event and can
+appear in the Apply refusal or retained-lock inspection. An `-unavailable`
+ID means the check did not produce a usable observation, not that its input
+was observed to be false. An absent ID is not a diagnosis: historical
+journals are read as written and are never backfilled.
+
+The ID does not authorize Apply, retry, or lock release. The first fence
+still stops before capture or intent, and `not-dispatched` does not imply
+that the panel lock was handed back.
+
 ## Serial MAIN: last withdrawal step left UNKNOWN
 
 `agent-reconcile` is saved before its action. A tail with the withdrawal's

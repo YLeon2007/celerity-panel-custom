@@ -6,7 +6,7 @@ const { isDeepStrictEqual: equal } = require('node:util');
 const { createFileCutoverJournal } = require('./rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('./rebuildTransitCutoverArtifacts');
 const { planSerialScopedTransition } = require('./rebuildTransitActivationPlan');
-const { logMainFenceCheck, fenceFact, fenceProbe } = require('./rebuildMainFenceChecks');
+const { logMainFenceCheck, fenceFact, fenceProbe, fencePredicateFact } = require('./rebuildMainFenceChecks');
 
 const { PATHS } = require('./rebuildMainStorage');
 const MAIN_CARD_SELECT = 'ip ssh.port ssh.username cascadeRole role active type useCustomConfig machineId ssh.machineId ssh.hostKeySha256 sshHostKeySha256 xray.agentPort xray.agentTls xray.agentToken';
@@ -242,11 +242,12 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
         need(env.C3_REBUILD_CHAIN_APPLY === '1' && confirmation);
         const root = env.ENCRYPTION_KEY;
         need(typeof root === 'string' && root.trim().length >= 32);
-        const fence = async () => {
-            need(fenceFact('authority-env-before', env.C3_REBUILD_CHAIN_APPLY === '1' && env.ENCRYPTION_KEY === root));
-            need(await fenceProbe('authority-scope-cas', async () => await verify() !== false));
-            need(await fenceProbe('authority-apply-binding', async () => await verifyApply() !== false));
-            need(fenceFact('authority-env-after', env.C3_REBUILD_CHAIN_APPLY === '1' && env.ENCRYPTION_KEY === root));
+        const fence = async (_plan, _diagnostic, note) => {
+            const envMatches = id => fenceFact(id, fencePredicateFact(note, id, env.C3_REBUILD_CHAIN_APPLY === '1' && env.ENCRYPTION_KEY === root));
+            need(envMatches('authority-env-before'));
+            need(await fenceProbe('authority-scope-cas', async () => await verify(note) !== false, note));
+            need(await fenceProbe('authority-apply-binding', async () => await verifyApply(note) !== false, note));
+            need(envMatches('authority-env-after'));
             return true;
         };
         await fence();
@@ -358,10 +359,10 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
         };
         return { ...storage, before, profiles: composition, coreIdentities, peers,
             verifyFence: fence,
-            async openWindow(id, options) {
+            async openWindow(id, options, note) {
                 const entry = touched.get(id);
                 need(entry);
-                await fence();
+                await fence(undefined, undefined, note);
                 return entry.transport.openMainWindow({ ...options, timeout: 30 * 60 * 1000, bootstrap: entry.bootstrap });
             },
             async verifySnapshot(id, phase, snap) {

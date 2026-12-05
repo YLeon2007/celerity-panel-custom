@@ -31,6 +31,7 @@ const {saveRebuildDraft}=require('../services/rebuildDraftLink');
 const {exitRefusalForError,PORTAL_EXIT_INVALID}=require('../services/rebuildExit');
 const {authorityReason,projectManagerChecks}=require('../services/rebuildMainManagerChecks');
 const {reconcileReason,projectReconcileCheck}=require('../services/rebuildMainReconcileChecks');
+const {projectFencePredicate}=require('../services/rebuildMainFenceChecks');
 const {portRefusalForError}=require('../services/rebuildAccountPortPreview');
 const {ACCOUNT_EXIT_LAYOUT_LEGACY}=require('../services/rebuildRelayDirect');
 const {GEO_CHAIN_UNSUPPORTED,PLAIN_CHAIN_UNVERIFIED,accountExitReason}=require('../modules/relay-l2tp/domain/rebuildAccountExit');
@@ -69,12 +70,17 @@ function formatAccountPortRefusal(req,res,error){
         return {...ports,message};
     }
 }
+function safeFencePredicate(value){
+    try{return projectFencePredicate(ownValue(value,'fencePredicate'));}catch{return undefined;}
+}
 function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
     if(code==='REBUILD_MAIN_ROUTING_SERVICE_REQUIRED')return {code,outcome:'not-dispatched',retryAllowed:false,
         message:t('network.rebuildPreview.routingServiceRequired',res.locals.lang||detectLanguage(req))};
     if(code==='REBUILD_LOCK_RELEASE_UNCONFIRMED'&&settledMain(error)){
         const lang=res.locals.lang||detectLanguage(req);
+        const fencePredicate=safeFencePredicate(error);
         return {code:'REBUILD_MAIN_CUTOVER_HANDBACK_UNCONFIRMED',outcome:'handback-unconfirmed',retryAllowed:false,
+            ...(fencePredicate&&{fencePredicate}),
             message:t('network.rebuildPreview.mainCutover.handbackUnconfirmed',lang)};
     }
     if(code==='REBUILD_MAIN_CUTOVER_RELEASE_BLOCKED'||code==='REBUILD_MAIN_CUTOVER_RELEASE_UNCONFIRMED'){
@@ -109,7 +115,9 @@ function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
         }
     }catch{/* Unreadable metadata still means an unknown outcome. */}
     const [outcome,label]=outcomes[code];
-    return {code,outcome,retryAllowed:false,...(outcome==='not-dispatched'&&{handbackConfirmed:true}),failure:{phase,reason,...(checks&&{checks}),...(checkId&&{checkId})},
+    const fencePredicate=outcome!=='rolled-back'&&safeFencePredicate(error);
+    return {code,outcome,retryAllowed:false,...(outcome==='not-dispatched'&&{handbackConfirmed:true}),...(fencePredicate&&{fencePredicate}),
+        failure:{phase,reason,...(checks&&{checks}),...(checkId&&{checkId})},
         message:[copy(label),outcome==='unknown'&&phase&&copy(`phase.${phase}`),reason&&copy(`reason.${reason}`),
             checks&&`(${checks.join(', ')})`].filter(Boolean).join(' ')};
 }
@@ -340,7 +348,9 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(result.status==='rolled-back'||result.status==='not-dispatched'){
         outcome.noDispatchConfirmed=noDispatchHandedBack(result);
         outcome.rolledBack=result.status==='rolled-back';
-        throw Object.assign(fail(result.status==='rolled-back'?'REBUILD_MAIN_CUTOVER_ROLLED_BACK':'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED'),{failure:result.failure});
+        const fencePredicate=safeFencePredicate(result);
+        throw Object.assign(fail(result.status==='rolled-back'?'REBUILD_MAIN_CUTOVER_ROLLED_BACK':'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED'),
+            {failure:result.failure,...(fencePredicate&&{fencePredicate})});
     }
     const reply={executionMode:'rebuild',status:'succeeded',...result};
     if(outcome.applyRow){

@@ -2,6 +2,7 @@
 const { randomUUID, createHash, createHmac, timingSafeEqual } = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { createFileCutoverJournal, readMainCutover, MAIN_CUTOVER_JOURNAL_DIR } = require('./rebuildTransitCutoverJournal');
+const { projectFencePredicate } = require('./rebuildMainFenceChecks');
 const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 const error = code => Object.assign(new Error(code), {code});
 const installOwners = new WeakMap();
@@ -153,19 +154,28 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         active.add(token);let lost=false, heartbeat, reservation, handedBack=false;
         let live=true, lastBeat=row.heartbeat, cutoverPhase, cutoverFilter, checks=0, drainFailed=false;
         const canVerifyCutover = () => live && !lost && (cutoverPhase === 'promoted' || cutoverPhase === 'settling');
-        const verifyCutover = async () => {
-            if (!canVerifyCutover()) throw error('REBUILD_LOCK_LOST');
+        const verifyCutover = async note => {
+            if (!canVerifyCutover()) {
+                note?.('lock-cutover-reservation');
+                throw error('REBUILD_LOCK_LOST');
+            }
             checks++;
             try {
-                if (!await store.findOne(cutoverFilter, cutoverRead) || !canVerifyCutover()) throw error('REBUILD_LOCK_LOST');
+                let observed;
+                try { observed = await store.findOne(cutoverFilter, cutoverRead); }
+                catch (err) { note?.('lock-cutover-reservation-unavailable'); throw err; }
+                if (!observed || !canVerifyCutover()) {
+                    note?.('lock-cutover-reservation');
+                    throw error('REBUILD_LOCK_LOST');
+                }
                 return true;
             } catch {
                 lost=true;
                 throw error('REBUILD_LOCK_LOST');
             } finally { checks--; }
         };
-        const verifyCurrent=async options=>{
-            if(cutoverPhase)return verifyCutover();
+        const verifyCurrent=async (options,note)=>{
+            if(cutoverPhase)return verifyCutover(note);
             if(!live || lost)throw error('REBUILD_LOCK_LOST');
             const current=await store.findOne({_id:rowId,token},options);
             // Mongo scalar equality also matches array elements; the bounded
@@ -173,7 +183,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             if(!current || (options && (current._id!==rowId || current.token!==token)) || !live || lost || cutoverPhase)
                 throw error('REBUILD_LOCK_LOST');
         };
-        const verify=()=>verifyCurrent();
+        const verify=note=>verifyCurrent(undefined,typeof note==='function'?note:undefined);
         const timer=setInterval(()=>{
             if (!heartbeat && !cutoverPhase) {
                 const nextBeat=beat();
@@ -341,6 +351,8 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             if(completed&&!released){
                 const failure=error('REBUILD_LOCK_RELEASE_UNCONFIRMED');
                 if(cutoverPhase==='settled')failure.settledMain=true;
+                const fencePredicate=noDispatchProof&&projectFencePredicate(callbackResult?.fencePredicate);
+                if(fencePredicate)failure.fencePredicate=fencePredicate;
                 throw failure;
             }
             if(released&&noDispatchProof&&callbackResult?.status==='not-dispatched')noDispatchHandbacks.add(callbackResult);
@@ -357,7 +369,8 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                 const journal=createFileCutoverJournal({directory:cutoverJournalDirectory});
                 const proof=readMainCutover(journal,identity);
                 if(journalPhases.has(proof.phase))cutover={phase:proof.phase,
-                    ...(journalCheckpoints.has(proof.checkpoint)&&{checkpoint:proof.checkpoint})};
+                    ...(journalCheckpoints.has(proof.checkpoint)&&{checkpoint:proof.checkpoint}),
+                    ...(proof.fencePredicate&&{fencePredicate:proof.fencePredicate})};
                 if(proof.noDispatch&&!active.has(row.token)&&!releasingCutovers.has(row.token)){
                     const durable=readMainCutover(journal,identity,true);
                     if(durable.noDispatch&&durable.head===proof.head)cutover.releaseTicket=releaseTicket(row,proof.head);

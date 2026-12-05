@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
+const { projectFencePredicate, logFencePredicate } = require('./rebuildMainFenceChecks');
 
 const MAX_STEPS = 128;
 const MAX_BYTES = 512 * 1024;
@@ -20,7 +21,8 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const LABEL = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const matches = (regex, value) => typeof value === 'string' && regex.test(value);
-const outcome = status => ({ status, retryAllowed: false });
+const fenceDetail = fencePredicate => fencePredicate ? { fencePredicate } : {};
+const outcome = (status, fencePredicate) => ({ status, retryAllowed: false, ...fenceDetail(fencePredicate) });
 const fail = code => Object.assign(new Error(code), { code });
 const invalid = () => fail('REBUILD_CUTOVER_INVALID');
 const uncertain = () => fail('REBUILD_CUTOVER_JOURNAL_UNCERTAIN');
@@ -28,6 +30,12 @@ const need = value => { if (!value) throw uncertain(); };
 const exact = (record, keys) => record && Object.getPrototypeOf(record) === Object.prototype
     && Reflect.ownKeys(record).length === keys.length
     && keys.every(key => Object.hasOwn(Object.getOwnPropertyDescriptor(record, key) ?? {}, 'value'));
+
+function fenceEvent(state, event, keys) {
+    if (exact(event, keys)) return true; // Including historical v3 records.
+    return state.version === 3 && exact(event, [...keys, 'fencePredicate']) && event.reason === 'fence' &&
+        projectFencePredicate(event.fencePredicate) !== undefined;
+}
 
 // All labels and pins are non-secret. A plan digest identifies a separately
 // approved immutable manifest; neither the manifest nor its raw config is logged.
@@ -99,10 +107,10 @@ function advance(state, event, scope) {
         state.proved = true;
         break;
     case 'stop':
-        need(exact(event, ['type', 'reason']) && !state.pending && !state.refusal);
+        need(fenceEvent(state, event, ['type', 'reason']) && !state.pending && !state.refusal);
         need(['capture', 'fence', 'proof'].includes(event.reason)
             || (state.version >= 2 && event.reason === 'terminal-proof' && forwardComplete(state)));
-        state.refusal = { step: nextForward(state) ?? null, reason: event.reason };
+        state.refusal = { step: nextForward(state) ?? null, reason: event.reason, ...fenceDetail(event.fencePredicate) };
         if (event.reason === 'fence' && state.confirmed.length) state.status = 'blocked';
         break;
     case 'intent': {
@@ -146,9 +154,9 @@ function advance(state, event, scope) {
         break;
     }
     case 'not-dispatched': {
-        need(exact(event, ['type', 'reason']) && state.pending && !state.pending.checkpoint
+        need(fenceEvent(state, event, ['type', 'reason']) && state.pending && !state.pending.checkpoint
             && ['fence', 'handoff'].includes(event.reason));
-        const refusal = { step: state.pending.step, reason: event.reason };
+        const refusal = { step: state.pending.step, reason: event.reason, ...fenceDetail(event.fencePredicate) };
         if (state.pending.direction === 'forward') state.refusal = refusal;
         else state.rollbackRefusal = refusal;
         state.status = state.rollbackRefusal || (event.reason === 'fence' && state.confirmed.length) ? 'blocked' : 'interrupted';
@@ -156,10 +164,10 @@ function advance(state, event, scope) {
         break;
     }
     case 'terminal-blocked':
-        need(state.version >= 2 && !state.pending && exact(event, ['type', 'direction', 'reason'])
+        need(state.version >= 2 && !state.pending && fenceEvent(state, event, ['type', 'direction', 'reason'])
             && ['fence', 'proof'].includes(event.reason)
             && (event.direction === 'forward' ? forwardComplete(state) : event.direction === 'rollback' && inverseComplete(state)));
-        state.terminalFailure = { direction: event.direction, reason: event.reason };
+        state.terminalFailure = { direction: event.direction, reason: event.reason, ...fenceDetail(event.fencePredicate) };
         state.status = 'blocked';
         break;
     case 'finish': {
@@ -374,8 +382,22 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
     const reserve = stores.get(journal);
     if (!reserve || !['verifyFence', 'capture', 'dispatch', 'verify', 'prove', 'verifyTerminal', 'observe']
         .every(method => typeof adapter?.[method] === 'function')) throw invalid();
-    async function checkFence(ctx, diagnostic) {
-        try { return await adapter.verifyFence(ctx, diagnostic) === true; } catch { return false; }
+    async function checkFence(ctx, diagnostic, note) {
+        try { return await adapter.verifyFence(ctx, diagnostic, note) === true; } catch { return false; }
+    }
+    // Each check records only its own observations, never exception properties.
+    async function checkWithPredicate(ctx, version) {
+        let fencePredicate, active = true;
+        const note = version === 3 ? candidate => {
+            if (active) fencePredicate ??= projectFencePredicate(candidate);
+        } : undefined;
+        const ok = await checkFence(ctx, undefined, note);
+        active = false;
+        return { ok, fencePredicate: ok ? undefined : fencePredicate };
+    }
+    function recordStop(tx, event, fencePredicate) {
+        tx.record({ ...event, ...fenceDetail(fencePredicate) });
+        logFencePredicate(fencePredicate);
     }
 
     const history = ({ confirmed, restored }) => ({ confirmed, restored });
@@ -388,7 +410,12 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
         const window = mainWindow(step);
         let phaseCtx = ctx;
         let open = true, called = false, checkingHandoff = false, entered = false, duplicate = false;
-        let fenceLost = false, journalLost = false, receipt, nativeReply, returned;
+        let fenceLost = false, fencePredicate, journalLost = false, receipt, nativeReply, returned;
+        const checkHandoff = async () => {
+            const checked = await checkWithPredicate(ctx, state.version);
+            if (!checked.ok) fencePredicate = checked.fencePredicate;
+            return checked.ok;
+        };
         let phaseOpen = false, phaseFailed = false, index = 0, previous = null;
         const usable = () => open && phaseOpen && !phaseFailed && !duplicate;
         function assertPhaseCurrent() {
@@ -434,7 +461,7 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
                 if (called || typeof effect !== 'function') { duplicate = true; throw invalid(); }
                 called = true;
                 checkingHandoff = true;
-                const held = await checkFence(ctx);
+                const held = await checkHandoff();
                 checkingHandoff = false;
                 if (!held) { fenceLost = true; throw invalid(); }
                 if (!open) throw invalid();
@@ -454,7 +481,7 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
             attempt.catch(() => {});
             return attempt;
         }
-        if (await checkFence(ctx)) {
+        if (await checkHandoff()) {
             try { returned = await adapter.dispatch(ctx, submit); }
             catch { /* Never trust a thrown or returned no-send claim after handoff. */ }
             finally { open = false; }
@@ -464,7 +491,7 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
             // An adapter that detached a still-running authority check has not
             // joined it. Revocation proves zero handoff, not continuous fencing.
             const reason = fenceLost || checkingHandoff ? 'fence' : 'handoff';
-            tx.record({ type: 'not-dispatched', reason });
+            recordStop(tx, { type: 'not-dispatched', reason }, fencePredicate);
             return reason;
         }
         if (duplicate || !receipt || returned !== receipt || !await checkFence(phaseCtx)
@@ -486,22 +513,34 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
 
     async function run(tx, plan) {
         const stop = reason => tx.record({ type: 'stop', reason });
+        const version = tx.state().version;
+        const stopIfUnfenced = async ctx => {
+            const { ok, fencePredicate } = await checkWithPredicate(ctx, version);
+            if (ok) return false;
+            recordStop(tx, { type: 'stop', reason: 'fence' }, fencePredicate);
+            return true;
+        };
         const finish = (status, proof) => {
-            tx.record({ type: 'finish', status, ...(proof && { proof }) });
-            return outcome(status);
+            const state = tx.record({ type: 'finish', status, ...(proof && { proof }) });
+            return outcome(status, state.refusal?.fencePredicate);
         };
         async function terminal(direction) {
             const { confirmed, restored } = tx.state();
             const ctx = frozen({ plan, step: { id: `terminal-${direction}` }, direction, confirmed, restored });
-            const block = reason => { tx.record({ type: 'terminal-blocked', direction, reason }); return outcome('blocked'); };
-            if (!await checkFence(ctx)) return block('fence');
+            const block = (reason, fencePredicate) => {
+                recordStop(tx, { type: 'terminal-blocked', direction, reason }, fencePredicate);
+                return outcome('blocked', fencePredicate);
+            };
+            const before = await checkWithPredicate(ctx, version);
+            if (!before.ok) return block('fence', before.fencePredicate);
             let proof, mismatch = false;
             try {
                 const observed = await adapter.verifyTerminal(ctx);
                 if (observed === false) mismatch = true;
                 else proof = pin(observed);
             } catch { /* read/verification failure is not an established mismatch */ }
-            if (!await checkFence(ctx)) return block('fence');
+            const after = await checkWithPredicate(ctx, version);
+            if (!after.ok) return block('fence', after.fencePredicate);
             if (proof) return finish(direction === 'forward' ? 'applied' : 'rolled-back', proof);
             if (direction !== 'forward' || !mismatch) return block('proof');
             stop('terminal-proof');
@@ -510,11 +549,11 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
         for (;;) {
             const state = tx.state(), step = nextForward(state);
             const ctx = frozen({ plan, step: step ?? null, direction: 'forward', history: history(state) });
-            if (!await checkFence(ctx)) { stop('fence'); break; }
+            if (await stopIfUnfenced(ctx)) break;
             if (!state.proved && !beforeProof(step)) {
                 let proved = false;
                 try { proved = await adapter.prove(frozen({ plan, confirmed: state.confirmed })) === true; } catch { /* refused */ }
-                if (!await checkFence(ctx)) { stop('fence'); break; }
+                if (await stopIfUnfenced(ctx)) break;
                 if (!proved) { stop('proof'); break; }
                 tx.record({ type: 'proved' });
             }
@@ -525,7 +564,7 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
             }
             let artifacts;
             try { artifacts = captured(await adapter.capture(ctx)); } catch { stop('capture'); break; }
-            if (!await checkFence(ctx)) { stop('fence'); break; }
+            if (await stopIfUnfenced(ctx)) break;
             const result = await perform(tx, plan, 'forward', step, artifacts);
             if (result === 'unknown') return outcome('unknown');
             if (result !== 'ack') break;
@@ -533,10 +572,10 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
 
         let state = tx.state();
         if (!state.confirmed.length) return finish('not-dispatched');
-        if (state.refusal.reason === 'fence') return outcome('blocked');
+        if (state.refusal.reason === 'fence') return outcome('blocked', state.refusal.fencePredicate);
         for (let original; (original = nextInverse(state)); state = tx.state()) {
             const result = await perform(tx, plan, 'rollback', original.step);
-            if (result !== 'ack') return outcome(result === 'unknown' ? 'unknown' : 'blocked');
+            if (result !== 'ack') return outcome(result === 'unknown' ? 'unknown' : 'blocked', tx.state().rollbackRefusal?.fencePredicate);
         }
         return terminal('rollback');
     }
@@ -579,7 +618,9 @@ function readMainCutover(journal, identity, durable = false) {
         ['scope', 'operationId', 'fenceId', 'planDigest'].every(key => state.plan[key] === identity[key]));
     const noDispatch = state.status === 'not-dispatched' && !state.pending && state.confirmed.length === 0 &&
         state.restored.length === 0 && !!state.refusal?.step && !state.rollbackRefusal && !state.terminalProof && !state.terminalFailure;
-    return { head: state.head, phase: state.status, checkpoint: state.pending?.checkpoint ?? null, noDispatch };
+    const diagnostic = state.terminalFailure ?? state.rollbackRefusal ?? state.refusal;
+    return { head: state.head, phase: state.status, checkpoint: state.pending?.checkpoint ?? null, noDispatch,
+        ...fenceDetail(diagnostic?.fencePredicate) };
 }
 
 module.exports = { createFileCutoverJournal, createScopedCutoverExecutor, readMainCutover, MAIN_CUTOVER_JOURNAL_DIR, cutoverPhaseOrder };

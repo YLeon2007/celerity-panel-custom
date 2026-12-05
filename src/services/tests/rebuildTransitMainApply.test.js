@@ -9,7 +9,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const test = require('node:test');
 const { makeLocks, withNode, nodeLockVerifier } = require('../rebuildLocks');
-const { createFileCutoverJournal } = require('../rebuildTransitCutoverJournal');
+const { createFileCutoverJournal, readMainCutover } = require('../rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
 const { runJournaledMainApply } = require('../rebuildTransitMainApply');
 
@@ -174,6 +174,125 @@ function fixture(t, { fault = '', loseSync = false, rejectBefore = false, reject
     return { store, main, events, state, fresh, run: () => locks.run((_, retain) => withNode(id, () => runJournaledMainApply({ ...opts, retain }))) };
 }
 
+for (const [fault, expected, frames, retained] of [
+    ['provider-false', 'panel-cutover-authority', [], false],
+    ['provider-throw', 'panel-cutover-authority-unavailable', [], false],
+    ['reservation-missing', 'lock-cutover-reservation', [], true],
+    ['reservation-throw', 'lock-cutover-reservation-unavailable', [], true],
+    ['open-throw', 'host-window-open-unavailable', [], false],
+    ['hold-refused', 'host-hold', ['hold'], false],
+    ['check-refused', 'host-held-check', ['hold', 'check'], false],
+    ['check-throw', 'host-held-check-unavailable', ['hold', 'check'], false],
+    ['frame-journal-read', 'host-frame-journal-unavailable', [], false],
+    ['nested-provider-false', 'panel-cutover-authority', ['hold', 'check'], false],
+    ['capture-refused', undefined, ['hold', 'check', 'read'], false],
+]) test(`Withdraw first fence: ${fault}`, async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'withdraw-fence.'));
+    t.after(() => fs.rmSync(root, { recursive: true }));
+    const main = path.join(root, 'MAIN');
+    fs.writeFileSync(main, JSON.stringify(config('a', 'initial')));
+    const original = fs.readFileSync(main);
+    const generation = fs.statSync(main, { bigint: true });
+    const dir = path.join(root, 'journal');
+    fs.mkdirSync(dir, { mode: 0o700 });
+    const journal = createFileCutoverJournal({ directory: dir });
+    const store = lockStore();
+    const locks = makeLocks(store, Date.now, { cutoverJournalDirectory: dir });
+    const warn = t.mock.method(require('../../utils/logger'), 'warn', () => {});
+    let calls = 0, deniedEffects = 0, drains = 0, opens = 0, identity;
+    const observed = [];
+    const unavailable = () => { throw Object.assign(new Error('synthetic-private-marker'), { fencePredicate: 'host-hold' }); };
+    const deny = () => { deniedEffects++; return unavailable(); };
+    const originalFind = store.findOne;
+    let cutoverReads = 0;
+    store.findOne = async (q, options) => {
+        if (q.$expr && ++cutoverReads === 2) {
+            if (fault === 'reservation-missing') return null;
+            if (fault === 'reservation-throw') return unavailable();
+        }
+        return originalFind(q, options);
+    };
+    const refusal = { ok: false, reason: 'REBUILD_MAIN_LOCK_UNPROVED' };
+    const run = locks.run((_, retain) => withNode(id, () => runJournaledMainApply({
+        journal, artifacts: { seal: deny, read: deny }, retain, heldNodeIds: [id],
+        transitions: ['withdraw-portal', 'withdraw-selector', 'withdraw-transit', 'withdraw-dialers', 'withdraw-listeners'].map(phase => ({
+            id: phase, nodeId: id, phase, before: config('a', 'initial'), after: config('b', 'initial'),
+            managed: ['vless-in'], authoritySha256: 'c'.repeat(64),
+        })),
+        async verifyFence(plan) {
+            const { scope, operationId, fenceId, planDigest } = plan;
+            identity = { scope, operationId, fenceId, planDigest };
+            if (++calls === 2 && fault === 'provider-throw') return unavailable();
+            return !(calls === 2 && fault === 'provider-false' || observed.at(-1) === 'check' && fault === 'nested-provider-false');
+        },
+        async openWindow(_, { verifyOwner, verifyBeforeFrame }) {
+            opens++;
+            assert(await verifyOwner());
+            if (fault === 'open-throw') return unavailable();
+            return {
+                async request({ action }) {
+                    if (fault === 'frame-journal-read') {
+                        const realOpen = fs.openSync;
+                        const read = t.mock.method(fs, 'openSync', (file, flags, ...args) => {
+                            if (String(file).endsWith('.jsonl')) return unavailable();
+                            return realOpen(file, flags, ...args);
+                        });
+                        try { await verifyBeforeFrame(); } finally { read.mock.restore(); }
+                    }
+                    if (fault === 'nested-provider-false') observed.push(action);
+                    if (!await verifyOwner() || !await verifyBeforeFrame()) return unavailable();
+                    if (fault !== 'nested-provider-false') observed.push(action);
+                    if (action === 'hold') return fault === 'hold-refused' ? refusal : { ok: true, value: null };
+                    if (action === 'check') {
+                        if (fault === 'check-throw') return unavailable();
+                        return fault === 'check-refused' ? refusal : { ok: true, value: null };
+                    }
+                    if (action === 'read' && fault === 'capture-refused') return refusal;
+                    return deny();
+                },
+                async abortAndDrain() { drains++; },
+            };
+        },
+        verifySnapshot: deny, verifyAgentEndpoint: deny, readAgentManagedFlows: deny, syncNodeUsers: deny,
+        prove: deny, verifyTerminal: deny, observe: deny, settle: deny, verifyPublication: deny,
+    })));
+    let result;
+    if (retained) {
+        await assert.rejects(run, err => {
+            assert.equal(err.code, 'REBUILD_MAIN_CUTOVER_UNRESOLVED');
+            assert.equal(err.retryAllowed, false);
+            result = err;
+            return true;
+        });
+    } else {
+        result = await run;
+        assert.equal(result.status, 'not-dispatched');
+        assert.equal(result.retryAllowed, false);
+    }
+    assert.equal(!!store.copy(), retained);
+    const [file, ...extra] = fs.readdirSync(dir);
+    assert.deepEqual(extra, []);
+    const entries = fs.readFileSync(path.join(dir, file), 'utf8').trimEnd().split('\n').map(line => JSON.parse(line).event);
+    assert.deepEqual(entries.map(row => row.type), ['start', 'stop', 'finish']);
+    assert.deepEqual(entries[1], { type: 'stop', reason: expected ? 'fence' : 'capture', ...(expected && { fencePredicate: expected }) });
+    assert.equal(entries[2].status, 'not-dispatched');
+    const proof = readMainCutover(createFileCutoverJournal({ directory: dir }), identity, true);
+    assert.equal(proof.noDispatch, true);
+    assert.equal(proof.fencePredicate, expected);
+    assert.equal(result.fencePredicate, expected);
+    const reports = warn.mock.calls.flatMap(call => {
+        const event = JSON.parse(call.arguments[0]);
+        return Object.hasOwn(event, 'fencePredicate') ? [event] : [];
+    });
+    assert.deepEqual(reports, expected ? [{ event: 'rebuild.main_fence.refused', checkId: expected, fencePredicate: expected }] : []);
+    assert.deepEqual(observed, frames);
+    assert.equal(deniedEffects, 0);
+    assert.equal(drains, opens - Number(fault === 'open-throw'));
+    assert(fs.readFileSync(main).equals(original));
+    assert.equal(fs.statSync(main, { bigint: true }).ctimeNs, generation.ctimeNs);
+    assert.equal(fs.statSync(main, { bigint: true }).ino, generation.ino);
+});
+
 const complete = ['read', 'stop', 'capture', 'publish', 'restart', 'start', 'reconcile'];
 for (const changed of ['rotated', 'changedFlow']) test(`joined MAIN wire: ${changed} cannot be admitted as no-op sync`, async t => {
     const f = fixture(t, { [changed]: true });
@@ -302,7 +421,8 @@ test('joined MAIN wire: native reconcile check reaches panel without accepting p
 test('joined MAIN wire: initial hold refusal preserves check IDs and releases after local close', async t => {
     const reason = 'REBUILD_MAIN_AUTHORITY_UNPROVED', checks = ['xray.service:PartOf'];
     const f = fixture(t, { refusalAction: 'hold', refusalReply: { ok: false, reason, checks } });
-    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false, failure: { phase: null, reason, checks } });
+    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false, fencePredicate: 'host-hold',
+        failure: { phase: null, reason, checks } });
     assert.deepEqual(f.events, []);
     assert.equal(f.state().status, 'not-dispatched');
     assert.equal(f.store.copy(), null);
@@ -316,7 +436,7 @@ test('joined MAIN wire: even a terminal certificate cannot release during live a
     const locks = f.fresh();
     try {
         assert.deepEqual(await locks.status({ inspectCutover: true }), { locked: true, stale: false,
-            cutover: { phase: 'not-dispatched' } });
+            cutover: { phase: 'not-dispatched', fencePredicate: 'host-hold' } });
         await assert.rejects(locks.run(() => assert.fail('entered during drain')), { code: 'REBUILD_BUSY' });
         await assert.rejects(locks.releaseCutover('d'.repeat(64)), { code: 'REBUILD_MAIN_CUTOVER_RELEASE_BLOCKED' });
     } finally { finish.resolve(); }

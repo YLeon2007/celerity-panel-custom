@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { createFileCutoverJournal, createScopedCutoverExecutor } = require('../rebuildTransitCutoverJournal');
+const { createFileCutoverJournal, createScopedCutoverExecutor, readMainCutover } = require('../rebuildTransitCutoverJournal');
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const beforeImage = Buffer.from('private synthetic auth material\u0000\r\n');
@@ -627,7 +627,7 @@ if (process.argv[2] === '--cutover-child') {
         assert.deepEqual(binding.trace, mainPhases.map(phase => `forward:${phase}`));
     });
 
-    function writeFrames(root, events) {
+    function writeFrames(root, events, scope = plan.scope) {
         let prev = '0'.repeat(64);
         const bytes = Buffer.from(events.map(event => {
             const sha256 = digest(JSON.stringify({ prev, event }));
@@ -635,7 +635,7 @@ if (process.argv[2] === '--cutover-child') {
             prev = sha256;
             return line;
         }).join(''));
-        const file = path.join(root, 'journal', `cutover-${digest(plan.scope)}.jsonl`);
+        const file = path.join(root, 'journal', `cutover-${digest(scope)}.jsonl`);
         fs.writeFileSync(file, bytes, { mode: 0o600 });
         return { file, bytes };
     }
@@ -716,6 +716,61 @@ if (process.argv[2] === '--cutover-child') {
             writeFrames(root, [{ type: 'start', version, plan: mainPlan }]);
             assert.throws(() => binding.journal.read(plan.scope), uncertain);
         }
+    });
+
+    test('v3 fence diagnostic is optional, reason-bound and allowlisted even on rehashed records', t => {
+        const root = scratch(t), journal = fileJournal(root);
+        const { operationId, fenceId, planDigest } = withdrawalPlan;
+        const scope = operationId;
+        const identity = { scope, operationId, fenceId, planDigest };
+        const start = { type: 'start', version: 3, plan: { ...withdrawalPlan, scope } };
+        const stop = { type: 'stop', reason: 'fence' };
+        const finish = { type: 'finish', status: 'not-dispatched' };
+        const fencePredicate = 'host-held-check';
+        for (const [event, expected] of [[stop, undefined], [{ ...stop, fencePredicate }, fencePredicate]]) {
+            const { file, bytes } = writeFrames(root, [start, event, finish], scope);
+            const proof = readMainCutover(journal, identity, true);
+            assert.equal(proof.noDispatch, true);
+            assert.equal(Object.hasOwn(proof, 'fencePredicate'), expected !== undefined);
+            assert.equal(proof.fencePredicate, expected);
+            assert.deepEqual(fs.readFileSync(file), bytes);
+        }
+        for (const event of [{ ...stop, fencePredicate: 'fixture-private-marker' }, { ...stop, fencePredicate: null },
+            { ...stop, fencePredicate: [fencePredicate] }, { ...stop, reason: 'capture', fencePredicate },
+            { ...stop, fencePredicate, unexpected: true }]) {
+            writeFrames(root, [start, event, finish], scope);
+            assert.throws(() => readMainCutover(journal, identity, true), uncertain);
+        }
+    });
+
+    for (const [cut, stop, expected] of [
+        [2, 'stop', 'host-held-check'], [3, 'not-dispatched', 'host-held-check'], [4, 'stop', undefined],
+    ]) test(`v3 fence diagnostic remains local to its failed check (${cut})`, async t => {
+        const root = scratch(t), binding = executor(root);
+        let checks = 0;
+        binding.adapter.verifyFence = async (_, __, note) => {
+            if (++checks === 1) {
+                note('host-hold'); // A successful check cannot leave a diagnostic behind.
+                return true;
+            }
+            if (cut === 4) {
+                note('fixture-private-marker');
+                throw Object.assign(new Error('fixture-private-marker'), { fencePredicate: 'host-hold' });
+            }
+            if (cut !== checks) return true;
+            note('host-held-check');
+            return false;
+        };
+        let dispatch = 0;
+        binding.adapter.dispatch = () => { dispatch++; };
+        binding.adapter.captureMainPublication = () => assert.fail('publication capture after fence refusal');
+        const outcome = await createScopedCutoverExecutor(binding).execute(mainPlan);
+        assert.deepEqual(outcome, { status: 'not-dispatched', retryAllowed: false, ...(expected && { fencePredicate: expected }) });
+        const events = fs.readFileSync(journalFile(root), 'utf8').trimEnd().split('\n').map(line => JSON.parse(line).event);
+        assert.deepEqual(events.map(event => event.type), ['start', ...(cut === 3 ? ['intent'] : []), stop, 'finish']);
+        assert.deepEqual(events.at(-2), { type: stop, reason: 'fence', ...(expected && { fencePredicate: expected }) });
+        assert.equal(dispatch, 0);
+        assert.deepEqual(effects(root), []);
     });
 
     test('v3 rejects rehashed checkpoints and ACKs that cannot follow the durable intent', async t => {

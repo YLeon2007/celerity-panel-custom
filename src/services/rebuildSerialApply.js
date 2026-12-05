@@ -13,7 +13,7 @@ const { isKcp, isReverse, unverified } = require('./rebuildReverseLinkHealth');
 const { storedExit } = require('./rebuildExit');
 const { planSerialScopedTransition } = require('./rebuildTransitActivationPlan');
 const { runJournaledMainApply } = require('./rebuildTransitMainApply');
-const { logMainFenceCheck, logPreAckPeer } = require('./rebuildMainFenceChecks');
+const { logMainFenceCheck, logPreAckPeer, fencePredicateFact, projectPeerFencePredicate } = require('./rebuildMainFenceChecks');
 const { transactOnce, AcknowledgedCommitCleanupError } = require('./rebuildRelayInstallTransaction');
 const { createMainPublicationEvidence, mainPublicationImage: image } = require('./rebuildMainPublicationEvidence');
 const { logTerminalCheck, logTerminalPeer, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
@@ -101,8 +101,13 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                 const prepared = await prepareLinks(Link, links, { env, privateInventory: true });
                 need(prepared.every((link, i) => !Object.hasOwn(link, '_rebuildVless') || Object.hasOwn(links[i], keyEnvelopeField)), unavailable);
                 const nodeFences = ids.map(nodeLockVerifier);
-                const locked = async () => {
-                    need(await verify() !== false && nodeFences.every(owns => owns()) && env.ENCRYPTION_KEY === root);
+                const locked = async note => {
+                    let owner;
+                    try { owner = await verify(note); }
+                    catch (err) { note?.('panel-lock-authority-unavailable'); throw err; }
+                    need(fencePredicateFact(note, 'panel-lock-authority', owner !== false) &&
+                        fencePredicateFact(note, 'panel-lock-nodes', nodeFences.every(owns => owns())) &&
+                        fencePredicateFact(note, 'panel-lock-root', env.ENCRYPTION_KEY === root));
                 };
                 await locked();
                 need(![...states.values()].some(row => Object.hasOwn(row, accountMapField)), 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY');
@@ -155,28 +160,36 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                     untouchedPins.set(node, pin);
                 }
                 await locked();
-                const fenced = async (plan, diagnostic) => {
+                const fenced = async (plan, diagnostic, noteFence) => {
                     const preAck = diagnostic === 'pre-ack';
                     const verify = diagnostic === 'terminal' ? check : diagnostic === 'sync' || preAck ? async (id, fn) => {
                         try { return await fn(); }
                         catch (err) { logMainFenceCheck(preAck ? `pre-ack-${id}` : id); throw err; }
                     } : (_, fn) => fn();
-                    await verify('panel-lock-authority', locked);
-                    await verify('panel-provider-authority', async () => need(await verifyFence(plan) === true));
+                    await verify('panel-lock-authority', () => locked(noteFence));
+                    await verify('panel-provider-authority', async () => {
+                        let provider;
+                        try { provider = await verifyFence(plan, undefined, noteFence); }
+                        catch (err) { noteFence?.('panel-provider-authority-unavailable'); throw err; }
+                        need(fencePredicateFact(noteFence, 'panel-provider-authority', provider === true));
+                    });
                     await verify('panel-peer-authority', async () => {
                         for (const [node, peer] of pinned) {
                             let predicate;
                             try {
                                 const note = diagnostic === 'terminal' ? issue => logTerminalPeer(node, issue)
-                                    : preAck ? issue => { predicate = issue; } : undefined;
-                                need(await peer.verify(node, peer.digest, plan, note) === true);
+                                    : preAck || noteFence ? issue => { predicate = issue; } : undefined;
+                                let owned;
+                                try { owned = await peer.verify(node, peer.digest, plan, note); }
+                                catch (err) { noteFence?.(projectPeerFencePredicate(predicate) ?? 'panel-peer-authority-unavailable'); throw err; }
+                                need(fencePredicateFact(noteFence, projectPeerFencePredicate(predicate) ?? 'panel-peer-authority', owned === true));
                             } catch (err) {
                                 if (preAck) logPreAckPeer(node, predicate);
                                 throw err;
                             }
                         }
                     });
-                    await verify('panel-lock-authority', locked);
+                    await verify('panel-lock-authority', () => locked(noteFence));
                     return true;
                 };
                 const terminalAuthority = plan => fenced(plan, 'terminal');

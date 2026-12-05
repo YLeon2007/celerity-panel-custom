@@ -404,7 +404,8 @@ async function runGraph(d, req, retire = false) {
                 const outcome=await d.activateSerial({ids:nodes,linkVersion,before:transitPreimages,after:candidates,coreIdentities},verify);
                 // Return even a confirmed inverse normally through the owning
                 // lock callback. The route classifies it only after handback.
-                return outcome.status==='applied'?result:{...result,allowed:false,status:outcome.status,failure:outcome.failure};
+                return outcome.status==='applied'?result:{...result,allowed:false,status:outcome.status,failure:outcome.failure,
+                    ...(outcome.fencePredicate&&{fencePredicate:outcome.fencePredicate})};
             }
             progress?.plan(4+(d.stagePair?pairs.size:0)+2*pairs.size);
             progress?.start('prepare');

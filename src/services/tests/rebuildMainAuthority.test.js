@@ -14,7 +14,7 @@ const refused = { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' };
 const directModule = require.resolve('../rebuildRelayDirect');
 require.cache[directModule] = { exports: { bundledMainReceiverCommand() { assert.fail('authority must not run the receiver'); } } };
 
-function fixture(withdrawal = false) {
+function fixture(withdrawal = false, { verifyApply = async () => {} } = {}) {
     const nodes = ['portal', 'relay', 'relay', 'bridge', 'bridge'].map((cascadeRole, i) => ({ _id: id(i+1), cascadeRole,
         type: 'xray', active: true, ip: `192.0.2.${i+1}`, port: 22001+i,
         xray: { security: 'none', agentTls: false, agentToken: 'synthetic-agent-token' } }));
@@ -74,7 +74,7 @@ function fixture(withdrawal = false) {
         return pins.get(pin.id);
     } };
     const admit = createSerialMainAuthority({ env, transports, bindings, composition, admittedNodes: nodes, admittedStates: states,
-        async verifyApply() {}, confirmation: { before, after }, stores: { journal: {}, artifacts } });
+        verifyApply, confirmation: { before, after }, stores: { journal: {}, artifacts } });
     return { admit, args: { ids, nodes, states, async verify() {} }, ids, steps, entries, states, relay, machineId, network, env, pins };
 }
 
@@ -128,6 +128,33 @@ test('stock authority refuses without opt in or on stale DB state', async () => 
     assert.deepEqual(mainCardIdentity({}), { machineId: null, sshHostKeySha256: null });
     assert.throws(() => mainCardIdentity({ machineId: 'x' }), refused);
     assert.throws(() => mainCardIdentity({ sshHostKeySha256: `${'a'.repeat(64)}\n` }), refused);
+});
+
+for (const [fault, expected] of [
+    ['env-before', 'authority-env-before'], ['scope-false', 'authority-scope-cas'],
+    ['scope-read', 'authority-scope-cas-unavailable'], ['binding-false', 'authority-apply-binding'],
+    ['binding-read', 'authority-apply-binding-unavailable'], ['env-after', 'authority-env-after'],
+]) test(`stock Withdraw provider attributes ${fault} without opening a writer`, async t => {
+    t.mock.method(require('../../utils/logger'), 'warn', () => {});
+    let injected = false;
+    const unavailable = new Error('fixture-private read error');
+    const f = fixture(true, { async verifyApply() {
+        if (!injected) return true;
+        if (fault === 'binding-false') return false;
+        if (fault === 'binding-read') throw unavailable;
+        if (fault === 'env-after') delete f.env.C3_REBUILD_CHAIN_APPLY;
+        return true;
+    } });
+    const authority = await f.admit({ ...f.args, async verify() {
+        if (injected && fault === 'scope-read') throw unavailable;
+        return !(injected && fault === 'scope-false');
+    } });
+    injected = true;
+    if (fault === 'env-before') delete f.env.C3_REBUILD_CHAIN_APPLY;
+    const ids = [];
+    await assert.rejects(authority.openWindow(f.steps[0].nodeId, {}, id => ids.push(id)), fault.endsWith('-read') ? e => e === unavailable : refused);
+    assert.deepEqual(ids, [expected]);
+    assert([...f.entries.values()].every(entry => entry.opens.length === 0));
 });
 
 test('host proof distinguishes target, file, runtime, agent and observer refusals without logging evidence', async t => {
