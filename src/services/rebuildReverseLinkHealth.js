@@ -187,30 +187,34 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
                 } catch { latencyMs = null; } // Invalid stored identity affects RTT only.
             }
         }
+        // Receipt order differs between native settlement and the ODM. Check
+        // the readback by value, but use its unchanged BSON field order at CAS.
+        const persisted = await Link.collection.findOne({ _id: row._id }, {
+            projection: { rebuildApplied: 1 }, maxTimeMS: timeoutMs,
+        });
+        if (!isDeepStrictEqual(persisted?.rebuildApplied, row.rebuildApplied)) return false;
+
         const now = Date.now();
         if (now < +observedAt || now >= +observedAt + maxAgeMs) observation = null;
         const established = observation === true;
         if (!established || !Number.isFinite(latencyMs) || latencyMs <= 0) latencyMs = null;
         const exact = key => Object.hasOwn(row, key) ? row[key] : { $exists: false };
-        const appliedFields = Object.entries(row.rebuildApplied).map(([k, v]) => ({ k, v }));
-        const write = () => Link.updateOne({ ...tupleFilter,
-            _id: row._id, portalNode: row.portalNode, bridgeNode: row.bridgeNode,
-            updatedAt: row.updatedAt, rebuildApplyEpoch: exact('rebuildApplyEpoch'),
-            tunnelPort: row.tunnelPort, tunnelUuid: row.tunnelUuid, tunnelEncryption: exact('tunnelEncryption'),
-            rebuildReverseObservation: exact('rebuildReverseObservation'),
-            // Serial settlement and the Mongoose schema write the same receipt
-            // fields in different orders. Fence the full key/value set, not its BSON order.
-            $expr: { $cond: [
-                { $eq: [{ $type: '$rebuildApplied' }, 'object'] },
-                { $let: { vars: { fields: { $objectToArray: '$rebuildApplied' } }, in: { $and: [
-                    { $eq: [{ $size: '$$fields' }, appliedFields.length] },
-                    { $setEquals: ['$$fields', { $literal: appliedFields }] },
-                ] } } },
-                false,
-            ] },
-        }, { $set: { rebuildReverseObservation: { version: 1, generation: target.generation, observedAt, established, latencyMs,
-            ...(observation === false && { confirmed: true }) } } },
-        { timestamps: false, runValidators: true, maxTimeMS: timeoutMs });
+        const update = { rebuildReverseObservation: { version: 1, generation: target.generation, observedAt, established, latencyMs,
+            ...(observation === false && { confirmed: true }) } };
+        const write = async () => {
+            await Link.validate(update, ['rebuildReverseObservation']);
+            // Bypass Mongoose filter casting and automatic timestamps.
+            return Link.collection.updateOne({ ...tupleFilter,
+                _id: row._id, portalNode: row.portalNode, bridgeNode: row.bridgeNode,
+                updatedAt: row.updatedAt, rebuildApplyEpoch: exact('rebuildApplyEpoch'),
+                tunnelPort: row.tunnelPort, tunnelUuid: row.tunnelUuid, tunnelEncryption: exact('tunnelEncryption'),
+                rebuildReverseObservation: exact('rebuildReverseObservation'),
+                rebuildApplied: persisted.rebuildApplied,
+                // Embedded-document equality also matches an array containing
+                // the same document. It must still be the receipt object.
+                'rebuildApplied.0': { $exists: false },
+            }, { $set: update }, { maxTimeMS: timeoutMs });
+        };
         const result = serializeLinkHealth() ? await publishLinkHealth(async () => checkedHealthWrite(await write()), reverseSample(row)) : await write();
         return result?.matchedCount === 1 && established;
     }

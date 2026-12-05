@@ -196,6 +196,69 @@ test('authenticated receiver observations alone drive fresh rebuild status, with
     assert.equal(tcp.mock.callCount(), 0);
 });
 
+test('reverse receipt CAS binds the exact Mongo readback and rejects post-read drift', { timeout: 20_000 }, async t => {
+    const { createReverseObserver } = require('../rebuildReverseLinkHealth');
+    const db = fixture(); t.after(() => db.stop()); await db.start();
+    const { CascadeLink: Link, HyNode: Node } = db.models;
+    const [_id, portalNode, bridgeNode] = [new ObjectId(), new ObjectId(), new ObjectId()];
+    const tunnelUuid = randomUUID(), tunnelPort = 43119;
+    const original = { listener: portalNode, mode: 'reverse', protocol: 'vless', port: tunnelPort, uuid: tunnelUuid };
+    const reordered = { uuid: tunnelUuid, port: tunnelPort, protocol: 'vless', mode: 'reverse', listener: portalNode };
+    await Node.collection.insertOne({ _id: portalNode, active: true, type: 'xray', cascadeRole: 'portal',
+        ip: '127.0.0.1', xray: { agentToken: randomUUID() } });
+    await Link.collection.insertOne({ _id, portalNode, bridgeNode, updatedAt: new Date(), active: true,
+        status: 'deployed', mode: 'reverse', tunnelTransport: 'tcp', tunnelProtocol: 'vless', tunnelSecurity: 'reality',
+        tunnelUuid, tunnelPort, rebuildApplied: original });
+
+    const nativeUpdate = Link.collection.updateOne.bind(Link.collection);
+    const setReceipt = receipt => nativeUpdate({ _id }, { $set: { rebuildApplied: receipt } });
+    let beforeReply, beforeWrite;
+    const matches = [];
+    t.mock.method(Link.collection, 'updateOne', async (filter, update, options) => {
+        if (beforeWrite) await beforeWrite();
+        const result = await nativeUpdate(filter, update, options);
+        matches.push(result.matchedCount);
+        return result;
+    });
+    const observer = createReverseObserver({ Link, Node, request: async (_receiver, path) => {
+        if (beforeReply) await beforeReply();
+        const challenge = new URL(path, 'http://127.0.0.1').searchParams.get('challenge');
+        return { status: 200, headers: { 'content-type': 'application/json' }, data: JSON.stringify({
+            version: 1, linkId: String(_id), port: tunnelPort, challenge, established: true,
+        }) };
+    } });
+    const read = () => Link.collection.findOne({ _id });
+
+    // The snapshot was listener-first; the current receipt is not. Accept the
+    // same values in JS, then match the exact current order at the server.
+    beforeReply = () => setReceipt(reordered);
+    assert.equal(await observer.manual(_id), true);
+    assert.deepEqual(matches, [1]);
+    const good = await read();
+    assert.deepEqual(Object.keys(good.rebuildApplied), Object.keys(reordered));
+    assert.equal(good.rebuildReverseObservation.established, true);
+
+    beforeReply = undefined;
+    for (const [kind, replacement] of [['order only', original], ['field value', { ...reordered, port: tunnelPort + 1 }],
+        ['extra field', { ...reordered, unexpected: true }], ['array wrapping the exact object', [reordered]]]) {
+        await setReceipt(reordered);
+        beforeWrite = async () => {
+            assert.equal((await setReceipt(replacement)).modifiedCount, 1, kind);
+        };
+        const attempts = matches.length;
+        assert.equal(await observer.manual(_id), false, kind);
+        assert.deepEqual(matches.slice(attempts), [0], kind);
+        const after = await read();
+        assert.deepEqual(after, { ...good, rebuildApplied: replacement }, kind);
+        assert.deepEqual(Object.keys(after.rebuildApplied), Object.keys(replacement), kind);
+    }
+
+    await setReceipt(reordered);
+    beforeWrite = () => assert.fail('must reject changed receipt at readback without dispatching CAS');
+    beforeReply = () => setReceipt({ ...reordered, unexpected: true });
+    assert.equal(await observer.manual(_id), false);
+});
+
 test('reverse sweep limits in-flight reads and advances past the first page', { timeout: 15_000 }, async t => {
     const { createReverseObserver } = require('../rebuildReverseLinkHealth');
     const db = fixture(); t.after(() => db.stop()); await db.start();
