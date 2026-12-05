@@ -18,14 +18,36 @@ const pathFor = id => base + '/rebuild/operations/' + id;
 // Model only the raw Mongo boundary. A lost insert ACK can leave an advisory row;
 // a lost ACK does not undo writes. Reopening the store shares just the rows.
 function persistence() {
-    const rows = new Map(), commands = [], writes = [];
+    const rows = new Map(), commands = [], writes = [], maintenance = [];
     let clock = Date.now();
     const faults = {};
-    const terminal = (row, match) => row.binding === match.binding && row.finishedAt instanceof Date && match.status.$in.includes(row.status);
+    const matches = (row, filter) => Object.entries(filter).every(([key, condition]) => {
+        if (key === '$or') return condition.some(sub => matches(row, sub));
+        if (key === '$and') return condition.every(sub => matches(row, sub));
+        const value = row[key];
+        if (condition instanceof Date) return value instanceof Date && +value === +condition;
+        if (typeof condition !== 'object') return value === condition;
+        return Object.entries(condition).every(([op, operand]) => {
+            if (op === '$in') return operand.includes(value);
+            if (op === '$exists') return Object.hasOwn(row, key) === operand;
+            if (op === '$type' && operand === 'date') return value instanceof Date;
+            if (op === '$lt') return value < operand;
+            if (op === '$lte') return value <= operand;
+            assert.fail('unexpected journal filter operator');
+        });
+    });
     const collection = {
         collectionName: 'rebuild_operations',
-        async updateMany(match, { $set }, options) {
+        async updateMany(match, update, options) {
             assert.deepEqual(options.writeConcern, { w: 'majority', j: true });
+            if (Array.isArray(update)) {
+                maintenance.push('backfill');
+                const [field, ms] = update[0].$set.expiresAt.$add;
+                assert.equal(field, '$updatedAt');
+                for (const row of rows.values()) if (matches(row, match)) row.expiresAt = new Date(+row.updatedAt + ms);
+                return { acknowledged: true };
+            }
+            const { $set } = update;
             writes.push(structuredClone($set));
             await faults.beforeUpdate?.($set);
             const row = rows.get(match._id);
@@ -43,17 +65,17 @@ function persistence() {
             return row?.binding === match.binding ? structuredClone(row) : null;
         },
         find(match) {
-            return { sort() { return this; }, skip(n) { this.offset = n; return this; }, limit(n) { this.count = n; return this; },
+            return { sort(order) { this.by = Object.keys(order)[0]; return this; }, skip(n) { this.offset = n; return this; }, limit(n) { this.count = n; return this; },
                 async toArray() {
-                    return [...rows.values()].filter(row => terminal(row, match))
-                        .sort((a, b) => +b.finishedAt - +a.finishedAt || b._id.localeCompare(a._id))
+                    return [...rows.values()].filter(row => matches(row, match))
+                        .sort((a, b) => +b[this.by] - +a[this.by] || (a._id < b._id ? 1 : -1))
                         .slice(this.offset, this.offset + this.count).map(row => structuredClone(row));
                 } };
         },
         async deleteMany(match) {
-            const [older, tie] = match.$or;
-            for (const [id, row] of rows) if (terminal(row, match) && (+row.finishedAt < +older.finishedAt.$lt ||
-                (+row.finishedAt === +tie.finishedAt && id < tie._id.$lt))) rows.delete(id);
+            maintenance.push('prune');
+            await faults.beforePrune?.();
+            for (const [id, row] of rows) if (matches(row, match)) rows.delete(id);
         },
     };
     const db = { async command(command) {
@@ -72,7 +94,8 @@ function persistence() {
         return { ok: 1, n };
     } };
     const newStore = () => createRebuildOperationStore({ connect: () => ({ db, collection }), now: () => new Date(clock) });
-    return { rows, commands, writes, faults, newStore, operations: newStore(), advance: ms => { clock += ms; } };
+    return { rows, commands, writes, maintenance, faults, newStore, operations: newStore(),
+        now: () => new Date(clock), advance: ms => { clock += ms; } };
 }
 
 async function mount(t, service, operations, Link = {}, env = {}) {

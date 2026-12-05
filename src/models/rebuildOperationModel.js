@@ -9,7 +9,7 @@ const stage = new Schema(phase, { _id: false, strict: 'throw' });
 const event = new Schema({ ...phase, at: Date, result: { type: String, enum: results },
     error: { type: String, enum: errors } }, { _id: false, strict: 'throw' });
 
-// Only settled detail gets an expiry. This is not an admission registry.
+// All detail expires. This is not an admission registry.
 const schema = new Schema({ _id: String, binding: String, kind: { type: String, enum: kinds }, status: { type: String, enum: statuses },
     completed: Number, total: Number, current: stage,
     error: { type: String, enum: errors }, events: { type: [event], default: undefined },

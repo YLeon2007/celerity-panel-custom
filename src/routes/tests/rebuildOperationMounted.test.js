@@ -11,6 +11,7 @@ const { base, mount, persistence } = require('../../services/tests/helpers/rebui
 const portal = '1'.repeat(24), relay = '2'.repeat(24), linkId = 'a'.repeat(24);
 const deploy = base + '/topology/deploy';
 const opaque = 'b'.repeat(64);
+const staleMs = 60 * 60 * 1000, ttlMs = 30 * 24 * staleMs;
 const post = (app, id, options = {}) => app.send(deploy, { method: 'POST', id, body: { expectedPreview: opaque, linkId }, ...options });
 const deferred = () => Promise.withResolvers();
 async function terminal(app, id) {
@@ -149,7 +150,7 @@ test('delete runs the graph; a failed readback is red/unknown and never an exist
     assert(p.percent < 100);
     assert(!JSON.stringify([p, ...store.rows.values()]).includes(f.fixtureUuid));
     assert.equal((await app.status(id)).status, 404);
-    assert.equal(Object.hasOwn(store.rows.get(id), 'expiresAt'), false);
+    assert.equal(+store.rows.get(id).expiresAt - +store.rows.get(id).finishedAt, ttlMs);
 });
 
 test('journal insert and terminal ACK faults cannot change the acknowledged business reply', async t => {
@@ -170,51 +171,120 @@ test('journal insert and terminal ACK faults cannot change the acknowledged busi
     assert.equal(f.calls.filter(([action]) => action === 'finish').length, 2);
 });
 
-test('retention keeps 50 settled details per owner and never prunes running or uncertain rows', async () => {
-    const { operations, rows, advance } = persistence();
-    const binding = 'f'.repeat(64), active = randomUUID(), unknown = randomUUID(), foreign = randomUUID();
-    const ids = Array.from({ length: 52 }, randomUUID);
-    operations.track(active, binding, 'apply');
-    await operations.track(unknown, binding, 'apply').finish('unknown');
+test('retention caps mixed inactive history at 50 with stable ties and leaves active/foreign rows alone', async t => {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const { operations, rows, now, advance } = persistence();
+    const binding = 'f'.repeat(64), abandoned = 'abandoned', active = 'active', foreign = 'foreign';
+    rows.set(abandoned, { _id: abandoned, binding, kind: 'apply', status: 'running', updatedAt: now() });
     await operations.track(foreign, 'e'.repeat(64), 'apply').finish('succeeded');
-    for (const id of ids) {
-        advance(1);
-        await operations.track(id, binding, 'apply').finish('succeeded');
+    const progress = operations.track(active, binding, 'apply');
+    t.after(() => progress.finish('unknown'));
+    await tick();
+    advance(staleMs);
+    t.mock.timers.tick(staleMs);
+    await tick();
+    assert.equal((await operations.get(active, binding)).status, 'running');
+    assert.equal((await operations.get(abandoned, binding)).status, 'unknown');
+    for (let i = 0; i < 49; i++) {
+        await operations.track(`r${String(i).padStart(2, '0')}`, binding, 'apply').finish(i % 2 ? 'succeeded' : 'unknown');
     }
-    assert.equal([...rows.values()].filter(row => row.finishedAt && row.binding === binding).length, 50);
-    assert.equal(rows.has(ids[0]), false);
+    assert.equal(rows.has(abandoned), true);
+    await operations.track('r49', binding, 'apply').finish('refused');
+    assert.equal(await operations.get(abandoned, binding), null);
+    await operations.track('r50', binding, 'delete').finish('unknown');
+    assert.equal(await operations.get('r00', binding), null);
+    assert.equal((await operations.get('r01', binding)).status, 'succeeded');
+    assert.equal((await operations.get('r02', binding)).status, 'unknown');
+    assert.equal((await operations.get('r49', binding)).status, 'failed');
+    assert.equal((await operations.get(active, binding)).status, 'running');
+    assert.equal(rows.size, 52); // 50 inactive, one active, one foreign
     assert.equal(rows.has(foreign), true);
-    assert.equal(Object.hasOwn(rows.get(active), 'expiresAt'), false);
-    assert.equal(Object.hasOwn(rows.get(unknown), 'expiresAt'), false);
-    const newest = ids.at(-1), ttlMs = 30 * 24 * 60 * 60 * 1000;
-    assert.equal(+rows.get(newest).expiresAt - +rows.get(newest).finishedAt, ttlMs);
-    advance(ttlMs);
-    assert.equal(await operations.get(newest, binding), null);
-    assert.equal((await operations.get(active, binding)).status, 'unknown');
-    assert.equal((await operations.get(unknown, binding)).status, 'unknown');
 });
 
-test('native Mongo journal survives a fresh reader and enforces settled retention', { skip: !process.env.C3_MONGOD }, async t => {
+test('a heartbeat between the cutoff read and deletion protects the running row', async () => {
+    const { operations, rows, faults, now, advance } = persistence();
+    const binding = 'f'.repeat(64), resumed = 'resumed';
+    rows.set(resumed, { _id: resumed, binding, kind: 'apply', status: 'running', updatedAt: now() });
+    advance(staleMs);
+    for (let i = 0; i < 49; i++) await operations.track(`r${i}`, binding, 'apply').finish('unknown');
+    let raced = false;
+    // It stays older than the count cutoff but is no longer stale.
+    faults.beforePrune = () => { raced = true; rows.get(resumed).updatedAt = new Date(+now() - 1); };
+    await operations.track('last', binding, 'apply').finish('succeeded');
+    assert.equal(raced, true);
+    assert.equal((await operations.get(resumed, binding)).status, 'running');
+});
+
+test('unknown and orphan expire at 30 days even before Mongo TTL; original GETs never write or grant retry', async t => {
+    const store = persistence(), unknown = randomUUID(), legacy = randomUUID(), orphan = randomUUID();
+    const foreign = randomUUID();
+    let calls = 0;
+    const service = { execute: async () => { calls++; throw Error('modeled unknown'); } };
+    const app = await mount(t, service, store.operations);
+    assert.equal((await post(app, unknown).result).status, 409);
+    assert.equal((await terminal(app, unknown)).status, 'unknown');
+    const row = store.rows.get(unknown);
+    assert.equal(+row.expiresAt - +row.updatedAt, ttlMs);
+    store.rows.set(legacy, { _id: legacy, kind: 'apply', status: 'unknown', binding: row.binding, updatedAt: store.now() });
+    store.rows.set(foreign, { ...store.rows.get(legacy), _id: foreign, binding: 'e'.repeat(64) });
+    // Lost initial ACK leaves a real inserted running row without a live observer.
+    store.faults.lostInsert = true;
+    await store.operations.track(orphan, row.binding, 'delete').finish('unknown');
+    assert.equal(+store.rows.get(orphan).expiresAt - +store.rows.get(orphan).updatedAt, ttlMs);
+    store.advance(ttlMs - 1);
+    const reader = await mount(t, service, store.newStore());
+    const writes = [store.commands.length, store.writes.length, store.maintenance.length];
+    for (const id of [unknown, legacy, orphan]) {
+        const observed = await reader.poll(id);
+        assert.equal(observed.status, 200);
+        assert.equal(observed.body.status, 'unknown');
+        assert.equal(Object.hasOwn(observed.body, 'retryAllowed'), false);
+        assert.equal((await reader.status(id)).status, 404);
+    }
+    store.advance(1);
+    for (const id of [unknown, legacy, orphan, randomUUID()]) {
+        assert.equal((await reader.poll(id)).status, 404);
+        assert.equal((await reader.status(id)).status, 404);
+    }
+    assert.deepEqual([store.commands.length, store.writes.length, store.maintenance.length], writes);
+    assert.deepEqual((await app.status(unknown)).body, { operationId: unknown, status: 'unknown' });
+    assert.equal((await post(app, unknown).result).body.error.code, 'REBUILD_APPLY_ID_IN_USE');
+    assert.equal(calls, 1);
+    assert.equal(store.rows.has(orphan), true); // no TTL monitor in the fixture
+    assert.equal(Object.hasOwn(store.rows.get(legacy), 'expiresAt'), false);
+    store.faults.lostInsert = false;
+    await store.newStore().track(randomUUID(), row.binding, 'apply').finish('succeeded');
+    for (const id of [legacy, foreign]) assert.equal(+store.rows.get(id).expiresAt, +store.now());
+});
+
+test('native Mongo journal survives a fresh reader and enforces inactive retention', { skip: !process.env.C3_MONGOD }, async t => {
     const mongo = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture').fixture();
     t.after(() => mongo.stop());
     await mongo.start();
     const model = require('../../models/rebuildOperationModel');
     await model.init();
+    const collection = mongo.connection.db.collection(model.collection.name);
     const binding = 'd'.repeat(64), uncertain = randomUUID();
     let ms = Date.now();
+    const legacy = { _id: randomUUID(), binding: 'e'.repeat(64), kind: 'apply', status: 'running',
+        revision: 0, updatedAt: new Date(ms - staleMs) };
+    await collection.insertOne(legacy);
     const writer = createRebuildOperationStore({ now: () => new Date(ms) });
     await writer.track(uncertain, binding, 'delete').finish('unknown');
     const settled = [];
-    for (let i = 0; i < 51; i++) {
+    for (let i = 0; i < 49; i++) {
         settled.push(randomUUID()); ms++;
         await writer.track(settled.at(-1), binding, 'apply').finish('succeeded');
     }
     const reader = createRebuildOperationStore();
     assert.equal((await reader.get(settled.at(-1), binding)).percent, 100);
-    assert.equal(await reader.get(settled[0], binding), null);
     assert.equal((await reader.get(uncertain, binding)).status, 'unknown');
-    const collection = mongo.connection.db.collection(model.collection.name);
-    assert.equal(await collection.countDocuments({ binding, status: 'succeeded' }), 50);
+    ms++;
+    await writer.track(randomUUID(), binding, 'apply').finish('unknown');
+    assert.equal(await reader.get(uncertain, binding), null);
+    assert.equal((await reader.get(settled[0], binding)).status, 'succeeded');
+    assert.equal(await collection.countDocuments({ binding }), 50);
+    assert.deepEqual(await collection.findOne({ _id: legacy._id }), { ...legacy, expiresAt: new Date(+legacy.updatedAt + ttlMs) });
     assert.equal((await collection.indexes()).find(index => index.key.expiresAt === 1)?.expireAfterSeconds, 0);
     assert(mongo.commands.some(c => c.name === 'insert' && c.collection === model.collection.name && c.writeConcern?.w === 'majority'));
 });

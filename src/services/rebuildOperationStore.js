@@ -9,20 +9,35 @@ const opts = { timeoutMS: 3500 };
 const write = { ...opts, writeConcern: { w: 'majority', j: true } };
 const read = { ...opts, readConcern: { level: 'majority' }, readPreference: 'primary' };
 const date = value => value instanceof Date && Number.isFinite(value.getTime());
+const expiry = at => new Date(+at + ttlMs);
 const projectError = error => errors.includes(error) ? error : 'unconfirmed';
 
 function createRebuildOperationStore({ connect = defaultConnection, now = () => new Date() } = {}) {
+    let legacyExpiry;
+    function backfillLegacyExpiry(collection) {
+        // Old sessions may never write again. Give their original timestamps
+        // the same TTL, once per store, without modifying outcome or revision.
+        legacyExpiry ??= collection.updateMany({ expiresAt: { $exists: false }, updatedAt: { $type: 'date' },
+            status: { $in: ['running', 'unknown'] } }, [{ $set: { expiresAt: { $add: ['$updatedAt', ttlMs] } } }], write)
+            .then(ack => { if (ack?.acknowledged !== true) legacyExpiry = undefined; }, () => { legacyExpiry = undefined; });
+        return legacyExpiry;
+    }
     async function prune(collection, binding) {
-        const filter = { binding, finishedAt: { $exists: true }, status: { $in: ['succeeded', 'failed'] } };
-        const [cut] = await collection.find(filter, { ...read, projection: { finishedAt: 1 } })
-            .sort({ finishedAt: -1, _id: -1 }).skip(history - 1).limit(1).toArray();
-        if (cut) await collection.deleteMany({ ...filter, $or: [
-            { finishedAt: { $lt: cut.finishedAt, $exists: true } },
-            { finishedAt: cut.finishedAt, _id: { $lt: cut._id } },
-        ] }, write);
+        const filter = { binding, updatedAt: { $type: 'date' }, $or: [
+            { status: { $in: ['succeeded', 'failed', 'unknown'] } },
+            { status: 'running', updatedAt: { $lte: new Date(+now() - staleMs) } },
+        ] };
+        const [cut] = await collection.find(filter, { ...read, projection: { updatedAt: 1 } })
+            .sort({ updatedAt: -1, _id: -1 }).skip(history - 1).limit(1).toArray();
+        // Recheck inactivity at deletion: a heartbeat may have renewed the row.
+        if (cut) await collection.deleteMany({ $and: [filter, { $or: [
+            { updatedAt: { $lt: cut.updatedAt } },
+            { updatedAt: cut.updatedAt, _id: { $lt: cut._id } },
+        ] }] }, write);
     }
     return {
         track(id, binding, kind) {
+            let finished = false, heartbeat;
             // Exactly one original insert owns this advisory stream. A missing
             // ACK or duplicate disables this stream, never the business write.
             const opened = Promise.resolve().then(async () => {
@@ -30,28 +45,40 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                 const at = now(), current = initial();
                 const ack = await db.command({ insert: collection.collectionName, ordered: true,
                     documents: [{ _id: id, binding, kind, status: 'running', current, completed: 0, total: 0,
-                        events: [{ at, ...current, result: 'started' }], revision: 0, updatedAt: at }],
+                        events: [{ at, ...current, result: 'started' }], revision: 0, updatedAt: at, expiresAt: expiry(at) }],
                     writeConcern: write.writeConcern }, opts);
                 if (ack?.ok === 1 && ack.n === 1 && !ack.writeConcernError && !ack.writeConcernErrors?.length && !ack.writeErrors?.length) {
+                    if (!finished) heartbeat = setInterval(progress.heartbeat, staleMs / 4).unref();
                     return collection;
                 }
             }).catch(() => undefined);
-            return createProgress(async state => {
+            const progress = createProgress(async state => {
                 const collection = await opened;
                 if (!collection) return;
-                const settled = state.status === 'succeeded' || state.status === 'failed';
-                const update = { ...state, ...(settled && { finishedAt: state.updatedAt, expiresAt: new Date(+state.updatedAt + ttlMs) }) };
+                const inactive = state.status !== 'running';
+                const update = { ...state, expiresAt: expiry(state.updatedAt), ...(inactive && { finishedAt: state.updatedAt }) };
                 const ack = await collection.updateMany({ _id: id, binding, status: 'running', revision: { $lt: state.revision } },
                     { $set: update }, write);
-                if (settled && ack?.acknowledged === true && ack.matchedCount === 1) await prune(collection, binding);
+                if (inactive && ack?.acknowledged === true && ack.matchedCount === 1) {
+                    await backfillLegacyExpiry(collection);
+                    await prune(collection, binding);
+                }
             }, now);
+            const { heartbeat: _heartbeat, finish, ...observer } = progress;
+            return { ...observer, finish(disposition) {
+                finished = true;
+                clearInterval(heartbeat);
+                return finish(disposition);
+            } };
         },
         async get(id, binding) {
             const { collection } = connect();
             const row = await collection.findOne({ _id: id, binding }, { ...read, projection: { _id: 0, kind: 1, status: 1, current: 1,
                 error: 1, updatedAt: 1, expiresAt: 1, completed: 1, total: 1, events: 1 } });
             const at = now();
-            if (!row || !kinds.includes(row.kind) || (date(row.expiresAt) && +row.expiresAt <= +at)) return null;
+            if (!row || !kinds.includes(row.kind)) return null;
+            const expiresAt = date(row.expiresAt) ? row.expiresAt : date(row.updatedAt) ? expiry(row.updatedAt) : null;
+            if (!expiresAt || +expiresAt <= +at) return null;
             const stale = row.status === 'running' && (!date(row.updatedAt) || +at - +row.updatedAt >= staleMs);
             const status = stale || !statuses.includes(row.status) ? 'unknown' : row.status;
             const total = unit(row.total) ? row.total : 0;

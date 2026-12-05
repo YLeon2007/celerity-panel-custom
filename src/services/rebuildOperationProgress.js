@@ -74,6 +74,7 @@ function createProgress(save, now) {
     }
     return {
         start, success, plan,
+        heartbeat() { if (status === 'running') changed(); },
         readbackMismatch() { mismatch = true; },
         inverse(nodeName, index, count) {
             // Abandon the forward unit without recording it as successful.
