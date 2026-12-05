@@ -277,6 +277,39 @@ class NodeSSH {
         }
     }
 
+    // Only this fixed, stdin-free advisory probe may use ordinary pool trust.
+    async readPooledTcpInfo(port) {
+        if (!Number.isInteger(port) || port < 1 || port > 65535 || this.#hostKeyOptions) {
+            throw new Error('Pooled SSH observation not allowed');
+        }
+        const requireNoPin = () => {
+            if (this.node.sshHostKeySha256 != null || this.node.ssh?.hostKeySha256 != null) {
+                throw new Error('Pooled SSH observation not allowed');
+            }
+        };
+        requireNoPin();
+        const deadline = performance.now() + 5000;
+        let timer;
+        try {
+            return await Promise.race([
+                (async () => {
+                    const { client, verify } = await sshPool.borrowObserver(this.node, deadline);
+                    const assertConnection = () => { verify(); requireNoPin(); };
+                    assertConnection();
+                    const timeout = Math.floor(deadline - performance.now());
+                    if (timeout < 1) throw new Error('SSH observation timed out');
+                    return this.#exec(`ss -Htni state established "( sport = :${port} )"`,
+                        { timeout, maxOutputBytes: 1024 * 1024 }, undefined, assertConnection, client);
+                })(),
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error('SSH observation timed out')), 5000);
+                }),
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
     async #connectDirectOnce(timeout, requirePin, allow, hold = requirePin, captureBridgeSocket) {
         sshPool.hostKeyOptions(this.node, this.#hostKeyOptions);
         if (this.usePool || (requirePin && !this.#hostKeyOptions) || this.#pendingDirect || this.directClient) {
@@ -582,7 +615,7 @@ class NodeSSH {
         return this.#exec(command, options, verifyBeforeStdin);
     }
 
-    async #exec(command, options = {}, verifyBeforeStdin, assertConnection) {
+    async #exec(command, options = {}, verifyBeforeStdin, assertConnection, borrowedClient) {
         const guarded = !this.usePool && verifyBeforeStdin !== undefined;
         const watched = guarded || assertConnection;
         let stdinAttempted = false;
@@ -598,7 +631,7 @@ class NodeSSH {
         };
         try { if (assertConnection) assertConnection(); else this.#assertPinnedEndpoint(); }
         catch (error) { throw asFailure(guarded ? createExecStdinError() : error); }
-        if (this.usePool) {
+        if (this.usePool && !borrowedClient) {
             return sshPool.exec(this.node, command, options, this.#hostKeyOptions);
         }
 
@@ -606,7 +639,7 @@ class NodeSSH {
         if (guarded && (!includesStdin || !this.#hostKeyOptions || typeof verifyBeforeStdin !== 'function')) {
             throw asFailure(createExecStdinError());
         }
-        const client = this.directClient;
+        const client = borrowedClient || this.directClient;
 
         return new Promise((resolve, reject) => {
             if (!client) {
@@ -641,7 +674,8 @@ class NodeSSH {
             const deadline = watched && execTimeout ? performance.now() + Number(execTimeout) : Infinity;
             const assertHandoff = () => {
                 if (assertConnection) assertConnection(); else this.#assertPinnedEndpoint();
-                if (this.usePool || client !== this.directClient || performance.now() >= deadline) throw createExecStdinError();
+                if ((!borrowedClient && (this.usePool || client !== this.directClient))
+                    || performance.now() >= deadline) throw createExecStdinError();
             };
             const timer = execTimeout ? setTimeout(() => settle(includesStdin
                 ? createExecStdinError() : new Error(`Exec timeout (${execTimeout}ms)`)), execTimeout) : undefined;
