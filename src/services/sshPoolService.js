@@ -12,6 +12,12 @@
 
 const { Client } = require('ssh2');
 const { createHash, timingSafeEqual } = require('node:crypto');
+const { performance } = require('node:perf_hooks');
+
+function observerBinding(node) {
+    return createHash('sha256').update(JSON.stringify([node.ip, node.ssh?.port || 22,
+        node.ssh?.username || 'root', node.ssh?.privateKey || node.ssh?.password])).digest('hex');
+}
 
 function pinError() {
     const error = new Error('SSH host-key pin or selected endpoint is invalid');
@@ -88,10 +94,10 @@ class SSHPool {
     /**
      * Load settings from database
      */
-    async loadSettings() {
+    async loadSettings(readOnly = false) {
         try {
             const Settings = require('../models/settingsModel');
-            const settings = await Settings.get();
+            const settings = readOnly ? await Settings.findById('settings') : await Settings.get();
             
             if (settings?.sshPool) {
                 this.config.enabled = settings.sshPool.enabled !== false;
@@ -103,8 +109,10 @@ class SSHPool {
                 logger.info(`[SSHPool] Settings loaded: enabled=${this.config.enabled}, idle=${settings.sshPool.maxIdleTime}s`);
             }
             
-            this.settingsLoaded = true;
+            // Do not preempt ordinary callers' existing settings initialization.
+            if (!readOnly || settings) this.settingsLoaded = true;
         } catch (error) {
+            if (readOnly) throw error;
             logger.warn(`[SSHPool] Failed to load settings: ${error.message}`);
         }
     }
@@ -127,12 +135,16 @@ class SSHPool {
         return pin ? `pinned:${JSON.stringify([nodeId, pin.expectedEndpoint, pin.expectedHostKeySha256])}` : nodeId;
     }
 
-    async getConnection(node, options) {
+    async getConnection(node, options, readOnlyDeadline) {
         // Snapshot authority before any await; never adopt fields from the node.
         const pin = hostKeyOptions(node, options);
         // Load settings on first request
         if (!this.settingsLoaded) {
-            await this.loadSettings();
+            if (readOnlyDeadline === undefined) await this.loadSettings();
+            else await this.loadSettings(true);
+        }
+        if (readOnlyDeadline !== undefined && (this.draining || performance.now() >= readOnlyDeadline)) {
+            throw new Error('Pooled SSH observation unavailable');
         }
         
         // If pool disabled, throw to trigger direct connection
@@ -142,6 +154,9 @@ class SSHPool {
         
         const nodeId = this.connectionKey(node, pin);
         const existing = this.connections.get(nodeId);
+        if (readOnlyDeadline !== undefined && existing && existing.binding !== observerBinding(node)) {
+            throw new Error('Pooled SSH observation endpoint changed');
+        }
         if (pin && existing && (existing.pin?.expectedHostKeySha256 !== pin.expectedHostKeySha256
             || JSON.stringify(existing.pin?.expectedEndpoint) !== JSON.stringify(pin.expectedEndpoint))) {
             throw pinError();
@@ -168,7 +183,27 @@ class SSHPool {
         
         // createConnection registers its own placeholder (with client identity)
         // so all event handlers can verify they are still the active attempt.
+        // Handshake policy is shared with normal management. The observer's
+        // deadline bounds its wait for this connection, not the shared dial.
         return this.createConnection(node, 0, pin);
+    }
+
+    async borrowObserver(node, deadline) {
+        const key = this.connectionKey(node);
+        const binding = observerBinding(node);
+        const client = await this.getConnection(node, undefined, deadline);
+        const entry = this.connections.get(key);
+        const socket = client._sock;
+        const verify = () => {
+            if (this.draining || !this.config.enabled || performance.now() >= deadline
+                || !entry || entry.client !== client || entry.binding !== binding || this.connections.get(key) !== entry
+                || observerBinding(node) !== binding || !socket || client._sock !== socket
+                || !socket.writable || socket.destroyed || socket.readableEnded || socket.writableEnded) {
+                throw new Error('Pooled SSH observation unavailable');
+            }
+        };
+        verify();
+        return { client, verify };
     }
     
     /**
@@ -185,6 +220,7 @@ class SSHPool {
         const pin = hostKeyOptions(node, options);
         const nodeId = this.connectionKey(node, pin);
         const nodeName = node.name || nodeId;
+        const binding = observerBinding(node);
         
         let resolveOuter;
         let rejectOuter;
@@ -226,6 +262,7 @@ class SSHPool {
         this.connections.set(nodeId, {
             connecting: true,
             pin,
+            binding,
             client,
             promise: outerPromise,
             lastUsed: Date.now(),
@@ -234,7 +271,7 @@ class SSHPool {
         client
             .on('ready', () => {
                 clearTimeout(timeout);
-                
+
                 // Promote placeholder to full meta only if WE are still
                 // the registered attempt for this nodeId.
                 const cur = this.connections.get(nodeId);
@@ -242,6 +279,7 @@ class SSHPool {
                     this.connections.set(nodeId, {
                         client,
                         pin,
+                        binding,
                         nodeId,
                         nodeName,
                         host: node.ip,

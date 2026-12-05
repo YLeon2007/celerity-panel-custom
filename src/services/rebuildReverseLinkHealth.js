@@ -192,11 +192,22 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
         const established = observation === true;
         if (!established || !Number.isFinite(latencyMs) || latencyMs <= 0) latencyMs = null;
         const exact = key => Object.hasOwn(row, key) ? row[key] : { $exists: false };
+        const appliedFields = Object.entries(row.rebuildApplied).map(([k, v]) => ({ k, v }));
         const write = () => Link.updateOne({ ...tupleFilter,
             _id: row._id, portalNode: row.portalNode, bridgeNode: row.bridgeNode,
             updatedAt: row.updatedAt, rebuildApplyEpoch: exact('rebuildApplyEpoch'),
             tunnelPort: row.tunnelPort, tunnelUuid: row.tunnelUuid, tunnelEncryption: exact('tunnelEncryption'),
-            rebuildApplied: row.rebuildApplied, rebuildReverseObservation: exact('rebuildReverseObservation'),
+            rebuildReverseObservation: exact('rebuildReverseObservation'),
+            // Serial settlement and the Mongoose schema write the same receipt
+            // fields in different orders. Fence the full key/value set, not its BSON order.
+            $expr: { $cond: [
+                { $eq: [{ $type: '$rebuildApplied' }, 'object'] },
+                { $let: { vars: { fields: { $objectToArray: '$rebuildApplied' } }, in: { $and: [
+                    { $eq: [{ $size: '$$fields' }, appliedFields.length] },
+                    { $setEquals: ['$$fields', { $literal: appliedFields }] },
+                ] } } },
+                false,
+            ] },
         }, { $set: { rebuildReverseObservation: { version: 1, generation: target.generation, observedAt, established, latencyMs,
             ...(observation === false && { confirmed: true }) } } },
         { timestamps: false, runValidators: true, maxTimeMS: timeoutMs });

@@ -72,7 +72,8 @@ test('authenticated receiver observations alone drive fresh rebuild status, with
     const row = { _id, name: 'synthetic link', active: true, status: 'deployed', updatedAt: new Date(),
         mode: 'reverse', portalNode, bridgeNode, tunnelUuid, tunnelPort, tunnelProtocol: 'vless',
         tunnelSecurity: 'reality', tunnelTransport: 'tcp', tunnelEncryption: 'vless-enc',
-        rebuildApplied: { listener: portalNode, mode: 'reverse', protocol: 'vless', port: tunnelPort, uuid: tunnelUuid } };
+        // Native serial settlement writes this order, not the schema's listener-first order.
+        rebuildApplied: { mode: 'reverse', protocol: 'vless', port: tunnelPort, uuid: tunnelUuid, listener: portalNode } };
     await Link.collection.insertOne(row);
     t.mock.method(Settings, 'findById', () => ({ select: () => ({ lean: async () => null }) }));
     const ssh = t.mock.method(cascade, '_checkTunnel', async () => assert.fail('reverse SSH'));
@@ -120,6 +121,7 @@ test('authenticated receiver observations alone drive fresh rebuild status, with
     assert.equal(first.status, 'deployed');
     assert.equal(first.updatedAt.getTime(), row.updatedAt.getTime());
     assert.equal(first.rebuildReverseObservation.version, 1);
+    assert.deepEqual(Object.keys(first.rebuildApplied), Object.keys(row.rebuildApplied));
     // Restart/cron stopped: the DB value remains positive, but every read must expire it.
     const clock = t.mock.method(Date, 'now', () => first.rebuildReverseObservation.observedAt.getTime() + 90000);
     await allSurfaces('deployed');
@@ -153,6 +155,23 @@ test('authenticated receiver observations alone drive fresh rebuild status, with
     assert.equal((await inflight).healthy, false);
     assert.equal((await raw()).rebuildReverseObservation, undefined);
     await allSurfaces('deployed');
+    behavior = 'positive';
+    const { listener, ...rest } = row.rebuildApplied;
+    await Link.collection.updateOne({ _id }, { $set: { rebuildApplied: { listener, ...rest } } });
+    assert.equal((await manual()).healthy, true, 'schema order still publishes');
+    for (const replacement of [{ ...row.rebuildApplied, port: tunnelPort + 1 },
+        { ...row.rebuildApplied, unexpected: true }, null]) {
+        await Link.collection.updateOne({ _id }, { $set: { rebuildApplied: row.rebuildApplied }, $unset: { rebuildReverseObservation: '' } });
+        entered = Promise.withResolvers(); held = Promise.withResolvers(); behavior = 'held';
+        const stale = manual();
+        await entered.promise;
+        try {
+            await Link.collection.updateOne({ _id }, { $set: { rebuildApplied: replacement } });
+        } finally { held.resolve(); }
+        assert.equal((await stale).healthy, false);
+        assert.equal((await raw()).rebuildReverseObservation, undefined);
+    }
+    await Link.collection.updateOne({ _id }, { $set: { rebuildApplied: row.rebuildApplied } });
     behavior = 'positive';
     const current = await raw();
     for (const [field, value] of [

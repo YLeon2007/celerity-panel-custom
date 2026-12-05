@@ -49,7 +49,10 @@ function fixture(readLatency, role = 'relay') {
             assert.equal(filter._id, linkId);
             assert.equal(filter.portalNode, listener);
             assert.deepEqual(filter.updatedAt, row.updatedAt);
-            assert.deepEqual(filter.rebuildApplied, row.rebuildApplied);
+            assert.deepEqual(filter.$expr.$cond[1].$let.in.$and, [
+                { $eq: [{ $size: '$$fields' }, 5] },
+                { $setEquals: ['$$fields', { $literal: Object.entries(row.rebuildApplied).map(([k, v]) => ({ k, v })) }] },
+            ]);
             assert.deepEqual(filter.rebuildReverseObservation, row.rebuildReverseObservation ?? { $exists: false });
             assert.equal(options.timestamps, false);
             assert.equal(options.runValidators, true);
@@ -299,12 +302,17 @@ test('stock periodic sweep and health route publish latencyMs through the real M
 });
 
 test('actual loopback SSH: stored pin, refusal before auth, and one deadline for the advisory RTT',
-    { timeout: 10_000 }, async t => {
+    { timeout: 22_000 }, async t => {
         const { privateKey: hostKey } = generateKeyPairSync('rsa', { modulusLength: 2048,
             privateKeyEncoding: { type: 'pkcs1', format: 'pem' } });
         const pin = createHash('sha256').update(utils.parseKey(hostKey).getPublicSSH()).digest('hex');
         let outcome;
         let auth = 0, passwordAuth = 0;
+        let nativePort;
+        const overflowClosed = Promise.withResolvers();
+        const delayedExec = Promise.withResolvers(), lateClosed = Promise.withResolvers();
+        const retryAuth = Promise.withResolvers();
+        let rejectFirstAuth = true;
         const received = [], clients = new Set(), finished = [];
         const server = new Server({ hostKeys: [hostKey] }, client => {
             clients.add(client);
@@ -315,13 +323,39 @@ test('actual loopback SSH: stored pin, refusal before auth, and one deadline for
                 if (ctx.method !== 'password') return ctx.reject(['password']);
                 passwordAuth++;
                 if (ctx.password !== password) return ctx.reject(['password']);
+                if (outcome === 'retry' && rejectFirstAuth) {
+                    rejectFirstAuth = false;
+                    retryAuth.resolve(() => ctx.reject());
+                    return;
+                }
                 // Spend a real part of the same budget before ready.
                 if (outcome === 'timeout') setTimeout(() => ctx.accept(), 1200);
                 else ctx.accept();
             }).on('ready', () => client.on('session', accept => accept().on('exec', (acceptExec, _reject, info) => {
                 received.push(info.command);
                 if (outcome === 'timeout') return; // Do not acknowledge the exec request.
+                if (outcome === 'late ack') {
+                    delayedExec.resolve(() => {
+                        const channel = acceptExec();
+                        channel.once('close', lateClosed.resolve);
+                        channel.resume();
+                        channel.write(sample);
+                    });
+                    return;
+                }
                 const channel = acceptExec();
+                if (outcome === 'overflow') {
+                    channel.once('close', overflowClosed.resolve);
+                    channel.resume(); // ssh2 emits server close after readable end.
+                    channel.stderr.write(Buffer.alloc(1024 * 1024 + 1));
+                    return; // Only the probe's output cap can close this channel promptly.
+                }
+                if (outcome === 'native') {
+                    assert.equal(info.command, `ss -Htni state established "( sport = :${nativePort} )"`);
+                    channel.write(execFileSync('ss', ['-Htni', 'state', 'established', `( sport = :${nativePort} )`]));
+                    channel.exit(0);
+                    return channel.end();
+                }
                 if (outcome !== 'empty') channel.write(sample);
                 channel.exit(outcome === 'nonzero' ? 3 : 0);
                 channel.end();
@@ -333,7 +367,7 @@ test('actual loopback SSH: stored pin, refusal before auth, and one deadline for
         const pooled = t.mock.method(pool, 'getConnection', async () => assert.fail('unexpected pool use'));
         for (const [kind, top, nested, expected, dial, exec] of [
             ['mismatch', '0'.repeat(64), undefined, null, 1, 0],
-            ['no pin', undefined, undefined, null, 0, 0],
+            ['malformed nested pin', undefined, 'not-a-pin', null, 0, 0],
             ['conflicting aliases', pin, '0'.repeat(64), null, 0, 0],
             ['malformed pin', 'not-a-pin', undefined, null, 0, 0],
             ['top-level pin', pin, undefined, 25.123, 1, 1],
@@ -365,6 +399,95 @@ test('actual loopback SSH: stored pin, refusal before auth, and one deadline for
             });
         }
         assert.equal(pooled.mock.callCount(), 0);
+        pooled.mock.restore();
+        const Settings = require('../../models/settingsModel');
+        const settings = t.mock.method(Settings, 'findById', async id => {
+            assert.equal(id, 'settings');
+            return null;
+        });
+        const createSettings = t.mock.method(Settings, 'create', async () => assert.fail('RTT made a settings write'));
+        const previouslyLoaded = pool.settingsLoaded;
+        pool.settingsLoaded = false;
+        try {
+            outcome = 'no pin';
+            const f = fixture(readReverseTcpRtt);
+            delete f.node.ssh.hostKeySha256;
+            f.node.ip = '127.0.0.1';
+            f.node.ssh.port = server.address().port;
+            const before = { connections: finished.length, commands: received.length };
+            for (let i = 0; i < 2; i++) {
+                assert.equal(await f.observer.manual(linkId), true);
+                assert.equal(projectLinkHealth(f.row, true).latencyMs, 25.123);
+            }
+            assert.equal(settings.mock.callCount(), 2, 'a missing row stays uninitialized for ordinary management');
+            assert.equal(pool.settingsLoaded, false);
+            assert.equal(createSettings.mock.callCount(), 0);
+            assert.equal(finished.length - before.connections, 1, 'uses one ordinary pool connection');
+            assert.deepEqual(received.slice(before.commands), [command, command]);
+            assert.equal(await readReverseTcpRtt({ ...f.node, ssh: { ...f.node.ssh, port: 1 } }, port, peerIp), null);
+            assert.equal(received.length - before.commands, 2, 'old pooled endpoint cannot run the command');
+            outcome = 'no pin';
+            const simultaneous = received.length;
+            assert.deepEqual(await Promise.all([
+                readReverseTcpRtt(f.node, port, peerIp), readReverseTcpRtt(f.node, port, peerIp),
+            ]), [25.123, 25.123], 'simultaneous links on the same listener each reach the shared SSH transport');
+            assert.deepEqual(received.slice(simultaneous), [command, command]);
+            outcome = 'overflow';
+            const overflowing = performance.now();
+            assert.equal(await readReverseTcpRtt(f.node, port, peerIp), null);
+            await overflowClosed.promise;
+            assert.ok(performance.now() - overflowing < 4200, 'cap closed the channel before its deadline');
+            outcome = 'no pin';
+            assert.equal(await readReverseTcpRtt(f.node, port, peerIp), 25.123, 'overflow closed only the probe channel');
+
+            const carrier = net.createServer();
+            carrier.listen(0, '127.0.0.1');
+            await once(carrier, 'listening');
+            nativePort = carrier.address().port;
+            const peer = net.createConnection({ host: '127.0.0.1', port: nativePort, localAddress: '127.0.0.2' });
+            try {
+                await once(peer, 'connect');
+                outcome = 'native';
+                assert.ok(await readReverseTcpRtt(f.node, nativePort, '127.0.0.2') > 0, 'real pool SSH + kernel TCP_INFO');
+                assert.equal(await readReverseTcpRtt(f.node, nativePort, '127.0.0.3'), null);
+            } finally {
+                peer.destroy();
+                await new Promise(resolve => carrier.close(resolve));
+            }
+            assert.equal(finished.length - before.connections, 1);
+
+            outcome = 'late ack';
+            const commandCount = received.length;
+            const started = performance.now();
+            const probe = readReverseTcpRtt(f.node, port, peerIp);
+            const reply = await delayedExec.promise;
+            assert.equal(await probe, null);
+            assert.ok(performance.now() - started < 5700);
+            assert.equal(await readReverseTcpRtt(f.node, port, peerIp), null);
+            assert.equal(received.length, commandCount + 1, 'never queue behind an unacknowledged exec');
+            reply();
+            await lateClosed.promise;
+            outcome = 'no pin';
+            assert.equal(await readReverseTcpRtt(f.node, port, peerIp), 25.123, 'late channel disposal permits a fresh probe');
+            assert.equal(finished.length - before.connections, 1);
+
+            pool.removeConnection(listener);
+            outcome = 'retry';
+            const retries = finished.length;
+            const first = readReverseTcpRtt(f.node, port, peerIp);
+            const rejectAuth = await retryAuth.promise;
+            pool.settingsLoaded = true; // Model ordinary startup settings having loaded.
+            const management = pool.getConnection(f.node);
+            // With the observer first, an ordinary borrower must still get
+            // the stock authentication retry, not the observer wait policy.
+            rejectAuth();
+            assert.ok((await management)._sock.writable);
+            assert.equal(await first, 25.123);
+            assert.equal(finished.length - retries, 2, 'one ordinary retry');
+        } finally {
+            pool.removeConnection(listener);
+            pool.settingsLoaded = previouslyLoaded;
+        }
     });
 
 test('forward health continues to use TCP handshake latency to the bridge', async t => {
