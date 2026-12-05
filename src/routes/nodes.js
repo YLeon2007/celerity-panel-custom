@@ -27,6 +27,7 @@ const { withNodeWrite, deleteStockNode, assertNodeEditAllowed, assertNodeExitsUn
 const { stockNodeDeleteProofEnabled } = require('../services/rebuildNodeDeleteGuard');
 const { requirePanelCsrf } = require('./panel/csrf');
 const { rejectForeignExtraInboundExit, carryExtraInboundExits } = require('../services/rebuildExtraInboundExitStore');
+const { extraPublicationUnset } = require('../services/rebuildExtraInboundPublication');
 const { EXTRA_INBOUND_EXIT_INVALID } = require('../services/rebuildExtraInboundExits');
 
 function sendNodeWriteConflict(res, error) {
@@ -559,9 +560,10 @@ router.put('/:id', requireScope('nodes:write'), async (req, res) => {
                 const node = await HyNode.findById(req.params.id).select('-ssh.password -ssh.privateKey').populate('groups', 'name color');
                 return { node };
             }
+            const edit = { $set: updates, ...extraPublicationUnset(current, updates) };
             const write = bindGuard || bindEncryption
-                ? HyNode.findOneAndUpdate({ _id: req.params.id, ...predicates }, { $set: updates }, { new: true, ...options })
-                : HyNode.findByIdAndUpdate(req.params.id, { $set: updates }, { new: true, ...options });
+                ? HyNode.findOneAndUpdate({ _id: req.params.id, ...predicates }, edit, { new: true, ...options })
+                : HyNode.findByIdAndUpdate(req.params.id, edit, { new: true, ...options });
             const node = await write.select('-ssh.password -ssh.privateKey').populate('groups', 'name color');
             if (bindEncryption && !node) return { staleEncryption: true };
             if (bindGuard && !node) return { stale: true };

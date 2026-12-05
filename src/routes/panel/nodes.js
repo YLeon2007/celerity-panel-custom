@@ -34,6 +34,7 @@ const { EXTRA_INBOUND_EXIT_INVALID } = require('../../services/rebuildExtraInbou
 const { FORM_FIELD, invalid: invalidExtraExit, projectExtraInboundExitOptions, carryExtraInboundExits,
     applyPanelExtraInboundExits, withoutExtraInboundExits } = require('../../services/rebuildExtraInboundExitStore');
 const { relayRoleBlock, withNodeWrite, assertNodeEditAllowed, describeRoleError } = require('../../services/rebuildRelayRoleGuard');
+const { publicationField, revokesExtraPublication } = require('../../services/rebuildExtraInboundPublication');
 const { formatRelayCounts } = require('../../services/rebuildRelayCounts');
 const { runtimeForeignChange, isNetworkNotReady, networkObservationRequired } = require('../../services/rebuildRelayRuntimeRefusal');
 const { canPreviewRemoval, issueRemovalTicket, identityReviewUrl, admitPreview } = require('./rebuildRelayRemove');
@@ -940,6 +941,10 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
             const bindEncryption = hasEncryptionState(before.xray) || hasEncryptionState(updates.xray);
             if (bindEncryption) existingNode.$where = { ...existingNode.$where, ...vlessEditCAS(before) };
             if (bindGuard) existingNode.$where = { ...existingNode.$where, ...guardModeCAS(raw ?? {}) };
+            if (revokesExtraPublication(current, updates)) {
+                existingNode.set(publicationField, undefined);
+                existingNode.markModified(publicationField);
+            }
             try {
                 await existingNode.save(options);
             } catch (error) {

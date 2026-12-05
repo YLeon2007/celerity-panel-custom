@@ -20,12 +20,13 @@ const { appliedLink } = require('../../services/rebuildAppliedLink');
 const { unframeDirectStdin } = require('../../services/tests/helpers/unframeDirectStdin');
 const generator = require('../../services/configGenerator');
 const cache = require('../../services/cacheService');
+const { publicationField, managedInboundSha256 } = require('../../services/rebuildExtraInboundPublication');
 const [P, R, B, L, M] = ['1', '2', '3', '4', '5'].map(c => c.repeat(24));
 const PUBLIC = '/api/cascade';
 const oldSni = 'old-cover.fixture.invalid', newSni = 'new-cover.fixture.invalid';
 const uuid = n => `00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const machineId = 'a'.repeat(32), backupId = 'b'.repeat(32);
-const query = get => ({ select() { return this; }, read() { return this; }, readConcern() { return this; },
+const query = get => ({ select() { return this; }, read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; },
     lean: async () => structuredClone(get()) });
 
 test.after(() => require.cache[require.resolve('../../services/sshPoolService')]?.exports.closeAll());
@@ -68,9 +69,31 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
         async findOne({token}){return owner?.token===token?owner:null;},async deleteMany({_id,token}){
             assert.equal(owner?._id,_id);assert.equal(owner?.token,token);owner=undefined;return {acknowledged:true,deletedCount:1};
         }});
-    const model={find:filter=>query(()=>filter._id?cards.filter(n=>filter._id.$in.includes(n._id)):cards)};
+    let settling;
+    const model={find:filter=>query(()=>filter._id?cards.filter(n=>filter._id.$in.includes(n._id)):cards),
+        async updateOne(filter,update,options){
+            assert.ok(settling);
+            assert.equal(options.session,settling);
+            assert.equal(options.timestamps,false);
+            const card=cards.find(n=>n._id===filter._id);
+            assert.deepEqual([filter._id,filter.active,filter.type,filter.ip,filter.cascadeRole],
+                [P,card.active,card.type,card.ip,card.cascadeRole]);
+            assert.deepEqual(filter[publicationField],Object.hasOwn(card,publicationField)
+                ? {$eq:card[publicationField],$exists:true} : {$exists:false});
+            assert.ok(trace.includes(`readback:${P}:main`));
+            assert.deepEqual(Object.keys(update.$set ?? update.$unset),[publicationField]);
+            if(update.$set)card[publicationField]=structuredClone(update.$set[publicationField]);
+            else delete card[publicationField];
+            trace.push('extra:settle');
+            return {acknowledged:true,matchedCount:1};
+        }};
     const Link={find:filter=>query(()=>filter._id?rows.filter(row=>filter._id.$in.includes(row._id)):rows),
-        db:{async transaction(fn){held(); await fn({});trace.push('commit');}},
+        db:{async transaction(fn,options){
+            held();settling={};
+            try {await fn(settling);} finally {settling=undefined;}
+            if(trace.includes('extra:settle'))assert.deepEqual(options,{writeConcern:{w:'majority'}});
+            trace.push('commit');
+        }},
         async updateOne({_id},update){held();Object.assign(rows.find(row=>row._id===_id),update.$set);trace.push(`link:${_id}`);
             return {acknowledged:true,matchedCount:1};}, deleteMany:()=>assert.fail('unexpected deletion')};
     const State={find:({node})=>query(()=>states.filter(s=>node.$in.includes(s.node))),
@@ -82,7 +105,7 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
         connections.push(node);
         const staged=new Map();
         const applyProfile=p=>{profiles.set(`${node}:${p}`,staged.get(p));trace.push(`put:${node}:${p}`);};
-        let pending=false;
+        let pending=false, restarted=false;
         const ok=(stdout='')=>({code:0,stdout,stderr:''});
         return class {
             async connect() { held(); }
@@ -93,7 +116,11 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
                 const {stdin}=opts;
                 if(cmd==='/usr/bin/head -c 34 /etc/machine-id')return ok(`${machineId}\n`);
                 if(cmd==='/usr/local/bin/xray version')return ok('Xray 26.11.9 (fixture)\n');
-                if(cmd.startsWith('if test -f '))return ok(readFile(node,cmd.includes(BRIDGE)?'bridge':'main'));
+                if(cmd.startsWith('if test -f ')){
+                    const p=cmd.includes(BRIDGE)?'bridge':'main';
+                    if(restarted)trace.push(`readback:${node}:${p}`);
+                    return ok(readFile(node,p));
+                }
                 if(cmd.startsWith('systemctl show -p LoadState'))return ok(cmd.includes('bridge')?'not-found\n':'loaded\n');
                 if(cmd.startsWith('systemctl show -p ExecStart'))return ok(`path=/usr/local/bin/xray ; -config ${MAIN} ;`);
                 if(cmd.includes(' run -test -config ')){
@@ -102,7 +129,7 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
                 }
                 if(cmd.includes('mv -fT')){assert.equal(bound,false);applyProfile(cmd.includes(BRIDGE)?'bridge':'main');return ok();}
                 if(cmd.includes('systemctl')||cmd.includes('rm -f --')){
-                    if(cmd.includes('restart xray.service'))await hooks.restart?.(node);
+                    if(cmd.includes('restart xray.service')){restarted=true;await hooks.restart?.(node);}
                     return ok();
                 }
                 if(bound&&stdin!==undefined){
@@ -357,4 +384,86 @@ test('DIRECT singleton refuses orphaned profile or changed draft scope before wr
     assert.equal(blocked.clientChangesConfirmable,undefined);
     assert.equal(blocked.allowed,false);
     assert.deepEqual(f.trace,[]);
+});
+
+const extra = { id:'extra-card', inboundTag:'managed-extra', port:45001, security:'none', transport:'tcp' };
+const subscribeRaw=async f=>{
+    const out=await f.send('/api/files/fixture-token?format=raw');
+    assert.equal(out.status,200,out.body);
+    return out.body;
+};
+
+test('confirmed portal Apply settles and withdraws only the selected extra with both caches warm',async t=>{
+    t.mock.method(require('../../services/rebuildMode'),'isRebuildEnabled',()=>true);
+    const f=mount(t,{subscription:true}), node=f.cards[0], selector={nodeId:P};
+    const original=structuredClone(f.profiles), baseline=await subscribeRaw(f);
+    assert.doesNotMatch(baseline,/:45001\?/);
+    assert.ok(f.redisEntries.size>=2);
+    node.xray.extraInbounds=[{...extra}];
+    assert.equal(await subscribeRaw(f),baseline);
+    const {body:report}=await f.preview(selector);
+    assert.equal(report.clientChangesConfirmable,true,JSON.stringify(report));
+    assert.doesNotMatch(JSON.stringify(report),/inboundSha256|rebuildAppliedExtraInbounds/);
+    const refused=await f.confirm({...report,acceptClientChanges:null},selector);
+    assert.deepEqual([refused.status,refused.body.error.code],[409,'REBUILD_CLIENT_CHANGE']);
+    assert.equal(Object.hasOwn(node,publicationField),false);
+    assert.equal(await subscribeRaw(f),baseline);
+    assert.deepEqual(f.profiles,original);
+
+    const accepted=await f.confirm(report,selector);
+    assert.equal(accepted.status,200,JSON.stringify(accepted.body));
+    assert.equal(f.owner,undefined);
+    const applied=await subscribeRaw(f);
+    assert.match(applied,/:45001\?/);
+    assert.equal(node[publicationField].extras[0].tag,extra.inboundTag);
+    const ordered=[`readback:${P}:main`,'extra:settle','commit','nodes:invalidate','sub:invalidate'].map(value=>f.trace.indexOf(value));
+    assert.ok(ordered[0]>=0&&ordered.every((value,index)=>index===0||value>ordered[index-1]),f.trace.join(','));
+    for(const [key,bytes] of original)if(key!==`${P}:main`)assert.equal(f.profiles.get(key),bytes);
+
+    f.trace.length=0;
+    node.xray.extraInbounds[0].port=45002;
+    assert.equal(await subscribeRaw(f),applied);
+    const {body:linkEdit}=await f.preview({linkId:L});
+    assert.equal(linkEdit.allowed,false);
+    assert.equal(linkEdit.acceptClientChanges,undefined);
+    const {body:edit}=await f.preview(selector);
+    assert.equal(edit.clientChangesConfirmable,true,JSON.stringify(edit));
+    const changed=await f.confirm(edit,selector);
+    assert.equal(changed.status,200,JSON.stringify(changed.body));
+    const edited=await subscribeRaw(f);
+    assert.match(edited,/:45002\?/);
+    assert.doesNotMatch(edited,/:45001\?/);
+    const live=f.profile(P).inbounds.find(row=>row.tag===extra.inboundTag);
+    assert.equal(node[publicationField].extras[0].inboundSha256,managedInboundSha256(live));
+
+    f.trace.length=0;
+    node.xray.extraInbounds=[];
+    assert.equal(await subscribeRaw(f),edited);
+    const {body:drop}=await f.preview(selector);
+    assert.equal(drop.clientChangesConfirmable,true,JSON.stringify(drop));
+    const removed=await f.confirm(drop,selector);
+    assert.equal(removed.status,200,JSON.stringify(removed.body));
+    assert.equal(f.owner,undefined);
+    assert.equal(Object.hasOwn(node,publicationField),false);
+    for(const [key,bytes] of original)assert.deepEqual(JSON.parse(f.profiles.get(key)),JSON.parse(bytes));
+    assert.equal(await subscribeRaw(f),baseline);
+});
+
+test('portal extra readback mismatch adds no publication or cache effects',async t=>{
+    t.mock.method(require('../../services/rebuildMode'),'isRebuildEnabled',()=>true);
+    const f=mount(t,{subscription:true}), node=f.cards[0], selector={nodeId:P};
+    node.xray.extraInbounds=[{...extra}];
+    const baseline=await subscribeRaw(f);
+    const {body:report}=await f.preview(selector);
+    assert.equal(report.clientChangesConfirmable,true,JSON.stringify(report));
+    f.hooks.restart=id=>{
+        if(id!==P)return;
+        const main=f.profile(P);
+        main.inbounds.find(row=>row.tag===extra.inboundTag).port++;
+        f.profiles.set(`${P}:main`,JSON.stringify(main));
+    };
+    assert.equal((await f.confirm(report,selector)).body.error.code,'REBUILD_READBACK_MISMATCH');
+    assert.equal(Object.hasOwn(node,publicationField),false);
+    assert.ok(!f.trace.some(event=>['extra:settle','commit','nodes:invalidate','sub:invalidate'].includes(event)));
+    assert.equal(await subscribeRaw(f),baseline);
 });

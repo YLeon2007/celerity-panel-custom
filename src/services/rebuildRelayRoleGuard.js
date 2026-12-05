@@ -145,6 +145,7 @@ async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval
     return withNodeWriterFence((options, verify) => withNode(nodeId, async () => {
         const query = primary(Node.findById(nodeId));
         if (select) query.select(select);
+        if (fullSetup) query.select(`+${require('./rebuildExtraInboundPublication').publicationField}`);
         const node = await query;
         if (bareDelete) {
             if (node?.cascadeRole === 'relay') await assertRelayDeleteExitsClear(

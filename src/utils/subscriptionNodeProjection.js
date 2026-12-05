@@ -19,9 +19,10 @@ function pick(source, fields) {
 function projectSubscriptionXray(xray) {
     const projected = pick(xray, MAIN_FIELDS);
     if (Array.isArray(xray.extraInbounds)) {
-        projected.extraInbounds = xray.extraInbounds.map(inbound => inbound && pick(inbound, EXTRA_FIELDS));
+        projected.extraInbounds = xray.extraInbounds.map(inbound => inbound && projectSubscriptionExtra(inbound));
     }
     return projected;
 }
 
-module.exports = { projectSubscriptionXray };
+const projectSubscriptionExtra = inbound => pick(inbound, EXTRA_FIELDS);
+module.exports = { projectSubscriptionXray, projectSubscriptionExtra };

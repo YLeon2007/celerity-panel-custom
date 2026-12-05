@@ -370,6 +370,9 @@ const hyNodeSchema = new mongoose.Schema({
 
     // Xray-specific configuration (only used when type === 'xray')
     xray: { type: xrayConfigSchema, default: () => ({}) },
+    // Private Rebuild settlement metadata, separate from replaceable Xray drafts.
+    // No default: never infer applied listeners from a legacy document.
+    rebuildAppliedExtraInbounds: { type: mongoose.Schema.Types.Mixed, select: false },
 
     // Virtual-specific configuration (only used when type === 'virtual')
     virtual: { type: virtualConfigSchema, default: () => ({}) },

@@ -160,7 +160,11 @@ function harness(t) {
         }, then: resolve => resolve({ ...user, nodes }) };
         return q;
     });
-    t.mock.method(HyNode, 'find', () => ({ select: fields => ({ lean: () => state.rows.map(row => projectRoot(row, fields)) }) }));
+    t.mock.method(HyNode, 'find', () => ({ select(selection) {
+        const fields = selection.replace(/(^|\s)\+/g, '$1');
+        return { read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; },
+            lean: () => state.rows.map(row => projectRoot(row, fields)) };
+    } }));
     const app = express();
     app.use('/api', require('../subscription'));
     return { app, state, cache, entries, Settings };
@@ -410,6 +414,50 @@ test('settled publication projects out server keys before the subscriber route s
     withoutPrivate(cached[1]);
 });
 
+
+test('Rebuild portal: mounted subscription publishes only settled extras, even with both caches warm', async t => {
+    const {app, state, entries, cache} = harness(t);
+    const priorMode = process.env.C3_REBUILD_ENABLED;
+    t.after(() => { if (priorMode === undefined) delete process.env.C3_REBUILD_ENABLED; else process.env.C3_REBUILD_ENABLED = priorMode; });
+    process.env.C3_REBUILD_ENABLED = 'false';
+    const node = state.rows[0];
+    node.cascadeRole = 'portal';
+    const render = () => request(app, {format: 'raw'});
+    const assertPorts = async expected => {
+        const reply = await render();
+        assert.equal(reply.status, 200);
+        assert.deepEqual(uriPorts(reply.body).map(([port]) => port), expected);
+        withoutPrivate(reply.body);
+        return reply;
+    };
+    const stock = await assertPorts(ports);
+    process.env.C3_REBUILD_ENABLED = 'true';
+    const before = await assertPorts([443]); // old caches already contain desired extras
+    state.linked = true;
+    await assertPorts([443]);
+    const client = {port: 8443, transport: 'ws', security: 'tls', wsPath: '/applied', label: 'Applied'};
+    node.rebuildAppliedExtraInbounds = {v: 1, ip: node.ip, extras: [{tag: 'extra-applied', client, inboundSha256: 'a'.repeat(64),
+        endpoint: {ip: node.ip, domain: node.domain, tlsSource: 'manual'}}]};
+    const applied = await assertPorts([443, 8443]);
+    assert.match(applied.body, /%2Fapplied/);
+    state.linked = false;
+    // A Save/abort or failed attempt may change or remove all draft rows.
+    node.xray.extraInbounds = [{port: 9444, label: 'Draft', security: 'none'}];
+    assert.deepEqual((await assertPorts([443, 8443])).bytes, applied.bytes);
+    node.xray.extraInbounds = [];
+    assert.deepEqual((await assertPorts([443, 8443])).bytes, applied.bytes);
+    const oldCache = [...entries];
+    delete node.rebuildAppliedExtraInbounds;
+    await cache.invalidateNodes();
+    await cache.invalidateAllSubscriptions();
+    for (const pair of oldCache) entries.set(...pair); // late old requests after invalidation
+    assert.deepEqual((await assertPorts([443])).bytes, before.bytes);
+    process.env.C3_REBUILD_ENABLED = 'false';
+    Object.assign(node, fixtureNode(), {cascadeRole: 'portal'});
+    await cache.invalidateNodes();
+    await cache.invalidateAllSubscriptions();
+    assert.deepEqual((await assertPorts(ports)).bytes, stock.bytes);
+});
 
 test('Marzban alias publishes the same scoped Xray body as the native route', async t => {
     const { app, state } = harness(t);

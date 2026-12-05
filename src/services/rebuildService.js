@@ -34,6 +34,7 @@ const {isReverse,isKcp,kcpApplyFingerprint,unverified}=require('./rebuildReverse
 const {transactOnce,AcknowledgedCommitCleanupError}=require('./rebuildRelayInstallTransaction');
 const {randomBytes}=require('node:crypto');
 const {publicFromPrivate}=require('./rebuildClientChanges');
+const {publicationField,appliedExtraRows,prepareExtraPublication,managedInboundSha256,extraEndpointForCard}=require('./rebuildExtraInboundPublication');
 const {PRIVATE_KEY_SELECT}=require('../utils/vlessEncryption');
 const fail=code=>Object.assign(new Error(code),{code});
 const cleanupStores=new WeakMap();
@@ -299,6 +300,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         // submodes still require the existing explicit-link flow.
         const serialEligible=env.C3_REBUILD_CHAIN_APPLY==='1'&&(!!serial||stockSerialAvailable)&&!retire&&!nodeSelected&&!req.remove&&(req.preview===true||req.expectedPreview?.length===128);
         let stockInputs, accountPorts, accountExits, checkClientAuthority;
+        let clientPublicationCard, clientPublicationMain, extraEditPreimage, editedExtraPublication, preparedClientPublication;
         const accountNetworkProofs=new Map();
         const readAccountNetwork=async transport=>{
             const proof=await transport.checkAccountNetwork();
@@ -404,7 +406,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 return hasDirectLifecycle(state)&&state.routeGroup==null&&state.routingMode==='follow-relay'&&state.routingVersion===1;
             },
             async build(ids,links,retirement,singleton,anchor){
-                const readNodes=()=>Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT}`).lean();
+                const readNodes=()=>Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT}${!retire&&!req.remove?` +${publicationField}`:''}`).lean();
                 const nodes=ids.length?await readNodes():[];
                 if(nodes.length!==ids.length||nodes.some(n=>n.type!=='xray'||!n.active||n.useCustomConfig))throw fail('REBUILD_NODE_UNSUPPORTED');
                 for(const node of nodes)inventoryNames.set(String(node._id),node.name);
@@ -590,7 +592,42 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         }
                     };
                 }
-                return {coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority,candidates:candidates.map(p=>{
+                let extraClientRoster, publicationAuthority=clientAuthority;
+                const card=nodeSelected&&nodes.find(n=>String(n._id)===req.nodeId);
+                const changedRows=(rows,main)=>rows.filter(row=>{
+                    const next=main?.inbounds?.find(i=>i.tag===row.tag&&i.protocol==='vless');
+                    return next&&managedInboundSha256(next)!==row.inboundSha256;
+                });
+                // The ordinary client exception may cover several nodes. A
+                // link or another node's Apply cannot change an already
+                // published listener without updating its scoped receipt.
+                if(nodes.some(peer=>peer!==card&&changedRows(appliedExtraRows(peer),
+                    candidates.find(p=>p.nodeId===String(peer._id)&&p.profile==='main')?.config).length))publicationAuthority=false;
+                if(card&&['portal','standalone'].includes(card.cascadeRole)){
+                    clientPublicationCard=card;
+                    clientPublicationMain=candidates.find(p=>p.nodeId===req.nodeId&&p.profile==='main')?.config;
+                    const extras=appliedExtraRows(card);
+                    extraClientRoster={nodeId:req.nodeId,primaryTag:card.xray?.inboundTag||'vless-in',ip:card.ip,
+                        endpoint:extraEndpointForCard(card),
+                        desired:Array.isArray(card.xray?.extraInbounds)?card.xray.extraInbounds:[],
+                        applied:extras.length?{v:1,ip:card.ip,extras}:undefined};
+                    // Same-tag client edits use the existing protected patch
+                    // gate. Refresh only already-proven extras whose listener
+                    // actually changes; a saved label/endpoint alone is not it.
+                    const changed=changedRows(extras,clientPublicationMain);
+                    if(publicationAuthority!==false&&changed.length){
+                        extraEditPreimage=await readProfile(req.nodeId,'main');
+                        const proven=changed.every(row=>{
+                            const old=extraEditPreimage?.inbounds?.filter(i=>i.tag===row.tag&&i.protocol==='vless');
+                            return old?.length===1&&managedInboundSha256(old[0])===row.inboundSha256;
+                        });
+                        editedExtraPublication=proven&&prepareExtraPublication(card,clientPublicationMain,
+                            {nodeId:req.nodeId,added:[],removed:[],edited:changed.map(row=>row.tag)});
+                        publicationAuthority=editedExtraPublication
+                            ? {clientAuthority,extraEdit:{before:extraClientRoster.applied,after:editedExtraPublication.update}} : false;
+                    }
+                }
+                return {coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,candidates:candidates.map(p=>{
                     if(p.profile!=='main')return p;
                     const tags=mismatched.get(p.nodeId).filter(tag=>p.config.inbounds.some(i=>i.tag===tag&&i.protocol==='vless'));
                     return tags.length?{...p,publishedKeyMismatchTags:tags}:p;
@@ -740,7 +777,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     // Standard Preview and execution share this existing MAIN
                     // preimage read, before activation checks or staging. A
                     // saved clear/retarget is not a withdrawal from MAIN.
-                    if(before)await checkObservedExitRemoval(id,p,current);
+                    if(before){
+                        if(id===req.nodeId&&p==='main'&&extraEditPreimage&&!isDeepStrictEqual(current,extraEditPreimage))
+                            throw fail('REBUILD_PREVIEW_CHANGED');
+                        await checkObservedExitRemoval(id,p,current);
+                    }
                     return current;
                 }
                 // The early read established reachability and drove bridge
@@ -784,6 +825,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 return makeSerial(provider)(req.linkId,joined);
             },
             checkClientAuthority:()=>checkClientAuthority(),
+            prepareExtraClientPublication(change){
+                const publication=prepareExtraPublication(clientPublicationCard,clientPublicationMain,change);
+                if(!publication)throw fail('REBUILD_PREVIEW_CHANGED');
+                preparedClientPublication=publication;
+            },
             async checkActivation(ids,retirement,{transitBlocked=false,accountExitPreviewOnly=false,clientConsentPreview=false,clientAccepted=false}={}){
                 if(retire)await checkLinks(retirement);
                 for(const id of ids)await preflight(id,()=>transports.get(id).verifyIdentity?.());
@@ -817,6 +863,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             stagePair:(id,pair)=>{if(retire)req.onEffect?.();return transports.get(id).stagePair(pair);},
             putPair:(id,pair)=>transports.get(id).putPair(pair),
             async finish({desired,removed,retirement,candidates,clientAccepted}){
+                const publication=clientAccepted&&(preparedClientPublication??editedExtraPublication);
                 // Same compact bytes staged by transport; publish only after activation and readback.
                 const mainPins=new Map(candidates.filter(p=>p.profile==='main').map(p=>[p.nodeId,
                     profileSha256(profileBytes(p.config))]));
@@ -851,12 +898,22 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     }
                     if(removed.length){const result=await Link.deleteMany({_id:{$in:removed.map(l=>l._id)},...(!retire&&{rebuildDelete:true})},{session});if(result.deletedCount!==removed.length||retire&&result.acknowledged!==true)throw fail('REBUILD_LINK_CHANGED');}
                     if(retire){await req.finish?.(session);await verifyApply();}
+                    if(publication?.update){
+                        const card=clientPublicationCard;
+                        const prior=Object.hasOwn(card,publicationField)
+                            ? {$eq:card[publicationField],$exists:true} : {$exists:false};
+                        const result=await Node.updateOne({_id:card._id,active:true,type:'xray',ip:card.ip,
+                            cascadeRole:card.cascadeRole,useCustomConfig:{$ne:true},[publicationField]:prior},
+                        publication.update,{session,timestamps:false});
+                        if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
+                    }
                 };
                 if(retire){
                     try{await transactOnce(Link,State,settle);}
                     catch(error){if(error instanceof AcknowledgedCommitCleanupError){req.onCommit?.();throw fail('REBUILD_GRAPH_COMMITTED_CLEANUP_FAILED');}throw error;}
                     req.onCommit?.();
-                }else await Link.db.transaction(settle);
+                }else if(publication?.update)await Link.db.transaction(settle,{writeConcern:{w:'majority'}});
+                else await Link.db.transaction(settle);
                 try{
                     // Grouped subscriptions also use the cached node roster.
                     if(clientAccepted)await cache.invalidateNodes?.();

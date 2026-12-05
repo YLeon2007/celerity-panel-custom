@@ -16,6 +16,7 @@ const cryptoService = require('../../services/cryptoService');
 const logger = require('../../utils/logger');
 const { isXrayBridge, setupXrayForRole } = require('../../services/xrayNodeAutoSetup');
 const { withNodeWrite, deleteStockNode, assertNodeEditAllowed, describeRoleError } = require('../../services/rebuildRelayRoleGuard');
+const { extraPublicationUnset } = require('../../services/rebuildExtraInboundPublication');
 const { rejectForeignExtraInboundExit, carryExtraInboundExits } = require('../../services/rebuildExtraInboundExitStore');
 const { EXTRA_INBOUND_EXIT_INVALID } = require('../../services/rebuildExtraInboundExits');
 
@@ -574,9 +575,10 @@ async function manageNodeAction(args, emit, translate) {
                 await verify();
                 if (!Object.keys(updates).length) return { node: await HyNode.findById(id).populate('groups', 'name color') };
                 const predicates = { ...(bindGuard ? guardModeCAS(existing) : {}), ...(bindEncryption ? vlessEditCAS(existing) : {}) };
+                const edit = { $set: updates, ...extraPublicationUnset(current, updates) };
                 const write = bindGuard || bindEncryption
-                    ? HyNode.findOneAndUpdate({ _id: id, ...predicates }, { $set: updates }, { new: true, ...options })
-                    : HyNode.findByIdAndUpdate(id, { $set: updates }, { new: true, ...options });
+                    ? HyNode.findOneAndUpdate({ _id: id, ...predicates }, edit, { new: true, ...options })
+                    : HyNode.findByIdAndUpdate(id, edit, { new: true, ...options });
                 let node;
                 try {
                     node = await write.populate('groups', 'name color');

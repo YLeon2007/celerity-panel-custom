@@ -25,6 +25,40 @@ const hwidDeviceService = require('../services/hwidDeviceService');
 const webhookService = require('../services/webhookService');
 const { buildClientEncryption } = require('../utils/vlessEncryption');
 const { projectSubscriptionXray } = require('../utils/subscriptionNodeProjection');
+const { publicationField, appliedExtraRows } = require('../services/rebuildExtraInboundPublication');
+const { isRebuildEnabled } = require('../services/rebuildMode');
+
+const rebuildExtras = Symbol('rebuild applied extras');
+const extraEndpoint = Symbol('applied extra endpoint');
+const extraRows = node => node[rebuildExtras] ?? (Array.isArray(node.xray?.extraInbounds)
+    ? node.xray.extraInbounds.map(client => ({client})) : []);
+const xrayEndpoint = (node, inbound) => {
+    const applied = inbound[extraEndpoint];
+    return applied ? {...node, ip: applied.ip, domain: applied.domain, sni: applied.sni,
+        xray: {...node.xray, tlsSource: applied.tlsSource}} : node;
+};
+
+async function applyRebuildExtraPublication(nodes, otherApplied) {
+    const ids = nodes.filter(n => n.type === 'xray' && !otherApplied.has(String(n._id))).map(n => n._id);
+    if (!ids.length) return nodes;
+    // Not from the active-node cache or hydrated populate: either can contain
+    // desired or stale rows. Read only the private receipt and ownership scope.
+    const rows = await HyNode.find({_id: {$in: ids}, active: true, type: 'xray'})
+        .select(`_id ip active type cascadeRole useCustomConfig +${publicationField}`)
+        .read('primary').readConcern('majority').maxTimeMS(5000).lean();
+    const cards = new Map(rows.map(card => [String(card._id), card]));
+    const { rebuildManagesClientConfig } = require('../services/rebuildClientConfigOwnership');
+    return Promise.all(nodes.map(async node => {
+        if (node.type !== 'xray' || otherApplied.has(String(node._id))) return node;
+        const card = cards.get(String(node._id));
+        if (card && !card[publicationField] && !(await rebuildManagesClientConfig(card))) return node;
+        const rows = appliedExtraRows(card);
+        // Strip desired extras in a request-local view; keep stock main fields.
+        const projected = projectSubscriptionXray(node.xray || {});
+        delete projected.extraInbounds;
+        return {...(typeof node.toObject === 'function' ? node.toObject() : node), xray: projected, [rebuildExtras]: rows};
+    }));
+}
 
 // ==================== HELPERS ====================
 
@@ -239,6 +273,7 @@ async function getActiveNodes(user, withPublicationVersion = false) {
         return { ...(typeof node.toObject === 'function' ? node.toObject() : node), ...fields,
             ...(health.has(nodeId) ? { status: health.get(nodeId) === true ? 'online' : 'offline' } : {}) };
     });
+    if (isRebuildEnabled()) nodes = await applyRebuildExtraPublication(nodes, applied);
 
     // Filter offline/error nodes flagged by the health checker.
     // Virtual nodes are never pinged (default status='offline') so they bypass.
@@ -475,12 +510,13 @@ function getXrayPublishedInbounds(node, { mainOnly = false } = {}) {
     };
 
     const published = encryptionRequested(xray) && !mainEncryption ? [] : [main];
-    if (mainOnly || !Array.isArray(xray.extraInbounds)) return published;
-    for (const i of xray.extraInbounds) {
+    if (mainOnly) return published;
+    for (const {client: i, endpoint} of extraRows(node)) {
         if (!i?.port) continue;
         const encryption = buildClientEncryption(i);
         if (encryptionRequested(i) && !encryption) continue;
         published.push({
+            ...(endpoint && {[extraEndpoint]: endpoint}),
             vlessEncryption: encryption,
             port: i.port,
             // Use a stable, human-readable suffix to disambiguate names inside
@@ -564,6 +600,7 @@ function _resolveXrayTlsClientHints(node) {
  * vless://{uuid}@{host}:{port}?type={transport}&security={security}&...#{name}
  */
 function generateVlessURIForInbound(user, node, inbound) {
+    node = xrayEndpoint(node, inbound);
     const uuid = user.xrayUuid;
     if (!uuid) return null;
 
@@ -1062,6 +1099,7 @@ function supportsClashVlessEncryption(userAgent) {
 }
 
 function _buildClashVlessProxyForInbound(user, node, inbound) {
+    node = xrayEndpoint(node, inbound);
     const host = node.domain || node.ip;
     const transport = inbound.transport || 'tcp';
     const security = inbound.security || 'reality';
@@ -1242,6 +1280,7 @@ function generateClashYAML(user, nodes, routing, allowEncrypted = false) {
 }
 
 function _buildSingboxVlessOutboundForInbound(user, node, inbound) {
+    node = xrayEndpoint(node, inbound);
     const host = node.domain || node.ip;
     const transport = inbound.transport || 'tcp';
     const security = inbound.security || 'reality';
@@ -1345,8 +1384,9 @@ function _buildV2rayOutboundsForNode(user, node, tagOverride) {
 
     if (node.type === 'xray') {
         if (!user.xrayUuid) return [];
-        const host = node.domain || node.ip;
         getXrayPublishedInbounds(node).forEach((inbound, idx) => {
+            const endpoint = xrayEndpoint(node, inbound);
+            const host = endpoint.domain || endpoint.ip;
             const transport = inbound.transport || 'tcp';
             const security = inbound.security || 'reality';
             const displayName = _xrayInboundName(node, inbound);
@@ -1367,7 +1407,7 @@ function _buildV2rayOutboundsForNode(user, node, tagOverride) {
                     spiderX: inbound.realitySpiderX || '',
                 };
             } else if (security === 'tls') {
-                const tls = _resolveXrayTlsClientHints(node);
+                const tls = _resolveXrayTlsClientHints(endpoint);
                 streamSettings.security = 'tls';
                 streamSettings.tlsSettings = {
                     serverName: tls.sni || host,
@@ -1379,7 +1419,7 @@ function _buildV2rayOutboundsForNode(user, node, tagOverride) {
                 }
             }
 
-            const tlsHints = security === 'tls' ? _resolveXrayTlsClientHints(node) : null;
+            const tlsHints = security === 'tls' ? _resolveXrayTlsClientHints(endpoint) : null;
 
             if (transport === 'ws') {
                 const wsHost = inbound.wsHost || (tlsHints ? tlsHints.host : '');
@@ -2902,7 +2942,7 @@ function encryptionCacheSuffix(nodes) {
     const inbounds = [];
     for (const node of nodes) {
         if (node.type !== 'xray' || !node.xray) continue;
-        const extras = Array.isArray(node.xray.extraInbounds) ? node.xray.extraInbounds : [];
+        const extras = extraRows(node).map(({client}) => client);
         [node.xray, ...extras].forEach((inbound, index) => {
             if (encryptionRequested(inbound)) {
                 inbounds.push([String(node._id), index, index ? inbound.port : node.port, buildClientEncryption(inbound)]);
@@ -3007,7 +3047,11 @@ async function serveSubscription(req, res, ctx) {
     }
     // Do not reuse bodies generated before this publication policy existed.
     const clientCompatibility = (isSingbox || isClash) && allowEncrypted ? '+client-enc' : '';
-    const scopedFormat = `${cacheFormat}+vless-v1${clientCompatibility}${encryptionState}`;
+    // A late render can refill an evicted cache entry. Bind Rebuild bodies to
+    // the effective applied image, including the fail-closed empty roster.
+    const rebuildState = nodes.filter(n => n[rebuildExtras] !== undefined).map(n => [String(n._id), n[rebuildExtras]]);
+    const rebuildCache = rebuildState.length ? `+rebuild-extra:${createHash('sha256').update(JSON.stringify(rebuildState)).digest('hex')}` : '';
+    const scopedFormat = `${cacheFormat}+vless-v1${clientCompatibility}${encryptionState}${rebuildCache}`;
     const publicationCacheFormat = publicationVersion
         ? `${scopedFormat}+applied:${publicationVersion}:${nodes.map(n => String(n._id)).join(',')}` : scopedFormat;
     const cached = await cache.getSubscription(cacheToken, publicationCacheFormat);
