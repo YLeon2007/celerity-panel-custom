@@ -4,7 +4,7 @@ const {requireScope}=require('../middleware/auth');
 const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./panel/csrf');
 const {createRebuildService}=require('../services/rebuildService');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
-const {componentFor,previewForError,liveScopedTransitionUnavailable}=require('../services/rebuildCoordinator');
+const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable}=require('../services/rebuildCoordinator');
 const {neighborRefusalForError,componentSshUnavailable}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
 const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessage}=require('../services/rebuildOperationErrors');
@@ -170,10 +170,10 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  // Short-lived, session-bound acknowledgements only. No writes, progress,
  // persistence or recovery authority from this lookup. Active IDs are never
  // evicted while their original request may still be running.
- const applyStatuses=new Map();
- const pruneApplyStatuses=()=>{
+ const applyStatuses=new Map(), deleteStatuses=new Map();
+ const pruneStatuses=statuses=>{
     const now=Date.now();
-    for(const [id,row] of applyStatuses)if(row.expires<=now)applyStatuses.delete(id);
+    for(const [id,row] of statuses)if(row.expires<=now)statuses.delete(id);
  };
  const journalBinding=req=>applySession(req)&&sessionBinding(req.sessionID,req.session.adminUsername,
         operationSessionSecret??env.SESSION_SECRET??require('../../config').SESSION_SECRET);
@@ -225,14 +225,20 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             ||(!outcome.lateKcpCheck&&operationRefusalForError(e)))){
             outcome.applyRow.status='not-dispatched';
         }
-        record(outcome,outcome.rolledBack?'rolled-back':outcome.applyRow?.status==='not-dispatched'||outcome.noDispatchConfirmed===true?'refused':'unknown');
+        const deleteOperation=outcome.deleteOperation;
+        const deleteRefused=deleteOperation&&(outcome.applyStarted ? deleteRefusedBeforeDispatch(e,outcome.deleteInput)
+            : code==='REBUILD_INVALID_REQUEST'||code==='REBUILD_PREVIEW_REQUIRED');
+        if(deleteRefused)deleteOperation.row.status='not-dispatched';
+        record(outcome,outcome.rolledBack?'rolled-back':outcome.applyRow?.status==='not-dispatched'||outcome.noDispatchConfirmed===true||deleteRefused?'refused':'unknown');
         const status=code==='REBUILD_APPLY_STATUS_FULL'?429:code==='REBUILD_PREVIEW_REQUIRED'?428:code==='REBUILD_LINK_NOT_FOUND'?404:
             (['REBUILD_INVALID_REQUEST',PORTAL_EXIT_INVALID,INVALID_KCP_LINK_SETTINGS].includes(code))?400:409;
         res.status(status).json({error,...(outcome.operationId&&{operationId:outcome.operationId,
             applyOutcome:outcome.applyRow?.status??outcome.applyOutcome??'unknown'}),
+            ...(deleteRefused&&{operationId:deleteOperation.id,kind:'delete',deleteOutcome:'not-dispatched'}),
             ...(outcome.linkId?{desiredSaved:true,linkId:outcome.linkId}:{}),...(preview?{preview}:{}),...(fingerprintIssue?{fingerprintIssue}:{})});
     }finally{
         if(outcome.applyRow)outcome.applyRow.expires=Date.now()+applyStatusTtl;
+        if(outcome.deleteOperation)outcome.deleteOperation.row.expires=Date.now()+applyStatusTtl;
     }
  };
  const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false,outcome)=>{
@@ -265,7 +271,9 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
       throw fail('REBUILD_INVALID_REQUEST');
   if(linkId){
     startingApply(consent);
-    return service.execute({linkId:linkId.toLowerCase(),preview,remove,expectedPreview,...confirmation,...observed});
+    const input={linkId:linkId.toLowerCase(),preview,remove,expectedPreview,...confirmation,...observed};
+    if(outcome?.deleteOperation)outcome.deleteInput=input;
+    return service.execute(input);
   }
   // Unscoped Apply is only unambiguous if the DB contains one component.
   if(remove)throw fail('REBUILD_INVALID_REQUEST');
@@ -319,6 +327,14 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(!row||row.expires<=Date.now()||row.sessionId!==req.sessionID||row.actor!==req.session.adminUsername)return res.sendStatus(404);
     return res.json({operationId:id,status:row.status});
  });
+ router.get('/rebuild/operations/:id/delete',lockNoStore,read,(req,res)=>{
+    if(!applySession(req))return res.sendStatus(403);
+    const id=req.params.id;
+    const row=applyId(id)?deleteStatuses.get(id):null;
+    if(row?.status!=='not-dispatched'||row.expires<=Date.now()||row.sessionId!==req.sessionID||row.actor!==req.session.adminUsername)
+        return res.sendStatus(404);
+    return res.json({operationId:id,kind:'delete',status:row.status});
+ });
  router.get('/rebuild/operations/:id/journal',lockNoStore,read,async(req,res)=>{
     if(!applyId(req.params.id))return res.sendStatus(404);
     try{
@@ -334,7 +350,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(id!==undefined){
         if(!applyId(id)||!applySession(req))throw fail('REBUILD_INVALID_REQUEST');
         outcome.operationId=id;
-        pruneApplyStatuses();
+        pruneStatuses(applyStatuses);
         if(applyStatuses.has(id))throw fail('REBUILD_APPLY_ID_IN_USE');
         if(applyStatuses.size>=applyStatusLimit){
             outcome.applyOutcome='not-dispatched';
@@ -364,7 +380,16 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     return reply;
  }));
  router.delete('/links/:id',...write,wrap(async(req,outcome)=>{
-    watch(req,outcome,'delete',req.get?.('X-Rebuild-Operation-Id'));
+    const id=req.get?.('X-Rebuild-Operation-Id');
+    if(req.get?.('X-Rebuild-Operation-Journal')==='1'&&applyId(id)&&applySession(req)){
+        pruneStatuses(deleteStatuses);
+        if(deleteStatuses.has(id))throw fail('REBUILD_APPLY_ID_IN_USE');
+        if(deleteStatuses.size>=applyStatusLimit)throw fail('REBUILD_APPLY_STATUS_FULL');
+        const row={sessionId:req.sessionID,actor:req.session.adminUsername,status:'unknown',expires:Infinity};
+        deleteStatuses.set(id,row);
+        outcome.deleteOperation={id,row};
+    }
+    watch(req,outcome,'delete',id);
     const reply={executionMode:'rebuild',deleted:req.params.id,...(await run(req,false,true,false,false,outcome))};
     record(outcome,reply.executionMode==='rebuild'&&reply.deleted===req.params.id&&reply.allowed===true&&
         typeof reply.previewId==='string'&&reply.previewId===req.body?.expectedPreview&&!Object.hasOwn(reply,'error')?'succeeded':'unknown');

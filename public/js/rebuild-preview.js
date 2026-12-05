@@ -555,31 +555,42 @@
             warning: (attempt.afterRemoval ? [attempt.detail, safety] : [safety, attempt.detail]).filter(Boolean).join(' '),
             details: `${labels.operationId}: ${attempt.id}`, allowed: false, lookup: async current => {
                 let reply;
-                try { if (attempt.kind !== 'delete') reply = await cascadeJson(`/rebuild/operations/${attempt.id}`, { timeout: 5000 }); }
+                const removing = attempt.kind === 'delete';
+                try { reply = await cascadeJson(`/rebuild/operations/${attempt.id}${removing ? '/delete' : ''}`, { timeout: 5000 }); }
                 catch (_) { /* Only exact matching receipts can resolve the attempt. */ }
                 const stillCurrent = () => current() && applyAttempt === attempt;
                 if (!stillCurrent()) return;
-                const receipt = reply?.status === 200 && reply.data?.operationId === attempt.id && Object.keys(reply.data).length === 2
-                    ? reply.data.status : undefined;
+                const data = reply?.data;
+                const receipt = reply?.status === 200 && data?.operationId === attempt.id && (removing
+                    ? data.kind === 'delete' && data.status === 'not-dispatched' && Object.keys(data).length === 3
+                    : Object.keys(data).length === 2) ? data.status : undefined;
                 const detail = await window.C3RebuildProgress?.restore(attempt.id, attempt.kind, stillCurrent, receipt);
                 if (!stillCurrent()) return;
-                const deleted = attempt.kind === 'delete' && detail?.kind === 'delete' && detail.status === 'succeeded';
+                const deleted = removing && !receipt && detail?.kind === 'delete' && detail.status === 'succeeded';
                 const status = deleted ? 'succeeded' : receipt;
                 if (status !== 'succeeded' && status !== 'not-dispatched') return;
                 finishApply(attempt.id);
                 if (attempt.readback) void Promise.resolve().then(() => attempt.readback(status)).catch(() => {});
-                return status === 'succeeded' ? (deleted ? labels.deleteConfirmed : labels.applyConfirmed) : labels.applyNotDispatched;
+                return status === 'succeeded' ? (deleted ? labels.deleteConfirmed : labels.applyConfirmed)
+                    : removing ? labels.refused : labels.applyNotDispatched;
             } }, labels);
     }
     const isPreviewId = id => typeof id === 'string' && /^(?:[a-f0-9]{64}|[a-f0-9]{128})(?![\s\S])/.test(id);
     const csrfRejected = (status, data) => status === 403 && data?.error === 'CSRF validation failed' && Object.keys(data).length === 2 &&
         ['CSRF_TOKEN_INVALID', 'CSRF_ORIGIN_INVALID', 'CSRF_AUTH_REQUIRED'].includes(data.code);
 
-    function deleteReceipt(reply, linkId, expectedPreview) {
+    function deleteReceipt(reply, linkId, expectedPreview, operationId) {
         const { status, data } = reply ?? {};
         if (status === 200 && data?.executionMode === 'rebuild' && data.allowed === true && data.deleted === linkId &&
             data.previewId === expectedPreview && !Object.hasOwn(data, 'error')) return 'succeeded';
-        if (csrfRejected(status, data) || ordinaryStale(status, data, expectedPreview)) return 'failed';
+        if (csrfRejected(status, data)) return 'failed';
+        const stale = ordinaryStale(status, data, expectedPreview);
+        if (operationId === undefined) return stale ? 'failed' : undefined;
+        if (!isOperationId(operationId) || data?.operationId !== operationId || data.kind !== 'delete' ||
+            data.deleteOutcome !== 'not-dispatched') return;
+        const code = data.error?.code;
+        if (stale || status === 409 && code === 'REBUILD_LINK_CHANGED' || status === 400 && code === 'REBUILD_INVALID_REQUEST' ||
+            status === 404 && code === 'REBUILD_LINK_NOT_FOUND' || status === 428 && code === 'REBUILD_PREVIEW_REQUIRED') return 'failed';
     }
 
     // Only the ordinary coordinator's pre-write stale check attaches a fresh
@@ -643,13 +654,13 @@
             const operationId = window.C3RebuildProgress ? beginApply('delete') : undefined;
             if (operationId === null) return await showApplyUnknown();
             const send = () => cascadeJson(`/links/${linkId}`, { method: 'DELETE', csrf, body: { expectedPreview }, timeout: 120000, operationId });
-            const classify = ({ value }) => deleteReceipt(value, linkId, expectedPreview);
+            const classify = ({ value }) => deleteReceipt(value, linkId, expectedPreview, operationId);
             try {
                 const tracked = operationId && await window.C3RebuildProgress.track(operationId, 'delete', send, classify);
                 const value = operationId ? tracked.value : await send();
                 if (tracked?.recovered || classify({ value }) === 'succeeded') key = 'ordinaryDeleted';
-                else if (ordinaryStale(value?.status, value?.data, expectedPreview)) key = 'ordinaryStale';
-                else if (csrfRejected(value?.status, value?.data)) key = 'confirmRefused';
+                else if (classify({ value }) === 'failed') key = ordinaryStale(value?.status, value?.data, expectedPreview)
+                    ? 'ordinaryStale' : 'confirmRefused';
             } catch (_) { /* A lost reply does not prove that Remove was not dispatched. */ }
             if (operationId && key === 'confirmUnknown') {
                 const readback = () => refreshRemovedLink(linkId);

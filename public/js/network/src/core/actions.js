@@ -236,6 +236,8 @@ export function createActions(store) {
             await dialog.showApplyUnknown();
             return false;
         }
+        const deleteRefused = err => err instanceof RebuildRequestError &&
+            dialog.deleteReceipt?.({ status: err.status, data: err.body }, linkId, token, operationId) === 'failed';
         try {
             client.assertSession();
             markWrite();
@@ -246,16 +248,18 @@ export function createActions(store) {
                 && (!operationId || removing || dialog.applySucceeded(reply, operationId, token));
             const tracked = operationId && await window.C3RebuildProgress?.track(operationId, removing ? 'delete' : 'apply', send,
                 ({ value, error }) => matches(value) ? 'succeeded' : error instanceof SessionChanged || error?.csrfRejected ||
-                    (!removing && error && dialog.applyRefused(error.status, error.body, operationId)) ? 'failed' : undefined);
+                    (removing ? deleteRefused(error) : error && dialog.applyRefused(error.status, error.body, operationId)) ? 'failed' : undefined);
             if (!tracked?.recovered && tracked?.error) throw tracked.error;
             if (!tracked?.recovered && !matches(tracked ? tracked.value : await send())) throw new Error('Unconfirmed Rebuild write');
         } catch (err) {
             const info = refusalInfo(err);
+            const confirmedDeleteRefusal = removing && operationId && deleteRefused(err);
             if (operationId && !(err instanceof SessionChanged) && !err.csrfRejected
-                && (removing || !dialog.applyRefused(err.status, err.body, operationId))) {
+                && !(removing ? confirmedDeleteRefusal : dialog.applyRefused(err.status, err.body, operationId))) {
                 const related = err.status === 409 && err.body?.operationId === operationId && err.body.applyOutcome === 'unknown';
                 const detail = related && dialog.describeApplyFailure?.(err.status, err.body.error)?.message;
-                await refuse(detail || (removing ? info.message : undefined), undefined, operationId);
+                // A stale code without a receipt must not suggest starting a new Preview.
+                await refuse(detail || (removing && !stale.has(err.body?.error?.code) ? info.message : undefined), undefined, operationId);
                 return false;
             }
             dialog.finishApply?.(operationId);
@@ -263,7 +267,8 @@ export function createActions(store) {
             const code = err.body?.error?.code;
             const message = code === 'REBUILD_APPLY_STATUS_FULL' ? labels?.applyStatusFull
                 : code === 'REBUILD_REALITY_FINGERPRINT_UNSUPPORTED' ? labels?.fingerprint?.refused
-                    : info.message || (operationId ? labels?.applyNotDispatched : null);
+                    : info.message || (confirmedDeleteRefusal ? dialog.operationErrorText?.(err.body?.error) || labels?.refused
+                        : operationId ? labels?.applyNotDispatched : null);
             await refuse(message || t('map.rebuild.writeUnconfirmed'),
                 info.title || (!removing && !operationId && !info.message ? labels?.applyUnknownTitle : undefined));
             return false;

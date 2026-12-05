@@ -19,6 +19,10 @@ function previewRefusal(code, preview) {
     return error;
 }
 const previewForError = error => publicPreviews.get(error);
+// The same error codes can also escape after publishing or settling DELETE.
+// Only these coordinator branches can attest the phase for this exact input.
+const deleteRefusals = new WeakMap();
+const deleteRefusedBeforeDispatch = (error, request) => !!request && deleteRefusals.get(error) === request;
 const id = obj => String(obj?._id ?? obj);
 const ends = row => [id(row.portalNode), id(row.bridgeNode)];
 const incidentTo = (row, nodeId) => [...ends(row), ...[row.source,row.target,row.rebuildApplied?.listener]
@@ -140,6 +144,10 @@ const runRebuild = (d, req) => runGraph(d, req);
 const runRetireGraph = (d, req) => runGraph(d, req, true);
 async function runGraph(d, req, retire = false) {
     const progress = !req.preview && !retire ? req.progress : undefined;
+    const beforeDeleteDispatch = error => {
+        if (!retire && !req.preview && req.remove === true) deleteRefusals.set(error, req);
+        return error;
+    };
     const progressNodeName = d.progressNodeName ?? d.nodeName;
     // The public node selector is narrower than the trusted internal node seed.
     const nodeSelected=!retire&&req.nodeSelection===true;
@@ -154,7 +162,7 @@ async function runGraph(d, req, retire = false) {
         const confirmedLinks=!req.preview && req.expectedPreview?.length===128;
         if (!explicitAnchor && !req.nodeId) {
             if(req.remove&&req.linkId)await d.assertExitsUnused?.([req.linkId]);
-            throw fail(confirmedLinks?'REBUILD_LINK_CHANGED':'REBUILD_LINK_NOT_FOUND');
+            throw beforeDeleteDispatch(fail(confirmedLinks?'REBUILD_LINK_CHANGED':'REBUILD_LINK_NOT_FOUND'));
         }
         const retirement=retire?retirementScope(inventory,req.nodeId):null;
         const seeds=explicitAnchor?ends(explicitAnchor):[req.nodeId];
@@ -185,7 +193,7 @@ async function runGraph(d, req, retire = false) {
             const linkVersion=fingerprintLinks(retirement?links:inputs(inventory));
             if(retirement)retirement.version=linkVersion;
             if(confirmedLinks && !req.expectedPreview.startsWith(linkVersion)) {
-                throw fail('REBUILD_LINK_CHANGED');
+                throw beforeDeleteDispatch(fail('REBUILD_LINK_CHANGED'));
             }
             if(links.some(row=>row.lifecycle||nodeSelected&&row.rebuildDelete)) throw fail('REBUILD_CONFLICTING_LINK_LIFECYCLE');
             if(retire)checkRetirementLinks(links);
@@ -371,7 +379,7 @@ async function runGraph(d, req, retire = false) {
                 !protectedChanged&&!singletonCompatible?'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED':'REBUILD_CLIENT_CHANGE',result);
             if(accepts&&!clientAccepted)throw previewRefusal('REBUILD_PREVIEW_CHANGED',{...result,allowed:false});
             if(stale&&kcpVersions?.length)refuseStaleKcpPreview();
-            if(stale)throw previewRefusal('REBUILD_PREVIEW_CHANGED',result);
+            if(stale)throw beforeDeleteDispatch(previewRefusal('REBUILD_PREVIEW_CHANGED',result));
             await verify();
             progress?.success();
             if(accountActivation){
@@ -463,4 +471,4 @@ async function runGraph(d, req, retire = false) {
         });
     });
 }
-module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,liveScopedTransitionUnavailable};
+module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable};
