@@ -312,6 +312,13 @@ async function runGraph(d, req, retire = false) {
             const liveScoped=hasObservedScopedTransit(observedMain,links);
             const desiredScoped=transit?.after?.length>0;
             const scoped=liveScoped||desiredScoped||!!transit?.blocked;
+            // Bind any independently qualified preimage to this Preview. This
+            // is not activation authority and does not modify the pair veto.
+            if(scoped&&clientExtraChange&&protectedChanged&&safeClients&&anchor&&!singleton&&
+                !removed.length&&!accountScope&&!kcpVersions?.length&&!retire&&!req.remove&&clientAuthority!==false){
+                const inspection=await d.inspectSelectedMain?.({nodes,links,preimages,candidates,change:clientExtraChange,checkSnapshot});
+                if(inspection)fingerprint.update(JSON.stringify(['selected-main-preflight-v1',inspection.binding]));
+            }
             // An account transition cannot borrow scoped activation, removal
             // or retirement authority. File equality alone is not preparation.
             const accountPlan=accountScope&&!scoped&&!protectedChanged&&!retire&&!nodeSelected&&!req.remove&&!removed.length&&!kcpVersions?.length

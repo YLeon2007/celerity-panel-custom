@@ -30,7 +30,7 @@ const query = get => ({ select() { return this; }, read() { return this; }, read
     lean: async () => structuredClone(get()) });
 
 function mount(t, { installed = false, draft = false, empty = false, subscription = false, extraInstalled = false,
-    observe = (_req,res,next) => next(), operations } = {}) {
+    observe = (_req,res,next) => next(), operations, scopedMembership = false, selectedMainReader } = {}) {
     t.mock.method(generator, 'buildPanelInlineCertificate', () => null);
     const key = generateX25519KeysLocal();
     const cards = [P,R,B].map((_id, i) => ({ _id, name: ['Portal','Relay','Bridge'][i], active: true, type:'xray',
@@ -41,6 +41,10 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
             realityPrivateKey:key.privateKey, realityPublicKey:key.publicKey,
         } }));
     if(extraInstalled)cards[0].xray.extraInbounds=[{...extra}];
+    if(scopedMembership)cards[0].xray={inboundTag:'vless-in',apiPort:61000,security:'tls',tlsSource:'self-signed',
+        transport:'tcp',extraInbounds:extraInstalled?[{...extra}]:[]};
+    const downstream='7'.repeat(24);
+    if(scopedMembership)cards.push({...cards[1],_id:downstream,name:'Downstream',ip:'192.0.2.4',domain:'downstream.fixture.invalid'});
     const states=installed?[{_id:R,node:R,clientCidr:'10.99.0.0/24',tproxyPort:12345,fwmark:1,routeTable:100,
         status:'installed',desiredState:'installed',secretRevision:1,routingMode:'follow-relay',routingVersion:1,
         backupId,rebuildMachineId:machineId,rebuildInstallToken:uuid(1)}]:[];
@@ -49,6 +53,13 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
         _id,portalNode,bridgeNode,active:true,mode:'reverse',tunnelProtocol:'vless',tunnelTransport:'tcp',
         tunnelPort:41001+i,tunnelSecurity:'none',tunnelEncryption:'none',tunnelUuid:uuid(95+i),rebuildApplied:null,
     }));
+    if(scopedMembership){
+        rows[0].rebuildExit=rows[0].rebuildAppliedExit={nodeId:B,relayGeo:false};
+        rows.push({...rows[1],_id:'8'.repeat(24),portalNode:downstream,tunnelPort:41003,tunnelUuid:uuid(97),priority:100},
+            {...rows[1],_id:'6'.repeat(24),portalNode:downstream,tunnelPort:41004,tunnelUuid:uuid(98),priority:200,
+                geoRouting:{enabled:true,domains:['domain:geo.fixture.invalid'],geoip:[]}});
+        rows[1].bridgeNode=downstream;
+    }
     const env={C3_REBUILD_ENABLED:'true',PANEL_DOMAIN:'panel.fixture.invalid', ...(installed&&{
         C3_REBUILD_L2TP_INSTALL_ENABLED:'true', C3_REBUILD_L2TP_RELAY_ID:R, C3_REBUILD_L2TP_RELAY_MACHINE_ID:machineId,
         C3_REBUILD_L2TP_SSH_SHA256:'c'.repeat(64),
@@ -62,6 +73,8 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
         for(const row of rows)row.rebuildApplied=appliedLink(row);
         for(const pair of make({nodes:cards,links:rows}))profiles.set(`${pair.nodeId}:${pair.profile}`,JSON.stringify(pair.config));
     }
+    if(scopedMembership)for(const row of rows)Object.assign(row,{status:'deployed',rebuildApplyEpoch:'d'.repeat(32),
+        rebuildAppliedMainSha256:profileSha256(profiles.get(`${row.portalNode}:main`))});
     if(extraInstalled){
         // Seed a historically installed extra with the actual composed preimage.
         const oldMain=JSON.parse(profiles.get(`${P}:main`));
@@ -189,7 +202,7 @@ h['transit_inbounds'](h['unique_profile'](record), h['apply_transit'](record))
         t.mock.method(require('../../../models/hyUserModel'),'findOne',()=>({populate(){return this;},then(fn){return fn(viewer);}}));
         t.mock.method(require('../../../services/uaStatsService'),'track',()=>{});
     }
-    const service=createRebuildService({env,Node:model,Link,State,L2tpUser:readArgs,locks,
+    const service=createRebuildService({env,Node:model,Link,State,L2tpUser:readArgs,locks,selectedMainReader,
         assertNoRelayAccountIntent:async()=>held(),sync:{_getUsersForNode:async node=>structuredClone(users.get(node._id))},
         cache:subscription?cache:{async invalidateAllSubscriptions(){held();trace.push('invalidate');}},
         connect:node=>createTransport(node,ssh(node._id,false)),

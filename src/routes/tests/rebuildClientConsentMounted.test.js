@@ -2,6 +2,11 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const { spawnSync } = require('node:child_process');
+const { mkdtempSync, readFileSync, writeFileSync, statSync, renameSync, rmSync } = require('node:fs');
+const { join } = require('node:path');
+const { tmpdir } = require('node:os');
 const { generateX25519KeysLocal } = require('../../services/cryptoService');
 const { publicationField, managedInboundSha256 } = require('../../services/rebuildExtraInboundPublication');
 const { mount, PUBLIC, P, R, B, L, M, oldSni, newSni, extra, uuid } = require('./helpers/rebuildClientConsentFixture');
@@ -220,6 +225,136 @@ for(const kind of ['added','removed'])test(`mounted portal membership ${kind} is
     assert.deepEqual(f.trace,[]);
     assert.equal(f.owner,undefined);
     t.diagnostic('No consent; Confirm 409 REBUILD_CLIENT_CHANGE; matching operation GET not-dispatched; zero effects');
+});
+
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+
+for (const dropping of [false,true]) test(`scoped selected MAIN ${dropping?'Drop':'Add'} binds native file preimages but cannot dispatch`,async t=>{
+    const root=mkdtempSync(join(tmpdir(),'selected-main-'));
+    t.after(()=>rmSync(root,{recursive:true,force:true}));
+    const preflight=require('../../services/rebuildSelectedMainPreflight');
+    const inspect=preflight.inspectSelectedMainPreflight, inspections=[];
+    t.mock.method(preflight,'inspectSelectedMainPreflight',async input=>{
+        const proof=await inspect(input);
+        inspections.push({input,proof});
+        return proof;
+    });
+    const selector={nodeId:P}, selected=`${P}:main`;
+    let census=0, drift=false, missingHistory=false;
+    const file=key=>join(root,key);
+    const reader={
+        async observeProfiles({nodeId,nodeIds}){
+            assert.equal(nodeId,P);
+            assert.deepEqual(nodeIds,f.cards.map(row=>row._id).sort());
+            assert.ok(f.owner);
+            if(++census===2&&drift){
+                const path=file(`${B}:bridge`);
+                writeFileSync(`${path}.next`,readFileSync(path),{flag:'wx',mode:0o600});
+                renameSync(`${path}.next`,path);
+            }
+            return [...f.profiles.keys()].map(key=>{
+                const [nodeId,profile]=key.split(':');
+                const {dev,ino,ctimeNs}=statSync(file(key),{bigint:true});
+                return {nodeId,profile,bytes:readFileSync(file(key)),generation:sha(`${dev}:${ino}:${ctimeNs}`)};
+            });
+        },
+        async previousExtras({nodeId,mainSha256}){
+            assert.ok(f.owner);
+            assert.equal(nodeId,P);
+            if(missingHistory)return;
+            const archive=JSON.parse(readFileSync(file('history')));
+            assert.equal(mainSha256,archive.mainSha256);
+            return archive.extras;
+        },
+        apply(){assert.fail('an observation seam must never be used as a writer');},
+    };
+    const f=mount(t,{scopedMembership:true,extraInstalled:dropping,selectedMainReader:reader});
+    const node=f.cards[0], prior=structuredClone(node);
+    for(const [key,bytes] of f.profiles)writeFileSync(file(key),bytes,{flag:'wx',mode:0o600});
+    writeFileSync(file('history'),JSON.stringify({mainSha256:sha(f.profiles.get(selected)),extras:prior.xray.extraInbounds}),{mode:0o600});
+    const untouched=await f.preview(selector);
+    assert.deepEqual([untouched.status,untouched.body.noChanges,untouched.body.allowed,census],[200,true,true,0]);
+    node.xray.extraInbounds=dropping?[]:[{...extra}];
+    const cards=structuredClone(f.cards), links=structuredClone(f.rows), profiles=structuredClone(f.profiles);
+
+    const response=await f.preview(selector), report=response.body;
+    assert.equal(response.status,200,JSON.stringify(report));
+    assert.equal(report.allowed,false);
+    assert.equal(report.acceptClientChanges,undefined);
+    assert.equal(report.clientChangesConfirmable,undefined);
+    assert.equal(census,2,JSON.stringify({report,inspections:inspections.length}));
+    assert.equal(inspections.length,1);
+    const {input,proof}=inspections[0];
+    assert.ok(proof,'expected the exact composed delta to pass read-side qualification');
+    assert.doesNotMatch(JSON.stringify(report),new RegExp(proof.beforeMainSha256+'|'+proof.templateMainSha256));
+
+    // Invoke the real host plan on the mounted composer's exact bytes, not a
+    // canned successor. The drained client image is synthetic; no host writer
+    // or daemon is invoked here. Native roundtrip is a separate integration test.
+    const {buildAgentConfig}=require('../../services/nodeSetup');
+    const agent=card=>JSON.stringify(buildAgentConfig(card,'fixture-membership-token',19105,61000,true));
+    const template=JSON.stringify(input.candidates.find(row=>row.nodeId===P&&row.profile==='main').config);
+    assert.equal(proof.templateMainSha256,sha(template));
+    const native=spawnSync('/usr/bin/python3',['-I','-B','-c',`
+import hashlib, json, sys
+sys.path.insert(0, sys.argv[1])
+from rebuildMembershipPlan import MembershipPlan, NamedUser
+d = json.load(sys.stdin)
+images = {key: value.encode() for key, value in d['images'].items()}
+plan = MembershipPlan(tag=d['tag'], **images)
+drained = json.loads(images['main_before'])
+account = NamedUser(*d['account'])
+for row in drained['inbounds']:
+    if row['tag'] in plan.before:
+        flow = plan.before[row['tag']]
+        row['settings']['clients'] = [dict(id=account.uuid, email=account.email, level=0, **({'flow':flow} if flow else {}))]
+final = plan.frozen_main(json.dumps(drained).encode(), (account,))
+print(hashlib.sha256(final).hexdigest())
+`,join(__dirname,'../../services')],{env:{},timeout:4000,encoding:'utf8',input:JSON.stringify({
+        tag:extra.inboundTag,account:['subscriber@example.invalid',f.users.get(P)[0].xrayUuid],images:{
+            main_before:readFileSync(file(selected),'utf8'),main_after:template,agent_before:agent(prior),agent_after:agent(node),
+        },
+    })});
+    assert.equal(native.status,0,native.stderr);
+    assert.match(native.stdout,/^[a-f0-9]{64}\n$/);
+    assert.notEqual(native.stdout.trim(),proof.templateMainSha256);
+
+    const optAttempt={...report,acceptClientChanges:'b'.repeat(64)};
+    const exactId=uuid(dropping?63:62);
+    const exact=await f.confirm(optAttempt,selector,{operationId:exactId});
+    assert.deepEqual([exact.status,exact.body.error.code,exact.body.operationId,exact.body.applyOutcome],
+        [409,'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE',exactId,'not-dispatched']);
+    assert.deepEqual(exact.body.preview,report);
+    assert.equal(census,4);
+    assert.deepEqual(inspections[1].proof,proof);
+
+    // A second census with the same bytes but a replaced peer inode cannot
+    // qualify (including during a forged Confirm on the mounted route).
+    drift=true;census=0;
+    const operationId=uuid(dropping?61:60);
+    const refused=await f.confirm(optAttempt,selector,{operationId});
+    assert.equal(census,2);
+    assert.equal(inspections.length,3);
+    assert.equal(inspections[2].proof,undefined);
+    assert.deepEqual([refused.status,refused.body.operationId,refused.body.applyOutcome],[409,operationId,'not-dispatched']);
+    assert.notEqual(refused.body.preview.previewId,report.previewId);
+    assert.deepEqual(await f.send(`${PUBLIC}/rebuild/operations/${operationId}`),{status:200,body:{operationId,status:'not-dispatched'}});
+    if(dropping){
+        // A historical publication row alone is not the previous descriptor.
+        drift=false;census=0;missingHistory=true;
+        const out=await f.preview(selector);
+        assert.equal(out.status,200);
+        assert.equal(out.body.acceptClientChanges,undefined);
+        assert.equal(census,1);
+        assert.equal(inspections[3].proof,undefined);
+    }
+    assert.deepEqual(f.cards,cards);
+    assert.deepEqual(f.rows,links);
+    assert.deepEqual(f.profiles,profiles);
+    for(const [key,bytes] of profiles)assert.equal(readFileSync(file(key),'utf8'),bytes);
+    assert.deepEqual(f.trace,[]);
+    assert.deepEqual(f.hostEffects,[]);
+    assert.equal(f.owner,undefined);
 });
 
 test('confirmed same-tag portal edit refreshes an installed extra with both caches warm',async t=>{

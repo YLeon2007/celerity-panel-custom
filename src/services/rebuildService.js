@@ -76,7 +76,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     L2tpUser=require('../modules/relay-l2tp/models/l2tpUserModel'),
     createRelayDirect=options=>require('./rebuildRelayDirect').createRelayDirect(options),
     assertNoRelayAccountIntent=()=>assertNoPendingRelayAccounts(L2tpUser.db),
-    serialMainAuthority,
+    serialMainAuthority,selectedMainReader,
     grantDb=env===process.env?L2tpUser.db:undefined,
     relayGrantStore=grantDb&&{snapshot:()=>require('./rebuildRelayGrantStore').createRelayGrantStore({db:grantDb,env}).snapshot()}}={}){
     const gate=()=>{if(!isRebuildEnabled(env))throw fail('REBUILD_DISABLED');};
@@ -299,7 +299,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         // anchor-bound account write or a serial MAIN/agent window. Those
         // submodes still require the existing explicit-link flow.
         const serialEligible=env.C3_REBUILD_CHAIN_APPLY==='1'&&(!!serial||stockSerialAvailable)&&!retire&&!nodeSelected&&!req.remove&&(req.preview===true||req.expectedPreview?.length===128);
-        let stockInputs, accountPorts, accountExits, checkClientAuthority;
+        let stockInputs, accountPorts, accountExits, checkClientAuthority, selectedMainComposition;
         let clientPublicationCard, clientPublicationMain, extraEditPreimage, editedExtraPublication, preparedClientPublication;
         const accountNetworkProofs=new Map();
         const readAccountNetwork=async transport=>{
@@ -513,6 +513,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(hasProtectedClientInbound(main,node.xray?.inboundTag||'vless-in'))bridgesWithClientInbound.add(id);
                 }
                 const composition={nodes,links:prepared,dialerVersions:endpointVersions,affectedNodeIds:ids,usersByNode,bridgesWithClientInbound,panelTls,followRelayStates,controlPlaneAddresses};
+                // This constructor seam supplies an independent read census only.
+                // Never borrow the already-held Full Sync path or a custom composer.
+                if(typeof selectedMainReader?.observeProfiles==='function'&&compose===composeRebuildProfiles&&
+                    alreadyHeld===undefined&&nodeSelected&&!singleton&&!settledRelay&&roles.get(req.nodeId)==='portal'&&
+                    !states.size&&!accountExitsByRelay.size)selectedMainComposition=composition;
                 if(stockMain&&!req.preview)stockInputs={env,transports,bindings,composition,admittedNodes:nodes,admittedStates:states,verifyApply};
                 let candidates,accountNetwork;
                 accountPorts=new Map();
@@ -633,6 +638,20 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     return tags.length?{...p,publishedKeyMismatchTags:tags}:p;
                 })};
             },
+            ...(selectedMainReader&&{async inspectSelectedMain({nodes,links,preimages,candidates,change,checkSnapshot}){
+                if(!selectedMainComposition)return;
+                const {inspectSelectedMainPreflight}=require('./rebuildSelectedMainPreflight');
+                const held=nodes.map(nodeLockVerifier);
+                return inspectSelectedMainPreflight({nodeId:req.nodeId,nodes,links,composition:selectedMainComposition,
+                    preimages,candidates,change,reader:selectedMainReader,async verify(){
+                        if(!held.every(check=>check()))throw fail('REBUILD_LOCK_LOST');
+                        await verifyApply();
+                        await checkSnapshot();
+                        await checkClientAuthority();
+                        await verifyApply();
+                        if(!held.every(check=>check()))throw fail('REBUILD_LOCK_LOST');
+                    }});
+            }}),
             async checkAccountPorts(plan){
                 if(settledRelay)return;
                 for(const [id,rows] of accountPorts??[]){
