@@ -5,8 +5,7 @@
 })(function () {
     'use strict';
     const REVERSE_WINDOW = 90_000;
-    // Ordinary health runs once a minute. Allow one interval of slack, not an indefinitely green sample.
-    const ORDINARY_WINDOW = 120_000;
+    const CLASSIC_REVERSE_WINDOW = 120_000;
     const FALLBACK = '—';
     const knownErrors = new Map([
         ['CLASSIC_DEPLOY_PORT_CONFLICT', 'portConflict'],
@@ -29,21 +28,24 @@
         const times = [time(link.lastHealthCheck), time(link.lastObservationAt)].filter(at => observed(at, now));
         return times.length ? Math.max(...times) : null;
     }
+    function canShowRuntime(link) {
+        return !(isKcp(link) || link.isCdnEdge || link.isInternetEdge || link.missingEndpoint || busy(link)
+            || draft(link) || link.hasUnappliedChanges || applyErrorOf(link));
+    }
     function runtimeDeadline(link, now = Date.now(), classic = false) {
-        if (isKcp(link) || link.isCdnEdge || link.isInternetEdge || link.missingEndpoint || busy(link)
-            || draft(link) || link.hasUnappliedChanges || applyErrorOf(link)
-            || !['online', 'offline', 'deployed'].includes(link.status)) return null;
-        if (link.mode !== 'forward' && !classic) {
+        // Forward uses the latest projected probe state, not an expiring observation.
+        if (link.mode === 'forward' || !canShowRuntime(link) || !['online', 'offline', 'deployed'].includes(link.status)) return null;
+        if (!classic) {
             if (link.status === 'online' && fresh(link.observationExpiresAt, REVERSE_WINDOW, now)) return link.observationExpiresAt;
             if (link.status === 'deployed' && fresh(link.disconnectExpiresAt, REVERSE_WINDOW, now)) return link.disconnectExpiresAt;
             return null;
         }
         const at = time(link.lastHealthCheck);
-        return link.status !== 'deployed' && observed(at, now) && fresh(at + ORDINARY_WINDOW, ORDINARY_WINDOW, now)
-            ? at + ORDINARY_WINDOW : null;
+        return link.status !== 'deployed' && observed(at, now) && fresh(at + CLASSIC_REVERSE_WINDOW, CLASSIC_REVERSE_WINDOW, now)
+            ? at + CLASSIC_REVERSE_WINDOW : null;
     }
     function latency(link, now = Date.now(), classic = false) {
-        return link.status === 'online' && runtimeDeadline(link, now, classic) !== null
+        return link.status === 'online' && (link.mode === 'forward' ? canShowRuntime(link) : runtimeDeadline(link, now, classic) !== null)
             && Number.isFinite(link.latencyMs) && link.latencyMs >= 0 ? link.latencyMs : null;
     }
     // Display only. Never replace the canonical health or its expiry.
@@ -80,7 +82,8 @@
         const status = retained?.status ?? link.status;
         const withPause = text => [applying && show('applying'), text, retained && show('paused')].filter(Boolean).join(' · ');
         const isForward = link.mode === 'forward';
-        if (until !== null && (status === 'offline' || status === 'deployed')) {
+        const hasState = until !== null || (isForward && canShowRuntime(link));
+        if (hasState && (status === 'offline' || (!isForward && status === 'deployed'))) {
             const [dialer, listener] = isForward ? [source, target] : [target, source];
             const from = nodeName(dialer), to = nodeName(listener), ip = listener?.ip;
             const validPort = Number.isInteger(link.tunnelPort) && link.tunnelPort > 0 && link.tunnelPort <= 65535;
@@ -91,7 +94,7 @@
         if (link.status === 'deployed' && link.tunnelTransport === 'kcp' && link.tunnelVerification === 'mkcp_runtime_unsupported') {
             return only('mkcp');
         }
-        if (until !== null && status === 'online') {
+        if (hasState && status === 'online') {
             const ms = retained ? retained.latencyMs : latency(link, now, classic);
             return { text: withPause([show('online'), Number.isFinite(ms) && ms >= 0 ? show('ms', { ms }) : '',
                 when ? show('checked', { when }) : ''].filter(Boolean).join(' · ')), until };

@@ -26,14 +26,28 @@ test('drawer prioritizes lifecycle and application errors, and does not leak dia
 
 test('tunnel failures name the dialer and listener, not SSH', () => {
     const down = { ...forward, status: 'offline', lastError: 'Bridge unreachable on tunnel port' };
-    assert.deepEqual(describe(down), { text: 'P не подключается к шлюзу B', hint: 'Проверьте исходящий доступ с P к [2001:db8::2]:443.', until: now + 110_000 });
+    assert.deepEqual(describe(down), { text: 'P не подключается к шлюзу B', hint: 'Проверьте исходящий доступ с P к [2001:db8::2]:443.', until: null });
     const cut = { ...reverse, status: 'deployed', observationExpiresAt: undefined, lastObservationAt: at, disconnectExpiresAt: now + 80_000 };
     assert.deepEqual(describe(cut), { text: 'Шлюз B не подключается к P', hint: 'Проверьте исходящий доступ с B к 192.0.2.1:443.', until: now + 80_000 });
     assert.match(describe(cut, { now: now + 80_000 }).text, /Нет свежих данных.*15:04/);
     assert.match(describe({ ...cut, disconnectExpiresAt: undefined }).text, /Нет свежих данных/);
 });
 
-test('only fresh numeric RTT renders, with zero a valid sample and no fallback to old ping', () => {
+test('forward uses projected online/offline and RTT without a timestamp gate (v1.6.50)', () => {
+    for (const classic of [false, true]) {
+        for (const lastHealthCheck of [undefined, null, now + 1, now - 120_000, now - 86_400_000]) {
+            const link = { ...forward, lastHealthCheck, observationExpiresAt: now - 1, disconnectExpiresAt: now - 1 };
+            assert.equal(state.runtimeDeadline(link, now, classic), null);
+            assert.equal(state.latency(link, now, classic), 23);
+            assert.match(describe(link, { classic }).text, /^✅ Работает · 23 мс(?: · проверено \d{2}:\d{2})?$/);
+            const down = { ...link, status: 'offline' };
+            assert.equal(state.latency(down, now, classic), null);
+            assert.equal(describe(down, { classic }).text, 'P не подключается к шлюзу B');
+        }
+    }
+});
+
+test('only valid numeric RTT renders, with zero a valid sample and no fallback to old ping', () => {
     assert.equal(state.latency(forward, now), 23);
     assert.equal(state.latency(reverse, now), 23);
     assert.match(describe(forward).text, /✅ Работает · 23 мс · проверено 15:04/);
@@ -43,14 +57,28 @@ test('only fresh numeric RTT renders, with zero a valid sample and no fallback t
         assert.match(describe(link).text, /^✅ Работает · проверено 15:04$/);
     }
     assert.equal(state.latency({ ...forward, latencyMs: 0 }, now), 0);
-    for (const changes of [{ lastHealthCheck: null }, { lastHealthCheck: now - 120_000 }, { lastHealthCheck: now + 1 },
-        { status: 'deployed' }, { hasUnappliedChanges: true }, { applicationState: 'applying' }, { tunnelTransport: 'kcp' }]) {
+    for (const changes of [{ status: 'deployed' }, { hasUnappliedChanges: true }, { applicationState: 'applying' }, { tunnelTransport: 'kcp' }]) {
         assert.equal(state.latency({ ...forward, ...changes }, now), null);
     }
     assert.equal(state.latency(reverse, reverse.observationExpiresAt), null);
     assert.match(describe(reverse, { now: reverse.observationExpiresAt }).text, /Нет свежих данных.*15:04/);
     assert.equal(describe({ ...forward, status: 'deployed', tunnelTransport: 'kcp', tunnelVerification: 'mkcp_runtime_unsupported' }).text,
         'mKCP применена, автоматическая проверка недоступна');
+});
+
+test('Apply pause keeps its exact lease, without changing reverse evidence or classic display', () => {
+    const applying = { ...reverse, applicationState: 'applying', observationExpiresAt: now - 1,
+        healthPause: { status: 'online', checkedAt: now - 100_000, latencyMs: 12, until: now + 75_000 } };
+    const { until } = applying.healthPause;
+    assert.equal(state.runtimeDeadline(applying, now), null);
+    assert.equal(state.latency(applying, now), null);
+    assert.match(describe(applying, { now: until - 1 }).text, /^Применяется · ✅ Работает · 12 мс/);
+    assert.equal(describe(applying, { now: until - 1 }).until, until);
+    assert.equal(describe(applying, { now: until }).text, 'Применяется');
+    assert.equal(describe(applying, { now: now - 1 }).text, 'Применяется');
+    assert.equal(describe(applying, { classic: true }).text, 'Применяется');
+    assert.equal(describe({ ...applying, applicationState: 'deleting' }).text, 'Удаляется');
+    assert.equal(state.runtimeDeadline(reverse, now, true), now + 110_000);
 });
 
 test('SSH drawer only accepts the 1.6.49 classified preview response', () => {

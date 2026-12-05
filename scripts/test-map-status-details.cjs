@@ -62,8 +62,8 @@ function exercise(lang, network, kcp) {
         if (description) contains(hover, description, `missing detailed explanation: ${description}`);
         check(sidebar.textContent.split(network.linkState.label).length === 2, 'expected exactly one link state field');
         check(!/Готовность клиента|PPP\/L2TP|Xray\/VLESS\/REALITY/.test(sidebar.textContent), 'obsolete evidence rows');
-        const hasLatency = level === 'ok' && stats.avgLatency !== null;
-        check(Boolean(sidebar.querySelector('.nm-path .nm-hop-arrow .ms')) === hasLatency, 'path latency disagrees with KPI');
+        check(!sidebar.querySelector('.nm-path .nm-hop-arrow :is(.ms,.ti-alert-triangle), .nm-path .nm-hop-arrow.error'),
+            'selected hop repeated state in the path');
         if (compact !== null) check(pill.textContent.trim() === compact, `wrong compact label: ${pill.textContent}`);
         return { pill, hover, sidebar };
     };
@@ -85,6 +85,38 @@ function exercise(lang, network, kcp) {
     const sensitive = 'SYNTHETIC_FIELD_NOT_FOR_DISPLAY';
     const recent = new Date(now - 5000).toISOString();
     const staleLatency = network.map.ms.replace('{n}', '777');
+
+    // Local Apply overlays the selected edge only; the other hops keep their own signals.
+    const applyingLinkId = '4'.repeat(24);
+    store.state.applyingLinkId = applyingLinkId;
+    const nodes = [nodeBase, { id: 'r1', label: 'Relay 1' }, { id: 'r2', label: 'Relay 2' }, target].map(data => ({ data }));
+    const healthy = { status: 'online', lastHealthCheck: recent, observationExpiresAt: now + 80_000 };
+    const selectedRtt = 71;
+    const dependencyRtt = 38;
+    const renderPath = selected => {
+        const edges = [
+            { ...edgeBase, source: 'p', target: 'r1', linkId: applyingLinkId, ...selected },
+            { ...edgeBase, id: 'link-healthy', source: 'r1', target: 'r2', ...healthy, latencyMs: dependencyRtt },
+            { ...edgeBase, id: 'link-error', source: 'r2', target: 'b', status: 'error' },
+        ].map(data => ({ data }));
+        store.index = model.buildIndex({ nodes, edges });
+        inspector.render();
+        const path = sidebar.querySelector('.nm-path');
+        check(path.querySelectorAll('button.nm-hop').length === 4 && path.querySelectorAll('button.nm-hop.cur').length === 2,
+            'selected hop lost route geometry or endpoint highlighting');
+        const rtts = Array.from(path.querySelectorAll('.nm-hop-arrow .ms'), el => el.textContent);
+        check(rtts.length === 1 && rtts[0] === network.map.ms.replace('{n}', dependencyRtt), 'path must show only dependency RTT');
+        check(path.querySelectorAll('.nm-hop-arrow.error .ti-alert-triangle').length === 1, 'path must flag only the failed dependency');
+        check(sidebar.textContent.split(network.linkState.label).length === 2, 'expected exactly one link state field');
+    };
+    renderPath({ ...healthy, latencyMs: selectedRtt });
+    contains(sidebar, network.linkState.applying, 'local Apply not shown');
+    renderPath({ status: 'error' });
+    contains(sidebar, network.linkState.applying, 'local Apply lost to old error');
+    delete store.state.applyingLinkId;
+    renderPath({ ...healthy, latencyMs: selectedRtt });
+    const selectedLatency = network.linkState.ms.replace('{ms}', selectedRtt);
+    check(sidebar.textContent.split(selectedLatency).length === 2, 'selected RTT must appear once in the state field');
 
     let ui = link({ status: 'deployed', latencyMs: 777 }, deployed, details.linkUnverifiedDesc, unverified);
     neutral(ui);
@@ -137,9 +169,10 @@ function exercise(lang, network, kcp) {
     check(!sidebar.textContent.includes(network.linkState.paused), 'expired pause kept notice');
     link({ status: 'online', mode: 'forward', latencyMs: 19, lastHealthCheck: recent }, network.map.status.online, null, network.map.ms.replace('{n}', '19'));
     contains(sidebar, `${network.linkState.online} · ${network.linkState.ms.replace('{ms}', '19')}`, 'ordinary forward sample lost');
-    link({ status: 'online', mode: 'forward', latencyMs: 19, lastHealthCheck: new Date(now - 120_000).toISOString() },
-        network.map.status.online, null, '—');
-    contains(sidebar, network.linkState.stale.split('{when}')[0], 'expired forward sample presented as current');
+    for (const lastHealthCheck of [undefined, new Date(now - 86_400_000).toISOString()]) {
+        link({ status: 'online', mode: 'forward', latencyMs: 19, lastHealthCheck }, network.map.status.online, null, network.map.ms.replace('{n}', '19'));
+        contains(sidebar, `${network.linkState.online} · ${network.linkState.ms.replace('{ms}', '19')}`, 'forward status or RTT gated on check time');
+    }
     link({ status: 'online', mode: 'forward', latencyMs: null, lastHealthCheck: recent }, network.map.status.online, null, '—');
     link({ status: 'deployed', lastObservationAt: recent, disconnectExpiresAt: now + 85_000 }, deployed, details.linkUnverifiedDesc, unverified);
     contains(sidebar, network.linkState.reverseDown.replace('{from}', target.label).replace('{to}', nodeBase.label), 'reverse dialer and listener swapped');

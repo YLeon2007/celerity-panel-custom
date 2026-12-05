@@ -90,8 +90,10 @@ export function createInspector(el, { store, actions, onGoto, loadForm, isVisibl
         chain.nodes.forEach((nid, i) => {
             const n = model.nodeOf(index, nid);
             if (i > 0) {
-                const l = index.links.get(chain.links[i - 1]);
-                const detail = l && linkStatusDetail(l, now);
+                const hopId = chain.links[i - 1];
+                // The selected hop's state is rendered once, in the drawer field.
+                const dependency = hopId === curLinkId ? null : index.links.get(hopId);
+                const detail = dependency && linkStatusDetail(dependency, now);
                 const status = detail?.status;
                 items.push(h(`span.nm-hop-arrow${status === 'error' ? '.error' : ''}`, null,
                     icon('arrow-narrow-right'),
