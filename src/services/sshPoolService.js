@@ -183,8 +183,9 @@ class SSHPool {
         
         // createConnection registers its own placeholder (with client identity)
         // so all event handlers can verify they are still the active attempt.
-        return readOnlyDeadline === undefined ? this.createConnection(node, 0, pin)
-            : this.createConnection(node, 0, pin, readOnlyDeadline);
+        // Handshake policy is shared with normal management. The observer's
+        // deadline bounds its wait for this connection, not the shared dial.
+        return this.createConnection(node, 0, pin);
     }
 
     async borrowObserver(node, deadline) {
@@ -215,14 +216,11 @@ class SSHPool {
      * (already-terminated) connection from clobbering a newly-registered
      * placeholder for the same nodeId.
      */
-    createConnection(node, retryCount = 0, options, readOnlyDeadline) {
+    createConnection(node, retryCount = 0, options) {
         const pin = hostKeyOptions(node, options);
         const nodeId = this.connectionKey(node, pin);
         const nodeName = node.name || nodeId;
         const binding = observerBinding(node);
-        const connectTimeout = readOnlyDeadline === undefined ? this.config.connectTimeout
-            : Math.min(this.config.connectTimeout, Math.floor(readOnlyDeadline - performance.now()));
-        if (readOnlyDeadline !== undefined && connectTimeout < 1) throw new Error('Pooled SSH observation timed out');
         
         let resolveOuter;
         let rejectOuter;
@@ -235,18 +233,15 @@ class SSHPool {
         
         // Connection timeout (covers cases where ssh2 emits no error event)
         const timeout = setTimeout(() => {
-            try {
-                if (readOnlyDeadline === undefined) client.end();
-                else client.destroy();
-            } catch (e) {}
-            rejectOuter(new Error(`Connection timeout (${connectTimeout}ms)`));
-        }, connectTimeout);
+            try { client.end(); } catch (e) {}
+            rejectOuter(new Error(`Connection timeout (${this.config.connectTimeout}ms)`));
+        }, this.config.connectTimeout);
         
         const sshConfig = {
             host: node.ip,
             port: node.ssh?.port || 22,
             username: node.ssh?.username || 'root',
-            readyTimeout: connectTimeout,
+            readyTimeout: this.config.connectTimeout,
             keepaliveInterval: this.config.keepAliveInterval,
             keepaliveCountMax: 3,
             ...hostKeyConfig(node, pin),
@@ -276,12 +271,6 @@ class SSHPool {
         client
             .on('ready', () => {
                 clearTimeout(timeout);
-                if (readOnlyDeadline !== undefined && (this.draining || performance.now() >= readOnlyDeadline
-                    || this.connections.get(nodeId)?.client !== client)) {
-                    client.destroy();
-                    rejectOuter(new Error('Pooled SSH observation unavailable'));
-                    return;
-                }
 
                 // Promote placeholder to full meta only if WE are still
                 // the registered attempt for this nodeId.
@@ -312,9 +301,7 @@ class SSHPool {
                     this.connections.delete(nodeId);
                 }
                 
-                if (readOnlyDeadline !== undefined) {
-                    rejectOuter(err);
-                } else if (retryCount < this.config.maxRetries) {
+                if (retryCount < this.config.maxRetries) {
                     const delay = Math.pow(2, retryCount) * 500;
                     logger.warn(`[SSHPool] ${nodeName}: retry ${retryCount + 1}/${this.config.maxRetries} in ${delay}ms`);
                     

@@ -299,7 +299,7 @@ test('stock periodic sweep and health route publish latencyMs through the real M
 });
 
 test('actual loopback SSH: stored pin, refusal before auth, and one deadline for the advisory RTT',
-    { timeout: 14_000 }, async t => {
+    { timeout: 22_000 }, async t => {
         const { privateKey: hostKey } = generateKeyPairSync('rsa', { modulusLength: 2048,
             privateKeyEncoding: { type: 'pkcs1', format: 'pem' } });
         const pin = createHash('sha256').update(utils.parseKey(hostKey).getPublicSSH()).digest('hex');
@@ -307,6 +307,9 @@ test('actual loopback SSH: stored pin, refusal before auth, and one deadline for
         let auth = 0, passwordAuth = 0;
         let nativePort;
         const overflowClosed = Promise.withResolvers();
+        const delayedExec = Promise.withResolvers(), lateClosed = Promise.withResolvers();
+        const retryAuth = Promise.withResolvers();
+        let rejectFirstAuth = true;
         const received = [], clients = new Set(), finished = [];
         const server = new Server({ hostKeys: [hostKey] }, client => {
             clients.add(client);
@@ -317,12 +320,26 @@ test('actual loopback SSH: stored pin, refusal before auth, and one deadline for
                 if (ctx.method !== 'password') return ctx.reject(['password']);
                 passwordAuth++;
                 if (ctx.password !== password) return ctx.reject(['password']);
+                if (outcome === 'retry' && rejectFirstAuth) {
+                    rejectFirstAuth = false;
+                    retryAuth.resolve(() => ctx.reject());
+                    return;
+                }
                 // Spend a real part of the same budget before ready.
                 if (outcome === 'timeout') setTimeout(() => ctx.accept(), 1200);
                 else ctx.accept();
             }).on('ready', () => client.on('session', accept => accept().on('exec', (acceptExec, _reject, info) => {
                 received.push(info.command);
                 if (outcome === 'timeout') return; // Do not acknowledge the exec request.
+                if (outcome === 'late ack') {
+                    delayedExec.resolve(() => {
+                        const channel = acceptExec();
+                        channel.once('close', lateClosed.resolve);
+                        channel.resume();
+                        channel.write(sample);
+                    });
+                    return;
+                }
                 const channel = acceptExec();
                 if (outcome === 'overflow') {
                     channel.once('close', overflowClosed.resolve);
@@ -429,6 +446,35 @@ test('actual loopback SSH: stored pin, refusal before auth, and one deadline for
                 await new Promise(resolve => carrier.close(resolve));
             }
             assert.equal(finished.length - before.connections, 1);
+
+            outcome = 'late ack';
+            const commandCount = received.length;
+            const started = performance.now();
+            const probe = readReverseTcpRtt(f.node, port, peerIp);
+            const reply = await delayedExec.promise;
+            assert.equal(await probe, null);
+            assert.ok(performance.now() - started < 5700);
+            assert.equal(await readReverseTcpRtt(f.node, port, peerIp), null);
+            assert.equal(received.length, commandCount + 1, 'never queue behind an unacknowledged exec');
+            reply();
+            await lateClosed.promise;
+            outcome = 'no pin';
+            assert.equal(await readReverseTcpRtt(f.node, port, peerIp), 25.123, 'late channel disposal permits a fresh probe');
+            assert.equal(finished.length - before.connections, 1);
+
+            pool.removeConnection(listener);
+            outcome = 'retry';
+            const retries = finished.length;
+            const first = readReverseTcpRtt(f.node, port, peerIp);
+            const rejectAuth = await retryAuth.promise;
+            pool.settingsLoaded = true; // Model ordinary startup settings having loaded.
+            const management = pool.getConnection(f.node);
+            // With the observer first, an ordinary borrower must still get
+            // the stock authentication retry, not the observer wait policy.
+            rejectAuth();
+            assert.ok((await management)._sock.writable);
+            assert.equal(await first, 25.123);
+            assert.equal(finished.length - retries, 2, 'one ordinary retry');
         } finally {
             pool.removeConnection(listener);
             pool.settingsLoaded = previouslyLoaded;

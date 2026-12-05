@@ -277,6 +277,8 @@ class NodeSSH {
         }
     }
 
+    static #pooledObservations = new WeakSet();
+
     // Only this fixed, stdin-free advisory probe may use ordinary pool trust.
     async readPooledTcpInfo(port) {
         if (!Number.isInteger(port) || port < 1 || port > 65535 || this.#hostKeyOptions) {
@@ -298,8 +300,23 @@ class NodeSSH {
                     assertConnection();
                     const timeout = Math.floor(deadline - performance.now());
                     if (timeout < 1) throw new Error('SSH observation timed out');
-                    return this.#exec(`ss -Htni state established "( sport = :${port} )"`,
-                        { timeout, maxOutputBytes: 1024 * 1024 }, undefined, assertConnection, client);
+                    const pending = NodeSSH.#pooledObservations;
+                    if (pending.has(client)) throw new Error('Pooled SSH observation already in flight');
+                    pending.add(client);
+                    let acknowledged = false, settled = false;
+                    const acknowledge = () => {
+                        acknowledged = true;
+                        if (settled) pending.delete(client);
+                    };
+                    try {
+                        return await this.#exec(`ss -Htni state established "( sport = :${port} )"`,
+                            { timeout, maxOutputBytes: 1024 * 1024 }, undefined, assertConnection, { client, acknowledge });
+                    } finally {
+                        settled = true;
+                        // An unacknowledged exec retains only this one slot on
+                        // its original socket, until a late reply or socket loss.
+                        if (acknowledged) pending.delete(client);
+                    }
                 })(),
                 new Promise((_, reject) => {
                     timer = setTimeout(() => reject(new Error('SSH observation timed out')), 5000);
@@ -615,7 +632,7 @@ class NodeSSH {
         return this.#exec(command, options, verifyBeforeStdin);
     }
 
-    async #exec(command, options = {}, verifyBeforeStdin, assertConnection, borrowedClient) {
+    async #exec(command, options = {}, verifyBeforeStdin, assertConnection, borrowed) {
         const guarded = !this.usePool && verifyBeforeStdin !== undefined;
         const watched = guarded || assertConnection;
         let stdinAttempted = false;
@@ -630,8 +647,11 @@ class NodeSSH {
             return error;
         };
         try { if (assertConnection) assertConnection(); else this.#assertPinnedEndpoint(); }
-        catch (error) { throw asFailure(guarded ? createExecStdinError() : error); }
-        if (this.usePool && !borrowedClient) {
+        catch (error) {
+            borrowed?.acknowledge(); // No exec was issued.
+            throw asFailure(guarded ? createExecStdinError() : error);
+        }
+        if (this.usePool && !borrowed) {
             return sshPool.exec(this.node, command, options, this.#hostKeyOptions);
         }
 
@@ -639,7 +659,7 @@ class NodeSSH {
         if (guarded && (!includesStdin || !this.#hostKeyOptions || typeof verifyBeforeStdin !== 'function')) {
             throw asFailure(createExecStdinError());
         }
-        const client = borrowedClient || this.directClient;
+        const client = borrowed?.client || this.directClient;
 
         return new Promise((resolve, reject) => {
             if (!client) {
@@ -674,7 +694,7 @@ class NodeSSH {
             const deadline = watched && execTimeout ? performance.now() + Number(execTimeout) : Infinity;
             const assertHandoff = () => {
                 if (assertConnection) assertConnection(); else this.#assertPinnedEndpoint();
-                if ((!borrowedClient && (this.usePool || client !== this.directClient))
+                if ((!borrowed && (this.usePool || client !== this.directClient))
                     || performance.now() >= deadline) throw createExecStdinError();
             };
             const timer = execTimeout ? setTimeout(() => settle(includesStdin
@@ -685,6 +705,7 @@ class NodeSSH {
                     client.on('end', revoke).on('close', revoke).on('error', revoke);
                 }
                 client.exec(command, (err, stream) => {
+                    borrowed?.acknowledge();
                     if (settled) {
                         discardLateExecStream(stream);
                         return;
@@ -784,6 +805,7 @@ class NodeSSH {
                     }
                 });
             } catch (error) {
+                borrowed?.acknowledge();
                 settle(includesStdin ? createExecStdinError() : error);
             }
         });
