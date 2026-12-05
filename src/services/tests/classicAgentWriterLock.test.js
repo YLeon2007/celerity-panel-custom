@@ -137,7 +137,11 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false } = {}) {
     }, ['./rebuildMode', './rebuildLocks']);
     const sync = load('../syncService', {
         '../models/hyNodeModel': Node, '../models/hyUserModel': {
-            find(filter) { event('user snapshot'); return query(user.enabled && user.assigned !== false && filter.nodes ? [user] : []); },
+            find(filter) {
+                event('user snapshot');
+                const assigned = filter.nodes || (filter.userId === user.userId && Array.isArray(filter.$or));
+                return query(user.enabled && user.assigned !== false && assigned ? [user] : []);
+            },
             async updateOne(filter, change) {
                 assert.equal(filter.enabled, true);
                 assert.equal(change.$set.enabled, false);
@@ -174,6 +178,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false } = {}) {
                 runtime.clear();
                 for (const entry of data.users) runtime.add(entry.email);
             }
+            if (method === 'POST' && path === '/users') runtime.add(data.email);
             if (method === 'DELETE') runtime.delete(decodeURIComponent(path.split('/').at(-1)));
             return { status: 200, data: path === '/xray-health' ? { xray_status: 'online' } : {} };
         },
@@ -348,26 +353,34 @@ test('queued user removal waits for the original cutover handback acknowledgemen
         assert.equal(f.runtime.has(f.user.userId), true);
     } finally { finalCheck.resolve(true); await owner; }
     assert.equal(await delta, true);
-    assert.deepEqual(f.events, ['apply acquire', 'apply release', 'fresh card', 'user snapshot', 'user snapshot', '/sync']);
+    assert.deepEqual(f.events, ['apply acquire', 'apply release', 'fresh card', 'user snapshot', '/users/disabled']);
     assert.equal(f.runtime.has(f.user.userId), false);
 });
 
-test('queued addition after cutover reconciles current assignment instead of replaying a stale grant', bounded, async t => {
+for (const scenario of ['unchanged grant', 'unassigned grant', 'changed UUID', 'restored assignment']) test(`queued ${scenario} is checked against current assignment after cutover`, bounded, async t => {
     const f = fixture(t, { managed: true });
     let delta;
     await locks.makeLocks().run((_verify, retain) => withNodes([id, peer], async () => {
-        delta = f.sync.addXrayUser(f.node, f.user);
+        if (scenario === 'restored assignment') {
+            f.user.enabled = false;
+            delta = f.sync.removeXrayUser(f.node, f.user);
+        } else {
+            f.runtime.delete(f.user.userId);
+            delta = f.sync.addXrayUser(f.node, f.user);
+        }
         const reservation = await locks.cutoverOwner(retain).promote({
             scope: 'fixture', operationId: randomUUID(), fenceId: randomUUID(), planDigest: 'a'.repeat(64),
         }, [id, peer]);
-        // The card no longer assigns this user; the old add still awaits its lease.
-        f.user.assigned = false;
+        if (scenario === 'unassigned grant') f.user.assigned = false;
+        if (scenario === 'changed UUID') f.user.xrayUuid = randomUUID();
+        if (scenario === 'restored assignment') f.user.enabled = true;
         await reservation.settle(async () => true, async () => true);
         return { status: 'applied' };
     }), { allowStaleUnlock: false });
-    assert.equal(await delta, true);
-    assert.equal(f.runtime.has(f.user.userId), false);
-    assert.deepEqual(f.events, ['apply acquire', 'apply release', 'fresh card', 'user snapshot', 'user snapshot', '/sync']);
+    const valid = scenario === 'unchanged grant';
+    assert.equal(await delta, valid);
+    assert.equal(f.runtime.has(f.user.userId), valid || scenario === 'restored assignment');
+    assert.deepEqual(f.events, ['apply acquire', 'apply release', 'fresh card', 'user snapshot', ...(valid ? ['/users'] : [])]);
 });
 
 test('lost cutover delete acknowledgement does not admit any already queued classic writers', bounded, async t => {

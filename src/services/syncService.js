@@ -298,18 +298,26 @@ class SyncService {
         if (require('./rebuildMode').isRebuildEnabled() && method !== 'GET') {
             const { withClassicAgentWriter } = require('./rebuildLocks');
             return withClassicAgentWriter(node._id, async (_lease, afterCutover) => {
-                if (afterCutover && ((method === 'POST' && path === '/users') ||
-                    (method === 'DELETE' && path.startsWith('/users/')))) {
-                    // A queued delta predates the replacement roster. Do not
-                    // replay it: the user's UUID or assignment may have changed.
-                    const current = await HyNode.findById(node._id).read('primary').readConcern('majority').maxTimeMS(5000);
+                const adding = method === 'POST' && path === '/users';
+                if (afterCutover && (adding || (method === 'DELETE' && path.startsWith('/users/')))) {
+                    // The original delta may now be stale. Revalidate only its
+                    // target and assignment; never turn it into a roster write.
+                    const blocked = () => rebuildUserSyncError('REBUILD_AGENT_WRITER_BLOCKED');
+                    const current = await primaryMajority(HyNode.findById(node._id));
                     if (current?.type !== 'xray' || !current.active ||
-                        !await require('./rebuildClientConfigOwnership').rebuildManagesClientConfig(current)) {
-                        throw rebuildUserSyncError('REBUILD_AGENT_WRITER_BLOCKED');
-                    }
-                    const users = await this._getUsersForNode(current, undefined, true);
-                    const { security, transport, flow } = current.xray || {};
-                    return this._sendAgentRequest(current, 'POST', '/sync', { users: xrayUserSyncPayload(users, security, transport, flow) });
+                        String(current._id) !== String(node._id) || current.ip !== node.ip ||
+                        current.xray?.agentToken !== node.xray?.agentToken ||
+                        (current.xray?.agentPort || 62080) !== (node.xray?.agentPort || 62080) ||
+                        (current.xray?.agentTls !== false) !== (node.xray?.agentTls !== false) ||
+                        !await require('./rebuildClientConfigOwnership').rebuildManagesClientConfig(current)) throw blocked();
+                    const userId = adding ? body?.email : decodeURIComponent(path.slice('/users/'.length));
+                    if (typeof userId !== 'string' || !userId) throw blocked();
+                    const assigned = await primaryMajority(HyUser.find({ userId, enabled: true,
+                        $or: [{ nodes: current._id }, inheritedNodeUsersFilter(current)],
+                    }).select('userId xrayUuid'));
+                    if (adding ? assigned.length !== 1 || assigned[0].userId !== userId || assigned[0].xrayUuid !== body.id
+                        : assigned.length !== 0) throw blocked();
+                    return this._sendAgentRequest(current, method, path, body);
                 }
                 return this._sendAgentRequest(node, method, path, body);
             }, nodeLock);
@@ -600,11 +608,10 @@ class SyncService {
     /**
      * Get all enabled users for a given node (by groups or explicit node list)
      */
-    async _getUsersForNode(node, userIds, majority = false) {
+    async _getUsersForNode(node, userIds) {
         const criteria = { enabled: true };
         const read = filter => {
             const query = HyUser.find({ ...criteria, ...filter });
-            if (majority) query.read('primary').readConcern('majority').maxTimeMS(5000);
             return (userIds ? query.select('userId username expireAt createdAt') : query).lean();
         };
         if (userIds) {
