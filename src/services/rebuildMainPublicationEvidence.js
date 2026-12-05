@@ -8,6 +8,9 @@ const { readMainCutover } = require('./rebuildTransitCutoverJournal');
 
 const COLLECTION = 'c3_rebuild_main_publications';
 const VERSION = 'rebuild-main-publication-v1';
+const NODE_VERSION = 'rebuild-main-publication-v2';
+const TERMINAL_VERSION = 'rebuild-panel-main-v1';
+const NODE_TERMINAL_VERSION = 'rebuild-panel-main-v2';
 const MAX_RECEIPT_BYTES = 64 * 1024;
 const MAX_SCOPE_BYTES = 16 * 1024 * 1024;
 const MAX_INVENTORY = 2048;
@@ -32,6 +35,16 @@ const telemetry = ['status', 'lastError', 'lastHealthCheck', 'latencyMs', 'updat
 function mainPublicationImage(row, written = []) {
     return BSON.serialize(Object.fromEntries(Object.keys(row).sort().filter(key =>
         !telemetry.includes(key) || written.includes(key)).map(key => [key, row[key]])));
+}
+
+// Only top-level samples independently written by ordinary node health and
+// traffic collection may vary. Never project out the private applied receipt,
+// draft settings, config/endpoint authority or unknown fields.
+const nodeTelemetry = new Set(['status', 'lastError', 'lastSync', 'xrayVersion', 'agentVersion', 'agentStatus',
+    'agentLastSeen', 'onlineUsers', 'maxOnlineUsers', 'healthFailures', 'traffic', 'updatedAt']);
+function mainPublicationNodeImage(row, exact = false) {
+    return BSON.serialize(Object.fromEntries(Object.keys(row).sort().filter(key => exact || !nodeTelemetry.has(key))
+        .map(key => [key, row[key]])));
 }
 
 // Exact installedStates projection, including Mongo's implicit _id and the
@@ -61,6 +74,19 @@ function exactRow(bytes) {
     return row;
 }
 
+async function readMainPublicationNode(Node, nodeId, session) {
+    need(match(ID, nodeId));
+    const bytes = await Node.collection.findOne({ _id: new ObjectId(nodeId) }, read(session));
+    need(Buffer.isBuffer(bytes) && bytes.length <= MAX_SCOPE_BYTES);
+    const row = exactRow(bytes);
+    need(row._id instanceof ObjectId && String(row._id) === nodeId);
+    return row;
+}
+
+function mainTerminalManifest(direction, rows, selectedNode) {
+    return selectedNode === undefined ? [TERMINAL_VERSION, direction, rows] : [NODE_TERMINAL_VERSION, direction, rows, selectedNode];
+}
+
 function openTerminal(journal, artifacts, identity, expectedHead, nodes) {
     need(identity && identity.scope === identity.operationId && match(UUID, identity.operationId) &&
         match(UUID, identity.fenceId) && match(SHA, identity.planDigest) &&
@@ -78,12 +104,14 @@ function openTerminal(journal, artifacts, identity, expectedHead, nodes) {
     need(eol > 0 && eol <= MAX_RECEIPT_BYTES && eol + 1 < bytes.length);
     const header = bytes.subarray(0, eol);
     const manifest = JSON.parse(header.toString('utf8'));
-    need(Array.isArray(manifest) && manifest.length === 3 && manifest[0] === 'rebuild-panel-main-v1' && manifest[1] === 'forward' &&
-        Buffer.from(JSON.stringify(manifest)).equals(header));
+    need(Array.isArray(manifest) && manifest[1] === 'forward' && Buffer.from(JSON.stringify(manifest)).equals(header));
+    const selectedNode = manifest[3];
+    need((manifest[0] === TERMINAL_VERSION && manifest.length === 3) ||
+        (manifest[0] === NODE_TERMINAL_VERSION && manifest.length === 4 && nodes.includes(selectedNode)));
     const rows = manifest[2];
     need(Array.isArray(rows) && rows.length === nodes.length && rows.every((entry, i) => Array.isArray(entry) &&
         entry.length === 3 && entry[0] === nodes[i] && match(SHA, entry[1]) && match(SHA, entry[2])));
-    return { head: tail.head, proof: { ...state.terminalProof, plaintextSha256: digest(bytes) },
+    return { head: tail.head, proof: { ...state.terminalProof, plaintextSha256: digest(bytes) }, selectedNode,
         pins: new Map(rows.map(([id, , main]) => [id, main])) };
 }
 
@@ -93,7 +121,7 @@ function pack(row) {
     return bytes;
 }
 
-function createMainPublicationEvidence({ Link, State }) {
+function createMainPublicationEvidence({ Link, Node, State }) {
     const db = Link?.db;
     need(db && db === State?.db);
     const store = () => db.collection(COLLECTION);
@@ -145,9 +173,18 @@ function createMainPublicationEvidence({ Link, State }) {
         return [...rows].sort(([a], [b]) => a.localeCompare(b));
     }
 
-    function receipt(identity, terminal, linkId, nodes, linkRows, stateRows) {
-        return { _id: identity.operationId, version: VERSION, fenceId: identity.fenceId, planDigest: identity.planDigest,
-            head: terminal.head, proof: terminal.proof, linkId, nodes, links: linkRows, states: stateRows };
+    async function selectedCard(terminal, session, expected) {
+        const nodeId = terminal.selectedNode;
+        if (nodeId === undefined) { need(expected === undefined); return; }
+        need(Node?.db === db && (!session || Buffer.isBuffer(expected)));
+        const bytes = mainPublicationNodeImage(await readMainPublicationNode(Node, nodeId, session));
+        if (expected !== undefined) need(bytes.equals(expected));
+        return [nodeId, digest(bytes)];
+    }
+
+    function receipt(identity, terminal, linkId, nodes, linkRows, stateRows, card) {
+        return { _id: identity.operationId, version: card ? NODE_VERSION : VERSION, fenceId: identity.fenceId, planDigest: identity.planDigest,
+            head: terminal.head, proof: terminal.proof, linkId, nodes, links: linkRows, states: stateRows, ...(card && { card }) };
     }
 
     return Object.freeze({
@@ -158,7 +195,7 @@ function createMainPublicationEvidence({ Link, State }) {
         // Call ONLY from original serial settlement, after the expected link
         // postimage was verified and before the transaction's last authority
         // fence. Never call to fill a missing receipt during recovery.
-        async stage({ session, journal, artifacts, plan, head, proofSha256, linkId, nodeIds, business, stateSnapshot }) {
+        async stage({ session, journal, artifacts, plan, head, proofSha256, linkId, nodeIds, business, stateSnapshot, cardBusiness }) {
             try {
                 checkSession(session);
                 need(match(SHA, head) && match(SHA, proofSha256) && business instanceof Map && Array.isArray(stateSnapshot));
@@ -168,7 +205,8 @@ function createMainPublicationEvidence({ Link, State }) {
                 const linkRows = await links(linkId, nodes, terminal.pins, session, business);
                 const stateRows = await states(nodes, session);
                 need(equal(stateRows, stateSnapshot));
-                const document = receipt(plan, terminal, linkId, nodes, linkRows, stateRows);
+                const card = await selectedCard(terminal, session, cardBusiness);
+                const document = receipt(plan, terminal, linkId, nodes, linkRows, stateRows, card);
                 const expected = pack(document);
                 checkSession(session);
                 const collection = store();
@@ -193,11 +231,12 @@ function createMainPublicationEvidence({ Link, State }) {
                 const stored = await collection.findOne(selector, receiptRead());
                 need(Buffer.isBuffer(stored) && stored.length <= MAX_RECEIPT_BYTES);
                 const { linkId, _id, version, fenceId, planDigest, head: storedHead, proof } = BSON.deserialize(stored);
-                need(_id === identity.operationId && version === VERSION && fenceId === identity.fenceId &&
+                need(_id === identity.operationId && version === (terminal.selectedNode === undefined ? VERSION : NODE_VERSION) && fenceId === identity.fenceId &&
                     planDigest === identity.planDigest && storedHead === terminal.head && equal(proof, terminal.proof));
                 const linkRows = await links(linkId, nodes, terminal.pins);
                 const stateRows = await states(nodes);
-                need(stored.equals(pack(receipt(identity, terminal, linkId, nodes, linkRows, stateRows))));
+                const card = await selectedCard(terminal);
+                need(stored.equals(pack(receipt(identity, terminal, linkId, nodes, linkRows, stateRows, card))));
                 const last = await collection.findOne(selector, receiptRead());
                 need(Buffer.isBuffer(last) && last.equals(stored));
                 need(equal(openTerminal(journal, artifacts, identity, terminal.head, nodes).proof, terminal.proof));
@@ -207,4 +246,5 @@ function createMainPublicationEvidence({ Link, State }) {
     });
 }
 
-module.exports = { createMainPublicationEvidence, mainPublicationImage, COLLECTION };
+module.exports = { createMainPublicationEvidence, mainPublicationImage, mainTerminalManifest,
+    readMainPublicationNode, mainPublicationNodeImage, COLLECTION };

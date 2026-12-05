@@ -15,9 +15,13 @@ const { planSerialScopedTransition } = require('./rebuildTransitActivationPlan')
 const { runJournaledMainApply } = require('./rebuildTransitMainApply');
 const { logMainFenceCheck, logPreAckPeer, fencePredicateFact, projectPeerFencePredicate } = require('./rebuildMainFenceChecks');
 const { transactOnce, AcknowledgedCommitCleanupError } = require('./rebuildRelayInstallTransaction');
-const { createMainPublicationEvidence, mainPublicationImage: image } = require('./rebuildMainPublicationEvidence');
+const { createMainPublicationEvidence, mainPublicationImage: image, mainTerminalManifest,
+    readMainPublicationNode, mainPublicationNodeImage: cardImage } = require('./rebuildMainPublicationEvidence');
 const { logTerminalCheck, logTerminalPeer, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 const { field: accountMapField, hasAccountProfile } = require('./rebuildAccountApply');
+const { admitLifecycle } = require('./rebuildClientChanges');
+const { prepareExtraPublication } = require('./rebuildExtraInboundPublication');
+const { hasObservedScopedTransit } = require('./rebuildPreviewExitImpact');
 
 const MAX = 128;
 const inventoryLimit = 2048;
@@ -28,12 +32,37 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = code => Object.assign(new Error(code), { code });
 const need = (ok, code = 'REBUILD_MAIN_AUTHORITY_UNPROVED') => { if (!ok) throw fail(code); };
 const changed = 'REBUILD_LINK_CHANGED';
+const stale = 'REBUILD_PREVIEW_CHANGED';
 const unavailable = 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE';
 const read = session => ({ timeoutMS: 5000, ...(session ? { session } : {
     readPreference: 'primary', readConcern: { level: 'majority' },
 }) });
 const typed = { promoteValues: false, bsonRegExp: true };
 const unpack = (bytes, options) => BSON.deserialize(bytes, options);
+const owns = (row, keys) => row && Object.getPrototypeOf(row) === Object.prototype && Reflect.ownKeys(row).length === keys.length &&
+    keys.every(key => Object.hasOwn(Object.getOwnPropertyDescriptor(row, key) ?? {}, 'value'));
+
+function selectedTransition(step, lifecycle, ids) {
+    need(owns(step, ['id', 'nodeId', 'phase', 'before', 'after', 'agentConfig']) && step.phase === 'prepare' &&
+        ids.includes(step.nodeId) && typeof step.id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}(?![\s\S])/.test(step.id) &&
+        owns(lifecycle, ['change', 'binding']) && isSha(lifecycle.binding) && lifecycle.change?.nodeId === step.nodeId, stale);
+    const cfg = step.agentConfig;
+    need(owns(cfg, ['tag', 'beforeSha256', 'after']) && isSha(cfg.beforeSha256) && Buffer.isBuffer(cfg.after) &&
+        cfg.after.length > 0 && cfg.after.length <= 65536, stale);
+    return { ...step, before: structuredClone(step.before), after: structuredClone(step.after),
+        agentConfig: { ...cfg, after: Buffer.from(cfg.after) } };
+}
+
+function checkLifecycle({ step, lifecycle, card, ids, links, before, after }) {
+    const slot = rows => rows.find(row => row.nodeId === step.nodeId && row.profile === 'main');
+    const prior = slot(before), candidate = slot(after);
+    need(prior && candidate && equal(prior.config, step.before) && equal(candidate.config, step.after), stale);
+    const proof = admitLifecycle({ request: { nodeSelection: true, nodeId: step.nodeId }, nodes: ids, links,
+        preimages: before, candidates: after, card, membershipChanged: true, ordinaryMain: true,
+        transit: { blocked: hasObservedScopedTransit(new Map(after.filter(p => p.profile === 'main').map(p => [p.nodeId, p.config])), links) } });
+    need(proof?.change && equal(proof, lifecycle) && (proof.change.added[0] ?? proof.change.removed[0]) === step.agentConfig.tag, stale);
+    return proof.change;
+}
 
 function publication(link, roles, pins) {
     const source = String(link.portalNode), main = pins.get(source);
@@ -51,6 +80,8 @@ function publication(link, roles, pins) {
 // In-process seam only. Ordinary Apply joins its already admitted transports;
 // untouched peers supply read-only identity and MAIN digests, never a writer.
 // The provider proves preserved routes and agent reconciliation on touched MAINs.
+// The lifecycle fields travel together. The provider must attest the same
+// private agentConfig; no request flags select this branch.
 function createSerialApply({ Link, Node, State, env, locks, gate, compose, readStates, publishedKeyMismatch, invalidate, admit, syncNodeUsers, hasStoredAccountExit }) {
     return async (linkId, joined) => {
         gate();
@@ -83,6 +114,9 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                 need(equal(original.ids, ids), changed);
                 const links = original.rows.map(({ row }) => row);
                 const confirmation = joined?.confirmation;
+                const lifecycle = confirmation?.lifecycle;
+                const selected = joined?.selectedMainTransition;
+                const selectedStep = (lifecycle !== undefined || selected !== undefined) && selectedTransition(selected, lifecycle, ids);
                 if (confirmation) need(equal(confirmation.ids, ids) &&
                     fingerprintLinks(links) === confirmation.linkVersion, changed);
                 // The serial planner is TCP, MAIN-only. Do not
@@ -113,10 +147,19 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                 need(![...states.values()].some(row => Object.hasOwn(row, accountMapField)), 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY');
                 if (!confirmation) need(typeof hasStoredAccountExit === 'function' && !await hasStoredAccountExit(states, locked),
                     'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY');
+                // Native raw reads deliberately bypass defaults and hidden
+                // field projections. A missing receipt is not BSON null.
+                const selectedNode = selectedStep ? selectedStep.nodeId : undefined;
+                const card = selectedStep && await readMainPublicationNode(Node, selectedNode);
+                const cardPreimage = selectedStep && cardImage(card);
+                const publicationCard = selectedStep && unpack(BSON.serialize(card));
+                if (selectedStep) need(roles.get(selectedNode) === 'portal' && (publicationCard.role ?? publicationCard.cascadeRole) === 'portal' &&
+                    !states.has(selectedNode) && !publishedKeyMismatch(publicationCard), unavailable);
+                const compositionNodes = selectedStep ? nodes.map(node => String(node._id) === selectedNode ? publicationCard : node) : nodes;
                 const copy = row => unpack(BSON.serialize(row));
                 // These are private, read-only composition inputs. No host
                 // writer may be opened by admit(); that belongs to the adapter.
-                const authority = await admit({ ids: Object.freeze([...ids]), nodes: nodes.map(copy),
+                const authority = await admit({ ids: Object.freeze([...ids]), nodes: compositionNodes.map(copy),
                     links: links.map(copy), states: new Map([...states].map(([n, row]) => [n, copy(row)])), verify: locked });
                 const { before, profiles, peers, journal, artifacts, verifyFence, openWindow, verifySnapshot,
                     verifyAgentEndpoint, readAgentManagedFlows, prove, verifyTerminal, observe } = authority ?? {};
@@ -133,20 +176,28 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                     mainConnectionIssue: typeof peer.mainConnectionIssue === 'function' ? peer.mainConnectionIssue.bind(peer) : undefined,
                         readMainSha256: typeof peer.readMainSha256 === 'function' ? peer.readMainSha256.bind(peer) : undefined }];
                 }));
-                const composition = { ...profiles, nodes, links: prepared, affectedNodeIds: ids, followRelayStates: [...states.values()] };
+                const composition = { ...profiles, nodes: compositionNodes,
+                    links: prepared, affectedNodeIds: ids, followRelayStates: [...states.values()] };
                 const after = compose(composition);
                 need(!after.some(row => hasAccountProfile(row.config)), 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY');
                 if (confirmation) {
                     const configs = rows => new Map(rows.map(p => [`${p.nodeId}:${p.profile}`, p.config]));
-                    need(Array.isArray(before) && before.length === confirmation.before.length &&
+                    need(Array.isArray(before) && Array.isArray(confirmation.before) && Array.isArray(confirmation.after) &&
+                        before.length === confirmation.before.length &&
                         after.length === confirmation.after.length && equal(configs(before), configs(confirmation.before)) &&
                         equal(configs(after), configs(confirmation.after)) &&
-                        (!confirmation.coreIdentities?.size || equal(authority.coreIdentities, confirmation.coreIdentities)),
-                    'REBUILD_PREVIEW_CHANGED');
+                        (!confirmation.coreIdentities?.size || equal(authority.coreIdentities, confirmation.coreIdentities)), stale);
                 }
-                const steps = planSerialScopedTransition({ before, after, composition, appliedLinks: links, allowMainRestart: true });
-                need(steps.length > 0 && steps.length <= MAX && !after.some(row => profilePreview(
-                    before.find(p => p.nodeId === row.nodeId && p.profile === row.profile)?.config, row.config, row.profile, true).protectedChanged), unavailable);
+                let steps, membership;
+                if (selectedStep) {
+                    membership = checkLifecycle({ step: selectedStep, lifecycle, card: publicationCard, ids, links, before, after });
+                    need(equal(peers.get(selectedNode).agentConfig, selectedStep.agentConfig), stale);
+                    steps = [selectedStep];
+                } else {
+                    steps = planSerialScopedTransition({ before, after, composition, appliedLinks: links, allowMainRestart: true });
+                    need(steps.length > 0 && steps.length <= MAX && !after.some(row => profilePreview(
+                        before.find(p => p.nodeId === row.nodeId && p.profile === row.profile)?.config, row.config, row.profile, true).protectedChanged), unavailable);
+                }
                 const transitions = steps.map(step => ({ ...step, authoritySha256: pinned.get(step.nodeId).digest,
                     managed: pinned.get(step.nodeId).managed }));
                 const touched = new Set(steps.map(step => step.nodeId));
@@ -235,7 +286,8 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                 // dispatch, but don't touch any business records here.
                 await checkScope(preimages);
                 await checkStates();
-                const publicationEvidence = createMainPublicationEvidence({ Link, State });
+                if (membership) need(cardImage(await readMainPublicationNode(Node, selectedNode)).equals(cardPreimage), changed);
+                const publicationEvidence = createMainPublicationEvidence({ Link, Node, State });
                 const stateSnapshot = await publicationEvidence.snapshotStates(ids);
                 await locked();
                 let terminal, publicationIdentity, consumed = false, published = false;
@@ -254,18 +306,26 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                         if (proof === false) return false;
                         checkSync('panel-terminal-evidence', () => need(Buffer.isBuffer(proof?.evidence) && proof.evidence.length > 0));
                         const unchanged = proof.unchangedMainPins;
-                        let confirmed;
+                        let confirmed, subscriberUpdate;
                         if (ctx.direction === 'forward') {
                             checkSync('panel-terminal-pin-roster', () => need(unchanged instanceof Map && equal(unchanged, untouchedPins) &&
                                 latest.size === touched.size && [...touched].every(n => latest.has(n))));
                             confirmed = new Map([...latest].map(([n, snap]) => [n, digest(Buffer.from(snap.data, 'base64'))]));
+                            if (membership) subscriberUpdate = checkSync('panel-terminal-subscriber-publication', () => {
+                                // Only the original ACK reopened by the adapter
+                                // and independently verified above may publish.
+                                const main = JSON.parse(Buffer.from(latest.get(selectedNode).data, 'base64'));
+                                const update = prepareExtraPublication(publicationCard, main, membership)?.update;
+                                need(update);
+                                return update;
+                            });
                         }
                         const pins = confirmed && new Map([...confirmed, ...unchanged]);
                         // Bind the panel's exact publication pins (including
                         // untouched MAINs) into the journaled terminal artifact.
                         const manifest = ids.map(n => [n, pinned.get(n).digest, pins?.get(n) ?? null]);
-                        const bytes = Buffer.concat([Buffer.from(JSON.stringify(['rebuild-panel-main-v1', ctx.direction, manifest]) + '\n'), proof.evidence]);
-                        terminal = { ctx, confirmed, pins, digest: digest(bytes) };
+                        const bytes = Buffer.concat([Buffer.from(JSON.stringify(mainTerminalManifest(ctx.direction, manifest, selectedNode)) + '\n'), proof.evidence]);
+                        terminal = { ctx, confirmed, pins, subscriberUpdate, digest: digest(bytes) };
                         return bytes;
                     },
                     // The only caller is this invocation's real journaled
@@ -295,13 +355,18 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                             new Map(links.map(link => [String(link._id), publication(link, roles, terminal.pins)])));
                         const postimages = new Map();
                         const business = new Map();
-                        let entered = false, committing = false, commitAcknowledged = false;
+                        let entered = false, committing = false, commitAcknowledged = false, cardBusiness;
                         try {
                             await transactOnce(Link, State, async session => {
                                 entered = true;
                                 await terminalFence();
                                 const fresh = await check('mongo-transaction-preimage', () => checkScope(preimages, session));
                                 await check('mongo-transaction-state', () => checkStates(session));
+                                const cardBefore = membership && await check('mongo-subscriber-preimage', async () => {
+                                    const row = await readMainPublicationNode(Node, selectedNode, session);
+                                    need(cardImage(row).equals(cardPreimage), changed);
+                                    return row;
+                                });
                                 for (const { bytes, row } of fresh) {
                                     const expected = checkSync('mongo-publication-cas-image', () => {
                                         const exact = unpack(bytes, typed);
@@ -325,9 +390,29 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                                     });
                                 }
                                 await check('mongo-transaction-postimage', () => checkScope(postimages, session));
+                                if (membership) {
+                                    await terminalFence(false);
+                                    await check('mongo-subscriber-write', async () => {
+                                        need(terminal.subscriberUpdate);
+                                        // Exact typed read in this same snapshot
+                                        // precedes the full raw CAS; Mongo also
+                                        // rejects concurrent same-row writers.
+                                        const ack = await Node.collection.updateMany({ _id: cardBefore._id,
+                                            $expr: { $eq: ['$$ROOT', { $literal: cardBefore }] } }, terminal.subscriberUpdate,
+                                        { session, collation: { locale: 'simple' }, timeoutMS: 5000 });
+                                        need(ack?.acknowledged === true && ack.matchedCount === 1 && ack.modifiedCount === 1, changed);
+                                    });
+                                    await check('mongo-subscriber-postimage', async () => {
+                                        const expected = { ...cardBefore, ...unpack(BSON.serialize(terminal.subscriberUpdate.$set ?? {}), typed) };
+                                        for (const key of Object.keys(terminal.subscriberUpdate.$unset ?? {})) delete expected[key];
+                                        const actual = await readMainPublicationNode(Node, selectedNode, session);
+                                        need(cardImage(actual, true).equals(cardImage(expected, true)), changed);
+                                        cardBusiness = cardImage(expected);
+                                    });
+                                }
                                 const staged = { journal, artifacts, plan, head: final.head, linkId, nodeIds: ids };
                                 await check('mongo-publication-evidence', () => publicationEvidence.stage({ ...staged, session,
-                                    proofSha256: terminal.digest, business, stateSnapshot }));
+                                    proofSha256: terminal.digest, business, stateSnapshot, cardBusiness }));
                                 await terminalFence(); // last await inside the one-shot transaction
                             }, () => {
                                 // Close the await gap after the last full fence.
@@ -352,7 +437,9 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                         // Prove the same typed business image, not their samples.
                         await check('mongo-majority-postimage', () => checkScope(business));
                         await check('mongo-majority-state', () => checkStates());
-                        await check('panel-cache-invalidate', invalidate);
+                        if (membership) await check('mongo-subscriber-majority-postimage', async () =>
+                            need(cardImage(await readMainPublicationNode(Node, selectedNode)).equals(cardBusiness), changed));
+                        await check('panel-cache-invalidate', () => membership ? invalidate({ subscriberPublication: true }) : invalidate());
                         publicationIdentity = { identity: plan, journal, artifacts, head: final.head, nodeIds: ids };
                         published = true;
                         return true;

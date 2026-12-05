@@ -16,6 +16,11 @@ const { COLLECTION: publicationCollection } = require('../rebuildMainPublication
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { compileRebuildGraph } = require('../../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const { buildTransitChannels } = require('../../modules/relay-l2tp/services/rebuildTransitChannels');
+const { createSerialApply } = require('../rebuildSerialApply');
+const { createSerialMainAuthority } = require('../rebuildMainAuthority');
+const { admitLifecycle } = require('../rebuildClientChanges');
+const { prepareExtraPublication, managedInboundSha256, publicationField } = require('../rebuildExtraInboundPublication');
+const { fingerprintLinks } = require('../rebuildCoordinator');
 
 const id = n => n.toString(16).padStart(24, '0');
 const oid = n => new ObjectId(id(n));
@@ -45,7 +50,7 @@ test.after(() => require.cache[require.resolve('../sshPoolService')]?.exports.cl
 // Real service, planner, adapter, local locks, journal, artifacts and BSON.
 // Native-host observation is modeled. Optional native store executes the exact
 // transaction, command and BSON CAS against a disposable real replica set.
-function fixture(t, fault, native, mounted = false, { cards = nodes, desired = links, drainChanges = true } = {}) {
+function fixture(t, fault, native, mounted = false, { cards = nodes, desired = links, drainChanges = true, rollover } = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'c3-panel-serial.'));
     t.after(() => fs.rmSync(root, { recursive: true }));
     for (const dir of ['journal', 'artifacts']) fs.mkdirSync(path.join(root, dir), { mode: 0o700 });
@@ -61,7 +66,7 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
     } };
     const events = [], counts = { open: 0, begin: 0, write: 0, commit: 0, abort: 0, invalidate: 0 };
     const receiptsById = new Map();
-    let lock, stored = desired.map(clone), scope, releaseFinished = 0, confirmationSealed = false;
+    let lock, stored = desired.map(clone), storedCard = rollover && clone(cards[0]), scope, releaseFinished = 0, confirmationSealed = false;
     const match = q => lock && Object.entries(q).every(([k, v]) => k === '$expr' ?
         (assert.equal(v.$eq[0], '$$ROOT'), BSON.serialize(lock).equals(BSON.serialize(v.$eq[1].$literal))) : lock[k] === v);
     const locks = makeLocks({
@@ -96,6 +101,7 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
         startTransaction(opts) {
             assert(fenced()); assert.equal(state().status, 'applied'); assert.equal(opts.readConcern.level, 'snapshot');
             counts.begin++; this.active = true; this.rows = stored.map(clone);
+            if (rollover) this.card = clone(storedCard);
         }
         inTransaction() { return this.active; }
         async abortTransaction() { counts.abort++; this.active = false; }
@@ -112,6 +118,7 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                 assert.equal(command.commitTransaction, 1); assert.equal(command.writeConcern.w, 'majority');
                 assert.equal(opts.session, session); assert(fenced()); assert(session.inTransaction());
                 counts.commit++; stored = session.rows;
+                if (rollover) storedCard = session.card;
                 if (session.receipt) receiptsById.set(session.receipt.id, session.receipt.bytes);
                 if (fault === 'pending-commit-peer') peerLost = true;
                 if (fault === 'commit') throw Error('modeled lost reply after commit');
@@ -168,7 +175,29 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
             return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
         },
     } };
-    const before = composeRebuildProfiles({ nodes: cards, links: desired.map(({ rebuildExit, ...link }) => link) });
+    const nodeModel = { db, find: () => query(rollover ? [storedCard, ...cards.slice(1)] : cards), collection: {
+        async findOne(filter, opts) {
+            assert.equal(String(filter._id), id(1)); assert.equal(opts.raw, true);
+            if (opts.session) assert.equal(opts.session, session);
+            else assert.equal(opts.readConcern.level, 'majority');
+            const card = opts.session ? session.card : storedCard;
+            return BSON.serialize(card);
+        },
+        async updateMany(filter, update, opts) {
+            assert(fenced()); assert.equal(opts.session, session); assert(session.inTransaction());
+            counts.cardWrites = (counts.cardWrites ?? 0) + 1;
+            assert.equal(String(filter._id), id(1));
+            assert.equal(filter.$expr.$eq[0], '$$ROOT');
+            assert(BSON.serialize(session.card).equals(BSON.serialize(filter.$expr.$eq[1].$literal)));
+            assert.equal(opts.collation.locale, 'simple');
+            if (fault === 'card-cas') return { acknowledged: true, matchedCount: 0, modifiedCount: 0 };
+            Object.assign(session.card, update.$set);
+            for (const key of Object.keys(update.$unset ?? {})) delete session.card[key];
+            if (fault === 'card-readback') session.card[publicationField] = null;
+            return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+        },
+    } };
+    const before = rollover?.before ?? composeRebuildProfiles({ nodes: cards, links: desired.map(({ rebuildExit, ...link }) => link) });
     const after = composeRebuildProfiles({ nodes: cards, links: desired });
     const current = new Map(before.filter(row => row.profile === 'main').map(({ nodeId, config }) =>
         [nodeId, { data: Buffer.from(JSON.stringify(config, null, 2)).toString('base64'), metadata: [0, 0, 416],
@@ -176,10 +205,17 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
     const bytes = data => Buffer.from(data, 'base64');
     const frame = value => ({ ok: true, value: structuredClone(value) });
     const managed = 'vless-in';
+    const oldTags = rollover?.drop ? [managed, 'extra-one'] : [managed];
+    const newTags = rollover?.drop ? [managed] : [managed, 'extra-one'];
+    const agentBytes = tags => json({ inbound_tag: managed, token: 'fixture-agent-private-marker',
+        inbounds: tags.map(tag => ({ tag, flow: '' })) });
+    let agent = agentBytes(oldTags);
+    if (rollover) current.get(id(1)).agentConfig = { sha256: sha(agent), metadata: [0, 0, 384], generation: ['1', '10', '1'] };
     const clientList = config => config.inbounds.find(i => i.tag === managed).settings.clients;
     const authority = async ({ ids, verify }) => {
         await verify();
-        const peers = new Map(ids.map(n => [n, { authoritySha256: sha(n), managed: [managed],
+        const peers = new Map(ids.map(n => [n, { authoritySha256: sha(n), managed: rollover && n === id(1) ? oldTags : [managed],
+            ...(rollover && n === id(1) && { agentConfig: { tag: 'extra-one', beforeSha256: sha(agent), after: agentBytes(newTags) } }),
             mainConnectionIssue() {
                 return n === id(1) && (peerLost || fault === 'post-release-peer' && releaseFinished)
                     ? 'connection' : undefined;
@@ -204,10 +240,11 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                 return !(state() && ['first-fence', 'first-fence-ack'].includes(fault));
             },
             async openWindow(n, { verifyOwner, verifyBeforeFrame, verifyCommittedRelease }) {
-                if (mounted !== 'stock') assert.notEqual(n, id(1), 'untouched portal must not have a writer');
+                if (rollover) assert.equal(n, id(1), 'only the selected portal has a writer');
+                else if (mounted !== 'stock') assert.notEqual(n, id(1), 'untouched portal must not have a writer');
                 assert(fenced()); counts.open++;
-                let staged, held = false, releasing = false;
-                return { async request({ action, target, desiredSha256 }) {
+                let staged, targetAgent, captureBefore, held = false, releasing = false;
+                return { async request({ action, target, beforeSha256, desiredSha256, agentConfigTag, agentConfigBeforeSha256, agentConfigTarget }) {
                     if (action === 'release' && state().status === 'applied') assert.equal(await verifyCommittedRelease(), true);
                     else {
                         assert.equal(await verifyCommittedRelease(), undefined);
@@ -233,6 +270,11 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                     }
                     if (['check', 'discard-read'].includes(action)) return frame(null);
                     const snap = current.get(n);
+                    if (rollover && action === 'read') {
+                        assert.equal(agentConfigTag, 'extra-one');
+                        assert.equal(agentConfigBeforeSha256, sha(agent));
+                        targetAgent = bytes(agentConfigTarget);
+                    }
                     if (action === 'stop' && drainChanges) {
                         const config = JSON.parse(bytes(snap.data));
                         clientList(config).splice(0, Infinity, { id: 'drained-fixture-user', email: 'fixture@example.invalid' });
@@ -241,13 +283,31 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                     if (action === 'capture') {
                         const config = JSON.parse(bytes(target));
                         clientList(config).splice(0, Infinity, ...clientList(JSON.parse(bytes(snap.data))));
-                        staged = json(config);
                         const { xray, ...preimage } = snap;
+                        if (rollover) {
+                            for (const { tag } of JSON.parse(targetAgent).inbounds) {
+                                if (tag === managed) continue;
+                                const old = JSON.parse(bytes(snap.data)).inbounds.find(row => row.tag === tag);
+                                config.inbounds.find(row => row.tag === tag).settings.clients = old ? old.settings.clients :
+                                    clientList(config).map(({ id, email }) => ({ id, email, level: 0 }));
+                            }
+                            staged = { data: json(config).toString('base64'), agentConfig: targetAgent.toString('base64') };
+                            const { sha256, ...pin } = preimage.agentConfig;
+                            captureBefore = { ...preimage, agentConfig: { data: agent.toString('base64'), ...pin } };
+                            return frame({ before: captureBefore, desired: staged });
+                        }
+                        staged = json(config);
                         return frame({ before: preimage, desired: staged.toString('base64') });
                     }
                     if (action === 'publish') {
-                        assert.equal(sha(staged), desiredSha256);
-                        snap.data = staged.toString('base64');
+                        assert.equal(sha(rollover ? json(staged) : staged), desiredSha256);
+                        snap.data = rollover ? staged.data : staged.toString('base64');
+                        if (rollover) {
+                            assert.equal(beforeSha256, sha(json(captureBefore)));
+                            agent = targetAgent;
+                            snap.agentConfig = { ...snap.agentConfig, sha256: sha(agent),
+                                generation: ['1', String(Number(snap.agentConfig.generation[1]) + 1), '1'] };
+                        }
                         snap.generation[1] = String(Number(snap.generation[1]) + 1);
                         if (fault === 'progress-publish-reply') throw Error('fixture-private publish ACK');
                         const { xray, ...out } = snap;
@@ -263,20 +323,31 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                     if (fault === 'host-release-finish') throw Error('fixture-private release EOF');
                     held = false; releaseFinished++;
                     if (fault === 'late-postimage') stored[0].rebuildAppliedExit.relayGeo = true;
+                    if (fault === 'late-card-postimage') storedCard[publicationField] = null;
                 }, async abortAndDrain() { held = false; } };
             },
-            async verifySnapshot(n, phase, snap) { return fenced() && snap.data === current.get(n).data; },
+            async verifySnapshot(n, phase, snap, ctx) {
+                if (rollover) {
+                    assert.equal(ctx.step.phase, 'prepare');
+                    events.push(`snapshot:${ctx.direction}:${phase}`);
+                    if (fault === 'native-readback' && phase === 'after') return false;
+                }
+                return fenced() && snap.data === current.get(n).data;
+            },
             async verifyAgentEndpoint(n, target) { return fenced() && n === target; },
             async readAgentManagedFlows(n, target, snap) {
                 assert.equal(n, target);
                 assert.equal(snap.data, current.get(n).data);
-                return new Map([[managed, '']]);
+                return new Map((rollover ? JSON.parse(agent).inbounds.map(row => row.tag) : [managed]).map(tag => [tag, '']));
             },
             async syncNodeUsers() { assert.fail('host authority must not supply the panel sync dispatcher'); },
             async prove() { return fenced() && fault !== 'rollback'; },
             async verifyTerminal(ctx, latest) {
                 for (const [n, snap] of latest) assert.deepEqual(snap, current.get(n));
                 if (fault === 'drift') stored[0].foreign = { added: true };
+                if (fault === 'card-drift') storedCard[publicationField] = null;
+                if (fault === 'terminal-rollover-refusal') throw Error('fixture-private verifier fault');
+                if (fault === 'terminal-rollover-mismatch' && ctx.direction === 'forward') return false;
                 // The adapter must hash its original snapshot, not this copy.
                 for (const snap of latest.values()) snap.data = 'bad';
                 return { evidence: Buffer.from(`modeled-${ctx.direction}-route-proof`),
@@ -286,7 +357,8 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
         };
     };
     const sync = { async _getUsersForNode() { assert(mounted); return []; }, async syncRebuildNodeUsersAfterResume(n, { verifyFence, verifyPayload }) {
-        const target = mounted === 'stock' ? { nodeId: n, ip: nodes.find(row => String(row._id) === n).ip, agentTls: true, agentPort: 62080 } : n;
+        const target = mounted === 'stock' || rollover?.stock ?
+            { nodeId: n, ip: nodes.find(row => String(row._id) === n).ip, agentTls: true, agentPort: 62080 } : n;
         assert(await verifyFence(target));
         const users = Object.freeze(clientList(JSON.parse(bytes(current.get(n).data))).map(row => Object.freeze({ ...row, flow: '' })));
         assert(await verifyPayload(target, users)); assert(await verifyPayload(target, users));
@@ -318,11 +390,254 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
         ...overrides,
     });
     return { service: make(authority), ordinary: make(), current, after, counts, events, state, artifacts, journal,
-        make, reader, authority, db: selectedDb, root,
+        make, reader, authority, db: selectedDb, root, nodeModel, locks, Link, sync, before,
+        card: () => clone(storedCard), receipt: () => receiptsById.get(scope),
+        agentFlows: () => JSON.parse(agent).inbounds.map(({ tag, flow }) => [tag, flow]),
+        targetAgent: () => ({ tag: 'extra-one', beforeSha256: sha(agent), after: agentBytes(newTags) }),
         lock: () => lock, stored: () => stored.map(clone), releaseFinished: () => releaseFinished,
         draftExit(exit) { stored[0].rebuildExit = exit; stored[0].rebuildDesiredEdited = true; },
         driftPublication() { stored[0].rebuildApplyEpoch = 'e'.repeat(32); } };
 }
+
+async function seedLifecycle(native, cards, desired) {
+    const opts = { writeConcern: { w: 'majority' } };
+    await native.collection.insertMany(desired, opts);
+    await native.nodeModel.collection.insertMany(cards.map((card, i) => i === 0 ?
+        { ...card, foreign: { typeWitness: new BSON.Long(7), nullable: null } } : card), opts);
+}
+
+function lifecycleFixture(t, fault, drop = false, native, stock = false) {
+    const cards = [clone(nodes[0]), clone(nodes[3])];
+    const desired = [{ ...clone(links[0]), bridgeNode: cards[1]._id }];
+    delete desired[0].rebuildExit;
+    const extra = { inboundTag: 'extra-one', port: 24443, security: 'none' };
+    const nodeId = id(1), card = cards[0];
+    if (stock) card.xray.agentToken = 'fixture-agent-private-marker';
+    const main = rows => rows.find(row => row.nodeId === nodeId && row.profile === 'main').config;
+    card.xray.extraInbounds = drop ? [extra] : [];
+    const before = composeRebuildProfiles({ nodes: cards, links: desired });
+    const priorChange = { nodeId, added: ['extra-one'], removed: [], edited: [] };
+    if (drop) card[publicationField] = prepareExtraPublication(card, main(before), priorChange).update.$set[publicationField];
+    card.xray.extraInbounds = drop ? [] : [extra];
+    const f = fixture(t, fault, native, false, { cards, desired, rollover: { before, drop, stock } });
+    const ids = cards.map(n => String(n._id));
+    const confirmation = { ids, linkVersion: fingerprintLinks(desired), before, after: f.after, coreIdentities: new Map(),
+        lifecycle: admitLifecycle({ request: { nodeSelection: true, nodeId }, nodes: ids, links: desired,
+            preimages: before, candidates: f.after, card, membershipChanged: true, ordinaryMain: true }) };
+    assert.ok(confirmation.lifecycle);
+    const selectedMainTransition = { id: 'selected-main', nodeId, phase: 'prepare', before: main(before), after: main(f.after),
+        agentConfig: f.targetAgent() };
+    const env = stock ? { C3_REBUILD_CHAIN_APPLY: '1', ENCRYPTION_KEY: 'fixture-artifact-key'.repeat(3) } : {};
+    const admit = stock ? async args => {
+        const receiver = await f.authority(args);
+        const transports = new Map(ids.map(n => [n, {
+            async verifyMainConnection() { await args.verify(); return true; },
+            async read() { return JSON.parse(Buffer.from(f.current.get(n).data, 'base64')); },
+            async readMainSha256() { return sha(Buffer.from(f.current.get(n).data, 'base64')); },
+            async observeMain(command) {
+                assert.equal(n, nodeId);
+                assert.match(command, / agent-config-pin$/);
+                const { data, metadata, generation, xray, agentConfig } = f.current.get(n);
+                const currentAgent = [xray[0] + 100, xray[1], 100];
+                const pin = { ...agentConfig };
+                if (fault === 'stock-agent-generation' && Number(xray[0]) > 10) pin.generation = ['1', '999', '1'];
+                return { code: 0, stderr: '', stdout: JSON.stringify({ main: sha(Buffer.from(data, 'base64')),
+                    metadata, generation, xray, agent: currentAgent, agentConfig: pin.generation, agentConfigPin: pin,
+                    token: sha(card.xray.agentToken), tls: true, flows: f.agentFlows() }) };
+            },
+            openMainWindow(options) {
+                assert.deepEqual(options.bootstrap.agentConfig.managed, drop ? ['vless-in'] : ['extra-one', 'vless-in']);
+                return receiver.openWindow(n, options);
+            },
+        }]));
+        return createSerialMainAuthority({ env, transports, bindings: new Map(), composition: {}, admittedNodes: cards,
+            admittedStates: new Map(), verifyApply: async () => true, confirmation, selectedMainTransition,
+            stores: { journal: f.journal, artifacts: f.artifacts } })(args);
+    } : f.authority;
+    const State = { db: f.db, collection: native?.stateCollection ?? { find: () => ({ async *[Symbol.asyncIterator]() {} }) } };
+    const apply = createSerialApply({ Link: native ?? f.Link, Node: native?.nodeModel ?? f.nodeModel, State,
+        env, locks: f.locks, gate() {}, compose: composeRebuildProfiles, readStates: async () => new Map(),
+        publishedKeyMismatch: () => false, admit, syncNodeUsers: f.sync.syncRebuildNodeUsersAfterResume,
+        async invalidate(selection) { assert.deepEqual(selection, { subscriberPublication: true }); f.counts.invalidate++; },
+    });
+    const run = (overrides = {}) => f.locks.run((verify, retain) => apply(anchor, { confirmation, selectedMainTransition,
+        ...overrides, run: fn => fn(verify, retain) }), { allowStaleUnlock: false });
+    return { ...f, run, main, cards, desired, confirmation, selectedMainTransition };
+}
+
+for (const drop of [false, true]) test(`selected MAIN ${drop ? 'last Drop' : 'first Add'} uses one journaled writer and one settlement`, async t => {
+    const f = lifecycleFixture(t, undefined, drop);
+    const result = await f.run().catch(err => assert.fail(JSON.stringify({ failure: err.failure,
+        phase: f.state()?.status, checkpoint: f.state()?.pending?.checkpoint, events: f.events, counts: f.counts })));
+    assert.equal(result.status, 'applied');
+    assert(!JSON.stringify(result).includes('fixture-agent-private-marker'));
+    assert.equal(f.counts.open, 1);
+    assert.equal(f.counts.cardWrites, 1);
+    assert.equal(f.counts.commit, 1);
+    assert.equal(f.counts.invalidate, 1);
+    assert.equal(f.releaseFinished(), 1);
+    assert.equal(f.lock(), null);
+    assert.deepEqual(f.events.filter(s => s.startsWith('snapshot:')), ['snapshot:forward:before', 'snapshot:forward:after']);
+    const actual = Buffer.from(f.current.get(id(1)).data, 'base64');
+    assert.notEqual(sha(actual), sha(json(f.main(f.after))), 'post-drain MAIN is not the confirmation template');
+    assert.equal(f.stored()[0].rebuildAppliedMainSha256, sha(actual));
+    if (drop) assert(!Object.hasOwn(f.card(), publicationField));
+    else assert.equal(f.card()[publicationField].extras[0].inboundSha256,
+        managedInboundSha256(JSON.parse(actual).inbounds.find(row => row.tag === 'extra-one')));
+    assert(!f.receipt().includes('fixture-agent-private-marker'));
+    assert(!f.receipt().includes('extra-one'));
+});
+
+test('selected MAIN stock authority verifies Add and Drop and refuses a divergent host generation', async t => {
+    for (const drop of [false, true]) {
+        const f = lifecycleFixture(t, undefined, drop, undefined, true);
+        const result = await f.run();
+        assert.equal(result.status, 'applied');
+        assert.equal(f.counts.open, 1);
+        assert.equal(f.counts.commit, 1);
+        assert.equal(Object.hasOwn(f.card(), publicationField), !drop);
+    }
+    const stale = lifecycleFixture(t, 'stock-agent-generation', false, undefined, true);
+    await assert.rejects(stale.run(), unknown);
+    assert.equal(stale.state().status, 'unknown');
+    assert.equal(stale.counts.commit, 0);
+    assert.equal(stale.lock().allowStaleUnlock, false);
+});
+
+test('selected MAIN independently rejects incomplete or stale private evidence before opening a writer', async t => {
+    const f = lifecycleFixture(t);
+    const { confirmation, selectedMainTransition: step } = f;
+    for (const override of [
+        { selectedMainTransition: undefined },
+        { confirmation: { ...confirmation, lifecycle: undefined } },
+        { confirmation: { ...confirmation, lifecycle: { ...confirmation.lifecycle, binding: '0'.repeat(64) } } },
+        { confirmation: { ...confirmation, before: confirmation.before.slice(1) } },
+        { selectedMainTransition: { ...step, after: { ...step.after, foreign: true } } },
+        { selectedMainTransition: { ...step, phase: 'withdraw-main' } },
+        { selectedMainTransition: { ...step, agentConfig: { ...step.agentConfig, beforeSha256: '0'.repeat(64) } } },
+    ]) {
+        await assert.rejects(f.run(override), { code: 'REBUILD_PREVIEW_CHANGED' });
+        assert.equal(f.counts.open, 0);
+        assert.equal(f.counts.begin, 0);
+        assert.equal(f.state(), undefined);
+        assert.equal(f.lock(), null);
+    }
+});
+
+test('selected MAIN acknowledged inverse restores the agent roster without publishing', async t => {
+    const f = lifecycleFixture(t, 'terminal-rollover-mismatch');
+    assert.equal((await f.run()).status, 'rolled-back');
+    assert.equal(f.counts.open, 1);
+    assert.equal(f.releaseFinished(), 1);
+    assert.equal(f.counts.begin, 0);
+    assert.equal(f.counts.invalidate, 0);
+    assert.equal(f.receipt(), undefined);
+    assert.equal(Object.hasOwn(f.card(), publicationField), false);
+    assert.deepEqual(f.agentFlows(), [['vless-in', '']]);
+    assert.deepEqual(f.events.filter(s => s.startsWith('snapshot:')),
+        ['snapshot:forward:before', 'snapshot:forward:after', 'snapshot:rollback:before', 'snapshot:rollback:after']);
+    assert.equal(f.lock(), null);
+});
+
+// Optional rehearsal with C3_STOCK_MAIN_JOURNAL pointing to the older journal
+// module, exported alongside its stock sibling rebuildMainStorage.js.
+test('stock v1.6.49 decoder reads selected MAIN journals except enriched fence refusals',
+    { skip: !process.env.C3_STOCK_MAIN_JOURNAL }, async t => {
+        const file = process.env.C3_STOCK_MAIN_JOURNAL;
+        assert.equal(sha(fs.readFileSync(file)), 'c29cbcc9707a9b0c2c0fb907bdf7cedc923b0320d6cc82ff18698fbe9f3dca86');
+        assert.equal(sha(fs.readFileSync(path.join(path.dirname(file), 'rebuildMainStorage.js'))),
+            'aa6740ebb07f0fd62e4a93431d003b49bc1e666cea80da5abe005fab52ff09f3');
+        const stock = require(file);
+        for (const [fault, drop, phase] of [
+            [undefined, false, 'applied'], [undefined, true, 'applied'],
+            ['native-readback', false, 'unknown'], ['terminal-rollover-refusal', false, 'blocked'],
+            ['terminal-rollover-mismatch', false, 'rolled-back'],
+            ['first-fence-peer', false, 'not-dispatched'],
+        ]) {
+            const f = lifecycleFixture(t, fault, drop);
+            if (fault) {
+                try { await f.run(); } catch (err) { assert.equal(err.retryAllowed, false); }
+            } else assert.equal((await f.run()).status, 'applied');
+            const current = f.state();
+            assert.equal(current.status, phase);
+            const old = stock.createFileCutoverJournal({ directory: path.join(f.root, 'journal') });
+            if (fault === 'first-fence-peer') {
+                assert.equal(current.refusal.fencePredicate, 'panel-peer-connection-unproved');
+                assert.throws(() => old.read(current.plan.scope), { code: 'REBUILD_CUTOVER_JOURNAL_UNCERTAIN' });
+            } else {
+                const decoded = old.read(current.plan.scope, true);
+                for (const key of ['plan', 'pending', 'confirmed', 'terminalProof', 'terminalFailure', 'status', 'head']) {
+                    assert.deepEqual(decoded[key], current[key]);
+                }
+            }
+        }
+    });
+
+for (const [fault, phase, begin, commit, invalidate] of [
+    ['native-readback', 'unknown', 0, 0, 0],
+    ['terminal-rollover-refusal', 'blocked', 0, 0, 0],
+    ['card-drift', 'applied', 1, 0, 0],
+    ['card-cas', 'applied', 1, 0, 0],
+    ['card-readback', 'applied', 1, 0, 0],
+    ['commit', 'applied', 1, 1, 0],
+    ['late-card-postimage', 'applied', 1, 1, 1],
+]) test(`selected MAIN ${fault} retains the original fence without replay`, async t => {
+    const f = lifecycleFixture(t, fault);
+    await assert.rejects(f.run(), error => {
+        assert.equal(error.retryAllowed, false);
+        assert(!JSON.stringify(error).includes('fixture-private'));
+        return true;
+    });
+    assert.equal(f.state().status, phase);
+    assert.equal(f.lock().allowStaleUnlock, false);
+    assert.equal(f.counts.open, 1);
+    assert.equal(f.counts.begin, begin);
+    assert.equal(f.counts.commit, commit);
+    assert.equal(f.counts.abort, begin - commit);
+    assert.equal(f.counts.invalidate, invalidate);
+    assert.equal(!!f.receipt(), !!commit);
+    assert.equal(f.stored()[0].rebuildAppliedMainSha256 === 'd'.repeat(64), !commit);
+});
+
+test('selected MAIN Add and last Drop settle against a real replica set', { skip: !process.env.C3_MONGOD }, async t => {
+    const mongo = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture').fixture();
+    t.after(() => mongo.stop());
+    await mongo.start();
+    const { CascadeLink: Link, HyNode: nodeModel } = mongo.models;
+    const native = { db: Link.db, collection: Link.collection, find: Link.find.bind(Link), nodeModel,
+        stateCollection: Link.db.collection('fixture_empty_l2tp_states') };
+    for (const drop of [false, true]) {
+        const f = lifecycleFixture(t, undefined, drop, native, true);
+        await seedLifecycle(native, f.cards, f.desired);
+        const start = mongo.commands.length;
+        const result = await f.run().catch(err => assert.fail(JSON.stringify({ code: err.code, failure: err.failure,
+            phase: f.state()?.status, at: err.stack?.split('\n').slice(1, 4) })));
+        assert.equal(result.status, 'applied');
+        const calls = mongo.commands.slice(start);
+        const commits = calls.filter(c => c.name === 'commitTransaction');
+        assert.equal(commits.length, 1);
+        const [commit] = commits;
+        assert.equal(commit.writeConcern.w, 'majority');
+        const writes = calls.filter(c => ['update', 'insert'].includes(c.name));
+        assert.equal(writes.length, 3);
+        assert.deepEqual(new Set(writes.map(c => c.collection)), new Set([
+            Link.collection.collectionName, nodeModel.collection.collectionName, publicationCollection,
+        ]));
+        assert(writes.every(c => c.lsid === commit.lsid && c.txnNumber === commit.txnNumber && c.autocommit === false));
+        const row = await nodeModel.collection.findOne({ _id: oid(1) }, { readConcern: { level: 'majority' }, promoteValues: false });
+        assert.equal(row.foreign.typeWitness._bsontype, 'Long');
+        assert.equal(row.foreign.nullable, null);
+        assert.equal(Object.hasOwn(row, publicationField), !drop);
+        if (!drop) assert.equal(row[publicationField].extras[0].inboundSha256,
+            managedInboundSha256(JSON.parse(Buffer.from(f.current.get(id(1)).data, 'base64')).inbounds.find(row => row.tag === 'extra-one')));
+        const receipt = await native.db.collection(publicationCollection).findOne({ _id: f.state().plan.operationId });
+        assert.equal(receipt.version, 'rebuild-main-publication-v2');
+        assert.equal(receipt.card[0], id(1));
+        assert.match(receipt.card[1], /^[a-f0-9]{64}$/);
+        assert.equal(f.lock(), null);
+        await mongo.reset();
+    }
+});
 
 test('standalone serial entry refuses an account exit before even admitting host authority', async t => {
     const f = fixture(t);
