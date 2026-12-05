@@ -16,11 +16,16 @@ const { getLocale, t } = require('../src/middleware/i18n');
 const root = join(__dirname, '..');
 const [source, peer, reverse, forward, stale] = '12345'.split('').map(n => n.repeat(24));
 const csrf = 'A'.repeat(43);
-const card = `/panel/nodes/${source}`;
+const list = '/panel/nodes';
+const card = `${list}/${source}`;
+const exitError = 'Select an available direct exit for each extra inbound, or inherit the portal route.';
+const rejectedCard = `${card}?error=${encodeURIComponent(exitError)}`;
 const preview = '/api/cascade/rebuild/preview';
 const field = 'xray_extra_exitLinkId';
+const tagField = 'xray_extra_inboundTag';
 const picker = `[name="${field}"]`;
-const row = n => `#extraInboundsContainer > details:nth-child(${n})`;
+const row = tag => `#extraInboundsContainer > details[data-inbound-tag=${JSON.stringify(tag)}]`;
+const [firstTag, secondTag] = ['extra-one', 'extra-two'];
 const options = [
     { id: reverse, label: 'Reverse & <em data-fixture-label>first</em>' },
     { id: forward, label: 'Forward gateway' },
@@ -48,17 +53,21 @@ test('Firefox: per-inbound exits in portal Save and node/link Preview', { timeou
     assert.deepEqual(Object.keys(networkInterfaces()), ['lo'], 'run only inside the offline Firefox namespace');
     const scratch = mkdtempSync(join(tmpdir(), 'inbound-exit-browser-'));
     const browser = new Firefox();
-    let scenario, lang;
+    let scenario, lang, savedInbounds;
     const requests = [], saves = [], failures = [];
     const server = createServer(async (req, res) => {
-        const path = new URL(req.url, 'http://fixture.invalid').pathname;
+        const { pathname: path, searchParams } = new URL(req.url, 'http://fixture.invalid');
         const send = (data, type = 'application/json', status = 200) => {
             res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' });
             res.end(type === 'application/json' ? JSON.stringify(data) : data);
         };
         try {
+            if (req.method === 'GET' && path === list) {
+                return send(`<!doctype html><a href="${card}">Edit fixture portal</a>`, 'text/html; charset=utf-8');
+            }
             if (req.method === 'GET' && path === card) {
                 let cardNode = node;
+                if (scenario === 'enabled') cardNode = { ...node, xray: { ...node.xray, extraInbounds: savedInbounds } };
                 if (scenario === 'create') cardNode = null;
                 if (scenario === 'relay') cardNode = { ...node, cascadeRole: 'relay' };
                 if (scenario === 'selected') cardNode = { ...node, xray: { ...node.xray, extraInbounds: node.xray.extraInbounds
@@ -67,7 +76,7 @@ test('Firefox: per-inbound exits in portal Save and node/link Preview', { timeou
                     lang, t: key => t(key, lang), locales: getLocale(lang), csrfToken: csrf,
                     c3Rebuild: scenario !== 'classic', node: cardNode,
                     ...(scenario !== 'unavailable' && { extraInboundExitOptions: scenario === 'no-links' ? [] : options }),
-                    groups: [], error: null, panelDomain: '', panelAcmeEmail: '', lastInitScript: '', candidateNodes: [], baseUrl: '',
+                    groups: [], error: searchParams.get('error'), panelDomain: '', panelAcmeEmail: '', lastInitScript: '', candidateNodes: [], baseUrl: '',
                     cascadeLinks: cardNode ? [{ _id: reverse, name: 'Direct fixture', portalNode: cardNode, bridgeNode: bridge,
                         status: 'deployed', tunnelPort: 10086 }] : [],
                 });
@@ -86,8 +95,24 @@ test('Firefox: per-inbound exits in portal Save and node/link Preview', { timeou
                 assert.match(req.headers['content-type'], /^application\/x-www-form-urlencoded\b/);
                 const body = new URLSearchParams(raw);
                 assert.equal(body.get('_csrf') === csrf, true);
-                saves.push({ exits: body.getAll(field), tags: body.getAll('xray_extra_inboundTag') });
-                return send('', 'text/plain', 204);
+                const exits = body.getAll(field);
+                const tags = body.getAll(tagField);
+                saves.push({ exits, tags });
+                // Match the card route: stale selections return to the unmodified
+                // card with an error; successful saves redirect to the listing.
+                let location = list;
+                if (scenario === 'enabled') {
+                    const ids = body.getAll('xray_extra_id');
+                    const ports = body.getAll('xray_extra_port');
+                    const security = body.getAll('xray_extra_security');
+                    assert.equal(exits.length, tags.length);
+                    assert.equal(ids.length, tags.length);
+                    if (exits.some(id => id && !options.some(option => option.id === id))) location = rejectedCard;
+                    else savedInbounds = tags.map((inboundTag, i) => ({ id: ids[i], inboundTag, port: Number(ports[i]),
+                        security: security[i], exitLinkId: exits[i] || null }));
+                }
+                res.setHeader('Location', location);
+                return send('', 'text/plain', 302);
             }
             if (req.method === 'POST' && path === preview) {
                 assert.equal(req.headers['x-csrf-token'] === csrf, true);
@@ -105,13 +130,29 @@ test('Firefox: per-inbound exits in portal Save and node/link Preview', { timeou
     try {
         await once(server, 'listening');
         await browser.start(scratch);
+        // Keep the whole fixture form in view; scroll restoration can move a
+        // disclosure or its nested Remove button between hit-test and click.
+        await browser.send('browsingContext.setViewport', { context: browser.context,
+            viewport: { width: 1440, height: 6000 }, devicePixelRatio: 1 });
         const origin = `http://127.0.0.1:${server.address().port}`;
         let navigation = 0;
         const open = async (mode, language = 'en') => {
             scenario = mode; lang = language;
+            savedInbounds = node.xray.extraInbounds;
             await browser.navigate(`${origin}${card}?fixture=${++navigation}`);
         };
         const query = selector => `document.querySelector(${JSON.stringify(selector)})`;
+        const editLink = `a[href="${card}"]`;
+        const waitForPage = (path, selector) => browser.wait(`location.href === ${JSON.stringify(origin + path)} &&
+            document.readyState === 'complete' && Boolean(${query(selector)})`, 5000);
+        const reveal = async tag => {
+            const disclosure = row(tag), select = `${disclosure} ${picker}`;
+            await browser.wait(`Boolean(${query(disclosure)})`, 5000);
+            // Disclosure setup only; the selector and form are operated natively.
+            await browser.evaluate(`(${query(disclosure)}.open = true)`);
+            await browser.wait(`${query(disclosure)}?.open && ${query(select)}?.checkVisibility({ visibilityProperty: true }) &&
+                !${query(select)}.matches(':disabled')`, 5000);
+        };
         const press = async (selector, value) => {
             const focused = await browser.evaluate(`(() => {
                 const control = ${query(selector)};
@@ -127,34 +168,71 @@ test('Firefox: per-inbound exits in portal Save and node/link Preview', { timeou
             assert.equal(await browser.evaluate(`${query(selector)}.value`), expected);
         };
         const formExits = () => browser.evaluate(`new FormData(${query('#nodeForm')}).getAll(${JSON.stringify(field)})`);
-        const save = async (exits, tags) => {
+        const save = async (exits, tags, redirect = list) => {
             const count = saves.length;
+            const start = browser.events.length;
             await browser.click('#nodeForm button[type="submit"]');
-            for (let i = 0; i < 60 && saves.length === count && !failures.length; i++) await sleep(50);
+            await waitForPage(redirect, redirect === list ? editLink : '#nodeForm');
             assert.deepEqual(failures, []);
             assert.equal(saves.length, count + 1, 'native Save must submit exactly once');
             assert.deepEqual(saves.at(-1), { exits, tags });
+            const wire = browser.events.slice(start).filter(e => e.method === 'network.responseCompleted' &&
+                [origin + card, origin + redirect].includes(e.params.response.url));
+            assert.deepEqual(wire.map(({ params }) => [params.request.method, params.response.status, params.response.url]),
+                [['POST', 302, origin + card], ['GET', 200, origin + redirect]]);
+        };
+        const reopenSavedCard = async exits => {
+            await browser.navigate(origin + card);
+            await waitForPage(card, '#nodeForm');
+            for (const [tag, expected] of exits) {
+                assert.equal(await browser.evaluate(`${query(`${row(tag)} ${picker}`)}?.value`), expected, `saved exit for ${tag}`);
+            }
+            assert.deepEqual(await formExits(), exits.map(([, exit]) => exit));
         };
         const removeFirst = async () => {
-            const start = browser.events.length;
-            const click = browser.click(`${row(1)} button.btn-danger`);
-            click.catch(() => {});
-            for (let i = 0; i < 60; i++) {
-                const prompt = browser.events.slice(start).find(event => event.method === 'browsingContext.userPromptOpened');
-                if (prompt) {
-                    assert.equal(prompt.params.type, 'confirm');
-                    await browser.send('browsingContext.handleUserPrompt', { context: browser.context, accept: true });
-                    await click;
-                    return;
+            const button = `${row(firstTag)} > summary button.btn-danger`;
+            await browser.evaluate(`(() => {
+                const control = ${query(button)};
+                window.removeHits = 0;
+                window.removeClickGuard = new AbortController();
+                document.addEventListener('click', e => {
+                    if (e.isTrusted && control.contains(e.target)) window.removeHits++;
+                    else { e.preventDefault(); e.stopImmediatePropagation(); }
+                }, { capture: true, signal: window.removeClickGuard.signal });
+                return true;
+            })()`);
+            for (let attempt = 0; attempt < 3; attempt++) {
+                const start = browser.events.length;
+                let activationError, completed = false;
+                const activation = browser.click(button).catch(error => { activationError = error; })
+                    .finally(() => { completed = true; });
+                for (let i = 0; i < 60; i++) {
+                    if (activationError) throw activationError;
+                    const prompt = browser.events.slice(start).find(event => event.method === 'browsingContext.userPromptOpened');
+                    if (prompt) {
+                        assert.equal(prompt.params.type, 'confirm');
+                        await browser.send('browsingContext.handleUserPrompt', { context: browser.context, accept: true });
+                        await activation;
+                        if (activationError) throw activationError;
+                        await browser.wait(`!${query(row(firstTag))}`, 5000);
+                        assert.equal(await browser.evaluate('(window.removeClickGuard.abort(), window.removeHits)'), 1);
+                        return;
+                    }
+                    if (completed) break;
+                    await sleep(50);
                 }
-                await sleep(50);
+                assert.ok(completed, 'native Remove action did not return');
+                // Ignore a guarded pointer mis-hit, not a delivered action.
+                // Never repeat an activation that reached the removal control.
+                assert.equal(await browser.evaluate(`window.removeHits === 0 && Boolean(${query(button)})`), true,
+                    'Remove was activated without its native confirmation');
             }
             assert.fail('Expected native removal confirmation');
         };
 
         await open('enabled');
-        for (const n of [1, 2]) await browser.click(`${row(n)} > summary`);
-        const first = `${row(1)} ${picker}`, second = `${row(2)} ${picker}`;
+        for (const tag of [firstTag, secondTag]) await reveal(tag);
+        const first = `${row(firstTag)} ${picker}`, second = `${row(secondTag)} ${picker}`;
         assert.equal(await browser.evaluate(`${query(first)}?.tagName`), 'SELECT', 'existing portal must render a native selector');
         assert.equal(await browser.evaluate(`${query(first)}.labels[0].firstElementChild.textContent`), t('nodes.xrayExtraInboundExit', lang));
         const optionRows = selector => browser.evaluate(`Array.from(${query(selector)}.options, o => [o.value, o.textContent.trim(), o.disabled])`);
@@ -166,22 +244,41 @@ test('Firefox: per-inbound exits in portal Save and node/link Preview', { timeou
         assert.equal(await browser.evaluate(`${query(first)}.selectedOptions[0].textContent.trim()`), missing);
         assert.deepEqual(await formExits(), [stale, '']);
         assert.equal(await browser.evaluate("document.querySelector('[data-fixture-label]') === null"), true);
-        const tags = ['extra-one', 'extra-two'];
-        await save([stale, ''], tags);
-        await browser.evaluate(`(window.exitChanges = [], ${query('#nodeForm')}.addEventListener('change', e => {
-            if (e.target.name === ${JSON.stringify(field)}) window.exitChanges.push(e.isTrusted);
-        }), true)`);
+        const tags = [firstTag, secondTag];
+        await save([stale, ''], tags, rejectedCard);
+        assert.ok(await browser.evaluate(`document.body.textContent.includes(${JSON.stringify(exitError)})`));
+        assert.deepEqual(await formExits(), [stale, ''], 'stale refusal must not clear the selection');
+        for (const tag of tags) await reveal(tag);
+        await browser.evaluate(`(() => {
+            window.exitEvents = [];
+            for (const type of ['keydown', 'input', 'change']) ${query('#nodeForm')}.addEventListener(type, e => {
+                if (e.target.name === ${JSON.stringify(field)}) window.exitEvents.push([
+                    e.target.closest('details').dataset.inboundTag, type, e.isTrusted, e.key ?? e.target.value
+                ]);
+            });
+            return true;
+        })()`);
         await select(first, 'Home', '');
         await select(second, 'End', forward);
         await browser.click('#addExtraInboundBtn');
-        const third = `${row(3)} ${picker}`;
+        const thirdTags = await browser.evaluate(`Array.from(document.querySelectorAll('#extraInboundsContainer > details'),
+            e => e.dataset.inboundTag).filter(tag => !${JSON.stringify(tags)}.includes(tag))`);
+        assert.equal(thirdTags.length, 1);
+        const [thirdTag] = thirdTags;
+        assert.match(thirdTag, /^vless-extra-\d+$/);
+        const third = `${row(thirdTag)} ${picker}`;
         assert.deepEqual(await optionRows(third), available);
         assert.equal(await browser.evaluate(`${query(third)}.value`), '');
-        const thirdTag = await browser.evaluate(`${query(`${row(3)} [name="xray_extra_inboundTag"]`)}.value`);
-        assert.deepEqual(await browser.evaluate('window.exitChanges'), [true, true]);
+        assert.deepEqual(await browser.evaluate('window.exitEvents'), [
+            [firstTag, 'keydown', true, 'Home'], [firstTag, 'input', true, ''], [firstTag, 'change', true, ''],
+            [secondTag, 'keydown', true, 'End'], [secondTag, 'input', true, forward], [secondTag, 'change', true, forward],
+        ]);
         await save(['', forward, ''], [...tags, thirdTag]);
+        await reopenSavedCard([[firstTag, ''], [secondTag, forward], [thirdTag, '']]);
         await removeFirst();
         await save([forward, ''], [tags[1], thirdTag]);
+        await reopenSavedCard([[secondTag, forward], [thirdTag, '']]);
+        assert.equal(await browser.evaluate(`Boolean(${query(row(firstTag))})`), false);
         await browser.click('.role-card:has(.role-standalone)');
         assert.deepEqual(await formExits(), []);
         assert.equal(await browser.evaluate(`${query(second)}.disabled`), true);

@@ -975,6 +975,9 @@ function addExtraInbound() {
     const node = tpl.content.cloneNode(true);
     const root = node.querySelector('details');
     root.dataset.extraIdx = String(container.children.length);
+<% if (Array.isArray(locals.extraInboundExitOptions)) { -%>
+    root.dataset.inboundTag = tag;
+<% } -%>
 
     root.querySelector('input[name="xray_extra_id"]').value = id;
     root.querySelector('input[name="xray_extra_port"]').value = port;
