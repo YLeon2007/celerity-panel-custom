@@ -1953,6 +1953,8 @@
         "apply": "应用并更改客户端参数",
         "warning": "应用后订阅将更新。使用旧参数的客户端将无法连接，请刷新它们的订阅。",
         "inbound": "入站 {tag} · 端口 {port}",
+        "inboundAdded": "新增入站：端口 {port} · {tag}",
+        "inboundRemoved": "将移除入站：{tag} · 端口 {port}",
         "changed": "已变更",
         "keyChanged": "密钥已变更（不显示密钥内容）",
         "applied": "节点设置已应用。",

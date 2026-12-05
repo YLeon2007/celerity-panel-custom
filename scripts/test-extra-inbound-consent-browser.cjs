@@ -1,0 +1,282 @@
+'use strict';
+
+// Run with Node 22+ and Firefox ESR in a loopback-only namespace:
+// unshare -Urn -- sh -c 'ip link set lo up && node --test scripts/test-extra-inbound-consent-browser.cjs'
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const { once } = require('node:events');
+const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
+const { createServer } = require('node:http');
+const { networkInterfaces, tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { test } = require('node:test');
+const ejs = require('ejs');
+const { Firefox } = require('../browser-assets-wave8/firefox-bidi.cjs');
+const { getLocale, t } = require('../src/middleware/i18n');
+
+const root = join(__dirname, '..');
+const nodeId = '1'.repeat(24), csrf = 'A'.repeat(43);
+const card = `/panel/nodes/${nodeId}`;
+const preview = '/api/cascade/rebuild/preview', deploy = '/api/cascade/topology/deploy';
+const status = `/api/nodes/${nodeId}/status`, operations = '/api/cascade/rebuild/operations/';
+const action = `[data-apply-node-settings="${nodeId}"]`;
+const parts = suffix => '#rebuildPreview' + suffix;
+const q = selector => `document.querySelector(${JSON.stringify(selector)})`;
+const copy = (lang, key) => t(`network.rebuildPreview.${key}`, lang);
+const publicTag = 'extra <em data-fixture-tag>$&</em>';
+const privateValue = 'fixture-private-value';
+const added = { tag: publicTag.replace(' <', '\n\u202e<'), port: 65535, changes: [{ field: 'added' }] };
+const removed = { tag: 'extra-old', port: 1, changes: [{ field: 'removed' }] };
+const sni = { tag: 'vless-main', port: 443, changes: [{ field: 'sni', before: ['old.example'], after: ['new.example'] }] };
+const gold = {
+    en: ['Apply node settings', `New inbound: port 65535 · ${publicTag}`, 'Removing inbound: extra-old · port 1',
+        'Inbound vless-main · port 443', '  • Server names (SNI): old.example → new.example'],
+    ru: ['Применить настройки узла', `Новый вход: порт 65535 · ${publicTag}`, 'Удаляется вход: extra-old · порт 1',
+        'Вход vless-main · порт 443', '  • Имена сервера (SNI): old.example → new.example'],
+    'zh-CN': ['应用节点设置', `新增入站：端口 65535 · ${publicTag}`, '将移除入站：extra-old · 端口 1',
+        '入站 vless-main · 端口 443', '  • 服务器名称（SNI）: old.example → new.example'],
+};
+const node = { _id: nodeId, name: 'Fixture relay', type: 'xray', cascadeRole: 'relay', active: true, groups: [], port: 443 };
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const bound = number => ({ expectedPreview: number.toString(16).padStart(128, 'a'),
+    acceptClientChanges: number.toString(16).padStart(64, 'b') });
+
+function report(inbounds, approval, confirmable) {
+    return {
+        allowed: false, previewId: approval.expectedPreview,
+        ...(confirmable && { clientChangesConfirmable: true, acceptClientChanges: approval.acceptClientChanges }),
+        clientChanges: [{ nodeId, nodeName: node.name, inbounds }],
+        nodes: [{ nodeId, role: 'relay', profiles: [{ profile: 'main', change: 'replace',
+            sections: ['inbounds'], protectedChanged: true }] }],
+    };
+}
+
+test('shipped node Preview in offline Firefox', { timeout: 75_000 }, async context => {
+    assert.deepEqual(Object.keys(networkInterfaces()), ['lo'], 'run in an isolated loopback-only namespace');
+    const scratch = mkdtempSync(join(tmpdir(), 'extra-inbound-consent-'));
+    const browser = new Firefox();
+    const assets = new Map([
+        '/css/style.min.css', '/css/rebuild-progress.css', '/js/app.js', '/js/rebuild-preview.js',
+        '/js/rebuild-operation-progress.js', '/img/xray.svg', '/img/hysteria.svg',
+    ].map(path => [path, readFileSync(join(root, 'public', path))]));
+    const revision = createHash('sha256').update(assets.get('/js/rebuild-preview.js')).digest('hex').slice(0, 16);
+    const scriptUrl = `/js/rebuild-preview.js?v=${revision}`;
+    const failures = [];
+    let origin, lang, inbounds, confirmable, outcome, classic, approval, operationId, serial = 0, posts, reads;
+    const server = createServer(async (req, res) => {
+        const path = new URL(req.url, origin).pathname;
+        const send = (body, code = 200, type = 'application/json') => {
+            res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+            res.end(type === 'application/json' ? JSON.stringify(body) : body);
+        };
+        try {
+            if (req.method === 'GET' && path === card) {
+                const body = await ejs.renderFile(join(root, 'views/node-form.ejs'), {
+                    t: key => t(key, lang), lang, locales: getLocale(lang), node, c3Rebuild: !classic,
+                    csrfToken: csrf, cascadeLinks: [], groups: [], error: null, panelDomain: '', panelAcmeEmail: '',
+                    lastInitScript: '', candidateNodes: [], baseUrl: '',
+                });
+                res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:");
+                return send(`<!doctype html><html lang="${lang}"><link rel="stylesheet" href="/css/style.min.css">
+                    ${body}<script defer src="/js/app.js"></script></html>`, 200, 'text/html; charset=utf-8');
+            }
+            if (req.method === 'GET' && assets.has(path)) {
+                if (path === '/js/rebuild-preview.js') assert.equal(req.url, scriptUrl);
+                const type = path.endsWith('.js') ? 'text/javascript' : path.endsWith('.css') ? 'text/css' : 'image/svg+xml';
+                return send(assets.get(path), 200, type);
+            }
+            if (req.method === 'GET' && path === '/favicon.ico') return send({}, 404);
+            if (req.method === 'GET' && path.startsWith('/api/')) {
+                reads.push(path);
+                if (path === status) return send({ status: 'online' });
+                if (path.startsWith(operations) && path.endsWith('/journal')) return send({}, 404);
+                if (path === operations + operationId) return send({ operationId, status: 'unknown' });
+            }
+            if (req.method === 'POST') {
+                const chunks = [];
+                for await (const chunk of req) chunks.push(chunk);
+                const body = JSON.parse(Buffer.concat(chunks));
+                posts.push([path, body]);
+                assert.equal(req.headers['content-type'], 'application/json');
+                assert.equal(req.headers['x-csrf-token'], csrf);
+                assert.equal(req.headers.origin, origin);
+                if (path === preview) {
+                    assert.deepEqual(body, { nodeId });
+                    approval = bound(++serial);
+                    return send(report(inbounds, approval, confirmable));
+                }
+                if (path === deploy) {
+                    assert.equal(confirmable, true);
+                    assert.deepEqual(body, { nodeId, ...approval });
+                    approval = null; // the fixture accepts only the latest Preview, once
+                    operationId = req.headers['x-rebuild-operation-id'];
+                    assert.match(operationId, uuid);
+                    assert.equal(req.headers['x-rebuild-operation-journal'], '1');
+                    if (outcome === 'unknown') return send({ operationId, applyOutcome: 'unknown',
+                        error: { code: 'REBUILD_PREVIEW_CHANGED', message: privateValue } }, 409);
+                    return send({ ...report([], { expectedPreview: body.expectedPreview }, false),
+                        allowed: true, operationId, executionMode: 'rebuild', status: 'succeeded' });
+                }
+            }
+            assert.fail(`unexpected fixture request ${req.method} ${path}`);
+        } catch (error) { failures.push(error); return send({}, 500); }
+    });
+    async function open(language, rows, options = {}) {
+        lang = language; inbounds = rows; confirmable = options.confirmable ?? true;
+        outcome = options.outcome; classic = options.classic; approval = operationId = null;
+        posts = []; reads = [];
+        await browser.navigate(origin + card);
+        assert.deepEqual(posts, []);
+        if (classic) return;
+        assert.equal(await browser.evaluate(q(`script[src="${scriptUrl}"]`) + ' !== null'), true);
+        assert.equal(await browser.evaluate(`${q(action)}.textContent.trim()`), gold[lang][0]);
+        await browser.evaluate(`(() => {
+            window.fixtureClicks = [];
+            document.addEventListener('click', e => {
+                if (e.target.matches(${JSON.stringify(action + ', ' + parts('Apply'))})) {
+                    window.fixtureClicks.push([e.target.id || 'node', e.target.textContent.trim(), e.isTrusted]);
+                }
+            }, true);
+        })()`);
+    }
+    const readDialog = () => browser.evaluate(`(() => {
+        const dialog = ${q(parts(''))}, details = ${q(parts('Details'))}, r = details.getBoundingClientRect();
+        return { title: ${q(parts('Title'))}.textContent, warning: ${q(parts('Warning'))}.textContent,
+            visible: dialog.open && document.elementFromPoint(r.left + 8, r.top + 8) === details,
+            lines: details.innerText.split('\\n').slice(2), children: details.childElementCount,
+            hidden: ${q(parts('Apply'))}.hidden, apply: ${q(parts('Apply'))}.textContent,
+            cancel: ${q(parts('Cancel'))}.textContent, focused: document.activeElement.id };
+    })()`);
+    const previewOnly = (count = 1) => assert.deepEqual(posts, Array.from({ length: count }, () => [preview, { nodeId }]));
+    const ready = () => browser.wait(`!${q(parts(''))}.open && !${q(action)}.disabled`);
+    const begin = async () => {
+        // Opening is read-only. Activate the actual card button without depending
+        // on pointer delivery after scrolling the long edit form. Confirm via BiDi.
+        await browser.evaluate(`(() => {
+            const button = ${q(action)};
+            if (button.disabled || !button.getClientRects().length) throw Error('Node action unavailable');
+            button.click();
+        })()`);
+        await browser.wait(`${q(parts(''))}.open`, 4000);
+    };
+    const review = async () => {
+        await browser.click(parts('Apply'));
+        await browser.wait(`${q(parts(''))}.open && ${q(parts('Title'))}.textContent === ${JSON.stringify(copy(lang, 'clientChanges.title'))}`);
+    };
+    const cancel = async () => { await browser.click(parts('Cancel')); await ready(); };
+    function checkDisplay(dialog, expected) {
+        assert.equal(dialog.visible, true);
+        assert.equal(dialog.children, 0, 'tag must be literal text, never a DOM element');
+        assert.deepEqual(dialog.lines, expected);
+        assert.equal(dialog.warning, copy(lang, 'clientChanges.warning'));
+    }
+    try {
+        server.listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        origin = `http://127.0.0.1:${server.address().port}`;
+        await browser.start(scratch);
+        for (const [language, [, addLine, removeLine, ...sniLines]] of Object.entries(gold)) {
+            await context.test(`${language}: exact add/remove/SNI rows, Cancel and trusted bound Apply`, async () => {
+                await open(language, [added, removed, sni]);
+                await begin(); previewOnly();
+                const first = await readDialog();
+                checkDisplay(first, [addLine, removeLine, ...sniLines]);
+                assert.equal(first.title, copy(lang, 'deployTitle'));
+                assert.equal(first.hidden, false);
+                assert.equal(first.apply, copy(lang, 'clientChanges.review'));
+                assert.equal(first.focused, 'rebuildPreviewCancel');
+                await review(); previewOnly();
+                const second = await readDialog();
+                checkDisplay(second, first.lines);
+                assert.equal(second.apply, copy(lang, 'clientChanges.apply'));
+                assert.equal(second.cancel, t('common.cancel', lang));
+                assert.equal(second.focused, 'rebuildPreviewCancel');
+                const dismissed = approval;
+                await cancel(); previewOnly();
+                // Also confirm a standalone removal, with a different fresh token.
+                if (language === 'ru') inbounds = [removed];
+                await begin(); previewOnly(2);
+                await review(); previewOnly(2);
+                checkDisplay(await readDialog(), language === 'ru' ? [removeLine] : first.lines);
+                const accepted = approval;
+                assert.notDeepEqual(accepted, dismissed);
+                await browser.click(parts('Apply'));
+                await ready();
+                assert.deepEqual(posts, [[preview, { nodeId }], [preview, { nodeId }], [deploy, { nodeId, ...accepted }]]);
+                assert.deepEqual(reads.filter(path => path === status), [status]);
+                assert.deepEqual(await browser.evaluate('window.fixtureClicks'), [
+                    ['node', gold[lang][0], false], ['rebuildPreviewApply', first.apply, true],
+                    ['node', gold[lang][0], false], ['rebuildPreviewApply', first.apply, true],
+                    ['rebuildPreviewApply', second.apply, true],
+                ]);
+            });
+        }
+        await context.test('refusal shows a valid removal without Apply; malformed lifecycle rows fail closed', async () => {
+            await open('ru', [removed], { confirmable: false });
+            await begin();
+            const refusal = await readDialog();
+            checkDisplay(refusal, [gold.ru[2]]);
+            assert.equal(refusal.title, copy(lang, 'refused'));
+            assert.equal(refusal.hidden, true);
+            await cancel(); previewOnly();
+            const malformed = [0, 65536, 1.5, '443', null].map(port => ({ ...added, port }));
+            malformed.push({ ...removed, changes: [...removed.changes, ...sni.changes] });
+            for (const row of malformed) {
+                await open('ru', [sni, row]);
+                await begin();
+                const invalid = await readDialog();
+                assert.equal(invalid.title, copy(lang, 'refused'));
+                assert.equal(invalid.hidden, true);
+                assert.deepEqual(invalid.lines, []);
+                await cancel(); previewOnly();
+            }
+        });
+        await context.test('add-only ambiguous acknowledgement permits lookup, not replay', async () => {
+            await open('en', [{ ...added, changes: [{ field: 'added', before: privateValue, after: { key: privateValue } }] }],
+                { outcome: 'unknown' });
+            await begin();
+            checkDisplay(await readDialog(), [gold.en[1]]);
+            await review();
+            const accepted = approval;
+            await browser.click(parts('Apply'));
+            const unknownTitle = copy(lang, 'applyUnknownTitle');
+            const unknown = `${q(parts(''))}.open && ${q(parts('Title'))}.textContent === ${JSON.stringify(unknownTitle)}`;
+            await browser.wait(unknown);
+            assert.equal((await readDialog()).hidden, true);
+            await cancel();
+            await begin();
+            assert.equal((await readDialog()).title, unknownTitle);
+            assert.ok(!(await readDialog()).warning.includes(privateValue));
+            const before = reads.filter(path => path === operations + operationId).length;
+            await browser.click(parts('Lookup'));
+            await browser.wait(`!${q(parts('Lookup'))}.disabled`);
+            assert.equal(reads.filter(path => path === operations + operationId).length, before + 1);
+            await cancel();
+            assert.deepEqual(posts, [[preview, { nodeId }], [deploy, { nodeId, ...accepted }]]);
+            assert.ok(!reads.includes(status));
+            await browser.evaluate('sessionStorage.clear()');
+        });
+        await context.test('Classic card does not mount the Rebuild action or shared dialog', async () => {
+            await open('ru', [], { classic: true });
+            assert.equal(await browser.evaluate(`Boolean(${q(action)} || ${q(parts(''))})`), false);
+            assert.deepEqual(posts, []);
+        });
+        assert.deepEqual(failures, []);
+    } finally {
+        try {
+            if (browser.socket?.readyState === 1 && browser.child.exitCode === null) {
+                const exited = once(browser.child, 'exit', { signal: AbortSignal.timeout(6000) });
+                // The shared helper escalates immediately; give native close time to finish first.
+                await Promise.all([browser.send('browser.close'), exited]);
+            }
+        } finally {
+            const closed = await browser.close();
+            server.closeAllConnections();
+            await new Promise(resolve => server.close(resolve));
+            rmSync(scratch, { recursive: true, force: true });
+            assert.equal(closed.exitCode, 0);
+            assert.equal(closed.signalCode, null);
+            assert.equal(closed.profileRemoved, true);
+        }
+    }
+});

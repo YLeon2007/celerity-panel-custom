@@ -1796,6 +1796,8 @@
         "apply": "Apply with client parameter changes",
         "warning": "Applying these changes updates subscriptions. Clients using the old settings will no longer connect; refresh their subscriptions.",
         "inbound": "Inbound {tag} · port {port}",
+        "inboundAdded": "New inbound: port {port} · {tag}",
+        "inboundRemoved": "Removing inbound: {tag} · port {port}",
         "changed": "Changed",
         "keyChanged": "Keys changed (values hidden)",
         "applied": "Node settings applied.",

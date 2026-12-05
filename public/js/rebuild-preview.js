@@ -43,6 +43,15 @@
             const inbounds = [];
             for (const inbound of row.inbounds) {
                 if (!Array.isArray(inbound?.changes) || !inbound.changes.length) return null;
+                const lifecycle = inbound.changes.length === 1 && inbound.changes[0]?.field;
+                if (lifecycle === 'added' || lifecycle === 'removed') {
+                    const tag = oneLine(inbound.tag);
+                    const template = lifecycle === 'added' ? copy.inboundAdded : copy.inboundRemoved;
+                    if (!tag || !validPort(inbound.port) || !template) return null;
+                    // A listener change has a public identity, not before/after values.
+                    inbounds.push(template.replace(/\{(tag|port)\}/g, (_, key) => key === 'tag' ? tag : String(inbound.port)));
+                    continue;
+                }
                 const heading = copy.inbound.replace(/\{(tag|port)\}/g, (_, key) => key === 'tag'
                     ? oneLine(inbound.tag) || '—' : validPort(inbound.port) ? String(inbound.port) : '—');
                 const fields = [heading];

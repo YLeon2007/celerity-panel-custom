@@ -16,7 +16,8 @@ const previewLabels = Object.fromEntries(previewKeys.map(key => [key, t('network
 previewLabels.extraInboundExitInherit = t('nodes.xrayExtraInboundExitInherit');
 const clientKey = 'network.rebuildPreview.clientChanges.';
 previewLabels.clientChanges = Object.fromEntries([
-    'title', 'review', 'apply', 'warning', 'inbound', 'changed', 'keyChanged', 'applied', 'unconfirmed', 'unavailable',
+    'title', 'review', 'apply', 'warning', 'inbound', 'inboundAdded', 'inboundRemoved', 'changed', 'keyChanged',
+    'applied', 'unconfirmed', 'unavailable',
     'sessionChanged', 'previewChanged', 'previewChangedReason', 'observed', 'readbackUnavailable',
 ].map(key => [key, t(clientKey + key)]));
 previewLabels.clientChanges.fields = Object.fromEntries([
@@ -131,4 +132,4 @@ previewLabels.close = t('common.close');
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=7a96c7330cfb348c"></script>
+<script src="/js/rebuild-preview.js?v=869f55b95ac7b568"></script>
