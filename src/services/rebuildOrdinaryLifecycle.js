@@ -40,7 +40,8 @@ function agentConfigSuccessor(node, change, observed, accessLogs) {
         need(typeof agentToken === 'string' && agentToken && port(agentPort) &&
             agentPort === (xray.agentPort ?? 62080) && apiPort === 61000 && accessLogs &&
             sha(observed?.agentConfigPin?.sha256));
-        const config = buildAgentConfig(node, agentToken, agentPort, apiPort, xray.agentTls !== false, accessLogs);
+        const build = logs => buildAgentConfig(node, agentToken, agentPort, apiPort, xray.agentTls !== false, logs);
+        let config = build(accessLogs);
         const current = observed.flows, added = change.added.length === 1, changed = (added ? change.added : change.removed)[0];
         need(change.edited.length === 0 && change.added.length + change.removed.length === 1 && tag(changed) &&
             changed !== config.inbound_tag && Array.isArray(current) && current.length > 0 && current.length <= 16 &&
@@ -53,8 +54,16 @@ function agentConfigSuccessor(node, change, observed, accessLogs) {
         // For Drop, recover only the removed tag/flow from the native loaded
         // roster; never try to reconstruct a vanished card descriptor. Exact
         // hash equality proves every other config field, not just the roster.
-        const predecessor = encode({ ...config, inbounds: current.map(([tag, flow]) => ({ tag, flow })) });
-        need(digest(predecessor) === observed.agentConfigPin.sha256);
+        const matchesCurrent = candidate => digest(encode({ ...candidate,
+            inbounds: current.map(([tag, flow]) => ({ tag, flow })),
+        })) === observed.agentConfigPin.sha256;
+        if (!matchesCurrent(config)) {
+            // Stock Install omits access_logs. With shipping disabled preserve
+            // that omission in both directions, including native rollback.
+            need(accessLogs.enabled === false);
+            config = build(undefined);
+            need(matchesCurrent(config));
+        }
         const input = { tag: changed, beforeSha256: observed.agentConfigPin.sha256, after: encode(config) };
         normalizeAgentConfig(input, current.map(([name]) => name).sort());
         return input;

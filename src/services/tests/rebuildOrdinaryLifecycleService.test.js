@@ -21,7 +21,8 @@ const ok = stdout => ({ code:0, stderr:'', stdout });
 const query = value => ({ read() { return this; }, readConcern() { return this; }, select() { return this; },
     async lean() { return structuredClone(value); }, async exec() { return structuredClone(value); } });
 
-function fixture(t, { drop = false, enabled = true, injected = false, noMembership = false, joined = false, directPeer = false } = {}) {
+function fixture(t, { drop = false, enabled = true, injected = false, noMembership = false, joined = false, directPeer = false,
+    installedAgentConfig = false, unexpectedAgentConfig = false } = {}) {
     const machineId = 'f'.repeat(32);
     const nodes = [P,B], cards = nodes.map((_id,i) => ({ _id, type:'xray', cascadeRole:i ? directPeer?'relay':'bridge':'portal', active:true,
         ip:`192.0.2.${i+1}`, port:443, xray:{ security:'none', extraInbounds:[], agentToken:token } }));
@@ -42,7 +43,8 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
     if (drop) card.xray.extraInbounds = [extra];
     const preimages = composeRebuildProfiles({ nodes:cards, links, controlPlaneAddresses:cards.map(n=>n.ip), followRelayStates:installed });
     const slot = (nodeId,profile) => preimages.find(row=>row.nodeId===nodeId&&row.profile===profile).config;
-    const agentBefore = buildAgentConfig(card,token,62080,61000,true,{enabled:false});
+    const agentBefore = buildAgentConfig(card,token,62080,61000,true,installedAgentConfig ? undefined : {enabled:false});
+    if (unexpectedAgentConfig) agentBefore.listen = '127.0.0.1:62080';
     if (drop) card[publicationField] = prepareExtraPublication(card,slot(P,'main'),{nodeId:P,added:[extra.inboundTag],removed:[],edited:[]}).update.$set[publicationField];
     const raw = (n,p) => JSON.stringify(slot(n,p));
     anchor.rebuildAppliedMainSha256 = digest(raw(P,'main'));
@@ -140,7 +142,8 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
             const authority = await admit({ ids:nodes,nodes:cards,links,states:new Map(installed.map(row=>[row.node,row])),verify });
             const { beforeSha256,after } = authority.peers.get(P).agentConfig;
             assert.equal(beforeSha256,configPin.sha256);
-            assert.ok(after.equals(Buffer.from(JSON.stringify(buildAgentConfig(card,token,62080,61000,true,{enabled:false}),null,2))));
+            assert.ok(after.equals(Buffer.from(JSON.stringify(buildAgentConfig(card,token,62080,61000,true,
+                installedAgentConfig ? undefined : {enabled:false}),null,2))));
             assert.equal(authority.peers.get(B).agentConfig,undefined);
             if(directPeer) {
                 const untouched = authority.peers.get(B);
@@ -171,6 +174,19 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
         counts:()=>({pinned,closed,runs,activations,hostCommands}), run(preview, confirmation){ return service.execute({
             nodeId:P,nodeSelection:true,preview,...(!preview&&(confirmation??{expectedPreview:'a'.repeat(128),acceptClientChanges:'b'.repeat(64)})) }); } };
 }
+
+for (const drop of [false,true]) test(`ordinary ${drop?'Drop':'Add'} accepts the exact installed config and preserves the absent logging block`, async t => {
+    const f = fixture(t,{drop,installedAgentConfig:true});
+    assert.match(await f.run(true),/^[a-f0-9]{64}$/);
+    assert.deepEqual(await f.run(false),{status:'applied'});
+    assert.equal(f.counts().activations,1);
+});
+
+test('ordinary Add refuses unknown agent config even without access_logs', async t => {
+    const f = fixture(t,{installedAgentConfig:true,unexpectedAgentConfig:true});
+    assert.equal(await f.run(true),undefined);
+    assert.equal(f.counts().activations,0);
+});
 
 for (const drop of [false,true]) test(`stock constructor ${drop?'Drop':'Add'} reads and joins the original owner`,async t=>{
     const f=fixture(t,{drop});
