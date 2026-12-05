@@ -5,6 +5,7 @@
 const mongoose = require('mongoose');
 const { MODES } = require('./realityGuardPolicy');
 const vlessEncryption = require('../utils/vlessEncryption');
+const { normalizeExtraInboundExitLinkId } = require('../services/rebuildExtraInboundExits');
 
 // API/MCP callers may send an empty field instead of omitting it. Defaults
 // apply only to undefined; hydration of saved nodes must remain unchanged.
@@ -146,6 +147,8 @@ function hideVlessKey(_doc, plain) {
 const xrayExtraInboundSchema = new mongoose.Schema({
     // Stable client-generated id (uuid) used to track edits across form submits
     id: { type: String, required: true },
+    // Explicit null inherits the portal route. No default on legacy rows.
+    exitLinkId: { type: String, cast: normalizeExtraInboundExitLinkId },
     label: { type: String, default: '' },
     // When true, the subscription server name is just the label (issue #74)
     // instead of "<node name> (<label>)".

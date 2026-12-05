@@ -16,6 +16,8 @@ const cryptoService = require('../../services/cryptoService');
 const logger = require('../../utils/logger');
 const { isXrayBridge, setupXrayForRole } = require('../../services/xrayNodeAutoSetup');
 const { withNodeWrite, deleteStockNode, assertNodeEditAllowed, describeRoleError } = require('../../services/rebuildRelayRoleGuard');
+const { rejectForeignExtraInboundExit, carryExtraInboundExits } = require('../../services/rebuildExtraInboundExitStore');
+const { EXTRA_INBOUND_EXIT_INVALID } = require('../../services/rebuildExtraInboundExits');
 
 async function invalidateNodesCache() {
     await cache.invalidateNodes();
@@ -323,6 +325,7 @@ async function manageNode(args, emit, translate) {
     try {
         return await manageNodeAction(args, emit, translate);
     } catch (error) {
+        if (error?.code === EXTRA_INBOUND_EXIT_INVALID) return { code: 400, error: 'Extra inbound exits can only be edited on the Rebuild portal card.' };
         if (error instanceof RealityGuardConflictError) return { error: error.message, code: 409 };
         if (error instanceof RealityGuardInputError) return { error: error.message, code: 400 };
         const conflict = describeRoleError(error, [PROTECTED, UNAVAILABLE].includes(error?.code) ? translate : undefined);
@@ -360,6 +363,7 @@ function parseManageNode(args, translate) {
 }
 
 async function manageNodeAction(args, emit, translate) {
+    rejectForeignExtraInboundExit(args?.data);
     rejectDottedGuard(args?.data, 'xray.realityGuard');
     rejectDottedGuard(args?.data?.xray, 'realityGuard');
     const parsed = parseManageNode(args, translate);
@@ -540,6 +544,7 @@ async function manageNodeAction(args, emit, translate) {
                 const next = { ...existing.xray, ...patch };
                 if (xrayEdit) {
                     if (Array.isArray(next.extraInbounds)) next.extraInbounds = next.extraInbounds.map(extra => ({ ...extra }));
+                    carryExtraInboundExits(existing.xray, next, { foreign: true });
                     const error = await settleVlessEncryption(next, existing.xray, profile,
                         existing.type === 'xray' ? existing.xrayVersion : undefined, ids, translate);
                     if (error) return { error, code: 400 };

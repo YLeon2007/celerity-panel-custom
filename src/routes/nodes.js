@@ -26,8 +26,14 @@ const { isXrayBridge, setupXrayForRole } = require('../services/xrayNodeAutoSetu
 const { withNodeWrite, deleteStockNode, assertNodeEditAllowed, assertNodeExitsUnused, describeRoleError } = require('../services/rebuildRelayRoleGuard');
 const { stockNodeDeleteProofEnabled } = require('../services/rebuildNodeDeleteGuard');
 const { requirePanelCsrf } = require('./panel/csrf');
+const { rejectForeignExtraInboundExit, carryExtraInboundExits } = require('../services/rebuildExtraInboundExitStore');
+const { EXTRA_INBOUND_EXIT_INVALID } = require('../services/rebuildExtraInboundExits');
 
 function sendNodeWriteConflict(res, error) {
+    if (error?.code === EXTRA_INBOUND_EXIT_INVALID) {
+        res.status(400).json({ code: error.code, error: 'Extra inbound exits can only be edited on the Rebuild portal card.' });
+        return true;
+    }
     const conflict = describeRoleError(error, res.locals.t);
     if (!conflict) return false;
     const { status, message, ...details } = conflict;
@@ -267,6 +273,7 @@ router.post('/:id/disable', requireScope('nodes:write'), (req, res) => setNodeAc
  */
 router.post('/', requireScope('nodes:write'), async (req, res) => {
     try {
+        rejectForeignExtraInboundExit(req.body);
         rejectDottedGuard(req.body, 'xray.realityGuard');
         const {
             name, ip, domain, sni, port, portRange, statsPort,
@@ -398,6 +405,7 @@ router.post('/', requireScope('nodes:write'), async (req, res) => {
 
         res.status(201).json(redactNode(node));
     } catch (error) {
+        if (sendNodeWriteConflict(res, error)) return;
         if (error instanceof RealityGuardInputError) return res.status(400).json({ error: error.message });
         logger.error(`[Nodes API] Create node error: ${error.message}`);
         res.status(500).json({ error: error.message });
@@ -409,6 +417,7 @@ router.post('/', requireScope('nodes:write'), async (req, res) => {
  */
 router.put('/:id', requireScope('nodes:write'), async (req, res) => {
     try {
+        rejectForeignExtraInboundExit(req.body);
         rejectDottedGuard(req.body, 'xray.realityGuard');
         const allowedUpdates = [
             'name', 'domain', 'sni', 'port', 'portRange', 'statsPort',
@@ -505,7 +514,13 @@ router.put('/:id', requireScope('nodes:write'), async (req, res) => {
                 // Keep legacy replacement semantics. Encryption edits are partial
                 // so adding/rotating a key does not reset the listener or TLS.
                 const next = encryptionEdit ? { ...existing.xray, ...patch } : patch;
+                // A legacy Xray replacement without an extra-inbound roster
+                // cannot implicitly clear the portal card's routing choices.
+                if (next.extraInbounds === undefined && existing.xray?.extraInbounds?.some(extra => extra?.exitLinkId !== undefined)) {
+                    next.extraInbounds = existing.xray.extraInbounds;
+                }
                 if (Array.isArray(next.extraInbounds)) next.extraInbounds = next.extraInbounds.map(extra => ({ ...extra }));
+                carryExtraInboundExits(existing.xray, next, { foreign: true });
                 const encryptionError = await settleVlessEncryption(next, existing.xray, profile,
                     existing.type === 'xray' ? existing.xrayVersion : undefined, ids, res.locals.t);
                 if (encryptionError) return { invalid: encryptionError };

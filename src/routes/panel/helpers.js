@@ -237,6 +237,22 @@ function parseVlessFields(inbound, enabled, auth, mode, ticket) {
     if (ticket !== undefined) inbound.vlessEncryptionTicket = String(ticket).trim().slice(0, 32) || '600s';
 }
 
+function readExtraInboundExitForm(body) {
+    const { FORM_FIELD, invalid } = require('../../services/rebuildExtraInboundExitStore');
+    const { normalizeExtraInboundExitLinkId } = require('../../services/rebuildExtraInboundExits');
+    if (!Object.hasOwn(body, FORM_FIELD)) return undefined;
+    const array = value => Array.isArray(value) ? value : [value];
+    const ids = array(body.xray_extra_id), values = array(body[FORM_FIELD]);
+    if (!ids.length || ids.length !== values.length) throw invalid();
+    const choices = new Map();
+    for (let i = 0; i < ids.length; i++) {
+        const id = ids[i], value = values[i];
+        if (typeof id !== 'string' || !id || id !== id.trim() || choices.has(id) || typeof value !== 'string') throw invalid();
+        choices.set(id, value === '' ? null : normalizeExtraInboundExitLinkId(value));
+    }
+    return choices;
+}
+
 /**
  * Parse the `xray.extraInbounds[]` array out of parallel form arrays
  * (xray_extra_id[], xray_extra_port[], xray_extra_*[]). Each index across the
@@ -1343,6 +1359,7 @@ module.exports = {
     ensureExtraInboundRealityKeys,
     resolveManualKeyPlaceholder,
     sanitizeXrayForRender,
+    readExtraInboundExitForm,
     MANUAL_KEY_PLACEHOLDER,
     XRAY_TLS_SOURCE_VALUES,
     XRAY_XHTTP_MODE_VALUES,

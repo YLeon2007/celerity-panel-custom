@@ -11,6 +11,7 @@ const { ACCOUNT_EXIT_ASSIGNED, ACCOUNT_EXIT_ASSIGNED_KEY, APPLIED_ACCOUNT_MAP } 
 const { assertExitsUnused, assertPortalSourceExitsUnused, exitRefusalForError } = require('./rebuildExit');
 const { isPristine } = require('./rebuildRelayBackendStore');
 const { PROTECTED: VLESS_PROTECTED, UNAVAILABLE: VLESS_UNAVAILABLE } = require('./rebuildClientConfigOwnership');
+const { IN_USE: EXTRA_EXIT_IN_USE, assertExtraInboundEndpointsUnused } = require('./rebuildExtraInboundExitStore');
 
 const BLOCKED = 'REBUILD_L2TP_ROLE_BLOCKED';
 const WRITE_BLOCKED = 'REBUILD_L2TP_NODE_WRITE_BLOCKED';
@@ -221,10 +222,12 @@ async function assertNodeExitsUnused(node) {
     if (!node) return;
     const Link = require('../models/cascadeLinkModel');
     const Node = require('../models/hyNodeModel');
+    await assertExtraInboundEndpointsUnused(node);
     if (node.cascadeRole === 'portal') {
         await assertPortalSourceExitsUnused({ Link, Node, nodeId: node._id });
     } else if (['relay', 'bridge'].includes(node.cascadeRole)) {
         const links = await primary(Link.find({ $or: [{ portalNode: node._id }, { bridgeNode: node._id }] }).select('_id')).lean();
+        if (node.cascadeRole === 'bridge') await assertExtraInboundEndpointsUnused(node, links.map(link => link._id));
         await assertExitsUnused({ Link, Node, removedIds: links.map(link => link._id) });
     }
 }
@@ -262,6 +265,7 @@ function describeRoleError(error, t = translate) {
     const stockDelete = describeStockNodeDeleteError(error, t);
     if (stockDelete) return stockDelete;
     const code = error?.code;
+    if (code === EXTRA_EXIT_IN_USE) return { status: 409, code, message: 'Clear the extra inbound exit on the portal before changing this node.' };
     const exit = exitRefusalForError(error);
     if (exit) return { status: 409, ...exit, message: `Exit is in use by: ${exit.portalNames.join(', ')}` };
     if (code === BLOCKED || code === WRITE_BLOCKED) {
