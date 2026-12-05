@@ -276,7 +276,8 @@ def run_membership_window(plan, authorized, *, expected_main, expected_agent, sl
                 mutation_possible = True
                 raise WindowError(UNKNOWN)
             plan = MembershipPlan(tag=plan.tag, main_before=plan.main_before, agent_before=plan.agent_before,
-                                  main_after=plan.main_after, agent_after=plan.agent_after)
+                                  main_after=plan.main_after, agent_after=plan.agent_after,
+                                  _fixture_retained_native=plan._fixture_retained_native if _fixture is not None else False)
             if plan.stock_portal:
                 _need(_fixture is not None and type(agent_cert_sha256) is str
                       and re.fullmatch(r'[0-9a-f]{64}', agent_cert_sha256))

@@ -1,4 +1,5 @@
 """Private, type-exact two-image membership delta (no dispatch)."""
+import base64
 import copy
 from datetime import datetime, timezone
 import re
@@ -15,6 +16,9 @@ VISION = 'xtls-rprx-vision'
 AGENT_TLS = {'enabled': True, 'cert': '/etc/cc-agent/cert.pem', 'key': '/etc/cc-agent/key.pem'}
 _REVERSE = re.compile(r'rebuild-rp-conn-([0-9a-f]{8})')
 _GEO = re.compile(r'rebuild-policy-geo-[0-9]+-(ip|domain)')
+_LINK_DECRYPTION = 'mlkem768x25519plus.native.600s.'
+_DNS_LABEL = r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+_COVER_SNI = re.compile(rf'{_DNS_LABEL}(?:\.{_DNS_LABEL})+')
 
 
 class NamedUser(NamedTuple):
@@ -79,16 +83,46 @@ def _users(rows, flow):
     return tuple(sorted(users))
 
 
-def _retained_reverse(row, match):
-    """Only the composed native TCP/no-security/no-encryption listener.
+def _key32(value):
+    if type(value) is not str or not re.fullmatch(r'[A-Za-z0-9_-]{43}', value):
+        return False
+    decoded = base64.urlsafe_b64decode(value + '=')
+    return any(decoded) and base64.urlsafe_b64encode(decoded).decode('ascii') == value + '='
+
+
+def _retained_reality(settings):
+    """Only the generated RAW server schema with a local, numeric TLS cover."""
+    _need(type(settings) is dict and settings.keys() == {'dest', 'serverNames', 'privateKey', 'shortIds'})
+    dest, names, short_ids = settings['dest'], settings['serverNames'], settings['shortIds']
+    port = re.fullmatch(r'127\.0\.0\.1:([1-9][0-9]{0,4})', dest) if type(dest) is str else None
+    if port is None:
+        raise WindowError(PLAN)
+    _need(type(names) is list and len(names) == 1 and type(names[0]) is str
+          and len(names[0]) <= 253 and _COVER_SNI.fullmatch(names[0]) and _key32(settings['privateKey']))
+    if type(short_ids) is not list or not 1 <= len(short_ids) <= 16:
+        raise WindowError(PLAN)
+    normalized = set()
+    for value in short_ids:
+        if type(value) is not str or not re.fullmatch(r'(?:[0-9a-fA-F]{2}){0,8}', value):
+            raise WindowError(PLAN)
+        normalized.add(value.lower().ljust(16, '0'))
+    _need(len(normalized) == len(short_ids))
+    return _port(int(port[1]))
+
+
+def _retained_reverse(row, match, fixture_native):
+    """Only the composed native TCP/no-security listener.
 
     The single tunnel identity is immutable data, not a managed subscriber or
     a proof of the live reverse worker/authentication table.
     """
     _need(row.keys() == {'tag', 'port', 'listen', 'protocol', 'settings', 'streamSettings'})
     s, stream = row['settings'], row['streamSettings']
-    _need(type(s) is dict and s.keys() == {'clients', 'decryption'} and s['decryption'] == 'none'
+    _need(type(s) is dict and s.keys() == {'clients', 'decryption'}
           and type(s['clients']) is list and len(s['clients']) == 1)
+    dec = s['decryption']
+    _need(dec == 'none' or (fixture_native and type(dec) is str and dec.startswith(_LINK_DECRYPTION)
+                           and _key32(dec[len(_LINK_DECRYPTION):])))
     client = s['clients'][0]
     _need(type(client) is dict and client.keys() == {'id', 'reverse'} and type(client['id']) is str
           and _UUID.fullmatch(client['id']) and client['reverse'] == {'tag': 'rebuild-rp-egress-' + match[1]})
@@ -96,14 +130,14 @@ def _retained_reverse(row, match):
           sockopt=dict(tcpFastOpen=True, tcpKeepAliveIdle=100, tcpNoDelay=True))))
 
 
-def _profile(raw, roster, agent_port, stock=False):
+def _profile(raw, roster, agent_port, stock=False, *, retained_primary=None):
     obj = _canonical(_doc(raw, MAX_MAIN), 'inbounds', 'outbounds', 'routing', 'api', 'reverse')
     rows = obj.get('inbounds')
     if type(rows) is not list:
         raise WindowError(PLAN)
     _need(len(roster) + 1 <= len(rows) <= len(roster) + (17 if stock else 1)
           and 'reverse' not in obj)
-    ports, clients = {}, {}
+    ports, clients, cover_port = {}, {}, None
     for raw_row in rows:
         r = _canonical(raw_row, 'tag', 'listen', 'port', 'protocol', 'settings', 'streamSettings')
         tag, port = r.get('tag'), _port(r.get('port'))
@@ -121,7 +155,7 @@ def _profile(raw, roster, agent_port, stock=False):
         match = _REVERSE.fullmatch(tag) if stock else None
         if match:
             _need(tag not in roster)
-            _retained_reverse(r, match)
+            _retained_reverse(r, match, retained_primary is not None)
             continue
         _need(tag in roster)
         s = _canonical(r.get('settings'), 'clients', 'decryption', 'flow', 'users', 'fallbacks')
@@ -132,15 +166,20 @@ def _profile(raw, roster, agent_port, stock=False):
               and 'sockopt' not in stream)
         if stock:
             # Only raw TCP without transport overrides (e.g. PROXY protocol).
-            _need(network == 'tcp' and security in ('tls', 'none') and s['decryption'] == 'none'
-                  and stream.keys() == {'network', 'security'} | ({'tlsSettings'} if security == 'tls' else set())
+            security_keys = {'tls': {'tlsSettings'}, 'none': set()}
+            if tag == retained_primary:
+                security_keys['reality'] = {'realitySettings'}
+            _need(network == 'tcp' and security in security_keys and s['decryption'] == 'none'
+                  and stream.keys() == {'network', 'security'} | security_keys[security]
                   and r.keys() <= {'tag', 'port', 'listen', 'protocol', 'settings', 'streamSettings', 'sniffing'})
+            if security == 'reality':
+                cover_port = _retained_reality(stream['realitySettings'])
         # Same stock flow policy for this slice; custom flow and extra wire
         # variants require a separate admission and native compatibility proof.
         _need(roster[tag] == (VISION if network == 'tcp' and security in ('tls', 'reality') else ''))
         _users(s['clients'], roster[tag])
         clients[tag] = s['clients']
-    _need(API in ports and set(clients) == set(roster))
+    _need(API in ports and set(clients) == set(roster) and cover_port not in (*ports.values(), agent_port))
     return obj, ports, clients
 
 
@@ -195,10 +234,13 @@ class MembershipPlan:
     `main_after` is the authorized template, not the user's roster authority.
     Preserve the exact target bytes when seeding produces the same JSON.
     """
-    def __init__(self, *, tag, main_before, agent_before, main_after, agent_after):
+    def __init__(self, *, tag, main_before, agent_before, main_after, agent_after, _fixture_retained_native=False):
         old, self.agent_port, self.before = _agent(agent_before)
         new, new_port, self.after = _agent(agent_after)
         self.stock_portal = 'tls' in old
+        _need(type(_fixture_retained_native) is bool and (not _fixture_retained_native or self.stock_portal))
+        # In-process private rehearsal only. The disabled wire has no field for it.
+        self._fixture_retained_native = _fixture_retained_native
         _need(_tag(tag) and tag not in (API, old['inbound_tag'], new['inbound_tag'])
               and new_port == self.agent_port and set(self.before) ^ set(self.after) == {tag}
               and _subtracted(old, tag, agent=True) == _subtracted(new, tag, agent=True))
@@ -217,7 +259,8 @@ class MembershipPlan:
         self.changed_port = (self.new_ports if self.adding else self.old_ports)[tag]
 
     def _profile(self, raw, roster):
-        return _profile(raw, roster, self.agent_port, self.stock_portal)
+        return _profile(raw, roster, self.agent_port, self.stock_portal,
+                        retained_primary=next(iter(roster)) if self._fixture_retained_native else None)
 
     def frozen_main(self, drained, authorized):
         """Carry exact retained client arrays; seed only the added handler."""

@@ -91,10 +91,46 @@ cert/key paths and `/var/lib/cc-agent` store. Health uses an independently
 supplied SHA-256 pin of the TLS peer leaf in DER format, verified on the same
 TLS connection **before** sending the bearer. This is not trust on first use.
 Wrong pin and foreign occupied port refuse before stop or journal creation.
-Stock config with TLS disabled, non-stock config/optional blocks, non-supported
-TCP overrides, REALITY and encrypted reverse listeners are not admitted in
-this slice. Effects for this slice additionally require the private fixture
-adapter; no production receiver, flag, or agent change was added.
+Stock config with TLS disabled, non-stock config/optional blocks, and
+unsupported TCP overrides remain refused. The default validator (including the
+disabled transport) also still refuses REALITY and encrypted reverse. The
+following narrower extension is available only to the in-process fixture.
+
+### Retained REALITY and encrypted native reverse rehearsal
+
+The fixture-only plan opt-in validates an unchanged RAW TCP primary REALITY
+subscriber, with the generated `realitySettings` schema (one SNI and a
+distinct numeric `127.0.0.1` cover port), and retained native RAW TCP reverse
+listeners using the stock `mlkem768x25519plus.native.600s` decryption format.
+The extra is a TCP/none subscriber; a new REALITY listener, a switch of
+cover/SNI/short IDs, changes to reverse credentials or wire settings, and any
+other retained-image change are not part of the membership operation. The
+host's existing socket observer still does not attest a worker. There is no
+wire parameter for the private opt-in and effects require the private fixture
+adapter as before. No runtime admission was added.
+
+Use `portal-retained-native-default` for the archive-like one-link
+`IPIfNonMatch` shape and `portal-retained-native` for a two-link
+`IPOnDemand` case (ACL, domain/GeoIP and default rules). The real composer
+and read-only link-key preparation generate the portal MAIN and exact bridge
+profiles from synthetic input; only the link inventory read is modeled.
+The bridge processes and their profile bytes stay unchanged across both
+portal MAIN restarts. Fresh certificate- and hostname-verified HTTPS nonce
+responses before Add, after Add, after a late authenticated `/sync`, and
+after the inverse prove payload on each tested branch. Each origin accepts
+the nonce only when its TCP peer socket belongs to the expected BRIDGE PID.
+The dual-branch fixture also swaps just the reverse key on a disposable dialer
+and requires zero origin requests before starting the correct dialers.
+The TLS 1.3/h2 cover is independently verified. The fixture binds its origin
+addresses to `lo` and uses generated GeoIP test data, not host GeoIP or DNS;
+no domain-lookup, public egress, or zero-downtime claim follows.
+
+Stock agent `/sync`, exact named HandlerService identities, and the actual
+stop-time MAIN replacement prove that the first user survives Add on both
+listeners and that a second user admitted while both listeners serve survives
+the inverse on the original listener. The inverse restores the original
+agent config bytes and restores the complete original MAIN except for the
+late-drained subscriber rows. The added port is absent after the inverse.
 
 ### Historical portal boundary
 
@@ -103,9 +139,9 @@ contains only MAIN and BRIDGE config images. Both members were compared with
 `allProfiles.p` in the pinned `0515-stats-stage/restore-done.json`. It shows
 fixed IPv4-loopback API, `IPIfNonMatch`, wildcard TCP subscriber and reverse
 listeners, **REALITY** on the subscriber and **non-`none` VLESS decryption**
-on the reverse connector. The latter two are explicit refusals, not replaced
-with synthetic credentials to qualify the archive. The archive does not
-establish the agent's installed config/loaded roster, listener/HTTPS mode or
+on the reverse connector. They remain explicit refusals outside the private
+fixture; the rehearsal does not boot or certify the archive's images. The
+archive does not establish the agent's installed config/loaded roster, listener/HTTPS mode or
 certificate pin, binary/argv, PID/InvocationID/cgroup and socket ownership,
 named RPC/store census, geodata/runtime route authority, or the continuing
 writer fence. Static setup/update source defaults agent TLS on unless explicitly
@@ -217,3 +253,11 @@ The first two exercise actual composed `IPOnDemand` and `IPIfNonMatch` images.
 The last retains UNKNOWN for the caller even after a durable local terminal ACK.
 The synthetic composer output and the logs are private evidence; no historical
 profile bytes are fed to the native children.
+
+Add `portal-retained-native portal-retained-native-default` to run the new
+rows. They require the pinned window2 proof ELF (SHA-256
+`02fc0b0791c8c6887fe260065c87a2d5eebd2811cf93f2080d436a7302280332`) and
+a local Go toolchain for the standalone `cover.go` build with networking and
+downloads disabled. The runner retains source/output SHA-256 records,
+per-row waits and sanitized receipts; synthetic keys and profiles are not
+retained in those receipts.

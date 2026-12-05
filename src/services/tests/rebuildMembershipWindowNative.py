@@ -1,5 +1,6 @@
 """Native stock agent/Xray in a private fixture; manager and cgroup modeled."""
 import copy
+from contextlib import ExitStack
 import hashlib
 import http.client
 import json
@@ -16,7 +17,7 @@ from uuid import uuid4
 
 from rebuildTransitMainWindowNative import AGENT, BOOT, CONF, ROOT, TAG, TOKEN, Native, loopback_only, publish, publish_bytes
 from rebuildMembershipJournal import MembershipJournal, STEPS, observe
-from rebuildMembershipPlan import API, API_PORT, MembershipPlan, NamedUser
+from rebuildMembershipPlan import API, API_PORT, MembershipPlan, NamedUser, PLAN
 import rebuildMembershipWindow as host
 from rebuildMembershipWindow import DISABLED, UNKNOWN, UNPROVED, _read, _sockets, run_membership_window
 from rebuildTransitMainRuntime import RouteCheck
@@ -56,13 +57,16 @@ def cold(slot):
     return json.loads(sp.check_output([sys.executable, '-B', '-c', source, str(slot)], timeout=4))
 
 
-def geoip_fixture():
+def geoip_fixture(*, bridge=False):
     # GeoIPList.entry -> (country code, CIDR) -> (IPv4, prefix).
     def field(number, raw):
         assert len(raw) < 128
         return bytes([number * 8 + 2, len(raw)]) + raw
+    countries = [(b'XY', 10), (b'ZZ', 20)]
+    if bridge:
+        countries.append((b'PRIVATE', 11))
     return b''.join(field(1, field(1, name) + field(2, field(1, bytes([192, 0, 2, last])) + b'\x10\x20'))
-                    for name, last in ((b'XY', 10), (b'ZZ', 20)))
+                    for name, last in countries)
 
 
 def main(mode):
@@ -71,17 +75,22 @@ def main(mode):
         assert not sp.check_output(['/usr/sbin/ip', family, 'route', 'show', 'default'])
     emit('isolation', loopback_only=True, no_default_routes=True, manager='modeled')
     portal = mode.startswith('portal-')
-    has_acl = mode != 'portal-ip-if-nonmatch'
-    composed = (json.loads(Path('/fixture/portal.json').read_bytes())['withAcl' if has_acl else 'withoutAcl']
-                if portal else {})
+    retained_native = mode in ('portal-retained-native', 'portal-retained-native-default')
+    roundtrip = retained_native or mode in ('roundtrip', 'portal-roundtrip', 'portal-ip-if-nonmatch')
+    has_acl = mode not in ('portal-ip-if-nonmatch', 'portal-retained-native-default')
+    composed_key = { 'portal-retained-native': 'retainedNative',
+                     'portal-retained-native-default': 'retainedNativeDefault' }.get(mode, 'withAcl' if has_acl else 'withoutAcl')
+    composed = json.loads(Path('/fixture/portal.json').read_bytes())[composed_key] if portal else {}
     cert_agent = CONF.parent / 'cert.pem'
     pin = None
     if portal:
         # Shared native parse and test of the real generated geo policy, not
         # existing host geodata. The default asset directory is the ELF's.
-        (XRAY.parent / 'geoip.dat').write_bytes(geoip_fixture())
+        (XRAY.parent / 'geoip.dat').write_bytes(geoip_fixture(bridge=retained_native))
         agentport, mainport, extra_port = 19105, 19101, 19102
-        retained = (19103, 19104)
+        retained = tuple(r['port'] for r in composed['before']['main']['inbounds']
+                         if r['tag'].startswith('rebuild-rp-conn-'))
+        assert retained == ((19103,) if mode == 'portal-retained-native-default' else (19103, 19104))
         store = Path('/var/lib/cc-agent')
     else:
         with socket.socket() as a, socket.socket() as b, socket.socket() as c, socket.socket() as d:
@@ -198,7 +207,7 @@ def main(mode):
         command = tuple(argv)
         if command in (STOP, RESTART, START):
             actions.append(command[1])
-        if command == STOP and mode in ('roundtrip', 'portal-roundtrip', 'portal-ip-if-nonmatch') and len(actions) == 4:
+        if command == STOP and roundtrip and len(actions) == 4:
             assert disk_count(1), 'the late delta was not left for the stock stop flush'
         if command == RESTART:
             exit_child(core)
@@ -227,10 +236,12 @@ def main(mode):
                                      _fixture=(BOOT, CONF, AGENT, XRAY, mgr.root, (PROOF, XRAY, BOOT)) if fixture else None,
                                      **({'agent_cert_sha256': '0' * 64 if mode == 'portal-pin' else pin} if portal else {}))
 
-    def make(before_main, before_conf, after_main, after_conf):
+    def make(before_main, before_conf, after_main, after_conf, *, native=retained_native):
         return MembershipPlan(tag=EXTRA, main_before=before_main, agent_before=before_conf,
-                              main_after=after_main, agent_after=after_conf)
+                              main_after=after_main, agent_after=after_conf, _fixture_retained_native=native)
 
+    stack = ExitStack()
+    traffic = None
     try:
         sync([user1], 1)
         wait_for(lambda: disk_count(1))
@@ -246,14 +257,28 @@ def main(mode):
             target, agent = (composed['after'][k] for k in ('main', 'agent'))
             # A normal agent persist populates the managed primary clients;
             # the composer target has no enrolled fixture clients at input.
-            emit('composer-preimage', wildcard_subscriber=True, retained_reverse_listeners=2,
+            emit('composer-preimage', wildcard_subscriber=True, retained_reverse_listeners=len(retained),
                  stock_agent_tls=True, strategy=past['routing']['domainStrategy'])
         plan = make(before_main, before_conf, json.dumps(target).encode(), json.dumps(agent).encode())
+        if retained_native:
+            from rebuildMembershipRetainedNative import Traffic, retained_plan_negatives
+            try:
+                make(plan.main_before, plan.agent_before, plan.main_after, plan.agent_after, native=False)
+            except WindowError as error:
+                assert error.code == PLAN
+                emit('default-plan-refused', fixture_override_required=True)
+            else:
+                raise AssertionError('retained native shape escaped the fixture validator')
+            retained_plan_negatives(plan, make, target, agent, user1)
+            traffic = Traffic(stack, composed)
+            traffic.attach(user1)
+            traffic.stage('before', core, [user1], [0])
         if portal:
             for edit in (
                 lambda m: m['routing']['rules'][-1]['inboundTag'].pop(),
                 lambda m: next(r for r in m['routing']['rules'] if r.get('ruleTag') ==
-                               'rebuild-policy-geo-0-domain').update(outboundTag='block'),
+                               ('rebuild-policy-default' if mode == 'portal-retained-native-default'
+                                else 'rebuild-policy-geo-0-domain')).update(outboundTag='block'),
                 lambda m: m['routing'].update(domainStrategy='AsIs'),
                 lambda m: m['inbounds'][-1]['settings']['clients'][0].update(id=str(uuid4())),
                 lambda m: m['inbounds'][-1]['settings'].update(decryption='unproved'),
@@ -271,7 +296,7 @@ def main(mode):
                     raise AssertionError('unproved portal shape admitted')
         slot = slots / 'add'
         with HostMainFlock(model_lock) as flock:
-            if mode in ('roundtrip', 'portal-roundtrip', 'portal-ip-if-nonmatch'):
+            if roundtrip:
                 try:
                     execute(slot, plan, [user1], effects=False)
                 except WindowError as error:
@@ -286,6 +311,8 @@ def main(mode):
                             assert error.code == DISABLED and not actions and not slot.exists()
                         else:
                             raise AssertionError('portal effects escaped the fixture gate')
+                    if retained_native:
+                        emit('effects-gates-refused', dispatched=False, journal_created=False)
                 try:
                     add = execute(slot, plan, [user1])
                 except WindowError:
@@ -297,10 +324,14 @@ def main(mode):
                 assert add.agent_config.data == plan.agent_after
                 assert _read(BOOT) == add.main and _read(CONF) == add.agent_config
                 read_named([TAG, EXTRA], [user1])
+                if traffic is not None:
+                    traffic.stage('after-add', core, [user1], [0, 1])
                 sync([user1], 0)
                 sync([user1, user2], 1)
                 if portal:
                     read_named([TAG, EXTRA], [user1, user2])
+                if traffic is not None:
+                    traffic.stage('after-user-delta', core, [user2], [0, 1])
                 assert disk_count(1)
                 # Reverse only the confirmed old configuration, with the current
                 # ACK's process generations and its independently refreshed users.
@@ -334,6 +365,16 @@ def main(mode):
                 else:
                     _sockets({extra_port: None, mainport: core.pid, API_PORT: core.pid, agentport: mgr.agent.pid})
                 read_named([TAG], [user1, user2])
+                if traffic is not None:
+                    # Compare the whole original MAIN after substituting only
+                    # the primary's exact late-drained rows from the inverse.
+                    expected = json.loads(before_main)
+                    drained = json.loads((reverse / 'drained-main').read_bytes())
+                    next(r for r in expected['inbounds'] if r['tag'] == TAG)['settings']['clients'] = next(
+                        r for r in drained['inbounds'] if r['tag'] == TAG)['settings']['clients']
+                    assert host._json_bytes(expected) == host._json_bytes(json.loads(done.main.data))
+                    emit('inverse-retained-main', exact_except_late_subscriber_rows=True, extra_port_absent=True)
+                    traffic.stage('after-inverse', core, [user1, user2], [0])
                 sync([user1, user2, user3], 1)
                 read_named([TAG], [user1, user2, user3])
                 emit('drop', added_port_absent=True, stock_drain_replaced_main=True, **settled)
@@ -429,7 +470,10 @@ def main(mode):
                 emit('loss-after-effect', main_is_new=BOOT.read_bytes()!=before_main,
                      agent_config_is_new=CONF.read_bytes()!=before_conf, manager_actions=actions, **seen)
     finally:
-        mgr.close()
+        try:
+            stack.close()
+        finally:
+            mgr.close()
         assert mgr.agent.returncode == 0
         emit('child-wait', pid=mgr.agent.pid, status=mgr.agent.returncode)
         for proc in cores:

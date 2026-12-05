@@ -406,9 +406,9 @@ function bundledMembershipReceiverCommand(proof, expectedProofSha256) {
 
 // Separately pinned offline extension; no repack or version change to the stock receiver.
 const membershipModules = [
-    ['rebuildMembershipPlan', '0363e83cab2c99f353c66ff73b086482080a6d2e86baea0ee1d2586339e3d6b4'],
+    ['rebuildMembershipPlan', 'c0f129193eb2368be75a103f097d48b6506ae6843960d0f86a0da5f99817e915'],
     ['rebuildMembershipJournal', '5218fd48fa3ac4215bc62b5878047d3cdbd3bef0261d262f841f5facb35f6cbf'],
-    ['rebuildMembershipWindow', 'ab1833d2a78a9a11b5c515d7d3ecfb72bb96dce2f9cabbff8b04737fee610a28'],
+    ['rebuildMembershipWindow', '188d4827298b22f379e30a016072ac1046425fe9541005732146d6b41fa1f25a'],
     ['rebuildMembershipReceiver', '95142469e00406687c5cdebda6c235df7fb10bb6a523dd23025ceca268a6ef55'],
 ];
 function bundledHeldReceiver(bootstrap, proof, membership) {
