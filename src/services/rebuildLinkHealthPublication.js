@@ -56,10 +56,11 @@ function publishLinkHealth(write, sample) {
                 // acknowledgement is not hidden by a callback exception.
                 try { await verify(); } catch { return { lost: true }; }
                 try { return { value: await write() }; }
-                catch {
+                catch (error) {
                     // The command may have landed (or still be in flight).
                     // Keep the ordinary stale-eligible owner; never replay.
                     retain();
+                    try { const { code, name } = error ?? {}; require('../utils/logger').warn(`[Rebuild] Link health write failed: code=${Number.isSafeInteger(code) || [unconfirmed, 'ECONNRESET', 'ETIMEDOUT', 'EPIPE'].includes(code) ? code : name === 'CastError' ? 'CAST_ERROR' : 'UNKNOWN'}`); } catch { /* Diagnostics must not change the rejection. */ }
                     throw failure(unconfirmed);
                 }
             });
