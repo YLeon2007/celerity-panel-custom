@@ -1010,7 +1010,7 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
 router.post('/nodes/:id/setup', async (req, res) => {
     try {
         const reply = (status, body) => ({ status, body });
-        const result = await withNodeWrite(req.params.id, async (options, current, verify) => {
+        const result = await withNodeWrite(req.params.id, async (options, current, verify, nodeLock) => {
             const node = current ?? await HyNode.findById(req.params.id);
 
             if (!node) {
@@ -1029,7 +1029,7 @@ router.post('/nodes/:id/setup', async (req, res) => {
 
             let result;
             if (node.type === 'xray') {
-                result = await setupXrayForRole(node);
+                result = await setupXrayForRole(node, { nodeLock });
             } else {
                 const skipHopping = isSameVpsAsPanel(node);
                 result = await nodeSetup.setupNode(node, {
@@ -1533,7 +1533,7 @@ router.get('/stats/api/ssh-pool', async (req, res) => {
 router.post('/nodes/:id/restart', async (req, res) => {
     try {
         const reply = (status, body) => ({ status, body });
-        const result = await withNodeWrite(req.params.id, async (options, current, verify) => {
+        const result = await withNodeWrite(req.params.id, async (options, current, verify, nodeLock) => {
             const node = current ?? await HyNode.findById(req.params.id);
             if (!node) {
                 return reply(404, { error: 'Node not found' });
@@ -1546,7 +1546,7 @@ router.post('/nodes/:id/restart', async (req, res) => {
             // Xray nodes with agent: restart + sync through the agent API
             if (node.type === 'xray' && node.xray?.agentToken) {
                 try {
-                    if (!await syncService.updateNodeConfig(node)) {
+                    if (!await syncService.updateNodeConfig(node, { nodeLock })) {
                         return reply(502, { success: false, error: 'Xray restart and sync could not be verified' });
                     }
                     return reply(200, { success: true, output: 'Xray sync completed and runtime API verified' });

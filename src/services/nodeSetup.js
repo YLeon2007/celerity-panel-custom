@@ -13,6 +13,7 @@ const Settings = require('../models/settingsModel');
 const configGenerator = require('./configGenerator');
 const xraySetupRuntime = require('./xraySetupRuntime');
 const offlineAgentKit = require('./offlineAgentKit');
+const { buildAgentConfig } = require('./buildAgentConfig');
 const { writeExecStdin, discardLateExecStream } = require('./sshExecStdin');
 
 /**
@@ -1380,11 +1381,14 @@ async function ensureXrayAgentToken(node) {
  * @param {Function} log - Logging callback
  * @returns {{ success, agentVersion }}
  */
-async function installCCAgent(conn, node, token, panelSource, sameVps, log) {
-    let kit;
-    try { kit = await offlineAgentKit.loadSelectedKit(); }
-    catch (error) { return { success: false, agentVersion: '', output: error.message }; }
-    return installCCAgentFromSource(conn, node, token, panelSource, sameVps, log, kit);
+async function installCCAgent(conn, node, token, panelSource, sameVps, log, nodeLock) {
+    const { withClassicAgentWriter } = require('./rebuildLocks');
+    return withClassicAgentWriter(node._id, async () => {
+        let kit;
+        try { kit = await offlineAgentKit.loadSelectedKit(); }
+        catch (error) { return { success: false, agentVersion: '', output: error.message }; }
+        return installCCAgentFromSource(conn, node, token, panelSource, sameVps, log, kit);
+    }, nodeLock);
 }
 
 async function installCCAgentFromSource(conn, node, token, panelSource, sameVps, log, kit) {
@@ -1553,7 +1557,12 @@ fi
  * Setup Xray node + CC Agent via SSH.
  * Extends setupXrayNode to also install the agent.
  */
-async function setupXrayNodeWithAgent(node, options = {}) {
+async function setupXrayNodeWithAgent(node, { nodeLock, ...options } = {}) {
+    const { withClassicAgentWriter } = require('./rebuildLocks');
+    return withClassicAgentWriter(node._id, () => setupXrayNodeWithAgentLocked(node, options), nodeLock);
+}
+
+async function setupXrayNodeWithAgentLocked(node, options) {
     let preparedNode = node;
     let agentToken = '';
     // Validate the whole selected kit before even provisioning a token or starting Xray setup.
@@ -1645,77 +1654,6 @@ async function setupXrayNodeWithAgent(node, options = {}) {
 }
 
 /**
- * Compute the XTLS flow value for a given inbound config block.
- * Flow only applies to tcp + reality/tls; for other transports it must be
- * empty, otherwise Xray rejects user additions.
- *
- * @param {Object} inbound - Object with `transport`, `security`, `flow` fields
- * @returns {string} The flow string or '' when flow is not applicable
- */
-function computeInboundFlow(inbound) {
-    if (!inbound) return '';
-    const transport = inbound.transport || 'tcp';
-    const security = inbound.security || 'reality';
-    if ((security === 'reality' || security === 'tls') && transport === 'tcp') {
-        return inbound.flow || 'xtls-rprx-vision';
-    }
-    return '';
-}
-
-/**
- * Build the JSON config object written to /etc/cc-agent/config.json on the
- * remote node. Includes both the legacy `inbound_tag` (for old agents) and
- * the new `inbounds[]` array describing per-tag flow for all VLESS inbounds
- * (main + extras). Old agents read inbound_tag; new agents read inbounds[].
- */
-function buildAgentConfig(node, token, agentPort, apiPort, useTls, accessLogs) {
-    const xray = node.xray || {};
-    const mainTag = xray.inboundTag || 'vless-in';
-
-    const inbounds = [
-        { tag: mainTag, flow: computeInboundFlow(xray) },
-        ...(Array.isArray(xray.extraInbounds) ? xray.extraInbounds : [])
-            .filter(i => i && i.inboundTag)
-            .map(i => ({ tag: i.inboundTag, flow: computeInboundFlow(i) })),
-    ];
-
-    const cfg = {
-        listen: `0.0.0.0:${agentPort}`,
-        token: token,
-        xray_api: `127.0.0.1:${apiPort}`,
-        // Legacy single-tag field kept for backward compatibility with cc-agent
-        // versions that do not understand `inbounds`.
-        inbound_tag: mainTag,
-        inbounds,
-        data_dir: '/var/lib/cc-agent',
-        tls: {
-            enabled: useTls,
-            cert: '/etc/cc-agent/cert.pem',
-            key: '/etc/cc-agent/key.pem',
-        },
-    };
-
-    // Opt-in access-log module. Only written when a caller supplies the block;
-    // otherwise it stays absent so older agents and the disabled state are
-    // untouched (the agent treats an absent block as disabled).
-    if (accessLogs && typeof accessLogs === 'object') {
-        cfg.access_logs = {
-            enabled: !!accessLogs.enabled,
-            path: accessLogs.path || '/var/log/xray/access.log',
-            ingest_url: accessLogs.ingestUrl || '',
-            ingest_token: accessLogs.ingestToken || '',
-            insecure_tls: !!accessLogs.insecureTls,
-            spool_max_bytes: accessLogs.spoolMaxBytes || (200 * 1024 * 1024),
-            batch_max_events: accessLogs.batchMaxEvents || 500,
-            flush_interval_seconds: accessLogs.flushIntervalSeconds || 5,
-            file_max_bytes: accessLogs.fileMaxBytes || (64 * 1024 * 1024),
-        };
-    }
-
-    return cfg;
-}
-
-/**
  * Refresh /etc/cc-agent/config.json on the remote node to reflect the current
  * set of Xray inbounds (main + extras), then restart the agent so it picks
  * up the new tag→flow mapping. Safe to call on every config sync — the
@@ -1757,7 +1695,13 @@ async function waitForCcAgentSocket(host, port) {
     throw error;
 }
 
-async function reloadCcAgent(node, ssh) {
+async function reloadCcAgent(node, ssh, nodeLock) {
+    if (!node.xray?.agentToken) return; // Nothing provisioned to refresh.
+    const { withClassicAgentWriter } = require('./rebuildLocks');
+    return withClassicAgentWriter(node._id, () => refreshAgentConfigLocked(node, ssh), nodeLock);
+}
+
+async function refreshAgentConfigLocked(node, ssh) {
     const xray = node.xray || {};
     const token = xray.agentToken;
     if (!token) {
@@ -1820,6 +1764,7 @@ module.exports = {
     installCCAgent,
     buildAgentConfig,
     reloadCcAgent,
+    refreshAgentConfig: reloadCcAgent,
     resolveNodeServiceCandidates,
     stopNodeRuntime,
     startNodeRuntime,

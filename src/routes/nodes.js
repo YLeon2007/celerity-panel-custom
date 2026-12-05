@@ -66,13 +66,13 @@ async function disableNodeRuntime(node) {
     }
 }
 
-async function startNodeRuntime(node) {
+async function startNodeRuntime(node, nodeLock) {
     if (node.type === 'virtual') {
         return { success: true, attempted: false, reason: 'virtual node' };
     }
 
     if (node.type === 'xray' && node.xray?.agentToken) {
-        const synced = await syncService.updateNodeConfig(node);
+        const synced = await syncService.updateNodeConfig(node, { nodeLock });
         return synced
             ? { success: true, attempted: true, service: 'xray', via: 'agent-sync' }
             : { success: false, attempted: true, service: 'xray', via: 'agent-sync', error: 'Node startup could not be confirmed' };
@@ -88,7 +88,7 @@ async function startNodeRuntime(node) {
 async function setNodeActive(req, res, active) {
     try {
         const reply = (status, body) => ({ status, body });
-        const result = await withNodeWrite(req.params.id, async (options, current, verify) => {
+        const result = await withNodeWrite(req.params.id, async (options, current, verify, nodeLock) => {
             const node = current ?? await HyNode.findById(req.params.id);
             if (!node) {
                 return reply(404, { error: 'Node not found' });
@@ -129,7 +129,7 @@ async function setNodeActive(req, res, active) {
             if (encryptionError) return reply(400, { error: encryptionError });
             let runtime;
             try {
-                runtime = await startNodeRuntime(node);
+                runtime = await startNodeRuntime(node, nodeLock);
             } catch (error) {
                 if (describeRoleError(error, res.locals.t)) throw error;
                 runtime = { success: false, attempted: true, error: error.message };
@@ -715,17 +715,12 @@ router.get('/:id/agent-info', requireScope('nodes:read'), async (req, res) => {
  */
 router.post('/:id/sync', requireScope('nodes:write'), async (req, res) => {
     try {
-        const node = await HyNode.findByIdAndUpdate(
-            req.params.id,
-            { $set: { status: 'syncing' } },
-            { new: true }
-        );
+        // Sync marks the fresh card syncing after writer admission.
+        const node = await HyNode.findById(req.params.id);
         
         if (!node) {
             return res.status(404).json({ error: 'Node not found' });
         }
-        
-        await invalidateNodesCache();
         
         const syncService = require('../services/syncService');
         syncService.updateNodeConfig(node).catch(err => {
@@ -917,7 +912,7 @@ router.post('/:id/update-config', requireScope('nodes:write'), async (req, res) 
 router.post('/:id/setup', requireScope('nodes:write'), async (req, res) => {
     try {
         const reply = (status, body) => ({ status, body });
-        const result = await withNodeWrite(req.params.id, async (options, current, verify) => {
+        const result = await withNodeWrite(req.params.id, async (options, current, verify, nodeLock) => {
             const node = current ?? await HyNode.findById(req.params.id);
 
             if (!node) {
@@ -944,7 +939,7 @@ router.post('/:id/setup', requireScope('nodes:write'), async (req, res) => {
 
             let result;
             if (node.type === 'xray') {
-                result = await setupXrayForRole(node, { restartService });
+                result = await setupXrayForRole(node, { restartService, nodeLock });
             } else {
                 result = await nodeSetup.setupNode(node, {
                     installHysteria,

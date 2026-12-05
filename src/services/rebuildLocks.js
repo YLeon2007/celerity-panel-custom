@@ -75,22 +75,56 @@ function mainRowIdentity(row) {
 const releaseTicket = (row, head) => createHmac('sha256', row.token)
     .update(JSON.stringify(['rebuild-main-release-v1', row, head])).digest('hex');
 const queues = new Map(), held = new AsyncLocalStorage();
+const nodeKey = id => {
+    const value = String(id);
+    // Match ObjectId casting at the model boundary, including route IDs.
+    return cutoverNodeId.test(value.toLowerCase()) ? value.toLowerCase() : value;
+};
 function nodeLockVerifier(nodeId) {
-    const key = String(nodeId), lease = held.getStore()?.get(key);
+    const key = nodeKey(nodeId), lease = held.getStore()?.get(key);
     return () => lease?.active === true && held.getStore()?.get(key) === lease;
 }
-async function withNode(nodeId, fn) {
-    const key=String(nodeId); if (nodeLockVerifier(key)()) return fn();
+async function enqueueNode(key, fn) {
     const prev=queues.get(key)||Promise.resolve(); let release;
     const done=new Promise(resolve=>{release=resolve}); queues.set(key,done);
     await prev;
-    const lease = { active: true };
-    try { return await held.run(new Map([...(held.getStore()||[]),[key,lease]]),fn); }
+    const lease = { active: true, token: Object.freeze({}) };
+    try { return await held.run(new Map([...(held.getStore()||[]),[key,lease]]),()=>fn(lease.token)); }
     finally { lease.active = false; release(); if(queues.get(key)===done) queues.delete(key); }
 }
+async function withNode(nodeId, fn) {
+    const key = nodeKey(nodeId);
+    // Existing joined Rebuild orchestration (coordinator -> serial Apply).
+    if (nodeLockVerifier(key)()) return fn(held.getStore().get(key).token);
+    return enqueueNode(key, fn);
+}
 function withNodes(ids, fn) {
-    const keys=[...new Set(ids.map(String))].sort();
-    const take = n => n===keys.length?fn():withNode(keys[n],()=>take(n+1)); return take(0);
+    const keys=[...new Set(ids.map(nodeKey))].sort();
+    const tokens = new Map();
+    const take = n => n === keys.length ? fn(id => tokens.get(nodeKey(id))) : withNode(keys[n], token => {
+        tokens.set(keys[n], token);
+        return take(n + 1);
+    });
+    return take(0);
+}
+
+// Classic entrypoints always join the queue unless an awaited, in-lock caller
+// explicitly supplies its original, live lease. Inheriting an async context
+// (e.g. a setImmediate or an unjoined agent request) grants no write authority.
+async function withClassicAgentWriter(nodeId, fn, nodeLock) {
+    if (!require('./rebuildMode').isRebuildEnabled()) return fn();
+    if (nodeId == null || !String(nodeId)) throw error('REBUILD_AGENT_WRITER_BLOCKED');
+    const key = nodeKey(nodeId);
+    const write = async token => {
+        const ownsNode = nodeLockVerifier(key);
+        await assertAgentWriterAllowed(key);
+        if (!ownsNode()) throw error('REBUILD_AGENT_WRITER_BLOCKED');
+        return fn(token);
+    };
+    if (nodeLock === undefined) return enqueueNode(key, write);
+    const lease = held.getStore()?.get(key);
+    if (!lease?.active || lease.token !== nodeLock) throw error('REBUILD_AGENT_WRITER_BLOCKED');
+    return write(nodeLock);
 }
 // Single active panel. No TTL index: only the owning invocation or an explicit
 // observed-token operator action can remove this singleton.
@@ -476,10 +510,10 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         try {
             const row = await store.findOne({ _id: rowId, cutover: { $exists: true } },
                 { ...lockRead, projection: { _id: 0, cutoverNodes: 1 } });
-            if (!ownsNode() || (row !== null && writerRoster(row?.cutoverNodes).includes(String(nodeId)))) throw blocked();
+            if (!ownsNode() || (row !== null && writerRoster(row?.cutoverNodes).includes(nodeKey(nodeId)))) throw blocked();
         } catch { throw blocked(); }
     }
     return {run,runRestore,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed};
 }
 const assertAgentWriterAllowed = async nodeId => makeLocks().assertAgentWriterAllowed(nodeId);
-module.exports={withNode,withNodes,nodeLockVerifier,applyWriterVerifier,makeLocks,installOwner,cutoverOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent,REBUILD_LOCK_COLLECTION:lockName};
+module.exports={withNode,withNodes,withClassicAgentWriter,nodeLockVerifier,applyWriterVerifier,makeLocks,installOwner,cutoverOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent,REBUILD_LOCK_COLLECTION:lockName};

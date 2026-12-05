@@ -618,13 +618,11 @@ async function manageNodeAction(args, emit, translate) {
 
         case 'sync': {
             if (!id) throw new Error('id is required for sync');
-            const probe = await HyNode.findById(id).select('type').lean();
-            if (!probe) return { error: `Node '${id}' not found`, code: 404 };
-            if (probe.type === 'virtual') {
+            const node = await HyNode.findById(id);
+            if (!node) return { error: `Node '${id}' not found`, code: 404 };
+            if (node.type === 'virtual') {
                 return { error: 'Virtual nodes have no remote service to sync', code: 400 };
             }
-            const node = await HyNode.findByIdAndUpdate(id, { $set: { status: 'syncing' } }, { new: true });
-            if (!node) return { error: `Node '${id}' not found`, code: 404 };
             getSyncService().updateNodeConfig(node).catch(err => {
                 logger.error(`[MCP] Sync error for ${node.name}: ${err.message}`);
             });
@@ -635,7 +633,7 @@ async function manageNodeAction(args, emit, translate) {
 
         case 'setup': {
             if (!id) throw new Error('id is required for setup');
-            return await withNodeWrite(id, async (options, current, verify) => {
+            return await withNodeWrite(id, async (options, current, verify, nodeLock) => {
                 const node = current ?? await HyNode.findById(id);
                 if (!node) return { error: `Node '${id}' not found`, code: 404 };
 
@@ -654,7 +652,7 @@ async function manageNodeAction(args, emit, translate) {
 
                 let result;
                 if (node.type === 'xray') {
-                    result = await setupXrayForRole(node, { restartService: opts.restartService });
+                    result = await setupXrayForRole(node, { restartService: opts.restartService, nodeLock });
                 } else {
                     result = await nodeSetup.setupNode(node, opts);
                 }

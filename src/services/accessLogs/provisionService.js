@@ -203,8 +203,7 @@ async function reconcileNode(node, settings) {
         // Push the correct runtime config. Reverse bridge nodes run cascade
         // traffic in the separate xray-bridge service, so never rewrite their
         // main client-facing Xray config here.
-        const fresh = await HyNode.findById(node._id).select('+ssh.password +ssh.privateKey');
-        if (fresh.cascadeRole === 'bridge') {
+        const pushBridgeConfig = async (fresh, nodeLock) => {
             // Logging is not authority to replace a managed profile. Leave the
             // applied fingerprint untouched so the setting remains unapplied.
             if (await topologyManagesNodeConfig(fresh, writerEnv)) {
@@ -262,13 +261,23 @@ async function reconcileNode(node, settings) {
                     await ssh.exec('mkdir -p /var/log/xray-bridge && chown nobody:nogroup /var/log/xray-bridge');
                     await ssh.uploadContent(bridgeConfig, '/usr/local/etc/xray-bridge/config.json');
                     await ssh.exec('chown root:root /usr/local/etc/xray-bridge/config.json && chmod 644 /usr/local/etc/xray-bridge/config.json && systemctl restart xray-bridge');
-                    await nodeSetup.reloadCcAgent(fresh, ssh);
+                    await nodeSetup.reloadCcAgent(fresh, ssh, nodeLock);
                 } finally {
                     ssh.disconnect();
                 }
                 return !completionFailed;
             });
             if (completed !== true) throw new Error('CLASSIC_CONFIG_WRITE_OUTCOME_UNCERTAIN');
+        };
+        const loadNode = () => HyNode.findById(node._id).select('+ssh.password +ssh.privateKey');
+        const fresh = await loadNode();
+        if (fresh.cascadeRole === 'bridge') {
+            const { withClassicAgentWriter } = require('../rebuildLocks');
+            await withClassicAgentWriter(fresh._id, async nodeLock => {
+                const current = nodeLock ? await loadNode().read('primary').readConcern('majority').maxTimeMS(5000) : fresh;
+                if (current?.type !== 'xray' || current.cascadeRole !== 'bridge') throw new Error('CLASSIC_CONFIG_WRITE_OWNER_VETO');
+                return pushBridgeConfig(current, nodeLock);
+            });
         } else {
             const syncService = require('../syncService');
             if (await syncService.updateXrayNodeConfig(fresh) !== true) throw new Error('CLASSIC_CONFIG_WRITE_OUTCOME_UNCERTAIN');

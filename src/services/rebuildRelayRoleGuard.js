@@ -20,6 +20,7 @@ const reasons = Object.freeze({
     [UNAVAILABLE]: 'nodes.rebuildRoleStateUnavailable',
     REBUILD_BUSY: 'nodes.rebuildRoleBusy',
     REBUILD_LOCK_LOST: 'nodes.rebuildRoleBusy',
+    REBUILD_AGENT_WRITER_BLOCKED: 'nodes.rebuildRoleBusy',
     REBUILD_L2TP_ACCOUNTS_BLOCKED: 'nodes.rebuildNodeAccountsPending',
     REBUILD_L2TP_ACCOUNTS_PERSISTENCE_UNAVAILABLE: 'nodes.rebuildRoleStateUnavailable',
     REBUILD_NODE_HAS_LINKS: 'nodes.rebuildNodeHasLinks',
@@ -142,7 +143,7 @@ async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval
     // admit from a route's previously loaded card or from a pending read made
     // outside the lock. Keep it held through host actions and related writes.
     const Node = require('../models/hyNodeModel');
-    return withNodeWriterFence((options, verify) => withNode(nodeId, async () => {
+    return withNodeWriterFence((options, verify) => withNode(nodeId, async nodeLock => {
         const query = primary(Node.findById(nodeId));
         if (select) query.select(select);
         if (fullSetup) query.select(`+${require('./rebuildExtraInboundPublication').publicationField}`);
@@ -159,7 +160,7 @@ async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval
         if (bareDelete) await assertNoRelayEnrollment(Node, require('../modules/relay-l2tp/models/l2tpUserModel'), nodeId);
         await verify();
         currentWrites.set(node, verify);
-        try { return await write(options, node, verify); }
+        try { return await write(options, node, verify, nodeLock); }
         finally { currentWrites.delete(node); }
     }));
 }

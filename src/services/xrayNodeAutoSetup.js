@@ -5,7 +5,7 @@ function isXrayBridge(node) {
 }
 
 // A bridge only stages Xray. Its runtime config belongs to cascade deployment.
-async function setupXrayForRole(node, { restartService = true } = {}) {
+async function setupXrayForRole(node, { restartService = true, nodeLock } = {}) {
     const nodeSetup = require('./nodeSetup');
     if (!isXrayBridge(node)) {
         const { publicationField } = require('./rebuildExtraInboundPublication');
@@ -20,7 +20,7 @@ async function setupXrayForRole(node, { restartService = true } = {}) {
             if (result.acknowledged !== true || result.matchedCount !== 1) throw new Error('Rebuild publication changed');
             node.set(publicationField, undefined);
         }
-        return nodeSetup.setupXrayNodeWithAgent(node, { restartService });
+        return nodeSetup.setupXrayNodeWithAgent(node, { restartService, ...(nodeLock && { nodeLock }) });
     }
 
     const result = await nodeSetup.setupXrayNode(node, { restartService: false, exitOnly: true });

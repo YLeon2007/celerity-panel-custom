@@ -372,7 +372,7 @@ async function _runBootstrap(taskId, nodeIds) {
 
     try {
         await withNodeWriterFence((options, verify) => {
-            const run = async () => {
+            const run = async nodeLockFor => {
                 const current = new Map();
                 if (options.writeConcern) {
                     for (const nodeId of nodeIds) {
@@ -418,7 +418,9 @@ async function _runBootstrap(taskId, nodeIds) {
                     await verify();
                     try {
                         if (node.type === 'xray') {
-                            result = await nodeSetup.setupXrayNodeWithAgent(node, { restartService: true });
+                            result = await nodeSetup.setupXrayNodeWithAgent(node, {
+                                restartService: true, nodeLock: nodeLockFor?.(nodeId),
+                            });
                         } else {
                             result = await nodeSetup.setupNode(node, {
                                 installHysteria:  true,

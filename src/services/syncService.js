@@ -294,13 +294,10 @@ class SyncService {
      * Uses HTTPS if agentTls !== false, HTTP otherwise.
      * Self-signed certificates are accepted.
      */
-    async _agentRequest(node, method, path, body = null) {
+    async _agentRequest(node, method, path, body = null, nodeLock) {
         if (require('./rebuildMode').isRebuildEnabled() && method !== 'GET') {
-            const { withNode, assertAgentWriterAllowed } = require('./rebuildLocks');
-            return withNode(node._id, async () => {
-                await assertAgentWriterAllowed(node._id);
-                return this._sendAgentRequest(node, method, path, body);
-            });
+            const { withClassicAgentWriter } = require('./rebuildLocks');
+            return withClassicAgentWriter(node._id, () => this._sendAgentRequest(node, method, path, body), nodeLock);
         }
         return this._sendAgentRequest(node, method, path, body);
     }
@@ -802,37 +799,40 @@ class SyncService {
      * SSH is only used for the config upload. If agent is not yet installed,
      * falls back to SSH restart.
      */
-    async updateXrayNodeConfig(node) {
+    async updateXrayNodeConfig(node, { nodeLock } = {}) {
         if (require('./rebuildMode').isRebuildEnabled()) {
-            const { withNode } = require('./rebuildLocks');
+            const { withClassicAgentWriter } = require('./rebuildLocks');
             const { withNodeWrite, nodeWriteVerifier, assertRelaySetupAllowed } = require('./rebuildRelayRoleGuard');
             const { rebuildManagesClientConfig: manages } = require('./rebuildClientConfigOwnership');
-            const sync = (current, topologyManaged) => this.#updateXrayNodeConfig(current, {
-                topologyManaged, allowedStatuses: undefined, fenced: true,
+            const sync = (current, topologyManaged, token) => this.#updateXrayNodeConfig(current, {
+                topologyManaged, allowedStatuses: undefined, fenced: true, nodeLock: token,
             });
-            const syncUnderApply = async (current, verify) => {
-                if (!current || current.type !== 'xray') return false;
+            const syncUnderApply = (current, verify, token) => withClassicAgentWriter(current._id, async lease => {
+                if (current.type !== 'xray') return false;
                 const managed = await manages(current);
                 if (!managed) await assertRelaySetupAllowed(current);
                 await verify();
-                return sync(current, managed);
-            };
+                return sync(current, managed, lease);
+            }, token);
             // Enable/Restart already own Apply and the node lock and supplied
             // the fresh, fenced card. Do not try to acquire Apply underneath it.
-            const verifyRebuildWrite = nodeWriteVerifier(node);
-            if (verifyRebuildWrite) return syncUnderApply(node, verifyRebuildWrite);
+            if (nodeLock !== undefined) {
+                const verifyRebuildWrite = nodeWriteVerifier(node);
+                if (!verifyRebuildWrite) throw rebuildUserSyncError('REBUILD_AGENT_WRITER_BLOCKED');
+                return syncUnderApply(node, verifyRebuildWrite, nodeLock);
+            }
 
             // The user-only path keeps the per-node lock. Re-read here so a
             // queued standalone snapshot cannot overwrite a newly owned relay.
-            const managed = await withNode(node._id, async () => {
+            const managed = await withClassicAgentWriter(node._id, async token => {
                 const current = await HyNode.findById(node._id).read('primary').readConcern('majority').maxTimeMS(5000);
                 if (!current || current.type !== 'xray') return { result: false };
-                return await manages(current) ? { result: await sync(current, true) } : null;
+                return await manages(current) ? { result: await sync(current, true, token) } : null;
             });
             if (managed) return managed.result;
             // Standalone Sync can upload a complete profile. Release the local
             // lock before entering the normal Apply -> node acquisition order.
-            return await withNodeWrite(node._id, (_, current, verify) => syncUnderApply(current, verify)) ?? false;
+            return await withNodeWrite(node._id, (_, current, verify, token) => syncUnderApply(current, verify, token)) ?? false;
         }
         logger.info(`[Xray Sync] Updating config for node ${node.name} (${node.ip})`);
         const writerEnv = Object.freeze({ ...process.env });
@@ -849,7 +849,7 @@ class SyncService {
         }, update);
     }
 
-    async #updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced }) {
+    async #updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced, nodeLock }) {
         // Keep the old best-effort behavior dormant, but never turn a swallowed
         // error/nonzero/unknown remote completion into verified fence release.
         let completionFailed = false;
@@ -1066,7 +1066,7 @@ class SyncService {
                 // helper restarts cc-agent via systemctl; safe to call always.
                 if (node.xray?.agentToken) {
                     try {
-                        await nodeSetup.reloadCcAgent(node, ssh);
+                        await nodeSetup.reloadCcAgent(node, ssh, nodeLock);
                     } catch (reloadErr) {
                         if (fenced) throw reloadErr;
                         logger.warn(`[Xray Sync] Node ${node.name}: cc-agent reload failed: ${reloadErr.message}`);
@@ -1097,7 +1097,7 @@ class SyncService {
         if (!topologyManaged && hasAgent) {
             try {
                 // /restart blocks until Xray is running and users are restored (~2-3s)
-                await this._agentRequest(node, 'POST', '/restart');
+                await this._agentRequest(node, 'POST', '/restart', null, nodeLock);
                 logger.info(`[Xray Sync] Node ${node.name}: restarted via agent`);
             } catch (error) {
                 if (fenced) return false;
@@ -1131,7 +1131,7 @@ class SyncService {
                 const { security, transport, flow } = node.xray || {};
                 const userPayload = xrayUserSyncPayload(users, security, transport, flow);
 
-                await this._agentRequest(node, 'POST', '/sync', { users: userPayload });
+                await this._agentRequest(node, 'POST', '/sync', { users: userPayload }, nodeLock);
                 logger.info(`[Xray Sync] Node ${node.name}: synced ${userPayload.length} users via agent`);
             } catch (error) {
                 if (fenced) return false;
@@ -1259,10 +1259,10 @@ class SyncService {
      * Update config on a specific node (dispatches by type).
      * Virtual nodes have no remote server — sync is a no-op.
      */
-    async updateNodeConfig(node) {
+    async updateNodeConfig(node, options) {
         if (node.type === 'virtual') return;
         if (node.type === 'xray') {
-            return this.updateXrayNodeConfig(node);
+            return this.updateXrayNodeConfig(node, options);
         }
         return this._updateHysteriaNodeConfig(node);
     }

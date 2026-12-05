@@ -61,12 +61,14 @@ function fixture() {
             });
         } },
         './rebuildMode': { isRebuildEnabled: () => state.mode },
-        './rebuildLocks': { ...locks, withNode(id, fn) { state.lockEntries.push(id); return withNode(id, fn); },
+        './rebuildLocks': { ...locks, withClassicAgentWriter(id, fn, token) {
+                state.lockEntries.push(id);
+                return locks.withClassicAgentWriter(id, fn, token);
+            },
             nodeLockVerifier(id) {
                 const owns = locks.nodeLockVerifier(id);
                 return () => owns() && state.ownsNode;
-            },
-            async assertAgentWriterAllowed(id) { assert(locks.nodeLockVerifier(id)()); } },
+            } },
         './topologyConfigOwnership': { usesTestTopologyConfig: () => false },
         '../../config': {},
         '../utils/logger': { info() {}, error() {}, warn(...args) { state.warnings.push(args); state.onWarn?.(); } },
@@ -130,7 +132,9 @@ function assertWarnings(state, ...checks) {
     })]));
 }
 
-test('fresh stock snapshot is acknowledged under the original node lock before queued deltas', { timeout: 5000 }, async () => {
+test('fresh stock snapshot is acknowledged under the original node lock before queued deltas', { timeout: 5000 }, async t => {
+    t.mock.method(require('../rebuildMode'), 'isRebuildEnabled', () => true);
+    t.mock.method(require('mongoose').connection, 'collection', () => ({ async findOne() { return null; } }));
     const { state, service, scoped, sync } = fixture();
     const entered = Promise.withResolvers();
     const reply = Promise.withResolvers();
@@ -158,7 +162,7 @@ test('fresh stock snapshot is acknowledged under the original node lock before q
     const deltaNode = { ...state.node, ip: '192.0.2.44' };
     const queued = service.removeXrayUser(deltaNode, { userId: 'disabled' });
     try {
-        await Promise.resolve();
+        await require('node:timers/promises').setImmediate();
         assert.equal(state.requests.length, 1);
         assert.deepEqual(state.lockEntries, [nodeId]); // legacy delta only
         const [request] = state.requests;
