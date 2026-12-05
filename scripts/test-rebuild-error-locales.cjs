@@ -45,9 +45,10 @@ test('explicit RU/EN/ZH keys and placeholder parity on the rebuild reason surfac
 });
 
 function preview(lang, canRemoveUnreachable) {
-    const html = ejs.render(read('views/partials/rebuild-preview.ejs'), {
+    const filename = join(__dirname, '..', 'views/partials/rebuild-preview.ejs');
+    const html = ejs.render(readFileSync(filename, 'utf8'), {
         lang, t: key => t(key, lang), locales: copy[lang], canRemoveUnreachable,
-    });
+    }, { filename });
     const window = {}, context = vm.createContext({ window, document: {}, fetch() { assert.fail('display cannot dispatch'); } });
     vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
     vm.runInContext(read('public/js/rebuild-preview.js'), context);

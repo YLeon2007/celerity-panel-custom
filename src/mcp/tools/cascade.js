@@ -77,7 +77,7 @@ const manageCascadeSchema = z.object({
 
 const rebuildManageSchema = manageCascadeSchema.extend({
     expectedPreview: z.string().regex(/^(?:[a-f0-9]{64}|[a-f0-9]{128})(?![\s\S])/).optional()
-        .describe('Preview ID required for checked Rebuild deletion, obtained from action preview_remove'),
+        .describe('For Rebuild deletion: run preview_remove for the same link ID, review the report, then pass its previewId as expectedPreview.'),
     action: z.enum(['create', 'update', 'delete', 'preview_remove']),
     data: manageCascadeSchema.shape.data.unwrap().extend({
         active: z.boolean().optional(),
@@ -169,7 +169,8 @@ async function manageRebuildCascade(args) {
             return { success: true, ...await saveRebuildDraft({ service, Link: CascadeLink, Node: HyNode, linkId, body: data }, outcome) };
         }
         if (action === 'preview_remove') return { preview: await service.execute({ linkId, remove: true, preview: true }) };
-        if (!expectedPreview) return { error: 'REBUILD_PREVIEW_REQUIRED', code: 'REBUILD_PREVIEW_REQUIRED', status: 428 };
+        if (!expectedPreview) return { error: 'REBUILD_PREVIEW_REQUIRED', code: 'REBUILD_PREVIEW_REQUIRED', status: 428,
+            message: 'Run preview_remove for this link ID, review the report, then pass its previewId as expectedPreview to delete.' };
         return { success: true, executionMode: 'rebuild', deleted: linkId,
             ...await service.execute({ linkId, remove: true, expectedPreview }) };
     } catch (error) {

@@ -64,6 +64,11 @@ if (locals.canRemoveUnreachable === true) {
     previewLabels.removeUnreachable.warnings = Object.fromEntries([
         'relay-exit-retained', 'relay-exit-lost', 'relay-exit-partial', 'relay-exit-uncertain', 'relay-draft-unchanged',
     ].map(kind => [kind, t('network.removeUnreachable.warnings.' + kind)]));
+} else if (locals.canUseRebuildLinkActions) {
+    previewLabels.ordinaryRemove = Object.fromEntries([
+        'title', 'refused', 'confirmRefused', 'sessionChanged', 'ordinaryStale', 'confirmUnknown',
+    ].map(key => [key, t('network.removeUnreachable.' + key)]));
+    previewLabels.ordinaryRemove.ordinaryDeleted = t('network.map.rebuild.removed');
 }
 previewLabels.deleteUnknownWarning = t('network.rebuildProgress.deleteUnknownWarning');
 previewLabels.deleteConfirmed = t('network.rebuildProgress.deleteConfirmed');
@@ -125,4 +130,4 @@ previewLabels.close = t('common.close');
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=0d645c4b403caa73"></script>
+<script src="/js/rebuild-preview.js?v=557ab9a9dfc08922"></script>

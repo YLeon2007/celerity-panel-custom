@@ -1,5 +1,8 @@
 'use strict';
 
+// The drawer formats local time; pin only this test process to UTC.
+process.env.TZ = 'UTC';
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const state = require('../public/js/network-link-state');

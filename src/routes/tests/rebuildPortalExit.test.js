@@ -652,6 +652,11 @@ test('joined core: mounted draft → Preview/Apply → map and MCP readback pres
     const savedClear = update.mock.callCount();
     assert.equal((await send('PUT', path, { rebuildExit: null })).status, 200);
     assert.equal(update.mock.callCount(), savedClear, 'equivalent clear does not create a new pending change');
+    const noPreview = await tool('manage_cascade', { action: 'delete', id: ids.otherExit });
+    assert.equal(noPreview.status, 428);
+    assert.equal(noPreview.code, 'REBUILD_PREVIEW_REQUIRED');
+    assert.match(noPreview.message, /preview_remove for this link ID.*previewId as expectedPreview/);
+    assert.ok(rows.some(r => String(r._id) === ids.otherExit));
     const removal = await tool('manage_cascade', { action: 'preview_remove', id: ids.otherExit });
     assert.ok(removal.preview?.allowed);
     assert.equal((await tool('manage_cascade', { action: 'delete', id: ids.otherExit, expectedPreview: removal.preview.previewId })).success, true);

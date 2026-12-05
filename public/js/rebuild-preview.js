@@ -545,13 +545,14 @@
         if (status === 200 && applySucceeded(data, id, expectedPreview) && matchesTarget(data)) return 'succeeded';
         if (applyRefused(status, data, id) || csrfRejected(status, data)) return 'failed';
     }
-    async function showApplyUnknown(id, detail, readback) {
+    async function showApplyUnknown(id, detail, readback, { afterRemoval = false } = {}) {
         const labels = window._networkRebuildPreviewI18n;
         const attempt = applyAttempt;
-        if (id && attempt?.id === id) Object.assign(attempt, { detail, readback, unknown: true });
+        if (id && attempt?.id === id) Object.assign(attempt, { detail, readback, afterRemoval, unknown: true });
         if (!attempt?.unknown || !labels) return;
+        const safety = attempt.kind === 'delete' ? labels.deleteUnknownWarning : labels.applyUnknownWarning;
         await showRebuildPreview({ title: labels.applyUnknownTitle,
-            warning: [attempt.detail, attempt.kind === 'delete' ? labels.deleteUnknownWarning : labels.applyUnknownWarning].filter(Boolean).join(' '),
+            warning: (attempt.afterRemoval ? [attempt.detail, safety] : [safety, attempt.detail]).filter(Boolean).join(' '),
             details: `${labels.operationId}: ${attempt.id}`, allowed: false, lookup: async current => {
                 let reply;
                 try { if (attempt.kind !== 'delete') reply = await cascadeJson(`/rebuild/operations/${attempt.id}`, { timeout: 5000 }); }
@@ -731,7 +732,7 @@
                 const warning = `${copy.followupLinkDeleted} ${plan.text(copy.followupUnconfirmed)}`;
                 removalResults.set(linkId, warning);
                 await Promise.all([refreshRemovedLink(linkId),
-                    showApplyUnknown(result.operationId, warning, () => refreshRemovedLink(linkId))]);
+                    showApplyUnknown(result.operationId, warning, () => refreshRemovedLink(linkId), { afterRemoval: true })]);
                 return;
             }
             const message = `${copy.followupLinkDeleted} ${result?.denial || plan.text(copy[result])}`;
@@ -745,7 +746,8 @@
     // The plan is server-owned: never infer reachability from telemetry, and
     // never reinterpret a refusal as permission to run normal or panel-only Remove.
     async function removeUnreachable({ linkId, ordinaryOnly = false, lookupNode = () => null }) {
-        const copy = removalCopy(), labels = window._networkRebuildPreviewI18n;
+        const labels = window._networkRebuildPreviewI18n;
+        const copy = removalCopy() || (ordinaryOnly ? labels?.ordinaryRemove : null);
         if (!copy || !publicId(linkId) || removingUnreachable || previewDialogPending || document.getElementById('rebuildPreview')?.open) return;
         if (applyAttempt) return showApplyUnknown();
         removingUnreachable = true;
@@ -945,28 +947,62 @@
         } catch (_) { return copy.readbackUnavailable; }
     }
 
-    function installNodeSettingsCards(copy) {
-        const buttons = [...document.querySelectorAll('[data-apply-node-settings]')];
+    function cardLinkLookup(button) {
+        const endpoints = [...(button.closest('[data-node-cascade-link]')?.querySelectorAll('[data-cascade-node]') || [])];
+        return id => ({ label: endpoints.find(endpoint => endpoint.dataset.cascadeNode === id)?.dataset.nodeName });
+    }
+
+    function installLinkRemovalButtons() {
+        const buttons = [...document.querySelectorAll('[data-delete-rebuild-link]')];
+        if (!buttons.length) return;
+        onRemoveReadback(async linkId => {
+            const button = buttons.find(control => control.isConnected && control.dataset.deleteRebuildLink === linkId);
+            if (!button || !publicId(linkId)) return;
+            const { status, data } = await cascadeJson(`/links/${linkId}`, { timeout: 10000 });
+            if (status !== 404 || data?.error?.code !== 'CASCADE_LINK_NOT_FOUND') return;
+            const list = button.closest('[data-node-cascade-links]');
+            button.closest('[data-node-cascade-link]').remove();
+            const count = list?.querySelector('[data-node-cascade-link-count]');
+            if (count) count.textContent = String(list.querySelectorAll('[data-node-cascade-link]').length);
+        });
+        for (const button of buttons) button.addEventListener('click', () => {
+            const linkId = button.dataset.deleteRebuildLink;
+            void window.C3RebuildPreview.removeUnreachable({ linkId, ordinaryOnly: button.hasAttribute('data-ordinary-only'), lookupNode: cardLinkLookup(button) });
+        });
+    }
+
+    function installCardApplyButtons(copy) {
+        const buttons = [...document.querySelectorAll('[data-apply-node-settings]'), ...document.querySelectorAll('[data-deploy-rebuild-link]')];
         let busy = false;
-        const lookupNode = id => ({ label: buttons.find(button => button.dataset.applyNodeSettings === id)?.dataset.nodeName });
         for (const button of buttons) button.addEventListener('click', async () => {
-            const nodeId = button.dataset.applyNodeSettings;
-            if (!publicId(nodeId) || busy || removingUnreachable || previewDialogPending) return;
+            const { applyNodeSettings: nodeId, deployRebuildLink: linkId } = button.dataset;
+            if (!publicId(linkId ?? nodeId) || busy || removingUnreachable || previewDialogPending) return;
             if (applyAttempt) return showApplyUnknown();
+            const labels = window._networkRebuildPreviewI18n;
+            const selector = linkId ? { linkId } : { nodeId };
+            const lookupNode = linkId ? cardLinkLookup(button)
+                : id => ({ label: buttons.find(control => control.dataset.applyNodeSettings === id)?.dataset.nodeName });
+            const unavailable = linkId ? labels.unavailable : copy.unavailable;
             const csrf = window._networkCsrfToken;
             const sameSession = () => window._networkCsrfToken === csrf;
             const setStatus = message => {
+                if (linkId) {
+                    const status = button.closest('.cascade-link-actions')?.querySelector('[data-link-deploy-status]');
+                    if (status) status.textContent = message;
+                    return;
+                }
                 for (const control of buttons) {
                     if (control.dataset.applyNodeSettings !== nodeId) continue;
                     const status = control.closest('[data-node-settings-action]')?.querySelector('[data-node-settings-status]');
                     if (status) status.textContent = message;
                 }
             };
+            // Link authority is the Preview bound to the link selector, not membership in the returned node roster.
             const matchesTarget = report => validReportShape(report) && !Object.hasOwn(report, 'error') &&
-                report.nodes.some(node => node.nodeId === nodeId);
-            const selector = { nodeId };
+                (linkId ? report.nodes.length > 0 || report.noChanges === true : report.nodes.some(node => node.nodeId === nodeId));
             let sent = false, operationId;
             const refresh = async () => {
+                if (linkId) return setStatus(button.closest('.cascade-link-actions')?.dataset.linkApplyResult || '');
                 const observed = sameSession() ? await readNodeStatus(nodeId, copy) : copy.readbackUnavailable;
                 setStatus(`${copy.applied} ${observed}`);
             };
@@ -982,14 +1018,15 @@
                 if (!panelToken(csrf)) return setStatus(copy.sessionChanged);
                 const { status, data: report } = await cascadeJson('/rebuild/preview', { method: 'POST', csrf, body: selector });
                 if (!sameSession() || csrfRejected(status, report)) return setStatus(copy.sessionChanged);
-                if (status !== 200 || !matchesTarget(report) || report.previewId?.length !== 128 || !isPreviewId(report.previewId)) {
+                if (status !== 200 || !matchesTarget(report) || !isPreviewId(report.previewId) || (!linkId && report.previewId.length !== 128)) {
                     const failure = describeOperationFailure(status, report?.error);
-                    await showRefusal(failure?.message || copy.unavailable, failure?.title || copy.title);
+                    await showRefusal(failure?.message || unavailable, failure?.title || (linkId ? undefined : copy.title));
                     return;
                 }
                 const approval = await confirmDeploy({ report, removing: false, lookupNode });
                 if (!approval) return;
                 if (!sameSession()) return setStatus(copy.sessionChanged);
+                if (removingUnreachable) return;
                 operationId = beginApply();
                 if (operationId === null) return await showApplyUnknown();
                 sent = true;
@@ -1006,7 +1043,6 @@
                     finishApply(operationId);
                     if (data?.error?.code === 'REBUILD_PREVIEW_CHANGED') return setStatus(copy.previewChanged);
                     const failure = describeOperationFailure(appliedStatus, data?.error);
-                    const labels = window._networkRebuildPreviewI18n;
                     return setStatus(failure?.message || (data.error.code === 'REBUILD_APPLY_STATUS_FULL'
                         ? labels.applyStatusFull : labels.applyNotDispatched));
                 }
@@ -1023,11 +1059,11 @@
                     return await unknown(detail);
                 }
                 finishApply(operationId);
-                setStatus(copy.applied);
+                if (!linkId) setStatus(copy.applied);
                 await refresh();
             } catch (_) {
                 if (sent) await unknown();
-                else setStatus(copy.unavailable);
+                else setStatus(unavailable);
             } finally {
                 busy = false;
                 buttons.forEach(control => { control.disabled = false; });
@@ -1040,8 +1076,9 @@
         removeUnreachable, onRemoveReadback, isRemovingUnreachable: () => removingUnreachable });
     if (typeof document.querySelectorAll === 'function') {
         const copy = window._networkRebuildPreviewI18n?.clientChanges;
-        if (copy) installNodeSettingsCards(copy);
+        if (copy) installCardApplyButtons(copy);
         if (removalCopy()) installRemovalCards();
+        installLinkRemovalButtons();
     }
     if (restoredId) void showApplyUnknown();
 })();

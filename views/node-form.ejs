@@ -229,12 +229,13 @@ Object.assign(locals, {
 
 <% const canUseRebuildNodeActions = node?._id && node.type === 'xray' && locals.c3Rebuild === true && locals.csrfToken;
    const canApplyNodeSettings = canUseRebuildNodeActions && node.active === true && !node.useCustomConfig &&
-       ['relay', 'portal', 'bridge'].includes(node.cascadeRole); %>
-<%- include('partials/node-form/management', { canApplyNodeSettings }) %>
+       ['relay', 'portal', 'bridge'].includes(node.cascadeRole);
+   const canUseRebuildLinkActions = canUseRebuildNodeActions && Boolean(locals.cascadeLinks?.length); %>
+<%- include('partials/node-form/management', { canApplyNodeSettings, canUseRebuildLinkActions }) %>
 
-<% if (canUseRebuildNodeActions && (canApplyNodeSettings || locals.c3RemoveUnreachable === true)) { %>
+<% if (canUseRebuildNodeActions && (canApplyNodeSettings || canUseRebuildLinkActions || locals.c3RemoveUnreachable === true)) { %>
 <script>window._networkCsrfToken = <%- JSON.stringify(csrfToken).replace(/</g, '\\u003c') %>;</script>
-<%- include('partials/rebuild-preview', { canRemoveUnreachable: locals.c3RemoveUnreachable === true }) %>
+<%- include('partials/rebuild-preview', { canRemoveUnreachable: locals.c3RemoveUnreachable === true, canUseRebuildLinkActions }) %>
 <% } %>
 
 <%- include('partials/node-form/scripts') %>

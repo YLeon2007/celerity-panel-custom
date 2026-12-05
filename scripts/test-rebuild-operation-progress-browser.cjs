@@ -98,11 +98,15 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
             if (req.method === 'GET' && /^\/(css|js|img)\//.test(path)) {
                 try {
                     let body = readFileSync(join(root, 'public', path));
-                    // Adapt only the two CommonJS file boundaries for direct
+                    // Adapt only the CommonJS file boundaries for direct
                     // Firefox source coverage; the parent owns the map build.
                     if (path === '/js/network/src/core/model.js') body =
-                        `import portalExit from './portal-exit.js';\nconst module = {};\n${String(body).replace("const portalExit = require('./portal-exit');", '')}\nexport default module.exports;`;
-                    if (path === '/js/network/src/core/portal-exit.js') body = `const module = {};\n${body}\nexport default module.exports;`;
+                        `import portalExit from './portal-exit.js';\nimport linkState from '/js/network-link-state.js';\nconst module = {};\n${String(body)
+                            .replace("const portalExit = require('./portal-exit');", '')
+                            .replace("const linkState = require('../../../network-link-state');", '')}\nexport default module.exports;`;
+                    if (path === '/js/network/src/core/portal-exit.js' || (path === '/js/network-link-state.js' && !url.search)) {
+                        body = `const module = {exports: {}};\n${body}\nexport default module.exports;`;
+                    }
                     return send(body, 200,
                     path.endsWith('.js') ? 'text/javascript' : path.endsWith('.css') ? 'text/css' : 'image/svg+xml'); }
                 catch (_) { return send('', 404, 'text/plain'); }

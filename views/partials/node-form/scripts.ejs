@@ -1702,6 +1702,7 @@ document.getElementById('generateSshKeyBtn')?.addEventListener('click', async fu
 
 // ==================== Cascade link actions ====================
 
+<% if (locals.c3Rebuild !== true) { %>
 async function cascadeAction(linkId, action, btn) {
     const confirmMsg = action === 'deploy' ? i18n.confirmDeployCascade : i18n.confirmUndeployCascade;
     if (!confirm(confirmMsg)) return;
@@ -1767,6 +1768,7 @@ async function cascadeDelete(linkId, name) {
         alert(i18n.error + ': ' + err.message);
     }
 }
+<% } %>
 
 function switchNodesViewNetwork() {
     window.location.href = '/panel/nodes';
