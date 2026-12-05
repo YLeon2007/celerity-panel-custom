@@ -194,12 +194,13 @@ test('authenticated receiver observations alone drive fresh rebuild status, with
     assert.equal(requests, beforeMissingToken);
     assert.equal(ssh.mock.callCount(), 0);
     assert.equal(tcp.mock.callCount(), 0);
+    await verifyReceiptReadbackCAS(t, Link, Node);
 });
 
-test('reverse receipt CAS binds the exact Mongo readback and rejects post-read drift', { timeout: 20_000 }, async t => {
+// Exercise the native CAS on the same real-store qualification. This is not
+// a second mongod or a separately runnable test without the native fixture.
+async function verifyReceiptReadbackCAS(t, Link, Node) {
     const { createReverseObserver } = require('../rebuildReverseLinkHealth');
-    const db = fixture(); t.after(() => db.stop()); await db.start();
-    const { CascadeLink: Link, HyNode: Node } = db.models;
     const [_id, portalNode, bridgeNode] = [new ObjectId(), new ObjectId(), new ObjectId()];
     const tunnelUuid = randomUUID(), tunnelPort = 43119;
     const original = { listener: portalNode, mode: 'reverse', protocol: 'vless', port: tunnelPort, uuid: tunnelUuid };
@@ -257,7 +258,7 @@ test('reverse receipt CAS binds the exact Mongo readback and rejects post-read d
     beforeWrite = () => assert.fail('must reject changed receipt at readback without dispatching CAS');
     beforeReply = () => setReceipt({ ...reordered, unexpected: true });
     assert.equal(await observer.manual(_id), false);
-});
+}
 
 test('reverse sweep limits in-flight reads and advances past the first page', { timeout: 15_000 }, async t => {
     const { createReverseObserver } = require('../rebuildReverseLinkHealth');
