@@ -7,12 +7,13 @@ const previewKeys = [
     'transitPath', 'transitGeoPaths', 'transitListeners', 'transitBlocked', 'transitCreate', 'transitReplace',
     'liveScopedTransitionUnavailable', 'scopedNoChanges',
     'mainRestartCount', 'mainRestartWarning', 'routingServiceRequired',
-    'accountExitRestart', 'accountExitXrayUnchanged', 'accountExitPreviewOnly',
+    'accountExitRestart', 'accountExitXrayUnchanged', 'accountExitPreviewOnly', 'extraInboundExitChange',
     'accountExitPortCollision', 'accountExitPortsUnconfirmed', 'accountExitGeoChainUnsupported', 'accountExitPlainChainUnverified',
     'accountExitLayoutLegacy', 'listenerCollision', 'listenerCollisionNamed',
     'applyUnknownTitle', 'applyUnknownWarning', 'lookupOperation', 'operationId', 'applyConfirmed', 'applyNotDispatched', 'applyStatusFull',
 ];
 const previewLabels = Object.fromEntries(previewKeys.map(key => [key, t('network.rebuildPreview.' + key)]));
+previewLabels.extraInboundExitInherit = t('nodes.xrayExtraInboundExitInherit');
 const clientKey = 'network.rebuildPreview.clientChanges.';
 previewLabels.clientChanges = Object.fromEntries([
     'title', 'review', 'apply', 'warning', 'inbound', 'changed', 'keyChanged', 'applied', 'unconfirmed', 'unavailable',
@@ -130,4 +131,4 @@ previewLabels.close = t('common.close');
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=cc63f17016749b3e"></script>
+<script src="/js/rebuild-preview.js?v=69e12d39207027a6"></script>

@@ -30,6 +30,7 @@ const vless = require('../../utils/vlessEncryption');
 const { isRebuildEnabled } = require('../../services/rebuildMode');
 const { assertRebuildVlessEditAllowed } = require('../../services/rebuildClientConfigOwnership');
 const { projectLinkHealth, observationSelect } = require('../../services/rebuildReverseLinkHealth');
+const { id: rebuildLinkId, plainName } = require('../../services/rebuildExit');
 const { relayRoleBlock, withNodeWrite, assertNodeEditAllowed, describeRoleError } = require('../../services/rebuildRelayRoleGuard');
 const { formatRelayCounts } = require('../../services/rebuildRelayCounts');
 const { runtimeForeignChange, isNetworkNotReady, networkObservationRequired } = require('../../services/rebuildRelayRuntimeRefusal');
@@ -622,6 +623,25 @@ router.post('/nodes/generate-reality-keys', (req, res) => {
     }
 });
 
+function extraInboundExitOptionsFor(node, links) {
+    const portalId = rebuildLinkId(node._id);
+    const options = [];
+    for (const link of links) {
+        const bridge = link.bridgeNode;
+        const id = rebuildLinkId(link._id), bridgeId = rebuildLinkId(bridge?._id);
+        // GET-only projection until integration: use isExtraInboundExitLink
+        // from rebuildExtraInboundExits for this predicate once it lands.
+        if (!id || !portalId || !bridgeId || portalId === bridgeId || rebuildLinkId(link.portalNode?._id) !== portalId ||
+            node.active !== true || bridge.cascadeRole !== 'bridge' || bridge.type !== 'xray' ||
+            bridge.active !== true || bridge.useCustomConfig || link.active !== true ||
+            (link.rebuildDelete != null && link.rebuildDelete !== false) || link.lifecycle != null || link.rebuildExit != null ||
+            (link.mode !== undefined && !['reverse', 'forward'].includes(link.mode))) continue;
+        const name = (plainName(link.name) || plainName(bridge.name)).slice(0, 105);
+        options.push({ id, label: `${name ? `${name} · ` : ''}#${id.slice(-8)}` });
+    }
+    return options;
+}
+
 // GET /panel/nodes/:id - Edit node form
 router.get('/nodes/:id', async (req, res) => {
     try {
@@ -641,7 +661,7 @@ router.get('/nodes/:id', async (req, res) => {
                 .populate('groups', 'name color'),
             getActiveGroups(),
             linkQuery.populate('portalNode', 'name ip flag')
-              .populate('bridgeNode', 'name ip flag')
+              .populate('bridgeNode', rebuild ? 'name ip flag type cascadeRole active useCustomConfig' : 'name ip flag')
               .sort({ createdAt: -1 }),
             Settings.get(),
             isGloballyEnabled(),
@@ -727,6 +747,9 @@ router.get('/nodes/:id', async (req, res) => {
             groups,
             candidateNodes,
             cascadeLinks: (cascadeLinks || []).map(link => projectLinkHealth(link, rebuild)),
+            ...(rebuild && renderNode.type === 'xray' && renderNode.cascadeRole === 'portal' && !renderNode.useCustomConfig && {
+                extraInboundExitOptions: extraInboundExitOptionsFor(renderNode, cascadeLinks || []),
+            }),
             error: req.query.error || null,
             panelDomain: config.PANEL_DOMAIN || '',
             panelAcmeEmail: config.ACME_EMAIL || '',

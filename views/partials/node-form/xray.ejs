@@ -430,13 +430,13 @@
 
                     <div id="extraInboundsContainer">
                         <% (node?.xray?.extraInbounds || []).forEach(function(extra, idx) { %>
-                            <%- include('xray-extra-inbound', { extra: extra, idx: idx, encryptionAvailable: node?.xrayEncryptionAvailable === true, t }) %>
+                            <%- include('xray-extra-inbound', { extra: extra, idx: idx, encryptionAvailable: node?.xrayEncryptionAvailable === true, extraInboundExitOptions: locals.extraInboundExitOptions, t }) %>
                         <% }); %>
                     </div>
 
                     <%# Hidden template cloned client-side by addExtraInbound() %>
                     <template id="extraInboundTemplate">
-                        <%- include('xray-extra-inbound', { extra: {}, idx: 0, encryptionAvailable: node?.xrayEncryptionAvailable === true, t }) %>
+                        <%- include('xray-extra-inbound', { extra: {}, idx: 0, encryptionAvailable: node?.xrayEncryptionAvailable === true, extraInboundExitOptions: locals.extraInboundExitOptions, t }) %>
                     </template>
                 </div>
             </div>

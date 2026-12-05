@@ -531,6 +531,17 @@ function checkXrayPortConflict() {
     });
 }
 
+<% if (Array.isArray(locals.extraInboundExitOptions)) { -%>
+function updateExtraInboundExitUI() {
+    const available = document.querySelector('input[name="type"]:checked')?.value === 'xray'
+        && document.getElementById('cascadeRole').value === 'portal';
+    for (const group of document.querySelectorAll('.extra-inbound-exit-group')) {
+        group.hidden = !available;
+        group.querySelector('select').disabled = !available;
+    }
+}
+
+<% } -%>
 function switchProto(proto) {
     const xraySection = document.getElementById('xraySection');
     const virtualSection = document.getElementById('virtualSection');
@@ -544,6 +555,9 @@ function switchProto(proto) {
 
     [labelHysteria, labelXray, labelVirtual].forEach(l => l && l.classList.remove('active'));
 
+<% if (Array.isArray(locals.extraInboundExitOptions)) { -%>
+    updateExtraInboundExitUI();
+<% } -%>
     updateRealityGuardUI();
     if (proto === 'virtual') {
         if (xraySection) xraySection.style.display = 'none';
@@ -628,6 +642,9 @@ function onCascadeRoleChange() {
     const role = document.getElementById('cascadeRole').value;
     const isBridge = role === 'bridge';
     const isPortal = role === 'portal';
+<% if (Array.isArray(locals.extraInboundExitOptions)) { -%>
+    updateExtraInboundExitUI();
+<% } -%>
     updateRealityGuardUI();
     document.querySelectorAll('.vless-enc-toggle').forEach(cb => {
         const eligibleRole = role === 'standalone' || role === 'portal' || role === '';

@@ -2,8 +2,8 @@
 <%
     // The same partial is used both for server-side rendering of existing
     // inbounds and as a structural reference for the client-side template
-    // (see addExtraInbound() in scripts.ejs). Field names use parallel arrays
-    // (xray_extra_*[]) so Express's body parser produces aligned indices.
+    // (see addExtraInbound() in scripts.ejs). Repeated xray_extra_* controls
+    // submit parallel arrays in row order.
     const e = extra || {};
     const transport = e.transport || 'tcp';
     const security = e.security || 'reality';
@@ -58,6 +58,28 @@
             </div>
         </div>
 
+<% if (Array.isArray(locals.extraInboundExitOptions)) {
+    const stored = String(e.exitLinkId ?? '');
+    const selected = /^[a-f0-9]{24}(?![\s\S])/i.test(stored) ? stored.toLowerCase() : '';
+    const options = locals.extraInboundExitOptions;
+    const stale = selected && !options.some(option => option.id === selected);
+-%>
+        <div class="form-group extra-inbound-exit-group">
+            <label><span><%= t('nodes.xrayExtraInboundExit') %></span>
+                <select name="xray_extra_exitLinkId">
+                    <option value=""<% if (!selected) { %> selected<% } %>><%= t('nodes.xrayExtraInboundExitInherit') %></option>
+                    <% for (const { id, label } of options) { %>
+                        <option value="<%= id %>"<% if (id === selected) { %> selected<% } %>><%= label %></option>
+                    <% } %>
+                    <% if (stale) { %>
+                        <%# Keep the missing choice successful on Save; only an explicit choice clears it. %>
+                        <option value="<%= selected %>" selected><%= t('nodes.xrayExtraInboundExitUnavailable').replace('{id}', selected) %></option>
+                    <% } %>
+                </select>
+            </label>
+        </div>
+
+<% } -%>
         <div class="form-row">
             <div class="form-group">
                 <label><%= t('nodes.xrayTransport') %></label>

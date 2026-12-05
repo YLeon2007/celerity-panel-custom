@@ -75,7 +75,24 @@
         return `${name} (${label ? `${label} · ${shortId}` : shortId})`;
     }
 
-    function rebuildPreviewText(nodes, removing, lookupNode, labels, transit, clientChanges) {
+    function extraInboundExitLines(report, labels) {
+        const lines = new Map();
+        if (!Array.isArray(report.extraInboundExitChanges) || !labels.extraInboundExitChange || !labels.extraInboundExitInherit) return lines;
+        const knownNodes = new Set(report.nodes.map(node => node.nodeId));
+        const exitLabel = value => value === null ? labels.extraInboundExitInherit : oneLine(value);
+        for (const row of report.extraInboundExitChanges) {
+            if (!publicId(row?.nodeId) || !knownNodes.has(row.nodeId)) continue;
+            const tag = oneLine(row.inboundTag), before = exitLabel(row.before), after = exitLabel(row.after);
+            if (!tag || !before || !after || (row.before === null && row.after === null)) continue;
+            const values = { tag, before, after };
+            const line = labels.extraInboundExitChange.replace(/\{(tag|before|after)\}/g, (_, key) => values[key]);
+            if (!lines.has(row.nodeId)) lines.set(row.nodeId, []);
+            lines.get(row.nodeId).push(line);
+        }
+        return lines;
+    }
+
+    function rebuildPreviewText(nodes, removing, lookupNode, labels, transit, clientChanges, inboundExitChanges) {
         const details = [], warnings = [];
         let protectedChanged = false;
         let mainRestart = false;
@@ -109,6 +126,7 @@
             const lines = [name + ' — ' + labels[role] + ': ' + summary,
                 settingsChanged ? labels.settingsChanged : labels.settingsUnchanged];
             if (client) lines.push(...client.inbounds);
+            if (inboundExitChanges.has(node.nodeId)) lines.push(...inboundExitChanges.get(node.nodeId));
             if (node.routingServiceRequired === true && labels.routingServiceRequired) lines.push(labels.routingServiceRequired);
             if (node.accountExitChange === 'xray-restart' && labels.accountExitRestart) lines.push(labels.accountExitRestart);
             if (node.accountExitChange === 'xray-unchanged' && labels.accountExitXrayUnchanged) lines.push(labels.accountExitXrayUnchanged);
@@ -417,7 +435,8 @@
         const { previewId, acceptClientChanges } = report;
         const copy = labels.clientChanges;
         const clientLines = clientChangeLines(report, copy);
-        const text = rebuildPreviewText(report.nodes, removing, lookupNode, labels, report.transitBlocked === true, clientLines);
+        const text = rebuildPreviewText(report.nodes, removing, lookupNode, labels, report.transitBlocked === true,
+            clientLines, extraInboundExitLines(report, labels));
         if (report.accountExitPreviewOnly === true && labels.accountExitPreviewOnly) {
             text.warning = [labels.accountExitPreviewOnly, text.warning].filter(Boolean).join('\n');
         }

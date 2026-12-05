@@ -104,6 +104,9 @@ Object.assign(locals, {
 });
 %>
 
+<% const extraInboundExitOptions = locals.c3Rebuild === true && node?._id && node.type === 'xray' &&
+    node.cascadeRole === 'portal' && !node.useCustomConfig && Array.isArray(locals.extraInboundExitOptions)
+    ? locals.extraInboundExitOptions : undefined; -%>
 <div class="card">
     <div class="card-header">
         <h2><%= node?._id ? t('nodes.editNode') : t('nodes.newNode') %></h2>
@@ -121,7 +124,7 @@ Object.assign(locals, {
 
             <%- include('partials/node-form/hysteria') %>
 
-            <%- include('partials/node-form/xray') %>
+            <%- include('partials/node-form/xray', { extraInboundExitOptions }) %>
 
             <%- include('partials/node-form/ssh') %>
 
@@ -238,4 +241,4 @@ Object.assign(locals, {
 <%- include('partials/rebuild-preview', { canRemoveUnreachable: locals.c3RemoveUnreachable === true, canUseRebuildLinkActions }) %>
 <% } %>
 
-<%- include('partials/node-form/scripts') %>
+<%- include('partials/node-form/scripts', { extraInboundExitOptions }) %>
