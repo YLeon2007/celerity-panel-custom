@@ -102,10 +102,11 @@ function pinsMatch(row, matches) {
         || (row.rebuildApplied != null && applied !== undefined && matches(applied));
 }
 
-function extraInboundSelectsLink(node, linkIds) {
+function selectedExtraInbounds(node, linkIds) {
     const extras = node.xray?.extraInbounds;
-    return Array.isArray(extras) && extras.some(extra => linkIds.has(id(extra?.exitLinkId)));
+    return Array.isArray(extras) ? extras.filter(extra => linkIds.has(id(extra?.exitLinkId))) : [];
 }
+const extraInboundSelectsLink = (node, linkIds) => selectedExtraInbounds(node, linkIds).length > 0;
 
 async function assertExtraInboundExitsUnused(Node, links) {
     const outgoing = new Map();
@@ -117,24 +118,33 @@ async function assertExtraInboundExitsUnused(Node, links) {
     }
     if (!outgoing.size) return;
     const cards = await primary(Node.find({ _id: { $in: [...outgoing.keys()] } })
-        .select('_id name xray.extraInbounds.exitLinkId')).lean();
+        .select('_id name xray.extraInbounds.exitLinkId xray.extraInbounds.inboundTag')).lean();
     // An exact reference still matters on a disabled or stale card. Another
     // source's selector or another edge to the same bridge is not a reference.
-    refusePortals(cards.filter(card => {
+    const portals = [], inboundTags = [];
+    for (const card of cards) {
         const linkIds = outgoing.get(id(card._id));
-        return linkIds && extraInboundSelectsLink(card, linkIds);
-    }).map(card => [id(card._id), card.name]));
+        const selected = linkIds ? selectedExtraInbounds(card, linkIds) : [];
+        if (!selected.length) continue;
+        portals.push([id(card._id), card.name]);
+        inboundTags.push(...selected.map(extra => extra.inboundTag));
+    }
+    refusePortals(portals, inboundTags);
 }
 
 async function assertObservedExtraInboundExitsUnused(Node, links, main) {
     if (!links.length || !Array.isArray(main?.routing?.rules)) return;
     const { EXTRA_INBOUND_RULE_PREFIX, egressTag } = require('../modules/relay-l2tp/services/rebuildTopologyComposer');
-    const tags = new Set(main.routing.rules.filter(rule => typeof rule?.ruleTag === 'string'
-        && rule.ruleTag.startsWith(EXTRA_INBOUND_RULE_PREFIX)).map(rule => rule.outboundTag));
+    const rules = main.routing.rules.filter(rule => typeof rule?.ruleTag === 'string'
+        && rule.ruleTag.startsWith(EXTRA_INBOUND_RULE_PREFIX));
+    const targets = new Set(rules.map(rule => rule.outboundTag));
     // MAIN has the edge's short tag and may still use the previous mode.
     // Matching either spelling is a veto only, never evidence of ownership.
-    await refusePinnedPortals(Node, links.filter(link => ['forward', 'reverse']
-        .some(mode => tags.has(egressTag({ id: id(link._id), mode })))));
+    const egresses = link => ['forward', 'reverse'].map(mode => egressTag({ id: id(link._id), mode }));
+    const selected = links.filter(link => egresses(link).some(tag => targets.has(tag)));
+    const used = new Set(selected.flatMap(egresses));
+    await refusePinnedPortals(Node, selected, rules.filter(rule => used.has(rule.outboundTag))
+        .flatMap(rule => Array.isArray(rule.inboundTag) ? rule.inboundTag : []));
 }
 
 // Caller holds the global Rebuild lock. A retired portal link does not imply
@@ -202,19 +212,22 @@ async function assertPortalSourceExitsUnused({ Link, Node, nodeId }) {
     await refusePinnedPortals(Node, rows.filter(row => pinsMatch(row, () => true)));
 }
 
-async function refusePinnedPortals(Node, rows) {
+async function refusePinnedPortals(Node, rows, inboundTags) {
     const portals = new Set(rows.map(row => id(row.portalNode) ?? id(row._id) ?? 'Unknown portal'));
     if (!portals.size) return;
     const cards = await Node.find({ _id: { $in: [...portals].filter(id) } }).select('_id name').lean();
     const names = new Map(cards.map(node => [id(node._id), node.name]));
-    refusePortals([...portals].map(portal => [portal, names.get(portal)]));
+    refusePortals([...portals].map(portal => [portal, names.get(portal)]), inboundTags);
 }
 
-function refusePortals(portals) {
+function refusePortals(portals, inboundTags = []) {
     if (!portals.length) return;
     const error = fail('REBUILD_EXIT_IN_USE');
+    const extraInboundTags = [...new Set(inboundTags.filter(tag => typeof tag === 'string'
+        && /^[a-zA-Z0-9_.-]{1,64}(?![\s\S])/.test(tag)))].sort().slice(0, 100);
     inUseRefusals.set(error, { code: error.code,
-        portalNames: [...new Set(portals.map(([portal, name]) => plainName(name) || portal))].sort().slice(0, 100) });
+        portalNames: [...new Set(portals.map(([portal, name]) => plainName(name) || portal))].sort().slice(0, 100),
+        ...(extraInboundTags.length ? { extraInboundTags } : {}) });
     throw error;
 }
 

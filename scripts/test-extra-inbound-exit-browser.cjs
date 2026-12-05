@@ -93,6 +93,9 @@ test('Firefox: per-inbound exits in portal Save and node/link Preview', { timeou
                 assert.equal(req.headers['x-csrf-token'] === csrf, true);
                 const selector = JSON.parse(raw);
                 requests.push(selector);
+                if (scenario === 'remove-in-use') return send({ error: { code: 'REBUILD_EXIT_IN_USE',
+                    extraInboundTags: ['extra-one', '<ignored>', 'extra-two', 'extra-one'],
+                    message: 'fixture-unprojected' } }, 'application/json', 409);
                 return send({ ...report, ...(scenario !== 'unchanged-preview' && { extraInboundExitChanges: changes }) });
             }
             throw new Error(`Unexpected fixture request: ${req.method} ${path}`);
@@ -244,6 +247,18 @@ test('Firefox: per-inbound exits in portal Save and node/link Preview', { timeou
                 await browser.wait(`!${query('#rebuildPreview')}.open && !${query(control)}.disabled`);
                 assert.deepEqual(requests.slice(start), [selector]);
             }
+            await open('remove-in-use', language);
+            const beforeRemove = requests.length;
+            await browser.evaluate(`(window.C3RebuildPreview.removeUnreachable({ linkId: ${JSON.stringify(reverse)}, ordinaryOnly: true }), true)`);
+            await waitDialog();
+            const refusal = t('network.rebuildPreview.extraInboundExitInUse', language);
+            assert.match(refusal, /\{tags\}/);
+            const warning = `${query('#rebuildPreviewWarning')}.textContent`;
+            assert.equal(await browser.evaluate(warning), refusal.replace('{tags}', 'extra-one, extra-two'));
+            assert.equal(await browser.evaluate(`${query('#rebuildPreviewApply')}.hidden`), true);
+            await browser.click('#rebuildPreviewCancel');
+            await browser.wait(`!${query('#rebuildPreview')}.open`);
+            assert.deepEqual(requests.slice(beforeRemove), [{ linkId: reverse, remove: true }]);
         }
         await open('unchanged-preview');
         await openPreview(applyNode, { nodeId: source });

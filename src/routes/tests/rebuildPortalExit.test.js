@@ -235,7 +235,9 @@ test('mounted Rebuild delete/disable and relay retirement refuse a surviving por
     assert.deepEqual(effects, []);
 });
 
-const directExitRefusal = { status: 409, json: { error: { code: 'REBUILD_EXIT_IN_USE', portalNames: ['Portal Direct'] } } };
+const directExitRefusal = { status: 409, json: { error: {
+    code: 'REBUILD_EXIT_IN_USE', portalNames: ['Portal Direct'], extraInboundTags: ['extra-fixture'],
+} } };
 function directExitFixture(t, options) {
     const f = fixture(t, options);
     const [portal] = f.nodes;
@@ -269,7 +271,7 @@ test('selected direct extra-inbound edge cannot be removed, disabled or retarget
     assert.deepEqual(await f.send('PUT', path, { active: false }), directExitRefusal);
     assert.deepEqual(await f.send('PUT', path, { bridgeNodeId: ids.bridge }), directExitRefusal);
     assert.deepEqual(await f.tool('manage_cascade', { action: 'preview_remove', id: ids.otherExit }), {
-        error: 'REBUILD_EXIT_IN_USE', status: 409, code: 'REBUILD_EXIT_IN_USE', portalNames: ['Portal Direct'],
+        error: 'REBUILD_EXIT_IN_USE', status: 409, ...directExitRefusal.json.error,
     });
     assert.deepEqual(f.rows, preimage);
     assert.equal(f.update.mock.callCount() + f.insert.mock.callCount(), 0);

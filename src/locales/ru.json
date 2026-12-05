@@ -1833,6 +1833,7 @@
       "portalExitRelayGeoOff": "Ру-трафик больше не пойдёт через шлюз релея.",
       "portalExitChange": "Выход по умолчанию: {before} → {after}.",
       "extraInboundExitChange": "Выход входа {tag}: {before} → {after}",
+      "extraInboundExitInUse": "Связь нельзя удалить, пока её используют входы: {tags}.",
       "transitPath": "Путь каскада: {before}\nПредлагаемый путь: {after}",
       "transitGeoPaths": "Геомаршруты: {before}\nПредлагаемые геомаршруты: {after}",
       "transitCreate": "создать профиль",

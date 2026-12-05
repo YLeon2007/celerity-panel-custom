@@ -1833,6 +1833,7 @@
       "portalExitRelayGeoOff": "RU traffic will no longer use the relay gateway.",
       "portalExitChange": "Default exit: {before} → {after}.",
       "extraInboundExitChange": "Inbound {tag} exit: {before} → {after}",
+      "extraInboundExitInUse": "This link cannot be removed while these inbounds use it: {tags}.",
       "transitPath": "Cascade path: {before}\nProposed path: {after}",
       "transitGeoPaths": "Geo paths: {before}\nProposed Geo paths: {after}",
       "transitCreate": "create profile",

@@ -350,6 +350,12 @@
         const labels = window._networkRebuildPreviewI18n;
         const copy = labels?.mainCutover;
         if (status !== 409 || !labels) return null;
+        if (error?.code === 'REBUILD_EXIT_IN_USE' && Array.isArray(error.extraInboundTags) && labels.extraInboundExitInUse) {
+            const tags = [...new Set(error.extraInboundTags.slice(0, 100).filter(tag => typeof tag === 'string'
+                && /^[a-zA-Z0-9_.-]{1,64}(?![\s\S])/.test(tag)))];
+            if (tags.length) return { title: labels.refused,
+                message: labels.extraInboundExitInUse.replace('{tags}', () => tags.join(', ')) };
+        }
         if (error?.code === 'REBUILD_LISTENER_COLLISION') {
             const { port, nodeName, inboundTag } = error.listenerCollision ?? {};
             let message = labels.listenerCollision;
