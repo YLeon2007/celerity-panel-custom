@@ -136,6 +136,12 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         }
         return states;
     }
+    const relayBindingIdentity = grant => [grant.binding, grant.listMode, grant.source ?? null, grant.generation ?? null];
+    const ordinaryRelayPeers = (id, states, bindings, roles) => !states.has(id) && !bindings.has(id) &&
+        states.size === bindings.size && [...states].every(([peer, state]) => roles.get(peer) === 'relay' &&
+            hasDirectLifecycle(state) && state.routeGroup == null && state.routingMode === 'follow-relay' &&
+            state.routingVersion === 1 && !Object.hasOwn(state, accountMapField) &&
+            state.rebuildMachineId != null && state.rebuildMachineId === bindings.get(peer)?.binding.machineId);
     async function openTransports(nodes,states,transports,bindings,verifyLock,preflight=(_,fn)=>fn(),mainApply=false){
         await verifyLock();
         const cards=mainApply?require('./rebuildMainAuthority'):undefined;
@@ -608,7 +614,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 let extraClientRoster, publicationAuthority=clientAuthority;
                 const card=nodeSelected&&nodes.find(n=>String(n._id)===req.nodeId);
-                if(ordinaryEligible&&card?.cascadeRole==='portal'&&!singleton&&!states.size&&!bindings.size&&
+                if(ordinaryEligible&&card?.cascadeRole==='portal'&&!singleton&&ordinaryRelayPeers(req.nodeId,states,bindings,roles)&&
                     !accountExitsByRelay.size&&!kcpLinks.length&&!transit?.blocked&&!withdrawal&&
                     (req.preview===true||ordinaryConfirmed)&&typeof retainApply==='function'&&
                     Link.db&&Link.db===Node.db&&Link.db===State.db&&
@@ -682,7 +688,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     await verify();
                     const freshBindings=new Map();
                     await openTransports(composition.nodes,states,ordinaryTransports,freshBindings,verifyLock,preflight,true);
-                    if(freshBindings.size)return;
+                    if(!ordinaryRelayPeers(id,states,freshBindings,roles)||[...bindings].some(([peer,grant])=>
+                        !isDeepStrictEqual(relayBindingIdentity(grant),relayBindingIdentity(freshBindings.get(peer)))))return;
                     const transport=ordinaryTransports.get(id), before=preimages.find(row=>row.nodeId===id&&row.profile==='main')?.config,
                         after=candidates.find(row=>row.nodeId===id&&row.profile==='main')?.config;
                     if(!before||!after||!transport)return;
@@ -748,6 +755,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const transition=Object.freeze({id:'portal-inbound-membership-1',nodeId:id,phase:'prepare',before,after,agentConfig});
                     const binding=digest(JSON.stringify(['rebuild-ordinary-main-lifecycle-v1',anchorId,cardBinding,[...pins].sort(),
                         composition.nodes.map(node=>[String(node._id),mainCardIdentity(node),digest(JSON.stringify(mainCardBinding(node)))]).sort(),
+                        [...freshBindings].sort(([a],[b])=>a.localeCompare(b)).map(([peer,grant])=>[peer,relayBindingIdentity(grant)]),
                         observed,digest(agentConfig.after)]));
                     if(!req.preview){
                         stockInputs={env,transports:ordinaryTransports,bindings:freshBindings,composition,

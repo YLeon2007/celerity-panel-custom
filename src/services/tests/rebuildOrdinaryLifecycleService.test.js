@@ -21,8 +21,9 @@ const ok = stdout => ({ code:0, stderr:'', stdout });
 const query = value => ({ read() { return this; }, readConcern() { return this; }, select() { return this; },
     async lean() { return structuredClone(value); }, async exec() { return structuredClone(value); } });
 
-function fixture(t, { drop = false, enabled = true, injected = false, noMembership = false, joined = false } = {}) {
-    const nodes = [P,B], cards = nodes.map((_id,i) => ({ _id, type:'xray', cascadeRole:i ? 'bridge':'portal', active:true,
+function fixture(t, { drop = false, enabled = true, injected = false, noMembership = false, joined = false, directPeer = false } = {}) {
+    const machineId = 'f'.repeat(32);
+    const nodes = [P,B], cards = nodes.map((_id,i) => ({ _id, type:'xray', cascadeRole:i ? directPeer?'relay':'bridge':'portal', active:true,
         ip:`192.0.2.${i+1}`, port:443, xray:{ security:'none', extraInbounds:[], agentToken:token } }));
     const card = cards[0];
     const anchor = { _id:L, portalNode:P, bridgeNode:B, active:true, mode:'reverse', status:'deployed',
@@ -31,8 +32,15 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
     anchor.rebuildApplied = appliedLink(anchor);
     anchor.rebuildApplyEpoch = 'a'.repeat(32);
     const links = [anchor], env = { C3_REBUILD_ENABLED:'true', C3_REBUILD_CHAIN_APPLY:enabled?'1':'0', ENCRYPTION_KEY:'fixture-root'.repeat(4) };
+    const installed = directPeer ? [{node:B,status:'installed',desiredState:'installed',routingMode:'follow-relay',routingVersion:1,
+        rebuildMachineId:machineId,secretRevision:1,tproxyPort:12345,fwmark:1,routeTable:99}] : [];
+    if (directPeer) {
+        cards[1].ssh = {port:22,username:'root'};
+        Object.assign(env,{C3_REBUILD_L2TP_INSTALL_ENABLED:'true',C3_REBUILD_L2TP_RELAY_ID:B,
+            C3_REBUILD_L2TP_RELAY_MACHINE_ID:machineId,C3_REBUILD_L2TP_SSH_SHA256:'e'.repeat(64)});
+    }
     if (drop) card.xray.extraInbounds = [extra];
-    const preimages = composeRebuildProfiles({ nodes:cards, links, controlPlaneAddresses:cards.map(n=>n.ip) });
+    const preimages = composeRebuildProfiles({ nodes:cards, links, controlPlaneAddresses:cards.map(n=>n.ip), followRelayStates:installed });
     const slot = (nodeId,profile) => preimages.find(row=>row.nodeId===nodeId&&row.profile===profile).config;
     const agentBefore = buildAgentConfig(card,token,62080,61000,true,{enabled:false});
     if (drop) card[publicationField] = prepareExtraPublication(card,slot(P,'main'),{nodeId:P,added:[extra.inboundTag],removed:[],edited:[]}).update.$set[publicationField];
@@ -54,11 +62,17 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
             expectHeld(); pinned++;
             return Object.assign((cmd,opts)=>this.exec(cmd,opts),{verifyConnection:()=>true});
         }
+        async connectDirectOnce() {
+            assert.equal(this.id,B);
+            expectHeld();
+            return Object.assign((cmd,opts)=>this.exec(cmd,opts),{verifyConnection:()=>true});
+        }
         async exec(cmd,opts) {
             expectHeld();
             const n = this.id;
             assert.equal(opts?.stdin,undefined);
             assert.ok(!cmd.includes(token));
+            if (directPeer&&n===B&&cmd.includes('/etc/machine-id')) return ok(`${machineId}\n`);
             if (cmd==='/usr/local/bin/xray version') return ok('Xray 25.12.8 fixture\n');
             if (cmd===fingerprintCommand) return ok(`${digest(raw(n,'main'))}\n`);
             if (cmd.includes('/usr/local/bin/xray api lsrules')) return ok('{}');
@@ -79,6 +93,17 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
         t.after(()=>{ if (prior) require.cache[filename] = prior; else delete require.cache[filename]; });
     };
     install('../nodeSSH',FixtureSSH);
+    if (directPeer) {
+        const direct = require('../rebuildRelayDirect');
+        install('../rebuildRelayDirect',{...direct,async applyRelayNetwork(_run,id,row,action,_proof,_merged,repair) {
+            expectHeld();
+            assert.equal(id,machineId);
+            assert.deepEqual(row,installed[0]);
+            assert.equal(action,'check-apply-network');
+            assert.equal(repair,undefined);
+            return true;
+        }});
+    }
     const storage = require('../rebuildMainStorage');
     const directory = mkdtempSync(join(tmpdir(),'ordinary-main-'));
     t.after(()=>rmSync(directory,{recursive:true,force:true}));
@@ -112,11 +137,17 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
         return run(async (verify,retain)=>{
             if (forceLateDrift) lateDrift = true;
             expectHeld(); assert.equal(typeof retain,'function');
-            const authority = await admit({ ids:nodes,nodes:cards,links,states:new Map(),verify });
+            const authority = await admit({ ids:nodes,nodes:cards,links,states:new Map(installed.map(row=>[row.node,row])),verify });
             const { beforeSha256,after } = authority.peers.get(P).agentConfig;
             assert.equal(beforeSha256,configPin.sha256);
             assert.ok(after.equals(Buffer.from(JSON.stringify(buildAgentConfig(card,token,62080,61000,true,{enabled:false}),null,2))));
             assert.equal(authority.peers.get(B).agentConfig,undefined);
+            if(directPeer) {
+                const untouched = authority.peers.get(B);
+                assert.equal(await untouched.verify(B,untouched.authoritySha256),true);
+                assert.equal(await untouched.readMainSha256(),digest(raw(B,'main')));
+                assert.deepEqual(confirmation.after.filter(row=>row.nodeId===B),preimages.filter(row=>row.nodeId===B));
+            }
             await invalidate({subscriberPublication:true});
             activations++;
             return { status:'applied' }; // consumer sentinel; no writer or settlement fixture here
@@ -132,10 +163,11 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
     } };
     const service = mod.exports.createRebuildService({ env, locks,
         Link:{db,find:()=>query(links)}, Node:{db,find:()=>query(cards),findOne:({_id})=>query(cards.find(n=>n._id===_id))},
-        State:{db,find:()=>query([])}, L2tpUser:{db}, assertNoRelayAccountIntent:async()=>{}, sync:{async _getUsersForNode(){ return []; }},
+        State:{db,find:()=>query(installed)}, L2tpUser:{db}, assertNoRelayAccountIntent:async()=>{}, sync:{async _getUsersForNode(){ return []; }},
         cache:{async invalidateNodes(){invalidations.push('nodes');},async invalidateAllSubscriptions(){invalidations.push('subscriptions');}},
         ...(injected&&{connect:async node=>require('../rebuildTransport').createTransport(node)}) });
     return { configPin, acquisitions, invalidations, changeGeneration(){configPin.generation=['1','2','7'];}, driftAtHandoff(){forceLateDrift=true;},
+        rotateRelayPin(){env.C3_REBUILD_L2TP_SSH_SHA256='d'.repeat(64);},
         counts:()=>({pinned,closed,runs,activations,hostCommands}), run(preview, confirmation){ return service.execute({
             nodeId:P,nodeSelection:true,preview,...(!preview&&(confirmation??{expectedPreview:'a'.repeat(128),acceptClientChanges:'b'.repeat(64)})) }); } };
 }
@@ -185,4 +217,16 @@ for (const drop of [false,true]) test(`ordinary coordinator and stock service jo
     assert.equal(f.counts().activations,1);
     assert.deepEqual(f.acquisitions.at(-1),{allowStaleUnlock:false});
     assert.deepEqual(f.invalidations,['nodes','subscriptions','topology']);
+});
+
+for (const drop of [false,true]) test(`ordinary ${drop?'Drop':'Add'} retains an installed DIRECT relay without writing to it`,async t=>{
+    const f=fixture(t,{drop,joined:true,directPeer:true});
+    const preview=await f.run(true);
+    assert.equal(preview.clientChangesConfirmable,true);
+    f.rotateRelayPin();
+    const confirm = p => f.run(false,{expectedPreview:p.previewId,acceptClientChanges:p.acceptClientChanges});
+    await assert.rejects(confirm(preview),{code:'REBUILD_PREVIEW_CHANGED'});
+    assert.equal(f.counts().activations,0);
+    assert.equal((await confirm(await f.run(true))).allowed,true);
+    assert.equal(f.counts().activations,1);
 });
