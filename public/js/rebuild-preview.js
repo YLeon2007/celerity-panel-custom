@@ -1065,7 +1065,7 @@
                     let detail;
                     if (appliedStatus === 409 && operationId && data?.operationId === operationId && data.applyOutcome === 'unknown') {
                         detail = data.error?.code === 'REBUILD_PREVIEW_CHANGED' ? copy.previewChangedReason
-                            : describeApplyFailure(appliedStatus, data.error)?.message;
+                            : describeOperationFailure(appliedStatus, data.error)?.message;
                     }
                     return await unknown(detail);
                 }

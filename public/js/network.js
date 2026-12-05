@@ -2155,7 +2155,7 @@
                 }
             } else {
                 const detail = res?.status === 409 && data?.operationId === operationId && data.applyOutcome === 'unknown'
-                    ? dialog.describeApplyFailure(res.status, data.error)?.message : undefined;
+                    ? dialog.describeOperationFailure(res.status, data.error)?.message : undefined;
                 await Promise.all([loadTopology(), dialog.showApplyUnknown(operationId, detail, loadTopology)]);
                 throw new RebuildApplyStopped();
             }

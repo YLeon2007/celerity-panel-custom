@@ -257,7 +257,7 @@ export function createActions(store) {
             if (operationId && !(err instanceof SessionChanged) && !err.csrfRejected
                 && !(removing ? confirmedDeleteRefusal : dialog.applyRefused(err.status, err.body, operationId))) {
                 const related = err.status === 409 && err.body?.operationId === operationId && err.body.applyOutcome === 'unknown';
-                const detail = related && dialog.describeApplyFailure?.(err.status, err.body.error)?.message;
+                const detail = related && dialog.describeOperationFailure?.(err.status, err.body.error)?.message;
                 // A stale code without a receipt must not suggest starting a new Preview.
                 await refuse(detail || (removing && !stale.has(err.body?.error?.code) ? info.message : undefined), undefined, operationId);
                 return false;

@@ -60,6 +60,10 @@ test('local display only: SSH and mKCP use bounded metadata, not response prose'
         const labels = copy[lang].network.rebuildPreview;
         const browser = preview(lang, true);
         const code = 'REBUILD_XRAY_VERSION_UNKNOWN';
+        for (const known of ['REBUILD_L2TP_STATE_TRANSITION', 'REBUILD_READBACK_MISMATCH']) {
+            assert.equal(publicOperationErrorCode(known), known);
+            assert.equal(browser.describeOperationFailure(409, { code: known, message: marker }).message, labels.operationErrors[known]);
+        }
         const sshFailure = { nodeId: id, nodeName: 'Server 1', removeHint: true };
         const response = { code, sshFailure, message: marker };
         assert.equal(browser.operationErrorText(response), labels.coreSsh.unreachableRemove.replace('{nodeName}', 'Server 1'));
