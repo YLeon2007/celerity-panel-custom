@@ -6,7 +6,7 @@ const {addExitImpacts,hasObservedScopedTransit,extraInboundExitDiff}=require('./
 const {hasReverseObservationEmail}=require('./rebuildReverseIdentity');
 const {refuseStaleKcpPreview}=require('./rebuildKcpAdmission');
 const {hasAccountProfile,planAccountApply}=require('./rebuildAccountApply');
-const {summarize}=require('./rebuildClientChanges');
+const {summarize,matchesMembership,proveManagedMembership}=require('./rebuildClientChanges');
 const {isExtraInboundExitRefusal}=require('./rebuildExit');
 // The preview fingerprint is opaque and expires when the panel restarts.
 const previewKey=randomBytes(32);
@@ -206,7 +206,8 @@ async function runGraph(d, req, retire = false) {
             const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
             progress?.success();
             progress?.start('servers');
-            const {candidates,coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority}=await d.build(nodes,desired,retirement,singleton,explicitAnchor);
+            const {candidates,coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority,extraClientRoster}=
+                await d.build(nodes,desired,retirement,singleton,explicitAnchor);
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
             const survivor=retire?createHmac('sha256',previewKey):null;
@@ -230,6 +231,7 @@ async function runGraph(d, req, retire = false) {
             }
             const preimages=[], clientChanges=[], clientPatch=[];
             let safeClients=true, singletonCompatible=true;
+            const memberships=[];
             let accountScope=false;
             let exactProfiles=true;
             for(const nodeId of nodes){
@@ -247,7 +249,8 @@ async function runGraph(d, req, retire = false) {
                     if(p.publishedKeyMismatch||p.publishedKeyMismatchTags?.length)diff.protectedChanged=true;
                     // BRIDGE drift cannot ride on the new MAIN exception.
                     const clients=summarize(protectedInterfaces(before??{inbounds:[]}),protectedInterfaces(p.config),p.publishedKeyMismatchTags);
-                    if(singleton){
+                    if(clients.membershipChanged&&p.profile==='main')memberships.push({nodeId,before,after:p.config,change:clients.membership});
+                    if(singleton&&!clients.membership){
                         // A node selection may ignore never-applied draft edges,
                         // but cannot erase old topology or migrate an unknown
                         // DIRECT layout. The ordinary writer still stages both.
@@ -257,7 +260,9 @@ async function runGraph(d, req, retire = false) {
                     inbounds.push(...clients.inbounds);
                     if(p.profile==='main'&&clients.patch.length)clientPatch.push([nodeId,clients.patch]);
                     const agentApi=config=>[config?.api,config?.inbounds?.filter(i=>i.tag==='API_INBOUND')];
-                    safeClients&&=clients.admissible&&!p.publishedKeyMismatch&&(p.profile==='main'
+                    // A structural row gets no authority from the projection.
+                    // Only the node-scoped complete profile proof below can admit it.
+                    safeClients&&=(clients.admissible||p.profile==='main'&&!!clients.membership)&&!p.publishedKeyMismatch&&(p.profile==='main'
                         ? equal(agentApi(before),agentApi(p.config))
                         : !clients.inbounds.length);
                     profiles.push(diff);
@@ -282,6 +287,28 @@ async function runGraph(d, req, retire = false) {
             }
 
             const protectedChanged=report.some(n=>n.profiles.some(p=>p.protectedChanged));
+            let clientExtraChange;
+            if(nodeSelected&&memberships.length===1&&memberships[0].nodeId===req.nodeId&&
+                extraClientRoster?.nodeId===req.nodeId&&typeof d.prepareExtraClientPublication==='function'&&
+                typeof d.checkClientAuthority==='function'){
+                const {nodeId,before,after,change}=memberships[0];
+                if(change&&preimages.every(p=>p.nodeId===nodeId&&p.profile==='main'||
+                    equal(p.config,pairs.get(p.nodeId).find(row=>row.profile===p.profile).config))){
+                    const {kind,tag}=change;
+                    const inbound=(kind==='added'?after:before).inbounds.find(row=>row.tag===tag);
+                    const bridge=preimages.find(p=>p.nodeId===nodeId&&p.profile==='bridge').config;
+                    const exact={kind,tag,inbound};
+                    if(matchesMembership(before,after,bridge,exact,extraClientRoster.primaryTag)&&proveManagedMembership(extraClientRoster,exact)){
+                        fingerprint.update(linkSnapshotBytes({clientMembership:extraClientRoster}));
+                        clientPatch.push([nodeId,kind,tag,inbound]);
+                        clientExtraChange={nodeId,added:kind==='added'?[tag]:[],removed:kind==='removed'?[tag]:[],edited:[]};
+                    }
+                }
+            }
+            if(memberships.length&&!clientExtraChange){
+                safeClients=false;
+                if(singleton)singletonCompatible=false;
+            }
             const liveScoped=hasObservedScopedTransit(observedMain,links);
             const desiredScoped=transit?.after?.length>0;
             const scoped=liveScoped||desiredScoped||!!transit?.blocked;
@@ -445,6 +472,7 @@ async function runGraph(d, req, retire = false) {
             // Re-read after potentially slow host checks, before stage writes.
             await checkSnapshot();
             await checkConfirmedPreimages();
+            if(clientAccepted&&clientExtraChange)await d.prepareExtraClientPublication(clientExtraChange);
             progress?.success();
             let index=0;
             if(d.stagePair) for(const [nodeId,pair] of pairs) {
@@ -462,6 +490,7 @@ async function runGraph(d, req, retire = false) {
             progress?.start('keys');
             await verify();
             await d.persistKeys?.(verify);
+            if(clientAccepted&&clientExtraChange)await checkConfirmedPreimages();
             if(req.remove && !explicitAnchor?.rebuildDelete) await d.markDelete?.(req.linkId);
             progress?.success();
             // A connection loss is reported as failure even if only a restart
