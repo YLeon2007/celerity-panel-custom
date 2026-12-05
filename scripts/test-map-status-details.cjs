@@ -7,6 +7,7 @@ const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const { buildSync } = require('esbuild');
 const { kcpApplyFingerprint, projectLinkHealth } = require('../src/services/rebuildReverseLinkHealth');
 
 const [scratch] = process.argv.slice(2);
@@ -15,18 +16,6 @@ const root = path.resolve(__dirname, '..');
 const src = path.join(root, 'public/js/network/src');
 const read = f => fs.readFileSync(f, 'utf8');
 const moduleUrl = code => 'data:text/javascript;base64,' + Buffer.from(code).toString('base64');
-const memo = new Map();
-// Data URLs work for native modules on file: without changing Firefox's origin
-// policy. Keep implementation bodies intact, adapting only the CJS export.
-function sourceModule(file) {
-    if (memo.has(file)) return memo.get(file);
-    let code = read(file).replace(/^(import .+? from )(['"])(\.\.?\/[^'"]+)\2;/gms,
-        (_, prefix, quote, spec) => `${prefix}${quote}${sourceModule(path.resolve(path.dirname(file), spec))}${quote};`);
-    if (file === path.join(src, 'core/model.js')) code = code.replace('module.exports =', 'export default');
-    const url = moduleUrl(code);
-    memo.set(file, url);
-    return url;
-}
 
 function projectedKcp(applied) {
     const row = { _id: '3'.repeat(24), portalNode: '1'.repeat(24), bridgeNode: '2'.repeat(24),
@@ -45,8 +34,8 @@ function exercise(lang, network, kcp) {
     const details = network.map.details;
     document.getElementById('networkI18n').textContent = JSON.stringify(network);
     const sidebar = document.querySelector('aside');
-    const nodeBase = { id: 'p', label: 'Fixture portal', status: 'online', cascadeRole: 'portal' };
-    const target = { id: 'b', label: 'Fixture exit', status: 'online', cascadeRole: 'bridge' };
+    const nodeBase = { id: 'p', label: 'Fixture portal', ip: '192.0.2.1', status: 'online', cascadeRole: 'portal' };
+    const target = { id: 'b', label: 'Fixture exit', ip: '2001:db8::2', status: 'online', cascadeRole: 'bridge' };
     const edgeBase = { id: 'link-fixture', source: 'p', target: 'b', label: 'Fixture link', mode: 'reverse',
         tunnelProtocol: 'vless', tunnelTransport: 'tcp', tunnelSecurity: 'reality', tunnelPort: 12345 };
     const store = { state: { selection: { kind: 'link', id: edgeBase.id } } };
@@ -66,16 +55,13 @@ function exercise(lang, network, kcp) {
         tip.show(0, 0, linkTip(store.index, edge));
         const hover = document.querySelector('.nm-tip');
         inspector.render();
-        const sub = sidebar.querySelector('.nm-insp-title .sub');
-        const heading = sub.querySelector(`.nm-st.${status}`);
         const tipTitle = hover.querySelector('.m > b');
-        check(heading && hover.querySelector(`.t > .nm-dot.${status}`),
+        check(hover.querySelector(`.t > .nm-dot.${status}`),
             `expected model status ${status} in detail for ${JSON.stringify(props)}`);
-        check(sub.scrollWidth <= sub.clientWidth, 'status badge overflows the inspector header');
-        check(heading.textContent === title && tipTitle?.textContent === title, `wrong detailed status: ${title}`);
-        for (const el of [hover, sidebar]) {
-            if (description) contains(el, description, `missing detailed explanation: ${description}`);
-        }
+        check(tipTitle?.textContent === title, `wrong detailed status: ${title}`);
+        if (description) contains(hover, description, `missing detailed explanation: ${description}`);
+        check(sidebar.textContent.split(network.linkState.label).length === 2, 'expected exactly one link state field');
+        check(!/Готовность клиента|PPP\/L2TP|Xray\/VLESS\/REALITY/.test(sidebar.textContent), 'obsolete evidence rows');
         const hasLatency = level === 'ok' && stats.avgLatency !== null;
         check(Boolean(sidebar.querySelector('.nm-path .nm-hop-arrow .ms')) === hasLatency, 'path latency disagrees with KPI');
         if (compact !== null) check(pill.textContent.trim() === compact, `wrong compact label: ${pill.textContent}`);
@@ -86,7 +72,7 @@ function exercise(lang, network, kcp) {
     }
     function neutral({ sidebar, hover }) {
         noGreen({ sidebar, hover });
-        check(sidebar.querySelector('.nm-insp-body > .nm-alert.muted'), 'expected a muted explanation');
+        check(!sidebar.querySelector('.nm-insp-body > .nm-alert'), 'unexpected second link-state presentation');
         check(!sidebar.querySelector('.nm-st.error,.nm-st.offline') && !hover.querySelector('.nm-dot.error,.nm-dot.offline'),
             'unverified rendered as an error or offline');
     }
@@ -102,9 +88,11 @@ function exercise(lang, network, kcp) {
 
     let ui = link({ status: 'deployed', latencyMs: 777 }, deployed, details.linkUnverifiedDesc, unverified);
     neutral(ui);
+    contains(sidebar, network.linkState.unknown, 'missing unknown state');
     check(![ui.hover, ui.sidebar, ui.pill].some(el => el.textContent.includes(staleLatency)), 'stale latency displayed');
     check(ui.pill.getBoundingClientRect().width < 132, 'unverified pill exceeds compact width');
     neutral(link(kcp.applied, network.mkcpAppliedUnverified, network.mkcpRuntimeUnsupported, unverified));
+    contains(sidebar, network.linkState.mkcp, 'unsupported mKCP is not a failed tunnel');
     neutral(link(kcp.pending, network.map.status.pending, network.mkcpApplyUnconfirmed, unverified));
     neutral(link({ status: 'pending' }, network.map.status.pending, network.map.alert.linkPendingDesc, unverified));
 
@@ -112,10 +100,8 @@ function exercise(lang, network, kcp) {
         details.linkObserved, details.linkObservedDesc, '—');
     const checkPrefix = network.map.lastCheck.split('{when}')[0];
     const expiryPrefix = details.observationExpires.split('{when}')[0];
-    for (const el of [ui.hover, ui.sidebar]) {
-        check(el.textContent.includes(checkPrefix) && el.textContent.includes(expiryPrefix), 'missing observation timestamp');
-    }
-    check(ui.sidebar.querySelector('.nm-st.online') && ui.hover.querySelector('.nm-dot.online'), 'fresh observation not online');
+    check(ui.hover.textContent.includes(checkPrefix) && ui.hover.textContent.includes(expiryPrefix), 'missing tooltip observation timestamp');
+    contains(sidebar, network.linkState.online, 'fresh observation not online');
     for (const flags of [unsupported, { tunnelVerification: unsupported.tunnelVerification }, { tunnelTransport: 'kcp' },
         { tunnelVerification: 'mkcp_apply_unconfirmed' }]) {
         const status = flags.tunnelVerification === 'mkcp_apply_unconfirmed' ? 'pending' : 'deployed';
@@ -139,21 +125,40 @@ function exercise(lang, network, kcp) {
     const ahead = { ...edgeBase, status: 'online', observationExpiresAt: now + 90_001 };
     check(linkDisplayStatus(ahead, now + 1) === 'online' && h('div', null, pillContent(ahead, now + 1)).textContent === '—',
         'detail classification ignored supplied clock');
-    ui = link({ status: 'online', mode: 'forward', latencyMs: 19 }, network.map.status.online, null, network.map.ms.replace('{n}', '19'));
-    check(ui.sidebar.querySelector('.nm-st.online') && ui.hover.querySelector('.nm-dot.online'), 'ordinary online forward probe lost');
-    link({ status: 'online', mode: 'forward', latencyMs: -1 }, network.map.status.online, null, '—');
+    const beforePause = Date.now();
+    const retained = { status: 'online', checkedAt: beforePause - 100_000, latencyMs: 12, until: beforePause + 20_000 };
+    link({ status: 'deployed', rebuildApplied: true, lastObservationAt: new Date(retained.checkedAt).toISOString(), healthPause: retained },
+        deployed, details.linkUnverifiedDesc, unverified);
+    contains(sidebar, network.linkState.paused, 'paused reason missing from actual inspector');
+    contains(sidebar, `${network.linkState.online} · ${network.linkState.ms.replace('{ms}', '12')}`, 'retained live status missing');
+    link({ status: 'deployed', lastObservationAt: new Date(retained.checkedAt).toISOString(), healthPause: { ...retained, until: beforePause } },
+        deployed, details.linkUnverifiedDesc, unverified);
+    contains(sidebar, network.linkState.stale.split('{when}')[0], 'expired pause kept old status');
+    check(!sidebar.textContent.includes(network.linkState.paused), 'expired pause kept notice');
+    link({ status: 'online', mode: 'forward', latencyMs: 19, lastHealthCheck: recent }, network.map.status.online, null, network.map.ms.replace('{n}', '19'));
+    contains(sidebar, `${network.linkState.online} · ${network.linkState.ms.replace('{ms}', '19')}`, 'ordinary forward sample lost');
+    link({ status: 'online', mode: 'forward', latencyMs: 19, lastHealthCheck: new Date(now - 120_000).toISOString() },
+        network.map.status.online, null, '—');
+    contains(sidebar, network.linkState.stale.split('{when}')[0], 'expired forward sample presented as current');
+    link({ status: 'online', mode: 'forward', latencyMs: null, lastHealthCheck: recent }, network.map.status.online, null, '—');
+    link({ status: 'deployed', lastObservationAt: recent, disconnectExpiresAt: now + 85_000 }, deployed, details.linkUnverifiedDesc, unverified);
+    contains(sidebar, network.linkState.reverseDown.replace('{from}', target.label).replace('{to}', nodeBase.label), 'reverse dialer and listener swapped');
+    contains(sidebar, '192.0.2.1:12345', 'reverse hint does not target portal');
+    link({ status: 'offline', mode: 'forward', lastHealthCheck: recent }, network.map.status.offline, null, network.map.pill.offline);
+    contains(sidebar, '[2001:db8::2]:12345', 'forward hint does not target bridge');
 
     for (const status of ['error', 'offline']) {
         ui = link({ ...unsupported, status, latencyMs: 777, lastHealthCheck: recent,
             lastError: sample + 'x'.repeat(400) + 'TRUNCATED_TAIL', rebuildApplied: { private: sensitive } },
         network.map.status[status], null, network.map.pill[status]);
         noGreen(ui);
-        check(ui.sidebar.querySelector(`.nm-st.${status}`) && ui.hover.querySelector(`.nm-dot.${status}`), 'failure style lost');
-        for (const el of [ui.hover, ui.sidebar]) {
+        check(ui.hover.querySelector(`.nm-dot.${status}`), 'failure style lost');
+        for (const el of [ui.hover]) {
             contains(el, sample, 'plain diagnostic not shown');
             check(!el.querySelector('[data-fixture-injection]') && el.textContent.includes('…') && !el.textContent.includes('TRUNCATED_TAIL') &&
                 !el.textContent.includes(sensitive), 'diagnostic not plain, bounded text');
         }
+        check(!sidebar.textContent.includes(sample), 'drawer exposed raw diagnostic');
     }
     ui = link({ status: 'error', lastHealthCheck: { private: sensitive }, lastError: { private: sensitive } },
         network.map.status.error, null, network.map.pill.error);
@@ -181,7 +186,7 @@ const imports = [
     ['{ h, tip }', 'ui/dom.js'],
     ['{ linkDisplayStatus, pillContent, linkTip, nodeTip }', 'ui/format.js'],
     ['{ createInspector }', 'ui/inspector.js'],
-].map(([name, file]) => `import ${name} from ${JSON.stringify(sourceModule(path.join(src, file)))};`).join('\n');
+].map(([name, file]) => `import ${name} from ${JSON.stringify('./' + file)};`).join('\n');
 const css = read(path.join(root, 'public/css/network-map.css'));
 const temp = fs.mkdtempSync(path.join(path.resolve(scratch), 'map-status-dom-'));
 const profile = path.join(temp, 'profile');
@@ -195,7 +200,9 @@ try {
     for (const lang of ['en', 'ru', 'zh-CN']) {
         const { network } = JSON.parse(read(path.join(root, 'src/locales', `${lang}.json`)));
         const pass = `PASS map-status-details ${lang}`;
-        const script = moduleUrl(`${imports}\ntry { (${exercise})(${JSON.stringify(lang)},${JSON.stringify(network)},${JSON.stringify(kcp)}); dump(${JSON.stringify(pass + '\n')}); } catch (err) { dump('FAIL ' + err.message + '\\n'); }`);
+        const source = `${imports}\ntry { (${exercise})(${JSON.stringify(lang)},${JSON.stringify(network)},${JSON.stringify(kcp)}); dump(${JSON.stringify(pass + '\n')}); } catch (err) { dump('FAIL ' + err.message + '\\n'); }`;
+        const script = moduleUrl(buildSync({ stdin: { contents: source, resolveDir: src },
+            bundle: true, format: 'esm', write: false }).outputFiles[0].text);
         const page = path.join(temp, `${lang}.html`);
         fs.writeFileSync(page, `<!doctype html><html lang="${lang}"><meta charset="utf-8">
             <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src data:; style-src 'unsafe-inline'">

@@ -89,13 +89,14 @@ async function main(){
     assert.equal(app.requests.filter(r=>r.method==='POST'&&r.path==='/api/cascade/links').length,3);
     return {jobs,suffix,independent,graph:await graph(),backend:app.summary()};
   });
-  await check('actual-worker-source-less-incomplete-keeps-pending-and-native-drawer-readiness-separate',async()=>{
+  await check('actual-worker-source-less-incomplete-keeps-pending-and-link-state-separate',async()=>{
     await settle();assert.ok(app.f.data.TopologyOperation.every(o=>o.status==='succeeded'),JSON.stringify(app.summary()));
     const op=app.f.data.TopologyOperation.find(o=>o.linkId===suffix);assert.equal(op.routeState,'no_portal_input');assert.equal(op.staged,true);
     assert.ok(app.f.data.TopologyOperation.every(o=>!o.effectiveTopology.links.some(l=>l.id===pending)));
     await refresh();await edge(suffix);const text=await browser.evaluate("document.getElementById('nodeInfoBody').innerText");
     assert.ok(text.includes(require('../../src/locales/ru.json').network.routeNoPortal),text);
-    assert.ok(text.includes('PPP/L2TP')&&text.toUpperCase().includes('XRAY/VLESS/REALITY'));
+    assert.ok(text.includes(require('../../src/locales/ru.json').network.linkState.label),text);
+    assert.doesNotMatch(text,/PPP\/L2TP|Xray\/VLESS\/REALITY|Готовность клиента/);
     await closeDrawer();return {operationId:op._id,drawer:text,backend:app.summary()};
   });
   await check('manual-selected-deploy-button-completes-route-no-full-sync',async()=>{

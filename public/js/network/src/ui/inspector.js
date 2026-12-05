@@ -4,7 +4,8 @@
 
 import model from '../core/model.js';
 import { isObjectId, linkIdOf } from '../core/api.js';
-import { t } from '../core/i18n.js';
+import { t, linkStateLabels } from '../core/i18n.js';
+import linkState from '../../../network-link-state.js';
 import { h, icon, clear, toast } from './dom.js';
 import {
     roleName, roleDesc, statusName, nodeTitle, ms, typeName, ago,
@@ -324,36 +325,20 @@ export function createInspector(el, { store, actions, onGoto, loadForm, isVisibl
         const tName = tn ? tn.label : '';
 
         const now = Date.now();
-        const detail = linkStatusDetail(l, now);
-        const [style, glyph, title] = {
-            error: ['error', 'alert-octagon', 'map.alert.linkError'],
-            offline: ['warn', 'plug-connected-x', 'map.alert.linkOffline'],
-            syncing: ['warn', 'loader-2', 'map.alert.linkSyncing'],
-            pending: ['muted', 'cloud-upload', 'map.alert.linkPending'],
-        }[detail.status] || ['muted', 'info-circle'];
-        const alert = detail.status !== 'online' || detail.description
-            ? h(`div.nm-alert.${style}`, null, icon(glyph, detail.status === 'syncing' ? 'nm-spin' : ''), h('div.msg', null,
-                h('b', null, title ? t(title) : detail.title),
-                detail.description ? h('div', null, detail.description) : null,
-                detail.checked ? h('span.meta', null, detail.checked) : null,
-                detail.expires ? h('span.meta', null, detail.expires) : null,
-                detail.error ? h('div', null, detail.error) : null,
-                detail.status === 'error' && tn
-                    ? h('div.actions', null, inspectBtn('.sm', 'server-2', t('map.openName', { name: model.shortName(tn) }), () => goto({ kind: 'node', id: tn.id }))) : null))
-            : null;
+        const refusal = store.state.linkSshRefusal;
+        const sshNode = refusal && refusal.linkId === l.linkId && refusal.until > now ? model.nodeOf(index, refusal.nodeId) : null;
+        const drawerLink = l.linkId && store.state.applyingLinkId === l.linkId && l.applicationState !== 'deleting'
+            ? { ...l, applicationState: 'applying' } : l;
+        const state = linkState.describe(drawerLink, linkStateLabels(), s, tn, { now, sshNode });
 
         const sub = [
-            statusPill(detail.status, detail.title),
-            detail.latencyMs !== null ? h('span.mono', null, ms(detail.latencyMs)) : null,
             l.publishedExit ? h('span.nm-role.cdn', null, t('map.inSubscription', { id: l.routeId })) : null,
         ];
 
         return [
             head(icon(modeIcon(l.mode)), 'edge', l.label || `${sName} → ${tName}`, sub),
             h('div.nm-insp-body', null,
-                hasUnappliedChanges(l) ? h('div.nm-alert.warn.nm-insp-unapplied', null,
-                    icon('pencil'), h('div.msg', null, t('map.edit.unapplied'))) : null,
-                alert,
+                h('div.nm-props', null, prop('activity', t('linkState.label'), state.text, state.hint)),
                 exitSection([l]),
                 h('div', null, h('div.nm-sec-title', null, t('routePath')), hops(chain, l.id, now)),
                 h('div.nm-props', null,
@@ -368,8 +353,7 @@ export function createInspector(el, { store, actions, onGoto, loadForm, isVisibl
                         t('map.listensOn', { name: isFwd ? tName : sName })),
                     typeof l.publishedExit === 'boolean' ? prop('list-details', t('map.prop.subscription'),
                         l.publishedExit ? t('map.subPublished', { id: l.routeId })
-                            : isFwd ? t('map.subForward') : t('map.subNotPublished')) : null,
-                    !alert && detail.checked ? prop('stethoscope', t('map.prop.checked'), ago(l.lastHealthCheck, now)) : null)),
+                            : isFwd ? t('map.subForward') : t('map.subNotPublished')) : null)),
             linkActions(l),
         ];
     }

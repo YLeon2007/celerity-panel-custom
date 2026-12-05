@@ -129,7 +129,7 @@ test('mixed failures lead unverified; synthetic mirrors do not count', async t =
     const ui = mount(t);
     const nodes = [node('A', 'online'), node('B', 'unknown'), node('C', 'offline'), node('D', 'online'),
         node('internet', 'error', { type: 'internet' }), node('cdn', 'error', { type: 'cdn' })];
-    const edges = [link('AB', 'A', 'B', 'online', { latencyMs: 53 }), link('BC', 'B', 'C', 'error'),
+    const edges = [link('AB', 'A', 'B', 'online', { latencyMs: 53, lastHealthCheck: ui.now() }), link('BC', 'B', 'C', 'error'),
         link('nested', 'cdn', 'D', 'error', { isCdnEdge: true }), link('out', 'D', 'internet', 'error', { isInternetEdge: true })];
     await ui.refresh(topo(nodes, edges));
     assert.equal(ui.status(), '2 проблемы · 1 не проверено');

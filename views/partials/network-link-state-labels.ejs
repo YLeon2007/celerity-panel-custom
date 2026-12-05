@@ -1,0 +1,6 @@
+<%
+const keys = ['label', 'deleting', 'applying', 'applyError', 'applyUnknown', 'portConflict', 'tunnelUnconfirmed',
+    'sshUnavailable', 'draft', 'unapplied', 'reverseDown', 'forwardDown', 'down', 'outbound', 'unknown',
+    'stale', 'mkcp', 'paused', 'online', 'ms', 'checked'];
+const value = Object.fromEntries(keys.map(key => [key, t(`network.linkState.${key}`)]));
+%><%- JSON.stringify(value).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') %>

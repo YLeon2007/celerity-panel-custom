@@ -319,10 +319,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 return work(settlementSession);
             }},
         }:Link;
+        // Reuse the existing Preview identity read for a drawer diagnostic;
+        // never probe at render time or make this evidence for Apply/Remove.
+        const reportsPreviewSsh=id=>req.preview===true&&!retire&&(
+            nodeSelected ? id!==req.nodeId : !req.remove&&!!req.linkId&&!alreadyHeld&&!settledRelay);
         const preflight=async(id,fn)=>{
             try{return await fn();}
             catch(error){
-                if(nodeSelected&&req.preview===true&&id!==req.nodeId&&error?.code===componentSshUnavailable){
+                if(reportsPreviewSsh(id)&&error?.code===componentSshUnavailable){
                     throw componentPreviewSshRefusal(id);
                 }
                 if(retire&&id!==req.nodeId&&(networkErrors.has(error?.code)||error?.code==='REBUILD_L2TP_SSH_CONNECT_FAILED')){
@@ -358,7 +362,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const result=await (retire?runRetireGraph:runRebuild)({global:fn=>underApply(alreadyHeld,(verify,retain)=>{
             verifyLock=verify;
             retainApply=retain;
-            return fn(verifyApply);
+            return !retire&&!req.preview&&!req.remove
+                ? require('./rebuildLinkHealthPublication').duringHealthApply(()=>fn(verifyApply))
+                : fn(verifyApply);
         },serialEligible&&!req.preview?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>usingTransports(transports,fn)),
             links:retire?observedLinks:()=>{
                 const query=Link.find(nodeSelected?{}:{$or:[{active:true},{rebuildDelete:true}]},null,fullLinkRead);
@@ -473,7 +479,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const coreIdentities=new Map(), endpointVersions=new Map();
                 for(const id of ids){
                     const transport=transports.get(id);
-                    const args=nodeSelected&&req.preview===true&&id!==req.nodeId?[{reportSshFailure:true}]:[];
+                    const args=reportsPreviewSsh(id)?[{reportSshFailure:true}]:[];
                     if(!realityIds.has(id)){await preflight(id,()=>transport.requireSupportedCore(...args));continue;}
                     const identity=await preflight(id,()=>transport.requireSupportedCoreIdentity?.(...args));
                     if(typeof identity?.buildDigest!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(identity.buildDigest))throw fail('REBUILD_XRAY_VERSION_UNKNOWN');

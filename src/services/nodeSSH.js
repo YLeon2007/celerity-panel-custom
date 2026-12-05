@@ -251,6 +251,32 @@ class NodeSSH {
         return command => exec(command, { timeout: 8500, maxOutputBytes: 8192 });
     }
 
+    // A single stdin-free observation under one budget: queue, connect,
+    // exec acknowledgement and output. Own the socket; don't touch the pool.
+    async execObserverOnce(command, { timeout, maxOutputBytes }) {
+        if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 5000
+            || !Number.isSafeInteger(maxOutputBytes) || maxOutputBytes < 1) throw new Error('Invalid SSH observation limits');
+        if (this.#pendingDirect || this.directClient) throw new Error('SSH observation requires a fresh client');
+        const deadline = performance.now() + timeout;
+        const remaining = () => {
+            const ms = Math.floor(deadline - performance.now());
+            if (ms <= 0) throw new Error('SSH observation timed out');
+            return ms;
+        };
+        this.usePool = false;
+        const exec = await this.#connectDirectOnce(remaining(), false);
+        const client = this.directClient;
+        try {
+            const result = await exec(command, { timeout: remaining(), maxOutputBytes });
+            if (performance.now() >= deadline) throw new Error('SSH observation timed out');
+            return result;
+        } finally {
+            this.#oneShotExec = null;
+            this.#verifiedDirectClient = this.directClient = null;
+            discardPendingClient(client);
+        }
+    }
+
     async #connectDirectOnce(timeout, requirePin, allow, hold = requirePin, captureBridgeSocket) {
         sshPool.hostKeyOptions(this.node, this.#hostKeyOptions);
         if (this.usePool || (requirePin && !this.#hostKeyOptions) || this.#pendingDirect || this.directClient) {

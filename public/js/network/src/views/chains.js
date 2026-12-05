@@ -10,7 +10,7 @@ import { attentionLabel } from '../ui/toolbar.js';
 import { h, svg, icon, clear, rafThrottle, tip } from '../ui/dom.js';
 import {
     statusName, nodeTitle, ms, count, roleTag, dot, pillContent, linkTip, nodeTip,
-    hasUnappliedChanges, linkPillLabel,
+    hasUnappliedChanges, linkPillLabel, linkLatency, linkPause,
 } from '../ui/format.js';
 
 /** Lanes after this many start collapsed unless they contain problems. */
@@ -331,7 +331,7 @@ export function mount(el, { store, toolbar, clientConnections }) {
                     const status = model.attentionStatus('link', l);
                     side.append(sideRow(lane.rootId, { kind: 'link', id: l.id }, false, depth,
                         dot(model.worstStatus([status, model.attentionStatus('node', n)])), nodeTitle(n),
-                        h(`span.ms${status === 'error' ? '.bad' : ''}`, null, status === 'online' ? ms(l.latencyMs) : statusName(status)), sel));
+                        h(`span.ms${status === 'error' ? '.bad' : ''}`, null, status === 'online' ? ms(linkLatency(l)) : statusName(status)), sel));
                     walk(n.id, depth + 1, seen.concat(n.id));
                 }
             };
@@ -431,9 +431,10 @@ export function mount(el, { store, toolbar, clientConnections }) {
                 animated++;
                 continue;
             }
-            const st2 = model.attentionStatus('link', p.link);
-            lane.svg.appendChild(svg('path', { class: `nm-conn ${st2 === 'unknown' ? 'pending' : st2}`, d, 'data-link': p.link.id }));
-            if (st2 === 'online') {
+            const paused = linkPause(p.link);
+            const st2 = paused?.status ?? model.attentionStatus('link', p.link);
+            lane.svg.appendChild(svg('path', { class: `nm-conn ${st2 === 'unknown' ? 'pending' : st2}${paused ? ' nm-health-paused' : ''}`, d, 'data-link': p.link.id }));
+            if (!paused && st2 === 'online') {
                 lane.svg.appendChild(svg('path', { class: 'nm-flow', d, 'data-link': p.link.id }));
                 animated++;
             }
@@ -532,7 +533,7 @@ export function mount(el, { store, toolbar, clientConnections }) {
         const idx = index();
         const parts = [];
         for (const n of idx.nodes.values()) parts.push(n.id, n.type, n.cascadeRole, n.status, n.onlineUsers || 0, n.label, n.flag, n.lastError || '');
-        for (const l of idx.links.values()) parts.push(l.id, model.attentionStatus('link', l), l.status, l.latencyMs, l.label,
+        for (const l of idx.links.values()) parts.push(l.id, model.attentionStatus('link', l), l.status, linkLatency(l), linkPause(l)?.status, l.label,
             l.mode, l.tunnelPort, l.tunnelTransport, l.tunnelVerification, l.tunnelState, l.lastError || '', hasUnappliedChanges(l), model.routeKey(l));
         return JSON.stringify(parts);
     }

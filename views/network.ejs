@@ -144,6 +144,7 @@
 window._c3Rebuild = <%= typeof c3Rebuild !== 'undefined' && c3Rebuild ? 'true' : 'false' %>;
 window._networkCsrfToken = <%- JSON.stringify(typeof csrfToken === 'string' ? csrfToken : '') %>;
 window._networkI18n = {
+    linkState: <%- include('partials/network-link-state-labels') %>,
     kcpTransport: <%- JSON.stringify(t('network.kcpTransport')) %>,
     kcpInvalidLink: <%- JSON.stringify(t('network.kcpInvalidLink')) %>,
     rebuildKcpL2tpListenerUnsupported: <%- JSON.stringify(t('network.rebuildKcpL2tpListenerUnsupported')) %>,
@@ -176,6 +177,7 @@ window._networkI18n = {
     mkcpApplyUnconfirmed: <%- JSON.stringify(t('network.mkcpApplyUnconfirmed')) %>,
 };
 </script>
+<script src="/js/network-link-state.js?v=8a157971427cd2a6"></script>
 <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
-<script src="/js/network.js?v=e9c603dc77eeebc8"></script>
+<script src="/js/network.js?v=7f5b0c20b854dd6c"></script>
 <% } else { %><script src="/js/network.min.js?v=ceb598cb633c877f"></script><% } %>

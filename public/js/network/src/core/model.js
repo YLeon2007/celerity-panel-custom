@@ -8,6 +8,7 @@
 'use strict';
 
 const portalExit = require('./portal-exit');
+const linkState = require('../../../network-link-state');
 
 const INTERNET_ID = 'internet';
 const MAX_OBSERVATION_MS = 90_000;
@@ -78,8 +79,7 @@ function attentionStatus(kind, data, now = Date.now()) {
 }
 
 function measuredLatency(link, now) {
-    return attention('link', link, now) === 'ok' && Number.isFinite(link.latencyMs) && link.latencyMs >= 0
-        ? link.latencyMs : null;
+    return linkState.latency(link, now);
 }
 
 /**

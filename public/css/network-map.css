@@ -880,3 +880,7 @@ body > .nm-client-popover a { color: #a5b4fc; text-decoration: underline; }
     #networkRoot path.nm-conn.syncing, #networkRoot .nmo .arc.syncing, #networkRoot .nm-dot.syncing { animation: none; }
     #networkRoot .nm-insp { transition: none; }
 }
+
+/* Retained link color, without the live animation or brightness. */
+#networkRoot path.nm-conn.nm-health-paused,
+#networkRoot .nmo .arc.nm-health-paused { opacity: 0.32; }

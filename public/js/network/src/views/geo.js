@@ -11,7 +11,7 @@ import { feature } from 'topojson-client';
 import model from '../core/model.js';
 import { t } from '../core/i18n.js';
 import { h, svg, icon, clear, rafThrottle, tip } from '../ui/dom.js';
-import { nodeTitle, dot, linkTip, nodeTip, count, hasUnappliedChanges, linkPillLabel } from '../ui/format.js';
+import { nodeTitle, dot, linkTip, nodeTip, count, hasUnappliedChanges, linkPillLabel, linkPause } from '../ui/format.js';
 import { COUNTRY_GEO } from './geo-data.js';
 import { edgeLanes } from './edge-lanes.js';
 
@@ -234,13 +234,14 @@ export function mount(el, { store, toolbar }) {
         for (const l of allEdges) {
             if ((scope && !scope.links.has(l.id)) || !markers.has(l.source) || !markers.has(l.target)) continue;
             const g = svg('g', { 'data-link': l.id });
-            const status = model.attentionStatus('link', l);
+            const paused = linkPause(l);
+            const status = paused?.status ?? model.attentionStatus('link', l);
             const cls = l.isCdnEdge ? 'cdn' : status === 'unknown' ? 'pending' : status;
-            const path = svg('path', { class: `arc ${cls}` });
+            const path = svg('path', { class: `arc ${cls}${paused ? ' nm-health-paused' : ''}` });
             const hit = svg('path', { class: 'arc-hit' });
             g.append(path);
             let flow = null;
-            if (status === 'online' && !l.isCdnEdge) {
+            if (!paused && status === 'online' && !l.isCdnEdge) {
                 flow = svg('path', { class: 'arc-flow' });
                 g.append(flow);
                 animated++;

@@ -16,15 +16,15 @@ test('deployment outcomes never claim client readiness from queue or apply succe
     assert.match(source, /i18n\.operationApplied[\s\S]*?готовность клиента не подтверждена/);
 });
 
-test('classic synchronous UI completion says link applied, keeps readiness unverified, and never polls invented IDs', () => {
+test('classic synchronous UI completion says link applied, keeps readiness unverified, and never polls invented IDs', async () => {
     const result = { status: 'succeeded', executionMode: 'classic', topologyRevision: 7 };
     assert.match(network.deployResultMessage(result), /Связь применена/i);
     assert.doesNotMatch(network.deployResultMessage(result), /topology already|цепь готова/i);
     assert.match(network.deployResultMessage(result), /готовность клиента не подтверждена/i);
-    const handler = source.match(/    function handleLinkAutoDeploy\(snapshot, optedIn\) \{[\s\S]*?(?=\n    async function onAddLinkSubmit)/)?.[0];
+    const handler = source.match(/    async function handleLinkAutoDeploy\([^)]*\) \{[\s\S]*?\n    \}/)[0];
     const toasts = [];
     const polls = [];
-    const context = { i18n: {}, deployResultMessage: network.deployResultMessage,
+    const context = { i18n: {}, rebuild: false, deployResultMessage: network.deployResultMessage,
         isCompletedClassicDeploymentResult: network.isCompletedClassicDeploymentResult,
         responseJob: vm.runInNewContext(source.match(/    function responseJob\([\s\S]*?(?=\n    async function handleDraftMutationResponse)/)[0] + '\nresponseJob', { i18n: {} }),
         TRACKED_OPERATION_STATUSES: ['queued', 'preparing', 'committing', 'rolling_back', 'succeeded'],
@@ -32,27 +32,27 @@ test('classic synchronous UI completion says link applied, keeps readiness unver
         startOperationPolling: op => polls.push(op), startIntentPolling: op => polls.push(op),
         describeTopologyError: () => 'blocked' };
     const handle = vm.runInNewContext(handler + '\nhandleLinkAutoDeploy', context);
-    handle({ topologyRevision: 7, autoDeployResult: result }, true);
+    await handle({ topologyRevision: 7, autoDeployResult: result }, true);
     assert.equal(toasts.length, 1); assert.notEqual(toasts[0].type, 'error');
     assert.match(toasts[0].message, /Связь применена/i);
     assert.match(toasts[0].message, /готовность клиента не подтверждена/i);
     assert.deepEqual(polls, []);
     for (const bad of [{ ...result, status: 'queued' }, { ...result, topologyRevision: 6 },
         { ...result, operationId: 'fake' }, { ...result, executionMode: 'native' }]) {
-        handle({ topologyRevision: 7, autoDeployResult: bad }, true);
+        await handle({ topologyRevision: 7, autoDeployResult: bad }, true);
         assert.equal(toasts.at(-1).type, 'error');
     }
     for (const code of ['CLASSIC_DEPLOY_UNCERTAIN', 'CLASSIC_DEPLOY_FENCE_LOST']) {
-        handle({ autoDeployError: { code } }, true);
+        await handle({ autoDeployError: { code } }, true);
         assert.match(toasts.at(-1).message, /применение не подтверждено/i);
         assert.doesNotMatch(toasts.at(-1).message, /не запущен/i);
     }
     const before = toasts.length;
-    handle({ topologyRevision: 7, autoDeployResult: result }, false);
+    await handle({ topologyRevision: 7, autoDeployResult: result }, false);
     assert.equal(toasts.length, before + 1);
     assert.match(toasts.at(-1).message, /сохранены.*не запускался/i);
     assert.deepEqual(polls, [], 'save-only feedback must never start deployment polling');
-    handle({ autoDeployOperation: { status: 'queued', operationId: 'real-native' } }, true);
+    await handle({ autoDeployOperation: { status: 'queued', operationId: 'real-native' } }, true);
     assert.equal(polls.length, 1);
 });
 
@@ -74,7 +74,7 @@ test('edge readiness fails closed without current explicit client proof', () => 
     assert.match(label({ ...scopedProof, priorDeployedRevision: '6' }, 7, 6), /не подтверждена/i);
     assert.match(label({ ...scopedProof, priorDeployedRevision: 7 }, 7, 7), /подтверждена проверкой клиента/i);
     assert.doesNotMatch(label({ status: 'failed', message: '<img src=x onerror=alert(1)>' }, 7, 7), /<img|alert/);
-    assert.match(source, /clientReadinessMessage\(d\.clientReadiness, topologyRevision, deployedRevision\)/);
+
     const projection = source.match(/        for \(const e of edges\) \{[\s\S]*?\n        \}/)[0];
     const elements = [];
     vm.runInNewContext(projection, { elements,
@@ -114,26 +114,76 @@ test('rebuild map expires reverse evidence and rejects an old green graph after 
 test('an already open rebuild map and drawer expire without a refresh', () => {
     const display = source.match(/    function expireReverseDisplay\(\) \{[\s\S]*?\n    \}/)[0];
     let now = 100_000, scheduled;
-    const row = { status: 'online', tunnelState: 'connected', observationExpiresAt: now + 5000 };
+    const row = { status: 'online', tunnelState: 'connected', observationExpiresAt: now + 5000, latencyMs: 20,
+        lastObservationAt: new Date(now - 85_000).toISOString() };
+    const edited = { ...row, hasUnappliedChanges: true, observationExpiresAt: now + 1000 };
     const edge = { length: 1, data: key => typeof key === 'string' ? row[key] : Object.assign(row, key) };
-    const badge = { dataset: { reverseLink: 'fixture', reverseExpires: String(row.observationExpiresAt),
-        reverseFallback: '● deployed' }, classList: new Set(['online']), textContent: '● online' };
-    badge.classList.remove = badge.classList.delete.bind(badge.classList);
+    const editedEdge = { data: patch => patch ? Object.assign(edited, patch) : edited };
+    const badge = { dataset: { linkState: 'fixture' }, innerHTML: '' };
+    const linkState = require('../../../public/js/network-link-state');
+    const labels = require('../../locales/en.json').network.linkState;
     vm.runInNewContext(display + '\nexpireReverseDisplay();', {
         Date: { now: () => now }, clearTimeout: () => {}, observationTimer: undefined, _allLinks: [{ ...row }],
+        rebuild: true, linkState, sshDrawerRefusal: null,
+        drawerLinkState: (value, at) => linkState.describe(value, labels, null, null, { now: at }),
+        linkStateValue: state => state.text,
+        buildEdgeLabel: (value, at) => linkState.latency(value, at) == null ? 'R' : 'R 20 ms',
         setTimeout: (fn, ms) => { scheduled = { fn, ms }; },
-        cy: { edges: () => [edge], getElementById: id => id === 'link-fixture' ? edge : { length: 0 } },
+        cy: { edges: () => [edge, editedEdge], getElementById: id => id === 'link-fixture' ? edge : { length: 0 } },
         document: { getElementById: () => ({ querySelectorAll: () => [badge] }) },
         expireReverseStatus: network.expireReverseStatus,
     });
     assert.equal(row.status, 'online');
+    assert.match(badge.innerHTML, /Working · 20 ms/);
+    assert.equal(row.edgeLabel, 'R 20 ms');
+    assert.equal(scheduled.ms, 1000, 'drawer suppression must not suppress canonical expiry');
+    now += scheduled.ms;
+    scheduled.fn();
+    assert.equal(edited.status, 'deployed');
+    assert.equal(row.status, 'online');
+    assert.equal(scheduled.ms, 4000);
+    now += scheduled.ms;
+    scheduled.fn();
+    assert.equal(row.status, 'deployed');
+    assert.equal(row.tunnelState, 'unknown');
+    assert.match(badge.innerHTML, /No fresh data · last checked/);
+    assert.equal(row.edgeLabel, 'R');
+});
+
+test('the legacy map expires retained color and notice independently from the real TTL', () => {
+    const display = source.match(/    function expireReverseDisplay\(\) \{[\s\S]*?\n    \}/)[0];
+    let now = 200_000, scheduled;
+    const row = { status: 'online', linkId: 'fixture', tunnelState: 'connected', observationExpiresAt: now + 5000,
+        lastObservationAt: new Date(now - 85_000).toISOString(), latencyMs: 20,
+        healthPause: { status: 'online', checkedAt: now - 85_000, latencyMs: 20, until: now + 20_000 } };
+    const edge = { length: 1, data: patch => patch ? Object.assign(row, patch) : row };
+    const badge = { dataset: { linkState: 'fixture' }, innerHTML: '' };
+    const linkState = require('../../../public/js/network-link-state');
+    const labels = require('../../locales/ru.json').network.linkState;
+    vm.runInNewContext(display + '\nexpireReverseDisplay();', {
+        Date: { now: () => now }, clearTimeout: () => {}, observationTimer: undefined, _allLinks: [row],
+        rebuild: true, linkState, sshDrawerRefusal: null,
+        drawerLinkState: (value, at) => linkState.describe(value, labels, null, null, { now: at }),
+        linkStateValue: state => state.text, buildEdgeLabel: () => '',
+        setTimeout: (fn, ms) => { scheduled = { fn, ms }; },
+        cy: { edges: () => [edge], getElementById: () => edge },
+        document: { getElementById: () => ({ querySelectorAll: () => [badge] }) },
+        expireReverseStatus: network.expireReverseStatus,
+    });
+    assert.equal(row.pausedDisplayStatus, 'online');
     assert.equal(scheduled.ms, 5000);
     now += scheduled.ms;
     scheduled.fn();
     assert.equal(row.status, 'deployed');
     assert.equal(row.tunnelState, 'unknown');
-    assert.equal(badge.textContent, '● deployed');
-    assert.equal(badge.classList.has('online'), false);
+    assert.equal(row.latencyMs, null);
+    assert.equal(row.pausedDisplayStatus, 'online');
+    assert.match(badge.innerHTML, /✅ Работает · 20 мс.*проверка приостановлена/);
+    assert.equal(scheduled.ms, 15000);
+    now += scheduled.ms;
+    scheduled.fn();
+    assert.equal(row.pausedDisplayStatus, null);
+    assert.match(badge.innerHTML, /Нет свежих данных/);
 });
 
 test('operation polling waits for client verification after execution succeeds', () => {

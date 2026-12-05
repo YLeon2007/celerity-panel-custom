@@ -3,6 +3,7 @@
  */
 
 import model from '../core/model.js';
+import linkState from '../../../network-link-state.js';
 import { t, plural } from '../core/i18n.js';
 import { h, icon } from './dom.js';
 
@@ -93,14 +94,13 @@ export function hasUnappliedChanges(link) {
     return link.hasUnappliedChanges === true && !link.isCdnEdge && !link.isInternetEdge;
 }
 
+export const linkLatency = linkState.latency;
+export const linkPause = linkState.pause;
+
 export function linkPillLabel(link, status) {
     if (link.isCdnEdge) return t('map.cdnEntry');
     const name = `${link.label || ''}: ${statusName(status)}`;
     return hasUnappliedChanges(link) ? `${name} · ${t('map.edit.unapplied')}` : name;
-}
-
-function linkLatency(link, status) {
-    return status === 'online' && Number.isFinite(link.latencyMs) && link.latencyMs >= 0 ? link.latencyMs : null;
 }
 
 function mkcpReason(link, status, reason) {
@@ -143,7 +143,7 @@ export function linkStatusDetail(link, now = Date.now()) {
     const checked = ago(link.lastHealthCheck, now);
     return { status, title, description, checked: checked ? t('map.lastCheck', { when: checked }) : '', expires,
         error: status !== 'online' && status !== 'syncing' ? lastErrorText(link.lastError) : '',
-        latencyMs: linkLatency(link, status) };
+        latencyMs: linkState.latency(link, now) };
 }
 
 /**
@@ -158,7 +158,7 @@ export function pillContent(link, now) {
         case 'error': health = [icon('alert-triangle'), ` ${t('map.pill.error')}`]; break;
         case 'syncing': health = [icon('loader-2', 'nm-spin'), ` ${t('map.pill.syncing')}`]; break;
         case 'offline': health = [icon(m), ` ${t('map.pill.offline')}`]; break;
-        case 'online': health = [icon(m), h('span.ms', null, ms(linkLatency(link, status)))]; break;
+        case 'online': health = [icon(m), h('span.ms', null, ms(linkState.latency(link, now)))]; break;
         default: health = [icon(m), ` ${t('map.details.unverifiedShort')}`];
     }
     if (hasUnappliedChanges(link)) health.push(h('span.nm-pill-unapplied', {

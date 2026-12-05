@@ -11,7 +11,7 @@ import model from '../core/model.js';
 import { createRebuildClient, isObjectId, RebuildRequestError, SessionChanged } from '../core/api.js';
 import { t } from '../core/i18n.js';
 import { h, svg, icon, clear, tip, toast } from '../ui/dom.js';
-import { ROLE_ORDER, roleName, roleTag, dot, pillContent, linkTip, nodeTip, hasUnappliedChanges, linkPillLabel } from '../ui/format.js';
+import { ROLE_ORDER, roleName, roleTag, dot, pillContent, linkTip, nodeTip, hasUnappliedChanges, linkPillLabel, linkLatency, linkPause } from '../ui/format.js';
 import { edgeLanes } from './edge-lanes.js';
 
 let dagreRegistered = false;
@@ -468,6 +468,7 @@ export function mount(el, { store, toolbar, canSavePositions, clientConnections 
         pillsLayer.classList.toggle('tiny', z < 0.45);
         const seen = new Set();
         const pills = [];
+        const now = Date.now();
         cy.edges().forEach(e => {
             const id = e.id();
             const info = edgeInfo(id);
@@ -482,25 +483,26 @@ export function mount(el, { store, toolbar, canSavePositions, clientConnections 
             const st = classes.edges.get(id) || '';
             const geo = geometry(e);
             const status = model.attentionStatus('link', info);
-            const tone = status === 'unknown' ? 'pending' : status;
+            const paused = linkPause(info, now);
+            const tone = paused?.status ?? (status === 'unknown' ? 'pending' : status);
             const kind = info.isInternetEdge ? `inet${status === 'online' ? '' : ' off'}` : info.isCdnEdge ? 'cdn' : tone;
             rec.path.setAttribute('d', geo.d);
-            rec.path.setAttribute('class', `nm-conn ${kind}${st}`);
+            rec.path.setAttribute('class', `nm-conn ${kind}${st}${paused ? ' nm-health-paused' : ''}`);
             rec.hit.setAttribute('d', geo.d);
-            const flowing = status === 'online' && !info.isInternetEdge && !info.isCdnEdge;
+            const flowing = !paused && status === 'online' && !info.isInternetEdge && !info.isCdnEdge;
             rec.flow.style.display = flowing ? '' : 'none';
             if (flowing) {
                 rec.flow.setAttribute('d', geo.d);
                 rec.flow.setAttribute('class', `nm-flow${st.includes('faded') ? ' faded' : ''}`);
             }
             if (rec.pill) {
-                const key = [status, info.status, info.latencyMs, info.mode, info.tunnelTransport, info.tunnelVerification,
+                const key = [status, info.status, linkLatency(info, now), info.mode, info.tunnelTransport, info.tunnelVerification,
                     info.tunnelState, hasUnappliedChanges(info), info.label].join('|');
                 rec.pill.className = `nm-pill ${info.isCdnEdge ? 'cdn' : status}${st}`;
                 if (key !== rec.key) {
                     rec.pill.setAttribute('aria-label', linkPillLabel(info, status));
                     rec.pill.replaceChildren();
-                    rec.pill.append(...pillContent(info).map(c => (typeof c === 'string' ? document.createTextNode(c) : c)));
+                    rec.pill.append(...pillContent(info, now).map(c => (typeof c === 'string' ? document.createTextNode(c) : c)));
                     rec.key = key;
                     rec.w = 0;
                 }

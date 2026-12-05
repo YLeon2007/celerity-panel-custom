@@ -39,10 +39,12 @@ test('network drawer shows the localized action and parallel reads cannot carry 
     assert.equal(active.tunnelState, 'unknown');
     for (const locale of ['en', 'ru', 'zh-CN']) {
         const i18n = require(`../../locales/${locale}.json`).network;
-        const output = vm.runInNewContext(detail + '\nlinkStateFields(row)', { row: active, i18n, rebuild: true,
-            CLIENT_READINESS_UNVERIFIED: 'unverified', field: (_, value) => String(value) + '\n', escHtml: String });
+        const shared = require('../../../public/js/network-link-state');
+        const output = vm.runInNewContext(detail + '\nlinkStateFields(row)', { row: active, i18n,
+            drawerLinkState: row => shared.describe(row, i18n.linkState), linkStateValue: state => state.text,
+            field: (...parts) => parts.join(' '), escHtml: String });
         assert.match(i18n.mkcpRuntimeUnsupported, /cc-agent 1\.5\.1.*mKCP/);
-        assert.ok(output.includes(i18n.mkcpRuntimeUnsupported));
+        assert.ok(output.includes(i18n.linkState.mkcp));
     }
 });
 

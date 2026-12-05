@@ -144,7 +144,8 @@ test('mounted follow-up Preview identifies a still-connected peer it cannot reac
     assert.deepEqual(await f.request(url, selected, 'ru'), {
         status: 409, body: { error: { code: 'REBUILD_COMPONENT_SSH_UNAVAILABLE', nodeId: source } },
     });
-    assert.deepEqual(await f.preview(), { status: 409, body: { error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN' } } });
+    assert.deepEqual(await f.preview(), { status: 409, body: { error: { code: 'REBUILD_COMPONENT_SSH_UNAVAILABLE', nodeId: source } } });
+    assert.deepEqual(await f.preview(anchor, 'ru', true), { status: 409, body: { error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN' } } });
     assert.deepEqual(await f.request('/topology/deploy', { ...selected, expectedPreview: healthy.body.previewId }),
         { status: 409, body: { error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN' } } });
     f.useProbeTransport(source, class {
@@ -153,6 +154,7 @@ test('mounted follow-up Preview identifies a still-connected peer it cannot reac
         async exec() { return { code: 0, stdout: 'not an Xray version' }; }
     });
     assert.deepEqual(await f.request(url, selected), { status: 409, body: { error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN' } } });
+    assert.deepEqual(await f.preview(), { status: 409, body: { error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN' } } });
     assert.deepEqual(f.profiles, before);
     assert.deepEqual(f.rows, beforeRows);
     assert.deepEqual(f.operations, []);

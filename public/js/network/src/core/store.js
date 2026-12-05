@@ -11,6 +11,7 @@
 
 import model from './model.js';
 import { fetchTopology as getTopology } from './api.js';
+import linkState from '../../../network-link-state.js';
 
 const POLL_INTERVAL_MS = 10000;
 
@@ -46,12 +47,16 @@ export function createStore({ isVisible }) {
 
     // Reverse connectivity is a time-limited observation, not a permanent
     // assertion from the last GET. Invalidate locally even when a poll fails.
-    function expireObservations(notify) {
+    function expireObservations(notify, deadlineReached = false) {
         clearTimeout(observationTimer);
         const now = Date.now();
         let next = Infinity;
         let changed = false;
         for (const link of state.index.links.values()) {
+            const paused = linkState.pause(link, now);
+            if (paused) next = Math.min(next, paused.until);
+            const deadline = linkState.runtimeDeadline(link, now);
+            if (deadline !== null) next = Math.min(next, deadline);
             if (link.status !== 'online') continue;
             const status = model.attentionStatus('link', link, now);
             if (status !== 'online') {
@@ -62,8 +67,22 @@ export function createStore({ isVisible }) {
                 if (until != null) next = Math.min(next, until);
             }
         }
-        if (Number.isFinite(next)) observationTimer = setTimeout(() => expireObservations(true), next - now);
-        if (notify && changed) emit('data', { structural: false });
+        const sshUntil = state.linkSshRefusal?.until;
+        if (sshUntil > now) next = Math.min(next, sshUntil);
+        else if (state.linkSshRefusal) { state.linkSshRefusal = null; changed = true; }
+        if (Number.isFinite(next)) observationTimer = setTimeout(() => expireObservations(true, true), next - now);
+        if (notify && (changed || deadlineReached)) emit('data', { structural: false });
+    }
+
+    function setLinkSshRefusal(linkId, nodeId) {
+        if (!nodeId && state.linkSshRefusal?.linkId !== linkId) return;
+        state.linkSshRefusal = nodeId ? { linkId, nodeId, until: Date.now() + 90_000 } : null;
+        expireObservations(true, true);
+    }
+
+    function setLinkApplying(linkId) {
+        state.applyingLinkId = linkId;
+        emit('data', { structural: false });
     }
 
     async function fetchTopology({ silent } = {}) {
@@ -140,7 +159,7 @@ export function createStore({ isVisible }) {
 
     /** Called when the map tab becomes visible again. */
     function resume() {
-        expireObservations(true);
+        expireObservations(true, true);
         if (canPoll() && Date.now() - state.lastFetch >= POLL_INTERVAL_MS) fetchTopology({ silent: true });
     }
 
@@ -196,6 +215,8 @@ export function createStore({ isVisible }) {
         stopPolling,
         resume,
         setOnlineUsers,
+        setLinkSshRefusal,
+        setLinkApplying,
         select,
         setFilter,
         toggleRole,

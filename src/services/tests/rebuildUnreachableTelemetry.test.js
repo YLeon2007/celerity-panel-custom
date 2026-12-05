@@ -229,3 +229,90 @@ run('publication loss is not a probe failure or a clean busy skip; feature-off k
         assert.ok((await readFields()).updatedAt.getTime() > 1, 'legacy timestamps are unchanged');
     });
 });
+
+run('only an Apply-blocked publication retains same-generation map color beyond real TTL', async (f, t) => {
+    const { cascade, Link, locks, raw, reverseId, readFields, check, edit } = f;
+    const { duringHealthApply } = require('../rebuildLinkHealthPublication');
+    const { describe, pause, latency } = require('../../../public/js/network-link-state');
+    const { attentionStatus } = require('../../../public/js/network/src/core/model');
+    const labels = require('../../locales/ru.json').network.linkState;
+    const start = Date.now();
+    let now = start;
+    const clock = t.mock.method(Date, 'now', () => now);
+    t.mock.method(cascade, '_measureTcpLatency', async () => 12);
+    t.mock.method(require('../syncService'), 'readRebuildReverseObservation', async (_node, path) => {
+        const url = new URL(path, 'http://localhost');
+        return { status: 200, headers: { 'content-type': 'application/json' }, data: JSON.stringify({
+            version: 1, linkId: url.pathname.split('/').at(-1), port: Number(url.searchParams.get('port')),
+            challenge: url.searchParams.get('challenge'), established: true,
+        }) };
+    });
+    const find = async id => (await cascade.getTopology()).edges.find(e => e.data.linkId === String(id)).data;
+    const drawer = edge => describe(edge, labels, undefined, undefined, { now }).text;
+    const busy = work => locks.run(() => duringHealthApply(work));
+    const forward = raw._id;
+    const checks = async id => assert.equal(await check(id), false);
+    try {
+        await edit({ $set: { rebuildApplied: { mode: 'forward', protocol: 'vless', listener: raw.bridgeNode, port: raw.tunnelPort,
+            uuid: raw.tunnelUuid }, rebuildApplyEpoch: 'a'.repeat(32) } });
+        await Link.collection.updateOne({ _id: reverseId }, { $set: { rebuildApplyEpoch: 'b'.repeat(32) } });
+        const controlId = new ObjectId();
+        const control = { ...await readFields(reverseId), _id: controlId, tunnelPort: 13003, tunnelUuid: randomUUID() };
+        Object.assign(control.rebuildApplied, { port: control.tunnelPort, uuid: control.tunnelUuid });
+        await Link.collection.insertOne(control);
+        await cascade.healthCheckAll();
+        await cascade.healthCheckRebuildReverse();
+        const initial = await find(reverseId);
+        assert.equal(initial.status, 'online');
+        assert.equal(initial.observationExpiresAt, start + 90_000);
+        assert.equal((await find(forward)).status, 'online');
+        assert.equal((await find(controlId)).status, 'online');
+        assert.equal(initial.healthPause, undefined);
+        await locks.run(() => checks(reverseId)); // An unrelated lock is not evidence.
+        assert.equal((await find(reverseId)).healthPause, undefined);
+        now += 1;
+        await busy(async () => {
+            const first = await find(reverseId);
+            assert.equal(first.status, 'online');
+            assert.equal(pause(first, now).status, 'online');
+            assert.match(drawer(first), /✅ Работает.*проверка приостановлена на время применения/);
+            assert.equal((await find(controlId)).healthPause.until, start + 45_001);
+            now += 30_000;
+            await checks(reverseId);
+            await cascade.healthCheckAll();
+            const stored = await readFields(reverseId);
+            assert.equal(+stored.rebuildReverseObservation.observedAt, start);
+            now = start + 125_000;
+            const paused = await find(reverseId);
+            assert.equal(paused.status, 'deployed');
+            assert.equal(paused.observationExpiresAt, undefined);
+            assert.equal(attentionStatus('link', paused, now), 'deployed');
+            assert.equal(latency(paused, now), null);
+            assert.deepEqual(Object.keys(paused.healthPause).sort(), ['checkedAt', 'latencyMs', 'status', 'until']);
+            assert.equal(pause(paused, now).status, 'online');
+            assert.match(drawer(paused), /✅ Работает.*проверка приостановлена на время применения/);
+            assert.equal(pause(await find(forward), now).latencyMs, 12);
+            const stale = await find(controlId);
+            assert.equal(stale.healthPause, undefined, 'a stale unblocked link must not inherit the pause');
+            assert.match(drawer(stale), /^Нет свежих данных · последняя проверка \d{2}:\d{2}$/);
+            // An edit or an epoch-only replacement on the same endpoints invalidates the old stamp.
+            for (const [key, value] of [['updatedAt', new Date(2)], ['rebuildApplyEpoch', 'c'.repeat(32)]]) {
+                await Link.collection.updateOne({ _id: reverseId }, { $set: { [key]: value } });
+                assert.equal((await find(reverseId)).healthPause, undefined, key);
+                await Link.collection.updateOne({ _id: reverseId }, { $set: { [key]: stored[key] } });
+            }
+        });
+        now += 10_000;
+        assert.equal((await find(reverseId)).healthPause.until, start + 200_000);
+        assert.match(drawer(await find(reverseId)), /проверка приостановлена на время применения/);
+        assert.equal(await check(reverseId), true);
+        assert.equal((await find(reverseId)).healthPause, undefined, 'first acknowledged publication replaces the retained sample');
+        assert.equal((await find(reverseId)).status, 'online');
+        assert.ok((await find(forward)).healthPause, 'one link publishing does not resume a sibling');
+        now = start + 200_000;
+        assert.equal((await find(forward)).healthPause, undefined, 'bounded release grace');
+        await busy(async () => { await cascade.healthCheckAll(); assert.equal((await find(forward)).healthPause, undefined); });
+        process.env.C3_REBUILD_REMOVE_UNREACHABLE = 'true';
+        await busy(async () => assert.equal((await find(reverseId)).healthPause, undefined));
+    } finally { clock.mock.restore(); }
+});

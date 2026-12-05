@@ -2,6 +2,7 @@ import { createRebuildClient, isObjectId, isPreviewId, linkIdOf, RebuildRequestE
 import { editPatch, InvalidEditFields } from './edit-fields.js';
 import { t } from './i18n.js';
 import { toast } from '../ui/dom.js';
+import linkState from '../../../network-link-state.js';
 
 const kcpRefusals = new Set([
     'REBUILD_KCP_XRAY_VERSION_UNSUPPORTED', 'REBUILD_KCP_UDP_PORT_CONFLICT', 'REBUILD_L2TP_KCP_LISTENER_UNSUPPORTED',
@@ -186,10 +187,17 @@ export function createActions(store) {
             return false;
         }
         let report;
+        store.setLinkSshRefusal?.(linkId);
         try {
             report = await client.preview(linkId, removing);
             client.assertSession();
         } catch (err) {
+            if (err instanceof RebuildRequestError) {
+                const node = linkState.sshRefusalNode(err.status, err.body?.error);
+                if (node) {
+                    try { client.assertSession(); store.setLinkSshRefusal?.(linkId, node); } catch { /* Session changed. */ }
+                }
+            }
             const info = refusalInfo(err);
             await refuse(info.message || t('map.rebuild.previewUnavailable'), info.title);
             return false;
@@ -234,6 +242,7 @@ export function createActions(store) {
         try {
             client.assertSession();
             markWrite();
+            if (!removing) store.setLinkApplying?.(linkId);
             const reply = await client[operation](linkId, token, consent, operationId);
             if (operationId && !dialog.applySucceeded(reply, operationId, token)) throw new Error('Unconfirmed Rebuild Apply');
             if (reply?.executionMode !== 'rebuild' || reply.allowed !== true || reply.previewId !== token
@@ -256,6 +265,8 @@ export function createActions(store) {
             await refuse(message || t('map.rebuild.writeUnconfirmed'),
                 info.title || (!removing && !operationId && !info.message ? labels?.applyUnknownTitle : undefined));
             return false;
+        } finally {
+            if (!removing) store.setLinkApplying?.(null);
         }
         dialog.finishApply?.(operationId);
         toast(removing ? t('map.rebuild.removed') : t('map.rebuild.applied'));

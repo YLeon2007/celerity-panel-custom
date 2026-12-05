@@ -120,7 +120,8 @@ router.get('/links/:id/health', requireScope('nodes:read'), async (req, res) => 
             return res.status(400).json({ error: 'Invalid link ID' });
         }
 
-        const link = await CascadeLink.findById(req.params.id).select('+rebuildKcpApplied');
+        const link = await CascadeLink.findById(req.params.id).select(rebuild
+            ? '+rebuildKcpApplied +rebuildApplied +rebuildApplyEpoch +rebuildDesiredEdited' : '+rebuildKcpApplied');
         if (!link) return res.status(404).json({ error: 'Cascade link not found' });
 
         const healthy = await cascadeService.healthCheckLink(link);

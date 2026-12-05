@@ -138,7 +138,7 @@ function fixture(t, rebuild) {
         }
         return json;
     };
-    return { app, get, calls, cacheCalls, clock, add };
+    return { app, get, calls, cacheCalls, clock, add, observed };
 }
 
 function assertProjection(calls, rebuild) {
@@ -214,6 +214,34 @@ test('mounted Rebuild topology exposes safe inspector fields and conservative KP
         ['deployed', true, null, undefined]);
     assert.equal(mapModel.stats(mapModel.buildIndex(expired)).chainsOk, 0);
     assert.deepEqual(cacheCalls, []);
+});
+
+test('topology exposes a negative observation only when confirmed and bound to this reverse generation', async t => {
+    const { get, observed, clock, add } = fixture(t, true);
+    const addNegative = (name, extra) => {
+        const row = observed(name);
+        Object.assign(row.rebuildReverseObservation, { established: false }, extra);
+        return row;
+    };
+    addNegative('confirmed cut', { confirmed: true });
+    addNegative('old ambiguous false', {});
+    addNegative('different generation', { confirmed: true, generation: '0'.repeat(64) });
+    add('port conflict', { mode: 'forward', status: 'error', lastError: 'TUNNEL_PORT_IN_USE' });
+    const graph = await get();
+    const disconnected = edge(graph, 'confirmed cut');
+    assert.deepEqual([disconnected.status, disconnected.disconnectExpiresAt, disconnected.lastObservationAt],
+        ['deployed', expiresAt, observedAt.toISOString()]);
+    assert.equal(disconnected.observationExpiresAt, undefined);
+    for (const name of ['old ambiguous false', 'different generation']) {
+        assert.equal(edge(graph, name).disconnectExpiresAt, undefined);
+        assert.equal(edge(graph, name).lastObservationAt, undefined);
+    }
+    assert.equal(edge(graph, 'port conflict').applyErrorCode, 'TUNNEL_PORT_IN_USE');
+    assert.equal(edge(graph, 'port conflict').lastError, 'Topology check failed');
+    clock.mock.mockImplementation(() => expiresAt);
+    const stale = edge(await get(), 'confirmed cut');
+    assert.equal(stale.disconnectExpiresAt, undefined);
+    assert.equal(stale.lastObservationAt, observedAt.toISOString());
 });
 
 test('Rebuild edge edit eligibility and unapplied changes use persisted state, not health', async t => {

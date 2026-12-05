@@ -14,7 +14,7 @@ expected = [
     'actual-template-minified-bundle-browser-boot',
     'save-only-button-persists-pending-without-job-or-executor',
     'auto-buttons-accept-two-independent-jobs-and-poll-each-without-repost',
-    'actual-worker-source-less-incomplete-keeps-pending-and-native-drawer-readiness-separate',
+    'actual-worker-source-less-incomplete-keeps-pending-and-link-state-separate',
     'manual-selected-deploy-button-completes-route-no-full-sync',
     'native-graph-drag-wheel-and-refresh-preserve-positions-zoom',
     'actual-stale-revision-delete-error-keeps-arrow-and-creates-no-job',

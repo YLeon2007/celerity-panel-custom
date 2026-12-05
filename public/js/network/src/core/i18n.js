@@ -5,6 +5,8 @@
 
 let dict = null;
 
+export function linkStateLabels() { return load().linkState; }
+
 function load() {
     if (dict) return dict;
     dict = {};

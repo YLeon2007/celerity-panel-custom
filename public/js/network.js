@@ -153,9 +153,7 @@
 
     const CLIENT_READINESS_UNVERIFIED = 'Готовность клиента не подтверждена';
 
-    // Optional UI projection only: an applied topology or green edge is not
-    // client evidence. Until the API supplies a revision-bound successful
-    // probe, the drawer explicitly reports unknown rather than inferring ready.
+    // Kept for revision-bound client proof consumers outside the link drawer.
     function clientReadinessMessage(proof, topologyRevision, deployedRevision) {
         if (Number.isSafeInteger(topologyRevision) && topologyRevision >= 0
             && Number.isSafeInteger(deployedRevision) && deployedRevision >= 0
@@ -222,6 +220,7 @@
     }
 
     const i18n = window._networkI18n || {};
+    const linkState = window.C3LinkState;
     let csrfToken = window._networkCsrfToken || '';
     const rebuild = window._c3Rebuild === true;
     const previewLabels = window._networkRebuildPreviewI18n;
@@ -366,10 +365,16 @@
             throw new RebuildApplyStopped();
         }
         if (report === undefined) {
+            if (sshDrawerRefusal && sshDrawerRefusal.linkId === payload.linkId) sshDrawerRefusal = null;
             const response = await fetchTopologyWrite('/api/cascade/rebuild/preview', { method: 'POST',
                 headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }, sessionToken);
             report = await response.json().catch(() => null);
             if (!response.ok) {
+                const nodeId = linkState?.sshRefusalNode(response.status, report?.error);
+                if (payload.linkId && nodeId && sessionToken === csrfToken) {
+                    sshDrawerRefusal = { linkId: payload.linkId, nodeId, sessionToken, until: Date.now() + 90_000 };
+                    if (cy) expireReverseDisplay();
+                }
                 const failure = preview.describeApplyFailure?.(response.status, report?.error);
                 if (failure) {
                     await preview.showRefusal(failure.message, failure.title);
@@ -468,30 +473,43 @@
     let _allLinks = [];
     let _allNodes = new Map();
     let observationTimer, topologyRead = 0;
+    let sshDrawerRefusal = null;
+    const applyingLinks = new Set();
 
     function expireReverseDisplay() {
         clearTimeout(observationTimer);
         const now = Date.now();
         let next = Infinity;
-        _allLinks = _allLinks.map(link => expireReverseStatus(link, now));
+        if (rebuild) _allLinks = _allLinks.map(link => expireReverseStatus(link, now));
         for (const edge of cy.edges()) {
             const current = edge.data();
-            const fresh = expireReverseStatus(current, now);
+            const fresh = rebuild ? expireReverseStatus(current, now) : current;
             if (fresh !== current) {
-                edge.data({ status: fresh.status, tunnelState: fresh.tunnelState, observationExpiresAt: null });
-            } else if (fresh.status === 'online' && fresh.observationExpiresAt) {
-                next = Math.min(next, fresh.observationExpiresAt);
+                edge.data({ status: fresh.status, tunnelState: fresh.tunnelState, observationExpiresAt: null,
+                    lastHealthCheck: null, latencyMs: null });
+            } else if (rebuild && current.mode !== 'forward' && !current.isInternetEdge && current.status === 'online'
+                && Number.isSafeInteger(current.observationExpiresAt) && current.observationExpiresAt > now) {
+                // Drawer priority (e.g. unapplied changes) cannot suppress the canonical TTL.
+                next = Math.min(next, current.observationExpiresAt);
             }
+            const paused = rebuild && linkState?.pause(fresh, now);
+            const until = linkState?.runtimeDeadline(fresh, now, !rebuild);
+            if (paused) next = Math.min(next, paused.until);
+            const displayStatus = paused ? paused.status : null;
+            if (current.pausedDisplayStatus !== displayStatus) edge.data({ pausedDisplayStatus: displayStatus });
+            if (until != null) next = Math.min(next, until);
+            const edgeLabel = buildEdgeLabel(fresh, now);
+            if (edgeLabel !== current.edgeLabel) edge.data({ edgeLabel });
         }
-        document.getElementById('nodeInfoBody')?.querySelectorAll('[data-reverse-expires]').forEach(el => {
-            const until = Number(el.dataset.reverseExpires);
-            const current = cy.getElementById('link-' + el.dataset.reverseLink);
-            if (!current.length || current.data('status') !== 'online' || !(now < until && until - now <= 90_000)) {
-                el.classList.remove('online');
-                el.classList.add('deployed');
-                el.textContent = el.dataset.reverseFallback;
-            } else next = Math.min(next, until);
+        document.getElementById('nodeInfoBody')?.querySelectorAll('[data-link-state]').forEach(el => {
+            const edge = cy.getElementById('link-' + el.dataset.linkState);
+            if (edge.length) {
+                const state = drawerLinkState(edge.data(), now);
+                el.innerHTML = linkStateValue(state);
+            }
         });
+        if (sshDrawerRefusal?.until > now) next = Math.min(next, sshDrawerRefusal.until);
+        else sshDrawerRefusal = null;
         if (Number.isFinite(next)) observationTimer = setTimeout(expireReverseDisplay, next - now);
     }
 
@@ -663,7 +681,7 @@
         }, 30);
 
         setInterval(refreshStatuses, 30000);
-        if (rebuild) document.addEventListener('visibilitychange', expireReverseDisplay);
+        document.addEventListener('visibilitychange', expireReverseDisplay);
         if (rebuild) window.C3RebuildPreview?.onRemoveReadback?.(async () => {
             if (await loadTopology()) closeInfoModal();
         });
@@ -728,6 +746,7 @@
         if (rebuild) {
             _allNodes = new Map((data.nodes || []).filter(node => typeof node?.data?.id === 'string').map(({ data }) => [data.id, {
                 label: typeof data.label === 'string' ? data.label : '',
+                ip: typeof data.ip === 'string' ? data.ip : '',
                 role: data.cascadeRole,
             }]));
         }
@@ -743,7 +762,7 @@
         const isEmpty = (!data.nodes || data.nodes.length === 0) &&
                         (!data.edges || data.edges.length === 0);
         if (isEmpty) {
-            if (rebuild) expireReverseDisplay();
+            expireReverseDisplay();
             setEmptyState(true);
             return;
         }
@@ -789,8 +808,9 @@
             if (confirmedDeletions.has(e.data.linkId) && !listedLinkIds.has(e.data.linkId)) continue;
             const link = _allLinks.find(link => link._id === e.data.linkId);
             const projection = {};
-            if (link) for (const key of ['applicationState', 'routeState', 'tunnelState', 'pppReadiness',
+            if (link) for (const key of ['routeState', 'tunnelState', 'pppReadiness',
                 'xrayReadiness', 'clientReadiness', 'appliedOperationId', 'desiredVersion', 'lifecycle']) projection[key] = link[key];
+            if (link?.applicationState && e.data.applicationState !== 'deleting') projection.applicationState = link.applicationState;
             let edgeData = { ...e.data, ...projection, progress: linkProgress.get(e.data.linkId) };
             if (rebuild && !edgeData.isInternetEdge && (edgeData.tunnelTransport === 'kcp' || link?.tunnelTransport === 'kcp'
                 || edgeData.tunnelVerification || link?.tunnelVerification)) {
@@ -800,7 +820,8 @@
                     && link?.tunnelVerification === 'mkcp_runtime_unsupported';
                 if (applied) edgeData.status = 'deployed';
                 else if (['online', 'offline', 'deployed'].includes(edgeData.status)) edgeData.status = 'pending';
-                edgeData.applicationState = applied ? 'applied' : link?.applicationState === 'deleting' ? 'deleting'
+                edgeData.applicationState = ['deleting', 'applying'].includes(edgeData.applicationState) ? edgeData.applicationState
+                    : applied ? 'applied'
                     : edgeData.status === 'error' ? 'reconcile_required' : 'not_applied';
                 edgeData.tunnelVerification = applied ? 'mkcp_runtime_unsupported'
                     : edgeData.tunnelVerification || link?.tunnelVerification ? 'mkcp_apply_unconfirmed' : undefined;
@@ -824,7 +845,7 @@
         }
 
         cy.add(elements);
-        if (rebuild) expireReverseDisplay();
+        expireReverseDisplay();
 
         if (hadGraph) {
             cy.zoom(previousZoom);
@@ -837,7 +858,7 @@
         initParticleSystem();
     }
 
-    function buildEdgeLabel(d) {
+    function buildEdgeLabel(d, now = Date.now()) {
         const parts = [];
         if (deleteTombstones.has(d.linkId)) parts.push(d.applicationState === 'reconcile_required'
             ? (i18n.reconcileRequired || 'Ожидает сверки') : (i18n.linkDeleting || 'Удаляется'));
@@ -845,7 +866,8 @@
         parts.push(modePrefix);
         if (d.tunnelProtocol) parts.push(d.tunnelProtocol.toUpperCase());
         if (d.tunnelPort)     parts.push(':' + d.tunnelPort);
-        if (d.latencyMs != null) parts.push(d.latencyMs + 'ms');
+        const ms = linkState?.latency(d, now, !rebuild);
+        if (ms != null) parts.push((i18n.linkState?.ms || '{ms} ms').replace('{ms}', ms));
         if (d.muxEnabled) parts.push('MUX');
         return parts.join(' ');
     }
@@ -950,8 +972,8 @@
                 selector: 'edge',
                 style: {
                     'width': 1.5,
-                    'line-color':          function (e) { return STATUS_COLORS[e.data('status')] || STATUS_COLORS.pending; },
-                    'target-arrow-color':  function (e) { return STATUS_COLORS[e.data('status')] || STATUS_COLORS.pending; },
+                    'line-color':          function (e) { return STATUS_COLORS[e.data('pausedDisplayStatus') || e.data('status')] || STATUS_COLORS.pending; },
+                    'target-arrow-color':  function (e) { return STATUS_COLORS[e.data('pausedDisplayStatus') || e.data('status')] || STATUS_COLORS.pending; },
                     'target-arrow-shape':  'triangle',
                     'curve-style':         'bezier',
                     'arrow-scale':         1,
@@ -1015,6 +1037,15 @@
                     'shadow-opacity': 0.6,
                     'shadow-offset-x': 0,
                     'shadow-offset-y': 0,
+                },
+            },
+            {
+                selector: 'edge[?pausedDisplayStatus]',
+                style: {
+                    'line-color': e => STATUS_COLORS[e.data('pausedDisplayStatus')],
+                    'target-arrow-color': e => STATUS_COLORS[e.data('pausedDisplayStatus')],
+                    'opacity': 0.55,
+                    'shadow-opacity': 0,
                 },
             },
             // ---- Internet edge — green dashed ----
@@ -1131,6 +1162,7 @@
         const pan  = cy.pan();
 
         for (const p of particles) {
+            if (p.edge.data('pausedDisplayStatus')) continue;
             p.progress += p.speed;
             if (p.progress >= 1) p.progress -= 1;
             if (p.progress < 0) p.progress += 1;
@@ -1273,7 +1305,6 @@
 
     function onEdgeTap(evt) {
         const d = rebuild ? expireReverseStatus(evt.target.data()) : evt.target.data();
-        const sc = d.status || 'pending';
         const lid = d.linkId;
         const rebuildOnly = !rebuild && d.tunnelTransport === 'kcp';
 
@@ -1311,21 +1342,11 @@
             field('ti-logout-2',    i18n.routeExit      || 'Exit',              escHtml(summary.exit)) +
             field('ti-shield-lock', i18n.routeEncryption || 'Tunnel encryption', escHtml(summary.encryption)) +
             '</div>' +
-            field(i18n.drawerStatus || 'Status',
-                '<div class="info-status ' + sc + '"' + (rebuild && Number.isSafeInteger(d.observationExpiresAt)
-                    ? ' data-reverse-expires="' + d.observationExpiresAt + '" data-reverse-link="' + escHtml(lid)
-                        + '" data-reverse-fallback="● deployed"' : '')
-                    + '>\u25CF ' + escHtml(d.tunnelVerification === 'mkcp_runtime_unsupported'
-                        ? (i18n.mkcpAppliedUnverified || 'Applied — runtime unverified') : (d.status || 'pending')) + '</div>') +
             linkStateFields(d) +
-            (d.xrayReadiness === undefined ? field('ti-shield-check', 'Готовность клиента',
-                escHtml(clientReadinessMessage(d.clientReadiness, topologyRevision, deployedRevision))) : '') +
             field(i18n.linkMode || 'Mode', modeLabel) +
             field('ti-plug',           i18n.drawerTunnelPort        || 'Tunnel Port',         d.tunnelPort || '—') +
             field('ti-arrows-exchange',i18n.drawerProtocolTransport || 'Protocol / Transport',
                 (d.tunnelProtocol || 'vless').toUpperCase() + ' / ' + (d.tunnelTransport === 'kcp' ? escHtml(i18n.kcpTransport || 'mKCP (UDP)') : (d.tunnelTransport || 'tcp')) + ' / ' + secLabel) +
-            field('ti-clock',          i18n.drawerLatency           || 'Latency',
-                d.latencyMs != null ? d.latencyMs + ' ms' : '—') +
             (extras.length > 0
                 ? field('ti-settings', 'Features', extras.join(', '))
                 : '') +
@@ -1350,8 +1371,8 @@
             '<p class="info-hint">' + escHtml(syncDomainScope) + '</p>' +
             (domainSyncAnchorError(lid)
                 ? '<p class="info-hint">' + escHtml(domainSyncAnchorError(lid)) + '</p>' : ''));
+        expireReverseDisplay();
         if (rebuild) {
-            expireReverseDisplay();
             const action = previewLabels?.removeUnreachable;
             const preview = window.C3RebuildPreview;
             if (!action || typeof preview?.removeUnreachable !== 'function' || !/^[a-f0-9]{24}$/i.test(lid || '') ||
@@ -1369,33 +1390,30 @@
         }
     }
 
+    function drawerLinkState(d, now = Date.now()) {
+        const blocked = sshDrawerRefusal && sshDrawerRefusal.linkId === d.linkId
+            && sshDrawerRefusal.sessionToken === csrfToken && now < sshDrawerRefusal.until;
+        if (d.applicationState === 'reconcile_required' && deleteTombstones.has(d.linkId)) {
+            return { text: i18n.reconcileRequired || 'Awaiting reconciliation; completion is unconfirmed' };
+        }
+        if (d.applicationState !== 'deleting' && applyingLinks.has(d.linkId)) d = { ...d, applicationState: 'applying' };
+        const node = id => id ? cy?.getElementById(id).data?.() : undefined;
+        return linkState?.describe(d, i18n.linkState, node(d.source), node(d.target),
+            { now, classic: !rebuild, sshNode: blocked ? _allNodes.get(sshDrawerRefusal.nodeId) : null }) || { text: '—' };
+    }
+
+    function linkStateValue(state) {
+        return escHtml(state.text) + (state.hint ? '<p class="info-hint">' + escHtml(state.hint) + '</p>' : '');
+    }
+
     function linkStateFields(d) {
-        const application = { not_applied: i18n.linkNotApplied || 'Не применено', applying: i18n.deployInProgress || 'Применяется',
-            applied: i18n.linkApplied || 'Конфигурация участка применена', deleting: i18n.linkDeleting || 'Удаляется',
-            reconcile_required: i18n.reconcileRequired || 'Ожидает сверки' };
         const routes = { complete: i18n.routeComplete || 'Маршрут завершён; клиентские проверки отдельно',
             no_portal_input: i18n.routeNoPortal || 'Нет входящего пути от портала',
             no_bridge_exit: i18n.routeNoBridge || 'Нет выхода к бриджу', policy_ambiguous: i18n.routeAmbiguous || 'Политика выхода неоднозначна',
             unknown: i18n.routeUnknown || 'Целостность маршрута не подтверждена' };
-        const tunnels = { connected: i18n.tunnelConnected || 'Соединён', disconnected: i18n.tunnelDisconnected || 'Не соединён',
-            unknown: i18n.tunnelUnknown || 'Соединение не подтверждено' };
-        const tunnelHint = d.tunnelVerification === 'mkcp_runtime_unsupported'
-            ? (i18n.mkcpRuntimeUnsupported || 'Automatic mKCP verification is unavailable. Check client traffic through this route.')
-            : d.tunnelVerification === 'mkcp_apply_unconfirmed' && d.applicationState !== 'deleting'
-                ? (i18n.mkcpApplyUnconfirmed || 'No matching mKCP Apply receipt. Review the saved link in Rebuild before applying it.') : '';
-        const verified = i18n.readinessVerified || 'Подтверждено';
-        const unverified = i18n.clientReadinessUnverified || CLIENT_READINESS_UNVERIFIED;
-        const xrayVerified = d.xrayReadiness === 'verified' && d.applicationState === 'applied'
-            && d.routeState === 'complete' && d.tunnelState === 'connected'
-            && typeof d.appliedOperationId === 'string' && /^[a-f0-9]{24}$/.test(d.appliedOperationId);
-        return field(i18n.applicationStateLabel || 'Применение', escHtml(application[d.applicationState] || '—'))
+        return field('ti-activity', i18n.linkState?.label || 'Link state',
+            '<div data-link-state="' + escHtml(d.linkId) + '">' + linkStateValue(drawerLinkState(d)) + '</div>')
             + field(i18n.routeStateLabel || 'Целостность маршрута', escHtml(routes[d.routeState] || routes.unknown))
-            + field(i18n.tunnelStateLabel || 'Туннель', rebuild && Number.isSafeInteger(d.observationExpiresAt) && d.tunnelState === 'connected'
-                ? '<span data-reverse-expires="' + d.observationExpiresAt + '" data-reverse-link="' + escHtml(d.linkId)
-                    + '" data-reverse-fallback="' + escHtml(tunnels.unknown) + '">' + escHtml(tunnels.connected) + '</span>'
-                : escHtml(tunnelHint || tunnels[d.tunnelState] || tunnels.unknown))
-            + field('PPP/L2TP', escHtml(d.pppReadiness === 'verified' ? verified : unverified))
-            + field('Xray/VLESS/REALITY', escHtml(xrayVerified ? verified : unverified))
             + (d.progress ? field(i18n.operationProgress || 'Задание / фаза / причина / следующее действие', escHtml(progressMessage(d.progress))) : '');
     }
 
@@ -2083,6 +2101,10 @@
             await dialog.showApplyUnknown();
             throw new RebuildApplyStopped();
         }
+        if (rebuild && linkId) {
+            applyingLinks.add(linkId);
+            if (cy) expireReverseDisplay();
+        }
         let res, data;
         try {
             res = await fetchTopologyWrite('/api/cascade/topology/deploy', {
@@ -2096,6 +2118,11 @@
             if (!operationId || err instanceof TopologyCsrfRejection) {
                 dialog?.finishApply?.(operationId);
                 throw err;
+            }
+        } finally {
+            if (rebuild && linkId) {
+                applyingLinks.delete(linkId);
+                if (cy) expireReverseDisplay();
             }
         }
         if (operationId) {

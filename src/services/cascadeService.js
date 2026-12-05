@@ -23,8 +23,8 @@ const logger = require('../utils/logger');
 const webhook = require('./webhookService');
 const { isRebuildEnabled } = require('./rebuildMode');
 const { CLASSIC_KCP_REBUILD_ONLY, CLASSIC_KCP_MESSAGE, assertClassicTunnelTransport } = require('../utils/cascadeTransport');
-const { clearOldReverseHealth, hasKcpStatus, projectLinkHealth, createReverseObserver } = require('./rebuildReverseLinkHealth');
-const { serializeLinkHealth, publishLinkHealth, publicationFailed, checkedHealthWrite } = require('./rebuildLinkHealthPublication');
+const { clearOldReverseHealth, hasKcpStatus, projectLinkHealth, createReverseObserver, reverseDrawerEvidence, reverseSample } = require('./rebuildReverseLinkHealth');
+const { serializeLinkHealth, publishLinkHealth, publicationFailed, checkedHealthWrite, pausedLinkHealth } = require('./rebuildLinkHealthPublication');
 const { trackLegacyCascadeUndeploy } = require('../modules/relay-l2tp/services/legacyCascadeUndeploy');
 
 // Only reuse Classic entries produced by this version's public projection.
@@ -50,6 +50,8 @@ const MAP_ERROR_MESSAGES = new Set([
     'Bridge unreachable on tunnel port',
     'No ESTABLISHED tunnel connections',
 ]);
+const MAP_APPLY_ERRORS = new Set(['CLASSIC_DEPLOY_PORT_CONFLICT', 'TUNNEL_PORT_IN_USE',
+    'CLASSIC_SCOPED_TUNNEL_UNCONFIRMED', 'CLASSIC_DEPLOY_TUNNEL_UNCONFIRMED']);
 
 function topologyError(value) {
     // Arbitrary stored driver/SSH/agent diagnostics may include credentials.
@@ -78,7 +80,32 @@ function topologyApplied(receipt) {
 }
 
 const reverseObserver = createReverseObserver({ Link: CascadeLink, Node: HyNode,
+    readLatency: require('./rebuildReverseTcpRtt').readReverseTcpRtt,
     request: (...args) => require('./syncService').readRebuildReverseObservation(...args) });
+
+function forwardSample(row) {
+    const { status, rebuildApplied: receipt, rebuildApplyEpoch: epoch, tunnelPort, tunnelUuid } = row;
+    const at = +row.lastHealthCheck, revision = +row.updatedAt;
+    const idOf = value => String(value?._id ?? value);
+    const [id, source, target] = [row._id, row.portalNode, row.bridgeNode].map(idOf);
+    if (row.mode !== 'forward' || !['online', 'offline'].includes(status) || row.active !== true || row.rebuildDelete
+        || row.lifecycle || hasKcpStatus(row) || row.rebuildDesiredEdited === true
+        || ![id, source, target].every(value => /^[a-f0-9]{24}$/.test(value)) || source === target
+        || !receipt || Object.keys(receipt.toObject?.() ?? receipt).length !== 5
+        || receipt.mode !== 'forward' || receipt.protocol !== (row.tunnelProtocol ?? 'vless')
+        || idOf(receipt.listener) !== target || receipt.uuid !== tunnelUuid || typeof tunnelUuid !== 'string'
+        || receipt.port !== tunnelPort || !Number.isInteger(tunnelPort) || tunnelPort < 1 || tunnelPort > 65535
+        || (epoch !== undefined && (typeof epoch !== 'string' || !/^[a-f0-9]{32}$/.test(epoch)))
+        || !(row.lastHealthCheck instanceof Date) || !Number.isFinite(at) || at <= 0
+        || !(row.updatedAt instanceof Date) || !Number.isFinite(revision)) return;
+    const latencyMs = status === 'online' && Number.isFinite(row.latencyMs) && row.latencyMs >= 0 ? row.latencyMs : null;
+    // The publisher reads hydrated rows; the topology reader uses lean rows.
+    // Normalize absent legacy fields to the same schema defaults on both paths.
+    const { tunnelTransport = 'tcp', tunnelSecurity = 'none' } = row;
+    const key = createHash('sha256').update(JSON.stringify([id, source, target, revision, epoch, tunnelPort,
+        tunnelUuid, receipt.protocol, tunnelTransport, tunnelSecurity, at, status, latencyMs])).digest('hex');
+    return { id, key, at, expires: at + 120_000, status, latencyMs };
+}
 
 /**
  * Safe Redis helpers — cache module exposes .redis but may not be connected.
@@ -1407,7 +1434,7 @@ class CascadeService {
             }
             // Never turn a publication/lock failure into a second health write.
             const result = await publishLinkHealth(async () => checkedHealthWrite(await CascadeLink.updateOne(filter,
-                { $set: update }, { timestamps: false, maxTimeMS: 2000 })));
+                { $set: update }, { timestamps: false, maxTimeMS: 2000 })), forwardSample(link));
             if (result?.matchedCount !== 1 || update.status === 'error') return false;
             notify(healthy, latencyMs, update.status);
             return healthy;
@@ -1436,13 +1463,14 @@ class CascadeService {
     async healthCheckAll() {
         const rebuild = isRebuildEnabled();
         if (rebuild) await clearOldReverseHealth(CascadeLink);
-        const links = await CascadeLink.find({
+        const query = CascadeLink.find({
             active: true,
             status: { $in: ['deployed', 'online', 'offline'] },
             tunnelTransport: { $ne: 'kcp' }, rebuildKcpApplied: { $exists: false },
             ...(rebuild ? { mode: 'forward' } : {}),
         });
 
+        const links = await (serializeLinkHealth() ? query.select('+rebuildApplied +rebuildApplyEpoch +rebuildDesiredEdited') : query);
         if (links.length === 0) return;
 
         const CONCURRENCY = 5;
@@ -1515,6 +1543,10 @@ class CascadeService {
             const hasUnappliedChanges = canEdit && (row.rebuildDesiredEdited === true
                 || (row.rebuildDesiredEdited === undefined && row.status === 'pending' && applied === true));
             const l = projectLinkHealth(row, rebuild);
+            const now = Date.now();
+            const reverse = rebuild && reverseSample(row);
+            const healthPause = rebuild && canEdit && !hasUnappliedChanges
+                ? pausedLinkHealth(row.mode === 'forward' ? forwardSample(row) : reverse, now) : undefined;
             return {
                 data: {
                     id: `link-${l._id}`,
@@ -1534,9 +1566,13 @@ class CascadeService {
                     muxEnabled: l.muxEnabled || false,
                     tunnelSecurity: l.tunnelSecurity || 'none',
                     lastError: topologyError(l.lastError),
+                    ...(MAP_APPLY_ERRORS.has(l.lastError) && { applyErrorCode: l.lastError }),
                     lastHealthCheck: topologyTime(l.lastHealthCheck),
                     rebuildApplied: applied,
                     ...(rebuild && { canEdit, hasUnappliedChanges, ...exitDto(row, true),
+                        ...reverseDrawerEvidence(reverse, now),
+                        ...(healthPause && { healthPause }),
+                        ...(row.rebuildDelete === true || row.lifecycle?.state === 'deleting' ? { applicationState: 'deleting' } : {}),
                         // Mirror the compiler: only an absent priority defaults;
                         // a malformed stored number is not a selectable default.
                         priority: row.priority === undefined ? CascadeLink.schema.path('priority').defaultValue

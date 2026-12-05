@@ -129,6 +129,7 @@ function harness(t, initial = snapshot(), locale = 'ru') {
         throw Error('Unexpected local fixture request: ' + request.method + ' ' + url);
     };
     const window = { crypto: { randomUUID }, _networkCsrfToken: 'local-csrf',
+        C3LinkState: require('../public/js/network-link-state'),
         _networkI18n: require('../src/locales/' + locale + '.json').network,
         showToast: (message, type) => toasts.push({ message, type }) };
     // Same VM boot-boundary seam as test-network-edit-ui.js/layout-preservation.
@@ -288,27 +289,32 @@ test('[v2] accepted delete retains arrow through list absence until exact termin
     assert.equal(h.activeTimers().length, 0); proofNotClaimed(h);
 });
 
-test('[v2] projection uses real list fields, separates PPP/Xray, clears proof on refresh, and never traverses mixed desired neighbors', async t => {
+test('[v2] link drawer separates fresh connectivity from proof and never traverses mixed desired neighbors', async t => {
     const prefix = link(440, P, R, { status: 'online', applicationState: 'applied', routeState: 'no_bridge_exit',
+        lastHealthCheck: new Date().toISOString(), latencyMs: 42,
         tunnelState: 'connected', pppReadiness: 'unverified', xrayReadiness: 'unverified', appliedOperationId: id(441) });
     const h = harness(t, snapshot([prefix, graphs.G2[1]])); await h.load();
     assert.equal(h.graph.getElementById('link-' + prefix._id).data('routeState'), 'no_bridge_exit');
     const labels = h.window._networkI18n;
     let html = h.drawer(prefix._id);
     assert(html.includes(labels.routeNoBridge), 'localized missing exit is not a global failure');
-    assert(html.includes('PPP/L2TP')); assert(html.includes('Xray/VLESS/REALITY'));
+    assert.equal(html.split(labels.linkState.label).length - 1, 1);
+    assert(html.includes(`${labels.linkState.online} · 42 мс`));
+    assert.match(h.graph.getElementById('link-' + prefix._id).data('edgeLabel'), /42 мс/);
+    assert.doesNotMatch(html, /PPP\/L2TP|Xray\/VLESS\/REALITY|Готовность клиента/);
     h.state.snapshot = snapshot([{ ...prefix, routeState: 'no_portal_input', pppReadiness: 'verified' }], 8);
     await h.ui.refreshStatuses(); await tick(); html = h.drawer(prefix._id);
     assert(html.includes(labels.routeNoPortal));
-    assert.match(html, /PPP\/L2TP<\/div><div>Подтверждено/);
-    assert.match(html, /Xray\/VLESS\/REALITY<\/div><div>Готовность клиента не подтверждена/);
+    assert(html.includes(`${labels.linkState.online} · 42 мс`));
     h.state.snapshot = snapshot([{ ...prefix, routeState: 'complete', pppReadiness: 'unverified', xrayReadiness: 'verified' }], 9);
     await h.ui.refreshStatuses(); await tick(); html = h.drawer(prefix._id);
-    assert.match(html, /Xray\/VLESS\/REALITY<\/div><div>Подтверждено/);
+    assert(html.includes(`${labels.linkState.online} · 42 мс`));
     assert(html.includes(labels.fullRouteUnconfirmed), 'a complete flag is not the applied path or exit policy');
-    h.state.snapshot = snapshot([{ ...prefix, routeState: 'unknown', xrayReadiness: undefined, pppReadiness: undefined }], 10);
+    h.state.snapshot = snapshot([{ ...prefix, routeState: 'unknown', xrayReadiness: undefined, pppReadiness: undefined,
+        lastHealthCheck: new Date(Date.now() - 120_000).toISOString() }], 10);
     await h.ui.refreshStatuses(); await tick(); html = h.drawer(prefix._id);
-    assert(!html.includes('Подтверждено'));
+    assert(html.includes(labels.linkState.stale.split(' · ')[0]));
+    assert(!html.includes('42 мс') && !h.graph.getElementById('link-' + prefix._id).data('edgeLabel').includes('42 мс'));
     assert.equal(h.ui.buildRouteSummary(h.graph.getElementById('link-' + prefix._id).data()).chain, 'Portal → Relay');
 });
 
@@ -535,21 +541,21 @@ test('[shipped] applied but unverified keeps polling; degraded, failed and rolle
     }
 });
 
-test('[shipped] drawer separates saved, applied, connected and staged edge status from revision-bound client proof', async t => {
+test('[shipped] drawer treats applied or green edges as unknown without a fresh observation', async t => {
+    const labels = require('../src/locales/ru.json').network;
     for (const status of ['pending', 'deployed', 'online', 'staged']) {
         const row = link(30, P, R, { status });
         const h = harness(t, snapshot([row])); await h.load();
-        let html = h.drawer(row._id);
-        assert(html.includes('info-status ' + status));
-        assert.match(html, /Готовность клиента не подтверждена/);
+        const html = h.drawer(row._id);
+        assert(html.includes(status === 'pending' ? labels.linkState.draft : labels.linkState.unknown));
+        assert.doesNotMatch(html, /Готовность клиента|PPP\/L2TP|Xray\/VLESS\/REALITY/);
         const edge = h.graph.getElementById('link-' + row._id);
         if (status === 'online') {
             // readLinkSnapshot only projects a successful proof for online links.
             edge.data('clientReadiness', { topologyRevision: 7, priorDeployedRevision: 6, status: 'ready', clientProbe: 'passed' });
-            html = h.drawer(row._id);
-            assert.match(html, /Готовность подтверждена проверкой клиента/);
+            assert(h.drawer(row._id).includes(labels.linkState.unknown));
             edge.data('clientReadiness', { topologyRevision: 6, priorDeployedRevision: 6, status: 'ready', clientProbe: 'passed' });
-            assert.match(h.drawer(row._id), /Готовность клиента не подтверждена/);
+            assert(h.drawer(row._id).includes(labels.linkState.unknown));
         }
     }
 });
@@ -830,7 +836,7 @@ for (const locale of ['ru', 'en']) {
         h.respond('DELETE', '/api/cascade/links/' + row._id, { ...accepted(job), applicationState: 'deleting' }, 202);
         await h.window._cascadeDelete(row._id);
         assert(h.toasts.some(x => x.message === labels.jobAccepted + ' ' + job.jobId));
-        assert(h.drawer(row._id).includes(labels.linkDeleting));
+        assert(h.drawer(row._id).includes(require(`../src/locales/${locale}.json`).network.linkState.deleting));
         proofNotClaimed(h);
     });
 }

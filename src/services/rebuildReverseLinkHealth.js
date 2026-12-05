@@ -83,7 +83,7 @@ function subject(link) {
         || (epoch !== undefined && (typeof epoch !== 'string' || !/^[a-f0-9]{32}$/.test(epoch)))) return null;
     // Older rebuild receipts are usable; legacy rows without a receipt are not.
     // New Apply always rotates the epoch, even if the desired tuple is identical.
-    return { linkId, listener, port: tunnelPort, identity: sha256(tunnelUuid.toLowerCase()),
+    return { linkId, listener, dialer, port: receipt.port, identity: sha256(tunnelUuid.toLowerCase()),
         generation: sha256(JSON.stringify([linkId, listener, dialer, tunnelPort, tunnelUuid, link.tunnelEncryption,
             updatedAt.getTime(), epoch])) };
 }
@@ -98,11 +98,33 @@ function projectReverseHealth(row, now = Date.now()) {
     if (proof?.version === 1 && proof.established === true && typeof proof.generation === 'string'
         && observedAt <= now && now < expiresAt
         && proof.generation === subject(row)?.generation) {
-        return { ...link, ...unverified, status: 'online', lastHealthCheck: proof.observedAt, observationExpiresAt: expiresAt };
+        const latencyMs = Number.isFinite(proof.latencyMs) && proof.latencyMs > 0 ? proof.latencyMs : null;
+        return { ...link, ...unverified, status: 'online', latencyMs, lastHealthCheck: proof.observedAt, observationExpiresAt: expiresAt };
     }
     // Explicit null (unlike a missing receipt on legacy rows) marks a draft
     // that has never been applied. A previous TCP check could overwrite it.
     return { ...link, ...unverified, status: rebuildApplied === null ? 'pending' : 'deployed' };
+}
+
+// Drawer-only projection. Do not change status, health, or client-proof contracts for a negative reply.
+function reverseSample(row) {
+    const proof = row.rebuildReverseObservation;
+    const target = subject(row);
+    if (proof?.version !== 1 || typeof proof.generation !== 'string'
+        || proof.generation !== target?.generation
+        || !(proof.established === true || (proof.established === false && proof.confirmed === true))) return;
+    const at = proof.observedAt instanceof Date ? proof.observedAt.getTime() : NaN;
+    if (!Number.isFinite(at) || at <= 0) return;
+    const status = proof.established ? 'online' : 'deployed';
+    const latencyMs = proof.established && Number.isFinite(proof.latencyMs) && proof.latencyMs > 0 ? proof.latencyMs : null;
+    return { id: target.linkId, key: JSON.stringify([target.generation, at, status, latencyMs]),
+        at, expires: at + maxAgeMs, status, latencyMs };
+}
+
+function reverseDrawerEvidence(sample, now) {
+    if (!sample || sample.at > now) return {};
+    return { lastObservationAt: new Date(sample.at).toISOString(),
+        ...(sample.status === 'deployed' && now < sample.expires && { disconnectExpiresAt: sample.expires }) };
 }
 
 async function getObservation(request, node, { linkId, port, identity }) {
@@ -113,46 +135,66 @@ async function getObservation(request, node, { linkId, port, identity }) {
     try {
         const response = await request(node, `/rebuild/reverse-observation/${linkId}?${query}`, observationTimeoutMs);
         if (response.status !== 200 || !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(response.headers?.['content-type'])
-            || typeof response.data !== 'string' || Buffer.byteLength(response.data) > 1024) return false;
+            || typeof response.data !== 'string' || Buffer.byteLength(response.data) > 1024) return null;
         const body = JSON.parse(response.data);
         // All valid string values are hex. Count JSON member names as well as
         // parsed keys so a duplicate key cannot disappear into JSON.parse.
         if (!body || Object.keys(body).length !== 5 || response.data.match(/"(?:[^"\\]|\\.)*"\s*:/g)?.length !== 5
             || body.version !== 1 || body.linkId !== linkId || body.port !== port || body.challenge !== challenge
-            || typeof body.established !== 'boolean') return false;
+            || typeof body.established !== 'boolean') return null;
         const now = Date.now();
-        return body.established && performance.now() - start < observationTimeoutMs && now >= startedAt && now - startedAt < observationTimeoutMs;
+        return performance.now() - start < observationTimeoutMs && now >= startedAt && now - startedAt < observationTimeoutMs
+            ? body.established : null;
     } catch {
         // Axios errors contain credential-bearing request config. Never export or log them.
-        return false;
+        return null;
     }
 }
 
-function createReverseObserver({ Link, Node, request }) {
+function createReverseObserver({ Link, Node, request, readLatency }) {
     const inFlight = new Map();
     let sweeping = false, manualBusy = false, cursor;
     const receiver = listener => Node.findOne({ _id: listener, active: true, type: 'xray', useCustomConfig: { $ne: true },
-        cascadeRole: { $in: ['portal', 'relay'] } }).select('ip xray.agentToken xray.agentPort xray.agentTls').maxTimeMS(timeoutMs).lean();
+        cascadeRole: { $in: ['portal', 'relay'] } }).select('ip cascadeRole ssh.port ssh.username ssh.password ssh.privateKey'
+        + ' xray.agentToken xray.agentPort xray.agentTls')
+        .maxTimeMS(timeoutMs).lean();
+    const peer = dialer => Node.findOne({ _id: dialer, active: true }).select('ip').maxTimeMS(timeoutMs).lean();
     async function observe(row, target) {
         const observedAt = new Date(Date.now());
         const node = await receiver(target.listener);
-        let established = !!node?.xray?.agentToken && await getObservation(request, node, target);
-        if (established) {
+        let observation = node?.xray?.agentToken ? await getObservation(request, node, target) : null;
+        let latencyMs = null;
+        // The authenticated agent is the health proof. RTT is advisory only.
+        if (observation === true && readLatency && (node.ssh?.password || node.ssh?.privateKey)) {
+            try {
+                const dialer = await peer(target.dialer);
+                if (dialer?.ip) {
+                    const ms = await readLatency(node, target.port, dialer.ip);
+                    if (ms != null && (await peer(target.dialer))?.ip === dialer.ip) latencyMs = ms;
+                }
+            } catch { /* Advisory only. */ }
+        }
+        if (observation !== null) {
             const current = await receiver(target.listener);
-            established = !!current && current.ip === node.ip && current.xray?.agentToken === node.xray.agentToken
-                && current.xray?.agentPort === node.xray.agentPort && current.xray?.agentTls === node.xray.agentTls;
+            if (!current || current.ip !== node.ip || current.xray?.agentToken !== node.xray.agentToken
+                || current.xray?.agentPort !== node.xray.agentPort || current.xray?.agentTls !== node.xray.agentTls) observation = null;
+            if (current?.cascadeRole !== node.cascadeRole || ['port', 'username', 'password', 'privateKey']
+                .some(key => current?.ssh?.[key] !== node.ssh?.[key])) latencyMs = null;
         }
         const now = Date.now();
-        established = established && now >= +observedAt && now < +observedAt + maxAgeMs;
+        if (now < +observedAt || now >= +observedAt + maxAgeMs) observation = null;
+        const established = observation === true;
+        if (!established || !Number.isFinite(latencyMs) || latencyMs <= 0) latencyMs = null;
         const exact = key => Object.hasOwn(row, key) ? row[key] : { $exists: false };
         const write = () => Link.updateOne({ ...tupleFilter,
             _id: row._id, portalNode: row.portalNode, bridgeNode: row.bridgeNode,
             updatedAt: row.updatedAt, rebuildApplyEpoch: exact('rebuildApplyEpoch'),
             tunnelPort: row.tunnelPort, tunnelUuid: row.tunnelUuid, tunnelEncryption: exact('tunnelEncryption'),
             rebuildApplied: row.rebuildApplied, rebuildReverseObservation: exact('rebuildReverseObservation'),
-        }, { $set: { rebuildReverseObservation: { version: 1, generation: target.generation, observedAt, established } } },
+        }, { $set: { rebuildReverseObservation: { version: 1, generation: target.generation, observedAt, established, latencyMs,
+            ...(observation === false && { confirmed: true }) } } },
         { timestamps: false, runValidators: true, maxTimeMS: timeoutMs });
-        const result = serializeLinkHealth() ? await publishLinkHealth(async () => checkedHealthWrite(await write())) : await write();
+        const result = serializeLinkHealth() ? await publishLinkHealth(async () => checkedHealthWrite(await write()), reverseSample(row)) : await write();
         return result?.matchedCount === 1 && established;
     }
 
@@ -225,5 +267,5 @@ async function clearOldReverseHealth(Link, id) {
     return serialized ? (await publishLinkHealth(write)) ?? 0 : write();
 }
 
-module.exports = { isReverse, isKcp, hasKcpStatus, kcpApplyFingerprint, projectLinkHealth, clearOldReverseHealth,
+module.exports = { isReverse, isKcp, hasKcpStatus, kcpApplyFingerprint, projectLinkHealth, clearOldReverseHealth, reverseDrawerEvidence, reverseSample,
     unverified, observationSelect, createReverseObserver };

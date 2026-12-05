@@ -28,6 +28,9 @@ const reverseObservationSchema = new mongoose.Schema({
     generation: { type: String, match: /^[a-f0-9]{64}$/, required: true },
     observedAt: { type: Date, required: true },
     established: { type: Boolean, required: true },
+    // Only set on an authenticated negative reply; old false stamps may be I/O failures.
+    confirmed: { type: Boolean },
+    latencyMs: { type: Number, validate: value => value == null || (Number.isFinite(value) && value > 0) },
 }, { _id: false, versionKey: false, strict: 'throw' });
 
 const rebuildExitSchema = new mongoose.Schema({

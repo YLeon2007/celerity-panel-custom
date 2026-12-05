@@ -182,8 +182,9 @@ async function main() {
             assert.ok(geometry.closeY >= geometry.toolbarTop && geometry.closeY <= geometry.toolbarBottom,
                 'close must occupy the original toolbar-overlap band: ' + JSON.stringify(geometry));
             assert.ok(geometry.body.includes(require('../src/locales/ru.json').network.routeNoPortal),
-                'the actual staged selected-link readiness rows must be visible');
-            assert.ok(geometry.body.includes('PPP/L2TP') && geometry.body.toUpperCase().includes('XRAY/VLESS/REALITY'));
+                'the actual staged selected-link route explanation must be visible');
+            assert.ok(geometry.body.includes(require('../src/locales/ru.json').network.linkState.label));
+            assert.doesNotMatch(geometry.body, /PPP\/L2TP|Xray\/VLESS\/REALITY|Готовность клиента/);
             const closeHit = await nativeClick('#nodeInfoClose');
             await browser.wait("!document.getElementById('nodeInfoModal').classList.contains('active')");
             assert.deepEqual(await graph(), before, 'drawer close must not accidentally run Auto Layout or fit');
