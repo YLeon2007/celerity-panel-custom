@@ -1713,6 +1713,7 @@
         "unreachableRemove": "Server “{nodeName}” is unreachable from the panel (SSH is not responding). Check the server or use “Remove unreachable” to remove the link"
       },
       "operationErrors": {
+        "REBUILD_EXTRA_INBOUND_EXIT_INVALID": "An extra inbound exit is unavailable. Apply a new link before selecting it, or choose another direct portal-to-bridge link or the inherited route.",
         "REBUILD_FAILED": "Could not confirm the Rebuild operation. Refresh the topology and check its current state.",
         "REBUILD_COMPONENT_SSH_UNAVAILABLE": "Could not connect to a node over SSH. Check SSH access from the panel.",
         "REBUILD_XRAY_VERSION_UNKNOWN": "Could not verify the Xray version. Check the Xray installation and version on the nodes.",

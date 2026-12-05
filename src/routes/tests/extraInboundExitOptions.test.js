@@ -31,7 +31,8 @@ test('edit GET projects only existing Rebuild portal exit options', async t => {
         tunnelUuid: 'fixture-private-tunnel-marker', ...fields });
     const links = [row(reverse, { name: 'Reverse & direct', mode: 'reverse' }), row(forward, { name: '', mode: 'forward' }),
         row(unrelated, { portalNode: { ...from, _id: other } }), row(pending, { lifecycle: { state: 'deleting' } }),
-        row(relay, { bridgeNode: { ...to, cascadeRole: 'relay' } }), row(inactive, { active: false }), row(missing, { bridgeNode: null })];
+        row(relay, { bridgeNode: { ...to, cascadeRole: 'relay' } }), row(inactive, { active: false }), row(missing, { bridgeNode: null }),
+        row(other, { rebuildApplied: null, name: 'Never-applied draft' })];
     const chain = value => ({ select() { return this; }, populate() { return this; }, lean() { return this; }, sort() { return this; },
         then(resolve, reject) { return Promise.resolve(value).then(resolve, reject); } });
     t.mock.method(HyNode, 'find', () => chain([]));

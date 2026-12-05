@@ -89,6 +89,7 @@ test('domain compiler refuses stale, inactive, retiring, wrong-source, relay and
     const cases = [
         ['stale', () => ({ exitLinkId: id(999) })],
         ['inactive', f => { f.links[0].active = false; }],
+        ['never-applied draft', f => { f.links[0].rebuildApplied = null; }],
         ['not explicitly active', f => { delete f.links[0].active; }],
         ['rebuild retirement', f => { f.links[0].rebuildDelete = true; }],
         ['deletion lifecycle', f => { f.links[0].lifecycle = { state: 'deleting' }; }],

@@ -264,7 +264,7 @@ test('malformed, forbidden, stale and concurrent selector requests do not persis
         refused(await wire.post(portal, form(f.rows, [reverse, forward])));
     }
     f.node.active = true;
-    for (const badState of [{ active: false }, { rebuildDelete: true }, { lifecycle: { state: 'deleting' } },
+    for (const badState of [{ active: false }, { rebuildApplied: null }, { rebuildDelete: true }, { lifecycle: { state: 'deleting' } },
         { rebuildExit: { nodeId: other } }, { mode: 'foreign' }]) {
         const old = f.links[0];
         f.links[0] = { ...old, ...badState };

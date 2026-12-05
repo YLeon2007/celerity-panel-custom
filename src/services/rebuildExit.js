@@ -88,6 +88,8 @@ async function validateExit({ Link, Node, selector, from, to, ingress, component
 
 const inUseRefusals = new WeakMap();
 const exitRefusalForError = error => inUseRefusals.get(error);
+const extraInboundExitRefusals = new WeakSet();
+const isExtraInboundExitRefusal = error => extraInboundExitRefusals.has(error);
 const primary = query => query.read('primary').readConcern('majority');
 const liveEdge = row => row.active === true && row.rebuildDelete !== true && row.lifecycle?.state !== 'deleting';
 
@@ -220,10 +222,11 @@ async function refusePinnedPortals(Node, rows, inboundTags) {
     refusePortals([...portals].map(portal => [portal, names.get(portal)]), inboundTags);
 }
 
-function refusePortals(portals, inboundTags = []) {
+function refusePortals(portals, inboundTags) {
     if (!portals.length) return;
     const error = fail('REBUILD_EXIT_IN_USE');
-    const extraInboundTags = [...new Set(inboundTags.filter(tag => typeof tag === 'string'
+    if (inboundTags !== undefined) extraInboundExitRefusals.add(error);
+    const extraInboundTags = [...new Set((inboundTags ?? []).filter(tag => typeof tag === 'string'
         && /^[a-zA-Z0-9_.-]{1,64}(?![\s\S])/.test(tag)))].sort().slice(0, 100);
     inUseRefusals.set(error, { code: error.code,
         portalNames: [...new Set(portals.map(([portal, name]) => plainName(name) || portal))].sort().slice(0, 100),
@@ -233,4 +236,4 @@ function refusePortals(portals, inboundTags = []) {
 
 module.exports = { inputExit, storedExit, sameExit, exitDto, validateExit, assertExitsUnused, exitRefusalForError,
     assertPortalSourceExitsUnused, assertExtraInboundExitsUnused, assertObservedExtraInboundExitsUnused,
-    extraInboundSelectsLink, plainName, id, validReceipt, PORTAL_EXIT_INVALID };
+    extraInboundSelectsLink, isExtraInboundExitRefusal, plainName, id, validReceipt, PORTAL_EXIT_INVALID };

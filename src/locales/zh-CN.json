@@ -1870,6 +1870,7 @@
         "unreachableRemove": "面板无法访问服务器“{nodeName}”（SSH 无响应）。请检查服务器，或点击“移除不可达链路”移除该链路"
       },
       "operationErrors": {
+        "REBUILD_EXTRA_INBOUND_EXIT_INVALID": "额外入站的出口不可用。请先应用新链路，或选择其他门户到网桥的直连链路或继承路由。",
         "REBUILD_FAILED": "无法确认 Rebuild 操作结果。请刷新拓扑并检查当前状态。",
         "REBUILD_COMPONENT_SSH_UNAVAILABLE": "无法通过 SSH 连接到其中一个节点。请检查面板到节点的 SSH 访问。",
         "REBUILD_XRAY_VERSION_UNKNOWN": "无法确认 Xray 版本。请检查节点上的 Xray 安装及版本。",

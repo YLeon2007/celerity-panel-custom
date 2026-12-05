@@ -278,6 +278,18 @@ test('selected direct extra-inbound edge cannot be removed, disabled or retarget
     assert.deepEqual(f.effects, []);
 });
 
+test('stock Preview carries the never-applied sentinel through link preparation', async t => {
+    const f = directExitFixture(t, { transport: true });
+    f.rows[1].rebuildApplied = null;
+    f.extra.exitLinkId = ids.otherExit;
+    const preimage = f.rows.map(bson);
+    const result = await f.send('POST', '/rebuild/preview', { linkId: ids.otherExit });
+    assert.equal(result.status, 409);
+    assert.equal(result.json.error.code, 'REBUILD_EXTRA_INBOUND_EXIT_INVALID');
+    assert.deepEqual(f.rows, preimage);
+    assert.ok(!f.effects.some(effect => ['stage', 'activate', 'finish'].includes(effect)));
+});
+
 test('inactive unpublished edge still refuses removal while the owning portal selects it', async t => {
     const f = directExitFixture(t);
     f.rows[1].active = false;

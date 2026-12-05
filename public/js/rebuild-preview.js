@@ -614,7 +614,7 @@
         if (!isOperationId(operationId) || data?.operationId !== operationId || data.kind !== 'delete' ||
             data.deleteOutcome !== 'not-dispatched') return;
         const code = data.error?.code;
-        if (stale || status === 409 && code === 'REBUILD_LINK_CHANGED' || status === 400 && code === 'REBUILD_INVALID_REQUEST' ||
+        if (stale || status === 409 && ['REBUILD_LINK_CHANGED', 'REBUILD_EXIT_IN_USE'].includes(code) || status === 400 && code === 'REBUILD_INVALID_REQUEST' ||
             status === 404 && code === 'REBUILD_LINK_NOT_FOUND' || status === 428 && code === 'REBUILD_PREVIEW_REQUIRED') return 'failed';
     }
 
@@ -678,20 +678,26 @@
             let key = 'confirmUnknown';
             const operationId = window.C3RebuildProgress ? beginApply('delete') : undefined;
             if (operationId === null) return await showApplyUnknown();
+            let exitRefusal;
             const send = () => cascadeJson(`/links/${linkId}`, { method: 'DELETE', csrf, body: { expectedPreview }, timeout: 120000, operationId });
             const classify = ({ value }) => deleteReceipt(value, linkId, expectedPreview, operationId);
             try {
                 const tracked = operationId && await window.C3RebuildProgress.track(operationId, 'delete', send, classify);
                 const value = operationId ? tracked.value : await send();
                 if (tracked?.recovered || classify({ value }) === 'succeeded') key = 'ordinaryDeleted';
-                else if (classify({ value }) === 'failed') key = ordinaryStale(value?.status, value?.data, expectedPreview)
-                    ? 'ordinaryStale' : 'confirmRefused';
+                else if (classify({ value }) === 'failed') {
+                    key = ordinaryStale(value?.status, value?.data, expectedPreview) ? 'ordinaryStale' : 'confirmRefused';
+                    if (value?.data?.error?.code === 'REBUILD_EXIT_IN_USE') {
+                        exitRefusal = describeOperationFailure(value.status, value.data.error);
+                    }
+                }
             } catch (_) { /* A lost reply does not prove that Remove was not dispatched. */ }
             if (operationId && key === 'confirmUnknown') {
                 const readback = () => refreshRemovedLink(linkId);
                 return await Promise.all([readback(), showApplyUnknown(operationId, copy.confirmUnknown, readback)]);
             }
             finishApply(operationId);
+            if (exitRefusal) return await showRefusal(exitRefusal.message, exitRefusal.title);
             await showRemovalResult(linkId, key, copy);
         } catch (_) {
             await showRefusal(copy.refused);

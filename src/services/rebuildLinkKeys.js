@@ -147,6 +147,9 @@ async function prepareLinks(Link, links, { persist = false, verify, env = proces
                 const copy = { ...link };
                 delete copy[FIELD];
                 delete copy.rebuildApplied;
+                // Do not expose the applied tunnel receipt to the composer.
+                // Keep only the explicit draft sentinel for exit eligibility.
+                if (link.rebuildApplied === null) Object.defineProperty(copy, 'rebuildApplied', { value: null });
                 delete copy.rebuildAppliedExit;
                 delete copy.classicLifecycleGrant;
                 if (needsKey(link)) {

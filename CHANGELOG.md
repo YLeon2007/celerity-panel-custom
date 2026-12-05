@@ -2,8 +2,8 @@
 
 ## v1.6.52 — Выходы дополнительных входов / Extra inbound exits
 
-- RU: В Rebuild можно выбрать прямую связь портал → шлюз для отдельного дополнительного входа. Геоправила портала выполняются первыми, подписка не меняется. Preview показывает смену маршрута; связь, которая ещё используется входом, удалить нельзя.
-- EN: In Rebuild, an extra portal inbound can use a selected direct portal-to-bridge link. Portal Geo rules take precedence; subscription entries are unchanged. Preview shows route changes, and links still used by an inbound cannot be removed.
+- RU: В Rebuild можно выбрать прямую связь портал → шлюз для отдельного дополнительного входа. Новый черновик связи нужно сначала применить. Геоправила портала выполняются первыми, подписка не меняется. Preview показывает смену маршрута; связь, которая ещё используется входом, удалить нельзя.
+- EN: In Rebuild, an extra portal inbound can use a selected direct portal-to-bridge link. Apply a newly drafted link before selecting it. Portal Geo rules take precedence; subscription entries are unchanged. Preview shows route changes, and links still used by an inbound cannot be removed.
 
 ## v1.6.51 — Состояние связей и журнал Rebuild / Link state and Rebuild journal
 

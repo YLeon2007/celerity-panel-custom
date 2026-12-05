@@ -57,8 +57,8 @@ async function applyPanelExtraInboundExits(current, source, profile, extras, cho
         const Link = require('../models/cascadeLinkModel');
         const Node = require('../models/hyNodeModel');
         await verify();
-        const links = await primary(Link.find({ _id: { $in: selected } })
-            .select('portalNode bridgeNode source target active mode lifecycle rebuildDelete rebuildExit')).lean();
+        const links = await primary(Link.find({ _id: { $in: selected } }))
+            .select('portalNode bridgeNode source target active mode lifecycle rebuildDelete rebuildExit +rebuildApplied').lean();
         const peers = links.map(link => normalizeExtraInboundExitLinkId(link.target ?? link.bridgeNode)).filter(Boolean);
         const bridges = await primary(Node.find({ _id: { $in: peers } }).select('type active role cascadeRole useCustomConfig')).lean();
         const targets = new Map(bridges.map(node => [normalizeExtraInboundExitLinkId(node._id), node]));

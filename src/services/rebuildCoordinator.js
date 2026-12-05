@@ -7,6 +7,7 @@ const {hasReverseObservationEmail}=require('./rebuildReverseIdentity');
 const {refuseStaleKcpPreview}=require('./rebuildKcpAdmission');
 const {hasAccountProfile,planAccountApply}=require('./rebuildAccountApply');
 const {summarize}=require('./rebuildClientChanges');
+const {isExtraInboundExitRefusal}=require('./rebuildExit');
 // The preview fingerprint is opaque and expires when the panel restarts.
 const previewKey=randomBytes(32);
 const fail = code => Object.assign(new Error(code), {code});
@@ -148,6 +149,10 @@ async function runGraph(d, req, retire = false) {
         if (!retire && !req.preview && req.remove === true) deleteRefusals.set(error, req);
         return error;
     };
+    const checkExtraExitBeforeDispatch = async read => {
+        try { return await read(); }
+        catch (error) { throw isExtraInboundExitRefusal(error) ? beforeDeleteDispatch(error) : error; }
+    };
     const progressNodeName = d.progressNodeName ?? d.nodeName;
     // The public node selector is narrower than the trusted internal node seed.
     const nodeSelected=!retire&&req.nodeSelection===true;
@@ -161,7 +166,7 @@ async function runGraph(d, req, retire = false) {
         const inventory=await d.links(), explicitAnchor=inventory.find(row=>id(row)===req.linkId);
         const confirmedLinks=!req.preview && req.expectedPreview?.length===128;
         if (!explicitAnchor && !req.nodeId) {
-            if(req.remove&&req.linkId)await d.assertExitsUnused?.([req.linkId]);
+            if(req.remove&&req.linkId)await checkExtraExitBeforeDispatch(()=>d.assertExitsUnused?.([req.linkId]));
             throw beforeDeleteDispatch(fail(confirmedLinks?'REBUILD_LINK_CHANGED':'REBUILD_LINK_NOT_FOUND'));
         }
         const retirement=retire?retirementScope(inventory,req.nodeId):null;
@@ -187,7 +192,7 @@ async function runGraph(d, req, retire = false) {
             const anchor=nodeSelected?links.filter(row=>row.active===true&&!row.rebuildDelete)
                 .sort((a,b)=>id(a).localeCompare(id(b)))[0]:explicitAnchor;
             const removed=retirement?.incident ?? links.filter(row=>row.rebuildDelete===true || req.remove && id(row)===req.linkId);
-            if(!nodeSelected&&removed.length)await d.assertExitsUnused?.(removed.map(id),retire?req.nodeId:undefined);
+            if(!nodeSelected&&removed.length)await checkExtraExitBeforeDispatch(()=>d.assertExitsUnused?.(removed.map(id),retire?req.nodeId:undefined));
             // Bind both the working rows and the profiles to the opaque token.
             // Separate digests let Apply identify row drift before composing.
             const linkVersion=fingerprintLinks(retirement?links:inputs(inventory));
@@ -232,7 +237,7 @@ async function runGraph(d, req, retire = false) {
                 if(pair.length!==2||new Set(pair.map(p=>p.profile)).size!==2||!pair.every(p=>['main','bridge'].includes(p.profile)))throw fail('REBUILD_INCOMPLETE_PROFILES');
                 const profiles=[], inbounds=[];
                 for(const p of pair){
-                    const before=await d.read(nodeId,p.profile,true);
+                    const before=await checkExtraExitBeforeDispatch(()=>d.read(nodeId,p.profile,true));
                     preimages.push({nodeId,profile:p.profile,config:before});
                     if(p.profile==='main')observedMain.set(nodeId,before);
                     exactProfiles&&=equal(before,p.config);

@@ -9,6 +9,7 @@ const test = require('node:test');
 const { runInNewContext } = require('node:vm');
 const { network, common } = require('../../locales/en.json');
 const { runRebuild } = require('../../services/rebuildCoordinator');
+const { assertExtraInboundExitsUnused } = require('../../services/rebuildExit');
 const { base, mount, pathFor, persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
 
 const [linkId, portal, relay] = ['a', '1', '2'].map(ch => ch.repeat(24));
@@ -23,13 +24,21 @@ async function fixture(t) {
     const link = { _id: linkId, portalNode: portal, bridgeNode: relay, active: true };
     const config = { inbounds: [], outbounds: [] };
     const writes = [], entered = [];
-    const state = { drift: false, lateCode: null };
+    const state = { drift: false, lateCode: null, extraExit: false };
+    const assertExit = () => assertExtraInboundExitsUnused({ find() {
+        const query = { read: () => query, readConcern: () => query, select: () => query,
+            lean: async () => [{ _id: portal, name: 'Portal fixture',
+                xray: { extraInbounds: [{ inboundTag: 'fixture-extra', exitLinkId: linkId }] } }] };
+        return query;
+    } }, [link]);
     const d = { global: fn => fn(async () => {}), withNodes: (_, fn) => fn(), links: async () => [link],
+        assertExitsUnused: async () => { if (state.extraExit) await assertExit(); },
         build: async ids => ({ candidates: ids.flatMap(nodeId => ['main', 'bridge'].map(profile => ({ nodeId, profile, config }))) }),
         read: async () => state.drift ? { ...config, log: { loglevel: 'warning' } } : config,
         stagePair: async () => { writes.push('stage'); }, prepareActivation: async () => { writes.push('prepare'); },
         persistKeys: async () => { writes.push('keys'); }, markDelete: async () => { writes.push('mark'); },
-        putPair: async () => { writes.push('put'); if (state.lateCode) throw Object.assign(Error(), { code: state.lateCode }); },
+        putPair: async () => { writes.push('put'); if (state.lateCode === 'REBUILD_EXIT_IN_USE') await assertExit();
+            if (state.lateCode) throw Object.assign(Error(), { code: state.lateCode }); },
         finish: async () => { writes.push('finish'); },
     };
     const service = { execute: input => { entered.push(input.remove && !input.preview ? 'delete' : 'preview'); return runRebuild(d, input); } };
@@ -40,7 +49,8 @@ async function fixture(t) {
     return { ...app, preview, remove, lookup, link, state, writes, entered };
 }
 
-for (const [name, status, code] of [['profile drift', 409, stale], ['topology drift', 409, changed], ['validation', 400, 'REBUILD_INVALID_REQUEST']]) {
+for (const [name, status, code] of [['profile drift', 409, stale], ['topology drift', 409, changed],
+    ['extra-inbound exit selected', 409, 'REBUILD_EXIT_IN_USE'], ['validation', 400, 'REBUILD_INVALID_REQUEST']]) {
     test(`ordinary DELETE receipt: ${name} before dispatch is session and kind bound`, async t => {
         const f = await fixture(t), id = randomUUID();
         const preview = await f.preview();
@@ -48,9 +58,11 @@ for (const [name, status, code] of [['profile drift', 409, stale], ['topology dr
         const expectedPreview = preview.body.previewId;
         if (name === 'profile drift') f.state.drift = true;
         if (name === 'topology drift') f.link.priority = 2;
+        if (name === 'extra-inbound exit selected') f.state.extraExit = true;
         const result = await f.remove(id, { expectedPreview: name === 'validation' ? null : expectedPreview });
         assert.equal(result.status, status);
         assert.equal(result.body.error.code, code);
+        if (name === 'extra-inbound exit selected') assert.deepEqual(result.body.error.extraInboundTags, ['fixture-extra']);
         assert.deepEqual(f.writes, []);
         assert.equal(f.entered.filter(kind => kind === 'delete').length, name === 'validation' ? 0 : 1);
         assert.equal(result.body.operationId, id);
@@ -65,19 +77,20 @@ for (const [name, status, code] of [['profile drift', 409, stale], ['topology dr
         assert.equal((await f.lookup(randomUUID())).status, 404);
         assert.equal((await f.status(id)).status, 404);
         // A repeated ID with a fresh ticket cannot turn a refusal receipt into a replay.
+        f.state.extraExit = false;
         const fresh = await f.preview();
         assert.equal((await f.remove(id, { expectedPreview: fresh.body.previewId })).status, 409);
         assert.deepEqual(f.writes, []);
     });
 }
 
-test('ordinary DELETE receipt: the same conflict after publication stays unknown', async t => {
+for (const late of [changed, 'REBUILD_EXIT_IN_USE']) test(`ordinary DELETE receipt: ${late} after publication stays unknown`, async t => {
     const f = await fixture(t), id = randomUUID();
     const { body: { previewId: expectedPreview } } = await f.preview();
-    f.state.lateCode = changed;
+    f.state.lateCode = late;
     const result = await f.remove(id, { expectedPreview });
     assert.equal(result.status, 409);
-    assert.equal(result.body.error.code, changed);
+    assert.equal(result.body.error.code, late);
     assert(f.writes.includes('mark') && f.writes.includes('put'));
     assert.notEqual(result.body.deleteOutcome, 'not-dispatched');
     assert.equal((await f.lookup(id)).status, 404);
@@ -126,17 +139,31 @@ async function controller(t, f, deliver) {
         for (let i = 0; i < 200; i++) { if (predicate()) return; await tick(); }
         assert.fail('dialog or lookup did not settle');
     };
-    const start = async () => {
+    const start = async (beforeConfirm = () => { f.state.drift = true; }) => {
         const result = actions.remove(edgeId);
         await wait(() => dialog.open);
         assert.equal(get('Apply').hidden, false);
-        f.state.drift = true;
+        beforeConfirm();
         get('Apply').onclick();
         await wait(() => dialog.open);
         return { result };
     };
     return { actions, start, wait, dialog, get, labels, pending, calls, acknowledgements };
 }
+
+test('ordinary DELETE UI shows the selected input only on a bound pre-dispatch refusal', async t => {
+    const f = await fixture(t);
+    const ui = await controller(t, f, (_method, _path, reply) => reply);
+    const { result } = await ui.start(() => { f.state.extraExit = true; });
+    assert.equal(ui.get('Warning').textContent, ui.labels.extraInboundExitInUse.replace('{tags}', 'fixture-extra'));
+    assert.equal(ui.get('Apply').hidden, true);
+    assert.deepEqual(ui.acknowledgements, ['failed']);
+    assert.equal(ui.pending.has('c3.rebuild.pendingDelete'), false);
+    assert.equal(ui.calls.filter(([method]) => method === 'DELETE').length, 1);
+    assert.deepEqual(f.writes, []);
+    ui.dialog.close();
+    assert.equal(await result, false);
+});
 
 for (const mode of ['matching reply', 'unbound 409', 'wrong reply ID', 'lost reply']) test(`ordinary DELETE receipt: modern UI ${mode}`, async t => {
     const f = await fixture(t);

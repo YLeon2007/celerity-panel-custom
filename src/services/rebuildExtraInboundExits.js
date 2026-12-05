@@ -21,7 +21,10 @@ const eligible = (node, role) => (node?.role ?? node?.cascadeRole) === role
 // eligibility, not the wire settings (which the ordinary composer validates).
 function isExtraInboundExitLink(portal, link, bridge) {
     if (!eligible(portal, 'portal') || !eligible(bridge, 'bridge') || link?.active !== true
-        || (link.rebuildDelete != null && link.rebuildDelete !== false) || link.lifecycle != null
+        // A never-applied draft is eligible for panel-only removal without a
+        // MAIN observation. Install its physical link before it can be used
+        // as an ingress exit, even when the draft is already active.
+        || link.rebuildApplied === null || (link.rebuildDelete != null && link.rebuildDelete !== false) || link.lifecycle != null
         || link.rebuildExit != null
         || (link.mode !== undefined && link.mode !== 'reverse' && link.mode !== 'forward')) return false;
     try {
