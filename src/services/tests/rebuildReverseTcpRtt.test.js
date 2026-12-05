@@ -49,7 +49,10 @@ function fixture(readLatency, role = 'relay') {
             assert.equal(filter._id, linkId);
             assert.equal(filter.portalNode, listener);
             assert.deepEqual(filter.updatedAt, row.updatedAt);
-            assert.deepEqual(filter.rebuildApplied, row.rebuildApplied);
+            assert.deepEqual(filter.$expr.$cond[1].$let.in.$and, [
+                { $eq: [{ $size: '$$fields' }, 5] },
+                { $setEquals: ['$$fields', { $literal: Object.entries(row.rebuildApplied).map(([k, v]) => ({ k, v })) }] },
+            ]);
             assert.deepEqual(filter.rebuildReverseObservation, row.rebuildReverseObservation ?? { $exists: false });
             assert.equal(options.timestamps, false);
             assert.equal(options.runValidators, true);
