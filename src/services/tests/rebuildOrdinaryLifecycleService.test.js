@@ -105,7 +105,9 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
         if (forceLateDrift) lateDrift = true;
         return d.activateSerial({ ids:nodes,before:preimages,after:candidates,lifecycle,anchorId:L,selectedMainTransition:inspection.transition },verify);
     })) };
-    const serial = { createSerialApply: ({admit})=> async (linkId,{run,confirmation,selectedMainTransition})=>{
+    const invalidations = [];
+    install('../cascadeService',{ _invalidateTopologyCache(){invalidations.push('topology');} });
+    const serial = { createSerialApply: ({admit,invalidate})=> async (linkId,{run,confirmation,selectedMainTransition})=>{
         assert.equal(linkId,L); assert.equal(selectedMainTransition,confirmation.selectedMainTransition);
         return run(async (verify,retain)=>{
             if (forceLateDrift) lateDrift = true;
@@ -115,6 +117,7 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
             assert.equal(beforeSha256,configPin.sha256);
             assert.ok(after.equals(Buffer.from(JSON.stringify(buildAgentConfig(card,token,62080,61000,true,{enabled:false}),null,2))));
             assert.equal(authority.peers.get(B).agentConfig,undefined);
+            await invalidate({subscriberPublication:true});
             activations++;
             return { status:'applied' }; // consumer sentinel; no writer or settlement fixture here
         });
@@ -122,15 +125,17 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
     const mod = { exports:{} };
     compileFunction(readFileSync(filename,'utf8'),['require','module','exports'],{filename})(path=>
         path==='./rebuildCoordinator'&&!joined?coordinator:path==='./rebuildSerialApply'?serial:stockRequire(path),mod,mod.exports);
-    const db = {}, locks = { async run(fn) { assert.equal(held,false); held=true; runs++;
+    const acquisitions = [];
+    const db = {}, locks = { async run(fn, options) { assert.equal(held,false); held=true; runs++; acquisitions.push(options);
         try { return await fn(()=>assert.ok(held),()=>assert.fail('no retained writer in a read fixture')); }
         finally { held=false; }
     } };
     const service = mod.exports.createRebuildService({ env, locks,
         Link:{db,find:()=>query(links)}, Node:{db,find:()=>query(cards),findOne:({_id})=>query(cards.find(n=>n._id===_id))},
-        State:{db,find:()=>query([])}, L2tpUser:{db}, assertNoRelayAccountIntent:async()=>{}, sync:{async _getUsersForNode(){ return []; }}, cache:{},
+        State:{db,find:()=>query([])}, L2tpUser:{db}, assertNoRelayAccountIntent:async()=>{}, sync:{async _getUsersForNode(){ return []; }},
+        cache:{async invalidateNodes(){invalidations.push('nodes');},async invalidateAllSubscriptions(){invalidations.push('subscriptions');}},
         ...(injected&&{connect:async node=>require('../rebuildTransport').createTransport(node)}) });
-    return { configPin, changeGeneration(){configPin.generation=['1','2','7'];}, driftAtHandoff(){forceLateDrift=true;},
+    return { configPin, acquisitions, invalidations, changeGeneration(){configPin.generation=['1','2','7'];}, driftAtHandoff(){forceLateDrift=true;},
         counts:()=>({pinned,closed,runs,activations,hostCommands}), run(preview, confirmation){ return service.execute({
             nodeId:P,nodeSelection:true,preview,...(!preview&&(confirmation??{expectedPreview:'a'.repeat(128),acceptClientChanges:'b'.repeat(64)})) }); } };
 }
@@ -178,4 +183,6 @@ for (const drop of [false,true]) test(`ordinary coordinator and stock service jo
     assert.notEqual(fresh.previewId,preview.previewId);
     assert.equal((await f.run(false,{expectedPreview:fresh.previewId,acceptClientChanges:fresh.acceptClientChanges})).allowed,true);
     assert.equal(f.counts().activations,1);
+    assert.deepEqual(f.acquisitions.at(-1),{allowStaleUnlock:false});
+    assert.deepEqual(f.invalidations,['nodes','subscriptions','topology']);
 });

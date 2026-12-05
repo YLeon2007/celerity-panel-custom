@@ -723,17 +723,18 @@ router.post('/:id/sync', requireScope('nodes:write'), async (req, res) => {
         
         if (node.type === 'xray' && require('../services/rebuildMode').isRebuildEnabled()) {
             // Join only admission to the existing writer, not the remote work.
-            const start = Promise.withResolvers();
+            let acknowledgeStart;
+            const start = new Promise(resolve => { acknowledgeStart = resolve; });
             let started = false;
             const work = syncService.updateNodeConfig(node, { onStarted: () => {
                 started = true;
-                start.resolve(true);
+                acknowledgeStart(true);
             } }).then(() => false, error => {
                 if (!started) throw error;
                 logger.error('[Nodes API] Rebuild Xray sync failed after admission');
                 return false;
             });
-            if (!await Promise.race([start.promise, work])) {
+            if (!await Promise.race([start, work])) {
                 return res.status(409).json({ code: 'REBUILD_NODE_SYNC_NOT_STARTED', error: 'Node sync was not started' });
             }
         } else {

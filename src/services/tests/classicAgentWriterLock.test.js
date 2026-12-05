@@ -24,7 +24,7 @@ const main = { inbounds: [], outbounds: [], routing: { rules: [] } };
 const unused = () => assert.fail('unmodeled effect');
 const logger = { debug() {}, info() {}, error() {}, warn() {} };
 
-function load(path, deps, real = []) {
+function load(path, deps, real = [], PromiseImpl = Promise) {
     const filename = require.resolve(path);
     const mod = { exports: {} };
     const requireDep = name => {
@@ -32,7 +32,7 @@ function load(path, deps, real = []) {
         if (real.includes(name)) return require(name.startsWith('./') ? name.replace('./', '../') : name);
         assert.fail(`Unexpected dependency ${name} from ${path}`);
     };
-    compileFunction(readFileSync(filename, 'utf8'), ['require', 'module'], { filename })(requireDep, mod);
+    compileFunction(readFileSync(filename, 'utf8'), ['require', 'module', 'Promise'], { filename })(requireDep, mod, PromiseImpl);
     return mod.exports;
 }
 
@@ -182,7 +182,7 @@ function fixture(t, { managed = false } = {}) {
         pauseUpload() { return uploadGate = gate(); }, pauseSocket() { return socketGate = gate(); },
         pauseSync() { return syncGate = gate(); }, unackStatus() { statusAck = false; },
         failKit() { kitFailure = new Error('fixture kit refused'); },
-        mountSync() {
+        mountSync(PromiseImpl) {
             const express = require('express');
             const auth = load('../../middleware/auth', { '../utils/logger': logger, '../services/cacheService': {} });
             const router = load('../../routes/nodes', { ...inert(['../models/realityGuardPolicy', '../models/hyUserModel',
@@ -193,7 +193,7 @@ function fixture(t, { managed = false } = {}) {
                 express, '../models/hyNodeModel': Node, '../utils/logger': logger, '../middleware/auth': auth,
                 '../services/nodeSetup': setup, '../services/syncService': sync, '../services/rebuildRelayRoleGuard': guard,
                 '../services/rebuildMode': require('../rebuildMode'), './panel/csrf': { requirePanelCsrf: unused },
-            }, ['node:util']);
+            }, ['node:util'], PromiseImpl);
             const app = express();
             app.use('/api/nodes', (req, _res, next) => { req.apiKey = { scopes: ['nodes:write'] }; next(); }, router);
             return () => new Promise((resolve, reject) => {
@@ -395,4 +395,13 @@ test('REST forced Sync does not report started or send when syncing status is un
         code: 'REBUILD_NODE_SYNC_NOT_STARTED', error: 'Node sync was not started',
     } });
     assert.deepEqual(f.events, ['fresh card', 'sync admission']);
+});
+
+test('REST forced Sync works without Promise.withResolvers in the runtime', bounded, async t => {
+    class RuntimePromise extends Promise { static withResolvers = undefined; }
+    const f = fixture(t, { managed: true });
+    const response = await f.mountSync(RuntimePromise)();
+    assert.equal(response.status, 200);
+    await withNodes([id], async () => {});
+    assert.equal(f.events.filter(x => x === '/sync').length, 1);
 });

@@ -302,6 +302,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const ordinaryEligible=nodeSelected&&!settledRelay&&!req.remove&&alreadyHeld===undefined&&
             env.C3_REBUILD_CHAIN_APPLY==='1'&&stockSerialAvailable&&connectBoundRelay===createBoundRelayTransport&&
             compose===composeRebuildProfiles&&typeof env.ENCRYPTION_KEY==='string'&&env.ENCRYPTION_KEY.trim().length>=32;
+        const ordinaryConfirmed=ordinaryEligible&&req.preview!==true&&
+            /^[a-f0-9]{128}(?![\s\S])/.test(req.expectedPreview??'')&&/^[a-f0-9]{64}(?![\s\S])/.test(req.acceptClientChanges??'');
         const ordinaryTransports=new Map();
         let clientPublicationCard, clientPublicationMain, extraEditPreimage, editedExtraPublication, preparedClientPublication;
         const accountNetworkProofs=new Map();
@@ -371,7 +373,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             return !retire&&!req.preview&&!req.remove
                 ? require('./rebuildLinkHealthPublication').duringHealthApply(()=>fn(verifyApply))
                 : fn(verifyApply);
-        },serialEligible&&!req.preview?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>
+        },(serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>
             usingTransports(ordinaryTransports,()=>usingTransports(transports,fn))),
             links:retire?observedLinks:()=>{
                 const query=Link.find(nodeSelected?{}:{$or:[{active:true},{rebuildDelete:true}]},null,fullLinkRead);
@@ -608,8 +610,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const card=nodeSelected&&nodes.find(n=>String(n._id)===req.nodeId);
                 if(ordinaryEligible&&card?.cascadeRole==='portal'&&!singleton&&!states.size&&!bindings.size&&
                     !accountExitsByRelay.size&&!kcpLinks.length&&!transit?.blocked&&!withdrawal&&
-                    (req.preview===true||(/^[a-f0-9]{128}(?![\s\S])/.test(req.expectedPreview??'')&&
-                        /^[a-f0-9]{64}(?![\s\S])/.test(req.acceptClientChanges??'')))&&typeof retainApply==='function'&&
+                    (req.preview===true||ordinaryConfirmed)&&typeof retainApply==='function'&&
                     Link.db&&Link.db===Node.db&&Link.db===State.db&&
                     prepared.every((link,i)=>!Object.hasOwn(link,'_rebuildVless')||Object.hasOwn(links[i],keyEnvelopeField))){
                     ordinaryMainComposition={composition,card,coreIdentities};
@@ -1106,7 +1107,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         hasStoredAccountExit:(states,verify)=>hasStoredAccountExit(L2tpUser,states,verify),
         syncNodeUsers:(id,options)=>sync.syncRebuildNodeUsersAfterResume(id,options),
         publishedKeyMismatch:inconsistentPublishedKey,admit,
-        async invalidate(){await cache.invalidateAllSubscriptions();await require('./cascadeService')._invalidateTopologyCache();},
+        async invalidate({subscriberPublication=false}={}){
+            if(subscriberPublication)await cache.invalidateNodes();
+            await cache.invalidateAllSubscriptions();
+            require('./cascadeService')._invalidateTopologyCache();
+        },
     });
     const serial=typeof serialMainAuthority==='function'&&makeSerial(serialMainAuthority);
     let unreachable;
