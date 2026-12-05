@@ -61,11 +61,11 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
     const requests = [], errors = [];
     const readbacks = [];
     let scenario, present, reads, pageReads, holdRead, waiting, reply, nodePresent, releaseConfirm, applied;
-    const nodeReads = [];
+    const nodeReads = [], linkReads = [];
     const reset = (mode, response) => {
         scenario = mode; present = true; reads = 0; pageReads = 0; holdRead = false; waiting = releaseConfirm = null; reply = response;
         nodePresent = true; applied = false;
-        requests.length = errors.length = nodeReads.length = readbacks.length = 0;
+        requests.length = errors.length = nodeReads.length = readbacks.length = linkReads.length = 0;
     };
     const server = createServer(async (req, res) => {
         const send = (data, status = 200, type = 'application/json') => {
@@ -91,6 +91,13 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                 return send(`<!doctype html><link rel="stylesheet" href="/css/style.min.css">${html}`, 200, 'text/html; charset=utf-8');
             }
             if (req.method === 'GET' && route.startsWith('/api/cascade/rebuild/operations/')) return send({}, 404);
+            if (req.method === 'GET' && route === '/favicon.ico') return send('', 404, 'text/plain');
+            if (req.method === 'GET' && route === normalDelete) {
+                const status = present ? 200 : 404;
+                linkReads.push(status);
+                return present ? send({ _id: linkId, status: 'deployed' })
+                    : send({ error: { code: 'CASCADE_LINK_NOT_FOUND' } }, status);
+            }
             if (route === '/api/cascade/topology' && req.method === 'GET') {
                 reads++;
                 if (applied) readbacks.push(route);
@@ -651,10 +658,20 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             const state = await browser.evaluate(`(() => { const el = document.querySelector('${editCard}'); return [el.open, el.innerText, typeof window.C3RebuildPreview, typeof window._networkCsrfToken]; })()`);
             throw Error(`Node card did not open: ${JSON.stringify({ state, reads, errors })}`, { cause: error });
         }
-        await browser.click(editLink); await browser.wait(visibleDialog);
+        await browser.click(editLink);
+        try { await browser.wait(visibleDialog); }
+        catch (error) {
+            const state = await browser.evaluate(`(() => {
+                const button = document.querySelector(${JSON.stringify(editLink)});
+                return { control: !!button, pending: C3RebuildPreview.isRemovingUnreachable(),
+                    open: ${visibleDialog} };
+            })()`);
+            throw Error(`Node detail Preview did not open: ${JSON.stringify({ state, dispatches: requests.length, errors: errors.length })}`, { cause: error });
+        }
         await browser.click(apply); await waitForResult(words('en').oneSideDeleted.replace('{reachable}', () => reachableName));
         await browser.wait(`!document.querySelector('${editLink}, [data-node-cascade-link]')`);
         assert.deepEqual(requests, [postPreview, confirm()]);
+        assert.deepEqual(linkReads, [404], 'stock link readback confirms why the detail action disappeared');
         assert.equal(pageReads, 1);
 
         await open({ classic: true });
