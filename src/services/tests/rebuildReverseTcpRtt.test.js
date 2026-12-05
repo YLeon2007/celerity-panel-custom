@@ -54,23 +54,33 @@ function fixture(readLatency, role = 'relay') {
     const Link = {
         find: () => query(() => [row]),
         findOne: () => query(() => row),
-        async updateOne(filter, update, options) {
-            assert.equal(filter._id, linkId);
-            assert.equal(filter.portalNode, listener);
-            assert.deepEqual(filter.updatedAt, row.updatedAt);
-            assert.deepEqual(filter.$expr.$cond[1].$let.in.$and, [
-                { $eq: [{ $size: '$$fields' }, 5] },
-                { $setEquals: ['$$fields', { $literal: Object.entries(row.rebuildApplied).map(([k, v]) => ({ k, v })) }] },
-            ]);
-            assert.deepEqual(filter.rebuildReverseObservation, row.rebuildReverseObservation ?? { $exists: false });
-            assert.equal(options.timestamps, false);
-            assert.equal(options.runValidators, true);
-            assert.deepEqual(Object.keys(update.$set), ['rebuildReverseObservation']);
-            state.writes.push(update.$set.rebuildReverseObservation);
-            if (filter.rebuildApplyEpoch?.$exists === false ? row.rebuildApplyEpoch !== undefined
-                : filter.rebuildApplyEpoch !== row.rebuildApplyEpoch) return { acknowledged: true, matchedCount: 0 };
-            row = { ...row, ...update.$set };
-            return { acknowledged: true, matchedCount: 1 };
+        async validate(update, paths) {
+            assert.deepEqual(paths, ['rebuildReverseObservation']);
+            assert.deepEqual(Object.keys(update), paths);
+        },
+        collection: {
+            async findOne(filter, options) {
+                assert.deepEqual(filter, { _id: linkId });
+                assert.deepEqual(options.projection, { rebuildApplied: 1 });
+                return { rebuildApplied: structuredClone(row.rebuildApplied) };
+            },
+            async updateOne(filter, update, options) {
+                assert.equal(filter._id, linkId);
+                assert.equal(filter.portalNode, listener);
+                assert.deepEqual(filter.updatedAt, row.updatedAt);
+                assert.deepEqual(Object.entries(filter.rebuildApplied), Object.entries(row.rebuildApplied));
+                assert.deepEqual(filter['rebuildApplied.0'], { $exists: false });
+                assert.equal(filter.$expr, undefined);
+                assert.deepEqual(filter.rebuildReverseObservation, row.rebuildReverseObservation ?? { $exists: false });
+                assert.deepEqual(Object.keys(options), ['maxTimeMS']);
+                assert.ok(options.maxTimeMS > 0);
+                assert.deepEqual(Object.keys(update.$set), ['rebuildReverseObservation']);
+                state.writes.push(update.$set.rebuildReverseObservation);
+                if (filter.rebuildApplyEpoch?.$exists === false ? row.rebuildApplyEpoch !== undefined
+                    : filter.rebuildApplyEpoch !== row.rebuildApplyEpoch) return { acknowledged: true, matchedCount: 0 };
+                row = { ...row, ...update.$set };
+                return { acknowledged: true, matchedCount: 1 };
+            },
         },
     };
     const Node = { findOne(filter) {
@@ -550,14 +560,16 @@ test('RTT errors warn at most once per node in ten minutes and never expose raw 
     const warn = t.mock.method(logger, 'warn', () => {}), error = t.mock.method(logger, 'error', () => {});
     let now = performance.now();
     t.mock.method(performance, 'now', () => now);
-    t.mock.method(NodeSSH.prototype, 'readTcpInfo', async () => { throw new Error(marker); });
+    const ssh = t.mock.method(NodeSSH.prototype, 'readTcpInfo', async () => { throw new Error(marker); });
     const a = { ...fixture().node, _id: randomUUID() }, b = { ...a, _id: randomUUID() };
     for (const node of [a, a, b]) assert.equal(await readReverseTcpRtt(node, port, peerIp), null);
+    assert.equal(ssh.mock.callCount(), 2, 'negative results are cached per node');
     assert.equal(warn.mock.callCount(), 2);
-    now += 599_999;
+    now += 540_000;
     assert.equal(await readReverseTcpRtt(a, port, peerIp), null);
+    assert.equal(ssh.mock.callCount(), 3);
     assert.equal(warn.mock.callCount(), 2);
-    now += 1;
+    now += 60_000;
     assert.equal(await readReverseTcpRtt(a, port, peerIp), null);
     assert.equal(warn.mock.callCount(), 3);
     assert.equal(error.mock.callCount(), 0);

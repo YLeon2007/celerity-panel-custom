@@ -111,6 +111,7 @@ async function loadSnapshot(id, key, card) {
         return ports;
     } catch {
         warnUnavailable(id);
+        remember(snapshots, id, { key, ports: null }, snapshotTtl);
         return null;
     }
 }
@@ -125,7 +126,7 @@ async function readReverseTcpRtt(node, port, dialerIp) {
         const peer = fingerprint(dialer);
         const cached = snapshots.get(id);
         if (cached) {
-            if (cached.key === key && performance.now() < cached.expires) return cached.ports.get(port)?.get(peer) ?? null;
+            if (cached.key === key && performance.now() < cached.expires) return cached.ports?.get(port)?.get(peer) ?? null;
             forget(snapshots, id);
         }
         let pending = active.get(id);
