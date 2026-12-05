@@ -187,7 +187,13 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                     profile, change: 'replace', protectedChanged: false, sections: ['routing'],
                 })) })) });
             if (route === normalDelete && req.method === 'DELETE') {
-                if (reply?.ordinaryError) return send(reply.ordinaryError, 409);
+                if (reply?.ordinaryError) {
+                    if (!reply.preDispatch) return send(reply.ordinaryError, 409);
+                    const operationId = req.headers['x-rebuild-operation-id'];
+                    assert.match(operationId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+                    assert.equal(req.headers['x-rebuild-operation-journal'], '1');
+                    return send({ ...reply.ordinaryError, operationId, kind: 'delete', deleteOutcome: 'not-dispatched' }, 409);
+                }
                 if (reply?.ordinaryHang) {
                     res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 100 });
                     return res.write('{');
@@ -559,7 +565,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         }
 
         for (const [map, frame, expected] of [
-            [false, { ordinaryError: { error: { code: 'REBUILD_PREVIEW_CHANGED' }, preview: ordinaryReport('b'.repeat(128)) } }, 'ordinaryStale'],
+            [false, { preDispatch: true, ordinaryError: { error: { code: 'REBUILD_PREVIEW_CHANGED' }, preview: ordinaryReport('b'.repeat(128)) } }, 'ordinaryStale'],
             [true, { ordinaryError: { error: { code: 'REBUILD_PREVIEW_CHANGED' } } }, 'confirmUnknown'],
             [false, { ordinaryHang: true }, 'confirmUnknown'],
         ]) {
