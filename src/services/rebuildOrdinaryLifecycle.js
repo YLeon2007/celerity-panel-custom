@@ -1,0 +1,113 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { isDeepStrictEqual: equal } = require('node:util');
+const { buildAgentConfig } = require('./buildAgentConfig');
+const { MAIN, BRIDGE } = require('./classicAppliedConfig');
+const { normalizeAgentConfig } = require('./rebuildTransitMainApply');
+
+const digest = data => createHash('sha256').update(data).digest('hex');
+const sha = value => typeof value === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(value);
+const port = n => Number.isInteger(n) && n >= 1 && n <= 65535;
+const tag = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}(?![\s\S])/.test(value);
+const unavailable = () => Object.assign(new Error('REBUILD_MAIN_AUTHORITY_UNPROVED'), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
+const need = condition => { if (!condition) throw unavailable(); };
+
+// Same option resolution as classic refresh, without Settings.get() (which
+// can insert) or ensureIngestToken() (which can mint or replace a credential).
+// A missing default settings document is equivalent to shipping disabled.
+async function readAgentRefreshOptions(node, readSettings = () => require('../models/settingsModel').findById('settings')
+    .select('accessLogs.enabled accessLogs.nodeScope accessLogs.nodeIds accessLogs.ingestUrl nodeAuth.insecure')
+    .read('primary').readConcern('majority').exec()) {
+    const { nodeShouldShip, resolveIngestUrl, accessLogPathForNode } = require('./accessLogs/provisionService');
+    const settings = await readSettings();
+    const ingestUrl = nodeShouldShip(node, settings) && resolveIngestUrl(settings);
+    if (!ingestUrl) return { enabled: false };
+    const { ingestTokenEncrypted, ingestTokenHash } = node.xray?.accessLogs ?? {};
+    need(typeof ingestTokenEncrypted === 'string' && ingestTokenEncrypted && sha(ingestTokenHash));
+    const ingestToken = require('./cryptoService').decrypt(ingestTokenEncrypted);
+    need(typeof ingestToken === 'string' && ingestToken && digest(ingestToken) === ingestTokenHash);
+    // Remaining limits are the exact defaults in buildAgentConfig.
+    return { enabled: true, path: accessLogPathForNode(node), ingestUrl, ingestToken, insecureTls: !!settings.nodeAuth?.insecure };
+}
+
+function agentConfigSuccessor(node, change, observed, accessLogs) {
+    try {
+        const xray = node.xray ?? {}, { agentToken } = xray;
+        // Match refresh's fallback, but do not accept a non-stock native API
+        // endpoint or a card port whose observer uses a different default.
+        const agentPort = xray.agentPort || 62080, apiPort = xray.apiPort || 61000;
+        need(typeof agentToken === 'string' && agentToken && port(agentPort) &&
+            agentPort === (xray.agentPort ?? 62080) && apiPort === 61000 && accessLogs &&
+            sha(observed?.agentConfigPin?.sha256));
+        const config = buildAgentConfig(node, agentToken, agentPort, apiPort, xray.agentTls !== false, accessLogs);
+        const current = observed.flows, added = change.added.length === 1, changed = (added ? change.added : change.removed)[0];
+        need(change.edited.length === 0 && change.added.length + change.removed.length === 1 && tag(changed) &&
+            changed !== config.inbound_tag && Array.isArray(current) && current.length > 0 && current.length <= 16 &&
+            current.every(pair => Array.isArray(pair) && pair.length === 2 && tag(pair[0]) && ['', 'xtls-rprx-vision'].includes(pair[1])) &&
+            new Set(current.map(([name]) => name)).size === current.length && current[0][0] === config.inbound_tag);
+        const next = config.inbounds.map(({ tag, flow }) => [tag, flow]);
+        need(current.some(([name]) => name === changed) === !added && next.some(([name]) => name === changed) === added &&
+            equal(current.filter(([name]) => name !== changed), next.filter(([name]) => name !== changed)));
+        const encode = value => Buffer.from(JSON.stringify(value, null, 2));
+        // For Drop, recover only the removed tag/flow from the native loaded
+        // roster; never try to reconstruct a vanished card descriptor. Exact
+        // hash equality proves every other config field, not just the roster.
+        const predecessor = encode({ ...config, inbounds: current.map(([tag, flow]) => ({ tag, flow })) });
+        need(digest(predecessor) === observed.agentConfigPin.sha256);
+        const input = { tag: changed, beforeSha256: observed.agentConfigPin.sha256, after: encode(config) };
+        normalizeAgentConfig(input, current.map(([name]) => name).sort());
+        return input;
+    } catch { return undefined; }
+}
+
+// Only fixed paths and a bounded, stdin-free observer, on the existing
+// attested MAIN transport. Compare both open descriptors and both original
+// names before returning hashes; no profile or agent content leaves here.
+const profileProbe = String.raw`import hashlib, json, os, stat, sys
+from contextlib import ExitStack
+
+def stamp(s):
+    return [str(s.st_dev), str(s.st_ino), str(s.st_ctime_ns)]
+
+def unique(items):
+    result = dict(items)
+    assert len(result) == len(items)
+    return result
+
+try:
+    with ExitStack() as stack:
+        rows = []
+        for path in sys.argv[1:]:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            stack.callback(os.close, fd)
+            s = os.fstat(fd)
+            assert stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == 0 and not s.st_mode & 0o7022
+            with open(fd, 'rb', closefd=False) as f:
+                raw = f.read((8 << 20) + 1)
+            assert 0 < len(raw) <= 8 << 20 and type(json.loads(raw.decode('utf-8'), object_pairs_hook=unique)) is dict
+            rows.append((path, fd, stamp(s), hashlib.sha256(raw).hexdigest()))
+        for path, fd, generation, _ in rows:
+            assert stamp(os.fstat(fd)) == stamp(os.stat(path, follow_symlinks=False)) == generation
+    print(json.dumps([[value, generation] for _, _, generation, value in rows]))
+except Exception:
+    sys.exit(70)
+`;
+const quote = str => `'${str.replaceAll("'", "'\\''")}'`;
+const observedPair = `exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(profileProbe)} ${MAIN} ${BRIDGE}`;
+const observedBridge = `exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(profileProbe)} ${BRIDGE}`;
+const generation = value => Array.isArray(value) && value.length === 3 && value.every(leaf =>
+    typeof leaf === 'string' && /^(0|[1-9][0-9]{0,24})(?![\s\S])/.test(leaf));
+async function observeProfilePins(transport, bridgeOnly = false) {
+    need(await transport.verifyMainConnection() === true);
+    const result = await transport.observeMain(bridgeOnly ? observedBridge : observedPair);
+    need(result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string' && result.stdout.length <= 512);
+    let rows;
+    try { rows = JSON.parse(result.stdout); } catch { throw unavailable(); }
+    need(Array.isArray(rows) && rows.length === (bridgeOnly ? 1 : 2) && rows.every(row =>
+        Array.isArray(row) && row.length === 2 && sha(row[0]) && generation(row[1])));
+    need(await transport.verifyMainConnection() === true);
+    return rows;
+}
+
+module.exports = { readAgentRefreshOptions, agentConfigSuccessor, observeProfilePins, digest };

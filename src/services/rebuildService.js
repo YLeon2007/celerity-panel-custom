@@ -295,11 +295,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const removedBySource=new Map();
         const checkObservedExitRemoval=(id,p,config)=>removedBySource.has(id)&&p==='main'
             ? assertObservedExtraInboundExitsUnused(Node,removedBySource.get(id),config) : undefined;
-        // A node selector is for the ordinary pair writer, not consent to an
-        // anchor-bound account write or a serial MAIN/agent window. Those
-        // submodes still require the existing explicit-link flow.
+        // Scoped serial and account paths still require an explicit link.
+        // The separate ordinary lifecycle hook gets only a proved anchor.
         const serialEligible=env.C3_REBUILD_CHAIN_APPLY==='1'&&(!!serial||stockSerialAvailable)&&!retire&&!nodeSelected&&!req.remove&&(req.preview===true||req.expectedPreview?.length===128);
-        let stockInputs, accountPorts, accountExits, checkClientAuthority, selectedMainComposition;
+        let stockInputs, accountPorts, accountExits, checkClientAuthority, selectedMainComposition, ordinaryMainComposition, ordinaryMainAdmission;
+        const ordinaryEligible=nodeSelected&&!settledRelay&&!req.remove&&alreadyHeld===undefined&&
+            env.C3_REBUILD_CHAIN_APPLY==='1'&&stockSerialAvailable&&connectBoundRelay===createBoundRelayTransport&&
+            compose===composeRebuildProfiles&&typeof env.ENCRYPTION_KEY==='string'&&env.ENCRYPTION_KEY.trim().length>=32;
+        const ordinaryTransports=new Map();
         let clientPublicationCard, clientPublicationMain, extraEditPreimage, editedExtraPublication, preparedClientPublication;
         const accountNetworkProofs=new Map();
         const readAccountNetwork=async transport=>{
@@ -368,7 +371,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             return !retire&&!req.preview&&!req.remove
                 ? require('./rebuildLinkHealthPublication').duringHealthApply(()=>fn(verifyApply))
                 : fn(verifyApply);
-        },serialEligible&&!req.preview?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>usingTransports(transports,fn)),
+        },serialEligible&&!req.preview?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>
+            usingTransports(ordinaryTransports,()=>usingTransports(transports,fn))),
             links:retire?observedLinks:()=>{
                 const query=Link.find(nodeSelected?{}:{$or:[{active:true},{rebuildDelete:true}]},null,fullLinkRead);
                 return (nodeSelected?query.read('primary').readConcern('majority'):query).lean();
@@ -406,7 +410,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 return hasDirectLifecycle(state)&&state.routeGroup==null&&state.routingMode==='follow-relay'&&state.routingVersion===1;
             },
             async build(ids,links,retirement,singleton,anchor){
-                const readNodes=()=>Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT}${!retire&&!req.remove?` +${publicationField}`:''}`).lean();
+                const readNodes=majority=>{
+                    const query=Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT}${!retire&&!req.remove?` +${publicationField}`:''}`);
+                    return (majority?query.read('primary').readConcern('majority'):query).lean();
+                };
                 const nodes=ids.length?await readNodes():[];
                 if(nodes.length!==ids.length||nodes.some(n=>n.type!=='xray'||!n.active||n.useCustomConfig))throw fail('REBUILD_NODE_UNSUPPORTED');
                 for(const node of nodes)inventoryNames.set(String(node._id),node.name);
@@ -569,8 +576,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const selectedNodes=rows=>rows.map(({agentLastSeen,updatedAt,onlineUsers,traffic,...node})=>node)
                     .sort((a,b)=>String(a._id).localeCompare(String(b._id)));
                 const admittedClientNodes=selectedNodes(nodes);
-                checkClientAuthority=async()=>{
-                    if(!isDeepStrictEqual(selectedNodes(await readNodes()),admittedClientNodes))throw fail('REBUILD_PREVIEW_CHANGED');
+                checkClientAuthority=async(majority)=>{
+                    if(!isDeepStrictEqual(selectedNodes(await readNodes(majority)),admittedClientNodes))throw fail('REBUILD_PREVIEW_CHANGED');
                     const current=await installedStates(ids,{});
                     if(!isDeepStrictEqual(current,states)||!isDeepStrictEqual(await readRelayAccountExits(L2tpUser,
                         {states:current,bindings,verifyLock}),accountExitsByRelay))throw fail('REBUILD_L2TP_STATE_TRANSITION');
@@ -599,6 +606,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 let extraClientRoster, publicationAuthority=clientAuthority;
                 const card=nodeSelected&&nodes.find(n=>String(n._id)===req.nodeId);
+                if(ordinaryEligible&&card?.cascadeRole==='portal'&&!singleton&&!states.size&&!bindings.size&&
+                    !accountExitsByRelay.size&&!kcpLinks.length&&!transit?.blocked&&!withdrawal&&
+                    (req.preview===true||(/^[a-f0-9]{128}(?![\s\S])/.test(req.expectedPreview??'')&&
+                        /^[a-f0-9]{64}(?![\s\S])/.test(req.acceptClientChanges??'')))&&typeof retainApply==='function'&&
+                    Link.db&&Link.db===Node.db&&Link.db===State.db&&
+                    prepared.every((link,i)=>!Object.hasOwn(link,'_rebuildVless')||Object.hasOwn(links[i],keyEnvelopeField))){
+                    ordinaryMainComposition={composition,card,coreIdentities};
+                }
                 const changedRows=(rows,main)=>rows.filter(row=>{
                     const next=main?.inbounds?.find(i=>i.tag===row.tag&&i.protocol==='vless');
                     return next&&managedInboundSha256(next)!==row.inboundSha256;
@@ -632,11 +647,121 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             ? {clientAuthority,extraEdit:{before:extraClientRoster.applied,after:editedExtraPublication.update}} : false;
                     }
                 }
-                return {coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,candidates:candidates.map(p=>{
+                return {coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,
+                    ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card}),candidates:candidates.map(p=>{
                     if(p.profile!=='main')return p;
                     const tags=mismatched.get(p.nodeId).filter(tag=>p.config.inbounds.some(i=>i.tag===tag&&i.protocol==='vless'));
                     return tags.length?{...p,publishedKeyMismatchTags:tags}:p;
                 })};
+            },
+            async inspectOrdinaryLifecycle({nodes,links,preimages,candidates,lifecycle,anchor,singleton,checkSnapshot}){
+                if(!ordinaryMainComposition||ordinaryMainAdmission||ordinaryTransports.size||singleton||!anchor||!lifecycle?.change)return;
+                const {composition,card,coreIdentities}=ordinaryMainComposition;
+                const {change,binding:cardBinding}=lifecycle, id=req.nodeId;
+                const anchorId=String(anchor._id);
+                const anchorFor=rows=>rows.filter(row=>row.active===true&&!row.rebuildDelete)
+                    .map(row=>String(row._id)).sort((a,b)=>a.localeCompare(b))[0];
+                if(change.nodeId!==id||typeof cardBinding!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(cardBinding)||
+                    !links.length||links.length>128||nodes.length<2||nodes.length>128||
+                    !/^[a-f0-9]{24}(?![\s\S])/.test(anchorId)||anchorFor(links)!==anchorId||
+                    links.some(row=>row.active!==true||row.rebuildDelete||row.lifecycle||isKcp(row)))return;
+                const held=nodes.map(nodeLockVerifier), root=env.ENCRYPTION_KEY;
+                const verify=async()=>{
+                    const owned=()=>env.C3_REBUILD_CHAIN_APPLY==='1'&&env.ENCRYPTION_KEY===root&&held.every(check=>check());
+                    if(!owned())throw fail('REBUILD_LOCK_LOST');
+                    await verifyApply();
+                    if(await checkSnapshot()===false)throw fail('REBUILD_PREVIEW_CHANGED');
+                    await checkClientAuthority(true);
+                    await verifyApply();
+                    if(!owned())throw fail('REBUILD_LOCK_LOST');
+                };
+                try {
+                    const {observeMain,mainCardIdentity,mainCardBinding,deriveRoutes}=require('./rebuildMainAuthority');
+                    const {readAgentRefreshOptions,agentConfigSuccessor,observeProfilePins,digest}=require('./rebuildOrdinaryLifecycle');
+                    await verify();
+                    const freshBindings=new Map();
+                    await openTransports(composition.nodes,states,ordinaryTransports,freshBindings,verifyLock,preflight,true);
+                    if(freshBindings.size)return;
+                    const transport=ordinaryTransports.get(id), before=preimages.find(row=>row.nodeId===id&&row.profile==='main')?.config,
+                        after=candidates.find(row=>row.nodeId===id&&row.profile==='main')?.config;
+                    if(!before||!after||!transport)return;
+                    const verifyTrust=async()=>{
+                        await verifyTunnelTrust(composition.links,composition.panelTls,ordinaryTransports);
+                        for(const [peerId,[version,buildDigest]] of coreIdentities){
+                            const core=await ordinaryTransports.get(peerId).requireSupportedCoreIdentity();
+                            if(core.version!==version||core.buildDigest!==buildDigest)throw fail('REBUILD_PREVIEW_CHANGED');
+                        }
+                        if(await transport.checkMainRoutingService(before)!==true)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                    };
+                    await verifyTrust();
+                    const pins=new Map();
+                    for(const peerId of nodes){
+                        const peer=ordinaryTransports.get(peerId), pair=await observeProfilePins(peer);
+                        for(const [index,profile] of ['main','bridge'].entries()){
+                            const row=preimages.find(row=>row.nodeId===peerId&&row.profile===profile);
+                            if(!row?.config||!isDeepStrictEqual(await peer.readExact(profile,pair[index][0]),row.config))return;
+                        }
+                        pins.set(peerId,pair);
+                    }
+                    // Applied rows pin the exact old source MAIN, never the
+                    // resserialized object or a digest from another node.
+                    if(links.some(row=>typeof row.rebuildApplyEpoch!=='string'||!/^[a-f0-9]{32}(?![\s\S])/.test(row.rebuildApplyEpoch)||
+                        row.rebuildAppliedMainSha256!==pins.get(String(row.portalNode))?.[0][0]))return;
+                    const observed=await observeMain(transport,card,true);
+                    if(!isDeepStrictEqual([observed.main,observed.generation],pins.get(id)[0]))return;
+                    const readOptions=async()=>{
+                        const fresh=await Node.findOne({_id:card._id,active:true,type:'xray'})
+                            .select('xray.accessLogs.ingestTokenHash +xray.accessLogs.ingestTokenEncrypted')
+                            .read('primary').readConcern('majority').lean();
+                        if(!fresh)throw fail('REBUILD_PREVIEW_CHANGED');
+                        return readAgentRefreshOptions({...card,xray:{...card.xray,accessLogs:fresh.xray?.accessLogs}});
+                    };
+                    const agentConfig=agentConfigSuccessor(card,change,observed,await readOptions());
+                    if(!agentConfig)return;
+                    const proposed=JSON.parse(agentConfig.after).inbounds;
+                    const managed=rows=>rows.map(([tag])=>tag);
+                    const validFlows=(rows,image)=>rows.every(([tag,flow])=>{
+                        const inbound=image.inbounds.find(row=>row.tag===tag&&row.protocol==='vless');
+                        return Array.isArray(inbound?.settings?.clients)&&inbound.settings.clients.every(client=>(client.flow??'')===flow);
+                    });
+                    const successor=proposed.map(({tag,flow})=>[tag,flow]);
+                    if(!validFlows(observed.flows,before)||!validFlows(successor,after))return;
+                    deriveRoutes([before],managed(observed.flows));
+                    deriveRoutes([after],managed(successor));
+                    const verifyProfiles=async includeSelectedMain=>{
+                        for(const [peerId,pair] of pins){
+                            const bridgeOnly=peerId===id&&!includeSelectedMain;
+                            if(!isDeepStrictEqual(await observeProfilePins(ordinaryTransports.get(peerId),bridgeOnly),
+                                bridgeOnly?pair.slice(1):pair))throw fail('REBUILD_PREVIEW_CHANGED');
+                        }
+                    };
+                    const verifyOptions=async()=>{
+                        const current=agentConfigSuccessor(card,change,observed,await readOptions());
+                        if(!current?.after.equals(agentConfig.after))throw fail('REBUILD_PREVIEW_CHANGED');
+                    };
+                    await verify();
+                    await verifyProfiles(true);
+                    if(!isDeepStrictEqual(await observeMain(transport,card,true),observed))return;
+                    await verifyOptions();
+                    await verify();
+                    const transition=Object.freeze({id:'portal-inbound-membership-1',nodeId:id,phase:'prepare',before,after,agentConfig});
+                    const binding=digest(JSON.stringify(['rebuild-ordinary-main-lifecycle-v1',anchorId,cardBinding,[...pins].sort(),
+                        composition.nodes.map(node=>[String(node._id),mainCardIdentity(node),digest(JSON.stringify(mainCardBinding(node)))]).sort(),
+                        observed,digest(agentConfig.after)]));
+                    if(!req.preview){
+                        stockInputs={env,transports:ordinaryTransports,bindings:freshBindings,composition,
+                            admittedNodes:composition.nodes,admittedStates:states,verifyApply,
+                            selectedMainReadFence:{observed,verifyProfiles,async verifyBefore(){
+                                await verify();await verifyTrust();await verifyOptions();await verify();
+                            }}};
+                        ordinaryMainAdmission={transition,anchorId,cardBinding};
+                    }
+                    return {binding,transition};
+                }catch{
+                    // No parser output, node credentials, or native evidence
+                    // is part of a refusal. Do not fall back to another writer.
+                    return undefined;
+                }
             },
             ...(selectedMainReader&&{async inspectSelectedMain({nodes,links,preimages,candidates,change,checkSnapshot}){
                 if(!selectedMainComposition)return;
@@ -832,8 +957,18 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 return missing;
             }}),
             async activateSerial(confirmation,verify){
-                if(!serialEligible||verify!==verifyApply||typeof retainApply!=='function')throw fail('REBUILD_LOCK_LOST');
+                const {selectedMainTransition,anchorId,lifecycle}=confirmation;
+                if(verify!==verifyApply||typeof retainApply!=='function')throw fail('REBUILD_LOCK_LOST');
                 const joined={confirmation,...(req.progress&&{progress:req.progress}),run:fn=>withHeldLock(verifyLock,retainApply,()=>fn(verify,retainApply))};
+                if(selectedMainTransition!==undefined){
+                    if(!ordinaryMainAdmission||ordinaryMainAdmission.transition!==selectedMainTransition||
+                        ordinaryMainAdmission.anchorId!==anchorId||ordinaryMainAdmission.cardBinding!==lifecycle?.binding)
+                        throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                    await closeTransports(transports);
+                    const provider=require('./rebuildMainAuthority').createSerialMainAuthority({...stockInputs,confirmation,selectedMainTransition});
+                    return makeSerial(provider)(anchorId,{...joined,selectedMainTransition});
+                }
+                if(!serialEligible)throw fail('REBUILD_LOCK_LOST');
                 if(serial){
                     // The explicit constructor seam supplies its own readers.
                     await closeTransports(transports);

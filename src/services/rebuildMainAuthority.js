@@ -255,8 +255,10 @@ function bootstrapDirect(state, nodeId, machineId) {
 // agentConfig is {tag,beforeSha256,after:Buffer}; neither bytes nor the step
 // come from a posted request. Forward the admitted peer's managed and
 // agentConfig to runJournaledMainApply, preserving its directional callbacks.
+// The optional read fence keeps the Preview's exact native preimage (not
+// just the parsed topology) until the journaled writer takes over MAIN.
 function createSerialMainAuthority({ env, transports, bindings, composition, admittedNodes, admittedStates, verifyApply, confirmation, stores,
-    selectedMainTransition }) {
+    selectedMainTransition, selectedMainReadFence }) {
     return async ({ ids, nodes, links, states, verify }) => {
         need(env.C3_REBUILD_CHAIN_APPLY === '1' && confirmation);
         const root = env.ENCRYPTION_KEY;
@@ -275,6 +277,12 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
         // Parent has already proved this selected delta from the frozen graph
         // and exact applied rows, under the same ordinary lock owner.
         const selected = selectedMainTransition;
+        if (selectedMainReadFence) {
+            need(selected);
+            await selectedMainReadFence.verifyBefore();
+            await selectedMainReadFence.verifyProfiles(true);
+            await fence();
+        }
         if (selected !== undefined) {
             need(selected?.phase === 'prepare' && selected.agentConfig && ids.includes(selected.nodeId) && before.length === after.length);
             const key = row => `${row.nodeId}:${row.profile}`;
@@ -319,6 +327,7 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
             } };
             if (own.length) {
                 const first = await observeMain(transport, node, !!selected);
+                if (selectedMainReadFence) need(equal(first, selectedMainReadFence.observed));
                 if (withdrawal) need(equal(await transport.read('main'), baselineMain.get(id)) &&
                     await transport.readMainSha256() === first.main);
                 const managed = first.flows.map(pair => pair[0]).sort();
@@ -415,6 +424,11 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
             async openWindow(id, options, note) {
                 const entry = touched.get(id);
                 need(entry);
+                if (selectedMainReadFence) {
+                    await selectedMainReadFence.verifyBefore();
+                    await selectedMainReadFence.verifyProfiles(true);
+                    need(equal(await observeMain(entry.transport, entry.node, true), entry.first));
+                }
                 await fence(undefined, undefined, note);
                 return entry.transport.openMainWindow({ ...options, timeout: 30 * 60 * 1000, bootstrap: entry.bootstrap });
             },
@@ -423,7 +437,8 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
                 const proof = await hostProof(id, snap, undefined, phase === 'after' && entry.cfg ? ctx : undefined);
                 if (phase === 'before') {
                     need(equal(proof.agent, entry.latest?.agent ?? entry.first.agent));
-                    if (withdrawal && !entry.latest) need(equal(proof, entry.first));
+                    if ((withdrawal || selectedMainReadFence) && !entry.latest) need(equal(proof, entry.first));
+                    if (selectedMainReadFence) await selectedMainReadFence.verifyProfiles(false);
                     entry.sync = null;
                 } else {
                     need(phase === 'after' && entry.sync && equal(entry.sync.snap, snap) && equal(entry.sync.agent, proof.agent));
@@ -466,6 +481,7 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
             },
             async verifyTerminal(ctx, latest) {
                 const evidence = [];
+                if (selectedMainReadFence) await selectedMainReadFence.verifyProfiles(false);
                 if (withdrawal) {
                     for (const [id, entry] of touched) if (!latest.has(id)) {
                         need(ctx.direction === 'rollback' && !entry.latest);
@@ -486,4 +502,4 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
         };
     };
 }
-module.exports = { createSerialMainAuthority, mainCardIdentity, mainCardBinding, MAIN_CARD_SELECT, PATHS };
+module.exports = { createSerialMainAuthority, mainCardIdentity, mainCardBinding, MAIN_CARD_SELECT, PATHS, observeMain, deriveRoutes };
