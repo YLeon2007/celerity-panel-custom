@@ -1,5 +1,7 @@
 'use strict';
 
+const { operationErrorMessage: copy } = require('../../services/rebuildOperationErrors');
+
 process.env.C3_REBUILD_ENABLED = 'true';
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
@@ -187,8 +189,10 @@ test('mounted Rebuild API rejects malformed exit selectors before draft or trans
         { rebuildAppliedExit: choose(ids.bridge) },
     ]) {
         const result = await send('POST', '/links', { ...create, ...details });
-        assert.deepEqual(result, { status: 400, json: { error: { code: Object.hasOwn(details, 'rebuildExit')
-            ? 'REBUILD_PORTAL_EXIT_INVALID' : 'REBUILD_INVALID_REQUEST' } } }, JSON.stringify(details));
+        const code = Object.hasOwn(details, 'rebuildExit') ? 'REBUILD_PORTAL_EXIT_INVALID' : 'REBUILD_INVALID_REQUEST';
+        assert.deepEqual(result, { status: 400, json: { error: { code,
+            ...(code === 'REBUILD_INVALID_REQUEST' && { message: copy(code) }),
+        } } }, JSON.stringify(details));
     }
     assert.equal(insert.mock.callCount() + update.mock.callCount(), 0);
     assert.deepEqual(effects, []);
@@ -250,7 +254,7 @@ test('a duplicate geo edge survives removal, but removing the entire relay/targe
     assert.equal(selectedChannel(), egressTag({ id: ids.exit, mode: 'reverse' }));
     effects.length = 0;
     assert.deepEqual(await send('PUT', `/links/${ids.exit}`, { active: false, expectedPreview: first.json.previewId }),
-        { status: 428, json: { error: { code: 'REBUILD_PREVIEW_REQUIRED' } } });
+        { status: 428, json: { error: { code: 'REBUILD_PREVIEW_REQUIRED', message: copy('REBUILD_PREVIEW_REQUIRED') } } });
     assert.equal((await tool('manage_cascade', { action: 'update', id: ids.exit, data: { active: false } })).status, 428);
     assert.equal(rows[0].active, true);
     const previewRemove = () => send('POST', '/rebuild/preview', { linkId: ids.exit, remove: true });
@@ -635,7 +639,7 @@ test('joined core: mounted draft → Preview/Apply → map and MCP readback pres
     const beforeFailedReceipts = receipts();
     failReadback(true);
     assert.deepEqual(await send('POST', `${path}/deploy`, { expectedPreview: clear.previewId }),
-        { status: 409, json: { error: { code: 'REBUILD_READBACK_MISMATCH' } } });
+        { status: 409, json: { error: { code: 'REBUILD_READBACK_MISMATCH', message: copy('REBUILD_READBACK_MISMATCH') } } });
     failReadback(false);
     assert.equal(update.mock.callCount(), beforeFailedApply);
     assert.deepEqual(receipts(), beforeFailedReceipts);

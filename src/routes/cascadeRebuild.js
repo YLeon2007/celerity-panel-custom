@@ -5,8 +5,9 @@ const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./pane
 const {createRebuildService}=require('../services/rebuildService');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
 const {componentFor,previewForError,liveScopedTransitionUnavailable}=require('../services/rebuildCoordinator');
-const {neighborRefusalForError}=require('../services/rebuildNeighborRefusal');
+const {neighborRefusalForError,componentSshUnavailable}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
+const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessage}=require('../services/rebuildOperationErrors');
 const {detectLanguage,t}=require('../middleware/i18n');
 const {listenerCollisionCode,listenerCollisionForError}=require('../modules/relay-l2tp/domain/rebuildListenerCollision');
 function formatListenerCollision(req,res,error){
@@ -137,11 +138,6 @@ function fingerprintIssueForError(error,code){
 }
 // API and panel clients use the same localized, plain-text refusal. Only typed
 // data from the admission policy is included, never raw runtime/driver errors.
-const udpPortCopy={
-    en:'Node {nodeName}: UDP port {port} is already reserved. Choose a different mKCP port.',
-    ru:'Нода {nodeName}: UDP-порт {port} уже занят. Выберите другой порт для mKCP.',
-    'zh-CN':'节点 {nodeName}：UDP 端口 {port} 已被占用。请选择其他 mKCP 端口。',
-};
 function formatOperationRefusal(req,res,error){
     const refusal=operationRefusalForError(error);
     if(!refusal)return;
@@ -150,8 +146,8 @@ function formatOperationRefusal(req,res,error){
     const versionCopy=key=>t(`network.rebuildKcpVersion${key}`,lang);
     const {code,minimumVersion}=refusal;
     if(!refusal.issues)return {code,message:versionCopy('PreviewChanged')};
-    const transportCopy=code==='REBUILD_L2TP_KCP_LISTENER_UNSUPPORTED'
-        ?t('network.rebuildKcpL2tpListenerUnsupported',lang):(udpPortCopy[lang]||udpPortCopy.en);
+    const transportCopy=t(code==='REBUILD_L2TP_KCP_LISTENER_UNSUPPORTED'
+        ?'network.rebuildKcpL2tpListenerUnsupported':'network.rebuildKcpUdpPortConflict',lang);
     const issues=refusal.issues.map(issue=>({ ...issue,message:copy(minimumVersion
         ?versionCopy(issue.reason==='too_old'?'TooOld':'Unknown'):transportCopy, {...issue,minimumVersion}) }));
     return {code,...(minimumVersion&&{minimumVersion}),issues,message:issues.map(issue=>issue.message).join(' ')};
@@ -181,7 +177,22 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             ??exitRefusalForError(e)??formatOperationRefusal(req,res,e)??neighborRefusalForError(e);
         const preview=previewForError(e);
         const fingerprintIssue=fingerprintIssueForError(e,code);
-        const error=refusal??(code===listenerCollisionCode?formatListenerCollision(req,res,e):{code});
+        let error=refusal;
+        if(!error){
+            if(code===listenerCollisionCode)error=formatListenerCollision(req,res,e);
+            else {
+                const observed=operationSshFailureForError(e);
+                const requestedLink=req.body?.linkId??req.body?.domainLinkId;
+                const removeHint=observed?.incidentLinkId&&objectId(requestedLink)&&requestedLink.toLowerCase()===observed.incidentLinkId
+                    && req.path==='/rebuild/preview'&&env.C3_REBUILD_REMOVE_UNREACHABLE==='1'&&!req.apiKey&&req.session?.authenticated===true;
+                const sshFailure=observed&&{nodeId:observed.nodeId,...(observed.nodeName&&{nodeName:observed.nodeName}),...(removeHint&&{removeHint:true})};
+                // This projection is display/API vocabulary only; settlement
+                // and HTTP status below use the original operation code.
+                const publicCode=code===componentSshUnavailable?'REBUILD_FAILED':publicOperationErrorCode(code);
+                const message=operationErrorMessage(publicCode,res.locals.lang||detectLanguage(req),sshFailure);
+                error={code:publicCode,...(sshFailure&&{sshFailure}),...(message&&{message})};
+            }
+        }
         // Track local validation separately from errors thrown by the writer.
         // Node-selected and consented Apply can recheck mKCP after staging or
         // preparation; the diagnostic's type alone does not prove its phase.

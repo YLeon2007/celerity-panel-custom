@@ -1,5 +1,7 @@
 'use strict';
 
+const { operationErrorMessage: copy } = require('../../services/rebuildOperationErrors');
+
 // The mounted cascade read router snapshots its mode when it is imported.
 // This node:test worker exercises Rebuild for its entire lifetime.
 process.env.C3_REBUILD_ENABLED = 'true';
@@ -223,7 +225,7 @@ for (const [mode, transport, initial] of [
         try {
             const refused = await request(app, '/api/cascade/links/' + linkId, { method: 'PUT', session, headers, body: { name: 'Rejected' } });
             assert.equal(refused.status, 409);
-            assert.deepEqual(JSON.parse(refused.body), { error: { code: 'REBUILD_FAILED' } });
+            assert.deepEqual(JSON.parse(refused.body), { error: { code: 'REBUILD_FAILED', message: copy('REBUILD_FAILED') } });
             assert.equal(failSave.mock.callCount(), 1);
             assert.deepEqual(row, beforeFailure);
         } finally { failSave.mock.restore(); }

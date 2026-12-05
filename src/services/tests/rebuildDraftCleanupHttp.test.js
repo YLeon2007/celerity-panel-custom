@@ -1,5 +1,7 @@
 'use strict';
 
+const { operationErrorMessage: copy } = require('../../services/rebuildOperationErrors');
+
 process.env.PANEL_DOMAIN ||= 'panel.fixture.invalid';
 process.env.ACME_EMAIL ||= 'local@fixture.invalid';
 process.env.ENCRYPTION_KEY ||= '01234567890123456789012345678901';
@@ -54,7 +56,7 @@ test('mounted rebuild drafts preserve the acknowledged write and primary refusal
     const draft = { name: 'created', portalNodeId: String(cards[0]._id), bridgeNodeId: String(cards[1]._id),
         tunnelSecurity: 'none', tunnelPort: 24001, priority: 1, autoDeploy: false };
     const cleanup = 'REBUILD_LOCK_RELEASE_UNCONFIRMED';
-    const refused = (code, linkId, status = 409) => ({ status, body: { error: { code },
+    const refused = (code, linkId, status = 409) => ({ status, body: { error: { code, message: copy(code) },
         ...(linkId ? { desiredSaved: true, linkId } : {}),
     } });
 

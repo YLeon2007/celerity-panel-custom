@@ -105,8 +105,7 @@
             : causeCode === 'REBUILD_XRAY_VERSION_UNKNOWN' ? labels?.rebuildCoreVersionUnknown : '';
     }
 
-    // Free-form backend messages can contain short credentials, not just long
-    // key-like tokens. Show only known diagnostics or a bounded machine code.
+    // Rebuild displays only fixed local copy, even for enum-shaped input.
     function describeTopologyError(payload, fallback) {
         const err = payload && payload.error;
         const validationCode = Array.isArray(payload && payload.errors)
@@ -118,10 +117,15 @@
             || validationCode
             || (err && err.code)
             || null;
+        if (typeof window !== 'undefined' && window._c3Rebuild === true) {
+            const copy = window.C3RebuildPreview?.operationErrorText;
+            return copy?.(err) || copy?.({ code: causeCode }) || cascadeSettingsErrorText(causeCode)
+                || copy?.({ code: 'REBUILD_FAILED' }) || fallback;
+        }
         const localized = cascadeSettingsErrorText(causeCode);
         if (localized) return localized;
         const mapped = topologyCauseText(causeCode);
-        if (mapped) return mapped + ' (' + causeCode + ')';
+        if (typeof mapped === 'string' && mapped) return mapped + ' (' + causeCode + ')';
         if (typeof causeCode === 'string' && /^[A-Z][A-Z0-9_]{1,64}$/.test(causeCode)) {
             return 'Операция не выполнена (' + causeCode + ')';
         }
@@ -390,8 +394,9 @@
                     await preview.showRefusal(refusal);
                     throw new RebuildFingerprintRefusal(refusal);
                 }
-                const code = report?.error?.code;
-                throw new RebuildPreviewStopped(cascadeSettingsErrorText(code) || code || unavailable);
+                const generic = preview.describeOperationFailure?.(response.status, report?.error);
+                await preview.showRefusal(generic?.message || describeTopologyError(report, unavailable), generic?.title || previewLabels.operationErrorTitle);
+                throw new RebuildApplyStopped();
             }
         }
         let stopped;
@@ -2137,8 +2142,8 @@
                     throw new RebuildApplyStopped();
                 }
             } else {
-                const detail = dialog.describeApplyFailure(res?.status, data?.error)?.message
-                    || topologyCauseText(data?.error?.code);
+                const detail = res?.status === 409 && data?.operationId === operationId && data.applyOutcome === 'unknown'
+                    ? dialog.describeApplyFailure(res.status, data.error)?.message : undefined;
                 await Promise.all([loadTopology(), dialog.showApplyUnknown(operationId, detail, loadTopology)]);
                 throw new RebuildApplyStopped();
             }

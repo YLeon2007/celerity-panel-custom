@@ -478,8 +478,9 @@ test('bridge placeholder refusal: actual Deploy toast uses localized guidance on
             const app = makeApp(undefined, Object.assign(new Error('private fixture detail'), { code }));
             const ui = mount('nodes', lang, app.stale, true, call => dispatch(app, call));
             await ui.context._cascadeDeploy(linkId);
-            assert.ok(ui.toast().includes(code));
-            assert.equal(ui.toast().includes(t('network.bridgePlaceholderUnproved', lang)), code === bridge);
+            assert.ok(ui.toast().includes(t(code === bridge ? 'network.bridgePlaceholderUnproved'
+                : `network.rebuildPreview.operationErrors.${code}`, lang)));
+            assert.doesNotMatch(ui.toast(), /REBUILD_L2TP_APPLY_/);
             assert.doesNotMatch(ui.toast(), /private fixture detail/);
             assert.deepEqual(app.calls.map(call => call.preview), [true, false]);
         }
@@ -1076,6 +1077,23 @@ test('unknown phase stays inspect-only; a lost release ACK never yields retry co
     assert.deepEqual(paths, [lockPath, lockPath, releasePath]);
 });
 
+test('localized link Preview failures render close-only on the Rebuild map', async () => {
+    for (const lang of ['ru', 'en', 'zh-CN']) {
+        const code = 'REBUILD_INVALID_EDGE_ROLE';
+        const app = makeApp(Object.assign(new Error(privateText), { code }));
+        const opened = Promise.withResolvers();
+        const ui = mount('nodes', lang, app.stale, true, call => dispatch(app, call), { onDialog: opened.resolve });
+        const action = ui.context._cascadeDeploy(linkId);
+        const dialog = await openedBy({ ...ui, opened: opened.promise }, action);
+        assert.equal(ui.document.getElementById('rebuildPreviewWarning').textContent,
+            t(`network.rebuildPreview.operationErrors.${code}`, lang));
+        assert.equal(ui.document.getElementById('rebuildPreviewApply').hidden, true);
+        dialog.close();
+        await action;
+        assert.deepEqual(ui.requests.map(call => call.pathname), [previewPath]);
+    }
+});
+
 const collisionCode = 'REBUILD_LISTENER_COLLISION';
 function listenerCollision(name = 'Сервер 2', inboundTag = 'subscriber-in', port = 24443) {
     const nodes = ['portal', 'bridge'].map((cascadeRole, i) => ({ _id: String(i + 1).repeat(24),
@@ -1290,7 +1308,8 @@ test('chain Apply accepts only explicit link-bound consent and tracks validation
         const id = randomUUID();
         const reply = await confirm(body, id);
         assert.equal(reply.status, 400);
-        assert.deepEqual(await reply.json(), { error: { code: 'REBUILD_INVALID_REQUEST' }, operationId: id, applyOutcome: 'not-dispatched' });
+        assert.deepEqual(await reply.json(), { error: { code: 'REBUILD_INVALID_REQUEST',
+            message: t('network.rebuildPreview.operationErrors.REBUILD_INVALID_REQUEST', 'ru') }, operationId: id, applyOutcome: 'not-dispatched' });
         assert.deepEqual(await (await app.request(operationPath + id, { headers: { cookie: 'fixture=session' } })).json(),
             { operationId: id, status: 'not-dispatched' });
     }

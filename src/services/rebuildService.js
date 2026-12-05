@@ -2,7 +2,8 @@
 const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled}=require('./rebuildMode');
 const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview}=require('./rebuildCoordinator');
-const {checkNeighborRefusal,componentSshUnavailable,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
+const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
+const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
 const {withNodes,makeLocks,nodeLockVerifier,persistUnreachableIntent}=require('./rebuildLocks');
 const {composeRebuildProfiles,composeRebuildProfilesWithAccountExits}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {resolveAccountExit}=require('../modules/relay-l2tp/domain/rebuildAccountExit');
@@ -319,16 +320,13 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 return work(settlementSession);
             }},
         }:Link;
-        // Reuse the existing Preview identity read for a drawer diagnostic;
-        // never probe at render time or make this evidence for Apply/Remove.
-        const reportsPreviewSsh=id=>req.preview===true&&!retire&&(
-            nodeSelected ? id!==req.nodeId : !req.remove&&!!req.linkId&&!alreadyHeld&&!settledRelay);
-        const preflight=async(id,fn)=>{
+        const preflight=async(id,fn,anchor)=>{
             try{return await fn();}
             catch(error){
-                if(reportsPreviewSsh(id)&&error?.code===componentSshUnavailable){
+                if(nodeSelected&&req.preview===true&&id!==req.nodeId&&operationSshFailureForError(error)?.nodeId===id){
                     throw componentPreviewSshRefusal(id);
                 }
+                if(anchor&&req.preview===true&&!retire)markIncidentLink(error,anchor);
                 if(retire&&id!==req.nodeId&&(networkErrors.has(error?.code)||error?.code==='REBUILD_L2TP_SSH_CONNECT_FAILED')){
                     throw Object.assign(fail('REBUILD_NEIGHBOR_UNAVAILABLE'),{nodeId:id,
                         detail:error.code==='REBUILD_L2TP_SSH_CONNECT_FAILED'?'REBUILD_L2TP_SSH_CONNECT_FAILED':'REBUILD_TRANSPORT_UNREACHABLE'});
@@ -395,7 +393,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const state=(await installedStates([id],{})).get(id);
                 return hasDirectLifecycle(state)&&state.routeGroup==null&&state.routingMode==='follow-relay'&&state.routingVersion===1;
             },
-            async build(ids,links,retirement,singleton){
+            async build(ids,links,retirement,singleton,anchor){
                 const readNodes=()=>Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT}`).lean();
                 const nodes=ids.length?await readNodes():[];
                 if(nodes.length!==ids.length||nodes.some(n=>n.type!=='xray'||!n.active||n.useCustomConfig))throw fail('REBUILD_NODE_UNSUPPORTED');
@@ -479,9 +477,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const coreIdentities=new Map(), endpointVersions=new Map();
                 for(const id of ids){
                     const transport=transports.get(id);
-                    const args=reportsPreviewSsh(id)?[{reportSshFailure:true}]:[];
-                    if(!realityIds.has(id)){await preflight(id,()=>transport.requireSupportedCore(...args));continue;}
-                    const identity=await preflight(id,()=>transport.requireSupportedCoreIdentity?.(...args));
+                    if(!realityIds.has(id)){await preflight(id,()=>transport.requireSupportedCore(),anchor);continue;}
+                    const identity=await preflight(id,()=>transport.requireSupportedCoreIdentity?.(),anchor);
                     if(typeof identity?.buildDigest!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(identity.buildDigest))throw fail('REBUILD_XRAY_VERSION_UNKNOWN');
                     coreIdentities.set(id,[identity.version,identity.buildDigest]);
                     endpointVersions.set(id,identity.version);

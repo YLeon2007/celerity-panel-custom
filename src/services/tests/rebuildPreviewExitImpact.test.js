@@ -1,5 +1,7 @@
 'use strict';
 
+const { operationErrorMessage: copy } = require('../../services/rebuildOperationErrors');
+
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const fs = require('node:fs');
@@ -173,7 +175,7 @@ test('Remove keeps the no-exit warning and the existing protected-client refusal
     assert.deepEqual(impact(result), { [portal]: 'lost' });
     const response = await preview.confirmRemove(direct, result.previewId);
     assert.equal(response.status, 409);
-    assert.deepEqual(JSON.parse(response.body), { error: { code: 'REBUILD_CLIENT_CHANGE' }, preview: result });
+    assert.deepEqual(JSON.parse(response.body), { error: { code: 'REBUILD_CLIENT_CHANGE', message: copy('REBUILD_CLIENT_CHANGE') }, preview: result });
 });
 
 test('A confirmed Remove with a no-exit warning still applies the composed profiles', async () => {

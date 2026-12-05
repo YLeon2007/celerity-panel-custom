@@ -47,12 +47,7 @@ function refusalInfo(err, editing = false) {
         if (failure) return failure;
     }
     if (err instanceof RebuildRequestError && err.status === 409 && kcpRefusals.has(code)) {
-        // This route publishes localized plain text for typed mKCP refusals.
-        // Never display a generic transport / exception message.
-        const issues = Array.isArray(error.issues) ? error.issues.map(issue => issue?.message).filter(publicText).join(' ') : '';
-        const summary = publicText(error.message) ? error.message : '';
-        return { message: [summary, issues && !summary.includes(issues) ? issues : ''].filter(Boolean).join(' ')
-            || t('map.rebuild.kcpRefused'), notSaved: true };
+        return { message: window.C3RebuildPreview?.operationErrorText?.(error) || t('map.rebuild.kcpRefused'), notSaved: true };
     }
     if (err instanceof RebuildRequestError && err.status === 400 && code === 'INVALID_KCP_LINK_SETTINGS') {
         return { message: t('map.rebuild.kcpRefused'), notSaved: true };
@@ -70,13 +65,15 @@ function refusalInfo(err, editing = false) {
     }
     if (editing && err instanceof RebuildRequestError) {
         if ((err.status === 404 || err.status === 409) && editUnavailable.has(code)) {
-            return { message: t('map.edit.unavailable'), notSaved: true, reloadEdit: true };
+            const localized = window.C3RebuildPreview?.describeOperationFailure?.(err.status, error);
+            return { message: localized?.message || t('map.edit.unavailable'), title: localized?.title, notSaved: true, reloadEdit: true };
         }
         if (err.status === 409 && tlsRefusals.has(code)) return { message: t('map.edit.tlsRefused'), notSaved: true };
         if (err.status === 400 && code === 'REBUILD_INVALID_REQUEST') return { message: t('map.create.badSettings'), notSaved: true };
     }
     if (stale.has(code)) return { message: t('map.rebuild.previewChanged') };
-    return { notSaved: err instanceof RebuildRequestError && err.status === 400 && code === 'REBUILD_INVALID_REQUEST' };
+    const localized = err instanceof RebuildRequestError && window.C3RebuildPreview?.describeOperationFailure?.(err.status, error);
+    return { ...localized, notSaved: err instanceof RebuildRequestError && err.status === 400 && code === 'REBUILD_INVALID_REQUEST' };
 }
 
 function publicText(value) {
@@ -253,7 +250,9 @@ export function createActions(store) {
             const info = refusalInfo(err);
             if (operationId && !(err instanceof SessionChanged) && !err.csrfRejected
                 && !dialog.applyRefused(err.status, err.body, operationId)) {
-                await refuse(info.message, undefined, operationId);
+                const related = err.status === 409 && err.body?.operationId === operationId && err.body.applyOutcome === 'unknown';
+                const detail = related && dialog.describeApplyFailure?.(err.status, err.body.error)?.message;
+                await refuse(detail || undefined, undefined, operationId);
                 return false;
             }
             dialog.finishApply?.(operationId);
@@ -261,7 +260,7 @@ export function createActions(store) {
             const code = err.body?.error?.code;
             const message = code === 'REBUILD_APPLY_STATUS_FULL' ? labels?.applyStatusFull
                 : code === 'REBUILD_REALITY_FINGERPRINT_UNSUPPORTED' ? labels?.fingerprint?.refused
-                    : info.message || (operationId && typeof code === 'string' ? `${labels?.applyNotDispatched} (${code})` : null);
+                    : info.message || (operationId ? labels?.applyNotDispatched : null);
             await refuse(message || t('map.rebuild.writeUnconfirmed'),
                 info.title || (!removing && !operationId && !info.message ? labels?.applyUnknownTitle : undefined));
             return false;

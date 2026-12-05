@@ -56,9 +56,10 @@
         return prior;
     }
     function sshRefusalNode(status, error) {
-        // Only the typed 1.6.49 native SSH reachability refusal, never a TCP/KCP or generic SSH error.
-        if (status === 409 && error?.code === 'REBUILD_COMPONENT_SSH_UNAVAILABLE'
-            && typeof error.nodeId === 'string' && /^[a-f0-9]{24}$/i.test(error.nodeId)) return error.nodeId;
+        if (status !== 409) return undefined;
+        const id = error?.code === 'REBUILD_COMPONENT_SSH_UNAVAILABLE' ? error.nodeId
+            : error?.code === 'REBUILD_XRAY_VERSION_UNKNOWN' ? error.sshFailure?.nodeId : undefined;
+        return typeof id === 'string' && /^[a-f0-9]{24}$/i.test(id) ? id : undefined;
     }
     function describe(link, labels = {}, source, target, { now = Date.now(), classic = false, sshNode } = {}) {
         const show = (key, values) => interpolate(labels[key], values);

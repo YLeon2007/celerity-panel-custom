@@ -53,6 +53,7 @@ test('only fresh numeric RTT renders, with zero a valid sample and no fallback t
 test('SSH drawer only accepts the 1.6.49 classified preview response', () => {
     const nodeId = 'b'.repeat(24);
     assert.equal(state.sshRefusalNode(409, { code: 'REBUILD_COMPONENT_SSH_UNAVAILABLE', nodeId }), nodeId);
+    assert.equal(state.sshRefusalNode(409, { code: 'REBUILD_XRAY_VERSION_UNKNOWN', sshFailure: { nodeId } }), nodeId);
     for (const code of ['REBUILD_TRANSPORT_UNREACHABLE', 'REBUILD_L2TP_SSH_CONNECT_FAILED', 'ETIMEDOUT', 'INVALID_KCP_LINK_SETTINGS']) {
         assert.equal(state.sshRefusalNode(409, { code, nodeId }), undefined);
     }

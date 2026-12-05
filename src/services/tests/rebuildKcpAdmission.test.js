@@ -1,4 +1,6 @@
 'use strict';
+
+const { operationErrorMessage: copy } = require('../../services/rebuildOperationErrors');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const express = require('express');
@@ -18,7 +20,7 @@ test.after(() => require.cache[require.resolve('../sshPoolService')]?.exports.cl
 const id = i => String(i).padStart(24, '0');
 const [source, target, anchor, hy, exit, downstream] = [1, 2, 3, 4, 5, 6].map(id);
 const port = 40123;
-function fixture(t, mode = 'forward', unlink = false) {
+function fixture(t, mode = 'forward', unlink = false, useDraftModel = false) {
     t.mock.method(generator, 'buildPanelInlineCertificate', () => null);
     const inventory = [source, target, exit].map((_id, i) => ({ _id, active: true, type: 'xray',
         cascadeRole: i === 0 ? 'portal' : i === 1 ? 'relay' : 'bridge', ip: `192.0.2.${i + 1}`,
@@ -105,7 +107,7 @@ function fixture(t, mode = 'forward', unlink = false) {
         else if (req.get('x-csrf-token') !== 'anonymous') req.session = session;
         next();
     });
-    const router = routerForRebuild({ service, Node, Link: unlink ? linkStore : Link, env });
+    const router = routerForRebuild({ service, Node, Link: unlink && !useDraftModel ? linkStore : Link, env });
     if (unlink) app.use('/api/cascade', require('../../middleware/auth'), router);
     else app.use('/api/cascade', router);
     function request(path, input, lang = 'en', method = 'POST', token = csrf) {
@@ -121,7 +123,7 @@ function fixture(t, mode = 'forward', unlink = false) {
             app(req, res);
         });
     }
-    return { inventory, hyCard, rows, states, reads, operations, connections, request, onRead(fn) { onProfileRead = fn; },
+    return { inventory, hyCard, rows, states, reads, operations, connections, service, request, onRead(fn) { onProfileRead = fn; },
         useProbeTransport(nodeId, SSH) { probeTransport = { nodeId, SSH }; },
         env, profiles, users, userReads, extraPortal, onActivation(fn) { onActivation = fn; }, get owner() { return owner; },
         preview: (linkId = anchor, lang, remove) => request('/rebuild/preview', { linkId, remove, xrayVersion: '99.9.9' }, lang),
@@ -144,19 +146,59 @@ test('mounted follow-up Preview identifies a still-connected peer it cannot reac
     assert.deepEqual(await f.request(url, selected, 'ru'), {
         status: 409, body: { error: { code: 'REBUILD_COMPONENT_SSH_UNAVAILABLE', nodeId: source } },
     });
-    assert.deepEqual(await f.preview(), { status: 409, body: { error: { code: 'REBUILD_COMPONENT_SSH_UNAVAILABLE', nodeId: source } } });
-    assert.deepEqual(await f.preview(anchor, 'ru', true), { status: 409, body: { error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN' } } });
-    assert.deepEqual(await f.request('/topology/deploy', { ...selected, expectedPreview: healthy.body.previewId }),
-        { status: 409, body: { error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN' } } });
-    f.useProbeTransport(source, class {
-        async connect() {}
-        disconnect() {}
-        async exec() { return { code: 0, stdout: 'not an Xray version' }; }
-    });
-    assert.deepEqual(await f.request(url, selected), { status: 409, body: { error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN' } } });
-    assert.deepEqual(await f.preview(), { status: 409, body: { error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN' } } });
+    const error = (await f.preview(anchor, 'ru')).body.error;
+    assert.deepEqual(error, { code: 'REBUILD_XRAY_VERSION_UNKNOWN', sshFailure: { nodeId: source, nodeName: 'Portal A', removeHint: true },
+        message: 'Сервер «Portal A» недоступен для панели (SSH не отвечает). Проверьте сервер или удалите связь кнопкой «Удалить недоступный»' });
+    assert.deepEqual((await f.preview(anchor, 'ru', true)).body.error, error);
+    f.env.C3_REBUILD_REMOVE_UNREACHABLE = '0';
+    assert.deepEqual((await f.preview(anchor, 'ru')).body.error.sshFailure, { nodeId: source, nodeName: 'Portal A' });
+    f.env.C3_REBUILD_REMOVE_UNREACHABLE = '1';
+    f.inventory[0].name = 'private <server>\n/path';
+    const sanitized = (await f.preview(anchor, 'zh')).body.error;
+    assert.deepEqual(sanitized.sshFailure, { nodeId: source, removeHint: true });
+    assert.doesNotMatch(JSON.stringify(sanitized), /private|\/path|<server>/);
+    f.inventory[0].name = 'Portal A';
+    const apply = await f.request('/topology/deploy', { ...selected, expectedPreview: healthy.body.previewId }, 'ru');
+    assert.equal(apply.status, 409);
+    assert.deepEqual(apply.body.error.sshFailure, { nodeId: source, nodeName: 'Portal A' });
+    assert.doesNotMatch(apply.body.error.message, /Удалить недоступный/);
+    for (const [connect, exec, code] of [
+        [async () => {}, async () => ({ code: 0, stdout: 'not an Xray version' }), 'REBUILD_XRAY_VERSION_UNKNOWN'],
+        [async () => {}, async () => ({ code: 0, stdout: 'Xray 25.9.10' }), 'REBUILD_XRAY_VERSION_TOO_OLD'],
+        [async () => {}, async () => { throw Object.assign(new Error('/private/exec'), { code: 'ETIMEDOUT', syscall: 'connect' }); }, 'REBUILD_XRAY_VERSION_UNKNOWN'],
+        [async () => { throw Object.assign(new Error('/private/auth'), { level: 'client-authentication' }); }, null, 'REBUILD_XRAY_VERSION_UNKNOWN'],
+        [async () => { throw Object.assign(new Error('/private/pin'), { code: 'SSH_HOST_KEY_MISMATCH' }); }, null, 'REBUILD_XRAY_VERSION_UNKNOWN'],
+    ]) {
+        f.useProbeTransport(source, class { connect = connect; exec = exec; disconnect() {} });
+        assert.deepEqual(await f.request(url, selected), { status: 409, body: { error: { code, message: copy(code, 'en') } } });
+    }
     assert.deepEqual(f.profiles, before);
     assert.deepEqual(f.rows, beforeRows);
+    assert.deepEqual(f.operations, []);
+    assert.equal(f.owner, undefined);
+});
+
+test('mounted draft role copy and allowlisted error projection in RU/EN/ZH', async t => {
+    const f = fixture(t, 'forward', true, true);
+    const body = { portalNodeId: exit, bridgeNodeId: source };
+    for (const [lang, message] of [
+        ['ru-RU', 'Связь должна идти от портала или релея к релею или шлюзу. Поменяйте начало и конец местами'],
+        ['en', 'Links must go from a portal or relay to a relay or gateway. Swap the source and destination'],
+        ['zh', '链路必须从入口或中继指向中继或网关。请交换起点和终点'],
+    ]) assert.deepEqual(await f.request('/links', body, lang), { status: 409, body: { error: { code: 'REBUILD_INVALID_EDGE_ROLE', message } } });
+    assert.equal((await f.request('/links', body, 'ru', 'POST', 'anonymous')).status, 401);
+    assert.equal((await f.request('/links', body, 'ru', 'POST', 'wrong')).status, 403);
+    const marker = 'REBUILD_PRIVATE_SENTINEL';
+    let code;
+    t.mock.method(f.service, 'execute', async () => {
+        throw Object.assign(new Error(marker), { code, nodeId: source, sshFailure: { nodeId: source, nodeName: marker, removeHint: true }, stderr: marker });
+    });
+    for (code of [marker, 'constructor', 'REBUILD_COMPONENT_SSH_UNAVAILABLE', 'REBUILD_XRAY_VERSION_UNKNOWN']) {
+        const expected = code === 'REBUILD_XRAY_VERSION_UNKNOWN' ? code : 'REBUILD_FAILED';
+        assert.deepEqual(await f.request('/rebuild/preview', { linkId: anchor }),
+            { status: 409, body: { error: { code: expected, message: copy(expected, 'en') } } });
+    }
+    assert.deepEqual(f.connections, []);
     assert.deepEqual(f.operations, []);
     assert.equal(f.owner, undefined);
 });
@@ -343,7 +385,7 @@ test('a working mKCP field drifting after the desired snapshot cannot stage any 
     assert.equal(preview.status, 200);
     f.onRead(() => { f.rows[0].kcpMtu = 1300; });
     const result = await f.apply(preview.body.previewId);
-    assert.deepEqual(result, { status: 409, body: { error: { code: 'REBUILD_LINK_CHANGED' } } });
+    assert.deepEqual(result, { status: 409, body: { error: { code: 'REBUILD_LINK_CHANGED', message: copy('REBUILD_LINK_CHANGED', 'en') } } });
     assert.deepEqual(f.operations, []);
 });
 

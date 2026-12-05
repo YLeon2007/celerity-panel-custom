@@ -280,6 +280,53 @@
         return checks.every(check => managerChecks.has(check)) ? `(${checks.join(', ')})` : '';
     }
 
+    function operationErrorText(error) {
+        const labels = window._networkRebuildPreviewI18n;
+        const code = error?.code;
+        if (typeof code !== 'string') return '';
+        if (code === 'REBUILD_L2TP_APPLY_BRIDGE_PLACEHOLDER_UNPROVED') return labels?.bridgePlaceholderUnproved || '';
+        const ssh = error?.sshFailure;
+        const safeName = value => typeof value === 'string' && value.length <= 160 && value.trim() === value
+            && /^[\p{L}\p{M}\p{N} ._()#–—-]+(?![\s\S])/u.test(value);
+        if (code === 'REBUILD_XRAY_VERSION_UNKNOWN' && publicId(ssh?.nodeId) && labels?.coreSsh) {
+            const key = ssh.removeHint === true && labels.removeUnreachable ? 'unreachableRemove' : 'unreachable';
+            return labels.coreSsh[key].replace('{nodeName}', () => safeName(ssh.nodeName) ? ssh.nodeName : labels.coreSsh.unnamedNode);
+        }
+        if (code === 'REBUILD_COMPONENT_SSH_UNAVAILABLE' && !publicId(error.nodeId)) return '';
+        const templateFor = {
+            REBUILD_KCP_UDP_PORT_CONFLICT: 'rebuildKcpUdpPortConflict',
+            REBUILD_L2TP_KCP_LISTENER_UNSUPPORTED: 'rebuildKcpL2tpListenerUnsupported',
+            REBUILD_KCP_XRAY_VERSION_UNSUPPORTED: 'rebuildKcpVersionUnknown',
+        };
+        if (Object.hasOwn(templateFor, code) && labels?.kcpErrors && Array.isArray(error.issues) && error.issues.length <= 64) {
+            const triplet = value => typeof value === 'string' && /^\d{1,4}\.\d{1,2}\.\d{1,2}(?![\s\S])/.test(value);
+            const lines = error.issues.flatMap(issue => {
+                if (!publicId(issue?.nodeId) || !safeName(issue.nodeName)) return [];
+                let key = templateFor[code];
+                if (code === 'REBUILD_KCP_UDP_PORT_CONFLICT' && !(Number.isInteger(issue.port) && issue.port > 0 && issue.port <= 65535)) return [];
+                if (code === 'REBUILD_KCP_XRAY_VERSION_UNSUPPORTED') {
+                    if (!triplet(error.minimumVersion) || !['too_old', 'unknown'].includes(issue.reason)) return [];
+                    if (issue.reason === 'too_old') {
+                        if (!triplet(issue.version)) return [];
+                        key = 'rebuildKcpVersionTooOld';
+                    }
+                }
+                const { nodeName, port, version } = issue;
+                const fields = { nodeName, port, version, minimumVersion: error.minimumVersion };
+                return [labels.kcpErrors[key].replace(/\{(nodeName|port|version|minimumVersion)\}/g, (_, name) => fields[name])];
+            });
+            if (lines.length) return lines.join(' ');
+        }
+        return fixedLabel(labels?.operationErrors, code);
+    }
+
+    function describeOperationFailure(status, error) {
+        const typed = describeApplyFailure(status, error);
+        if (typed || ![400, 404, 409, 428, 429].includes(status)) return typed;
+        const message = operationErrorText(error);
+        return message ? { message, title: window._networkRebuildPreviewI18n.operationErrorTitle } : null;
+    }
+
     // Use page-local copy and fixed check IDs only, never the HTTP message.
     function describeApplyFailure(status, error) {
         const labels = window._networkRebuildPreviewI18n;
@@ -417,7 +464,7 @@
     const removalCopy = () => window._networkRebuildPreviewI18n?.removeUnreachable;
 
     const fixedLabel = (labels, key) => labels && typeof key === 'string' && Object.hasOwn(labels, key) ? labels[key] : '';
-    const removalWarning = (copy, key, code) => [copy[key], fixedLabel(copy.reasons, code)].filter(Boolean).join(' ');
+    const removalWarning = (copy, key, code) => [copy[key], fixedLabel(copy.reasons, code) || operationErrorText({ code })].filter(Boolean).join(' ');
 
     function renderRelayWarnings(warnings, copy) {
         if (!Array.isArray(warnings)) return '';
@@ -563,8 +610,8 @@
         try {
             const { status, data: report } = await cascadeJson('/rebuild/preview', { method: 'POST', csrf, body: { linkId, remove: true } });
             if (status !== 200 || !report || Object.hasOwn(report, 'error')) {
-                const refusal = describeApplyFailure(status, report?.error);
-                await showRefusal(refusal?.message || copy.refused, refusal?.title);
+                const refusal = describeOperationFailure(status, report?.error);
+                await showRefusal(refusal?.message || copy.refused, refusal?.title || copy.title);
                 return;
             }
             const expectedPreview = await confirmReport({ report, removing: true, lookupNode });
@@ -628,7 +675,7 @@
             if (operationId && applyRefused(result.status, data, operationId)) {
                 finishApply(operationId);
                 return { denial: data.error.code === 'REBUILD_APPLY_STATUS_FULL' ? labels.applyStatusFull
-                    : describeApplyFailure(result.status, data.error)?.message || `${labels.applyNotDispatched} (${data.error.code})` };
+                    : describeOperationFailure(result.status, data.error)?.message || labels.applyNotDispatched };
             }
         } catch (_) { /* An unusable reply cannot authorize another POST. */ }
         return operationId ? { operationId } : sessionChanged() ? changed : unconfirmed;
@@ -899,8 +946,8 @@
                 const { status, data: report } = await cascadeJson('/rebuild/preview', { method: 'POST', csrf, body: selector });
                 if (!sameSession() || csrfRejected(status, report)) return setStatus(copy.sessionChanged);
                 if (status !== 200 || !matchesTarget(report) || report.previewId?.length !== 128 || !isPreviewId(report.previewId)) {
-                    const failure = describeApplyFailure(status, report?.error);
-                    await showRefusal(failure?.message || copy.unavailable, failure?.title);
+                    const failure = describeOperationFailure(status, report?.error);
+                    await showRefusal(failure?.message || copy.unavailable, failure?.title || copy.title);
                     return;
                 }
                 const approval = await confirmDeploy({ report, removing: false, lookupNode });
@@ -916,7 +963,7 @@
                 if (refused || !operationId && ordinaryStale(appliedStatus, data, approval.expectedPreview)) {
                     finishApply(operationId);
                     if (data?.error?.code === 'REBUILD_PREVIEW_CHANGED') return setStatus(copy.previewChanged);
-                    const failure = describeApplyFailure(appliedStatus, data?.error);
+                    const failure = describeOperationFailure(appliedStatus, data?.error);
                     const labels = window._networkRebuildPreviewI18n;
                     return setStatus(failure?.message || (data.error.code === 'REBUILD_APPLY_STATUS_FULL'
                         ? labels.applyStatusFull : labels.applyNotDispatched));
@@ -946,7 +993,7 @@
         });
     }
 
-    window.C3RebuildPreview = Object.freeze({ confirmReport, confirmDeploy, showRefusal, describeApplyFailure,
+    window.C3RebuildPreview = Object.freeze({ confirmReport, confirmDeploy, showRefusal, describeApplyFailure, describeOperationFailure, operationErrorText,
         beginApply, finishApply, applyRefused, applySucceeded, showApplyUnknown, applyPending,
         removeUnreachable, onRemoveReadback, isRemovingUnreachable: () => removingUnreachable });
     if (typeof document.querySelectorAll === 'function') {

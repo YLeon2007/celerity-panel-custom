@@ -1,6 +1,6 @@
 <%
 const previewKeys = [
-    'deployTitle', 'removeTitle', 'apply', 'remove', 'refused', 'unavailable', 'cancelled', 'unknownNode',
+    'deployTitle', 'removeTitle', 'apply', 'remove', 'refused', 'unavailable', 'cancelled', 'unknownNode', 'operationErrorTitle',
     'portal', 'bridge', 'relay', 'standalone', 'changes', 'changesPlural', 'otherChanges', 'unchanged',
     'inbounds', 'outbounds', 'routing', 'reverse', 'log', 'api', 'stats', 'policy', 'dns', 'observatory',
     'migration', 'settingsUnchanged', 'settingsChanged', 'exitLost', 'defaultExitLost', 'exitBlocked',
@@ -24,6 +24,10 @@ previewLabels.clientChanges.fields = Object.fromEntries([
 previewLabels.clientChanges.status = Object.fromEntries(['online', 'offline', 'error', 'unknown']
     .map(key => [key, t('nodes.status' + key[0].toUpperCase() + key.slice(1))]));
 previewLabels.mainCutover = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.mainCutover : undefined;
+previewLabels.operationErrors = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.operationErrors : undefined;
+previewLabels.coreSsh = Object.fromEntries(['unreachable', 'unreachableRemove', 'unnamedNode'].map(key => [key, t('network.rebuildPreview.coreSsh.' + key)]));
+previewLabels.kcpErrors = Object.fromEntries(['rebuildKcpVersionTooOld', 'rebuildKcpVersionUnknown', 'rebuildKcpL2tpListenerUnsupported', 'rebuildKcpUdpPortConflict']
+    .map(key => [key, t('network.' + key)]));
 for (const key of ['noPortalExit', 'unknownPortalExit']) previewLabels[key] = t('network.rebuildPreview.' + key);
 previewLabels.portalExitChannelChange = t('network.rebuildPreview.portalExitChange');
 const geoKey = 'network.rebuildPreview.portalExitGeo';
@@ -118,4 +122,4 @@ previewLabels.close = t('common.close');
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
-<script src="/js/rebuild-preview.js?v=5c71a6a039844f4e"></script>
+<script src="/js/rebuild-preview.js?v=4089340a65ab760c"></script>

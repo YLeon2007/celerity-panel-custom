@@ -1,4 +1,6 @@
 'use strict';
+
+const { operationErrorMessage: copy } = require('../../services/rebuildOperationErrors');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
@@ -169,15 +171,17 @@ test('REALITY link settings persisted by the public rebuild HTTP routes', async 
         const ios = { realityFingerprint: 'ios', xrayVersion: '26.3.27' };
         checkIssue(await noBusinessWrites(() => request('POST', '/links', edge(relay, 30116, ios)), source, relay), relay, 'listener', '27.0.1', 'ios');
         env.C3_REBUILD_L2TP_RELAYS_JSON = JSON.stringify([{ ...enrollment, host: '192.0.2.99' }]);
+        const code = 'REBUILD_L2TP_BINDING_MISMATCH';
+        const refused = { status: 409, body: { error: { code, message: copy(code) } } };
         assert.deepEqual(await noBusinessWrites(() => request('POST', '/links', edge(relay, 30116, reverse))),
-            { status: 409, body: { error: { code: 'REBUILD_L2TP_BINDING_MISMATCH' } } });
+            refused);
         assert.deepEqual(await noBusinessWrites(() => request('POST', '/links', edge(relay, 30116, { realityFingerprint: 'chrome' }))),
-            { status: 409, body: { error: { code: 'REBUILD_L2TP_BINDING_MISMATCH' } } });
+            refused);
     });
     await t.test('unavailable authoritative version cannot fall back to the card cache', async () => {
         versions.delete(idOf(target));
         assert.deepEqual(await noBusinessWrites(() => request('POST', '/links', edge(target, 30117, { xrayVersion: '26.3.27' })), source, target),
-            { status: 409, body: { error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN' } } });
+            { status: 409, body: { error: { code: 'REBUILD_XRAY_VERSION_UNKNOWN', message: copy('REBUILD_XRAY_VERSION_UNKNOWN') } } });
     });
     await t.test('HTTP only projects allowlisted diagnostic fields on compatibility refusal', async t => {
         const text = 'synthetic-private-diagnostic';
@@ -190,6 +194,6 @@ test('REALITY link settings persisted by the public rebuild HTTP routes', async 
             endpointId: idOf(source), endpointRole: 'listener', version: null, fingerprint: 'unknown', allowed: ['chrome'],
         } } });
         code = 'REBUILD_XRAY_VERSION_UNKNOWN';
-        assert.deepEqual(await preview(), { status: 409, body: { error: { code } } });
+        assert.deepEqual(await preview(), { status: 409, body: { error: { code, message: copy(code) } } });
     });
 });

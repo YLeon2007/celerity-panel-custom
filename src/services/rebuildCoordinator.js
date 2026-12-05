@@ -189,7 +189,7 @@ async function runGraph(d, req, retire = false) {
             if(retire)checkRetirementLinks(links);
             const removedSet=new Set(removed);
             const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
-            const {candidates,coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority}=await d.build(nodes,desired,retirement,singleton);
+            const {candidates,coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority}=await d.build(nodes,desired,retirement,singleton,explicitAnchor);
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
             const survivor=retire?createHmac('sha256',previewKey):null;
