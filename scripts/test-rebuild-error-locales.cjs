@@ -84,6 +84,21 @@ test('local display only: SSH and mKCP use bounded metadata, not response prose'
     }
 });
 
+test('scoped portal lifecycle has its own localized, bounded Apply refusal', () => {
+    const expected = { ru: 'Сначала отключите развилку у портала', en: 'First disable split routing on the portal',
+        'zh-CN': '请先关闭入口节点的分流' };
+    for (const lang of languages) {
+        const labels = copy[lang].network.rebuildPreview;
+        const browser = preview(lang, true);
+        const error = { code: 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', outcome: 'not-dispatched', retryAllowed: false,
+            reason: 'portal-scoped-lifecycle-unavailable', message: marker };
+        assert.equal(labels.portalScopedLifecycleUnavailable, expected[lang]);
+        assert.equal(browser.describeApplyFailure(409, error).message, expected[lang]);
+        assert.notEqual(browser.describeApplyFailure(409, { ...error, outcome: 'unknown' }).message, expected[lang]);
+        assert.notEqual(browser.describeApplyFailure(409, { ...error, reason: 'live-scoped-transition-unavailable' }).message, expected[lang]);
+    }
+});
+
 test('installer emits a safe check ID with local remediation in all three languages', () => {
     const refusal = publicInstallFailure(Object.assign(new Error(marker), { code: installCode }));
     assert.deepEqual(refusal, { code: installCode, outcome: 'refused', check: 'KCP_LISTENER_UNSUPPORTED' });

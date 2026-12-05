@@ -3,6 +3,10 @@
 const { isDeepStrictEqual: equal } = require('node:util');
 const { createHash, createPrivateKey, createPublicKey } = require('node:crypto');
 const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
+const { exactExtraRows, managedInboundSha256, matchesExtraReceipt, prepareExtraPublication, subscriberTag, publicationField }
+    = require('./rebuildExtraInboundPublication');
+const { hasObservedScopedTransit } = require('./rebuildPreviewExitImpact');
+const { REBUILD_POLICY_RULE_PREFIX: policy } = require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const x25519Prefix = Buffer.from('302e020100300506032b656e04220420', 'hex');
 
 function publicFromPrivate(value) {
@@ -46,16 +50,7 @@ const flow = row => Array.isArray(row?.settings?.clients)
     ? [...new Set(row.settings.clients.map(c => c.flow || ''))].sort() : undefined;
 const publicFlow = value => value?.map(enumOf('', 'xtls-rprx-vision', 'xtls-rprx-vision-udp443')) ?? null;
 const security = enumOf('none', 'reality', 'tls');
-const managedTag = tag => safeTag(tag) && tag !== 'API_INBOUND'
-    && !/^(?:bridge-conn-|conn-down-|fwd-hop-|cascade-|rebuild-|relay-l2tp-)/.test(tag);
-
-// Same v1 proof as the settlement producer: the agent owns the mutable user
-// roster, not the listener shape. The full row is still bound by Preview.
-function managedInboundSha256(inbound) {
-    if (!inbound.settings || !Array.isArray(inbound.settings.clients)) return;
-    const { clients, ...settings } = inbound.settings;
-    return createHash('sha256').update(linkSnapshotBytes({ inbound: { ...inbound, settings } })).digest('hex');
-}
+const lifecycleScopedRefusal = 'portal-scoped-lifecycle-unavailable';
 
 function singleMembership(before, after, dropped, added) {
     if (dropped.length + added.length !== 1) return;
@@ -63,7 +58,7 @@ function singleMembership(before, after, dropped, added) {
     const tag = (added.length ? added : dropped)[0];
     const larger = added.length ? after : before, smaller = added.length ? before : after;
     const rows = larger.filter(row => row.tag === tag), inbound = rows[0];
-    if (rows.length !== 1 || !managedTag(tag) || inbound.protocol !== 'vless' || !port(inbound.port) ||
+    if (rows.length !== 1 || !subscriberTag(tag) || inbound.protocol !== 'vless' || !port(inbound.port) ||
         !security(inbound.streamSettings?.security) || !equal(larger.filter(row => row.tag !== tag), smaller)) return;
     return { kind, tag, inbound };
 }
@@ -89,7 +84,7 @@ function matchesMembership(before, after, bridge, { kind, tag, inbound }, primar
 }
 
 function proveManagedMembership(card, { kind, tag, inbound }) {
-    if (!card || !safeTag(card.primaryTag) || !Array.isArray(card.desired) || tag === card.primaryTag) return false;
+    if (!card || !subscriberTag(tag) || !subscriberTag(card.primaryTag) || !Array.isArray(card.desired) || tag === card.primaryTag) return false;
     const desired = card.desired.filter(row => row?.inboundTag === tag);
     const snapshot = card.applied;
     const prior = Array.isArray(snapshot?.extras) ? snapshot.extras.filter(row => row?.tag === tag) : [];
@@ -99,6 +94,112 @@ function proveManagedMembership(card, { kind, tag, inbound }) {
     const digest = managedInboundSha256(inbound);
     return prior.length === 1 && prior[0].client?.port === inbound.port &&
         prior[0].client?.security === inbound.streamSettings.security && !!digest && prior[0].inboundSha256 === digest;
+}
+
+// mainProfile puts the API rule first, then one deny per retained card ACL in
+// exact order. Match that filtered reject grammar, not an arbitrary rule with
+// the primary tag in its selector.
+function subscriberDenies(card, tags) {
+    return (card.aclRules ?? []).filter(rule => typeof rule === 'string' && /^reject\(.+\)$/.test(rule)).map(rule => {
+        const target = rule.slice(7, -1);
+        return { type: 'field', outboundTag: 'block', inboundTag: tags, ...(target === 'all' ? { ruleTag: 'acl-catch-all' }
+            : target.startsWith('geoip:') ? { ip: [target] }
+            : { domain: [target.startsWith('geosite:') ? target : `full:${target}`] }) };
+    });
+}
+
+function matchesSubscriberRouting(card, before, after, tag, oldTags, nextTags) {
+    const old = before.routing?.rules, next = after.routing?.rules;
+    if (!Array.isArray(old) || !Array.isArray(next) || old.length !== next.length) return false;
+    if (!equal(next[0], { type: 'field', inboundTag: ['API_INBOUND'], outboundTag: 'API' })) return false;
+    const expectedDenies = subscriberDenies(card, nextTags);
+    if (!equal(next.slice(1, expectedDenies.length + 1), expectedDenies)) return false;
+    const suffixes = new Set();
+    const shared = /^(default|geo-\d+-(domain|ip))(?![\s\S])/;
+    const egress = tag => after.outbounds?.some(outbound => outbound.tag === tag) ||
+        after.inbounds.some(inbound => /^rebuild-rp-conn-[a-f0-9]{8}$/.test(inbound.tag) &&
+            tag === inbound.tag.replace('-conn-', '-egress-') && inbound.settings?.clients?.some(client => client.reverse?.tag === tag));
+    for (const [index, rule] of next.entries()) {
+        const acl = index > 0 && index <= expectedDenies.length;
+        const match = typeof rule.ruleTag === 'string' && rule.ruleTag.startsWith(policy) && shared.exec(rule.ruleTag.slice(policy.length));
+        const selector = match?.[2];
+        if (!acl && !match) {
+            if (!equal(old[index], rule) || old[index].inboundTag?.includes(tag)) return false;
+            continue;
+        }
+        if (match) {
+            if (index <= expectedDenies.length || suffixes.has(match[1]) || (selector ? index === next.length - 1 : index !== next.length - 1) ||
+                rule.type !== 'field' || Object.keys(rule).length !== (selector ? 5 : 4) ||
+                (selector && (!Array.isArray(rule[selector]) || !rule[selector].length)) ||
+                !egress(rule.outboundTag) || !equal(rule.inboundTag, nextTags)) return false;
+            suffixes.add(match[1]);
+        }
+        if (!equal(old[index], { ...rule, inboundTag: oldTags })) return false;
+    }
+    return suffixes.has('default');
+}
+
+function collectProfiles(rows, nodes) {
+    if (!Array.isArray(rows) || rows.length !== 2 * nodes.size) return;
+    const result = new Map();
+    for (const { nodeId, profile, config, publishedKeyMismatch, publishedKeyMismatchTags } of rows) {
+        const slot = `${nodeId}:${profile}`;
+        if (!nodes.has(nodeId) || !['main', 'bridge'].includes(profile) || result.has(slot) || !Array.isArray(config?.inbounds) ||
+            publishedKeyMismatch || publishedKeyMismatchTags?.length || config.inbounds.some(row => typeof row?.tag !== 'string') ||
+            new Set(config.inbounds.map(row => row.tag)).size !== config.inbounds.length) return;
+        result.set(slot, config);
+    }
+    return result;
+}
+
+// Pure, private admission for the ordinary journaled MAIN lane only. A
+// result is not a writer capability or a ticket. The caller owns complete
+// raw link/card observations, composer provenance, raw bytes/generations,
+// existing consent and journal admission, and same-owner rechecks.
+function admitLifecycle({ request, nodes, links, preimages, candidates, card, transit, membershipChanged, ordinaryMain } = {}) {
+    try {
+        if (request?.remove !== true && membershipChanged !== true) return;
+        if (!Array.isArray(links) || !Array.isArray(nodes) || !Array.isArray(preimages)) return;
+        const observedMain = new Map(preimages.filter(row => row.profile === 'main').map(row => [row.nodeId, row.config]));
+        const liveScoped = hasObservedScopedTransit(observedMain, links);
+        if (liveScoped || (membershipChanged === true && (transit?.after?.length > 0 || transit?.blocked))) {
+            return { refusal: lifecycleScopedRefusal };
+        }
+        const nodeId = request?.nodeId;
+        if (request?.remove || request?.nodeSelection !== true || request.linkId !== undefined || ordinaryMain !== true ||
+            typeof nodeId !== 'string' || !/^[a-f0-9]{24}(?![\s\S])/.test(nodeId) || String(card?._id) !== nodeId ||
+            card.cascadeRole !== 'portal' || card.active !== true || card.type !== 'xray' ||
+            (card.useCustomConfig !== undefined && card.useCustomConfig !== false)) return;
+        const estate = new Set(nodes);
+        if (estate.size < 2 || estate.size !== nodes.length || !estate.has(nodeId) || !links.some(row => row.active === true &&
+            !row.rebuildDelete && String(row.portalNode) === nodeId && estate.has(String(row.bridgeNode)) && String(row.bridgeNode) !== nodeId)) return;
+        const old = collectProfiles(preimages, estate), next = collectProfiles(candidates, estate);
+        const target = `${nodeId}:main`;
+        if (!old || !next || [...old].some(([slot, config]) => slot !== target && !equal(config, next.get(slot)))) return;
+        const before = old.get(target), after = next.get(target), bridge = old.get(`${nodeId}:bridge`);
+        const a = new Set(before.inbounds.map(row => row.tag)), b = new Set(after.inbounds.map(row => row.tag));
+        const membership = singleMembership(before.inbounds, after.inbounds, [...a].filter(tag => !b.has(tag)), [...b].filter(tag => !a.has(tag)));
+        if (!membership) return;
+        const { kind, tag } = membership;
+        const primary = card.xray?.inboundTag || 'vless-in', desired = card.xray?.extraInbounds ?? [];
+        const prior = exactExtraRows(card);
+        if (!prior || !Array.isArray(desired) || desired.some(row => !subscriberTag(row?.inboundTag)) ||
+            !proveManagedMembership({ primaryTag: primary, ip: card.ip, desired, applied: card[publicationField] }, membership)) return;
+        const subscribers = config => config.inbounds.filter(row => subscriberTag(row.tag));
+        const oldTags = [primary, ...prior.map(row => row.tag)], nextTags = [primary, ...desired.map(row => row.inboundTag)];
+        if (!equal(subscribers(before).map(row => row.tag), oldTags) || !equal(subscribers(after).map(row => row.tag), nextTags) ||
+            ![before, after].every(config => config.inbounds.some(row => row.tag === primary && row.protocol === 'vless')) ||
+            nextTags.length !== new Set(nextTags).size || prior.some(row => !matchesExtraReceipt(row,
+                before.inbounds.find(inbound => inbound.tag === row.tag))) ||
+            !matchesMembership(before, after, bridge, membership, primary) ||
+            !matchesSubscriberRouting(card, before, after, tag, oldTags, nextTags)) return;
+        const change = { nodeId, added: kind === 'added' ? [tag] : [], removed: kind === 'removed' ? [tag] : [], edited: [] };
+        const publication = prepareExtraPublication(card, after, change)?.update;
+        if (!publication) return;
+        const binding = createHash('sha256').update(linkSnapshotBytes({ lifecycle: 'ordinary-main-v1', change, desired,
+            prior: card[publicationField] ?? null, publication })).digest('hex');
+        return { change, binding };
+    } catch { return undefined; }
 }
 
 function summarize(before, after, mismatchTags = []) {
@@ -171,4 +272,5 @@ function summarize(before, after, mismatchTags = []) {
     } };
 }
 
-module.exports = { summarize, publicFromPrivate, matchesMembership, proveManagedMembership, managedInboundSha256 };
+module.exports = { summarize, publicFromPrivate, matchesMembership, proveManagedMembership, managedInboundSha256,
+    admitLifecycle, lifecycleScopedRefusal };

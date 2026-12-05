@@ -51,8 +51,12 @@ async function applyRebuildExtraPublication(nodes, otherApplied) {
     return Promise.all(nodes.map(async node => {
         if (node.type !== 'xray' || otherApplied.has(String(node._id))) return node;
         const card = cards.get(String(node._id));
-        if (card && !card[publicationField] && !(await rebuildManagesClientConfig(card))) return node;
-        const rows = appliedExtraRows(card);
+        const sameOwner = card?.active === true && card.type === 'xray' && card.ip === node.ip && card.cascadeRole === node.cascadeRole;
+        const managed = sameOwner && await rebuildManagesClientConfig(card);
+        if (sameOwner && !managed && !Object.hasOwn(card, publicationField)) return node;
+        // Old receipts cannot outvote the current full-config writer, and a
+        // stale cached card cannot substitute for the current ownership read.
+        const rows = managed ? appliedExtraRows(card) : [];
         // Strip desired extras in a request-local view; keep stock main fields.
         const projected = projectSubscriptionXray(node.xray || {});
         delete projected.extraInbounds;

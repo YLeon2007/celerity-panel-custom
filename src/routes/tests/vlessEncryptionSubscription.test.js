@@ -459,6 +459,29 @@ test('Rebuild portal: mounted subscription publishes only settled extras, even w
     assert.deepEqual((await assertPorts(ports)).bytes, stock.bytes);
 });
 
+test('a stale Rebuild receipt cannot claim the standalone full-writer subscription', async t => {
+    const {app, state, cache} = harness(t);
+    const priorMode = process.env.C3_REBUILD_ENABLED;
+    process.env.C3_REBUILD_ENABLED = 'true';
+    t.after(() => { if (priorMode === undefined) delete process.env.C3_REBUILD_ENABLED; else process.env.C3_REBUILD_ENABLED = priorMode; });
+    const node = state.rows[0];
+    let managed = true;
+    t.mock.method(require('../../models/cascadeLinkModel'), 'exists', async () => managed ? {_id: node._id} : null);
+    const readPorts = async () => {
+        const reply = await request(app, {format: 'raw'});
+        assert.equal(reply.status, 200);
+        return uriPorts(reply.body).map(([port]) => port);
+    };
+    node.rebuildAppliedExtraInbounds = {v: 1, ip: node.ip, extras: [{tag: 'settled', client: {port: 4555, security: 'none'},
+        inboundSha256: 'a'.repeat(64), endpoint: {ip: node.ip, domain: node.domain}}]};
+    assert.deepEqual(await readPorts(), [443, 4555]);
+    managed = false;
+    assert.deepEqual(await readPorts(), [443], 'neither stale receipt nor draft wins an ownership conflict');
+    delete node.rebuildAppliedExtraInbounds;
+    await cache.invalidateNodes();
+    assert.deepEqual(await readPorts(), ports, 'unowned standalone without stale receipt keeps ordinary projection');
+});
+
 test('Marzban alias publishes the same scoped Xray body as the native route', async t => {
     const { app, state } = harness(t);
     state.linked = true;

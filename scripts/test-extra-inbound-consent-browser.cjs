@@ -67,7 +67,7 @@ test('shipped node Preview in offline Firefox', { timeout: 75_000 }, async conte
     const revision = createHash('sha256').update(assets.get('/js/rebuild-preview.js')).digest('hex').slice(0, 16);
     const scriptUrl = `/js/rebuild-preview.js?v=${revision}`;
     const failures = [];
-    let origin, lang, inbounds, confirmable, outcome, classic, mounted, approval, operationId, serial = 0, posts, reads;
+    let origin, lang, inbounds, confirmable, outcome, classic, mounted, scopedRefusal, approval, operationId, serial = 0, posts, reads;
     const server = createServer(async (req, res) => {
         const path = new URL(req.url, origin).pathname;
         const send = (body, code = 200, type = 'application/json') => {
@@ -109,7 +109,9 @@ test('shipped node Preview in offline Firefox', { timeout: 75_000 }, async conte
                 if (path === preview) {
                     assert.deepEqual(body, { nodeId });
                     approval = bound(++serial);
-                    return send(report(inbounds, approval, confirmable));
+                    return send({ ...report(inbounds, approval, confirmable), ...(scopedRefusal && {
+                        transitBlocked: true, transitRefusal: 'portal-scoped-lifecycle-unavailable',
+                    }) });
                 }
                 if (path === deploy) {
                     assert.equal(confirmable, true);
@@ -129,7 +131,8 @@ test('shipped node Preview in offline Firefox', { timeout: 75_000 }, async conte
     });
     async function open(language, rows, options = {}) {
         lang = language; inbounds = rows; confirmable = options.confirmable ?? true;
-        outcome = options.outcome; classic = options.classic; approval = operationId = null;
+        outcome = options.outcome; classic = options.classic; scopedRefusal = options.scopedRefusal;
+        approval = operationId = null;
         posts = []; reads = [];
         await browser.navigate(origin + card);
         assert.deepEqual(posts, []);
@@ -351,6 +354,20 @@ test('shipped node Preview in offline Firefox', { timeout: 75_000 }, async conte
                 assert.equal(invalid.hidden, true);
                 assert.deepEqual(invalid.lines, []);
                 await cancel(); previewOnly();
+            }
+        });
+        await context.test('scoped membership Preview shows localized instructions, never a consent button', async () => {
+            for (const [language, message] of Object.entries({ ru: 'Сначала отключите развилку у портала',
+                en: 'First disable split routing on the portal', 'zh-CN': '请先关闭入口节点的分流' })) {
+                await open(language, [added], { scopedRefusal: true });
+                await begin();
+                const dialog = await readDialog();
+                assert.equal(dialog.visible, true);
+                assert.equal(dialog.title, copy(lang, 'refused'));
+                assert.ok(dialog.warning.includes(message));
+                assert.equal(dialog.hidden, true, 'even a report with consent fields cannot override the refusal');
+                await cancel();
+                previewOnly();
             }
         });
         await context.test('add-only ambiguous acknowledgement permits lookup, not replay', async () => {

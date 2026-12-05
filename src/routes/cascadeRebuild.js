@@ -5,6 +5,7 @@ const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./pane
 const {createRebuildService}=require('../services/rebuildService');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
 const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable}=require('../services/rebuildCoordinator');
+const {lifecycleScopedRefusal}=require('../services/rebuildClientChanges');
 const {neighborRefusalForError,componentSshUnavailable}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
 const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessage}=require('../services/rebuildOperationErrors');
@@ -98,10 +99,12 @@ function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
     const lang=res.locals.lang||detectLanguage(req);
     const copy=key=>t(`network.rebuildPreview.mainCutover.${key}`,lang);
     if(code==='REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE'){
-        const live=previewForError(error)?.transitRefusal===liveScopedTransitionUnavailable;
+        const reason=previewForError(error)?.transitRefusal;
+        const live=reason===liveScopedTransitionUnavailable, lifecycle=reason===lifecycleScopedRefusal;
         return {code,outcome:'not-dispatched',retryAllowed:false,
-            reason:live?liveScopedTransitionUnavailable:'guarded-preflight',
-            message:live?t('network.rebuildPreview.liveScopedTransitionUnavailable',lang):copy('guardedPreflight')};
+            reason:live||lifecycle?reason:'guarded-preflight',
+            message:lifecycle?t('network.rebuildPreview.portalScopedLifecycleUnavailable',lang):
+                live?t('network.rebuildPreview.liveScopedTransitionUnavailable',lang):copy('guardedPreflight')};
     }
     let phase=null,reason=null,checks,checkId;
     try {

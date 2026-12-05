@@ -2001,6 +2001,7 @@
       "transitListeners": "TCP 隧道监听端口",
       "transitBlocked": "路径有效，但尚不能安全切换多级中继出口。未更改配置。",
       "liveScopedTransitionUnavailable": "此级联组件包含专用多级中继通道的配置。目前无法安全切换以应用这些更改。节点配置和已应用的链路记录均未更改。已保存的草稿仍未应用。",
+      "portalScopedLifecycleUnavailable": "请先关闭入口节点的分流",
       "scopedNoChanges": "节点配置已与目标配置一致，包括专用的多级中继通道。确认后不会重写配置、重启服务或更新已应用的链路记录。",
       "mainCutover": {
         "title": "重建结果未知",
