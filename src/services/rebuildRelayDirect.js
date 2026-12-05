@@ -395,6 +395,23 @@ function readMainWriterBundle() {
 // Only pinned application bytes enter the loader. The exact binary preamble
 // precedes NDJSON on the original held exec, never a second command or SFTP.
 function bundledMainReceiverCommand(bootstrap, proof) {
+    return bundledHeldReceiver(bootstrap, proof, false);
+}
+
+function bundledMembershipReceiverCommand(proof, expectedProofSha256) {
+    requireThat(Buffer.isBuffer(proof) && proof.length <= MAX_MAIN_PROOF_BYTES &&
+        shaBundle(proof) === expectedProofSha256, 'REBUILD_MEMBERSHIP_WIRE_UNPROVED');
+    return bundledHeldReceiver(null, proof, true);
+}
+
+// Separately pinned offline extension; no repack or version change to the stock receiver.
+const membershipModules = [
+    ['rebuildMembershipPlan', 'ea513de0751a492e36a50613fd1fa5d619f92cb013b502cd9a3b75b64577361c'],
+    ['rebuildMembershipJournal', '5218fd48fa3ac4215bc62b5878047d3cdbd3bef0261d262f841f5facb35f6cbf'],
+    ['rebuildMembershipWindow', '0fea48e751c5a9d46d68c56c0123b4652e014fb68b084d94261b00bdd6fa905c'],
+    ['rebuildMembershipReceiver', '95142469e00406687c5cdebda6c235df7fb10bb6a523dd23025ceca268a6ef55'],
+];
+function bundledHeldReceiver(bootstrap, proof, membership) {
     requireThat(Buffer.isBuffer(proof) && proof.length > 64 && proof.length <= MAX_MAIN_PROOF_BYTES &&
         proof.subarray(0, 6).equals(Buffer.from([127, 69, 76, 70, 2, 1])), 'REBUILD_MAIN_AUTHORITY_UNPROVED');
     const { manifest, directPacked, mainPacked, mainRows, directRows } = readMainWriterBundle();
@@ -402,6 +419,17 @@ function bundledMainReceiverCommand(bootstrap, proof) {
     const args = Buffer.from(JSON.stringify(bootstrap));
     requireThat(args.length > 0 && args.length <= 16384, 'REBUILD_MAIN_AUTHORITY_UNPROVED');
     const data = direct ? [mainPacked, directPacked, proof] : [mainPacked, proof];
+    let extension, membershipRows;
+    if (membership) {
+        const sources = membershipModules.map(([name, pin]) => {
+            const bytes = readFileSync(join(__dirname, `${name}.py`));
+            requireThat(bytes.length > 0 && bytes.length <= 65536 && shaBundle(bytes) === pin, 'DIRECT_BUNDLE_INVALID');
+            return bytes;
+        });
+        membershipRows = membershipModules.map(([name, pin], i) => [name, `${name}.py`, sources[i].length, pin]);
+        extension = Buffer.concat(sources);
+        data.push(extension);
+    }
     const encoded = value => Buffer.from(JSON.stringify(value)).toString('base64');
     const script = [
         'import base64,hashlib,json,lzma,os,select,sys,time,types',
@@ -439,14 +467,20 @@ function bundledMainReceiverCommand(bootstrap, proof) {
         ] : [' host=None']),
         ` proof=take(${proof.length},"${shaBundle(proof)}")`,
         ` for m,code in unpack(lzma.decompress(p,memlimit=16777216),obj("${encoded(mainRows)}")): exec(code,m.__dict__)`,
-        ` boot=obj("${args.toString('base64')}")`,
-        ' rc=sys.modules["rebuildTransitMainReceiver"].serve(boot,proof,host,deadline=start+1800)',
+        ...(membership ? [
+            ` e=take(${extension.length},"${shaBundle(extension)}")`,
+            ` for m,code in unpack(e,obj("${encoded(membershipRows)}")): exec(code,m.__dict__)`,
+            ' rc=sys.modules["rebuildMembershipReceiver"].serve(proof,deadline=start+1800)',
+        ] : [
+            ` boot=obj("${args.toString('base64')}")`,
+            ' rc=sys.modules["rebuildTransitMainReceiver"].serve(boot,proof,host,deadline=start+1800)',
+        ]),
         'except Exception:',
         ' rc=75',
         'sys.exit(rc)',
     ].join('\n');
     const command = `exec /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c '${script}'`;
-    requireThat(Buffer.byteLength(command) + 1 <= 128 * 1024, 'DIRECT_COMMAND_TOO_LARGE');
+    requireThat(Buffer.byteLength(command) + 1 <= (membership ? 16 * 1024 : DIRECT_ARGV_MAX), 'DIRECT_COMMAND_TOO_LARGE');
     return { command, preamble: Buffer.concat(data) };
 }
 
@@ -1162,5 +1196,6 @@ const observeApplyAccountMap = (run, machineId, state, input) => accountMapReque
 const applyAccountMap = (run, machineId, state, input) => accountMapRequest(run, machineId, state, input, true);
 
 module.exports = { createRelayDirect, applyRelayNetwork, installRecoveryWasNotSent, bundledMainFingerprintCommand,
+    bundledMembershipReceiverCommand,
     observeApplyAccountMap, applyAccountMap, supportsAccountProfileApply,
     bundledMainReceiverCommand, directRequest, directBundleSizes, ACCOUNT_EXIT_LAYOUT_LEGACY };

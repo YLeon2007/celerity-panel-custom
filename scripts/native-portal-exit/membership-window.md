@@ -1,10 +1,11 @@
 # Native two-image membership window (unmounted)
 
 `src/services/rebuildMembership{Plan,Journal,Window}.py` are host-only primitives.
-Add/Drop remains Preview-only on the panel. There is no new receiver, SSH framing,
-installer, production command adapter, JS topology/subscription change, or
-business receipt settlement. `run_membership_window` disables effects unless
-its trusted in-process caller opts in explicitly.
+Add/Drop remains Preview-only on the panel. The [private transport probe](#private-disabled-transport)
+is not mounted and cannot invoke host effects. There is no installer,
+production command adapter, JS topology/subscription change, or business
+receipt settlement. `run_membership_window` disables effects unless its
+trusted in-process caller opts in explicitly.
 
 ## Local contract
 
@@ -111,6 +112,81 @@ writer fence. Static setup/update source defaults agent TLS on unless explicitly
 disabled; the archived agent source selects HTTP or HTTPS at startup. Neither
 establishes the historical portal's installed state. No LIVE TEST or PROD was
 contacted.
+
+## Private disabled transport
+
+**Activation blocker: execution-spanning external writer exclusion is unproved.**
+`HostMainFlock` excludes cooperating DIRECT writers on `/etc/systemd/system`.
+The existing receiver's `_Authority.check()` pins the old config, managed set,
+boot and executable metadata; `verify_manager_scope()` observes units/jobs but
+does not lock systemd. `DirectReceipt` needs its own `verify_writers` callback;
+it does not implement this exclusion. The panel's promoted Apply reservation
+does not exclude independent cc-agent HTTP callers, HandlerService callers or
+host/manager writers. A health probe, clean jobs census, fixed-roster guard,
+another sampled read or another flock cannot substitute for that fence. The
+ordinary MAIN receiver also pins an unchanged agent config and fixed roster.
+
+`rebuildMembershipTransport.js` borrows the original one-shot, pinned DIRECT
+exec; its trusted caller would need to have authenticated both the host key and
+machine ID already. It does not dial or accept a command/path. The same stock
+held loader carries `MAIN XZ || proof ELF || four pinned membership sources`
+over raw stdin before the plan. The extension and proof are length/SHA-256
+checked before use; neither is sourced from plan fields. The independently
+accepted proof SHA must match the exact bytes sent; Xray and cc-agent digest
+fields are limited to the binaries named in the native rehearsal below. This
+probe does **not** measure or execute those installed binaries. Any enabled
+successor must independently join the approved ELF bytes to the actual held
+executables and keep those pins through every effect and terminal witness.
+
+Canonical compact ASCII JSON arrays, once per LF, no pipelining:
+
+1. `['prepare', operationId, plan]` → `['prepared', operationId, digest, nonce, 'disabled']`.
+   `digest` is SHA-256 of the exact prepare frame including LF; IDs/nonce are
+   nonzero lowercase 32-hex. The plan tuple is `[tag, before, targets, processes,
+   binaryDigests, users, routes]`. `before` is two `[base64, metadata, generation]`
+   images (MAIN then agent); `targets` is two base64 templates in that order.
+   A process pin is `[pid, invocation, startTicks, [exeGeneration, exeMetadata],
+   [netDev, netInode]]`, Xray then agent. Metadata is `[mode, uid, gid]` and
+   generation is `[dev, inode, ctimeNs]`. All integers are canonical unsigned
+   decimal **strings** (including nanoseconds and 64-bit inode numbers).
+   Digests are ordered Xray, agent, proof. Accounts are sorted unique
+   `[email, uuid]`, max 5,000. Route vectors are before/after, each max 32
+   `[inboundTag, network, port, outboundTag, literalIPv4]` contexts, covering the
+   respective exact roster. Python uses the actual `MembershipPlan` and stock
+   runtime route encoder to validate the delta and shape; this never consults
+   the host or interprets embedded config values as invocation arguments.
+2. `['close', operationId, digest, nonce]` → `['disabled', operationId, digest, nonce]`.
+   The transport checks the binding on both replies. This is the only receipt
+   type; there is no APPLY verb, simulation switch or `VERIFIED` receipt.
+3. After the receipt, intentional input EOF, an explicit nonsignalled SSH
+   exit-status `0` from the exec'd Python, clean stdout/stderr EOF and channel
+   close, and a continuing owner/connection check are all required. The
+   receipt alone, close code alone, or abort is not completion. Any other
+   outcome is `REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN`; no replay, alternate exec,
+   state adoption, compensating action or handback is provided. The owner
+   must retain durable unresolved intent; process-local one-shot state is not
+   a cross-process replay fence.
+
+Before any future APPLY handoff the original owner must acknowledge durable
+promotion of the exact plan/operation binding and recheck it before the first
+host effect; the receiver must also hold the independent host fence under the
+original DIRECT flock through teardown. Neither promotion nor host effects is
+necessary or attempted by the disabled probe.
+
+One prepare frame is capped at 24 MiB, controls/replies at 512 bytes, including
+LF. Individual caps are 8 MiB per MAIN and 64 KiB per agent config. The argv is
+independently capped at 16 KiB including NUL (below Linux's 32-page single-arg
+limit, 128 KiB with 4 KiB pages); even two maximum MAIN images stay in stdin.
+The 32 MiB proof-max command measured 3,314 bytes including NUL. Run the exact
+assembled loader and Python through real pipes, with SSH events adapted locally:
+
+```sh
+unshare -Urn -- node --test src/services/tests/rebuildMembershipTransport.test.js
+```
+
+This exercises the wire but does not use any SSH connection, install/run a
+proof binary, launch a service, touch a journal, or establish real writer
+exclusion. The test ELF header is a synthetic transport pin, not native proof.
 
 ## Reproduction
 

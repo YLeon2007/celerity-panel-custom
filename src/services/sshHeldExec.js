@@ -20,21 +20,25 @@ function deferred() {
 }
 
 function heldOptions(command, options) {
-    const { timeout, maxFrameBytes, verifyBeforeFrame, preamble } = options ?? {};
+    const { timeout, maxFrameBytes, maxReplyBytes = maxFrameBytes, verifyBeforeFrame, preamble, attestExit = false } = options ?? {};
     if (typeof command !== 'string' || !command || !Number.isInteger(timeout) || timeout < 1 || timeout > 0x7fffffff
         || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 2 || maxFrameBytes > constants.MAX_LENGTH
-        || typeof verifyBeforeFrame !== 'function' || (preamble !== undefined &&
+        || !Number.isSafeInteger(maxReplyBytes) || maxReplyBytes < 2 || maxReplyBytes > maxFrameBytes
+        || typeof verifyBeforeFrame !== 'function' || typeof attestExit !== 'boolean' || (preamble !== undefined &&
             (!Buffer.isBuffer(preamble) || preamble.length < 1 || preamble.length > MAX_MAIN_PREAMBLE_BYTES))) {
         throw error('OPTIONS', 'requires a command, finite timeout, frame byte limit and verifier');
     }
-    return { timeout, maxFrameBytes, verifyBeforeFrame, ...(preamble !== undefined && { preamble }) };
+    return { timeout, maxFrameBytes, verifyBeforeFrame, ...(preamble !== undefined && { preamble }),
+        ...(attestExit && { attestExit }), ...(maxReplyBytes !== maxFrameBytes && { maxReplyBytes }) };
 }
 
 // The caller owns the pin and gives us the original client/socket pair, not a
 // way to dial. A failed exchange is terminal, not evidence of no remote effect.
 // The lifetime budget starts at open, and the frame limit includes its LF.
 // stderr is not a side channel: any bytes there invalidate the exchange.
-function openHeldExec(command, { timeout, maxFrameBytes, verifyBeforeFrame, preamble }, {
+// The private strict protocol requires canonical JSON and an actual SSH
+// exit-status event; a close code by itself is not an exit attestation.
+function openHeldExec(command, { timeout, maxFrameBytes, maxReplyBytes = maxFrameBytes, verifyBeforeFrame, preamble, attestExit }, {
     client, socket, assertConnection, signal, onTerminal,
 }) {
     const deadline = performance.now() + timeout;
@@ -43,7 +47,7 @@ function openHeldExec(command, { timeout, maxFrameBytes, verifyBeforeFrame, prea
     const unlisten = [];
     let phase = 'opening', terminalError, stream, timer, startupTimer, pending, sending, finished = false;
     let input, used = 0;
-    let stdoutEnded = false, stderrEnded = false, channelClosed = false, eofWritten = false;
+    let stdoutEnded = false, stderrEnded = false, channelClosed = false, eofWritten = false, exitObserved = false;
 
     function listen(target, event, callback) {
         target.on(event, callback);
@@ -146,17 +150,21 @@ function openHeldExec(command, { timeout, maxFrameBytes, verifyBeforeFrame, prea
         const lf = bytes.indexOf(0x0a);
         const count = lf < 0 ? bytes.length : lf;
         // Reserve one byte for LF even when it hasn't arrived yet.
-        if (used + count >= maxFrameBytes) return stop(limit());
+        if (used + count >= maxReplyBytes) return stop(limit());
         if (lf >= 0 && lf !== bytes.length - 1) return stop(protocol());
         if (!input || used + count > input.length) {
-            const next = Buffer.allocUnsafe(Math.min(maxFrameBytes - 1, Math.max(256, used + count, (input?.length ?? 0) * 2)));
+            const next = Buffer.allocUnsafe(Math.min(maxReplyBytes - 1, Math.max(256, used + count, (input?.length ?? 0) * 2)));
             input?.copy(next, 0, 0, used);
             input = next;
         }
         bytes.copy(input, used, 0, count);
         used += count;
         if (lf < 0) return;
-        try { pending.reply = JSON.parse(decoder.decode(input.subarray(0, used))); }
+        try {
+            const text = decoder.decode(input.subarray(0, used));
+            pending.reply = JSON.parse(text);
+            if (attestExit && JSON.stringify(pending.reply) !== text) return stop(protocol());
+        }
         catch { return stop(protocol()); }
         input = undefined;
         used = 0;
@@ -255,9 +263,11 @@ function openHeldExec(command, { timeout, maxFrameBytes, verifyBeforeFrame, prea
             listen(stream.stderr, 'error', () => stop(io()));
             listen(stream, 'exit', (code, signalName) => {
                 if (phase !== 'finishing' || code !== 0 || signalName) stop(protocol());
+                else if (exitObserved && attestExit) stop(protocol());
+                else exitObserved = true;
             });
             listen(stream, 'close', (code, signalName) => {
-                if (phase !== 'finishing' || code !== 0 || signalName) return stop(protocol());
+                if (phase !== 'finishing' || code !== 0 || signalName || (attestExit && !exitObserved)) return stop(protocol());
                 channelClosed = true;
                 maybeFinish();
             });
