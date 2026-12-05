@@ -22,9 +22,9 @@ its trusted in-process caller opts in explicitly.
   configurations (excluding managed client arrays). This proof slice is
   limited to one base plus at most one extra, fixed loopback Xray API, explicit
   roster, plain loopback-only agent management, and IPv4 loopback TCP VLESS
-  (TCP/WS, stock Vision/no-flow selection). Do not use it for a deployed agent
-  TLS/wildcard layout, bridge, reverse/scoped transit, DIRECT/PPP, anonymous
-  accounts or a general routing edit. The v1 proof is about the named VLESS
+  (TCP/WS, stock Vision/no-flow selection), except for the fixture-only portal
+  slice below. Do not use this primitive for a deployed host, bridge, scoped
+  transit, DIRECT/PPP, anonymous accounts or a general routing edit. The proof is about the named VLESS
   email index and selected `TestRoute` contexts, not arbitrary hot mutations,
   the UUID validator, or subscriber HTTPS/egress.
 * Pin the stock executable/argv, config visible in the process root, original
@@ -66,6 +66,52 @@ original agent config bytes without dropping users admitted between operations;
 then MAIN carries the new authorized users, not stale original client bytes.
 The library does not construct or automatically submit that inverse.
 
+## Offline portal slice (not admitted for installation)
+
+The fixture uses the pinned tree's real topology composer and `buildAgentConfig`.
+The only permitted plan delta is one TCP subscriber entry, the matching agent
+roster entry, and its ordered addition/removal from the existing subscriber ACL,
+GeoIP/domain and default selector scopes. The router strategy, ordered selectors
+and actions, reverse connector rows (including their tunnel identities), and all
+other retained config are compared type-exactly. An independent literal-IP
+`TestRoute` table checks the ACL reject, GeoIP branch and fallback as applicable.
+The domain predicate is preserved in configuration, not exercised through DNS.
+
+In this slice MAIN uses wildcard TCP subscriber and native reverse listeners,
+plus the unchanged IPv4 loopback API bind. For each admitted wildcard port,
+the observer requires one PID-owned `tcp6` wildcard listener in procfs and
+proves it is IPv4-reachable; a second table sample must agree. This is not an
+IPv6-only or an arbitrary wildcard fallback. The writer checks the reverse
+listeners but does not attest reverse workers, subscriber data-plane traffic,
+or remote peer connectivity.
+
+The unchanged agent is rendered as wildcard HTTPS with the stock `/etc/cc-agent`
+cert/key paths and `/var/lib/cc-agent` store. Health uses an independently
+supplied SHA-256 pin of the TLS peer leaf in DER format, verified on the same
+TLS connection **before** sending the bearer. This is not trust on first use.
+Wrong pin and foreign occupied port refuse before stop or journal creation.
+Stock config with TLS disabled, non-stock config/optional blocks, non-supported
+TCP overrides, REALITY and encrypted reverse listeners are not admitted in
+this slice. Effects for this slice additionally require the private fixture
+adapter; no production receiver, flag, or agent change was added.
+
+### Historical portal boundary
+
+The hash-checked `testb-baseline-diag-57c170b1-traced/nodes-before/p.tar`
+contains only MAIN and BRIDGE config images. Both members were compared with
+`allProfiles.p` in the pinned `0515-stats-stage/restore-done.json`. It shows
+fixed IPv4-loopback API, `IPIfNonMatch`, wildcard TCP subscriber and reverse
+listeners, **REALITY** on the subscriber and **non-`none` VLESS decryption**
+on the reverse connector. The latter two are explicit refusals, not replaced
+with synthetic credentials to qualify the archive. The archive does not
+establish the agent's installed config/loaded roster, listener/HTTPS mode or
+certificate pin, binary/argv, PID/InvocationID/cgroup and socket ownership,
+named RPC/store census, geodata/runtime route authority, or the continuing
+writer fence. Static setup/update source defaults agent TLS on unless explicitly
+disabled; the archived agent source selects HTTP or HTTPS at startup. Neither
+establishes the historical portal's installed state. No LIVE TEST or PROD was
+contacted.
+
 ## Reproduction
 
 Build the unchanged `scripts/native-xray-main-proof/proof.go` with the pinned
@@ -87,3 +133,11 @@ modeled manager jobs that join owned processes. After-effect fault rows lose
 local ACKs and verify the durable pending phase from a fresh Python process,
 the visible two-file state, and no replay. The separate Python host tests also
 kill a child with SIGKILL after a real fsynced file replacement.
+
+For the portal slice, set `C3_MEMBERSHIP_NODE_MODULES` to a cached offline
+dependency directory and append the following row arguments to that command:
+`portal-roundtrip portal-ip-if-nonmatch portal-pin portal-conflict portal-terminal-reply-loss`.
+The first two exercise actual composed `IPOnDemand` and `IPIfNonMatch` images.
+The last retains UNKNOWN for the caller even after a durable local terminal ACK.
+The synthetic composer output and the logs are private evidence; no historical
+profile bytes are fed to the native children.

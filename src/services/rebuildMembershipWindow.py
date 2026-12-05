@@ -6,12 +6,16 @@ stock binaries, and retain its own operation hold on UNKNOWN. No receiver,
 root command runner, replay, inverse dispatch, or handback lives here.
 """
 from contextlib import ExitStack
+import hashlib
+import hmac
 import http.client
 import math
 import os
 from pathlib import Path
 import re
 import select
+import socket
+import ssl
 import stat
 import sys
 import time
@@ -19,7 +23,7 @@ from typing import NamedTuple
 from uuid import uuid4
 
 from rebuildMembershipJournal import MembershipJournal, image_pin, observe
-from rebuildMembershipPlan import AGENT_LIMIT, MembershipPlan, _agent
+from rebuildMembershipPlan import AGENT_LIMIT, API, MembershipPlan, _agent
 from rebuildTransitMainRuntime import (
     MainRuntimeObserver, PROC_FDS_LIMIT, PROC_TABLE_LIMIT, _alive, _bounded_read, _canonical, _exchange, _exec_identity, _id,
 )
@@ -115,15 +119,16 @@ def _port_rows(ports):
     return rows
 
 
-def _sockets(owners):
-    """Require only the specified TCP bind at each port; None means absent."""
+def _sockets(owners, *, wildcard=(), deadline=None):
+    """Require one PID-owned TCP socket of the admitted shape; None means absent."""
     observed = _port_rows(owners)
     for port, pid in owners.items():
         rows = observed[port]
         if pid is None:
             _need(not rows)
             continue
-        _need(len(rows) == 1 and rows[0][:2] == ('tcp', LO) and rows[0][2].isdigit() and int(rows[0][2]) > 0)
+        address = ('tcp6', b'0' * 32) if port in wildcard else ('tcp', LO)
+        _need(len(rows) == 1 and rows[0][:2] == address and rows[0][2].isdigit() and int(rows[0][2]) > 0)
         want = 'socket:[' + rows[0][2].decode('ascii') + ']'
         with os.scandir(f'/proc/{pid}/fd') as fds:
             for i, entry in enumerate(fds):
@@ -137,18 +142,48 @@ def _sockets(owners):
             else:
                 raise WindowError(UNPROVED)
         _need(os.readlink(owned) == want)
+        if port in wildcard:
+            # /proc/net/tcp6 doesn't distinguish dual-stack from V6ONLY.
+            # Prove IPv4 reachability to the sole observed wildcard listener.
+            left = (deadline if deadline is not None else 0) - time.monotonic()
+            _need(left > 0)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.settimeout(min(0.5, left))
+                probe.connect(('127.0.0.1', port))
+            _need(os.readlink(owned) == want)
     _need(_port_rows(owners) == observed)
 
 
-def _health(port, token, timeout):
-    with_http = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+def _health(port, token, timeout, *, cert_sha256=None):
+    client = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
     try:
-        with_http.request('GET', '/health', headers={'Authorization': 'Bearer ' + token})
-        result = with_http.getresponse()
+        if cert_sha256 is not None:
+            # Stock agent uses a self-signed host leaf, not a PKI identity for
+            # localhost. Exact independently supplied DER pin, NOT TOFU.
+            # No HTTP bytes (especially the bearer) before the match.
+            _need(type(cert_sha256) is str and re.fullmatch(r'[0-9a-f]{64}', cert_sha256))
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            client.connect()
+            with ctx.wrap_socket(client.sock, server_hostname=None) as peer:
+                cert = peer.getpeercert(binary_form=True)
+                _need(cert and hmac.compare_digest(hashlib.sha256(cert).hexdigest(), cert_sha256))
+                client.sock = peer
+                client.auto_open = False  # Never reopen as plaintext.
+                _request_health(client, token)
+            return
+        _request_health(client, token)
+    finally:
+        client.close()
+
+
+def _request_health(client, token):
+    client.request('GET', '/health', headers={'Authorization': 'Bearer ' + token})
+    with client.getresponse() as result:
         raw = result.read(4097)
         _need(result.status == 200 and len(raw) <= 4096 and parse_json(raw) == {'status': 'ok'})
-    finally:
-        with_http.close()
 
 
 class _Stage:
@@ -199,13 +234,15 @@ def _receipt(main, config, core, agent):
 
 def run_membership_window(plan, authorized, *, expected_main, expected_agent, slot, flock, run,
                           verify_authority, routes_for, deadline, expected_processes=None, effects=False,
-                          _fixture=None):
+                          agent_cert_sha256=None, _fixture=None):
     """Run one fresh operation, not a recovery entry. Default: no effects.
 
     `flock` is an already-held stock DIRECT HostMainFlock. `run` is a trusted
     finite manager adapter, not a shell; `verify_authority` must re-establish
     the external hold at each boundary. `routes_for` supplies independent
     bounded static route expectations to the existing native observer.
+    `agent_cert_sha256` is an independent DER leaf pin, required only for the
+    wildcard TLS portal fixture. That mode is disabled without `_fixture`.
     `authorized` is a sorted tuple of ordinary named accounts frozen by the
     caller's exclusion. Their complete named-index membership is proved
     after actual stop, then again after Xray boot and agent reconciliation.
@@ -214,6 +251,7 @@ def run_membership_window(plan, authorized, *, expected_main, expected_agent, sl
     require(type(flock) is HostMainFlock and type(plan) is MembershipPlan
             and (_fixture is not None or flock.path == DIRECT_LOCK)
             and type(deadline) in (int, float) and math.isfinite(deadline), UNPROVED)
+    require(not plan.stock_portal or _fixture is not None, DISABLED)
     mutation_possible = False
     try:
         with flock.borrow(), ExitStack() as stack:
@@ -239,6 +277,11 @@ def run_membership_window(plan, authorized, *, expected_main, expected_agent, sl
                 raise WindowError(UNKNOWN)
             plan = MembershipPlan(tag=plan.tag, main_before=plan.main_before, agent_before=plan.agent_before,
                                   main_after=plan.main_after, agent_after=plan.agent_after)
+            if plan.stock_portal:
+                _need(_fixture is not None and type(agent_cert_sha256) is str
+                      and re.fullmatch(r'[0-9a-f]{64}', agent_cert_sha256))
+            else:
+                _need(agent_cert_sha256 is None)
             main, conf, agent_bin, xray_bin, cgroup, observer_paths = (
                 (MAIN, AGENT_CONFIG, AGENT, XRAY, CGROUP_ROOT, None) if _fixture is None else _fixture)
             agent_exec, xray_exec = (_exec_identity(path, _fixture is None) for path in (agent_bin, xray_bin))
@@ -300,12 +343,15 @@ def run_membership_window(plan, authorized, *, expected_main, expected_agent, sl
                 owners = {port: None for port in set(plan.old_ports.values()) | set(plan.new_ports.values())}
                 owners.update(dict.fromkeys(ports.values(), xpid))
                 owners[agent_port] = apid
-                _sockets(owners)
+                wildcard = ({port for tag, port in ports.items() if tag != API} | {agent_port}
+                            if plan.stock_portal else ())
+                _sockets(owners, wildcard=wildcard, deadline=deadline)
 
             def verify_agent(row, fd, image, ports, xpid):
                 before = active_agent(row, fd, image)
                 check_sockets(ports, xpid, before.pid)
-                _health(agent_port, agent_doc['token'], min(2, deadline - time.monotonic()))
+                _health(agent_port, agent_doc['token'], min(2, deadline - time.monotonic()),
+                        cert_sha256=agent_cert_sha256)
                 check_sockets(ports, xpid, before.pid)
                 _need(active_agent(row, fd, image) == before)
                 return before
