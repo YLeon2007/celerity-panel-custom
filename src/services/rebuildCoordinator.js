@@ -6,7 +6,7 @@ const {addExitImpacts,hasObservedScopedTransit,extraInboundExitDiff}=require('./
 const {hasReverseObservationEmail}=require('./rebuildReverseIdentity');
 const {refuseStaleKcpPreview}=require('./rebuildKcpAdmission');
 const {hasAccountProfile,planAccountApply}=require('./rebuildAccountApply');
-const {summarize,matchesMembership,proveManagedMembership}=require('./rebuildClientChanges');
+const {summarize,matchesMembership,proveManagedMembership,admitLifecycle}=require('./rebuildClientChanges');
 const {isExtraInboundExitRefusal}=require('./rebuildExit');
 // The preview fingerprint is opaque and expires when the panel restarts.
 const previewKey=randomBytes(32);
@@ -206,7 +206,7 @@ async function runGraph(d, req, retire = false) {
             const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
             progress?.success();
             progress?.start('servers');
-            const {candidates,coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority,extraClientRoster}=
+            const {candidates,coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority,extraClientRoster,ordinaryMain,lifecycleCard}=
                 await d.build(nodes,desired,retirement,singleton,explicitAnchor);
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
@@ -312,12 +312,14 @@ async function runGraph(d, req, retire = false) {
             const liveScoped=hasObservedScopedTransit(observedMain,links);
             const desiredScoped=transit?.after?.length>0;
             const scoped=liveScoped||desiredScoped||!!transit?.blocked;
-            // Bind any independently qualified preimage to this Preview. This
-            // is not activation authority and does not modify the pair veto.
-            if(scoped&&clientExtraChange&&protectedChanged&&safeClients&&anchor&&!singleton&&
-                !removed.length&&!accountScope&&!kcpVersions?.length&&!retire&&!req.remove&&clientAuthority!==false){
-                const inspection=await d.inspectSelectedMain?.({nodes,links,preimages,candidates,change:clientExtraChange,checkSnapshot});
-                if(inspection)fingerprint.update(JSON.stringify(['selected-main-preflight-v1',inspection.binding]));
+            const lifecycle=memberships.length&&!retire ? admitLifecycle({request:req,nodes,links,preimages,candidates,
+                card:lifecycleCard,transit,membershipChanged:true,ordinaryMain}) : undefined;
+            const lifecycleRefusal=lifecycle?.refusal;
+            let ordinaryLifecycle;
+            if(lifecycle?.change&&equal(lifecycle.change,clientExtraChange)&&protectedChanged&&safeClients&&anchor&&!singleton&&
+                !scoped&&!accountScope&&!removed.length&&!kcpVersions?.length&&!req.remove&&clientAuthority!==false&&d.activateSerial){
+                ordinaryLifecycle=await d.inspectOrdinaryLifecycle?.({nodes,links,preimages,candidates,lifecycle,anchor,singleton,checkSnapshot});
+                if(ordinaryLifecycle)fingerprint.update(JSON.stringify(['ordinary-main-lifecycle-v1',lifecycle.binding,ordinaryLifecycle.binding]));
             }
             // An account transition cannot borrow scoped activation, removal
             // or retirement authority. File equality alone is not preparation.
@@ -344,10 +346,10 @@ async function runGraph(d, req, retire = false) {
             // An empty planner delta is not evidence: a planner may have
             // refused, or a handler/rule/BRIDGE may have drifted. Compare the
             // complete observed profile roster to the composed desired image.
-            const scopedNoOp=liveScoped&&desiredScoped&&exactProfiles&&!protectedChanged&&!retire&&!req.remove&&!removed.length;
+            const scopedNoOp=!lifecycleRefusal&&liveScoped&&desiredScoped&&exactProfiles&&!protectedChanged&&!retire&&!req.remove&&!removed.length;
             const transitPreimages=!nodeSelected&&!accountScope&&scoped&&!scopedNoOp&&typeof transit?.planRestarts==='function' ? preimages : null;
             let mainSteps=[];
-            if(transitPreimages&&!protectedChanged){
+            if(transitPreimages&&!protectedChanged&&!lifecycleRefusal){
                 const counts=new Map();
                 // Trusted caller seam: this may prove an additive or reverse
                 // transition, even when transit.after is empty. [] cannot arm
@@ -363,7 +365,7 @@ async function runGraph(d, req, retire = false) {
                 ? await d.checkSerialRouting(transitPreimages,candidates,mainSteps) : [];
             const routingNodes=new Set(routingRequired);
             for(const entry of report)if(routingNodes.has(entry.nodeId))entry.routingServiceRequired=true;
-            const transitBlocked=scoped&&!serial&&!scopedNoOp;
+            const transitBlocked=!!lifecycleRefusal||scoped&&!serial&&!scopedNoOp;
             if(serial)fingerprint.update(JSON.stringify(['scoped-main-v1',mainSteps.map(({nodeId,phase,kind})=>[nodeId,phase,kind])]));
             if(scopedNoOp)fingerprint.update('scoped-no-op-v1');
             const extra=d.nodeRole&&extraInboundExitDiff(links,observedMain,candidates,d.nodeRole,d.nodeName);
@@ -376,10 +378,9 @@ async function runGraph(d, req, retire = false) {
             const nodeSelectionDisabled=req.clientConfirmationOnly&&!protectedChanged&&!scoped&&!accountScope&&!nodeRoutingOnly;
             if(extra?.changes.length)fingerprint.update(JSON.stringify(['rebuild-extra-inbound-exits-v1',extra.changes]));
             if(clientPatch.length&&clientAuthority!==undefined)fingerprint.update(linkSnapshotBytes({clientAuthority}));
-            // Exact profile/provenance proof is not a host writer. The ordinary
-            // pair path does not transition cc-agent's loaded tag/flow roster.
-            // Keep the diff visible but issue no consent for Add/Drop.
-            const admissible=!clientExtraChange&&protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
+            if(ordinaryLifecycle)report.find(row=>row.nodeId===req.nodeId).mainRestartCount=1;
+            // The fixed-roster pair writer is never a fallback for Add/Drop.
+            const admissible=(!memberships.length||!!ordinaryLifecycle)&&protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
                 !scoped&&!accountScope&&!routingNodes.size&&singletonCompatible&&(nodeSelected||!!explicitAnchor)&&clientAuthority!==false;
             // Bind exactly the safe detail shown to the operator, including
             // node names, alongside the private patch (which binds previewId).
@@ -389,13 +390,14 @@ async function runGraph(d, req, retire = false) {
                 .update(previewId).update(linkSnapshotBytes({clientPatch})).digest('hex'):undefined;
             const stale=req.expectedPreview!==undefined&&req.expectedPreview!==previewId;
             const clientAccepted=accepts&&!stale&&consent!==undefined&&req.acceptClientChanges===consent;
-            const result={allowed:!clientExtraChange&&!accountExitPreviewOnly&&!transitBlocked&&singletonCompatible&&(!protectedChanged||clientAccepted)&&!routingNodes.size,nodes:report,previewId};
+            const result={allowed:(!memberships.length||!!ordinaryLifecycle)&&!accountExitPreviewOnly&&!transitBlocked&&singletonCompatible&&(!protectedChanged||clientAccepted)&&!routingNodes.size,nodes:report,previewId};
             if(extra?.changes.length)result.extraInboundExitChanges=extra.changes;
             if(clientChanges.length)result.clientChanges=clientChanges;
             if(admissible&&!clientAccepted)Object.assign(result,{clientChangesConfirmable:true,acceptClientChanges:consent});
             if(accountExitPreviewOnly)result.accountExitPreviewOnly=true;
             if(transitBlocked)result.transitBlocked=true;
-            if(transitBlocked&&liveScoped)result.transitRefusal=liveScopedTransitionUnavailable;
+            if(lifecycleRefusal)result.transitRefusal=lifecycleRefusal;
+            else if(transitBlocked&&liveScoped)result.transitRefusal=liveScopedTransitionUnavailable;
             if((scopedNoOp&&!accountScope)||accountActivation&&accountPlan.kind==='unchanged')result.noChanges=true;
             if(survivor)result.survivorPreview=linkVersion+survivor.digest('hex');
             if(d.nodeRole&&!scopedNoOp&&(req.preview||!result.allowed||stale))addExitImpacts(report,links,observedMain,candidates,d.nodeRole,d.nodeName,!!req.remove,transit);
@@ -425,6 +427,7 @@ async function runGraph(d, req, retire = false) {
                 if(kcpVersions?.length)refuseStaleKcpPreview();
                 throw previewRefusal('REBUILD_PREVIEW_CHANGED',result);
             }
+            if(lifecycleRefusal)throw beforeDeleteDispatch(previewRefusal('REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE',result));
             if(!result.allowed)throw previewRefusal(accountExitPreviewOnly?'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY':result.transitRefusal?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':
                 routingNodes.size?'REBUILD_MAIN_ROUTING_SERVICE_REQUIRED':
                 transitBlocked?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':
@@ -458,10 +461,11 @@ async function runGraph(d, req, retire = false) {
                 if(explicitAnchor)await d.clearRevertedDraft?.(explicitAnchor);
                 return result;
             }
-            if(serial){
+            if(serial||ordinaryLifecycle){
                 if(!confirmedLinks)throw fail('REBUILD_PREVIEW_REQUIRED');
                 progress?.start('prepare');
-                const outcome=await d.activateSerial({ids:nodes,linkVersion,before:transitPreimages,after:candidates,coreIdentities},verify);
+                const outcome=await d.activateSerial({ids:nodes,linkVersion,before:ordinaryLifecycle?preimages:transitPreimages,after:candidates,coreIdentities,
+                    ...(ordinaryLifecycle&&{lifecycle,anchorId:id(anchor),selectedMainTransition:ordinaryLifecycle.transition})},verify);
                 // Return even a confirmed inverse normally through the owning
                 // lock callback. The route classifies it only after handback.
                 return outcome.status==='applied'?result:{...result,allowed:false,status:outcome.status,failure:outcome.failure,

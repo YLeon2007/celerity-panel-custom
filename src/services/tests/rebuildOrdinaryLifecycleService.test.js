@@ -21,7 +21,7 @@ const ok = stdout => ({ code:0, stderr:'', stdout });
 const query = value => ({ read() { return this; }, readConcern() { return this; }, select() { return this; },
     async lean() { return structuredClone(value); }, async exec() { return structuredClone(value); } });
 
-function fixture(t, { drop = false, enabled = true, injected = false, noMembership = false } = {}) {
+function fixture(t, { drop = false, enabled = true, injected = false, noMembership = false, joined = false } = {}) {
     const nodes = [P,B], cards = nodes.map((_id,i) => ({ _id, type:'xray', cascadeRole:i ? 'bridge':'portal', active:true,
         ip:`192.0.2.${i+1}`, port:443, xray:{ security:'none', extraInbounds:[], agentToken:token } }));
     const card = cards[0];
@@ -108,6 +108,7 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
     const serial = { createSerialApply: ({admit})=> async (linkId,{run,confirmation,selectedMainTransition})=>{
         assert.equal(linkId,L); assert.equal(selectedMainTransition,confirmation.selectedMainTransition);
         return run(async (verify,retain)=>{
+            if (forceLateDrift) lateDrift = true;
             expectHeld(); assert.equal(typeof retain,'function');
             const authority = await admit({ ids:nodes,nodes:cards,links,states:new Map(),verify });
             const { beforeSha256,after } = authority.peers.get(P).agentConfig;
@@ -120,7 +121,7 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
     } };
     const mod = { exports:{} };
     compileFunction(readFileSync(filename,'utf8'),['require','module','exports'],{filename})(path=>
-        path==='./rebuildCoordinator'?coordinator:path==='./rebuildSerialApply'?serial:stockRequire(path),mod,mod.exports);
+        path==='./rebuildCoordinator'&&!joined?coordinator:path==='./rebuildSerialApply'?serial:stockRequire(path),mod,mod.exports);
     const db = {}, locks = { async run(fn) { assert.equal(held,false); held=true; runs++;
         try { return await fn(()=>assert.ok(held),()=>assert.fail('no retained writer in a read fixture')); }
         finally { held=false; }
@@ -130,8 +131,8 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
         State:{db,find:()=>query([])}, L2tpUser:{db}, assertNoRelayAccountIntent:async()=>{}, sync:{async _getUsersForNode(){ return []; }}, cache:{},
         ...(injected&&{connect:async node=>require('../rebuildTransport').createTransport(node)}) });
     return { configPin, changeGeneration(){configPin.generation=['1','2','7'];}, driftAtHandoff(){forceLateDrift=true;},
-        counts:()=>({pinned,closed,runs,activations,hostCommands}), run(preview){ return service.execute({
-            nodeId:P,nodeSelection:true,preview,...(!preview&&{expectedPreview:'a'.repeat(128),acceptClientChanges:'b'.repeat(64)}) }); } };
+        counts:()=>({pinned,closed,runs,activations,hostCommands}), run(preview, confirmation){ return service.execute({
+            nodeId:P,nodeSelection:true,preview,...(!preview&&(confirmation??{expectedPreview:'a'.repeat(128),acceptClientChanges:'b'.repeat(64)})) }); } };
 }
 
 for (const drop of [false,true]) test(`stock constructor ${drop?'Drop':'Add'} reads and joins the original owner`,async t=>{
@@ -159,4 +160,22 @@ test('same-byte peer BRIDGE replacement after refreshed inspection cannot reach 
     await assert.rejects(f.run(false),{code:'REBUILD_PREVIEW_CHANGED'});
     assert.equal(f.counts().activations,0);
     assert.equal(f.counts().closed,4);
+});
+
+for (const drop of [false,true]) test(`ordinary coordinator and stock service join ${drop?'Drop':'Add'} only with matching consent`,async t=>{
+    const f=fixture(t,{drop,joined:true});
+    const preview=await f.run(true);
+    assert.equal(preview.allowed,false);
+    assert.equal(preview.clientChangesConfirmable,true);
+    assert.deepEqual(preview.clientChanges[0].inbounds,[{tag:extra.inboundTag,port:extra.port,changes:[{field:drop?'removed':'added'}]}]);
+    const expectedPreview=preview.previewId;
+    await assert.rejects(f.run(false,{expectedPreview}),{code:'REBUILD_CLIENT_CHANGE'});
+    await assert.rejects(f.run(false,{expectedPreview,acceptClientChanges:'0'.repeat(64)}),{code:'REBUILD_CLIENT_CHANGE'});
+    f.changeGeneration();
+    await assert.rejects(f.run(false,{expectedPreview,acceptClientChanges:preview.acceptClientChanges}),{code:'REBUILD_PREVIEW_CHANGED'});
+    assert.equal(f.counts().activations,0);
+    const fresh=await f.run(true);
+    assert.notEqual(fresh.previewId,preview.previewId);
+    assert.equal((await f.run(false,{expectedPreview:fresh.previewId,acceptClientChanges:fresh.acceptClientChanges})).allowed,true);
+    assert.equal(f.counts().activations,1);
 });
