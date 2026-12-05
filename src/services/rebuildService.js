@@ -542,10 +542,15 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 await verifyTunnelTrust(prepared,panelTls,transports);
                 const mismatched=new Map(nodes.map(n=>[String(n._id),inconsistentKeyTags(n)]));
-                const selectedNodes=rows=>[...rows].sort((a,b)=>String(a._id).localeCompare(String(b._id)));
+                // A successful agent health probe advances these two timestamps
+                // even when the card and agent/core identity are unchanged.
+                // Keep every other field (including names, revisions, health
+                // state and credentials) in the repeated authority check.
+                const selectedNodes=rows=>rows.map(({agentLastSeen,updatedAt,...node})=>node)
+                    .sort((a,b)=>String(a._id).localeCompare(String(b._id)));
+                const admittedClientNodes=selectedNodes(nodes);
                 checkClientAuthority=async()=>{
-                    // Includes the names used to build the consent report.
-                    if(!isDeepStrictEqual(selectedNodes(await readNodes()),selectedNodes(nodes)))throw fail('REBUILD_PREVIEW_CHANGED');
+                    if(!isDeepStrictEqual(selectedNodes(await readNodes()),admittedClientNodes))throw fail('REBUILD_PREVIEW_CHANGED');
                     const current=await installedStates(ids,{});
                     if(!isDeepStrictEqual(current,states)||!isDeepStrictEqual(await readRelayAccountExits(L2tpUser,
                         {states:current,bindings,verifyLock}),accountExitsByRelay))throw fail('REBUILD_L2TP_STATE_TRANSITION');

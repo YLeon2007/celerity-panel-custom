@@ -919,12 +919,19 @@
                     const failure = describeApplyFailure(appliedStatus, data?.error);
                     const labels = window._networkRebuildPreviewI18n;
                     return setStatus(failure?.message || (data.error.code === 'REBUILD_APPLY_STATUS_FULL'
-                        ? labels.applyStatusFull : `${labels.applyNotDispatched} (${data.error.code})`));
+                        ? labels.applyStatusFull : labels.applyNotDispatched));
                 }
                 if (appliedStatus !== 200 || data?.executionMode !== 'rebuild' || data.status !== 'succeeded' ||
                     data.allowed !== true || data.previewId !== approval.expectedPreview || !matchesTarget(data) ||
                     operationId && !applySucceeded(data, operationId, approval.expectedPreview)) {
-                    return await unknown(describeApplyFailure(appliedStatus, data?.error)?.message);
+                    // A stale-preview code can also arrive after possible dispatch.
+                    // Attribute the reason only to this attempt, without certifying no write or offering a new preview.
+                    let detail;
+                    if (appliedStatus === 409 && operationId && data?.operationId === operationId && data.applyOutcome === 'unknown') {
+                        detail = data.error?.code === 'REBUILD_PREVIEW_CHANGED' ? copy.previewChangedReason
+                            : describeApplyFailure(appliedStatus, data.error)?.message;
+                    }
+                    return await unknown(detail);
                 }
                 finishApply(operationId);
                 setStatus(copy.applied);

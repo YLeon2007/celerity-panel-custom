@@ -1666,6 +1666,7 @@
         "unavailable": "Node settings preview is unavailable.",
         "sessionChanged": "The session changed. Reload the page before applying settings.",
         "previewChanged": "Settings changed after preview. Open a fresh preview.",
+        "previewChangedReason": "Settings changed after preview.",
         "observed": "Current node status: {status}.",
         "readbackUnavailable": "Could not refresh the node status.",
         "fields": {

@@ -1824,6 +1824,7 @@
         "unavailable": "无法预览节点设置。",
         "sessionChanged": "会话已更改。请刷新页面后再应用设置。",
         "previewChanged": "预览后设置发生变更，请重新预览。",
+        "previewChangedReason": "预览后设置发生了变化。",
         "observed": "当前节点状态：{status}。",
         "readbackUnavailable": "无法刷新节点状态。",
         "fields": {

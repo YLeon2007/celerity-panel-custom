@@ -16,7 +16,7 @@ const previewLabels = Object.fromEntries(previewKeys.map(key => [key, t('network
 const clientKey = 'network.rebuildPreview.clientChanges.';
 previewLabels.clientChanges = Object.fromEntries([
     'title', 'review', 'apply', 'warning', 'inbound', 'changed', 'keyChanged', 'applied', 'unconfirmed', 'unavailable',
-    'sessionChanged', 'previewChanged', 'observed', 'readbackUnavailable',
+    'sessionChanged', 'previewChanged', 'previewChangedReason', 'observed', 'readbackUnavailable',
 ].map(key => [key, t(clientKey + key)]));
 previewLabels.clientChanges.fields = Object.fromEntries([
     'tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'privateKey', 'publicKey', 'shortIds', 'flow',
@@ -118,4 +118,4 @@ previewLabels.close = t('common.close');
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
-<script src="/js/rebuild-preview.js?v=623df1199064a86b"></script>
+<script src="/js/rebuild-preview.js?v=5c71a6a039844f4e"></script>

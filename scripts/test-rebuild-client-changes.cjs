@@ -4,7 +4,7 @@
 // here model the backend contract; the test does not boot the panel.
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { createHash } = require('node:crypto');
+const { createHash, webcrypto } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { resolve } = require('node:path');
 const vm = require('node:vm');
@@ -60,12 +60,13 @@ function report() {
 }
 const receipt = () => ({ ...report(), allowed: true, status: 'succeeded', executionMode: 'rebuild' });
 
-async function fixture(lang, respond) {
-    const html = await render(lang);
+async function fixture(lang, respond, { view = 'nodes', trackApply = false } = {}) {
+    const html = await render(lang, view);
     const [, asset, rev] = html.match(/src="(\/js\/rebuild-preview\.js)\?v=([a-f0-9]{16})"/);
     const bytes = readFileSync(resolve(root, 'public' + asset));
     assert.equal(createHash('sha256').update(bytes).digest('hex').slice(0, 16), rev);
-    const parts = Object.fromEntries(['Body', 'Title', 'Warning', 'Details', 'Apply', 'Cancel'].map(key => [key, element()]));
+    const parts = Object.fromEntries(['Body', 'Title', 'Warning', 'Details', 'Apply', 'Cancel', 'Lookup']
+        .filter(key => html.includes(`id="rebuildPreview${key}"`)).map(key => [key, element()]));
     const dialog = element(), badge = element();
     const buttons = [...html.matchAll(/data-apply-node-settings="([a-f0-9]{24})"/g)].map(([, id]) => {
         const button = element();
@@ -75,6 +76,7 @@ async function fixture(lang, respond) {
         return button;
     });
     const calls = [], window = { location: { origin }, _networkCsrfToken: csrf };
+    if (trackApply) window.crypto = webcrypto;
     const context = {
         window, URL, AbortSignal,
         document: {
@@ -89,7 +91,7 @@ async function fixture(lang, respond) {
             const hit = [init.method, new URL(url).pathname, init.body && JSON.parse(init.body)];
             calls.push(hit);
             if (hit[0] === 'POST') assert.equal(init.headers['x-csrf-token'], csrf);
-            const reply = await respond(hit);
+            const reply = await respond(hit, init.headers);
             assert.ok(reply, `unexpected request ${hit[0]} ${hit[1]}`);
             const status = reply.status ?? 200;
             return { status, ok: status === 200, url, headers: { get: () => 'application/json' }, json: async () => reply.data };
@@ -163,6 +165,96 @@ test('only a matched receipt starts card readback; no write is replayed', async 
         assert.deepEqual(f.calls, [previewCall, applyCall]);
         assert.ok(!f.buttons[0].status.textContent.includes(secret));
         assert.ok(!f.buttons[0].status.textContent.includes(f.copy.applied));
+    }
+});
+
+const previewChanged = 'REBUILD_PREVIEW_CHANGED';
+const previewChangedReason = {
+    ru: 'Настройки изменились после предпросмотра.',
+    en: 'Settings changed after preview.',
+    'zh-CN': '预览后设置发生了变化。',
+};
+const lookupPath = id => `/api/cascade/rebuild/operations/${id}`;
+
+async function submitNodeCard(f) {
+    const pending = f.buttons[0].click();
+    await flush();
+    assert.equal(f.parts.Apply.hidden, false);
+    f.parts.Apply.click();
+    await flush();
+    assert.equal(f.parts.Apply.textContent, f.copy.apply);
+    f.parts.Apply.click();
+    await flush();
+    return { pending };
+}
+
+for (const [lang, reason] of Object.entries(previewChangedReason)) {
+    test(`${lang}: card shows a localized reason but a bound 409 remains unknown`, async () => {
+        let operationId;
+        const f = await fixture(lang, ([method, path], headers) => {
+            if (path === preview) return { data: report() };
+            if (path === deploy) {
+                operationId = headers['X-Rebuild-Operation-Id'];
+                return { status: 409, data: { operationId, applyOutcome: 'unknown',
+                    error: { code: previewChanged, message: secret, details: secret } } };
+            }
+            if (path === lookupPath(operationId) && method === 'GET') return { data: { operationId, status: 'unknown' } };
+        }, { view: 'node-form', trackApply: true });
+        const { pending } = await submitNodeCard(f);
+        assert.deepEqual(f.calls, [previewCall, applyCall]);
+        assert.match(operationId, /^[a-f0-9-]{36}$/);
+        const label = key => t('network.rebuildPreview.' + key, lang);
+        const checkUnknown = () => {
+            assert.equal(f.parts.Title.textContent, label('applyUnknownTitle'));
+            assert.equal(f.parts.Warning.textContent, `${label('applyUnknownWarning')} ${reason}`);
+            assert.equal(f.parts.Details.textContent, `${label('operationId')}: ${operationId}`);
+            assert.equal(f.parts.Apply.hidden, true);
+            assert.equal(f.parts.Lookup.hidden, false);
+        };
+        checkUnknown();
+        assert.equal(f.buttons[0].status.textContent, label('applyUnknownTitle'));
+        f.parts.Cancel.click();
+        await pending;
+        const reopened = f.buttons[0].click();
+        checkUnknown();
+        await f.parts.Lookup.click();
+        checkUnknown();
+        f.parts.Cancel.click();
+        await reopened;
+        assert.deepEqual(f.calls, [previewCall, applyCall, ['GET', lookupPath(operationId), undefined]]);
+    });
+}
+
+test('card suppresses unmapped or unbound reasons without changing settlement', async () => {
+    for (const [name, code, outcome, status, bound] of [
+        ['unmapped code', 'REBUILD_PRIVATE_SENTINEL', 'unknown', 409, true],
+        ['prototype key', '__proto__', 'unknown', 409, true],
+        ['wrong operation', previewChanged, 'unknown', 409, false],
+        ['missing outcome', previewChanged, undefined, 409, true],
+        ['wrong status', previewChanged, 'unknown', 400, true],
+        ['unmapped refusal', 'REBUILD_PRIVATE_SENTINEL', 'not-dispatched', 409, true],
+        ['mapped refusal', previewChanged, 'not-dispatched', 409, true],
+    ]) {
+        const f = await fixture('en', ([, path], headers) => path === preview ? { data: report() }
+            : path === deploy && { status, data: { operationId: bound ? headers['X-Rebuild-Operation-Id'] : ids[1],
+                applyOutcome: outcome, error: { code, message: secret, details: secret } } }, { trackApply: true });
+        const { pending } = await submitNodeCard(f);
+        assert.deepEqual(f.calls, [previewCall, applyCall], name);
+        const label = key => t('network.rebuildPreview.' + key, 'en');
+        if (outcome === 'not-dispatched') {
+            await pending;
+            assert.equal(f.dialog.open, false, name);
+            assert.equal(f.window.C3RebuildPreview.applyPending(), false, name);
+            assert.equal(f.buttons[0].status.textContent,
+                code === previewChanged ? f.copy.previewChanged : label('applyNotDispatched'), name);
+        } else {
+            assert.equal(f.parts.Title.textContent, label('applyUnknownTitle'), name);
+            assert.equal(f.parts.Warning.textContent, label('applyUnknownWarning'), name);
+            assert.equal(f.parts.Apply.hidden, true, name);
+            assert.equal(f.window.C3RebuildPreview.applyPending(), true, name);
+            f.parts.Cancel.click();
+            await pending;
+        }
     }
 });
 

@@ -158,9 +158,14 @@ h['transit_inbounds'](h['unique_profile'](record), h['apply_transit'](record))
         assertNoRelayAccountIntent:async()=>held(),sync:{_getUsersForNode:async node=>structuredClone(users.get(node._id))},
         cache:subscription?cache:{async invalidateAllSubscriptions(){held();trace.push('invalidate');}},
         connect:node=>createTransport(node,ssh(node._id,false)),
-        connectBoundRelay:(node,fence,verify,installation,verifyBinding)=>createTransport(node,ssh(node._id,true),{
-            machineId:fence.binding.machineId,verify:async()=>{await verify();await verifyBinding();},installation,relay:true,
-        }),
+        connectBoundRelay:(node,fence,verify,installation,verifyBinding)=>{
+            const transport=createTransport(node,ssh(node._id,true),{
+                machineId:fence.binding.machineId,verify:async()=>{await verify();await verifyBinding();},installation,relay:true,
+            });
+            const check=transport.checkActivation;
+            if(check)transport.checkActivation=async options=>{await check(options);await hooks.activation?.();};
+            return transport;
+        },
     });
     const session={authenticated:true}, csrf=issuePanelCsrfToken({session}), app=express();
     app.use(express.json(),(req,res,next)=>{if(req.headers['x-csrf-token']!=='anonymous')req.session=session;next();});
@@ -184,6 +189,37 @@ h['transit_inbounds'](h['unique_profile'](record), h['apply_transit'](record))
     const edit=(id)=>{const n=cards.find(x=>x._id===id);n.xray.realitySni=[newSni];return n;};
     return {cards,rows,profiles,profile,trace,connections,hooks,preview,confirm,edit,send,users,states,redisEntries,get owner(){return owner;}};
 }
+
+for(const [label,selector,path] of [
+    ['node',{nodeId:R},'/topology/deploy'],
+    ['link',{linkId:M},`/links/${M}/deploy`],
+])for(const editDuringApply of [false,true])test(`mounted client consent: ${label} activation ${editDuringApply?'rejects card edit':'tolerates healthy agent tick'}`,async t=>{
+    const f=mount(t,{installed:true});
+    const node=f.edit(R), before=structuredClone(f.profiles);
+    const {status,body:report}=await f.preview(selector);
+    assert.equal(status,200);
+    assert.ok(report.acceptClientChanges);
+    f.hooks.activation=()=>{
+        assert.ok(f.owner);
+        delete f.hooks.activation;
+        node.agentLastSeen=new Date(1000);
+        node.updatedAt=new Date(1000);
+        if(editDuringApply)node.xray.realitySni=['different.fixture.invalid'];
+    };
+    const applied=await f.confirm(report,selector,{},path);
+    assert.equal(f.hooks.activation,undefined);
+    assert.equal(f.owner,undefined);
+    if(editDuringApply){
+        assert.equal(applied.status,409);
+        assert.equal(applied.body.error.code,'REBUILD_PREVIEW_CHANGED');
+        assert.deepEqual(f.trace,[]);
+        assert.deepEqual(f.profiles,before);
+    }else{
+        assert.equal(applied.status,200);
+        assert.ok(f.trace.includes('publish-apply-profiles'));
+        assert.deepEqual(f.profile(R).inbounds.find(row=>row.tag==='clients').streamSettings.realitySettings.serverNames,[newSni]);
+    }
+});
 
 for(const [label,options,changed,selector] of [
     ['portal via confirmed link',{subscription:true},P,{linkId:L}],
