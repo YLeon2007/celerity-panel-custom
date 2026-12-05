@@ -87,10 +87,22 @@ function nodeLockVerifier(nodeId) {
 async function enqueueNode(key, fn) {
     const prev=queues.get(key)||Promise.resolve(); let release;
     const done=new Promise(resolve=>{release=resolve}); queues.set(key,done);
-    await prev;
+    const admitted = await prev;
     const lease = { active: true, token: Object.freeze({}) };
-    try { return await held.run(new Map([...(held.getStore()||[]),[key,lease]]),()=>fn(lease.token)); }
-    finally { lease.active = false; release(); if(queues.get(key)===done) queues.delete(key); }
+    try {
+        if (admitted === false) throw error('REBUILD_AGENT_WRITER_BLOCKED');
+        return await held.run(new Map([...(held.getStore()||[]),[key,lease]]),()=>fn(lease.token));
+    } finally {
+        lease.active = false;
+        // The owner's terminal proof runs outside this AsyncLocalStorage
+        // lease. Keep the existing queue closed, not the callback alive.
+        const finish = allowed => {
+            release(allowed);
+            if (queues.get(key)===done) queues.delete(key);
+        };
+        if (lease.handback) void lease.handback.then(finish);
+        else finish(admitted);
+    }
 }
 async function withNode(nodeId, fn) {
     const key = nodeKey(nodeId);
@@ -226,7 +238,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                     .finally(()=>{heartbeat=undefined;});
             }
         },15000);timer.unref();
-        let completed=false, retained=false, callbackResult, noDispatchProof, terminalProof, unreachableRecord;
+        let completed=false, retained=false, callbackResult, noDispatchProof, terminalProof, unreachableRecord, releaseNodeQueues;
         const retain=()=>{retained=true;};
         if (!row.allowStaleUnlock) {
             let writing = false;
@@ -270,6 +282,12 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                 try {
                     const cutover=journalIdentity(identity);
                     const roster=nodeIds === undefined ? {} : { cutoverNodes: writerRoster(nodeIds) };
+                    const leases = roster.cutoverNodes?.map(id => held.getStore()?.get(id)).filter(lease => lease?.active) ?? [];
+                    if (leases.length) {
+                        if (leases.some(lease => lease.handback)) throw error('REBUILD_LOCK_LOST');
+                        const handback = new Promise(resolve => { releaseNodeQueues = resolve; });
+                        for (const lease of leases) lease.handback = handback;
+                    }
                     await heartbeat;
                     if (!live || lost || retained) throw error('REBUILD_LOCK_LOST');
                     const before={...row, heartbeat:lastBeat};
@@ -381,6 +399,9 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             } finally {
                 // An unconfirmed local drain cannot hand back a live owner.
                 if(!drainFailed)active.delete(token);
+                // A missing row is not an ACK: a waiter submitted under this
+                // cutover must not proceed on ambiguous or retained release.
+                releaseNodeQueues?.(released);
             }
             if(completed&&!released){
                 const failure=error('REBUILD_LOCK_RELEASE_UNCONFIRMED');

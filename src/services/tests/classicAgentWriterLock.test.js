@@ -36,7 +36,7 @@ function load(path, deps, real = [], PromiseImpl = Promise) {
     return mod.exports;
 }
 
-function fixture(t, { managed = false } = {}) {
+function fixture(t, { managed = false, loseCutoverDeleteAck = false } = {}) {
     t.mock.method(require('../rebuildMode'), 'isRebuildEnabled', () => true);
     const events = [];
     let row, retained = null, current, uploadGate, socketGate, syncGate, kitFailure, statusAck = true;
@@ -77,8 +77,10 @@ function fixture(t, { managed = false } = {}) {
         async deleteMany(query) {
             assert.ok(row && query.token === row.token, 'must release the original Apply generation');
             assert.equal(nodeLockVerifier(id)(), false, 'release the node before Apply');
+            const lost = loseCutoverDeleteAck && row.cutover;
             row = undefined;
             events.push('apply release');
+            if (lost) throw new Error('fixture lost delete acknowledgement');
             return { acknowledged: true, deletedCount: 1 };
         },
     };
@@ -320,29 +322,53 @@ test('retained cutover drops stock disable fanout; clearance alone does not reco
     assert.deepEqual(f.events, ['fresh card', 'sync admission', 'user snapshot', 'user snapshot', '/sync', 'health publication']);
 });
 
-test('queued user removal can hit the roster fence even on an acknowledged cutover', bounded, async t => {
+test('queued user removal waits for the original cutover handback acknowledgement', bounded, async t => {
     const f = fixture(t, { managed: true });
     // Only the settlement proofs are modeled. Keep the actual Apply -> nodes
     // nesting and its exact outer lock handback.
     const finalCheck = Promise.withResolvers();
+    const entered = Promise.withResolvers();
     let delta;
     const owner = locks.makeLocks().run((_verify, retain) => withNodes([peer, id], async () => {
         const reservation = await locks.cutoverOwner(retain).promote({
             scope: 'fixture', operationId: randomUUID(), fenceId: randomUUID(), planDigest: 'a'.repeat(64),
         }, [id, peer]);
-        await reservation.settle(async () => true, () => finalCheck.promise);
+        await reservation.settle(async () => true, () => {
+            entered.resolve();
+            return finalCheck.promise;
+        });
         f.user.enabled = false;
         delta = f.sync.removeXrayUser(f.node, f.user);
         return { status: 'applied' };
     }), { allowStaleUnlock: false });
     try {
-        await Promise.race([f.blockedRead.promise, owner]);
-        assert.equal(await delta, false);
+        await Promise.race([entered.promise, owner]);
+        await tick();
+        assert.equal(await Promise.race([delta, Promise.resolve('waiting')]), 'waiting');
         assert.equal(f.runtime.has(f.user.userId), true);
     } finally { finalCheck.resolve(true); await owner; }
-    assert.deepEqual(f.events, ['apply acquire', 'apply release']);
-    assert.equal(await f.sync.updateNodeConfig(f.node), true);
+    assert.equal(await delta, true);
+    assert.deepEqual(f.events, ['apply acquire', 'apply release', '/users/disabled']);
     assert.equal(f.runtime.has(f.user.userId), false);
+});
+
+test('lost cutover delete acknowledgement does not admit any already queued classic writers', bounded, async t => {
+    const f = fixture(t, { managed: true, loseCutoverDeleteAck: true });
+    const deltas = [];
+    const owner = locks.makeLocks().run((_verify, retain) => withNodes([id, peer], async () => {
+        // Both requests are waiting before promotion, not resubmitted after it.
+        deltas.push(f.sync.removeXrayUser(f.node, f.user), f.sync.removeXrayUser(f.node, f.user));
+        const reservation = await locks.cutoverOwner(retain).promote({
+            scope: 'fixture', operationId: randomUUID(), fenceId: randomUUID(), planDigest: 'a'.repeat(64),
+        }, [id, peer]);
+        await reservation.settle(async () => true, async () => true);
+        f.user.enabled = false;
+        return { status: 'applied' };
+    }), { allowStaleUnlock: false });
+    await assert.rejects(owner, { code: 'REBUILD_LOCK_RELEASE_UNCONFIRMED' });
+    assert.deepEqual(await Promise.all(deltas), [false, false]);
+    assert.deepEqual(f.events, ['apply acquire', 'apply release']);
+    assert.equal(f.runtime.has(f.user.userId), true);
 });
 
 for (const reason of ['REBUILD_AGENT_WRITER_BLOCKED', 'REBUILD_BUSY']) {
