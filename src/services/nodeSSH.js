@@ -306,7 +306,8 @@ class NodeSSH {
                         if (remaining < 1 || busy.settled || busy.waiters.size >= 5) {
                             throw new Error('Pooled SSH observation already in flight');
                         }
-                        const { promise, resolve } = Promise.withResolvers();
+                        let resolve;
+                        const promise = new Promise(wake => { resolve = wake; });
                         busy.waiters.add(resolve);
                         const wake = setTimeout(resolve, remaining);
                         try { await promise; }
