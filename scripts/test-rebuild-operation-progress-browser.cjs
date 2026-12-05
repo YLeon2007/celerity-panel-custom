@@ -81,8 +81,9 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
             if (req.method === 'GET' && path.startsWith(base)) {
                 if (!state.id) return send({}, 404);
                 const detail = path.endsWith('/journal');
-                assert.equal(path, base + state.id + (detail ? '/journal' : ''));
-                state.polls.push(detail ? 'journal' : 'receipt');
+                const suffix = detail ? '/journal' : state.kind === 'delete' ? '/delete' : '';
+                assert.equal(path, base + state.id + suffix);
+                state.polls.push(detail ? 'journal' : state.kind === 'delete' ? 'delete-receipt' : 'receipt');
                 if (!detail) return state.kind === 'apply' ? send({ operationId: state.id,
                     status: state.phase === 'succeeded' && !state.noReceipt ? 'succeeded' : 'unknown' }) : send({}, 404);
                 const status = state.phase, done = status === 'succeeded';
@@ -211,6 +212,7 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
             await browser.click('#rebuildPreviewLookup');
             await browser.wait(`${boxIs('succeeded')} && !document.querySelector('#rebuildPreviewLookup').offsetWidth`);
             assert.deepEqual(state.mutations, [state.id]);
+            assert(state.polls.includes('delete-receipt'));
             assert(!state.polls.includes('receipt'));
         });
         assert.deepEqual(errors, []);
