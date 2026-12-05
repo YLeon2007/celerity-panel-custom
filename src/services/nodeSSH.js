@@ -304,19 +304,21 @@ class NodeSSH {
         this.usePool = false;
         try {
             client = await this.#openClient(config, controller.signal);
+            clearTimeout(timer);
+            controller.signal.throwIfAborted();
+            if (performance.now() >= deadline) throw new Error('RTT SSH ready timeout');
             this.directClient = client;
             const socket = client._sock;
             const assertConnection = () => {
                 controller.signal.throwIfAborted();
                 if (this.usePool || this.directClient !== client || !socket || client._sock !== socket
-                    || socket.destroyed || socket.readableEnded || socket.writableEnded || performance.now() >= deadline) {
+                    || socket.destroyed || socket.readableEnded || socket.writableEnded) {
                     throw new Error('RTT SSH connection unavailable');
                 }
             };
-            // Cap the command at 5s as well, without extending the observer's
-            // original five-second publication budget after a slow handshake.
+            // The command gets its own five-second budget, including the ACK.
             return await this.#exec('ss -Htni state established', {
-                timeout: Math.max(1, Math.floor(deadline - performance.now())), maxOutputBytes: 1024 * 1024,
+                timeout, maxOutputBytes: 1024 * 1024,
             }, undefined, assertConnection);
         } finally {
             clearTimeout(timer);

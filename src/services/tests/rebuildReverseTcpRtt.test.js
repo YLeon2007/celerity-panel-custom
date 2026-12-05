@@ -626,22 +626,21 @@ test('SSH errors, capped output, and missing RTT do not suppress agent publicati
     }
 });
 
-test('native SSH gives the handshake and unacknowledged exec one five-second publication bound', { timeout: 8000 }, async t => {
+test('native SSH gives readiness and unacknowledged exec independent five-second budgets', { timeout: 9000 }, async t => {
     const connects = t.mock.method(Client.prototype, 'connect');
     const execSeen = deferred();
     const peer = await sshPeer(t, () => ({
         password: ctx => setTimeout(() => ctx.accept(), 1200),
-        exec: () => execSeen.resolve(),
+        exec: () => execSeen.resolve(performance.now()),
     }));
     const f = fixture(readReverseTcpRtt);
     Object.assign(f.node, peer.card(listener));
     f.node.ssh.hostKeySha256 = peer.pin;
-    const started = performance.now();
     const probe = f.observer.manual(linkId);
-    await execSeen.promise;
+    const ackRequested = await execSeen.promise;
     assert.equal(await probe, true);
-    const elapsed = performance.now() - started;
-    assert.ok(elapsed >= 4700 && elapsed < 5700, `publication took ${elapsed}ms`);
+    const elapsed = performance.now() - ackRequested;
+    assert.ok(elapsed >= 4700 && elapsed < 5700, `exec timeout took ${elapsed}ms`);
     assert.equal(connects.mock.callCount(), 1);
     assert.equal(connects.mock.calls[0].arguments[0].readyTimeout, 5000);
     await peer.dials[0].closed.promise;

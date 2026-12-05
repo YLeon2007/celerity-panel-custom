@@ -206,7 +206,7 @@ async function verifyReceiptReadbackCAS(t, Link, Node) {
     const original = { listener: portalNode, mode: 'reverse', protocol: 'vless', port: tunnelPort, uuid: tunnelUuid };
     const reordered = { uuid: tunnelUuid, port: tunnelPort, protocol: 'vless', mode: 'reverse', listener: portalNode };
     await Node.collection.insertOne({ _id: portalNode, active: true, type: 'xray', cascadeRole: 'portal',
-        ip: '127.0.0.1', xray: { agentToken: randomUUID() } });
+        ip: '127.0.0.3', xray: { agentToken: randomUUID() } });
     await Link.collection.insertOne({ _id, portalNode, bridgeNode, updatedAt: new Date(), active: true,
         status: 'deployed', mode: 'reverse', tunnelTransport: 'tcp', tunnelProtocol: 'vless', tunnelSecurity: 'reality',
         tunnelUuid, tunnelPort, rebuildApplied: original });
