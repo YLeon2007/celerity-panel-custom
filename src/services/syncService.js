@@ -799,13 +799,13 @@ class SyncService {
      * SSH is only used for the config upload. If agent is not yet installed,
      * falls back to SSH restart.
      */
-    async updateXrayNodeConfig(node, { nodeLock } = {}) {
+    async updateXrayNodeConfig(node, { nodeLock, onStarted } = {}) {
         if (require('./rebuildMode').isRebuildEnabled()) {
             const { withClassicAgentWriter } = require('./rebuildLocks');
             const { withNodeWrite, nodeWriteVerifier, assertRelaySetupAllowed } = require('./rebuildRelayRoleGuard');
             const { rebuildManagesClientConfig: manages } = require('./rebuildClientConfigOwnership');
             const sync = (current, topologyManaged, token) => this.#updateXrayNodeConfig(current, {
-                topologyManaged, allowedStatuses: undefined, fenced: true, nodeLock: token,
+                topologyManaged, allowedStatuses: undefined, fenced: true, nodeLock: token, onStarted,
             });
             const syncUnderApply = (current, verify, token) => withClassicAgentWriter(current._id, async lease => {
                 if (current.type !== 'xray') return false;
@@ -849,7 +849,7 @@ class SyncService {
         }, update);
     }
 
-    async #updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced, nodeLock }) {
+    async #updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced, nodeLock, onStarted }) {
         // Keep the old best-effort behavior dormant, but never turn a swallowed
         // error/nonzero/unknown remote completion into verified fence release.
         let completionFailed = false;
@@ -875,7 +875,13 @@ class SyncService {
             }
             return ssh;
         };
-        await HyNode.updateOne({ _id: node._id }, { $set: { status: 'syncing' } });
+        const status = await HyNode.updateOne({ _id: node._id }, { $set: { status: 'syncing' } });
+        // The REST start receipt is local admission, not remote completion.
+        // A removed card or an unacknowledged update cannot issue it.
+        if (onStarted) {
+            if (status?.acknowledged !== true || status.matchedCount !== 1) return false;
+            onStarted();
+        }
 
         // Resolve ownership before generation: topology config may use a
         // different certificate and must never be rebuilt by classic Sync.

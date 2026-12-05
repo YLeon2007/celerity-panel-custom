@@ -715,22 +715,38 @@ router.get('/:id/agent-info', requireScope('nodes:read'), async (req, res) => {
  */
 router.post('/:id/sync', requireScope('nodes:write'), async (req, res) => {
     try {
-        // Sync marks the fresh card syncing after writer admission.
         const node = await HyNode.findById(req.params.id);
         
         if (!node) {
             return res.status(404).json({ error: 'Node not found' });
         }
         
-        const syncService = require('../services/syncService');
-        syncService.updateNodeConfig(node).catch(err => {
-            logger.error(`[Nodes API] Sync error for ${node.name}: ${err.message}`);
-        });
+        if (node.type === 'xray' && require('../services/rebuildMode').isRebuildEnabled()) {
+            // Join only admission to the existing writer, not the remote work.
+            const start = Promise.withResolvers();
+            let started = false;
+            const work = syncService.updateNodeConfig(node, { onStarted: () => {
+                started = true;
+                start.resolve(true);
+            } }).then(() => false, error => {
+                if (!started) throw error;
+                logger.error('[Nodes API] Rebuild Xray sync failed after admission');
+                return false;
+            });
+            if (!await Promise.race([start.promise, work])) {
+                return res.status(409).json({ code: 'REBUILD_NODE_SYNC_NOT_STARTED', error: 'Node sync was not started' });
+            }
+        } else {
+            syncService.updateNodeConfig(node).catch(err => {
+                logger.error(`[Nodes API] Sync error for ${node.name}: ${err.message}`);
+            });
+        }
         
         logger.info(`[Nodes API] Started sync for node ${node.name}`);
         
         res.json({ success: true, message: 'Синхронизация запущена' });
     } catch (error) {
+        if (sendNodeWriteConflict(res, error)) return;
         logger.error(`[Nodes API] Start sync error: ${error.message}`);
         res.status(500).json({ error: error.message });
     }

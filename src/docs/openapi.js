@@ -2243,7 +2243,7 @@ See the request body examples panel for both flavours.`,
             post: {
                 tags: ['Nodes'],
                 summary: 'Sync specific node',
-                description: 'Marks the node as `syncing` and starts `updateNodeConfig` in the background (SSH or agent depending on node type). Response is returned immediately. Virtual nodes return **400** — they have no remote service to sync.',
+                description: 'Starts a background sync (SSH or agent depending on node type). For Xray in Rebuild mode, the response waits for writer admission and acknowledgement of the `syncing` status, not remote completion. Virtual nodes have no remote service to sync.',
                 responses: {
                     200: {
                         description: 'Sync started',
@@ -2262,6 +2262,7 @@ See the request body examples panel for both flavours.`,
                     401: { $ref: '#/components/responses/Unauthorized' },
                     403: { $ref: '#/components/responses/Forbidden' },
                     404: { $ref: '#/components/responses/NotFound' },
+                    409: { description: 'Rebuild Xray sync did not start (for example, the writer was busy or blocked)' },
                 },
             },
         },

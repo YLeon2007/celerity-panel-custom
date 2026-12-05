@@ -5,6 +5,9 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { EventEmitter } = require('node:events');
+const { randomUUID } = require('node:crypto');
+const { IncomingMessage, ServerResponse } = require('node:http');
+const { Duplex } = require('node:stream');
 const { readFileSync } = require('node:fs');
 const { compileFunction } = require('node:vm');
 const { setImmediate: tick } = require('node:timers/promises');
@@ -36,7 +39,11 @@ function load(path, deps, real = []) {
 function fixture(t, { managed = false } = {}) {
     t.mock.method(require('../rebuildMode'), 'isRebuildEnabled', () => true);
     const events = [];
-    let row, retained = null, current, uploadGate, socketGate, kitFailure;
+    let row, retained = null, current, uploadGate, socketGate, syncGate, kitFailure, statusAck = true;
+
+    const blockedRead = Promise.withResolvers();
+    const user = { userId: 'disabled', xrayUuid: 'fixture-uuid', enabled: true, subscriptionToken: 'fixture-only' };
+    const runtime = new Set([user.userId]);
     const fixtureToken = 'fixture-agent-bearer';
     const node = { _id: id, type: 'xray', cascadeRole: managed ? 'relay' : 'standalone', ip: '192.0.2.1',
         name: 'fixture', ssh: { password: 'fixture-only' }, xray: { agentToken: fixtureToken, extraInbounds: [] } };
@@ -46,11 +53,26 @@ function fixture(t, { managed = false } = {}) {
         events.push(label);
     };
     const store = {
-        async insertOne(value) { assert.equal(row, undefined); row = value; events.push('apply acquire'); return { acknowledged: true }; },
-        async findOne(query) {
-            if (query.cutover) return retained;
-            assert.ok(row && row.token === query.token, 'must verify the original Apply generation');
+        async insertOne(value) {
+            if (row) throw Object.assign(new Error('fixture busy'), { code: 11000 });
+            row = { ...value }; events.push('apply acquire'); return { acknowledged: true };
+        },
+        async findOne(query, options) {
+            if (query.cutover?.$exists === true) {
+                assert.equal(options.readPreference, 'primary');
+                assert.equal(options.readConcern.level, 'majority');
+                const found = retained ?? (row?.cutover ? row : null);
+                if (found) blockedRead.resolve();
+                return found;
+            }
+            if (query.$expr) assert.deepEqual(row, query.$expr.$eq[1].$literal);
+            else assert.ok(row && row.token === query.token, 'must verify the original Apply generation');
             return row;
+        },
+        async updateMany(query, change) {
+            assert.deepEqual(row, query.$expr.$eq[1].$literal);
+            row = { ...row, ...change.$set };
+            return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
         },
         async deleteMany(query) {
             assert.ok(row && query.token === row.token, 'must release the original Apply generation');
@@ -70,9 +92,9 @@ function fixture(t, { managed = false } = {}) {
         async lean() { return value; }, async populate() { return value; },
     });
     const Node = {
-        findById(key) { assert.equal(String(key), id); event('fresh card'); return query(current); },
-        find() { return query([]); },
-        async updateOne() { event('sync admission'); },
+        findById(key) { assert.equal(String(key), id); if (nodeLockVerifier(id)()) event('fresh card'); return query(current); },
+        find(filter) { return query(filter.type === 'xray' && filter.active ? [current] : []); },
+        async updateOne() { event('sync admission'); return { acknowledged: statusAck, matchedCount: 1 }; },
         async findOneAndUpdate() { event('health publication'); return { status: 'online' }; },
     };
     const ssh = {
@@ -102,15 +124,25 @@ function fixture(t, { managed = false } = {}) {
             return socket;
         } },
     }, ['fs', 'path', './sshExecStdin', './buildAgentConfig', './rebuildLocks']);
-    const inert = Object.fromEntries(['./rebuildRelayCounts', './rebuildNodeDeleteGuard', './rebuildAccountExitGuard',
-        './rebuildRelayBackendStore', './rebuildExit', './rebuildExtraInboundExitStore'].map(name => [name, {}]));
-    const guard = load('../rebuildRelayRoleGuard', { ...inert, '../middleware/i18n': {}, '../models/hyNodeModel': Node,
+    const inert = names => Object.fromEntries(names.map(name => [name, {}]));
+    const guard = load('../rebuildRelayRoleGuard', { ...inert(['./rebuildRelayCounts', './rebuildAccountExitGuard',
+        './rebuildRelayBackendStore', './rebuildExtraInboundExitStore']), '../middleware/i18n': { t: key => key }, '../models/hyNodeModel': Node,
         './rebuildRelayAccountsStore': { async assertNoPendingRelayAccounts() { assert.ok(row); } },
         '../modules/relay-l2tp/models/relayL2tpStateModel': { findOne: () => query(null) },
         './rebuildClientConfigOwnership': {},
+        './rebuildNodeDeleteGuard': { describeStockNodeDeleteError() {} },
+        './rebuildExit': { exitRefusalForError() {} },
     }, ['./rebuildMode', './rebuildLocks']);
     const sync = load('../syncService', {
-        '../models/hyNodeModel': Node, '../models/hyUserModel': { find() { event('user snapshot'); return query([]); } },
+        '../models/hyNodeModel': Node, '../models/hyUserModel': {
+            find(filter) { event('user snapshot'); return query(user.enabled && filter.nodes ? [user] : []); },
+            async updateOne(filter, change) {
+                assert.equal(filter.enabled, true);
+                assert.equal(change.$set.enabled, false);
+                user.enabled = false;
+                return { modifiedCount: 1 };
+            },
+        },
         '../models/settingsModel': {}, '../models/cascadeLinkModel': { find: () => query([]), exists: async () => false },
         '../modules/relay-l2tp/models/relayL2tpStateModel': { exists: async () => false },
         '../modules/relay-l2tp/domain/l2tpXrayConfigMerge': {}, './topologyConfigOwnership': {},
@@ -128,21 +160,58 @@ function fixture(t, { managed = false } = {}) {
         },
         './configGenerator': { generateXrayConfigWithApi: () => JSON.stringify(main) },
         '../utils/vlessEncryption': { versionError: () => null }, './vlessServerConfig': { loadVlessServerKeys: v => v },
-        './cacheService': {}, '../utils/helpers': { async invalidateNodesCache() {} }, '../utils/logger': logger,
-        '../../config': {}, './webhookService': {}, './nodeSetup': setup, '../utils/agentOnlineState': {}, '../utils/xrayClientConnections': {},
+        './cacheService': {}, '../utils/helpers': { async invalidateNodesCache() {}, async invalidateUserCache() {} }, '../utils/logger': logger,
+        '../../config': {}, './webhookService': { emit() {}, EVENTS: {} }, './nodeSetup': setup, '../utils/agentOnlineState': {}, '../utils/xrayClientConnections': {},
         './rebuildRelayRoleGuard': guard, './rebuildClientConfigOwnership': { rebuildManagesClientConfig: async n => n.cascadeRole === 'relay' },
-        axios: async ({ method, url, headers }) => {
+        axios: async ({ method, url, headers, data }) => {
             const path = new URL(url).pathname;
             assert.ok(headers.Authorization === `Bearer ${fixtureToken}`, 'dispatch must preserve the current bearer');
             if (method !== 'GET') event(path);
+            if (path === '/sync') {
+                if (syncGate) { syncGate.entered.resolve(); await syncGate.release.promise; }
+                runtime.clear();
+                for (const entry of data.users) runtime.add(entry.email);
+            }
+            if (method === 'DELETE') runtime.delete(decodeURIComponent(path.split('/').at(-1)));
             return { status: 200, data: path === '/xray-health' ? { xray_status: 'online' } : {} };
         },
     }, ['https', 'node:perf_hooks', './rebuildLocks', './rebuildMode']);
     const gate = () => ({ entered: Promise.withResolvers(), release: Promise.withResolvers() });
-    return { node, ssh, setup, sync, guard, events, fixtureToken,
+    return { node, ssh, setup, sync, guard, events, fixtureToken, user, runtime, blockedRead,
         setRetained(value) { retained = value; }, setCurrent(value) { current = value; },
         pauseUpload() { return uploadGate = gate(); }, pauseSocket() { return socketGate = gate(); },
+        pauseSync() { return syncGate = gate(); }, unackStatus() { statusAck = false; },
         failKit() { kitFailure = new Error('fixture kit refused'); },
+        mountSync() {
+            const express = require('express');
+            const auth = load('../../middleware/auth', { '../utils/logger': logger, '../services/cacheService': {} });
+            const router = load('../../routes/nodes', { ...inert(['../models/realityGuardPolicy', '../models/hyUserModel',
+                '../models/serverGroupModel', '../services/cryptoService', '../utils/helpers', '../utils/vlessEncryption',
+                '../services/rebuildClientConfigOwnership', './panel/helpers', '../services/xrayNodeAutoSetup',
+                '../services/rebuildNodeDeleteGuard', '../services/rebuildExtraInboundExitStore',
+                '../services/rebuildExtraInboundPublication', '../services/rebuildExtraInboundExits']),
+                express, '../models/hyNodeModel': Node, '../utils/logger': logger, '../middleware/auth': auth,
+                '../services/nodeSetup': setup, '../services/syncService': sync, '../services/rebuildRelayRoleGuard': guard,
+                '../services/rebuildMode': require('../rebuildMode'), './panel/csrf': { requirePanelCsrf: unused },
+            }, ['node:util']);
+            const app = express();
+            app.use('/api/nodes', (req, _res, next) => { req.apiKey = { scopes: ['nodes:write'] }; next(); }, router);
+            return () => new Promise((resolve, reject) => {
+                let wire = '';
+                const socket = new Duplex({ read() {}, write(chunk, _encoding, done) { wire += chunk; done(); } });
+                const req = new IncomingMessage(socket);
+                Object.assign(req, { method: 'POST', url: `/api/nodes/${id}/sync`, complete: true });
+                req.push(null);
+                const res = new ServerResponse(req);
+                res.assignSocket(socket);
+                res.on('error', reject);
+                res.on('finish', () => {
+                    try { resolve({ status: res.statusCode, body: JSON.parse(wire.split('\r\n\r\n')[1]) }); }
+                    catch (err) { reject(err); }
+                });
+                app(req, res);
+            });
+        },
     };
 }
 
@@ -231,4 +300,99 @@ test('retained cutover blocks setup, refresh, and both Sync branches before effe
         assert.equal((await f.setup.setupXrayNodeWithAgent(f.node, { nodeLock: nodeLockFor(id) })).success, false);
     });
     assert.deepEqual(f.events, ['install admission']);
+});
+
+test('retained cutover drops stock disable fanout; clearance alone does not reconcile', bounded, async t => {
+    const f = fixture(t, { managed: true });
+    t.mock.method(f.sync, 'kickUser', async () => {});
+    f.setRetained({ cutoverNodes: [id, peer] });
+    const deletion = t.mock.method(f.sync, 'removeXrayUser');
+    assert.equal(await f.sync.disableUser(f.user, 'traffic'), true);
+    assert.equal(await deletion.mock.calls[0].result, false);
+    assert.equal(f.user.enabled, false);
+    assert.equal(f.runtime.has(f.user.userId), true);
+    assert.deepEqual(f.events, []);
+    f.setRetained(null); // Modeled, independently verified clearance; not an unlock action.
+    await tick();
+    assert.equal(f.runtime.has(f.user.userId), true, 'no deferred delta');
+    assert.equal(await f.sync.updateNodeConfig(f.node), true);
+    assert.equal(f.runtime.has(f.user.userId), false);
+    assert.deepEqual(f.events, ['fresh card', 'sync admission', 'user snapshot', 'user snapshot', '/sync', 'health publication']);
+});
+
+test('queued user removal can hit the roster fence even on an acknowledged cutover', bounded, async t => {
+    const f = fixture(t, { managed: true });
+    // Only the settlement proofs are modeled. Keep the actual Apply -> nodes
+    // nesting and its exact outer lock handback.
+    const finalCheck = Promise.withResolvers();
+    let delta;
+    const owner = locks.makeLocks().run((_verify, retain) => withNodes([peer, id], async () => {
+        const reservation = await locks.cutoverOwner(retain).promote({
+            scope: 'fixture', operationId: randomUUID(), fenceId: randomUUID(), planDigest: 'a'.repeat(64),
+        }, [id, peer]);
+        await reservation.settle(async () => true, () => finalCheck.promise);
+        f.user.enabled = false;
+        delta = f.sync.removeXrayUser(f.node, f.user);
+        return { status: 'applied' };
+    }), { allowStaleUnlock: false });
+    try {
+        await Promise.race([f.blockedRead.promise, owner]);
+        assert.equal(await delta, false);
+        assert.equal(f.runtime.has(f.user.userId), true);
+    } finally { finalCheck.resolve(true); await owner; }
+    assert.deepEqual(f.events, ['apply acquire', 'apply release']);
+    assert.equal(await f.sync.updateNodeConfig(f.node), true);
+    assert.equal(f.runtime.has(f.user.userId), false);
+});
+
+for (const reason of ['REBUILD_AGENT_WRITER_BLOCKED', 'REBUILD_BUSY']) {
+    test(`REST forced Sync reports pre-admission ${reason} rather than started`, bounded, async t => {
+        const f = fixture(t);
+        const request = f.mountSync();
+        if (reason === 'REBUILD_AGENT_WRITER_BLOCKED') f.setRetained({ cutoverNodes: [id, peer] });
+        const invoke = async () => {
+            const response = await request();
+            assert.equal(response.status, 409);
+            assert.equal(response.body.code, reason);
+            assert.notEqual(response.body.success, true);
+            assert.ok(!f.events.includes('sync admission'));
+            assert.ok(!f.events.includes('/sync'));
+        };
+        if (reason === 'REBUILD_BUSY') await locks.makeLocks().run(invoke);
+        else await invoke();
+    });
+}
+
+test('REST forced Sync waits for the existing lease but acknowledges before remote completion', bounded, async t => {
+    const f = fixture(t, { managed: true });
+    const gate = f.pauseSync();
+    const request = f.mountSync();
+    let response, replied = false;
+    try {
+        await withNodes([id], async () => {
+            response = request().then(value => { replied = true; return value; });
+            await tick();
+            assert.equal(replied, false);
+            assert.ok(!f.events.includes('sync admission'));
+        });
+        await gate.entered.promise;
+        assert.equal((await response).status, 200);
+        assert.ok(f.events.includes('sync admission'));
+        assert.ok(!f.events.includes('health publication'));
+    } finally {
+        gate.release.resolve();
+        await withNodes([id], async () => {});
+        await response;
+    }
+    assert.equal(f.events.filter(x => x === '/sync').length, 1);
+    assert.ok(f.events.includes('health publication'));
+});
+
+test('REST forced Sync does not report started or send when syncing status is unacknowledged', bounded, async t => {
+    const f = fixture(t, { managed: true });
+    f.unackStatus();
+    assert.deepEqual(await f.mountSync()(), { status: 409, body: {
+        code: 'REBUILD_NODE_SYNC_NOT_STARTED', error: 'Node sync was not started',
+    } });
+    assert.deepEqual(f.events, ['fresh card', 'sync admission']);
 });
