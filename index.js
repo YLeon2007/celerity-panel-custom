@@ -31,6 +31,7 @@ if (classicSettings || rebuildEnabled) {
         'userDeviceModel', 'cascadeLinkModel', 'uaSnapshotModel', 'adminModel', 'apiKeyModel']) {
         ordinaryModels.push(require(`./src/models/${model}`));
     }
+    if (rebuildEnabled) ordinaryModels.push(require('./src/models/rebuildOperationModel'));
     // Rebuild can still import strict schemas for read-only classic vetoes and
     // projections. Disable their automatic DDL, including lazy imports after
     // connect, without turning off normal classic schema initialization.
@@ -200,6 +201,10 @@ if (rebuildEnabled) {
     // Rebuild L2TP reveal/reconcile requests get a bounded parser and no-store before the
     // CORS preflight or general body parser can complete the response.
     app.use(require('./src/routes/panel/rebuildL2tp').rebuildL2tpIngress);
+    app.all('/api/cascade/rebuild/operations/:id/journal', (_req, res, next) => {
+        res.set('Cache-Control', 'no-store');
+        next();
+    });
 }
 
 app.all(cascadeTopologyClients.path, cascadeTopologyClients.noStore);

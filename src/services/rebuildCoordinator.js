@@ -139,6 +139,8 @@ function profilePreview(before, after, profile, protectBridge = false) {
 const runRebuild = (d, req) => runGraph(d, req);
 const runRetireGraph = (d, req) => runGraph(d, req, true);
 async function runGraph(d, req, retire = false) {
+    const progress = !req.preview && !retire ? req.progress : undefined;
+    const progressNodeName = d.progressNodeName ?? d.nodeName;
     // The public node selector is narrower than the trusted internal node seed.
     const nodeSelected=!retire&&req.nodeSelection===true;
     if(nodeSelected&&(!req.nodeId||req.linkId!==undefined||req.remove))throw fail('REBUILD_INVALID_REQUEST');
@@ -189,6 +191,8 @@ async function runGraph(d, req, retire = false) {
             if(retire)checkRetirementLinks(links);
             const removedSet=new Set(removed);
             const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
+            progress?.success();
+            progress?.start('servers');
             const {candidates,coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority}=await d.build(nodes,desired,retirement,singleton,explicitAnchor);
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
@@ -369,13 +373,23 @@ async function runGraph(d, req, retire = false) {
             if(stale&&kcpVersions?.length)refuseStaleKcpPreview();
             if(stale)throw previewRefusal('REBUILD_PREVIEW_CHANGED',result);
             await verify();
+            progress?.success();
             if(accountActivation){
                 if(!confirmedLinks)throw fail('REBUILD_PREVIEW_REQUIRED');
-                if(accountPlan.kind!=='unchanged')await accountActivation.activate();
+                const changed=accountPlan.kind!=='unchanged';
+                progress?.plan(changed?2:1);
+                if(changed){
+                    progress?.start('account-activation',progressNodeName?.(accountPlan.nodeId));
+                    await accountActivation.activate();
+                    progress?.success();
+                }
+                progress?.start('finish');
                 return result;
             }
             if(scopedNoOp){
                 if(!confirmedLinks)throw fail('REBUILD_PREVIEW_REQUIRED');
+                progress?.plan(1);
+                progress?.start('finish');
                 // No legacy activation check (it can repair runtime metadata),
                 // staging, key persistence, settlement, or cache invalidation.
                 // The token was rebuilt from fresh reads under the same locks.
@@ -386,11 +400,14 @@ async function runGraph(d, req, retire = false) {
             }
             if(serial){
                 if(!confirmedLinks)throw fail('REBUILD_PREVIEW_REQUIRED');
+                progress?.start('prepare');
                 const outcome=await d.activateSerial({ids:nodes,linkVersion,before:transitPreimages,after:candidates,coreIdentities},verify);
                 // Return even a confirmed inverse normally through the owning
                 // lock callback. The route classifies it only after handback.
                 return outcome.status==='applied'?result:{...result,allowed:false,status:outcome.status,failure:outcome.failure};
             }
+            progress?.plan(4+(d.stagePair?pairs.size:0)+2*pairs.size);
+            progress?.start('prepare');
             await checkSnapshot();
             await d.checkActivation?.(nodes,retirement,clientAccepted?{clientAccepted:true}:undefined);
             const checkClientPreimages=async()=>{
@@ -404,21 +421,43 @@ async function runGraph(d, req, retire = false) {
             // Re-read after potentially slow host checks, before stage writes.
             await checkSnapshot();
             await checkClientPreimages();
-            if(d.stagePair) for(const [nodeId,pair] of pairs) { await verify(); await d.stagePair(nodeId,pair); }
+            progress?.success();
+            let index=0;
+            if(d.stagePair) for(const [nodeId,pair] of pairs) {
+                progress?.start('prepare',progressNodeName?.(nodeId),++index,pairs.size);
+                await verify(); await d.stagePair(nodeId,pair);
+                progress?.success();
+            }
+            progress?.start('prepare');
             if(nodeSelected||clientAccepted)await checkSnapshot();
             await checkClientPreimages();
             await d.prepareActivation?.(nodes);
             if(nodeSelected||clientAccepted)await checkSnapshot();
             await checkClientPreimages();
+            progress?.success();
+            progress?.start('keys');
             await verify();
             await d.persistKeys?.(verify);
             if(req.remove && !explicitAnchor?.rebuildDelete) await d.markDelete?.(req.linkId);
+            progress?.success();
             // A connection loss is reported as failure even if only a restart
             // was missed. Never skip an unchanged profile pair on a retry.
-            for(const [nodeId,pair] of pairs) { await verify(); await d.putPair(nodeId,pair); }
-            for(const [nodeId,pair] of pairs) for(const p of pair) {
-                if(!equal(await d.read(nodeId,p.profile,false,p.config),p.config))throw fail('REBUILD_READBACK_MISMATCH');
+            index=0;
+            for(const [nodeId,pair] of pairs) {
+                progress?.start('publish',progressNodeName?.(nodeId),++index,pairs.size);
+                await verify(); await d.putPair(nodeId,pair);
+                progress?.success();
             }
+            index=0;
+            for(const [nodeId,pair] of pairs) {
+                progress?.start('verify',progressNodeName?.(nodeId),++index,pairs.size);
+                for(const p of pair) if(!equal(await d.read(nodeId,p.profile,false,p.config),p.config)){
+                    progress?.readbackMismatch();
+                    throw fail('REBUILD_READBACK_MISMATCH');
+                }
+                progress?.success();
+            }
+            progress?.start('finish');
             await verify(); await d.finish({nodes,desired,removed,retirement,candidates,clientAccepted});return result;
         });
     });

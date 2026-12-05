@@ -226,8 +226,11 @@ function createSerialApply({ Link, Node, State, env, locks, gate, compose, readS
                 const stateSnapshot = await publicationEvidence.snapshotStates(ids);
                 await locked();
                 let terminal, publicationIdentity, consumed = false, published = false;
+                const progress = joined?.progress;
+                const displayNames = progress && new Map(nodes.map(node => [String(node._id), node.name]));
                 const result = await runJournaledMainApply({ journal, artifacts, transitions, heldNodeIds: ids, retain, verifyFence: fenced,
                     openWindow, verifySnapshot, verifyAgentEndpoint, readAgentManagedFlows, syncNodeUsers, prove, observe, terminalAuthority, warnCommittedPeers,
+                    ...(progress && { progress, displayName: id => displayNames.get(id) }),
                     async verifyTerminal(ctx, latest) {
                         terminal = undefined;
                         await verifyUntouched(ctx.plan);

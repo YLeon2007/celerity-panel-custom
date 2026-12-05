@@ -1552,6 +1552,54 @@
     "diskThresholdsHint": "Отправляет события host.disk_low / host.disk_critical / host.disk_recovered."
   },
   "network": {
+    "rebuildProgress": {
+      "title": "Ход пересборки",
+      "journal": "Журнал",
+      "empty": "Для этой операции пока нет записей.",
+      "time": "Время",
+      "phase": "Этап",
+      "node": "Узел",
+      "outcome": "Результат",
+      "unknownStage": "Неизвестный этап",
+      "status": {
+        "running": "Выполняется пересборка",
+        "succeeded": "Пересборка завершена",
+        "failed": "Пересборка не выполнена или отклонена",
+        "unknown": "Результат пересборки неизвестен. Перед дальнейшими действиями проверьте топологию."
+      },
+      "stage": {
+        "snapshot": "Чтение снимка топологии",
+        "servers": "Проверка серверов",
+        "prepare": "Подготовка конфигурации",
+        "keys": "Проверка и сохранение ключей связи при необходимости",
+        "publish": "Опубликовать конфигурацию и перезапустить",
+        "verify": "Проверка конфигурации",
+        "finish": "Завершение изменений",
+        "agent-stop": "Остановка агента",
+        "main-publication": "Публикация конфигурации MAIN",
+        "xray-restart": "Перезапуск Xray",
+        "agent-start": "Запуск агента",
+        "agent-reconcile": "Сверка состояния агента",
+        "rollback": "Откат",
+        "account-activation": "Подготовить и применить изменения аккаунта"
+      },
+      "result": {
+        "started": "Начато",
+        "succeeded": "Выполнено",
+        "failed": "Ошибка или отказ",
+        "unknown": "Неизвестно"
+      },
+      "errorColumn": "Ошибка",
+      "position": "{index} из {count}",
+      "deleteUnknownWarning": "Удаление не подтверждено. Не повторяйте удаление. Проверьте исходную операцию и топологию.",
+      "deleteConfirmed": "Удаление подтверждено.",
+      "error": {
+        "refused": "Запрос отклонён до отправки.",
+        "readback-mismatch": "Проверка конфигурации выявила расхождение; изменения могли быть внесены.",
+        "rolled-back": "Откат подтверждён.",
+        "unconfirmed": "Не удалось подтвердить результат."
+      }
+    },
     "rebuildKcpVersionTooOld": "Нода {nodeName}: Xray {version}, для mKCP нужен {minimumVersion}+",
     "rebuildKcpVersionUnknown": "Нода {nodeName}: версия Xray неизвестна, для mKCP нужен {minimumVersion}+",
     "rebuildKcpVersionPreviewChanged": "Предпросмотр пересборки с mKCP изменился. Повторите предпросмотр перед применением.",

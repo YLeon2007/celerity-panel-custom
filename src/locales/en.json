@@ -1552,6 +1552,54 @@
     "diskThresholdsHint": "Sends host.disk_low / host.disk_critical / host.disk_recovered events."
   },
   "network": {
+    "rebuildProgress": {
+      "title": "Rebuild progress",
+      "journal": "Journal",
+      "empty": "No steps have been recorded for this operation.",
+      "time": "Time",
+      "phase": "Stage",
+      "node": "Node",
+      "outcome": "Result",
+      "unknownStage": "Unknown stage",
+      "status": {
+        "running": "Rebuild in progress",
+        "succeeded": "Rebuild completed",
+        "failed": "Rebuild failed or was refused",
+        "unknown": "Rebuild outcome unknown. Check the topology before taking another action."
+      },
+      "stage": {
+        "snapshot": "Read topology snapshot",
+        "servers": "Check servers",
+        "prepare": "Prepare configuration",
+        "keys": "Check and save link keys as needed",
+        "publish": "Publish configuration and restart",
+        "verify": "Verify configuration",
+        "finish": "Finalize changes",
+        "agent-stop": "Stop agent",
+        "main-publication": "Publish MAIN configuration",
+        "xray-restart": "Restart Xray",
+        "agent-start": "Start agent",
+        "agent-reconcile": "Reconcile agent state",
+        "rollback": "Rollback",
+        "account-activation": "Prepare and apply account changes"
+      },
+      "result": {
+        "started": "Started",
+        "succeeded": "Succeeded",
+        "failed": "Failed or refused",
+        "unknown": "Unknown"
+      },
+      "errorColumn": "Error",
+      "position": "{index} of {count}",
+      "deleteUnknownWarning": "Removal was not confirmed. Do not remove it again. Check the original operation and the topology.",
+      "deleteConfirmed": "Removal confirmed.",
+      "error": {
+        "refused": "The write was refused before dispatch.",
+        "readback-mismatch": "Configuration readback did not match; changes may have been made.",
+        "rolled-back": "Rollback confirmed.",
+        "unconfirmed": "The result could not be confirmed."
+      }
+    },
     "rebuildKcpVersionTooOld": "Node {nodeName}: Xray {version}; mKCP requires {minimumVersion}+.",
     "rebuildKcpVersionUnknown": "Node {nodeName}: Xray version is unknown; mKCP requires {minimumVersion}+.",
     "rebuildKcpVersionPreviewChanged": "The mKCP Rebuild preview changed. Run Preview again before applying.",

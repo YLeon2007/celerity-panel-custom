@@ -1,0 +1,31 @@
+<%
+const l = key => t('network.rebuildProgress.' + key);
+const progressWords = { unknownStage: l('unknownStage'), position: l('position') };
+for (const [group, keys] of Object.entries({
+    status: ['running', 'succeeded', 'failed', 'unknown'],
+    stage: ['snapshot', 'servers', 'prepare', 'keys', 'publish', 'account-activation', 'verify', 'finish', 'agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile', 'rollback'],
+    error: ['refused', 'readback-mismatch', 'rolled-back', 'unconfirmed'],
+    result: ['started', 'succeeded', 'failed', 'unknown'],
+})) progressWords[group] = Object.fromEntries(keys.map(key => [key, l(group + '.' + key)]));
+%>
+<link rel="stylesheet" href="/css/rebuild-progress.css?v=bc32a6e9a07f3db7">
+<aside id="rebuildOperationProgress" lang="<%= typeof lang === 'string' ? lang : 'en' %>" aria-label="<%= l('title') %>"
+    data-words="<%= JSON.stringify(progressWords) %>" hidden>
+    <div class="rebuild-progress-heading">
+        <strong data-operation-status role="status"></strong>
+        <button class="btn btn-sm btn-outline" type="button" aria-haspopup="dialog"><%= l('journal') %></button>
+    </div>
+    <%- include('rebuild-progress-meter', { stageLabel: '', progressLabel: l('title'), percent: 0 }) %>
+</aside>
+<dialog id="rebuildOperationJournal" aria-labelledby="rebuildOperationJournalTitle">
+    <h2 id="rebuildOperationJournalTitle"><%= l('journal') %></h2>
+    <p data-operation-empty><%= l('empty') %></p>
+    <div class="rebuild-progress-events" tabindex="0">
+        <table hidden>
+            <thead><tr><% for (const key of ['time', 'phase', 'node', 'outcome', 'errorColumn']) { %><th scope="col"><%= l(key) %></th><% } %></tr></thead>
+            <tbody></tbody>
+        </table>
+    </div>
+    <form method="dialog"><button class="btn btn-outline" type="submit"><%= t('common.close') %></button></form>
+</dialog>
+<script src="/js/rebuild-operation-progress.js?v=3d443674aeebabef"></script>

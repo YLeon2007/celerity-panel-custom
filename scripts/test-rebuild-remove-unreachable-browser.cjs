@@ -90,6 +90,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                 res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:");
                 return send(`<!doctype html><link rel="stylesheet" href="/css/style.min.css">${html}`, 200, 'text/html; charset=utf-8');
             }
+            if (req.method === 'GET' && route.startsWith('/api/cascade/rebuild/operations/')) return send({}, 404);
             if (route === '/api/cascade/topology' && req.method === 'GET') {
                 reads++;
                 if (applied) readbacks.push(route);
@@ -171,6 +172,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                 if (reply?.nodeDeploy) return send(reply.nodeDeploy.data, reply.nodeDeploy.status);
                 applied = true;
                 return send({ executionMode: 'rebuild', status: 'succeeded', allowed: true, previewId: ordinaryToken,
+                    operationId: req.headers['x-rebuild-operation-id'],
                     nodes: ordinaryReport(ordinaryToken).nodes.filter(n => n.nodeId === body.nodeId) });
             }
             if (route === normalPreview) return send({ allowed: true, previewId: ordinaryToken,
@@ -194,6 +196,9 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         await once(server, 'listening');
         await browser.start(scratch);
         const open = async ({ map = false, lang = 'en', classic = false, enabled = true, edit = false } = {}) => {
+            // Each scenario simulates a new operator tab. Within a scenario
+            // retain the real pending ID, including on stale-card reentry.
+            await browser.evaluate(`location.origin === 'http://127.0.0.1:${server.address().port}' && (sessionStorage.clear(), true)`);
             await browser.navigate(`http://127.0.0.1:${server.address().port}${edit ? nodePage : '/panel/nodes'}?lang=${lang}${map ? '&map=modern' : ''}${classic ? '&classic' : ''}${enabled ? '&unreachable=1' : ''}`);
         };
         const words = lang => getLocale(lang).network.removeUnreachable;
@@ -431,7 +436,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             ['session changed during stock consent', {}, false, true],
             ['stale Deploy', { staleIncident: true, nodeDeploy: { status: 409,
                 data: { error: { code: 'REBUILD_PREVIEW_CHANGED', message: marker }, preview: ordinaryReport('b'.repeat(128)) } } }],
-            ['server rejected CSRF', { nodeDeploy: { status: 403, data: { code: 'CSRF_TOKEN_INVALID' } } }],
+            ['server rejected CSRF', { nodeDeploy: { status: 403, data: { error: 'CSRF validation failed', code: 'CSRF_TOKEN_INVALID' } } }],
             ['lost Deploy acknowledgement', { dropDeploy: true }],
         ]) {
             await tcase.test(`separate Apply failure: ${name}`, async () => {

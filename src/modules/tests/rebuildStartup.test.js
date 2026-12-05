@@ -98,9 +98,9 @@ Module._load = function(id, parent) {
     }
     if (id === './src/services/cacheService' && parent?.filename === process.argv[1]) {
         value.connect = async () => {
-            const classic = ['Admin','ApiKey','CascadeLink','HyNode','HyUser','ServerGroup','Settings','StatsSnapshot','UaSnapshot','UserDevice'];
-            assert.deepEqual(ddl.collections.sort(), classic);
-            assert.deepEqual(ddl.indexes.sort(), classic);
+            const ordinary = ['Admin','ApiKey','CascadeLink','HyNode','HyUser','RebuildOperation','ServerGroup','Settings','StatsSnapshot','UaSnapshot','UserDevice'];
+            assert.deepEqual(ddl.collections.sort(), ordinary);
+            assert.deepEqual(ddl.indexes.sort(), ordinary);
             startup.push('cache');
             value.redis = { status: 'ready' };
         };
@@ -150,6 +150,9 @@ async function verify(app) {
         assert.equal(result.status, 403); assert.equal(result.body.code, 'CSRF_TOKEN_INVALID');
     }
     assert.deepEqual((await requests(app,'GET','/api/cascade/rebuild/mode')).body,{mode:'rebuild'});
+    const journal = await requests(app, 'GET', '/api/cascade/rebuild/operations/11111111-1111-4111-8111-111111111111/journal');
+    assert.equal(journal.cacheControl, 'no-store');
+    assert.equal(journal.status, 403); // fixture session has no actor
     assert.equal(overviewLoads, 0, 'overview service must not load at startup');
     await assertBlocked('GET', '/panel/l2tp/simple/overview');
     await assertBlocked('GET', '/panel/l2tp/');
@@ -218,7 +221,7 @@ test('rebuild rejects conflicts before application imports, including dotenv opt
     }
 });
 
-test('rebuild runs classic startup and agent poll with strict routes refused and only classic automatic DDL', () => {
+test('rebuild runs classic startup and agent poll with strict routes refused and only ordinary plus journal automatic DDL', () => {
     const result = run();
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.match(result.stdout, /REBUILD_CLASSIC_STARTUP_REACHED/);

@@ -179,7 +179,7 @@ export function createActions(store) {
             return false;
         }
         const removing = operation === 'remove';
-        if (!removing && dialog.applyPending?.()) {
+        if ((!removing || window.C3RebuildProgress) && dialog.applyPending?.()) {
             await dialog.showApplyUnknown();
             return false;
         }
@@ -231,7 +231,7 @@ export function createActions(store) {
             await refuse(t('map.edit.unavailable'));
             return false;
         }
-        const operationId = removing ? undefined : dialog.beginApply?.();
+        const operationId = removing && !window.C3RebuildProgress ? undefined : dialog.beginApply?.(removing ? 'delete' : 'apply');
         if (operationId === null) {
             await dialog.showApplyUnknown();
             return false;
@@ -240,19 +240,22 @@ export function createActions(store) {
             client.assertSession();
             markWrite();
             if (!removing) store.setLinkApplying?.(linkId);
-            const reply = await client[operation](linkId, token, consent, operationId);
-            if (operationId && !dialog.applySucceeded(reply, operationId, token)) throw new Error('Unconfirmed Rebuild Apply');
-            if (reply?.executionMode !== 'rebuild' || reply.allowed !== true || reply.previewId !== token
-                || Object.hasOwn(reply, 'error') || (removing ? reply.deleted !== linkId : reply.status !== 'succeeded')) {
-                throw new Error('Unconfirmed Rebuild write');
-            }
+            const send = () => client[operation](linkId, token, consent, operationId);
+            const matches = reply => reply?.executionMode === 'rebuild' && reply.allowed === true && reply.previewId === token
+                && !Object.hasOwn(reply, 'error') && (removing ? reply.deleted === linkId : reply.status === 'succeeded')
+                && (!operationId || removing || dialog.applySucceeded(reply, operationId, token));
+            const tracked = operationId && await window.C3RebuildProgress?.track(operationId, removing ? 'delete' : 'apply', send,
+                ({ value, error }) => matches(value) ? 'succeeded' : error instanceof SessionChanged || error?.csrfRejected ||
+                    (!removing && error && dialog.applyRefused(error.status, error.body, operationId)) ? 'failed' : undefined);
+            if (!tracked?.recovered && tracked?.error) throw tracked.error;
+            if (!tracked?.recovered && !matches(tracked ? tracked.value : await send())) throw new Error('Unconfirmed Rebuild write');
         } catch (err) {
             const info = refusalInfo(err);
             if (operationId && !(err instanceof SessionChanged) && !err.csrfRejected
-                && !dialog.applyRefused(err.status, err.body, operationId)) {
+                && (removing || !dialog.applyRefused(err.status, err.body, operationId))) {
                 const related = err.status === 409 && err.body?.operationId === operationId && err.body.applyOutcome === 'unknown';
                 const detail = related && dialog.describeApplyFailure?.(err.status, err.body.error)?.message;
-                await refuse(detail || undefined, undefined, operationId);
+                await refuse(detail || (removing ? info.message : undefined), undefined, operationId);
                 return false;
             }
             dialog.finishApply?.(operationId);

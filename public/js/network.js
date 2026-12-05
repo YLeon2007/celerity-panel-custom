@@ -2112,13 +2112,25 @@
         }
         let res, data;
         try {
-            res = await fetchTopologyWrite('/api/cascade/topology/deploy', {
-                method: 'POST',
-                headers: rebuild ? { ...headers, ...(operationId && { 'X-Rebuild-Operation-Id': operationId }) }
-                    : { ...headers, 'x-csrf-token': csrfToken },
-                body: JSON.stringify(payload),
-            }, sessionToken, operationId);
-            data = operationId ? (isJson(res) ? await res.json() : null) : await res.json().catch(() => ({}));
+            const send = async () => {
+                const response = await fetchTopologyWrite('/api/cascade/topology/deploy', {
+                    method: 'POST',
+                    headers: rebuild ? { ...headers, ...(operationId && { 'X-Rebuild-Operation-Id': operationId,
+                        ...(window.C3RebuildProgress && { 'X-Rebuild-Operation-Journal': '1' }) }) }
+                        : { ...headers, 'x-csrf-token': csrfToken },
+                    body: JSON.stringify(payload),
+                }, sessionToken, operationId);
+                return { response, status: response.status,
+                    data: operationId ? (isJson(response) ? await response.json() : null) : await response.json().catch(() => ({})) };
+            };
+            const tracked = operationId && await window.C3RebuildProgress?.track(operationId, 'apply', send,
+                ({ value, error }) => error instanceof TopologyCsrfRejection ? 'failed' : dialog.applyReceipt(value, operationId, payload.expectedPreview));
+            if (tracked?.recovered) {
+                dialog.finishApply(operationId);
+                return { executionMode: 'rebuild', status: 'succeeded' };
+            }
+            if (tracked?.error) throw tracked.error;
+            ({ response: res, data } = tracked ? tracked.value : await send());
         } catch (err) {
             if (!operationId || err instanceof TopologyCsrfRejection) {
                 dialog?.finishApply?.(operationId);
@@ -2387,11 +2399,37 @@
             const scope = 'delete:' + linkId;
             const sessionToken = csrfToken;
             const { expectedPreview } = rebuild ? await rebuildPreview({linkId,remove:true}, undefined, sessionToken) : {};
-            response = await fetchTopologyWrite('/api/cascade/links/' + linkId, {
+            const dialog = rebuild ? window.C3RebuildPreview : null;
+            const operationId = window.C3RebuildProgress && dialog ? dialog.beginApply('delete') : undefined;
+            if (operationId === null) return await dialog.showApplyUnknown();
+            const send = () => fetchTopologyWrite('/api/cascade/links/' + linkId, {
                 method: 'DELETE',
-                headers: createRequestHeaders({ autoDeploy: true, linkId }, scope),
+                headers: { ...createRequestHeaders({ autoDeploy: true, linkId }, scope), ...(operationId && {
+                    'X-Rebuild-Operation-Id': operationId, 'X-Rebuild-Operation-Journal': '1',
+                }) },
                 body: JSON.stringify({ expectedTopologyRevision: topologyRevision, expectedPreview }),
-            }, sessionToken);
+            }, sessionToken, operationId);
+            if (operationId) {
+                const tracked = await window.C3RebuildProgress.track(operationId, 'delete', async () => {
+                    const reply = await send();
+                    return { response: reply, status: reply.status, data: isJson(reply) ? await reply.json() : null };
+                }, ({ value, error }) => error instanceof TopologyCsrfRejection ? 'failed' : dialog.deleteReceipt(value, linkId, expectedPreview));
+                if (tracked.recovered || tracked.acknowledged === 'succeeded') {
+                    dialog.finishApply(operationId);
+                    showToast(i18n.deleteSuccess || 'Deleted');
+                    await loadTopology(); closeInfoModal(); return;
+                }
+                if (tracked.acknowledged === 'failed') {
+                    dialog.finishApply(operationId);
+                    if (tracked.error) throw tracked.error;
+                    await stopOnApplyFailure(tracked.value.response, tracked.value.data);
+                    throw new Error(describeTopologyError(tracked.value.data));
+                }
+                const { status, data } = tracked.value ?? {};
+                const detail = dialog.describeApplyFailure(status, data?.error)?.message || topologyCauseText(data?.error?.code);
+                return await Promise.all([loadTopology(), dialog.showApplyUnknown(operationId, detail, loadTopology)]);
+            }
+            response = await send();
             const result = await handleDraftMutationResponse(response, 'link.delete', linkId);
             if (!result) return;
             if(rebuild && result.executionMode==='rebuild' && result.deleted===linkId){showToast('Связь удалена, обе части пересобраны');await loadTopology();closeInfoModal();return;}

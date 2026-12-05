@@ -242,6 +242,7 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                         assert.equal(sha(staged), desiredSha256);
                         snap.data = staged.toString('base64');
                         snap.generation[1] = String(Number(snap.generation[1]) + 1);
+                        if (fault === 'progress-publish-reply') throw Error('fixture-private publish ACK');
                         const { xray, ...out } = snap;
                         return frame(out);
                     }
@@ -748,6 +749,53 @@ test('ordinary Apply under the original outer owner reports inverse only after s
     assert.equal(f.counts.commit, 0);
     assert.equal(f.lock(), null);
 });
+
+for (const fault of [undefined, 'progress-publish-reply', 'commit', 'rollback'])
+    test(`mounted serial progress: ${fault ?? 'acknowledged success'}`, async t => {
+        const { randomUUID } = require('node:crypto');
+        const { base, mount, persistence } = require('./helpers/rebuildOperationFixture');
+        const phases = ['agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile', 'verify'];
+        const cards = nodes.map((node, i) => ({ ...node, name: `Node ${i + 1}` }));
+        const f = fixture(t, fault, undefined, true, { cards });
+        const store = persistence(), id = randomUUID();
+        const { previewId: expectedPreview } = await f.service.execute({ linkId: anchor, preview: true });
+        const app = await mount(t, f.service, store.operations);
+        const apply = () => app.send(base + `/links/${anchor}/deploy`, { id, method: 'POST', body: { expectedPreview } }).result;
+        const write = await apply();
+        let polled;
+        for (let i = 0; i < 50; i++) {
+            polled = (await app.poll(id)).body;
+            if (['succeeded', 'failed', 'unknown'].includes(polled.status)) break;
+        }
+        const status = fault === 'rollback' ? 'failed' : fault ? 'unknown' : 'succeeded';
+        assert.equal(write.status, fault ? 409 : 200);
+        assert.equal(polled.status, status);
+        assert(polled.total > 9);
+        const completed = polled.events.filter(e => e.result === 'succeeded' && phases.includes(e.step));
+        if (fault === 'progress-publish-reply') {
+            assert.deepEqual(completed.map(e => e.step), ['agent-stop']);
+            assert.deepEqual(polled.current, { step: 'main-publication', nodeName: completed[0].nodeName, index: 1,
+                count: (polled.total - 4) / phases.length });
+            assert.equal(f.counts.commit, 0);
+        } else if (!fault || fault === 'commit') {
+            const count = completed[0].count;
+            assert.equal(polled.total, 4 + phases.length * count);
+            assert.equal(completed.length, count * phases.length);
+            assert(new Set(completed.map(e => e.nodeName)).size > 1);
+            assert(!completed.some(e => e.nodeName === 'Node 1')); // untouched portal
+            for (let i = 1; i <= count; i++) assert.deepEqual(completed.filter(e => e.index === i).map(e => e.step), phases);
+            assert.equal(polled.current.step, 'finish');
+            assert.equal(f.counts.commit, 1);
+        } else {
+            assert(polled.events.some(e => e.step === 'rollback' && e.result === 'succeeded'));
+            assert.equal(f.counts.commit, 0);
+        }
+        assert.equal(polled.percent === 100, !fault);
+        const opened = f.counts.open;
+        assert.equal((await apply()).body.error.code, 'REBUILD_APPLY_ID_IN_USE');
+        assert.equal(f.counts.open, opened);
+        assert.doesNotMatch(JSON.stringify([polled, ...store.rows.values()]), /fixture-private|drained-fixture-user|fixture@example|00000000-0000-4000-8000/);
+    });
 
 test('serial settlement publishes independently confirmed changed and unchanged MAIN pins in one transaction', async t => {
     const f = fixture(t);

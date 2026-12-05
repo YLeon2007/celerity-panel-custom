@@ -114,7 +114,10 @@ export function createRebuildClient() {
         }
         const headers = { Accept: 'application/json' };
         if (write) Object.assign(headers, { 'Content-Type': 'application/json', 'x-csrf-token': token });
-        if (operationId) headers['X-Rebuild-Operation-Id'] = operationId;
+        if (operationId) {
+            headers['X-Rebuild-Operation-Id'] = operationId;
+            if (window.C3RebuildProgress) headers['X-Rebuild-Operation-Journal'] = '1';
+        }
         const json = write ? JSON.stringify(body) : undefined;
         assertSession();
         // Rebuild is synchronous server-side and may span several nodes;
@@ -150,7 +153,7 @@ export function createRebuildClient() {
             if (!isObjectId(id)) throw new Error('Invalid cascade link ID');
             return apply('/chain/deploy', 'POST', expectedPreview, { linkId: id }, consent, operationId);
         },
-        remove: (id, expectedPreview) => apply(linkPath(id), 'DELETE', expectedPreview),
+        remove: (id, expectedPreview, _consent, operationId) => apply(linkPath(id), 'DELETE', expectedPreview, undefined, undefined, operationId),
         checkHealth: id => request(`${linkPath(id)}/health`, 'GET'),
         async getEditLink(id) {
             editBaseline = null;

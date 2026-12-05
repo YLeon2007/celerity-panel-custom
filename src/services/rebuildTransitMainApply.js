@@ -7,6 +7,7 @@ const { authorityReason, projectManagerChecks } = require('./rebuildMainManagerC
 const { reconcileReason, projectReconcileCheck } = require('./rebuildMainReconcileChecks');
 const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 const { logMainFenceCheck, fenceFact, fenceProbe } = require('./rebuildMainFenceChecks');
+const { mainSteps } = require('./rebuildOperationProgress');
 
 const MAX = 8 * 1024 * 1024;
 const MAX_FRAME = 8 * Math.ceil(MAX / 3) + 1024;
@@ -147,7 +148,7 @@ async function request(channel, action, fields) {
 // for an applied terminal proof and must not replay ambiguous commits.
 async function runJournaledMainApply({ journal, artifacts, retain, transitions, heldNodeIds, verifyFence,
     terminalAuthority = verifyFence, openWindow, verifySnapshot, verifyAgentEndpoint, readAgentManagedFlows, syncNodeUsers,
-    prove, verifyTerminal, settle, verifyPublication, warnCommittedPeers, observe }) {
+    prove, verifyTerminal, settle, verifyPublication, warnCommittedPeers, observe, progress, displayName }) {
     const owner = cutoverOwner(retain);
     need(owner && Array.isArray(transitions) && transitions.length > 0 && transitions.length <= 128 &&
         [verifyFence, terminalAuthority, openWindow, verifySnapshot, verifyAgentEndpoint, readAgentManagedFlows, syncNodeUsers,
@@ -185,6 +186,12 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     const ownsNodes = () => [...nodeFences.values()].every(owns => owns());
     need(ownsNodes() && await verifyFence(plan) === true && ownsNodes(), 'REBUILD_MAIN_AUTHORITY_UNPROVED');
     const reservation = await owner.promote(identity, roster);
+    const order = progress && new Map(steps.map((step, i) => [step.id, i + 1]));
+    const trace = (ctx, phase) => {
+        if (progress) progress.start(phase, displayName?.(rows.get(ctx.step.id).nodeId), order.get(ctx.step.id), steps.length);
+    };
+    progress?.success();
+    progress?.plan((mainSteps.length + 1) * steps.length + 1); // checkpoints + independent per-step verify + finish
     let active, failure, terminal, revoked = false, drain, committedReleaseHead;
     const fact = (state, ctx) => state && equal(state.plan, plan) && equal(ctx.plan, plan);
     function current(ctx, durable = false) {
@@ -396,6 +403,7 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
             verified = undefined;
             try {
                 if (ctx.direction === 'rollback') {
+                    progress?.inverse(displayName?.(rows.get(ctx.step.id).nodeId), order.get(ctx.step.id), steps.length);
                     const original = ctx.history.confirmed.find(entry => entry.step.id === ctx.step.id);
                     const target = image(json(reopen(ctx, 'publication-forward-before', original?.publication?.before)), false);
                     await open(ctx);
@@ -407,10 +415,20 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                     need(active.target.equals(active.row.after), drift);
                 }
                 return await submit(async checkpoint => {
+                    // Only the original checkpoint can advance protocol
+                    // authority. A successful trace here means the panel
+                    // got and checked that phase reply, not a durable ACK of
+                    // the transition or a business COMMIT.
+                    const traced = !progress || ctx.direction !== 'forward' ? checkpoint : async (phase, predecessor, action) => {
+                        trace(ctx, phase);
+                        const reply = await checkpoint(phase, predecessor, action);
+                        progress.success();
+                        return reply;
+                    };
                     let written, restarted;
-                    let prev = await checkpoint('agent-stop', null, async current =>
+                    let prev = await traced('agent-stop', null, async current =>
                         need(await send(current, 'agent-stop', 'stop') === null));
-                    prev = await checkpoint('main-publication', prev, async current => {
+                    prev = await traced('main-publication', prev, async current => {
                         const before = reopen(current, pub(current, 'before'), current.publication.before);
                         const desired = reopen(current, pub(current, 'desired'), current.publication.desired);
                         written = image(await send(current, 'main-publication', 'publish', { beforeSha256: sha(before), desiredSha256: sha(desired) }), false);
@@ -418,14 +436,14 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                         need(raw(written.data).equals(desired) && equal(written.metadata, old.metadata) &&
                             !equal(written.generation.slice(0, 2), old.generation.slice(0, 2)), drift);
                     });
-                    prev = await checkpoint('xray-restart', prev, async current => {
+                    prev = await traced('xray-restart', prev, async current => {
                         restarted = image(await send(current, 'xray-restart', 'restart'), true);
                         const { xray, ...main } = restarted;
                         need(equal(main, written) && xray[1] !== active.baseline.xray[1]);
                     });
-                    prev = await checkpoint('agent-start', prev, async current =>
+                    prev = await traced('agent-start', prev, async current =>
                         need(await send(current, 'agent-start', 'start') === null));
-                    return checkpoint('agent-reconcile', prev, async current => {
+                    return traced('agent-reconcile', prev, async current => {
                         const settled = image(await send(current, 'agent-reconcile', 'reconcile'), true);
                         need(equal(settled, restarted), drift);
                         const nodeId = active.row.nodeId;
@@ -480,9 +498,12 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
             }
         },
         async verify(ctx, reply) {
+            if (ctx.direction === 'forward') trace(ctx, 'verify');
             need(verified && reply === verified && await confirmHolds(ctx) &&
                 await verifySnapshot(rows.get(ctx.step.id).nodeId, 'after', verified, ctx) === true && await confirmHolds(ctx));
-            return seal(ctx, 'confirmed', bytes(verified));
+            const confirmed = seal(ctx, 'confirmed', bytes(verified));
+            progress?.success();
+            return confirmed;
         },
         async prove(ctx) { return await confirmHolds(ctx) && await prove(ctx) === true && await confirmHolds(ctx); },
         async verifyTerminal(ctx) {
@@ -512,6 +533,7 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     try {
         const result = await executor.execute(plan);
         if (result.status === 'applied' || result.status === 'rolled-back') {
+            if (result.status === 'applied') progress?.start('finish');
             const readTerminal = expectedHead => checkSync('terminal-journal-proof', () => {
                 const state = current({ plan }, true);
                 need(terminal && equal(state.terminalProof, terminal.pin) && state.status === result.status && !state.pending &&

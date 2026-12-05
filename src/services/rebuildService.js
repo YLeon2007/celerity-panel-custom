@@ -723,6 +723,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             },
             nodeRole:id=>roles.get(id),
             nodeName:id=>plainName(inventoryNames.get(id)),
+            progressNodeName:id=>inventoryNames.get(id),
             async read(id,p,before,expected){
                 if(!retire||!before)return readProfile(id,p,p==='main'&&expected?profileSha256(profileBytes(expected)):undefined);
                 // The early read established reachability and drove bridge
@@ -754,7 +755,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             }}),
             async activateSerial(confirmation,verify){
                 if(!serialEligible||verify!==verifyApply||typeof retainApply!=='function')throw fail('REBUILD_LOCK_LOST');
-                const joined={confirmation,run:fn=>withHeldLock(verifyLock,retainApply,()=>fn(verify,retainApply))};
+                const joined={confirmation,...(req.progress&&{progress:req.progress}),run:fn=>withHeldLock(verifyLock,retainApply,()=>fn(verify,retainApply))};
                 if(serial){
                     // The explicit constructor seam supplies its own readers.
                     await closeTransports(transports);

@@ -9,6 +9,8 @@ const {neighborRefusalForError,componentSshUnavailable}=require('../services/reb
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
 const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessage}=require('../services/rebuildOperationErrors');
 const {detectLanguage,t}=require('../middleware/i18n');
+const {sessionBinding}=require('../services/rebuildOperationProgress');
+const {createRebuildOperationStore}=require('../services/rebuildOperationStore');
 const {listenerCollisionCode,listenerCollisionForError}=require('../modules/relay-l2tp/domain/rebuildListenerCollision');
 function formatListenerCollision(req,res,error){
     const {port,nodeName,inboundTag}=listenerCollisionForError(error)??{};
@@ -154,7 +156,8 @@ function formatOperationRefusal(req,res,error){
 }
 // Mounted ONLY in rebuild, behind regular requireAuth. API key credentials are
 // scope checked; session writes also need the panel's actual CSRF token.
-function routerForRebuild({env=process.env,service=createRebuildService({env}),Link=require('../models/cascadeLinkModel'),Node=require('../models/hyNodeModel')}={}){
+function routerForRebuild({env=process.env,service=createRebuildService({env}),Link=require('../models/cascadeLinkModel'),Node=require('../models/hyNodeModel'),
+    operations=createRebuildOperationStore(),operationSessionSecret}={}){
  const router=express.Router(), write=[requireScope('nodes:write'),(req,res,next)=>req.apiKey?next():requirePanelCsrf(req,res,next)], read=requireScope('nodes:read');
  // Short-lived, session-bound acknowledgements only. No writes, progress,
  // persistence or recovery authority from this lookup. Active IDs are never
@@ -163,6 +166,19 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  const pruneApplyStatuses=()=>{
     const now=Date.now();
     for(const [id,row] of applyStatuses)if(row.expires<=now)applyStatuses.delete(id);
+ };
+ const journalBinding=req=>applySession(req)&&sessionBinding(req.sessionID,req.session.adminUsername,
+        operationSessionSecret??env.SESSION_SECRET??require('../../config').SESSION_SECRET);
+ const watch=(req,outcome,kind,id)=>{
+    if(req.get?.('X-Rebuild-Operation-Journal')!=='1'||!applyId(id))return;
+    // An opt-in observer only. Its storage is not consulted for business admission.
+    try{
+        const binding=journalBinding(req);
+        if(binding)outcome.progress=operations.track(id,binding,kind);
+    }catch{/* Journal failure does not change the original route. */}
+ };
+ const record=(outcome,status)=>{
+    if(outcome.progress)void outcome.progress.finish(status).catch(()=>{});
  };
  const wrap=fn=>async(req,res)=>{
     const outcome={};
@@ -201,6 +217,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             ||(!outcome.lateKcpCheck&&operationRefusalForError(e)))){
             outcome.applyRow.status='not-dispatched';
         }
+        record(outcome,outcome.rolledBack?'rolled-back':outcome.applyRow?.status==='not-dispatched'||outcome.noDispatchConfirmed===true?'refused':'unknown');
         const status=code==='REBUILD_APPLY_STATUS_FULL'?429:code==='REBUILD_PREVIEW_REQUIRED'?428:code==='REBUILD_LINK_NOT_FOUND'?404:
             (['REBUILD_INVALID_REQUEST',PORTAL_EXIT_INVALID,INVALID_KCP_LINK_SETTINGS].includes(code))?400:409;
         res.status(status).json({error,...(outcome.operationId&&{operationId:outcome.operationId,
@@ -220,6 +237,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
       typeof expectedPreview!=='string'||!/^[a-f0-9]{128}(?![\s\S])/.test(expectedPreview)||
       typeof body.acceptClientChanges!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(body.acceptClientChanges)))throw fail('REBUILD_INVALID_REQUEST');
   const confirmation=consent?{acceptClientChanges:body.acceptClientChanges}:{};
+  const observed=outcome?.progress?{progress:outcome.progress}:{};
   if(body&&Object.hasOwn(body,'nodeId')){
     if(!allowNode||!req.is('application/json')||Object.getPrototypeOf(body)!==Object.prototype||!objectId(body.nodeId)||
         Object.keys(body).some(key=>key!=='nodeId'&&(preview||!['expectedPreview','acceptClientChanges'].includes(key))))throw fail('REBUILD_INVALID_REQUEST');
@@ -227,7 +245,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(!preview&&(typeof expectedPreview!=='string'||!/^[a-f0-9]{128}(?![\s\S])/.test(expectedPreview)))throw fail('REBUILD_INVALID_REQUEST');
     startingApply(true);
     return service.execute({nodeId:body.nodeId.toLowerCase(),nodeSelection:true,preview,expectedPreview,
-        ...(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1'&&{clientConfirmationOnly:true}),...confirmation});
+        ...(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1'&&{clientConfirmationOnly:true}),...confirmation,...observed});
   }
   const linkId=req.params.id??body?.linkId??body?.domainLinkId;
   if(linkId!==undefined&&!objectId(linkId))throw fail('REBUILD_INVALID_REQUEST');
@@ -239,12 +257,12 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
       throw fail('REBUILD_INVALID_REQUEST');
   if(linkId){
     startingApply(consent);
-    return service.execute({linkId:linkId.toLowerCase(),preview,remove,expectedPreview,...confirmation});
+    return service.execute({linkId:linkId.toLowerCase(),preview,remove,expectedPreview,...confirmation,...observed});
   }
   // Unscoped Apply is only unambiguous if the DB contains one component.
   if(remove)throw fail('REBUILD_INVALID_REQUEST');
   startingApply(false);
-  return service.locks.run(async verify=>{const all=await Link.find({active:true}).select('_id portalNode bridgeNode').sort({_id:1}).lean();if(!all.length)throw fail('REBUILD_LINK_NOT_FOUND');const seen=new Set(componentFor(all,[String(all[0].portalNode)]));if(all.some(l=>!seen.has(String(l.portalNode))))throw fail('REBUILD_SELECT_COMPONENT');return service.execute({linkId:String(all[0]._id),preview,remove,expectedPreview},verify);});};
+  return service.locks.run(async verify=>{const all=await Link.find({active:true}).select('_id portalNode bridgeNode').sort({_id:1}).lean();if(!all.length)throw fail('REBUILD_LINK_NOT_FOUND');const seen=new Set(componentFor(all,[String(all[0].portalNode)]));if(all.some(l=>!seen.has(String(l.portalNode))))throw fail('REBUILD_SELECT_COMPONENT');return service.execute({linkId:String(all[0]._id),preview,remove,expectedPreview,...observed},verify);});};
  // The transfer-drafts token route is disabled in rebuild. Reread the same
  // panel-session token used by the page and write guard, never an API-key token.
  router.get('/rebuild/csrf-token',read,(req,res)=>{
@@ -293,6 +311,15 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(!row||row.expires<=Date.now()||row.sessionId!==req.sessionID||row.actor!==req.session.adminUsername)return res.sendStatus(404);
     return res.json({operationId:id,status:row.status});
  });
+ router.get('/rebuild/operations/:id/journal',lockNoStore,read,async(req,res)=>{
+    if(!applyId(req.params.id))return res.sendStatus(404);
+    try{
+        const binding=journalBinding(req);
+        if(!binding)return res.sendStatus(403);
+        const journal=await operations.get(req.params.id,binding);
+        return journal?res.json(journal):res.sendStatus(404);
+    }catch{return res.sendStatus(503);}
+ });
  router.post('/rebuild/preview',...write,wrap(req=>run(req,true,req.body?.remove===true,true)));
  for(const p of ['/topology/deploy','/links/:id/deploy','/chain/deploy'])router.post(p,...write,wrap(async (req,outcome)=>{
     const id=req.get('X-Rebuild-Operation-Id');
@@ -307,10 +334,12 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         }
         applyStatuses.set(id,outcome.applyRow={sessionId:req.sessionID,actor:req.session.adminUsername,status:'unknown',expires:Infinity});
     }
+    watch(req,outcome,'apply',id);
     const result=await run(req,false,false,p==='/topology/deploy',true,outcome);
     // Also outside the owning callback for unscoped Apply.
     if(result.status==='rolled-back'||result.status==='not-dispatched'){
         outcome.noDispatchConfirmed=noDispatchHandedBack(result);
+        outcome.rolledBack=result.status==='rolled-back';
         throw Object.assign(fail(result.status==='rolled-back'?'REBUILD_MAIN_CUTOVER_ROLLED_BACK':'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED'),{failure:result.failure});
     }
     const reply={executionMode:'rebuild',status:'succeeded',...result};
@@ -321,9 +350,16 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         }
         reply.operationId=id;
     }
+    record(outcome,outcome.applyRow?.status==='succeeded'?'succeeded':'unknown');
     return reply;
  }));
- router.delete('/links/:id',...write,wrap(async req=>({executionMode:'rebuild',deleted:req.params.id,...(await run(req,false,true))})));
+ router.delete('/links/:id',...write,wrap(async(req,outcome)=>{
+    watch(req,outcome,'delete',req.get?.('X-Rebuild-Operation-Id'));
+    const reply={executionMode:'rebuild',deleted:req.params.id,...(await run(req,false,true,false,false,outcome))};
+    record(outcome,reply.executionMode==='rebuild'&&reply.deleted===req.params.id&&reply.allowed===true&&
+        typeof reply.previewId==='string'&&reply.previewId===req.body?.expectedPreview&&!Object.hasOwn(reply,'error')?'succeeded':'unknown');
+    return reply;
+ }));
  const save=editing=>(req,outcome)=>saveRebuildDraft({service,Link,Node,
     linkId:editing?req.params.id:undefined,body:req.body??{},preview:true},outcome);
  router.post('/links',...write,wrap(save(false)));router.put('/links/:id',...write,wrap(save(true)));

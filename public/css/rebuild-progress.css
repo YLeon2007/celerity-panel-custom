@@ -1,0 +1,55 @@
+.rebuild-progress-meter {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: .25rem .6rem;
+    align-items: center;
+}
+.rebuild-progress-meter [data-progress-text] { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.rebuild-progress-meter [data-progress-text]:empty { display: none; }
+.rebuild-progress-meter progress { width: 100%; }
+.rebuild-progress-meter [data-progress-percent] { font-variant-numeric: tabular-nums; }
+#rebuildOperationProgress:not([hidden]) {
+    position: fixed;
+    z-index: 1000;
+    bottom: 1rem;
+    left: 1rem;
+    width: min(25rem, calc(100% - 2rem));
+    margin: 0;
+    box-sizing: border-box;
+    box-shadow: 0 6px 24px rgb(0 0 0 / 40%);
+}
+#rebuildOperationProgress:not([hidden]), #rebuildOperationJournal {
+    padding: .75rem 1rem;
+    border: 1px solid #64748b;
+    border-radius: .75rem;
+    background: #111827;
+    color: #f8fafc;
+    overflow-wrap: anywhere;
+}
+#rebuildOperationProgress[data-status="failed"], #rebuildOperationProgress[data-status="unknown"] {
+    border-color: #fca5a5;
+    background: #7f1d1d;
+}
+#rebuildOperationProgress .rebuild-progress-heading {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: .75rem;
+    margin-bottom: .4rem;
+}
+#rebuildOperationJournal:not([open]), #rebuildOperationJournal [hidden] { display: none; }
+#rebuildOperationJournal {
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    height: fit-content;
+    width: min(42rem, calc(100% - 2rem));
+    max-height: calc(100% - 2rem);
+    box-sizing: border-box;
+}
+#rebuildOperationJournal::backdrop { background: rgb(0 0 0 / 70%); }
+#rebuildOperationJournal .rebuild-progress-events { max-height: 55vh; overflow: auto; }
+#rebuildOperationJournal table { width: 100%; border-collapse: collapse; }
+#rebuildOperationJournal th, #rebuildOperationJournal td { padding: .4rem; text-align: start; }
+#rebuildOperationJournal tr[data-error] { background: #7f1d1d; }
+#rebuildOperationJournal form { margin-top: .75rem; text-align: end; }

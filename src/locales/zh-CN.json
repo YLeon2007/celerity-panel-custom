@@ -1728,6 +1728,54 @@
     "diskThresholdsHint": "发送 host.disk_low / host.disk_critical / host.disk_recovered 事件。"
   },
   "network": {
+    "rebuildProgress": {
+      "title": "重建进度",
+      "journal": "日志",
+      "empty": "此操作尚无步骤记录。",
+      "time": "时间",
+      "phase": "阶段",
+      "node": "节点",
+      "outcome": "结果",
+      "unknownStage": "未知阶段",
+      "status": {
+        "running": "正在重建",
+        "succeeded": "重建已完成",
+        "failed": "重建失败或被拒绝",
+        "unknown": "重建结果未知。请先核对拓扑，再进行其他操作。"
+      },
+      "stage": {
+        "snapshot": "读取拓扑快照",
+        "servers": "检查服务器",
+        "prepare": "准备配置",
+        "keys": "检查链路密钥，必要时保存",
+        "publish": "发布配置并重启",
+        "verify": "验证配置",
+        "finish": "完成变更",
+        "agent-stop": "停止代理",
+        "main-publication": "发布 MAIN 配置",
+        "xray-restart": "重启 Xray",
+        "agent-start": "启动代理",
+        "agent-reconcile": "核对代理状态",
+        "rollback": "回滚",
+        "account-activation": "准备并应用账户更改"
+      },
+      "result": {
+        "started": "已开始",
+        "succeeded": "成功",
+        "failed": "失败或被拒绝",
+        "unknown": "未知"
+      },
+      "errorColumn": "错误",
+      "position": "第 {index} 项，共 {count} 项",
+      "deleteUnknownWarning": "未确认移除结果。请勿重复移除，请检查原操作和拓扑。",
+      "deleteConfirmed": "已确认删除。",
+      "error": {
+        "refused": "请求在下发前被拒绝。",
+        "readback-mismatch": "配置回读不匹配；可能已发生更改。",
+        "rolled-back": "已确认回滚。",
+        "unconfirmed": "无法确认结果。"
+      }
+    },
     "removeUnreachable": {
       "title": "移除不可达链路",
       "oneSideWarning": "服务器 {offline} 不可达。链路将从面板移除。可达服务器 {reachable} 上的链路设置将保留至下次应用该服务器的配置。",
