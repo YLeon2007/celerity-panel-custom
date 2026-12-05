@@ -7,7 +7,7 @@ const { GRANTS, RETIRED, legacyBinding } = require('./rebuildRelayGrantStore');
 const { relayListKey, parseRelayBindingList } = require('./rebuildRelayAuthorization');
 const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const { FOLLOW_RELAY_MODE, selectL2tpRoutingMode } = require('../modules/relay-l2tp/domain/l2tpRoutingSelection');
-const { plainName, validReceipt } = require('./rebuildExit');
+const { extraInboundSelectsLink, plainName, validReceipt } = require('./rebuildExit');
 
 const UNAVAILABLE = 'REBUILD_UNREACHABLE_DEPENDENCIES_UNAVAILABLE';
 const fail = code => Object.assign(new Error(code), { code });
@@ -348,6 +348,21 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
                     ((edge.active && !edge.deleted && !edge.desired && desiredPaths.upstream.has(edge.to))
                     || (hasAppliedReference(edge) && !edge.applied && appliedPaths.upstream.has(edge.to)));
                 if (shared || usesStockRoute) add('dependent-link', edge.id);
+            }
+            // No MAIN preimage is available to the panel-only writer. A
+            // cleared desired selector cannot release a potentially applied
+            // portal→bridge edge, regardless of which endpoint is reachable.
+            const ends = await read(collection(Node), 'role cascadeRole type xray.extraInbounds.exitLinkId',
+                { _id: { $in: selected.canonical.map(value => new ObjectId(value)) } });
+            const source = ends.find(card => id(card._id) === selected.from);
+            const target = ends.find(card => id(card._id) === selected.to);
+            requireProof(ends.length === 2 && source && target);
+            if (extraInboundSelectsLink(source, new Set([selected.id]))) {
+                add('portal-extra-inbound-exit', selected.from);
+            } else if ((hasAppliedReference(selected) || settledStatus.has(selected.row.status))
+                && source.type === 'xray' && target.type === 'xray'
+                && (source.role ?? source.cascadeRole) === 'portal' && (target.role ?? target.cascadeRole) === 'bridge') {
+                add('portal-extra-inbound-main-unproved', selected.from);
             }
         } else {
             for (const edge of links) {

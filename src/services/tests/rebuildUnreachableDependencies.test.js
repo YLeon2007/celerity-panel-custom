@@ -67,7 +67,7 @@ function matches(doc, filter) {
 function harness(seed = {}, env = {}) {
     let reads = 0;
     const client = {};
-    const data = { [refs.Link]: [selected], ...seed };
+    const data = { [refs.Link]: [selected], [refs.Node]: cards, ...seed };
     const session = { client, inTransaction: () => true, transaction: { options: { readConcern: { level: 'snapshot' } } },
         data: Object.fromEntries(Object.entries(data).map(([name, rows]) => [name, rows.slice()])) };
     const calls = [];
@@ -283,6 +283,21 @@ test('applied portal selector survives desired removal, inactive ingress and abs
     const { scan } = harness({ [refs.Link]: [selected, row(ingress, portal, relay,
         { active: false, rebuildExit: null, rebuildAppliedExit: pin })] });
     assert.deepEqual(await scan(wants), [blocker('portal-applied-exit', ingress)]);
+});
+
+test('panel-only removal of a direct extra-inbound exit requires both a clear selector and proof of no applied reference', async () => {
+    const direct = { ...draft, portalNode: portal };
+    const portalCard = cards.find(c => c._id === portal);
+    const scanFor = (link, portalExtras, wrongOwnerExtras = []) => assessment([link], [], {
+        [refs.Node]: cards.map(card => ({ ...card, xray: { extraInbounds: card === portalCard ? portalExtras : wrongOwnerExtras } })),
+    }).scan.inspectLinkRemoval({ ...scoped, linkId });
+    const extra = { exitLinkId: linkId, realityPrivateKey: secret };
+    assert.deepEqual(await scanFor(direct, [extra]), { dependencies: [blocker('portal-extra-inbound-exit', portal)], warnings: [] });
+    assert.deepEqual(await scanFor(direct, [{ exitLinkId: null }], [extra]), { dependencies: [], warnings: [] });
+    assert.deepEqual(await scanFor(applied(direct), []), { dependencies: [blocker('portal-extra-inbound-main-unproved', portal)], warnings: [] });
+    const legacy = applied(direct);
+    delete legacy.rebuildApplied;
+    assert.deepEqual(await scanFor(legacy, []), { dependencies: [blocker('portal-extra-inbound-main-unproved', portal)], warnings: [] });
 });
 
 test('a legacy applied selector continues to root other guards without proving a physical limb', async () => {

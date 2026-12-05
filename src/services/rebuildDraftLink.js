@@ -3,7 +3,7 @@
 const crypto=require('node:crypto');
 const {CASCADE_TRANSPORTS}=require('../utils/cascadeTransport');
 const {readKcpFields,assertKcpSecurity}=require('./cascadeDraftTransport');
-const {inputExit,storedExit,sameExit,validateExit,assertExitsUnused,id:objectId}=require('./rebuildExit');
+const {inputExit,storedExit,sameExit,validateExit,assertExitsUnused,assertExtraInboundExitsUnused,id:objectId}=require('./rebuildExit');
 const {componentFor}=require('./rebuildCoordinator');
 const fail=code=>Object.assign(new Error(code),{code});
 const fields=('name mode tunnelPort tunnelProtocol tunnelSecurity tunnelEncryption tunnelTransport tunnelDomain tcpFastOpen tcpKeepAlive tcpNoDelay wsPath wsHost grpcServiceName xhttpPath xhttpHost xhttpMode muxEnabled muxConcurrency geoRouting priority autoDeploy realityDest realitySni realityShortIds').split(' ');
@@ -37,7 +37,10 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     const old=editing?[String(link.portalNode),String(link.bridgeNode)]:[];
     const source=endpoint(b,'portalNodeId','portalNode',old[0]),target=endpoint(b,'bridgeNodeId','bridgeNode',old[1]);
     if(!objectId(source)||!objectId(target)||source===target)throw fail('REBUILD_INVALID_REQUEST');
-    if(editing&&(source!==old[0]||target!==old[1]))throw fail('REBUILD_REPLACE_WITH_DELETE_CREATE');
+    if(editing&&(source!==old[0]||target!==old[1])){
+        await assertExtraInboundExitsUnused(Node,[link]);
+        throw fail('REBUILD_REPLACE_WITH_DELETE_CREATE');
+    }
     const inventory=await Node.find({_id:{$in:[source,target]},active:true,type:'xray'}).select('_id role cascadeRole type active useCustomConfig xray.realitySni xray.realityDest ip').lean();
     const from=inventory.find(n=>String(n._id)===source),to=inventory.find(n=>String(n._id)===target);
     if(!from||!to||!['portal','relay'].includes(from.cascadeRole)||!['relay','bridge'].includes(to.cascadeRole))throw fail('REBUILD_INVALID_EDGE_ROLE');

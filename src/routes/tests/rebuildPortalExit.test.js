@@ -235,6 +235,125 @@ test('mounted Rebuild delete/disable and relay retirement refuse a surviving por
     assert.deepEqual(effects, []);
 });
 
+const directExitRefusal = { status: 409, json: { error: { code: 'REBUILD_EXIT_IN_USE', portalNames: ['Portal Direct'] } } };
+function directExitFixture(t, options) {
+    const f = fixture(t, options);
+    const [portal] = f.nodes;
+    portal.name = 'Portal\u202e <Direct>\n';
+    for (const row of f.rows) row.portalNode = portal._id;
+    f.rows[0].priority = 10;
+    f.rows[1].priority = 20;
+    const extra = { port: 45001, inboundTag: 'extra-fixture', transport: 'tcp', security: 'none' };
+    // The normal profile generator already owns this subscriber interface.
+    // Only its routing may change on ordinary Apply.
+    portal.xray.extraInbounds = [extra];
+    f.profiles.get(ids.portal).main = JSON.parse(require('../../services/configGenerator').generateXrayConfigWithApi(portal, []));
+    return { ...f, extra };
+}
+
+test('selected direct extra-inbound edge cannot be removed, disabled or retargeted by a Rebuild writer', async t => {
+    const f = directExitFixture(t);
+    f.extra.exitLinkId = new ObjectId(ids.otherExit);
+    const wrongPortal = f.nodes[1];
+    wrongPortal.cascadeRole = 'portal';
+    wrongPortal.name = 'Wrong owner';
+    wrongPortal.xray.extraInbounds = [{ exitLinkId: new ObjectId(ids.otherExit) }];
+    const path = `/links/${ids.otherExit}`;
+    const preimage = f.rows.map(bson);
+    assert.equal((await request(f.app, `/api/cascade${path}`, { method: 'DELETE', session: f.session,
+        body: { expectedPreview: 'a'.repeat(128) } })).status, 403);
+    await assert.rejects(f.tool('manage_cascade', { action: 'delete', id: ids.otherExit, expectedPreview: 'a'.repeat(128) },
+        ['nodes:read']), { code: 403 });
+    assert.deepEqual(await f.send('POST', '/rebuild/preview', { linkId: ids.otherExit, remove: true }), directExitRefusal);
+    assert.deepEqual(await f.send('DELETE', path, { expectedPreview: 'a'.repeat(128) }), directExitRefusal);
+    assert.deepEqual(await f.send('PUT', path, { active: false }), directExitRefusal);
+    assert.deepEqual(await f.send('PUT', path, { bridgeNodeId: ids.bridge }), directExitRefusal);
+    assert.deepEqual(await f.tool('manage_cascade', { action: 'preview_remove', id: ids.otherExit }), {
+        error: 'REBUILD_EXIT_IN_USE', status: 409, code: 'REBUILD_EXIT_IN_USE', portalNames: ['Portal Direct'],
+    });
+    assert.deepEqual(f.rows, preimage);
+    assert.equal(f.update.mock.callCount() + f.insert.mock.callCount(), 0);
+    assert.deepEqual(f.effects, []);
+});
+
+test('inactive unpublished edge still refuses removal while the owning portal selects it', async t => {
+    const f = directExitFixture(t);
+    f.rows[1].active = false;
+    f.rows[1].rebuildApplied = null;
+    f.extra.exitLinkId = ids.otherExit;
+    const preimage = f.rows.map(bson);
+    assert.deepEqual(await f.send('DELETE', `/links/${ids.otherExit}`, { expectedPreview: 'a'.repeat(128) }), directExitRefusal);
+    assert.deepEqual(f.rows, preimage);
+    assert.equal(f.update.mock.callCount() + f.insert.mock.callCount(), 0);
+    assert.deepEqual(f.effects, []);
+});
+
+test('retirement does not drop an extra-inbound reference after the target card changed roles', async t => {
+    const f = directExitFixture(t);
+    // The former bridge is now a relay in the node inventory.
+    f.rows[1].bridgeNode = new ObjectId(ids.relay);
+    f.extra.exitLinkId = ids.otherExit;
+    const preimage = f.rows.map(bson);
+    const { exitRefusalForError } = require('../../services/rebuildExit');
+    await assert.rejects(f.service.previewRetireRelay(ids.relay), error => {
+        assert.deepEqual(exitRefusalForError(error), directExitRefusal.json.error, error.code);
+        return true;
+    });
+    assert.deepEqual(f.rows, preimage);
+    assert.equal(f.update.mock.callCount() + f.insert.mock.callCount(), 0);
+    assert.deepEqual(f.effects, []);
+});
+
+for (const [mode, selected] of [['forward', ids.otherExit], ['reverse', ids.exit]]) {
+    test(`observed ${mode} extra-inbound MAIN reference refuses removal after a desired-only clear`, async t => {
+        const f = directExitFixture(t, { transport: true });
+        const { rows, profiles, effects, send } = f;
+        const preview = async (remove = false) => send('POST', '/rebuild/preview', { linkId: selected, remove });
+        const deploy = async () => {
+            const p = await preview();
+            assert.equal(p.json.allowed, true, JSON.stringify(p));
+            const applied = await send('POST', `/links/${selected}/deploy`, { expectedPreview: p.json.previewId });
+            assert.equal(applied.status, 200, JSON.stringify(applied.json));
+        };
+        const path = `/links/${selected}`;
+        const { EXTRA_INBOUND_RULE_PREFIX } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+        const route = () => profiles.get(ids.portal).main.routing.rules.find(r => r.ruleTag === `${EXTRA_INBOUND_RULE_PREFIX}0-default`);
+
+        await deploy();
+        const unselected = await preview(true);
+        assert.equal(unselected.json.allowed, true, JSON.stringify(unselected));
+        f.extra.exitLinkId = selected;
+        assert.deepEqual(await send('DELETE', path, { expectedPreview: unselected.json.previewId }), directExitRefusal);
+        await deploy();
+        assert.deepEqual(route(), { type: 'field', ruleTag: `${EXTRA_INBOUND_RULE_PREFIX}0-default`,
+            inboundTag: ['extra-fixture'], outboundTag: egressTag({ id: selected, mode }) });
+        // A separate desired-only save does not change the observed MAIN.
+        f.extra.exitLinkId = null;
+        // The inventory half of an actual stock Preview token lets the
+        // DELETE reach the MAIN read rather than fail on stale link rows.
+        // It is not a remove token; no confirmation is available here.
+        const current = await preview();
+        assert.equal(current.json.allowed, true, JSON.stringify(current));
+        const before = structuredClone(profiles);
+        const preimage = rows.map(bson);
+        const writes = f.update.mock.callCount();
+        effects.length = 0;
+        assert.deepEqual(await preview(true), directExitRefusal);
+        assert.deepEqual(await send('DELETE', path, { expectedPreview: current.json.previewId }), directExitRefusal);
+        assert.deepEqual(profiles, before);
+        assert.deepEqual(rows, preimage);
+        assert.equal(f.update.mock.callCount(), writes);
+        assert.deepEqual([...new Set(effects)], ['connect']);
+        await deploy();
+        assert.equal(route(), undefined);
+        const clear = await preview(true);
+        assert.equal(clear.json.allowed, true, JSON.stringify(clear));
+        const removed = await send('DELETE', path, { expectedPreview: clear.json.previewId });
+        assert.equal(removed.status, 200, JSON.stringify(removed));
+        assert.ok(!rows.some(row => String(row._id) === selected));
+    });
+}
+
 test('a duplicate geo edge survives removal, but removing the entire relay/target pair is refused', async t => {
     const { send, tool, rows, service, profiles, effects } = fixture(t, { transport: true });
     const { egressTag } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');

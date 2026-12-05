@@ -102,6 +102,41 @@ function pinsMatch(row, matches) {
         || (row.rebuildApplied != null && applied !== undefined && matches(applied));
 }
 
+function extraInboundSelectsLink(node, linkIds) {
+    const extras = node.xray?.extraInbounds;
+    return Array.isArray(extras) && extras.some(extra => linkIds.has(id(extra?.exitLinkId)));
+}
+
+async function assertExtraInboundExitsUnused(Node, links) {
+    const outgoing = new Map();
+    for (const link of links) {
+        const source = id(link.portalNode), linkId = id(link._id);
+        if (!source || !linkId) continue;
+        if (!outgoing.has(source)) outgoing.set(source, new Set());
+        outgoing.get(source).add(linkId);
+    }
+    if (!outgoing.size) return;
+    const cards = await primary(Node.find({ _id: { $in: [...outgoing.keys()] } })
+        .select('_id name xray.extraInbounds.exitLinkId')).lean();
+    // An exact reference still matters on a disabled or stale card. Another
+    // source's selector or another edge to the same bridge is not a reference.
+    refusePortals(cards.filter(card => {
+        const linkIds = outgoing.get(id(card._id));
+        return linkIds && extraInboundSelectsLink(card, linkIds);
+    }).map(card => [id(card._id), card.name]));
+}
+
+async function assertObservedExtraInboundExitsUnused(Node, links, main) {
+    if (!links.length || !Array.isArray(main?.routing?.rules)) return;
+    const { EXTRA_INBOUND_RULE_PREFIX, egressTag } = require('../modules/relay-l2tp/services/rebuildTopologyComposer');
+    const tags = new Set(main.routing.rules.filter(rule => typeof rule?.ruleTag === 'string'
+        && rule.ruleTag.startsWith(EXTRA_INBOUND_RULE_PREFIX)).map(rule => rule.outboundTag));
+    // MAIN has the edge's short tag and may still use the previous mode.
+    // Matching either spelling is a veto only, never evidence of ownership.
+    await refusePinnedPortals(Node, links.filter(link => ['forward', 'reverse']
+        .some(mode => tags.has(egressTag({ id: id(link._id), mode })))));
+}
+
 // Caller holds the global Rebuild lock. A retired portal link does not imply
 // its source portal node is retired; applied references stay live until readback.
 async function assertExitsUnused({ Link, Node, removedIds, retiredNodeId }) {
@@ -109,7 +144,19 @@ async function assertExitsUnused({ Link, Node, removedIds, retiredNodeId }) {
     if (!removing.size) return;
     const rows = await primary(Link.find({ $or: [{ active: true }, { rebuildApplied: { $ne: null } }] })
         .select('_id portalNode bridgeNode active lifecycle rebuildDelete geoRouting rebuildExit rebuildApplied rebuildAppliedExit')).lean();
-    if (!rows.some(row => removing.has(id(row._id)))) return;
+    const selected = rows.filter(row => removing.has(id(row._id)));
+    if (selected.length) await assertPortalPathExitsUnused(Node, rows, removing, retiredNodeId);
+    const found = new Set(selected.map(row => id(row._id)));
+    const missing = [...removing].filter(linkId => !found.has(linkId));
+    // The old path census omits inactive, unapplied rows. An exact desired
+    // reference must not be bypassed by an inactive draft or tombstone.
+    if (missing.length) selected.push(...await primary(Link.find({ _id: { $in: missing } })
+        .select('_id portalNode')).lean());
+    await assertExtraInboundExitsUnused(Node, selected);
+    return selected;
+}
+
+async function assertPortalPathExitsUnused(Node, rows, removing, retiredNodeId) {
     const retired = id(retiredNodeId);
     const outgoing = new Map();
     for (const row of rows) {
@@ -159,12 +206,18 @@ async function refusePinnedPortals(Node, rows) {
     const portals = new Set(rows.map(row => id(row.portalNode) ?? id(row._id) ?? 'Unknown portal'));
     if (!portals.size) return;
     const cards = await Node.find({ _id: { $in: [...portals].filter(id) } }).select('_id name').lean();
-    const names = new Map(cards.map(node => [id(node._id), plainName(node.name)]));
+    const names = new Map(cards.map(node => [id(node._id), node.name]));
+    refusePortals([...portals].map(portal => [portal, names.get(portal)]));
+}
+
+function refusePortals(portals) {
+    if (!portals.length) return;
     const error = fail('REBUILD_EXIT_IN_USE');
     inUseRefusals.set(error, { code: error.code,
-        portalNames: [...new Set([...portals].map(portal => names.get(portal) || portal))].sort().slice(0, 100) });
+        portalNames: [...new Set(portals.map(([portal, name]) => plainName(name) || portal))].sort().slice(0, 100) });
     throw error;
 }
 
 module.exports = { inputExit, storedExit, sameExit, exitDto, validateExit, assertExitsUnused, exitRefusalForError,
-    assertPortalSourceExitsUnused, plainName, id, validReceipt, PORTAL_EXIT_INVALID };
+    assertPortalSourceExitsUnused, assertExtraInboundExitsUnused, assertObservedExtraInboundExitsUnused,
+    extraInboundSelectsLink, plainName, id, validReceipt, PORTAL_EXIT_INVALID };

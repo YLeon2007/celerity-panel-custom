@@ -1835,6 +1835,8 @@
         "relay-grant": "中继授权",
         "portal-desired-exit": "已配置的入口节点出口",
         "portal-applied-exit": "已应用的入口节点出口",
+        "portal-extra-inbound-exit": "入口节点的附加入站使用此链路",
+        "portal-extra-inbound-main-unproved": "此处无法验证入口节点附加入站的已应用路由。请在链路两端均可达时使用常规移除。",
         "dependent-link": "依赖此链路的其他链路",
         "route-group": "路由组",
         "account-applied-map": "已应用的账号路由",
@@ -2549,8 +2551,8 @@
         "badExit": "所选节点不能作为此门户和中继的出口。请选择可用的出口节点。",
         "ambiguous": "到所选网桥的路由不明确：可用链路的优先级重复。请设置不同的优先级。",
         "unsupported": "此路由策略不支持为门户指定独立出口。",
-        "inUse": "此更改会导致一个或多个门户无法使用所选出口节点。请先更改这些门户的出口。",
-        "inUseNamed": "此更改会导致以下门户无法使用所选出口节点：{names}。请先更改这些门户的出口。"
+        "inUse": "一个或多个门户依赖此链路访问所选出口。请先更改并应用相关门户或附加入站的出口设置，再移除此链路。",
+        "inUseNamed": "以下门户依赖此链路访问所选出口：{names}。请先更改并应用相关门户或附加入站的出口设置，再移除此链路。"
       },
       "portalExitSettings": "订阅中的出口",
       "tunnelUnknown": "连接状态未经确认",

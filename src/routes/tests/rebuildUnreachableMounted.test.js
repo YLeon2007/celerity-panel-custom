@@ -104,7 +104,7 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
         // generates typed ENETUNREACH; no external network can be reached.
         await nodes.insertMany([{ _id: portal, name: 'fixture-P', type: 'xray', cascadeRole: 'portal', active: true, ip: '192.0.2.1' },
             { _id: bridge, name: 'fixture-B', type: 'xray', cascadeRole: 'bridge', active: true, ip: '192.0.2.2' }]);
-        const row = { _id: link, portalNode: portal, bridgeNode: bridge, name: 'fixture', mode: 'forward', active: true };
+        const row = { _id: link, portalNode: portal, bridgeNode: bridge, name: 'fixture', mode: 'forward', active: true, rebuildApplied: null };
         await links.insertOne(row);
         try { await db.createCollection(audits.collectionName); } catch (err) { if (err.code !== 48) throw err; }
         const blocked = await post(socket, 'preview', {});
@@ -115,6 +115,31 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
         assert.equal((await post(socket, 'preview', {}, { origin: 'http://other.fixture' })).status, 403);
         assert.equal((await post(socket, 'preview', {}, { 'x-fixture-api-key': '1' })).status, 403);
         assert.equal((await post(socket, 'preview', { panelOnly: true })).status, 400);
+
+        const expectDirectBlocker = async kind => {
+            const before = await links.findOne({ _id: link }, { raw: true });
+            const reply = await post(socket, 'preview', {});
+            assert.equal(reply.status, 200, JSON.stringify(reply.body));
+            assert.equal(reply.body.mode, 'panel-only');
+            assert.deepEqual(reply.body.dependencies, [{ kind, id: String(portal) }]);
+            assert.equal(reply.body.token, undefined);
+            assert.deepEqual(await links.findOne({ _id: link }, { raw: true }), before);
+            assert.equal(await locks.countDocuments(), 0);
+            assert.equal(await audits.countDocuments(), 0);
+            assert.equal(events.commit, 0);
+        };
+        const preSelection = await post(socket, 'preview', {});
+        assert.match(preSelection.body.token, /^[a-f0-9]{64}$/);
+        await nodes.updateOne({ _id: portal }, { $set: { 'xray.extraInbounds': [{ exitLinkId: link }] } });
+        await expectDirectBlocker('portal-extra-inbound-exit');
+        assert.equal((await post(socket, 'confirm', { token: preSelection.body.token, panelOnly: true })).status, 409);
+        assert.equal(await links.countDocuments({ _id: link }), 1);
+        assert.equal(await locks.countDocuments(), 0);
+        assert.equal(await audits.countDocuments(), 0);
+        await nodes.updateOne({ _id: portal }, { $unset: { xray: '' } });
+        await links.updateOne({ _id: link }, { $unset: { rebuildApplied: '' } });
+        await expectDirectBlocker('portal-extra-inbound-main-unproved');
+        await links.updateOne({ _id: link }, { $set: { rebuildApplied: null } });
 
         // The SSH fixture supports credential-free liveness only. Neither
         // endpoint has Xray version metadata or a host writer.
@@ -284,8 +309,10 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
         assert.equal((await post(socket, 'confirm', { token: draft.body.token, panelOnly: true, warnings: draft.body.warnings })).status, 400);
         // Change only advisory authority, not the link or card consent image.
         await states.updateOne({ _id: relayState._id }, { $set: { status: 'not_installed' } });
-        assert.deepEqual((await post(socket, 'confirm', { token: draft.body.token, panelOnly: true })).body,
-            { error: { code: 'REBUILD_PREVIEW_CHANGED' } });
+        const changed = await post(socket, 'confirm', { token: draft.body.token, panelOnly: true }, { 'accept-language': 'en' });
+        const { operationErrorMessage } = require('../../services/rebuildOperationErrors');
+        assert.equal(changed.status, 409);
+        assert.deepEqual(changed.body, { error: { code: 'REBUILD_PREVIEW_CHANGED', message: operationErrorMessage('REBUILD_PREVIEW_CHANGED', 'en') } });
         assert.equal(await links.countDocuments(), 1);
         assert.equal(await locks.countDocuments(), 0);
         assert.equal(events.commit, 3);

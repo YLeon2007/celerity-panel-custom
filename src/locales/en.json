@@ -1678,6 +1678,8 @@
         "relay-grant": "Relay grant",
         "portal-desired-exit": "Configured portal exit",
         "portal-applied-exit": "Applied portal exit",
+        "portal-extra-inbound-exit": "Portal extra inbound uses this link",
+        "portal-extra-inbound-main-unproved": "The portal’s applied extra-inbound routes cannot be verified here. Use ordinary removal when both endpoints are reachable.",
         "dependent-link": "Dependent link",
         "route-group": "Route group",
         "account-applied-map": "Applied account routing",
@@ -2458,8 +2460,8 @@
         "badExit": "The selected node is not an eligible exit for this portal and relay. Choose an available exit node.",
         "ambiguous": "The selected bridge has an ambiguous route: eligible links share a priority. Assign distinct priorities.",
         "unsupported": "A separate portal exit is not supported by this routing policy.",
-        "inUse": "This change would leave one or more portals without their selected exit node. Change those portals’ exits first.",
-        "inUseNamed": "This change would leave these portals without their selected exit node: {names}. Change those portals’ exits first."
+        "inUse": "One or more portals depend on this link for a selected exit. Change the affected portal or extra inbound exit settings and apply them before removing the link.",
+        "inUseNamed": "These portals depend on this link for a selected exit: {names}. Change the affected portal or extra inbound exit settings and apply them before removing the link."
       },
       "portalExitSettings": "Exits in subscription",
       "tunnelUnknown": "Connection is unconfirmed",

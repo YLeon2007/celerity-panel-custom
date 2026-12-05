@@ -29,7 +29,7 @@ const {assertNoPendingRelayAccounts}=require('./rebuildRelayAccountsStore');
 const {resolveRelayBinding,relayInstallEnabled}=require('./rebuildRelayAuthorization');
 const {readRelayAuthority,captureRelayEffect,identityChanged}=require('./rebuildRelayEffectAuthority');
 const {appliedLink}=require('./rebuildAppliedLink');
-const {assertExitsUnused,storedExit,plainName}=require('./rebuildExit');
+const {assertExitsUnused,assertObservedExtraInboundExitsUnused,storedExit,plainName}=require('./rebuildExit');
 const {isReverse,isKcp,kcpApplyFingerprint,unverified}=require('./rebuildReverseLinkHealth');
 const {transactOnce,AcknowledgedCommitCleanupError}=require('./rebuildRelayInstallTransaction');
 const {randomBytes}=require('node:crypto');
@@ -291,6 +291,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     async function runGraph(req,alreadyHeld,retire=false,settledRelay){
         gate();const transports=new Map(), bindings=new Map(), roles=new Map();let prepared,states,verifyLock,verifyBinding,settlementSession,retainApply;
         const nodeSelected=!retire&&req.nodeSelection===true;
+        const removedBySource=new Map();
+        const checkObservedExitRemoval=(id,p,config)=>removedBySource.has(id)&&p==='main'
+            ? assertObservedExtraInboundExitsUnused(Node,removedBySource.get(id),config) : undefined;
         // A node selector is for the ordinary pair writer, not consent to an
         // anchor-bound account write or a serial MAIN/agent window. Those
         // submodes still require the existing explicit-link flow.
@@ -388,7 +391,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     updatedAt:link.updatedAt,rebuildDesiredEdited:true},{$set:{rebuildDesiredEdited:false}},{timestamps:false});
                 if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
             },
-            assertExitsUnused:checkExitRemoval,
+            async assertExitsUnused(ids,retiredNodeId){
+                const rows=await checkExitRemoval(ids,retiredNodeId);
+                for(const row of rows??[]){
+                    const source=String(row.portalNode);
+                    if(!removedBySource.has(source))removedBySource.set(source,[]);
+                    removedBySource.get(source).push(row);
+                }
+            },
             async installedDirectSingleton(id){
                 const state=(await installedStates([id],{})).get(id);
                 return hasDirectLifecycle(state)&&state.routeGroup==null&&state.routingMode==='follow-relay'&&state.routingVersion===1;
@@ -725,12 +735,20 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             nodeName:id=>plainName(inventoryNames.get(id)),
             progressNodeName:id=>inventoryNames.get(id),
             async read(id,p,before,expected){
-                if(!retire||!before)return readProfile(id,p,p==='main'&&expected?profileSha256(profileBytes(expected)):undefined);
+                if(!retire||!before){
+                    const current=await readProfile(id,p,p==='main'&&expected?profileSha256(profileBytes(expected)):undefined);
+                    // Standard Preview and execution share this existing MAIN
+                    // preimage read, before activation checks or staging. A
+                    // saved clear/retarget is not a withdrawal from MAIN.
+                    if(before)await checkObservedExitRemoval(id,p,current);
+                    return current;
+                }
                 // The early read established reachability and drove bridge
                 // client-inbound inference. Do not confirm a stale baseline
                 // if it changed while preparing the full set of candidates.
                 const current=await preflight(id,()=>readProfile(id,p));
                 if(!isDeepStrictEqual(current,baseline.get(id)[p]))throw fail('REBUILD_PREVIEW_CHANGED');
+                await checkObservedExitRemoval(id,p,current);
                 return current;
             },
             persistKeys:retire?undefined:verify=>prepareLinks(Link,prepared,{env,persist:true,verify}),
