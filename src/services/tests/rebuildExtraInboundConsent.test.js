@@ -79,7 +79,7 @@ test('real composition: report a saved extra without allowing the ordinary write
     f.draft(extra());
     const p = blocked(await f.preview());
     assert.deepEqual(p.clientChanges, [{ nodeId: P, nodeName: 'Portal', inbounds: [{ tag, port: 45000,
-        changes: [{ field: 'added', before: null, after: 'vless' }, { field: 'security', before: null, after: 'none' }] }] }]);
+        changes: [{ field: 'added' }] }] }]);
     blocked(await f.preview(link));
     await assert.rejects(f.apply(p, link), { code: 'REBUILD_CLIENT_CHANGE' });
     await assert.rejects(f.apply(p, node, null), { code: 'REBUILD_CLIENT_CHANGE' });
@@ -96,9 +96,8 @@ test('real composition: even an exact settled receipt cannot authorize the ordin
     f.portal.rebuildAppliedExtraInbounds = structuredClone(receipt);
     f.draft();
     const removed = blocked(await f.preview());
-    assert.deepEqual(removed.clientChanges[0].inbounds[0].changes, [
-        { field: 'removed', before: 'vless', after: null }, { field: 'security', before: 'none', after: null },
-    ]);
+    assert.deepEqual(removed.clientChanges, [{ nodeId: P, nodeName: 'Portal', inbounds: [{ tag, port: 45000,
+        changes: [{ field: 'removed' }] }] }]);
     await assert.rejects(f.apply(removed, node, 'f'.repeat(64)), { code: 'REBUILD_CLIENT_CHANGE' });
     assert.deepEqual(f.trace, []);
     assert.deepEqual(f.store, original);
@@ -120,7 +119,8 @@ test('TLS and REALITY membership use the same gate and do not expose credential 
         const keys = generateX25519KeysLocal();
         f.draft(extra({ security, realityPrivateKey: keys.privateKey, realityPublicKey: keys.publicKey }));
         const p = blocked(await f.preview());
-        assert.equal(p.clientChanges[0].inbounds[0].changes[1].after, security);
+        assert.deepEqual(p.clientChanges, [{ nodeId: P, nodeName: 'Portal', inbounds: [{ tag, port: 45000,
+            changes: [{ field: 'added' }] }] }]);
         assert.equal(JSON.stringify(p).includes(keys.privateKey), false);
         assert.equal(JSON.stringify(p).includes(keys.publicKey), false);
         await assert.rejects(f.apply(p, node, 'f'.repeat(64)), { code: 'REBUILD_CLIENT_CHANGE' });

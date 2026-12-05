@@ -122,11 +122,9 @@ function summarize(before, after, mismatchTags = []) {
         if (equal(oldRows, newRows) && !mismatch) continue;
         const old = oldRows[0], next = newRows[0], changes = [];
         if (membership?.tag === tag) {
-            const value = membership.inbound.streamSettings.security, adding = membership.kind === 'added';
-            inbounds.push({ tag, port: membership.inbound.port, changes: [
-                { field: membership.kind, before: adding ? null : 'vless', after: adding ? 'vless' : null },
-                { field: 'security', before: adding ? null : value, after: adding ? value : null },
-            ] });
+            // Lifecycle rows carry identity and direction only; the complete
+            // inbound stays private for the membership proof.
+            inbounds.push({ tag, port: membership.inbound.port, changes: [{ field: membership.kind }] });
             continue;
         }
         const rest = old && structuredClone(old), edits = [], paths = [];
