@@ -426,6 +426,12 @@ test('actual loopback SSH: stored pin, refusal before auth, and one deadline for
             assert.deepEqual(received.slice(before.commands), [command, command]);
             assert.equal(await readReverseTcpRtt({ ...f.node, ssh: { ...f.node.ssh, port: 1 } }, port, peerIp), null);
             assert.equal(received.length - before.commands, 2, 'old pooled endpoint cannot run the command');
+            outcome = 'no pin';
+            const simultaneous = received.length;
+            assert.deepEqual(await Promise.all([
+                readReverseTcpRtt(f.node, port, peerIp), readReverseTcpRtt(f.node, port, peerIp),
+            ]), [25.123, 25.123], 'simultaneous links on the same listener each reach the shared SSH transport');
+            assert.deepEqual(received.slice(simultaneous), [command, command]);
             outcome = 'overflow';
             const overflowing = performance.now();
             assert.equal(await readReverseTcpRtt(f.node, port, peerIp), null);

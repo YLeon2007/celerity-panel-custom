@@ -277,7 +277,7 @@ class NodeSSH {
         }
     }
 
-    static #pooledObservations = new WeakSet();
+    static #pooledObservations = new WeakMap();
 
     // Only this fixed, stdin-free advisory probe may use ordinary pool trust.
     async readPooledTcpInfo(port) {
@@ -297,25 +297,41 @@ class NodeSSH {
                 (async () => {
                     const { client, verify } = await sshPool.borrowObserver(this.node, deadline);
                     const assertConnection = () => { verify(); requireNoPin(); };
+                    const pending = NodeSSH.#pooledObservations;
+                    // Concurrent links on one receiver share a socket. Wait only
+                    // for a running probe, within the caller's original budget.
+                    for (let busy; (busy = pending.get(client));) {
+                        assertConnection();
+                        const remaining = Math.floor(deadline - performance.now());
+                        if (remaining < 1 || busy.settled || busy.waiters.size >= 5) {
+                            throw new Error('Pooled SSH observation already in flight');
+                        }
+                        const { promise, resolve } = Promise.withResolvers();
+                        busy.waiters.add(resolve);
+                        const wake = setTimeout(resolve, remaining);
+                        try { await promise; }
+                        finally { clearTimeout(wake); busy.waiters.delete(resolve); }
+                    }
                     assertConnection();
                     const timeout = Math.floor(deadline - performance.now());
                     if (timeout < 1) throw new Error('SSH observation timed out');
-                    const pending = NodeSSH.#pooledObservations;
-                    if (pending.has(client)) throw new Error('Pooled SSH observation already in flight');
-                    pending.add(client);
-                    let acknowledged = false, settled = false;
+                    const slot = { settled: false, waiters: new Set() };
+                    pending.set(client, slot);
+                    let acknowledged = false;
                     const acknowledge = () => {
                         acknowledged = true;
-                        if (settled) pending.delete(client);
+                        if (slot.settled) pending.delete(client);
                     };
                     try {
                         return await this.#exec(`ss -Htni state established "( sport = :${port} )"`,
                             { timeout, maxOutputBytes: 1024 * 1024 }, undefined, assertConnection, { client, acknowledge });
                     } finally {
-                        settled = true;
+                        slot.settled = true;
                         // An unacknowledged exec retains only this one slot on
                         // its original socket, until a late reply or socket loss.
                         if (acknowledged) pending.delete(client);
+                        for (const wake of slot.waiters) wake();
+                        slot.waiters.clear();
                     }
                 })(),
                 new Promise((_, reject) => {
