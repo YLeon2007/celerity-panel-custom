@@ -56,6 +56,23 @@ async function serverFixture(t) {
     return { node, options, counts };
 }
 
+test('one-shot RTT observer requires an explicit pin and a fresh direct connection', async t => {
+    const { node, options, counts } = await serverFixture(t);
+    const limits = { timeout: 5000, maxOutputBytes: 64 };
+    const unpinned = new NodeSSH({ ...node, sshHostKeySha256: digest });
+    await assert.rejects(unpinned.execObserverOnce('not-run', limits), /fresh pinned direct client/);
+    assert.equal(counts.connections, 0);
+    assert.equal(counts.authentication, 0);
+
+    const pinned = new NodeSSH(node, options);
+    pinned.usePool = false;
+    t.after(() => pinned.disconnect());
+    await pinned.connectDirect();
+    await assert.rejects(pinned.execObserverOnce('not-run', limits), /fresh client/);
+    assert.equal(counts.connections, 1);
+    assert.equal(counts.exec, 0);
+});
+
 test('pinned pool request cannot reuse an existing unpinned nodeId connection', async t => {
     const { node, options, counts } = await serverFixture(t);
     const legacy = new NodeSSH(node);

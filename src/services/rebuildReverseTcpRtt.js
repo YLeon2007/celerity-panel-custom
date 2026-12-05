@@ -1,6 +1,7 @@
 'use strict';
 
 const { isIP } = require('node:net');
+const { mainCardIdentity } = require('./rebuildMainAuthority');
 
 const validPort = port => Number.isInteger(port) && port >= 1 && port <= 65535;
 
@@ -47,10 +48,15 @@ function minimumSrtt(stdout, port, dialerIp) {
 async function readReverseTcpRtt(node, port, dialerIp) {
     if (!validPort(port) || !canonicalAddress(dialerIp) || (!node?.ssh?.password && !node?.ssh?.privateKey)) return null;
     try {
+        const { sshHostKeySha256 } = mainCardIdentity(node);
+        if (!sshHostKeySha256) return null;
         // Importing NodeSSH starts the shared pool's cleanup timer. Leave it
         // untouched when the cascade service never runs a reverse RTT probe.
         const NodeSSH = require('./nodeSSH');
-        const ssh = new NodeSSH(node);
+        const ssh = new NodeSSH(node, {
+            expectedHostKeySha256: sshHostKeySha256,
+            expectedEndpoint: { ip: node.ip, port: node.ssh.port, username: node.ssh.username },
+        });
         const { code, stdout, stderr } = await ssh.execObserverOnce(
             `ss -Htni state established "( sport = :${port} )"`, { timeout: 5000, maxOutputBytes: 1024 * 1024 });
         return code === 0 && !stderr.trim() ? minimumSrtt(stdout, port, dialerIp) : null;

@@ -252,7 +252,7 @@ class NodeSSH {
     }
 
     // A single stdin-free observation under one budget: queue, connect,
-    // exec acknowledgement and output. Own the socket; don't touch the pool.
+    // exec acknowledgement and output. Require a pinned socket; don't touch the pool.
     async execObserverOnce(command, { timeout, maxOutputBytes }) {
         if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 5000
             || !Number.isSafeInteger(maxOutputBytes) || maxOutputBytes < 1) throw new Error('Invalid SSH observation limits');
@@ -264,7 +264,7 @@ class NodeSSH {
             return ms;
         };
         this.usePool = false;
-        const exec = await this.#connectDirectOnce(remaining(), false);
+        const exec = await this.#connectDirectOnce(remaining(), true, undefined, false);
         const client = this.directClient;
         try {
             const result = await exec(command, { timeout: remaining(), maxOutputBytes });

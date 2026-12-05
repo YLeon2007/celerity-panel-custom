@@ -2,7 +2,9 @@
 
 const { createHash, randomBytes } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
+const { isDeepStrictEqual } = require('node:util');
 const { serializeLinkHealth, publishLinkHealth, publicationFailed, checkedHealthWrite } = require('./rebuildLinkHealthPublication');
+const { MAIN_CARD_SELECT, mainCardBinding } = require('./rebuildMainAuthority');
 
 const appliedStatuses = ['deployed', 'online', 'offline'];
 const isReverse = link => (link.mode ?? 'reverse') === 'reverse';
@@ -155,8 +157,7 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
     const inFlight = new Map();
     let sweeping = false, manualBusy = false, cursor;
     const receiver = listener => Node.findOne({ _id: listener, active: true, type: 'xray', useCustomConfig: { $ne: true },
-        cascadeRole: { $in: ['portal', 'relay'] } }).select('ip cascadeRole ssh.port ssh.username ssh.password ssh.privateKey'
-        + ' xray.agentToken xray.agentPort xray.agentTls')
+        cascadeRole: { $in: ['portal', 'relay'] } }).select(`${MAIN_CARD_SELECT} ssh.password ssh.privateKey`)
         .maxTimeMS(timeoutMs).lean();
     const peer = dialer => Node.findOne({ _id: dialer, active: true }).select('ip').maxTimeMS(timeoutMs).lean();
     async function observe(row, target) {
@@ -180,6 +181,11 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
                 || current.xray?.agentPort !== node.xray.agentPort || current.xray?.agentTls !== node.xray.agentTls) observation = null;
             if (current?.cascadeRole !== node.cascadeRole || ['port', 'username', 'password', 'privateKey']
                 .some(key => current?.ssh?.[key] !== node.ssh?.[key])) latencyMs = null;
+            if (latencyMs !== null) {
+                try {
+                    if (!current || !isDeepStrictEqual(mainCardBinding(current), mainCardBinding(node))) latencyMs = null;
+                } catch { latencyMs = null; } // Invalid stored identity affects RTT only.
+            }
         }
         const now = Date.now();
         if (now < +observedAt || now >= +observedAt + maxAgeMs) observation = null;
