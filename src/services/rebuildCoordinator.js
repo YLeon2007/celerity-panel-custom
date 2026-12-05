@@ -2,7 +2,7 @@
 const { isDeepStrictEqual: equal } = require('node:util');
 const {createHmac,randomBytes}=require('node:crypto');
 const {linkSnapshotBytes}=require('./rebuildLinkSnapshot');
-const {addExitImpacts,hasObservedScopedTransit}=require('./rebuildPreviewExitImpact');
+const {addExitImpacts,hasObservedScopedTransit,extraInboundExitDiff}=require('./rebuildPreviewExitImpact');
 const {hasReverseObservationEmail}=require('./rebuildReverseIdentity');
 const {refuseStaleKcpPreview}=require('./rebuildKcpAdmission');
 const {hasAccountProfile,planAccountApply}=require('./rebuildAccountApply');
@@ -327,6 +327,15 @@ async function runGraph(d, req, retire = false) {
             const transitBlocked=scoped&&!serial&&!scopedNoOp;
             if(serial)fingerprint.update(JSON.stringify(['scoped-main-v1',mainSteps.map(({nodeId,phase,kind})=>[nodeId,phase,kind])]));
             if(scopedNoOp)fingerprint.update('scoped-no-op-v1');
+            const extra=d.nodeRole&&extraInboundExitDiff(links,observedMain,candidates,d.nodeRole,d.nodeName);
+            // Admit only the selected connected portal's composed override
+            // delta. Both BRIDGEs and every peer profile must still match.
+            const nodeRoutingOnly=req.clientConfirmationOnly&&nodeSelected&&!singleton&&anchor&&!removed.length&&
+                !scoped&&!accountScope&&!protectedChanged&&extra?.routingOnlyNodes.has(req.nodeId)&&
+                preimages.every(({nodeId,profile,config})=>nodeId===req.nodeId&&profile==='main'||
+                    equal(config,pairs.get(nodeId).find(p=>p.profile===profile).config));
+            const nodeSelectionDisabled=req.clientConfirmationOnly&&!protectedChanged&&!scoped&&!accountScope&&!nodeRoutingOnly;
+            if(extra?.changes.length)fingerprint.update(JSON.stringify(['rebuild-extra-inbound-exits-v1',extra.changes]));
             if(clientPatch.length&&clientAuthority!==undefined)fingerprint.update(linkSnapshotBytes({clientAuthority}));
             const admissible=protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
                 !scoped&&!accountScope&&!routingNodes.size&&singletonCompatible&&(nodeSelected||!!explicitAnchor)&&clientAuthority!==false;
@@ -339,6 +348,7 @@ async function runGraph(d, req, retire = false) {
             const stale=req.expectedPreview!==undefined&&req.expectedPreview!==previewId;
             const clientAccepted=accepts&&!stale&&consent!==undefined&&req.acceptClientChanges===consent;
             const result={allowed:!accountExitPreviewOnly&&!transitBlocked&&singletonCompatible&&(!protectedChanged||clientAccepted)&&!routingNodes.size,nodes:report,previewId};
+            if(extra?.changes.length)result.extraInboundExitChanges=extra.changes;
             if(clientChanges.length)result.clientChanges=clientChanges;
             if(admissible&&!clientAccepted)Object.assign(result,{clientChangesConfirmable:true,acceptClientChanges:consent});
             if(accountExitPreviewOnly)result.accountExitPreviewOnly=true;
@@ -359,7 +369,7 @@ async function runGraph(d, req, retire = false) {
                 if(kcpVersions?.length)await d.checkKcpAdmission();
             }
             if(req.preview){
-                if(req.clientConfirmationOnly&&!protectedChanged&&!scoped&&!accountScope)throw fail('REBUILD_NODE_SELECTION_DISABLED');
+                if(nodeSelectionDisabled)throw fail('REBUILD_NODE_SELECTION_DISABLED');
                 await checkSnapshot();
                 if(d.checkActivation&&!accountActivation){await verify(); await d.checkActivation(nodes,retirement,{transitBlocked:scoped,
                     ...(admissible&&{clientConsentPreview:true}),
@@ -368,7 +378,7 @@ async function runGraph(d, req, retire = false) {
                 if(scopedNoOp)await verify();
                 return result;
             }
-            if(req.clientConfirmationOnly&&!accepts&&!protectedChanged&&!scoped&&!accountScope)throw fail('REBUILD_NODE_SELECTION_DISABLED');
+            if(nodeSelectionDisabled&&!accepts)throw fail('REBUILD_NODE_SELECTION_DISABLED');
             if(admissible&&accepts&&stale){
                 if(kcpVersions?.length)refuseStaleKcpPreview();
                 throw previewRefusal('REBUILD_PREVIEW_CHANGED',result);
@@ -419,8 +429,8 @@ async function runGraph(d, req, retire = false) {
             progress?.start('prepare');
             await checkSnapshot();
             await d.checkActivation?.(nodes,retirement,clientAccepted?{clientAccepted:true}:undefined);
-            const checkClientPreimages=async()=>{
-                if(!clientAccepted)return;
+            const checkConfirmedPreimages=async()=>{
+                if(!clientAccepted&&!nodeRoutingOnly)return;
                 await verify();
                 await d.checkClientAuthority?.();
                 for(const {nodeId,profile,config} of preimages){
@@ -429,7 +439,7 @@ async function runGraph(d, req, retire = false) {
             };
             // Re-read after potentially slow host checks, before stage writes.
             await checkSnapshot();
-            await checkClientPreimages();
+            await checkConfirmedPreimages();
             progress?.success();
             let index=0;
             if(d.stagePair) for(const [nodeId,pair] of pairs) {
@@ -439,10 +449,10 @@ async function runGraph(d, req, retire = false) {
             }
             progress?.start('prepare');
             if(nodeSelected||clientAccepted)await checkSnapshot();
-            await checkClientPreimages();
+            await checkConfirmedPreimages();
             await d.prepareActivation?.(nodes);
             if(nodeSelected||clientAccepted)await checkSnapshot();
-            await checkClientPreimages();
+            await checkConfirmedPreimages();
             progress?.success();
             progress?.start('keys');
             await verify();

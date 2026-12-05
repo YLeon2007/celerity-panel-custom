@@ -14,7 +14,7 @@ const { routerForRebuild } = require('../cascadeRebuild');
 const Link = require('../../models/cascadeLinkModel');
 const Node = require('../../models/hyNodeModel');
 const { createRebuildService } = require('../../services/rebuildService');
-const { ingressTag, egressTag } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+const { composeRebuildProfiles, ingressTag, egressTag } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 
 const ids = Object.fromEntries(['portal', 'relay', 'bridge', 'otherBridge', 'portalLink', 'exit', 'otherExit']
     .map((name, i) => [name, (i + 1).toString(16).padStart(24, '0')]));
@@ -57,7 +57,7 @@ function projectRetireCard(expr, vars) {
     }));
 }
 
-function fixture(t, { transport = false, createRelayDirect, serialMainAuthority } = {}) {
+function fixture(t, { transport = false, createRelayDirect, serialMainAuthority, checkActivation } = {}) {
     const nodes = ['portal', 'relay', 'bridge', 'otherBridge'].map((name, i) => ({
         _id: new ObjectId(ids[name]), type: 'xray', active: true, name, cascadeRole: name.endsWith('Bridge') ? 'bridge' : name,
         ip: `192.0.2.${i + 1}`, port: 42000 + i,
@@ -89,7 +89,7 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority 
             effects.push('connect');
             if (!transport) throw new Error('no transport expected');
             const pair = profiles.get(String(node._id));
-            return { async requireSupportedCore() {}, async close() {},
+            return { async requireSupportedCore() {}, async close() {}, checkActivation,
                 async read(profile, expectedMainSha256) {
                     const snapshot = structuredClone(pair[profile]);
                     if (expectedMainSha256) effects.push('readback');
@@ -163,14 +163,14 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority 
     });
     t.mock.method(require('../../services/cascadeService'), '_invalidateTopologyCache', () => {});
     const app = express();
-    app.use('/api/cascade', require('../../middleware/auth'), routerForRebuild({ service }));
+    app.use('/api/cascade', require('../../middleware/auth'), routerForRebuild({ service, env }));
     app.use('/api/cascade', require('../../middleware/auth'), require('../cascade'));
     app.use('/api/mcp', require('../../middleware/auth'), require('../mcp'));
     t.mock.method(require('../../services/rebuildService'), 'createRebuildService', () => service);
     const mcp = require('../../services/mcpService');
     const tool = (name, args, scopes = ['nodes:read', 'nodes:write']) => mcp.callTool(name, args, { scopes });
     const session = { authenticated: true };
-    const headers = { 'x-csrf-token': issuePanelCsrfToken({ session }) };
+    const headers = { 'x-csrf-token': issuePanelCsrfToken({ session }), 'content-type': 'application/json', 'content-length': '1' };
     async function send(method, path, body) {
         const result = await request(app, `/api/cascade${path}`, { method, session, headers, body });
         return { status: result.status, json: JSON.parse(result.body) };
@@ -603,6 +603,175 @@ test('mounted Preview reports known default exit changes from MAIN, never from a
     assert.equal(unknown.status, 200);
     assert.ok(unknown.json.nodes.every(n => !Object.hasOwn(n, 'portalExitChange')));
     assert.ok(!effects.some(effect => ['stage', 'activate'].includes(effect)));
+});
+
+function extraExitFixture(t, options) {
+    const f = fixture(t, { transport: true, ...options });
+    const portal = f.nodes[0], [east, west] = f.rows;
+    east.portalNode = west.portalNode = portal._id;
+    east.geoRouting = { enabled: true, domains: ['full:geo.fixture.invalid'], geoip: ['cn'] };
+    portal.xray.extraInbounds = [{ id: 'fixture-extra', inboundTag: 'Extra-Inbound', port: 45000, security: 'none', transport: 'tcp' }];
+    // Start from an already topology-managed component, not classic MAIN.
+    for (const p of composeRebuildProfiles({ nodes: f.nodes.filter(n => n.cascadeRole !== 'relay'), links: f.rows })) {
+        f.profiles.get(p.nodeId)[p.profile] = p.config;
+    }
+    return { ...f, portal, east, west, extra: portal.xray.extraInbounds[0], main: () => f.profiles.get(ids.portal).main };
+}
+
+test('mounted node and link Preview report observed extra routes and apply with both optional flags off', async t => {
+    const { send, east, west, extra, effects, main } = extraExitFixture(t);
+    const byNode = { nodeId: ids.portal }, byLink = { linkId: ids.otherExit };
+    const preview = async selector => {
+        const { status, json } = await send('POST', '/rebuild/preview', selector);
+        assert.equal(status, 200, json.error?.code);
+        assert.equal(json.allowed, true);
+        assert.equal(json.clientChangesConfirmable, undefined);
+        assert.ok(json.nodes.every(row => row.portalExitChange === undefined && row.portalExitGeoChange === undefined));
+        return json;
+    };
+    const expected = (before, after) => [{ nodeId: ids.portal, inboundTag: 'Extra-Inbound', before, after }];
+    const eastLabel = 'bridge (East · #00000006)', westLabel = 'otherBridge (West · #00000007)';
+    const apply = (selector, previewId) => send('POST', '/topology/deploy', { ...selector, expectedPreview: previewId });
+    const original = structuredClone(main());
+    extra.exitLinkId = east._id;
+    const add = await preview(byNode);
+    assert.deepEqual(add.extraInboundExitChanges, expected(null, eastLabel));
+    assert.deepEqual((await preview(byLink)).extraInboundExitChanges, add.extraInboundExitChanges);
+    assert.ok(!effects.some(event => ['stage', 'activate', 'finish'].includes(event)));
+    assert.equal((await apply(byNode, add.previewId)).status, 200);
+    assert.deepEqual(main().routing.rules.at(-2), { type: 'field', ruleTag: 'rebuild-extra-inbound-0-default',
+        outboundTag: egressTag({ id: ids.exit, mode: 'reverse' }), inboundTag: ['Extra-Inbound'] });
+
+    // The saved node now names West, but observed MAIN still names East.
+    extra.exitLinkId = west._id;
+    const change = await preview(byLink);
+    assert.deepEqual(change.extraInboundExitChanges, expected(eastLabel, westLabel));
+    assert.equal((await apply(byLink, change.previewId)).status, 200);
+    assert.equal((await preview(byLink)).extraInboundExitChanges, undefined);
+
+    extra.exitLinkId = null;
+    const clear = await preview(byNode);
+    assert.deepEqual(clear.extraInboundExitChanges, expected(westLabel, null));
+    assert.equal((await apply(byNode, clear.previewId)).status, 200);
+    assert.deepEqual(main(), original); // includes the original shared and Geo rule ordering
+    const noop = await send('POST', '/rebuild/preview', byNode);
+    assert.equal(noop.status, 409);
+    assert.equal(noop.json.error.code, 'REBUILD_NODE_SELECTION_DISABLED');
+});
+
+test('mounted extra exit Preview does not guess a legacy or malformed preimage and cannot enable unrelated node changes', async t => {
+    const { send, east, extra, effects, main, profiles } = extraExitFixture(t);
+    const node = { nodeId: ids.portal }, link = { linkId: ids.exit };
+    const preview = selector => send('POST', '/rebuild/preview', selector);
+    extra.exitLinkId = east._id;
+    const valid = await preview(node);
+    assert.equal(valid.status, 200);
+    const checkDisabled = async () => {
+        const refused = await preview(node);
+        assert.equal(refused.status, 409);
+        assert.equal(refused.json.error.code, 'REBUILD_NODE_SELECTION_DISABLED');
+    };
+    const wrongNode = await preview({ nodeId: ids.bridge });
+    assert.equal(wrongNode.json.error.code, 'REBUILD_NODE_SELECTION_DISABLED');
+    const bridge = profiles.get(ids.bridge).bridge;
+    bridge.routing.domainStrategy = 'AsIs';
+    await checkDisabled();
+    const attempt = await send('POST', '/topology/deploy', { ...node, expectedPreview: valid.json.previewId });
+    assert.equal(attempt.status, 409);
+    bridge.routing.domainStrategy = 'IPIfNonMatch';
+
+    const rules = main().routing.rules;
+    const shared = rules.pop();
+    assert.equal((await preview(link)).json.extraInboundExitChanges, undefined);
+    await checkDisabled();
+    rules.push({ type: 'field', inboundTag: ['Extra-Inbound'], outboundTag: shared.outboundTag }, shared);
+    assert.equal((await preview(link)).json.extraInboundExitChanges, undefined);
+    rules.splice(-2, 2);
+    rules.push({ type: 'field', ruleTag: 'rebuild-extra-inbound-0-default', inboundTag: ['Extra-Inbound'],
+        outboundTag: 'unrecognized-PRIVATE_MARKER' }, shared);
+    const unknown = await preview(link);
+    assert.equal(unknown.status, 200);
+    assert.equal(unknown.json.extraInboundExitChanges, undefined);
+    assert.doesNotMatch(JSON.stringify(unknown.json), /PRIVATE_MARKER/);
+    await checkDisabled();
+    assert.ok(!effects.some(event => ['stage', 'activate', 'finish'].includes(event)));
+});
+
+test('mounted confirmation pins extra choices for node, link and protected-client consent', async t => {
+    let lateDrift;
+    const { send, east, west, effects, extra, main } = extraExitFixture(t, { checkActivation() { lateDrift?.(); } });
+    const preview = selector => send('POST', '/rebuild/preview', selector);
+    const apply = (selector, report, consent) => send('POST', '/topology/deploy', { ...selector, expectedPreview: report.previewId,
+        ...(consent && { acceptClientChanges: consent }) });
+    const node = { nodeId: ids.portal }, link = { linkId: ids.exit };
+    extra.exitLinkId = east._id;
+    const oldNode = await preview(node), oldLink = await preview(link);
+    assert.equal(oldNode.status, 200);
+    assert.equal(oldLink.status, 200);
+    extra.exitLinkId = west._id;
+    for (const [selector, old] of [[node, oldNode], [link, oldLink]]) {
+        const fresh = await preview(selector);
+        assert.notEqual(fresh.json.previewId, old.json.previewId);
+        assert.equal((await apply(selector, old.json)).json.error.code, 'REBUILD_PREVIEW_CHANGED');
+    }
+    const current = await preview(node);
+    lateDrift = () => { extra.exitLinkId = east._id; };
+    assert.equal((await apply(node, current.json)).json.error.code, 'REBUILD_PREVIEW_CHANGED');
+    extra.exitLinkId = west._id;
+    lateDrift = () => { main().log.loglevel = 'debug'; };
+    assert.equal((await apply(node, current.json)).json.error.code, 'REBUILD_PREVIEW_CHANGED');
+    lateDrift = undefined;
+    main().log.loglevel = 'warning';
+
+    // A protected port change retains the established consent path. Changing
+    // only the route invalidates both the previous preview and its consent.
+    extra.port++;
+    const westDraft = await preview(node);
+    assert.equal(westDraft.json.allowed, false);
+    assert.equal(westDraft.json.clientChangesConfirmable, true);
+    assert.match(westDraft.json.acceptClientChanges, /^[a-f0-9]{64}$/);
+    extra.exitLinkId = east._id;
+    const eastDraft = await preview(node);
+    assert.equal(eastDraft.json.clientChangesConfirmable, true);
+    assert.notEqual(eastDraft.json.acceptClientChanges, westDraft.json.acceptClientChanges);
+    assert.equal((await apply(node, westDraft.json, westDraft.json.acceptClientChanges)).json.error.code, 'REBUILD_PREVIEW_CHANGED');
+    assert.equal((await apply(node, eastDraft.json, westDraft.json.acceptClientChanges)).json.error.code, 'REBUILD_CLIENT_CHANGE');
+    assert.equal((await apply(node, eastDraft.json)).json.error.code, 'REBUILD_CLIENT_CHANGE');
+    assert.ok(!effects.some(event => ['stage', 'activate', 'finish'].includes(event)));
+    const accepted = await apply(node, eastDraft.json, eastDraft.json.acceptClientChanges);
+    assert.equal(accepted.status, 200);
+    assert.equal(main().inbounds.find(i => i.tag === 'Extra-Inbound').port, extra.port);
+});
+
+test('classic mode and live scoped or account artifacts still veto a pending extra exit change', async t => {
+    const { send, env, east, extra, effects, profiles } = extraExitFixture(t);
+    const node = { nodeId: ids.portal }, link = { linkId: ids.exit };
+    extra.exitLinkId = east._id;
+    // The scoped artifact lives on a peer, so the portal delta is still
+    // independently observable even when the component cannot be applied.
+    const scoped = profiles.get(ids.bridge).main.routing.rules;
+    scoped.push({ ruleTag: 'rebuild-policy-transit-01234567-default' });
+    const check = async code => {
+        for (const selector of [node, link]) {
+            const { status, json } = await send('POST', '/rebuild/preview', selector);
+            assert.equal(status, 200);
+            assert.equal(json.allowed, false);
+            assert.equal(json.extraInboundExitChanges.length, 1);
+            assert.equal(json.clientChangesConfirmable, undefined);
+            const result = await send('POST', '/topology/deploy', { ...selector, expectedPreview: json.previewId });
+            assert.equal(result.status, 409);
+            assert.equal(result.json.error.code, code);
+        }
+    };
+    await check('REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE');
+    scoped.pop();
+    profiles.get(ids.bridge).bridge.inbounds.push({ tag: `relay-l2tp-x-${'a'.repeat(24)}`, protocol: 'dokodemo-door' });
+    await check('REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY');
+    env.C3_REBUILD_ENABLED = 'false';
+    for (const selector of [node, link]) {
+        assert.equal((await send('POST', '/rebuild/preview', selector)).json.error.code, 'REBUILD_DISABLED');
+    }
+    assert.ok(!effects.some(event => ['stage', 'activate', 'finish'].includes(event)));
 });
 
 for (const chainApply of [false, true]) {

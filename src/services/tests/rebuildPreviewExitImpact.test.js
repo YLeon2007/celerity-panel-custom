@@ -608,6 +608,37 @@ test('Preview text names both channels even with the same gateway name and keeps
     assert.match(await previewDisplay({ portalExitChange: ordinary }, true), /Default exit: Gateway → Other gateway/);
 });
 
+test('the shipped dialog renders an observed extra exit direction change and the inherited label', async t => {
+    const portal = { ...previewNodes[0], xray: { ...previewNodes[0].xray, extraInbounds: [
+        { inboundTag: 'exact-extra', port: 29001, transport: 'tcp', security: 'none' },
+    ] } };
+    const inventory = [portal, previewNodes[2]];
+    const edge = link(17, p, a, { name: '<Edge>\u202E' });
+    const candidates = links => composeRebuildProfiles({ nodes: inventory, links });
+    const inherited = candidates([edge]);
+    portal.xray.extraInbounds[0].exitLinkId = edge._id;
+    const observed = candidates([edge]);
+    // The DB mode is already forward. Resolve the old reverse target from
+    // observed MAIN, not by projecting that saved mode back onto the old row.
+    const next = { ...edge, mode: 'forward' };
+    const report = await fixture(t, [next], observed, inventory)(next, false);
+    const add = await fixture(t, [edge], inherited, inventory)(edge, false);
+    assert.deepEqual(report.extraInboundExitChanges, [{ nodeId: p, inboundTag: 'exact-extra',
+        before: 'Gateway (Edge · #00000017/reverse)', after: 'Gateway (Edge · #00000017/forward)' }]);
+    assert.deepEqual(add.extraInboundExitChanges, [{ nodeId: p, inboundTag: 'exact-extra',
+        before: null, after: 'Gateway (Edge · #00000017)' }]);
+    for (const dto of [report, add]) assert.doesNotMatch(JSON.stringify(dto), /<Edge>|\u202E|rebuild-rp-|tunnelUuid/);
+    for (const lang of ['en', 'ru', 'zh-CN']) for (const modern of [false, true]) {
+        const { network, nodes } = require(`../../locales/${lang}.json`);
+        for (const dto of [report, add]) {
+            const row = dto.extraInboundExitChanges[0];
+            const heading = network.rebuildPreview.extraInboundExitChange.replace(/\{(tag|before|after)\}/g, (_, key) =>
+                (key === 'tag' ? row.inboundTag : row[key]) ?? nodes.xrayExtraInboundExitInherit);
+            assert.ok((await previewDisplay({}, modern, lang, { extraInboundExitChanges: dto.extraInboundExitChanges })).includes(heading));
+        }
+    }
+});
+
 test('Preview text reports geo-only target and private matcher changes independently of a default change', async () => {
     const old = publicTarget(geoEdge, 'Other gateway');
     const swap = { before: [old], after: [publicTarget(second, 'Gateway')] };

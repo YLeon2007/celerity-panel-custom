@@ -1,7 +1,8 @@
 'use strict';
 
 const { isDeepStrictEqual } = require('node:util');
-const { REBUILD_POLICY_RULE_PREFIX: prefix, egressTag, ingressTag } = require('../modules/relay-l2tp/services/rebuildTopologyComposer');
+const { REBUILD_POLICY_RULE_PREFIX: prefix, EXTRA_INBOUND_RULE_PREFIX: extraPrefix, egressTag, ingressTag }
+    = require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { id: objectId, plainName } = require('./rebuildExit');
 
 const transitRule = /^rebuild-policy-transit-([a-f0-9]{8})-default$/;
@@ -175,7 +176,99 @@ function routeGraphs(links, nodeRole, multiHop) {
         return { root, primary: fromRule(root.defaultTag), geo: root.geo.map(rule => ({ ...rule, ...fromRule(rule.outboundTag) })),
             resolveRelayGeo };
     }
-    return { portalPolicy, hasGeoExit };
+    return { portalPolicy, hasGeoExit, edgeFor };
+}
+
+const extraIndex = /^(0|[1-9][0-9]*)-default(?![\s\S])/;
+const safeInbound = tag => typeof tag === 'string' && /^[a-zA-Z0-9_.-]{1,64}(?![\s\S])/.test(tag);
+const fieldDefault = rule => rule?.type === 'field' && Array.isArray(rule.inboundTag)
+    && typeof rule.outboundTag === 'string' && Object.keys(rule).length === 4;
+const markedExtra = rule => typeof rule?.ruleTag === 'string' && rule.ruleTag.startsWith(extraPrefix);
+
+// Only recognize the composer's contiguous override block before the shared
+// default. No marker is evidence of inheritance only in a recognized MAIN
+// that actually includes this inbound in its shared policy.
+function extraInboundPolicy(config, resolve) {
+    const rules = config?.routing?.rules, inbounds = config?.inbounds;
+    if (!Array.isArray(rules) || !Array.isArray(inbounds)) return;
+    const shared = rules.at(-1);
+    if (!fieldDefault(shared) || shared.ruleTag !== `${prefix}default`) return;
+    const firstOverride = rules.findIndex(markedExtra);
+    const start = firstOverride === -1 ? rules.length - 1 : firstOverride;
+    const preceding = rules.slice(0, start);
+    const overrides = new Map();
+    let lastIndex = -1;
+    for (const rule of rules.slice(start, -1)) {
+        if (!markedExtra(rule) || !fieldDefault(rule) || rule.inboundTag.length !== 1) return;
+        const match = extraIndex.exec(rule.ruleTag.slice(extraPrefix.length));
+        const index = match ? Number(match[1]) : NaN;
+        const [tag] = rule.inboundTag;
+        if (!Number.isSafeInteger(index) || index <= lastIndex || !safeInbound(tag)
+            || shared.inboundTag[index + 1] !== tag || overrides.has(tag)) return;
+        const edge = resolve(config, rule.outboundTag);
+        if (!edge) return;
+        overrides.set(tag, { edge, outbound: rule.outboundTag });
+        lastIndex = index;
+    }
+    return {
+        overrides,
+        covers(tag) {
+            const matches = inbounds.filter(i => i?.tag === tag);
+            return shared.inboundTag.filter(t => t === tag).length === 1 && matches.length === 1 && matches[0].protocol === 'vless'
+                && preceding.every(rule => {
+                    if (Array.isArray(rule?.inboundTag) && !rule.inboundTag.includes(tag)) return true;
+                    // ACL denies and conditional Geo rules precede, but don't
+                    // define the extra inbound's default. A manual catch-all
+                    // would make the default unproved, not inherited.
+                    return rule?.type === 'field' && (rule.ruleTag === undefined && rule.outboundTag === 'block'
+                        || list(rule.domain).length > 0 || list(rule.ip).length > 0);
+                });
+        },
+        sharedProfile: overrides.size ? { ...config, routing: { ...config.routing, rules: [...preceding, shared] } } : config,
+    };
+}
+
+function extraInboundExitDiff(links, observedMain, candidates, nodeRole, nodeName) {
+    const changes = [], routingOnlyNodes = new Set();
+    // Physical links only. In particular, the observed tag can encode the
+    // previous direction even when the saved link already names a new mode.
+    const { edgeFor } = routeGraphs(links, nodeRole, false);
+    for (const { nodeId, profile, config } of candidates) {
+        if (profile !== 'main' || !objectId(nodeId) || nodeRole(nodeId) !== 'portal') continue;
+        const observed = observedMain.get(nodeId);
+        if (isDeepStrictEqual(observed, config)) continue;
+        const resolve = (main, tag) => {
+            const edge = edgeFor(nodeId, tag);
+            if (!objectId(edge?.id) || !objectId(edge.target) || nodeRole(edge.target) !== 'bridge') return;
+            const handlers = list(main.outbounds).filter(o => o?.tag === tag);
+            const reverse = list(main.inbounds).flatMap(i => list(i?.settings?.clients)
+                .filter(c => c?.reverse?.tag === tag).map(() => i));
+            if (edge.mode === 'forward' ? handlers.length === 1 && !reverse.length && ['vless', 'vmess'].includes(handlers[0].protocol)
+                : !handlers.length && reverse.length === 1 && reverse[0].tag === listenerTag('reverse', edge.id.slice(-8))
+                    && reverse[0].protocol === 'vless') return edge;
+        };
+        const before = extraInboundPolicy(observed, resolve), after = extraInboundPolicy(config, resolve);
+        if (!before || !after) continue;
+        const tags = new Set([...before.overrides.keys(), ...after.overrides.keys()]);
+        const label = (entry, showMode) => {
+            if (!entry) return null;
+            const { edge: { id, name, target, mode } } = entry;
+            const targetName = plainName(nodeName?.(target)).replace(/\s+/gu, ' ') || target;
+            const linkName = name.replace(/\s+/gu, ' ').slice(0, 40).trimEnd();
+            const channel = `#${id.slice(-8)}${showMode ? `/${mode}` : ''}`;
+            return `${targetName.slice(0, 56).trimEnd()} (${linkName ? `${linkName} · ` : ''}${channel})`;
+        };
+        const first = changes.length;
+        for (const inboundTag of tags) {
+            const prior = before.overrides.get(inboundTag), next = after.overrides.get(inboundTag);
+            if (prior?.outbound === next?.outbound || !before.covers(inboundTag) || !after.covers(inboundTag)) continue;
+            const showMode = prior?.edge.id === next?.edge.id;
+            changes.push({ nodeId, inboundTag, before: label(prior, showMode), after: label(next, showMode) });
+        }
+        if (changes.length > first && [...tags].every(tag => before.covers(tag) && after.covers(tag))
+            && isDeepStrictEqual(before.sharedProfile, after.sharedProfile)) routingOnlyNodes.add(nodeId);
+    }
+    return { changes, routingOnlyNodes };
 }
 
 const channel = edge => edge && [edge.target, edge.id];
@@ -291,4 +384,4 @@ function addRemoveExitImpacts(report, links, observedMain, candidates, nodeRole)
     return addExitImpacts(report, links, observedMain, candidates, nodeRole, undefined, true);
 }
 
-module.exports = { addExitImpacts, addRemoveExitImpacts, hasObservedScopedTransit };
+module.exports = { addExitImpacts, addRemoveExitImpacts, hasObservedScopedTransit, extraInboundExitDiff };
