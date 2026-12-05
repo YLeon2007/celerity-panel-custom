@@ -297,7 +297,22 @@ class SyncService {
     async _agentRequest(node, method, path, body = null, nodeLock) {
         if (require('./rebuildMode').isRebuildEnabled() && method !== 'GET') {
             const { withClassicAgentWriter } = require('./rebuildLocks');
-            return withClassicAgentWriter(node._id, () => this._sendAgentRequest(node, method, path, body), nodeLock);
+            return withClassicAgentWriter(node._id, async (_lease, afterCutover) => {
+                if (afterCutover && ((method === 'POST' && path === '/users') ||
+                    (method === 'DELETE' && path.startsWith('/users/')))) {
+                    // A queued delta predates the replacement roster. Do not
+                    // replay it: the user's UUID or assignment may have changed.
+                    const current = await HyNode.findById(node._id).read('primary').readConcern('majority').maxTimeMS(5000);
+                    if (current?.type !== 'xray' || !current.active ||
+                        !await require('./rebuildClientConfigOwnership').rebuildManagesClientConfig(current)) {
+                        throw rebuildUserSyncError('REBUILD_AGENT_WRITER_BLOCKED');
+                    }
+                    const users = await this._getUsersForNode(current, undefined, true);
+                    const { security, transport, flow } = current.xray || {};
+                    return this._sendAgentRequest(current, 'POST', '/sync', { users: xrayUserSyncPayload(users, security, transport, flow) });
+                }
+                return this._sendAgentRequest(node, method, path, body);
+            }, nodeLock);
         }
         return this._sendAgentRequest(node, method, path, body);
     }
@@ -585,10 +600,11 @@ class SyncService {
     /**
      * Get all enabled users for a given node (by groups or explicit node list)
      */
-    async _getUsersForNode(node, userIds) {
+    async _getUsersForNode(node, userIds, majority = false) {
         const criteria = { enabled: true };
         const read = filter => {
             const query = HyUser.find({ ...criteria, ...filter });
+            if (majority) query.read('primary').readConcern('majority').maxTimeMS(5000);
             return (userIds ? query.select('userId username expireAt createdAt') : query).lean();
         };
         if (userIds) {

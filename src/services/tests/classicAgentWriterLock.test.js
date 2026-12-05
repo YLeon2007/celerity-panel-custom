@@ -45,7 +45,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false } = {}) {
     const user = { userId: 'disabled', xrayUuid: 'fixture-uuid', enabled: true, subscriptionToken: 'fixture-only' };
     const runtime = new Set([user.userId]);
     const fixtureToken = 'fixture-agent-bearer';
-    const node = { _id: id, type: 'xray', cascadeRole: managed ? 'relay' : 'standalone', ip: '192.0.2.1',
+    const node = { _id: id, type: 'xray', active: true, cascadeRole: managed ? 'relay' : 'standalone', ip: '192.0.2.1',
         name: 'fixture', ssh: { password: 'fixture-only' }, xray: { agentToken: fixtureToken, extraInbounds: [] } };
     current = node;
     const event = label => {
@@ -137,7 +137,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false } = {}) {
     }, ['./rebuildMode', './rebuildLocks']);
     const sync = load('../syncService', {
         '../models/hyNodeModel': Node, '../models/hyUserModel': {
-            find(filter) { event('user snapshot'); return query(user.enabled && filter.nodes ? [user] : []); },
+            find(filter) { event('user snapshot'); return query(user.enabled && user.assigned !== false && filter.nodes ? [user] : []); },
             async updateOne(filter, change) {
                 assert.equal(filter.enabled, true);
                 assert.equal(change.$set.enabled, false);
@@ -348,8 +348,26 @@ test('queued user removal waits for the original cutover handback acknowledgemen
         assert.equal(f.runtime.has(f.user.userId), true);
     } finally { finalCheck.resolve(true); await owner; }
     assert.equal(await delta, true);
-    assert.deepEqual(f.events, ['apply acquire', 'apply release', '/users/disabled']);
+    assert.deepEqual(f.events, ['apply acquire', 'apply release', 'fresh card', 'user snapshot', 'user snapshot', '/sync']);
     assert.equal(f.runtime.has(f.user.userId), false);
+});
+
+test('queued addition after cutover reconciles current assignment instead of replaying a stale grant', bounded, async t => {
+    const f = fixture(t, { managed: true });
+    let delta;
+    await locks.makeLocks().run((_verify, retain) => withNodes([id, peer], async () => {
+        delta = f.sync.addXrayUser(f.node, f.user);
+        const reservation = await locks.cutoverOwner(retain).promote({
+            scope: 'fixture', operationId: randomUUID(), fenceId: randomUUID(), planDigest: 'a'.repeat(64),
+        }, [id, peer]);
+        // The card no longer assigns this user; the old add still awaits its lease.
+        f.user.assigned = false;
+        await reservation.settle(async () => true, async () => true);
+        return { status: 'applied' };
+    }), { allowStaleUnlock: false });
+    assert.equal(await delta, true);
+    assert.equal(f.runtime.has(f.user.userId), false);
+    assert.deepEqual(f.events, ['apply acquire', 'apply release', 'fresh card', 'user snapshot', 'user snapshot', '/sync']);
 });
 
 test('lost cutover delete acknowledgement does not admit any already queued classic writers', bounded, async t => {
@@ -366,9 +384,11 @@ test('lost cutover delete acknowledgement does not admit any already queued clas
         return { status: 'applied' };
     }), { allowStaleUnlock: false });
     await assert.rejects(owner, { code: 'REBUILD_LOCK_RELEASE_UNCONFIRMED' });
+    const newWriter = f.sync.removeXrayUser(f.node, f.user);
     assert.deepEqual(await Promise.all(deltas), [false, false]);
-    assert.deepEqual(f.events, ['apply acquire', 'apply release']);
-    assert.equal(f.runtime.has(f.user.userId), true);
+    assert.equal(await newWriter,true);
+    assert.deepEqual(f.events, ['apply acquire', 'apply release', '/users/disabled']);
+    assert.equal(f.runtime.has(f.user.userId), false);
 });
 
 for (const reason of ['REBUILD_AGENT_WRITER_BLOCKED', 'REBUILD_BUSY']) {

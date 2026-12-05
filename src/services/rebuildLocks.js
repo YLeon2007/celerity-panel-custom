@@ -85,13 +85,16 @@ function nodeLockVerifier(nodeId) {
     return () => lease?.active === true && held.getStore()?.get(key) === lease;
 }
 async function enqueueNode(key, fn) {
-    const prev=queues.get(key)||Promise.resolve(); let release;
-    const done=new Promise(resolve=>{release=resolve}); queues.set(key,done);
-    const admitted = await prev;
+    const prev=queues.get(key), ticket=(prev?.ticket??0)+1;
+    let release;
+    const done={ticket,wait:new Promise(resolve=>{release=resolve;})};
+    queues.set(key,done);
+    const result=await prev?.wait;
+    const cutover=result&&ticket<=result.last ? result : undefined;
     const lease = { active: true, token: Object.freeze({}) };
     try {
-        if (admitted === false) throw error('REBUILD_AGENT_WRITER_BLOCKED');
-        return await held.run(new Map([...(held.getStore()||[]),[key,lease]]),()=>fn(lease.token));
+        if (cutover?.released === false) throw error('REBUILD_AGENT_WRITER_BLOCKED');
+        return await held.run(new Map([...(held.getStore()||[]),[key,lease]]),()=>fn(lease.token,cutover?.released===true));
     } finally {
         lease.active = false;
         // The owner's terminal proof runs outside this AsyncLocalStorage
@@ -100,15 +103,15 @@ async function enqueueNode(key, fn) {
             release(allowed);
             if (queues.get(key)===done) queues.delete(key);
         };
-        if (lease.handback) void lease.handback.then(finish);
-        else finish(admitted);
+        if (lease.handback) void lease.handback.then(released=>finish({released,last:queues.get(key)?.ticket??ticket}));
+        else finish(cutover);
     }
 }
 async function withNode(nodeId, fn) {
     const key = nodeKey(nodeId);
     // Existing joined Rebuild orchestration (coordinator -> serial Apply).
     if (nodeLockVerifier(key)()) return fn(held.getStore().get(key).token);
-    return enqueueNode(key, fn);
+    return enqueueNode(key, token=>fn(token));
 }
 function withNodes(ids, fn) {
     const keys=[...new Set(ids.map(nodeKey))].sort();
@@ -127,11 +130,11 @@ async function withClassicAgentWriter(nodeId, fn, nodeLock) {
     if (!require('./rebuildMode').isRebuildEnabled()) return fn();
     if (nodeId == null || !String(nodeId)) throw error('REBUILD_AGENT_WRITER_BLOCKED');
     const key = nodeKey(nodeId);
-    const write = async token => {
+    const write = async (token, afterCutover = false) => {
         const ownsNode = nodeLockVerifier(key);
         await assertAgentWriterAllowed(key);
         if (!ownsNode()) throw error('REBUILD_AGENT_WRITER_BLOCKED');
-        return fn(token);
+        return fn(token, afterCutover);
     };
     if (nodeLock === undefined) return enqueueNode(key, write);
     const lease = held.getStore()?.get(key);
