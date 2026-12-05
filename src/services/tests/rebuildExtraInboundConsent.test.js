@@ -27,7 +27,7 @@ function fixture({ installed = [] } = {}) {
     const portal = cards[0];
     const trace = [];
     const hooks = {};
-    let held = false, prepared;
+    let held = false;
     const d = {
         global: async fn => { assert.equal(held, false); held = true; try { return await fn(() => assert.ok(held)); } finally { held = false; } },
         withNodes: async (ids, fn) => { assert.ok(held); assert.deepEqual(ids, [P, B]); return fn(); },
@@ -46,9 +46,8 @@ function fixture({ installed = [] } = {}) {
         read: async (id, profile) => structuredClone(store.get(key(id, profile))),
         checkActivation: async (_ids, _retirement, flags) => hooks.activation?.(flags),
         checkClientAuthority: async () => hooks.reread?.(),
-        prepareExtraClientPublication: change => {
+        prepareExtraClientPublication: () => {
             assert.ok(held);
-            prepared = structuredClone(change);
             trace.push('plan');
         },
         stagePair: async () => { trace.push('stage'); hooks.stage?.(); },
@@ -56,21 +55,8 @@ function fixture({ installed = [] } = {}) {
             trace.push('put');
             for (const pair of pairs) store.set(key(pair.nodeId, pair.profile), structuredClone(pair.config));
         },
-        finish: async ({ clientAccepted }) => {
+        finish: async () => {
             assert.ok(held);
-            if (prepared) {
-                assert.ok(clientAccepted);
-                assert.equal(prepared.nodeId, P);
-                const extras = prepared.added.map(tag => {
-                    const installed = main().inbounds.find(i => i.tag === tag);
-                    assert.ok(installed);
-                    return { tag, client: { port: installed.port, security: installed.streamSettings.security },
-                        inboundSha256: managedInboundSha256(installed) };
-                });
-                for (const tag of prepared.removed) assert.ok(!main().inbounds.some(i => i.tag === tag));
-                portal.rebuildAppliedExtraInbounds = { v: 1, ip: portal.ip, extras };
-                prepared = undefined;
-            }
             trace.push('finish');
         },
     };
@@ -81,12 +67,6 @@ function fixture({ installed = [] } = {}) {
     return { d, portal, main, store, trace, hooks, compose, preview, apply, draft };
 }
 
-const confirmable = report => {
-    assert.equal(report.allowed, false);
-    assert.equal(report.clientChangesConfirmable, true);
-    assert.match(report.acceptClientChanges, /^[a-f0-9]{64}$/);
-    return report;
-};
 const blocked = report => {
     assert.equal(report.allowed, false);
     assert.equal(report.clientChangesConfirmable, undefined);
@@ -94,10 +74,10 @@ const blocked = report => {
     return report;
 };
 
-test('real composition: node-only consent installs a saved extra, then removes the exact settled row', async () => {
+test('real composition: report a saved extra without allowing the ordinary writer to install it', async () => {
     const f = fixture(), original = structuredClone(f.store);
     f.draft(extra());
-    const p = confirmable(await f.preview());
+    const p = blocked(await f.preview());
     assert.deepEqual(p.clientChanges, [{ nodeId: P, nodeName: 'Portal', inbounds: [{ tag, port: 45000,
         changes: [{ field: 'added', before: null, after: 'vless' }, { field: 'security', before: null, after: 'none' }] }] }]);
     blocked(await f.preview(link));
@@ -106,22 +86,23 @@ test('real composition: node-only consent installs a saved extra, then removes t
     await assert.rejects(f.apply(p, node, 'f'.repeat(64)), { code: 'REBUILD_CLIENT_CHANGE' });
     assert.deepEqual(f.trace, []);
     assert.deepEqual(f.store, original);
-    const installed = f.compose();
-    assert.equal((await f.apply(p)).allowed, true);
-    for (const { nodeId, profile, config } of installed) assert.deepEqual(f.store.get(`${nodeId}:${profile}`), config);
-    assert.deepEqual(f.trace, ['plan', 'stage', 'stage', 'put', 'put', 'finish']);
-    assert.equal(f.portal.rebuildAppliedExtraInbounds.extras[0].tag, tag);
-    f.trace.length = 0;
-    await assert.rejects(f.apply(p), { code: 'REBUILD_PREVIEW_CHANGED' });
+});
+
+test('real composition: even an exact settled receipt cannot authorize the ordinary writer to drop an extra', async () => {
+    const f = fixture({ installed: [extra()] }), original = structuredClone(f.store);
+    const inbound = f.main().inbounds.find(i => i.tag === tag);
+    const receipt = { v: 1, ip: f.portal.ip, extras: [{ tag, client: { port: inbound.port, security: 'none' },
+        inboundSha256: managedInboundSha256(inbound) }] };
+    f.portal.rebuildAppliedExtraInbounds = structuredClone(receipt);
     f.draft();
-    const removed = confirmable(await f.preview());
+    const removed = blocked(await f.preview());
     assert.deepEqual(removed.clientChanges[0].inbounds[0].changes, [
         { field: 'removed', before: 'vless', after: null }, { field: 'security', before: 'none', after: null },
     ]);
+    await assert.rejects(f.apply(removed, node, 'f'.repeat(64)), { code: 'REBUILD_CLIENT_CHANGE' });
     assert.deepEqual(f.trace, []);
-    assert.equal((await f.apply(removed)).allowed, true);
     assert.deepEqual(f.store, original);
-    assert.deepEqual(f.portal.rebuildAppliedExtraInbounds.extras, []);
+    assert.deepEqual(f.portal.rebuildAppliedExtraInbounds, receipt);
 });
 
 test('ordinary link Apply never prepares extra publication just because the hook exists', async () => {
@@ -138,11 +119,12 @@ test('TLS and REALITY membership use the same gate and do not expose credential 
         const f = fixture();
         const keys = generateX25519KeysLocal();
         f.draft(extra({ security, realityPrivateKey: keys.privateKey, realityPublicKey: keys.publicKey }));
-        const p = confirmable(await f.preview());
+        const p = blocked(await f.preview());
         assert.equal(p.clientChanges[0].inbounds[0].changes[1].after, security);
         assert.equal(JSON.stringify(p).includes(keys.privateKey), false);
         assert.equal(JSON.stringify(p).includes(keys.publicKey), false);
-        assert.equal((await f.apply(p)).allowed, true);
+        await assert.rejects(f.apply(p, node, 'f'.repeat(64)), { code: 'REBUILD_CLIENT_CHANGE' });
+        assert.deepEqual(f.trace, []);
     }
 });
 
@@ -211,21 +193,18 @@ for (const [label, mutate] of [
     assert.deepEqual(f.store, before);
 });
 
-test('receipt and complete candidate are bound again at confirm and before publication', async () => {
+test('desired metadata remains bound privately even while Add is unavailable', async () => {
     const f = fixture();
     f.draft(extra());
-    const p = confirmable(await f.preview());
+    const p = blocked(await f.preview());
     // A subscriber-only metadata edit leaves the composed Xray candidate unchanged.
     f.portal.xray.extraInbounds[0].label = 'changed after Preview';
-    await assert.rejects(f.apply(p), { code: 'REBUILD_PREVIEW_CHANGED' });
+    const fresh = blocked(await f.preview());
+    assert.notEqual(fresh.previewId, p.previewId);
+    for (const report of [p, fresh]) {
+        await assert.rejects(f.apply(report, node, 'f'.repeat(64)), { code: 'REBUILD_CLIENT_CHANGE' });
+    }
     assert.deepEqual(f.trace, []);
-    f.portal.xray.extraInbounds[0].label = undefined;
-    const fresh = confirmable(await f.preview());
-    let changed = false;
-    f.hooks.stage = () => { changed = true; };
-    f.hooks.reread = () => { if (changed) throw Object.assign(new Error('fixture drift'), { code: 'REBUILD_PREVIEW_CHANGED' }); };
-    await assert.rejects(f.apply(fresh), { code: 'REBUILD_PREVIEW_CHANGED' });
-    assert.deepEqual(f.trace, ['plan', 'stage', 'stage']);
     assert.equal(f.portal.rebuildAppliedExtraInbounds, undefined);
     assert.ok(!f.main().inbounds.some(i => i.tag === tag));
 });

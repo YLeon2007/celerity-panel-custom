@@ -20,18 +20,19 @@ const { appliedLink } = require('../../services/rebuildAppliedLink');
 const { unframeDirectStdin } = require('../../services/tests/helpers/unframeDirectStdin');
 const generator = require('../../services/configGenerator');
 const cache = require('../../services/cacheService');
-const { publicationField, managedInboundSha256 } = require('../../services/rebuildExtraInboundPublication');
+const { publicationField, managedInboundSha256, prepareExtraPublication } = require('../../services/rebuildExtraInboundPublication');
 const [P, R, B, L, M] = ['1', '2', '3', '4', '5'].map(c => c.repeat(24));
 const PUBLIC = '/api/cascade';
 const oldSni = 'old-cover.fixture.invalid', newSni = 'new-cover.fixture.invalid';
 const uuid = n => `00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const machineId = 'a'.repeat(32), backupId = 'b'.repeat(32);
+const extra = { id:'extra-card', inboundTag:'managed-extra', port:45001, security:'none', transport:'tcp' };
 const query = get => ({ select() { return this; }, read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; },
     lean: async () => structuredClone(get()) });
 
 test.after(() => require.cache[require.resolve('../../services/sshPoolService')]?.exports.closeAll());
 
-function mount(t, { installed = false, draft = false, empty = false, subscription = false } = {}) {
+function mount(t, { installed = false, draft = false, empty = false, subscription = false, extraInstalled = false } = {}) {
     t.mock.method(generator, 'buildPanelInlineCertificate', () => null);
     const key = generateX25519KeysLocal();
     const cards = [P,R,B].map((_id, i) => ({ _id, name: ['Portal','Relay','Bridge'][i], active: true, type:'xray',
@@ -41,6 +42,7 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
             realityDest:'old-target.fixture.invalid:443', realityShortIds:['0123456789abcdef'],
             realityPrivateKey:key.privateKey, realityPublicKey:key.publicKey,
         } }));
+    if(extraInstalled)cards[0].xray.extraInbounds=[{...extra}];
     const states=installed?[{_id:R,node:R,clientCidr:'10.99.0.0/24',tproxyPort:12345,fwmark:1,routeTable:100,
         status:'installed',desiredState:'installed',secretRevision:1,routingMode:'follow-relay',routingVersion:1,
         backupId,rebuildMachineId:machineId,rebuildInstallToken:uuid(1)}]:[];
@@ -62,7 +64,13 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
         for(const row of rows)row.rebuildApplied=appliedLink(row);
         for(const pair of make({nodes:cards,links:rows}))profiles.set(`${pair.nodeId}:${pair.profile}`,JSON.stringify(pair.config));
     }
-    const trace=[], connections=[], hooks={};
+    if(extraInstalled){
+        // Seed a historically installed extra with the actual composed preimage.
+        const oldMain=JSON.parse(profiles.get(`${P}:main`));
+        const {update}=prepareExtraPublication(cards[0],oldMain,{nodeId:P,added:[extra.inboundTag],removed:[],edited:[]});
+        Object.assign(cards[0],update.$set);
+    }
+    const trace=[], connections=[], hostEffects=[], hooks={};
     let owner;
     const held=()=>assert.ok(owner);
     const locks=makeLocks({async insertOne(row){assert.equal(owner,undefined);owner=row;},
@@ -124,11 +132,13 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
                 if(cmd.startsWith('systemctl show -p LoadState'))return ok(cmd.includes('bridge')?'not-found\n':'loaded\n');
                 if(cmd.startsWith('systemctl show -p ExecStart'))return ok(`path=/usr/local/bin/xray ; -config ${MAIN} ;`);
                 if(cmd.includes(' run -test -config ')){
+                    hostEffects.push('stage');
                     const p=cmd.includes(BRIDGE)?'bridge':'main';staged.set(p,stdin);trace.push(`stage:${node}:${p}`);
                     await hooks.stage?.();return ok();
                 }
-                if(cmd.includes('mv -fT')){assert.equal(bound,false);applyProfile(cmd.includes(BRIDGE)?'bridge':'main');return ok();}
+                if(cmd.includes('mv -fT')){hostEffects.push('publish');assert.equal(bound,false);applyProfile(cmd.includes(BRIDGE)?'bridge':'main');return ok();}
                 if(cmd.includes('systemctl')||cmd.includes('rm -f --')){
+                    hostEffects.push('manager-or-cleanup');
                     if(cmd.includes('restart xray.service')){restarted=true;await hooks.restart?.(node);}
                     return ok();
                 }
@@ -158,7 +168,7 @@ h['transit_inbounds'](h['unique_profile'](record), h['apply_transit'](record))
                         assert.equal(checked.status,0,checked.stderr);
                         trace.push('direct-candidate-validated');
                     }else if(frame.proof)assert.equal(frame.proof,digest);
-                    if(action!=='check-apply-network')trace.push(action);
+                    if(action!=='check-apply-network'){trace.push(action);hostEffects.push(action);}
                     return ok(`${JSON.stringify({ok:true,backupId,proof:(pending?'e':'d').repeat(64)})}\n`);
                 }
                 assert.fail('unexpected transport command');
@@ -194,17 +204,21 @@ h['transit_inbounds'](h['unique_profile'](record), h['apply_transit'](record))
             return transport;
         },
     });
-    const session={authenticated:true}, csrf=issuePanelCsrfToken({session}), app=express();
-    app.use(express.json(),(req,res,next)=>{if(req.headers['x-csrf-token']!=='anonymous')req.session=session;next();});
+    const session={authenticated:true,adminUsername:'fixture'}, csrf=issuePanelCsrfToken({session}), app=express();
+    app.use(express.json(),(req,res,next)=>{
+        if(req.headers['x-csrf-token']!=='anonymous')Object.assign(req,{session,sessionID:'fixture-session'});
+        next();
+    });
     app.use(PUBLIC,auth,routerForRebuild({env,Link,Node:model,service}));
     if(subscription)app.use('/api',require('../subscription'));
-    function send(url,body,{token=csrf,method=body?'POST':'GET'}={}){
+    function send(url,body,{token=csrf,method=body?'POST':'GET',operationId}={}){
         return new Promise((resolve,reject)=>{
             const wire=new Duplex({read(){},write(_bytes,_encoding,done){done();}});
             const req=new IncomingMessage(wire),res=new ServerResponse(req);
             const bytes=body?Buffer.from(JSON.stringify(body)):null;
             Object.assign(req,{url,method,complete:true,headers:{host:env.PANEL_DOMAIN,origin:`http://${env.PANEL_DOMAIN}`,
-                'x-csrf-token':token,'user-agent':'Fixture/1',...(bytes&&{'content-type':'application/json','content-length':String(bytes.length)})}});
+                'x-csrf-token':token,'user-agent':'Fixture/1',...(operationId&&{'x-rebuild-operation-id':operationId}),
+                ...(bytes&&{'content-type':'application/json','content-length':String(bytes.length)})}});
             if(bytes)req.push(bytes);req.push(null);
             res.on('error',reject);res.end=value=>{const text=String(value??'');resolve({status:res.statusCode,body:text.startsWith('{')?JSON.parse(text):text});};
             app(req,res);
@@ -214,7 +228,7 @@ h['transit_inbounds'](h['unique_profile'](record), h['apply_transit'](record))
     const confirm=(report,selector,opts={},path='/topology/deploy')=>send(PUBLIC+path,{...selector,expectedPreview:report.previewId,
         ...(report.acceptClientChanges&&{acceptClientChanges:report.acceptClientChanges})},opts);
     const edit=(id)=>{const n=cards.find(x=>x._id===id);n.xray.realitySni=[newSni];return n;};
-    return {cards,rows,profiles,profile,trace,connections,hooks,preview,confirm,edit,send,users,states,redisEntries,get owner(){return owner;}};
+    return {cards,rows,profiles,profile,trace,connections,hostEffects,hooks,preview,confirm,edit,send,users,states,redisEntries,get owner(){return owner;}};
 }
 
 for(const [label,selector,path] of [
@@ -386,41 +400,55 @@ test('DIRECT singleton refuses orphaned profile or changed draft scope before wr
     assert.deepEqual(f.trace,[]);
 });
 
-const extra = { id:'extra-card', inboundTag:'managed-extra', port:45001, security:'none', transport:'tcp' };
 const subscribeRaw=async f=>{
     const out=await f.send('/api/files/fixture-token?format=raw');
     assert.equal(out.status,200,out.body);
     return out.body;
 };
 
-test('confirmed portal Apply settles and withdraws only the selected extra with both caches warm',async t=>{
+for(const kind of ['added','removed'])test(`mounted portal membership ${kind} is reported but cannot dispatch`,async t=>{
     t.mock.method(require('../../services/rebuildMode'),'isRebuildEnabled',()=>true);
-    const f=mount(t,{subscription:true}), node=f.cards[0], selector={nodeId:P};
-    const original=structuredClone(f.profiles), baseline=await subscribeRaw(f);
-    assert.doesNotMatch(baseline,/:45001\?/);
+    const dropping=kind==='removed';
+    const f=mount(t,{subscription:true,extraInstalled:dropping}), node=f.cards[0], selector={nodeId:P};
+    const baseline=await subscribeRaw(f);
+    assert.equal(/:45001\?/.test(baseline),dropping);
     assert.ok(f.redisEntries.size>=2);
-    node.xray.extraInbounds=[{...extra}];
-    assert.equal(await subscribeRaw(f),baseline);
-    const {body:report}=await f.preview(selector);
-    assert.equal(report.clientChangesConfirmable,true,JSON.stringify(report));
+    node.xray.extraInbounds=dropping?[]:[{...extra}];
+    const original=structuredClone(f.profiles), cards=structuredClone(f.cards), rows=structuredClone(f.rows);
+    const cached=structuredClone(f.redisEntries);
+    const {status,body:report}=await f.preview(selector);
+    assert.equal(status,200);
+    assert.equal(report.allowed,false);
+    assert.equal(report.clientChanges[0].inbounds[0].changes[0].field,kind);
     assert.doesNotMatch(JSON.stringify(report),/inboundSha256|rebuildAppliedExtraInbounds/);
-    const refused=await f.confirm({...report,acceptClientChanges:null},selector);
-    assert.deepEqual([refused.status,refused.body.error.code],[409,'REBUILD_CLIENT_CHANGE']);
-    assert.equal(Object.hasOwn(node,publicationField),false);
+    // RED reaches Apply with its genuine consent; GREEN tries a well-formed
+    // token against the non-confirmable report.
+    const operationId=uuid(45);
+    const refused=await f.confirm({...report,acceptClientChanges:report.acceptClientChanges??'a'.repeat(64)},selector,{operationId});
+    assert.deepEqual([refused.status,refused.body.error?.code,refused.body.applyOutcome],
+        [409,'REBUILD_CLIENT_CHANGE','not-dispatched']);
+    assert.equal(report.clientChangesConfirmable,undefined);
+    assert.equal(report.acceptClientChanges,undefined);
+    assert.deepEqual(refused.body.preview,report);
+    const statusReply=await f.send(`${PUBLIC}/rebuild/operations/${operationId}`);
+    assert.deepEqual(statusReply,{status:200,body:{operationId,status:'not-dispatched'}});
+    assert.equal((await f.confirm(report,selector)).body.error?.code,'REBUILD_CLIENT_CHANGE');
     assert.equal(await subscribeRaw(f),baseline);
     assert.deepEqual(f.profiles,original);
-
-    const accepted=await f.confirm(report,selector);
-    assert.equal(accepted.status,200,JSON.stringify(accepted.body));
+    assert.deepEqual(f.cards,cards);
+    assert.deepEqual(f.rows,rows);
+    assert.deepEqual(f.redisEntries,cached);
+    assert.deepEqual(f.hostEffects,[]);
+    assert.deepEqual(f.trace,[]);
     assert.equal(f.owner,undefined);
+});
+
+test('confirmed same-tag portal edit refreshes an installed extra with both caches warm',async t=>{
+    t.mock.method(require('../../services/rebuildMode'),'isRebuildEnabled',()=>true);
+    const f=mount(t,{subscription:true,extraInstalled:true}), node=f.cards[0], selector={nodeId:P};
+    const original=structuredClone(f.profiles);
     const applied=await subscribeRaw(f);
     assert.match(applied,/:45001\?/);
-    assert.equal(node[publicationField].extras[0].tag,extra.inboundTag);
-    const ordered=[`readback:${P}:main`,'extra:settle','commit','nodes:invalidate','sub:invalidate'].map(value=>f.trace.indexOf(value));
-    assert.ok(ordered[0]>=0&&ordered.every((value,index)=>index===0||value>ordered[index-1]),f.trace.join(','));
-    for(const [key,bytes] of original)if(key!==`${P}:main`)assert.equal(f.profiles.get(key),bytes);
-
-    f.trace.length=0;
     node.xray.extraInbounds[0].port=45002;
     assert.equal(await subscribeRaw(f),applied);
     const {body:linkEdit}=await f.preview({linkId:L});
@@ -430,29 +458,22 @@ test('confirmed portal Apply settles and withdraws only the selected extra with 
     assert.equal(edit.clientChangesConfirmable,true,JSON.stringify(edit));
     const changed=await f.confirm(edit,selector);
     assert.equal(changed.status,200,JSON.stringify(changed.body));
+    assert.equal(f.owner,undefined);
+    const ordered=[`readback:${P}:main`,'extra:settle','commit','nodes:invalidate','sub:invalidate'].map(value=>f.trace.indexOf(value));
+    assert.ok(ordered[0]>=0&&ordered.every((value,index)=>index===0||value>ordered[index-1]),f.trace.join(','));
+    for(const [key,bytes] of original)if(key!==`${P}:main`)assert.equal(f.profiles.get(key),bytes);
     const edited=await subscribeRaw(f);
     assert.match(edited,/:45002\?/);
     assert.doesNotMatch(edited,/:45001\?/);
     const live=f.profile(P).inbounds.find(row=>row.tag===extra.inboundTag);
     assert.equal(node[publicationField].extras[0].inboundSha256,managedInboundSha256(live));
-
-    f.trace.length=0;
-    node.xray.extraInbounds=[];
-    assert.equal(await subscribeRaw(f),edited);
-    const {body:drop}=await f.preview(selector);
-    assert.equal(drop.clientChangesConfirmable,true,JSON.stringify(drop));
-    const removed=await f.confirm(drop,selector);
-    assert.equal(removed.status,200,JSON.stringify(removed.body));
-    assert.equal(f.owner,undefined);
-    assert.equal(Object.hasOwn(node,publicationField),false);
-    for(const [key,bytes] of original)assert.deepEqual(JSON.parse(f.profiles.get(key)),JSON.parse(bytes));
-    assert.equal(await subscribeRaw(f),baseline);
 });
 
-test('portal extra readback mismatch adds no publication or cache effects',async t=>{
+test('same-tag portal extra readback mismatch leaves the original publication and caches',async t=>{
     t.mock.method(require('../../services/rebuildMode'),'isRebuildEnabled',()=>true);
-    const f=mount(t,{subscription:true}), node=f.cards[0], selector={nodeId:P};
-    node.xray.extraInbounds=[{...extra}];
+    const f=mount(t,{subscription:true,extraInstalled:true}), node=f.cards[0], selector={nodeId:P};
+    const receipt=structuredClone(node[publicationField]);
+    node.xray.extraInbounds[0].port=45002;
     const baseline=await subscribeRaw(f);
     const {body:report}=await f.preview(selector);
     assert.equal(report.clientChangesConfirmable,true,JSON.stringify(report));
@@ -463,7 +484,7 @@ test('portal extra readback mismatch adds no publication or cache effects',async
         f.profiles.set(`${P}:main`,JSON.stringify(main));
     };
     assert.equal((await f.confirm(report,selector)).body.error.code,'REBUILD_READBACK_MISMATCH');
-    assert.equal(Object.hasOwn(node,publicationField),false);
+    assert.deepEqual(node[publicationField],receipt);
     assert.ok(!f.trace.some(event=>['extra:settle','commit','nodes:invalidate','sub:invalidate'].includes(event)));
     assert.equal(await subscribeRaw(f),baseline);
 });

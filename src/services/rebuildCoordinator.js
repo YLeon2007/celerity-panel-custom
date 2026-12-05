@@ -369,7 +369,10 @@ async function runGraph(d, req, retire = false) {
             const nodeSelectionDisabled=req.clientConfirmationOnly&&!protectedChanged&&!scoped&&!accountScope&&!nodeRoutingOnly;
             if(extra?.changes.length)fingerprint.update(JSON.stringify(['rebuild-extra-inbound-exits-v1',extra.changes]));
             if(clientPatch.length&&clientAuthority!==undefined)fingerprint.update(linkSnapshotBytes({clientAuthority}));
-            const admissible=protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
+            // Exact profile/provenance proof is not a host writer. The ordinary
+            // pair path does not transition cc-agent's loaded tag/flow roster.
+            // Keep the diff visible but issue no consent for Add/Drop.
+            const admissible=!clientExtraChange&&protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
                 !scoped&&!accountScope&&!routingNodes.size&&singletonCompatible&&(nodeSelected||!!explicitAnchor)&&clientAuthority!==false;
             // Bind exactly the safe detail shown to the operator, including
             // node names, alongside the private patch (which binds previewId).
@@ -379,7 +382,7 @@ async function runGraph(d, req, retire = false) {
                 .update(previewId).update(linkSnapshotBytes({clientPatch})).digest('hex'):undefined;
             const stale=req.expectedPreview!==undefined&&req.expectedPreview!==previewId;
             const clientAccepted=accepts&&!stale&&consent!==undefined&&req.acceptClientChanges===consent;
-            const result={allowed:!accountExitPreviewOnly&&!transitBlocked&&singletonCompatible&&(!protectedChanged||clientAccepted)&&!routingNodes.size,nodes:report,previewId};
+            const result={allowed:!clientExtraChange&&!accountExitPreviewOnly&&!transitBlocked&&singletonCompatible&&(!protectedChanged||clientAccepted)&&!routingNodes.size,nodes:report,previewId};
             if(extra?.changes.length)result.extraInboundExitChanges=extra.changes;
             if(clientChanges.length)result.clientChanges=clientChanges;
             if(admissible&&!clientAccepted)Object.assign(result,{clientChangesConfirmable:true,acceptClientChanges:consent});
@@ -472,7 +475,6 @@ async function runGraph(d, req, retire = false) {
             // Re-read after potentially slow host checks, before stage writes.
             await checkSnapshot();
             await checkConfirmedPreimages();
-            if(clientAccepted&&clientExtraChange)await d.prepareExtraClientPublication(clientExtraChange);
             progress?.success();
             let index=0;
             if(d.stagePair) for(const [nodeId,pair] of pairs) {
@@ -490,7 +492,6 @@ async function runGraph(d, req, retire = false) {
             progress?.start('keys');
             await verify();
             await d.persistKeys?.(verify);
-            if(clientAccepted&&clientExtraChange)await checkConfirmedPreimages();
             if(req.remove && !explicitAnchor?.rebuildDelete) await d.markDelete?.(req.linkId);
             progress?.success();
             // A connection loss is reported as failure even if only a restart
