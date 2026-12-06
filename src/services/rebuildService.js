@@ -709,7 +709,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         after=candidates.find(row=>row.nodeId===id&&row.profile==='main')?.config;
                     if(!before||!after||!transport)return;
                     const writer=membershipEligible&&transports.get(id);
-                    if(membershipEligible&&(!['stopMembershipAgent','stagePair','putPair','putMembershipAgentConfig','startMembershipAgent']
+                    if(membershipEligible&&(!['stopMembershipAgent','stagePair','putPair','putMembershipAgentConfig','startMembershipAgent','restoreMembershipAgent']
                         .every(method=>typeof writer?.[method]==='function')||typeof sync._sendAgentRequest!=='function'||
                         typeof sync.syncRebuildNodeUsersAfterResume!=='function'))return;
                     const verifyTrust=async()=>{
@@ -730,10 +730,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         }
                         pins.set(peerId,pair);
                     }
-                    // Applied rows pin the exact old source MAIN, never the
-                    // resserialized object or a digest from another node.
+                    // Serial still requires the historic source pin. The
+                    // ordinary portal's cc-agent may have persisted new
+                    // users since settlement; here the freshly observed MAIN
+                    // and applied listener receipt bind the new Preview.
                     if(links.some(row=>typeof row.rebuildApplyEpoch!=='string'||!/^[a-f0-9]{32}(?![\s\S])/.test(row.rebuildApplyEpoch)||
-                        row.rebuildAppliedMainSha256!==pins.get(String(row.portalNode))?.[0][0]))return;
+                        (membershipEligible&&String(row.portalNode)===id
+                            ? !/^[a-f0-9]{64}(?![\s\S])/.test(row.rebuildAppliedMainSha256??'')
+                            : row.rebuildAppliedMainSha256!==pins.get(String(row.portalNode))?.[0][0])))return;
                     if(membershipEligible&&links.some(row=>!isDeepStrictEqual(row.rebuildApplied,appliedLink(row))||
                         !isDeepStrictEqual(storedExit(row.rebuildExit)??null,storedExit(row.rebuildAppliedExit)??null)))return;
                     const observed=await observeMain(transport,card,true);
@@ -1133,7 +1137,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         if(!row||String(row.portalNode)!==req.nodeId||row.rebuildApplyEpoch!==expected.epoch||
                             row.rebuildAppliedMainSha256!==membership.mainSha256||!isDeepStrictEqual(row.rebuildApplied,expected.applied)||
                             (expected.exit===undefined?Object.hasOwn(row,'rebuildAppliedExit'):
-                                !isDeepStrictEqual(row.rebuildAppliedExit,expected.exit)))throw fail('REBUILD_LINK_CHANGED');
+                                expected.exit===null?row.rebuildAppliedExit!==null:
+                                !isDeepStrictEqual(storedExit(row.rebuildAppliedExit),expected.exit)))throw fail('REBUILD_LINK_CHANGED');
                     }
                     const readback=await Node.findOne({_id:clientPublicationCard._id,active:true,type:'xray'})
                         .select(`+${publicationField}`).read('primary').readConcern('majority').lean();

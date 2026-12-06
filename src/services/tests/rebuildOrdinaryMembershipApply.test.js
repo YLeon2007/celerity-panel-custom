@@ -11,7 +11,7 @@ const { appliedLink } = require('../rebuildAppliedLink');
 const { buildAgentConfig } = require('../buildAgentConfig');
 const { publicationField } = require('../rebuildExtraInboundPublication');
 const { digest } = require('../rebuildOrdinaryLifecycle');
-const { nodeLockVerifier } = require('../rebuildLocks');
+const { nodeLockVerifier, makeLocks, noDispatchHandedBack } = require('../rebuildLocks');
 const { isOrdinaryMembershipConsent } = require('../rebuildCoordinator');
 const { activateOrdinaryMembership } = require('../rebuildOrdinaryMembershipApply');
 
@@ -180,7 +180,7 @@ function fixture(t, {fault, flag, edited=false}={}) {
             const main=JSON.parse(file(P).bytes);
             if(fault==='readback')main.inbounds.find(row=>row.tag==='vless-in').settings.clients=[];
             replace(P,'main',JSON.stringify(main,null,2)); // independent post-sync byte pin, not compact candidate
-            return {status:200,data:'{"added":1,"removed":0,"errors":0,"total":1}'};
+            return {status:200,data:'{"added":0,"removed":0,"errors":0,"total":1}'};
         }});
     sync._getUsersForNode=async node=>String(node._id)===P?[client]:[];
     const service=require('../rebuildService').createRebuildService({env,locks:lock,Node,sync,
@@ -212,9 +212,36 @@ test('unset: stock Add then actual-receipt Drop; unchanged peers keep bytes and 
         assert.equal(f.links[0].rebuildAppliedMainSha256,f.pin(P)[0]);
         assert.equal(f.retained(),false);assert.equal(f.stages.size,0);
         assert.equal(Object.hasOwn(f.card,publicationField),!drop);
-        if(!drop)f.card.xray.extraInbounds=[];
+        if(!drop){
+            f.card.xray.extraInbounds=[];
+            // Stock agent persistence can advance the raw source hash
+            // without changing listener provenance or topology.
+            f.file(P).bytes+='\n';
+            assert.notEqual(f.links[0].rebuildAppliedMainSha256,f.pin(P)[0]);
+        }
     }
     assert.equal(f.config(),f.initialConfig);
+});
+
+test('ordinary membership not-dispatched requires exact majority lock handback',async()=>{
+    for(const ack of [true,false]){
+        let inserted, deletes=0;
+        const locks=makeLocks({
+            async insertOne(row){inserted=row;return {acknowledged:true};},
+            async deleteMany(filter, options){
+                deletes++;
+                assert.deepEqual(filter,{_id:inserted._id,token:inserted.token,allowStaleUnlock:false,cutover:{$exists:false}});
+                assert.equal(options.writeConcern.w,'majority');
+                return {acknowledged:ack,deletedCount:1};
+            },
+        });
+        const result={status:'not-dispatched'};
+        const run=locks.run(async()=>result,{allowStaleUnlock:false,ordinaryMembership:true});
+        if(ack)assert.equal(await run,result);
+        else await assert.rejects(run,{code:'REBUILD_LOCK_RELEASE_UNCONFIRMED'});
+        assert.equal(noDispatchHandedBack(result),ack);
+        assert.equal(deletes,1);
+    }
 });
 
 test('explicit zero flag is unchanged; forged consent cannot select the membership owner',async t=>{
@@ -284,9 +311,9 @@ for(const fault of ['stop-lost','drained-drift','stage-failed','restore-unconfir
             retain:()=>events.push('retain'),finish:()=>assert.fail('no settlement'),
         });
         const prefix=['stop',...(['stop-lost','drained-drift'].includes(fault)?[]:['stage']),'restore'];
-        if(['restore-unconfirmed','recovery-health'].includes(fault)){
+        if(['restore-unconfirmed','recovery-health','drained-drift'].includes(fault)){
             await assert.rejects(attempt(),unconfirmed);
-            assert.deepEqual(events,[...prefix,...(fault==='recovery-health'?['health']:[]),'retain']);
+            assert.deepEqual(events,[...prefix,...(fault==='restore-unconfirmed'?[]:['health']),'retain']);
         }else{
             assert.equal(await attempt(),'not-dispatched');
             assert.deepEqual(events,[...prefix,'health','close-writer','close-readers']);

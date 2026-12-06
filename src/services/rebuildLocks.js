@@ -188,7 +188,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         }
         if (result === notStarted) throw error('BACKUP_RESTORE_NOT_STARTED');
     }
-    const run=async (fn,{allowStaleUnlock=true}={})=>{
+    const run=async (fn,{allowStaleUnlock=true,ordinaryMembership=false}={})=>{
         const token=randomUUID(), beat=()=>new Date(clock());
         // Stamp this generation at acquisition, before any Install reservation or dispatch.
         // Marking it only on retain() would leave a crash window after the first write.
@@ -394,7 +394,9 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                         released = one(result, 'deletedCount');
                     }
                 } else if(!retained){
-                    const result=await store.deleteMany({_id:rowId,token});
+                    const result=ordinaryMembership===true&&!row.allowStaleUnlock
+                        ? await store.deleteMany({_id:rowId,token,allowStaleUnlock:false,cutover:{$exists:false}},cutoverWrite)
+                        : await store.deleteMany({_id:rowId,token});
                     released=result?.acknowledged===true && result.deletedCount===1;
                 }
             } catch {
@@ -413,7 +415,8 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                 if(fencePredicate)failure.fencePredicate=fencePredicate;
                 throw failure;
             }
-            if(released&&noDispatchProof&&callbackResult?.status==='not-dispatched')noDispatchHandbacks.add(callbackResult);
+            if(released&&(noDispatchProof||completed&&ordinaryMembership===true&&!row.allowStaleUnlock&&!lost&&!cutoverPhase)
+                &&callbackResult?.status==='not-dispatched')noDispatchHandbacks.add(callbackResult);
         }
     };
     const status=async({inspectCutover=false}={})=>{

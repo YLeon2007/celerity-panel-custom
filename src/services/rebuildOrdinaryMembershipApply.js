@@ -3,10 +3,15 @@
 const { isDeepStrictEqual: equal } = require('node:util');
 const { setTimeout: pause } = require('node:timers/promises');
 const { profileBytes, profileSha256 } = require('./rebuildTransport');
+const { stockSyncIsNoop } = require('./rebuildTransitMainApply');
 
 const failure = code => Object.assign(new Error(code), { code });
 const need = (value, code = 'REBUILD_PREVIEW_CHANGED') => { if (!value) throw failure(code); };
 const configPath = '/etc/cc-agent/config.json';
+const transportReasons = new Set(['ssh-timeout', 'ssh-no-reply', 'missing-exit', 'invalid-reply', 'remote-refused', 'sequence']);
+const localReasons = new Map([['REBUILD_PREVIEW_CHANGED', 'preimage'], ['REBUILD_LOCK_LOST', 'lock'],
+    ['REBUILD_READBACK_MISMATCH', 'readback'], ['REBUILD_NODE_COMMAND_FAILED', 'remote-refused'],
+    ['REBUILD_MEMBERSHIP_AGENT_UNREADY', 'health'], ['REBUILD_NODE_USER_SYNC_UNCONFIRMED', 'sync-ack']]);
 
 // One original Apply/node lease, one ordinary portal writer. The additional
 // pinned transports are observation-only, never a fallback writer.
@@ -14,6 +19,7 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
     verify, verifyOwner, verifyTrust, verifyOptions, verifyProfiles, observeMain, observeProfilePins, readMain, retain,
     verifyPeers, closeWriter, closeReaders, finish, progress }) {
     let stopAttempted = false, liveProfiles = false;
+    let phase = 'preflight';
     const bridge = pair.find(row => row.profile === 'bridge').config;
     const main = pair.find(row => row.profile === 'main').config;
     const bridgeSha = profileSha256(profileBytes(bridge)), configSha = profileSha256(agentConfig.after);
@@ -69,21 +75,27 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
         need(equal(await observeMain(reader, card, true), observed));
         await verify();
         stopAttempted = true;
+        phase = 'agent-stop';
         await writer.stopMembershipAgent();
+        phase = 'stage';
         await assertDrained();
         await writer.stagePair(pair);
         await assertDrained();
         progress?.success();
         progress?.start('publish');
+        phase = 'publish';
         await verifyOwner();
         await writer.putPair(pair, () => { liveProfiles = true; });
         need(liveProfiles);
+        phase = 'agent-config';
         await assertAgentConfig();
         await verifyOptions();
         await verify();
         await writer.putMembershipAgentConfig(agentConfig); // final SHA CAS lives at the atomic rename
         await verify();
+        phase = 'agent-start';
         await writer.startMembershipAgent();
+        phase = 'agent-health';
         await ready(verify);
         const resume = await running(configSha, successor);
         need(!equal(resume.agent, observed.agent));
@@ -95,9 +107,19 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
             await verify();
             return true;
         };
-        await sync.syncRebuildNodeUsersAfterResume(target.nodeId, { verifyFence: verifyResume });
+        phase = 'agent-reconcile';
+        const flows = new Map(successor);
+        const staged = Buffer.from(profileBytes(main));
+        // The stock agent marks MAIN dirty before returning the /sync ACK.
+        // Prove the persisted client sets already match the exact payload so
+        // the delayed flush cannot invalidate the source MAIN receipt.
+        await sync.syncRebuildNodeUsersAfterResume(target.nodeId, { verifyFence: verifyResume,
+            verifyPayload: async (endpoint, users) => await verifyResume(endpoint) &&
+                stockSyncIsNoop(staged, [...flows.keys()], flows, users),
+        });
         progress?.success();
         progress?.start('verify');
+        phase = 'verify';
         await verifyResume(target);
         await closeWriter();
         await verifyPeers();
@@ -111,10 +133,11 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
         await verify();
         progress?.success();
         progress?.start('finish');
+        phase = 'finish';
         await finish({ mainSha256: mainPin[0], verify, verifyOwner });
         await verifyOwner();
         return 'applied';
-    } catch {
+    } catch (error) {
         if (!liveProfiles) {
             try {
                 await verifyOwner();
@@ -123,7 +146,8 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
                     await verifyOwner();
                     await writer.restoreMembershipAgent();
                     await ready(verifyOwner);
-                    await running(agentConfig.beforeSha256, observed.flows);
+                    const restored = await running(agentConfig.beforeSha256, observed.flows);
+                    need(restored.main === observed.main && equal(await readMain(), before));
                 }
                 await verifyOwner();
                 await closeWriter();
@@ -133,6 +157,9 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
             } catch { /* Unconfirmed recovery or cleanup is not handback. */ }
         }
         retain();
+        const reason = transportReasons.has(error?.membershipReason) ? error.membershipReason : localReasons.get(error?.code) ?? 'unconfirmed';
+        try { require('../utils/logger').warn(JSON.stringify({ event: 'rebuild.membership.unknown', phase, reason })); }
+        catch { /* Do not change the outcome for a log failure. */ }
         throw Object.assign(failure('REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN'), { remoteOutcomeUncertain: true, retryAllowed: false });
     }
 }

@@ -457,6 +457,22 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     async function send(ctx, checkpoint, action, fields) {
         need(active && active.ctx.step.id === ctx.step.id && active.ctx.direction === ctx.direction);
         if (action === 'stop') active.stopSent = true;
+        if (action === 'stop') {
+            const diagnose = reason => {
+                try { require('../utils/logger').warn(JSON.stringify({ event: 'rebuild.main_stop.unknown', phase: 'agent-stop', reason })); }
+                catch { /* Diagnostics do not change the journal outcome. */ }
+            };
+            try {
+                const value = await frame(active.host, ctx, action, fields, checkpoint);
+                if (value !== null) diagnose('invalid-stop-ack');
+                return value;
+            } catch (err) {
+                const code = err?.code;
+                diagnose(alwaysUnknown.has(code) ? code : code === 'REBUILD_MAIN_PROOF_UNCONFIRMED' ? 'invalid-reply'
+                    : ['ETIMEDOUT','ESOCKETTIMEDOUT'].includes(code) ? 'transport-timeout' : 'no-confirmed-reply');
+                throw err;
+            }
+        }
         return frame(active.host, ctx, action, fields, checkpoint);
     }
     function remember(ctx, err) {
@@ -717,4 +733,4 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     }
 }
 
-module.exports = { runJournaledMainApply, normalizeAgentConfig };
+module.exports = { runJournaledMainApply, normalizeAgentConfig, stockSyncIsNoop };

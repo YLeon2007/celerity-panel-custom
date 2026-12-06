@@ -134,6 +134,19 @@ test('start can restore the unchanged config after a confirmed stop, but an inac
     assert.deepEqual(bad.ops(),['stop','show','show','start','show']);
 });
 
+test('a refused stop reply permits one recovery only from the proven inactive, idle unit',async t=>{
+    const recovered=fixture(t,{failStop:true});
+    await assert.rejects(recovered.transport.stopMembershipAgent(),{membershipReason:'remote-refused'});
+    await recovered.transport.restoreMembershipAgent();
+    assert.deepEqual(recovered.ops(),['stop','show','start','show']);
+    assert.deepEqual(readFileSync(recovered.config),before);
+    const pending=fixture(t,{failStop:true,job:'133'});
+    await assert.rejects(pending.transport.stopMembershipAgent(),unknown);
+    await assert.rejects(pending.transport.restoreMembershipAgent(),unknown);
+    await assert.rejects(pending.transport.restoreMembershipAgent(),unknown);
+    assert.deepEqual(pending.ops(),['stop','show']);
+});
+
 test('only an ordinary portal transport exposes the agent operations; bad input does not dispatch',async t=>{
     for(const transport of [createTransport({cascadeRole:'relay'},fake(()=>assert.fail('unexpected exec'))),
         createTransport(portal,fake(()=>assert.fail('unexpected exec')),{mainApply:true})]){

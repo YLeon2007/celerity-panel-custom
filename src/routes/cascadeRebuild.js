@@ -75,6 +75,8 @@ function safeFencePredicate(value){
     try{return projectFencePredicate(ownValue(value,'fencePredicate'));}catch{return undefined;}
 }
 function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
+    if(code==='REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN')return {code,outcome:'unknown',retryAllowed:false,
+        message:t('network.rebuildPreview.mainCutover.unknown',res.locals.lang||detectLanguage(req))};
     if(code==='REBUILD_MAIN_ROUTING_SERVICE_REQUIRED')return {code,outcome:'not-dispatched',retryAllowed:false,
         message:t('network.rebuildPreview.routingServiceRequired',res.locals.lang||detectLanguage(req))};
     if(code==='REBUILD_LOCK_RELEASE_UNCONFIRMED'&&settledMain(error)){

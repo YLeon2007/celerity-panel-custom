@@ -181,29 +181,29 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         if(result?.code!==0)throw fail('REBUILD_NODE_COMMAND_FAILED');return result.stdout;
     }
     let membershipPhase='unused';
-    const membershipUnknown=()=>Object.assign(fail('REBUILD_MEMBERSHIP_AGENT_OUTCOME_UNKNOWN'),{remoteOutcomeUncertain:true});
+    const membershipUnknown=(membershipReason='sequence')=>Object.assign(fail('REBUILD_MEMBERSHIP_AGENT_OUTCOME_UNKNOWN'),
+        {remoteOutcomeUncertain:true,membershipReason});
     function requireMembershipPhase(...allowed){
-        if(membershipPhase==='uncertain')throw membershipUnknown();
+        if((membershipPhase==='uncertain'||membershipPhase==='stop-unconfirmed')&&!allowed.includes(membershipPhase))throw membershipUnknown();
         if(!allowed.includes(membershipPhase))throw fail('REBUILD_MEMBERSHIP_AGENT_SEQUENCE');
     }
-    async function membershipCommand(command,success,stdin){
-        // Reserve before awaiting dispatch. Neither lost acknowledgement nor
-        // a failed state check is authority to replay or to start the agent.
-        membershipPhase='uncertain';
-        try{
-            const result=await run(`set -eu; ${command}`,{timeout:60000,...(stdin===undefined?{}:{stdin})},true);
-            if(result?.code===0&&result.stdout===''&&result.stderr===''){
-                membershipPhase=success;
-                return;
-            }
-        }catch{ /* Keep all raw SSH and shell diagnostics private. */ }
-        throw membershipUnknown();
+    async function membershipCommand(command,success,stdin,unconfirmed='uncertain'){
+        // Reserve before awaiting dispatch. No mutation may be replayed.
+        membershipPhase=unconfirmed;
+        let result;
+        try{result=await run(`set -eu; ${command}`,{timeout:60000,...(stdin===undefined?{}:{stdin})},true);}
+        catch(error){throw membershipUnknown(['ETIMEDOUT','ESOCKETTIMEDOUT'].includes(error?.code)?'ssh-timeout':'ssh-no-reply');}
+        if(result?.code===0&&result.stdout===''&&result.stderr===''){
+            membershipPhase=success;
+            return;
+        }
+        throw membershipUnknown(!Number.isInteger(result?.code)?'missing-exit':result.code===0?'invalid-reply':'remote-refused');
     }
     async function stopMembershipAgent(){
         requireMembershipPhase('unused');
         // cc-agent may persist MAIN during shutdown; the caller must read
         // the drained MAIN before deriving/using a candidate staged pair.
-        await membershipCommand(`${membershipAgentCtl} stop cc-agent.service; ${requireMembershipAgentState(false)}`,'stopped');
+        await membershipCommand(`${membershipAgentCtl} stop cc-agent.service; ${requireMembershipAgentState(false)}`, 'stopped', undefined, 'stop-unconfirmed');
     }
     async function putMembershipAgentConfig(input){
         requireMembershipPhase('stopped');
@@ -225,6 +225,13 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     }
     async function startMembershipAgent(){
         requireMembershipPhase('stopped','config-written');
+        await membershipCommand(`${requireMembershipAgentState(false)}; ${membershipAgentCtl} start cc-agent.service; `+
+            requireMembershipAgentState(true),'started');
+    }
+    async function restoreMembershipAgent(){
+        requireMembershipPhase('stopped','stop-unconfirmed');
+        // After a lost Stop reply, an active unit does not prove that the
+        // original stop cannot still run. Start only from proven idle/dead.
         await membershipCommand(`${requireMembershipAgentState(false)}; ${membershipAgentCtl} start cc-agent.service; `+
             requireMembershipAgentState(true),'started');
     }
@@ -529,7 +536,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         // Synchronous phase notification, not an asynchronous authorization hook.
         return putPair(undefined,onMainPublication);
     },close,checkMainRoutingService,
-        ...(ordinaryPortal&&{stopMembershipAgent,putMembershipAgentConfig,startMembershipAgent}),
+        ...(ordinaryPortal&&{stopMembershipAgent,putMembershipAgentConfig,startMembershipAgent,restoreMembershipAgent}),
         ...(authority&&{attest}),
         ...(authority?.unreachable&&{async unreachableExec(command,options,{verify,beforeEffect}={}){
             if(beforeEffect===undefined ? options?.stdin!==undefined
