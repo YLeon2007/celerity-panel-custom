@@ -39,7 +39,6 @@ test('read-only successor rejects changes outside the one managed row', () => {
         { ...stock([]), token: 'fixture-different-token' },
         { ...stock([]), xray_api: '127.0.0.1:61001' },
         { ...stock([]), unknown: true },
-        stock([], null),
         stock([], { enabled: true }),
         { ...stock([]), inbounds: [{ tag: primary.inboundTag, flow: '' }] },
         stock([extra]),
@@ -49,6 +48,24 @@ test('read-only successor rejects changes outside the one managed row', () => {
     assert.equal(build(sameJSON), undefined);
     target.xray.apiPort = 61001;
     assert.equal(build(observation(stock([]))), undefined);
+});
+
+test('read-only successor preserves the stock Install config without access_logs when shipping is disabled', () => {
+    const change = { added: [extra.inboundTag], removed: [], edited: [] };
+    const installed = stock([], null);
+    assert.equal(Object.hasOwn(installed, 'access_logs'), false);
+    const live = observation(installed);
+    const result = agentConfigSuccessor(node([extra]), change, live, { enabled: false });
+    assert.equal(result?.beforeSha256, live.agentConfigPin.sha256);
+    assert.equal(result.tag, extra.inboundTag);
+    assert.deepEqual(result.after, serialize(stock([extra], null)));
+    assert.equal(Object.hasOwn(JSON.parse(result.after), 'access_logs'), false);
+});
+
+test('read-only successor rejects the same stock Install config when shipping is enabled', () => {
+    const change = { added: [extra.inboundTag], removed: [], edited: [] };
+    const shipping = { enabled: true, ingestToken: 'synthetic-fixture-ingest', ingestUrl: 'https://fixture.invalid/ingest' };
+    assert.equal(agentConfigSuccessor(node([extra]), change, observation(stock([], null)), shipping), undefined);
 });
 
 test('read-only refresh uses the exact existing access-log credential and classic options', async () => {
