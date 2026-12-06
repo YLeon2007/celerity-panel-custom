@@ -664,7 +664,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     }
                 }
                 return {coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,
-                    ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card}),candidates:candidates.map(p=>{
+                    ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true})}),candidates:candidates.map(p=>{
                     if(p.profile!=='main')return p;
                     const tags=mismatched.get(p.nodeId).filter(tag=>p.config.inbounds.some(i=>i.tag===tag&&i.protocol==='vless'));
                     return tags.length?{...p,publishedKeyMismatchTags:tags}:p;

@@ -19,6 +19,7 @@ const [P,B,Q,L,K] = ['1','2','3','4','5'].map(c => c.repeat(24));
 const ids = [P,B,Q], token = 'synthetic-test-only-agent';
 const extra = { inboundTag:'fixture-extra', port:8443, security:'none' };
 const client = { userId:'fixture-user', xrayUuid:'00000000-0000-4000-8000-000000000010' };
+const lateClient = { userId:'fixture-late', xrayUuid:'00000000-0000-4000-8000-000000000011' };
 const ok = (stdout='') => ({code:0,stderr:'',stdout});
 const unconfirmed = {code:'REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN',retryAllowed:false};
 function load(t, name, mock) {
@@ -48,8 +49,9 @@ function fixture(t, {fault, flag, edited=false}={}) {
     const card=cards[0], links=[P,Q].map((portalNode,i)=>({_id:i===0?L:K,portalNode,bridgeNode:B,active:true,mode:'reverse',status:'deployed',
         tunnelProtocol:'vless',tunnelTransport:'tcp',tunnelEncryption:'none',tunnelSecurity:'none',tunnelPort:44000+i,
         tunnelUuid:`00000000-0000-4000-8000-00000000000${i+1}`}));
+    const users=[client];
     const compose=()=>composeRebuildProfiles({nodes:cards,links,controlPlaneAddresses:cards.map(n=>n.ip),
-        usersByNode:new Map([[P,[client]]])});
+        usersByNode:new Map([[P,users]])});
     const files=new Map(compose().map(({nodeId,profile,config})=>[`${nodeId}:${profile}`,{
         bytes:JSON.stringify(config,null,nodeId===Q?2:undefined),generation:1}]));
     const file=(n,p='main')=>files.get(`${n}:${p}`);
@@ -166,7 +168,7 @@ function fixture(t, {fault, flag, edited=false}={}) {
     }};
     const Node={db,find:()=>query(cards),findOne:({_id})=>query(cards.find(n=>n._id===_id)),
         findById:id=>query(cards.find(n=>n._id===id)),updateOne:update(cards,'save-receipt')};
-    const sync=source('../syncService',{'../models/hyUserModel':{find:()=>query([client])},'../models/hyNodeModel':Node,
+    const sync=source('../syncService',{'../models/hyUserModel':{find:()=>query(users)},'../models/hyNodeModel':Node,
         './rebuildMode':{isRebuildEnabled:()=>true},'../utils/logger':{warn(){}},
         axios:async options=>{
             owns();assert.ok(active);assert.equal(options.proxy,false);
@@ -175,14 +177,14 @@ function fixture(t, {fault, flag, edited=false}={}) {
                 events.push('health');assert.equal(options.method,'GET');return {status:fault==='health'?204:200};
             }
             assert.equal(options.url,`https://${card.ip}:62080/sync`);assert.equal(options.method,'POST');
-            assert.deepEqual(options.data.users,[{id:client.xrayUuid,email:client.userId,flow:''}]);events.push('sync');
+            assert.deepEqual(options.data.users,users.map(u=>({id:u.xrayUuid,email:u.userId,flow:''})));events.push('sync');
             if(fault==='sync-lost')throw Error('lost synthetic sync reply');
             const main=JSON.parse(file(P).bytes);
             if(fault==='readback')main.inbounds.find(row=>row.tag==='vless-in').settings.clients=[];
             replace(P,'main',JSON.stringify(main,null,2)); // independent post-sync byte pin, not compact candidate
-            return {status:200,data:'{"added":0,"removed":0,"errors":0,"total":1}'};
+            return {status:200,data:JSON.stringify({added:0,removed:0,errors:0,total:users.length})};
         }});
-    sync._getUsersForNode=async node=>String(node._id)===P?[client]:[];
+    sync._getUsersForNode=async node=>String(node._id)===P?users:[];
     const service=require('../rebuildService').createRebuildService({env,locks:lock,Node,sync,
         Link:{db,find:()=>query(links),updateOne:update(links,'stamp-source')},State:{db,find:()=>query([])},L2tpUser:{db},
         assertNoRelayAccountIntent:async()=>{},cache:{async invalidateNodes(){events.push('nodes');},
@@ -190,7 +192,7 @@ function fixture(t, {fault, flag, edited=false}={}) {
     const run=(preview,consent={})=>service.execute({nodeId:P,nodeSelection:true,preview,...consent});
     const consent=preview=>({expectedPreview:preview.previewId,acceptClientChanges:preview.acceptClientChanges});
     if(edited)card.port=444;else card.xray.extraInbounds=[extra];
-    return {run,consent,card,links,events,acquisitions,originalPeer,oldMain,initialConfig,file,pin,stages,
+    return {run,consent,card,links,events,acquisitions,originalPeer,oldMain,initialConfig,file,pin,stages,users,
         peer:()=>[...files].filter(([name])=>!name.startsWith(`${P}:`)),config:()=>config,retained:()=>retained,active:()=>active};
 }
 
@@ -221,6 +223,39 @@ test('unset: stock Add then actual-receipt Drop; unchanged peers keep bytes and 
         }
     }
     assert.equal(f.config(),f.initialConfig);
+});
+
+test('unset Drop after agent flush: accept retained account order only, reject a changed account field',async t=>{
+    const f=fixture(t), add=await f.run(true);
+    await f.run(false,f.consent(add));
+    f.events.length=0;
+    const added=JSON.parse(f.file(P).bytes);
+    f.users.push(lateClient);
+    f.card.xray.extraInbounds=[];
+    for(const inbound of added.inbounds.filter(row=>['vless-in',extra.inboundTag].includes(row.tag))){
+        inbound.settings.clients.unshift({id:lateClient.xrayUuid,email:lateClient.userId,level:0});
+    }
+    const primary=added.inbounds.find(row=>row.tag==='vless-in');
+    f.file(P).bytes=JSON.stringify(added);
+    const drop=await f.run(true);
+    assert.equal(drop.clientChangesConfirmable,true);
+    assert.deepEqual(f.events,[]);
+    primary.settings.clients[0].level=1;
+    f.file(P).bytes=JSON.stringify(added);
+    const drift=await f.run(true);
+    assert.equal(drift.clientChangesConfirmable,undefined);
+    await assert.rejects(f.run(false,f.consent(drop)),{code:'REBUILD_CLIENT_CHANGE'});
+    assert.deepEqual(f.events,[]);
+    primary.settings.clients[0].level=0;
+    f.file(P).bytes=JSON.stringify(added);
+    const restored=await f.run(true);
+    assert.equal(restored.previewId,drop.previewId);
+    assert.equal((await f.run(false,f.consent(restored))).allowed,true);
+    assert.deepEqual(f.events,lifecycle);
+    const remaining=JSON.parse(f.file(P).bytes).inbounds;
+    assert.equal(remaining.some(row=>row.tag===extra.inboundTag),false);
+    assert.deepEqual(remaining.find(row=>row.tag==='vless-in').settings.clients.map(row=>row.email),
+        [client.userId,lateClient.userId]);
 });
 
 test('ordinary membership not-dispatched requires exact majority lock handback',async()=>{

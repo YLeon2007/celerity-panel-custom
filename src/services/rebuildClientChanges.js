@@ -52,24 +52,50 @@ const publicFlow = value => value?.map(enumOf('', 'xtls-rprx-vision', 'xtls-rprx
 const security = enumOf('none', 'reality', 'tls');
 const lifecycleScopedRefusal = 'portal-scoped-lifecycle-unavailable';
 
-function singleMembership(before, after, dropped, added) {
+// cc-agent persists named clients from a map. On the ordinary membership
+// lane only, a permutation of the exact retained rows is not account drift.
+// Do not sort, amend or substitute either raw profile used for CAS or Apply.
+function retainedInboundsInOrder(rows, reference, managedTags) {
+    if (!managedTags || rows.length !== reference.length) return rows;
+    return rows.map((row, i) => {
+        const other = reference[i];
+        if (row.tag !== other.tag || !managedTags.has(row.tag) || row.protocol !== 'vless' || other.protocol !== 'vless') return row;
+        const a = row.settings?.clients, b = other.settings?.clients;
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || equal(a, b)) return row;
+        const byEmail = new Map(), ids = new Set();
+        for (const client of a) {
+            if (!client || typeof client.email !== 'string' || !client.email || typeof client.id !== 'string' ||
+                !client.id || byEmail.has(client.email) || ids.has(client.id)) return row;
+            byEmail.set(client.email, client);
+            ids.add(client.id);
+        }
+        for (const client of b) {
+            if (!byEmail.has(client?.email) || !equal(client, byEmail.get(client.email))) return row;
+            byEmail.delete(client.email);
+        }
+        return { ...row, settings: { ...row.settings, clients: b } };
+    });
+}
+
+function singleMembership(before, after, dropped, added, managedTags) {
     if (dropped.length + added.length !== 1) return;
     const kind = added.length ? 'added' : 'removed';
     const tag = (added.length ? added : dropped)[0];
     const larger = added.length ? after : before, smaller = added.length ? before : after;
     const rows = larger.filter(row => row.tag === tag), inbound = rows[0];
     if (rows.length !== 1 || !subscriberTag(tag) || inbound.protocol !== 'vless' || !port(inbound.port) ||
-        !security(inbound.streamSettings?.security) || !equal(larger.filter(row => row.tag !== tag), smaller)) return;
+        !security(inbound.streamSettings?.security) ||
+        !equal(retainedInboundsInOrder(larger.filter(row => row.tag !== tag), smaller, managedTags), smaller)) return;
     return { kind, tag, inbound };
 }
 
-function matchesMembership(before, after, bridge, { kind, tag, inbound }, primaryTag) {
+function matchesMembership(before, after, bridge, { kind, tag, inbound }, primaryTag, managedTags) {
     const larger = kind === 'added' ? after : before, smaller = kind === 'added' ? before : after;
     const others = larger.inbounds.filter(i => i.tag !== tag);
     if (larger.inbounds.length !== others.length + 1 || !equal(larger.inbounds.find(i => i.tag === tag), inbound) ||
         [...others, ...(bridge?.inbounds ?? [])].some(i => i.tag === tag || i.port === inbound.port)) return false;
     const amended = structuredClone(larger);
-    amended.inbounds = others;
+    amended.inbounds = retainedInboundsInOrder(others, smaller.inbounds, managedTags);
     // The stock composer inserts the tag into existing shared policies and
     // subscriber ACLs. No rule, selector, exit, or evaluation order may ride
     // along: subtract only one occurrence from existing inboundTag lists.
@@ -156,7 +182,7 @@ function collectProfiles(rows, nodes) {
 // result is not a writer capability or a ticket. The caller owns complete
 // raw link/card observations, composer provenance, raw bytes/generations,
 // existing consent and journal admission, and same-owner rechecks.
-function admitLifecycle({ request, nodes, links, preimages, candidates, card, transit, membershipChanged, ordinaryMain } = {}) {
+function admitLifecycle({ request, nodes, links, preimages, candidates, card, transit, membershipChanged, ordinaryMain, ordinaryMembership } = {}) {
     try {
         if (request?.remove !== true && membershipChanged !== true) return;
         if (!Array.isArray(links) || !Array.isArray(nodes) || !Array.isArray(preimages)) return;
@@ -177,21 +203,23 @@ function admitLifecycle({ request, nodes, links, preimages, candidates, card, tr
         const target = `${nodeId}:main`;
         if (!old || !next || [...old].some(([slot, config]) => slot !== target && !equal(config, next.get(slot)))) return;
         const before = old.get(target), after = next.get(target), bridge = old.get(`${nodeId}:bridge`);
-        const a = new Set(before.inbounds.map(row => row.tag)), b = new Set(after.inbounds.map(row => row.tag));
-        const membership = singleMembership(before.inbounds, after.inbounds, [...a].filter(tag => !b.has(tag)), [...b].filter(tag => !a.has(tag)));
-        if (!membership) return;
-        const { kind, tag } = membership;
         const primary = card.xray?.inboundTag || 'vless-in', desired = card.xray?.extraInbounds ?? [];
         const prior = exactExtraRows(card);
-        if (!prior || !Array.isArray(desired) || desired.some(row => !subscriberTag(row?.inboundTag)) ||
-            !proveManagedMembership({ primaryTag: primary, ip: card.ip, desired, applied: card[publicationField] }, membership)) return;
+        if (!prior || !Array.isArray(desired) || desired.some(row => !subscriberTag(row?.inboundTag))) return;
+        const managedTags = ordinaryMembership === true ? new Set([primary, ...prior.map(row => row.tag)]) : undefined;
+        const a = new Set(before.inbounds.map(row => row.tag)), b = new Set(after.inbounds.map(row => row.tag));
+        const membership = singleMembership(before.inbounds, after.inbounds, [...a].filter(tag => !b.has(tag)),
+            [...b].filter(tag => !a.has(tag)), managedTags);
+        if (!membership) return;
+        const { kind, tag } = membership;
+        if (!proveManagedMembership({ primaryTag: primary, ip: card.ip, desired, applied: card[publicationField] }, membership)) return;
         const subscribers = config => config.inbounds.filter(row => subscriberTag(row.tag));
         const oldTags = [primary, ...prior.map(row => row.tag)], nextTags = [primary, ...desired.map(row => row.inboundTag)];
         if (!equal(subscribers(before).map(row => row.tag), oldTags) || !equal(subscribers(after).map(row => row.tag), nextTags) ||
             ![before, after].every(config => config.inbounds.some(row => row.tag === primary && row.protocol === 'vless')) ||
             nextTags.length !== new Set(nextTags).size || prior.some(row => !matchesExtraReceipt(row,
                 before.inbounds.find(inbound => inbound.tag === row.tag))) ||
-            !matchesMembership(before, after, bridge, membership, primary) ||
+            !matchesMembership(before, after, bridge, membership, primary, managedTags) ||
             !matchesSubscriberRouting(card, before, after, tag, oldTags, nextTags)) return;
         const change = { nodeId, added: kind === 'added' ? [tag] : [], removed: kind === 'removed' ? [tag] : [], edited: [] };
         const publication = prepareExtraPublication(card, after, change)?.update;

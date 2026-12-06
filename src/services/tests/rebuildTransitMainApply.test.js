@@ -469,7 +469,8 @@ test('joined MAIN wire: allowlisted DIRECT check IDs go only to the panel log', 
             assert.deepEqual(err.failure, { phase: 'agent-stop', reason: logged ? reason : 'REBUILD_MAIN_PROOF_UNCONFIRMED' });
             return true;
         });
-        assert.deepEqual(logs, logged ? [{ event: 'rebuild.direct_receipt.refused', action: 'capture', checkId }] : []);
+        assert.deepEqual(logs, logged ? [{ event: 'rebuild.direct_receipt.refused', action: 'capture', checkId }]
+            : refusalAction === 'stop' ? [{ event: 'rebuild.main_stop.unknown', phase: 'agent-stop', reason: 'invalid-reply' }] : []);
         assert.equal(f.store.copy().allowStaleUnlock, false);
     }
 });

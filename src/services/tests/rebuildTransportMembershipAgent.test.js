@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test'), assert=require('node:assert/strict');
 const {spawnSync}=require('node:child_process');
-const {mkdtempSync,mkdirSync,writeFileSync,readFileSync,readdirSync,statSync,symlinkSync,unlinkSync,rmSync}=require('node:fs');
+const {accessSync,constants,existsSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync,readdirSync,statSync,symlinkSync,unlinkSync,rmSync}=require('node:fs');
 const {tmpdir}=require('node:os');
 const {join}=require('node:path');
 const {createTransport,profileBytes,profileSha256}=require('../rebuildTransport');
@@ -25,6 +25,12 @@ function fixture(t,{failStop=false,job='',failedResult=false,failStart=false,tru
     t.after(()=>rmSync(root,{recursive:true,force:true}));
     const bin=join(root,'bin'), state=join(root,'state'), log=join(root,'log'), config=join(root,'config.json');
     mkdirSync(bin);
+    // The isolated runner exposes /usr, but not /etc/alternatives/awk.
+    // Keep running the stock awk program with the real interpreter.
+    if(!existsSync('/usr/bin/awk')&&!existsSync('/bin/awk')){
+        accessSync('/usr/bin/mawk',constants.X_OK);
+        symlinkSync('/usr/bin/mawk',join(bin,'awk'));
+    }
     writeFileSync(state,'active');
     writeFileSync(log,'');
     writeFileSync(config,before,{mode:0o644});

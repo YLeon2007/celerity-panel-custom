@@ -218,7 +218,7 @@ async function runGraph(d, req, retire = false) {
             const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
             progress?.success();
             progress?.start('servers');
-            const {candidates,coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority,extraClientRoster,ordinaryMain,lifecycleCard}=
+            const {candidates,coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority,extraClientRoster,ordinaryMain,ordinaryMembership,lifecycleCard}=
                 await d.build(nodes,desired,retirement,singleton,explicitAnchor);
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
@@ -310,7 +310,9 @@ async function runGraph(d, req, retire = false) {
                     const inbound=(kind==='added'?after:before).inbounds.find(row=>row.tag===tag);
                     const bridge=preimages.find(p=>p.nodeId===nodeId&&p.profile==='bridge').config;
                     const exact={kind,tag,inbound};
-                    if(matchesMembership(before,after,bridge,exact,extraClientRoster.primaryTag)&&proveManagedMembership(extraClientRoster,exact)){
+                    const managedTags=ordinaryMembership===true ? new Set([extraClientRoster.primaryTag,
+                        ...(extraClientRoster.applied?.extras??[]).map(row=>row.tag)]) : undefined;
+                    if(matchesMembership(before,after,bridge,exact,extraClientRoster.primaryTag,managedTags)&&proveManagedMembership(extraClientRoster,exact)){
                         fingerprint.update(linkSnapshotBytes({clientMembership:extraClientRoster}));
                         clientPatch.push([nodeId,kind,tag,inbound]);
                         clientExtraChange={nodeId,added:kind==='added'?[tag]:[],removed:kind==='removed'?[tag]:[],edited:[]};
@@ -325,7 +327,7 @@ async function runGraph(d, req, retire = false) {
             const desiredScoped=transit?.after?.length>0;
             const scoped=liveScoped||desiredScoped||!!transit?.blocked;
             const lifecycle=memberships.length&&!retire ? admitLifecycle({request:req,nodes,links,preimages,candidates,
-                card:lifecycleCard,transit,membershipChanged:true,ordinaryMain}) : undefined;
+                card:lifecycleCard,transit,membershipChanged:true,ordinaryMain,ordinaryMembership}) : undefined;
             const lifecycleRefusal=lifecycle?.refusal;
             let ordinaryLifecycle;
             if(lifecycle?.change&&equal(lifecycle.change,clientExtraChange)&&protectedChanged&&safeClients&&anchor&&!singleton&&
