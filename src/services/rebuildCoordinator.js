@@ -1,6 +1,6 @@
 'use strict';
 const { isDeepStrictEqual: equal } = require('node:util');
-const {createHmac,randomBytes}=require('node:crypto');
+const {createHmac,randomBytes,timingSafeEqual}=require('node:crypto');
 const {linkSnapshotBytes}=require('./rebuildLinkSnapshot');
 const {addExitImpacts,hasObservedScopedTransit,extraInboundExitDiff}=require('./rebuildPreviewExitImpact');
 const {hasReverseObservationEmail}=require('./rebuildReverseIdentity');
@@ -10,6 +10,18 @@ const {summarize,matchesMembership,proveManagedMembership,admitLifecycle}=requir
 const {isExtraInboundExitRefusal}=require('./rebuildExit');
 // The preview fingerprint is opaque and expires when the panel restarts.
 const previewKey=randomBytes(32);
+// Only a real unset-membership Preview selects the non-stale Apply owner.
+// This discriminator is not consent: the locked coordinator still compares
+// the complete, independently rebuilt Preview and patch token.
+const membershipConsentTag=(nodeId,previewId,tail)=>createHmac('sha256',previewKey)
+    .update(`rebuild-ordinary-membership-lock-v1\0${nodeId}:${previewId}:${tail}`).digest('hex').slice(0,32);
+function isOrdinaryMembershipConsent({nodeId,expectedPreview,acceptClientChanges}) {
+    if(typeof nodeId!=='string'||!/^[a-f0-9]{24}(?![\s\S])/.test(nodeId)||
+        typeof expectedPreview!=='string'||!/^[a-f0-9]{128}(?![\s\S])/.test(expectedPreview)||
+        typeof acceptClientChanges!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(acceptClientChanges))return false;
+    const tag=membershipConsentTag(nodeId,expectedPreview,acceptClientChanges.slice(32));
+    return timingSafeEqual(Buffer.from(tag,'hex'),Buffer.from(acceptClientChanges.slice(0,32),'hex'));
+}
 const fail = code => Object.assign(new Error(code), {code});
 const liveScopedTransitionUnavailable = 'live-scoped-transition-unavailable';
 // Only coordinator-generated refusal reports are safe to send over HTTP.
@@ -386,8 +398,12 @@ async function runGraph(d, req, retire = false) {
             // node names, alongside the private patch (which binds previewId).
             if(admissible)fingerprint.update(JSON.stringify(['rebuild-client-changes-v1',clientChanges]));
             const previewId=linkVersion+fingerprint.digest('hex');
-            const consent=admissible?createHmac('sha256',previewKey).update('rebuild-client-patch-v1\0')
+            let consent=admissible?createHmac('sha256',previewKey).update('rebuild-client-patch-v1\0')
                 .update(previewId).update(linkSnapshotBytes({clientPatch})).digest('hex'):undefined;
+            if(consent&&ordinaryLifecycle?.activateMembership){
+                const tail=consent.slice(32);
+                consent=membershipConsentTag(req.nodeId,previewId,tail)+tail;
+            }
             const stale=req.expectedPreview!==undefined&&req.expectedPreview!==previewId;
             const clientAccepted=accepts&&!stale&&consent!==undefined&&req.acceptClientChanges===consent;
             const result={allowed:(!memberships.length||!!ordinaryLifecycle)&&!accountExitPreviewOnly&&!transitBlocked&&singletonCompatible&&(!protectedChanged||clientAccepted)&&!routingNodes.size,nodes:report,previewId};
@@ -461,6 +477,15 @@ async function runGraph(d, req, retire = false) {
                 if(explicitAnchor)await d.clearRevertedDraft?.(explicitAnchor);
                 return result;
             }
+            if(ordinaryLifecycle?.activateMembership){
+                if(!confirmedLinks||!clientAccepted)throw fail('REBUILD_PREVIEW_REQUIRED');
+                progress?.start('prepare');
+                d.prepareExtraClientPublication(lifecycle.change);
+                const status=await ordinaryLifecycle.activateMembership({desired,removed,retirement,candidates,clientAccepted},d.finish);
+                // The owning Apply callback must return normally and dispose
+                // its transports before the lock can attest handback.
+                return status==='applied'?result:{status};
+            }
             if(serial||ordinaryLifecycle){
                 if(!confirmedLinks)throw fail('REBUILD_PREVIEW_REQUIRED');
                 progress?.start('prepare');
@@ -527,4 +552,4 @@ async function runGraph(d, req, retire = false) {
         });
     });
 }
-module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable};
+module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,isOrdinaryMembershipConsent};

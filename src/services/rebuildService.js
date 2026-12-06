@@ -1,7 +1,7 @@
 'use strict';
 const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled}=require('./rebuildMode');
-const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview}=require('./rebuildCoordinator');
+const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,isOrdinaryMembershipConsent}=require('./rebuildCoordinator');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
 const {withNodes,makeLocks,nodeLockVerifier,persistUnreachableIntent}=require('./rebuildLocks');
@@ -308,8 +308,16 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const ordinaryEligible=nodeSelected&&!settledRelay&&!req.remove&&alreadyHeld===undefined&&
             env.C3_REBUILD_CHAIN_APPLY==='1'&&stockSerialAvailable&&connectBoundRelay===createBoundRelayTransport&&
             compose===composeRebuildProfiles&&typeof env.ENCRYPTION_KEY==='string'&&env.ENCRYPTION_KEY.trim().length>=32;
-        const ordinaryConfirmed=ordinaryEligible&&req.preview!==true&&
+        const membershipEligible=nodeSelected&&!settledRelay&&!req.remove&&alreadyHeld===undefined&&
+            env.C3_REBUILD_CHAIN_APPLY===undefined&&stockSerialAvailable&&connectBoundRelay===createBoundRelayTransport&&
+            compose===composeRebuildProfiles&&typeof env.ENCRYPTION_KEY==='string'&&env.ENCRYPTION_KEY.trim().length>=32;
+        const consentRequested=req.preview!==true&&
             /^[a-f0-9]{128}(?![\s\S])/.test(req.expectedPreview??'')&&/^[a-f0-9]{64}(?![\s\S])/.test(req.acceptClientChanges??'');
+        const ordinaryConfirmed=ordinaryEligible&&consentRequested;
+        // Select the protected owner from the original opaque Preview/consent,
+        // without extra inventory reads or changing unrelated lock options.
+        const membershipConfirmed=membershipEligible&&consentRequested&&req.linkId===undefined&&
+            isOrdinaryMembershipConsent(req);
         const ordinaryTransports=new Map();
         let clientPublicationCard, clientPublicationMain, extraEditPreimage, editedExtraPublication, preparedClientPublication;
         const accountNetworkProofs=new Map();
@@ -379,7 +387,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             return !retire&&!req.preview&&!req.remove
                 ? require('./rebuildLinkHealthPublication').duringHealthApply(()=>fn(verifyApply))
                 : fn(verifyApply);
-        },(serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>
+        },membershipConfirmed?{allowStaleUnlock:false,ordinaryMembership:true}:
+            (serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>
             usingTransports(ordinaryTransports,()=>usingTransports(transports,fn))),
             links:retire?observedLinks:()=>{
                 const query=Link.find(nodeSelected?{}:{$or:[{active:true},{rebuildDelete:true}]},null,fullLinkRead);
@@ -614,9 +623,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 let extraClientRoster, publicationAuthority=clientAuthority;
                 const card=nodeSelected&&nodes.find(n=>String(n._id)===req.nodeId);
-                if(ordinaryEligible&&card?.cascadeRole==='portal'&&!singleton&&ordinaryRelayPeers(req.nodeId,states,bindings,roles)&&
+                if((ordinaryEligible||membershipEligible)&&card?.cascadeRole==='portal'&&!singleton&&ordinaryRelayPeers(req.nodeId,states,bindings,roles)&&
                     !accountExitsByRelay.size&&!kcpLinks.length&&!transit?.blocked&&!withdrawal&&
-                    (req.preview===true||ordinaryConfirmed)&&typeof retainApply==='function'&&
+                    (req.preview===true||ordinaryConfirmed||membershipConfirmed)&&typeof retainApply==='function'&&
                     Link.db&&Link.db===Node.db&&Link.db===State.db&&
                     prepared.every((link,i)=>!Object.hasOwn(link,'_rebuildVless')||Object.hasOwn(links[i],keyEnvelopeField))){
                     ordinaryMainComposition={composition,card,coreIdentities};
@@ -673,8 +682,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     !/^[a-f0-9]{24}(?![\s\S])/.test(anchorId)||anchorFor(links)!==anchorId||
                     links.some(row=>row.active!==true||row.rebuildDelete||row.lifecycle||isKcp(row)))return;
                 const held=nodes.map(nodeLockVerifier), root=env.ENCRYPTION_KEY;
+                const owned=()=>env.C3_REBUILD_CHAIN_APPLY===(membershipEligible?undefined:'1')&&
+                    env.ENCRYPTION_KEY===root&&held.every(check=>check());
+                const verifyOwner=async()=>{
+                    if(!owned())throw fail('REBUILD_LOCK_LOST');
+                    await verifyLock();
+                    if(!owned())throw fail('REBUILD_LOCK_LOST');
+                };
                 const verify=async()=>{
-                    const owned=()=>env.C3_REBUILD_CHAIN_APPLY==='1'&&env.ENCRYPTION_KEY===root&&held.every(check=>check());
                     if(!owned())throw fail('REBUILD_LOCK_LOST');
                     await verifyApply();
                     if(await checkSnapshot()===false)throw fail('REBUILD_PREVIEW_CHANGED');
@@ -693,6 +708,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const transport=ordinaryTransports.get(id), before=preimages.find(row=>row.nodeId===id&&row.profile==='main')?.config,
                         after=candidates.find(row=>row.nodeId===id&&row.profile==='main')?.config;
                     if(!before||!after||!transport)return;
+                    const writer=membershipEligible&&transports.get(id);
+                    if(membershipEligible&&(!['stopMembershipAgent','stagePair','putPair','putMembershipAgentConfig','startMembershipAgent']
+                        .every(method=>typeof writer?.[method]==='function')||typeof sync._sendAgentRequest!=='function'||
+                        typeof sync.syncRebuildNodeUsersAfterResume!=='function'))return;
                     const verifyTrust=async()=>{
                         await verifyTunnelTrust(composition.links,composition.panelTls,ordinaryTransports);
                         for(const [peerId,[version,buildDigest]] of coreIdentities){
@@ -715,6 +734,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     // resserialized object or a digest from another node.
                     if(links.some(row=>typeof row.rebuildApplyEpoch!=='string'||!/^[a-f0-9]{32}(?![\s\S])/.test(row.rebuildApplyEpoch)||
                         row.rebuildAppliedMainSha256!==pins.get(String(row.portalNode))?.[0][0]))return;
+                    if(membershipEligible&&links.some(row=>!isDeepStrictEqual(row.rebuildApplied,appliedLink(row))||
+                        !isDeepStrictEqual(storedExit(row.rebuildExit)??null,storedExit(row.rebuildAppliedExit)??null)))return;
                     const observed=await observeMain(transport,card,true);
                     if(!isDeepStrictEqual([observed.main,observed.generation],pins.get(id)[0]))return;
                     const readOptions=async()=>{
@@ -757,6 +778,23 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         composition.nodes.map(node=>[String(node._id),mainCardIdentity(node),digest(JSON.stringify(mainCardBinding(node)))]).sort(),
                         [...freshBindings].sort(([a],[b])=>a.localeCompare(b)).map(([peer,grant])=>[peer,relayBindingIdentity(grant)]),
                         observed,digest(agentConfig.after)]));
+                    if(membershipEligible){
+                        const pair=candidates.filter(row=>row.nodeId===id);
+                        const peerIds=nodes.filter(peer=>peer!==id);
+                        const {activateOrdinaryMembership}=require('./rebuildOrdinaryMembershipApply');
+                        const target={nodeId:id,ip:card.ip,agentTls:card.xray.agentTls!==false,agentPort:card.xray.agentPort??62080};
+                        return {binding,activateMembership:(input,finish)=>activateOrdinaryMembership({
+                            writer,reader:transport,pair,before,observed,agentConfig,successor,card,target,sync,
+                            verify,verifyOwner,verifyTrust,verifyOptions,verifyProfiles,observeMain,observeProfilePins,
+                            readMain:()=>readProfile(id,'main'),retain:retainApply,
+                            verifyPeers:async()=>{
+                                for(const peer of peerIds)if(!isDeepStrictEqual(await observeProfilePins(ordinaryTransports.get(peer)),pins.get(peer)))
+                                    throw fail('REBUILD_PREVIEW_CHANGED');
+                            },
+                            closeWriter:()=>closeTransports(transports),closeReaders:()=>closeTransports(ordinaryTransports),
+                            finish:membership=>finish({...input,membership}),progress:req.progress,
+                        })};
+                    }
                     if(!req.preview){
                         stockInputs={env,transports:ordinaryTransports,bindings:freshBindings,composition,
                             admittedNodes:composition.nodes,admittedStates:states,verifyApply,
@@ -1025,11 +1063,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             },
             stagePair:(id,pair)=>{if(retire)req.onEffect?.();return transports.get(id).stagePair(pair);},
             putPair:(id,pair)=>transports.get(id).putPair(pair),
-            async finish({desired,removed,retirement,candidates,clientAccepted}){
+            async finish({desired,removed,retirement,candidates,clientAccepted,membership}){
                 const publication=clientAccepted&&(preparedClientPublication??editedExtraPublication);
-                // Same compact bytes staged by transport; publish only after activation and readback.
-                const mainPins=new Map(candidates.filter(p=>p.profile==='main').map(p=>[p.nodeId,
+                if(membership&&(!publication?.update||retire||removed.length))throw fail('REBUILD_LINK_CHANGED');
+                // Membership sync may reformat MAIN; its independent final
+                // digest belongs only to links sourced by the selected portal.
+                const mainPins=membership?new Map([[req.nodeId,membership.mainSha256]]):new Map(candidates.filter(p=>p.profile==='main').map(p=>[p.nodeId,
                     profileSha256(profileBytes(p.config))]));
+                const settledSources=new Map();
                 // Close while the target card and grant still exist: bound
                 // teardown may need both, and custom finish may delete either.
                 if(retire)await closeTransports(transports);
@@ -1041,15 +1082,20 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         settlementSession=session;
                         try{if(prepared)await prepareLinks(keyStore,prepared,{env,persist:true,verify:verifyApply});}
                         finally{settlementSession=undefined;}
-                    }else if(bindings.size)await verifyApply();
-                    for(const state of states.values()){
+                    }else if(membership)await membership.verify();
+                    else if(bindings.size)await verifyApply();
+                    for(const state of membership?[]:states.values()){
                         const result=await State.updateOne({_id:state._id,status:'installed',desiredState:'installed',secretRevision:state.secretRevision,tproxyPort:state.tproxyPort,routeGroup:state.routeGroup??null},{$set:{routingMode:'follow-relay',routingVersion:1}},{session});if(result.matchedCount!==1||retire&&result.acknowledged!==true)throw fail('REBUILD_L2TP_STATE_TRANSITION');
                     }
                     for(const link of desired){
+                        if(membership&&String(link.portalNode)!==req.nodeId)continue;
+                        if(membership)await membership.verifyOwner();
                         const epoch=randomBytes(16).toString('hex'),kcp=isKcp(link);
                         const portalIngress=roles.get(String(link.portalNode))==='portal'&&roles.get(String(link.bridgeNode))==='relay';
                         const exit=portalIngress?storedExit(link.rebuildExit)??null:undefined;
-                        const result=await Link.updateOne({_id:link._id,active:{$ne:false},rebuildDelete:{$ne:true}},
+                        const result=await Link.updateOne({_id:link._id,active:{$ne:false},rebuildDelete:{$ne:true},
+                            ...(membership&&{lifecycle:null,rebuildApplyEpoch:link.rebuildApplyEpoch,
+                                rebuildAppliedMainSha256:link.rebuildAppliedMainSha256})},
                             {$set:{...(isReverse(link)||kcp?unverified:{status:'deployed',lastError:''}),rebuildApplied:appliedLink(link),
                                 rebuildApplyEpoch:epoch,rebuildAppliedMainSha256:mainPins.get(String(link.portalNode)),
                                 ...(exit!==undefined?{rebuildAppliedExit:exit}:{}),
@@ -1058,11 +1104,13 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                                  ...(!portalIngress&&Object.hasOwn(link,'rebuildAppliedExit')?{rebuildAppliedExit:''}:{}),
                                  ...(!kcp?{rebuildKcpApplied:''}:{})}},{session,runValidators:true});
                         if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
+                        if(membership)settledSources.set(String(link._id),{epoch,applied:appliedLink(link),exit});
                     }
                     if(removed.length){const result=await Link.deleteMany({_id:{$in:removed.map(l=>l._id)},...(!retire&&{rebuildDelete:true})},{session});if(result.deletedCount!==removed.length||retire&&result.acknowledged!==true)throw fail('REBUILD_LINK_CHANGED');}
                     if(retire){await req.finish?.(session);await verifyApply();}
                     if(publication?.update){
                         const card=clientPublicationCard;
+                        if(membership)await membership.verify();
                         const prior=Object.hasOwn(card,publicationField)
                             ? {$eq:card[publicationField],$exists:true} : {$exists:false};
                         const result=await Node.updateOne({_id:card._id,active:true,type:'xray',ip:card.ip,
@@ -1070,11 +1118,29 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         publication.update,{session,timestamps:false});
                         if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
                     }
+                    if(membership)await membership.verifyOwner();
                 };
                 if(retire){
                     try{await transactOnce(Link,State,settle);}
                     catch(error){if(error instanceof AcknowledgedCommitCleanupError){req.onCommit?.();throw fail('REBUILD_GRAPH_COMMITTED_CLEANUP_FAILED');}throw error;}
                     req.onCommit?.();
+                }else if(membership){
+                    await transactOnce(Link,Node,settle);
+                    await membership.verifyOwner();
+                    const rows=await observedLinks();
+                    for(const [id,expected] of settledSources){
+                        const row=rows.find(link=>String(link._id)===id);
+                        if(!row||String(row.portalNode)!==req.nodeId||row.rebuildApplyEpoch!==expected.epoch||
+                            row.rebuildAppliedMainSha256!==membership.mainSha256||!isDeepStrictEqual(row.rebuildApplied,expected.applied)||
+                            (expected.exit===undefined?Object.hasOwn(row,'rebuildAppliedExit'):
+                                !isDeepStrictEqual(row.rebuildAppliedExit,expected.exit)))throw fail('REBUILD_LINK_CHANGED');
+                    }
+                    const readback=await Node.findOne({_id:clientPublicationCard._id,active:true,type:'xray'})
+                        .select(`+${publicationField}`).read('primary').readConcern('majority').lean();
+                    const next=publication.update.$set?.[publicationField];
+                    if(!readback||(next===undefined?Object.hasOwn(readback,publicationField):
+                        !isDeepStrictEqual(readback[publicationField],next)))throw fail('REBUILD_LINK_CHANGED');
+                    await membership.verifyOwner();
                 }else if(publication?.update)await Link.db.transaction(settle,{writeConcern:{w:'majority'}});
                 else await Link.db.transaction(settle);
                 try{
