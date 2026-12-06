@@ -38,10 +38,22 @@ function guardMutation(machineId,command){
     return `c3_machine_bytes=$(LC_ALL=C /usr/bin/od -An -v -N 34 -w34 -tx1 -- /etc/machine-id 2>/dev/null) || { printf '%s\\n' ${machineUnavailable} >&2; exit ${guardExit}; }; `+
         `case "$c3_machine_bytes" in '${expected}'|'${expected} 0a') ;; *) printf '%s\\n' ${machineMismatch} >&2; exit ${guardExit};; esac; ${command}`;
 }
+const membershipAgentConfig='/etc/cc-agent/config.json', maxMembershipAgentConfig=65536;
+const membershipAgentCtl='LC_ALL=C systemctl --no-pager --no-ask-password';
+function requireMembershipAgentState(active){
+    // Job is the selected unit's job, not a lock against other systemd users.
+    // A successful stop command alone does not exclude a failed unit result.
+    const state=active?'active':'inactive', sub=active?'running':'dead', pid=active?'[1-9][0-9]*':'0';
+    return `state=$(${membershipAgentCtl} show --all -p LoadState -p ActiveState -p SubState -p MainPID -p Job -p Result -- cc-agent.service); `+
+        `printf '%s\\n' "$state" | LC_ALL=C awk -F= '`+
+        `$0 ~ /^(LoadState=loaded|ActiveState=${state}|SubState=${sub}|MainPID=${pid}|Job=0?|Result=success)$/ && !seen[$1]++ { n++; next } `+
+        `{ bad=1 } END { exit (bad || n!=6) }'`;
+}
 // All shell strings are fixed or constructed from locally generated constants.
 // Profile contents (including REALITY private keys) are only passed via stdin.
 function createTransport(node, SSH=require('./nodeSSH'), authority) {
     const ssh=new SSH(node,authority?.sshOptions), token=randomUUID(), staged=new Map();
+    const ordinaryPortal=!authority&&node.cascadeRole==='portal';
     let connected=false, attemptedStage=false, attestationStarted=false, attested=false, closed=false;
     let execPinned, runtimeUnsafe=false, mainWindowUsed=false;
     // A pooled channel can reconnect between commands. A bound transport keeps
@@ -156,17 +168,65 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         onExec?.();
         return execute ? execute(command,options) : authority?.mainApply ? execPinned(command,options) : ssh.exec(command,options);
     }
-    async function check(command,stdin,write=false,account=false) {
+    async function check(command,stdin,write=false,account=false,onExec) {
         const guarded=authority?.machineId!=null&&write;
         const cmd=guarded?guardMutation(authority.machineId,command):command;
         const options={timeout:60000,...(stdin===undefined?{}:{stdin})};
-        const result=await (account ? runAccount(cmd,options) : run(cmd,options,write));
+        const result=await (account ? runAccount(cmd,options) : run(cmd,options,write,onExec));
         // This refusal only describes this command, not earlier Apply effects.
         if(guarded&&result?.code===guardExit&&result.stdout===''){
             if(result.stderr===`${machineMismatch}\n`)throw authority.merged?identityChanged():fail('REBUILD_L2TP_MACHINE_ID_MISMATCH');
             if(result.stderr===`${machineUnavailable}\n`)throw fail(authority.merged?'REBUILD_L2TP_SSH_CONNECT_FAILED':'REBUILD_L2TP_MACHINE_ID_MISMATCH');
         }
         if(result?.code!==0)throw fail('REBUILD_NODE_COMMAND_FAILED');return result.stdout;
+    }
+    let membershipPhase='unused';
+    const membershipUnknown=()=>Object.assign(fail('REBUILD_MEMBERSHIP_AGENT_OUTCOME_UNKNOWN'),{remoteOutcomeUncertain:true});
+    function requireMembershipPhase(...allowed){
+        if(membershipPhase==='uncertain')throw membershipUnknown();
+        if(!allowed.includes(membershipPhase))throw fail('REBUILD_MEMBERSHIP_AGENT_SEQUENCE');
+    }
+    async function membershipCommand(command,success,stdin){
+        // Reserve before awaiting dispatch. Neither lost acknowledgement nor
+        // a failed state check is authority to replay or to start the agent.
+        membershipPhase='uncertain';
+        try{
+            const result=await run(`set -eu; ${command}`,{timeout:60000,...(stdin===undefined?{}:{stdin})},true);
+            if(result?.code===0&&result.stdout===''&&result.stderr===''){
+                membershipPhase=success;
+                return;
+            }
+        }catch{ /* Keep all raw SSH and shell diagnostics private. */ }
+        throw membershipUnknown();
+    }
+    async function stopMembershipAgent(){
+        requireMembershipPhase('unused');
+        // cc-agent may persist MAIN during shutdown; the caller must read
+        // the drained MAIN before deriving/using a candidate staged pair.
+        await membershipCommand(`${membershipAgentCtl} stop cc-agent.service; ${requireMembershipAgentState(false)}`,'stopped');
+    }
+    async function putMembershipAgentConfig(input){
+        requireMembershipPhase('stopped');
+        const {beforeSha256,after}=input??{};
+        if(typeof beforeSha256!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(beforeSha256)||
+            !Buffer.isBuffer(after)||after.length===0||after.length>maxMembershipAgentConfig){
+            throw fail('REBUILD_MEMBERSHIP_AGENT_CONFIG_INVALID');
+        }
+        const bytes=Buffer.from(after), afterSha256=profileSha256(bytes), path=membershipAgentConfig;
+        // Do not publish partial stdin. Check the live file's digest as the
+        // last operation before rename, under the caller's writer exclusion.
+        await membershipCommand(`umask 077; test ! -L /etc/cc-agent; stage=$(mktemp -- ${path}.rebuild-XXXXXXXXXX); `+
+            `trap 'rm -f -- "$stage"' EXIT; cat > "$stage"; chmod 0600 -- "$stage"; `+
+            `digest=$(sha256sum -- "$stage"); test "\${digest%% *}" = '${afterSha256}'; `+
+            `${requireMembershipAgentState(false)}; test ! -L /etc/cc-agent; test ! -L ${path}; test -f ${path}; `+
+            `test "$(stat -c %s -- ${path})" -le ${maxMembershipAgentConfig}; `+
+            `digest=$(sha256sum -- ${path}); test "\${digest%% *}" = '${beforeSha256}'; mv -fT -- "$stage" ${path}; `+
+            `digest=$(sha256sum -- ${path}); test "\${digest%% *}" = '${afterSha256}'`,'config-written',bytes);
+    }
+    async function startMembershipAgent(){
+        requireMembershipPhase('stopped','config-written');
+        await membershipCommand(`${requireMembershipAgentState(false)}; ${membershipAgentCtl} start cc-agent.service; `+
+            requireMembershipAgentState(true),'started');
     }
     async function read(profile,expectedSha256,exact=false,alternateSha256,observeSha256){
         if(!Object.hasOwn(paths,profile))throw fail('REBUILD_INVALID_PROFILE');
@@ -368,7 +428,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     async function prepareActivation(){
         networkProof=await relayNetwork('prepare');
     }
-    async function putPair(accountMap){
+    async function putPair(accountMap,onMainPublication){
         if(staged.size!==2)throw fail('REBUILD_PAIR_NOT_STAGED');
         const side=staged.get('bridge');
         const account=accountMap!==undefined;
@@ -392,12 +452,18 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         }
         // Release the previous socket owner before moving any listener between
         // services; enable both effective profiles for a normal unattended boot.
-        if(side.state==='loaded'&&!bridgeUnchanged)await check('systemctl stop xray-bridge.service',undefined,true);
+        // BRIDGE may change even if the later MAIN rename isn't dispatched.
+        // Signal once before the first possible live effect of this pair.
+        let firstLive=onMainPublication===undefined?undefined:()=>{
+            firstLive=undefined;
+            onMainPublication();
+        };
+        if(side.state==='loaded'&&!bridgeUnchanged)await check('systemctl stop xray-bridge.service',undefined,true,false,firstLive);
         for(const profile of authority?.installation ? [] : ['bridge','main']){
             const path=paths[profile], f=temp(profile);
             // Keep an existing profile's service readability and privileges;
             // classic freshly provisioned bridge units run as nobody.
-            await check(`set -eu; if test -f ${path}; then chown --reference=${path} ${f}; chmod --reference=${path} ${f}; else chown root:$(id -gn nobody) ${f}; chmod 0640 ${f}; fi; mv -fT ${f} ${path}`,undefined,true);
+            await check(`set -eu; if test -f ${path}; then chown --reference=${path} ${f}; chmod --reference=${path} ${f}; else chown root:$(id -gn nobody) ${f}; chmod 0640 ${f}; fi; mv -fT ${f} ${path}`,undefined,true,false,firstLive);
         }
         if(side.active && side.state==='not-found'){
             if(authority?.installation)await check('systemctl daemon-reload',undefined,true);
@@ -457,7 +523,13 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         try{if(!accountProfileUsed)await clearStages();}
         finally{closed=true;if(connected||attestationStarted)ssh.disconnect();}
     }
-    return {read,readMainSha256,requireSupportedCore,requireSupportedCoreIdentity,stagePair:pair=>stagePair(pair),putPair:()=>putPair(),close,checkMainRoutingService,
+    return {read,readMainSha256,requireSupportedCore,requireSupportedCoreIdentity,stagePair:pair=>stagePair(pair),putPair(_pair,onMainPublication){
+        if(onMainPublication===undefined)return putPair();
+        if(!ordinaryPortal||typeof onMainPublication!=='function')return Promise.reject(fail('REBUILD_MEMBERSHIP_AGENT_SEQUENCE'));
+        // Synchronous phase notification, not an asynchronous authorization hook.
+        return putPair(undefined,onMainPublication);
+    },close,checkMainRoutingService,
+        ...(ordinaryPortal&&{stopMembershipAgent,putMembershipAgentConfig,startMembershipAgent}),
         ...(authority&&{attest}),
         ...(authority?.unreachable&&{async unreachableExec(command,options,{verify,beforeEffect}={}){
             if(beforeEffect===undefined ? options?.stdin!==undefined
