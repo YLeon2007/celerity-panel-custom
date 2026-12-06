@@ -14,7 +14,7 @@ from rebuildTransitDirectReceipt import direct_main_wire
 from rebuildTransitMainHost import _trusted_file, create_main_session, verify_manager_scope
 from rebuildTransitMainRuntime import (
     MAX_INBOUNDS, MAX_ROUTES, MainRuntimeObserver, RouteCheck, _PackagedProof,
-    _alive, _bounded_read, _exec_identity,
+    _alive, _boot_offset_lower, _bounded_read, _config_predates_birth, _exec_identity,
 )
 from rebuildTransitMainSession import AUTHORITY, HostMainFlock
 from rebuildTransitMainWindow import (
@@ -148,6 +148,7 @@ class _Authority:
             if pin is None:
                 raise WindowError(AUTHORITY)
             _alive(fd)
+            off_before = _boot_offset_lower()
             prefix, sep, suffix = _bounded_read(root / 'stat', 4096).rpartition(b') ')
             stat = suffix.split()
             require(sep and prefix.startswith(f'{pid} ('.encode('ascii')) and len(stat) > 19
@@ -158,11 +159,8 @@ class _Authority:
             config = (root / 'root' / _AGENT_CONFIG.relative_to('/')).stat()
             require((_file_generation(binary), _file_metadata(binary)) == pin[3]
                     and (_file_generation(config), _file_metadata(config)) == pin[2], AUTHORITY)
-            btime = re.findall(rb'^btime ([1-9][0-9]{0,19})$', _bounded_read(Path('/proc/stat'), 1 << 20), re.M)
-            require(len(btime) == 1 and int(stat[19]) > 0, AUTHORITY)
-            # btime rounds down. Do not accept a post-birth generation.
-            born = int(btime[0]) * 10**9 + int(stat[19]) * 10**9 // os.sysconf('SC_CLK_TCK')
-            require(pin[2][0][2] <= born, AUTHORITY)
+            ticks = int(stat[19])
+            require(ticks > 0 and _config_predates_birth(config.st_ctime_ns, ticks, off_before), AUTHORITY)
             _alive(fd)
         finally:
             os.close(fd)

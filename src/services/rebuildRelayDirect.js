@@ -408,7 +408,7 @@ function bundledMembershipReceiverCommand(proof, expectedProofSha256) {
 const membershipModules = [
     ['rebuildMembershipPlan', 'c0f129193eb2368be75a103f097d48b6506ae6843960d0f86a0da5f99817e915'],
     ['rebuildMembershipJournal', '5218fd48fa3ac4215bc62b5878047d3cdbd3bef0261d262f841f5facb35f6cbf'],
-    ['rebuildMembershipWindow', '188d4827298b22f379e30a016072ac1046425fe9541005732146d6b41fa1f25a'],
+    ['rebuildMembershipWindow', '9ff0066775d03ec823861d31d9b5072e45abd602bb090e9e8cb7eb3670751ab2'],
     ['rebuildMembershipReceiver', '95142469e00406687c5cdebda6c235df7fb10bb6a523dd23025ceca268a6ef55'],
 ];
 function bundledHeldReceiver(bootstrap, proof, membership) {

@@ -2,6 +2,8 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createHash } = require('node:crypto');
+const { spawnSync } = require('node:child_process');
+const { join } = require('node:path');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { appliedLink } = require('../rebuildAppliedLink');
 const { planSerialScopedTransition } = require('../rebuildTransitActivationPlan');
@@ -70,6 +72,7 @@ function fixture(withdrawal = false, { verifyApply = async () => {}, rollover = 
             return JSON.parse(Buffer.from(entry.snap.data, 'base64'));
         }, async observeMain(command) {
             entry.observationCount++;
+            entry.observeCommand = command;
             assert.match(command, /^exec \/usr\/bin\/timeout -k 1s 10s \/usr\/bin\/env -i LC_ALL=C \/usr\/bin\/python3 -I -B -c /);
             assert.ok(!command.includes('synthetic-agent-token'));
             const { data, agentConfig: pin, ...snap } = entry.snap;
@@ -91,6 +94,21 @@ function fixture(withdrawal = false, { verifyApply = async () => {}, rollover = 
         verifyApply, confirmation: { before, after }, stores: { journal: {}, artifacts }, selectedMainTransition });
     return { admit, args: { ids, nodes, states, async verify() {} }, ids, steps, entries, states, relay, machineId, network, env, pins,
         selectedMainTransition };
+}
+
+for (const [scenario, expected] of [['write-then-restart', true], ['write-then-restart-first-closer', true],
+    ['restart-then-write', false], ['same-tick', false]]) {
+    test(`agent config epoch: ${scenario}`, async () => {
+        const f = fixture();
+        await f.admit(f.args);
+        const input = f.entries.get(f.steps[0].nodeId).observeCommand;
+        assert.ok(input);
+        const result = spawnSync('/usr/bin/python3', ['-IB', join(__dirname, 'helpers/agentConfigEpochFixture.py'), scenario],
+            { input, encoding: 'utf8', timeout: 5000 });
+        assert.ifError(result.error);
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout), { observer: expected, receiver: expected, membership: expected });
+    });
 }
 
 test('selected authority advances only the matching staged agent config pin and binds terminal evidence', async () => {

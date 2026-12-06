@@ -69,6 +69,18 @@ def _need(ok):
     require(ok, RUNTIME)
 
 
+def _boot_offset_lower():
+    # As in the standalone MAIN observer, realtime first gives a lower
+    # bound on the stable offset, even if sampling is interrupted.
+    return time.clock_gettime_ns(time.CLOCK_REALTIME) - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
+
+def _config_predates_birth(ctime_ns, start_ticks, off_before):
+    off_max = max(off_before, _boot_offset_lower())
+    # /proc/PID/stat floors the BOOTTIME start to a user clock tick.
+    return ctime_ns - off_max <= start_ticks * 10**9 // os.sysconf('SC_CLK_TCK')
+
+
 def _canonical(obj, *names):
     # Go's config decoder also matches case-insensitive field aliases.
     folded = {name.casefold() for name in names}

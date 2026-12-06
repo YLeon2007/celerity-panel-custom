@@ -25,7 +25,8 @@ from uuid import uuid4
 from rebuildMembershipJournal import MembershipJournal, image_pin, observe
 from rebuildMembershipPlan import AGENT_LIMIT, API, MembershipPlan, _agent
 from rebuildTransitMainRuntime import (
-    MainRuntimeObserver, PROC_FDS_LIMIT, PROC_TABLE_LIMIT, _alive, _bounded_read, _canonical, _exchange, _exec_identity, _id,
+    MainRuntimeObserver, PROC_FDS_LIMIT, PROC_TABLE_LIMIT, _alive, _boot_offset_lower, _bounded_read,
+    _canonical, _config_predates_birth, _exchange, _exec_identity, _id,
 )
 from rebuildTransitMainSession import DIRECT_LOCK, HostMainFlock, MainSnapshot, RESTART, START, STOP, _generation, _json_bytes
 from rebuildTransitMainWindow import (
@@ -79,6 +80,7 @@ def _dead(fd):
 
 def _process(row, fd, argv, config_path, image, executable, *, born_after=False):
     _alive(fd)
+    off_before = _boot_offset_lower() if born_after else None
     pid = int(row['MainPID'])
     root = Path('/proc') / str(pid)
     prefix, sep, suffix = _bounded_read(root / 'stat', 4096).rpartition(b') ')
@@ -94,10 +96,7 @@ def _process(row, fd, argv, config_path, image, executable, *, born_after=False)
           and executable == (_file_generation(running), _file_metadata(running))
           and (image.generation, image.metadata) == (_file_generation(config), _file_metadata(config)))
     if born_after:
-        # Same conservative stock receiver check: btime is rounded down.
-        boot = re.findall(rb'^btime ([1-9][0-9]{0,19})$', _bounded_read(Path('/proc/stat'), 1 << 20), re.M)
-        _need(len(boot) == 1 and image.generation[2] <= int(boot[0]) * 10**9
-              + ticks * 10**9 // os.sysconf('SC_CLK_TCK'))
+        _need(_config_predates_birth(config.st_ctime_ns, ticks, off_before))
     _alive(fd)
     return ProcessPin(pid, row['InvocationID'], ticks, executable, net)
 

@@ -43,7 +43,7 @@ function agentTarget(node) {
 // Independent, stdin-free snapshot observation on the same authenticated SSH
 // client. Never return MAIN bytes, agent credentials, or raw manager output.
 // The receiver still owns exclusion, runtime TestRoute, and final DIRECT CAS.
-const observeScript = String.raw`import os, stat, sys, json, hashlib, subprocess, re
+const observeScript = String.raw`import os, stat, sys, json, hashlib, subprocess, re, time
 
 check = 'observe-init'
 
@@ -59,6 +59,10 @@ def file(path, bound):
 
 def gen(s):
     return [str(s.st_dev), str(s.st_ino), str(s.st_ctime_ns)]
+
+def boot_offset_lower():
+    # Sample realtime first: elapsed time can only lower the offset estimate.
+    return time.clock_gettime_ns(time.CLOCK_REALTIME) - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 
 def unique(pairs):
     pairs = list(pairs)
@@ -109,6 +113,7 @@ def main():
     check = 'observe-xray-unit'
     x = unit('xray.service',xbin,args)
     check = 'observe-agent-unit'
+    off_before = boot_offset_lower()
     a = unit('cc-agent.service',abin,[[abin.encode(),b'']])
     check = 'observe-main-file'
     s, data = file(main,8<<20)
@@ -131,10 +136,8 @@ def main():
     check = 'observe-listener'
     owns_port(a[0],port)
     check = 'observe-agent-config-epoch'
-    # btime rounds down: refuse rather than accepting a post-birth config.
-    with open('/proc/stat', 'rb') as f:
-        boot = next(int(row.split()[1]) for row in f if row.startswith(b'btime '))
-    assert ac.st_ctime_ns <= boot*10**9 + a[2]*10**9//os.sysconf('SC_CLK_TCK')
+    off_max = max(off_before, boot_offset_lower())
+    assert ac.st_ctime_ns - off_max <= a[2]*10**9//os.sysconf('SC_CLK_TCK')
     check = 'observe-files-resample'
     assert gen(s) == gen(os.stat(main,follow_symlinks=False)) and gen(ac) == gen(os.stat(path,follow_symlinks=False))
     check = 'observe-xray-resample'
