@@ -1,6 +1,7 @@
 'use strict';
 
-const { createHash, randomBytes } = require('node:crypto');
+const { createHash, createHmac, randomBytes } = require('node:crypto');
+const { isIP } = require('node:net');
 const { performance } = require('node:perf_hooks');
 const { isDeepStrictEqual } = require('node:util');
 const { serializeLinkHealth, publishLinkHealth, publicationFailed, checkedHealthWrite } = require('./rebuildLinkHealthPublication');
@@ -14,6 +15,12 @@ const noObservation = { lastHealthCheck: null, latencyMs: null };
 const unverified = Object.freeze({ status: 'deployed', ...noObservation, lastError: '' });
 const observationSelect = '+rebuildApplied +rebuildApplyEpoch +rebuildReverseObservation +rebuildKcpApplied';
 const maxAgeMs = 90_000;
+const maxLatencyAgeMs = 180_000;
+// 1.6.52 casts and compares the whole ordered proof, and its lean public
+// view can copy unknown root fields. Store age and SSH affinity only here.
+const latencyBindingKey = randomBytes(32);
+const latencies = new Map();
+const maxLatencies = 4096;
 const timeoutMs = 2_000; // Mongo reads/writes.
 // Agent samples the native heartbeat for 11s, with a 13s handler deadline.
 const observationTimeoutMs = 15_000;
@@ -90,6 +97,26 @@ function subject(link) {
             updatedAt.getTime(), epoch])) };
 }
 
+const dateMs = date => date instanceof Date ? date.getTime() : NaN;
+function latencyTime(sample, row) {
+    const at = dateMs(sample?.latencyObservedAt);
+    return Number.isFinite(sample?.latencyMs) && sample.latencyMs > 0 && at > +row.updatedAt ? at : NaN;
+}
+const freshLatency = (at, now) => at <= now && now - at <= maxLatencyAgeMs;
+
+function rememberedLatency(row, target) {
+    const proof = row.rebuildReverseObservation;
+    if (!target || proof?.generation !== target.generation) return;
+    const rtt = latencies.get(target.linkId);
+    if (rtt && isDeepStrictEqual(proof, rtt.proof)) return rtt;
+}
+
+function latencyBinding(node, peerIp) {
+    if (!node || !isIP(peerIp) || peerIp.includes('%') || (!node.ssh?.password && !node.ssh?.privateKey)) return null;
+    return createHmac('sha256', latencyBindingKey).update(JSON.stringify([mainCardBinding(node),
+        node.xray?.agentPort, node.xray?.agentTls, node.ssh.port, node.ssh.username, node.ssh.password, node.ssh.privateKey, peerIp])).digest('hex');
+}
+
 // Read-time expiry also covers a stopped cron, and raw legacy status is never proof.
 function projectReverseHealth(row, now = Date.now()) {
     const { rebuildApplied, rebuildReverseObservation: proof, rebuildApplyEpoch, observationExpiresAt, ...link } = row;
@@ -97,10 +124,12 @@ function projectReverseHealth(row, now = Date.now()) {
     if (!appliedStatuses.includes(link.status)) return { ...link, ...noObservation };
     const observedAt = proof?.observedAt instanceof Date ? proof.observedAt.getTime() : NaN;
     const expiresAt = observedAt + maxAgeMs;
+    const target = subject(row);
     if (proof?.version === 1 && proof.established === true && typeof proof.generation === 'string'
         && observedAt <= now && now < expiresAt
-        && proof.generation === subject(row)?.generation) {
-        const latencyMs = Number.isFinite(proof.latencyMs) && proof.latencyMs > 0 ? proof.latencyMs : null;
+        && proof.generation === target?.generation) {
+        const rtt = rememberedLatency(row, target);
+        const latencyMs = freshLatency(rtt?.at, now) ? rtt.ms : null;
         return { ...link, ...unverified, status: 'online', latencyMs, lastHealthCheck: proof.observedAt, observationExpiresAt: expiresAt };
     }
     // Explicit null (unlike a missing receipt on legacy rows) marks a draft
@@ -118,9 +147,12 @@ function reverseSample(row) {
     const at = proof.observedAt instanceof Date ? proof.observedAt.getTime() : NaN;
     if (!Number.isFinite(at) || at <= 0) return;
     const status = proof.established ? 'online' : 'deployed';
-    const latencyMs = proof.established && Number.isFinite(proof.latencyMs) && proof.latencyMs > 0 ? proof.latencyMs : null;
-    return { id: target.linkId, key: JSON.stringify([target.generation, at, status, latencyMs]),
-        at, expires: at + maxAgeMs, status, latencyMs };
+    const rtt = proof.established ? rememberedLatency(row, target) : undefined;
+    const rttAt = rtt?.at;
+    const latencyMs = rtt?.ms ?? null;
+    return { id: target.linkId, key: JSON.stringify([target.generation, at, status, latencyMs, rttAt]),
+        at, expires: at + maxAgeMs, status, latencyMs,
+        ...(latencyMs !== null && { latencyAt: rttAt, latencyExpiresAt: rttAt + maxLatencyAgeMs }) };
 }
 
 function reverseDrawerEvidence(sample, now) {
@@ -164,56 +196,85 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
         const observedAt = new Date(Date.now());
         const node = await receiver(target.listener);
         let observation = node?.xray?.agentToken ? await getObservation(request, node, target) : null;
-        let latencyMs = null;
+        const prior = row.rebuildReverseObservation;
+        const remembered = rememberedLatency(row, target);
+        const priorAt = remembered?.at;
+        let sample, peerIp, binding;
+        const canRetain = freshLatency(priorAt, +observedAt);
         // The authenticated agent is the health proof. RTT is advisory only.
-        if (observation === true && readLatency && (node.ssh?.password || node.ssh?.privateKey)) {
+        if (node?.xray?.agentToken && (node.ssh?.password || node.ssh?.privateKey) &&
+            ((observation === true && readLatency) || canRetain)) {
             try {
-                const dialer = await peer(target.dialer);
-                if (dialer?.ip) {
-                    const ms = await readLatency(node, target.port, dialer.ip);
-                    if (ms != null && (await peer(target.dialer))?.ip === dialer.ip) latencyMs = ms;
-                }
+                peerIp = (await peer(target.dialer))?.ip;
+                binding = latencyBinding(node, peerIp);
+                if (binding && observation === true && readLatency) sample = await readLatency(node, target.port, peerIp);
             } catch { /* Advisory only. */ }
+            if (binding && (sample || canRetain)) {
+                try { if ((await peer(target.dialer))?.ip !== peerIp) binding = null; }
+                catch { binding = null; }
+            } else binding = null;
         }
+        let current;
         if (observation !== null) {
-            const current = await receiver(target.listener);
+            current = await receiver(target.listener);
             if (!current || current.ip !== node.ip || current.xray?.agentToken !== node.xray.agentToken
                 || current.xray?.agentPort !== node.xray.agentPort || current.xray?.agentTls !== node.xray.agentTls) observation = null;
-            if (current?.cascadeRole !== node.cascadeRole || ['port', 'username', 'password', 'privateKey']
-                .some(key => current?.ssh?.[key] !== node.ssh?.[key])) latencyMs = null;
-            if (latencyMs !== null) {
-                try {
-                    if (!current || !isDeepStrictEqual(mainCardBinding(current), mainCardBinding(node))) latencyMs = null;
-                } catch { latencyMs = null; } // Invalid stored identity affects RTT only.
-            }
+        } else if (binding) {
+            try { current = await receiver(target.listener); } catch { /* Retention is advisory. */ }
+        }
+        if (binding) {
+            try { if (binding !== latencyBinding(current, peerIp)) binding = null; }
+            catch { binding = null; }
         }
         // Receipt order differs between native settlement and the ODM. Check
         // the readback by value, but use its unchanged BSON field order at CAS.
         const persisted = await Link.collection.findOne({ _id: row._id }, {
-            projection: { rebuildApplied: 1 }, maxTimeMS: timeoutMs,
+            projection: { rebuildApplied: 1, rebuildReverseObservation: 1 }, maxTimeMS: timeoutMs,
         });
-        if (!isDeepStrictEqual(persisted?.rebuildApplied, row.rebuildApplied)) return false;
+        if (!isDeepStrictEqual(persisted?.rebuildApplied, row.rebuildApplied) ||
+            !isDeepStrictEqual(persisted?.rebuildReverseObservation, prior)) return false;
 
         const now = Date.now();
         if (now < +observedAt || now >= +observedAt + maxAgeMs) observation = null;
         const established = observation === true;
-        if (!established || !Number.isFinite(latencyMs) || latencyMs <= 0) latencyMs = null;
+        const sameBinding = binding && binding === remembered?.binding;
+        const retain = sameBinding && freshLatency(priorAt, now);
+        // If the previous proof could not retain this binding, a snapshot
+        // predating that proof cannot repopulate the RTT (e.g. peer A -> B -> A).
+        const floor = sameBinding && Number.isFinite(priorAt) ? priorAt : dateMs(prior?.observedAt);
+        const nextAt = latencyTime(sample, row);
+        const fresh = established && binding && freshLatency(nextAt, now) &&
+            (!prior || sameBinding || nextAt >= +observedAt) &&
+            (!Number.isFinite(floor) || nextAt > floor);
+        const rtt = fresh ? { ms: sample.latencyMs, at: nextAt, binding } : retain ? remembered : null;
         const exact = key => Object.hasOwn(row, key) ? row[key] : { $exists: false };
-        const update = { rebuildReverseObservation: { version: 1, generation: target.generation, observedAt, established, latencyMs,
-            ...(observation === false && { confirmed: true }) } };
+        // Preserve both the legacy BSON order and the meaning of its RTT:
+        // OLD cannot tell a cached/retained sample from a new measurement.
+        const proof = { version: 1, generation: target.generation, observedAt, established,
+            latencyMs: fresh && nextAt >= +observedAt ? rtt.ms : null, ...(observation === false && { confirmed: true }) };
+        const update = { rebuildReverseObservation: proof };
         const write = async () => {
             await Link.validate(update, ['rebuildReverseObservation']);
             // Bypass Mongoose filter casting and automatic timestamps.
-            return Link.collection.updateOne({ ...tupleFilter,
+            const result = await Link.collection.updateOne({ ...tupleFilter,
                 _id: row._id, portalNode: row.portalNode, bridgeNode: row.bridgeNode,
                 updatedAt: row.updatedAt, rebuildApplyEpoch: exact('rebuildApplyEpoch'),
                 tunnelPort: row.tunnelPort, tunnelUuid: row.tunnelUuid, tunnelEncryption: exact('tunnelEncryption'),
-                rebuildReverseObservation: exact('rebuildReverseObservation'),
+                rebuildReverseObservation: prior === null ? { $type: 'null' }
+                    : Object.hasOwn(persisted, 'rebuildReverseObservation') ? persisted.rebuildReverseObservation : { $exists: false },
                 rebuildApplied: persisted.rebuildApplied,
                 // Embedded-document equality also matches an array containing
                 // the same document. It must still be the receipt object.
                 'rebuildApplied.0': { $exists: false },
             }, { $set: update }, { maxTimeMS: timeoutMs });
+            if (result?.acknowledged === true && result.matchedCount === 1) {
+                latencies.delete(target.linkId);
+                if (rtt) {
+                    latencies.set(target.linkId, { ...rtt, proof });
+                    if (latencies.size > maxLatencies) latencies.delete(latencies.keys().next().value);
+                }
+            }
+            return result;
         };
         const result = serializeLinkHealth() ? await publishLinkHealth(async () => checkedHealthWrite(await write()), reverseSample(row)) : await write();
         return result?.matchedCount === 1 && established;

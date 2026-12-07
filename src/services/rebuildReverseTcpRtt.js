@@ -7,8 +7,10 @@ const { mainCardIdentity } = require('./rebuildMainAuthority');
 
 const snapshotTtl = 60_000;
 const warningTtl = 600_000;
-const maxConcurrent = 2;
-const snapshots = new Map(), active = new Map(), warnings = new Map();
+const maxConcurrent = 4;
+const maxQueued = 16;
+const slotWaitMs = 3_000;
+const snapshots = new Map(), active = new Map(), queued = new Map(), warnings = new Map();
 const fingerprintKey = randomBytes(32);
 const fingerprint = text => createHmac('sha256', fingerprintKey).update(text).digest('hex');
 
@@ -104,11 +106,15 @@ function warnUnavailable(id) {
 async function loadSnapshot(id, key, card) {
     try {
         const NodeSSH = require('./nodeSSH');
+        // Lower bound on capture time. Neither waiting for the slot nor a
+        // later cache hit may timestamp an older snapshot as a fresh sample.
+        const capturedAt = Date.now();
         const { code, stdout, stderr } = await new NodeSSH(card).readTcpInfo();
         if (code !== 0 || stderr.trim()) throw new Error('RTT snapshot unavailable');
         const ports = parseSnapshot(stdout);
-        remember(snapshots, id, { key, ports }, snapshotTtl);
-        return ports;
+        const snapshot = { key, ports, capturedAt };
+        remember(snapshots, id, snapshot, snapshotTtl);
+        return snapshot;
     } catch {
         warnUnavailable(id);
         remember(snapshots, id, { key, ports: null }, snapshotTtl);
@@ -116,7 +122,44 @@ async function loadSnapshot(id, key, card) {
     }
 }
 
-async function readReverseTcpRtt(node, port, dialerIp) {
+function startSnapshot(id, entry) {
+    active.set(id, entry);
+    entry.resolve(loadSnapshot(id, entry.key, entry.card).finally(() => {
+        active.delete(id);
+        for (const [nextId, next] of queued) {
+            if (active.size >= maxConcurrent) break;
+            forget(queued, nextId);
+            // The completion microtask can run before a due timer. Never
+            // dispatch an expired entry, even in that ordering.
+            if (performance.now() >= next.deadline) next.resolve(null);
+            else startSnapshot(nextId, next);
+        }
+    }));
+}
+
+function admitSnapshot(id, key, card) {
+    if (active.size >= maxConcurrent && queued.size >= maxQueued) return null;
+    let resolve;
+    const work = new Promise(done => { resolve = done; });
+    const entry = { key, card, resolve, work };
+    if (active.size < maxConcurrent) startSnapshot(id, entry);
+    else {
+        entry.deadline = performance.now() + slotWaitMs;
+        entry.timer = setTimeout(() => {
+            queued.delete(id);
+            resolve(null);
+        }, slotWaitMs);
+        queued.set(id, entry);
+    }
+    return entry;
+}
+
+function result(snapshot, port, peer) {
+    const latencyMs = snapshot?.ports?.get(port)?.get(peer);
+    return latencyMs === undefined ? null : { latencyMs, latencyObservedAt: new Date(snapshot.capturedAt) };
+}
+
+async function readReverseTcpRttSample(node, port, dialerIp) {
     const dialer = canonicalAddress(dialerIp);
     if (!validPort(port) || !dialer || (!node?.ssh?.password && !node?.ssh?.privateKey)) return null;
     const id = String(node._id ?? node.id ?? '');
@@ -126,21 +169,13 @@ async function readReverseTcpRtt(node, port, dialerIp) {
         const peer = fingerprint(dialer);
         const cached = snapshots.get(id);
         if (cached) {
-            if (cached.key === key && performance.now() < cached.expires) return cached.ports?.get(port)?.get(peer) ?? null;
+            if (cached.key === key && performance.now() < cached.expires) return result(cached, port, peer);
             forget(snapshots, id);
         }
-        let pending = active.get(id);
-        if (pending && pending.key !== key) return null;
-        if (!pending) {
-            // Zero-length queue: coalesce an exact card, but shed other work
-            // under load rather than delay authenticated health publication.
-            if (active.size >= maxConcurrent) return null;
-            const work = loadSnapshot(id, key, card).finally(() => active.delete(id));
-            pending = { key, work };
-            active.set(id, pending);
-        }
-        const ports = await pending.work;
-        if (ports && captureCard(node).key === key) return ports.get(port)?.get(peer) ?? null;
+        const pending = active.get(id) ?? queued.get(id) ?? admitSnapshot(id, key, card);
+        if (!pending || pending.key !== key) return null;
+        const snapshot = await pending.work;
+        if (snapshot && captureCard(node).key === key) return result(snapshot, port, peer);
         return null;
     } catch {
         warnUnavailable(id);
@@ -148,4 +183,8 @@ async function readReverseTcpRtt(node, port, dialerIp) {
     }
 }
 
-module.exports = { minimumSrtt, readReverseTcpRtt };
+async function readReverseTcpRtt(node, port, dialerIp) {
+    return (await readReverseTcpRttSample(node, port, dialerIp))?.latencyMs ?? null;
+}
+
+module.exports = { minimumSrtt, readReverseTcpRtt, readReverseTcpRttSample };
