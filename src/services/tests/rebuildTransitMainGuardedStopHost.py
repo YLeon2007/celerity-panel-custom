@@ -1,0 +1,299 @@
+"""Scoped STOP over real pipes, flock and files. Only native command results are modeled."""
+import base64
+import contextlib
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import rebuildTransitMainHost as host
+import rebuildTransitMainReceiver as receiver
+from rebuildTransitMainSession import HostMainFlock, STOP
+from rebuildTransitMainWindow import UNIT, XRAY
+import rebuildTransitMainSessionHost as model
+import rebuildTransitMainWireHost as stock
+from rebuildTransitMainWireHost import compact, digest, target
+
+
+IDENTITY = dict(scope='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+                operationId='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+                fenceId='cccccccc-cccc-4ccc-8ccc-cccccccccccc', planDigest='d' * 64, nodeId='e' * 24)
+BRIDGE_UNIT = 'xray-bridge.service'
+NO_EFFECT = 'REBUILD_MAIN_STOP_NO_EFFECT'
+UNKNOWN = 'REBUILD_MAIN_WIRE_UNCONFIRMED'
+
+
+def before_sha(read):
+    br = read['bridge']
+    return digest(compact(['rebuild-main-stop-before-v1',
+                           [digest(base64.b64decode(read['data'])), read['metadata'], read['generation'], read['xray']],
+                           [br['sha256'], br['metadata'], br['generation'], br['invocationId']], read['agent']]))
+
+
+def receipt(before, step='step-1', direction='forward'):
+    binding = digest(compact(['rebuild-main-stop-no-effect-v1', *IDENTITY.values(), step, direction, before]))
+    return {'ok': False, 'reason': NO_EFFECT, 'bindingSha256': binding}
+
+
+def replace(path, data=None):
+    stage = path.with_name('independent-agent-stage')
+    stage.write_bytes(path.read_bytes() if data is None else data)
+    stage.chmod(path.stat().st_mode & 0o777)
+    stage.replace(path)
+
+
+def fixture(root, fault):
+    main, bridge, cgroup, lock = (root / name for name in ('MAIN', 'BRIDGE', 'slice', 'lock'))
+    manager = model.System(cgroup)
+    bridge_inv = 'd' * 32
+    armed = False
+    trace = root / 'trace'
+
+    def record(event):
+        with trace.open('a') as stream:
+            stream.write(event + '\n')
+
+    def exchange(args, data, *, timeout, limit, end):
+        nonlocal bridge_inv, armed
+        assert data == b'' and timeout > 0
+        if args == host._ACTIVE_SHOW:
+            active = {XRAY: f'{manager.xray_generation + 300:032x}'}
+            if fault != 'inactive-bridge':
+                active[BRIDGE_UNIT] = 'e' * 32 if (root / 'runtime-drift').exists() else bridge_inv
+            if manager.active:
+                active[UNIT] = manager.inv
+            return '\n'.join(f'Id={name}\nLoadState=loaded\nActiveState=active\nInvocationID={inv}\n'
+                             for name, inv in active.items()).encode()
+        if args == host._JOBS:
+            if fault.startswith('late-') and (root / 'stop').exists() and not armed:
+                armed = True
+                record('manager-preflight')
+                if fault == 'late-main-generation':
+                    while not (root / 'continue').exists() and time.monotonic() < end:
+                        time.sleep(0.005)
+                    assert (root / 'continue').exists()
+                elif fault == 'late-main-roster':
+                    replace(main, model.config(users=[{'id': 'background'}]))
+                elif fault == 'late-bridge-generation':
+                    replace(bridge)
+            return b''
+        if args == STOP:
+            record('stop')
+            result = manager(list(args), timeout)
+            manager.events.unlink()
+            manager.cg.rmdir()
+            if fault == 'shutdown-flush':
+                replace(main, model.config(users=[{'id': 'drained'}]))
+            if fault == 'shutdown-same-bytes':
+                replace(main)
+            if fault == 'shutdown-bridge':
+                replace(bridge)
+            if fault == 'stop-reply-loss':
+                while not (root / 'continue').exists() and time.monotonic() < end:
+                    time.sleep(0.005)
+            if fault == 'stop-child-error':
+                raise subprocess.SubprocessError('modeled loss after dispatch')
+            return result.encode()
+        if args in (host.RESTART, host.START):
+            record(args[1])
+            if args == host.RESTART:
+                manager.xray_generation += 1
+                return b''
+            manager.cg.mkdir()
+        return manager(list(args), timeout).encode()
+
+    original = host.HostMainSession
+
+    def session(*args, **kw):
+        obj = original(*args, **kw, main=main, cgroup_root=cgroup)
+        obj._window._sleep = manager.sleep
+        if fault == 'dispose':
+            close = obj._close
+            def lose_close(error):
+                close(error)
+                record('step-disposed')
+                raise OSError('modeled cleanup acknowledgement loss')
+            obj._close = lose_close
+        return obj
+
+    bootstrap = dict(machineId=None, managed=['vless-in'], direct=None,
+                     routes=[dict(inboundTag='vless-in', network='tcp', targetPort=443,
+                                  outboundTag='selected', targetIP='127.0.0.1')], scopedStop=IDENTITY)
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.object(host, 'DIRECT_LOCK', lock))
+        stack.enter_context(patch.object(host, 'BRIDGE_CONFIG', bridge, create=True))
+        stack.enter_context(patch.object(host, '_exchange', exchange))
+        stack.enter_context(patch.object(host, 'MainRuntimeObserver', lambda *a, **k: lambda *_: True))
+        stack.enter_context(patch.object(host, 'HostMainSession', session))
+        stack.enter_context(patch.object(receiver, 'HostMainFlock', lambda: HostMainFlock(lock)))
+        stack.enter_context(patch.object(receiver._Authority, 'check', lambda self: self.flock.check() is None))
+        def scope(self, deadline, *, active=False):
+            if fault == 'hold-lost' and (root / 'stop').exists():
+                return False
+            return self.check()
+        stack.enter_context(patch.object(receiver._Authority, 'scope', scope))
+        return receiver.serve(bootstrap, b'\x7fELFmodeled', None, deadline=time.monotonic() + 8)
+
+
+class GuardedStop(unittest.TestCase):
+    # Reuse the exact raw-pipe client and independent flock contender from the
+    # stock wire fixture without inheriting its unittest methods.
+    reply, write, send, ok, finish, trace, assert_lock, publication = (
+        stock.Wire.reply, stock.Wire.write, stock.Wire.send, stock.Wire.ok, stock.Wire.finish,
+        stock.Wire.trace, stock.Wire.assert_lock, stock.Wire.publication)
+
+    def open(self, fault=''):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.main, self.bridge, self.lock = (self.root / name for name in ('MAIN', 'BRIDGE', 'lock'))
+        self.lock.mkdir()
+        (self.root / 'slice').mkdir()
+        self.original = model.config(users=[{'id': 'initial'}]) + b'\n'
+        self.main.write_bytes(self.original)
+        self.main.chmod(0o640)
+        self.bridge.write_bytes(b'{"inbounds":[]}\n')
+        self.child = child = subprocess.Popen([sys.executable, '-B', __file__, '--fixture', str(self.root), fault],
+                                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        assert child.stdin is not None and child.stdout is not None and child.stderr is not None
+        self.input, self.output, self.errors = streams = child.stdin, child.stdout, child.stderr
+        self.pending = bytearray()
+        def cleanup():
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=8)
+            for stream in streams:
+                stream.close()
+        self.addCleanup(cleanup)
+        self.ok('hold')
+        self.assert_lock(True)
+
+    def read(self, step='step-1', direction='forward'):
+        read = self.ok('read', stepId=step, direction=direction)
+        self.assertEqual(set(read), {'data', 'metadata', 'generation', 'xray', 'bridge', 'agent'})
+        self.assertEqual(set(read['bridge']), {'sha256', 'metadata', 'generation', 'invocationId'})
+        self.assertEqual(read['bridge']['sha256'], digest(self.bridge.read_bytes()))
+        return before_sha(read), read
+
+    def release(self):
+        self.ok('release')
+        self.assert_lock(True)
+        self.finish(0)
+
+    def wait_trace(self, event):
+        end = time.monotonic() + 2
+        while event not in self.trace() and time.monotonic() < end:
+            time.sleep(0.005)
+        self.assertIn(event, self.trace())
+
+    def test_original_pair_can_stop_and_capture_exact_without_merging(self):
+        self.open('inactive-bridge')
+        before, read = self.read()
+        self.assertIsNone(read['bridge']['invocationId'])
+        self.assertEqual(base64.b64decode(read['data']), self.original)
+        self.assertIsNone(self.ok('stop', beforeSha256=before))
+        candidate = model.config('b', [{'id': 'initial'}]) + b' \n'
+        result = self.ok('capture', target=target(candidate))
+        self.assertEqual(result['before'], {key: read[key] for key in ('data', 'metadata', 'generation')})
+        self.assertEqual(result['desired'], target(candidate))
+        self.assertEqual(self.ok('publish', **self.publication(result))['data'], target(candidate))
+        self.ok('restart')
+        self.ok('start')
+        self.assertEqual(self.ok('reconcile'), self.ok('verify'))
+        self.release()
+        self.assertEqual(self.trace(), ['stop', 'restart', 'start'])
+
+    def test_drift_at_last_manager_preflight_is_a_bound_no_effect(self):
+        for fault in ('late-main-generation', 'late-main-roster', 'late-bridge-generation'):
+            with self.subTest(fault=fault):
+                self.open(fault)
+                before, _ = self.read(direction='rollback')
+                (self.root / 'stop').touch()
+                self.write(compact(dict(action='stop', beforeSha256=before)) + b'\n')
+                if fault == 'late-main-generation':
+                    self.wait_trace('manager-preflight')
+                    self.assert_lock(True)
+                    orig_ino = self.main.stat().st_ino
+                    replace(self.main)  # independent parent ignores the native flock
+                    self.assertNotEqual(self.main.stat().st_ino, orig_ino)
+                    self.assertEqual(self.main.read_bytes(), self.original)
+                    (self.root / 'continue').touch()
+                self.assertEqual(self.reply(), receipt(before, direction='rollback'))
+                self.assertEqual(self.trace(), ['manager-preflight'])
+                self.assert_lock(True)
+                self.ok('check')
+                self.release()
+
+    def test_runtime_generation_drift_refuses_before_stop(self):
+        self.open()
+        before, read = self.read()
+        self.assertEqual(read['bridge']['invocationId'], 'd' * 32)
+        (self.root / 'runtime-drift').touch()
+        self.assertEqual(self.send('stop', beforeSha256=before), receipt(before))
+        self.assertEqual(self.trace(), [])
+        self.release()
+
+    def test_unguarded_stop_frame_has_no_certificate(self):
+        self.open()
+        self.read()
+        self.assertEqual(self.send('stop'), {'ok': False, 'reason': 'REBUILD_MAIN_WIRE_REQUEST'})
+        self.assertEqual(self.trace(), [])
+        self.finish(1)
+
+    def test_wrong_before_is_bound_and_cannot_reuse_the_same_step(self):
+        self.open()
+        self.read()
+        wrong = '0' * 64
+        self.assertEqual(self.send('stop', beforeSha256=wrong), receipt(wrong))
+        self.assertEqual(self.trace(), [])
+        reply = self.send('read', stepId='step-1', direction='forward')
+        self.assertFalse(reply['ok'])
+        self.assertNotIn('bindingSha256', reply)
+        self.finish(1)
+
+    def test_lost_disposal_or_authority_is_never_a_bound_refusal(self):
+        for fault in ('dispose', 'hold-lost'):
+            with self.subTest(fault=fault):
+                self.open(fault)
+                self.read()
+                (self.root / 'stop').touch()
+                reply = self.send('stop', beforeSha256='0' * 64)
+                self.assertFalse(reply['ok'])
+                self.assertNotIn('bindingSha256', reply)
+                self.assertNotIn('stop', self.trace())
+                self.finish(1)
+
+    def test_after_stop_never_adopts_new_preimage_or_managed_roster(self):
+        for fault in ('shutdown-flush', 'shutdown-same-bytes', 'shutdown-bridge', 'wrong-target-roster'):
+            with self.subTest(fault=fault):
+                self.open(fault)
+                before, _ = self.read()
+                self.ok('stop', beforeSha256=before)
+                users = [{'id': 'different'}] if fault == 'wrong-target-roster' else [{'id': 'initial'}]
+                self.assertEqual(self.send('capture', target=target(model.config('b', users))), {'ok': False, 'reason': UNKNOWN})
+                self.assertEqual(self.trace(), ['stop'])
+                self.finish(1)
+
+    def test_stop_fault_and_broken_reply_pipe_have_no_certificate(self):
+        self.open('stop-child-error')
+        before, _ = self.read()
+        self.assertEqual(self.send('stop', beforeSha256=before), {'ok': False, 'reason': UNKNOWN})
+        self.assertEqual(self.trace(), ['stop'])
+        self.finish(1)
+        self.open('stop-reply-loss')
+        before, _ = self.read()
+        self.write(compact(dict(action='stop', beforeSha256=before)) + b'\n')
+        self.wait_trace('stop')
+        self.assertEqual(self.trace(), ['stop'])
+        self.output.close()
+        (self.root / 'continue').touch()
+        self.finish(1, drained=False)
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--fixture']:
+        raise SystemExit(fixture(Path(sys.argv[2]), sys.argv[3]))
+    unittest.main()

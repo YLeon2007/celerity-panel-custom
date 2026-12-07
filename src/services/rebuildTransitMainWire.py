@@ -24,6 +24,7 @@ EOF = 'REBUILD_MAIN_WIRE_EOF'
 LIMIT = 'REBUILD_MAIN_WIRE_LIMIT'
 SETTLEMENT = 'REBUILD_MAIN_WIRE_SETTLEMENT'
 UNKNOWN = 'REBUILD_MAIN_WIRE_UNCONFIRMED'
+STOP_NO_EFFECT = 'REBUILD_MAIN_STOP_NO_EFFECT'
 # Exact allowlist: do not let an injected WindowError, manager output, path,
 # request data, or an unexpected exception message escape on a refusal.
 _REASONS = frozenset({
@@ -50,6 +51,10 @@ _DIRECT_CHECKS = frozenset({
     'unit-dependencies', 'bridge-unit', 'framework-files', 'kernel-policy', 'live-sockets', 'receipt-boundary',
 })
 _SHA256 = re.compile(r'[0-9a-f]{64}')
+_UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+_NODE_ID = re.compile(r'[0-9a-f]{24}')
+_STEP = re.compile(r'step-([1-9][0-9]{0,2})')
+_SCOPE_FIELDS = ('scope', 'operationId', 'fenceId', 'planDigest', 'nodeId')
 _SMALL_FRAME = 1024  # including LF
 _B64_MAX = 4 * ((MAX_MAIN + 2) // 3)
 _AGENT_B64_MAX = 4 * ((MAX_AGENT_CONFIG + 2) // 3)
@@ -75,6 +80,31 @@ def _snapshot(snapshot):
     return {**_published(snapshot.main, snapshot.agent_config), 'xray': list(snapshot.xray)}
 
 
+def _guarded_snapshot(snapshot):
+    bridge = snapshot.bridge
+    return {**_snapshot(snapshot.main), 'agent': list(snapshot.agent),
+            'bridge': {'sha256': bridge.sha256, 'metadata': list(bridge.metadata),
+                       'generation': [str(part) for part in bridge.generation],
+                       'invocationId': snapshot.bridge_invocation}}
+
+
+def _stop_before_sha(snapshot, reply):
+    bridge = reply['bridge']
+    main_sha = hashlib.sha256(snapshot.main.main.data).hexdigest()
+    return hashlib.sha256(_json(['rebuild-main-stop-before-v1',
+                                 [main_sha, reply['metadata'], reply['generation'], reply['xray']],
+                                 [bridge[key] for key in ('sha256', 'metadata', 'generation', 'invocationId')],
+                                 reply['agent']])).hexdigest()
+
+
+def _scope_binding(scoped_stop):
+    require(type(scoped_stop) is dict and scoped_stop.keys() == set(_SCOPE_FIELDS), REQUEST)
+    operands = tuple(scoped_stop[field] for field in _SCOPE_FIELDS)
+    require(all(type(value) is str and pattern.fullmatch(value) for pattern, value in
+                zip((_UUID, _UUID, _UUID, _SHA256, _NODE_ID), operands, strict=True)), REQUEST)
+    return operands
+
+
 def _published(main, agent):
     image = _image(main)
     if agent is not None:
@@ -94,7 +124,7 @@ def _reject_number(_):
     raise WindowError(REQUEST)
 
 
-def _request(line, expected, rollover=False):
+def _request(line, expected, rollover=False, scoped_stop=False):
     try:
         obj = json.loads(line.decode('utf-8'), object_pairs_hook=_pairs,
                          parse_int=_reject_number, parse_float=_reject_number, parse_constant=_reject_number)
@@ -105,6 +135,8 @@ def _request(line, expected, rollover=False):
     fields = _FIELDS[action]
     if rollover and action == 'read':
         fields = ('agentConfigTag', 'agentConfigBeforeSha256', 'agentConfigTarget')
+    if scoped_stop and action in ('read', 'stop'):
+        fields = ('stepId', 'direction') if action == 'read' else ('beforeSha256',)
     require(obj.keys() == {'action', *fields} and all(type(obj[key]) is str for key in fields), REQUEST)
     require(action in expected, PHASE)
     return obj
@@ -130,11 +162,13 @@ class _TransportLost(Exception):
 
 
 class _Channel:
-    def __init__(self, read_fd, write_fd, deadline, rollover=False):
+    def __init__(self, read_fd, write_fd, deadline, rollover=False, scoped_stop=False):
         self.read_fd = read_fd
         self.write_fd = write_fd
         self.deadline = deadline
         self.rollover = rollover
+        self.scoped_stop = scoped_stop
+        self.stop_possible = False
         self.reader = select.poll()
         self.reader.register(read_fd, select.POLLIN)
         self.writer = select.poll()
@@ -191,7 +225,7 @@ class _Channel:
                 continue
             require(end == len(chunk) - 1, PHASE)
             line.extend(chunk[:end])
-            result = _request(line, actions, self.rollover)
+            result = _request(line, actions, self.rollover, self.scoped_stop)
             # The caller must wait for this phase's reply, including verify.
             # Check already available bytes/EOF before dispatch, without waiting.
             self._peer_waiting()
@@ -256,11 +290,13 @@ class HostMainWire:
     (two base64 strings). Publish hashes those exact compact JSON objects in
     key order; snapshots and publish ACKs carry only the agent config pin.
     Only terminal input EOF followed by successful session disposal returns 0.
-    A refusal or missing acknowledgement is not no-effect or replay authority.
+    A generic refusal or missing acknowledgement provides no effect proof.
+    The trusted scoped_stop binding selects the distinct held STOP contract
+    documented in docs/development/rebuild-ordinary-scoped-activation.md.
     """
 
     def __init__(self, session_factory, *, on_read=None, on_capture=None, on_reconcile=None, on_verify=None, on_discard=None,
-                 rollover=False):
+                 rollover=False, scoped_stop=None):
         self._factory = session_factory
         self._on_read = on_read
         self._on_capture = on_capture
@@ -268,6 +304,8 @@ class HostMainWire:
         self._on_verify = on_verify
         self._on_discard = on_discard
         self._rollover = rollover
+        require(scoped_stop is None or not rollover, REQUEST)
+        self._scope = None if scoped_stop is None else _scope_binding(scoped_stop)
         self._admission = Lock()
 
     def _settle(self, channel, session, callback, snapshot):
@@ -286,18 +324,38 @@ class HostMainWire:
             tag, digest = first['agentConfigTag'], first['agentConfigBeforeSha256']
             require(TAG.fullmatch(tag) and _SHA256.fullmatch(digest), REQUEST)
             session.configure_agent_config(tag, digest, _target(first['agentConfigTarget'], MAX_AGENT_CONFIG))
-        baseline = session.read()
+        before_sha = None
+        if self._scope is not None:
+            guarded = session.read_guarded()
+            baseline = guarded.main
+            snapshot = _guarded_snapshot(guarded)
+            before_sha = _stop_before_sha(guarded, snapshot)
+        else:
+            baseline = session.read()
+            snapshot = _snapshot(baseline)
         if self._on_read is not None:
             require(self._on_read(session, baseline, channel.deadline) is True, SETTLEMENT)
-        channel.ok(_snapshot(baseline))
+        channel.ok(snapshot)
+        del snapshot
 
         first = channel.request('stop', 'discard-read') if held else channel.request('stop')
         if first['action'] == 'discard-read':
-            if self._on_discard is not None:
-                channel.remaining()
-                require(self._on_discard(session, channel.deadline) is True, SETTLEMENT)
+            self._discard(channel, session)
             return False
-        session.stop()
+        if before_sha is not None:
+            supplied = first['beforeSha256']
+            require(_SHA256.fullmatch(supplied), REQUEST)
+            if not hmac.compare_digest(supplied, before_sha):
+                self._discard(channel, session)
+                return supplied
+            channel.stop_possible = True
+            stopped = session.stop_guarded(channel._peer_waiting)
+            if stopped is False:
+                self._discard(channel, session)
+                return supplied
+            require(stopped is True, SETTLEMENT)
+        else:
+            session.stop()
         channel.ok()
 
         target = _target(channel.request('capture')['target'])
@@ -339,6 +397,11 @@ class HostMainWire:
             channel.terminal_eof()
         return True
 
+    def _discard(self, channel, session):
+        if self._on_discard is not None:
+            channel.remaining()
+            require(self._on_discard(session, channel.deadline) is True, SETTLEMENT)
+
     def _held_exchange(self, channel, lock_factory, verify_hold):
         channel.request('hold')
         with lock_factory() as flock:
@@ -352,6 +415,7 @@ class HostMainWire:
             confirm()
             channel.ok()
             steps = 0
+            bound_steps = set()
             while True:
                 request = channel.request('read', 'check', 'release')
                 action = request['action']
@@ -359,12 +423,26 @@ class HostMainWire:
                 if action == 'read':
                     steps += 1
                     require(steps <= 256, LIMIT)
+                    step = ()
+                    if self._scope is not None:
+                        step = request['stepId'], request['direction']
+                        match = _STEP.fullmatch(step[0])
+                        require(match and int(match[1]) <= 128 and step[1] in ('forward', 'rollback'), REQUEST)
+                        require(step not in bound_steps, PHASE)
+                        bound_steps.add(step)
                     # The original flock survives step cleanup, later steps,
                     # journal ACK, graph COMMIT and exact panel readback.
                     with self._factory(channel.deadline, flock) as session:
                         complete = self._exchange(channel, session, held=True, first=request)
                     confirm()
-                    if not complete:
+                    if type(complete) is str and self._scope is not None:
+                        # A scoped refusal exists only after the read session
+                        # disposes and the original operation hold rejoins.
+                        binding = hashlib.sha256(_json(['rebuild-main-stop-no-effect-v1',
+                                                         *self._scope, *step, complete])).hexdigest()
+                        channel._peer_waiting()
+                        channel.send({'ok': False, 'reason': STOP_NO_EFFECT, 'bindingSha256': binding})
+                    elif complete is False:
                         channel.ok()
                     continue
                 channel.ok()
@@ -392,14 +470,14 @@ class HostMainWire:
         if not self._admission.acquire(blocking=False):  # deliberately never reopened
             return 1
         try:
-            if not math.isfinite(deadline) or (self._rollover and lock_factory is None):
+            if not math.isfinite(deadline) or ((self._rollover or self._scope is not None) and lock_factory is None):
                 return 1
             with ExitStack() as restore:
                 for fd in dict.fromkeys((read_fd, write_fd)):
                     if os.get_blocking(fd):
                         os.set_blocking(fd, False)
                         restore.callback(os.set_blocking, fd, True)
-                channel = _Channel(read_fd, write_fd, deadline, self._rollover)
+                channel = _Channel(read_fd, write_fd, deadline, self._rollover, self._scope is not None)
                 try:
                     if lock_factory is None:
                         channel.request('read')
@@ -411,6 +489,9 @@ class HostMainWire:
                 except _TransportLost:
                     return 1
                 except Exception as error:
+                    if channel.stop_possible:
+                        channel.send({'ok': False, 'reason': UNKNOWN})
+                        return 1
                     code = error.code if isinstance(error, WindowError) else None
                     refusal = {'ok': False, 'reason': code if type(code) is str and code in _REASONS else UNKNOWN}
                     if isinstance(error, ManagerScopeError):

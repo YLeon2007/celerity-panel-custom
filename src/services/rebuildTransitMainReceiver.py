@@ -36,7 +36,7 @@ def _hex(value, size):
 
 def _bootstrap(bootstrap, direct):
     keys = {'machineId', 'managed', 'direct', 'routes'}
-    require(type(bootstrap) is dict and bootstrap.keys() in (keys, keys | {'agentConfig'}), AUTHORITY)
+    require(type(bootstrap) is dict and bootstrap.keys() in (keys, keys | {'agentConfig'}, keys | {'scopedStop'}), AUTHORITY)
     machine = bootstrap['machineId']
     tags = bootstrap['managed']
     grant = bootstrap['direct']
@@ -193,6 +193,9 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
         require(type(deadline) in (int, float) and math.isfinite(deadline) and now < deadline <= now + LIFETIME, AUTHORITY)
         machine, managed, grant, routes = _bootstrap(bootstrap, direct)
         rollover = 'agentConfig' in bootstrap
+        scoped_stop = bootstrap.get('scopedStop')
+        if 'scopedStop' in bootstrap:
+            require(type(scoped_stop) is dict and (grant is None or scoped_stop.get('nodeId') == grant['node_id']), AUTHORITY)
         if rollover:
             selection = bootstrap['agentConfig']
             require(grant is None and type(selection) is dict and selection.keys() == {'tag', 'managed', 'routes'}, AUTHORITY)
@@ -219,13 +222,15 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
                                                _AGENT_CONFIG, tag, target, lambda *_: route_sets[target],
                                                lambda before, after: authority.advance_config(before, after, target)))
             return create_main_session(end, held, managed=managed, routes_for=routes_for, packaged_proof=proof,
-                                       verify_authority=authority.check, verify_manager_scope=authority.scope)
+                                       verify_authority=authority.check, verify_manager_scope=authority.scope,
+                                       scoped_stop=scoped_stop is not None)
 
         def verify_hold(end):
             return authority.scope(end, active=True)
 
         if grant is None:
-            wire = HostMainWire(factory, on_verify=lambda _snapshot, end: verify_hold(end), rollover=rollover)
+            wire = HostMainWire(factory, on_verify=lambda _snapshot, end: verify_hold(end), rollover=rollover,
+                                scoped_stop=scoped_stop)
             return wire.serve_held(0, 1, deadline=deadline, lock_factory=lambda: flock, verify_hold=verify_hold)
 
         final_observer = MainRuntimeObserver(managed, routes_for, deadline=deadline, packaged_proof=proof)
@@ -235,7 +240,7 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
                     and verify_hold(end) is True)
 
         wire = direct_main_wire(factory, direct=direct, machine_id=machine, **grant,
-                                verify_writers=authority.check, prove_final=prove_final)
+                                verify_writers=authority.check, prove_final=prove_final, scoped_stop=scoped_stop)
         original_deadline = direct.DEADLINE
         try:
             direct.DEADLINE = deadline  # The loaded DIRECT observers use this same absolute end.

@@ -352,7 +352,8 @@ class DirectReceipt:
             raise WindowError(UNPROVED) from None
 
 
-def direct_main_wire(session_factory, *, direct, machine_id, backup_id, node_id, network, verify_writers, prove_final):
+def direct_main_wire(session_factory, *, direct, machine_id, backup_id, node_id, network, verify_writers, prove_final,
+                     scoped_stop=None):
     """Use the same held session for the wire and the owned DIRECT receipt.
 
     Installation binding and both proof callbacks are trusted host inputs,
@@ -401,4 +402,5 @@ def direct_main_wire(session_factory, *, direct, machine_id, backup_id, node_id,
             receipt = None
         return True
 
-    return HostMainWire(session_factory, on_read=pin_baseline, on_capture=pin_drained, on_verify=finish, on_discard=discard)
+    return HostMainWire(session_factory, on_read=pin_baseline, on_capture=pin_drained, on_verify=finish,
+                        on_discard=discard, scoped_stop=scoped_stop)

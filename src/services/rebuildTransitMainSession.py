@@ -15,12 +15,13 @@ import stat
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
 from rebuildTransitMainWindow import (
-    AgentWindow, CGROUP_ROOT, DIR, MAIN, MAIN_DRIFT, MAX_MAIN, TAG, UNIT, XRAY,
+    AgentWindow, CGROUP_ROOT, DIR, MAIN, MAIN_DRIFT, MAX_MAIN, TAG, UNIT, XRAY, _check_dir, _read_main,
     AgentConfigPin, MainImage, WindowError, agent_pin, config_transition, merge_clients, merge_rollover_clients,
     parse_json, read_agent_config, require, topology_bytes,
 )
@@ -45,6 +46,17 @@ class MainSnapshot(NamedTuple):
     main: MainImage
     xray: XrayGeneration
     agent_config: AgentConfigPin | None = None
+
+
+class GuardedSnapshot(NamedTuple):
+    main: MainSnapshot
+    bridge: AgentConfigPin  # same raw SHA, metadata and generation codec as the config pin
+    bridge_invocation: str | None
+    agent: XrayGeneration  # the manager PID/InvocationID pair for cc-agent
+
+
+class _StopDrift(Exception):
+    """An affirmative mismatch at the read-only side of the native STOP seam."""
 
 
 class MainPublication(NamedTuple):
@@ -184,7 +196,8 @@ class HostMainSession:
     def __init__(self, run, verify_authority, verify_runtime, managed, *,
                  main=MAIN, cgroup_root=CGROUP_ROOT, lock_dir=DIRECT_LOCK,
                  clock=time.monotonic, sleep=time.sleep, flock=None, deadline=None,
-                 agent_config=None, agent_tag=None, next_managed=None, validate_main=None, accept_agent_config=None):
+                 agent_config=None, agent_tag=None, next_managed=None, validate_main=None, accept_agent_config=None,
+                 bridge=None, bridge_invocation: Callable[[], str | None] | None = None):
         require(all(callable(f) for f in (run, verify_authority, verify_runtime)), STATE)
         require(type(managed) in (set, frozenset) and managed
                 and all(type(tag) is str and TAG.fullmatch(tag) for tag in managed),
@@ -212,6 +225,14 @@ class HostMainSession:
         self._validate_main = validate_main
         self._accept_agent_config = accept_agent_config
         self._agent_before = self._agent_desired = self._agent_written = None
+        require((bridge is None and bridge_invocation is None) or
+                (flock is not None and agent_config is None and bridge is not None and callable(bridge_invocation)), STATE)
+        self._bridge = None if bridge is None else Path(bridge)
+        self._bridge_invocation = bridge_invocation
+        self._guarded_before = None
+        self._original_agent = None
+        self._stop_peer = None
+        self._stop_handed_off = False
         self._agent_earliest_start = None
         self._primary = self._new_flow = None
         if agent_config is not None:
@@ -310,9 +331,12 @@ class HostMainSession:
             self._check_authority()
             self._check_agent_config()
             if command == STOP:
-                require(self._baseline is not None and self._window._xray is not None
-                        and _generation(self._window._xray) == self._baseline.xray, RUNTIME)
-                self._check_baseline_image(self._window.read_main())
+                if self._bridge is None:
+                    require(self._baseline is not None and self._window._xray is not None
+                            and _generation(self._window._xray) == self._baseline.xray, RUNTIME)
+                    self._check_baseline_image(self._window.read_main())
+                else:
+                    require(self._stop_peer is not None and not self._stop_handed_off, STATE)
             else:
                 require(self._written is not None and self._window.read_main() == self._written, MAIN_DRIFT)
             self._check_lock()
@@ -353,6 +377,41 @@ class HostMainSession:
     def _check_baseline_image(self, image):
         require(topology_bytes(parse_json(image.data), self._managed) == self._baseline_topology, MAIN_DRIFT)
 
+    def _bridge_pin(self):
+        path = self._bridge
+        if path is None:
+            raise WindowError(STATE)
+        parent = os.open(path.parent, DIR)
+        try:
+            result = agent_pin(_read_main(parent, path.name))
+            _check_dir(path, parent)
+            return result
+        finally:
+            os.close(parent)
+
+    def _check_bridge(self):
+        before, observe = self._guarded_before, self._bridge_invocation
+        if before is None or observe is None:
+            raise WindowError(STATE)
+        require(observe() == before.bridge_invocation and self._bridge_pin() == before.bridge, MAIN_DRIFT)
+
+    def _guard_stop_handoff(self, agent, xray, bridge_invocation):
+        # The native adapter calls this after its last manager/job/authority
+        # checks and immediately before the fixed STOP child. The running
+        # cc-agent has its own flock-free atomic persister. Take the last
+        # exact MAIN read here, after all those potentially slow observations.
+        before, peer = self._guarded_before, self._stop_peer
+        if before is None or peer is None or self._stop_handed_off:
+            raise WindowError(STATE)
+        if (agent != self._original_agent or _generation(xray) != before.main.xray
+                or bridge_invocation != before.bridge_invocation or self._bridge_pin() != before.bridge
+                or self._window.read_main() != before.main.main):
+            raise _StopDrift()
+        self._check_lock()
+        self._check_deadline()
+        peer()
+        self._stop_handed_off = True
+
     def _check_started(self):
         window = self._window
         require(window._new is not None and window._unit() == window._new and window._cgroup_populated()
@@ -369,25 +428,58 @@ class HostMainSession:
             self._window.require_quiet()
         require(self._sample(xray=self._window._xray, main=snapshot.main) == snapshot, RUNTIME)
 
+    def _read_baseline(self):
+        require(self._agent_path is None or self._agent_before is not None, STATE)
+        baseline = self._sample()
+        topology = topology_bytes(parse_json(baseline.main.data), self._managed)
+        # Prove live MAIN before STOP and against the drained image at capture.
+        self._prove_runtime('baseline', baseline)
+        self._baseline_topology = topology
+        self._baseline = baseline
+        return baseline
+
     def read(self):
         with self._action(('ready', 'reconciled')):
             if self._state == 'reconciled':
                 self._check_started()
+                if self._bridge is not None:
+                    self._check_bridge()
                 return self._sample(xray=self._window._xray, main=self._written)
-            require(self._agent_path is None or self._agent_before is not None, STATE)
-            baseline = self._sample()
-            topology = topology_bytes(parse_json(baseline.main.data), self._managed)
-            # A missing live proof must refuse before stop. Capture repeats
-            # it against the drained image, including any late clients.
-            self._prove_runtime('baseline', baseline)
-            self._baseline_topology = topology
-            self._baseline = baseline
-            return baseline
+            require(self._bridge is None, STATE)
+            return self._read_baseline()
+
+    def read_guarded(self):
+        with self._action(('ready',)):
+            observe = self._bridge_invocation
+            if observe is None or self._guarded_before is not None:
+                raise WindowError(STATE)
+            agent = self._window._unit()
+            require(agent['ActiveState'] == 'active' and self._window._cgroup_populated(), RUNTIME)
+            bridge_invocation, bridge = observe(), self._bridge_pin()
+            baseline = self._read_baseline()
+            require(self._window._unit() == agent and observe() == bridge_invocation
+                    and self._bridge_pin() == bridge and self._window.read_main() == baseline.main, MAIN_DRIFT)
+            self._original_agent = agent
+            self._guarded_before = GuardedSnapshot(baseline, bridge, bridge_invocation, _generation(agent))
+            return self._guarded_before
 
     def stop(self):
         with self._action(('ready',), 'quiet'):
-            require(self._baseline is not None, STATE)
+            require(self._bridge is None and self._baseline is not None, STATE)
             self._window.quiesce()
+
+    def stop_guarded(self, peer_ready):
+        with self._action(('ready',)):
+            require(self._guarded_before is not None and self._stop_peer is None and callable(peer_ready), STATE)
+            self._stop_peer = peer_ready
+            try:
+                self._window.quiesce()
+            except _StopDrift:
+                require(not self._stop_handed_off, STATE)
+                return False
+            require(self._stop_handed_off, STATE)
+            self._state = 'quiet'
+            return True
 
     def capture(self, expected, target):
         with self._action(('quiet',), 'captured'):
@@ -396,6 +488,9 @@ class HostMainSession:
             self._window.require_quiet()
             fresh = self._sample(xray=self._window._xray)
             require(fresh.xray == expected.xray, RUNTIME)
+            if self._bridge is not None:
+                self._check_bridge()
+                require(fresh == expected, MAIN_DRIFT)
             self._check_baseline_image(fresh.main)
             candidate = parse_json(target)
             live = parse_json(fresh.main.data)
@@ -404,9 +499,13 @@ class HostMainSession:
             else:
                 merged = _json_bytes(merge_rollover_clients(candidate, live, self._managed,
                                      self._next_managed, self._agent_tag, self._primary, self._new_flow))
-            desired = target if merged == _json_bytes(candidate) else merged
+            same_clients = merged == _json_bytes(candidate)
+            require(self._bridge is None or same_clients, MAIN_DRIFT)
+            desired = target if same_clients else merged
             require(len(desired) <= MAX_MAIN, MAIN_DRIFT)
             self._prove_runtime('capture', fresh)
+            if self._bridge is not None:
+                self._check_bridge()
             self._publication = (MainPublication(fresh.main, desired) if self._agent_before is None else
                                  AgentMainPublication(fresh.main, desired, self._agent_before, self._agent_desired))
             return self._publication
@@ -418,6 +517,8 @@ class HostMainSession:
                 raise WindowError(STATE)
             require(type(before) is MainImage and type(desired) is bytes
                     and (publication.before, publication.desired) == (before, desired), MAIN_DRIFT)
+            if self._bridge is not None:
+                self._check_bridge()
             if isinstance(publication, MainPublication):
                 self._written = self._window.publish_main(before, desired)
             else:

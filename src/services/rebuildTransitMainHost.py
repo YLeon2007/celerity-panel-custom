@@ -48,6 +48,8 @@ _SHOW = frozenset((_show(UNIT, PROPERTIES), _show(XRAY, XRAY_PROPS), _show(UNIT,
                    _show(XRAY, _SCOPE_PROPS), *(_show(name, _DEPENDENCY_PROPS)
                                               for name in MAIN_SYSTEMD_DEPENDENCIES | {_SHUTDOWN})))
 _UNIT_DIR = Path('/etc/systemd/system')
+_BRIDGE_UNIT = 'xray-bridge.service'
+BRIDGE_CONFIG = Path('/usr/local/etc/xray-bridge/config.json')
 _XRAY_DROP = '10-donot_touch_single_conf.conf'
 _SETUP_DROPS = {
     '90-celerity-config-access.conf': b'# Managed by Celerity Xray setup\n[Service]\nSupplementaryGroups=xray\n',
@@ -243,12 +245,19 @@ def _active_invocations(deadline, states, *, changed):
         raise ManagerScopeError(('active-invocations',)) from None
 
 
+def _bridge_invocation(active):
+    invocation = active.get(_BRIDGE_UNIT)
+    require(invocation is None or INVOCATION.fullmatch(invocation) and invocation != '0' * 32, AUTHORITY)
+    return invocation
+
+
 def create_main_session(deadline, flock, *, managed, verify_authority, verify_manager_scope, routes_for,
-                        packaged_proof=None, rollover=None):
+                        packaged_proof=None, rollover=None, scoped_stop=False):
     """Join the supplied original held flock and clip all native commands."""
     require(type(deadline) in (int, float) and math.isfinite(deadline)
             and all(callable(cb) for cb in (verify_authority, verify_manager_scope)), AUTHORITY)
     require(type(flock) is HostMainFlock and flock.path == DIRECT_LOCK, LOCK)
+    require(not (rollover is not None and scoped_stop), AUTHORITY)
     flock.check()
 
     def run(argv, timeout):
@@ -256,14 +265,23 @@ def create_main_session(deadline, flock, *, managed, verify_authority, verify_ma
         if action not in _LIMITS:
             return _run(deadline, argv, timeout)
         changed = XRAY if action == RESTART else UNIT
+        guarded = scoped_stop and action == STOP
+        states = {UNIT: action == STOP, XRAY: True}
         require(verify_manager_scope(deadline) is True and verify_authority() is True, AUTHORITY)
-        before = _active_invocations(deadline, {UNIT: action == STOP, XRAY: True}, changed=changed)
+        before = {} if guarded else _active_invocations(deadline, states, changed=changed)
         # Do not rebase onto a replacement invocation after the scope read.
         window = session._window
-        require(window._unit() == (window._old if action == STOP else window._quiet)
-                and window._main_unit() == window._xray, AUTHORITY)
+        agent = window._unit()
+        require(agent == (window._old if action == STOP else window._quiet), AUTHORITY)
+        xray = window._main_unit()
+        require(xray == window._xray, AUTHORITY)
+        if guarded:
+            before = _active_invocations(deadline, states, changed=changed)
+            require(before.get(XRAY) == xray['InvocationID'], AUTHORITY)
         _require_idle(deadline)
         flock.check()
+        if guarded:
+            session._guard_stop_handoff(agent, xray, _bridge_invocation(before))
         result = _run(deadline, argv, timeout)
         _require_idle(deadline)
         expected = 'active' if action == START else 'inactive'
@@ -279,6 +297,13 @@ def create_main_session(deadline, flock, *, managed, verify_authority, verify_ma
 
     observer = MainRuntimeObserver(managed, routes_for, deadline=deadline, packaged_proof=packaged_proof)
     options = {}
+    if scoped_stop:
+        def observe_bridge():
+            snapshot = _active_invocations(deadline, {XRAY: True}, changed=UNIT)
+            _require_idle(deadline)
+            return _bridge_invocation(snapshot)
+
+        options.update(bridge=BRIDGE_CONFIG, bridge_invocation=observe_bridge)
     if rollover is not None:
         from rebuildTransitMainRuntime import XRAY_BIN, _exchange, _exec_identity
         from rebuildTransitMainWindow import parse_json

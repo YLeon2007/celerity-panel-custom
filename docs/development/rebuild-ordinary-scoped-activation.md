@@ -133,15 +133,71 @@ and serial MAIN have useful native binding/proof pieces. The serial authority
 provider in `rebuildMainAuthority.js` explicitly requires `=1`; reusing it
 by broadening that flag is not this integration.
 
-At the assigned baseline, none of these interfaces provides the whole
-ordinary multi-node adapter above. In particular, `rebuildTransitMainWire.py`
-explicitly does **not** grant no-effect/replay authority from a refusal or a
-missing ACK. The generic pair dispatch and stopped-agent SSH failures do
-not certify no effect either. A bounded prerequisite is a held native scoped
-writer that covers exact agent drain/MAIN CAS and restoration, exports a
-separately verified operation/step-bound no-effect result, and supplies the
-phase-specific path and terminal runtime proofs. The coordinator must also
-bind classified confirmation and settlement to the images and native scope.
-The offline tests run the stock composer, image builder, planner, runner,
-file journal, artifact store and lock code on disposable profile files, with
-modeled native/runtime receipts, Mongo predicates and business settlement.
+The offline tests join the stock composer and planner with the real journal,
+artifact and lock code on disposable profile files. Runtime and Mongo proofs
+are supplied by local fixtures.
+
+### Held native guarded STOP
+
+The trusted Python receiver bootstrap may add an exact `scopedStop` object
+with `scope`, `operationId`, `fenceId` (lowercase hyphenated UUID strings),
+`planDigest` (64 lowercase hex), and `nodeId` (24 lowercase hex). A DIRECT
+grant must name the same node. This selects a separate held-only grammar
+and is mutually exclusive with `agentConfig` rollover. Bootstrap authority
+comes from the original authenticated caller and peer. The host inherits
+that scope and verifies the local flock, boot and loaded agent authority.
+
+1. ACK `{"action":"hold"}` and use the original channel throughout. Send
+   `{"action":"read","stepId":"step-1","direction":"forward"}`. Step IDs are
+   `step-1` through `step-128` and directions are `forward` or `rollback`.
+   Each `(stepId,direction)` is consumed on read, including discard/refusal.
+2. The usual read `{ok:true,value:{data,metadata,generation,xray}}` adds
+   `agent` (`[MainPID,InvocationID]` like `xray`) and
+   `bridge:{sha256,metadata,generation,invocationId}`. Metadata is
+   `[mode,uid,gid]`, generation is `[dev,ino,ctime_ns]` as decimal strings,
+   and PID is a JSON integer. BRIDGE's invocation is the observed active
+   loaded manager generation or `null` when absent from the active roster
+   with the job queue idle. That observation alone does not prove BRIDGE
+   listener ownership. Both files must be present. Hash the decoded MAIN
+   `data` and compare both raw hashes and generations with the original
+   independent pins. Check the admitted runtime generations as available.
+3. Send `{"action":"stop","beforeSha256":"<lowercase hex>"}`. Compute
+   `beforeSha256` over UTF-8 compact JSON (no spaces or LF) of the array
+   below. Use the independently pinned operands and their checked held
+   observations. Echoing a fresh read without those comparisons can adopt
+   a different generation.
+
+   ```text
+   ["rebuild-main-stop-before-v1",
+    [rawMainSha256, main.metadata, main.generation, xray],
+    [rawBridgeSha256, bridge.metadata, bridge.generation, bridge.invocationId],
+    agent]
+   ```
+
+4. A STOP ACK is exactly `{"ok":true,"value":null}`. The existing capture,
+   publication and verify frames follow. Scoped capture requires the same
+   exact MAIN preimage after the joined drain, the original BRIDGE pin, and
+   exact managed client arrays in the target. It returns the authorized
+   target bytes verbatim. The stock agent can flush MAIN independently of
+   the flock, including on shutdown. The native STOP rereads exact files
+   after manager preflight, then capture checks them again after depletion.
+   A change after possible STOP, a manager fault, or a missing ACK leaves
+   the outcome unknown. The sequential observations cannot exclude an
+   independent administrator, scheduler, or writer at the syscall boundary.
+5. The only typed no-effect frame is
+   `{"ok":false,"reason":"REBUILD_MAIN_STOP_NO_EFFECT","bindingSha256":"<lowercase hex>"}`.
+   `bindingSha256` is SHA-256 of compact UTF-8 JSON of
+   `["rebuild-main-stop-no-effect-v1",scope,operationId,fenceId,planDigest,nodeId,stepId,direction,beforeSha256]`
+   in that exact order. It is an authenticated channel receipt for the
+   submitted operands, not a MAC or proof that independent files are still
+   unchanged. It is emitted only for an affirmative operand mismatch before
+   the fixed STOP child could be entered, after clean step disposal and
+   rejoining the original live operation hold with an idle manager. Generic
+   errors, EOF, `discard-read`, and release cannot substitute for the frame.
+   Keep that hold for any separately authorized inverse of the acknowledged
+   prefix. Independently recheck the required pins and path. `release` ACK,
+   input EOF and clean process exit together join the operation's disposal.
+
+The Python capability and bundle are available offline. The ordinary
+multi-node adapter still owns original channel admission and per-frame
+authority, phase-specific path/terminal proof, and business settlement.
