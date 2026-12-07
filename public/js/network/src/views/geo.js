@@ -11,7 +11,7 @@ import { feature } from 'topojson-client';
 import model from '../core/model.js';
 import { t } from '../core/i18n.js';
 import { h, svg, icon, clear, rafThrottle, tip } from '../ui/dom.js';
-import { nodeTitle, dot, linkTip, nodeTip, count, hasUnappliedChanges, linkPillLabel, linkPause } from '../ui/format.js';
+import { nodeTitle, dot, linkTip, nodeTip, count, hasUnappliedChanges, linkPillLabel, linkLatency, linkPause, ms } from '../ui/format.js';
 import { COUNTRY_GEO } from './geo-data.js';
 import { edgeLanes } from './edge-lanes.js';
 
@@ -19,6 +19,25 @@ const WORLD_URL = '/vendor/world-110m.json';
 const ANTARCTICA = '010';
 const MAX_ANIMATED = 80;
 const LABEL_ZOOM = 2.2;
+const ARC_SPOTS = [0.5, 0.35, 0.65];
+
+function arcSpot(path, fits) {
+    const length = path.getTotalLength();
+    for (const f of ARC_SPOTS) {
+        const p = path.getPointAtLength(length * f);
+        if (fits(p)) return p;
+    }
+    return null;
+}
+
+function box(rect, x, y, pad) {
+    return { left: x + rect.x - pad, right: x + rect.x + rect.width + pad,
+        top: y + rect.y - pad, bottom: y + rect.y + rect.height + pad };
+}
+
+function overlaps(a, b) {
+    return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+}
 
 let worldPromise = null;
 function loadWorld() {
@@ -77,7 +96,7 @@ export function mount(el, { store, toolbar }) {
                     layers[key] = !layers[key];
                     btn.classList.toggle('on', layers[key]);
                     btn.setAttribute('aria-pressed', layers[key] ? 'true' : 'false');
-                    if (key === 'names') applyLabels(); else render();
+                    if (key === 'names') reposition(); else render();
                 },
             },
         }, icon(iconName), h('span.lbl', null, label));
@@ -230,6 +249,7 @@ export function mount(el, { store, toolbar }) {
         }
 
         let animated = 0;
+        const now = Date.now();
         const allEdges = [...index.links.values(), ...index.cdnEdges.values()];
         for (const l of allEdges) {
             if ((scope && !scope.links.has(l.id)) || !markers.has(l.source) || !markers.has(l.target)) continue;
@@ -250,6 +270,14 @@ export function mount(el, { store, toolbar }) {
             const sel = { kind: 'link', id: l.id };
             const tooltip = () => linkTip(store.index, l);
             bindHover(hit, sel, tooltip);
+            const rtt = linkLatency(l, now);
+            const latency = rtt === null ? null : svg('text', {
+                class: 'arc-latency', 'text-anchor': 'middle', 'aria-hidden': 'true', visibility: 'hidden',
+            });
+            if (latency) {
+                latency.textContent = ms(rtt);
+                g.append(latency);
+            }
             let editMark = null;
             if (hasUnappliedChanges(l)) {
                 hit.setAttribute('tabindex', '0');
@@ -268,7 +296,7 @@ export function mount(el, { store, toolbar }) {
                 g.append(editMark);
             }
             arcsG.appendChild(g);
-            arcs.set(l.id, { id: l.id, g, path, hit, flow, editMark, source: l.source, target: l.target });
+            arcs.set(l.id, { id: l.id, g, path, hit, flow, editMark, latency, source: l.source, target: l.target });
         }
         lanes = edgeLanes(arcs.values());
         el.classList.toggle('nm-calm', animated > MAX_ANIMATED);
@@ -276,13 +304,14 @@ export function mount(el, { store, toolbar }) {
         renderNoGeo(scope);
         renderBadge();
         reposition();
-        applyLabels();
         applyDim();
     }
 
     const reposition = rafThrottle(() => {
         if (destroyed) return;
         worldG.setAttribute('transform', transform.toString());
+        const showNames = layers.names || transform.k >= LABEL_ZOOM;
+        root.classList.toggle('labels-off', !showNames);
         const pos = screenPositions();
         const occupied = [];
         for (const [id, g] of markers) {
@@ -300,26 +329,48 @@ export function mount(el, { store, toolbar }) {
             if (a.editMark) {
                 // Try space on this arc before covering a node core or another mark.
                 // At dense zooms the edge itself still has the full tooltip/label.
-                const length = a.path.getTotalLength();
-                const spot = [0.5, 0.35, 0.65].find(f => {
-                    const p = a.path.getPointAtLength(length * f);
+                const spot = arcSpot(a.path, p => {
                     const near = ([x, y], radius) => Math.hypot(p.x - x, p.y - y) < radius;
                     for (const n of pos.values()) if (near(n, 24)) return false;
                     return !occupied.some(n => near(n, 18));
                 });
                 a.editMark.setAttribute('visibility', spot ? 'visible' : 'hidden');
                 if (spot) {
-                    const p = a.path.getPointAtLength(length * spot);
-                    a.editMark.setAttribute('transform', `translate(${p.x},${p.y})`);
-                    occupied.push([p.x, p.y]);
+                    a.editMark.setAttribute('transform', `translate(${spot.x},${spot.y})`);
+                    occupied.push([spot.x, spot.y]);
                 }
             }
         }
-        applyLabels();
+        placeLatency(pos, occupied, showNames);
     });
 
-    function applyLabels() {
-        root.classList.toggle('labels-off', !(layers.names || transform.k >= LABEL_ZOOM));
+    function placeLatency(pos, editSpots, showNames) {
+        const labels = [...arcs.values()].filter(a => a.latency);
+        if (!labels.length) return;
+        // Actionable edit marks keep first choice of spot. Check the actual
+        // text bounds (plus outline/gap), including visible flag/name glyphs.
+        const occupied = editSpots.map(([x, y]) => box({ x: -8, y: -8, width: 16, height: 16 }, x, y, 2));
+        const markerParts = showNames ? '.halo,.flag,.lbl,rect' : '.halo,.flag,rect';
+        for (const [id, g] of markers) {
+            const p = pos.get(id);
+            if (!p) continue;
+            for (const part of g.querySelectorAll(markerParts)) {
+                const bounds = part.getBBox();
+                if (bounds.width && bounds.height) occupied.push(box(bounds, ...p, 2));
+            }
+        }
+        for (const { path, latency } of labels) {
+            const bounds = latency.getBBox();
+            const lift = bounds.y + bounds.height + 4;
+            const spot = arcSpot(path, ({ x, y }) => {
+                const b = box(bounds, x, y - lift, 2);
+                if (b.left < 0 || b.top < 0 || b.right > W || b.bottom > H || occupied.some(o => overlaps(b, o))) return false;
+                occupied.push(b);
+                return true;
+            });
+            latency.setAttribute('visibility', spot ? 'visible' : 'hidden');
+            if (spot) latency.setAttribute('transform', `translate(${spot.x},${spot.y - lift})`);
+        }
     }
 
     function renderNoGeo(scope) {

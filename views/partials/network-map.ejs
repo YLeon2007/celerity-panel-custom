@@ -17,7 +17,7 @@ networkI18n.map = locales.network.map;
 networkI18n.linkState = locales.network.linkState;
 const scriptJson = value => JSON.stringify(value).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 %>
-<link rel="stylesheet" href="/css/network-map.css?v=5f0baec8b3f813fc">
+<link rel="stylesheet" href="/css/network-map.css?v=3f7173e49b251673">
 <script type="application/json" id="networkI18n"><%- scriptJson(networkI18n) %></script>
 <% if (canManageLinks) { %>
 <script>window._networkCsrfToken = <%- scriptJson(panelToken) %>;</script>

@@ -818,6 +818,7 @@ body > .nm-client-popover a { color: #a5b4fc; text-decoration: underline; }
 #networkRoot .nmo .arc.sel { stroke: #818cf8; stroke-width: 3.5; opacity: 1; }
 #networkRoot .nmo .arc-flow { fill: none; stroke: #bbf7d0; stroke-width: 2.5; stroke-linecap: round; stroke-dasharray: 0.1 16; animation: nm-flow 1.6s linear infinite; opacity: 0.75; pointer-events: none; }
 #networkRoot .nmo .arc-hit { fill: none; stroke: transparent; stroke-width: 12; pointer-events: stroke; cursor: pointer; }
+#networkRoot .nmo .arc-latency { fill: var(--text-primary); font: 600 11px 'JetBrains Mono', monospace; paint-order: stroke; stroke: #08090d; stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
 #networkRoot .nmo .mk { cursor: pointer; transition: opacity 0.18s; }
 #networkRoot .nmo .dim { opacity: 0.15; }
 #networkRoot .nmo .mk circle.halo { fill: currentColor; opacity: 0.16; }

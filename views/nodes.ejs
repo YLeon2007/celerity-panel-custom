@@ -8,7 +8,7 @@ const canApplySettings = node => canRebuildLinks && node._id && node.type === 'x
     !node.useCustomConfig && ['relay', 'portal', 'bridge'].includes(node.cascadeRole);
 const canRemoveUnreachable = canRebuildLinks && locals.c3RemoveUnreachable === true;
 const canManageLinks = modernMap && canRebuildLinks;
-const mapAssetRevision = '4d138906bdd0603f';
+const mapAssetRevision = '3c4095fb06a046cd';
 const nodeMetaLabels = {
     transportTitle: t('nodes.nodeMetaTransport'),
     securityTitle: t('nodes.nodeMetaSecurity'),

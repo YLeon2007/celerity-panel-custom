@@ -158,7 +158,12 @@ export function pillContent(link, now) {
         case 'error': health = [icon('alert-triangle'), ` ${t('map.pill.error')}`]; break;
         case 'syncing': health = [icon('loader-2', 'nm-spin'), ` ${t('map.pill.syncing')}`]; break;
         case 'offline': health = [icon(m), ` ${t('map.pill.offline')}`]; break;
-        case 'online': health = [icon(m), h('span.ms', null, ms(linkState.latency(link, now)))]; break;
+        case 'online': {
+            const rtt = linkLatency(link, now);
+            health = [icon(m)];
+            if (rtt !== null) health.push(h('span.ms', null, ms(rtt)));
+            break;
+        }
         default: health = [icon(m), ` ${t('map.details.unverifiedShort')}`];
     }
     if (hasUnappliedChanges(link)) health.push(h('span.nm-pill-unapplied', {

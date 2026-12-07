@@ -129,7 +129,7 @@ function exercise(lang, network, kcp) {
     neutral(link({ status: 'pending' }, network.map.status.pending, network.map.alert.linkPendingDesc, unverified));
 
     ui = link({ status: 'online', lastHealthCheck: recent, observationExpiresAt: now + 90_000 },
-        details.linkObserved, details.linkObservedDesc, '—');
+        details.linkObserved, details.linkObservedDesc, '');
     const checkPrefix = network.map.lastCheck.split('{when}')[0];
     const expiryPrefix = details.observationExpires.split('{when}')[0];
     check(ui.hover.textContent.includes(checkPrefix) && ui.hover.textContent.includes(expiryPrefix), 'missing tooltip observation timestamp');
@@ -155,7 +155,7 @@ function exercise(lang, network, kcp) {
         network.map.status.unknown, details.linkUnverifiedDesc, unverified));
     neutral(link({ status: 'future_enum' }, network.map.status.unknown, details.linkUnverifiedDesc, unverified));
     const ahead = { ...edgeBase, status: 'online', observationExpiresAt: now + 90_001 };
-    check(linkDisplayStatus(ahead, now + 1) === 'online' && h('div', null, pillContent(ahead, now + 1)).textContent === '—',
+    check(linkDisplayStatus(ahead, now + 1) === 'online' && h('div', null, pillContent(ahead, now + 1)).textContent === '',
         'detail classification ignored supplied clock');
     const beforePause = Date.now();
     const retained = { status: 'online', checkedAt: beforePause - 100_000, latencyMs: 12, until: beforePause + 20_000 };
@@ -173,7 +173,7 @@ function exercise(lang, network, kcp) {
         link({ status: 'online', mode: 'forward', latencyMs: 19, lastHealthCheck }, network.map.status.online, null, network.map.ms.replace('{n}', '19'));
         contains(sidebar, `${network.linkState.online} · ${network.linkState.ms.replace('{ms}', '19')}`, 'forward status or RTT gated on check time');
     }
-    link({ status: 'online', mode: 'forward', latencyMs: null, lastHealthCheck: recent }, network.map.status.online, null, '—');
+    link({ status: 'online', mode: 'forward', latencyMs: null, lastHealthCheck: recent }, network.map.status.online, null, '');
     link({ status: 'deployed', lastObservationAt: recent, disconnectExpiresAt: now + 85_000 }, deployed, details.linkUnverifiedDesc, unverified);
     contains(sidebar, network.linkState.reverseDown.replace('{from}', target.label).replace('{to}', nodeBase.label), 'reverse dialer and listener swapped');
     contains(sidebar, '192.0.2.1:12345', 'reverse hint does not target portal');
