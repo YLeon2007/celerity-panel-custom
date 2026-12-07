@@ -655,6 +655,11 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             return true;
         }, observeMain:command=>run(command,{timeout:12000,maxOutputBytes:65536})}),
         ...(authority?.mainApply&&authority.verifyMainBinding&&{readOrdinaryScopedProfile,
+            async observeOrdinaryScopedPath(command, stdin){
+                if(stdin!==undefined&&(!Buffer.isBuffer(stdin)||stdin.length<65||stdin.length>MAX_MAIN_PROOF_BYTES))
+                    throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                return runOrdinaryScopedRead(command,{timeout:12000,maxOutputBytes:65536,...(stdin!==undefined&&{stdin})});
+            },
             ...(authority.relay&&authority.installation&&{readOrdinaryScopedDirectAuthority})}),
         ...(authority?.merged&&{verifyIdentity}),
         ...(authority?.relay&&{observeAccountPorts}),
@@ -733,5 +738,8 @@ function createUnreachableTransport(node,{machineId,sshHostKeySha256},verify,SSH
         sshOptions:{expectedHostKeySha256:sshHostKeySha256,expectedEndpoint:{ip,port,username}}});
     return Object.freeze({attest,unreachableExec,close});
 }
+async function prepareOrdinaryScopedNative(input){
+    return require('./rebuildOrdinaryScopedNative').prepareOrdinaryScopedNative(input);
+}
 module.exports={createTransport,createBoundRelayTransport,createMainApplyTransport,createBridgeBindingTransport,createUnreachableTransport,
-    profileBytes,profileSha256,hasAccountMapReceiver};
+    profileBytes,profileSha256,hasAccountMapReceiver,prepareOrdinaryScopedNative};

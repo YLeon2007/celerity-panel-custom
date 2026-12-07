@@ -90,7 +90,7 @@ function buildPhase(estate, images, fallbackIP, geoIPs, dormantTag, scopedListen
     const hosts = new Map(images.nodes.map(({ id: nodeId, direct }) => [nodeId, {
         nodeId, pins: Object.fromEntries(profiles.map(profile => [profile, estate.get(slot(nodeId, profile)).digest])),
         listeners: [], routes: [], named: [], orderedRules: [], configuredOutbounds: [],
-        gaps: [], apiPort: null, direct: direct ?? null,
+        gaps: [], apiPort: null, bridgeActive: null, direct: direct ?? null,
     }]));
     const scoped = new Map();
     for (const row of estate.values()) {
@@ -115,6 +115,9 @@ function buildPhase(estate, images, fallbackIP, geoIPs, dormantTag, scopedListen
             host.apiPort = api.port;
             host.orderedRules = row.config.routing.rules.map(rule => [rule.ruleTag ?? '', rule.outboundTag]);
             host.configuredOutbounds = row.config.outbounds.map(outbound => outbound.tag).sort();
+        } else {
+            host.bridgeActive = row.config.inbounds.length > 0 || row.config.outbounds.some(outbound =>
+                outbound.protocol === 'vless' && Boolean(outbound.settings?.reverse?.tag));
         }
     }
     for (const [nodeId, listeners] of scopedListeners) for (const ln of listeners) {
@@ -295,7 +298,8 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
                 const got = await readHost(freeze({ ...request, binding }));
                 live();
                 need(exact(got, ['binding', 'pins', 'main', 'bridge', 'listeners']) && got.binding === binding && equal(got.pins, request.pins) &&
-                    runtime(got.main) && runtime(got.bridge) && got.main.pid !== got.bridge.pid && got.main.netns === got.bridge.netns &&
+                    runtime(got.main) && (request.checks.bridgeActive ? runtime(got.bridge) &&
+                        got.main.pid !== got.bridge.pid && got.main.netns === got.bridge.netns : got.bridge === null) &&
                     Array.isArray(got.listeners));
                 const wanted = request.checks.listeners.filter(row => row.present);
                 need(got.listeners.length === wanted.length && got.listeners.every((row, index) => {

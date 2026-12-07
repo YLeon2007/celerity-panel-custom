@@ -851,7 +851,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         if(owner!==verifyApply||!scopedConfirmed||cutoverOwner(retainApply)?.nonStale!==true||input.removed.length||input.retirement)
                             throw fail('REBUILD_LOCK_LOST');
                         await verify();
-                        const {PATHS}=require('./rebuildMainStorage');
+                        const {PATHS,initializeRebuildMainStorage}=require('./rebuildMainStorage');
+                        initializeRebuildMainStorage();
                         const journal=require('./rebuildTransitCutoverJournal').createFileCutoverJournal({directory:PATHS.journal});
                         const artifacts=require('./rebuildTransitCutoverArtifacts').createCutoverArtifactStore({directory:PATHS.artifacts,
                             key:Buffer.from(hkdfSync('sha256',root,'celerity/rebuild/main/v1','artifacts',32))});

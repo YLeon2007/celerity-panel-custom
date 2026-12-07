@@ -18,9 +18,12 @@ profiles = {profile: (profile, row['file']) for profile, row in processes.items(
 
 def unit(profile):
     row = processes[profile]
+    if row['pid'] is None:
+        return {'LoadState': 'not-found', 'ActiveState': 'inactive', 'SubState': 'dead',
+                'MainPID': '0', 'InvocationID': '', 'ExecStart': ''}
     ticks = namespace['proc_stat'](row['pid'])[19].decode()
     invocation = hashlib.sha256(f"{row['pid']}:{ticks}".encode()).hexdigest()[:32]
-    return {'MainPID': str(row['pid']), 'InvocationID': invocation,
+    return {'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running', 'MainPID': str(row['pid']), 'InvocationID': invocation,
             'ExecStart': f"{{ path={xray} ; argv[]={xray} run -config {row['file']} ; }}"}
 
 

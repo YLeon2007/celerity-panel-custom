@@ -93,3 +93,25 @@ test('scoped DIRECT uses the original connection and accepts only an exact diges
     assert.equal(calls, 4);
     assert.equal(f.opens(), 1);
 });
+
+test('scoped path forwards binary input on the attested executor under the stdin gate', async t => {
+    const proof = Buffer.alloc(134, 0xff);
+    let calls = 0;
+    const f = fixture(async (command, options, verify) => {
+        calls++;
+        assert.equal(command, 'fixture path proof');
+        assert.equal(options.stdin, proof);
+        assert.equal(options.maxOutputBytes, 65536);
+        assert.equal(typeof verify, 'function');
+        await verify();
+        return reply('fixture path receipt');
+    });
+    t.after(() => f.transport.close());
+    await f.transport.attest();
+    await assert.rejects(() => f.transport.observeOrdinaryScopedPath('fixture path proof', 'text'), refused);
+    assert.deepEqual(await f.transport.observeOrdinaryScopedPath('fixture path proof', proof), reply('fixture path receipt'));
+    f.unbind();
+    await assert.rejects(() => f.transport.observeOrdinaryScopedPath('fixture path proof', proof), refused);
+    assert.equal(calls, 1);
+    assert.equal(f.opens(), 1);
+});

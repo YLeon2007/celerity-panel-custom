@@ -78,7 +78,7 @@ function fixture() {
             const runtime = profile => ({ pid: base * 1000 + (profile === 'main' ? 1 : 2),
                 invocation: sha(`${nodeId}/${profile}/${pins[profile].generation}`).slice(0, 32),
                 startTicks: `${base}56`, executable: sha('native-xray'), netns: '4026531993' });
-            return { binding, pins: structuredClone(pins), main: runtime('main'), bridge: runtime('bridge'),
+            return { binding, pins: structuredClone(pins), main: runtime('main'), bridge: checks.bridgeActive ? runtime('bridge') : null,
                 listeners: checks.listeners.filter(row => row.present).map((row, i) => ({ ...row, inode: `${base * 1000 + i + 1}` })),
                 ...(faults.sample?.(nodeId, phase, calls) ?? {}) };
         },

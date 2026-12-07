@@ -59,13 +59,15 @@ def proc_stat(pid):
 
 
 def unit(name):
-    keys = ('ActiveState', 'SubState', 'MainPID', 'InvocationID', 'Job', 'ExecStart', 'NeedDaemonReload')
+    keys = ('LoadState', 'ActiveState', 'SubState', 'MainPID', 'InvocationID', 'Job', 'ExecStart', 'NeedDaemonReload')
     result = subprocess.run(['/usr/bin/systemctl', 'show', '--all', *['-p' + k for k in keys], '--', name],
-                            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=2)
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=2)
     assert not result.stderr and len(result.stdout) <= 16384
     row = unique(line.split('=', 1) for line in result.stdout.decode().splitlines())
-    assert set(row) == set(keys) and row['ActiveState'] == 'active' and row['SubState'] == 'running'
+    assert set(row) <= set(keys) and set(keys) - row.keys() <= {'ExecStart'}
+    row.setdefault('ExecStart', '')
     assert row['Job'] in ('', '0') and row['NeedDaemonReload'] == 'no'
+    assert (row['LoadState'], result.returncode) in (('loaded', 0), ('not-found', 1))
     return row
 
 
@@ -108,6 +110,7 @@ def file_pin(path, executable=False, proc_fd=False):
 
 
 def load_process(stack, row, path, xray, installed, offsets):
+    assert row['LoadState'] == 'loaded' and row['ActiveState'] == 'active' and row['SubState'] == 'running'
     pid = int(row['MainPID'])
     invocation = row['InvocationID']
     assert 0 < pid < 2**31 and re.fullmatch(r'[a-f0-9]{32}', invocation) and int(invocation, 16)
@@ -129,6 +132,23 @@ def load_process(stack, row, path, xray, installed, offsets):
     assert ctime - max(offsets, offset()) <= int(ticks) * 10**9 // os.sysconf('SC_CLK_TCK')
     runtime = dict(pid=pid, invocation=invocation, startTicks=ticks, executable=installed['sha256'], netns=str(netns))
     return pin, runtime, decode(data), fd
+
+
+def load_profile(stack, profile, row, path, xray, installed, offsets):
+    pin, data, _ = file_pin(path)
+    config = decode(data)
+    if profile == 'bridge' and not config['inbounds'] and not any(
+            outbound['protocol'] == 'vless' and outbound.get('settings', {}).get('reverse', {}).get('tag')
+            for outbound in config['outbounds']):
+        assert row['LoadState'] in ('loaded', 'not-found')
+        assert (row['ActiveState'], row['SubState'], row['MainPID']) == ('inactive', 'dead', '0')
+        assert row['InvocationID'] in ('', '0' * 32)
+        if row['LoadState'] == 'not-found':
+            assert not row['ExecStart']
+        return pin, None, config, None
+    observed = load_process(stack, row, path, xray, installed, offsets)
+    assert observed[0] == pin
+    return observed
 
 
 def socket_fds(pid):
@@ -175,7 +195,7 @@ def listeners(checks, runtime, api_port):
                 if row is api:
                     assert not suffix and address == loopback
                 found[key] = fields[9]
-    owners = {profile: socket_fds(row['pid']) for profile, row in runtime.items()}
+    owners = {profile: socket_fds(row['pid']) for profile, row in runtime.items() if row is not None}
     result = []
     for key, row in wanted.items():
         if row['present']:
@@ -192,11 +212,13 @@ def observe(request, proof, *, profiles=PROFILES, xray=XRAY, unit_reader=unit, l
         boot = offset()
         opening_units = {profile: unit_reader(name) for profile, (name, _) in profiles.items()}
         installed, _, _ = file_pin(xray, executable=True)
-        rows = {profile: load_process(stack, opening_units[profile], path, xray, installed, boot)
+        rows = {profile: load_profile(stack, profile, opening_units[profile], path, xray, installed, boot)
                 for profile, (_, path) in profiles.items()}
         pins = {profile: row[0] for profile, row in rows.items()}
         runtime = {profile: row[1] for profile, row in rows.items()}
-        assert pins == request['pins'] and runtime['main']['pid'] != runtime['bridge']['pid']
+        main, bridge = runtime['main'], runtime['bridge']
+        assert main is not None and pins == request['pins']
+        assert bridge is None or main['pid'] != bridge['pid']
         scoped = listeners(request['listeners'], runtime, request['apiPort'])
         payload = dict(pins=pins, **runtime, listeners=scoped)
         if proof is not None:
@@ -215,13 +237,18 @@ def observe(request, proof, *, profiles=PROFILES, xray=XRAY, unit_reader=unit, l
         for profile, (name, path) in profiles.items():
             assert opening_units[profile] == unit_reader(name)
             assert pins[profile]['generation'] == generation(os.lstat(path))
-            pid = runtime[profile]['pid']
-            assert runtime[profile]['startTicks'] == proc_stat(pid)[19].decode()
+            process = runtime[profile]
+            if process is None:
+                continue
+            pid = process['pid']
+            assert process['startTicks'] == proc_stat(pid)[19].decode()
             assert os.readlink(f'/proc/{pid}/exe') == xray
             assert generation(os.stat(f'/proc/{pid}/exe')) == installed['generation'] == generation(os.lstat(xray))
-            assert os.stat(f'/proc/{pid}/ns/net').st_ino == int(runtime[profile]['netns'])
+            assert os.stat(f'/proc/{pid}/ns/net').st_ino == int(process['netns'])
             poll = select.poll()
-            poll.register(rows[profile][3], select.POLLIN)
+            descriptor = rows[profile][3]
+            assert descriptor is not None
+            poll.register(descriptor, select.POLLIN)
             assert not poll.poll(0)
         assert not request['held'] or opening_lock == lock_reader()
         return dict(binding=request['binding'], flock=opening_lock, **payload)

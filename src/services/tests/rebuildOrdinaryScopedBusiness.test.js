@@ -177,18 +177,35 @@ function fixture(t, { fault, prior = EAST, desired = THIRD, options } = {}) {
                 trace.push(`open:${id}`);
                 assert.equal(transport, peers.get(id).transport);
                 assert.equal(await opts.verifyOwner(), true);
-                let original, target, runtime = [100, '1'.repeat(32)];
+                let original, target, guarded, read, agent = [101, '2'.repeat(32)], runtime = [100, '1'.repeat(32)];
                 return {
                     async request(frame) {
                         assert.equal(await opts.verifyBeforeFrame(JSON.stringify(frame)), true);
                         let value = null;
                         switch (frame.action) {
-                            case 'read': value = image(id, 'main', runtime); break;
-                            case 'stop':
+                            case 'read': {
+                                const { data, metadata, generation } = image(id, 'bridge');
+                                const bridge = { sha256: sha(Buffer.from(data, 'base64')), metadata, generation, invocationId: null };
+                                guarded = { ...image(id, 'main', runtime), agent, bridge };
+                                read = frame;
+                                value = guarded;
+                                break;
+                            }
+                            case 'stop': {
+                                const { data, metadata, generation, xray, bridge } = guarded;
+                                const before = sha(JSON.stringify(['rebuild-main-stop-before-v1',
+                                    [sha(Buffer.from(data, 'base64')), metadata, generation, xray],
+                                    [bridge.sha256, bridge.metadata, bridge.generation, bridge.invocationId], agent]));
+                                assert.equal(frame.beforeSha256, before);
                                 trace.push(`stop:${id}`);
-                                value = fault === 'refused' || fault === 'rollback' && id === P
-                                    ? { outcome: 'refused', binding: frame.binding, noEffect: true, noPendingJob: true }
-                                    : { outcome: 'stopped', binding: frame.binding }; break;
+                                if (fault === 'refused' || fault === 'rollback' && id === P && read.direction === 'forward') {
+                                    const { scope, operationId, fenceId, planDigest } = opts.bootstrap.scopedStop;
+                                    const bindingSha256 = sha(JSON.stringify(['rebuild-main-stop-no-effect-v1', scope,
+                                        operationId, fenceId, planDigest, id, read.stepId, read.direction, before]));
+                                    return { ok: false, reason: 'REBUILD_MAIN_STOP_NO_EFFECT', bindingSha256 };
+                                }
+                                break;
+                            }
                             case 'capture':
                                 original = image(id, 'main'); target = frame.target;
                                 value = { before: original, desired: target }; break;
@@ -201,6 +218,7 @@ function fixture(t, { fault, prior = EAST, desired = THIRD, options } = {}) {
                             }
                             case 'restart': runtime = [runtime[0] + 1, (runtime[0] + 1).toString(16).padStart(32, '0')];
                                 value = image(id, 'main', runtime); break;
+                            case 'start': agent = [agent[0] + 1, (agent[0] + 1).toString(16).padStart(32, '0')]; break;
                             case 'reconcile': case 'verify': value = image(id, 'main', runtime); break;
                             case 'release': trace.push(`release:${id}`); break;
                         }

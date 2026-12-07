@@ -5,7 +5,7 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { isDeepStrictEqual: equal } = require('node:util');
 
-const SOURCE_SHA256 = 'c64f09e673c5277a1e6d02546ec975af10c9092383c3115323d234a400116723';
+const SOURCE_SHA256 = 'add2f9312e339e054fd962b4ee1debff059e1f5c58c22b593b472ffd9e52f112';
 const ARCH = new Map([['x86_64\n', ['amd64', 62]], ['aarch64\n', ['arm64', 183]]]);
 const digest = data => createHash('sha256').update(data).digest('hex');
 const quote = string => `'${string.replaceAll("'", "'\\''")}'`;
@@ -38,7 +38,7 @@ function bundledProof(architecture) {
 function createOrdinaryScopedPathNative({ transports, touched, verify }) {
     need(ordinary() && transports instanceof Map && touched instanceof Set && typeof verify === 'function');
     const hosts = new Map([...transports].map(([id, transport]) => {
-        need(isNode(id) && typeof transport?.verifyMainConnection === 'function' && typeof transport.observeMain === 'function');
+        need(isNode(id) && typeof transport?.verifyMainConnection === 'function' && typeof transport.observeOrdinaryScopedPath === 'function');
         return [id, { transport, held: touched.has(id) }];
     }));
     need(hosts.size > 0 && hosts.size <= 128 && [...touched].every(id => hosts.has(id)) &&
@@ -52,7 +52,7 @@ function createOrdinaryScopedPathNative({ transports, touched, verify }) {
     };
     const execute = async (transport, command, stdin) => {
         await check(transport);
-        const result = stdin === undefined ? await transport.observeMain(command) : await transport.observeMain(command, { stdin });
+        const result = await transport.observeOrdinaryScopedPath(command, stdin);
         await check(transport);
         need(result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string' && Buffer.byteLength(result.stdout) <= maxReply);
         return result.stdout;

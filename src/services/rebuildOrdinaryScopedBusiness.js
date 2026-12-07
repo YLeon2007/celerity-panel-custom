@@ -178,6 +178,7 @@ async function prepareOrdinaryScopedBusiness({ Node, Link, stageInput, verify, r
         // Expose the immutable plan for host-window admission and keep the
         // profile bytes, private rows and settlement callbacks in this scope.
         plan,
+        plannerInput: images.plannerInput,
         cutover: Object.freeze({ before: Object.freeze(images.cutover.before), after: Object.freeze(images.cutover.after),
             routeOnlyChanged: images.cutover.routeOnlyChanged }),
         async run({ journal, artifacts, peers, timeout, readDirectAuthority, openGuardedWindow, verifyReconciled,

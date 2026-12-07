@@ -39,6 +39,7 @@ function pin(file) {
 function sockets(processes) {
     const owners = new Map();
     for (const [profile, { child }] of Object.entries(processes)) {
+        if (!child) continue;
         for (const fd of fs.readdirSync(`/proc/${child.pid}/fd`)) {
             let name;
             try { name = fs.readlinkSync(`/proc/${child.pid}/fd/${fd}`); }
@@ -69,7 +70,7 @@ async function main() {
     const key = (id, profile) => `${id}:${profile}`;
 
     async function stop(row) {
-        if (!row) return;
+        if (!row?.child) return;
         row.child.kill('SIGTERM');
         const [code, signal] = await row.exited;
         assert.deepEqual([code, signal], [0, null]);
@@ -83,6 +84,10 @@ async function main() {
             await stop(prior);
             const file = path.join(work, `${id}-${name}-${children.length}.json`);
             fs.writeFileSync(file, bytes, { mode: 0o600, flag: 'wx' });
+            if (profile === 'bridge' && !wanted.hosts.find(host => host.nodeId === nodeId).bridgeActive) {
+                active.set(id, { file, digest });
+                continue;
+            }
             // Ensure a full proc clock tick separates writing from birth.
             await delay(20);
             const child = spawn(xray, ['run', '-config', file], { env: { XRAY_LOCATION_ASSET: work }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -95,21 +100,21 @@ async function main() {
         }
         const end = performance.now() + 3500;
         while (performance.now() < end) {
-            if ([...active.values()].some(row => row.child.exitCode !== null)) break;
+            if ([...active.values()].some(row => row.child && row.child.exitCode !== null)) break;
             if (wanted.hosts.every(({ nodeId, listeners }) => {
                 const rows = sockets(Object.fromEntries(['main', 'bridge'].map(profile => [profile, active.get(key(nodeId, profile))])));
                 return listeners.every(ln => !ln.present || rows.some(row => row.port === ln.port && row.network === ln.network && row.profile === ln.profile));
             })) return;
             await delay(30);
         }
-        const failed = [...active.values()].find(row => row.child.exitCode !== null);
+        const failed = [...active.values()].find(row => row.child && row.child.exitCode !== null);
         throw new Error(`native stage readiness failed at ${name}${failed ? `: ${failed.diagnostic}` : ''}`);
     }
     const { planDigest } = evidencePlan;
     function native(request, mode) {
         const processes = Object.fromEntries(['main', 'bridge'].map(profile => {
             const { child, file } = active.get(key(request.nodeId, profile));
-            return [profile, { pid: child.pid, file }];
+            return [profile, { pid: child?.pid ?? null, file }];
         }));
         const { apiPort, listeners, routes, named } = request.checks;
         return JSON.parse(run('/usr/bin/python3', ['-I', '-B', path.join(__dirname, 'scoped-path-native-fixture.py'), xray, rpc, mode], {
@@ -140,6 +145,8 @@ async function main() {
             }
             const receipt = await observe(observer, phase);
             assert.equal(receipt.activeExit, ['prepared', 'restored'].includes(phase) ? EAST : THIRD);
+            assert(receipt.hosts.some(host => host.bridge === null));
+            assert(receipt.hosts.some(host => host.bridge?.pid > 0));
             assert(receipt.hosts.find(host => host.nodeId === P).checkedRoutes >= 6);
             console.log(`${phase}: ${receipt.hosts.length} host tuples, ${receipt.hosts.reduce((n, row) => n + row.checkedRoutes, 0)} native route RPCs`);
         }
