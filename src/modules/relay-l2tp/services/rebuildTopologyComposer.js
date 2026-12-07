@@ -244,12 +244,26 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
                 { type: 'field', inboundTag: transit, outboundTag: 'freedom' });
         } else {
             addLinkArtifacts(main, entry, projected);
+            const relayChoices = channels.extraInbounds.get(nodeId);
+            const extraTag = index => {
+                // The generator emits the primary subscriber inbound followed
+                // by the extras in order, before adding API and link inbounds.
+                const tag = tags[index + 1];
+                requireRebuild(tag !== undefined && tag === entry.node.xray.extraInbounds[index].inboundTag,
+                    'REBUILD_INVALID_INBOUND_TAG');
+                return tag;
+            };
             // Only generated client and forward-hop inbounds have sniffing.
             // Leave reverse connectors and non-transit client settings alone.
-            if (entry.carryDomain || channels.carryFrom.size) {
+            if (entry.carryDomain || channels.carryFrom.size || relayChoices) {
                 const sniff = new Set(entry.incoming.filter(edge => channels.carryFrom.has(edge.id)).map(ingressTag));
+                const extraWireTags = new Set(entry.incoming.filter(edge => channels.extraWires.has(edge.id)).map(ingressTag));
+                for (const [index, { carryDomain }] of relayChoices ?? []) {
+                    if (carryDomain) sniff.add(extraTag(index));
+                }
                 for (const inbound of main.inbounds) {
-                    if (inbound.sniffing?.enabled && (entry.carryDomain || sniff.has(inbound.tag))) inbound.sniffing.routeOnly = false;
+                    if (inbound.sniffing?.enabled && (sniff.has(inbound.tag)
+                        || (entry.carryDomain && !extraWireTags.has(inbound.tag)))) inbound.sniffing.routeOnly = false;
                 }
             }
             for (const { edge, policy } of channels.policies.get(nodeId) ?? []) {
@@ -266,16 +280,13 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
             // Reuse the shared Geo rules in place. Insert only the overrides
             // between Geo and the shared default, without changing any other
             // rule, the shared domain strategy, or the physical link artifacts.
-            if (entry.extraInboundExits) {
-                const defaults = [...entry.extraInboundExits].map(([index, edge]) => {
-                    // Before API and link insertion, the generator emits the
-                    // primary subscriber inbound followed by the extras in order.
-                    const tag = tags[index + 1];
-                    requireRebuild(tag !== undefined && tag === entry.node.xray.extraInbounds[index].inboundTag,
-                        'REBUILD_INVALID_INBOUND_TAG');
-                    return { type: 'field', ruleTag: `${EXTRA_INBOUND_RULE_PREFIX}${index}-default`,
-                        inboundTag: [tag], outboundTag: egressTag(edge) };
-                });
+            if (entry.extraInboundExits || relayChoices) {
+                const choices = new Map(entry.extraInboundExits);
+                for (const [index, { edge }] of relayChoices ?? []) choices.set(index, edge);
+                const defaults = [...choices].sort(([a], [b]) => a - b).map(([index, edge]) => ({
+                    type: 'field', ruleTag: `${EXTRA_INBOUND_RULE_PREFIX}${index}-default`,
+                    inboundTag: [extraTag(index)], outboundTag: egressTag(edge),
+                }));
                 main.routing.rules.splice(-1, 0, ...defaults);
             }
         }

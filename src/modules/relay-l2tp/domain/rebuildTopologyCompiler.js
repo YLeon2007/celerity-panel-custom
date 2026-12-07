@@ -2,7 +2,7 @@
 
 const { isIP } = require('node:net');
 const { selectActivePath } = require('./routePolicy');
-const { normalizeRebuildExit, PORTAL_EXIT_INVALID } = require('./rebuildPortalExit');
+const { normalizeRebuildExit, normalizeRebuildExitNodeId, PORTAL_EXIT_INVALID } = require('./rebuildPortalExit');
 const { resolveExtraInboundExit } = require('../../../services/rebuildExtraInboundExits');
 
 const DEFAULT_PRIORITY = 100; // CascadeLink.priority, including old lean documents
@@ -10,6 +10,9 @@ const ID = /^[A-Za-z0-9_-]+$/;
 const ROLES = new Set(['portal', 'relay', 'bridge', 'standalone']);
 const PORTAL_EXIT_UNSUPPORTED = 'REBUILD_PORTAL_EXIT_UNSUPPORTED';
 const PORTAL_EXIT_AMBIGUOUS = 'REBUILD_PORTAL_EXIT_AMBIGUOUS';
+const EXTRA_INBOUND_RELAY_EXIT_INVALID = 'REBUILD_EXTRA_INBOUND_RELAY_EXIT_INVALID';
+const EXTRA_INBOUND_RELAY_EXIT_UNREACHABLE = 'REBUILD_EXTRA_INBOUND_RELAY_EXIT_UNREACHABLE';
+const EXTRA_INBOUND_RELAY_EXIT_AMBIGUOUS = 'REBUILD_EXTRA_INBOUND_RELAY_EXIT_AMBIGUOUS';
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
 function requireRebuild(condition, code) {
@@ -80,7 +83,7 @@ function selectDefaultLink(links) {
 // Compute reachability once per selected bridge, in reverse topological order.
 // A geo-only transit leg is not an unrestricted path. An ambiguous preferred
 // suffix must not silently select a less preferred path.
-function exitResolver(byNodeId, nodeIds) {
+function exitResolver(byNodeId, nodeIds, eligible = () => true) {
     const byExit = new Map();
     return (relayId, nodeId) => {
         if (byNodeId.get(nodeId)?.role !== 'bridge') return null;
@@ -89,8 +92,8 @@ function exitResolver(byNodeId, nodeIds) {
             for (let i = nodeIds.length - 1; i >= 0; i--) {
                 const entry = byNodeId.get(nodeIds[i]);
                 if (entry.role !== 'relay' || entry.node.useCustomConfig || (entry.node.type && entry.node.type !== 'xray')) continue;
-                const usable = entry.outgoing.filter(link => link.target === nodeId
-                    || (!link.domains && reachable.has(link.target)));
+                const usable = entry.outgoing.filter(link => eligible(link, byNodeId) && (link.target === nodeId
+                    || (!link.domains && reachable.has(link.target))));
                 if (!usable.length) continue;
                 // Preserve a legacy direct pick even if the same bridge is
                 // reachable via a longer path. Order alternatives by priority.
@@ -108,6 +111,70 @@ function exitResolver(byNodeId, nodeIds) {
         for (let step = first; step.edge; step = reachable.get(step.edge.target)) path.push(step.edge);
         return path.length ? path : null;
     };
+}
+
+const eligibleExtraRelayNode = (entry, role) => entry?.role === role && entry.node.active === true
+    && entry.node.type === 'xray' && !entry.node.useCustomConfig;
+
+function eligibleExtraRelayEdge(edge, byNodeId) {
+    const { link } = edge;
+    const source = byNodeId.get(edge.source), target = byNodeId.get(edge.target);
+    return link.active === true && link.rebuildApplied !== null
+        && (link.rebuildDelete == null || link.rebuildDelete === false) && link.lifecycle == null
+        && (eligibleExtraRelayNode(source, 'portal') || eligibleExtraRelayNode(source, 'relay'))
+        && (eligibleExtraRelayNode(target, 'bridge') || eligibleExtraRelayNode(target, 'relay'));
+}
+
+const projectEdge = ({ id, source, target, mode }) => ({ id, source, target, mode });
+
+// Public-to-the-module selector contract: only physical edge identities cross
+// this boundary. Wire settings and synthetic channel identities are private.
+function resolveExtraInboundRelayExit(graph, portalId, value) {
+    return resolveExtraInboundRelayPolicy(graph, portalId, value);
+}
+
+function resolveExtraInboundRelayPolicy(graph, portalId, value, resolvePath) {
+    if (value == null) return null;
+    let nodeId;
+    try {
+        nodeId = normalizeRebuildExitNodeId(value);
+        portalId = normalizeRebuildExitNodeId(portalId);
+    } catch {
+        requireRebuild(false, EXTRA_INBOUND_RELAY_EXIT_INVALID);
+    }
+    const { byNodeId, nodeIds } = graph ?? {};
+    requireRebuild(byNodeId instanceof Map && Array.isArray(nodeIds), EXTRA_INBOUND_RELAY_EXIT_INVALID);
+    const portal = byNodeId.get(portalId);
+    requireRebuild(eligibleExtraRelayNode(portal, 'portal'), EXTRA_INBOUND_RELAY_EXIT_INVALID);
+    requireRebuild(eligibleExtraRelayNode(byNodeId.get(nodeId), 'bridge'), EXTRA_INBOUND_RELAY_EXIT_UNREACHABLE);
+    resolvePath ??= exitResolver(byNodeId, nodeIds, eligibleExtraRelayEdge);
+    let path;
+    // Gateway identity is not priority selection: two usable first edges
+    // (even parallel ones) are ambiguous. Only the relay suffix is ranked.
+    for (const gateway of portal.outgoing) {
+        if (gateway.domains || !eligibleExtraRelayEdge(gateway, byNodeId)
+            || byNodeId.get(gateway.target).role !== 'relay') continue;
+        let suffix;
+        try {
+            suffix = resolvePath(gateway.target, nodeId);
+        } catch (error) {
+            if (error?.code !== PORTAL_EXIT_AMBIGUOUS) throw error;
+            requireRebuild(false, EXTRA_INBOUND_RELAY_EXIT_AMBIGUOUS);
+        }
+        if (!suffix) continue;
+        requireRebuild(!path, EXTRA_INBOUND_RELAY_EXIT_AMBIGUOUS);
+        path = [gateway, ...suffix];
+    }
+    requireRebuild(path, EXTRA_INBOUND_RELAY_EXIT_UNREACHABLE);
+    const geoLinks = byNodeId.get(path.at(-1).source).geoLinks;
+    // Keep closed Geo matches blocked, but do not widen the selected relay
+    // policy to a live downstream relay or send through an ineligible edge.
+    requireRebuild(geoLinks.every(edge => {
+        const target = byNodeId.get(edge.target);
+        return !target.hasExit || (target.role === 'bridge' && eligibleExtraRelayEdge(edge, byNodeId));
+    }), EXTRA_INBOUND_RELAY_EXIT_INVALID);
+    const projected = path.map(projectEdge);
+    return { nodeId, path: projected, defaultLink: projected.at(-1), geoLinks: geoLinks.map(projectEdge) };
 }
 
 function resolvePortalExits(portal, picks, byNodeId, resolvePath) {
@@ -205,6 +272,7 @@ function compileRebuildGraph({ nodes, links, affectedNodeIds }) {
         const extras = entry.node.xray?.extraInbounds;
         if (Array.isArray(extras)) {
             for (const [index, extra] of extras.entries()) {
+                requireRebuild(extra?.relayExitNodeId == null || extra.exitLinkId == null, EXTRA_INBOUND_RELAY_EXIT_INVALID);
                 const selected = resolveExtraInboundExit({ byNodeId, byLinkId }, entry.id, extra?.exitLinkId);
                 if (selected) (entry.extraInboundExits ??= new Map()).set(index, selected);
             }
@@ -237,7 +305,21 @@ function compileRebuildGraph({ nodes, links, affectedNodeIds }) {
     }
     const orderedNodes = new Map(nodeIds.map(id => [id, byNodeId.get(id)]));
     const orderedLinks = new Map([...byLinkId].sort(([a], [b]) => compare(a, b)));
-    return { nodeIds, byNodeId: orderedNodes, byLinkId: orderedLinks };
+    const graph = { nodeIds, byNodeId: orderedNodes, byLinkId: orderedLinks };
+    let resolveExtraPath;
+    for (const entry of orderedNodes.values()) {
+        const extras = entry.node.xray?.extraInbounds;
+        if (!Array.isArray(extras)) continue;
+        for (const [index, extra] of extras.entries()) {
+            if (extra?.relayExitNodeId == null) continue;
+            resolveExtraPath ??= exitResolver(orderedNodes, nodeIds, eligibleExtraRelayEdge);
+            const policy = resolveExtraInboundRelayPolicy(graph, entry.id, extra.relayExitNodeId, resolveExtraPath);
+            (entry.extraInboundRelayExits ??= new Map()).set(index, policy);
+        }
+    }
+    return graph;
 }
 
-module.exports = { compileRebuildGraph, rebuildId, requireRebuild, normalizeRebuildExit, PORTAL_EXIT_AMBIGUOUS, exitResolver };
+module.exports = { compileRebuildGraph, rebuildId, requireRebuild, normalizeRebuildExit, PORTAL_EXIT_AMBIGUOUS, exitResolver,
+    resolveExtraInboundRelayExit, EXTRA_INBOUND_RELAY_EXIT_INVALID, EXTRA_INBOUND_RELAY_EXIT_UNREACHABLE,
+    EXTRA_INBOUND_RELAY_EXIT_AMBIGUOUS };
