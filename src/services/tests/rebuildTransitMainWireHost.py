@@ -67,6 +67,7 @@ def fixture(root, fault, seconds, held=False):
         if command == 'stop':
             manager.events.unlink()
             manager.cg.rmdir()
+        if command == 'stop' and fault != 'no-drain-write':
             # Simulate the old writer winning with a final client-only change.
             stage = root / 'agent-stage'
             user = {'id': 'drained'}
@@ -487,6 +488,72 @@ class Wire(unittest.TestCase):
         self.assertIsNone(self.ok('release'))
         self.assert_lock(True)
         self.finish(0)
+
+    def test_scoped_exact_read_can_be_discarded_without_stop(self):
+        self.open(held=True, initial=model.config() + b'\n')
+        initial = self.main.stat()
+        self.assertIsNone(self.ok('hold'))
+        self.assert_lock(True)
+        read = self.ok('read')
+        self.assertEqual(base64.b64decode(read['data']), self.before)
+        self.assertEqual(read['metadata'], [0o640, initial.st_uid, initial.st_gid])
+        self.assertEqual(read['generation'], [str(initial.st_dev), str(initial.st_ino), str(initial.st_ctime_ns)])
+        self.assertIsNone(self.ok('discard-read'))
+        self.assertIsNone(self.ok('check'))
+        self.assertIsNone(self.ok('release'))
+        self.assert_lock(True)
+        self.finish(0)
+        self.assertEqual(self.trace(), ['factory'])
+        final = self.main.stat()
+        self.assertEqual((final.st_dev, final.st_ino, final.st_ctime_ns),
+                         (initial.st_dev, initial.st_ino, initial.st_ctime_ns))
+        self.assertEqual(self.main.read_bytes(), self.before)
+
+    def test_scoped_wire_has_no_prepare_or_exact_stop_frame(self):
+        for action in ('capture', 'stop'):
+            with self.subTest(action=action):
+                self.open(held=True)
+                self.ok('hold')
+                read = self.ok('read')
+                if action == 'capture':
+                    self.refuse('REBUILD_MAIN_WIRE_PHASE', self.send('capture', target=target(model.config('b'))))
+                else:
+                    # Even a correct image digest (bytes, metadata, and generation)
+                    # cannot be bound to STOP by the stock grammar.
+                    image = {key: read[key] for key in ('data', 'metadata', 'generation')}
+                    self.refuse('REBUILD_MAIN_WIRE_REQUEST', self.send('stop', beforeSha256=digest(compact(image))))
+                self.assertEqual(self.trace(), ['factory'])
+                self.assertEqual(self.main.read_bytes(), self.before)
+
+    def test_scoped_stop_accepts_same_bytes_with_a_replaced_read_generation(self):
+        self.open('no-drain-write', held=True)
+        self.ok('hold')
+        read = self.ok('read')
+        original = {key: read[key] for key in ('data', 'metadata', 'generation')}
+        stage = self.root / 'new-generation'
+        stage.write_bytes(self.before)
+        stage.chmod(0o640)
+        stage.replace(self.main)
+        pinned = self.main.stat()
+        generation = [str(pinned.st_dev), str(pinned.st_ino), str(pinned.st_ctime_ns)]
+        self.assertNotEqual(generation[:2], read['generation'][:2])
+        self.assert_lock(True)
+
+        # The first effect is already acknowledged before the caller can
+        # compare the exact post-stop pin. This case models no drain rewrite.
+        self.assertIsNone(self.ok('stop'))
+        desired = model.config('b', [{'id': 'initial'}])
+        capture = self.ok('capture', target=target(desired))
+        self.assertEqual(capture, {'before': {**original, 'generation': generation}, 'desired': target(desired)})
+        # Stock native CAS does not accept the original artifact in place of
+        # the different image it actually captured. Do not adopt the new pin.
+        self.refuse('REBUILD_MAIN_CAS_UNPROVED', self.send('publish',
+            beforeSha256=digest(compact(original)), desiredSha256=digest(desired)))
+        self.assertEqual(self.trace(), ['factory', 'stop'])
+        final = self.main.stat()
+        self.assertEqual((final.st_dev, final.st_ino, final.st_ctime_ns),
+                         (pinned.st_dev, pinned.st_ino, pinned.st_ctime_ns))
+        self.assertEqual(self.main.read_bytes(), self.before)
 
     def test_idle_flock_drift_latches_refusal(self):
         self.open(held=True)
