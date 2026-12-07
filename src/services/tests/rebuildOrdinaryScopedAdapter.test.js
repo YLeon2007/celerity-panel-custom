@@ -1,0 +1,312 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const { createHash, randomBytes } = require('node:crypto');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const { isDeepStrictEqual: equal } = require('node:util');
+// The read-only observer needs only the fixed paths from this module. Avoid
+// loading the unrelated config generator and external dependencies offline.
+const Module = require('node:module');
+const load = Module._load;
+const lifecycle = require.resolve('../rebuildOrdinaryLifecycle');
+const MAIN = '/usr/local/etc/xray/config.json', BRIDGE = '/usr/local/etc/xray-bridge/config.json';
+let createOrdinaryScopedAdapter;
+try {
+    Module._load = function (name, parent, ...args) {
+        if (name === './classicAppliedConfig' && parent.filename === lifecycle) return { MAIN, BRIDGE };
+        return load.call(this, name, parent, ...args);
+    };
+    ({ createOrdinaryScopedAdapter } = require('../rebuildOrdinaryScopedAdapter'));
+} finally {
+    Module._load = load;
+}
+const { planOrdinaryScopedActivation, activateOrdinaryScoped } = require('../rebuildOrdinaryScopedApply');
+const { makeLocks, withNodes } = require('../rebuildLocks');
+const { createFileCutoverJournal } = require('../rebuildTransitCutoverJournal');
+const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
+const { heldOptions, openHeldExec } = require('../sshHeldExec');
+
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const json = value => Buffer.from(JSON.stringify(value));
+const [portal, relay, idle] = ['1', '2', '3'].map(x => x.padStart(24, '0'));
+const ids = [portal, relay, idle];
+const direct = new Map([[portal, null], [relay, sha('relay authority')], [idle, sha('idle authority')]]);
+const read = name => {
+    const bytes = fs.readFileSync(name), s = fs.statSync(name, { bigint: true });
+    return { bytes, generation: [s.dev, s.ino, s.ctimeNs].map(String) };
+};
+
+function input() {
+    const config = (inbounds, outbounds, rules) => ({ inbounds, outbounds, routing: { rules } });
+    const inlet = tag => ({ tag, protocol: 'vless' });
+    const outlet = tag => ({ tag });
+    const rule = (ruleTag, inbound, outboundTag) => ({ type: 'field', ruleTag, inboundTag: [inbound], outboundTag });
+    const estate = (add, cut, retire) => [
+        [portal, config([inlet('selected')], ['base', ...(retire ? [] : ['old']), ...(cut ? ['new'] : [])].map(outlet),
+            [rule('selected-policy', 'selected', cut ? 'new' : 'old')])],
+        [relay, config(add ? [inlet('new')] : [], [outlet('direct')], add ? [rule('new-policy', 'new', 'direct')] : [])],
+        [idle, config([], [outlet('direct')], [])],
+    ].flatMap(([nodeId, value]) => [{ nodeId, profile: 'main', bytes: json(value) }, { nodeId, profile: 'bridge', bytes: json({}) }]);
+    return { portalId: portal, receiverId: relay, inboundTag: 'selected', ruleTag: 'selected-policy', admissionSha256: sha('confirmation'),
+        nodes: ids.map(id => ({ id, role: id === portal ? 'portal' : 'relay', direct: direct.get(id) ?? undefined })),
+        ownership: [{ id: portal, inbounds: [], outbounds: ['old', 'new'], rules: ['selected-policy'] },
+            { id: relay, inbounds: ['new'], outbounds: [], rules: ['new-policy'] }],
+        prepareOrder: [relay], retireOrder: [portal], before: estate(false, false, false), prepared: estate(true, false, false),
+        switched: estate(true, true, false), after: estate(true, true, true) };
+}
+
+// Real original child pipes and process wait, with synthetic host effects.
+// Only this fixture models the guarded STOP producer and service witnesses.
+const receiver = String.raw`
+const assert = require('node:assert/strict'), fs = require('node:fs'), rl = require('node:readline');
+const sha = value => require('node:crypto').createHash('sha256').update(value).digest('hex');
+const [file, trace, fault, eligible] = process.argv.slice(1);
+const record = row => fs.appendFileSync(trace, JSON.stringify(row) + '\n');
+let expected = 'hold', xray = [20, '1'.repeat(32)], target, original, steps = 0;
+function image(runtime) {
+    const bytes = fs.readFileSync(file), s = fs.statSync(file, { bigint: true });
+    return { data: bytes.toString('base64'), metadata: [384, 0, 0], generation: [s.dev, s.ino, s.ctimeNs].map(String), ...(runtime ? { xray } : {}) };
+}
+const reply = value => process.stdout.write(JSON.stringify({ ok: true, value }) + '\n');
+const lines = rl.createInterface({ input: process.stdin, crlfDelay: Infinity });
+lines.on('line', line => {
+    const req = JSON.parse(line);
+    record([req.action, steps]);
+    assert(expected === req.action || expected === 'read' && ['check', 'release'].includes(req.action));
+    switch (req.action) {
+        case 'hold': expected = 'read'; return reply(null);
+        case 'check': return reply(null);
+        case 'read': steps++; expected = 'stop'; return reply(image(true));
+        case 'stop': {
+            assert.match(req.binding, /^[0-9a-f]{64}$/);
+            const before = image(false);
+            assert.equal(req.beforeSha256, sha(Buffer.from(before.data, 'base64')));
+            assert.deepEqual(req.generation.split(':'), before.generation);
+            if (eligible === 'true' && fault === 'nonzero') return process.exit(7);
+            if (fault === 'first-refused' || eligible === 'true' && ['refused', 'foreign'].includes(fault)) {
+                expected = 'read';
+                return reply({ outcome: 'refused', binding: fault === 'foreign' ? '0'.repeat(64) : req.binding, noEffect: true, noPendingJob: true });
+            }
+            expected = 'capture';
+            return reply({ outcome: 'stopped', binding: req.binding });
+        }
+        case 'capture':
+            original = image(false); target = req.target; expected = 'publish';
+            return reply({ before: original, desired: fault === 'capture' ? Buffer.from('{}').toString('base64') : target });
+        case 'publish':
+            assert.equal(req.beforeSha256, sha(JSON.stringify(original)));
+            assert.equal(req.desiredSha256, sha(Buffer.from(target, 'base64')));
+            fs.writeFileSync(file + '.new', Buffer.from(target, 'base64'), { flag: 'wx', mode: 0o600 });
+            fs.renameSync(file + '.new', file); expected = 'restart'; return reply(image(false));
+        case 'restart': xray = [xray[0] + 1, (xray[0] + 1).toString(16).padStart(32, '0')]; expected = 'start'; return reply(image(true));
+        case 'start': expected = 'reconcile'; return reply(null);
+        case 'reconcile': expected = 'verify'; return reply(image(true));
+        case 'verify': expected = 'read'; return reply(image(true));
+        case 'release': expected = 'EOF'; return reply(null);
+    }
+});
+lines.on('close', () => { assert.equal(expected, 'EOF'); record(['EOF', steps]); process.exitCode = fault === 'exit' ? 5 : 0; });
+`;
+
+function fixture(t, fault) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ordinary-held-'));
+    const traces = new Map(), exits = new Map(), children = new Map(), proved = [], settlements = [];
+    t.after(async () => {
+        for (const { child, done } of children.values()) {
+            if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+            await done;
+        }
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+    const file = (id, profile) => path.join(root, `${id}-${profile}`);
+    for (const name of ['journal', 'artifacts']) fs.mkdirSync(path.join(root, name), { mode: 0o700 });
+    const journal = createFileCutoverJournal({ directory: path.join(root, 'journal') });
+    const artifacts = createCutoverArtifactStore({ directory: path.join(root, 'artifacts'), key: randomBytes(32) });
+    const data = input(), plan = planOrdinaryScopedActivation(data);
+    assert.ok(plan);
+    for (const row of data.before) fs.writeFileSync(file(row.nodeId, row.profile), row.bytes, { mode: 0o600 });
+    const originalBridge = ids.map(id => read(file(id, 'bridge')));
+    let row = null, committed = false;
+    const matches = query => row && Object.entries(query).every(([k, v]) => k === '$expr' ? equal(row, v.$eq[1].$literal) :
+        v?.$exists !== undefined ? Object.hasOwn(row, k) === v.$exists : equal(row[k], v));
+    const locks = makeLocks({
+        async insertOne(value) { assert.equal(row, null); row = structuredClone(value); return { acknowledged: true }; },
+        async findOne(query) { return matches(query) ? structuredClone(row) : null; },
+        async updateMany(query, { $set }) {
+            const n = matches(query) ? 1 : 0;
+            if (n) Object.assign(row, structuredClone($set));
+            return { acknowledged: true, matchedCount: n, modifiedCount: n };
+        },
+        async deleteMany(query) {
+            const n = matches(query) ? 1 : 0;
+            if (n) row = null;
+            return { acknowledged: true, deletedCount: n };
+        },
+    });
+    const peers = new Map(ids.map(id => [id, { direct: direct.get(id), transport: {
+        async verifyMainConnection() { return children.get(id)?.socket.closed !== true; },
+        async observeMain(command) {
+            assert.match(command, /\/usr\/bin\/python3 [\s\S]*\/usr\/local\/etc\/xray-bridge\/config.json$/);
+            const pins = (command.endsWith('/usr/local/etc/xray/config.json /usr/local/etc/xray-bridge/config.json') ? ['main', 'bridge'] : ['bridge']).map(profile => {
+                const { bytes, generation } = read(file(id, profile));
+                return [sha(bytes), generation];
+            });
+            return { code: 0, stderr: '', stdout: JSON.stringify(pins) + '\n' };
+        },
+    } }]));
+    const adapter = createOrdinaryScopedAdapter({ plan, journal, peers, timeout: 5000,
+        async verifyAuthority() { return row?.allowStaleUnlock === false && !committed; },
+        async verifyRelease(identity) {
+            const status = journal.read(identity.scope).status;
+            return fault !== 'release' && equal(row?.cutover, identity) &&
+                (committed ? status === 'applied' : ['refused', 'rolled-back'].includes(status));
+        },
+        async readDirectAuthority(id, transport) {
+            assert.equal(transport, peers.get(id).transport);
+            return fault === 'direct' && id === idle ? sha('foreign') : direct.get(id);
+        },
+        async openGuardedWindow(id, transport, options) {
+            assert.equal(transport, peers.get(id).transport);
+            assert.equal(await options.verifyOwner(), true);
+            assert.ok(!children.has(id));
+            assert.equal(options.attestExit, true);
+            const trace = path.join(root, id + '.trace');
+            traces.set(id, trace);
+            const command = 'fixture-child';
+            const socket = Object.assign(new EventEmitter(), { closed: false, destroy() { children.get(id).child.kill('SIGKILL'); } });
+            const client = Object.assign(new EventEmitter(), { _sock: socket, exec(actual, done) {
+                assert.equal(actual, command);
+                const child = spawn(process.execPath, ['-e', receiver, file(id, 'main'), trace, fault || '', String(id === portal)],
+                    { stdio: ['pipe', 'pipe', 'pipe'] });
+                const stream = Object.assign(new EventEmitter(), { stderr: child.stderr,
+                    write: child.stdin.write.bind(child.stdin), end: child.stdin.end.bind(child.stdin),
+                    close: () => child.kill('SIGKILL') });
+                child.stdout.on('data', chunk => stream.emit('data', chunk));
+                child.stdout.once('end', () => stream.emit('end'));
+                child.stdin.on('error', err => stream.emit('error', err));
+                const closed = new Promise(resolve => child.once('close', (code, signal) => {
+                    exits.set(id, [code, signal]);
+                    if (fault !== 'missing-exit') stream.emit('exit', code, signal);
+                    stream.emit('close', code, signal);
+                    if (code !== 0 || fault === 'missing-exit') { socket.closed = true; socket.emit('close'); }
+                    resolve();
+                }));
+                children.set(id, { child, done: closed, socket });
+                done(null, stream);
+            } });
+            const limits = heldOptions(command, { ...options, async verifyBeforeFrame(encoded) {
+                if (await options.verifyBeforeFrame(encoded) !== true) return false;
+                const request = JSON.parse(encoded);
+                if (request.action === 'stop') {
+                    const identity = row.cutover, { head, pending } = journal.read(identity.scope);
+                    const { phase, id: stepId, nodeId, beforeSha256, afterSha256 } = pending.step;
+                    const { direction } = pending;
+                    const [source, target] = direction === 'forward' ? [beforeSha256, afterSha256] : [afterSha256, beforeSha256];
+                    assert.equal(nodeId, id);
+                    assert.equal(request.binding, sha(json(['ordinary-scoped-stop-v1', identity.scope, identity.operationId,
+                        identity.fenceId, identity.planDigest, phase, id, stepId, direction, head, source, request.generation, target])));
+                }
+                return true;
+            } });
+            return openHeldExec(command, limits, { client, socket,
+                signal: new AbortController().signal, assertConnection: () => assert.equal(socket.closed, false), onTerminal() {} });
+        },
+        async verifyReconciled(ctx, snapshot, transport) {
+            assert.equal(transport, peers.get(ctx.nodeId).transport);
+            settlements.push(ctx.nodeId);
+            const runtimeSha256 = sha(Buffer.from(snapshot.data, 'base64'));
+            if (fault !== 'runtime' && runtimeSha256 === sha(read(file(ctx.nodeId, 'main')).bytes))
+                return json({ runtimeSha256, xray: snapshot.xray });
+        },
+        async proveRoute(phase, identity, pins) {
+            assert.equal(Object.keys(pins).length, ids.length * 2);
+            assert.equal(row.cutover.operationId, identity.operationId);
+            proved.push(phase);
+            return fault === 'path' ? undefined : json({ phase, pins });
+        },
+    });
+    return { data, plan, journal, exits, proved, settlements, peers, get row() { return row; }, get committed() { return committed; },
+        trace(id) { return traces.has(id) ? fs.readFileSync(traces.get(id), 'utf8').trimEnd().split('\n').map(x => JSON.parse(x)[0]) : []; },
+        run() { return locks.run((verify, retain) => withNodes(ids, () => activateOrdinaryScoped({
+            plan, journal, artifacts, adapter, verify, retain,
+            async settleBusiness(terminal, check) { assert.equal(terminal.status, 'applied'); await check(); committed = true; return true; },
+            async verifyBusiness(terminal) { return committed === (terminal.status === 'applied'); },
+        })), { allowStaleUnlock: false }); },
+        assertEstate(image) {
+            for (const r of data[image]) assert.deepEqual(read(file(r.nodeId, r.profile)).bytes, r.bytes);
+            assert.deepEqual(ids.map(id => read(file(id, 'bridge'))), originalBridge);
+        },
+    };
+}
+
+const step = ['read', 'stop', 'capture', 'publish', 'restart', 'start', 'reconcile', 'verify', 'check'];
+test('ordinary adapter settles three ordered transitions and reaps both original held children', async t => {
+    const f = fixture(t);
+    assert.deepEqual(await f.run(), { status: 'applied', retryAllowed: false });
+    assert.deepEqual(f.trace(relay), ['hold', ...step, 'release', 'EOF']);
+    assert.deepEqual(f.trace(portal), ['hold', ...step, ...step, 'release', 'EOF']);
+    assert.deepEqual(f.trace(idle), []);
+    assert.deepEqual([...f.exits.values()], [[0, null], [0, null]]);
+    assert.deepEqual(f.proved, ['prepared', 'cutover', 'final']);
+    assert.deepEqual(f.settlements, [relay, portal, portal]);
+    assert.equal(f.committed, true);
+    assert.equal(f.row, null);
+    f.assertEstate('after');
+});
+
+test('bound no-effect STOP reply settles only the acknowledged inverse on the original wire', async t => {
+    const f = fixture(t, 'refused');
+    assert.deepEqual(await f.run(), { status: 'rolled-back', retryAllowed: false });
+    assert.deepEqual(f.trace(relay), ['hold', ...step, ...step, 'release', 'EOF']);
+    assert.deepEqual(f.trace(portal), ['hold', 'read', 'stop', 'check', 'release', 'EOF']);
+    assert.deepEqual([...f.exits.values()], [[0, null], [0, null]]);
+    assert.deepEqual(f.proved, ['prepared', 'restored']);
+    assert.equal(f.committed, false);
+    assert.equal(f.row, null);
+    f.assertEstate('before');
+});
+
+test('first-step bound refusal has no applied prefix and still joins terminal release', async t => {
+    const f = fixture(t, 'first-refused');
+    assert.deepEqual(await f.run(), { status: 'refused', retryAllowed: false });
+    assert.deepEqual(f.trace(relay), ['hold', 'read', 'stop', 'check', 'release', 'EOF']);
+    assert.deepEqual(f.trace(portal), ['hold', 'release', 'EOF']);
+    assert.deepEqual([...f.exits.values()], [[0, null], [0, null]]);
+    assert.deepEqual(f.proved, ['restored']);
+    assert.equal(f.committed, false);
+    assert.equal(f.row, null);
+    f.assertEstate('before');
+});
+
+for (const fault of ['nonzero', 'foreign', 'capture', 'runtime', 'path', 'exit', 'missing-exit', 'release']) {
+    test(`${fault} retains the fence without an inverse`, async t => {
+        const f = fixture(t, fault);
+        await assert.rejects(f.run(), { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN', retryAllowed: false });
+        const saved = f.journal.read(f.row.cutover.scope);
+        assert.equal(saved.restored.length, 0);
+        assert.equal(f.committed, ['exit', 'missing-exit', 'release'].includes(fault));
+        if (fault === 'foreign' || fault === 'nonzero') {
+            assert.equal(saved.pending.step.phase, 'cutover');
+            assert.deepEqual(f.trace(portal), ['hold', 'read', 'stop']);
+        }
+        if (fault === 'capture') assert.ok(!f.trace(relay).includes('publish'));
+        if (fault === 'exit' || fault === 'missing-exit') {
+            assert.deepEqual(f.exits.get(portal), [fault === 'exit' ? 5 : 0, null]);
+            assert.deepEqual(f.trace(portal).slice(-2), ['release', 'EOF']);
+        }
+        if (fault === 'release') for (const id of ids) assert.ok(!f.trace(id).includes('release'));
+    });
+}
+
+test('observational DIRECT drift refuses before promotion or host window open', async t => {
+    const f = fixture(t, 'direct');
+    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false });
+    assert.equal(f.row, null);
+    assert.equal(f.exits.size, 0);
+    f.assertEstate('before');
+});
