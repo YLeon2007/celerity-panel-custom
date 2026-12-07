@@ -31,9 +31,6 @@ const reverseObservationSchema = new mongoose.Schema({
     // Only set on an authenticated negative reply; old false stamps may be I/O failures.
     confirmed: { type: Boolean },
     latencyMs: { type: Number, validate: value => value == null || (Number.isFinite(value) && value > 0) },
-    // Advisory sample age is separate from the authenticated observation.
-    latencyObservedAt: { type: Date },
-    latencyBinding: { type: String, match: /^[a-f0-9]{64}$/ },
 }, { _id: false, versionKey: false, strict: 'throw' });
 
 const rebuildExitSchema = new mongoose.Schema({

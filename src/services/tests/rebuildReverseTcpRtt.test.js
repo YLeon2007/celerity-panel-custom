@@ -10,7 +10,7 @@ const { Client, Server, utils } = require('ssh2');
 const { performance } = require('node:perf_hooks');
 const net = require('node:net');
 const { minimumSrtt, readReverseTcpRtt, readReverseTcpRttSample } = require('../rebuildReverseTcpRtt');
-const { createReverseObserver, projectLinkHealth } = require('../rebuildReverseLinkHealth');
+const { createReverseObserver, projectLinkHealth, reverseSample } = require('../rebuildReverseLinkHealth');
 const cryptoService = require('../cryptoService');
 const pool = require('../sshPoolService');
 const NodeSSH = require('../nodeSSH');
@@ -187,7 +187,8 @@ test('a skipped RTT cycle retains the original timestamp through three minutes w
     for (read of [() => null, async () => { throw Error('advisory failure'); }, () => Infinity]) {
         assert.equal(await f.observer.manual(linkId), true);
         assert.equal(projectLinkHealth(f.row, true).latencyMs, 9);
-        assert.equal(+f.row.rebuildReverseObservation.latencyObservedAt, start);
+        assert.equal(reverseSample(f.row).latencyAt, start);
+        assert.equal(f.row.rebuildReverseObservation.latencyMs, null, 'OLD must not read retained RTT as fresh');
         assert.equal(+f.row.rebuildReverseObservation.observedAt, now);
         now += 1000;
     }
@@ -206,7 +207,7 @@ test('a skipped RTT cycle retains the original timestamp through three minutes w
     assert.equal(projectLinkHealth(f.row, true).latencyMs, null);
     assert.equal(await f.observer.manual(linkId), true);
     assert.equal(f.row.rebuildReverseObservation.latencyMs, null);
-    assert.equal(f.row.rebuildReverseObservation.latencyObservedAt, undefined);
+    assert.equal(reverseSample(f.row).latencyAt, undefined);
 });
 
 test('a missing sample does not retain RTT across applied generation, dial tuple or node binding changes', async t => {
@@ -235,7 +236,7 @@ test('a missing sample does not retain RTT across applied generation, dial tuple
         assert.equal(await f.observer.manual(linkId), true);
         assert.equal(projectLinkHealth(f.row, true).status, 'online');
         assert.equal(projectLinkHealth(f.row, true).latencyMs, null);
-        assert.equal(f.row.rebuildReverseObservation.latencyObservedAt, undefined);
+        assert.equal(reverseSample(f.row).latencyAt, undefined);
     }
 });
 
@@ -263,7 +264,6 @@ test('a cache sample predating a dialer binding change cannot repopulate the RTT
 
 test('Apply display pause does not extend the RTT lifetime or publish through a held lock', async t => {
     const { connection } = require('mongoose');
-    const { reverseSample } = require('../rebuildReverseLinkHealth');
     const { duringHealthApply, pausedLinkHealth } = require('../rebuildLinkHealthPublication');
     const start = 1_800_000_000_000;
     let now = start, ms = 9, lockAttempts = 0;
@@ -440,12 +440,12 @@ test('stock periodic sweep and health route publish latencyMs through the real M
     assert.deepEqual(Object.keys(rest).sort(), ['lastHealthCheck', 'observationExpiresAt']);
     assert.equal(ssh.mock.callCount(), 1, 'explicit health uses the cached snapshot');
     assert.equal(+row.rebuildReverseObservation.observedAt, now);
-    assert.equal(+row.rebuildReverseObservation.latencyObservedAt, start);
+    assert.equal(reverseSample(row).latencyAt, start);
+    assert.equal(row.rebuildReverseObservation.latencyMs, null);
     assert.equal(Object.hasOwn(await Link.findById(row._id).lean(), 'rebuildReverseObservation'), false);
     const scoped = await Link.findById(row._id).select('+rebuildReverseObservation').lean();
-    assert.equal(+scoped.rebuildReverseObservation.latencyObservedAt, start);
     assert.equal(Object.hasOwn(Link.hydrate(scoped).toJSON(), 'rebuildReverseObservation'), false);
-    assert.equal(+Link.hydrate(scoped).get('rebuildReverseObservation.latencyObservedAt'), start, 'real strict ODM preserves the Date');
+    assert.equal(+Link.hydrate(scoped).get('rebuildReverseObservation.observedAt'), now, 'real strict ODM preserves the proof Date');
 
     // Same listener and port after Apply: the pre-Apply cached snapshot must
     // not repopulate the new generation even when authenticated health succeeds.
@@ -455,7 +455,7 @@ test('stock periodic sweep and health route publish latencyMs through the real M
     now++;
     assert.equal(JSON.parse((await health()).body).latencyMs, null);
     assert.equal(ssh.mock.callCount(), 1);
-    assert.equal(row.rebuildReverseObservation.latencyObservedAt, undefined);
+    assert.equal(reverseSample(row).latencyAt, undefined);
 
     now = start + 60_000;
     monotonic += 10_000;
@@ -466,13 +466,13 @@ test('stock periodic sweep and health route publish latencyMs through the real M
     monotonic += 121_000;
     stdout = '';
     assert.equal(JSON.parse((await health()).body).latencyMs, 25.123, 'expired snapshot plus empty SSH retains recent RTT');
-    assert.equal(+row.rebuildReverseObservation.latencyObservedAt, captured);
+    assert.equal(reverseSample(row).latencyAt, captured);
     now = captured + 180_001;
     monotonic += 59_001;
     assert.equal(projectLinkHealth(row, true).latencyMs, null, 'read-time expiry does not require a health publication');
     assert.equal(JSON.parse((await health()).body).latencyMs, null, 'empty cache cannot resurrect the old timestamp');
     assert.equal(ssh.mock.callCount(), 3);
-    assert.equal(row.rebuildReverseObservation.latencyObservedAt, undefined);
+    assert.equal(reverseSample(row).latencyAt, undefined);
 });
 
 // Real ssh2 on both ends. Behaviour is assigned per accepted connection so a
