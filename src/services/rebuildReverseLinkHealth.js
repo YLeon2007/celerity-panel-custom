@@ -1,11 +1,11 @@
 'use strict';
 
 const { createHash, createHmac, randomBytes } = require('node:crypto');
-const { isIP } = require('node:net');
 const { performance } = require('node:perf_hooks');
 const { isDeepStrictEqual } = require('node:util');
 const { serializeLinkHealth, publishLinkHealth, publicationFailed, checkedHealthWrite } = require('./rebuildLinkHealthPublication');
 const { MAIN_CARD_SELECT, mainCardBinding } = require('./rebuildMainAuthority');
+const { validDialerAddress } = require('./rebuildReverseTcpRtt');
 
 const appliedStatuses = ['deployed', 'online', 'offline'];
 const isReverse = link => (link.mode ?? 'reverse') === 'reverse';
@@ -235,7 +235,7 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
     async function peerIp(dialer) {
         try {
             const ip = (await Node.findOne({ _id: dialer, active: true }, 'ip', rttRead).lean())?.ip;
-            return isIP(ip) && !ip.includes('%') ? ip : null;
+            return validDialerAddress(ip) ? ip : null;
         } catch { return undefined; } // Unverified, unlike an acknowledged missing/invalid peer.
     }
     async function probeLatency(node, target, measure) {

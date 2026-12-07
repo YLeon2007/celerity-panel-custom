@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHmac, randomBytes } = require('node:crypto');
+const { Resolver } = require('node:dns/promises');
 const { isIP } = require('node:net');
 const { performance } = require('node:perf_hooks');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
@@ -11,6 +12,8 @@ const maxConcurrent = 4;
 const maxQueued = 16;
 const slotWaitMs = 3_000;
 const snapshots = new Map(), active = new Map(), queued = new Map(), warnings = new Map();
+const resolving = new Map();
+const maxResolving = 16;
 const fingerprintKey = randomBytes(32);
 const fingerprint = text => createHmac('sha256', fingerprintKey).update(text).digest('hex');
 
@@ -23,6 +26,50 @@ function canonicalAddress(ip) {
     return new URL(`http://[${family === 4 ? `::ffff:${ip}` : ip}]/`).hostname;
 }
 
+function dialerHostname(value) {
+    if (typeof value !== 'string' || value.length > 254) return null;
+    const name = value.replace(/\.$/, '').toLowerCase();
+    const labels = name.split('.');
+    return name.length <= 253 && labels.length >= 2 && /[a-z]/.test(labels.at(-1)) &&
+        labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) ? `${name}.` : null;
+}
+
+const validDialerAddress = value => Boolean(canonicalAddress(value) || dialerHostname(value));
+
+function natLiteral(address) {
+    const mapped = /^\[::ffff:([a-f0-9]{1,4}):[a-f0-9]{1,4}\]$/.exec(address);
+    if (!mapped) return false;
+    const firstTwo = Number.parseInt(mapped[1], 16);
+    const a = firstTwo >> 8, b = firstTwo & 255;
+    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+        (a === 100 && b >= 64 && b <= 127);
+}
+
+async function resolveDialer(name) {
+    const known = resolving.get(name);
+    if (known) return known;
+    if (resolving.size >= maxResolving) return null;
+    const resolver = new Resolver({ timeout: 1000, tries: 1 });
+    const work = Promise.allSettled([resolver.resolve4(name), resolver.resolve6(name)]).then(answers => {
+        const peers = new Set();
+        let complete = true;
+        for (const answer of answers) {
+            if (answer.status === 'rejected') {
+                if (!['ENODATA', 'ENOTFOUND'].includes(answer.reason?.code)) complete = false;
+                continue;
+            }
+            for (const ip of answer.value) {
+                const address = canonicalAddress(ip);
+                if (address) peers.add(fingerprint(address));
+                else complete = false;
+            }
+        }
+        return peers.size ? { peers, fallback: complete } : null;
+    }).finally(() => resolving.delete(name));
+    resolving.set(name, work);
+    return work;
+}
+
 function socketEndpoint(endpoint) {
     const match = /^(\[[^\]]+\]|[^\[\]]+):([0-9]{1,5})$/.exec(endpoint);
     if (!match) return null;
@@ -30,7 +77,7 @@ function socketEndpoint(endpoint) {
     const ip = address.startsWith('[') ? address.slice(1, -1) : address;
     const port = Number(digits);
     const host = canonicalAddress(ip);
-    return host && validPort(port) ? { host, port } : null;
+    return validPort(port) ? { host, port } : null;
 }
 
 function parseSnapshot(stdout) {
@@ -42,7 +89,15 @@ function parseSnapshot(stdout) {
         const row = /^\s*(?:([A-Z][A-Z0-9-]*)\s+)?\d+\s+\d+\s+(\S+)\s+(\S+)(?=\s|$)/.exec(line);
         if (row) {
             local = !row[1] || row[1] === 'ESTAB' ? socketEndpoint(row[2])?.port : undefined;
-            peer = local ? socketEndpoint(row[3])?.host : undefined;
+            const host = local ? socketEndpoint(row[3])?.host : undefined;
+            peer = host ? fingerprint(host) : null;
+            if (local) {
+                let peers = ports.get(local);
+                if (!peers) ports.set(local, peers = new Map());
+                // Count peers even without usable SRTT. An unrecognized peer
+                // on this port cannot prove uniqueness.
+                if (!peers.has(peer)) peers.set(peer, null);
+            }
         } else if (!/^\s+\S/.test(line)) {
             local = peer = undefined;
         }
@@ -52,12 +107,10 @@ function parseSnapshot(stdout) {
         if (rtt) {
             const srtt = Number(rtt[1]);
             if (srtt > 0 && Number.isFinite(srtt) && Number.isFinite(Number(rtt[2]))) {
-                let peers = ports.get(local);
-                if (!peers) ports.set(local, peers = new Map());
+                const peers = ports.get(local);
                 // Preserve dialer attribution without retaining socket addresses,
                 // peer ports, raw output or unrelated TCP_INFO fields.
-                const key = fingerprint(peer);
-                if (srtt < (peers.get(key) ?? Infinity)) peers.set(key, srtt);
+                if (srtt < (peers.get(peer) ?? Infinity)) peers.set(peer, srtt);
             }
         }
         // ss -i emits one tcp_info line (or appends it inline).
@@ -154,28 +207,39 @@ function admitSnapshot(id, key, card) {
     return entry;
 }
 
-function result(snapshot, port, peer) {
-    const latencyMs = snapshot?.ports?.get(port)?.get(peer);
-    return latencyMs === undefined ? null : { latencyMs, latencyObservedAt: new Date(snapshot.capturedAt) };
+function result(snapshot, port, dialer) {
+    const peers = snapshot?.ports?.get(port);
+    if (!peers) return null;
+    let matched = false, latencyMs = Infinity;
+    for (const key of dialer.peers) {
+        if (!peers.has(key)) continue;
+        matched = true;
+        latencyMs = Math.min(latencyMs, peers.get(key) ?? Infinity);
+    }
+    if (!matched && dialer.fallback && peers.size === 1 && !peers.has(null)) {
+        latencyMs = peers.values().next().value ?? Infinity;
+    }
+    return Number.isFinite(latencyMs) ? { latencyMs, latencyObservedAt: new Date(snapshot.capturedAt) } : null;
 }
 
 async function readReverseTcpRttSample(node, port, dialerIp) {
-    const dialer = canonicalAddress(dialerIp);
-    if (!validPort(port) || !dialer || (!node?.ssh?.password && !node?.ssh?.privateKey)) return null;
+    const literal = canonicalAddress(dialerIp), name = literal ? null : dialerHostname(dialerIp);
+    if (!validPort(port) || (!literal && !name) || (!node?.ssh?.password && !node?.ssh?.privateKey)) return null;
     const id = String(node._id ?? node.id ?? '');
     if (!id) return null;
     try {
         const { key, card } = captureCard(node);
-        const peer = fingerprint(dialer);
+        const dialer = literal ? { peers: [fingerprint(literal)], fallback: natLiteral(literal) } : await resolveDialer(name);
+        if (!dialer || (!literal && captureCard(node).key !== key)) return null;
         const cached = snapshots.get(id);
         if (cached) {
-            if (cached.key === key && performance.now() < cached.expires) return result(cached, port, peer);
+            if (cached.key === key && performance.now() < cached.expires) return result(cached, port, dialer);
             forget(snapshots, id);
         }
         const pending = active.get(id) ?? queued.get(id) ?? admitSnapshot(id, key, card);
         if (!pending || pending.key !== key) return null;
         const snapshot = await pending.work;
-        if (snapshot && captureCard(node).key === key) return result(snapshot, port, peer);
+        if (snapshot && captureCard(node).key === key) return result(snapshot, port, dialer);
         return null;
     } catch {
         warnUnavailable(id);
@@ -187,4 +251,4 @@ async function readReverseTcpRtt(node, port, dialerIp) {
     return (await readReverseTcpRttSample(node, port, dialerIp))?.latencyMs ?? null;
 }
 
-module.exports = { minimumSrtt, readReverseTcpRtt, readReverseTcpRttSample };
+module.exports = { minimumSrtt, readReverseTcpRtt, readReverseTcpRttSample, validDialerAddress };

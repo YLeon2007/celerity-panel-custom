@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
+const { Resolver } = require('node:dns/promises');
 const Module = require('node:module');
 const { performance } = require('node:perf_hooks');
 const test = require('node:test');
@@ -198,6 +199,52 @@ test('periodic 11/4: acknowledge 11 proofs, collect 4 snapshots, and read bindin
     }
     assert.equal(f.driverOptions.filter(({ kind, options }) => kind === 'link' && options.timeoutMS === 2000).length, 11);
     t.diagnostic(`links=${f.writes.length} portals=${ssh.mock.callCount()} primaryReads=${f.driverOptions.length}`);
+});
+
+const peerFixtures = [
+    ['DNS pins the six A-matched connections among 93 connections of another peer', 'mixed.example.test.', [a], [],
+        [...Array.from({ length: 6 }, (_, i) => [a, 30 + i]), ...Array.from({ length: 93 }, () => [b, 2])], 30],
+    ['DNS matches A and AAAA, ignoring faster foreign connections', 'dual.example.test.', [a], ['2001:db8::4'],
+        [[a, 31], ['[2001:db8::4]', 27], [b, 2]], 27],
+    ['DNS with no matching answer accepts one distinct ESTAB peer', 'nat.example.test.', [a], [], [[b, 24], [b, 21]], 21],
+    ['DNS with no matching answer rejects multiple peers', 'multi.example.test.', [a], [], [[b, 21], ['192.0.2.9', 5]], null],
+    ['DNS failure does not authorize fallback', 'unavailable.example.test.', null, null, [[b, 21]], null],
+    ['a partial DNS answer still matches an explicit address', 'partial.example.test.', null, ['2001:db8::4'],
+        [['[2001:db8::4]', 36], [b, 2]], 36],
+    ['a partial DNS answer cannot authorize fallback', 'partial.example.test.', [a], null, [[b, 21]], null],
+    ['DNS with no A or AAAA answers does not authorize fallback', 'empty.example.test.', [], [], [[b, 21]], null],
+    ['RFC1918 uses one distinct ESTAB peer across multiple sockets', '192.168.5.21', [], [], [[a, 28], [a, 24]], 24],
+    ['CGNAT matches IPv4-mapped card IP for one peer', '::ffff:100.127.0.4', [], [], [[a, 25]], 25],
+    ['NAT does not assume a unique peer when another lacks RTT', '10.24.5.3', [], [], [[a, 21], [b, null]], null],
+    ['an unparseable peer at the listener also defeats uniqueness', '172.16.3.5', [], [], [[a, 21], ['*', null]], null],
+    ['a matched peer without RTT does not permit a fallback', '192.168.5.25', [], [], [['192.168.5.25', null], [a, 21]], null],
+    ['a public literal with several different peers is not substituted', '198.51.100.3', [], [], [[a, 21], [b, 12]], null],
+    ['a public literal with just one different peer is not substituted', '198.51.100.3', [], [], [[a, 21]], null],
+];
+for (const [title, dialer, ipv4, ipv6, peers, expected] of peerFixtures) test(title, async t => {
+    const f = fixture(t, 1, 1);
+    clock(t);
+    const [row] = f.rows;
+    const absolute = name => name.endsWith('.') ? name : `${name}.`;
+    const answer = values => async name => {
+        assert.equal(absolute(name), absolute(dialer));
+        if (!values?.length) throw Object.assign(new Error('fixture DNS result'), { code: values ? 'ENODATA' : 'ETIMEOUT' });
+        return values;
+    };
+    const v4 = t.mock.method(Resolver.prototype, 'resolve4', answer(ipv4));
+    const v6 = t.mock.method(Resolver.prototype, 'resolve6', answer(ipv6));
+    f.peer = node => ({ ...node, ip: dialer });
+    t.mock.method(NodeSSH.prototype, 'readTcpInfo', async () => ({ code: 0, stderr: '', stdout: peers.map(([ip, ms], i) => {
+        // Another local port has an unrelated socket and is out of scope.
+        const line = `0 0 192.0.2.1:${row.tunnelPort} ${ip}:${51000 + i}\n`;
+        return ms === null ? line : `${line}\t cubic rtt:${ms}/1\n`;
+    }).join('') + ssLine(row.tunnelPort + 1, '192.0.2.222', 1) }));
+    assert.equal(await f.make().manual(row._id), true);
+    const view = health.projectLinkHealth(row, true);
+    assert.equal(view.status, 'online');
+    assert.equal(view.latencyMs, expected);
+    assert.equal(v4.mock.callCount(), dialer.endsWith('.test.') ? 1 : 0);
+    assert.equal(v6.mock.callCount(), v4.mock.callCount());
 });
 
 for (const replace of ['Apply', 'OLD', 'superseding candidate']) test(`late RTT cannot attach after ${replace}`, { timeout: 2000 }, async t => {
