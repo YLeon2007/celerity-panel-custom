@@ -149,6 +149,9 @@ const xrayExtraInboundSchema = new mongoose.Schema({
     id: { type: String, required: true },
     // Explicit null inherits the portal route. No default on legacy rows.
     exitLinkId: { type: String, cast: normalizeExtraInboundExitLinkId },
+    relayExitNodeId: { type: String, cast: normalizeExtraInboundExitLinkId,
+        validate: { validator(value) { return value == null || this.exitLinkId == null; },
+            message: 'An extra inbound can select only one exit.' } },
     label: { type: String, default: '' },
     // When true, the subscription server name is just the label (issue #74)
     // instead of "<node name> (<label>)".
@@ -373,6 +376,8 @@ const hyNodeSchema = new mongoose.Schema({
     // Private Rebuild settlement metadata, separate from replaceable Xray drafts.
     // No default: never infer applied listeners from a legacy document.
     rebuildAppliedExtraInbounds: { type: mongoose.Schema.Types.Mixed, select: false },
+    // Private guard only, not an applied-state or subscription receipt.
+    rebuildExtraInboundRelayExitPins: { type: [String], default: undefined, select: false },
 
     // Virtual-specific configuration (only used when type === 'virtual')
     virtual: { type: virtualConfigSchema, default: () => ({}) },

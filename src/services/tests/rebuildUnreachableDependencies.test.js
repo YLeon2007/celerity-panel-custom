@@ -300,6 +300,16 @@ test('panel-only removal of a direct extra-inbound exit requires both a clear se
     assert.deepEqual(await scanFor(legacy, []), { dependencies: [blocker('portal-extra-inbound-main-unproved', portal)], warnings: [] });
 });
 
+test('panel-only removal sees a downstream extra-inbound pin on a non-endpoint portal', async () => {
+    const owner = { _id: portal, rebuildExtraInboundRelayExitPins: [String(linkId)] };
+    const inventory = cards.filter(row => row._id !== portal);
+    const { scan, calls } = assessment([draft], [], { [refs.Node]: [...inventory, owner] });
+    const result = await scan.inspectLinkRemoval(scoped);
+    assert.ok(result.dependencies.some(row => row.kind === 'portal-extra-inbound-exit' && row.id === String(portal)));
+    const guardRead = calls.find(row => row.filter.rebuildExtraInboundRelayExitPins);
+    assert.deepEqual(guardRead.projection, { _id: 1 });
+});
+
 test('a legacy applied selector continues to root other guards without proving a physical limb', async () => {
     const { scan } = harness({ [refs.Link]: [selected, row(ingress, secondRelay, relay,
         { active: false, rebuildApplied: null, rebuildAppliedExit: { nodeId: other } })],

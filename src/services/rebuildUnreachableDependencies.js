@@ -8,6 +8,7 @@ const { relayListKey, parseRelayBindingList } = require('./rebuildRelayAuthoriza
 const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const { FOLLOW_RELAY_MODE, selectL2tpRoutingMode } = require('../modules/relay-l2tp/domain/l2tpRoutingSelection');
 const { extraInboundSelectsLink, plainName, validReceipt } = require('./rebuildExit');
+const { PIN_FIELD } = require('./rebuildExtraInboundExitStore');
 
 const UNAVAILABLE = 'REBUILD_UNREACHABLE_DEPENDENCIES_UNAVAILABLE';
 const fail = code => Object.assign(new Error(code), { code });
@@ -363,6 +364,11 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
                 && source.type === 'xray' && target.type === 'xray'
                 && (source.role ?? source.cascadeRole) === 'portal' && (target.role ?? target.cascadeRole) === 'bridge') {
                 add('portal-extra-inbound-main-unproved', selected.from);
+            }
+            // The selected limb can be downstream of the owning portal and
+            // is still protected after that portal saves a different choice.
+            for (const owner of await read(collection(Node), '', { [PIN_FIELD]: { $in: [selected.id] } })) {
+                add('portal-extra-inbound-exit', id(owner._id));
             }
         } else {
             for (const edge of links) {

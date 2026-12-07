@@ -26,7 +26,7 @@ const { isXrayBridge, setupXrayForRole } = require('../services/xrayNodeAutoSetu
 const { withNodeWrite, deleteStockNode, assertNodeEditAllowed, assertNodeExitsUnused, describeRoleError } = require('../services/rebuildRelayRoleGuard');
 const { stockNodeDeleteProofEnabled } = require('../services/rebuildNodeDeleteGuard');
 const { requirePanelCsrf } = require('./panel/csrf');
-const { rejectForeignExtraInboundExit, carryExtraInboundExits } = require('../services/rebuildExtraInboundExitStore');
+const { rejectForeignExtraInboundExit, carryExtraInboundExits, hasStoredExtraInboundExit } = require('../services/rebuildExtraInboundExitStore');
 const { extraPublicationUnset } = require('../services/rebuildExtraInboundPublication');
 const { EXTRA_INBOUND_EXIT_INVALID } = require('../services/rebuildExtraInboundExits');
 
@@ -517,7 +517,7 @@ router.put('/:id', requireScope('nodes:write'), async (req, res) => {
                 const next = encryptionEdit ? { ...existing.xray, ...patch } : patch;
                 // A legacy Xray replacement without an extra-inbound roster
                 // cannot implicitly clear the portal card's routing choices.
-                if (next.extraInbounds === undefined && existing.xray?.extraInbounds?.some(extra => extra?.exitLinkId !== undefined)) {
+                if (next.extraInbounds === undefined && hasStoredExtraInboundExit(existing.xray)) {
                     next.extraInbounds = existing.xray.extraInbounds;
                 }
                 if (Array.isArray(next.extraInbounds)) next.extraInbounds = next.extraInbounds.map(extra => ({ ...extra }));

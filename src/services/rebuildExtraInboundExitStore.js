@@ -2,9 +2,10 @@
 
 const { isRebuildEnabled } = require('./rebuildMode');
 const { plainName } = require('./rebuildExit');
-const { EXTRA_INBOUND_EXIT_INVALID, normalizeExtraInboundExitLinkId, isExtraInboundExitLink } = require('./rebuildExtraInboundExits');
+const { EXTRA_INBOUND_EXIT_INVALID, normalizeExtraInboundExitLinkId: normalizeId, isExtraInboundExitLink } = require('./rebuildExtraInboundExits');
 
 const FORM_FIELD = 'xray_extra_exitLinkId';
+const PIN_FIELD = 'rebuildExtraInboundRelayExitPins';
 const IN_USE = 'REBUILD_EXTRA_INBOUND_EXIT_IN_USE';
 const invalid = () => Object.assign(new Error(EXTRA_INBOUND_EXIT_INVALID), { code: EXTRA_INBOUND_EXIT_INVALID });
 const inUse = () => Object.assign(new Error(IN_USE), { code: IN_USE });
@@ -12,23 +13,110 @@ const primary = query => query.read('primary').readConcern('majority').maxTimeMS
 const isPortalCard = node => node?.type === 'xray' && node.cascadeRole === 'portal'
     && (node.role == null || node.role === 'portal') && !node.useCustomConfig;
 const extrasOf = xray => Array.isArray(xray?.extraInbounds) ? xray.extraInbounds : [];
-const hasSelection = extra => extra?.exitLinkId != null;
+const fields = ['exitLinkId', 'relayExitNodeId'];
+const hasSelection = extra => fields.some(key => extra?.[key] != null);
+const hasStoredExtraInboundExit = xray => extrasOf(xray).some(extra => fields.some(key => extra?.[key] !== undefined));
+
+function parseChoice(value) {
+    if (value === '') return { field: null };
+    const keep = value.startsWith('keep:');
+    if (keep) value = value.slice(5);
+    const relay = value.startsWith('relay:');
+    const id = normalizeId(relay ? value.slice(6) : value);
+    if (!id) throw invalid();
+    return { field: relay ? 'relayExitNodeId' : 'exitLinkId', id, keep };
+}
 
 function projectExtraInboundExitOptions(portal, links) {
     if (!isPortalCard(portal)) return [];
     return links.filter(link => isExtraInboundExitLink(portal, link, link.bridgeNode)).map(link => {
-        const id = normalizeExtraInboundExitLinkId(link._id);
+        const id = normalizeId(link._id);
         const name = (plainName(link.name) || plainName(link.bridgeNode.name)).slice(0, 105);
         return { id, label: `${name ? `${name} · ` : ''}#${id.slice(-8)}` };
     });
 }
 
-// A caller that cannot write the feature still carries its stored selection
-// with the same listener, even when it reorders the list. An absent property
-// remains absent. The panel may intentionally remove a listener; foreign
-// replacements must not implicitly clear an assigned exit by dropping its ID.
+const pair = row => [normalizeId(row.source ?? row.portalNode), normalizeId(row.target ?? row.bridgeNode)];
+const active = row => row.active === true && row.rebuildDelete !== true && row.lifecycle?.state !== 'deleting';
+const linkFields = '_id portalNode bridgeNode source target active lifecycle rebuildDelete mode tunnelProtocol tunnelTransport priority geoRouting rebuildExit rebuildApplied';
+const nodeFields = '_id name type role cascadeRole active useCustomConfig';
+const inventoryLimit = 4096;
+// Read only graph selectors and safe endpoint labels. No credentials, SSH or
+// config probes. Limit compilation to this portal's connected component.
+async function readRelayInventory(Link) {
+    const rows = await primary(Link.find({ active: true })).select(linkFields).limit(inventoryLimit + 1).lean();
+    if (rows.length > inventoryLimit) throw invalid();
+    return rows;
+}
+
+async function relayGraph(portal, inventory, Node) {
+    const portalId = normalizeId(portal._id);
+    const byEnd = new Map();
+    for (const row of inventory) {
+        if (!active(row)) continue;
+        for (const endpoint of pair(row)) {
+            if (!byEnd.has(endpoint)) byEnd.set(endpoint, []);
+            byEnd.get(endpoint).push(row);
+        }
+    }
+    const scope = new Set([portalId]), links = new Set();
+    for (const endpoint of scope) {
+        for (const row of byEnd.get(endpoint) ?? []) {
+            if (links.has(row)) continue;
+            links.add(row);
+            for (const peer of pair(row)) scope.add(peer);
+        }
+    }
+    const peers = [...scope].filter(id => id !== portalId);
+    const nodes = peers.length ? await primary(Node.find({ _id: { $in: peers } })).select(nodeFields).lean() : [];
+    // Do not make an unrelated or stale extra selector a prerequisite to
+    // selecting or clearing a different listener. Resolve the proposed leaf.
+    const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+    return compileRebuildGraph({ nodes: [...nodes, { ...portal, xray: undefined }], links: [...links] });
+}
+
+function resolveRelay(graph, portalId, nodeId) {
+    const { resolveExtraInboundRelayExit } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+    return resolveExtraInboundRelayExit(graph, portalId, nodeId);
+}
+
+function relayPath(graph, portalId, nodeId) {
+    const { path, geoLinks = [] } = resolveRelay(graph, portalId, nodeId);
+    if (!Array.isArray(path) || path.length < 2) throw invalid();
+    const edgeId = edge => {
+        const id = normalizeId(edge.id);
+        if (!id) throw invalid();
+        return id;
+    };
+    return { path: path.map(edgeId), geo: geoLinks.map(edgeId) };
+}
+
+const pathPins = ({ path, geo }) => [...path, ...geo];
+
+async function readRelayExitOptions(portal, links) {
+    if (!isPortalCard(portal) || portal.active !== true) return [];
+    // Older cards and standalone portals need no additional inventory read.
+    if (!links.some(row => active(row) && row.bridgeNode?.type === 'xray'
+        && (row.bridgeNode.role ?? row.bridgeNode.cascadeRole) === 'relay'
+        && String(row.portalNode?._id ?? row.portalNode) === String(portal._id))) return [];
+    try {
+        const Link = require('../models/cascadeLinkModel');
+        const Node = require('../models/hyNodeModel');
+        const graph = await relayGraph(portal, await readRelayInventory(Link), Node);
+        return [...graph.byNodeId].flatMap(([id, { role, node }]) => {
+            if (role !== 'bridge') return [];
+            try { relayPath(graph, normalizeId(portal._id), id); }
+            catch { return []; }
+            const name = plainName(node.name).slice(0, 105);
+            return [{ id: `relay:${id}`, label: `${name ? `${name} · ` : ''}#${id.slice(-8)}`, viaRelay: true }];
+        });
+    } catch { return []; }
+}
+
+// Omission, including a legacy form or foreign replacement, follows stable
+// listener IDs. An absent property must not be materialized on untouched rows.
 function carryExtraInboundExits(previous, next, { foreign = false } = {}) {
-    const stored = extrasOf(previous).filter(extra => extra?.exitLinkId !== undefined);
+    const stored = extrasOf(previous).filter(extra => fields.some(key => extra?.[key] !== undefined));
     if (!stored.length) return;
     const candidates = extrasOf(next);
     for (const extra of stored) {
@@ -38,67 +126,134 @@ function carryExtraInboundExits(previous, next, { foreign = false } = {}) {
             continue;
         }
         if (matches.length !== 1 || stored.some(sibling => sibling !== extra && sibling.id === extra.id)) throw invalid();
-        matches[0].exitLinkId = extra.exitLinkId;
+        for (const key of fields) if (extra[key] !== undefined) matches[0][key] = extra[key];
     }
 }
 
+async function validateDirect(profile, ids, Link, Node) {
+    const links = await primary(Link.find({ _id: { $in: ids } })).select(linkFields).lean();
+    const peers = links.map(link => normalizeId(link.target ?? link.bridgeNode)).filter(Boolean);
+    const bridges = await primary(Node.find({ _id: { $in: peers } }).select(nodeFields)).lean();
+    const targets = new Map(bridges.map(node => [normalizeId(node._id), node]));
+    const eligible = new Set(links.filter(link => isExtraInboundExitLink(profile, link,
+        targets.get(normalizeId(link.target ?? link.bridgeNode)))).map(link => normalizeId(link._id)));
+    if (ids.some(id => !eligible.has(id))) throw invalid();
+}
+
 async function applyPanelExtraInboundExits(current, source, profile, extras, choices) {
-    // Both the existing card and its submitted profile must be portals. An
-    // inactive portal can explicitly inherit, but cannot select an edge.
     if (!isRebuildEnabled() || !isPortalCard(source) || !isPortalCard(profile)
         || extras.length !== choices.size || extras.some(extra => !choices.has(extra.id))) throw invalid();
     const verify = require('./rebuildRelayRoleGuard').nodeWriteVerifier(current);
     if (!verify) throw invalid();
-    const selected = [...new Set([...choices.values()].filter(id => id !== null))];
-    if (selected.length) {
-        // Only the committed active portal can select an exit. In particular,
-        // a hydrated default or a checkbox is not evidence of an active row.
+    const prior = new Map(extrasOf(source.xray).map(row => [row.id, row]));
+    const selected = field => [...new Set([...choices.values()].filter(choice => choice.field === field && !choice.keep)
+        .map(choice => choice.id))];
+    const direct = selected('exitLinkId'), relay = selected('relayExitNodeId');
+    const pins = new Set(source[PIN_FIELD] ?? []);
+    if (direct.length || relay.length) {
+        // A hydrated default or a checkbox is not evidence of an active row.
         if (source.active !== true || profile.active !== true) throw invalid();
         const Link = require('../models/cascadeLinkModel');
         const Node = require('../models/hyNodeModel');
         await verify();
-        const links = await primary(Link.find({ _id: { $in: selected } }))
-            .select('portalNode bridgeNode source target active mode lifecycle rebuildDelete rebuildExit +rebuildApplied').lean();
-        const peers = links.map(link => normalizeExtraInboundExitLinkId(link.target ?? link.bridgeNode)).filter(Boolean);
-        const bridges = await primary(Node.find({ _id: { $in: peers } }).select('type active role cascadeRole useCustomConfig')).lean();
-        const targets = new Map(bridges.map(node => [normalizeExtraInboundExitLinkId(node._id), node]));
-        const eligible = new Set(links.filter(link => isExtraInboundExitLink(profile, link,
-            targets.get(normalizeExtraInboundExitLinkId(link.target ?? link.bridgeNode))))
-            .map(link => normalizeExtraInboundExitLinkId(link._id)));
-        if (selected.some(id => !eligible.has(id))) throw invalid();
+        if (direct.length) await validateDirect(profile, direct, Link, Node);
+        if (relay.length) {
+            const rows = await readRelayInventory(Link);
+            try {
+                const graph = await relayGraph(profile, rows, Node);
+                for (const nodeId of relay) {
+                    for (const linkId of pathPins(relayPath(graph, normalizeId(profile._id), nodeId))) pins.add(linkId);
+                }
+            } catch { throw invalid(); }
+        }
     }
-    for (const extra of extras) extra.exitLinkId = choices.get(extra.id);
+    for (const extra of extras) {
+        const { id, field, keep } = choices.get(extra.id);
+        const saved = prior.get(extra.id);
+        if (keep) {
+            if (saved?.[field] !== id || fields.some(key => key !== field && saved?.[key] != null)) throw invalid();
+            for (const key of fields) if (saved[key] !== undefined) extra[key] = saved[key];
+        } else if (field) {
+            extra[field] = id;
+            // Preserve explicit legacy null when it was already stored; never
+            // materialize it on rows that never used the direct selector.
+            if (field === 'relayExitNodeId' && saved?.exitLinkId === null) extra.exitLinkId = null;
+        } else if (saved && fields.some(key => saved[key] !== undefined)) {
+            if (saved.exitLinkId !== undefined) extra.exitLinkId = null;
+            if (saved.relayExitNodeId !== undefined) extra.relayExitNodeId = null;
+        }
+    }
+    if (pins.size !== (source[PIN_FIELD]?.length ?? 0)) return [...pins].sort();
 }
 
-// REST/MCP schemas intentionally do not expose the panel-only write. Inspect
-// the original request before allowlisting or stripping unknown properties.
+// Foreign writers must not set either leaf or the private guard; inspect the
+// original body before schema parsing, including dotted and bracketed aliases.
 function rejectForeignExtraInboundExit(body) {
     const xray = body?.xray;
-    const claimsExit = key => key.split(/[.\[\]]/).includes('exitLinkId');
-    if (Object.hasOwn(body ?? {}, FORM_FIELD)
-        || Object.keys(body ?? {}).some(key => key.startsWith('xray') && claimsExit(key))
-        || Object.keys(xray ?? {}).some(claimsExit)
-        || extrasOf(xray).some(row => Object.keys(row ?? {}).some(claimsExit))) throw invalid();
+    const claims = key => key.split(/[.\[\]]/).some(part => fields.includes(part) || part === PIN_FIELD || part === FORM_FIELD);
+    if (Object.keys(body ?? {}).some(claims) || Object.keys(xray ?? {}).some(claims)
+        || extrasOf(xray).some(row => Object.keys(row ?? {}).some(claims))) throw invalid();
 }
 
-// The ordinary graph-impacting node writers already share the Rebuild writer
-// with link draft/retire/remove. Disallow a later endpoint invalidation while
-// it is named by a persisted inbound; clear the selector on the portal first.
 async function assertExtraInboundEndpointsUnused(node, incidentLinkIds) {
-    if (extrasOf(node.xray).some(hasSelection)) throw inUse();
+    if (extrasOf(node.xray).some(hasSelection) || node[PIN_FIELD]?.length) throw inUse();
     if (!incidentLinkIds?.length) return;
     const Node = require('../models/hyNodeModel');
-    const inUseByExtra = await primary(Node.exists({ 'xray.extraInbounds.exitLinkId': {
-        $in: incidentLinkIds.map(normalizeExtraInboundExitLinkId),
-    } }));
-    if (inUseByExtra) throw inUse();
+    const ids = incidentLinkIds.map(normalizeId);
+    if (await primary(Node.exists({ $or: [{ 'xray.extraInbounds.exitLinkId': { $in: ids } },
+        { [PIN_FIELD]: { $in: ids } }] }))) throw inUse();
 }
 
-// This desired-state leaf drives the Rebuild composer, not stock Sync.
+// A competing candidate edge must not silently replace a chosen path even
+// if no pinned row was edited. The writer owns the roster until save.
+async function assertRelayExitDraftAllowed({ Link, Node, link, editing, repartitions }) {
+    if (editing) await require('./rebuildExit').assertExtraInboundExitsUnused(Node, [link], { relayOnly: true });
+    if (!repartitions) return;
+    const portals = await primary(Node.find({ 'xray.extraInbounds.relayExitNodeId': { $ne: null } }))
+        .select(`${nodeFields} xray.extraInbounds.relayExitNodeId`).limit(inventoryLimit + 1).lean();
+    if (portals.length > inventoryLimit) throw inUse();
+    if (!portals.some(card => extrasOf(card.xray).some(row => row.relayExitNodeId != null))) return;
+    const before = await readRelayInventory(Link);
+    const modifiedId = normalizeId(link._id);
+    // Validate both the saved draft and its future activation: a brand-new
+    // null receipt excludes it from the resolver until a successful Apply.
+    const mutated = before.filter(row => normalizeId(row._id) !== modifiedId);
+    const after = [...mutated, link];
+    const activated = link.rebuildApplied === null ? [...mutated, { ...link, rebuildApplied: undefined }] : after;
+    for (const card of portals) {
+        const selected = extrasOf(card.xray).filter(row => row.relayExitNodeId != null);
+        if (!selected.length) continue;
+        try {
+            const to = await relayGraph(card, after, Node);
+            if (!to.byLinkId.has(modifiedId)) continue;
+            const from = await relayGraph(card, before, Node);
+            const future = activated === after ? to : await relayGraph(card, activated, Node);
+            const portal = normalizeId(card._id);
+            for (const row of selected) {
+                const target = normalizeId(row.relayExitNodeId);
+                const pinned = JSON.stringify(relayPath(from, portal, target));
+                if ([to, future].some(graph => JSON.stringify(relayPath(graph, portal, target)) !== pinned)) throw invalid();
+            }
+        } catch { throw inUse(); }
+    }
+}
+
+// Called from the verified settlement only for MAINs actually published and
+// read back. The caller supplies the confirmed graph and retains its writer;
+// merely recomputing the desired graph is not authority to release a pin.
+function confirmedRelayExitPins(graph, portalId) {
+    const node = graph.byNodeId.get(portalId)?.node;
+    if (!isPortalCard(node)) throw invalid();
+    const ids = extrasOf(node.xray).flatMap(row => row?.relayExitNodeId == null ? [] :
+        pathPins(relayPath(graph, portalId, normalizeId(row.relayExitNodeId))));
+    return [...new Set(ids)].sort();
+}
+
 function withoutExtraInboundExits(xray) {
     if (!Array.isArray(xray?.extraInbounds)) return xray;
-    return { ...xray, extraInbounds: xray.extraInbounds.map(({ exitLinkId, ...extra }) => extra) };
+    return { ...xray, extraInbounds: xray.extraInbounds.map(({ exitLinkId, relayExitNodeId, ...extra }) => extra) };
 }
 
-module.exports = { FORM_FIELD, IN_USE, invalid, projectExtraInboundExitOptions, carryExtraInboundExits,
-    applyPanelExtraInboundExits, rejectForeignExtraInboundExit, assertExtraInboundEndpointsUnused, withoutExtraInboundExits };
+module.exports = { FORM_FIELD, PIN_FIELD, IN_USE, invalid, parseChoice, projectExtraInboundExitOptions, readRelayExitOptions,
+    carryExtraInboundExits, hasStoredExtraInboundExit, applyPanelExtraInboundExits, rejectForeignExtraInboundExit,
+    assertExtraInboundEndpointsUnused, assertRelayExitDraftAllowed, confirmedRelayExitPins, withoutExtraInboundExits };

@@ -115,7 +115,8 @@ function proveManagedMembership(card, { kind, tag, inbound }) {
     const snapshot = card.applied;
     const prior = Array.isArray(snapshot?.extras) ? snapshot.extras.filter(row => row?.tag === tag) : [];
     if (kind === 'added') return desired.length === 1 && desired[0].port === inbound.port &&
-        (desired[0].security ?? 'reality') === inbound.streamSettings.security && desired[0].exitLinkId == null && !prior.length;
+        (desired[0].security ?? 'reality') === inbound.streamSettings.security && desired[0].exitLinkId == null &&
+        desired[0].relayExitNodeId == null && !prior.length;
     if (desired.length || snapshot?.v !== 1 || snapshot.ip !== card.ip) return false;
     const digest = managedInboundSha256(inbound);
     return prior.length === 1 && prior[0].client?.port === inbound.port &&

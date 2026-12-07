@@ -11,7 +11,7 @@ const { ACCOUNT_EXIT_ASSIGNED, ACCOUNT_EXIT_ASSIGNED_KEY, APPLIED_ACCOUNT_MAP } 
 const { assertExitsUnused, assertPortalSourceExitsUnused, exitRefusalForError } = require('./rebuildExit');
 const { isPristine } = require('./rebuildRelayBackendStore');
 const { PROTECTED: VLESS_PROTECTED, UNAVAILABLE: VLESS_UNAVAILABLE } = require('./rebuildClientConfigOwnership');
-const { IN_USE: EXTRA_EXIT_IN_USE, assertExtraInboundEndpointsUnused } = require('./rebuildExtraInboundExitStore');
+const { PIN_FIELD, IN_USE: EXTRA_EXIT_IN_USE, assertExtraInboundEndpointsUnused } = require('./rebuildExtraInboundExitStore');
 
 const BLOCKED = 'REBUILD_L2TP_ROLE_BLOCKED';
 const WRITE_BLOCKED = 'REBUILD_L2TP_NODE_WRITE_BLOCKED';
@@ -146,6 +146,7 @@ async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval
     return withNodeWriterFence((options, verify) => withNode(nodeId, async nodeLock => {
         const query = primary(Node.findById(nodeId));
         if (select) query.select(select);
+        query.select(`+${PIN_FIELD}`);
         if (fullSetup) query.select(`+${require('./rebuildExtraInboundPublication').publicationField}`);
         const node = await query;
         if (bareDelete) {
@@ -153,6 +154,7 @@ async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval
                 require('../modules/relay-l2tp/models/relayL2tpStateModel'),
                 require('../modules/relay-l2tp/models/l2tpUserModel'), nodeId);
             await assertNoIncidentLinks(require('../models/cascadeLinkModel'), nodeId);
+            if (node) await assertExtraInboundEndpointsUnused(node);
         }
         if (!node) return null;
         if (fullSetup) await assertRelaySetupAllowed(node);
@@ -229,7 +231,7 @@ async function assertNodeExitsUnused(node) {
         await assertPortalSourceExitsUnused({ Link, Node, nodeId: node._id });
     } else if (['relay', 'bridge'].includes(node.cascadeRole)) {
         const links = await primary(Link.find({ $or: [{ portalNode: node._id }, { bridgeNode: node._id }] }).select('_id')).lean();
-        if (node.cascadeRole === 'bridge') await assertExtraInboundEndpointsUnused(node, links.map(link => link._id));
+        await assertExtraInboundEndpointsUnused(node, links.map(link => link._id));
         await assertExitsUnused({ Link, Node, removedIds: links.map(link => link._id) });
     }
 }
@@ -249,6 +251,13 @@ async function assertNodeEditAllowed(node, updates, sshUpdates = {}) {
         || (changed('useCustomConfig') && node.schema.path('useCustomConfig').cast(updates.useCustomConfig) === true)
         || changed('type') || changed('cascadeRole');
     if (invalidatesEndpoint) await assertNodeExitsUnused(node);
+    else if (changed('ip') && ['portal', 'relay', 'bridge'].includes(node.cascadeRole)) {
+        const Link = require('../models/cascadeLinkModel');
+        const Node = require('../models/hyNodeModel');
+        const links = await primary(Link.find({ $or: [{ portalNode: node._id }, { bridgeNode: node._id }] })
+            .select('_id portalNode')).lean();
+        await require('./rebuildExit').assertExtraInboundExitsUnused(Node, links, { relayOnly: true });
+    }
 
     // A same-address edit also writes the sibling cards. Check them *before*
     // the primary edit, including when its own submitted SSH values are a no-op.
@@ -267,7 +276,7 @@ function describeRoleError(error, t = translate) {
     const stockDelete = describeStockNodeDeleteError(error, t);
     if (stockDelete) return stockDelete;
     const code = error?.code;
-    if (code === EXTRA_EXIT_IN_USE) return { status: 409, code, message: 'Clear the extra inbound exit on the portal before changing this node.' };
+    if (code === EXTRA_EXIT_IN_USE) return { status: 409, code, message: t('nodes.xrayExtraInboundExitInUse') };
     const exit = exitRefusalForError(error);
     if (exit) return { status: 409, ...exit, message: `Exit is in use by: ${exit.portalNames.join(', ')}` };
     if (code === BLOCKED || code === WRITE_BLOCKED) {

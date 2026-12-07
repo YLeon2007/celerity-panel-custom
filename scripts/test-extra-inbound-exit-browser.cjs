@@ -18,7 +18,7 @@ const [source, peer, reverse, forward, stale] = '12345'.split('').map(n => n.rep
 const csrf = 'A'.repeat(43);
 const list = '/panel/nodes';
 const card = `${list}/${source}`;
-const exitError = 'Select an available direct exit for each extra inbound, or inherit the portal route.';
+const exitError = t('nodes.xrayExtraInboundExitInvalid', 'en');
 const rejectedCard = `${card}?error=${encodeURIComponent(exitError)}`;
 const preview = '/api/cascade/rebuild/preview';
 const field = 'xray_extra_exitLinkId';
@@ -26,9 +26,11 @@ const tagField = 'xray_extra_inboundTag';
 const picker = `[name="${field}"]`;
 const row = tag => `#extraInboundsContainer > details[data-inbound-tag=${JSON.stringify(tag)}]`;
 const [firstTag, secondTag] = ['extra-one', 'extra-two'];
+const via = `relay:${peer}`;
 const options = [
     { id: reverse, label: 'Reverse & <em data-fixture-label>first</em>' },
     { id: forward, label: 'Forward gateway' },
+    { id: via, label: 'Relay gateway', viaRelay: true },
 ];
 const node = {
     _id: source, name: 'Portal fixture', ip: '192.0.2.10', type: 'xray', cascadeRole: 'portal', active: true, groups: [], port: 443,
@@ -107,9 +109,10 @@ test('Firefox: per-inbound exits in portal Save and node/link Preview', { timeou
                     const security = body.getAll('xray_extra_security');
                     assert.equal(exits.length, tags.length);
                     assert.equal(ids.length, tags.length);
-                    if (exits.some(id => id && !options.some(option => option.id === id))) location = rejectedCard;
+                    if (exits.some(id => id && id !== `keep:${stale}` && !options.some(option => option.id === id))) location = rejectedCard;
                     else savedInbounds = tags.map((inboundTag, i) => ({ id: ids[i], inboundTag, port: Number(ports[i]),
-                        security: security[i], exitLinkId: exits[i] || null }));
+                        security: security[i], ...(exits[i].startsWith('relay:') ? { relayExitNodeId: exits[i].slice(6) }
+                            : { exitLinkId: exits[i].replace(/^keep:/, '') || null }) }));
                 }
                 res.setHeader('Location', location);
                 return send('', 'text/plain', 302);
@@ -236,18 +239,17 @@ test('Firefox: per-inbound exits in portal Save and node/link Preview', { timeou
         assert.equal(await browser.evaluate(`${query(first)}?.tagName`), 'SELECT', 'existing portal must render a native selector');
         assert.equal(await browser.evaluate(`${query(first)}.labels[0].firstElementChild.textContent`), t('nodes.xrayExtraInboundExit', lang));
         const optionRows = selector => browser.evaluate(`Array.from(${query(selector)}.options, o => [o.value, o.textContent.trim(), o.disabled])`);
-        const inherited = t('nodes.xrayExtraInboundExitInherit', lang);
+        const inherited = t('nodes.xrayExtraInboundExitDefault', lang);
         const available = [['', inherited, false], ...options.map(({ id, label }) => [id, label, false])];
         const missing = t('nodes.xrayExtraInboundExitUnavailable', lang).replace('{id}', stale);
-        assert.deepEqual(await optionRows(first), [...available, [stale, missing, false]]);
+        assert.deepEqual(await optionRows(first), [...available.slice(0, 3), [`keep:${stale}`, missing, false], available[3]]);
         assert.deepEqual(await optionRows(second), available);
         assert.equal(await browser.evaluate(`${query(first)}.selectedOptions[0].textContent.trim()`), missing);
-        assert.deepEqual(await formExits(), [stale, '']);
+        assert.deepEqual(await formExits(), [`keep:${stale}`, '']);
         assert.equal(await browser.evaluate("document.querySelector('[data-fixture-label]') === null"), true);
         const tags = [firstTag, secondTag];
-        await save([stale, ''], tags, rejectedCard);
-        assert.ok(await browser.evaluate(`document.body.textContent.includes(${JSON.stringify(exitError)})`));
-        assert.deepEqual(await formExits(), [stale, ''], 'stale refusal must not clear the selection');
+        await save([`keep:${stale}`, ''], tags);
+        await reopenSavedCard([[firstTag, `keep:${stale}`], [secondTag, '']]);
         for (const tag of tags) await reveal(tag);
         await browser.evaluate(`(() => {
             window.exitEvents = [];
@@ -259,7 +261,7 @@ test('Firefox: per-inbound exits in portal Save and node/link Preview', { timeou
             return true;
         })()`);
         await select(first, 'Home', '');
-        await select(second, 'End', forward);
+        await select(second, 'End', via);
         await browser.click('#addExtraInboundBtn');
         const thirdTags = await browser.evaluate(`Array.from(document.querySelectorAll('#extraInboundsContainer > details'),
             e => e.dataset.inboundTag).filter(tag => !${JSON.stringify(tags)}.includes(tag))`);
@@ -271,28 +273,28 @@ test('Firefox: per-inbound exits in portal Save and node/link Preview', { timeou
         assert.equal(await browser.evaluate(`${query(third)}.value`), '');
         assert.deepEqual(await browser.evaluate('window.exitEvents'), [
             [firstTag, 'keydown', true, 'Home'], [firstTag, 'input', true, ''], [firstTag, 'change', true, ''],
-            [secondTag, 'keydown', true, 'End'], [secondTag, 'input', true, forward], [secondTag, 'change', true, forward],
+            [secondTag, 'keydown', true, 'End'], [secondTag, 'input', true, via], [secondTag, 'change', true, via],
         ]);
-        await save(['', forward, ''], [...tags, thirdTag]);
-        await reopenSavedCard([[firstTag, ''], [secondTag, forward], [thirdTag, '']]);
+        await save(['', via, ''], [...tags, thirdTag]);
+        await reopenSavedCard([[firstTag, ''], [secondTag, via], [thirdTag, '']]);
         await removeFirst();
-        await save([forward, ''], [tags[1], thirdTag]);
-        await reopenSavedCard([[secondTag, forward], [thirdTag, '']]);
+        await save([via, ''], [tags[1], thirdTag]);
+        await reopenSavedCard([[secondTag, via], [thirdTag, '']]);
         assert.equal(await browser.evaluate(`Boolean(${query(row(firstTag))})`), false);
         await browser.click('.role-card:has(.role-standalone)');
         assert.deepEqual(await formExits(), []);
         assert.equal(await browser.evaluate(`${query(second)}.disabled`), true);
         await browser.click('.role-card:has(.role-portal)');
-        assert.deepEqual(await formExits(), [forward, '']);
+        assert.deepEqual(await formExits(), [via, '']);
         await browser.click('#protoHysteriaLabel');
         assert.deepEqual(await formExits(), []);
         await browser.click('#protoXrayLabel');
-        assert.deepEqual(await formExits(), [forward, '']);
+        assert.deepEqual(await formExits(), [via, '']);
 
         await open('selected');
         assert.deepEqual(await formExits(), [reverse, ''], 'SSR reload selects the saved link and treats null as inherit');
         await open('no-links');
-        assert.deepEqual(await formExits(), [stale, ''], 'a valid empty roster does not discard stale choices');
+        assert.deepEqual(await formExits(), [`keep:${stale}`, ''], 'a valid empty roster does not discard stale choices');
         assert.deepEqual(await optionRows(second), [['', inherited, false]]);
         for (const mode of ['classic', 'unavailable', 'relay', 'create']) {
             await open(mode);
@@ -333,6 +335,8 @@ test('Firefox: per-inbound exits in portal Save and node/link Preview', { timeou
                 line(makeLine, { tag, before: before ?? inherit, after: after ?? inherit }));
             for (const [control, selector] of [[applyNode, { nodeId: source }], [deployLink, { linkId: reverse }]]) {
                 await open('enabled', language);
+                assert.deepEqual(await browser.evaluate(`Array.from(${query(second)}.querySelectorAll('optgroup'), o => o.label)`),
+                    ['Direct', 'ViaRelay'].map(group => t(`nodes.xrayExtraInboundExit${group}`, language)));
                 assert.equal(await browser.evaluate(`Boolean(${query(`script[src="/js/rebuild-preview.js?v=${scriptHash}"]`)})`), true);
                 const start = await openPreview(control, selector);
                 const text = await browser.evaluate(details);

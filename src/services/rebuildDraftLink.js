@@ -4,6 +4,7 @@ const crypto=require('node:crypto');
 const {CASCADE_TRANSPORTS}=require('../utils/cascadeTransport');
 const {readKcpFields,assertKcpSecurity}=require('./cascadeDraftTransport');
 const {inputExit,storedExit,sameExit,validateExit,assertExitsUnused,assertExtraInboundExitsUnused,id:objectId}=require('./rebuildExit');
+const {assertRelayExitDraftAllowed}=require('./rebuildExtraInboundExitStore');
 const {componentFor}=require('./rebuildCoordinator');
 const fail=code=>Object.assign(new Error(code),{code});
 const fields=('name mode tunnelPort tunnelProtocol tunnelSecurity tunnelEncryption tunnelTransport tunnelDomain tcpFastOpen tcpKeepAlive tcpNoDelay wsPath wsHost grpcServiceName xhttpPath xhttpHost xhttpMode muxEnabled muxConcurrency geoRouting priority autoDeploy realityDest realitySni realityShortIds').split(' ');
@@ -81,6 +82,12 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     }
     if(Object.hasOwn(b,'tunnelUuid'))link.tunnelUuid=b.tunnelUuid;
     link.portalNode=source;link.bridgeNode=target;
+    const changedPaths=link.modifiedPaths().map(field=>field.split('.')[0]);
+    const explicitRealityEdit=['realityFingerprint','realityPrivateKey','realityPublicKey'].some(field=>Object.hasOwn(b,field));
+    if(!editing||changedPaths.some(field=>!['name','autoDeploy'].includes(field))||explicitRealityEdit){
+        await assertRelayExitDraftAllowed({Link,Node,link:link.toObject(),editing,
+            repartitions:!editing||changedPaths.some(field=>['mode','priority','geoRouting','rebuildExit','active','tunnelTransport','tunnelProtocol'].includes(field))});
+    }
     const tunnelEdited=!editing||link.modifiedPaths().some(field=>!['rebuildExit','autoDeploy'].includes(field.split('.')[0]))
         || ['realityFingerprint','realityPrivateKey','realityPublicKey'].some(field=>Object.hasOwn(b,field));
     if(tunnelEdited&&link.tunnelSecurity==='reality'){

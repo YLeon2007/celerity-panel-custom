@@ -110,7 +110,7 @@ function selectedExtraInbounds(node, linkIds) {
 }
 const extraInboundSelectsLink = (node, linkIds) => selectedExtraInbounds(node, linkIds).length > 0;
 
-async function assertExtraInboundExitsUnused(Node, links) {
+async function assertExtraInboundExitsUnused(Node, links, { relayOnly = false } = {}) {
     const outgoing = new Map();
     for (const link of links) {
         const source = id(link.portalNode), linkId = id(link._id);
@@ -119,15 +119,19 @@ async function assertExtraInboundExitsUnused(Node, links) {
         outgoing.get(source).add(linkId);
     }
     if (!outgoing.size) return;
-    const cards = await primary(Node.find({ _id: { $in: [...outgoing.keys()] } })
-        .select('_id name xray.extraInbounds.exitLinkId xray.extraInbounds.inboundTag')).lean();
+    const { PIN_FIELD } = require('./rebuildExtraInboundExitStore');
+    const removing = new Set(links.map(link => id(link._id)).filter(Boolean));
+    const pinned = { [PIN_FIELD]: { $in: [...removing] } };
+    const filter = relayOnly ? pinned : { $or: [{ _id: { $in: [...outgoing.keys()] } }, pinned] };
+    const cards = await primary(Node.find(filter)
+        .select(`_id name xray.extraInbounds.exitLinkId xray.extraInbounds.inboundTag ${PIN_FIELD}`)).lean();
     // An exact reference still matters on a disabled or stale card. Another
     // source's selector or another edge to the same bridge is not a reference.
     const portals = [], inboundTags = [];
     for (const card of cards) {
         const linkIds = outgoing.get(id(card._id));
-        const selected = linkIds ? selectedExtraInbounds(card, linkIds) : [];
-        if (!selected.length) continue;
+        const selected = !relayOnly && linkIds ? selectedExtraInbounds(card, linkIds) : [];
+        if (!selected.length && !card[PIN_FIELD]?.some(value => removing.has(value))) continue;
         portals.push([id(card._id), card.name]);
         inboundTags.push(...selected.map(extra => extra.inboundTag));
     }

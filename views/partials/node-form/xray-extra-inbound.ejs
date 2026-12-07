@@ -60,21 +60,29 @@
         </div>
 
 <% if (hasExitPicker) {
-    const stored = String(e.exitLinkId ?? '');
-    const selected = /^[a-f0-9]{24}(?![\s\S])/i.test(stored) ? stored.toLowerCase() : '';
+    const stored = String(e.relayExitNodeId ?? e.exitLinkId ?? '');
+    const hex = /^[a-f0-9]{24}(?![\s\S])/i.test(stored) ? stored.toLowerCase() : '';
+    const selected = hex && (e.relayExitNodeId ? `relay:${hex}` : hex);
     const options = locals.extraInboundExitOptions;
     const stale = selected && !options.some(option => option.id === selected);
 -%>
         <div class="form-group extra-inbound-exit-group">
             <label><span><%= t('nodes.xrayExtraInboundExit') %></span>
                 <select name="xray_extra_exitLinkId">
-                    <option value=""<% if (!selected) { %> selected<% } %>><%= t('nodes.xrayExtraInboundExitInherit') %></option>
-                    <% for (const { id, label } of options) { %>
-                        <option value="<%= id %>"<% if (id === selected) { %> selected<% } %>><%= label %></option>
-                    <% } %>
-                    <% if (stale) { %>
-                        <%# Keep the missing choice successful on Save; only an explicit choice clears it. %>
-                        <option value="<%= selected %>" selected><%= t('nodes.xrayExtraInboundExitUnavailable').replace('{id}', selected) %></option>
+                    <option value=""<% if (!selected) { %> selected<% } %>><%= t('nodes.xrayExtraInboundExitDefault') %></option>
+                    <% for (const viaRelay of [false, true]) {
+                        const group = options.filter(option => (option.viaRelay === true) === viaRelay);
+                        const staleHere = stale && selected.startsWith('relay:') === viaRelay;
+                        if (!group.length && !staleHere) continue;
+                    %>
+                    <optgroup label="<%= t(viaRelay ? 'nodes.xrayExtraInboundExitViaRelay' : 'nodes.xrayExtraInboundExitDirect') %>">
+                        <% for (const { id, label } of group) { %>
+                            <option value="<%= id %>"<% if (id === selected) { %> selected<% } %>><%= label %></option>
+                        <% } %>
+                        <% if (staleHere) { %>
+                            <option value="keep:<%= selected %>" selected><%= t('nodes.xrayExtraInboundExitUnavailable').replace('{id}', hex) %></option>
+                        <% } %>
+                    </optgroup>
                     <% } %>
                 </select>
             </label>

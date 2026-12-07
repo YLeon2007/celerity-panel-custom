@@ -103,7 +103,8 @@ function proveDelta({ operation, tag, previous, desired, before, after, bridge, 
     const old = previous.find(row => row.inboundTag === tag), next = desired.find(row => row.inboundTag === tag);
     if (operation === 'add' || operation === 'drop') {
         const adding = operation === 'add';
-        need((adding ? !old && next && next.exitLinkId == null : !next && old && old.exitLinkId == null) &&
+        const inherits = row => row && row.exitLinkId == null && row.relayExitNodeId == null;
+        need((adding ? !old && inherits(next) : !next && inherits(old)) &&
             equal(previous.filter(row => row !== old), desired.filter(row => row !== next)));
         const { membership } = summarize(before.inbounds, after.inbounds);
         // Full composer equality above binds rule identity and position (ACLs
@@ -116,7 +117,7 @@ function proveDelta({ operation, tag, previous, desired, before, after, bridge, 
     const splitting = operation === 'split';
     const selected = splitting ? next : old;
     const inherited = splitting ? old : next;
-    need(selected && inherited && inherited.exitLinkId == null);
+    need(selected && inherited && inherited.exitLinkId == null && inherited.relayExitNodeId == null && selected.relayExitNodeId == null);
     const linkId = id(selected.exitLinkId), edge = graph.byLinkId.get(linkId), row = raw.get(linkId);
     const { exitLinkId, ...rest } = selected;
     const { exitLinkId: unused, ...prior } = inherited;

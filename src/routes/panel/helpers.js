@@ -238,8 +238,7 @@ function parseVlessFields(inbound, enabled, auth, mode, ticket) {
 }
 
 function readExtraInboundExitForm(body) {
-    const { FORM_FIELD, invalid } = require('../../services/rebuildExtraInboundExitStore');
-    const { normalizeExtraInboundExitLinkId } = require('../../services/rebuildExtraInboundExits');
+    const { FORM_FIELD, invalid, parseChoice } = require('../../services/rebuildExtraInboundExitStore');
     if (!Object.hasOwn(body, FORM_FIELD)) return undefined;
     const array = value => Array.isArray(value) ? value : [value];
     const ids = array(body.xray_extra_id), values = array(body[FORM_FIELD]);
@@ -248,7 +247,7 @@ function readExtraInboundExitForm(body) {
     for (let i = 0; i < ids.length; i++) {
         const id = ids[i], value = values[i];
         if (typeof id !== 'string' || !id || id !== id.trim() || choices.has(id) || typeof value !== 'string') throw invalid();
-        choices.set(id, value === '' ? null : normalizeExtraInboundExitLinkId(value));
+        choices.set(id, parseChoice(value));
     }
     return choices;
 }

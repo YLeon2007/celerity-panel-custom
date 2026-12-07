@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { test } = require('node:test');
+const { test, after } = require('node:test');
 const { once } = require('node:events');
 const { mkdtempSync, rmSync } = require('node:fs');
 const { request } = require('node:http');
@@ -24,6 +24,11 @@ const { projectSubscriptionXray } = require('../../utils/subscriptionNodeProject
 const panel = require('../panel/nodes');
 const api = require('../nodes');
 const mcp = require('../../mcp/tools/nodes');
+const { PIN_FIELD, assertRelayExitDraftAllowed } = require('../../services/rebuildExtraInboundExitStore');
+const { assertExtraInboundExitsUnused } = require('../../services/rebuildExit');
+const { withNodeWrite, assertNodeEditAllowed } = require('../../services/rebuildRelayRoleGuard');
+
+after(() => pool.closeAll());
 
 const host = 'extra-exit.fixture.invalid';
 const oid = n => new mongoose.Types.ObjectId(String(n).repeat(24));
@@ -39,10 +44,14 @@ function set(row, key, value) {
 function matches(row, filter) {
     return Object.entries(filter).every(([key, value]) => {
         if (key === '$or') return value.some(clause => matches(row, clause));
-        if (key === 'xray.extraInbounds.exitLinkId') {
-            return row.xray?.extraInbounds?.some(extra => value.$in.includes(extra.exitLinkId));
+        if (key.startsWith('xray.extraInbounds.')) {
+            const field = key.slice('xray.extraInbounds.'.length);
+            const values = row.xray?.extraInbounds?.map(extra => at(extra, field)) ?? [];
+            if (value.$ne === null) return values.some(item => item != null);
+            if (value.$in) return values.some(item => value.$in.includes(item));
         }
         const current = at(row, key);
+        if (key === PIN_FIELD && value.$in) return current?.some(item => value.$in.includes(item));
         if (value?.$in) return value.$in.some(v => String(v) === String(current));
         if (value?.$ne !== undefined) return String(value.$ne) !== String(current);
         if (value?.$exists !== undefined) return (current !== undefined) === value.$exists;
@@ -57,6 +66,10 @@ function project(row, { projection = {} } = {}) {
     if (!included.length) return bson(row);
     const result = projection._id === 0 ? {} : { _id: row._id };
     for (const key of included) if (at(row, key) !== undefined) set(result, key, at(row, key));
+    const extraPath = 'xray.extraInbounds.';
+    const extraKeys = included.filter(key => key.startsWith(extraPath)).map(key => key.slice(extraPath.length));
+    if (extraKeys.length && row.xray?.extraInbounds) set(result, 'xray.extraInbounds', row.xray.extraInbounds.map(extra =>
+        Object.fromEntries(extraKeys.filter(key => Object.hasOwn(extra, key)).map(key => [key, extra[key]]))));
     return bson(result);
 }
 
@@ -174,8 +187,7 @@ function fixture(t) {
     t.mock.method(cache, 'invalidateAllSubscriptions', async () => {});
     t.mock.method(cache, 'invalidateDashboardCounts', async () => {});
     t.mock.method(sync, 'schedulePush', (...args) => pushes.push(args));
-    t.after(() => pool.closeAll());
-    return { rows, node: nodeRows[0], bridge: nodeRows[1], links, writes, pushes, invalidations, store, get reads() { return reads; } };
+    return { rows, node: nodeRows[0], bridge: nodeRows[1], nodeRows, links, writes, pushes, invalidations, store, get reads() { return reads; } };
 }
 
 async function server(t) {
@@ -216,6 +228,85 @@ const refused = (reply, id = portal) => {
     assert.ok(reply.headers.location.startsWith(`/panel/nodes/${id}?error=`));
 };
 const choices = node => node.xray.extraInbounds.map(({ id, exitLinkId }) => [id, exitLinkId]);
+
+test('legacy selector is exclusive with a canonical relay target in persisted rows', () => {
+    const extra = { id: 'a', port: 444, inboundTag: 'extra-a' };
+    const model = shape => new Node({ name: 'Fixture', type: 'xray', ip: '192.0.2.11',
+        xray: { extraInbounds: [{ ...extra, ...shape }] } });
+    assert.equal(model({ relayExitNodeId: String(bridge) }).validateSync(), undefined);
+    assert.ok(model({ relayExitNodeId: String(bridge), exitLinkId: String(reverse) }).validateSync());
+    assert.ok(model({ relayExitNodeId: 'not-an-id' }).validateSync());
+    assert.equal(Object.hasOwn(model({}).toObject().xray.extraInbounds[0], 'relayExitNodeId'), false);
+});
+
+test('mounted relay selector preserves stable IDs, refuses foreign writes, and retains both pins after Clear', async t => {
+    const f = fixture(t), wire = await server(t);
+    const gateway = oid(7), relay = oid(8), entrance = oid(9), exit = oid(0), competing = oid('a');
+    f.links[0].priority = 90;
+    const node = (_id, cascadeRole, ip) => ({ _id, type: 'xray', active: true, cascadeRole, ip, name: 'Fixture path endpoint' });
+    f.nodeRows.push(node(relay, 'relay', '192.0.2.18'), node(gateway, 'bridge', '192.0.2.17'));
+    const [first, last] = [{ _id: entrance, portalNode: portal, bridgeNode: relay, priority: 1 },
+        { _id: exit, portalNode: relay, bridgeNode: gateway }].map(row => ({ ...row, active: true, mode: 'reverse',
+        tunnelSecurity: 'reality', tunnelTransport: 'tcp', tunnelPort: 10443,
+        rebuildApplied: { listener: row.portalNode, mode: 'reverse', protocol: 'vless', port: 10443,
+            uuid: '00000000-0000-4000-8000-000000000001' } }));
+    f.links.push(first, last);
+    // Standalone donor predates the companion compiler export. On the joined
+    // tree this fixture exercises the real resolver without substituting it.
+    const compiler = require('../../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+    if (!compiler.resolveExtraInboundRelayExit) {
+        compiler.resolveExtraInboundRelayExit = (graph, source, target) => {
+            const last = graph.byLinkId.get(String(exit));
+            const first = graph.byNodeId.get(source)?.outgoing.filter(edge => edge.target === last?.source && edge.link.rebuildApplied !== null);
+            if (first?.length !== 1 || last?.target !== target || last.link.rebuildApplied === null) {
+                throw new Error('fixture resolver refusal');
+            }
+            return { path: [first[0], last] };
+        };
+        t.after(() => { delete compiler.resolveExtraInboundRelayExit; });
+    }
+    const chosen = `relay:${gateway}`;
+    refused(await wire.post(portal, form(f.rows, [`keep:${chosen}`, ''])));
+    refused(await wire.post(portal, form(f.rows, [`relay:${bridge}`, ''])));
+    const oldApplied = last.rebuildApplied;
+    last.rebuildApplied = null;
+    refused(await wire.post(portal, form(f.rows, [chosen, ''])));
+    last.rebuildApplied = oldApplied;
+    f.pushes.length = 0;
+    saved(await wire.post(portal, form(f.rows, [chosen, ''])));
+    const leaf = () => f.node.xray.extraInbounds.find(extra => extra.id === 'a');
+    assert.equal(leaf().relayExitNodeId, String(gateway));
+    assert.ok(!Object.hasOwn(leaf(), 'exitLinkId'));
+    assert.ok(!Object.hasOwn(f.node.xray.extraInbounds[1], 'relayExitNodeId'));
+    assert.deepEqual(f.node[PIN_FIELD], [String(exit), String(entrance)].sort());
+    assert.equal(f.pushes.length, 0);
+    saved(await wire.post(portal, form([...f.rows].reverse())));
+    assert.equal(leaf().relayExitNodeId, String(gateway));
+    const forced = { xray: { extraInbounds: [{ ...f.rows[0], relayExitNodeId: String(bridge) }] } };
+    assert.equal((await wire.rest(portal, forced)).status, 400);
+    assert.equal((await mcp.manageNode({ action: 'update', id: String(portal), data: forced })).code, 400);
+    assert.equal((await wire.rest(portal, { [PIN_FIELD]: [] })).status, 400);
+    assert.equal((await wire.rest(portal, { xray: { extraInbounds: [f.rows[1]] } })).status, 409);
+    assert.equal((await wire.rest(relay, { active: false })).status, 409);
+    assert.equal((await wire.rest(gateway, { active: false })).status, 409);
+    assert.equal((await wire.rest(`${relay}/disable`, {}, 'POST')).status, 409);
+    await assert.rejects(withNodeWrite(gateway, (_options, current) => assertNodeEditAllowed(current, { ip: '192.0.2.71' })),
+        { code: 'REBUILD_EXIT_IN_USE' });
+    await assert.rejects(assertRelayExitDraftAllowed({ Node, Link, link: { ...last, mode: 'forward' }, editing: true, repartitions: true }),
+        { code: 'REBUILD_EXIT_IN_USE' });
+    await assert.rejects(withNodeWrite(portal, () => assertRelayExitDraftAllowed({ Node, Link,
+        link: { ...first, _id: competing, rebuildApplied: null }, editing: false, repartitions: true })),
+    { code: 'REBUILD_EXTRA_INBOUND_EXIT_IN_USE' });
+    saved(await wire.post(portal, form(f.rows, [`keep:${chosen}`, ''])));
+    saved(await wire.post(portal, form(f.rows, [String(reverse), ''])));
+    assert.equal(leaf().exitLinkId, String(reverse));
+    assert.ok(!Object.hasOwn(leaf(), 'relayExitNodeId'));
+    saved(await wire.post(portal, form(f.rows, ['', ''])));
+    for (const edge of [first, last]) await assert.rejects(assertExtraInboundExitsUnused(Node, [edge]), { code: 'REBUILD_EXIT_IN_USE' });
+    // Modeled verified settlement release, not authority inferred from Save.
+    delete f.node[PIN_FIELD];
+    for (const edge of [first, last]) await assertExtraInboundExitsUnused(Node, [edge]);
+});
 
 test('real card POST round-trips direct exits by stable ID, omission, and explicit inherit', async t => {
     const f = fixture(t), wire = await server(t);

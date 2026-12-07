@@ -31,7 +31,7 @@ const { isRebuildEnabled } = require('../../services/rebuildMode');
 const { assertRebuildVlessEditAllowed } = require('../../services/rebuildClientConfigOwnership');
 const { projectLinkHealth, observationSelect } = require('../../services/rebuildReverseLinkHealth');
 const { EXTRA_INBOUND_EXIT_INVALID } = require('../../services/rebuildExtraInboundExits');
-const { FORM_FIELD, invalid: invalidExtraExit, projectExtraInboundExitOptions, carryExtraInboundExits,
+const { FORM_FIELD, PIN_FIELD, invalid: invalidExtraExit, projectExtraInboundExitOptions, readRelayExitOptions, carryExtraInboundExits,
     applyPanelExtraInboundExits, withoutExtraInboundExits } = require('../../services/rebuildExtraInboundExitStore');
 const { relayRoleBlock, withNodeWrite, assertNodeEditAllowed, describeRoleError } = require('../../services/rebuildRelayRoleGuard');
 const { publicationField, revokesExtraPublication } = require('../../services/rebuildExtraInboundPublication');
@@ -725,6 +725,10 @@ router.get('/nodes/:id', async (req, res) => {
                         || roleBlock.counts.accountCount === null) ? 'nodes.rebuildRemoveCountUnavailable' : 'nodes.rebuildRemoveNotOwned',
         } : null;
 
+        const exitPortal = node.$isDefault?.('active') ? { ...renderNode, active: undefined } : renderNode;
+        const exitOptions = rebuild && renderNode.type === 'xray' && renderNode.cascadeRole === 'portal' && !renderNode.useCustomConfig
+            ? [...projectExtraInboundExitOptions(exitPortal, cascadeLinks || []),
+                ...await readRelayExitOptions(exitPortal, cascadeLinks || [])] : undefined;
         render(res, 'node-form', {
             title: `${res.locals.t('nodes.editNode')}: ${node.name}`,
             page: 'nodes',
@@ -736,10 +740,7 @@ router.get('/nodes/:id', async (req, res) => {
             groups,
             candidateNodes,
             cascadeLinks: (cascadeLinks || []).map(link => projectLinkHealth(link, rebuild)),
-            ...(rebuild && renderNode.type === 'xray' && renderNode.cascadeRole === 'portal' && !renderNode.useCustomConfig && {
-                extraInboundExitOptions: projectExtraInboundExitOptions(
-                    node.$isDefault?.('active') ? { ...renderNode, active: undefined } : renderNode, cascadeLinks || []),
-            }),
+            extraInboundExitOptions: exitOptions,
             error: req.query.error || null,
             panelDomain: config.PANEL_DOMAIN || '',
             panelAcmeEmail: config.ACME_EMAIL || '',
@@ -776,6 +777,7 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
             // the captured row to construct the same hydrated form save.
             const captureRaw = guardMode !== undefined || exitChoices !== undefined;
             const rawRead = captureRaw && read().lean();
+            if (exitChoices) rawRead.select(`+${PIN_FIELD}`);
             if (exitChoices) rawRead.read('primary').readConcern('majority').maxTimeMS(5000);
             const raw = captureRaw ? await rawRead : null;
             const existingNode = captureRaw ? raw && HyNode.hydrate(raw) : current ?? await read();
@@ -860,7 +862,10 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
                 const domainForValidate = String(req.body.domain || '').trim();
                 const profile = { ...updates, cascadeRole: updates.cascadeRole ?? existingNode.cascadeRole,
                     role: existingNode.get('role'), name: existingNode.name, _id: existingNode._id };
-                if (exitChoices) await applyPanelExtraInboundExits(current, raw, profile, parsedXray.extraInbounds, exitChoices);
+                if (exitChoices) {
+                    const pins = await applyPanelExtraInboundExits(current, raw, profile, parsedXray.extraInbounds, exitChoices);
+                    if (pins) updates[PIN_FIELD] = pins;
+                }
                 else carryExtraInboundExits(existingXray, parsedXray);
                 const xrayError = validateXrayFormFields(updates.xray, { port: portForValidate, domain: domainForValidate })
                     || await settleVlessEncryption(updates.xray, existingXray, profile,
@@ -971,6 +976,7 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
         // and guard policy/state are managed by their own workflows.
         const changedUpdates = Object.fromEntries(Object.entries(updates).filter(([key]) => {
             const root = key.split('.')[0];
+            if (root === PIN_FIELD) return false;
             if (root === 'xray') return !isDeepStrictEqual(withoutExtraInboundExits(withoutGuard(before.xray)),
                 withoutExtraInboundExits(withoutGuard(after.xray)));
             return !isDeepStrictEqual(before[root], after[root]);
@@ -985,7 +991,8 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
         const lifecycleChanged = before.type !== after.type || before.cascadeRole !== after.cascadeRole
             || before.active !== after.active;
         if (lifecycleChanged || Object.keys(changedUpdates).length) {
-            syncService.schedulePush(nodeId, lifecycleChanged ? updates : changedUpdates);
+            const { [PIN_FIELD]: _private, ...runtimeUpdates } = updates;
+            syncService.schedulePush(nodeId, lifecycleChanged ? runtimeUpdates : changedUpdates);
         }
 
         // Invalidate active-nodes, subscription, and dashboard caches so ranking/config changes apply immediately
@@ -993,7 +1000,7 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
         res.redirect('/panel/nodes');
     } catch (error) {
         if (error?.code === EXTRA_INBOUND_EXIT_INVALID) {
-            return res.redirect(`/panel/nodes/${nodeId}?error=${encodeURIComponent('Select an available direct exit for each extra inbound, or inherit the portal route.')}`);
+            return res.redirect(`/panel/nodes/${nodeId}?error=${encodeURIComponent(res.locals.t('nodes.xrayExtraInboundExitInvalid'))}`);
         }
         if (error instanceof RealityGuardInputError) {
             return res.redirect(`/panel/nodes/${nodeId}?error=${encodeURIComponent(res.locals.t(error.localeKey))}`);
