@@ -513,4 +513,4 @@ function createSerialMainAuthority({ env, transports, bindings, composition, adm
         };
     };
 }
-module.exports = { createSerialMainAuthority, mainCardIdentity, mainCardBinding, MAIN_CARD_SELECT, PATHS, observeMain, deriveRoutes };
+module.exports = { createSerialMainAuthority, mainCardIdentity, mainCardBinding, MAIN_CARD_SELECT, PATHS, observeMain, deriveRoutes, bootstrapDirect };
