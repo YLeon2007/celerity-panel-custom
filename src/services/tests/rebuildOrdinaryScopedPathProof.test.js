@@ -49,6 +49,19 @@ test('requires a planner-issued byte estate and an explicit GeoIP witness', () =
     assert.throws(() => planOrdinaryScopedPathObservations(images, options), /PATH_UNPROVED/);
 });
 
+test('prepared forward route verifies the receiver before installing the portal dialer', () => {
+    const { plannerInput } = deriveOrdinaryScopedStageImages(stockFixture(null, EAST, { first: 'forward' }));
+    const plan = planOrdinaryScopedPathObservations(plannerInput, options);
+    const [hop] = plan.prepared.preparedCarrier;
+    assert.equal(hop.mode, 'forward');
+    assert.equal(plan.prepared.preparedExit, EAST);
+    assert.deepEqual(plan.prepared.preparedCarrier, plan.cutover.activeCarrier);
+    assert(!view(plan, 'prepared', P).configuredOutbounds.includes(hop.dialerTag));
+    assert(view(plan, 'cutover', P).configuredOutbounds.includes(hop.dialerTag));
+    assert(view(plan, 'prepared', hop.receiver.split(':')[0]).listeners.some(row =>
+        row.tag === hop.listenerTag && row.port === hop.port && row.present));
+});
+
 test('withdrawal samples the fail-closed fallback and the retained Geo branch', () => {
     const images = deriveOrdinaryScopedStageImages(stockFixture(EAST, null, { edit({ links }) {
         links.find(row => row._id === id(108)).priority = links[0].priority;

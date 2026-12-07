@@ -234,6 +234,7 @@ class HostMainSession:
         self._stop_peer = None
         self._stop_handed_off = False
         self._agent_earliest_start = None
+        self._main_earliest_start = None
         self._primary = self._new_flow = None
         if agent_config is not None:
             require(callable(validate_main) and callable(accept_agent_config) and self._next_managed
@@ -521,6 +522,10 @@ class HostMainSession:
                 self._check_bridge()
             if isinstance(publication, MainPublication):
                 self._written = self._window.publish_main(before, desired)
+                if self._bridge is not None:
+                    # The held path observer compares file ctime with the
+                    # lower bound of the new process birth tick.
+                    self._main_earliest_start = self._clock() + 2 / os.sysconf('SC_CLK_TCK')
             else:
                 def validate_agent(data):
                     return config_transition(publication.agent_before.data, data, self._agent_tag,
@@ -536,6 +541,12 @@ class HostMainSession:
 
     def restart(self):
         with self._action(('published',), 'restarted'):
+            if self._main_earliest_start is not None:
+                require(self._deadline is None or self._main_earliest_start < self._deadline, AUTHORITY)
+                remaining = self._main_earliest_start - self._clock()
+                if remaining > 0:
+                    self._window._sleep(remaining)
+                require(self._clock() >= self._main_earliest_start, AUTHORITY)
             self._window.require_quiet()
             try:
                 self._run(list(RESTART), 25)

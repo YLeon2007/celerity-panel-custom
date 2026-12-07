@@ -65,7 +65,7 @@ const metadata = value => Array.isArray(value) && value.length === 3 && value.ev
  * advanced. The caller owns the original SSH connections and business CAS.
  */
 function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuthority, readDirectAuthority,
-    openGuardedWindow, verifyReconciled, proveRoute, verifyRelease }) {
+    openGuardedWindow, verifyReconciled, proveRoute, verifyRelease, verifyOpening }) {
     need(ordinary() && digest(plan?.planDigest) && Array.isArray(plan.steps) && plan.steps.length > 0 &&
         typeof journal?.read === 'function' && peers instanceof Map && peers.size > 1 && peers.size <= 128 &&
         Number.isInteger(timeout) && timeout > 0 && timeout <= MAX_TIMEOUT &&
@@ -259,7 +259,10 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             await authority(false);
             for (const host of hosts.values()) await directRead(host);
             await authority(false);
-            acquisition ??= acquire();
+            acquisition ??= (async () => {
+                await acquire();
+                if (verifyOpening) need(await verifyOpening(identity) === true);
+            })();
             await acquisition;
             await authority(false);
             return true;

@@ -838,7 +838,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         states,bindings,sync,verify,verifyOwner,timeout});
                     if(!native||typeof native.binding!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(native.binding)||
                         !(native.bootstraps instanceof Map)||
-                        !['readHost','testMain','verifyReconciled'].every(method=>typeof native[method]==='function'))return;
+                        !['readHost','testMain','verifyReconciled','verifyOpening'].every(method=>typeof native[method]==='function'))return;
                     const previewPath=planOrdinaryScopedPathObservations(images.plannerInput,native.addresses);
                     if(previewPath.planDigest!==plan.planDigest)return;
                     const touched=new Set(plan.steps.map(step=>step.nodeId));
@@ -878,8 +878,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                                 if(transport!==peers.get(id)?.transport||!touched.has(id))throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
                                 return transport.openOrdinaryScopedMainWindow(options);
                             },verifyReconciled:(...args)=>native.verifyReconciled(...args),
+                            verifyOpening:identity=>native.verifyOpening(path,identity),
                             async proveRoute(phase,identity,pins){
-                                return Buffer.from(JSON.stringify(await observer.observePath(phase,identity,pins)));
+                                const {hosts,...route}=await observer.observePath(phase,identity,pins);
+                                return Buffer.from(JSON.stringify({...route,hosts:hosts.map(host=>[host.nodeId,scopedDigest(JSON.stringify(host))])}));
                             },verifyCommitConnections,
                             async verifyRelease(){
                                 await verifyHostAuthority();

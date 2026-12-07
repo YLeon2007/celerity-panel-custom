@@ -182,7 +182,7 @@ async function prepareOrdinaryScopedBusiness({ Node, Link, stageInput, verify, r
         cutover: Object.freeze({ before: Object.freeze(images.cutover.before), after: Object.freeze(images.cutover.after),
             routeOnlyChanged: images.cutover.routeOnlyChanged }),
         async run({ journal, artifacts, peers, timeout, readDirectAuthority, openGuardedWindow, verifyReconciled,
-            proveRoute, verifyRelease, verifyCommitConnections } = {}) {
+            proveRoute, verifyRelease, verifyCommitConnections, verifyOpening } = {}) {
             need(!started);
             started = true;
             held();
@@ -232,7 +232,7 @@ async function prepareOrdinaryScopedBusiness({ Node, Link, stageInput, verify, r
                 return true;
             };
             const adapter = createOrdinaryScopedAdapter({ plan, journal, peers, timeout, readDirectAuthority, openGuardedWindow,
-                verifyReconciled, proveRoute, verifyAuthority: checkAuthority,
+                verifyReconciled, proveRoute, verifyOpening, verifyAuthority: checkAuthority,
                 async verifyRelease(candidate, hostTerminal) {
                     held();
                     await verifyWriter();

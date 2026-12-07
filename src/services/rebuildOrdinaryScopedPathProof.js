@@ -57,7 +57,7 @@ function openEstates(images, proof) {
     })));
 }
 
-function carrier(estate, sender, outboundTag) {
+function carrier(estate, sender, outboundTag, stagedPortal) {
     const match = /^(fwd|rebuild-rp-egress)-([a-f0-9]{8})(?![\s\S])/.exec(outboundTag);
     need(match);
     const [, type, suffix] = match;
@@ -67,7 +67,13 @@ function carrier(estate, sender, outboundTag) {
     const dialerTag = reverse ? `rebuild-rp-dial-${suffix}` : outboundTag;
     const ends = (section, tag) => [...estate.values()].flatMap(row => row.config[section]
         .filter(item => item.tag === tag).map(item => ({ ...row, item })));
-    const listener = one(ends('inbounds', listenerTag)), dialer = one(ends('outbounds', dialerTag));
+    const listener = one(ends('inbounds', listenerTag));
+    const liveDialers = ends('outbounds', dialerTag);
+    // For a new forward path, prepare verifies the receiver. The portal
+    // starts dialing only once its independently pinned cutover image loads.
+    const dialer = liveDialers.length === 0 && !reverse && stagedPortal
+        ? { ...stagedPortal, item: one(stagedPortal.config.outbounds.filter(item => item.tag === dialerTag)) }
+        : one(liveDialers);
     const [source, receiver] = reverse ? [listener, dialer] : [dialer, listener];
     const endpoint = reverse ? dialer.item.settings : one(dialer.item.settings.vnext);
     const user = reverse ? endpoint : one(endpoint.users);
@@ -86,7 +92,7 @@ function carrier(estate, sender, outboundTag) {
     };
 }
 
-function buildPhase(estate, images, fallbackIP, geoIPs, dormantTag, scopedListeners) {
+function buildPhase(estate, images, fallbackIP, geoIPs, dormant, scopedListeners) {
     const hosts = new Map(images.nodes.map(({ id: nodeId, direct }) => [nodeId, {
         nodeId, pins: Object.fromEntries(profiles.map(profile => [profile, estate.get(slot(nodeId, profile)).digest])),
         listeners: [], routes: [], named: [], orderedRules: [], configuredOutbounds: [],
@@ -175,9 +181,9 @@ function buildPhase(estate, images, fallbackIP, geoIPs, dormantTag, scopedListen
         }
         return branch;
     }
-    function trace(key, firstTag, seen = new Set()) {
+    function trace(key, firstTag, seen = new Set(), stagedPortal) {
         if (['block', 'rebuild-l2tp-block'].includes(firstTag)) return { exit: null, hops: [] };
-        const hop = carrier(estate, key, firstTag);
+        const hop = carrier(estate, key, firstTag, stagedPortal);
         need(!seen.has(hop.receiver));
         seen = new Set([...seen, hop.receiver]);
         const { defaultTag, geo } = inspect(hop.receiver, hop.inboundTag);
@@ -195,7 +201,7 @@ function buildPhase(estate, images, fallbackIP, geoIPs, dormantTag, scopedListen
     const { defaultTag, geo } = inspect(portal, images.inboundTag);
     const active = trace(portal, defaultTag, new Set([portal]));
     const portalGeo = [...new Set(geo)].map(variant => trace(portal, variant, new Set([portal])).exit);
-    const additional = dormantTag ? trace(portal, dormantTag, new Set([portal])) : undefined;
+    const additional = dormant ? trace(portal, dormant.tag, new Set([portal]), dormant.stagedPortal) : undefined;
 
     for (const { id, role, direct } of images.nodes) {
         const key = slot(id, 'main');
@@ -237,11 +243,12 @@ function planOrdinaryScopedPathObservations(images, { fallbackIP, geoIPs = {} } 
             need(definition && !rest.length);
             return xrayListenerProtocols(definition).map(network => ({ profile: 'main', tag: name, port: definition.port, network, present: true }));
         })]));
-        const portal = switched.get(slot(images.portalId, 'main')).config;
-        const next = (portal.routing.rules.find(rule => rule.ruleTag === images.ruleTag) ??
-            portal.routing.rules.find(rule => rule.ruleTag === 'rebuild-policy-default')).outboundTag;
+        const stagedPortal = switched.get(slot(images.portalId, 'main'));
+        const rules = stagedPortal.config.routing.rules;
+        const next = (rules.find(rule => rule.ruleTag === images.ruleTag) ??
+            rules.find(rule => rule.ruleTag === 'rebuild-policy-default')).outboundTag;
         const plan = freeze({ admissionSha256: images.admissionSha256, planDigest: activation.planDigest,
-            prepared: buildPhase(prepared, images, fallbackIP, geoIPs, next, scopedListeners),
+            prepared: buildPhase(prepared, images, fallbackIP, geoIPs, { tag: next, stagedPortal }, scopedListeners),
             cutover: buildPhase(switched, images, fallbackIP, geoIPs, undefined, scopedListeners),
             final: buildPhase(after, images, fallbackIP, geoIPs, undefined, scopedListeners),
             restored: buildPhase(before, images, fallbackIP, geoIPs, undefined, scopedListeners) });
