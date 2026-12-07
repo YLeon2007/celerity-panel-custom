@@ -49,14 +49,25 @@ function topology(after) {
         latencyMs: after && i < 2 ? [null, 62][i] : ms, tunnelPort: 24401 + i, priority: i < 7 ? 10 : 100,
         ...(status === 'online' && { observationExpiresAt: now + 80000, lastHealthCheck: new Date(now - 500).toISOString() }),
     } }));
+    if (after) {
+        // Raw values intentionally survive the wire: the renderer must consult
+        // the shared presentation rule instead of appending any non-null RTT.
+        edges[2].data.latencyMs = '26';
+        edges[3].data.latencyMs = -11;
+        Object.assign(edges[4].data, { observationExpiresAt: now - 1000, lastHealthCheck: new Date(now - 121000).toISOString() });
+        edges[5].data.latencyMs = 0;
+        edges[7].data.latencyMs = 55; // not online
+        Object.assign(edges[8].data, { status: 'online', latencyMs: 14, observationExpiresAt: now + 3200,
+            lastHealthCheck: new Date(now - 116800).toISOString() });
+    }
     return { nodes, edges };
 }
 
-async function page(modern) {
+async function page(modern, c3Rebuild) {
     const locals = {
         lang: 'ru', locales, t: key => key.split('.').reduce((o, k) => o?.[k], locales) ?? key,
         title: 'RTT fixture', page: 'nodes', nodes: [], groups: [], linksCount: pairs.length, ipProtocolCount: {},
-        c3Rebuild: true, csrfToken: '', useModernMap: modern, nodesMapQuery: modern ? 'map=modern' : 'map=classic',
+        c3Rebuild, csrfToken: '', useModernMap: modern, nodesMapQuery: modern ? 'map=modern' : 'map=classic',
         loadBalancingEnabled: false,
     };
     const content = await ejs.renderFile(file('views/nodes.ejs'), locals);
@@ -95,8 +106,8 @@ function classicGeometry(id) {
         }
         return fill.call(this, s, x, y, ...rest);
     };
-    // Cytoscape's full renderer reuses glyph textures. Exercise its native
-    // text paint at the same pan/zoom on a fresh context, without those caches.
+    // The texture renderer and this uncached text draw both use Cytoscape's
+    // eleTextBiggerThanMin gate. Do not force visibility or override the scale.
     ctx.translate(cy.pan().x, cy.pan().y);
     ctx.scale(zoom, zoom);
     cy.renderer().drawElementText(ctx, edge);
@@ -122,13 +133,13 @@ function geoGeometry(selector) {
         pointer: text && getComputedStyle(text).pointerEvents, hitPoint: hitPoint && [hitPoint.x, hitPoint.y] };
 }
 
-test('native Firefox RTT: Classic, Chains, Graph, Geo', { timeout: 90000 }, async t => {
+test('native Firefox RTT: Classic (both assets), Chains, Graph, Geo', { timeout: 90000 }, async t => {
     assert.ok(!Object.hasOwn(process.env, 'C3_REBUILD_CHAIN_APPLY'), 'chain apply must be unset');
     const ip = (...args) => execFileSync('ip', args, { encoding: 'utf8' }).trim();
     assert.match(ip('-o', 'link', 'show'), /^\d+: lo: <[^\n]*\bUP\b[^\n]*$/);
     for (const family of ['-4', '-6']) assert.equal(ip(family, 'route', 'show', 'default'), '');
     const renderer = fs.readFileSync(process.env.CYTOSCAPE_JS);
-    const pages = { '/classic': await page(false), '/modern': await page(true) };
+    const pages = { '/classic': await page(false, true), '/legacy': await page(false, false), '/modern': await page(true, true) };
     let after = false, reads = 0, navigations = 0;
     const served = new Map(), unexpected = [];
     const server = http.createServer((req, res) => {
@@ -162,6 +173,9 @@ test('native Firefox RTT: Classic, Chains, Graph, Geo', { timeout: 90000 }, asyn
     const scratch = fs.mkdtempSync(path.join(tmpdir(), 'latency-firefox-'));
     const browser = new Firefox();
     const cy = 'document.querySelector("#cy")._cyreg.cy';
+    const legacyDrawerRtt = `Array.from(document.querySelectorAll('#nodeInfoModal.active .info-field'))
+        .find(row => row.querySelector('.info-label')?.textContent.trim() === ${q(locales.network.drawerLatency)})
+        ?.lastElementChild.textContent.trim()`;
     const oldLabel = i => `${cy}.getElementById(${q(edgeId(i))}).style('label')`;
     const pill = (view, i) => `${view === 'chains' ? '.nmc .nm-pill' : '.nmg-pills '}${link(i)}`;
     const modernLabel = (view, i) => `document.querySelector(${q(view === 'geo' ? `.nmo ${link(i)}` : pill(view, i))})?.querySelector(${q(view === 'geo' ? '.arc-latency' : '.ms')})?.textContent`;
@@ -176,8 +190,8 @@ test('native Firefox RTT: Classic, Chains, Graph, Geo', { timeout: 90000 }, asyn
         const { browserName, browserVersion } = browser.session.capabilities;
         assert.equal(browserName, 'firefox');
         t.diagnostic(`${browserName} ${browserVersion}, private loopback, chain apply unset, Classic renderer SHA256 ${sha(renderer)}`);
-        for (const view of ['classic', 'chains', 'graph', 'geo']) {
-            const classic = view === 'classic';
+        for (const view of ['classic', 'legacy', 'chains', 'graph', 'geo']) {
+            const legacy = view === 'legacy', classic = view === 'classic' || legacy;
             const label = i => classic ? oldLabel(i) : modernLabel(view, i);
             const getPill = () => browser.evaluate(call(pillGeometry, pill(view, 0),
                 view === 'chains' ? `.nmc .nm-conn${link(0)}` : '.nmg-edges .nm-conn'));
@@ -186,10 +200,12 @@ test('native Firefox RTT: Classic, Chains, Graph, Geo', { timeout: 90000 }, asyn
                 viewport: { width, height: 1000 }, devicePixelRatio: 1 });
             const before = reads;
             after = false;
-            await browser.navigate(`http://127.0.0.1:${server.address().port}/${classic ? 'classic' : 'modern'}`);
+            served.clear();
+            await browser.navigate(`http://127.0.0.1:${server.address().port}/${classic ? view : 'modern'}`);
             if (classic) {
                 await browser.wait(`document.querySelector('#cy')._cyreg?.cy.edges().length === ${pairs.length}`, 6000);
-                verified('/js/network.js');
+                assert.equal(await browser.evaluate('window._c3Rebuild'), !legacy);
+                verified(legacy ? '/js/network.min.js' : '/js/network.js');
                 verified('/js/network-link-state.js');
             } else {
                 await browser.wait(`!!document.querySelector('.nmc .nm-pill${link(0)}')`, 6000);
@@ -214,7 +230,6 @@ test('native Firefox RTT: Classic, Chains, Graph, Geo', { timeout: 90000 }, asyn
                 const text = await browser.evaluate(label(0));
                 let target;
                 if (classic) {
-                    assert.match(text, /37 мс$/);
                     const g = await browser.evaluate(call(classicGeometry, edgeId(0)));
                     t.diagnostic(q(g));
                     assert.ok(g.hit && g.painted.some(p => p.font >= 8 && p.distance < 12));
@@ -236,17 +251,25 @@ test('native Firefox RTT: Classic, Chains, Graph, Geo', { timeout: 90000 }, asyn
                 const title = classic ? '#nodeInfoModal.active #nodeInfoTitleText' : '.nm-insp.open h3';
                 await browser.wait(`document.querySelector(${q(title)})?.textContent.trim() === 'Fixture link 0'`, 2500);
                 if (!classic) await browser.wait("getComputedStyle(document.querySelector('.nm-insp')).transform === 'none'", 2000);
+                const drawerRtt = legacy ? await browser.evaluate(legacyDrawerRtt) : null;
                 await browser.click(classic ? '#nodeInfoClose' : '.nm-insp.open .nm-insp-head button:last-child');
                 await browser.wait(`!document.querySelector(${q(title)}) && ${classic ? 'true' : "getComputedStyle(document.querySelector('.nm-insp')).visibility === 'hidden'"}`, 2500);
+                if (classic) assert.equal(text, 'R VLESS :24401 37 мс');
+                if (legacy) assert.equal(drawerRtt, '37 мс');
             });
             await t.test(`${view}: crowded/small display`, async t => {
                 if (classic) {
-                    const atZoom = await browser.evaluate(call(classicGeometry, edgeId(0)));
-                    await browser.evaluate(`void ${cy}.zoom({level: 0.15, renderedPosition: {x: ${cy}.width()/2, y: ${cy}.height()/2}})`);
-                    const g = await browser.evaluate(call(classicGeometry, edgeId(0)));
-                    t.diagnostic(q(g));
-                    assert.ok(g.zoom < atZoom.zoom && g.painted.every(p => p.font < 2) && g.hit);
-                    await browser.evaluate(`void ${cy}.fit(50)`);
+                    try {
+                        await browser.evaluate(`void ${cy}.zoom({level: 0.15, renderedPosition: {x: ${cy}.width()/2, y: ${cy}.height()/2}})`);
+                        const g = await browser.evaluate(call(classicGeometry, edgeId(0)));
+                        t.diagnostic(q(g));
+                        assert.equal(g.zoom, 0.15);
+                        assert.ok(g.hit && await browser.evaluate(label(0)), 'edge and label data are still present');
+                        assert.deepEqual(g.painted, [], 'Cytoscape must not draw the edge label at low zoom');
+                    } finally { await browser.evaluate(`void ${cy}.fit(50)`); }
+                    const restored = await browser.evaluate(call(classicGeometry, edgeId(0)));
+                    t.diagnostic(q(restored));
+                    assert.ok(restored.hit && restored.painted.some(p => p.font >= 8 && p.distance < 12), 'fit restores label paint');
                 } else if (view === 'chains') {
                     // This view has no own map zoom: stress the native scrolling lane.
                     await setViewport(950);
@@ -306,14 +329,34 @@ test('native Firefox RTT: Classic, Chains, Graph, Geo', { timeout: 90000 }, asyn
                         : 'document.querySelector("#btnNetworkRefresh:not(:disabled)")', 3000);
                 await browser.evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
                 const values = await browser.evaluate(`[${label(0)}, ${label(1)}]`);
+                assert.equal(await browser.evaluate('performance.timeOrigin'), documentId);
+                assert.equal(navigations, pageCount);
                 assert.deepEqual(values, classic ? ['R VLESS :24401', 'R VLESS :24402 62 мс'] : [null, '62 мс']);
                 if (view === 'geo') {
                     const g = await browser.evaluate(call(geoGeometry, link(1)));
                     t.diagnostic(q(g));
                     assert.ok(g.visible && g.above && !g.overlapsNode, 'the refreshed RTT must also be painted in its new spot');
                 }
-                assert.equal(await browser.evaluate('performance.timeOrigin'), documentId);
-                assert.equal(navigations, pageCount);
+            });
+            if (classic) {
+                await t.test(`${view}: normalized RTT after refresh`, async () => {
+                    const labels = await browser.evaluate(`[${[2, 3, 4, 5, 7].map(label).join(', ')}]`);
+                    assert.deepEqual(labels, ['R VLESS :24403', 'R VLESS :24404', 'R VLESS :24405', 'R VLESS :24406 0 мс', 'R VLESS :24408'],
+                        'reject strings, negatives, expired and non-online RTT; keep numeric zero');
+                });
+                await t.test(`${view}: RTT expires without another HTTP read`, async () => {
+                    const before = reads;
+                    assert.match(await browser.evaluate(label(8)), /^R VLESS :24409 14 ?(?:ms|мс)$/);
+                    await browser.wait(`${label(8)} === 'R VLESS :24409'`, 4500);
+                    assert.equal(reads, before);
+                });
+            }
+            if (legacy) await t.test('legacy: no RTT placeholder in the refreshed edge inspector', async () => {
+                const { point, hit } = await browser.evaluate(call(classicGeometry, edgeId(0)));
+                assert.ok(hit);
+                await browser.pointer(...point);
+                await browser.wait("document.querySelector('#nodeInfoModal.active #nodeInfoTitleText')?.textContent.trim() === 'Fixture link 0'", 2500);
+                assert.equal(await browser.evaluate(legacyDrawerRtt), undefined);
             });
         }
         assert.deepEqual(unexpected, [], 'only expected read-only fixture requests');
