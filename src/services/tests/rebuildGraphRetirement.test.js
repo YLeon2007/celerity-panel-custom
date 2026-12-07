@@ -7,6 +7,7 @@ const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/re
 const generator = require('../configGenerator');
 const NodeSSH = require('../nodeSSH');
 const { MAIN } = require('../classicAppliedConfig');
+const { PIN_FIELD } = require('../rebuildExtraInboundExitStore');
 const { rebuildApplyMachineGuard } = require('./helpers/rebuildApplyMachineGuard');
 
 test.before(() => test.mock.method(require('node:net').Socket.prototype, 'connect', () => assert.fail('fixture must not open sockets')));
@@ -115,7 +116,14 @@ function fixture(t, { isolated = false, offline = true, onlineL2tp = false } = {
     const service = createRebuildService({
         env, assertNoRelayAccountIntent: async () => assert.ok(held),
         locks: { run: async fn => { assert.equal(held, false); held = true; try { return await fn(() => held); } finally { held = false; } } },
-        Node: { find(filter) { return query(() => nodes.filter(n => filter._id.$in.includes(n._id))); } },
+        Node: { find(filter) {
+            const matches = (node, branch) => Object.entries(branch).every(([field, { $in }]) => {
+                if (field === '_id') return $in.includes(node._id);
+                assert.equal(field, PIN_FIELD);
+                return node[PIN_FIELD]?.some(pin => $in.includes(pin));
+            });
+            return query(() => nodes.filter(node => (filter.$or ?? [filter]).some(branch => matches(node, branch))));
+        } },
         Link, State: { db, find(filter) { trace.push(['state', ...filter.node.$in]); return query(() => installed.filter(r => filter.node.$in.includes(r.node))); } },
         cache: { async invalidateAllSubscriptions() { trace.push(['cache']); } },
         sync: { async _getUsersForNode(node) { trace.push(['users', node._id]); return node._id === portal ? users : []; } },

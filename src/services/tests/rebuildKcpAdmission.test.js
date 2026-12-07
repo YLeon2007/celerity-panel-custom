@@ -15,6 +15,7 @@ const { issuePanelCsrfToken } = require('../../routes/panel/csrf');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const generator = require('../configGenerator');
 const Link = require('../../models/cascadeLinkModel');
+const { PIN_FIELD } = require('../rebuildExtraInboundExitStore');
 test.after(() => require.cache[require.resolve('../sshPoolService')]?.exports.closeAll());
 
 const id = i => String(i).padStart(24, '0');
@@ -58,9 +59,10 @@ function fixture(t, mode = 'forward', unlink = false, useDraftModel = false) {
         select(fields) { this.fields = fields; return this; },
         sort() { return this; },
         read() { return this; }, readConcern() { return this; },
+        maxTimeMS() { return this; }, limit(count) { this.cap = count; return this; },
         async lean() {
             hook(this.fields);
-            const rows = structuredClone(fn());
+            const rows = structuredClone(fn().slice(0, this.cap));
             if (!this.fields || this.fields.startsWith('+')) return rows;
             const keys = this.fields.split(' ').map(field => field.replace(/^\+/, ''));
             return rows.map(row => Object.fromEntries(keys.filter(k => Object.hasOwn(row, k)).map(k => [k, row[k]])));
@@ -70,8 +72,15 @@ function fixture(t, mode = 'forward', unlink = false, useDraftModel = false) {
     const nodeRows = inventory.filter(n => n.type === 'xray');
     const profiles = new Map(composeRebuildProfiles({ nodes: nodeRows, links: unlink ? rows : [], usersByNode })
         .map(p => [`${p.nodeId}:${p.profile}`, p.config]));
-    const Node = { find: filter => query(() => inventory.filter(row => (!filter._id || filter._id.$in.includes(row._id))
-        && (!filter.type || row.type === filter.type) && (!filter.active || row.active)), fields => reads.push(fields)) };
+    const Node = { find: filter => query(() => inventory.filter(row => {
+        if (filter['xray.extraInbounds.relayExitNodeId']) {
+            assert.deepEqual(filter, { 'xray.extraInbounds.relayExitNodeId': { $ne: null } });
+            return row.xray?.extraInbounds?.some(extra => extra.relayExitNodeId != null);
+        }
+        if (filter[PIN_FIELD]) return row[PIN_FIELD]?.some(pin => filter[PIN_FIELD].$in.includes(pin));
+        return (!filter._id || filter._id.$in.includes(row._id))
+            && (!filter.type || row.type === filter.type) && (!filter.active || row.active);
+    }), fields => reads.push(fields)) };
     const linkStore = {
         find: filter => query(() => filter._id ? rows.filter(l => filter._id.$in.includes(l._id))
             : rows.filter(l => l.active === true || l.rebuildDelete === true)),

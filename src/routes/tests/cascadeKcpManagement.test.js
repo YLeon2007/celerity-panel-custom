@@ -7,6 +7,7 @@ const { routerForRebuild } = require('../cascadeRebuild');
 const { createCascadeLinksRouter } = require('../cascadeLinks');
 const { schemas, manageCascade, queryCascade } = require('../../mcp/tools/cascade');
 const { buildCandidate } = require('../../modules/relay-l2tp/domain/topologyDraft');
+const { PIN_FIELD } = require('../../services/rebuildExtraInboundExitStore');
 
 test.after(() => require('../../services/sshPoolService').closeAll());
 const portalNodeId = 'a'.repeat(24), bridgeNodeId = 'b'.repeat(24), id = 'c'.repeat(24);
@@ -40,9 +41,21 @@ test('Rebuild POST and PUT save mKCP settings under the existing lock; invalid e
         async save() { assert.ok(locked && verified); stored = this.toObject(); saves++; }
     }
     const inventory = nodes.map((n, i) => ({ ...n, xrayVersion: '26.6.1', ip: `192.0.2.${i + 1}` }));
-    const Node = { find: filter => Object.assign(thenable(filter.type === 'hysteria' ? [] : inventory), {
-        read() { return this; }, readConcern() { return this; },
-    }) };
+    const Node = { find(filter) {
+        assert.ok(locked);
+        const rows = inventory.filter(node => {
+            if (filter['xray.extraInbounds.relayExitNodeId']) {
+                assert.deepEqual(filter, { 'xray.extraInbounds.relayExitNodeId': { $ne: null } });
+                return node.xray?.extraInbounds?.some(extra => extra.relayExitNodeId != null);
+            }
+            if (filter[PIN_FIELD]) return node[PIN_FIELD]?.some(pin => filter[PIN_FIELD].$in.includes(pin));
+            return filter.type !== 'hysteria' && (!filter._id || filter._id.$in.includes(node._id));
+        });
+        return Object.assign(thenable(rows), {
+            read() { return this; }, readConcern() { return this; },
+            maxTimeMS() { return this; }, limit() { return this; },
+        });
+    } };
     const locks = { async run(fn) { locked = true; verified = false;
         try { return await fn(async () => { verified = true; }); } finally { locked = false; } } };
     const service = { ...require('../../services/rebuildService').createRebuildService({ Node, locks, assertNoRelayAccountIntent: async () => {}, env: { C3_REBUILD_ENABLED: 'true' } }),

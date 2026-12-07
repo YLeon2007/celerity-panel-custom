@@ -58,6 +58,12 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false } = {}) {
             row = { ...value }; events.push('apply acquire'); return { acknowledged: true };
         },
         async findOne(query, options) {
+            if (query.healthOnly === true) {
+                assert.deepEqual(query, { _id: 'apply', healthOnly: true });
+                assert.equal(options.readPreference, 'primary');
+                assert.equal(options.readConcern.level, 'majority');
+                return row?.healthOnly === true ? row : null;
+            }
             if (query.cutover?.$exists === true) {
                 assert.equal(options.readPreference, 'primary');
                 assert.equal(options.readConcern.level, 'majority');

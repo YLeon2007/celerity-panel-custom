@@ -170,11 +170,17 @@ test('draft HTTP probes a pinned relay in either role under lock, reports the re
     const source = '1'.repeat(24), target = '2'.repeat(24), machineId = 'e'.repeat(32);
     const relayNodes = [source, target].map((_id, i) => ({ _id, active: true, type: 'xray', cascadeRole: 'relay',
         ip: `192.0.2.${i + 1}`, xrayVersion: '26.3.27', ssh: { port: 22, username: 'root', password: 'offline-fixture-auth' } }));
-    const query = rows => ({ select() { return this; }, lean: async () => structuredClone(rows) });
-    const Node = { find: ({ _id }) => query(relayNodes.filter(n => _id.$in.includes(n._id))) };
-    const State = { find: () => query([]) };
     const probes = [], saved = [];
     let held = false;
+    const query = rows => ({ select() { return this; }, read() { return this; }, readConcern() { return this; },
+        maxTimeMS() { return this; }, limit() { return this; }, lean: async () => structuredClone(rows) });
+    const Node = { find(filter) {
+        assert.ok(held);
+        if (filter._id) return query(relayNodes.filter(n => filter._id.$in.includes(n._id)));
+        assert.deepEqual(filter, { 'xray.extraInbounds.relayExitNodeId': { $ne: null } });
+        return query(relayNodes.filter(n => n.xray?.extraInbounds?.some(extra => extra.relayExitNodeId != null)));
+    } };
+    const State = { find: () => query([]) };
     t.mock.method(Link.prototype, 'save', async function () { saved.push(this.realityFingerprint); });
     const service = createRebuildService({ Node, State, Link, assertNoRelayAccountIntent: async () => {},
         env: { C3_REBUILD_ENABLED: 'true', C3_REBUILD_L2TP_INSTALL_ENABLED: 'true', C3_REBUILD_L2TP_RELAY_ID: target,

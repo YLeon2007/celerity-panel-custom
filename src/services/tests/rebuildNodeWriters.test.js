@@ -42,6 +42,7 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
     const cache = require('../cacheService');
     const sync = require('../syncService');
     const { makeLocks } = require('../rebuildLocks');
+    const { PIN_FIELD } = require('../rebuildExtraInboundExitStore');
     const panelHelpers = require('../../routes/panel/helpers');
     const { invalidateOnboardingCache } = panelHelpers;
     const { manageNode } = require('../../mcp/tools/nodes');
@@ -104,7 +105,18 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
     }
     const copy = row => row && { ...row, ssh: { ...row.ssh }, ...(row.xray && { xray: { ...row.xray } }) };
     fixture(Node, {
-        async findOne(filter) { return copy(matching(filter)[0]) ?? null; },
+        async findOne(filter, options) {
+            if (!filter.$or) return copy(matching(filter)[0]) ?? null;
+            assert.ok(held, 'extra inbound dependency read must hold Apply');
+            assert.equal(options.readConcern.level, 'majority');
+            assert.equal(options.readPreference.mode, 'primary');
+            const [direct, pinned] = filter.$or;
+            const directIds = direct['xray.extraInbounds.exitLinkId'].$in.map(String);
+            const pinnedIds = pinned[PIN_FIELD].$in.map(String);
+            const row = rows.find(node => node.xray?.extraInbounds?.some(extra => directIds.includes(String(extra.exitLinkId)))
+                || node[PIN_FIELD]?.some(pin => pinnedIds.includes(String(pin))));
+            return row ? { _id: row._id } : null;
+        },
         find(filter) { return { toArray: async () => matching(filter).map(copy) }; },
         async findOneAndUpdate(filter, _, options) { observe('edit', options); return copy(matching(filter)[0]); },
         async updateOne(_, __, options) { observe('edit', options); return { acknowledged: true, matchedCount: 1 }; },
