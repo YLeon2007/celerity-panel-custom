@@ -83,6 +83,57 @@ async function blocked(f, token) {
         { code: 'REBUILD_L2TP_INSTALL_RECOVERY_BLOCKED' });
 }
 
+test('only the aged exact orphan of the telemetry writer is reclaimed', async () => {
+    const f = fixture();
+    let saved;
+    await assert.rejects(f.locks.runLinkHealth(async (verify, retain) => {
+        await verify();
+        assert.equal(cutoverOwner(retain), undefined);
+        assert.equal(installOwner(retain), undefined);
+        saved = structuredClone(f.row());
+        assert.equal(saved.healthOnly, true);
+        f.age();
+        await assert.rejects(f.fresh().run(() => assert.fail('health owner still live')), { code: 'REBUILD_BUSY' });
+        retain();
+        throw Error('fixture health write uncertain');
+    }), /fixture health write uncertain/);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(await f.fresh().status(), { locked: true, stale: false });
+    f.hooks.beforeRelease = (_row, filter, options) => {
+        assert.deepEqual(filter.$expr, { $eq: ['$$ROOT', { $literal: saved }] });
+        assert.equal(options.writeConcern.w, 'majority');
+        delete f.hooks.beforeRelease;
+    };
+    assert.equal(await f.fresh().run(async () => 'admitted'), 'admitted');
+    assert.deepEqual(f.writes, ['release', 'release']);
+});
+
+test('fresh, mixed or concurrently changed health marker cannot reclaim; lost delete ACK grants no admission', async () => {
+    async function orphan() {
+        const f = fixture();
+        await assert.rejects(f.locks.runLinkHealth((_, retain) => { retain(); throw Error('fixture'); }), /fixture/);
+        return f;
+    }
+    const busy = { code: 'REBUILD_BUSY' };
+    const f = await orphan(), deny = () => f.locks.run(() => assert.fail('unexpected writer'));
+    await assert.rejects(deny, busy);
+    f.age();
+    f.row().installRecovery = {};
+    await assert.rejects(deny, busy);
+    assert.deepEqual(f.writes, []);
+    delete f.row().installRecovery;
+    f.hooks.beforeRelease = row => { row.heartbeat = new Date(1); };
+    await assert.rejects(deny, busy);
+    assert.deepEqual(f.writes, ['release']);
+    assert.ok(f.row());
+    const g = await orphan();
+    g.age();
+    g.hooks.release = () => { throw Error('delete reply lost'); };
+    await assert.rejects(g.locks.run(() => assert.fail('lost release is not admission')), unconfirmed);
+    assert.deepEqual(g.writes, ['release']);
+    assert.equal(g.row(), null);
+});
+
 test('already-held ordinary caller promotes before dispatch; only the original outer run releases after proof', async () => {
     const f = fixture();
     let token;
@@ -101,7 +152,9 @@ test('already-held ordinary caller promotes before dispatch; only the original o
             assert.equal(f.row().allowStaleUnlock, false);
             assert.deepEqual(f.row().cutover, identity);
             f.hooks.read = (filter, options, result) => {
-                assert.ok(filter.$expr);
+                // An insert loser may check the health-only exception, not
+                // release or enter the promoted owner below.
+                if (!filter.$expr) assert.deepEqual(filter, { _id: 'apply', healthOnly: true });
                 assert.equal(options.readConcern.level, 'majority');
                 assert.equal(options.readPreference, 'primary');
                 return result;

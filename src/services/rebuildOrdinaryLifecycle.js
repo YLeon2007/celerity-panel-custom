@@ -7,6 +7,10 @@ const { MAIN, BRIDGE } = require('./classicAppliedConfig');
 const { normalizeAgentConfig } = require('./rebuildTransitMainApply');
 
 const digest = data => createHash('sha256').update(data).digest('hex');
+// Same JSON value as the stock builder, not alternate field aliases or
+// agent defaults. The observer's codec sorts these ASCII schema keys.
+const semanticAgentDigest = config => digest(JSON.stringify(config, (_, value) => value &&
+    Object.getPrototypeOf(value) === Object.prototype ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value));
 const sha = value => typeof value === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(value);
 const port = n => Number.isInteger(n) && n >= 1 && n <= 65535;
 const tag = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}(?![\s\S])/.test(value);
@@ -54,9 +58,11 @@ function agentConfigSuccessor(node, change, observed, accessLogs) {
         // For Drop, recover only the removed tag/flow from the native loaded
         // roster; never try to reconstruct a vanished card descriptor. Exact
         // hash equality proves every other config field, not just the roster.
-        const matchesCurrent = candidate => digest(encode({ ...candidate,
-            inbounds: current.map(([tag, flow]) => ({ tag, flow })),
-        })) === observed.agentConfigPin.sha256;
+        const matchesCurrent = candidate => {
+            const expected = { ...candidate, inbounds: current.map(([tag, flow]) => ({ tag, flow })) };
+            return digest(encode(expected)) === observed.agentConfigPin.sha256 ||
+                semanticAgentDigest(expected) === observed.agentConfigSemanticSha256;
+        };
         if (!matchesCurrent(config)) {
             // Stock Install omits access_logs. With shipping disabled preserve
             // that omission in both directions, including native rollback.

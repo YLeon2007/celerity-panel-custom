@@ -141,9 +141,10 @@ async function withClassicAgentWriter(nodeId, fn, nodeLock) {
     if (!lease?.active || lease.token !== nodeLock) throw error('REBUILD_AGENT_WRITER_BLOCKED');
     return write(nodeLock);
 }
-// Single active panel. No TTL index: only the owning invocation or an explicit
-// observed-token operator action can remove this singleton.
+// Single active panel. No TTL index. The sole automatic orphan exception is
+// the exact, aged telemetry-only row, never an ordinary writer reservation.
 const active=new Set(), releasingCutovers=new Set(), rowId='apply', staleMs=120000;
+const releasingHealth=new Set(), healthPublication=Symbol('link-health publication');
 // Bind internal observers to the existing writer generation; never acquire,
 // transfer or export its token for an observation.
 const applyWriter = new AsyncLocalStorage();
@@ -158,6 +159,25 @@ function applyWriterVerifier(db) {
 function mongoStore(){return require('mongoose').connection.collection(lockName);}
 function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=MAIN_CUTOVER_JOURNAL_DIR}={}) {
     const sameDb = db => db?.collection(lockName) === store;
+    async function releaseOrphanHealth() {
+        const prior=await store.findOne({_id:rowId,healthOnly:true},cutoverRead);
+        const keys=['_id','token','heartbeat','allowStaleUnlock','healthOnly'];
+        if (!prior || Object.getPrototypeOf(prior)!==Object.prototype || Reflect.ownKeys(prior).length!==keys.length ||
+            !keys.every(key=>Object.hasOwn(prior,key)) || prior._id!==rowId || prior.healthOnly!==true ||
+            prior.allowStaleUnlock!==false || !validGeneration(prior.token) || !(prior.heartbeat instanceof Date) ||
+            !(prior.heartbeat.getTime()<=clock()-staleMs) || active.has(prior.token) || releasingHealth.has(prior.token)) return false;
+        // Single-panel writer model: a local active owner (including one
+        // awaiting its insert ACK) is never an orphan. An old unmarked row,
+        // cutover or reservation is never adopted, even if it is aged.
+        releasingHealth.add(prior.token);
+        try {
+            const ack=await store.deleteMany(exactLock(prior),cutoverWrite);
+            if (ack?.acknowledged===true && ack.deletedCount===0) return false;
+            if (!one(ack,'deletedCount')) throw error('REBUILD_LOCK_RELEASE_UNCONFIRMED');
+            return true;
+        } catch { throw error('REBUILD_LOCK_RELEASE_UNCONFIRMED'); }
+        finally { releasingHealth.delete(prior.token); }
+    }
     // DB restore is another writer of the same singleton, not a check of its
     // status. Its namespace must be physically absent from the child's input.
     // This owner never expires, has no heartbeat to drain, and cannot be
@@ -188,18 +208,25 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         }
         if (result === notStarted) throw error('BACKUP_RESTORE_NOT_STARTED');
     }
-    const run=async (fn,{allowStaleUnlock=true,ordinaryMembership=false}={})=>{
+    const run=async (fn,{allowStaleUnlock=true,ordinaryMembership=false}={},kind)=>{
         const token=randomUUID(), beat=()=>new Date(clock());
         // Stamp this generation at acquisition, before any Install reservation or dispatch.
         // Marking it only on retain() would leave a crash window after the first write.
-        const row={_id:rowId,token,heartbeat:beat(),allowStaleUnlock:allowStaleUnlock===true};
+        const health=kind===healthPublication;
+        const row={_id:rowId,token,heartbeat:beat(),allowStaleUnlock:!health&&allowStaleUnlock===true,...(health&&{healthOnly:true})};
+        const insert=async()=>{
+            if(row.allowStaleUnlock)await store.insertOne(row);
+            else if ((await store.insertOne(row,majority))?.acknowledged!==true)throw error('REBUILD_LOCK_LOST');
+        };
+        if(health)active.add(token);
         try {
-            if (row.allowStaleUnlock) await store.insertOne(row);
-            else {
-                const receipt=await store.insertOne(row,{writeConcern:{w:'majority'},timeoutMS:5000});
-                if(receipt?.acknowledged!==true)throw error('REBUILD_LOCK_LOST');
+            try { await insert(); }
+            catch (e) {
+                if (e?.code!==11000)throw e;
+                if (!await releaseOrphanHealth())throw e;
+                await insert(); // first insert was a confirmed duplicate; never replay deletion
             }
-        } catch(e) { if(e.code===11000)throw error('REBUILD_BUSY'); throw e; }
+        } catch(e) { if(health)active.delete(token); if(e?.code===11000)throw error('REBUILD_BUSY'); throw e; }
         active.add(token);let lost=false, heartbeat, reservation, handedBack=false;
         let live=true, lastBeat=row.heartbeat, cutoverPhase, cutoverFilter, checks=0, drainFailed=false;
         const canVerifyCutover = () => live && !lost && (cutoverPhase === 'promoted' || cutoverPhase === 'settling');
@@ -226,10 +253,12 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         const verifyCurrent=async (options,note)=>{
             if(cutoverPhase)return verifyCutover(note);
             if(!live || lost)throw error('REBUILD_LOCK_LOST');
-            const current=await store.findOne({_id:rowId,token},options);
+            const current=await store.findOne({_id:rowId,token,...(health&&{healthOnly:true,allowStaleUnlock:false})},health?cutoverRead:options);
             // Mongo scalar equality also matches array elements; the bounded
             // observer must prove the exact original scalar generation.
-            if(!current || (options && (current._id!==rowId || current.token!==token)) || !live || lost || cutoverPhase)
+            if(!current || ((options||health) && (current._id!==rowId || current.token!==token)) ||
+                (health && (current.healthOnly!==true || current.allowStaleUnlock!==false || Reflect.ownKeys(current).length!==5)) ||
+                !live || lost || cutoverPhase)
                 throw error('REBUILD_LOCK_LOST');
         };
         const verify=note=>verifyCurrent(undefined,typeof note==='function'?note:undefined);
@@ -243,7 +272,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         },15000);timer.unref();
         let completed=false, retained=false, callbackResult, noDispatchProof, terminalProof, unreachableRecord, releaseNodeQueues;
         const retain=()=>{retained=true;};
-        if (!row.allowStaleUnlock) {
+        if (!row.allowStaleUnlock && !health) {
             let writing = false;
             const phases = { 'apply-intent': ['settlement-intent'], 'settlement-intent': ['settled', 'refused'] };
             unreachableOwners.set(retain, async record => {
@@ -277,7 +306,8 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         // return true only after exact terminal journal, writer drain and any
         // business settlement proofs. It revokes verify and permits deletion
         // only on successful outer return. Neither method can adopt an old row.
-        cutoverOwners.set(retain, Object.freeze({
+        if (!health) cutoverOwners.set(retain, Object.freeze({
+            nonStale: !row.allowStaleUnlock,
             async promote(identity, nodeIds) {
                 if (!live || lost || cutoverPhase || retained || reservation || handedBack) throw error('REBUILD_LOCK_LOST');
                 cutoverPhase='promoting'; // suppress ordinary cleanup before any await
@@ -345,7 +375,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                 }
             },
         }));
-        if (!row.allowStaleUnlock) installOwners.set(retain, {
+        if (!row.allowStaleUnlock && !health) installOwners.set(retain, {
             async bind(db, session, receipt) {
                 if (cutoverPhase || reservation || !session?.inTransaction() || !active.has(token) || !sameDb(db)) throw error('REBUILD_LOCK_LOST');
                 reservation = { ...receipt, ownerDigest: ownerDigest(token), phase: 'installing' };
@@ -394,7 +424,9 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                         released = one(result, 'deletedCount');
                     }
                 } else if(!retained){
-                    const result=ordinaryMembership===true&&!row.allowStaleUnlock
+                    if(health)await heartbeat;
+                    const result=health ? await store.deleteMany(exactLock({...row,heartbeat:lastBeat}),cutoverWrite)
+                        : ordinaryMembership===true&&!row.allowStaleUnlock
                         ? await store.deleteMany({_id:rowId,token,allowStaleUnlock:false,cutover:{$exists:false}},cutoverWrite)
                         : await store.deleteMany({_id:rowId,token});
                     released=result?.acknowledged===true && result.deletedCount===1;
@@ -540,7 +572,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             if (!ownsNode() || (row !== null && writerRoster(row?.cutoverNodes).includes(nodeKey(nodeId)))) throw blocked();
         } catch { throw blocked(); }
     }
-    return {run,runRestore,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed};
+    return {run,runLinkHealth:fn=>run(fn,undefined,healthPublication),runRestore,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed};
 }
 const assertAgentWriterAllowed = async nodeId => makeLocks().assertAgentWriterAllowed(nodeId);
 module.exports={withNode,withNodes,withClassicAgentWriter,nodeLockVerifier,applyWriterVerifier,makeLocks,installOwner,cutoverOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent,REBUILD_LOCK_COLLECTION:lockName};

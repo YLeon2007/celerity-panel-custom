@@ -3,13 +3,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { buildAgentConfig } = require('../buildAgentConfig');
 const { agentConfigSuccessor, readAgentRefreshOptions, observeProfilePins } = require('../rebuildOrdinaryLifecycle');
 const { MAIN, BRIDGE } = require('../classicAppliedConfig');
+const { observeMain } = require('../rebuildMainAuthority');
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const token = 'fixture-agent-token';
 const primary = { inboundTag: 'vless-in' };
@@ -60,6 +61,27 @@ test('read-only successor preserves the stock Install config without access_logs
     assert.equal(result.tag, extra.inboundTag);
     assert.deepEqual(result.after, serialize(stock([extra], null)));
     assert.equal(Object.hasOwn(JSON.parse(result.after), 'access_logs'), false);
+});
+
+test('native observer admits a semantic JSON match but successor CAS pins exact raw bytes', async () => {
+    const base = stock([]), reordered = Object.fromEntries(Object.entries(base).reverse());
+    const target = node([extra]), change = { added: [extra.inboundTag], removed: [], edited: [] };
+    const observe = config => observeMain({ async observeMain(command) {
+        const result = spawnSync('/usr/bin/python3', ['-IB', join(__dirname, 'helpers/agentConfigEpochFixture.py'), 'semantic'], {
+            input: JSON.stringify({ command, config }), encoding: 'utf8', timeout: 5000,
+        });
+        assert.ifError(result.error);
+        return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+    } }, target, true);
+    const raw = '\n' + JSON.stringify(reordered) + '\n';
+    const observed = await observe(raw);
+    assert.notEqual(observed.agentConfigPin.sha256, digest(serialize(base)));
+    const result = agentConfigSuccessor(target, change, observed, { enabled: false });
+    assert.equal(result?.beforeSha256, digest(raw));
+    assert.deepEqual(result?.after, serialize(stock([extra])));
+    const different = await observe(JSON.stringify({ ...reordered, unknown: true }));
+    assert.equal(agentConfigSuccessor(target, change, different, { enabled: false }), undefined);
+    await assert.rejects(() => observe('{"token":"other",' + raw.trim().slice(1)), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
 });
 
 test('read-only successor rejects the same stock Install config when shipping is enabled', () => {

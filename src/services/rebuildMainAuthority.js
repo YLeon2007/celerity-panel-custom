@@ -151,6 +151,13 @@ def main():
         assert sys.argv[2] == 'agent-config-pin'
         result['agentConfigPin'] = dict(sha256=hashlib.sha256(raw).hexdigest(),
             metadata=[stat.S_IMODE(ac.st_mode),ac.st_uid,ac.st_gid],generation=gen(ac))
+        # Semantic admission is separate from the exact raw SHA/generation
+        # retained for dispatch, inverse and subsequent observations.
+        try:
+            image = json.dumps(cfg, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')
+            result['agentConfigSemanticSha256'] = hashlib.sha256(image).hexdigest()
+        except (ValueError, UnicodeError):
+            pass
     print(json.dumps(result))
 
 try: main()
@@ -190,6 +197,7 @@ async function observeMain(transport, node, rollover = false) {
             Array.isArray(pin.generation) && pin.generation.length === 3 &&
             pin.generation.every(n => typeof n === 'string' && /^(0|[1-9][0-9]{0,24})(?![\s\S])/.test(n)) &&
             Array.isArray(pin.metadata) && pin.metadata.length === 3 && pin.metadata.every(n => Number.isSafeInteger(n) && n >= 0));
+        need(proof.agentConfigSemanticSha256 === undefined || hex(proof.agentConfigSemanticSha256, 64));
     }
     return proof;
 }

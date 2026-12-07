@@ -51,7 +51,7 @@ function publishLinkHealth(write, sample) {
         let entered = false;
         const apply = activeApply;
         try {
-            return await makeLocks().run(async (verify, retain) => {
+            return await makeLocks().runLinkHealth(async (verify, retain) => {
                 entered = true;
                 // Return the pre-write refusal through run so a lost release
                 // acknowledgement is not hidden by a callback exception.
@@ -59,7 +59,7 @@ function publishLinkHealth(write, sample) {
                 try { return { value: await write() }; }
                 catch (error) {
                     // The command may have landed (or still be in flight).
-                    // Keep the ordinary stale-eligible owner; never replay.
+                    // Keep the marked health owner; never replay this sample.
                     retain();
                     try { const { code, name } = error ?? {}; require('../utils/logger').warn(`[Rebuild] Link health write failed: code=${Number.isSafeInteger(code) || [unconfirmed, 'ECONNRESET', 'ETIMEDOUT', 'EPIPE'].includes(code) ? code : name === 'CastError' ? 'CAST_ERROR' : 'UNKNOWN'}`); } catch { /* Diagnostics must not change the rejection. */ }
                     throw failure(unconfirmed);

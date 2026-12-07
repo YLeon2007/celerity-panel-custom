@@ -28,7 +28,7 @@ CASES = {'write-then-restart': (-40, (50, 1), True),
          'same-tick': (-2, (1, 1), False)}
 
 
-def exercise(command, case):
+def exercise(command, case, config=None):
     gap, delays, _ = CASES[case]
     ctime = OFFSET + BIRTH + gap * MS
     info = SimpleNamespace(st_dev=1, st_ino=2, st_ctime_ns=ctime,
@@ -57,24 +57,32 @@ def exercise(command, case):
         return os.fsencode(argv[0]) + b'\0'
 
     args = shlex.split(command)
-    assert args[-3] == '-c' and args[-1] == '62080'
-    source, sentinel, tail = args[-2].partition('\ntry: main()\n')
+    flag = args.index('-c')
+    assert args[flag+2:] == (['62080'] if config is None else ['62080', 'agent-config-pin'])
+    source, sentinel, tail = args[flag+1].partition('\ntry: main()\n')
     assert sentinel and tail
     ns = {}
     exec(compile(source, '<observer>', 'exec'), ns)
-    ns.update(file=lambda *_: (info, b'{"token":"fixture"}'), unit=lambda *_: (PID, row['InvocationID'], TICKS, ''),
+    ns.update(file=lambda *_: (info, b'{"token":"fixture"}' if config is None else config.encode()), unit=lambda *_: (PID, row['InvocationID'], TICKS, ''),
               owns_port=lambda *_: None, open=lambda *_: io.BytesIO(legacy),
               os=SimpleNamespace(sysconf=lambda _: 100, stat=lambda *a, **kw: info))
     buf = io.StringIO()
-    with patch.object(sys, 'argv', ['observer', args[-1]]), patch.object(time, 'clock_gettime_ns', clocks()), contextlib.redirect_stdout(buf):
+    with patch.object(sys, 'argv', ['observer', *args[flag+2:]]), patch.object(time, 'clock_gettime_ns', clocks()), contextlib.redirect_stdout(buf):
         try:
             exec(compile(sentinel + tail, '<observer>', 'exec'), ns)
         except SystemExit as e:
+            if config is not None:
+                print(buf.getvalue(), end='', file=sys.__stdout__)
+                raise
             assert e.code == 70 and buf.getvalue() == 'observe-agent-config-epoch\n'
             observed = False
         else:
             assert json.loads(buf.getvalue())['agentConfig'] == ns['gen'](info)
             observed = True
+
+    if config is not None:
+        print(buf.getvalue(), end='')
+        return
 
     authority = receiver._Authority(None, 0, None, None)
     authority.pin = (None, None, pin, pin)
@@ -98,4 +106,8 @@ def exercise(command, case):
 
 
 if __name__ == '__main__':
-    exercise(sys.stdin.read(), sys.argv[1])
+    text = sys.stdin.read()
+    if sys.argv[1] == 'semantic':
+        exercise(case='write-then-restart', **json.loads(text))
+    else:
+        exercise(text, sys.argv[1])

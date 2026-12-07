@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { projectFencePredicate, logFencePredicate } = require('./rebuildMainFenceChecks');
+const { advanceOrdinaryScoped } = require('./rebuildOrdinaryScopedJournal');
 
 const MAX_STEPS = 128;
 const MAX_BYTES = 512 * 1024;
@@ -92,6 +93,7 @@ function mainPublication(state, value) {
 // One state machine is used for both the writer and fresh readers. A pending
 // intent, even with a current before-image, can never be turned into an ACK by it.
 function advance(state, event, scope) {
+    if (state?.version === 4 || (!state && event?.version === 4)) return advanceOrdinaryScoped(state, event, scope);
     if (!state) {
         need(exact(event, ['type', 'version', 'plan']) && event.type === 'start' && [1, 2, 3].includes(event.version));
         const plan = checkedPlan(event.plan, event.version);
@@ -236,7 +238,7 @@ function createFileCutoverJournal({ directory } = {}) {
         const dir = fs.openSync(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
         try { verifyDir(dir); return dir; } catch (err) { fs.closeSync(dir); throw err; }
     }
-    function inspect(dir, file, writer, durable = false) {
+    function inspect(dir, file, writer, durable = false, original) {
         verifyDir(dir);
         let fd;
         try { fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK); }
@@ -247,7 +249,8 @@ function createFileCutoverJournal({ directory } = {}) {
         }
         try {
             const before = fs.fstatSync(fd, statOpts);
-            need(privateRegular(before) && (writer === undefined || sameFile(before, fs.fstatSync(writer, statOpts))));
+            need(privateRegular(before) && (writer === undefined || sameFile(before, fs.fstatSync(writer, statOpts))) &&
+                (!original || sameFile(before, original) && before.ctimeNs === original.ctimeNs));
             const bytes = Buffer.alloc(Number(before.size));
             for (let offset = 0; offset < bytes.length;) {
                 const got = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
@@ -278,7 +281,7 @@ function createFileCutoverJournal({ directory } = {}) {
             } finally { fs.closeSync(dir); }
         } catch { throw uncertain(); }
     }
-    async function reserve(plan, run) {
+    async function reserve(plan, run, version = plan.steps.some(mainWindow) ? 3 : 2) {
         const file = filename(plan.scope), dir = openDir();
         try {
             let fd;
@@ -302,8 +305,17 @@ function createFileCutoverJournal({ directory } = {}) {
                     state = { ...candidate, head };
                     return structuredClone(state);
                 }
-                record({ type: 'start', version: plan.steps.some(mainWindow) ? 3 : 2, plan });
-                return await run({ record, assertCurrent, state: () => structuredClone(state) });
+                record({ type: 'start', version, plan });
+                const bindTail = () => {
+                    assertCurrent();
+                    const original = fs.fstatSync(fd, statOpts), bytes = expected;
+                    return () => {
+                        const reader = openDir();
+                        try { need(inspect(reader, file, undefined, true, original)?.equals(bytes)); }
+                        finally { fs.closeSync(reader); }
+                    };
+                };
+                return await run({ record, assertCurrent, bindTail, state: () => structuredClone(state) });
             } finally { fs.closeSync(fd); }
         } finally { fs.closeSync(dir); }
     }
@@ -313,6 +325,13 @@ function createFileCutoverJournal({ directory } = {}) {
     const journal = Object.freeze({ read });
     stores.set(journal, reserve);
     return journal;
+}
+
+// Same no-replace/fsync storage, separate reducer and no legacy handback.
+function reserveOrdinaryCutover(journal, plan, run) {
+    const reserve = stores.get(journal);
+    if (!reserve) throw invalid();
+    return reserve(plan, run, 4);
 }
 
 function frozen(value) {
@@ -591,6 +610,7 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
         async reconcile(scope) {
             const state = journal.read(scope);
             if (!state) return { journal: null, observation: null, retryAllowed: false };
+            if (state.version === 4) return { journal: state, observation: 'unavailable', retryAllowed: false };
             const ctx = frozen({ plan: state.plan, ...state.pending });
             let observation = 'unavailable';
             if (await checkFence(ctx)) {
@@ -623,4 +643,4 @@ function readMainCutover(journal, identity, durable = false) {
         ...fenceDetail(diagnostic?.fencePredicate) };
 }
 
-module.exports = { createFileCutoverJournal, createScopedCutoverExecutor, readMainCutover, MAIN_CUTOVER_JOURNAL_DIR, cutoverPhaseOrder };
+module.exports = { createFileCutoverJournal, createScopedCutoverExecutor, reserveOrdinaryCutover, readMainCutover, MAIN_CUTOVER_JOURNAL_DIR, cutoverPhaseOrder };
