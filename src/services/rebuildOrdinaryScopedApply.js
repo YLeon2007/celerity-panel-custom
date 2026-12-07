@@ -4,8 +4,8 @@ const { createHash, randomUUID } = require('node:crypto');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { cutoverOwner, nodeLockVerifier } = require('./rebuildLocks');
 const { reserveOrdinaryCutover } = require('./rebuildTransitCutoverJournal');
+const { getOrdinaryScopedStageProof } = require('./rebuildOrdinaryScopedStageImages');
 
-const maxFile = 8 << 20;
 const sha = data => createHash('sha256').update(data).digest('hex');
 const hex = (value, n) => typeof value === 'string' && value.length === n && /^[a-f0-9]+$/.test(value);
 const tag = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}(?![\s\S])/.test(value);
@@ -18,140 +18,56 @@ const plans = new WeakMap(), used = new WeakSet();
 const profiles = ['main', 'bridge'];
 const slot = (id, profile) => `${id}:${profile}`;
 
-function parse(raw) {
-    const text = raw.toString('utf8'), value = JSON.parse(text);
-    // Stock serialization plus whitespace/key order; reject duplicate members,
-    // invalid encoding and spellings which would silently normalize values.
-    need(plain(value) && Buffer.from(text).equals(raw) && JSON.stringify(value) ===
-        text.replace(/"(?:[^"\\]|\\[\s\S])*"|[ \t\r\n]+/g, part => part[0] === '"' ? part : ''));
-    return value;
-}
-
-function collect(rows, nodes) {
-    need(Array.isArray(rows) && rows.length === 2 * nodes.size);
+function collect(rows, digests) {
     const map = new Map();
-    let size = 0;
-    for (const { nodeId, profile, bytes } of rows) {
-        const key = slot(nodeId, profile);
-        need(nodes.has(nodeId) && profiles.includes(profile) && !map.has(key) && Buffer.isBuffer(bytes) &&
-            bytes.length > 0 && bytes.length <= maxFile && (size += bytes.length) <= 64 << 20);
-        const raw = Buffer.from(bytes);
-        map.set(key, { raw, digest: sha(raw), config: parse(raw) });
+    for (const [i, { nodeId, profile, bytes }] of rows.entries()) {
+        const raw = Buffer.from(bytes), digest = sha(raw);
+        need(digest === digests[i]);
+        map.set(slot(nodeId, profile), { raw, digest });
     }
     return map;
 }
 
-function split({ inbounds, outbounds, routing, ...rest }) {
-    const { rules, ...router } = routing;
-    return { fixed: { rest, router }, inbounds, outbounds, rules };
-}
-
-function selectedDelta(previous, next, names, property, mode) {
-    need(Array.isArray(previous) && Array.isArray(next));
-    const index = rows => {
-        const byTag = new Map();
-        for (const row of rows) {
-            need(plain(row));
-            const name = row[property];
-            if (name === undefined && property === 'ruleTag') continue;
-            need(tag(name) && !byTag.has(name));
-            byTag.set(name, row);
-        }
-        return byTag;
-    };
-    const old = index(previous), desired = index(next);
-    const changing = new Set([...old.keys(), ...desired.keys()].filter(name => !equal(old.get(name), desired.get(name))));
-    need([...changing].every(name => names.includes(name) && (mode === 'replace' ||
-        (mode === 'add' ? !old.has(name) : !desired.has(name)))));
-    need(equal(previous.filter(row => !changing.has(row[property])), next.filter(row => !changing.has(row[property]))));
-    return changing;
-}
-
-// Evidence input, not a user request or a topology operation classifier. The
-// caller supplies all four images built from one authoritative composition and
-// explicit composer-owned tags, plus a digest of the exact admission inputs.
+// The producer has verified the complete stock profiles and exact scoped
+// deltas. A detached image roster or caller-supplied tags carry no authority.
 function planOrdinaryScopedActivation(input) {
     try {
-        const { portalId, inboundTag, ruleTag, receiverId, admissionSha256 } = input;
-        need(tag(inboundTag) && tag(ruleTag) && hex(admissionSha256, 64) && Array.isArray(input.nodes) &&
-            input.nodes.length >= 2 && input.nodes.length <= 128);
-        const nodes = new Map();
-        for (const { id, role, direct } of input.nodes) {
-            need(hex(id, 24) && !nodes.has(id) && ['portal', 'relay', 'bridge'].includes(role) &&
-                (direct === undefined || (role === 'relay' && hex(direct, 64))));
-            nodes.set(id, Object.freeze({ id, role, direct }));
-        }
-        need(nodes.get(portalId)?.role === 'portal' && nodes.get(receiverId)?.role === 'relay');
-        const [before, prepared, switched, after] = ['before', 'prepared', 'switched', 'after'].map(key => collect(input[key], nodes));
-        const owned = new Map();
-        need(Array.isArray(input.ownership) && input.ownership.length <= nodes.size);
-        for (const { id, inbounds, outbounds, rules } of input.ownership) {
-            need(nodes.has(id) && !owned.has(id) && [inbounds, outbounds, rules].every(list =>
-                Array.isArray(list) && list.length <= 128 && new Set(list).size === list.length && list.every(tag)));
-            need(id !== portalId || equal(rules, [ruleTag]));
-            owned.set(id, { inbounds, outbounds, rules });
-        }
+        const proof = getOrdinaryScopedStageProof(input);
+        need(proof && process.env.C3_REBUILD_CHAIN_APPLY === undefined);
+        const { nodes, portalId, prepareOrder, retireOrder, admissionSha256 } = input;
+        const roster = nodes.slice().sort((a, b) => a.id.localeCompare(b.id));
+        const [before, prepared, switched, after] = [input.before, input.prepared, input.switched, input.after]
+            .map((rows, i) => collect(rows, proof.phaseDigests[i]));
+        const opening = new Map(proof.openingPins.map(({ nodeId, profile, sha256, generation }) => {
+            const key = slot(nodeId, profile);
+            need(before.get(key).digest === sha256);
+            return [key, Object.freeze({ sha256, generation })];
+        }));
         const steps = [], actual = [];
         function phase(name, source, target, order) {
-            need(Array.isArray(order) && new Set(order).size === order.length);
             const changed = new Set();
-            for (const [id, { role }] of nodes) {
-                const a = source.get(slot(id, 'main')), b = target.get(slot(id, 'main'));
+            for (const { id, role } of roster) {
                 need(source.get(slot(id, 'bridge')).raw.equals(target.get(slot(id, 'bridge')).raw));
-                if (a.digest === b.digest) continue;
-                need(!equal(a.config, b.config) && owned.has(id) && (name === 'cutover' ? id === portalId :
-                    role === 'relay' || name === 'retire' && id === portalId));
-                const x = split(a.config), y = split(b.config), scope = owned.get(id);
-                need(equal(x.fixed, y.fixed) && equal(x.outbounds[0], y.outbounds[0]));
-                const mode = name === 'retire' ? 'remove' : 'add';
-                const inlets = selectedDelta(x.inbounds, y.inbounds, scope.inbounds, 'tag', mode);
-                const outlets = selectedDelta(x.outbounds, y.outbounds, scope.outbounds, 'tag', mode);
-                const rules = selectedDelta(x.rules, y.rules, scope.rules, 'ruleTag', name === 'cutover' ? 'replace' : mode);
-                if (role === 'relay') {
-                    const affectedRules = (name === 'retire' ? x : y).rules.filter(row => rules.has(row.ruleTag));
-                    need(affectedRules.every(row => Array.isArray(row.inboundTag) && row.inboundTag.length > 0 &&
-                        row.inboundTag.every(tag => inlets.has(tag))));
-                }
-                if (name === 'retire') {
-                    // Never prune a channel created in this attempt.
-                    const boot = split(before.get(slot(id, 'main')).config);
-                    for (const [removed, rows, prop] of [[inlets, boot.inbounds, 'tag'], [outlets, boot.outbounds, 'tag'],
-                        [rules, boot.rules, 'ruleTag']]) need([...removed].every(tag => rows.some(row => row[prop] === tag)));
-                    need(y.rules.every(row => !outlets.has(row.outboundTag) &&
-                        (!Array.isArray(row.inboundTag) || !row.inboundTag.some(tag => inlets.has(tag)))));
-                }
-                if (id === receiverId && name === 'prepare') need(inlets.size > 0);
-                if (id === portalId) {
-                    need(inlets.size === 0 && x.inbounds.some(row => row.tag === inboundTag));
-                    if (name === 'cutover') {
-                        const prior = x.rules.find(row => row.ruleTag === ruleTag), next = y.rules.find(row => row.ruleTag === ruleTag);
-                        const override = row => plain(row) && row.type === 'field' && equal(row.inboundTag, [inboundTag]) &&
-                            tag(row.outboundTag) && Object.keys(row).length === 4;
-                        need(rules.has(ruleTag) && override(next) && (!prior || override(prior)) &&
-                            (next.outboundTag !== prior?.outboundTag) && y.outbounds.some(row => row.tag === next.outboundTag));
-                    } else need(rules.size === 0);
-                }
+                if (source.get(slot(id, 'main')).digest === target.get(slot(id, 'main')).digest) continue;
+                need(name === 'cutover' ? id === portalId : id === portalId || role === 'relay');
                 changed.add(id);
             }
-            need(changed.size === order.length && order.every(id => changed.has(id)));
+            need(changed.size === order.length && new Set(order).size === order.length && order.every(id => changed.has(id)));
             for (const nodeId of order) {
-                const id = `step-${steps.length + 1}`, key = slot(nodeId, 'main');
-                const a = source.get(key), b = target.get(key);
-                const step = Object.freeze({ id, nodeId, phase: name, beforeSha256: a.digest, afterSha256: b.digest });
+                const key = slot(nodeId, 'main'), a = source.get(key), b = target.get(key);
+                const step = Object.freeze({ id: `step-${steps.length + 1}`, nodeId, phase: name,
+                    beforeSha256: a.digest, afterSha256: b.digest });
                 steps.push(step);
                 actual.push({ step, before: a.raw, desired: b.raw });
             }
         }
-        need(input.prepareOrder?.includes(receiverId));
-        phase('prepare', before, prepared, input.prepareOrder);
+        phase('prepare', before, prepared, prepareOrder);
         phase('cutover', prepared, switched, [portalId]);
-        phase('retire', switched, after, input.retireOrder);
+        phase('retire', switched, after, retireOrder);
         need(steps.length <= 128);
-        const roster = [...nodes.values()].sort((a, b) => a.id.localeCompare(b.id));
-        const planDigest = sha(JSON.stringify(['rebuild-ordinary-scoped-v1', admissionSha256, portalId, receiverId, inboundTag, ruleTag,
-            roster, [...before].map(([key, file]) => [key, file.digest]).sort(), steps]));
+        const planDigest = sha(JSON.stringify(['rebuild-ordinary-scoped-v2', admissionSha256, steps]));
         const plan = Object.freeze({ planDigest, steps: Object.freeze(steps) });
-        plans.set(plan, { roster, before, after, actual });
+        plans.set(plan, { roster, before, after, opening, actual });
         return plan;
     } catch { return undefined; }
 }
@@ -168,7 +84,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         !['verifyScope', 'readProfile', 'readDirect', 'provePath', 'dispatch', 'verifyNative', 'close'].every(k => typeof adapter[k] === 'function') ||
         typeof verify !== 'function' || typeof settleBusiness !== 'function' || typeof verifyBusiness !== 'function') throw unknown();
     used.add(plan);
-    const { roster, before, after, actual } = admitted;
+    const { roster, before, after, opening, actual } = admitted;
     const owns = roster.map(({ id }) => nodeLockVerifier(id));
     const operationId = randomUUID();
     const identity = Object.freeze({ scope: operationId, operationId, fenceId: randomUUID(), planDigest: plan.planDigest });
@@ -209,7 +125,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
     const checkEstate = async (estate, tx) => {
         for (const { id } of roster) for (const profile of profiles) {
             const key = slot(id, profile), read = await observe(id, profile);
-            need(read.sha256 === estate.get(key).digest && (!tx || equal(read, get(id, profile))));
+            need(read.sha256 === estate.get(key).digest && equal(read, tx ? get(id, profile) : opening.get(key)));
             if (!tx) latest.set(key, read);
         }
     };
@@ -282,6 +198,11 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                 }
                 // Keep detached rejection handled and join the original work.
                 const handoff = effect => { const pending = submit(effect); pending.catch(() => {}); return pending; };
+                if (!inverse && id === 'step-1') {
+                    await checkPins();
+                    await checkDirect();
+                    await check();
+                }
                 try { returned = await adapter.dispatch(ctx, handoff); }
                 finally { live = false; if (attempt) await attempt.catch(() => {}); }
                 need(!duplicate && receipt && returned === receipt);
@@ -308,6 +229,8 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             for (const row of actual) {
                 if (row.step.phase === 'cutover') await barrier('prepared');
                 if (!await step(row)) {
+                    await checkPins();
+                    await check();
                     const { confirmed } = tx.state();
                     for (const ack of confirmed.slice().reverse()) {
                         const original = actual.find(row => row.step.id === ack.step.id);

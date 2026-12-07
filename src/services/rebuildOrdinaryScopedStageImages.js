@@ -26,6 +26,7 @@ const roles = ['portal', 'relay', 'bridge'];
 const extras = node => node.xray?.extraInbounds ?? [];
 const active = row => row.active === true && (row.rebuildDelete == null || row.rebuildDelete === false) && row.lifecycle == null;
 const scopeFields = ['inbounds', 'outbounds', 'rules'];
+const stageProofs = new WeakMap();
 
 function index(rows, count, key) {
     need(Array.isArray(rows) && rows.length === count);
@@ -353,13 +354,27 @@ function deriveOrdinaryScopedStageImages(input) {
             const { id, role, direct } = nodes.get(k);
             return { id, role, ...(direct !== undefined && { direct }) };
         });
-        const phaseDigests = [before, prepared, switched, after].map(rows => rows.map(row => sha(row.bytes)));
+        const estates = [before, prepared, switched, after];
+        const phaseDigests = Object.freeze(estates.map(rows => Object.freeze(rows.map(row => sha(row.bytes)))));
         const evidenceSha256 = sha(linkSnapshotBytes({ links: [...links].sort((a, b) => id(a._id).localeCompare(id(b._id))),
             previousExtras, desired, publication, publicationAfter: successor.update.$set[publicationField] }));
         const bound = sha(JSON.stringify(['ordinary-extra-relay-stage-images-v1', admissionSha256, portalId, inboundTag, ruleTag, oldRoute,
             newRoute, roster, orderedPins, phaseDigests, evidenceSha256, prepareOrder, retireOrder, ownership]));
-        return { plannerInput: { portalId, inboundTag, ruleTag, receiverId: newRoute.receiverId, admissionSha256: bound, nodes: roster,
-            before, prepared, switched, after, prepareOrder, retireOrder, ownership },
+        for (const rows of [...estates, roster, orderedPins]) {
+            rows.forEach(Object.freeze);
+            Object.freeze(rows);
+        }
+        for (const claim of ownership) {
+            for (const field of scopeFields) Object.freeze(claim[field]);
+            Object.freeze(claim);
+        }
+        const plannerInput = Object.freeze({ portalId, inboundTag, ruleTag, receiverId: newRoute.receiverId, admissionSha256: bound,
+            nodes: roster, before, prepared, switched, after, prepareOrder: Object.freeze(prepareOrder),
+            retireOrder: Object.freeze(retireOrder), ownership: Object.freeze(ownership) });
+        // Buffers remain mutable. The planner copies each operand and checks
+        // its SHA against this private snapshot before it can build a step.
+        stageProofs.set(plannerInput, Object.freeze({ openingPins: orderedPins, phaseDigests }));
+        return { plannerInput,
         cas: { before: orderedPins,
             after: after.map(({ nodeId, profile }, index) => ({ nodeId, profile, sha256: phaseDigests[3][index] })),
             publicationBeforeSha256: sha(linkSnapshotBytes({ publication })),
@@ -371,4 +386,6 @@ function deriveOrdinaryScopedStageImages(input) {
     }
 }
 
-module.exports = { deriveOrdinaryScopedStageImages };
+const getOrdinaryScopedStageProof = input => stageProofs.get(input);
+
+module.exports = { deriveOrdinaryScopedStageImages, getOrdinaryScopedStageProof };

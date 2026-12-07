@@ -19,7 +19,7 @@ function advanceOrdinaryScoped(state, event, scope) {
         const plan = event.plan;
         need(exact(plan, ['scope', 'operationId', 'fenceId', 'planDigest', 'steps']) &&
             plan.scope === scope && plan.operationId === scope && uuid(scope) && uuid(plan.fenceId) && sha(plan.planDigest) &&
-            Array.isArray(plan.steps) && plan.steps.length >= 2 && plan.steps.length <= 128);
+            Array.isArray(plan.steps) && plan.steps.length >= 1 && plan.steps.length <= 128);
         let previous = -1;
         for (const [i, step] of plan.steps.entries()) {
             need(exact(step, ['id', 'phase', 'nodeId', 'beforeSha256', 'afterSha256']) && step.id === `step-${i + 1}` &&
@@ -27,7 +27,9 @@ function advanceOrdinaryScoped(state, event, scope) {
                 phases.indexOf(step.phase) >= previous && sha(step.beforeSha256) && sha(step.afterSha256) && step.beforeSha256 !== step.afterSha256);
             previous = phases.indexOf(step.phase);
         }
-        need(plan.steps[0].phase === 'prepare' && plan.steps.filter(step => step.phase === 'cutover').length === 1);
+        // An already installed receiver path can start at cutover. Its
+        // prepared barrier is still required before the first intent.
+        need(plan.steps.filter(step => step.phase === 'cutover').length === 1);
         return { plan, version: 4, status: 'interrupted', confirmed: [], restored: [], barriers: [], pending: null, refusal: null };
     }
     need(['interrupted', 'unknown'].includes(state.status));

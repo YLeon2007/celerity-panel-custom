@@ -8,44 +8,22 @@ requests for which the proof/adapter is unavailable, to the broad pair writer.
 
 ## Plan input
 
-Call `planOrdinaryScopedActivation` in `rebuildOrdinaryScopedApply.js` with:
+The trusted caller classifies and confirms an edit to `relayExitNodeId` on one
+existing portal extra inbound. Feed the confirmation digest, applied graph,
+complete cohort, stock composition and native opening observations to
+`deriveOrdinaryScopedStageImages`. Call
+`planOrdinaryScopedActivation(images.plannerInput)` with the exact object it
+returns in the same process. The planner verifies all copied stage bytes
+against the producer's private digests. A reconstructed object, injected tag
+list or modified image is refused. The complete input and phase rules are in
+[the stage-image contract](rebuild-ordinary-scoped-stage-images.md).
 
-- `portalId`, `receiverId`, `inboundTag`, `ruleTag`: the **existing, selected**
-  extra portal inbound, its exact composer rule, and the receiving relay for
-  the new dedicated channel. This helper does not infer operation type from
-  the request, profile diff, tag prefix, or absence of the serial flag.
-- `admissionSha256`: digest of the exact authorized confirmation, applied
-  preimages, graph, profile provenance and host bindings used by the caller.
-  Compute this inside the trusted coordinator; never accept a posted digest.
-- `nodes: [{id, role, direct?}]`: full admitted cohort (including observational
-  peers), lowercase ObjectId strings, roles `portal|relay|bridge`. `direct`
-  is the exact native authority digest for a relay with an installed DIRECT
-  path, not a hash of a JS card or of an optimistic network status. Only omit
-  it when the original state/binding proof establishes no installed DIRECT.
-- `before`, `prepared`, `switched`, `after`: each is an array of exact
-  `{nodeId, profile: 'main'|'bridge', bytes: Buffer}` for both files of every
-  node. `before` is observed on disk and joined to the applied graph, not a
-  reserialization or pre-drain candidate. Carry untouched bytes unchanged
-  through all images. JSON images use the stock codec (with optional
-  whitespace/key order); duplicate members and lossy normalization are
-  refused. Complete the join with the native installed service generations.
-- `ownership: [{id, inbounds, outbounds, rules}]`: explicit composer-derived
-  private transit tags. Verify ownership, full references, transport/listener
-  tuples and precedence on the confirmed graph before supplying the images.
-  Do not include shared/default routing, primary clients or unrelated extras.
-- `prepareOrder` and `retireOrder`: exact node orders for their changed MAIN
-  images as derived from that graph. Prepare adds the receiving relay channel
-  before the single portal switch. The old channels exist through `switched`;
-  only `after` removes obsolete channels, never newly introduced ones.
-
-`undefined` means the narrow planner cannot admit the evidence; it is not
-permission to use a different writer. A successful plan is an opaque,
-request-local frozen object and is consumed once. It describes exact MAIN
-transitions; no BRIDGE or unchanged-SHA profile is replaced. This lane does
-not add or drop subscribers and does not edit `cc-agent` config. The separate
-ordinary membership successor can admit a semantically equal existing agent
-JSON (object key order/formatting only); it still returns the original raw SHA
-and native generation/metadata and exact inverse bytes remain mandatory.
+The opaque plan is frozen and consumed once. It covers MAIN changes for
+inherit → relay, relay → relay and relay → inherit, with receiver and suffix
+preparation before the selected portal cutover and source-first retirement.
+An installed route may need zero prepare writes. The prepared and cutover
+proofs are required even for a single-step plan. Only changed MAIN files are
+replaced. An unadmitted plan returns `undefined` and must stop the operation.
 
 ## Runner and proof adapter
 
@@ -67,11 +45,15 @@ cohort, including read-only peers; no other panel writer may enter it.
   panel node locks exclude local agents or independent native writers.
 - `readProfile(nodeId, profile) -> {sha256,generation}`: fresh independent
   on-host exact raw hash and stable generation identity (canonical string
-  encoding of the admitted native generation). `readDirect(nodeId) -> sha256`:
-  fresh native authority digest binding the admitted host and exact installed
-  DIRECT receipt/network. Both must refuse missing/partial evidence. DIRECT
-  is checked across the entire cohort at preflight and again before the first
-  effect. `verifyScope` must enforce continued authority thereafter.
+  encoding of the admitted native generation). The runner compares both
+  fields with `cas.before` across the whole cohort before promotion. Further
+  checks use the last independently verified and journaled pins.
+- `readDirect(nodeId) -> sha256`: fresh native authority digest binding the
+  admitted host and exact installed DIRECT receipt/network. The runner checks
+  every installed DIRECT in the full cohort, including read-only peers, at
+  preflight, before entering the first `dispatch` and at its submission.
+  Both readers must refuse missing or partial evidence. `verifyScope` must
+  establish any admitted DIRECT absence and enforce continued authority.
 - `dispatch(ctx, submit)`: once, on the held client, return **the receipt from**
   `await submit(async ({before, desired, expected, journalHead}) => nativeReply)`.
   `ctx` is `{identity, phase, nodeId, stepId, direction}`; `identity` is
@@ -96,14 +78,19 @@ cohort, including read-only peers; no other panel writer may enter it.
   classify generic SSH errors, nonzero exits, EOF, lease loss or incomplete
   runtime/health evidence as refused.
 - `provePath(phase, identity, pins) -> Buffer`: validated, bounded, nonempty
-  proof of the exact route under the same boundary and MAIN+BRIDGE generation
-  pins. `prepared` proves the published receiving/suffix path and preservation
-  of the current route before cutover. `cutover` proves the actual selected
-  portal-to-new-receiver route before retirement and that old channels are no
-  longer needed. `final` proves the complete target; `restored` proves the
-  complete old path after compensation or a first-step refusal. A failed
-  proof retains the fence, even when writes are byte-correct. Independent
-  runtime, managed-user and link proof are required, not just digests.
+  proof under the same boundary and MAIN+BRIDGE generation pins. Bind the
+  adapter to the matching `cutover` and phase images at construction. For
+  `prepared`, prove preservation of the current route and readiness of the
+  new receiver/suffix before switch. A new forward portal dialer is installed
+  at cutover. A reverse dialer can wait for its dormant portal listener during
+  prepare, and the prepared proof must establish that the connection is ready
+  by that barrier. With zero prepare writes, prove the already installed
+  fallback or its stock fail-closed behavior. For `cutover`, prove the actual
+  selected route or fail-closed behavior and that retirement is safe for all
+  consumers, including preserved policy. `final` proves the complete target.
+  `restored` proves the complete old path after compensation or first-step
+  refusal. Every proof requires independent runtime, managed-user and link
+  evidence as applicable. A failed proof retains the fence.
 - `close() -> true`: join/confirm disposal and absence of outstanding effect
   authority, once. Close success cannot turn unknown into a known result.
 
@@ -123,7 +110,8 @@ Returned dispositions have `retryAllowed:false`: `not-dispatched` for a
 clean pre-promotion preflight refusal, `refused` for certified first-handoff
 no effect, `rolled-back` for a certified refusal followed by exact inverse,
 `applied` for successful settlement. `REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN`
-(after possible effects) means preserve evidence and fence. The outer lock
+requires preserving evidence and the fence. That includes an unconfirmed
+promotion or a failed mandatory proof after promotion. The outer lock
 may instead report `REBUILD_LOCK_RELEASE_UNCONFIRMED`; an absent row after a
 lost delete reply is not a successful handback. V4 journal files are readable
 for inspection, but neither a legacy release ticket nor cold resume/retry is
@@ -153,8 +141,7 @@ not certify no effect either. A bounded prerequisite is a held native scoped
 writer that covers exact agent drain/MAIN CAS and restoration, exports a
 separately verified operation/step-bound no-effect result, and supplies the
 phase-specific path and terminal runtime proofs. The coordinator must also
-produce exact transitional images and prove native phase/scope integration.
-No stock adapter, request classifier, production rollout or live dataplane
-qualification is supplied by this patch. The local runtime test uses real
-file journal/artifact/lock code with disposable profile files and modeled
-native receipts, Mongo predicates and business settlement.
+bind classified confirmation and settlement to the images and native scope.
+The offline tests run the stock composer, image builder, planner, runner,
+file journal, artifact store and lock code on disposable profile files, with
+modeled native/runtime receipts, Mongo predicates and business settlement.

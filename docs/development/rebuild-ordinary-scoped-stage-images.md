@@ -85,34 +85,23 @@ inlet, or BRIDGE, similarly fail closed. No new non-TCP derived wire capability
 is added; reuse of an unchanged stock transport remains possible when the
 composer and its applied evidence support it.
 
-## Remaining ordinary integration
+## Planner and runner handoff
 
-The existing `planOrdinaryScopedActivation` accepts the narrow forward case
-with fresh receiver inbounds and no selected inlet edit. In particular:
+Pass the exact `plannerInput` object to `planOrdinaryScopedActivation` in the
+same process. Its metadata is frozen. The planner copies and rehashes every
+operand against the verified producer snapshot and binds the opening raw
+SHA and generation of every MAIN and BRIDGE file. Keep the original held
+boundary and the matching `cas` and `cutover` records for the adapter and
+business CAS.
 
-- An explicit **relay → inherit** operation has an exact empty prepare order
-  and no `next` override. V1 requires the receiver in `prepareOrder` and a
-  present singleton `next` override with a changed outbound. A successor must
-  allow an empty prepare image when both path preimages are already present,
-  authorize exact removal of this one positioned rule, and validate the actual
-  inherited fallback against the compiler proof (including a fallback over the
-  same wire, a direct bridge, or stock `block` with no receiver). Only retire
-  old channels after that cutover proof. This is a new
-  confirmed operation, not compensation by replaying the V1 ACK prefix.
-- Reverse channels may use a virtual receiver ingress from the dialer, not a
-  static inbound in relay MAIN. Validate the exact virtual ingress and both
-  endpoints, and permit the exact dormant reverse portal listener as the final
-  prepare step. V1's relay rule scope only recognizes physical inbounds and it
-  disallows a portal prepare step. Do not put a fake inbound in the image.
-- Admit a selected `routeOnly` transition only as an exact field-only change
-  of the existing inlet at cutover; no client roster or agent config edit.
-  Settle the corresponding extra-publication receipt using the original CAS.
-- Join `cas.before` to the initial comparison under the same held native
-  boundary, not merely to whichever generation V1 first observes with the
-  right SHA. Carry forward only newly independently verified generations. Keep
-  DB confirmation, complete inventory, original writer exclusion, native CAS
-  and agent drain, no-effect receipts, phase-specific traffic/runtime proofs,
-  and business settlement in their existing authority layers.
+Withdrawal removes the positioned override at cutover and retains the old
+channels through the cutover proof. The compiler supplies the inherited
+fallback, which may reuse an installed wire, reach a direct bridge or use
+stock `block`. A confirmed withdrawal has its own current observations and
+business CAS. Compensation after a certified refusal instead uses the sealed
+preimages of the acknowledged steps in reverse order.
 
-The helper is not mounted. It does not enable the serial flag, provide the
-missing native adapter or qualify restart or live Xray traffic.
+A reverse dialer's virtual ingress and the reverse listener's virtual
+outbound come from the exact stock objects. The native adapter supplies
+generation, transport, port and phase proofs.
+[Activation contract](rebuild-ordinary-scoped-activation.md)

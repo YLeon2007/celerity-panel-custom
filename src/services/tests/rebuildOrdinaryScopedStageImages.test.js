@@ -2,25 +2,14 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createHash } = require('node:crypto');
-const { composeRebuildProfiles, ingressTag, egressTag } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+const { ingressTag, egressTag } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { compileRebuildGraph } = require('../../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const { buildTransitChannels } = require('../../modules/relay-l2tp/services/rebuildTransitChannels');
-const { appliedLink } = require('../rebuildAppliedLink');
-const { kcpApplyFingerprint } = require('../rebuildReverseLinkHealth');
-const { prepareExtraPublication } = require('../rebuildExtraInboundPublication');
 const { planOrdinaryScopedActivation } = require('../rebuildOrdinaryScopedApply');
 const { deriveOrdinaryScopedStageImages: derive } = require('../rebuildOrdinaryScopedStageImages');
+const { stockFixture: fixture, id, P, Q, R, S, WEST, EAST, THIRD, LOCAL, FIRST, MIDDLE, EAST_EDGE, THIRD_EDGE, GEO_EDGE,
+    tag, sha, row, conf } = require('./helpers/stockOrdinaryScoped');
 
-const id = n => n.toString(16).padStart(24, '0');
-const [P, Q, R, S, WEST, EAST, THIRD, GEO, LOCAL] = Array.from({ length: 9 }, (_, i) => id(i + 1));
-const [FIRST, MIDDLE, , EAST_EDGE, THIRD_EDGE, GEO_EDGE] = Array.from({ length: 6 }, (_, i) => id(i + 101));
-const tag = 'Exact-Extra.1';
-const sha = data => createHash('sha256').update(data).digest('hex');
-const row = (rows, nodeId, profile = 'main') => rows.find(f => f.nodeId === nodeId && f.profile === profile);
-const conf = (rows, nodeId, profile) => JSON.parse(row(rows, nodeId, profile).bytes);
-const pack = (rows, pretty) => rows.map(({ config, ...key }) => ({ ...key,
-    bytes: Buffer.from(pretty ? JSON.stringify(config, null, 2) + '\n' : JSON.stringify(config)) }));
 const amend = (row, fn) => { const config = JSON.parse(row.bytes); fn(config); row.bytes = Buffer.from(JSON.stringify(config)); };
 const route = (config, inbound, extra = {}) => config.routing.rules.find(rule => rule.inboundTag?.includes(inbound)
     && (!rule.domain || rule.domain.includes(extra.domain)) && (!rule.ip || rule.ip.includes(extra.ip)))?.outboundTag;
@@ -31,57 +20,6 @@ const wireArtifact = (rows, nodeId, wire, listener) => {
     return conf(rows, nodeId)[listener ? 'inbounds' : 'outbounds'].find(row => row.tag === tag);
 };
 const stockChannels = composition => buildTransitChannels(compileRebuildGraph(composition));
-
-function fixture(prior, desired, { first = 'forward', middle = 'forward', legacy = false, sharedFirst, terminalTransport = 'tcp', edit } = {}) {
-    const nodes = [P, Q, R, S, WEST, EAST, THIRD, GEO, LOCAL].map((nodeId, i) => ({
-        _id: nodeId, name: `fixture-${i}`, cascadeRole: i < 2 ? 'portal' : i < 4 ? 'relay' : 'bridge',
-        active: true, type: 'xray', ip: `192.0.2.${i + 1}`, port: 12000 + i,
-        xray: { inboundTag: `main-${i}`, transport: 'tcp', security: 'none', apiPort: 13000 + i },
-    }));
-    const [portal] = nodes;
-    const extras = [tag, 'Other-Extra', 'Direct-Extra'].map((inboundTag, i) => ({
-        id: `fixture-${i}`, inboundTag, port: 14000 + i, transport: 'tcp', security: 'none',
-    }));
-    extras[2].exitLinkId = id(108);
-    if (sharedFirst) extras[1].relayExitNodeId = sharedFirst;
-    portal.aclRules = ['reject(blocked.invalid)', 'reject(geoip:private)'];
-    const links = [
-        [P, R, first], [R, S, middle], [S, WEST, 'forward'], [S, EAST, 'reverse'], [S, THIRD, 'forward'],
-        [S, GEO, 'forward', { domains: ['full:relay.invalid'], geoip: ['ru'] }], [Q, R, 'forward'],
-        [P, LOCAL, 'reverse'], [P, LOCAL, 'forward', { domains: ['full:portal.invalid'] }],
-    ].map(([portalNode, bridgeNode, mode, geo], i) => ({
-        _id: id(101 + i), portalNode, bridgeNode, mode, active: true, status: 'deployed', priority: i + 1,
-        tunnelPort: 15000 + i, tunnelTransport: i === 2 ? terminalTransport : 'tcp', tunnelEncryption: 'none',
-        tunnelUuid: `00000000-0000-4000-8000-${id(i + 1).slice(-12)}`,
-        ...(geo && { geoRouting: { enabled: true, ...geo } }),
-    }));
-    if (legacy) links[0].rebuildExit = links[0].rebuildAppliedExit = { nodeId: EAST, relayGeo: false };
-    const install = option => ({ ...extras[0], ...(option && { relayExitNodeId: option }) });
-    const previousExtras = [install(prior), ...extras.slice(1)];
-    portal.xray.extraInbounds = previousExtras;
-    const composition = { nodes, links, followRelayStates: [R, S].map(node => ({ node, desiredState: 'installed', status: 'installed',
-        routingMode: 'follow-relay', routingVersion: 1, secretRevision: 1, tproxyPort: 18000 })), controlPlaneAddresses: ['panel.invalid'] };
-    edit?.(composition);
-    const stockBefore = composeRebuildProfiles(composition);
-    const current = pack(stockBefore, true).map(file => ({ ...file, sha256: sha(file.bytes), generation: `fixture:${file.nodeId}:${file.profile}` }));
-    const before = current.map(({ bytes, ...pin }) => pin);
-    const { update } = prepareExtraPublication(portal, row(stockBefore, P).config,
-        { nodeId: P, added: extras.map(row => row.inboundTag), removed: [], edited: [] });
-    Object.assign(portal, update.$set);
-    portal.xray.extraInbounds = [install(desired), ...extras.slice(1)];
-    for (const link of links) {
-        link.rebuildApplied = appliedLink(link);
-        link.rebuildAppliedMainSha256 = row(current, link.portalNode).sha256;
-        link.rebuildApplyEpoch = 'a'.repeat(32);
-        if (link.tunnelTransport === 'kcp') link.rebuildKcpApplied = kcpApplyFingerprint(link, link.rebuildApplyEpoch);
-    }
-    composition.links = links.map(({ rebuildApplied, rebuildAppliedExit, ...row }) => row);
-    const target = pack(composeRebuildProfiles(composition));
-    const roster = nodes.map(node => ({ id: node._id, role: node.cascadeRole,
-        ...(node.cascadeRole === 'relay' && { direct: sha(`synthetic DIRECT ${node._id}`) }) }));
-    return { portalId: P, inboundTag: tag, admissionSha256: sha('synthetic confirmation and bindings'),
-        nodes: roster, previousExtras, links, composition, before, current, target };
-}
 
 function deriveInput(input) {
     const result = derive(input);
@@ -118,7 +56,7 @@ for (const first of ['forward', 'reverse']) for (const middle of ['forward', 're
         }
         assert.deepEqual(cas.before, stages.before.map(file => input.before.find(p => p.nodeId === file.nodeId && p.profile === file.profile)));
         assert.deepEqual(cas.after, stages.after.map(({ nodeId, profile, bytes }) => ({ nodeId, profile, sha256: sha(bytes) })));
-        assert.equal(planOrdinaryScopedActivation(stages) !== undefined, first === 'forward' && middle === 'forward');
+        assert.ok(planOrdinaryScopedActivation(stages), 'admit the stock addition');
         for (const set of [stages.before, stages.prepared, stages.switched, stages.after]) {
             assert.equal(set.length, input.current.length);
             assert.equal(set.filter(f => f.profile === 'bridge' || f.nodeId === Q).every(f => f.bytes.equals(row(input.current, f.nodeId, f.profile).bytes)), true);
@@ -135,7 +73,7 @@ for (const first of ['forward', 'reverse']) for (const middle of ['forward', 're
         assert.ok(wireArtifact(undo.switched, R, firstWire, first === 'forward'));
         assert.equal(wireArtifact(undo.after, R, firstWire, first === 'forward'), undefined);
         assert.deepEqual(conf(undo.after, P), conf(stages.before, P));
-        assert.equal(planOrdinaryScopedActivation(undo), undefined);
+        assert.ok(planOrdinaryScopedActivation(undo), 'admit the stock withdrawal');
     });
 }
 
@@ -172,7 +110,7 @@ test('legacy carrier and shared/PPP rules remain exact; selected routeOnly chang
         assert.equal(route(conf(images, S), 'rebuild-relay-ingress', { ip: 'geoip:ru' }), route(conf(s.before, S), 'rebuild-relay-ingress', { ip: 'geoip:ru' }));
     }
     assert.equal(s.ownership.find(row => row.id === S).rules.length, 3);
-    assert.equal(planOrdinaryScopedActivation(s), undefined);
+    assert.ok(planOrdinaryScopedActivation(s));
     const reverse = deriveInput(fixture(EAST, null, { legacy: true, first: 'forward', middle: 'reverse' })).plannerInput;
     assert.deepEqual([reverse.before, reverse.prepared, reverse.switched, reverse.after].map(selected), [false, false, true, true]);
 });
@@ -186,6 +124,7 @@ test('a legacy carrier shared with the new selector is reused and not retired on
         assert.equal(cutover.before.outboundTag, cutover.after.outboundTag);
         assert.deepEqual(s.ownership, [{ id: P, inbounds: [], outbounds: [], rules: ['rebuild-extra-inbound-0-default'] }]);
         assert.equal(s.after.filter(file => !file.bytes.equals(row(s.before, file.nodeId, file.profile).bytes)).length, 1);
+        assert.deepEqual(planOrdinaryScopedActivation(s)?.steps.map(step => step.phase), ['cutover']);
     }
 });
 
@@ -198,7 +137,16 @@ test('withdrawal proves an inherited fail-closed default without inventing a rec
     assert.deepEqual(stages.retireOrder, [P, R, S]);
     assert.equal(route(conf(stages.switched, P), tag), 'block');
     assert.equal(route(conf(stages.switched, P), tag, { domain: 'full:portal.invalid' }), 'fwd-0000006d');
-    assert.equal(planOrdinaryScopedActivation(stages), undefined);
+    assert.ok(planOrdinaryScopedActivation(stages));
+});
+
+test('withdrawal can inherit an existing direct bridge default', () => {
+    const edit = ({ links }) => { links.find(row => row._id === id(108)).priority = 1; links[0].priority = 2; };
+    const { plannerInput: stages, cutover } = deriveInput(fixture(EAST, null, { edit }));
+    assert.deepEqual(cutover.after, { receiverId: LOCAL, outboundTag: 'rebuild-rp-egress-0000006c' });
+    assert.equal(route(conf(stages.switched, P), tag), cutover.after.outboundTag);
+    assert.equal(stages.prepareOrder.length, 0);
+    assert.ok(planOrdinaryScopedActivation(stages));
 });
 
 test('coexistence-only listener collision is refused despite two valid stock endpoints', () => {
@@ -223,7 +171,7 @@ test('reuse of stock non-TCP incoming or suffix tuple needs no invented prepare 
     assert.deepEqual(s.retireOrder, []);
     assert.deepEqual(s.ownership, [{ id: P, inbounds: [], outbounds: [], rules: ['rebuild-extra-inbound-0-default'] }]);
     assert.equal(route(conf(s.after, P), tag), egressTag({ id: FIRST, mode: 'forward' }));
-    assert.equal(planOrdinaryScopedActivation(s), undefined);
+    assert.ok(planOrdinaryScopedActivation(s));
     input.links[0].rebuildKcpApplied = input.composition.links[0].rebuildKcpApplied = sha('stale transport stamp');
     assert.equal(derive(input), undefined);
 });

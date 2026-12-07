@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { createHash, randomBytes } = require('node:crypto');
+const { randomBytes } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -12,47 +12,8 @@ const { createFileCutoverJournal } = require('../rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
 const { planOrdinaryScopedActivation, activateOrdinaryScoped } = require('../rebuildOrdinaryScopedApply');
 
-const id = n => n.toString(16).padStart(24, '0');
-const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-const json = obj => Buffer.from(JSON.stringify(obj));
-const [portal, receiver, downstream, idle, bridge] = [1, 2, 3, 4, 5].map(id);
-const rule = (name, inbound, outbound) => ({ type: 'field', ruleTag: name, inboundTag: [inbound], outboundTag: outbound });
-const entry = (tag, port) => ({ tag, protocol: 'vless', port });
-const egress = tag => ({ tag, protocol: 'vless' });
-const [oldRule, nextRule] = [rule('extra-entry', 'selected', 'old'), rule('extra-entry', 'selected', 'new')];
-const [oldRelayRule, nextRelayRule] = [rule('old-policy', 'old', 'exit'), rule('new-policy', 'new', 'exit')];
-const [oldInbound, nextInbound] = [entry('old', 24000), entry('new', 24001)];
-const makeMain = (inbounds, outbounds, rules) => ({ inbounds, outbounds, routing: { domainStrategy: 'AsIs', rules } });
-const relayMain = (inbounds, rules) => makeMain(inbounds, [egress('exit')], rules);
-function inputs() {
-    const direct = sha('DIRECT exact receipt');
-    const estate = (cut, added, retired) => [
-        [portal, makeMain([entry('primary', 4242), entry('selected', 4243)],
-            [egress('base'), ...(retired ? [] : [egress('old')]), ...(cut ? [egress('new')] : [])],
-            [cut ? nextRule : oldRule, rule('shared', 'primary', 'base')])],
-        [receiver, relayMain([...(retired ? [] : [oldInbound]), ...(added ? [nextInbound] : [])],
-            [...(retired ? [] : [oldRelayRule]), ...(added ? [nextRelayRule] : [])])],
-        [downstream, relayMain(added ? [entry('next-leg', 24002)] : [], added ? [rule('next-relay-policy', 'next-leg', 'exit')] : [])],
-        [idle, relayMain([], [])], [bridge, relayMain([], [])],
-    ].flatMap(([nodeId, config]) => [
-        { nodeId, profile: 'main', bytes: nodeId === idle ? Buffer.from(JSON.stringify(config, null, 2) + '\n') : json(config) },
-        { nodeId, profile: 'bridge', bytes: json({}) },
-    ]);
-    return {
-        portalId: portal, inboundTag: 'selected', ruleTag: 'extra-entry', receiverId: receiver,
-        admissionSha256: sha('exact authoritative graph and confirmation'),
-        nodes: [{ id: portal, role: 'portal' }, { id: receiver, role: 'relay', direct }, { id: downstream, role: 'relay' },
-            { id: idle, role: 'relay', direct: sha('unchanged DIRECT peer') }, { id: bridge, role: 'bridge' }],
-        prepareOrder: [downstream, receiver], retireOrder: [receiver, portal],
-        ownership: [
-            { id: portal, inbounds: [], outbounds: ['old', 'new'], rules: ['extra-entry'] },
-            { id: receiver, inbounds: ['old', 'new'], outbounds: [], rules: ['old-policy', 'new-policy'] },
-            { id: downstream, inbounds: ['next-leg'], outbounds: [], rules: ['next-relay-policy'] },
-        ],
-        before: estate(false, false, false), prepared: estate(false, true, false),
-        switched: estate(true, true, false), after: estate(true, true, true),
-    };
-}
+const { deriveOrdinaryScopedStageImages } = require('../rebuildOrdinaryScopedStageImages');
+const { stockFixture, P: portal, R: receiver, S: downstream, IDLE: idle, EAST, THIRD, sha, row } = require('./helpers/stockOrdinaryScoped');
 
 // Exact-row Mongo predicates at the storage seam; no driver/sockets.
 function model() {
@@ -79,17 +40,16 @@ function model() {
     };
 }
 
-function fixture(t, fault) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scoped-ordinary-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+function fixture(t, fault, stock = stockFixture(EAST, THIRD), preceding) {
+    const root = preceding?.root ?? fs.mkdtempSync(path.join(os.tmpdir(), 'scoped-ordinary-'));
+    if (!preceding) t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const directory = path.join(root, 'journal'), blobs = path.join(root, 'blobs');
-    fs.mkdirSync(directory, { mode: 0o700 }); fs.mkdirSync(blobs, { mode: 0o700 });
-    const key = randomBytes(32), journal = createFileCutoverJournal({ directory });
-    const artifacts = createCutoverArtifactStore({ directory: blobs, key });
-    const store = model(), locks = makeLocks(store), input = inputs();
-    const plan = planOrdinaryScopedActivation(input), trace = [];
+    if (!preceding) { fs.mkdirSync(directory, { mode: 0o700 }); fs.mkdirSync(blobs, { mode: 0o700 }); }
+    const journal = preceding?.journal ?? createFileCutoverJournal({ directory });
+    const artifacts = preceding?.artifacts ?? createCutoverArtifactStore({ directory: blobs, key: randomBytes(32) });
+    const store = preceding?.store ?? model(), locks = makeLocks(store);
     const file = (node, profile) => path.join(root, node + '-' + profile);
-    for (const { nodeId, profile, bytes } of input.before) fs.writeFileSync(file(nodeId, profile), bytes);
+    if (!preceding) for (const { nodeId, profile, bytes } of stock.current) fs.writeFileSync(file(nodeId, profile), bytes);
     const initialIdle = fs.statSync(file(idle, 'main')).ino;
     const read = (node, profile) => {
         const filename = file(node, profile);
@@ -99,20 +59,37 @@ function fixture(t, fault) {
         fs.writeFileSync(file(node, 'main') + '.candidate', raw);
         fs.renameSync(file(node, 'main') + '.candidate', file(node, 'main'));
     };
-    let ran = false, directReads = 0, identity;
+    stock.current = stock.current.map(({ nodeId, profile }) => ({ nodeId, profile,
+        bytes: fs.readFileSync(file(nodeId, profile)), ...read(nodeId, profile) }));
+    stock.before = stock.current.map(({ bytes, ...pin }) => pin);
+    for (const link of [...stock.links, ...stock.composition.links]) {
+        link.rebuildAppliedMainSha256 = row(stock.before, link.portalNode).sha256;
+    }
+    const images = deriveOrdinaryScopedStageImages(stock);
+    assert.ok(images);
+    const input = images.plannerInput, plan = planOrdinaryScopedActivation(input), trace = [], dispatches = [], operands = [];
+    assert.ok(plan);
+    const directNodes = input.nodes.filter(node => node.direct).map(node => node.id).sort();
+    let ran = false, directReads = 0, identity, scopeHeld = true;
+    if (fault === 'opening-generation') change(idle, fs.readFileSync(file(idle, 'main')));
     const adapter = {
         protocol: 'ordinary-scoped-exact-v1',
-        async verifyScope(value) { identity = value; return true; },
+        async verifyScope(value) { identity = value; return scopeHeld; },
         async readProfile(node, profile) { return read(node, profile); },
         async readDirect(node) { trace.push(['direct', node]); directReads++;
-            return (fault === 'direct-drift' || fault === 'late-direct-drift' && directReads > 2) && node === idle
+            return (fault === 'direct-drift' || fault === 'late-direct-drift' && directReads > directNodes.length) && node === idle
             ? sha('foreign') : input.nodes.find(row => row.id === node).direct; },
         async provePath(phase) {
             trace.push(phase);
+            const estate = input[{ prepared: 'prepared', cutover: 'switched', final: 'after', restored: 'before' }[phase]];
+            for (const { nodeId, profile, bytes } of estate) assert.deepEqual(fs.readFileSync(file(nodeId, profile)), bytes);
             if (fault === 'same-byte-peer-replace' && phase === 'prepared') change(idle, fs.readFileSync(file(idle, 'main')));
             return fault !== phase && Buffer.from('fixture path proof');
         },
         async dispatch(ctx, submit) {
+            if (!dispatches.length) assert.deepEqual(trace.filter(x => x[0] === 'direct').map(x => x[1]), [...directNodes, ...directNodes]);
+            dispatches.push(ctx);
+            if (fault === 'handoff-generation') change(idle, fs.readFileSync(file(idle, 'main')));
             if (fault === 'detached' && ctx.phase === 'cutover') { void submit(() => assert.fail('late handoff')); return {}; }
             return await submit(async ({ before, desired, expected, journalHead }) => {
                 assert.ok(store.row.cutover && store.row.allowStaleUnlock === false);
@@ -121,14 +98,16 @@ function fixture(t, fault) {
                 assert.equal(saved.pending.step.id, ctx.stepId);
                 assert.deepEqual(read(ctx.nodeId, 'main'), expected);
                 assert.deepEqual(fs.readFileSync(file(ctx.nodeId, 'main')), before);
+                operands.push({ ...ctx, before, desired, expected });
                 trace.push([ctx.direction, ctx.phase, ctx.nodeId]);
                 if (ctx.direction === 'forward' && ctx.phase === 'cutover' && fault === 'generic') {
                     throw Object.assign(Error('SSH exit'), { code: 'REBUILD_NODE_COMMAND_FAILED', status: 'refused' });
                 }
                 if (ctx.direction === 'forward' && ((ctx.phase === 'cutover' && ['refusal', 'inverse-lost'].includes(fault)) ||
-                    (ctx.stepId === 'step-1' && fault === 'first-refusal') || (ctx.stepId === 'step-5' && fault === 'retire-refusal')))
+                    (ctx.stepId === 'step-1' && fault === 'first-refusal') || (ctx.stepId === 'step-6' && fault === 'retire-refusal')))
                     return Object.freeze({ type: 'refused' });
                 change(ctx.nodeId, desired);
+                if (ctx.phase === 'cutover' && fault === 'fence') scopeHeld = false;
                 if (ctx.direction === 'rollback' && fault === 'inverse-lost') throw Error('inverse reply lost');
                 if (ctx.direction === 'forward' && ctx.phase === 'cutover' && fault === 'lost') throw Error('reply lost');
                 return Object.freeze({ type: 'ack', pin: read(ctx.nodeId, 'main') });
@@ -156,48 +135,106 @@ function fixture(t, fault) {
         },
         async verifyBusiness({ status }) { trace.push('business-read'); return ran === (status === 'applied'); },
     })), { allowStaleUnlock: false });
-    return { run, plan, trace, store, journal, directory, input, read, initialIdle, file, get identity() { return identity; } };
+    return { run, plan, trace, dispatches, operands, store, journal, artifacts, root, directory,
+        input, images, read, initialIdle, file, get identity() { return identity; } };
 }
 
-test('planner is pure and orders receiver publication, ingress cutover, then retirement', () => {
+test('only the exact issued stage input can authorize the planner', () => {
     assert.equal(process.env.NODE_ENV, 'production');
     assert.equal(Object.hasOwn(process.env, 'C3_REBUILD_CHAIN_APPLY'), false);
-    const input = inputs(), plan = planOrdinaryScopedActivation(input);
+    const { plannerInput: input } = deriveOrdinaryScopedStageImages(stockFixture(EAST, THIRD));
+    const plan = planOrdinaryScopedActivation(input);
     assert.deepEqual(plan.steps.map(({ nodeId, phase }) => [phase, nodeId]), [
-        ['prepare', downstream], ['prepare', receiver], ['cutover', portal], ['retire', receiver], ['retire', portal],
+        ['prepare', downstream], ['prepare', receiver], ['cutover', portal], ['retire', portal],
+        ['retire', receiver], ['retire', downstream],
     ]);
     assert.deepEqual(plan, planOrdinaryScopedActivation(input));
-    for (const change of [
-        x => { x.receiverId = idle; },
-        x => { x.admissionSha256 = undefined; },
-        x => { x.prepared = x.switched; },
-        x => { x.after.find(r => r.profile === 'bridge').bytes = json({ rogue: true }); },
-        x => { x.after.find(r => r.nodeId === idle && r.profile === 'main').bytes = json(relayMain([], [])); },
-        x => { x.ownership[0].rules.push('shared'); },
-        x => {
-            const row = x.prepared.find(r => r.nodeId === receiver && r.profile === 'main');
-            const profile = JSON.parse(row.bytes);
-            profile.routing.rules.find(rule => rule.ruleTag === 'new-policy').inboundTag = ['old'];
-            row.bytes = json(profile);
-        },
-    ]) {
-        const bad = inputs(); change(bad);
-        assert.equal(planOrdinaryScopedActivation(bad), undefined);
-    }
+    assert.equal(planOrdinaryScopedActivation({ ...input }), undefined);
+    assert.throws(() => { input.prepareOrder.reverse(); }, TypeError);
+    assert.throws(() => { input.nodes[0].id = idle; }, TypeError);
+    assert.throws(() => { input.ownership[0].rules.push('unrelated'); }, TypeError);
+    const main = row(input.switched, portal).bytes;
+    main[0] ^= 1;
+    assert.equal(planOrdinaryScopedActivation(input), undefined);
 });
 
 test('applied cutover has global DIRECT proof, two route barriers, exact pins and handback', async t => {
     const f = fixture(t);
     assert.deepEqual(await f.run(), { status: 'applied', retryAllowed: false });
-    assert.deepEqual(f.trace.slice(0, 2), [['direct', receiver], ['direct', idle]]);
-    assert.deepEqual(f.trace.slice(2, 4), [['direct', receiver], ['direct', idle]]);
+    const direct = [receiver, downstream, idle].map(id => ['direct', id]);
+    assert.deepEqual(f.trace.slice(0, 6), [...direct, ...direct]);
     assert.deepEqual(f.trace.filter(x => !Array.isArray(x) || x[0] === 'forward'), [
         ['forward', 'prepare', downstream], ['forward', 'prepare', receiver], 'prepared',
-        ['forward', 'cutover', portal], 'cutover', ['forward', 'retire', receiver], ['forward', 'retire', portal], 'final',
+        ['forward', 'cutover', portal], 'cutover', ['forward', 'retire', portal], ['forward', 'retire', receiver],
+        ['forward', 'retire', downstream], 'final',
         'commit', 'business-read', 'close', 'business-read', 'business-read',
     ]);
     assert.equal(fs.statSync(f.file(idle, 'main')).ino, f.initialIdle);
     assert.equal(f.store.row, null);
+});
+
+for (const first of ['forward', 'reverse']) for (const middle of ['forward', 'reverse']) {
+    test(`stock ${first}/${middle} add, swap and confirmed withdrawal run on one estate`, async t => {
+        const options = { first, middle };
+        const add = fixture(t, undefined, stockFixture(null, EAST, options));
+        const prepares = first === 'reverse' ? [downstream, receiver, portal] : [downstream, receiver];
+        assert.deepEqual(add.plan.steps.map(s => s.nodeId), [...prepares, portal]);
+        assert.deepEqual(await add.run(), { status: 'applied', retryAllowed: false });
+
+        const swap = fixture(t, undefined, stockFixture(EAST, THIRD, options), add);
+        assert.equal(swap.images.cas.publicationBeforeSha256, add.images.cas.publicationAfterSha256);
+        assert.deepEqual(swap.input.before, add.input.after);
+        assert.deepEqual(swap.plan.steps.map(s => s.nodeId), [...prepares, portal, portal, receiver, downstream]);
+        assert.deepEqual(await swap.run(), { status: 'applied', retryAllowed: false });
+
+        const inverse = stockFixture(THIRD, null, options);
+        for (const file of inverse.target) {
+            assert.deepEqual(JSON.parse(file.bytes), JSON.parse(row(add.input.before, file.nodeId, file.profile).bytes));
+        }
+        inverse.target = add.input.before; // Offer the exact original stock bytes, including their formatting.
+        const withdraw = fixture(t, undefined, inverse, swap);
+        assert.equal(withdraw.images.cas.publicationBeforeSha256, swap.images.cas.publicationAfterSha256);
+        assert.equal(withdraw.images.cas.publicationAfterSha256, add.images.cas.publicationBeforeSha256);
+        assert.deepEqual(withdraw.input.before, swap.input.after);
+        assert.deepEqual(withdraw.input.before, withdraw.input.prepared);
+        assert.deepEqual(withdraw.plan.steps.map(s => [s.phase, s.nodeId]), [
+            ['cutover', portal], ['retire', portal], ['retire', receiver], ['retire', downstream],
+        ]);
+        assert.deepEqual(await withdraw.run(), { status: 'applied', retryAllowed: false });
+        assert.deepEqual(withdraw.operands[0].before, row(swap.input.after, portal).bytes);
+        assert.deepEqual(withdraw.operands[0].desired, row(withdraw.input.switched, portal).bytes);
+        assert.deepEqual(withdraw.operands[1].desired, row(add.input.before, portal).bytes);
+        assert.ok(withdraw.trace.indexOf('prepared') < withdraw.trace.findIndex(event => event[0] === 'forward'));
+        assert.ok(withdraw.trace.indexOf('cutover') < withdraw.trace.findIndex(event => event[1] === 'retire'));
+        for (const { nodeId, profile, bytes } of add.input.before) {
+            assert.deepEqual(fs.readFileSync(withdraw.file(nodeId, profile)), bytes);
+            if (profile === 'bridge' || ![portal, receiver, downstream].includes(nodeId)) {
+                const { sha256, generation } = row(add.images.cas.before, nodeId, profile);
+                assert.deepEqual(withdraw.read(nodeId, profile), { sha256, generation });
+            }
+        }
+        assert.equal(withdraw.store.row, null);
+    });
+}
+
+test('a shared carrier can apply and refuse a single cutover with no prepare writes', async t => {
+    const options = { legacy: true, middle: 'reverse', edit: ({ links }) => { links[0].rebuildExit.relayGeo = true; } };
+    const f = fixture(t, undefined, stockFixture(null, EAST, options));
+    assert.deepEqual(await f.run(), { status: 'applied', retryAllowed: false });
+    assert.deepEqual(f.trace.filter(event => typeof event === 'string' || event[0] === 'forward').slice(0, 4), [
+        'prepared', ['forward', 'cutover', portal], 'cutover', 'final',
+    ]);
+    const g = fixture(t, 'first-refusal', stockFixture(EAST, null, options), f);
+    assert.deepEqual(await g.run(), { status: 'refused', retryAllowed: false });
+    assert.deepEqual(g.trace.filter(event => event[0] === 'forward' || event[0] === 'rollback'), [['forward', 'cutover', portal]]);
+    assert.equal(g.store.row, null);
+});
+
+test('an unproved withdrawal fallback stops before the first dispatch and retains the promoted fence', async t => {
+    const f = fixture(t, 'prepared', stockFixture(EAST, null));
+    await assert.rejects(f.run, { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN' });
+    assert.equal(f.dispatches.length, 0);
+    assert.deepEqual(f.journal.read(f.store.row.cutover.scope).barriers, []);
 });
 
 test('certified refusal reverses only durable ACKs, in reverse order, and never commits', async t => {
@@ -211,8 +248,8 @@ test('certified refusal reverses only durable ACKs, in reverse order, and never 
     for (const row of f.input.before) assert.equal(f.read(row.nodeId, row.profile).sha256, sha(row.bytes));
 });
 
-for (const fault of ['generic', 'lost', 'detached', 'prepared', 'cutover', 'final', 'commit', 'close', 'late-direct-drift',
-    'same-byte-peer-replace', 'same-byte-journal-replace']) {
+for (const fault of ['generic', 'lost', 'fence', 'detached', 'prepared', 'cutover', 'final', 'commit', 'close', 'late-direct-drift',
+    'handoff-generation', 'same-byte-peer-replace', 'same-byte-journal-replace']) {
     test(`${fault}: no rollback, retry or release`, async t => {
         const f = fixture(t, fault);
         await assert.rejects(f.run, { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN', retryAllowed: false });
@@ -221,6 +258,17 @@ for (const fault of ['generic', 'lost', 'detached', 'prepared', 'cutover', 'fina
         const fresh = createFileCutoverJournal({ directory: f.directory });
         const saved = fresh.read(f.store.row.cutover.scope);
         assert.equal(saved.version, 4);
+        if (['lost', 'fence', 'cutover'].includes(fault)) {
+            assert.deepEqual(f.operands.map(op => op.phase), ['prepare', 'prepare', 'cutover']);
+            assert.equal(saved.pending?.step.phase, fault === 'cutover' ? undefined : 'cutover');
+            assert.deepEqual(saved.barriers.map(b => b.phase), ['prepared']);
+            assert.equal(f.trace.includes('commit'), false);
+        }
+        if (fault === 'late-direct-drift') assert.equal(f.dispatches.length, 0);
+        if (fault === 'handoff-generation') {
+            assert.equal(f.dispatches.length, 1);
+            assert.equal(f.operands.length, 0);
+        }
         assert.deepEqual(f.store.row.cutoverNodes, f.input.nodes.map(n => n.id).sort());
         const trace = [...f.trace];
         await assert.rejects(f.run, { code: 'REBUILD_BUSY' });
@@ -231,8 +279,19 @@ for (const fault of ['generic', 'lost', 'detached', 'prepared', 'cutover', 'fina
 test('unchanged DIRECT peer drift stops the whole cohort before promotion or submission', async t => {
     const f = fixture(t, 'direct-drift');
     assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false });
-    assert.deepEqual(f.trace, [['direct', receiver], ['direct', idle], 'close']);
+    assert.deepEqual(f.trace, [['direct', receiver], ['direct', downstream], ['direct', idle], 'close']);
     assert.equal(f.store.row, null);
+});
+
+test('opening same-SHA drift refuses the admitted generation before promotion', async t => {
+    const f = fixture(t, 'opening-generation');
+    const opening = row(f.images.cas.before, idle);
+    assert.equal(f.read(idle, 'main').sha256, opening.sha256);
+    assert.notEqual(f.read(idle, 'main').generation, opening.generation);
+    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false });
+    assert.equal(f.dispatches.length, 0);
+    assert.deepEqual(f.store.trace, ['delete']);
+    assert.deepEqual(fs.readdirSync(f.directory), []);
 });
 
 test('native refusal at first handoff is not the legacy no-dispatch disposition', async t => {
@@ -267,9 +326,14 @@ test('retire refusal restores the old receiver before reverting ingress; inverse
     const f = fixture(t, 'retire-refusal');
     assert.deepEqual(await f.run(), { status: 'rolled-back', retryAllowed: false });
     assert.deepEqual(f.trace.filter(x => Array.isArray(x) && x[0] === 'rollback'), [
-        ['rollback', 'retire', receiver], ['rollback', 'cutover', portal], ['rollback', 'prepare', receiver],
+        ['rollback', 'retire', receiver], ['rollback', 'retire', portal], ['rollback', 'cutover', portal], ['rollback', 'prepare', receiver],
         ['rollback', 'prepare', downstream],
     ]);
+    for (const inverse of f.operands.filter(op => op.direction === 'rollback')) {
+        const forward = f.operands.find(op => op.direction === 'forward' && op.stepId === inverse.stepId);
+        assert.deepEqual(inverse.desired, forward.before);
+        assert.deepEqual(inverse.before, forward.desired);
+    }
     const g = fixture(t, 'inverse-lost');
     await assert.rejects(g.run, { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN' });
     assert.deepEqual(g.trace.filter(x => Array.isArray(x) && x[0] === 'rollback'), [['rollback', 'prepare', receiver]]);
