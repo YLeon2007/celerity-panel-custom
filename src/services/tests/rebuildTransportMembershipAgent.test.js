@@ -1,9 +1,15 @@
 'use strict';
 const test=require('node:test'), assert=require('node:assert/strict');
+const {AsyncResource}=require('node:async_hooks');
 const {spawnSync}=require('node:child_process');
-const {accessSync,constants,existsSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync,readdirSync,statSync,symlinkSync,unlinkSync,rmSync}=require('node:fs');
+const {EventEmitter}=require('node:events');
+const {createRequire}=require('node:module');
+const {compileFunction}=require('node:vm');
+const {accessSync,constants,existsSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync,readdirSync,statSync,symlinkSync,unlinkSync,renameSync,rmSync}=require('node:fs');
 const {tmpdir}=require('node:os');
 const {join}=require('node:path');
+// No log files or operational logger dependencies in this fixture process.
+require.cache[require.resolve('../../utils/logger')]={exports:{}};
 const {createTransport,profileBytes,profileSha256}=require('../rebuildTransport');
 const {MAIN,BRIDGE}=require('../classicAppliedConfig');
 
@@ -11,16 +17,23 @@ const portal={cascadeRole:'portal'};
 const before=Buffer.from('{"token":"test-only-old"}\n');
 const after=Buffer.concat([Buffer.from('{ "token": "test-only-new" }\r\n'),Buffer.from([0,255])]);
 const input={beforeSha256:profileSha256(before),after};
+const recoveryPermit='c3-membership-recovery-start\n';
 const ok=(stdout='')=>({code:0,stdout,stderr:''});
 const unknown=error=>error.code==='REBUILD_MEMBERSHIP_AGENT_OUTCOME_UNKNOWN'&&error.message===error.code&&
     error.remoteOutcomeUncertain===true&&!Object.hasOwn(error,'cause');
 const fake=(exec,opened)=>class {
     async connect(){opened?.();}
     async exec(...args){return exec(...args);}
+    async execMembershipRecovery(command,options,verify,verifyCurrent){
+        assert.equal(await verify(),true);
+        assert.equal(verifyCurrent(),true);
+        return this.exec(command,options);
+    }
     disconnect(){}
 };
 
-function fixture(t,{failStop=false,job='',failedResult=false,failStart=false,truncate=false,losePutReply=false,drift=false}={}){
+function fixture(t,{failStop=false,job='',failedResult=false,failStart=false,truncate=false,losePutReply=false,drift=false,
+    recoveryInput=stdin=>stdin}={}){
     const root=mkdtempSync(join(tmpdir(),'rebuild-agent-'));
     t.after(()=>rmSync(root,{recursive:true,force:true}));
     const bin=join(root,'bin'), state=join(root,'state'), log=join(root,'log'), config=join(root,'config.json');
@@ -63,7 +76,7 @@ printf 'intervening writer' > "$FIXTURE_CONFIG"
         assert.equal(timeout,60000);
         assert.ok(!command.includes('test-only-'));
         commands.push(command);
-        const isPut=command.includes('/etc/cc-agent/config.json');
+        const isPut=command.includes('/etc/cc-agent/config.json.rebuild-');
         assert.equal(isPut,Buffer.isBuffer(stdin));
         if(isPut)assert.deepEqual(stdin,after);
         // Fail closed on any unmodeled SSH command. Only /bin/sh and ordinary
@@ -71,7 +84,7 @@ printf 'intervening writer' > "$FIXTURE_CONFIG"
         assert.match(command,/^set -eu; /);
         assert.ok(isPut||command.includes('systemctl --no-pager --no-ask-password '));
         const result=spawnSync('/bin/sh',['-c',command.replaceAll('/etc/cc-agent',root)],{
-            input:isPut?(truncate?stdin.subarray(0,stdin.length-1):stdin):undefined,
+            input:isPut?(truncate?stdin.subarray(0,stdin.length-1):stdin):recoveryInput(stdin),
             env:{PATH:`${bin}:/usr/bin:/bin`,FIXTURE_STATE:state,FIXTURE_LOG:log,FIXTURE_CONFIG:config,
                 FAIL_STOP:failStop?'1':'0', JOB:job, RESULT:failedResult?'timeout':'success',
                 START_STATE:failStart?'inactive':'active'},encoding:'utf8',timeout:2500,
@@ -138,6 +151,193 @@ test('start can restore the unchanged config after a confirmed stop, but an inac
     await assert.rejects(bad.transport.startMembershipAgent(),unknown);
     await assert.rejects(bad.transport.startMembershipAgent(),unknown);
     assert.deepEqual(bad.ops(),['stop','show','show','start','show']);
+});
+
+test('guarded recovery start requires the stock on-disk path to be regular, non-symlink and size-capped',async t=>{
+    for(const scenario of ['regular','max','oversize','symlink','directory','missing','symlink-parent']){
+        const submitted=[];
+        const {transport,config,ops,root}=fixture(t,{recoveryInput:stdin=>{submitted.push(stdin);return stdin;}});
+        await transport.stopMembershipAgent();
+        if(scenario==='max'||scenario==='oversize')writeFileSync(config,Buffer.alloc(scenario==='max'?65536:65537));
+        if(['symlink','directory','missing'].includes(scenario))unlinkSync(config);
+        if(scenario==='symlink'){
+            writeFileSync(join(root,'target'),before);symlinkSync(join(root,'target'),config);
+        }
+        if(scenario==='directory')mkdirSync(config);
+        if(scenario==='symlink-parent'){
+            const moved=`${root}-moved`;
+            t.after(()=>rmSync(moved,{recursive:true,force:true}));
+            renameSync(root,moved);symlinkSync(moved,root);
+        }
+        let checks=0;
+        const start=()=>transport.startMembershipAgent(async()=>{checks++;return true;},()=>true);
+        if(scenario==='regular'||scenario==='max'){
+            await start();
+            assert.deepEqual(ops(),['stop','show','show','start','show']);
+        }else{
+            await assert.rejects(start(),{membershipReason:'remote-refused'});
+            assert.deepEqual(ops().filter(op=>op==='start'),[]);
+        }
+        assert.deepEqual(submitted,[undefined,recoveryPermit]);
+        assert.equal(checks,1);
+        await assert.rejects(start());
+        assert.equal(checks,1);
+    }
+});
+
+test('the generated recovery shell refuses missing or malformed input before systemctl',async t=>{
+    for(const permit of [undefined,'','\n','wrong\n',` ${recoveryPermit}`,`\0${recoveryPermit}`,`${recoveryPermit}\n`,
+        recoveryPermit.trimEnd()]){
+        const f=fixture(t,{recoveryInput:()=>permit});
+        await f.transport.stopMembershipAgent();
+        await assert.rejects(f.transport.startMembershipAgent(async()=>true,()=>true),unknown,JSON.stringify(permit));
+        assert.deepEqual(f.ops(),['stop','show']);
+        assert.equal(readFileSync(f.state,'utf8'),'inactive');
+    }
+});
+
+const deferred=()=>{
+    let resolve;
+    const promise=new Promise(done=>{resolve=done;});
+    return {promise,resolve};
+};
+
+function recoveryChannel({direct=false}={}){
+    const file=require.resolve('../nodeSSH'), localRequire=createRequire(file);
+    const lookup=deferred(), invoked=deferred(), verifying=deferred(), verified=deferred();
+    let lookups=0, sends=0, checks=0, destroyed=0, eof=0, clock=0, reply;
+    const chunks=[];
+    const pool={hostKeyOptions(){},getConnection(){lookups++;return lookup.promise;},exec(){assert.fail('no fallback');}};
+    const mod={exports:{}};
+    compileFunction(readFileSync(file,'utf8'),['require','module','exports'],{filename:file})(
+        id=>id==='./sshPoolService'?pool:id==='node:perf_hooks'?{performance:{now:()=>clock}}:localRequire(id),mod,mod.exports);
+    const node={ip:'192.0.2.1',ssh:{port:2222,username:'fixture'}};
+    const client=Object.assign(new EventEmitter(),{
+        config:{host:node.ip,...node.ssh},_sock:{writable:true},
+        exec(command,cb){sends++;assert.equal(command,'fixed recovery');reply=cb;invoked.resolve();},
+    });
+    const channel=Object.assign(new EventEmitter(),{
+        stderr:new EventEmitter(),
+        write(chunk){chunks.push(chunk.toString());return true;},
+        end(done){eof++;done();},
+        destroy(){destroyed++;},
+    });
+    const ssh=new mod.exports(node);
+    if(direct){ssh.usePool=false;ssh.directClient=client;}
+    let allowed=true;
+    function run(verify=()=>true,assertCurrent=()=>true){
+        const result=ssh.execMembershipRecovery('fixed recovery',{timeout:1000,stdin:recoveryPermit},async()=>{
+            checks++;
+            if(checks===1)return allowed; // stock pre-exec check
+            verifying.resolve();
+            return verify(verified.promise);
+        },assertCurrent);
+        result.catch(()=>{});
+        return result;
+    }
+    return {client,node,chunks,run,invoked:invoked.promise,verifying:verifying.promise,
+        acquire:()=>lookup.resolve(client),open:()=>reply(null,channel),allow:value=>verified.resolve(value),
+        loseOwner:()=>{allowed=false;},expire:()=>{clock=1000;},
+        close:()=>{channel.stderr.emit('end');channel.emit('close',0);},
+        stats:()=>({lookups,sends,checks,destroyed,eof}),noDispatch:mod.exports.execStdinWasNotAttempted};
+}
+
+test('recovery still refuses owner loss while acquiring the stock client, before invoking exec',async()=>{
+    const f=recoveryChannel();
+    const result=f.run();
+    assert.equal(f.stats().checks,0);
+    f.loseOwner();f.acquire();
+    await assert.rejects(result,error=>error.code==='REBUILD_LOCK_LOST'&&!f.noDispatch(error));
+    assert.deepEqual(f.stats(),{lookups:1,sends:0,checks:1,destroyed:0,eof:0});
+});
+
+test('the original stock channel gets one permit only after post-open affirmative authority',async t=>{
+    for(const direct of [false,true])await t.test(direct?'direct':'pooled',{timeout:250},async()=>{
+        const f=recoveryChannel({direct}), result=f.run(gate=>gate);
+        f.acquire();await Promise.race([f.invoked,result]);
+        assert.equal(f.stats().checks,1);
+        assert.deepEqual(f.chunks,[]);
+        f.open();await Promise.race([f.verifying,result]);
+        assert.deepEqual(f.chunks,[]);
+        f.allow(true);await new Promise(resolve=>setImmediate(resolve));
+        assert.deepEqual(f.chunks,[recoveryPermit]);
+        assert.equal(f.stats().eof,1);
+        f.close();assert.deepEqual(await result,ok());
+        assert.deepEqual(f.stats(),{lookups:direct?0:1,sends:1,checks:2,destroyed:0,eof:1});
+    });
+});
+
+test('a reused connection verifies recovery in the current Apply node-lock scope',async()=>{
+    const {withNodes,nodeLockVerifier}=require('../rebuildLocks');
+    const id='0'.repeat(24);
+    // A shared socket may be created by Preview or a different Apply. Its
+    // channel-open callback does not inherit the current request's lease.
+    const socketEvent=new AsyncResource('fixture-earlier-ssh-connection');
+    try{
+        await withNodes([id],async()=>{
+            const owned=nodeLockVerifier(id);
+            const f=recoveryChannel(), result=f.run(async gate=>await gate&&owned(),owned);
+            assert.equal(owned(),true);
+            f.acquire();await Promise.race([f.invoked,result]);
+            socketEvent.runInAsyncScope(()=>{assert.equal(owned(),false);f.open();});
+            await Promise.race([f.verifying,result]);
+            f.allow(true);await new Promise(resolve=>setImmediate(resolve));
+            assert.deepEqual(f.chunks,[recoveryPermit]);
+            f.close();assert.deepEqual(await result,ok());
+            assert.deepEqual(f.stats(),{lookups:1,sends:1,checks:2,destroyed:0,eof:1});
+        });
+    }finally{socketEvent.emitDestroy();}
+});
+
+test('loss after client.exec invocation cannot hand off a recovery permit',async t=>{
+    for(const scenario of ['owner','direct-owner','binding','not-true','endpoint-before','node-endpoint-after','socket-after','reader-after','local-owner-after','deadline-after']){
+        await t.test(scenario,{timeout:250},async()=>{
+            const direct=scenario==='direct-owner';
+            const f=recoveryChannel({direct});
+            let owner=true, readerCurrent=true, localOwner=true;
+            const result=f.run(async gate=>{
+                if(!owner)return false;
+                if(scenario==='binding')throw new Error('fixture binding lost');
+                if(scenario==='not-true')return 1;
+                return gate;
+            },()=>readerCurrent&&localOwner);
+            f.acquire();await Promise.race([f.invoked,result]);
+            assert.deepEqual(f.chunks,[]);
+            if(scenario==='owner'||direct)owner=false;
+            if(scenario==='endpoint-before')f.client.config.host='192.0.2.9';
+            f.open();
+            if(scenario.endsWith('-after')){
+                await Promise.race([f.verifying,result]);
+                if(scenario==='node-endpoint-after')f.node.ssh.port++;
+                if(scenario==='socket-after')f.client._sock={writable:true};
+                if(scenario==='reader-after')readerCurrent=false;
+                if(scenario==='local-owner-after')localOwner=false;
+                if(scenario==='deadline-after')f.expire();
+                f.allow(true);
+                // A regressed handoff can acknowledge rather than time out.
+                await new Promise(resolve=>setImmediate(resolve));
+                if(f.chunks.length)f.close();
+            }
+            await assert.rejects(result,error=>!f.noDispatch(error));
+            assert.deepEqual(f.chunks,[]);
+            assert.deepEqual(f.stats(),{lookups:direct?0:1,sends:1,checks:scenario==='endpoint-before'?1:2,destroyed:1,eof:0});
+        });
+    }
+});
+
+test('timeout before the exec callback or during verification revokes late delivery',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    for(const opened of [false,true]){
+        const f=recoveryChannel(), result=f.run(gate=>gate);
+        f.acquire();await Promise.race([f.invoked,result]);
+        if(opened){f.open();await Promise.race([f.verifying,result]);}
+        t.mock.timers.tick(1000);
+        await assert.rejects(result,error=>!f.noDispatch(error));
+        if(opened)f.allow(true);else f.open();
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.deepEqual(f.chunks,[]);
+        assert.deepEqual(f.stats(),{lookups:1,sends:1,checks:opened?2:1,destroyed:1,eof:0});
+    }
 });
 
 test('a refused stop reply permits one recovery only from the proven inactive, idle unit',async t=>{

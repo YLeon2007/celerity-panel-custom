@@ -40,6 +40,17 @@ function guardMutation(machineId,command){
 }
 const membershipAgentConfig='/etc/cc-agent/config.json', maxMembershipAgentConfig=65536;
 const membershipAgentCtl='LC_ALL=C systemctl --no-pager --no-ask-password';
+const membershipRecoveryLine='c3-membership-recovery-start\n';
+const membershipRecoveryBytes=Buffer.from(membershipRecoveryLine);
+const membershipRecoveryHex=membershipRecoveryBytes.toString('hex').replace(/../g,' $&');
+// Read the exact line and EOF before even observing systemd. Compare the
+// bounded raw bytes: shell read can silently discard NULs in malformed input.
+const membershipRecoveryBound=membershipRecoveryBytes.length+1;
+const membershipRecoveryGuard=`c3_recovery_wire=$(LC_ALL=C /usr/bin/od -An -v -N ${membershipRecoveryBound} -w${membershipRecoveryBound} -tx1); `+
+    `IFS= read -r c3_recovery_permit <<C3_RECOVERY_WIRE\n$c3_recovery_wire\nC3_RECOVERY_WIRE\n`+
+    `test "$c3_recovery_permit" = '${membershipRecoveryHex}'; `;
+const membershipConfigFileGuard=`test ! -L /etc/cc-agent; test ! -L ${membershipAgentConfig}; test -f ${membershipAgentConfig}; `+
+    `test "$(stat -c %s -- ${membershipAgentConfig})" -le ${maxMembershipAgentConfig}`;
 function requireMembershipAgentState(active){
     // Job is the selected unit's job, not a lock against other systemd users.
     // A successful stop command alone does not exclude a failed unit result.
@@ -187,11 +198,11 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         if((membershipPhase==='uncertain'||membershipPhase==='stop-unconfirmed')&&!allowed.includes(membershipPhase))throw membershipUnknown();
         if(!allowed.includes(membershipPhase))throw fail('REBUILD_MEMBERSHIP_AGENT_SEQUENCE');
     }
-    async function membershipCommand(command,success,stdin,unconfirmed='uncertain'){
+    async function membershipCommand(command,success,stdin,unconfirmed='uncertain',execute){
         // Reserve before awaiting dispatch. No mutation may be replayed.
         membershipPhase=unconfirmed;
         let result;
-        try{result=await run(`set -eu; ${command}`,{timeout:60000,...(stdin===undefined?{}:{stdin})},true);}
+        try{result=await run(`set -eu; ${command}`,{timeout:60000,...(stdin===undefined?{}:{stdin})},true,undefined,execute);}
         catch(error){throw membershipUnknown(['ETIMEDOUT','ESOCKETTIMEDOUT'].includes(error?.code)?'ssh-timeout':'ssh-no-reply');}
         if(result?.code===0&&result.stdout===''&&result.stderr===''){
             membershipPhase=success;
@@ -218,15 +229,17 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         await membershipCommand(`umask 077; test ! -L /etc/cc-agent; stage=$(mktemp -- ${path}.rebuild-XXXXXXXXXX); `+
             `trap 'rm -f -- "$stage"' EXIT; cat > "$stage"; chmod 0600 -- "$stage"; `+
             `digest=$(sha256sum -- "$stage"); test "\${digest%% *}" = '${afterSha256}'; `+
-            `${requireMembershipAgentState(false)}; test ! -L /etc/cc-agent; test ! -L ${path}; test -f ${path}; `+
-            `test "$(stat -c %s -- ${path})" -le ${maxMembershipAgentConfig}; `+
+            `${requireMembershipAgentState(false)}; ${membershipConfigFileGuard}; `+
             `digest=$(sha256sum -- ${path}); test "\${digest%% *}" = '${beforeSha256}'; mv -fT -- "$stage" ${path}; `+
             `digest=$(sha256sum -- ${path}); test "\${digest%% *}" = '${afterSha256}'`,'config-written',bytes);
     }
-    async function startMembershipAgent(){
+    async function startMembershipAgent(verifyRecovery,verifyRecoveryCurrent){
         requireMembershipPhase('stopped','config-written');
-        await membershipCommand(`${requireMembershipAgentState(false)}; ${membershipAgentCtl} start cc-agent.service; `+
-            requireMembershipAgentState(true),'started');
+        const recovering=verifyRecovery!==undefined;
+        const execute=recovering?(command,options)=>ssh.execMembershipRecovery(command,options,verifyRecovery,verifyRecoveryCurrent):undefined;
+        await membershipCommand(`${recovering?membershipRecoveryGuard:''}${requireMembershipAgentState(false)}; `+
+            `${recovering?`${membershipConfigFileGuard}; `:''}${membershipAgentCtl} start cc-agent.service; `+
+            requireMembershipAgentState(true),'started',recovering?membershipRecoveryLine:undefined,'uncertain',execute);
     }
     async function restoreMembershipAgent(){
         requireMembershipPhase('stopped','stop-unconfirmed');

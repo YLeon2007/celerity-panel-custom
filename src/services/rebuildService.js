@@ -590,11 +590,18 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 // counters independently of client configuration. Compare every
                 // other field, including card revision, health state, agent/core
                 // identity and credentials, in this repeated authority check.
-                const selectedNodes=rows=>rows.map(({agentLastSeen,updatedAt,onlineUsers,traffic,...node})=>node)
-                    .sort((a,b)=>String(a._id).localeCompare(String(b._id)));
+                const sortNodes=rows=>rows.sort((a,b)=>String(a._id).localeCompare(String(b._id)));
+                const selectedNodes=rows=>sortNodes(rows.map(({agentLastSeen,updatedAt,onlineUsers,traffic,...node})=>node));
                 const admittedClientNodes=selectedNodes(nodes);
-                checkClientAuthority=async(majority)=>{
-                    if(!isDeepStrictEqual(selectedNodes(await readNodes(majority)),admittedClientNodes))throw fail('REBUILD_PREVIEW_CHANGED');
+                // The membership window deliberately takes the agent offline.
+                // Keep all non-telemetry card fields in that comparison, and
+                // leave all other Apply lanes on the existing strict check.
+                const membershipNodes=rows=>sortNodes(rows.map(require('./rebuildMainPublicationEvidence').withoutNodeTelemetry));
+                const admittedMembershipNodes=membershipEligible?membershipNodes(nodes):undefined;
+                checkClientAuthority=async(majority,{membershipWindow=false}={})=>{
+                    const fresh=await readNodes(majority);
+                    if(!isDeepStrictEqual(membershipWindow?membershipNodes(fresh):selectedNodes(fresh),
+                        membershipWindow?admittedMembershipNodes:admittedClientNodes))throw fail('REBUILD_PREVIEW_CHANGED');
                     const current=await installedStates(ids,{});
                     if(!isDeepStrictEqual(current,states)||!isDeepStrictEqual(await readRelayAccountExits(L2tpUser,
                         {states:current,bindings,verifyLock}),accountExitsByRelay))throw fail('REBUILD_L2TP_STATE_TRANSITION');
@@ -693,7 +700,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(!owned())throw fail('REBUILD_LOCK_LOST');
                     await verifyApply();
                     if(await checkSnapshot()===false)throw fail('REBUILD_PREVIEW_CHANGED');
-                    await checkClientAuthority(true);
+                    await checkClientAuthority(true,{membershipWindow:membershipEligible});
                     await verifyApply();
                     if(!owned())throw fail('REBUILD_LOCK_LOST');
                 };
@@ -789,7 +796,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         const target={nodeId:id,ip:card.ip,agentTls:card.xray.agentTls!==false,agentPort:card.xray.agentPort??62080};
                         return {binding,activateMembership:(input,finish)=>activateOrdinaryMembership({
                             writer,reader:transport,pair,before,observed,agentConfig,successor,card,target,sync,
-                            verify,verifyOwner,verifyTrust,verifyOptions,verifyProfiles,observeMain,observeProfilePins,
+                            verify,verifyOwner,owned,verifyBindings:verifyApply,verifyTrust,verifyOptions,verifyProfiles,observeMain,observeProfilePins,
                             readMain:()=>readProfile(id,'main'),retain:retainApply,
                             verifyPeers:async()=>{
                                 for(const peer of peerIds)if(!isDeepStrictEqual(await observeProfilePins(ordinaryTransports.get(peer)),pins.get(peer)))

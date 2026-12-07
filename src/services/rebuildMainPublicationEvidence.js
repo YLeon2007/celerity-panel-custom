@@ -42,6 +42,9 @@ function mainPublicationImage(row, written = []) {
 // draft settings, config/endpoint authority or unknown fields.
 const nodeTelemetry = new Set(['status', 'lastError', 'lastSync', 'xrayVersion', 'agentVersion', 'agentStatus',
     'agentLastSeen', 'onlineUsers', 'maxOnlineUsers', 'healthFailures', 'traffic', 'updatedAt']);
+function withoutNodeTelemetry(row) {
+    return Object.fromEntries(Object.entries(row).filter(([key]) => !nodeTelemetry.has(key)));
+}
 function mainPublicationNodeImage(row, exact = false) {
     return BSON.serialize(Object.fromEntries(Object.keys(row).sort().filter(key => exact || !nodeTelemetry.has(key))
         .map(key => [key, row[key]])));
@@ -247,4 +250,4 @@ function createMainPublicationEvidence({ Link, Node, State }) {
 }
 
 module.exports = { createMainPublicationEvidence, mainPublicationImage, mainTerminalManifest,
-    readMainPublicationNode, mainPublicationNodeImage, COLLECTION };
+    readMainPublicationNode, mainPublicationNodeImage, withoutNodeTelemetry, COLLECTION };

@@ -25,6 +25,7 @@
  */
 
 const { Client } = require('ssh2');
+const { AsyncResource } = require('node:async_hooks');
 const { performance } = require('node:perf_hooks');
 const { createHash, timingSafeEqual } = require('node:crypto');
 // An advisory-only caller must not initialize the management singleton.
@@ -636,13 +637,43 @@ class NodeSSH {
         return this.#exec(command, options, verifyBeforeStdin);
     }
 
-    async #exec(command, options = {}, verifyBeforeStdin, assertConnection) {
-        const guarded = !this.usePool && verifyBeforeStdin !== undefined;
+    // Ordinary stopped-agent recovery only. The exec request can outlive a
+    // timeout during channel open; the fixed shell is inert without its permit.
+    async execMembershipRecovery(command, options, verify, verifyCurrent) {
+        const stdin = options?.stdin;
+        if (typeof verify !== 'function' || typeof verifyCurrent !== 'function' || !hasExecStdin(options) || typeof stdin !== 'string' ||
+            !/^[a-z0-9-]{1,63}\n(?![\s\S])/.test(stdin)) throw new Error('Invalid membership recovery exec');
+        const execOptions = { ...options, stdin };
+        this.#assertPinnedEndpoint();
+        const { ip, ssh } = this.node;
+        const port = ssh?.port || 22, username = ssh?.username || 'root';
+        const pooled = this.usePool;
+        const client = pooled ? await managementPool().getConnection(this.node, this.#hostKeyOptions) : this.directClient;
+        const socket = client?._sock;
+        const assertConnection = () => {
+            this.#assertPinnedEndpoint();
+            if (this.usePool !== pooled || this.node.ip !== ip || (this.node.ssh?.port || 22) !== port ||
+                (this.node.ssh?.username || 'root') !== username || !socket?.writable || socket.destroyed ||
+                socket.readableEnded || socket.writableEnded || client._sock !== socket ||
+                (!pooled && this.directClient !== client) || client.config?.host !== ip ||
+                client.config?.port !== port || client.config?.username !== username) {
+                throw Object.assign(new Error('REBUILD_MEMBERSHIP_AGENT_CONNECTION_CHANGED'), { code: 'REBUILD_MEMBERSHIP_AGENT_CONNECTION_CHANGED' });
+            }
+        };
+        assertConnection();
+        if (await verify() !== true) throw Object.assign(new Error('REBUILD_LOCK_LOST'), { code: 'REBUILD_LOCK_LOST' });
+        return this.#exec(command, execOptions, verify, assertConnection, client, verifyCurrent);
+    }
+
+    async #exec(command, options = {}, verifyBeforeStdin, assertConnection, recoveryClient, verifyRecoveryCurrent) {
+        const recovering = recoveryClient !== undefined;
+        const guarded = !recovering && !this.usePool && verifyBeforeStdin !== undefined;
         const watched = guarded || assertConnection;
         let stdinAttempted = false;
         const asFailure = error => {
             // This certifies no payload was submitted, not that the exec
-            // request or a stdin-free command did not reach the peer.
+            // request or a stdin-free command did not reach the peer. Never
+            // certify recovery, including refusals before the permit write.
             if (guarded && assertConnection && !stdinAttempted) {
                 const refusal = createExecStdinError();
                 stdinNotAttempted.add(refusal);
@@ -652,7 +683,7 @@ class NodeSSH {
         };
         try { if (assertConnection) assertConnection(); else this.#assertPinnedEndpoint(); }
         catch (error) { throw asFailure(guarded ? createExecStdinError() : error); }
-        if (this.usePool) {
+        if (this.usePool && !recovering) {
             return managementPool().exec(this.node, command, options, this.#hostKeyOptions);
         }
 
@@ -660,7 +691,7 @@ class NodeSSH {
         if (guarded && (!includesStdin || !this.#hostKeyOptions || typeof verifyBeforeStdin !== 'function')) {
             throw asFailure(createExecStdinError());
         }
-        const client = this.directClient;
+        const client = recoveryClient ?? this.directClient;
 
         return new Promise((resolve, reject) => {
             if (!client) {
@@ -695,10 +726,16 @@ class NodeSSH {
             const deadline = watched && execTimeout ? performance.now() + Number(execTimeout) : Infinity;
             const assertHandoff = () => {
                 if (assertConnection) assertConnection(); else this.#assertPinnedEndpoint();
-                if (this.usePool || client !== this.directClient || performance.now() >= deadline) throw createExecStdinError();
+                if ((!recovering && (this.usePool || client !== this.directClient)) || performance.now() >= deadline) {
+                    throw createExecStdinError();
+                }
             };
             const timer = execTimeout ? setTimeout(() => settle(includesStdin
                 ? createExecStdinError() : new Error(`Exec timeout (${execTimeout}ms)`)), execTimeout) : undefined;
+            // The pooled socket callback may belong to a different request.
+            // Re-enter the current Apply's scope for both authority checks;
+            // the lease verifier still rejects a revoked or released lease.
+            const recoverInApplyScope = recovering ? AsyncResource.bind(fn => fn(), 'RebuildMembershipRecovery') : null;
             try {
                 if (watched) {
                     this.#pendingStdin.add(revoke);
@@ -781,13 +818,17 @@ class NodeSSH {
                             },
                         });
                     };
-                    if (guarded) {
-                        void (async () => {
+                    if (guarded || recovering) {
+                        const handoff = async () => {
                             try {
                                 assertHandoff();
                                 const allowed = await verifyBeforeStdin();
                                 if (settled) return;
-                                if (allowed === false) return revoke();
+                                if (recovering ? allowed !== true : allowed === false) return revoke();
+                                // The reader or local lease can be lost while
+                                // awaiting the last authority read. No await
+                                // from these final checks to the permit write.
+                                if (recovering && verifyRecoveryCurrent() !== true) return revoke();
                                 assertHandoff();
                                 if (!assertConnection) {
                                     stopWatchingHandoff();
@@ -795,7 +836,9 @@ class NodeSSH {
                                 }
                                 startStdin();
                             } catch { revoke(); }
-                        })();
+                        };
+                        if (recovering) void recoverInApplyScope(handoff);
+                        else void handoff();
                     } else if (includesStdin) {
                         if (assertConnection) {
                             try { assertHandoff(); } catch { return revoke(); }

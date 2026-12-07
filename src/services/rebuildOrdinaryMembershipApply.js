@@ -10,37 +10,70 @@ const need = (value, code = 'REBUILD_PREVIEW_CHANGED') => { if (!value) throw fa
 const configPath = '/etc/cc-agent/config.json';
 const transportReasons = new Set(['ssh-timeout', 'ssh-no-reply', 'missing-exit', 'invalid-reply', 'remote-refused', 'sequence']);
 const localReasons = new Map([['REBUILD_PREVIEW_CHANGED', 'preimage'], ['REBUILD_LOCK_LOST', 'lock'],
+    ['REBUILD_MEMBERSHIP_AGENT_CONNECTION_CHANGED', 'agent-connection'],
+    ['REBUILD_MAIN_AUTHORITY_UNPROVED', 'agent-connection'],
+    ['REBUILD_L2TP_BINDING_MISMATCH', 'agent-connection'], ['REBUILD_L2TP_IDENTITY_CHANGED', 'agent-connection'],
+    ['REBUILD_MEMBERSHIP_AGENT_CONFIG_SHA_CHANGED', 'agent-config-sha'],
+    ['REBUILD_MEMBERSHIP_OPTIONS_CHANGED', 'options'], ['REBUILD_MEMBERSHIP_SNAPSHOT_CHANGED', 'snapshot'],
+    ['REBUILD_LINK_CHANGED', 'snapshot'], ['REBUILD_MEMBERSHIP_PROFILES_CHANGED', 'profiles'],
     ['REBUILD_READBACK_MISMATCH', 'readback'], ['REBUILD_NODE_COMMAND_FAILED', 'remote-refused'],
     ['REBUILD_MEMBERSHIP_AGENT_UNREADY', 'health'], ['REBUILD_NODE_USER_SYNC_UNCONFIRMED', 'sync-ack']]);
+
+// Label only the known preimage refusal; keep authority and transport errors
+// intact. Neither their text nor the inputs are logged.
+async function checked(check, code) {
+    let result;
+    try { result = await check(); }
+    catch (error) { if (error?.code !== 'REBUILD_PREVIEW_CHANGED') throw error; throw failure(code); }
+    need(result !== false, code);
+    return result;
+}
 
 // One original Apply/node lease, one ordinary portal writer. The additional
 // pinned transports are observation-only, never a fallback writer.
 async function activateOrdinaryMembership({ writer, reader, pair, before, observed, agentConfig, successor, card, target, sync,
-    verify, verifyOwner, verifyTrust, verifyOptions, verifyProfiles, observeMain, observeProfilePins, readMain, retain,
+    verify, verifyOwner, owned, verifyBindings, verifyTrust, verifyOptions, verifyProfiles, observeMain, observeProfilePins, readMain, retain,
     verifyPeers, closeWriter, closeReaders, finish, progress }) {
-    let stopAttempted = false, liveProfiles = false;
+    let stopAttempted = false, liveProfiles = false, pairConfirmed = false;
+    let configWriteUnconfirmed = false, startAttempted = false;
     let phase = 'preflight';
     const bridge = pair.find(row => row.profile === 'bridge').config;
     const main = pair.find(row => row.profile === 'main').config;
     const bridgeSha = profileSha256(profileBytes(bridge)), configSha = profileSha256(agentConfig.after);
+    const connectionCode = 'REBUILD_MEMBERSHIP_AGENT_CONNECTION_CHANGED';
+    const options = () => checked(verifyOptions, 'REBUILD_MEMBERSHIP_OPTIONS_CHANGED');
+    const snapshot = () => checked(verify, 'REBUILD_MEMBERSHIP_SNAPSHOT_CHANGED');
+    const owner = () => checked(verifyOwner, 'REBUILD_LOCK_LOST');
+    const profilesCode = 'REBUILD_MEMBERSHIP_PROFILES_CHANGED';
+    const profiles = includeMain => checked(() => verifyProfiles(includeMain), profilesCode);
+    const connection = async () => need(await checked(() => reader.verifyMainConnection(), connectionCode) === true, connectionCode);
+    const recoveryGuard = async () => {
+        await owner();
+        await checked(verifyBindings, connectionCode);
+        await connection(); // original reader, current card binding and agent endpoint
+        await owner();
+        return true;
+    };
+    const recoveryCurrent = () => owned() === true && reader.mainConnectionIssue() === undefined;
     const assertAgentConfig = async () => {
-        need(await reader.verifyMainConnection() === true);
+        await connection();
         const reply = await reader.observeMain(`set -eu; test ! -L /etc/cc-agent; test ! -L ${configPath}; `+
             `test -f ${configPath}; test "$(stat -c %s -- ${configPath})" -le 65536; exec /usr/bin/sha256sum -- ${configPath}`);
-        need(reply?.code === 0 && reply.stderr === '' && reply.stdout === `${agentConfig.beforeSha256}  ${configPath}\n`);
+        need(reply?.code === 0 && reply.stderr === '' && reply.stdout === `${agentConfig.beforeSha256}  ${configPath}\n`,
+            'REBUILD_MEMBERSHIP_AGENT_CONFIG_SHA_CHANGED');
     };
     const assertDrained = async () => {
         // Shutdown may atomically reformat MAIN. Compare all parsed fields,
         // including every client, to the original preimage. Bind that image
         // to a stable raw-file observation while leaving peer pins exact.
-        await verifyProfiles(false);
+        await profiles(false);
         await assertAgentConfig();
         const [pin] = await observeProfilePins(reader);
-        need(equal(await readMain(), before));
-        need(equal(await reader.readExact('main', pin[0]), before));
-        need(equal((await observeProfilePins(reader))[0], pin));
-        await verifyOptions();
-        await verify();
+        need(equal(await readMain(), before), profilesCode);
+        need(equal(await reader.readExact('main', pin[0]), before), profilesCode);
+        need(equal((await observeProfilePins(reader))[0], pin), profilesCode);
+        await options();
+        await snapshot();
     };
     const running = async (sha256, flows) => {
         need(await reader.verifyMainConnection() === true);
@@ -70,10 +103,10 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
     };
     try {
         await verifyTrust();
-        await verifyOptions();
-        await verifyProfiles(true);
-        need(equal(await observeMain(reader, card, true), observed));
-        await verify();
+        await options();
+        await profiles(true);
+        need(equal(await observeMain(reader, card, true), observed), profilesCode);
+        await snapshot();
         stopAttempted = true;
         phase = 'agent-stop';
         await writer.stopMembershipAgent();
@@ -84,19 +117,23 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
         progress?.success();
         progress?.start('publish');
         phase = 'publish';
-        await verifyOwner();
+        await owner();
         await writer.putPair(pair, () => { liveProfiles = true; });
-        need(liveProfiles);
+        need(liveProfiles, profilesCode);
+        pairConfirmed = true;
         phase = 'agent-config';
         await assertAgentConfig();
-        await verifyOptions();
-        await verify();
+        await options();
+        await snapshot();
+        configWriteUnconfirmed = true;
         await writer.putMembershipAgentConfig(agentConfig); // final SHA CAS lives at the atomic rename
-        await verify();
+        configWriteUnconfirmed = false;
+        await snapshot();
         phase = 'agent-start';
+        startAttempted = true;
         await writer.startMembershipAgent();
         phase = 'agent-health';
-        await ready(verify);
+        await ready(snapshot);
         const resume = await running(configSha, successor);
         need(!equal(resume.agent, observed.agent));
         const verifyResume = async endpoint => {
@@ -122,7 +159,7 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
         phase = 'verify';
         await verifyResume(target);
         await closeWriter();
-        await verifyPeers();
+        await checked(verifyPeers, profilesCode);
         const [mainPin, bridgePin] = await observeProfilePins(reader);
         need(bridgePin[0] === bridgeSha && equal(await reader.readExact('bridge', bridgeSha), bridge), 'REBUILD_READBACK_MISMATCH');
         need(equal(await reader.readExact('main', mainPin[0]), main), 'REBUILD_READBACK_MISMATCH');
@@ -157,6 +194,16 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
             } catch { /* Unconfirmed recovery or cleanup is not handback. */ }
         }
         retain();
+        if (pairConfirmed && !configWriteUnconfirmed && !startAttempted) {
+            // Restore availability, not the Apply: same writer, on-disk
+            // config, no /sync or finish. The transport also rejects any
+            // unconfirmed write or previously attempted start.
+            try {
+                await recoveryGuard();
+                await writer.startMembershipAgent(recoveryGuard, recoveryCurrent);
+                await ready(recoveryGuard);
+            } catch { /* Best effort cannot change the original unknown. */ }
+        }
         const reason = transportReasons.has(error?.membershipReason) ? error.membershipReason : localReasons.get(error?.code) ?? 'unconfirmed';
         try { require('../utils/logger').warn(JSON.stringify({ event: 'rebuild.membership.unknown', phase, reason })); }
         catch { /* Do not change the outcome for a log failure. */ }
