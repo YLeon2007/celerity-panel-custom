@@ -1341,8 +1341,8 @@
             '<div class="info-summary">' +
             '<span class="beta-badge">' + escHtml(i18n.betaBadge || 'BETA') + '</span>' +
             field(i18n.selectedSegment || 'Выбранный участок', escHtml(summary.chain)) +
-            '<p class="info-hint">' + escHtml(i18n.fullRouteUnconfirmed
-                || 'Полный применённый маршрут и выход не подтверждены.') + '</p>' +
+            (rebuild ? '' : '<p class="info-hint">' + escHtml(i18n.fullRouteUnconfirmed
+                || 'Полный применённый маршрут и выход не подтверждены.') + '</p>') +
             field('ti-login-2',     i18n.routeEntry     || 'Entry',             escHtml(summary.entry)) +
             field('ti-logout-2',    i18n.routeExit      || 'Exit',              escHtml(summary.exit)) +
             field('ti-shield-lock', i18n.routeEncryption || 'Tunnel encryption', escHtml(summary.encryption)) +
@@ -1418,7 +1418,8 @@
             unknown: i18n.routeUnknown || 'Целостность маршрута не подтверждена' };
         return field('ti-activity', i18n.linkState?.label || 'Link state',
             '<div data-link-state="' + escHtml(d.linkId) + '">' + linkStateValue(drawerLinkState(d)) + '</div>')
-            + field(i18n.routeStateLabel || 'Целостность маршрута', escHtml(routes[d.routeState] || routes.unknown))
+            + (!rebuild || d.routeState != null
+                ? field(i18n.routeStateLabel || 'Целостность маршрута', escHtml(routes[d.routeState] || routes.unknown)) : '')
             + (d.progress ? field(i18n.operationProgress || 'Задание / фаза / причина / следующее действие', escHtml(progressMessage(d.progress))) : '');
     }
 
