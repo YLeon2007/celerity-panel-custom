@@ -9,7 +9,7 @@ const { setTimeout: pause } = require('node:timers/promises');
 const { Client, Server, utils } = require('ssh2');
 const { performance } = require('node:perf_hooks');
 const net = require('node:net');
-const { minimumSrtt, readReverseTcpRtt } = require('../rebuildReverseTcpRtt');
+const { minimumSrtt, readReverseTcpRtt, readReverseTcpRttSample } = require('../rebuildReverseTcpRtt');
 const { createReverseObserver, projectLinkHealth } = require('../rebuildReverseLinkHealth');
 const cryptoService = require('../cryptoService');
 const pool = require('../sshPoolService');
@@ -61,8 +61,9 @@ function fixture(readLatency, role = 'relay') {
         collection: {
             async findOne(filter, options) {
                 assert.deepEqual(filter, { _id: linkId });
-                assert.deepEqual(options.projection, { rebuildApplied: 1 });
-                return { rebuildApplied: structuredClone(row.rebuildApplied) };
+                assert.deepEqual(options.projection, { rebuildApplied: 1, rebuildReverseObservation: 1 });
+                return structuredClone({ rebuildApplied: row.rebuildApplied,
+                    ...(Object.hasOwn(row, 'rebuildReverseObservation') && { rebuildReverseObservation: row.rebuildReverseObservation }) });
             },
             async updateOne(filter, update, options) {
                 assert.equal(filter._id, linkId);
@@ -89,7 +90,10 @@ function fixture(readLatency, role = 'relay') {
         assert.deepEqual(filter.cascadeRole.$in, ['portal', 'relay']);
         return query(() => state.node);
     } };
-    state.observer = createReverseObserver({ Link, Node, readLatency, request: async (receiver, path) => {
+    state.observer = createReverseObserver({ Link, Node, readLatency: readLatency && (async (...args) => {
+        const value = await readLatency(...args);
+        return typeof value === 'number' ? { latencyMs: value, latencyObservedAt: new Date(Date.now()) } : value;
+    }), request: async (receiver, path) => {
         assert.equal(receiver._id, listener);
         return state.request(path);
     } });
@@ -169,22 +173,130 @@ test('only a strictly valid applied reverse TCP tuple admits the agent and SSH p
     assert.deepEqual(f.writes, []);
 });
 
-test('SSH failure or missing RTT does not change status; failed agent proof clears latency and skips SSH', async () => {
+test('a skipped RTT cycle retains the original timestamp through three minutes without extending health', async t => {
+    const start = 1_800_000_000_000;
+    let now = start;
+    t.mock.method(Date, 'now', () => now);
     let calls = 0, read = () => 9;
     const f = fixture(() => { calls++; return read(); });
     assert.equal(await f.observer.manual(linkId), true);
     assert.equal(projectLinkHealth(f.row, true).latencyMs, 9);
+    now += 91_000;
+    assert.equal(projectLinkHealth(f.row, true).status, 'deployed', 'retained RTT does not extend agent liveness');
+    assert.equal(projectLinkHealth(f.row, true).latencyMs, null);
     for (read of [() => null, async () => { throw Error('advisory failure'); }, () => Infinity]) {
         assert.equal(await f.observer.manual(linkId), true);
-        assert.equal(f.row.rebuildReverseObservation.latencyMs, null);
-        assert.equal(projectLinkHealth(f.row, true).status, 'online');
-        assert.equal(projectLinkHealth(f.row, true).latencyMs, null);
+        assert.equal(projectLinkHealth(f.row, true).latencyMs, 9);
+        assert.equal(+f.row.rebuildReverseObservation.latencyObservedAt, start);
+        assert.equal(+f.row.rebuildReverseObservation.observedAt, now);
+        now += 1000;
     }
     f.request = path => positive(path, false);
     assert.equal(await f.observer.manual(linkId), false);
     assert.equal(calls, 4);
-    assert.equal(f.row.rebuildReverseObservation.latencyMs, null);
     assert.equal(projectLinkHealth(f.row, true).status, 'deployed');
+    assert.equal(projectLinkHealth(f.row, true).latencyMs, null);
+    f.request = positive;
+    read = () => null;
+    now = start + 180_000;
+    assert.equal(await f.observer.manual(linkId), true);
+    assert.equal(projectLinkHealth(f.row, true).latencyMs, 9);
+    now++;
+    assert.equal(projectLinkHealth(f.row, true).status, 'online');
+    assert.equal(projectLinkHealth(f.row, true).latencyMs, null);
+    assert.equal(await f.observer.manual(linkId), true);
+    assert.equal(f.row.rebuildReverseObservation.latencyMs, null);
+    assert.equal(f.row.rebuildReverseObservation.latencyObservedAt, undefined);
+});
+
+test('a missing sample does not retain RTT across applied generation, dial tuple or node binding changes', async t => {
+    let now = 1_800_000_000_000;
+    t.mock.method(Date, 'now', () => now);
+    for (const change of [
+        f => { f.row.rebuildApplyEpoch = 'd'.repeat(32); },
+        f => { f.row.updatedAt = new Date(now); },
+        f => { f.row.rebuildApplied.port = f.row.tunnelPort = port + 1; f.request = path => {
+            const response = positive(path);
+            response.data = JSON.stringify({ ...JSON.parse(response.data), port: port + 1 });
+            return response;
+        }; },
+        f => { f.node.ip = '192.0.2.4'; },
+        f => { f.peerIp = '192.0.2.4'; },
+        f => { f.node.ssh.hostKeySha256 = 'b'.repeat(64); },
+        f => { f.node.ssh.password = cryptoService.encrypt(randomUUID()); },
+    ]) {
+        let sampleMs = 9;
+        const f = fixture(() => sampleMs);
+        assert.equal(await f.observer.manual(linkId), true);
+        assert.equal(projectLinkHealth(f.row, true).latencyMs, 9);
+        now += 1000;
+        change(f);
+        sampleMs = null;
+        assert.equal(await f.observer.manual(linkId), true);
+        assert.equal(projectLinkHealth(f.row, true).status, 'online');
+        assert.equal(projectLinkHealth(f.row, true).latencyMs, null);
+        assert.equal(f.row.rebuildReverseObservation.latencyObservedAt, undefined);
+    }
+});
+
+test('a cache sample predating a dialer binding change cannot repopulate the RTT', async t => {
+    const start = 1_800_000_000_000;
+    let now = start, captured = start;
+    t.mock.method(Date, 'now', () => now);
+    const f = fixture(() => ({ latencyMs: 9, latencyObservedAt: new Date(captured) }));
+    assert.equal(await f.observer.manual(linkId), true);
+    assert.equal(projectLinkHealth(f.row, true).latencyMs, 9);
+    captured += 1000; // Another link took a snapshot before this peer changed.
+    now += 2000;
+    f.peerIp = '192.0.2.4';
+    assert.equal(await f.observer.manual(linkId), true);
+    assert.equal(projectLinkHealth(f.row, true).latencyMs, null);
+    now += 1000;
+    f.peerIp = peerIp;
+    assert.equal(await f.observer.manual(linkId), true);
+    assert.equal(projectLinkHealth(f.row, true).latencyMs, null);
+    now += 1000;
+    captured = now;
+    assert.equal(await f.observer.manual(linkId), true);
+    assert.equal(projectLinkHealth(f.row, true).latencyMs, 9);
+});
+
+test('Apply display pause does not extend the RTT lifetime or publish through a held lock', async t => {
+    const { connection } = require('mongoose');
+    const { reverseSample } = require('../rebuildReverseLinkHealth');
+    const { duringHealthApply, pausedLinkHealth } = require('../rebuildLinkHealthPublication');
+    const start = 1_800_000_000_000;
+    let now = start, ms = 9, lockAttempts = 0;
+    t.mock.method(Date, 'now', () => now);
+    const f = fixture(() => ms);
+    assert.equal(await f.observer.manual(linkId), true);
+    ms = null;
+    now += 170_000;
+    assert.equal(await f.observer.manual(linkId), true); // fresh health, older RTT
+    const before = f.row;
+    const oldFlag = process.env.C3_REBUILD_REMOVE_UNREACHABLE;
+    process.env.C3_REBUILD_REMOVE_UNREACHABLE = '1';
+    t.after(() => {
+        if (oldFlag === undefined) delete process.env.C3_REBUILD_REMOVE_UNREACHABLE;
+        else process.env.C3_REBUILD_REMOVE_UNREACHABLE = oldFlag;
+    });
+    t.mock.method(connection, 'collection', name => {
+        assert.equal(name, 'c3_rebuild_locks');
+        return { async insertOne() { lockAttempts++; throw Object.assign(new Error('fixture busy'), { code: 11000 }); } };
+    });
+    const projection = reverseSample(before);
+    await duringHealthApply(async () => {
+        assert.equal(pausedLinkHealth(projection, now).latencyMs, 9);
+        assert.equal(await f.observer.manual(linkId), false);
+        assert.equal(f.row, before, 'busy publication must not replace the proof');
+        now = start + 180_001;
+        const paused = pausedLinkHealth(projection, now);
+        assert.equal(paused.status, 'online');
+        assert.equal(paused.checkedAt, start + 170_000);
+        assert.equal(paused.latencyMs, null);
+    });
+    assert.equal(lockAttempts, 1);
+    assert.equal(f.writes.length, 2);
 });
 
 test('re-Apply during SSH rejects the old publication, even on the exact same port', { timeout: 2000 }, async () => {
@@ -267,6 +379,10 @@ test('stock periodic sweep and health route publish latencyMs through the real M
     const Link = require('../../models/cascadeLinkModel');
     const Node = require('../../models/hyNodeModel');
     const cascade = require('../cascadeService');
+    const start = 1_800_000_000_000;
+    let now = start, monotonic = performance.now(), stdout = sample;
+    t.mock.method(Date, 'now', () => now);
+    t.mock.method(performance, 'now', () => monotonic);
     const f = fixture();
     const row = { ...f.row, _id: new ObjectId(linkId), portalNode: new ObjectId(listener), bridgeNode: new ObjectId(dialer),
         rebuildApplied: { ...f.row.rebuildApplied, listener: new ObjectId(listener) } };
@@ -292,6 +408,9 @@ test('stock periodic sweep and health route publish latencyMs through the real M
             assert.equal($set.lastHealthCheck, null);
         } else {
             assert.deepEqual(Object.keys($set), ['rebuildReverseObservation']);
+            assert.ok(BSON.serialize({ proof: filter.rebuildReverseObservation }).equals(BSON.serialize({
+                proof: row.rebuildReverseObservation ?? { $exists: false },
+            })), 'native CAS includes the full ordered observation preimage');
         }
         Object.assign(row, BSON.deserialize(BSON.serialize($set)));
         return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
@@ -300,7 +419,7 @@ test('stock periodic sweep and health route publish latencyMs through the real M
     const ssh = t.mock.method(NodeSSH.prototype, 'readTcpInfo', async function () {
         assert.equal(String(this.node._id), listener);
         assert.ok(this.node.ssh.password === storedPassword);
-        return { code: 0, stdout: sample, stderr: '' };
+        return { code: 0, stdout, stderr: '' };
     });
     await cascade.healthCheckRebuildReverse();
     assert.equal(ssh.mock.callCount(), 1);
@@ -310,12 +429,50 @@ test('stock periodic sweep and health route publish latencyMs through the real M
 
     const app = express();
     app.use('/cascade', require('../../routes/cascade'));
-    const response = await request(app, `/cascade/links/${linkId}/health`, { method: 'GET', session: { authenticated: true } });
+    const health = () => request(app, `/cascade/links/${linkId}/health`, { method: 'GET', session: { authenticated: true } });
+    now += 50_000;
+    monotonic += 50_000;
+    const response = await health();
     assert.equal(response.status, 200);
     assert.equal(response.headers['cache-control'], 'no-store');
     const { healthy, status, latencyMs, ...rest } = JSON.parse(response.body);
     assert.deepEqual({ healthy, status, latencyMs }, { healthy: true, status: 'online', latencyMs: 25.123 });
     assert.deepEqual(Object.keys(rest).sort(), ['lastHealthCheck', 'observationExpiresAt']);
+    assert.equal(ssh.mock.callCount(), 1, 'explicit health uses the cached snapshot');
+    assert.equal(+row.rebuildReverseObservation.observedAt, now);
+    assert.equal(+row.rebuildReverseObservation.latencyObservedAt, start);
+    assert.equal(Object.hasOwn(await Link.findById(row._id).lean(), 'rebuildReverseObservation'), false);
+    const scoped = await Link.findById(row._id).select('+rebuildReverseObservation').lean();
+    assert.equal(+scoped.rebuildReverseObservation.latencyObservedAt, start);
+    assert.equal(Object.hasOwn(Link.hydrate(scoped).toJSON(), 'rebuildReverseObservation'), false);
+    assert.equal(+Link.hydrate(scoped).get('rebuildReverseObservation.latencyObservedAt'), start, 'real strict ODM preserves the Date');
+
+    // Same listener and port after Apply: the pre-Apply cached snapshot must
+    // not repopulate the new generation even when authenticated health succeeds.
+    row.updatedAt = new Date(now);
+    row.rebuildApplyEpoch = 'e'.repeat(32);
+    delete row.rebuildReverseObservation;
+    now++;
+    assert.equal(JSON.parse((await health()).body).latencyMs, null);
+    assert.equal(ssh.mock.callCount(), 1);
+    assert.equal(row.rebuildReverseObservation.latencyObservedAt, undefined);
+
+    now = start + 60_000;
+    monotonic += 10_000;
+    assert.equal(JSON.parse((await health()).body).latencyMs, 25.123);
+    assert.equal(ssh.mock.callCount(), 2);
+    const captured = now;
+    now += 121_000;
+    monotonic += 121_000;
+    stdout = '';
+    assert.equal(JSON.parse((await health()).body).latencyMs, 25.123, 'expired snapshot plus empty SSH retains recent RTT');
+    assert.equal(+row.rebuildReverseObservation.latencyObservedAt, captured);
+    now = captured + 180_001;
+    monotonic += 59_001;
+    assert.equal(projectLinkHealth(row, true).latencyMs, null, 'read-time expiry does not require a health publication');
+    assert.equal(JSON.parse((await health()).body).latencyMs, null, 'empty cache cannot resurrect the old timestamp');
+    assert.equal(ssh.mock.callCount(), 3);
+    assert.equal(row.rebuildReverseObservation.latencyObservedAt, undefined);
 });
 
 // Real ssh2 on both ends. Behaviour is assigned per accepted connection so a
@@ -535,24 +692,74 @@ test('one shared receiver snapshot: all local ports, dialer matching, TTL, exact
     assert.equal(ssh.mock.callCount(), 9, 'invalid pin cannot use the cached no-pin snapshot');
 });
 
-test('RTT concurrency is capped at two, one per node including credential drift; saturation sheds work', async t => {
+test('11 links across four listeners share four SSH snapshots, with per-port and peer attribution', async t => {
     const hold = deferred();
-    const ssh = t.mock.method(NodeSSH.prototype, 'readTcpInfo', () => hold.promise);
-    const a = { ...fixture().node, _id: randomUUID() };
-    const b = { ...a, ssh: { ...a.ssh }, _id: randomUUID() }, c = { ...a, _id: randomUUID() };
-    const first = readReverseTcpRtt(a, port, peerIp);
-    const joined = readReverseTcpRtt(structuredClone(a), port, peerIp);
-    const second = readReverseTcpRtt(b, port, peerIp);
-    const rotated = { ...a, ssh: { ...a.ssh, password: cryptoService.encrypt(randomUUID()) } };
-    assert.equal(await readReverseTcpRtt(rotated, port, peerIp), null);
-    assert.equal(await readReverseTcpRtt(c, port, peerIp), null);
-    assert.equal(ssh.mock.callCount(), 2);
-    a.ssh.port++;
-    hold.resolve({ code: 0, stdout: sample, stderr: '' });
-    assert.deepEqual(await Promise.all([first, joined, second]), [null, 25.123, 25.123]);
-    assert.equal(ssh.mock.callCount(), 2, 'no delayed dial after load shedding');
-    assert.equal(await readReverseTcpRtt(c, port, peerIp), 25.123);
-    assert.equal(ssh.mock.callCount(), 3);
+    const listeners = Array.from({ length: 4 }, () => ({ ...fixture().node, _id: randomUUID() }));
+    const links = Array.from({ length: 11 }, (_, i) => ({ node: listeners[i % 4], port: port + i, ms: i + 1 }));
+    const ssh = t.mock.method(NodeSSH.prototype, 'readTcpInfo', async function () {
+        await hold.promise;
+        const stdout = links.filter(l => l.node._id === this.node._id)
+            .map(l => sample.replace(String(port), String(l.port)).replace('25.123', String(l.ms))).join('');
+        return { code: 0, stdout, stderr: '' };
+    });
+    const pending = links.map(l => readReverseTcpRtt(structuredClone(l.node), l.port, peerIp));
+    hold.resolve();
+    let values;
+    try { values = await Promise.all(pending); } finally {
+        t.diagnostic(`links=${links.length} nonNull=${values?.filter(x => x !== null).length} sshSnapshots=${ssh.mock.callCount()}`);
+    }
+    assert.deepEqual(values, links.map(l => l.ms));
+    assert.equal(ssh.mock.callCount(), 4);
+    assert.equal(await readReverseTcpRtt(listeners[0], port, '192.0.2.3'), null);
+});
+
+test('RTT overload is FIFO and bounded; queued work expires without any late SSH', { timeout: 6500 }, async t => {
+    const nodes = Array.from({ length: 22 }, () => ({ ...fixture().node, _id: randomUUID() }));
+    const position = new Map(nodes.map((node, i) => [node._id, i]));
+    const entered = nodes.map(deferred), held = nodes.map(deferred);
+    const order = [];
+    let active = 0, peak = 0;
+    const reply = { code: 0, stdout: sample, stderr: '' };
+    t.mock.method(NodeSSH.prototype, 'readTcpInfo', async function () {
+        const i = position.get(this.node._id);
+        active++;
+        peak = Math.max(peak, active);
+        order.push(i);
+        entered[i].resolve();
+        await held[i].promise;
+        active--;
+        return reply;
+    });
+    const start = performance.now();
+    const pending = nodes.map(node => readReverseTcpRtt(node, port, peerIp));
+    const joined = readReverseTcpRtt(structuredClone(nodes[4]), port, peerIp);
+    const rotated = node => ({ ...node, ssh: { ...node.ssh, port: 2222 } });
+    try {
+        assert.deepEqual(order, [0, 1, 2, 3]);
+        assert.equal(await readReverseTcpRtt(rotated(nodes[0]), port, peerIp), null);
+        assert.equal(await readReverseTcpRtt(rotated(nodes[4]), port, peerIp), null);
+        assert.deepEqual(await Promise.all(pending.slice(20)), [null, null], 'backlog is capped at 16 distinct listeners');
+        nodes[0].ssh.port = 2222;
+        held[0].resolve();
+        await entered[4].promise;
+        assert.deepEqual(order, [0, 1, 2, 3, 4]);
+        assert.equal(await pending[0], null, 'active caller with a changed card cannot consume old RTT');
+        held[4].resolve();
+        await entered[5].promise;
+        assert.equal(await pending[4], 25.123);
+        assert.equal(await joined, 25.123);
+        assert.deepEqual(await Promise.all(pending.slice(6, 20)), Array(14).fill(null));
+        const elapsed = performance.now() - start;
+        assert.ok(elapsed >= 2900 && elapsed < 3800, `slot timeout measured at ${elapsed}ms`);
+        t.diagnostic(`peak=${peak} admitted=${order.length} timedOut=14 overflow=2 queueMs=${elapsed.toFixed(1)}`);
+    } finally {
+        for (const entry of held) entry.resolve();
+        await Promise.all(pending);
+    }
+    assert.equal(peak, 4);
+    assert.deepEqual(order, [0, 1, 2, 3, 4, 5], 'timed-out requests must not start after slots release');
+    assert.equal(await readReverseTcpRtt(nodes[6], port, peerIp), 25.123, 'a later explicit request can use the slot');
+    assert.deepEqual(order, [0, 1, 2, 3, 4, 5, 6]);
 });
 
 test('RTT errors warn at most once per node in ten minutes and never expose raw diagnostics', async t => {
@@ -610,7 +817,7 @@ test('SSH errors, capped output, and missing RTT do not suppress agent publicati
         ack => { const c = ack(); c.resume(); c.stderr.write(Buffer.alloc(1024 * 1024 + 1)); }];
     const peer = await sshPeer(t, index => ({ exec: execs[index] }));
     for (let i = 0; i < execs.length; i++) {
-        const f = fixture(readReverseTcpRtt);
+        const f = fixture(readReverseTcpRttSample);
         f.node = { ...f.node, ...peer.card() };
         // The observation fixture asserts the linked receiver id.
         f.node._id = listener;
@@ -633,7 +840,7 @@ test('native SSH gives readiness and unacknowledged exec independent five-second
         password: ctx => setTimeout(() => ctx.accept(), 1200),
         exec: () => execSeen.resolve(performance.now()),
     }));
-    const f = fixture(readReverseTcpRtt);
+    const f = fixture(readReverseTcpRttSample);
     Object.assign(f.node, peer.card(listener));
     f.node.ssh.hostKeySha256 = peer.pin;
     const probe = f.observer.manual(linkId);

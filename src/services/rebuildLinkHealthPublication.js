@@ -39,7 +39,8 @@ function pausedLinkHealth(sample, now = Date.now()) {
         const blocked = entry?.key === sample.key && entry.apply === activeApply;
         until = Math.max(until, Math.min(now + activeDisplayLeaseMs, blocked ? Infinity : sample.expires));
     }
-    if (until > now) return { status: sample.status, checkedAt: sample.at, latencyMs: sample.latencyMs, until };
+    if (until > now) return { status: sample.status, checkedAt: sample.at,
+        latencyMs: (sample.latencyAt ?? -Infinity) <= now && now <= (sample.latencyExpiresAt ?? Infinity) ? sample.latencyMs : null, until };
 }
 
 // Serialize only final DB publications, not probes. The local queue keeps

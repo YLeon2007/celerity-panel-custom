@@ -80,7 +80,7 @@ function topologyApplied(receipt) {
 }
 
 const reverseObserver = createReverseObserver({ Link: CascadeLink, Node: HyNode,
-    readLatency: require('./rebuildReverseTcpRtt').readReverseTcpRtt,
+    readLatency: require('./rebuildReverseTcpRtt').readReverseTcpRttSample,
     request: (...args) => require('./syncService').readRebuildReverseObservation(...args) });
 
 function forwardSample(row) {
