@@ -22,6 +22,8 @@ const latencyBindingKey = randomBytes(32);
 const latencies = new Map();
 const maxLatencies = 4096;
 const timeoutMs = 2_000; // Mongo reads/writes.
+const primary = { readPreference: 'primary' };
+const rttRead = { ...primary, maxTimeMS: timeoutMs, timeoutMS: timeoutMs };
 // Agent samples the native heartbeat for 11s, with a 13s handler deadline.
 const observationTimeoutMs = 15_000;
 const concurrency = 5;
@@ -103,18 +105,55 @@ function latencyTime(sample, row) {
     return Number.isFinite(sample?.latencyMs) && sample.latencyMs > 0 && at > +row.updatedAt ? at : NaN;
 }
 const freshLatency = (at, now) => at <= now && now - at <= maxLatencyAgeMs;
+const sameProof = (a, b) => isDeepStrictEqual(a, b) && isDeepStrictEqual(Object.keys(a ?? {}), Object.keys(b ?? {}));
 
-function rememberedLatency(row, target) {
+function latencyState(row, target) {
     const proof = row.rebuildReverseObservation;
     if (!target || proof?.generation !== target.generation) return;
     const rtt = latencies.get(target.linkId);
-    if (rtt && isDeepStrictEqual(proof, rtt.proof)) return rtt;
+    if (rtt && sameProof(proof, rtt.proof)) return rtt;
 }
 
-function latencyBinding(node, peerIp) {
-    if (!node || !isIP(peerIp) || peerIp.includes('%') || (!node.ssh?.password && !node.ssh?.privateKey)) return null;
-    return createHmac('sha256', latencyBindingKey).update(JSON.stringify([mainCardBinding(node),
-        node.xray?.agentPort, node.xray?.agentTls, node.ssh.port, node.ssh.username, node.ssh.password, node.ssh.privateKey, peerIp])).digest('hex');
+function rememberedLatency(row, target) {
+    const state = latencyState(row, target);
+    return state?.verified ? state.rtt : undefined;
+}
+
+const bindingHash = fields => createHmac('sha256', latencyBindingKey).update(JSON.stringify(fields)).digest('hex');
+function latencyCard(node) {
+    if (!node?.xray?.agentToken || (!node.ssh?.password && !node.ssh?.privateKey)) return null;
+    try {
+        return bindingHash([mainCardBinding(node), node.xray.agentPort, node.xray.agentTls,
+            node.ssh.port, node.ssh.username, node.ssh.password, node.ssh.privateKey]);
+    } catch { return null; } // Invalid stored identity is a confirmed refusal for RTT only.
+}
+
+function rememberLatency(linkId, state) {
+    latencies.delete(linkId);
+    if (!state) return;
+    latencies.set(linkId, state);
+    if (latencies.size > maxLatencies) latencies.delete(latencies.keys().next().value);
+}
+
+function resolveLatency(row, target, previous, probe, checkedCard, established) {
+    const { card, peer, checkedPeer, sample, boundAt } = probe;
+    const changed = (before, after) => before !== undefined && after !== undefined && before !== after;
+    const rebound = changed(previous?.card, card) || changed(previous?.peer, peer);
+    const moved = changed(card, checkedCard) || changed(peer, checkedPeer);
+    const now = Date.now();
+    // Unknown reads hide RTT, not its history. An observed change is sticky:
+    // a still-cached snapshot must not revive the old RTT on an A -> B -> A.
+    const prior = row.rebuildReverseObservation;
+    const priorAt = dateMs(prior?.observedAt);
+    const initialFloor = prior?.generation === target.generation && Number.isFinite(priorAt) ? priorAt : -Infinity;
+    const floor = Math.max(previous?.floor ?? initialFloor, rebound ? boundAt : -Infinity, moved ? now : -Infinity);
+    const verified = Boolean(card && checkedCard === card && peer && checkedPeer === peer);
+    const retained = !rebound && !moved && freshLatency(previous?.rtt?.at, now) ? previous.rtt : undefined;
+    const at = latencyTime(sample, row);
+    const fresh = established && verified && at > floor && at > (retained?.at ?? -Infinity) && freshLatency(at, now);
+    return { card: checkedCard === undefined ? card : checkedCard,
+        peer: checkedPeer === undefined ? (peer === undefined ? previous?.peer : peer) : checkedPeer,
+        floor, verified, rtt: fresh ? { ms: sample.latencyMs, at } : retained };
 }
 
 // Read-time expiry also covers a stopped cron, and raw legacy status is never proof.
@@ -150,7 +189,8 @@ function reverseSample(row) {
     const rtt = proof.established ? rememberedLatency(row, target) : undefined;
     const rttAt = rtt?.at;
     const latencyMs = rtt?.ms ?? null;
-    return { id: target.linkId, key: JSON.stringify([target.generation, at, status, latencyMs, rttAt]),
+    // Late advisory RTT must not change the identity of a paused proof.
+    return { id: target.linkId, key: JSON.stringify([target.generation, at, status, proof.latencyMs]),
         at, expires: at + maxAgeMs, status, latencyMs,
         ...(latencyMs !== null && { latencyAt: rttAt, latencyExpiresAt: rttAt + maxLatencyAgeMs }) };
 }
@@ -186,50 +226,74 @@ async function getObservation(request, node, { linkId, port, identity }) {
 }
 
 function createReverseObserver({ Link, Node, request, readLatency }) {
-    const inFlight = new Map();
+    const inFlight = new Map(), background = new Map();
     let sweeping = false, manualBusy = false, cursor;
-    const receiver = listener => Node.findOne({ _id: listener, active: true, type: 'xray', useCustomConfig: { $ne: true },
-        cascadeRole: { $in: ['portal', 'relay'] } }).select(`${MAIN_CARD_SELECT} ssh.password ssh.privateKey`)
+    const receiver = (listener, options = primary) => Node.findOne({ _id: listener, active: true, type: 'xray', useCustomConfig: { $ne: true },
+        cascadeRole: { $in: ['portal', 'relay'] } }, undefined, options).select(`${MAIN_CARD_SELECT} ssh.password ssh.privateKey`)
         .maxTimeMS(timeoutMs).lean();
-    const peer = dialer => Node.findOne({ _id: dialer, active: true }).select('ip').maxTimeMS(timeoutMs).lean();
-    async function observe(row, target) {
+    async function peerIp(dialer) {
+        try {
+            const ip = (await Node.findOne({ _id: dialer, active: true }, 'ip', rttRead).lean())?.ip;
+            return isIP(ip) && !ip.includes('%') ? ip : null;
+        } catch { return undefined; } // Unverified, unlike an acknowledged missing/invalid peer.
+    }
+    async function probeLatency(node, target, measure) {
+        const card = latencyCard(node);
+        const ip = card ? await peerIp(target.dialer) : undefined;
+        const boundAt = Date.now();
+        if (!ip) return { card, peer: ip, boundAt };
+        let sample;
+        if (measure && readLatency) {
+            try { sample = await readLatency(node, target.port, ip); } catch { /* Advisory only. */ }
+        }
+        const checked = await peerIp(target.dialer);
+        return { card, peer: bindingHash(ip), checkedPeer: checked ? bindingHash(checked) : checked, sample, boundAt };
+    }
+
+    function collectAfterProof(row, target, proof, node, previous, pending) {
+        const { linkId, listener } = target;
+        // Bound per-link continuations as well as the SSH service's separate
+        // worker/slot queue. No deferred DB writes or publication lock held.
+        if (background.has(linkId) || background.size >= batchSize) return;
+        const work = (async () => {
+            const probe = await probeLatency(node, target, proof.established);
+            if (latencies.get(linkId) !== pending) return;
+            let checkedCard;
+            try { checkedCard = latencyCard(await receiver(listener, rttRead)); } catch { /* Unverified. */ }
+            const state = resolveLatency(row, target, previous, probe, checkedCard, proof.established);
+            // Read the current applied subject as well as the exact proof:
+            // Apply and a stock observer need not touch this process's state.
+            const current = await Link.findOne({ _id: row._id, ...tupleFilter }, undefined, rttRead)
+                .select(observationSelect).lean();
+            if (latencies.get(linkId) === pending && current && subject(current)?.generation === target.generation
+                && sameProof(current.rebuildReverseObservation, proof)) rememberLatency(linkId, { ...state, proof });
+        })().catch(() => { /* RTT cannot affect health or retry a publication. */ }).finally(() => background.delete(linkId));
+        background.set(linkId, work);
+        return work;
+    }
+
+    async function observe(row, target, periodic, flight) {
         const observedAt = new Date(Date.now());
         const node = await receiver(target.listener);
         let observation = node?.xray?.agentToken ? await getObservation(request, node, target) : null;
         const prior = row.rebuildReverseObservation;
-        const remembered = rememberedLatency(row, target);
-        const priorAt = remembered?.at;
-        let sample, peerIp, binding;
-        const canRetain = freshLatency(priorAt, +observedAt);
-        // The authenticated agent is the health proof. RTT is advisory only.
-        if (node?.xray?.agentToken && (node.ssh?.password || node.ssh?.privateKey) &&
-            ((observation === true && readLatency) || canRetain)) {
-            try {
-                peerIp = (await peer(target.dialer))?.ip;
-                binding = latencyBinding(node, peerIp);
-                if (binding && observation === true && readLatency) sample = await readLatency(node, target.port, peerIp);
-            } catch { /* Advisory only. */ }
-            if (binding && (sample || canRetain)) {
-                try { if ((await peer(target.dialer))?.ip !== peerIp) binding = null; }
-                catch { binding = null; }
-            } else binding = null;
-        }
+        const previous = latencyState(row, target);
+        const wantsLatency = (observation === true && readLatency) || previous;
+        // The manual path can include a fresh RTT in its single legacy proof.
+        // Cron must not wait for any advisory reads before acknowledging health.
+        const probe = !periodic && wantsLatency ? await probeLatency(node, target, observation === true) : undefined;
         let current;
         if (observation !== null) {
-            current = await receiver(target.listener);
+            current = await receiver(target.listener) ?? null;
             if (!current || current.ip !== node.ip || current.xray?.agentToken !== node.xray.agentToken
-                || current.xray?.agentPort !== node.xray.agentPort || current.xray?.agentTls !== node.xray.agentTls) observation = null;
-        } else if (binding) {
-            try { current = await receiver(target.listener); } catch { /* Retention is advisory. */ }
-        }
-        if (binding) {
-            try { if (binding !== latencyBinding(current, peerIp)) binding = null; }
-            catch { binding = null; }
+                || current.xray?.agentPort !== node.xray?.agentPort || current.xray?.agentTls !== node.xray.agentTls) observation = null;
+        } else if (probe?.card) {
+            try { current = await receiver(target.listener, rttRead) ?? null; } catch { /* Unverified. */ }
         }
         // Receipt order differs between native settlement and the ODM. Check
         // the readback by value, but use its unchanged BSON field order at CAS.
         const persisted = await Link.collection.findOne({ _id: row._id }, {
-            projection: { rebuildApplied: 1, rebuildReverseObservation: 1 }, maxTimeMS: timeoutMs,
+            ...primary, projection: { rebuildApplied: 1, rebuildReverseObservation: 1 }, maxTimeMS: timeoutMs,
         });
         if (!isDeepStrictEqual(persisted?.rebuildApplied, row.rebuildApplied) ||
             !isDeepStrictEqual(persisted?.rebuildReverseObservation, prior)) return false;
@@ -237,26 +301,19 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
         const now = Date.now();
         if (now < +observedAt || now >= +observedAt + maxAgeMs) observation = null;
         const established = observation === true;
-        const sameBinding = binding && binding === remembered?.binding;
-        const retain = sameBinding && freshLatency(priorAt, now);
-        // If the previous proof could not retain this binding, a snapshot
-        // predating that proof cannot repopulate the RTT (e.g. peer A -> B -> A).
-        const floor = sameBinding && Number.isFinite(priorAt) ? priorAt : dateMs(prior?.observedAt);
-        const nextAt = latencyTime(sample, row);
-        const fresh = established && binding && freshLatency(nextAt, now) &&
-            (!prior || sameBinding || nextAt >= +observedAt) &&
-            (!Number.isFinite(floor) || nextAt > floor);
-        const rtt = fresh ? { ms: sample.latencyMs, at: nextAt, binding } : retain ? remembered : null;
+        const state = probe && resolveLatency(row, target, previous, probe,
+            current === undefined ? undefined : latencyCard(current), established);
         const exact = key => Object.hasOwn(row, key) ? row[key] : { $exists: false };
         // Preserve both the legacy BSON order and the meaning of its RTT:
         // OLD cannot tell a cached/retained sample from a new measurement.
         const proof = { version: 1, generation: target.generation, observedAt, established,
-            latencyMs: fresh && nextAt >= +observedAt ? rtt.ms : null, ...(observation === false && { confirmed: true }) };
+            latencyMs: established && state?.verified && state.rtt?.at >= +observedAt && state.rtt !== previous?.rtt
+                ? state.rtt.ms : null, ...(observation === false && { confirmed: true }) };
         const update = { rebuildReverseObservation: proof };
         const write = async () => {
             await Link.validate(update, ['rebuildReverseObservation']);
             // Bypass Mongoose filter casting and automatic timestamps.
-            const result = await Link.collection.updateOne({ ...tupleFilter,
+            return Link.collection.updateOne({ ...tupleFilter,
                 _id: row._id, portalNode: row.portalNode, bridgeNode: row.bridgeNode,
                 updatedAt: row.updatedAt, rebuildApplyEpoch: exact('rebuildApplyEpoch'),
                 tunnelPort: row.tunnelPort, tunnelUuid: row.tunnelUuid, tunnelEncryption: exact('tunnelEncryption'),
@@ -267,51 +324,57 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
                 // the same document. It must still be the receipt object.
                 'rebuildApplied.0': { $exists: false },
             }, { $set: update }, { maxTimeMS: timeoutMs });
-            if (result?.acknowledged === true && result.matchedCount === 1) {
-                latencies.delete(target.linkId);
-                if (rtt) {
-                    latencies.set(target.linkId, { ...rtt, proof });
-                    if (latencies.size > maxLatencies) latencies.delete(latencies.keys().next().value);
-                }
-            }
-            return result;
         };
         const result = serializeLinkHealth() ? await publishLinkHealth(async () => checkedHealthWrite(await write()), reverseSample(row)) : await write();
-        return result?.matchedCount === 1 && established;
+        if (result?.acknowledged !== true || result.matchedCount !== 1) return false;
+        const pending = periodic && ((established && readLatency) || previous)
+            ? { ...previous, proof, verified: false } : undefined;
+        rememberLatency(target.linkId, pending ?? (state && { ...state, proof }));
+        if (pending) flight.rtt = collectAfterProof(row, target, proof, current === undefined ? node : current, previous, pending);
+        return established;
     }
 
-    function sample(row) {
+    const joinManual = async flight => {
+        const established = await flight.work;
+        await flight.rtt;
+        return established;
+    };
+    function sample(row, periodic) {
         const target = subject(row);
         if (!target) return Promise.resolve(false);
-        const existing = inFlight.get(target.linkId);
-        if (existing) return existing;
-        const work = observe(row, target).finally(() => inFlight.delete(target.linkId));
-        inFlight.set(target.linkId, work);
-        return work;
+        let flight = inFlight.get(target.linkId);
+        if (!flight) {
+            flight = {};
+            flight.work = observe(row, target, periodic, flight).finally(() => inFlight.delete(target.linkId));
+            inFlight.set(target.linkId, flight);
+        }
+        return periodic ? flight.work : joinManual(flight);
     }
 
     return {
         async manual(linkId) {
-            if (inFlight.has(String(linkId))) return inFlight.get(String(linkId));
+            const existing = inFlight.get(String(linkId));
+            if (existing) return joinManual(existing);
             // No operator queue. Reserve one slot separate from the periodic sweep.
             if (manualBusy) return false;
             manualBusy = true;
             try {
-                const row = await Link.findOne({ _id: linkId, ...tupleFilter }).select(observationSelect).maxTimeMS(timeoutMs).lean();
+                const row = await Link.findOne({ _id: linkId, ...tupleFilter }, undefined, primary)
+                    .select(observationSelect).maxTimeMS(timeoutMs).lean();
                 return row ? await sample(row) : false;
             } finally { manualBusy = false; }
         },
         async sweep() {
             if (sweeping) return;
             sweeping = true;
-            const page = range => Link.find({ ...tupleFilter, ...range }).sort({ _id: 1 })
+            const page = range => Link.find({ ...tupleFilter, ...range }, undefined, primary).sort({ _id: 1 })
                 .select(observationSelect).limit(batchSize).maxTimeMS(timeoutMs).lean();
             try {
                 let rows = await page(cursor ? { _id: { $gt: cursor } } : {});
                 if (!rows.length && cursor) rows = await page({});
                 cursor = rows.at(-1)?._id;
                 for (let i = 0; i < rows.length; i += concurrency) {
-                    const results = await Promise.allSettled(rows.slice(i, i + concurrency).map(sample));
+                    const results = await Promise.allSettled(rows.slice(i, i + concurrency).map(row => sample(row, true)));
                     const failed = serializeLinkHealth() && results.find(result => result.status === 'rejected' && publicationFailed(result.reason));
                     if (failed) throw failed.reason;
                 }
