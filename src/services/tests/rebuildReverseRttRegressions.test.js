@@ -299,14 +299,19 @@ test('periodic RTT requires an acknowledged exact CAS and verified publication',
     process.env.C3_REBUILD_ENABLED = 'true';
     process.env.C3_REBUILD_REMOVE_UNREACHABLE = '1';
     let locks = 0;
+    const findOne = t.mock.fn(async filter => {
+        assert.deepEqual(filter, { _id: 'apply', healthOnly: true });
+        return null;
+    });
     t.mock.method(connection, 'collection', name => {
         assert.equal(name, 'c3_rebuild_locks');
-        return { async insertOne() { locks++; throw Object.assign(Error('held'), { code: 11000 }); } };
+        return { findOne, async insertOne() { locks++; throw Object.assign(Error('held'), { code: 11000 }); } };
     });
     f.beforeWrite = undefined;
     await observer.sweep();
     await flush();
     assert.equal(locks, 1);
+    assert.equal(findOne.mock.callCount(), 1);
     assert.equal(probes, 0);
     assert.equal(f.writes.length, 0);
     assert.equal(rawProof(f.rows[0]), undefined);

@@ -107,9 +107,16 @@ def fixture(root, fault):
 
     original = host.HostMainSession
 
+    def sleep(seconds):
+        if manager.active and manager.generation > 1:
+            manager.sleep(seconds)
+        else:
+            time.sleep(seconds)
+
     def session(*args, **kw):
         obj = original(*args, **kw, main=main, cgroup_root=cgroup)
-        obj._window._sleep = manager.sleep
+        # The MAIN birth delay uses real time. Polling the successor's journal advances the model.
+        obj._window._sleep = sleep
         if fault == 'dispose':
             close = obj._close
             def lose_close(error):

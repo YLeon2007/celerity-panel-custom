@@ -21,6 +21,7 @@ const { makeLocks } = require('../rebuildLocks');
 const pool = require('../sshPoolService');
 const poolConnection = pool.getConnection;
 const { MAIN, BRIDGE } = require('../classicAppliedConfig');
+const { PIN_FIELD } = require('../rebuildExtraInboundExitStore');
 const { READ_CHAIN, VERIFY_CHAIN } = require('../rebuildTunnelTls');
 const { rebuildApplyMachineGuard } = require('./helpers/rebuildApplyMachineGuard');
 const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
@@ -227,7 +228,12 @@ function fixture(t, { injected = false, relayCount = 2, ordinaryRelay = false, m
                 return { async toArray() { return structuredClone(accounts); } };
             } };
         } } },
-        Node: { find: ({ _id }) => query(() => nodes.filter(n => _id.$in.includes(n._id))),
+        Node: { find: filter => query(() => nodes.filter(node => (filter.$or ?? [filter]).some(branch => {
+            const [field] = Object.keys(branch);
+            assert.ok(field === '_id' || field === PIN_FIELD);
+            const { $in } = branch[field];
+            return field === '_id' ? $in.includes(node._id) : node[PIN_FIELD]?.some(pin => $in.includes(pin));
+        }))),
             findOne: ({ _id }) => query(() => nodes.find(n => n._id === _id)) },
         State: { find: ({ node }) => query(() => states.filter(s => node.$in.includes(s.node))),
             async updateOne() { effect('state'); return { matchedCount: 1 }; } },
