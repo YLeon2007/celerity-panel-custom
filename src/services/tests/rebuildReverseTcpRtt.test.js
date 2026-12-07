@@ -282,9 +282,13 @@ test('Apply display pause does not extend the RTT lifetime or publish through a 
         if (oldFlag === undefined) delete process.env.C3_REBUILD_REMOVE_UNREACHABLE;
         else process.env.C3_REBUILD_REMOVE_UNREACHABLE = oldFlag;
     });
+    const findOne = t.mock.fn(async filter => {
+        assert.deepEqual(filter, { _id: 'apply', healthOnly: true });
+        return null; // The competing Apply owner does not match the health-only filter.
+    });
     t.mock.method(connection, 'collection', name => {
         assert.equal(name, 'c3_rebuild_locks');
-        return { async insertOne() { lockAttempts++; throw Object.assign(new Error('fixture busy'), { code: 11000 }); } };
+        return { findOne, async insertOne() { lockAttempts++; throw Object.assign(new Error('fixture busy'), { code: 11000 }); } };
     });
     const projection = reverseSample(before);
     await duringHealthApply(async () => {
@@ -298,6 +302,7 @@ test('Apply display pause does not extend the RTT lifetime or publish through a 
         assert.equal(paused.latencyMs, null);
     });
     assert.equal(lockAttempts, 1);
+    assert.equal(findOne.mock.callCount(), 1);
     assert.equal(f.writes.length, 2);
 });
 
