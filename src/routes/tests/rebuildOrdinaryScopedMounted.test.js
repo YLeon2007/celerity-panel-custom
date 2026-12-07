@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { mkdtempSync, readdirSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { hkdfSync, randomUUID } = require('node:crypto');
 const express = require('express');
 const auth = require('../../middleware/auth');
 const { routerForRebuild } = require('../cascadeRebuild');
@@ -17,6 +17,13 @@ const { deriveOrdinaryScopedStageImages } = require('../../services/rebuildOrdin
 const { planOrdinaryScopedActivation } = require('../../services/rebuildOrdinaryScopedApply');
 const { stockFixture, P, FIRST, MIDDLE, EAST, THIRD, tag, sha } = require('../../services/tests/helpers/stockOrdinaryScoped');
 const Module = require('node:module');
+const { mongo: { BSON, ObjectId } } = require('mongoose');
+const { dbModel, raw } = require('../../services/tests/helpers/scopedBusinessModel');
+const { planOrdinaryScopedPathObservations, createOrdinaryScopedPathObserver } = require('../../services/rebuildOrdinaryScopedPathProof');
+const { createFileCutoverJournal } = require('../../services/rebuildTransitCutoverJournal');
+const { createCutoverArtifactStore } = require('../../services/rebuildTransitCutoverArtifacts');
+const { prepareExtraPublication, publicationField } = require('../../services/rebuildExtraInboundPublication');
+const { PIN_FIELD } = require('../../services/rebuildExtraInboundExitStore');
 
 // Drive the shipped mounted route and coordinator up to the native effect
 // entry. The sentinel always refuses. No successful proof or write is mocked.
@@ -99,7 +106,7 @@ for (const [prior, next, nodeSelected] of [[undefined, EAST, false], [EAST, THIR
     });
 }
 
-async function mountStockScoped(t, prepareNative) {
+async function mountStockScoped(t, prepareNative, { business = false, hostWindow } = {}) {
     const previousMode = process.env.NODE_ENV;
     const previousFlag = process.env.C3_REBUILD_CHAIN_APPLY;
     process.env.NODE_ENV = 'production';
@@ -118,35 +125,50 @@ async function mountStockScoped(t, prepareNative) {
         }
         composition.controlPlaneAddresses.push(...composition.nodes.map(node => node.ip));
     } });
-    const bySlot = new Map(f.current.map((row, i) => [`${row.nodeId}:${row.profile}`, { ...row, native: ['1', String(i + 30), '1700000000000'] }]));
+    const stockTransport = require('../../services/rebuildTransport');
+    const bySlot = new Map(f.current.map((row, i) => {
+        // Installed MAIN was serialized by the same stock writer that will undo the edit.
+        const bytes = business && row.profile === 'main' ? Buffer.from(stockTransport.profileBytes(JSON.parse(row.bytes))) : row.bytes;
+        return [`${row.nodeId}:${row.profile}`, { ...row, bytes, sha256: sha(bytes), native: ['1', String(i + 30), '1700000000000'] }];
+    }));
+    const store = business && dbModel(f.composition.nodes.map(card => ({ ...card, _id: new ObjectId(card._id) })),
+        f.links.map(link => ({ ...link, _id: new ObjectId(link._id), portalNode: new ObjectId(link.portalNode),
+            bridgeNode: new ObjectId(link.bridgeNode), rebuildApplied: { ...link.rebuildApplied, listener: new ObjectId(link.rebuildApplied.listener) },
+            rebuildAppliedMainSha256: bySlot.get(`${link.portalNode}:main`).sha256 })));
     const privateRoot = mkdtempSync(join(tmpdir(), 'scoped-'));
     t.after(() => rmSync(privateRoot, { recursive: true, force: true }));
     const { initializeRebuildMainStorage } = require('../../services/rebuildMainStorage');
     const PATHS = Object.fromEntries(['journal', 'artifacts'].map(name => [name, join(privateRoot, 'rebuild-main', name)]));
     const peers = new Map(), events = [];
     let owner, candidate;
-    const stockTransport = require('../../services/rebuildTransport');
     const noEffect = async () => { events.push('unexpected-effect'); assert.fail('fixture entered an effect'); };
     const modelTransport = node => {
-        assert.ok(owner);
-        assert.equal(peers.has(node._id), false, 'one original connector per peer per request');
-        const row = profile => bySlot.get(`${node._id}:${profile}`);
+        const id = String(node._id);
+        assert.ok(store ? store.owner : owner);
+        assert.equal(peers.has(id), false, 'one original connector per peer per request');
+        const row = profile => bySlot.get(`${id}:${profile}`);
         const transport = {
             async attest() { events.push('attest'); },
             async requireSupportedCore() {},
-            async verifyMainConnection() { return !!owner; },
+            async verifyMainConnection() { return peers.get(id) === transport && !!(store ? store.owner : owner); },
+            mainConnectionIssue() { return peers.get(id) === transport ? undefined : 'closed fixture reader'; },
             async read(profile) { return JSON.parse(row(profile).bytes); },
-            async observeMain() { return { code: 0, stderr: '', stdout: JSON.stringify(['main', 'bridge'].map(p => [row(p).sha256, row(p).native])) }; },
+            async observeMain(command) {
+                const profiles = command.endsWith('/usr/local/etc/xray/config.json /usr/local/etc/xray-bridge/config.json')
+                    ? ['main', 'bridge'] : ['bridge'];
+                return { code: 0, stderr: '', stdout: JSON.stringify(profiles.map(p => [row(p).sha256, row(p).native])) };
+            },
             async readOrdinaryScopedProfile(profile, expected) {
                 assert.equal(expected, row(profile).sha256);
                 events.push(`raw:${node._id}:${profile}`);
                 return Buffer.from(row(profile).bytes);
             },
             async checkActivation(options) { assert.equal(options.readOnly, true); assert.equal(options.reattestRuntime, false); },
-            stagePair: noEffect, putPair: noEffect, openOrdinaryScopedMainWindow: noEffect,
-            async close() { assert.ok(owner); peers.delete(node._id); },
+            stagePair: noEffect, putPair: noEffect,
+            openOrdinaryScopedMainWindow: hostWindow ? opts => hostWindow({ id, row, opts, store }) : noEffect,
+            async close() { assert.ok(store ? store.owner : owner); peers.delete(id); },
         };
-        peers.set(node._id, transport);
+        peers.set(id, transport);
         return transport;
     };
     const load = Module._load;
@@ -157,12 +179,13 @@ async function mountStockScoped(t, prepareNative) {
                 async prepareOrdinaryScopedNative(input) {
                     candidate = input;
                     events.push('native-readiness');
-                    return prepareNative(input, noEffect);
+                    return prepareNative(input, noEffect, bySlot);
                 } };
             if (name === './rebuildMainStorage') return { PATHS, initializeRebuildMainStorage() {
                 events.push('storage');
                 initializeRebuildMainStorage(privateRoot);
             } };
+            if (store && name === './cascadeService') return { _invalidateTopologyCache() { store.trace.push('invalidate-topology'); } };
         }
         return load.call(this, name, parent, main);
     });
@@ -177,25 +200,33 @@ async function mountStockScoped(t, prepareNative) {
         else delete require.cache[serviceModule];
     }
     t.mock.method(require('../../services/configGenerator'), 'buildPanelInlineCertificate', () => null);
-    const query = rows => ({ select() { return this; }, read() { return this; }, readConcern() { return this; }, async lean() { return structuredClone(rows); } });
-    const db = {};
-    const Node = { db, find: () => query(f.composition.nodes), findOne: ({_id}) => query(f.composition.nodes.find(card => card._id === _id)), updateOne: noEffect };
-    const Link = { db, find: () => query(f.links), updateOne: noEffect };
-    const State = { db, find: () => query([]), updateOne: noEffect };
+    const query = rows => ({ select() { return this; }, read() { return this; }, readConcern() { return this; },
+        session(session) { assert.equal(session, store.session); this.transaction = session; return this; },
+        async lean() { return rows(this.transaction); } });
+    const lean = (name, session) => [...(session?.rows ?? store.current)[name].values()].map(row => BSON.deserialize(raw(row)));
+    const db = store ? store.Node.db : {};
+    const cards = session => store ? lean('nodes', session) : structuredClone(f.composition.nodes);
+    const Node = { ...store?.Node, db, find: () => query(cards),
+        findOne: ({_id}) => query(session => cards(session).find(card => String(card._id) === String(_id))), updateOne: noEffect };
+    const Link = { ...store?.Link, db, find: () => query(session => store ? lean('links', session) : structuredClone(f.links)), updateOne: noEffect };
+    const State = { db, find: () => query(() => []), updateOne: noEffect };
     const locks = { async run(fn, options) {
         assert.equal(owner, undefined);
         owner = { options };
         try { return await fn(async () => !!owner, () => assert.fail('no effect admitted')); }
         finally { owner = undefined; }
     } };
-    const service = createRebuildService({ Link, Node, State, L2tpUser: { db }, locks, env,
+    const service = createRebuildService({ Link, Node, State, L2tpUser: { db }, locks: store ? store.locks : locks, env,
         sync: { _getUsersForNode: async card => f.composition.usersByNode[card._id] ?? [] },
-        assertNoRelayAccountIntent: async () => assert.ok(owner), cache: { invalidateAllSubscriptions: noEffect, invalidateNodes: noEffect } });
+        assertNoRelayAccountIntent: async () => assert.ok(store ? store.owner : owner), cache: store ? {
+            invalidateAllSubscriptions() { store.trace.push('invalidate-subscriptions'); }, invalidateNodes() { store.trace.push('invalidate-nodes'); },
+        } : { invalidateAllSubscriptions: noEffect, invalidateNodes: noEffect } });
     const app = await mount(t, service, persistence().operations, Link, env);
     const send = (path, body, id) => app.send(base + path, { method: 'POST', body, id }).result;
     const snapshot = () => ({ links: structuredClone(f.links), nodes: structuredClone(f.composition.nodes),
         profiles: [...bySlot.values()].map(({ bytes, native }) => ({ digest: sha(bytes), native: [...native] })) });
-    return { env, f, bySlot, events, send, app, privateRoot, snapshot, get candidate() { return candidate; }, get owner() { return owner; } };
+    return { env, f, bySlot, events, send, app, privateRoot, PATHS, snapshot, store,
+        get candidate() { return candidate; }, get owner() { return store ? store.owner : owner; } };
 }
 
 test('mounted stock service passes exact MAIN and BRIDGE bytes and native generations to path readiness', async t => {
@@ -254,7 +285,6 @@ test('mounted forward Preview accepts the prepared receiver and stale Confirm st
     assert.equal(main(plannerInput.prepared).outbounds.filter(outbound => outbound.tag === next).length, 0);
     assert.equal(plannerInput.prepared.flatMap(row => JSON.parse(row.bytes).inbounds)
         .filter(inbound => inbound.tag === listenerTag).length, 1);
-    const { planOrdinaryScopedPathObservations } = require('../../services/rebuildOrdinaryScopedPathProof');
     const path = planOrdinaryScopedPathObservations(plannerInput, addresses);
     assert.equal(path.prepared.preparedExit, EAST);
     assert.deepEqual(path.prepared.preparedCarrier, path.cutover.activeCarrier);
@@ -273,4 +303,215 @@ test('mounted forward Preview accepts the prepared receiver and stale Confirm st
     assert.deepEqual(mounted.snapshot(), before);
     assert.deepEqual(readdirSync(privateRoot), []);
     assert.equal(mounted.owner, undefined);
+});
+
+// Model host IO while the service owns dispatch, the file journal, encrypted
+// artifacts, Mongo settlement and writer handback.
+function scopedHostModel() {
+    const addresses = { fallbackIP: '192.0.2.254', geoIPs: { 'geoip:ru': '198.51.100.7' } };
+    const runtime = (row, offset = 0) => [Number(row.native[1]) + offset, sha(row.native.join(':') + offset).slice(0, 32)];
+    const metadata = [384, 0, 0];
+    const image = row => ({ data: row.bytes.toString('base64'), metadata, generation: [...row.native] });
+    const pathRuntime = row => {
+        const [pid, invocation] = runtime(row);
+        return { pid, invocation, startTicks: row.native[2], executable: sha('fixture-xray'), netns: '4026531993' };
+    };
+    let generation = 100;
+    const phases = [], frames = [], scopes = new Set();
+    return {
+        phases, frames, scopes,
+        async prepareNative({ plan, images, verify }, _noEffect, bySlot) {
+            const openingPins = Object.fromEntries([...bySlot].map(([key, row]) => [key, { sha256: row.sha256, generation: row.native.join(':') }]));
+            const path = planOrdinaryScopedPathObservations(images.plannerInput, addresses);
+            const readHost = async ({ nodeId, phase, binding, pins, checks }) => {
+                assert.deepEqual(checks, path[phase].hosts.find(host => host.nodeId === nodeId));
+                const main = bySlot.get(`${nodeId}:main`), bridge = bySlot.get(`${nodeId}:bridge`);
+                for (const [profile, row] of Object.entries({ main, bridge })) {
+                    assert.equal(pins[profile].sha256 === sha(row.bytes) && pins[profile].generation === row.native.join(':'), true);
+                }
+                return { binding, pins, main: pathRuntime(main), bridge: checks.bridgeActive ? pathRuntime(bridge) : null,
+                    listeners: checks.listeners.filter(row => row.present).map((row, i) => ({ ...row, inode: String(i + 1) })) };
+            };
+            const testMain = async ({ nodeId, phase, binding, runtime, checks }) => {
+                const row = bySlot.get(`${nodeId}:main`);
+                assert.deepEqual(runtime, pathRuntime(row));
+                assert.equal(checks.pins.main === sha(row.bytes), true);
+                if (nodeId === P) phases.push(phase);
+                const { routes, named, orderedRules, configuredOutbounds } = path[phase].hosts.find(host => host.nodeId === nodeId);
+                return { binding, routes, named, orderedRules, configuredOutbounds };
+            };
+            const observeOpening = (plan, identity) => createOrdinaryScopedPathObserver({ plan,
+                deadline: performance.now() + 30000, verify, readHost, testMain }).observePath('restored', identity, openingPins);
+            const scope = randomUUID();
+            const opening = await observeOpening(path, { scope, operationId: scope, fenceId: randomUUID(), planDigest: plan.planDigest });
+            return { addresses, binding: sha(opening.hosts.map(row => JSON.stringify([row.nodeId, row.main, row.bridge])).join('\n')),
+                bootstraps: new Map(plan.steps.map(({ nodeId }) => [nodeId, {}])), readHost, testMain,
+                async verifyOpening(path, identity) {
+                    const held = await observeOpening(path, identity);
+                    return held.hosts.every((row, i) => row.main.invocation === opening.hosts[i].main.invocation);
+                },
+                async verifyReconciled({ nodeId, stepId }, snapshot) {
+                    const row = bySlot.get(`${nodeId}:main`);
+                    assert.equal(snapshot.data === row.bytes.toString('base64'), true);
+                    assert.deepEqual(snapshot.generation, row.native);
+                    assert.deepEqual(snapshot.xray, runtime(row));
+                    assert.equal(row.sha256 === plan.steps.find(step => step.id === stepId).afterSha256, true);
+                    return Buffer.from(JSON.stringify({ generation: row.native, xray: runtime(row) }));
+                } };
+        },
+        async hostWindow({ id, row, opts, store }) {
+            assert.equal(await opts.verifyOwner(), true);
+            assert.equal(opts.attestExit, true);
+            assert.equal(opts.bootstrap.scopedStop.nodeId, id);
+            assert.equal(store.owner.allowStaleUnlock, false);
+            scopes.add(opts.bootstrap.scopedStop.scope);
+            let expected = 'hold', guarded, target;
+            const transitions = { hold: 'read', read: 'stop', stop: 'capture', capture: 'publish', publish: 'restart',
+                restart: 'start', start: 'reconcile', reconcile: 'verify', verify: 'check', check: 'read', release: 'finish' };
+            return {
+                async request(frame) {
+                    assert.equal(await opts.verifyBeforeFrame(JSON.stringify(frame)), true);
+                    const { action } = frame;
+                    assert.ok(action === expected || action === 'release' && expected === 'read');
+                    expected = transitions[action];
+                    frames.push([id, action]);
+                    const main = row('main'), bridge = row('bridge');
+                    let value = null;
+                    if (action === 'read') {
+                        guarded = { ...image(main), xray: runtime(main), agent: runtime(main, 1000), bridge: {
+                            sha256: bridge.sha256, metadata, generation: [...bridge.native], invocationId: null,
+                        } };
+                        value = guarded;
+                    } else if (action === 'stop') {
+                        const b = guarded.bridge;
+                        assert.equal(frame.beforeSha256, sha(JSON.stringify(['rebuild-main-stop-before-v1',
+                            [main.sha256, guarded.metadata, guarded.generation, guarded.xray], [b.sha256, b.metadata, b.generation, null], guarded.agent])));
+                    } else if (action === 'capture') {
+                        target = Buffer.from(frame.target, 'base64');
+                        value = { before: image(main), desired: frame.target };
+                    } else if (action === 'publish') {
+                        assert.equal(frame.beforeSha256, sha(JSON.stringify(image(main))));
+                        assert.equal(frame.desiredSha256, sha(target));
+                        main.bytes = target;
+                        main.sha256 = sha(target);
+                        main.native = ['1', String(++generation), String(1700000000000 + generation)];
+                        value = image(main);
+                    } else if (['restart', 'reconcile', 'verify'].includes(action)) {
+                        value = { ...image(main), xray: runtime(main) };
+                    }
+                    return { ok: true, value };
+                },
+                async finish() { assert.equal(expected, 'finish'); frames.push([id, 'finish']); },
+                async abortAndDrain() { frames.push([id, 'abort']); },
+            };
+        },
+    };
+}
+
+test('mounted scoped forward and inverse Confirm settle and restore the exact profile bytes', { timeout: 30000 }, async t => {
+    const host = scopedHostModel();
+    const mounted = await mountStockScoped(t, host.prepareNative, { business: true, hostWindow: host.hostWindow });
+    const { send, app, store, events, bySlot, PATHS } = mounted;
+    const estate = () => new Map([...bySlot].map(([key, row]) => [key, { bytes: Buffer.from(row.bytes), native: [...row.native] }]));
+    const opening = estate();
+    const readCard = () => BSON.deserialize(raw(store.current.nodes.get(P)));
+    const openingPublication = readCard()[publicationField];
+    const diagnostic = response => JSON.stringify({ code: response.body.error?.code, outcome: response.body.applyOutcome,
+        commits: store.commits.length, storageCalls: events.filter(event => event === 'storage').length,
+        frameActions: host.frames.map(([, action]) => action), phases: host.phases });
+    let lastPreview;
+    async function apply(leg) {
+        const frameOffset = host.frames.length, phaseOffset = host.phases.length;
+        const traceOffset = store.trace.length;
+        const oldScopes = new Set(host.scopes), before = estate(), card = readCard();
+        const links = new Map([...store.current.links].map(([id, row]) => [id, raw(row)]));
+        const preview = await send('/rebuild/preview', { nodeId: P });
+        assert.equal(preview.status, 200);
+        assert.equal(preview.body.allowed, true, diagnostic(preview));
+        assert.match(preview.body.previewId, /^[a-f0-9]{128}$/);
+        assert.equal(preview.body.previewId !== lastPreview, true);
+        lastPreview = preview.body.previewId;
+        assert.equal(host.frames.length, frameOffset);
+        assert.equal(store.commits.length, leg - 1);
+        assert.equal(events.filter(event => event === 'storage').length, leg - 1);
+        const expected = mounted.candidate.images.plannerInput.after;
+        const id = randomUUID();
+        const ack = await send('/topology/deploy', { nodeId: P, expectedPreview: preview.body.previewId }, id);
+        assert.equal(ack.status, 200, diagnostic(ack));
+        assert.equal(ack.body.executionMode, 'rebuild');
+        assert.equal(ack.body.allowed, true);
+        assert.equal(ack.body.status, 'succeeded');
+        assert.equal(ack.body.operationId, id);
+        assert.equal(ack.body.previewId === lastPreview, true);
+        assert.deepEqual(await app.status(id).then(row => [row.status, row.body]), [200, { operationId: id, status: 'succeeded' }]);
+        const poll = await app.poll(id);
+        assert.equal(poll.status, 200);
+        assert.equal(poll.body.operationId, id);
+        assert.equal(poll.body.status, 'succeeded');
+        const lock = await app.send(`${base}/rebuild/lock`).result;
+        assert.deepEqual([lock.status, lock.body], [200, { locked: false }]);
+        assert.equal(store.commits.length, leg);
+        assert.equal(mounted.owner, undefined);
+        assert.deepEqual(host.phases.slice(phaseOffset), ['restored', 'restored', 'restored', 'prepared', 'cutover', 'final']);
+        const trace = store.trace.slice(traceOffset);
+        for (const name of ['invalidate-nodes', 'invalidate-subscriptions', 'invalidate-topology']) {
+            assert.equal(trace.filter(event => event === name).length, 1);
+            assert.ok(trace.indexOf('commit') < trace.indexOf(name) && trace.indexOf(name) < trace.lastIndexOf('release-owner'));
+        }
+        const scopes = [...host.scopes].filter(scope => !oldScopes.has(scope));
+        assert.equal(scopes.length, 1);
+        const tail = createFileCutoverJournal({ directory: PATHS.journal }).read(scopes[0]);
+        assert.equal(tail.version, 4);
+        assert.equal(tail.status, 'applied');
+        assert.equal(tail.pending, null);
+        assert.deepEqual(tail.barriers.map(row => row.phase), ['prepared', 'cutover']);
+        assert.deepEqual(tail.confirmed.map(row => row.step), mounted.candidate.plan.steps);
+        const frames = host.frames.slice(frameOffset);
+        assert.deepEqual(frames.filter(([, action]) => action === 'publish').map(([id]) => id), tail.plan.steps.map(step => step.nodeId));
+        assert.deepEqual(frames.filter(([, action]) => action === 'finish').map(([id]) => id).sort(),
+            [...new Set(tail.plan.steps.map(step => step.nodeId))].sort());
+        assert.equal(frames.some(([, action]) => action === 'abort'), false);
+
+        const artifacts = createCutoverArtifactStore({ directory: PATHS.artifacts,
+            key: Buffer.from(hkdfSync('sha256', mounted.env.ENCRYPTION_KEY, 'celerity/rebuild/main/v1', 'artifacts', 32)) });
+        const proof = artifacts.read({ plan: tail.plan, step: { id: 'terminal' } }, 'confirmed', tail.terminalProof);
+        const terminalPins = JSON.parse(proof.subarray(0, proof.indexOf(10)));
+        assert.equal(Object.keys(terminalPins).length, expected.length);
+        assert.equal(bySlot.size, expected.length);
+        for (const { nodeId, profile, bytes } of expected) {
+            const slot = `${nodeId}:${profile}`, observed = bySlot.get(slot), prior = before.get(slot);
+            assert.ok(observed.bytes.equals(bytes), `${slot} differs`);
+            assert.deepEqual(terminalPins[slot], { sha256: sha(observed.bytes), generation: observed.native.join(':') });
+            assert.equal(observed.native.join(':') === prior.native.join(':'), bytes.equals(prior.bytes));
+        }
+        const main = bySlot.get(`${P}:main`).bytes;
+        const publication = prepareExtraPublication(card, JSON.parse(main), { nodeId: P, added: [], removed: [], edited: [tag] });
+        assert.deepEqual(readCard()[publicationField], publication.update.$set[publicationField]);
+        for (const [id, stored] of store.current.links) {
+            const source = String(stored.portalNode), prior = BSON.deserialize(links.get(id));
+            assert.equal(stored.rebuildAppliedMainSha256, sha(bySlot.get(`${source}:main`).bytes));
+            if (stored.rebuildAppliedMainSha256 === prior.rebuildAppliedMainSha256) assert.ok(raw(stored).equals(links.get(id)));
+            else assert.notEqual(stored.rebuildApplyEpoch, prior.rebuildApplyEpoch);
+        }
+    }
+    await apply(1);
+    assert.equal(readCard().xray.extraInbounds.find(row => row.inboundTag === tag).relayExitNodeId, EAST);
+    assert.ok(readCard()[PIN_FIELD]?.length);
+    const applied = estate();
+
+    // Model only the desired-card Save result, keeping the actual forward
+    // publication receipt, guards, links and host estate as inverse inputs.
+    const card = readCard(), extra = card.xray.extraInbounds.find(row => row.inboundTag === tag);
+    extra.relayExitNodeId = null;
+    const saved = await store.Node.collection.updateMany({ _id: card._id }, { $set: { xray: card.xray } });
+    assert.equal(saved.modifiedCount, 1);
+    await apply(2);
+    assert.equal(readCard().xray.extraInbounds.find(row => row.inboundTag === tag).relayExitNodeId, null);
+    assert.equal(Object.hasOwn(readCard(), PIN_FIELD), false);
+    assert.deepEqual(readCard()[publicationField], openingPublication);
+    for (const [slot, observed] of estate()) {
+        const prior = opening.get(slot), forward = applied.get(slot);
+        assert.ok(observed.bytes.equals(prior.bytes), `${slot} was not restored`);
+        assert.equal(observed.native.join(':') === prior.native.join(':'), forward.bytes.equals(prior.bytes));
+    }
 });
