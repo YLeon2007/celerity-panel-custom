@@ -141,8 +141,8 @@ function resolveLatency(row, target, previous, probe, checkedCard, established) 
     const rebound = changed(previous?.card, card) || changed(previous?.peer, peer);
     const moved = changed(card, checkedCard) || changed(peer, checkedPeer);
     const now = Date.now();
-    // Unknown reads hide RTT, not its history. An observed change is sticky:
-    // a still-cached snapshot must not revive the old RTT on an A -> B -> A.
+    // A failed read cannot attest a new RTT or extend the previous timestamp.
+    // A confirmed change is sticky across A -> B -> A, even with a warm cache.
     const prior = row.rebuildReverseObservation;
     const priorAt = dateMs(prior?.observedAt);
     const initialFloor = prior?.generation === target.generation && Number.isFinite(priorAt) ? priorAt : -Infinity;
@@ -151,9 +151,10 @@ function resolveLatency(row, target, previous, probe, checkedCard, established) 
     const retained = !rebound && !moved && freshLatency(previous?.rtt?.at, now) ? previous.rtt : undefined;
     const at = latencyTime(sample, row);
     const fresh = established && verified && at > floor && at > (retained?.at ?? -Infinity) && freshLatency(at, now);
+    const showRetained = Boolean(retained && previous?.verified && card && card === previous.card);
     return { card: checkedCard === undefined ? card : checkedCard,
         peer: checkedPeer === undefined ? (peer === undefined ? previous?.peer : peer) : checkedPeer,
-        floor, verified, rtt: fresh ? { ms: sample.latencyMs, at } : retained };
+        floor, verified: verified || showRetained, rtt: fresh ? { ms: sample.latencyMs, at } : retained };
 }
 
 // Read-time expiry also covers a stopped cron, and raw legacy status is never proof.
@@ -327,10 +328,14 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
         };
         const result = serializeLinkHealth() ? await publishLinkHealth(async () => checkedHealthWrite(await write()), reverseSample(row)) : await write();
         if (result?.acknowledged !== true || result.matchedCount !== 1) return false;
+        const listener = current === undefined ? node : current;
+        // Bind the carried RTT to the newly acknowledged proof without
+        // blanking it while SSH is pending. No timing or identity is renewed.
         const pending = periodic && ((established && readLatency) || previous)
-            ? { ...previous, proof, verified: false } : undefined;
+            ? { ...previous, proof, verified: Boolean(established && previous?.verified && previous.card === latencyCard(listener)) }
+            : undefined;
         rememberLatency(target.linkId, pending ?? (state && { ...state, proof }));
-        if (pending) flight.rtt = collectAfterProof(row, target, proof, current === undefined ? node : current, previous, pending);
+        if (pending) flight.rtt = collectAfterProof(row, target, proof, listener, previous, pending);
         return established;
     }
 

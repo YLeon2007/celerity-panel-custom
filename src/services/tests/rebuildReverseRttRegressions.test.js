@@ -266,7 +266,7 @@ test('periodic RTT requires an acknowledged exact CAS and verified publication',
 });
 
 for (const mode of ['manual', 'periodic']) for (const cut of ['first', 'recheck']) {
-    test(`${mode}: transient ${cut} peer read hides RTT but preserves the last-good timestamp`, async t => {
+    test(`${mode}: transient ${cut} peer read preserves visible RTT and its timestamp`, async t => {
         const c = clock(t);
         const f = fixture(t, 1, 1);
         const [row] = f.rows;
@@ -287,7 +287,7 @@ for (const mode of ['manual', 'periodic']) for (const cut of ['first', 'recheck'
             return node;
         };
         await observe();
-        assert.equal(health.projectLinkHealth(row, true).latencyMs, null);
+        assert.equal(health.projectLinkHealth(row, true).latencyMs, 9, 'read errors do not erase or hide the fresh last-good on a still-online link');
         await c.tick(70_000);
         f.peer = node => node;
         await observe();
@@ -301,6 +301,32 @@ for (const mode of ['manual', 'periodic']) for (const cut of ['first', 'recheck'
         assert.equal(health.projectLinkHealth(row, true).status, 'online');
     });
 }
+
+test('periodic health acknowledgement must not blink a fresh RTT while SSH waits', { timeout: 2000 }, async t => {
+    const c = clock(t);
+    const f = fixture(t, 1, 1);
+    const [row] = f.rows;
+    const waiting = Promise.withResolvers();
+    let reads = 0;
+    const observer = f.make(health, async () => ++reads === 1
+        ? { latencyMs: 9, latencyObservedAt: new Date(Date.now()) } : waiting.promise);
+    await observer.sweep();
+    await flush();
+    assert.equal(health.projectLinkHealth(row, true).latencyMs, 9);
+    await c.tick(60_000);
+    try {
+        await observer.sweep();
+        await flush();
+        assert.equal(reads, 2);
+        assert.equal(f.writes.length, 2);
+        assert.equal(health.projectLinkHealth(row, true).status, 'online');
+        assert.equal(health.projectLinkHealth(row, true).latencyMs, 9, 'pending SSH is not a new latency observation');
+        assert.equal(health.reverseSample(row).latencyAt, start);
+    } finally {
+        waiting.resolve(null);
+        await flush();
+    }
+});
 
 test('confirmed peer change discards last-good and rejects a pre-captured A after A → B → A', async t => {
     const c = clock(t);
