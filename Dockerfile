@@ -3,6 +3,7 @@ FROM --platform=$BUILDPLATFORM golang:1.25.7-alpine AS rebuild-proof
 WORKDIR /build
 COPY cc-agent/go.mod cc-agent/go.sum ./cc-agent/
 COPY scripts/native-xray-main-proof/proof.go ./scripts/native-xray-main-proof/
+COPY scripts/native-portal-exit/scoped-path-rpc.go ./scripts/native-portal-exit/
 COPY scripts/build-rebuild-main-proof.sh ./scripts/
 RUN sh scripts/build-rebuild-main-proof.sh /proofs
 

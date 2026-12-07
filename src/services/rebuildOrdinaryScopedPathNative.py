@@ -1,0 +1,286 @@
+"""Read-only host bookends for the ordinary scoped path observer."""
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import re
+import select
+import stat
+import subprocess
+import sys
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+XRAY = '/usr/local/bin/xray'
+LOCK = Path('/etc/systemd/system')
+PROFILES = {'main': ('xray.service', '/usr/local/etc/xray/config.json'),
+            'bridge': ('xray-bridge.service', '/usr/local/etc/xray-bridge/config.json')}
+MAX_PROOF = 32 << 20
+MAX_TABLE = 8 << 20
+DIGEST = re.compile(r'[a-f0-9]{64}')
+TAG = re.compile(r'[A-Za-z0-9_.:-]{1,128}')
+DECIMAL = re.compile(r'[1-9][0-9]{0,24}')
+
+
+def read(path, size):
+    with open(path, 'rb') as stream:
+        return bounded(stream, size)
+
+
+def bounded(stream, size):
+    data = stream.read(size + 1)
+    assert len(data) <= size
+    return data
+
+
+def unique(pairs):
+    result = dict(pairs)
+    assert len(result) == len(pairs)
+    return result
+
+
+def decode(raw):
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
+
+
+def generation(info):
+    return ':'.join(map(str, (info.st_dev, info.st_ino, info.st_ctime_ns)))
+
+
+def offset():
+    # Realtime first gives a lower bound on the boot-to-real offset.
+    return time.clock_gettime_ns(time.CLOCK_REALTIME) - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
+
+def proc_stat(pid):
+    return read(f'/proc/{pid}/stat', 4096).rsplit(b') ', 1)[1].split()
+
+
+def unit(name):
+    keys = ('ActiveState', 'SubState', 'MainPID', 'InvocationID', 'Job', 'ExecStart', 'NeedDaemonReload')
+    result = subprocess.run(['/usr/bin/systemctl', 'show', '--all', *['-p' + k for k in keys], '--', name],
+                            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=2)
+    assert not result.stderr and len(result.stdout) <= 16384
+    row = unique(line.split('=', 1) for line in result.stdout.decode().splitlines())
+    assert set(row) == set(keys) and row['ActiveState'] == 'active' and row['SubState'] == 'running'
+    assert row['Job'] in ('', '0') and row['NeedDaemonReload'] == 'no'
+    return row
+
+
+def lock_owner():
+    lock = LOCK.lstat()
+    assert stat.S_ISDIR(lock.st_mode) and lock.st_uid == 0 and not lock.st_mode & 0o022
+    matches = []
+    for line in read('/proc/locks', MAX_TABLE).splitlines():
+        fields = line.split()
+        if len(fields) != 8 or fields[1:4] != [b'FLOCK', b'ADVISORY', b'WRITE']:
+            continue
+        major, minor, inode = fields[5].split(b':')
+        if (int(major, 16), int(minor, 16), int(inode)) == (os.major(lock.st_dev), os.minor(lock.st_dev), lock.st_ino):
+            matches.append(int(fields[4]))
+    assert len(matches) == 1 and matches[0] > 0
+    pid = matches[0]
+    command = read(f'/proc/{pid}/cmdline', 32768).split(b'\0')
+    assert command[:4] == [b'/usr/bin/python3', b'-I', b'-B', b'-c'] and len(command) == 6
+    assert b'rc=sys.modules["rebuildTransitMainReceiver"].serve(boot,proof,host,deadline=start+1800)' in command[4]
+    # OpenSSH exec channels on a single pinned connection share their session parent.
+    proc = proc_stat(pid)
+    parent = int(proc[1])
+    timeout = os.getppid()
+    assert os.readlink(f'/proc/{timeout}/exe') == '/usr/bin/timeout'
+    assert parent == int(proc_stat(timeout)[1]) and parent > 1
+    return [pid, proc[19].decode(), str(lock.st_dev), str(lock.st_ino), parent, proc_stat(parent)[19].decode()]
+
+
+def file_pin(path, executable=False, proc_fd=False):
+    flags = os.O_RDONLY | os.O_NONBLOCK | (0 if proc_fd else os.O_NOFOLLOW)
+    with os.fdopen(os.open(path, flags), 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        assert stat.S_ISREG(before.st_mode) and before.st_uid == 0 and before.st_nlink == 1 and not before.st_mode & 0o7022
+        assert not executable or before.st_mode & 0o111
+        data = bounded(stream, 64 << 20 if executable else 8 << 20)
+        pin = generation(before)
+        assert len(data) == before.st_size > 0 and generation(os.fstat(stream.fileno())) == pin
+        assert generation(os.stat(path, follow_symlinks=proc_fd)) == pin
+        return {'sha256': hashlib.sha256(data).hexdigest(), 'generation': pin}, data, before.st_ctime_ns
+
+
+def load_process(stack, row, path, xray, installed, offsets):
+    pid = int(row['MainPID'])
+    invocation = row['InvocationID']
+    assert 0 < pid < 2**31 and re.fullmatch(r'[a-f0-9]{32}', invocation) and int(invocation, 16)
+    proc = f'/proc/{pid}'
+    assert os.readlink(proc + '/exe') == xray
+    assert read(proc + '/cmdline', 4096).split(b'\0') in [list(map(os.fsencode, (xray, 'run', flag, path, '')))
+                                                        for flag in ('-c', '-config')]
+    assert any(row['ExecStart'].startswith(f'{{ path={xray} ; argv[]={xray} run {flag} {path} ; ')
+               for flag in ('-c', '-config')) and row['ExecStart'].count('{') == 1
+    ticks = proc_stat(pid)[19].decode()
+    assert DECIMAL.fullmatch(ticks)
+    netns = os.stat(proc + '/ns/net').st_ino
+    assert netns == os.stat('/proc/self/ns/net').st_ino
+    fd = os.pidfd_open(pid)
+    stack.callback(os.close, fd)
+    running = os.stat(proc + '/exe')
+    assert generation(running) == installed['generation']
+    pin, data, ctime = file_pin(path)
+    assert ctime - max(offsets, offset()) <= int(ticks) * 10**9 // os.sysconf('SC_CLK_TCK')
+    runtime = dict(pid=pid, invocation=invocation, startTicks=ticks, executable=installed['sha256'], netns=str(netns))
+    return pin, runtime, decode(data), fd
+
+
+def socket_fds(pid):
+    out = set()
+    directory = f'/proc/{pid}/fd'
+    with os.scandir(directory) as entries:
+        for number, entry in enumerate(entries):
+            assert number < 65536
+            try:
+                link = os.readlink(entry.path)
+            except FileNotFoundError:
+                continue
+            match = re.fullmatch(r'socket:\[([1-9][0-9]{0,24})\]', link)
+            if match:
+                out.add(match[1])
+    return out
+
+
+def listeners(checks, runtime, api_port):
+    assert type(api_port) is int and 0 < api_port <= 65535 and type(checks) is list and len(checks) <= 192
+    wanted = {}
+    for row in checks:
+        profile, tag, port, network, present = (row[k] for k in ('profile', 'tag', 'port', 'network', 'present'))
+        assert len(row) == 5 and profile in PROFILES and TAG.fullmatch(tag) and network in ('tcp', 'udp')
+        assert type(port) is int and 0 < port <= 65535 and type(present) is bool and (network, port) not in wanted
+        wanted[network, port] = row
+    api = wanted['tcp', api_port]
+    assert api['profile'] == 'main' and api['tag'] == 'API_INBOUND' and api['present']
+    found = {}
+    loopback = f'{int.from_bytes(bytes([127, 0, 0, 1]), sys.byteorder):08X}'
+    for network in ('tcp', 'udp'):
+        for suffix in ('', '6'):
+            raw = read(f'/proc/thread-self/net/{network}{suffix}', MAX_TABLE)
+            lines = raw.decode('ascii').splitlines()
+            assert raw.endswith(b'\n') and lines[0].split()[:2] == ['sl', 'local_address']
+            for line in lines[1:]:
+                fields = line.split()
+                address, port = fields[1].split(':')
+                key = network, int(port, 16)
+                if key not in wanted or network == 'tcp' and fields[3] != '0A':
+                    continue
+                row = wanted[key]
+                assert row['present'] and key not in found and DECIMAL.fullmatch(fields[9])
+                if row is api:
+                    assert not suffix and address == loopback
+                found[key] = fields[9]
+    owners = {profile: socket_fds(row['pid']) for profile, row in runtime.items()}
+    result = []
+    for key, row in wanted.items():
+        if row['present']:
+            inode = found[key]
+            assert [p for p, sockets in owners.items() if inode in sockets] == [row['profile']]
+            result.append(dict(row, inode=inode))
+    assert len({row['inode'] for row in result}) == len(result)
+    return result
+
+
+def observe(request, proof, *, profiles=PROFILES, xray=XRAY, unit_reader=unit, lock_reader=lock_owner):
+    with ExitStack() as stack:
+        opening_lock = lock_reader() if request['held'] else None
+        boot = offset()
+        opening_units = {profile: unit_reader(name) for profile, (name, _) in profiles.items()}
+        installed, _, _ = file_pin(xray, executable=True)
+        rows = {profile: load_process(stack, opening_units[profile], path, xray, installed, boot)
+                for profile, (_, path) in profiles.items()}
+        pins = {profile: row[0] for profile, row in rows.items()}
+        runtime = {profile: row[1] for profile, row in rows.items()}
+        assert pins == request['pins'] and runtime['main']['pid'] != runtime['bridge']['pid']
+        scoped = listeners(request['listeners'], runtime, request['apiPort'])
+        payload = dict(pins=pins, **runtime, listeners=scoped)
+        if proof is not None:
+            assert request['runtime'] == runtime['main']
+            cfg = rows['main'][2]
+            routing = cfg['routing']
+            assert routing['domainStrategy'] in ('AsIs', 'IPOnDemand', 'IPIfNonMatch') and not routing.get('balancers')
+            assert all('balancerTag' not in rule for rule in routing['rules'])
+            check_route_inputs(request['contexts'], routing['domainStrategy'])
+            api = [r for r in cfg['inbounds'] if r['tag'] == 'API_INBOUND']
+            assert len(api) == 1 and api[0]['port'] == request['apiPort'] and api[0]['listen'] == '127.0.0.1'
+            assert {'RoutingService', 'HandlerService'} <= set(cfg['api']['services'])
+            payload = prove(stack, proof, request)
+            check_outbounds(cfg, payload)
+        assert scoped == listeners(request['listeners'], runtime, request['apiPort'])
+        for profile, (name, path) in profiles.items():
+            assert opening_units[profile] == unit_reader(name)
+            assert pins[profile]['generation'] == generation(os.lstat(path))
+            pid = runtime[profile]['pid']
+            assert runtime[profile]['startTicks'] == proc_stat(pid)[19].decode()
+            assert os.readlink(f'/proc/{pid}/exe') == xray
+            assert generation(os.stat(f'/proc/{pid}/exe')) == installed['generation'] == generation(os.lstat(xray))
+            assert os.stat(f'/proc/{pid}/ns/net').st_ino == int(runtime[profile]['netns'])
+            poll = select.poll()
+            poll.register(rows[profile][3], select.POLLIN)
+            assert not poll.poll(0)
+        assert not request['held'] or opening_lock == lock_reader()
+        return dict(binding=request['binding'], flock=opening_lock, **payload)
+
+
+def check_route_inputs(contexts, strategy):
+    assert type(contexts) is list and len(contexts) <= 32
+    for row in contexts:
+        if 'targetDomain' in row:
+            assert strategy == 'AsIs'
+        assert ('targetDomain' in row) != ('targetIP' in row)
+
+
+def check_outbounds(config, payload):
+    configured = [row['tag'] for row in config['outbounds']]
+    # VLESS registers reverse egress handlers when the worker connects. The
+    # configured inventory must be exact, and a live extra can only be a
+    # reverse handler authorized by this exact inbound image.
+    reverse = [client['reverse']['tag'] for inbound in config['inbounds'] if inbound['protocol'] == 'vless'
+               for client in inbound['settings']['clients'] if client.get('reverse')]
+    assert all(re.fullmatch(r'rebuild-rp-egress-[a-f0-9]{8}', tag) for tag in reverse)
+    expected = configured + reverse
+    observed = payload['configuredOutbounds']
+    assert len(expected) == len(set(expected)) and len(observed) == len(set(observed))
+    assert set(configured) <= set(observed) <= set(expected)
+    payload['configuredOutbounds'] = [tag for tag in observed if tag in configured]
+
+
+def prove(stack, proof, request):
+    assert 64 < len(proof) <= MAX_PROOF and proof[:6] == b'\x7fELF\x02\x01'
+    fd = os.memfd_create('celerity-scoped-path', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    stack.callback(os.close, fd)
+    assert os.write(fd, proof) == len(proof)
+    os.fchmod(fd, 0o500)
+    seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+    fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
+    data = json.dumps(dict(Contexts=request['contexts'], Tags=request['tags']), separators=(',', ':')).encode()
+    assert len(data) <= 32768
+    result = subprocess.run([f'/proc/self/fd/{fd}', str(request['apiPort'])], pass_fds=(fd,), input=data,
+                            capture_output=True, check=True, timeout=5)
+    assert not result.stderr and len(result.stdout) <= 64000
+    return decode(result.stdout)
+
+
+def main():
+    assert os.geteuid() == 0 and len(sys.argv) in (2, 4)
+    request = decode(base64.b64decode(sys.argv[1], validate=True))
+    assert DIGEST.fullmatch(request['binding']) and type(request['held']) is bool
+    proof = None
+    if len(sys.argv) == 4:
+        length = int(sys.argv[2])
+        assert 64 < length <= MAX_PROOF and DIGEST.fullmatch(sys.argv[3])
+        proof = bounded(sys.stdin.buffer, length)
+        assert len(proof) == length and hashlib.sha256(proof).hexdigest() == sys.argv[3]
+    print(json.dumps(observe(request, proof), separators=(',', ':')))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception:
+        sys.exit(70)

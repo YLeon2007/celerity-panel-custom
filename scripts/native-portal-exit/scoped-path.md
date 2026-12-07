@@ -17,6 +17,8 @@ The returned `serving-router-observations` object records the phase, host tuples
 
 The existing held receiver only accepts one bootstrap route set over its managed VLESS ingress tags. It cannot request phase-specific arbitrary relay ingress contexts or read a BRIDGE router. Stock BRIDGE profiles expose no routing API. Domain cases on resolving routers can invoke DNS and are recorded as gaps. `ListRule` supplies ordered rule and action tags. Its replies omit predicates, which are sampled through separate `TestRoute` calls. The fixture verifies Xray listeners, process generations and the MAIN API. Active PPP sessions, the kernel TPROXY policy, cc-agent/systemd continuity, reverse-worker traffic, BRIDGE dispatch and the subscriber-to-origin payload are outside this evidence.
 
+`createOrdinaryScopedPathNative({ transports, touched, verify })` supplies the two product callbacks. `touched` is the set of hosts with original held MAIN windows. The host checks that the receiver holding the stock directory flock belongs to the same SSH connection, samples the owner before and after the read, and keeps that owner pinned across callbacks. The transport must support `observeMain(command, { stdin })` with bounded binary stdin on its original connection. The helper binaries are staged alongside the existing MAIN proof. Each host runs the scoped helper from a sealed memfd. The outbound inventory permits only dynamically registered reverse tags derived from the exact pinned MAIN image. Reverse worker readiness requires its own evidence.
+
 Ordinary Apply has no existing authority for an end-to-end probe credential, a verified origin or a packet observation on every hop. `transit-proof.cjs` builds a separate lab pair. That pair and the observations here cannot satisfy the adapter's `proveRoute` cleanup gate. A production caller must retain the scoped activation refusal until it can supply the independent path proof. This branch adds the observation API and an offline executable fixture. It adds no writer or remote dispatch.
 
 ## Offline replay
@@ -33,7 +35,7 @@ env -u C3_REBUILD_CHAIN_APPLY NODE_ENV=production NODE_PATH="$deps" \
   unshare -Urn --fork --kill-child=SIGKILL /bin/sh -ec '
     /usr/sbin/ip link set lo up
     umask 077
-    exec /usr/bin/timeout -k 3 45 "$@"
+    exec /usr/bin/timeout -k 3 60 "$@"
   ' fixture "$nodebin" scripts/native-portal-exit/scoped-path.cjs "$xray" "$work/scoped-path-rpc" "$work"
 ```
 

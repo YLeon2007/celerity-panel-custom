@@ -67,17 +67,7 @@ async function main() {
     const evidencePlan = planOrdinaryScopedPathObservations(images, { fallbackIP: '192.0.2.1', geoIPs });
     const active = new Map(), children = [], stops = [];
     const key = (id, profile) => `${id}:${profile}`;
-    function processRuntime({ child, file }) {
-        assert.equal(child.exitCode, null);
-        const proc = `/proc/${child.pid}`;
-        assert.equal(fs.readlinkSync(`${proc}/exe`), xray);
-        assert.equal(fs.readlinkSync(`${proc}/ns/net`), ns);
-        assert.deepEqual(fs.readFileSync(`${proc}/cmdline`, 'utf8').split('\0').slice(0, -1), [xray, 'run', '-config', file]);
-        const stat = fs.readFileSync(`${proc}/stat`, 'ascii');
-        const startTicks = stat.slice(stat.lastIndexOf(') ') + 2).split(' ')[19];
-        return { pid: child.pid, startTicks, invocation: sha(`${child.pid}:${startTicks}`).slice(0, 32),
-            executable: binaryHash, netns: ns.match(/\d+/)[0] };
-    }
+
     async function stop(row) {
         if (!row) return;
         row.child.kill('SIGTERM');
@@ -93,6 +83,8 @@ async function main() {
             await stop(prior);
             const file = path.join(work, `${id}-${name}-${children.length}.json`);
             fs.writeFileSync(file, bytes, { mode: 0o600, flag: 'wx' });
+            // Ensure a full proc clock tick separates writing from birth.
+            await delay(20);
             const child = spawn(xray, ['run', '-config', file], { env: { XRAY_LOCATION_ASSET: work }, stdio: ['ignore', 'pipe', 'pipe'] });
             const row = { child, file, digest, exited: once(child, 'exit'), diagnostic: '' };
             for (const pipe of [child.stdout, child.stderr]) pipe.on('data', data => {
@@ -114,38 +106,22 @@ async function main() {
         throw new Error(`native stage readiness failed at ${name}${failed ? `: ${failed.diagnostic}` : ''}`);
     }
     const { planDigest } = evidencePlan;
-    const make = plan => createOrdinaryScopedPathObserver({ plan, deadline: performance.now() + 26000,
+    function native(request, mode) {
+        const processes = Object.fromEntries(['main', 'bridge'].map(profile => {
+            const { child, file } = active.get(key(request.nodeId, profile));
+            return [profile, { pid: child.pid, file }];
+        }));
+        const { apiPort, listeners, routes, named } = request.checks;
+        return JSON.parse(run('/usr/bin/python3', ['-I', '-B', path.join(__dirname, 'scoped-path-native-fixture.py'), xray, rpc, mode], {
+            input: JSON.stringify({ binding: request.binding, pins: request.pins, held: false, processes, apiPort, listeners,
+                ...(mode === 'rpc' && { runtime: request.runtime, contexts: routes.map(row => row.context), tags: named.map(row => row.tag) }),
+            }), stdio: ['pipe', 'pipe', 'inherit'], env: { C3_CUTOVER_PARENT_NETNS: process.env.C3_CUTOVER_PARENT_NETNS },
+        }));
+    }
+    const make = plan => createOrdinaryScopedPathObserver({ plan, deadline: performance.now() + 55000,
         verify: async () => fs.readlinkSync('/proc/self/ns/net') === ns,
-        async readHost(request) {
-            const { nodeId } = request;
-            const pair = Object.fromEntries(['main', 'bridge'].map(profile => [profile, active.get(key(nodeId, profile))]));
-            const rows = sockets(pair);
-            const listeners = request.checks.listeners.flatMap(ln => {
-                const matches = rows.filter(row => row.port === ln.port && row.network === ln.network);
-                assert.equal(matches.length, ln.present ? 1 : 0);
-                if (!ln.present) return [];
-                assert.equal(matches[0].profile, ln.profile);
-                return [{ ...ln, inode: matches[0].inode }];
-            });
-            return { binding: request.binding, pins: { main: pin(pair.main.file), bridge: pin(pair.bridge.file) },
-                main: processRuntime(pair.main), bridge: processRuntime(pair.bridge), listeners };
-        },
-        async testMain(request) {
-            const row = active.get(key(request.nodeId, 'main'));
-            const check = () => {
-                assert.deepEqual(processRuntime(row), request.runtime);
-                assert.deepEqual(pin(row.file), request.pins.main);
-                const api = sockets({ main: row }).filter(ln => ln.port === request.checks.apiPort && ln.network === 'tcp');
-                assert.equal(api.length, 1);
-                assert.equal(api[0].profile, 'main');
-            };
-            check();
-            const observed = JSON.parse(run(rpc, [String(request.checks.apiPort)], { input: JSON.stringify({
-                contexts: request.checks.routes.map(route => route.context), tags: request.checks.named.map(row => row.tag),
-            }), env: { C3_CUTOVER_PARENT_NETNS: process.env.C3_CUTOVER_PARENT_NETNS } }));
-            check();
-            return { binding: request.binding, ...observed };
-        },
+        async readHost(request) { return native(request, 'read'); },
+        async testMain(request) { return native(request, 'rpc'); },
     });
     const identity = Object.freeze({ scope: '00800000-8000-4000-8000-000000000001', operationId: '00800000-8000-4000-8000-000000000001',
         fenceId: '00800000-8000-4000-8000-000000000002', planDigest });

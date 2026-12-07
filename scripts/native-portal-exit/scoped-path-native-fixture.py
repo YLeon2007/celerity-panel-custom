@@ -1,0 +1,30 @@
+"""Use native procfs and Xray RPCs with the fixture's modeled manager."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+source = Path(__file__).resolve().parents[2] / 'src/services/rebuildOrdinaryScopedPathNative.py'
+namespace: dict[str, Any] = {'__name__': 'scoped_path_observer_fixture'}
+exec(compile(source.read_bytes(), str(source), 'exec'), namespace)
+xray, helper, mode = sys.argv[1:]
+assert os.environ['C3_CUTOVER_PARENT_NETNS'] != os.readlink('/proc/self/ns/net')
+wire = json.load(sys.stdin)
+processes = wire.pop('processes')
+profiles = {profile: (profile, row['file']) for profile, row in processes.items()}
+
+
+def unit(profile):
+    row = processes[profile]
+    ticks = namespace['proc_stat'](row['pid'])[19].decode()
+    invocation = hashlib.sha256(f"{row['pid']}:{ticks}".encode()).hexdigest()[:32]
+    return {'MainPID': str(row['pid']), 'InvocationID': invocation,
+            'ExecStart': f"{{ path={xray} ; argv[]={xray} run -config {row['file']} ; }}"}
+
+
+proof = Path(helper).read_bytes() if mode == 'rpc' else None
+result = namespace['observe'](wire, proof, profiles=profiles, xray=xray, unit_reader=unit)
+del result['flock']
+print(json.dumps(result, separators=(',', ':')))

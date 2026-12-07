@@ -1,4 +1,4 @@
-// Offline scoped-path fixture reader. Build explicitly against cc-agent/go.mod.
+// Read-only child of the scoped-path host observer. Build against cc-agent/go.mod.
 package main
 
 import (
@@ -48,18 +48,18 @@ func observe() error {
 		return fmt.Errorf("arguments")
 	}
 	port, parseErr := strconv.ParseUint(os.Args[1], 10, 16)
-	interfaces, ifaceErr := net.Interfaces()
-	own, nsErr := os.Readlink("/proc/self/ns/net")
-	parent := os.Getenv("C3_CUTOVER_PARENT_NETNS")
-	if parseErr != nil || port == 0 || ifaceErr != nil || nsErr != nil || parent == "" || own == parent ||
-		len(interfaces) != 1 || interfaces[0].Name != "lo" {
-		return fmt.Errorf("namespace or port")
+	if parseErr != nil || port == 0 || os.Args[1] != strconv.FormatUint(port, 10) {
+		return fmt.Errorf("port")
 	}
 	var request struct {
 		Contexts []routeContext
 		Tags     []string
 	}
-	decoder := json.NewDecoder(io.LimitReader(os.Stdin, 32769))
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 32769))
+	if err != nil || len(raw) > 32768 {
+		return fmt.Errorf("request length")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF ||
 		len(request.Contexts) > 32 || len(request.Tags) > 16 {
@@ -71,6 +71,7 @@ func observe() error {
 	var dialed atomic.Bool
 	conn, err := grpc.NewClient("passthrough:///"+address, grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithNoProxy(), grpc.WithDisableServiceConfig(), grpc.WithDisableRetry(),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(4<<20), grpc.MaxCallSendMsgSize(4096)),
 		grpc.WithContextDialer(func(ctx context.Context, actual string) (net.Conn, error) {
 			if actual != address || !dialed.CompareAndSwap(false, true) {
 				return nil, fmt.Errorf("unexpected dial")
@@ -133,7 +134,7 @@ func observe() error {
 	for i, tag := range request.Tags {
 		req := &handler.GetInboundUserRequest{Tag: tag}
 		first, err := handlerClient.GetInboundUsersCount(ctx, req)
-		if err != nil || first == nil {
+		if err != nil || first == nil || first.Count < 0 || first.Count > 10000 {
 			return fmt.Errorf("user count %d", i)
 		}
 		listed, err := handlerClient.GetInboundUsers(ctx, req)
