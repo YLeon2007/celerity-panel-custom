@@ -984,6 +984,7 @@
                     'arrow-scale':         1,
                     'label':               function (e) { return e.data('edgeLabel') || ''; },
                     'font-size':           '9px',
+                    'min-zoomed-font-size': '6px',
                     'font-family':         'JetBrains Mono, monospace',
                     'color':               '#64748b',
                     'text-background-color':   '#0a0f1e',

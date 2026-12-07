@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { createHash, randomUUID, generateKeyPairSync } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { once } = require('node:events');
-const { setTimeout: pause } = require('node:timers/promises');
+const { setTimeout: pause, setImmediate: flush } = require('node:timers/promises');
 const { Client, Server, utils } = require('ssh2');
 const { performance } = require('node:perf_hooks');
 const net = require('node:net');
@@ -111,9 +111,11 @@ for (const role of ['portal', 'relay']) test(`periodic ${role} observation publi
         return 25.123;
     }, role);
     await f.observer.sweep();
+    await flush(); // Finish the already-admitted, in-memory-only advisory read.
     const proof = f.row.rebuildReverseObservation;
     assert.equal(proof.established, true);
-    assert.equal(proof.latencyMs, 25.123);
+    assert.equal(proof.latencyMs, null, 'cron publishes its one legacy proof before SSH');
+    assert.equal(f.writes.length, 1);
     assert.equal(calls, 1);
     assert.equal(f.row.latencyMs, 99, 'top-level legacy field is untouched');
     const fresh = projectLinkHealth(f.row, true);
@@ -422,8 +424,10 @@ test('stock periodic sweep and health route publish latencyMs through the real M
         return { code: 0, stdout, stderr: '' };
     });
     await cascade.healthCheckRebuildReverse();
+    await flush();
     assert.equal(ssh.mock.callCount(), 1);
-    assert.equal(row.rebuildReverseObservation.latencyMs, 25.123);
+    assert.equal(row.rebuildReverseObservation.latencyMs, null);
+    assert.equal(projectLinkHealth(row, true).latencyMs, 25.123);
     assert.equal(row.latencyMs, 99);
     assert.equal(row.status, 'deployed');
 
