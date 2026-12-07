@@ -30,49 +30,40 @@ const { makeLocks, withNodes } = require('../rebuildLocks');
 const { createFileCutoverJournal } = require('../rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
 const { heldOptions, openHeldExec } = require('../sshHeldExec');
+const stock = require('./helpers/stockOrdinaryScoped');
+const { deriveOrdinaryScopedStageImages } = require('../rebuildOrdinaryScopedStageImages');
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const json = value => Buffer.from(JSON.stringify(value));
-const [portal, relay, idle] = ['1', '2', '3'].map(x => x.padStart(24, '0'));
-const ids = [portal, relay, idle];
-const direct = new Map([[portal, null], [relay, sha('relay authority')], [idle, sha('idle authority')]]);
+const { P: portal, R: relay, S: first, IDLE: idle } = stock;
 const read = name => {
     const bytes = fs.readFileSync(name), s = fs.statSync(name, { bigint: true });
     return { bytes, generation: [s.dev, s.ino, s.ctimeNs].map(String) };
 };
 
-function input() {
-    const config = (inbounds, outbounds, rules) => ({ inbounds, outbounds, routing: { rules } });
-    const inlet = tag => ({ tag, protocol: 'vless' });
-    const outlet = tag => ({ tag });
-    const rule = (ruleTag, inbound, outboundTag) => ({ type: 'field', ruleTag, inboundTag: [inbound], outboundTag });
-    const estate = (add, cut, retire) => [
-        [portal, config([inlet('selected')], ['base', ...(retire ? [] : ['old']), ...(cut ? ['new'] : [])].map(outlet),
-            [rule('selected-policy', 'selected', cut ? 'new' : 'old')])],
-        [relay, config(add ? [inlet('new')] : [], [outlet('direct')], add ? [rule('new-policy', 'new', 'direct')] : [])],
-        [idle, config([], [outlet('direct')], [])],
-    ].flatMap(([nodeId, value]) => [{ nodeId, profile: 'main', bytes: json(value) }, { nodeId, profile: 'bridge', bytes: json({}) }]);
-    return { portalId: portal, receiverId: relay, inboundTag: 'selected', ruleTag: 'selected-policy', admissionSha256: sha('confirmation'),
-        nodes: ids.map(id => ({ id, role: id === portal ? 'portal' : 'relay', direct: direct.get(id) ?? undefined })),
-        ownership: [{ id: portal, inbounds: [], outbounds: ['old', 'new'], rules: ['selected-policy'] },
-            { id: relay, inbounds: ['new'], outbounds: [], rules: ['new-policy'] }],
-        prepareOrder: [relay], retireOrder: [portal], before: estate(false, false, false), prepared: estate(true, false, false),
-        switched: estate(true, true, false), after: estate(true, true, true) };
-}
+const input = stock.stockFixture(null, stock.EAST);
+const ids = input.nodes.map(({ id }) => id);
+const direct = new Map(input.nodes.map(({ id, direct }) => [id, direct ?? null]));
 
 // Real original child pipes and process wait, with synthetic host effects.
 // Only this fixture models the guarded STOP producer and service witnesses.
 const receiver = String.raw`
 const assert = require('node:assert/strict'), fs = require('node:fs'), rl = require('node:readline');
 const sha = value => require('node:crypto').createHash('sha256').update(value).digest('hex');
-const [file, trace, fault, eligible] = process.argv.slice(1);
+const [file, bridgeFile, trace, fault, eligible, scoped] = process.argv.slice(1);
+const { scope, operationId, fenceId, planDigest, nodeId } = JSON.parse(scoped);
 const record = row => fs.appendFileSync(trace, JSON.stringify(row) + '\n');
-let expected = 'hold', xray = [20, '1'.repeat(32)], target, original, steps = 0;
-function image(runtime) {
-    const bytes = fs.readFileSync(file), s = fs.statSync(file, { bigint: true });
+let expected = 'hold', xray = [20, '1'.repeat(32)], target, original, steps = 0, step;
+function image(runtime, name = file) {
+    const bytes = fs.readFileSync(name), s = fs.statSync(name, { bigint: true });
     return { data: bytes.toString('base64'), metadata: [384, 0, 0], generation: [s.dev, s.ino, s.ctimeNs].map(String), ...(runtime ? { xray } : {}) };
 }
 const reply = value => process.stdout.write(JSON.stringify({ ok: true, value }) + '\n');
+const agent = [42, 'b'.repeat(32)];
+const bridgeImage = () => {
+    const { data, ...pin } = image(false, bridgeFile);
+    return { sha256: sha(Buffer.from(data, 'base64')), ...pin, invocationId: null };
+};
 const lines = rl.createInterface({ input: process.stdin, crlfDelay: Infinity });
 lines.on('line', line => {
     const req = JSON.parse(line);
@@ -81,19 +72,23 @@ lines.on('line', line => {
     switch (req.action) {
         case 'hold': expected = 'read'; return reply(null);
         case 'check': return reply(null);
-        case 'read': steps++; expected = 'stop'; return reply(image(true));
+        case 'read': steps++; step = req; expected = 'stop'; return reply({ ...image(true), agent, bridge: bridgeImage() });
         case 'stop': {
-            assert.match(req.binding, /^[0-9a-f]{64}$/);
             const before = image(false);
-            assert.equal(req.beforeSha256, sha(Buffer.from(before.data, 'base64')));
-            assert.deepEqual(req.generation.split(':'), before.generation);
+            const bridge = bridgeImage();
+            assert.equal(req.beforeSha256, sha(JSON.stringify(['rebuild-main-stop-before-v1',
+                [sha(Buffer.from(before.data, 'base64')), before.metadata, before.generation, xray],
+                [bridge.sha256, bridge.metadata, bridge.generation, bridge.invocationId], agent])));
             if (eligible === 'true' && fault === 'nonzero') return process.exit(7);
             if (fault === 'first-refused' || eligible === 'true' && ['refused', 'foreign'].includes(fault)) {
                 expected = 'read';
-                return reply({ outcome: 'refused', binding: fault === 'foreign' ? '0'.repeat(64) : req.binding, noEffect: true, noPendingJob: true });
+                const bindingSha256 = sha(JSON.stringify(['rebuild-main-stop-no-effect-v1', scope, operationId, fenceId,
+                    planDigest, nodeId, step.stepId, step.direction, req.beforeSha256]));
+                return process.stdout.write(JSON.stringify({ ok: false, reason: 'REBUILD_MAIN_STOP_NO_EFFECT',
+                    bindingSha256: fault === 'foreign' ? '0'.repeat(64) : bindingSha256 }) + '\n');
             }
             expected = 'capture';
-            return reply({ outcome: 'stopped', binding: req.binding });
+            return reply(null);
         }
         case 'capture':
             original = image(false); target = req.target; expected = 'publish';
@@ -127,9 +122,15 @@ function fixture(t, fault) {
     for (const name of ['journal', 'artifacts']) fs.mkdirSync(path.join(root, name), { mode: 0o700 });
     const journal = createFileCutoverJournal({ directory: path.join(root, 'journal') });
     const artifacts = createCutoverArtifactStore({ directory: path.join(root, 'artifacts'), key: randomBytes(32) });
-    const data = input(), plan = planOrdinaryScopedActivation(data);
+    const current = input.current.map(({ nodeId, profile, bytes }) => {
+        const name = file(nodeId, profile);
+        fs.writeFileSync(name, bytes, { mode: 0o600 });
+        return { nodeId, profile, bytes, sha256: sha(bytes), generation: read(name).generation.join(':') };
+    });
+    const data = deriveOrdinaryScopedStageImages({ ...input, current,
+        before: current.map(({ bytes, ...pin }) => pin) }).plannerInput;
+    const plan = planOrdinaryScopedActivation(data);
     assert.ok(plan);
-    for (const row of data.before) fs.writeFileSync(file(row.nodeId, row.profile), row.bytes, { mode: 0o600 });
     const originalBridge = ids.map(id => read(file(id, 'bridge')));
     let row = null, committed = false;
     const matches = query => row && Object.entries(query).every(([k, v]) => k === '$expr' ? equal(row, v.$eq[1].$literal) :
@@ -159,7 +160,7 @@ function fixture(t, fault) {
             return { code: 0, stderr: '', stdout: JSON.stringify(pins) + '\n' };
         },
     } }]));
-    const adapter = createOrdinaryScopedAdapter({ plan, journal, peers, timeout: 5000,
+    const adapter = createOrdinaryScopedAdapter({ plan, journal, peers, timeout: 15000,
         async verifyAuthority() { return row?.allowStaleUnlock === false && !committed; },
         async verifyRelease(identity) {
             const status = journal.read(identity.scope).status;
@@ -181,7 +182,8 @@ function fixture(t, fault) {
             const socket = Object.assign(new EventEmitter(), { closed: false, destroy() { children.get(id).child.kill('SIGKILL'); } });
             const client = Object.assign(new EventEmitter(), { _sock: socket, exec(actual, done) {
                 assert.equal(actual, command);
-                const child = spawn(process.execPath, ['-e', receiver, file(id, 'main'), trace, fault || '', String(id === portal)],
+                const child = spawn(process.execPath, ['-e', receiver, file(id, 'main'), file(id, 'bridge'), trace, fault || '',
+                    String(id === portal), JSON.stringify(options.bootstrap.scopedStop)],
                     { stdio: ['pipe', 'pipe', 'pipe'] });
                 const stream = Object.assign(new EventEmitter(), { stderr: child.stderr,
                     write: child.stdin.write.bind(child.stdin), end: child.stdin.end.bind(child.stdin),
@@ -202,14 +204,10 @@ function fixture(t, fault) {
             const limits = heldOptions(command, { ...options, async verifyBeforeFrame(encoded) {
                 if (await options.verifyBeforeFrame(encoded) !== true) return false;
                 const request = JSON.parse(encoded);
-                if (request.action === 'stop') {
-                    const identity = row.cutover, { head, pending } = journal.read(identity.scope);
-                    const { phase, id: stepId, nodeId, beforeSha256, afterSha256 } = pending.step;
-                    const { direction } = pending;
-                    const [source, target] = direction === 'forward' ? [beforeSha256, afterSha256] : [afterSha256, beforeSha256];
-                    assert.equal(nodeId, id);
-                    assert.equal(request.binding, sha(json(['ordinary-scoped-stop-v1', identity.scope, identity.operationId,
-                        identity.fenceId, identity.planDigest, phase, id, stepId, direction, head, source, request.generation, target])));
+                if (request.action === 'read') {
+                    const { pending } = journal.read(row.cutover.scope);
+                    assert.deepEqual(request, { action: 'read', stepId: pending.step.id, direction: pending.direction });
+                    assert.equal(pending.step.nodeId, id);
                 }
                 return true;
             } });
@@ -245,15 +243,16 @@ function fixture(t, fault) {
 }
 
 const step = ['read', 'stop', 'capture', 'publish', 'restart', 'start', 'reconcile', 'verify', 'check'];
-test('ordinary adapter settles three ordered transitions and reaps both original held children', async t => {
+test('ordinary adapter settles a composed Add and reaps the original held children', async t => {
     const f = fixture(t);
     assert.deepEqual(await f.run(), { status: 'applied', retryAllowed: false });
     assert.deepEqual(f.trace(relay), ['hold', ...step, 'release', 'EOF']);
-    assert.deepEqual(f.trace(portal), ['hold', ...step, ...step, 'release', 'EOF']);
+    assert.deepEqual(f.trace(first), ['hold', ...step, 'release', 'EOF']);
+    assert.deepEqual(f.trace(portal), ['hold', ...step, 'release', 'EOF']);
     assert.deepEqual(f.trace(idle), []);
-    assert.deepEqual([...f.exits.values()], [[0, null], [0, null]]);
+    assert.deepEqual([...f.exits.values()], [[0, null], [0, null], [0, null]]);
     assert.deepEqual(f.proved, ['prepared', 'cutover', 'final']);
-    assert.deepEqual(f.settlements, [relay, portal, portal]);
+    assert.deepEqual(f.settlements, [first, relay, portal]);
     assert.equal(f.committed, true);
     assert.equal(f.row, null);
     f.assertEstate('after');
@@ -263,8 +262,10 @@ test('bound no-effect STOP reply settles only the acknowledged inverse on the or
     const f = fixture(t, 'refused');
     assert.deepEqual(await f.run(), { status: 'rolled-back', retryAllowed: false });
     assert.deepEqual(f.trace(relay), ['hold', ...step, ...step, 'release', 'EOF']);
+    assert.deepEqual(f.trace(first), ['hold', ...step, ...step, 'release', 'EOF']);
+    assert.deepEqual(f.settlements, [first, relay, relay, first]);
     assert.deepEqual(f.trace(portal), ['hold', 'read', 'stop', 'check', 'release', 'EOF']);
-    assert.deepEqual([...f.exits.values()], [[0, null], [0, null]]);
+    assert.deepEqual([...f.exits.values()], [[0, null], [0, null], [0, null]]);
     assert.deepEqual(f.proved, ['prepared', 'restored']);
     assert.equal(f.committed, false);
     assert.equal(f.row, null);
@@ -274,9 +275,10 @@ test('bound no-effect STOP reply settles only the acknowledged inverse on the or
 test('first-step bound refusal has no applied prefix and still joins terminal release', async t => {
     const f = fixture(t, 'first-refused');
     assert.deepEqual(await f.run(), { status: 'refused', retryAllowed: false });
-    assert.deepEqual(f.trace(relay), ['hold', 'read', 'stop', 'check', 'release', 'EOF']);
+    assert.deepEqual(f.trace(first), ['hold', 'read', 'stop', 'check', 'release', 'EOF']);
+    assert.deepEqual(f.trace(relay), ['hold', 'release', 'EOF']);
     assert.deepEqual(f.trace(portal), ['hold', 'release', 'EOF']);
-    assert.deepEqual([...f.exits.values()], [[0, null], [0, null]]);
+    assert.deepEqual([...f.exits.values()], [[0, null], [0, null], [0, null]]);
     assert.deepEqual(f.proved, ['restored']);
     assert.equal(f.committed, false);
     assert.equal(f.row, null);
@@ -294,7 +296,7 @@ for (const fault of ['nonzero', 'foreign', 'capture', 'runtime', 'path', 'exit',
             assert.equal(saved.pending.step.phase, 'cutover');
             assert.deepEqual(f.trace(portal), ['hold', 'read', 'stop']);
         }
-        if (fault === 'capture') assert.ok(!f.trace(relay).includes('publish'));
+        if (fault === 'capture') assert.ok(!f.trace(first).includes('publish'));
         if (fault === 'exit' || fault === 'missing-exit') {
             assert.deepEqual(f.exits.get(portal), [fault === 'exit' ? 5 : 0, null]);
             assert.deepEqual(f.trace(portal).slice(-2), ['release', 'EOF']);

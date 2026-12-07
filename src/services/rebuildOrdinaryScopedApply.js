@@ -191,7 +191,8 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                         const original = open(idFor, 'before', opened.before), target = open(idFor, 'desired', opened.desired);
                         need(sha(original) === sourceSha && sha(target) === targetSha);
                         native = await effect(Object.freeze({ before: original, desired: target,
-                            expected: receiptPin(JSON.parse(open(idFor, 'confirmed', opened.generation))), journalHead: saved.head }));
+                            expected: receiptPin(JSON.parse(open(idFor, 'confirmed', opened.generation))),
+                            expectedBridge: get(nodeId, 'bridge'), journalHead: saved.head }));
                         return receipt = Object.freeze({});
                     })();
                     return attempt;

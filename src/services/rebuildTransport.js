@@ -118,7 +118,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         catch{ /* Never expose the original SSH diagnostic. */ }
         return 'connection';
     }
-    async function openMainWindow(options){
+    async function openMainWindow(options, scoped=false){
         const live=()=>{
             if(closed||!connected||!attested||runtimeUnsafe||typeof execPinned?.openHeld!=='function'){
                 throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
@@ -128,6 +128,10 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         if(mainWindowUsed)throw fail('REBUILD_MAIN_WINDOW_USED');
         const {timeout,maxFrameBytes,verifyOwner,verifyBeforeFrame,verifyCommittedRelease,bootstrap}=options??{};
         if(typeof verifyOwner!=='function'||typeof verifyBeforeFrame!=='function')throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        if(scoped!==Object.hasOwn(bootstrap??{},'scopedStop')||scoped&&(process.env.NODE_ENV!=='production'||
+            process.env.C3_REBUILD_CHAIN_APPLY!==undefined||options.attestExit!==true||verifyCommittedRelease!==undefined)){
+            throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        }
         const verify=async (frame,json)=>{
             // Only the private adapter authorizes a release on this same
             // original channel after COMMIT and independent readback. The
@@ -137,10 +141,17 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
                 if(proof!==undefined)return proof===true&&!closed;
             }
             live();
-            let owned;
-            try{owned=await verifyOwner();}catch{ /* A missing owner proof is a refusal. */ }
-            if(owned!==true)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
-            if(frame&&await verifyBeforeFrame()!==true)return false;
+            if(scoped&&frame){
+                // The scoped verifier binds the serialized frame and checks
+                // the applicable pre- or post-settlement owner itself.
+                if(await verifyBeforeFrame(json)!==true)return false;
+                if(json==='{"action":"release"}')return !closed;
+            }else{
+                let owned;
+                try{owned=await verifyOwner();}catch{ /* A missing owner proof is a refusal. */ }
+                if(owned!==true)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                if(frame&&await verifyBeforeFrame()!==true)return false;
+            }
             live();
             await authority.verifyMainBinding();
             live();
@@ -164,7 +175,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             proofs.set(arch,proof);
         }
         const {command,preamble}=require('./rebuildRelayDirect').bundledMainReceiverCommand(bootstrap,proof);
-        const limits=heldOptions(command,{timeout,maxFrameBytes,preamble,verifyBeforeFrame:json=>verify(true,json)});
+        const limits=heldOptions(command,{timeout,maxFrameBytes,preamble,attestExit:scoped,verifyBeforeFrame:json=>verify(true,json)});
         await verify(false);
         live();
         return execPinned.openHeld(command,limits);
@@ -567,7 +578,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             await guard();
             return reply;
         }}),
-        ...(authority?.verifyMainBinding&&{openMainWindow}),
+        ...(authority?.verifyMainBinding&&{openMainWindow:options=>openMainWindow(options),
+            openOrdinaryScopedMainWindow:options=>openMainWindow(options,true)}),
         ...(authority?.mainApply&&{mainConnectionIssue,async verifyMainConnection(note){
             const refuse=issue=>{note?.(issue);throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');};
             const initial=mainStateIssue();

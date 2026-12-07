@@ -36,6 +36,11 @@ function image(value, runtime) {
 }
 
 const pin = (sha256, generation) => Object.freeze({ sha256, generation: generation.join(':') });
+const nativeGeneration = value => Array.isArray(value) && value.length === 3 && value.every(n =>
+    typeof n === 'string' && /^(0|[1-9][0-9]{0,24})(?![\s\S])/.test(n));
+const invocation = value => typeof value === 'string' && /^[a-f0-9]{32}(?![\s\S])/.test(value) && !/^0+$/.test(value);
+const runtime = value => Array.isArray(value) && value.length === 2 && Number.isSafeInteger(value[0]) && value[0] > 0 && invocation(value[1]);
+const metadata = value => Array.isArray(value) && value.length === 3 && value.every(n => Number.isSafeInteger(n) && n >= 0);
 
 /**
  * Prepare the transport side of activateOrdinaryScoped with the same plan and
@@ -46,16 +51,9 @@ const pin = (sha256, generation) => Object.freeze({ sha256, generation: generati
  *
  * openGuardedWindow(id, transport, options) opens the scoped native receiver
  * on that exact connection, with the provided open/frame verifiers and strict
- * exit attestation. The historical openMainWindow alone cannot supply it.
- * Stock phases retain their frame grammar except STOP. Scoped STOP accepts
- * {action, binding, beforeSha256, generation}. Generation is the three native
- * decimal components joined by colons. Immediately before any stop
- * effect native must CAS the exact MAIN hash/generation against its retained
- * read under the same hold. The ACK value is {outcome:'stopped', binding}.
- * A forward no-effect certificate is the closed value {outcome:'refused',
- * binding, noEffect:true, noPendingJob:true}. The host must dispose the read
- * and return to idle under the original hold so a subsequent check can join
- * it. The binding covers the operation, direction, exact images, and intent.
+ * exit attestation. The held bootstrap binds the native guarded STOP to the
+ * original journal identity. The native receipt and subsequent idle check
+ * are both mandatory for every certified refusal.
  *
  * verifyAuthority reproves the live caller and outside writer exclusion.
  * readDirectAuthority independently observes the stable authority, including
@@ -139,7 +137,10 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
         try {
             const reply = await host.channel.request(request);
             live();
-            need(host.frame === frame && exact(reply, ['ok', 'value']) && reply.ok === true);
+            need(host.frame === frame);
+            if (action === 'stop' && exact(reply, ['ok', 'reason', 'bindingSha256']) && reply.ok === false &&
+                reply.reason === 'REBUILD_MAIN_STOP_NO_EFFECT' && digest(reply.bindingSha256)) return reply;
+            need(exact(reply, ['ok', 'value']) && reply.ok === true);
             return reply.value;
         } finally { host.frame = undefined; }
     }
@@ -152,7 +153,8 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             live();
             host.openStarted = true;
             host.channel = await openGuardedWindow(host.id, host.transport, {
-                bootstrap: host.bootstrap, timeout: Math.floor(deadline - performance.now()), maxFrameBytes: MAX_FRAME, attestExit: true,
+                bootstrap: { ...host.bootstrap, scopedStop: { ...identity, nodeId: host.id } },
+                timeout: Math.floor(deadline - performance.now()), maxFrameBytes: MAX_FRAME, attestExit: true,
                 async verifyOwner() { await authority(false); await connection(host); return !closing; },
                 verifyBeforeFrame: encoded => verifyFrame(host, encoded),
             });
@@ -161,26 +163,34 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
         }
     }
 
-    async function runStep(ctx, host, { before, desired, expected, journalHead }) {
+    async function runStep(ctx, host, { before, desired, expected, expectedBridge, journalHead }) {
         need(Buffer.isBuffer(before) && Buffer.isBuffer(desired) && digest(journalHead));
         const step = steps.get(ctx.stepId);
         const [source, target] = ctx.direction === 'forward' ? [step.beforeSha256, step.afterSha256] : [step.afterSha256, step.beforeSha256];
         need(sha(before) === source && expected.sha256 === source && sha(desired) === target);
         const intent = active = { ctx, head: journalHead };
         const frame = (action, fields) => send(host, action, fields, intent);
-        const snapshot = image(await frame('read'), true);
+        const guarded = await frame('read', { stepId: ctx.stepId, direction: ctx.direction });
+        need(exact(guarded, ['data', 'metadata', 'generation', 'xray', 'agent', 'bridge']));
+        const { agent, bridge, ...main } = guarded;
+        need(runtime(agent) && exact(bridge, ['sha256', 'metadata', 'generation', 'invocationId']) &&
+            digest(bridge.sha256) && metadata(bridge.metadata) && nativeGeneration(bridge.generation) &&
+            (bridge.invocationId === null || invocation(bridge.invocationId)) &&
+            equal(pin(bridge.sha256, bridge.generation), expectedBridge));
+        const snapshot = image(main, true);
         const { xray, ...original } = snapshot;
         need(original.data === before.toString('base64') && equal(pin(source, original.generation), expected));
-        const binding = sha(json(['ordinary-scoped-stop-v1', identity.scope, identity.operationId, identity.fenceId, identity.planDigest,
-            ctx.phase, ctx.nodeId, ctx.stepId, ctx.direction, journalHead, source, expected.generation, target]));
+        const beforeSha256 = sha(json(['rebuild-main-stop-before-v1', [source, original.metadata, original.generation, xray],
+            [bridge.sha256, bridge.metadata, bridge.generation, bridge.invocationId], agent]));
+        const binding = sha(json(['rebuild-main-stop-no-effect-v1', identity.scope, identity.operationId, identity.fenceId,
+            identity.planDigest, ctx.nodeId, ctx.stepId, ctx.direction, beforeSha256]));
         host.stopAttempted = true;
-        const stopped = await frame('stop', { binding, beforeSha256: source, generation: expected.generation });
+        const stopped = await frame('stop', { beforeSha256 });
         let verdict;
-        if (exact(stopped, ['outcome', 'binding', 'noEffect', 'noPendingJob']) && stopped.outcome === 'refused') {
-            need(ctx.direction === 'forward' && stopped.binding === binding && stopped.noEffect === true && stopped.noPendingJob === true);
-            verdict = { outcome: 'refused', pin: expected, evidence: json({ binding, result: stopped }) };
+        if (stopped !== null) {
+            need(ctx.direction === 'forward' && stopped.bindingSha256 === binding);
+            verdict = { outcome: 'refused', pin: expected, evidence: json({ journalHead, beforeSha256, result: stopped }) };
         } else {
-            need(exact(stopped, ['outcome', 'binding']) && stopped.outcome === 'stopped' && stopped.binding === binding);
             const capture = await frame('capture', { target: desired.toString('base64') });
             need(exact(capture, ['before', 'desired']) && equal(image(capture.before, false), original) &&
                 capture.desired === desired.toString('base64'));
@@ -199,7 +209,7 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             const evidence = Buffer.from(proved);
             await authority(false);
             need(equal(image(await frame('verify'), true), reconciled));
-            const result = json({ binding, result: stopped, metadata: written.metadata, generation: written.generation,
+            const result = json({ journalHead, beforeSha256, metadata: written.metadata, generation: written.generation,
                 xray: next, runtimeProofSha256: sha(evidence) });
             verdict = { outcome: 'applied', pin: pin(target, written.generation),
                 evidence: Buffer.concat([result, Buffer.from('\n'), evidence]) };
