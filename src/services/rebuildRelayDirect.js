@@ -1201,12 +1201,21 @@ async function accountMapRequest(run, machineId, state, input, write) {
     } catch { throw unconfirmed(); }
 }
 
-// Qualify the shipped receiver, not just the presence of these JS codecs.
-// An older or not-yet-repacked host must keep ordinary Apply preview-only.
+// Account Apply is qualified for these exact DIRECT host and compressed prefix
+// pairs. The separately packed MAIN receiver has its own authority checks.
+const accountProfileReceivers = new Map([
+    // 1.6.52
+    ['d0aedc7b052ce4aced4aa701e79e771caeba92fc1d4cee0011eefe031edd5a70',
+        '166e1f505d831e3e332ec2a5843edd8ee6c3262de46c62ff61eceaa4c5f3f674'],
+    // DIRECT with the ordinary scoped authority observation.
+    ['6a539d33da0d284301a278e1aa1667ae4d46ca48983148f5e15dc50533b2b378',
+        '719a262f0fba640a157b9163e14ea333480ae64ea747dfc911ee6936dc02a98d'],
+]);
 function supportsAccountProfileApply() {
     try {
-        const host = require('./rebuildRelayDirectPayload.json').sources?.at(-1);
-        if (host?.sha256 !== 'd0aedc7b052ce4aced4aa701e79e771caeba92fc1d4cee0011eefe031edd5a70') return false;
+        const manifest = require('./rebuildRelayDirectPayload.json');
+        const expected = accountProfileReceivers.get(manifest.sources?.at(-1)?.sha256);
+        if (!expected || manifest.sha256 !== expected) return false;
         bundleDirectScript();
         return true;
     } catch { return false; }

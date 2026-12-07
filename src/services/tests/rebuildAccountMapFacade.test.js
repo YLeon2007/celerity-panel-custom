@@ -24,6 +24,7 @@ const hostPath = require.resolve('../rebuildRelayDirectHost.py');
 const directPath = require.resolve('../rebuildRelayDirect');
 const transportPath = require.resolve('../rebuildTransport');
 const manifestPath = require.resolve('../rebuildRelayDirectPayload.json');
+const payloadPath = require.resolve('../rebuildRelayDirectPayload.xz');
 const manifest = packRoot ? JSON.parse(readFileSync(join(packRoot, 'src/services', basename(manifestPath)))) : require(manifestPath);
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const current = manifest.sources.at(-1).sha256 === sha(readFileSync(hostPath));
@@ -40,11 +41,13 @@ function load(file, overrides) {
     return m.exports;
 }
 
-const direct = load(directPath, {
-    './rebuildRelayDirectPayload.json': manifest,
-    'node:fs': { readFileSync: path => readFileSync(packRoot && basename(path) === 'rebuildRelayDirectPayload.xz'
-        ? join(packRoot, 'src/services', basename(path)) : path) },
+const readPackedSource = path => readFileSync(packRoot && path === payloadPath
+    ? join(packRoot, 'src/services', basename(path)) : path);
+const loadDirect = (bundleManifest, read = readPackedSource) => load(directPath, {
+    './rebuildRelayDirectPayload.json': bundleManifest,
+    'node:fs': { readFileSync: read },
 });
+const direct = loadDirect(manifest);
 const nodeId = '1'.repeat(24), machineId = 'a'.repeat(32), backupId = 'b'.repeat(32), profileSha256 = 'c'.repeat(64);
 const network = { clientCidr: '10.255.1.0/24', tproxyPort: 12345, fwmark: 77, routeTable: 177 };
 const state = { rebuildMachineId: machineId, backupId, rebuildInstallToken: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', ...network };
@@ -107,11 +110,10 @@ function bound(handle, { grant = true, protocol = true, onOpen = () => {}, onEnd
         async _openDirectClient() { opened++; return client; }
         exec() { assert.fail('must use the original execPinned, not the general executor'); }
     }
-    const transport = load(transportPath, { './nodeSSH': FixtureSSH,
-        // Only the optional capability advertisement is substituted. No RPC,
-        // builder, reply validator, or owner verifier is replaced.
-        './rebuildRelayDirect': protocol ? { ...direct, accountMapProtocol: 1 } :
-            { ...direct, supportsAccountProfileApply: () => false } });
+    let receiver = direct;
+    if (!protocol) receiver = { ...direct, supportsAccountProfileApply: () => false };
+    else if (process.env.C3_CODEC_TEST_TRANSPORT_BASELINE) receiver = { ...direct, accountMapProtocol: 1 };
+    const transport = load(transportPath, { './nodeSSH': FixtureSSH, './rebuildRelayDirect': receiver });
     const fence = { binding: { nodeId, host: ip, port: 22, username: 'test', sshHostKeySha256: 'e'.repeat(64), machineId },
         merged: true, check: async () => entitled };
     const peer = transport.createBoundRelayTransport({ ssh: {} }, fence, async () => { ownerChecks++; return locked; },
@@ -122,6 +124,15 @@ function bound(handle, { grant = true, protocol = true, onOpen = () => {}, onEnd
 
 packedTest('exact receiver source pin enables the scoped account protocol', () => {
     assert.equal(direct.supportsAccountProfileApply(), true);
+});
+
+packedTest('changed DIRECT bytes cannot advertise account support, even with a matching manifest digest', () => {
+    const changed = readPackedSource(payloadPath);
+    changed[0] ^= 1;
+    const readChanged = path => path === payloadPath ? changed : readPackedSource(path);
+    assert.equal(loadDirect(manifest, readChanged).supportsAccountProfileApply(), false);
+    const repinned = { ...manifest, sha256: sha(changed.subarray(0, manifest.directSize)) };
+    assert.equal(loadDirect(repinned, readChanged).supportsAccountProfileApply(), false);
 });
 
 test('an unqualified receiver does not expose account map actions, even with codec methods present', async () => {
