@@ -2,11 +2,16 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { mkdtempSync, readdirSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { randomUUID } = require('node:crypto');
 const express = require('express');
 const auth = require('../../middleware/auth');
 const { routerForRebuild } = require('../cascadeRebuild');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const { request } = require('../../services/tests/helpers/rebuildPanelRequest');
+const { base, mount, persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
 const { runRebuild } = require('../../services/rebuildCoordinator');
 const { deriveOrdinaryScopedStageImages } = require('../../services/rebuildOrdinaryScopedStageImages');
 const { planOrdinaryScopedActivation } = require('../../services/rebuildOrdinaryScopedApply');
@@ -94,7 +99,7 @@ for (const [prior, next, nodeSelected] of [[undefined, EAST, false], [EAST, THIR
     });
 }
 
-test('mounted stock service passes exact MAIN and BRIDGE bytes and native generations to path readiness', async t => {
+async function mountStockScoped(t, prepareNative) {
     const previousMode = process.env.NODE_ENV;
     const previousFlag = process.env.C3_REBUILD_CHAIN_APPLY;
     process.env.NODE_ENV = 'production';
@@ -114,6 +119,10 @@ test('mounted stock service passes exact MAIN and BRIDGE bytes and native genera
         composition.controlPlaneAddresses.push(...composition.nodes.map(node => node.ip));
     } });
     const bySlot = new Map(f.current.map((row, i) => [`${row.nodeId}:${row.profile}`, { ...row, native: ['1', String(i + 30), '1700000000000'] }]));
+    const privateRoot = mkdtempSync(join(tmpdir(), 'scoped-'));
+    t.after(() => rmSync(privateRoot, { recursive: true, force: true }));
+    const { initializeRebuildMainStorage } = require('../../services/rebuildMainStorage');
+    const PATHS = Object.fromEntries(['journal', 'artifacts'].map(name => [name, join(privateRoot, 'rebuild-main', name)]));
     const peers = new Map(), events = [];
     let owner, candidate;
     const stockTransport = require('../../services/rebuildTransport');
@@ -148,20 +157,25 @@ test('mounted stock service passes exact MAIN and BRIDGE bytes and native genera
                 async prepareOrdinaryScopedNative(input) {
                     candidate = input;
                     events.push('native-readiness');
-                    throw new Error('fixture stops before the affirmative native proof');
+                    return prepareNative(input, noEffect);
                 } };
-            if (name === './rebuildOrdinaryScopedBusiness') return { prepareOrdinaryScopedBusiness: noEffect };
-            if (name === './rebuildOrdinaryScopedPathProof') return {
-                planOrdinaryScopedPathObservations: noEffect, createOrdinaryScopedPathObserver: noEffect,
-            };
+            if (name === './rebuildMainStorage') return { PATHS, initializeRebuildMainStorage() {
+                events.push('storage');
+                initializeRebuildMainStorage(privateRoot);
+            } };
         }
         return load.call(this, name, parent, main);
     });
     const serviceModule = require.resolve('../../services/rebuildService');
     const stockModule = require.cache[serviceModule];
-    delete require.cache[serviceModule];
-    const { createRebuildService } = require(serviceModule);
-    require.cache[serviceModule] = stockModule;
+    let createRebuildService;
+    try {
+        delete require.cache[serviceModule];
+        ({ createRebuildService } = require(serviceModule));
+    } finally {
+        if (stockModule) require.cache[serviceModule] = stockModule;
+        else delete require.cache[serviceModule];
+    }
     t.mock.method(require('../../services/configGenerator'), 'buildPanelInlineCertificate', () => null);
     const query = rows => ({ select() { return this; }, read() { return this; }, readConcern() { return this; }, async lean() { return structuredClone(rows); } });
     const db = {};
@@ -177,14 +191,19 @@ test('mounted stock service passes exact MAIN and BRIDGE bytes and native genera
     const service = createRebuildService({ Link, Node, State, L2tpUser: { db }, locks, env,
         sync: { _getUsersForNode: async card => f.composition.usersByNode[card._id] ?? [] },
         assertNoRelayAccountIntent: async () => assert.ok(owner), cache: { invalidateAllSubscriptions: noEffect, invalidateNodes: noEffect } });
-    const app = express();
-    app.use('/api/cascade', auth, routerForRebuild({ service, env }));
-    const session = { authenticated: true, adminUsername: 'fixture' };
-    const headers = { 'x-csrf-token': issuePanelCsrfToken({ session }), 'content-type': 'application/json', 'content-length': '1' };
-    const send = (path, body) => request(app, `/api/cascade${path}`, { method: 'POST', session, headers, body });
+    const app = await mount(t, service, persistence().operations, Link, env);
+    const send = (path, body, id) => app.send(base + path, { method: 'POST', body, id }).result;
+    const snapshot = () => ({ links: structuredClone(f.links), nodes: structuredClone(f.composition.nodes),
+        profiles: [...bySlot.values()].map(({ bytes, native }) => ({ digest: sha(bytes), native: [...native] })) });
+    return { env, f, bySlot, events, send, app, privateRoot, snapshot, get candidate() { return candidate; }, get owner() { return owner; } };
+}
+
+test('mounted stock service passes exact MAIN and BRIDGE bytes and native generations to path readiness', async t => {
+    const mounted = await mountStockScoped(t, () => { throw new Error('fixture stops before the affirmative native proof'); });
+    const { env, f, bySlot, events, send } = mounted;
     const preview = await send('/rebuild/preview', { linkId: FIRST });
-    assert.equal(preview.status, 200, JSON.stringify({ body: JSON.parse(preview.body), events }));
-    const report = JSON.parse(preview.body);
+    assert.equal(preview.status, 200);
+    const report = preview.body, { candidate } = mounted;
     assert.equal(report.allowed, false);
     assert.equal(report.transitBlocked, true);
     assert.equal(events.at(-1), 'native-readiness');
@@ -200,12 +219,58 @@ test('mounted stock service passes exact MAIN and BRIDGE bytes and native genera
         env.C3_REBUILD_CHAIN_APPLY = flag;
         const disabled = await send('/rebuild/preview', { linkId: FIRST });
         assert.equal(disabled.status, 200);
-        assert.equal(JSON.parse(disabled.body).allowed, false);
+        assert.equal(disabled.body.allowed, false);
     }
     delete env.C3_REBUILD_CHAIN_APPLY;
     process.env.NODE_ENV = 'test';
     const development = await send('/rebuild/preview', { linkId: FIRST });
     assert.equal(development.status, 200);
-    assert.equal(JSON.parse(development.body).allowed, false);
+    assert.equal(development.body.allowed, false);
     assert.equal(events.filter(value => value === 'native-readiness').length, 1);
+});
+
+test('mounted forward Preview accepts the prepared receiver and stale Confirm stays read-only', { timeout: 10000 }, async t => {
+    const addresses = { fallbackIP: '192.0.2.254', geoIPs: { 'geoip:ru': '198.51.100.7' } };
+    let admission = 'opening generation';
+    const mounted = await mountStockScoped(t, ({ plan }, noEffect) => ({
+        addresses, binding: sha(admission), bootstraps: new Map(plan.steps.map(({ nodeId }) => [nodeId, {}])),
+        readHost: noEffect, testMain: noEffect, verifyReconciled: noEffect, verifyOpening: noEffect,
+    }));
+    const { app, send, events, privateRoot } = mounted;
+    const before = mounted.snapshot();
+    const preview = await send('/rebuild/preview', { nodeId: P });
+    assert.equal(preview.status, 200);
+    assert.equal(preview.body.allowed, true);
+    assert.match(preview.body.previewId, /^[a-f0-9]{128}$/);
+    assert.equal(events.filter(value => value === 'native-readiness').length, 1);
+
+    const { plannerInput } = mounted.candidate.images;
+    const main = estate => JSON.parse(estate.find(row => row.nodeId === P && row.profile === 'main').bytes);
+    const switched = main(plannerInput.switched);
+    const next = switched.routing.rules.find(rule => rule.ruleTag === plannerInput.ruleTag).outboundTag;
+    const listenerTag = `fwd-hop-${next.slice(4)}`;
+    assert.match(next, /^fwd-[a-f0-9]{8}$/);
+    assert.equal(switched.outbounds.filter(outbound => outbound.tag === next).length, 1);
+    assert.equal(main(plannerInput.prepared).outbounds.filter(outbound => outbound.tag === next).length, 0);
+    assert.equal(plannerInput.prepared.flatMap(row => JSON.parse(row.bytes).inbounds)
+        .filter(inbound => inbound.tag === listenerTag).length, 1);
+    const { planOrdinaryScopedPathObservations } = require('../../services/rebuildOrdinaryScopedPathProof');
+    const path = planOrdinaryScopedPathObservations(plannerInput, addresses);
+    assert.equal(path.prepared.preparedExit, EAST);
+    assert.deepEqual(path.prepared.preparedCarrier, path.cutover.activeCarrier);
+    admission = 'replacement generation';
+
+    const id = randomUUID();
+    const confirm = await send('/topology/deploy', { nodeId: P, expectedPreview: preview.body.previewId }, id);
+    assert.equal(confirm.status, 409);
+    assert.equal(confirm.body.error.code, 'REBUILD_PREVIEW_CHANGED');
+    assert.equal(confirm.body.operationId, id);
+    assert.equal(confirm.body.applyOutcome, 'not-dispatched');
+    assert.deepEqual((await app.status(id)).body, { operationId: id, status: 'not-dispatched' });
+    assert.equal((await app.poll(id)).body.status, 'failed');
+    assert.equal(events.filter(value => value === 'native-readiness').length, 2);
+    assert.ok(!events.includes('unexpected-effect') && !events.includes('storage'));
+    assert.deepEqual(mounted.snapshot(), before);
+    assert.deepEqual(readdirSync(privateRoot), []);
+    assert.equal(mounted.owner, undefined);
 });

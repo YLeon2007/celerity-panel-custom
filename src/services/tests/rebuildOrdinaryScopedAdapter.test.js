@@ -227,6 +227,11 @@ function fixture(t, fault) {
             proved.push(phase);
             return fault === 'path' ? undefined : json({ phase, pins });
         },
+        async verifyOpening() {
+            assert.equal(row.cutover, undefined);
+            assert.deepEqual([...children.keys()].sort(), [first, portal, relay].sort());
+            return fault !== 'opening-drift';
+        },
     });
     return { data, plan, journal, exits, proved, settlements, peers, get row() { return row; }, get committed() { return committed; },
         trace(id) { return traces.has(id) ? fs.readFileSync(traces.get(id), 'utf8').trimEnd().split('\n').map(x => JSON.parse(x)[0]) : []; },
@@ -268,6 +273,15 @@ test('bound no-effect STOP reply settles only the acknowledged inverse on the or
     assert.deepEqual([...f.exits.values()], [[0, null], [0, null], [0, null]]);
     assert.deepEqual(f.proved, ['prepared', 'restored']);
     assert.equal(f.committed, false);
+    assert.equal(f.row, null);
+    f.assertEstate('before');
+});
+
+test('drift at the held opening check drains the windows before any STOP or journal', async t => {
+    const f = fixture(t, 'opening-drift');
+    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false });
+    for (const id of [relay, first, portal]) assert(!f.trace(id).includes('stop'));
+    assert.deepEqual(f.proved, []);
     assert.equal(f.row, null);
     f.assertEstate('before');
 });
