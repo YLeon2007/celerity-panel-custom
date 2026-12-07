@@ -1,0 +1,146 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { stockFixture, id, EAST, THIRD, WEST, GEO, LOCAL, P, R, S, tag, sha } = require('./helpers/stockOrdinaryScoped');
+const { deriveOrdinaryScopedStageImages } = require('../rebuildOrdinaryScopedStageImages');
+const { planOrdinaryScopedPathObservations, createOrdinaryScopedPathObserver } = require('../rebuildOrdinaryScopedPathProof');
+
+const inputs = (prior = EAST, next = THIRD) => deriveOrdinaryScopedStageImages(stockFixture(prior, next, {
+    first: 'reverse', middle: 'forward', edit({ links }) { links[8].geoRouting.geoip = ['ru']; },
+})).plannerInput;
+const options = { fallbackIP: '192.0.2.1', geoIPs: { 'geoip:ru': '198.51.100.7' } };
+const phases = { prepared: 'prepared', cutover: 'switched', final: 'after', restored: 'before' };
+const view = (plan, phase, nodeId) => plan[phase].hosts.find(h => h.nodeId === nodeId);
+
+for (const [prior, next, oldExit, newExit] of [[EAST, THIRD, EAST, THIRD], [null, EAST, WEST, EAST], [EAST, null, EAST, WEST]]) {
+    test(`derive stock selected, prepare suffix, and retained routes ${prior} -> ${next}`, () => {
+        const plan = planOrdinaryScopedPathObservations(inputs(prior, next), options);
+        assert.equal(plan.prepared.activeExit, oldExit);
+        assert.equal(plan.prepared.preparedExit, newExit);
+        assert.equal(plan.cutover.activeExit, newExit);
+        assert.equal(plan.final.activeExit, newExit);
+        assert.equal(plan.restored.activeExit, oldExit);
+        assert.deepEqual(plan.cutover.activeCarrier, plan.final.activeCarrier);
+        for (const phase of Object.keys(phases)) {
+            const p = view(plan, phase, P);
+            const selected = p.routes.filter(row => row.context.inboundTag === tag);
+            assert(selected.some(rx => rx.context.targetIP === options.fallbackIP));
+            assert(selected.some(rx => rx.context.targetIP === options.geoIPs['geoip:ru'] && rx.outboundTag === 'fwd-0000006d'));
+            assert(selected.some(rx => rx.context.targetIP === '127.0.0.1' && rx.outboundTag === 'block'));
+            assert.equal(plan[phase].portalGeoExit, LOCAL);
+            const s = view(plan, phase, S);
+            const ppp = `relay-l2tp-${S}`;
+            assert(s.routes.some(rx => rx.context.inboundTag === ppp && rx.outboundTag === 'rebuild-l2tp-handoff'));
+            assert(s.routes.some(rx => rx.context.inboundTag === 'rebuild-relay-ingress' && rx.outboundTag === 'fwd-0000006a'));
+            assert(plan[phase].hosts.some(h => h.nodeId === GEO));
+        }
+        if (prior) assert(plan.final.hosts.some(h => h.listeners.some(ln => ln.present === false)));
+        assert(plan.prepared.activeCarrier.some(hop => hop.mode === 'reverse'));
+    });
+}
+
+test('requires a planner-issued byte estate and an explicit GeoIP witness', () => {
+    const images = inputs();
+    assert.throws(() => planOrdinaryScopedPathObservations({ ...images }, options), /PATH_UNPROVED/);
+    assert.throws(() => planOrdinaryScopedPathObservations(images, { ...options, geoIPs: {} }), /PATH_UNPROVED/);
+    assert.throws(() => planOrdinaryScopedPathObservations(images, { ...options, fallbackIP: 'localhost' }), /PATH_UNPROVED/);
+    images.prepared[0].bytes[0] = 0;
+    assert.throws(() => planOrdinaryScopedPathObservations(images, options), /PATH_UNPROVED/);
+});
+
+test('withdrawal samples the fail-closed fallback and the retained Geo branch', () => {
+    const images = deriveOrdinaryScopedStageImages(stockFixture(EAST, null, { edit({ links }) {
+        links.find(row => row._id === id(108)).priority = links[0].priority;
+        links[8].geoRouting.geoip = ['ru'];
+    } })).plannerInput;
+    const plan = planOrdinaryScopedPathObservations(images, options);
+    assert.equal(plan.prepared.preparedExit, null);
+    assert.equal(plan.cutover.activeExit, null);
+    assert.equal(plan.cutover.portalGeoExit, LOCAL);
+    assert(view(plan, 'cutover', P).routes.some(rx => rx.context.inboundTag === tag &&
+        rx.context.targetIP === options.fallbackIP && rx.outboundTag === 'block'));
+});
+
+function fixture() {
+    const images = inputs(), plan = planOrdinaryScopedPathObservations(images, options);
+    const { planDigest } = plan;
+    const identity = Object.freeze({ scope: '00800000-8000-4000-8000-000000000001', operationId: '00800000-8000-4000-8000-000000000001',
+        fenceId: '00800000-8000-4000-8000-000000000002', planDigest });
+    const faults = {};
+    const calls = [];
+    const observer = createOrdinaryScopedPathObserver({ plan, deadline: performance.now() + 18000,
+        verify: async () => !faults.authority,
+        async readHost(request) {
+            calls.push(['read', request]);
+            const { nodeId, phase, pins, checks, binding } = request;
+            const base = Number.parseInt(nodeId.slice(-2), 16);
+            const runtime = profile => ({ pid: base * 1000 + (profile === 'main' ? 1 : 2),
+                invocation: sha(`${nodeId}/${profile}/${pins[profile].generation}`).slice(0, 32),
+                startTicks: `${base}56`, executable: sha('native-xray'), netns: '4026531993' });
+            return { binding, pins: structuredClone(pins), main: runtime('main'), bridge: runtime('bridge'),
+                listeners: checks.listeners.filter(row => row.present).map((row, i) => ({ ...row, inode: `${base * 1000 + i + 1}` })),
+                ...(faults.sample?.(nodeId, phase, calls) ?? {}) };
+        },
+        async testMain(request) {
+            calls.push(['rpc', request]);
+            const { binding, checks } = request;
+            return { binding, routes: structuredClone(checks.routes), named: structuredClone(checks.named),
+                orderedRules: structuredClone(checks.orderedRules), configuredOutbounds: structuredClone(checks.configuredOutbounds),
+                ...(faults.rpc?.(request) ?? {}) };
+        },
+    });
+    const pins = phase => Object.fromEntries(images[phases[phase]].map(({ nodeId, profile, bytes }) => {
+        const key = `${nodeId}:${profile}`;
+        return [key, { sha256: sha(bytes), generation: phase === 'restored' && profile === 'main' && [P, R, S].includes(nodeId)
+            ? `inverse:${key}` : `${sha(bytes).slice(0, 16)}:${key}` }];
+    }));
+    return { observer, plan, identity, faults, calls, pins };
+}
+
+test('observes all live phase bookends and seals only scoped RPC/topology evidence', async () => {
+    const f = fixture();
+    for (const phase of ['prepared', 'cutover', 'final']) {
+        const result = await f.observer.observePath(phase, f.identity, f.pins(phase));
+        assert.equal(result.phase, phase);
+        assert.equal(result.evidenceKind, 'serving-router-observations');
+        assert.equal(result.hosts.length, f.plan[phase].hosts.length);
+        assert.equal(result.binding.length, 64);
+        assert.doesNotMatch(JSON.stringify(result), /fixture-subscriber|00000000-0000-4000-8000-000000000042/);
+    }
+    assert.equal(f.observer.proveRoute, undefined);
+    const inverse = fixture();
+    await inverse.observer.observePath('prepared', inverse.identity, inverse.pins('prepared'));
+    await inverse.observer.observePath('cutover', inverse.identity, inverse.pins('cutover'));
+    assert.equal((await inverse.observer.observePath('restored', inverse.identity, inverse.pins('restored'))).phase, 'restored');
+});
+
+test('rejects wrong outbound, named census, lost authority, and recycled replies', async () => {
+    for (const fault of [
+        f => { f.faults.rpc = ({ checks }) => ({ routes: checks.routes.map(row => ({ ...row, outboundTag: 'block' })) }); },
+        f => { f.faults.rpc = () => ({ named: [] }); },
+        f => { f.faults.rpc = ({ checks }) => ({ orderedRules: checks.orderedRules.slice().reverse() }); },
+        f => { f.faults.rpc = ({ checks }) => ({ configuredOutbounds: [...checks.configuredOutbounds, 'obsolete-carrier'] }); },
+        f => { f.faults.rpc = () => { f.faults.authority = true; }; },
+        f => { f.faults.sample = () => ({ binding: sha('stale phase reply') }); },
+        f => { f.faults.sample = () => ({ extra: true }); },
+    ]) {
+        const f = fixture();
+        fault(f);
+        await assert.rejects(f.observer.observePath('prepared', f.identity, f.pins('prepared')), /PATH_UNPROVED/);
+        await assert.rejects(f.observer.observePath('prepared', f.identity, f.pins('prepared')), /PATH_UNPROVED/);
+    }
+});
+
+test('rejects generation drift and premature retirement checks', async () => {
+    const f = fixture();
+    const bad = f.pins('prepared');
+    bad[`${P}:main`].sha256 = 'b'.repeat(64);
+    await assert.rejects(f.observer.observePath('prepared', f.identity, bad), /PATH_UNPROVED/);
+    assert.deepEqual(f.calls, []);
+    const g = fixture();
+    await assert.rejects(g.observer.observePath('final', g.identity, g.pins('final')), /PATH_UNPROVED/);
+    const h = fixture();
+    await assert.rejects(h.observer.observePath('prepared', { ...h.identity, planDigest: sha('another plan') }, h.pins('prepared')), /PATH_UNPROVED/);
+    assert.deepEqual(h.calls, []);
+});
