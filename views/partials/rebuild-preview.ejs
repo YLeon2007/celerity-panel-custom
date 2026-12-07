@@ -7,7 +7,7 @@ const previewKeys = [
     'transitPath', 'transitGeoPaths', 'transitListeners', 'transitBlocked', 'transitCreate', 'transitReplace',
     'liveScopedTransitionUnavailable', 'portalScopedLifecycleUnavailable', 'scopedNoChanges',
     'mainRestartCount', 'mainRestartWarning', 'routingServiceRequired',
-    'accountExitRestart', 'accountExitXrayUnchanged', 'accountExitPreviewOnly', 'extraInboundExitChange', 'extraInboundExitInUse',
+    'accountExitRestart', 'accountExitXrayUnchanged', 'accountExitPreviewOnly', 'extraInboundExitChange', 'extraInboundRelayPath', 'extraInboundExitInUse',
     'accountExitPortCollision', 'accountExitPortsUnconfirmed', 'accountExitGeoChainUnsupported', 'accountExitPlainChainUnverified',
     'accountExitLayoutLegacy', 'listenerCollision', 'listenerCollisionNamed',
     'applyUnknownTitle', 'applyUnknownWarning', 'lookupOperation', 'operationId', 'applyConfirmed', 'applyNotDispatched', 'applyStatusFull',
@@ -132,4 +132,4 @@ previewLabels.close = t('common.close');
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=a8e486ac230f7dea"></script>
+<script src="/js/rebuild-preview.js?v=6fa8a5a0f75b644c"></script>

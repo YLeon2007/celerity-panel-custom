@@ -86,8 +86,24 @@
 
     function extraInboundExitLines(report, labels) {
         const lines = new Map();
-        if (!Array.isArray(report.extraInboundExitChanges) || !labels.extraInboundExitChange || !labels.extraInboundExitInherit) return lines;
         const knownNodes = new Set(report.nodes.map(node => node.nodeId));
+        const append = (nodeId, line) => {
+            if (!lines.has(nodeId)) lines.set(nodeId, []);
+            lines.get(nodeId).push(line);
+        };
+        if (labels.extraInboundRelayPath && Array.isArray(report.extraInboundRelayPaths)) {
+            for (const row of report.extraInboundRelayPaths) {
+                if (!publicId(row?.nodeId) || !knownNodes.has(row.nodeId) || !Array.isArray(row.path)
+                    || row.path.length < 2 || row.path.length > report.nodes.length - 1
+                    || !row.path.every(hop => publicId(hop?.nodeId) && hop.nodeId !== row.nodeId && knownNodes.has(hop.nodeId))) continue;
+                const tag = oneLine(row.inboundTag);
+                if (tag) {
+                    const path = row.path.map(hop => oneLine(hop.name) || labels.unknownPortalExit).join(' → ');
+                    append(row.nodeId, labels.extraInboundRelayPath.replace(/\{(tag|path)\}/g, (_, key) => key === 'tag' ? tag : path));
+                }
+            }
+        }
+        if (!Array.isArray(report.extraInboundExitChanges) || !labels.extraInboundExitChange || !labels.extraInboundExitInherit) return lines;
         const exitLabel = value => value === null ? labels.extraInboundExitInherit : oneLine(value);
         for (const row of report.extraInboundExitChanges) {
             if (!publicId(row?.nodeId) || !knownNodes.has(row.nodeId)) continue;
@@ -95,8 +111,7 @@
             if (!tag || !before || !after || (row.before === null && row.after === null)) continue;
             const values = { tag, before, after };
             const line = labels.extraInboundExitChange.replace(/\{(tag|before|after)\}/g, (_, key) => values[key]);
-            if (!lines.has(row.nodeId)) lines.set(row.nodeId, []);
-            lines.get(row.nodeId).push(line);
+            append(row.nodeId, line);
         }
         return lines;
     }

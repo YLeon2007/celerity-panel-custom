@@ -563,9 +563,9 @@ async function previewDisplay(fields, modernMap, lang = 'en', reportFields = {},
     vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
     vm.runInContext(fs.readFileSync(path.join(project, 'public/js/rebuild-preview.js'), 'utf8'), context);
     await window.C3RebuildPreview.confirmReport({ removing: false,
-        lookupNode: () => ({ label: 'Portal', role: 'portal' }), report: { allowed: true, previewId: 'a'.repeat(64), ...reportFields, nodes: [
+        lookupNode: () => ({ label: 'Portal', role: 'portal' }), report: { allowed: true, previewId: 'a'.repeat(64), nodes: [
             { nodeId: p, profiles: [{ change: 'replace', protectedChanged: false, sections: ['routing'] }], ...fields },
-        ] } });
+        ], ...reportFields } });
     if (error) return { text, failure: window.C3RebuildPreview.describeApplyFailure(409, error) };
     return text;
 }
@@ -636,6 +636,37 @@ test('the shipped dialog renders an observed extra exit direction change and the
                 (key === 'tag' ? row.inboundTag : row[key]) ?? nodes.xrayExtraInboundExitInherit);
             assert.ok((await previewDisplay({}, modern, lang, { extraInboundExitChanges: dto.extraInboundExitChanges })).includes(heading));
         }
+    }
+});
+
+test('mounted Preview shows an extra inbound relay path without admitting the generic writer', async t => {
+    const portal = { ...previewNodes[0], xray: { ...previewNodes[0].xray, extraInbounds: [
+        { inboundTag: 'extra-pl', port: 29001, transport: 'tcp', security: 'none' },
+    ] } };
+    const inventory = [portal, ...previewNodes.slice(1)];
+    const links = [inlet, first, second];
+    const observed = composeRebuildProfiles({ nodes: inventory, links });
+    portal.xray.extraInbounds[0].relayExitNodeId = a;
+    const preview = fixture(t, links, observed, inventory, true);
+    const report = await preview(inlet, false);
+    assert.equal(report.allowed, false);
+    assert.equal(report.transitBlocked, true);
+    assert.deepEqual(report.extraInboundRelayPaths.map(({ nodeId, inboundTag, path }) =>
+        [nodeId, inboundTag, path.map(hop => hop.nodeId)]), [[p, 'extra-pl', [r, a]]]);
+    assert.doesNotMatch(JSON.stringify(report.extraInboundRelayPaths), /tunnel|uuid|ssh/i);
+    const refused = await preview.confirm(inlet, report.previewId);
+    assert.equal(refused.status, 409);
+    assert.equal(JSON.parse(refused.body).error.code, 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE');
+    assert.deepEqual(preview.effects, []);
+    assert.equal(preview.held(), false);
+    for (const modern of [false, true]) {
+        const text = await previewDisplay({}, modern, 'ru', {
+            extraInboundRelayPaths: report.extraInboundRelayPaths,
+            nodes: report.nodes,
+        });
+        const [, gateway] = report.extraInboundRelayPaths[0].path;
+        const [relay] = report.extraInboundRelayPaths[0].path;
+        assert.ok(text.includes(`Вход extra-pl → ${relay.name} → ${gateway.name}`));
     }
 });
 

@@ -218,7 +218,7 @@ async function runGraph(d, req, retire = false) {
             const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
             progress?.success();
             progress?.start('servers');
-            const {candidates,coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority,extraClientRoster,ordinaryMain,ordinaryMembership,lifecycleCard}=
+            const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,ordinaryMain,ordinaryMembership,lifecycleCard}=
                 await d.build(nodes,desired,retirement,singleton,explicitAnchor);
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
@@ -325,7 +325,7 @@ async function runGraph(d, req, retire = false) {
             }
             const liveScoped=hasObservedScopedTransit(observedMain,links);
             const desiredScoped=transit?.after?.length>0;
-            const scoped=liveScoped||desiredScoped||!!transit?.blocked;
+            const scoped=liveScoped||desiredScoped||!!transit?.blocked||extraRelayScoped===true;
             const lifecycle=memberships.length&&!retire ? admitLifecycle({request:req,nodes,links,preimages,candidates,
                 card:lifecycleCard,transit,membershipChanged:true,ordinaryMain,ordinaryMembership}) : undefined;
             const lifecycleRefusal=lifecycle?.refusal;
@@ -360,8 +360,10 @@ async function runGraph(d, req, retire = false) {
             // An empty planner delta is not evidence: a planner may have
             // refused, or a handler/rule/BRIDGE may have drifted. Compare the
             // complete observed profile roster to the composed desired image.
-            const scopedNoOp=!lifecycleRefusal&&liveScoped&&desiredScoped&&exactProfiles&&!protectedChanged&&!retire&&!req.remove&&!removed.length;
-            const transitPreimages=!nodeSelected&&!accountScope&&scoped&&!scopedNoOp&&typeof transit?.planRestarts==='function' ? preimages : null;
+            // These selectors do not grant authority to either legacy scoped
+            // Apply or the broad pair writer, even over a reused physical wire.
+            const scopedNoOp=!extraRelayScoped&&!lifecycleRefusal&&liveScoped&&desiredScoped&&exactProfiles&&!protectedChanged&&!retire&&!req.remove&&!removed.length;
+            const transitPreimages=!extraRelayScoped&&!nodeSelected&&!accountScope&&scoped&&!scopedNoOp&&typeof transit?.planRestarts==='function' ? preimages : null;
             let mainSteps=[];
             if(transitPreimages&&!protectedChanged&&!lifecycleRefusal){
                 const counts=new Map();
@@ -391,6 +393,7 @@ async function runGraph(d, req, retire = false) {
                     equal(config,pairs.get(nodeId).find(p=>p.profile===profile).config));
             const nodeSelectionDisabled=req.clientConfirmationOnly&&!protectedChanged&&!scoped&&!accountScope&&!nodeRoutingOnly;
             if(extra?.changes.length)fingerprint.update(JSON.stringify(['rebuild-extra-inbound-exits-v1',extra.changes]));
+            if(extraRelayPaths?.length)fingerprint.update(JSON.stringify(['rebuild-extra-inbound-relay-paths-v1',extraRelayPaths]));
             if(clientPatch.length&&clientAuthority!==undefined)fingerprint.update(linkSnapshotBytes({clientAuthority}));
             if(ordinaryLifecycle)report.find(row=>row.nodeId===req.nodeId).mainRestartCount=1;
             // The fixed-roster pair writer is never a fallback for Add/Drop.
@@ -410,6 +413,7 @@ async function runGraph(d, req, retire = false) {
             const clientAccepted=accepts&&!stale&&consent!==undefined&&req.acceptClientChanges===consent;
             const result={allowed:(!memberships.length||!!ordinaryLifecycle)&&!accountExitPreviewOnly&&!transitBlocked&&singletonCompatible&&(!protectedChanged||clientAccepted)&&!routingNodes.size,nodes:report,previewId};
             if(extra?.changes.length)result.extraInboundExitChanges=extra.changes;
+            if(extraRelayPaths?.length)result.extraInboundRelayPaths=extraRelayPaths;
             if(clientChanges.length)result.clientChanges=clientChanges;
             if(admissible&&!clientAccepted)Object.assign(result,{clientChangesConfirmable:true,acceptClientChanges:consent});
             if(accountExitPreviewOnly)result.accountExitPreviewOnly=true;

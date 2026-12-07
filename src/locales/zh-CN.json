@@ -1998,6 +1998,7 @@
       "portalExitRelayGeoOff": "俄罗斯流量将不再经由中继的网关。",
       "portalExitChange": "默认出口：{before} → {after}。",
       "extraInboundExitChange": "入站 {tag} 的出口：{before} → {after}",
+      "extraInboundRelayPath": "入站 {tag} → {path}",
       "extraInboundExitInUse": "无法移除链路，以下入站仍在使用它：{tags}。",
       "transitPath": "级联路径：{before}\n建议路径：{after}",
       "transitGeoPaths": "地理分流路径：{before}\n建议地理分流路径：{after}",

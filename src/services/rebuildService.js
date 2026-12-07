@@ -30,6 +30,7 @@ const {resolveRelayBinding,relayInstallEnabled}=require('./rebuildRelayAuthoriza
 const {readRelayAuthority,captureRelayEffect,identityChanged}=require('./rebuildRelayEffectAuthority');
 const {appliedLink}=require('./rebuildAppliedLink');
 const {assertExitsUnused,assertObservedExtraInboundExitsUnused,storedExit,plainName}=require('./rebuildExit');
+const {PIN_FIELD:extraRelayPinField}=require('./rebuildExtraInboundExitStore');
 const {isReverse,isKcp,kcpApplyFingerprint,unverified}=require('./rebuildReverseLinkHealth');
 const {transactOnce,AcknowledgedCommitCleanupError}=require('./rebuildRelayInstallTransaction');
 const {randomBytes}=require('node:crypto');
@@ -428,7 +429,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             },
             async build(ids,links,retirement,singleton,anchor){
                 const readNodes=majority=>{
-                    const query=Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT}${!retire&&!req.remove?` +${publicationField}`:''}`);
+                    const query=Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${extraRelayPinField}${!retire&&!req.remove?` +${publicationField}`:''}`);
                     return (majority?query.read('primary').readConcern('majority'):query).lean();
                 };
                 const nodes=ids.length?await readNodes():[];
@@ -457,8 +458,20 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 // Route edits on other rows can invalidate a saved pick. Refuse
                 // from the fresh desired scope before opening host transports.
                 let transit;
-                if(links.some(link=>link.rebuildExit!=null)){
+                const extraRelayDesired=nodes.some(node=>node.xray?.extraInbounds?.some(inbound=>inbound?.relayExitNodeId!=null));
+                const extraRelayApplied=nodes.some(node=>node[extraRelayPinField]!=null&&
+                    (!Array.isArray(node[extraRelayPinField])||node[extraRelayPinField].length>0));
+                let extraRelayPaths;
+                if(extraRelayDesired||links.some(link=>link.rebuildExit!=null)){
                     const graph=compileRebuildGraph({nodes,links,affectedNodeIds:ids});
+                    if(extraRelayDesired){
+                        extraRelayPaths=[];
+                        for(const [nodeId,entry] of graph.byNodeId) for(const [index,{path}] of entry.extraInboundRelayExits??[]){
+                            const inboundTag=entry.node.xray.extraInbounds[index].inboundTag;
+                            extraRelayPaths.push({nodeId,inboundTag,path:path.map(({target})=>({nodeId:target,
+                                name:plainName(inventoryNames.get(target))}))});
+                        }
+                    }
                     if([...graph.byLinkId.values()].some(edge=>edge.portalExit?.path.length>1)){
                         const after=buildTransitChannels(graph).artifacts.map(({id,source,target,mode})=>({id,source,target,mode}));
                         // A multi-hop route over the shared policy does not
@@ -670,7 +683,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             ? {clientAuthority,extraEdit:{before:extraClientRoster.applied,after:editedExtraPublication.update}} : false;
                     }
                 }
-                return {coreIdentities,kcpVersions,transit,accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,
+                return {coreIdentities,kcpVersions,transit,extraRelayScoped:extraRelayDesired||extraRelayApplied,extraRelayPaths,
+                    accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,
                     ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true})}),candidates:candidates.map(p=>{
                     if(p.profile!=='main')return p;
                     const tags=mismatched.get(p.nodeId).filter(tag=>p.config.inbounds.some(i=>i.tag===tag&&i.protocol==='vless'));
