@@ -1418,7 +1418,7 @@
             unknown: i18n.routeUnknown || 'Целостность маршрута не подтверждена' };
         return field('ti-activity', i18n.linkState?.label || 'Link state',
             '<div data-link-state="' + escHtml(d.linkId) + '">' + linkStateValue(drawerLinkState(d)) + '</div>')
-            + (!rebuild || d.routeState != null
+            + (!rebuild || (d.routeState != null && d.routeState !== 'unknown')
                 ? field(i18n.routeStateLabel || 'Целостность маршрута', escHtml(routes[d.routeState] || routes.unknown)) : '')
             + (d.progress ? field(i18n.operationProgress || 'Задание / фаза / причина / следующее действие', escHtml(progressMessage(d.progress))) : '');
     }

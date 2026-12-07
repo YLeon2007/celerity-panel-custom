@@ -21,18 +21,23 @@ const locales = require('../src/locales/ru.json');
 const labels = locales.network;
 const q = JSON.stringify;
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const id = n => n.toString(16).padStart(24, '0');
 const cases = [
     { kind: 'null', mode: 'reverse', routeState: null },
     { kind: 'missing', mode: 'forward' },
-    { kind: 'present', mode: 'reverse', routeState: 'no_bridge_exit', routeText: labels.routeNoBridge },
+    // The list DTO's lifecycle projection sends this sentinel, not an omitted field.
+    { kind: 'unknown', mode: 'reverse', routeState: 'unknown' },
+    { kind: 'no bridge exit', mode: 'reverse', routeState: 'no_bridge_exit', routeText: labels.routeNoBridge },
+    { kind: 'complete', mode: 'forward', routeState: 'complete', routeText: labels.routeComplete },
 ];
 const nodes = cases.flatMap(({ kind }, i) => ['portal', 'relay'].map((cascadeRole, j) => ({
-    data: { id: String(1 + i * 2 + j).repeat(24), label: `Fixture ${cascadeRole} ${kind}`, cascadeRole, type: 'xray' },
+    data: { id: id(1 + i * 2 + j), label: `Fixture ${cascadeRole} ${kind}`, cascadeRole, type: 'xray' },
     position: { x: 150 + j * 480, y: 100 + i * 180 },
 })));
 const links = cases.map(({ kind, mode, ...state }, i) => ({
-    _id: String(7 + i).repeat(24), name: `Fixture link ${kind}`, mode, active: true, status: 'deployed',
-    applicationState: 'applied', portalNode: nodes[i * 2].data.id, bridgeNode: nodes[i * 2 + 1].data.id,
+    _id: id(32 + i), name: `Fixture link ${kind}`, mode, active: true, status: 'deployed',
+    rebuildApplied: true, applicationState: 'applied', tunnelState: 'unknown',
+    portalNode: nodes[i * 2].data.id, bridgeNode: nodes[i * 2 + 1].data.id,
     tunnelPort: 24401 + i, tunnelProtocol: 'vless', tunnelTransport: 'tcp', tunnelSecurity: 'none',
     ...(Object.hasOwn(state, 'routeState') && { routeState: state.routeState }),
 }));
@@ -107,7 +112,11 @@ test('native Firefox: Rebuild and Classic edge inspector', { timeout: 60000 }, a
             t.diagnostic(`${surface} SHA256 ${sha}`);
             for (const [i, { kind, mode, routeText }] of cases.entries()) {
                 await t.test(`${surface} ${kind} (${mode})`, async () => {
-                    const { _id, name, tunnelPort } = links[i];
+                    const { _id, name, tunnelPort, routeState } = links[i];
+                    if (rebuild) {
+                        assert.equal(await browser.evaluate(`${graph}.cy.getElementById(${q(`link-${_id}`)}).data('routeState')`),
+                            routeState, 'drawer must receive the routeState from the links GET');
+                    }
                     const [x, y] = await browser.evaluate(`(() => {
                         const edge = ${graph}.cy.getElementById(${q(`link-${_id}`)}), p = edge.renderedMidpoint();
                         const canvas = document.querySelector('#cy'), r = canvas.getBoundingClientRect();
@@ -142,7 +151,6 @@ test('native Firefox: Rebuild and Classic edge inspector', { timeout: 60000 }, a
                         assert.ok(fields.get(labels.applicationStateLabel));
                     }
                     const expectedRoute = routeText ?? (rebuild ? undefined : labels.routeUnknown);
-                    // Compare together so RED reports both independent rendering defects.
                     assert.deepEqual({ routeRows: drawer.fields.filter(([key]) => key === labels.routeStateLabel).map(([, text]) => text),
                         banner: drawer.banner }, { routeRows: expectedRoute ? [expectedRoute] : [], banner: !rebuild });
                 });
