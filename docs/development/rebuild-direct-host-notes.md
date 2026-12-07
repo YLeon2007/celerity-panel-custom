@@ -190,3 +190,17 @@ could still bypass the managed routing configuration.
 If Rebuild reports MAIN profile drift after an out-of-panel file restore, first confirm that no Apply/cutover is pending. `profile-pin` by itself does not identify which protected file changed. Do not remove a retained lock to run this operation.
 
 A signed-in, onboarded operator can explicitly POST `{"confirm":true}` to `/panel/rebuild/relays/:id/l2tp/reattest-main` with the panel CSRF token. The server supplies the digest from the last settled topology, not from the caller and not from the node under examination. The relay must have the exact published MAIN bytes and pass its unchanged VPN/network/BRIDGE observations. Success changes only the DIRECT MAIN manifest pin; no configuration, topology or service is modified. Issue a separate Preview before a fresh Apply. An unknown response is not permission to replay or unlock.
+
+## Ordinary scoped authority observation
+
+The pinned SSH client reads the settled DIRECT receipt and independently samples
+the relay files, systemd units, VPN listeners and kernel routing policy. The digest
+excludes the receipt fields that a held MAIN step advances. Each sample still checks
+the current MAIN file against its receipt pin. Receipt bytes and file generation
+must advance together, so an identical replacement is rejected on the same client.
+
+The observer samples twice without taking the system-directory flock. Writer
+exclusion comes from the scoped reservation and the held MAIN receiver. A
+partially published MAIN or an unavailable physical observation fails the check.
+The local fixture exercises observation while an exclusive flock is held. Live
+readback after reservation and settlement on the TEST estate remains unverified.

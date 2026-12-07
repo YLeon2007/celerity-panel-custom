@@ -5321,6 +5321,80 @@ def reattest_sample(request, backup, *, observe_main_tcp=None):
                    if number in (port, d['tproxyPort'], 1701, 500, 4500) or number in ports))
 
 
+SCOPED_AUTHORITY_READ = 'observe-ordinary-scoped-authority'
+
+
+def observe_ordinary_scoped_authority(request):
+    bad = 'ROLLBACK_DRIFT'
+    need(set(request) == {'action', 'machineId', 'backupId', 'nodeId', 'network'}
+         and all(type(request[key]) is str and re.fullmatch(pattern, request[key])
+                 for key, pattern in (('machineId', r'[a-f0-9]{32}'), ('backupId', r'[a-f0-9]{32}'),
+                                      ('nodeId', r'[a-f0-9]{24}'))), 'CANDIDATE_INVALID')
+    routing(request['network'])
+
+    # A held MAIN receiver already owns this directory's exclusive flock.
+    # Fence two settled physical samples without taking another flock. The
+    # caller and held receiver own writer exclusion and MAIN's exact CAS.
+    def sample(system):
+        require_machine(request['machineId'])
+        foreign_no_pending()
+        package_no_pending()
+        removal_owned_dirs()
+        require_network_observers()
+        need(ppp_device() is True and ppp_registered(), bad)
+        token = request['backupId']
+        with directory(VAULT, private=True) as vault, directory(os.path.dirname(manifest_path(token)), private=True) as owner:
+            vault_pin = [directory_pin(os.fstat(fd)) for fd in (vault, owner)]
+        expected_path = manifest_path(token)
+        generation = remove_generation(expected_path)
+        path, manifest, backup, _ = owned_installation(request)
+        need(path == expected_path and generation is not None and manifest == entry(encode(backup)), bad)
+        recovery_scan(os.path.dirname(path), lambda name: name != 'manifest.json', private=True)
+        applied, runtime = backup['currentApply'], backup['runtime']
+        need(set(applied) == {'nodeId', 'files', 'bridgeActive', 'bridgeUnit', 'tcp'}
+             and set(applied['files']) == {'main', 'bridge'} and type(applied['bridgeActive']) is bool
+             and applied['nodeId'] == request['nodeId'] and 'bridge' not in backup['after']
+             and 'accountMapPorts' not in backup, bad)
+        records = reattest_files(backup)
+        kind = network_kind(records['net'], request['network'], False, token, backup['after']['nft']['data'])
+        need(kind != 'requires', bad)
+        epoch, units, processes, connections, policy, listeners = reattest_sample(request, backup)
+        x = units[X]
+        need(epoch['boot'] == runtime['boot'] and epoch['invocations'][1:] == runtime['invocations'][1:]
+             and epoch['pids'][1:] == runtime['pids'][1:], bad)
+        bridge = unit(B)
+        need(apply_bridge_state(bridge, applied['bridgeActive']) == applied['bridgeUnit'], bad)
+        bridge_tcp = apply_tcp_pin(sock_rows(), bridge)
+        framework = (*(units[name]['FragmentPath'] for name in (X, XL, IKE)), *x['DropInPaths'].split())
+        framework_files = {p: file_pin(*apply_profile_read(p)) for p in framework}
+        binary = remove_generation(XRAY)
+        need(binary is not None, bad)
+        # MAIN's profile generation and current TCP projection were checked by
+        # the stock sample. The held step may advance those receipt slots and
+        # the MAIN process epoch. Preserve every other receipt slot, the
+        # current framework, and the live independent DIRECT observations.
+        stable = {**backup, 'currentApply': {k: v for k, v in applied.items() if k not in ('files', 'tcp')},
+                  'runtime': {**runtime, 'invocations': runtime['invocations'][1:], 'pids': runtime['pids'][1:]}}
+        stable['currentApply']['bridge'] = applied['files']['bridge']
+        # ExecStart includes the per-invocation PID and start time. The stock
+        # sample already proved the actual argv against the pinned framework.
+        fixed_main_unit = {k: x[k] for k in ('FragmentPath', 'DropInPaths', 'User', 'Group', 'UnitFileState',
+                                            'Type', 'ControlGroup', 'KillMode', 'PrivateNetwork')}
+        filtered_units = {**units, B: bridge, X: fixed_main_unit}
+        non_main = (filtered_units, {p: v for p, v in processes.items() if p != x['MainPID']},
+                    [row for row in listeners if x['MainPID'] not in row[3]], bridge_tcp)
+        stable_pin = digest(encode([stable, install_lock_identity(system), vault_pin, framework_files, binary,
+                                    non_main, digest(connections), policy]))
+        need(remove_generation(path) == generation and read(path, 2 * MAX_FILE) == manifest
+             and remove_generation(path) == generation, bad)
+        return stable_pin, generation, digest(raw(manifest)), epoch['invocations'][0], processes[x['MainPID']]
+
+    with directory(SYSTEM) as system:
+        first = sample(system)
+        need(first == sample(system) and time.monotonic() < DEADLINE, bad)
+    return {'authority': first[0], 'receipt': first[2], 'generation': ':'.join(map(str, first[1]))}
+
+
 def reattest_runtime(request, lock_fd):
     global REATTEST_ENTERED
     bad = RUNTIME_FOREIGN_CHANGE
@@ -9110,6 +9184,8 @@ def dispatch(request: dict[str, Any]):
     CLEANUP_ENTERED = False
     if action == 'reattest-main':
         return reattest_main(request)
+    if action == SCOPED_AUTHORITY_READ:
+        return observe_ordinary_scoped_authority(request)
     if action in ACCOUNT_MAP_ACTIONS:
         return account_map_wire(request)
     cleanup = request.get('foreignCleanup')
@@ -9329,7 +9405,8 @@ def main():
         action = request.get('action') if type(request) is dict else None
         account_publication = action == 'publish-apply-profiles' and 'accountMap' in request
         account_layout = action in ACCOUNT_LAYOUT_CHECKS and 'account' in request
-        if action in ('preflight', 'prove-applied-main', 'prepare-packages', 'reconcile-install', 'reattest-runtime', 'reattest-main') + ACCOUNT_MAP_ACTIONS \
+        if action in ('preflight', 'prove-applied-main', 'prepare-packages', 'reconcile-install', 'reattest-runtime', 'reattest-main',
+                      SCOPED_AUTHORITY_READ) + ACCOUNT_MAP_ACTIONS \
                 or account_publication or account_layout or type(request) is dict and 'foreignCleanup' in request:
             def exact(condition):
                 if not condition and action == 'reattest-main':

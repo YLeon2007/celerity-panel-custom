@@ -1134,6 +1134,25 @@ async function applyRelayNetwork(run, machineId, state, action, proof, merged = 
     return publishing ? reply : reply.proof;
 }
 
+async function observeOrdinaryScopedAuthority(run, machineId, nodeId, state) {
+    const invalid = 'ORDINARY_SCOPED_AUTHORITY_UNPROVED';
+    const { backupId, rebuildMachineId, rebuildInstallToken, clientCidr, tproxyPort, fwmark, routeTable } = state;
+    requireThat(tokenMatches(TOKEN, machineId) && machineId.length === 32 && rebuildMachineId === machineId
+        && tokenMatches(TOKEN, backupId) && backupId.length === 32 && String(state.node ?? '') === nodeId
+        && tokenMatches(/^[a-f0-9]{24}(?![\s\S])/, nodeId)
+        && tokenMatches(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/, rebuildInstallToken), invalid);
+    const network = removeNetwork({ clientCidr, tproxyPort, fwmark, routeTable }, invalid);
+    const { command, stdin } = directRequest('-k 4s 125s', JSON.stringify({ action: 'observe-ordinary-scoped-authority',
+        machineId, backupId, nodeId, network }));
+    const result = await run(command, { stdin, timeout: TIMEOUT, maxOutputBytes: 256 });
+    if (runtimeIdentityFrame(result)) throw identityChanged();
+    const match = result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string'
+        && /^\{"authority":"([a-f0-9]{64})","receipt":"([a-f0-9]{64})","generation":"((?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2})"\}\n(?![\s\S])/.exec(result.stdout);
+    requireThat(match, invalid);
+    const [, authority, receipt, generation] = match;
+    return { authority, receipt, generation };
+}
+
 async function accountMapRequest(run, machineId, state, input, write) {
     const invalid = 'APPLY_NETWORK_REFUSED';
     const { validatedAccountMap, singleAccountMapChange } = require('./rebuildAccountApply');
@@ -1197,5 +1216,5 @@ const applyAccountMap = (run, machineId, state, input) => accountMapRequest(run,
 
 module.exports = { createRelayDirect, applyRelayNetwork, installRecoveryWasNotSent, bundledMainFingerprintCommand,
     bundledMembershipReceiverCommand,
-    observeApplyAccountMap, applyAccountMap, supportsAccountProfileApply,
+    observeApplyAccountMap, applyAccountMap, supportsAccountProfileApply, observeOrdinaryScopedAuthority,
     bundledMainReceiverCommand, directRequest, directBundleSizes, ACCOUNT_EXIT_LAYOUT_LEGACY };

@@ -1,0 +1,95 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const { mkdtempSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { createTransport, profileSha256 } = require('../rebuildTransport');
+const { MAIN } = require('../classicAppliedConfig');
+
+const machineId = 'a'.repeat(32);
+const backupId = 'b'.repeat(32);
+const nodeId = 'c'.repeat(24);
+const pin = 'd'.repeat(64);
+const installation = { node: nodeId, backupId, rebuildMachineId: machineId,
+    rebuildInstallToken: '10000000-1000-4000-8000-100000000000',
+    clientCidr: '10.12.34.0/24', tproxyPort: 12345, fwmark: 100, routeTable: 100 };
+const reply = stdout => ({ code: 0, stdout, stderr: '' });
+const refused = { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' };
+
+function fixture(handle, relay = false) {
+    let live = true, opens = 0, authority = true;
+    const exec = async (command, options, verify) => command === '/usr/bin/head -c 34 /etc/machine-id'
+        ? reply(`${machineId}\n`) : handle(command, options, verify);
+    exec.verifyConnection = () => live;
+    const transport = createTransport({ _id: nodeId }, class {
+        async connectApplyOnce() { opens++; return exec; }
+        async connectDirectOnce() { opens++; return exec; }
+        async exec() { assert.fail('ordinary scoped observation used a generic executor'); }
+        disconnect() { live = false; }
+    }, { mainApply: true, machineId, verify: async () => {}, verifyMainBinding: async () => authority,
+        ...(relay && { relay, installation }) });
+    return { transport, drop: () => { live = false; }, unbind: () => { authority = false; }, opens: () => opens };
+}
+
+test('scoped raw MAIN preserves exact bytes and rejects drift and a symlink', async t => {
+    const directory = mkdtempSync(join(tmpdir(), 'scoped-raw-profile-'));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const path = join(directory, 'config.json');
+    const raw = Buffer.from(' {"inbounds": [], "outbounds":[], "routing":{"rules":[]}, "sample":"тест🚀"}\n');
+    writeFileSync(path, raw, { mode: 0o640 });
+    const f = fixture((command, options) => {
+        assert.equal(options.stdin, undefined);
+        assert.ok(options.maxOutputBytes > 8 << 20);
+        const run = spawnSync('/bin/sh', ['-c', command.replace(MAIN, path).replace('st.st_uid == 0', `st.st_uid == ${process.getuid()}`)],
+            { encoding: 'utf8', timeout: 2000 });
+        assert.ifError(run.error);
+        return { code: run.status, stdout: run.stdout, stderr: run.stderr };
+    });
+    const { transport } = f;
+    t.after(() => transport.close());
+    const digest = profileSha256(raw);
+    await assert.rejects(() => transport.readOrdinaryScopedProfile('main', digest), refused);
+    await transport.attest();
+    assert.deepEqual(await transport.readOrdinaryScopedProfile('main', digest), raw);
+    await assert.rejects(() => transport.readOrdinaryScopedProfile('main', pin), refused);
+    await assert.rejects(() => transport.readOrdinaryScopedProfile('../main', digest), refused);
+    rmSync(path);
+    const other = join(directory, 'other.json');
+    writeFileSync(other, raw, { mode: 0o640 });
+    symlinkSync(other, path);
+    await assert.rejects(() => transport.readOrdinaryScopedProfile('main', digest), refused);
+    assert.equal(f.opens(), 1);
+});
+
+test('scoped DIRECT uses the original connection and accepts only an exact digest reply', async t => {
+    const frame = (receipt, generation) => `${JSON.stringify({ authority: pin, receipt, generation })}\n`;
+    let stdout = frame('e'.repeat(64), '1:2:3');
+    let calls = 0;
+    const f = fixture(async (command, options, verify) => {
+        calls++;
+        assert.equal(options.maxOutputBytes, 256);
+        assert.equal(typeof verify, 'function');
+        await verify();
+        assert.match(command, /python3 -I -B/);
+        assert.ok(Buffer.from(options.stdin).includes(Buffer.from('observe-ordinary-scoped-authority')));
+        return reply(stdout);
+    }, true);
+    const { transport } = f;
+    t.after(() => transport.close());
+    await transport.attest();
+    assert.equal(await transport.readOrdinaryScopedDirectAuthority(), pin);
+    stdout += '\n';
+    await assert.rejects(() => transport.readOrdinaryScopedDirectAuthority(), { code: 'REBUILD_L2TP_ORDINARY_SCOPED_AUTHORITY_UNPROVED' });
+    stdout = frame('e'.repeat(64), '1:5:6');
+    await assert.rejects(() => transport.readOrdinaryScopedDirectAuthority(), refused);
+    stdout = frame('f'.repeat(64), '1:5:6');
+    assert.equal(await transport.readOrdinaryScopedDirectAuthority(), pin);
+    f.unbind();
+    await assert.rejects(() => transport.readOrdinaryScopedDirectAuthority(), refused);
+    f.drop();
+    await assert.rejects(() => transport.readOrdinaryScopedDirectAuthority(), refused);
+    assert.equal(calls, 4);
+    assert.equal(f.opens(), 1);
+});

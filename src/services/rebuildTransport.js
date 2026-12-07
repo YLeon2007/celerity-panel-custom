@@ -16,6 +16,28 @@ const profileBytes=config=>JSON.stringify(config);
 const profileSha256=bytes=>createHash('sha256').update(bytes).digest('hex');
 const paths={main:MAIN,bridge:BRIDGE},services={main:'xray',bridge:'xray-bridge'};
 const readMachineId='/usr/bin/head -c 34 /etc/machine-id';
+const scopedSha256=/^[a-f0-9]{64}(?![\s\S])/;
+const scopedProfileLimit=8<<20, scopedProfileWireLimit=Math.ceil(scopedProfileLimit/3)*4+1;
+// ASCII framing preserves bytes even when SSH chunks split a UTF-8 character.
+// Compare the open file and its original name with the same generation
+// definition used by observeProfilePins, which also brackets these reads.
+const scopedProfileProbe=`import base64, os, stat, sys
+
+def generation(st):
+    return st.st_dev, st.st_ino, st.st_ctime_ns
+
+try:
+    path = sys.argv[1]
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        st = os.fstat(fd)
+        assert stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == 0 and not st.st_mode & 0o7022
+        data = file.read(${scopedProfileLimit + 1})
+        assert 0 < len(data) == st.st_size <= ${scopedProfileLimit}
+        assert generation(st) == generation(os.fstat(fd)) == generation(os.stat(path, follow_symlinks=False))
+    print(base64.b64encode(data).decode("ascii"))
+except Exception:
+    sys.exit(70)`;
 const readArchitecture='/usr/bin/uname -m';
 const proofArchitectures=new Map([['x86_64\n',['amd64',62]],['aarch64\n',['arm64',183]]]);
 const proofs=new Map();
@@ -270,6 +292,48 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             }
             return result;
         }},paths[profile],{allowAbsent:profile==='bridge'});
+    }
+    async function verifyOrdinaryScopedRead(){
+        if(mainConnectionIssue()||await authority.verifyMainBinding()===false||mainConnectionIssue())
+            throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+    }
+    async function runOrdinaryScopedRead(command,options){
+        await verifyOrdinaryScopedRead();
+        await attestMachine(true);
+        await verifyOrdinaryScopedRead();
+        const reply=await execPinned(command,options,options.stdin===undefined?undefined:verifyOrdinaryScopedRead);
+        await attestMachine(true);
+        await verifyOrdinaryScopedRead();
+        return reply;
+    }
+    async function readOrdinaryScopedProfile(profile,sha256){
+        const refused=()=>fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        if(typeof profile!=='string'||!Object.hasOwn(paths,profile)||typeof sha256!=='string'||!scopedSha256.test(sha256))
+            throw refused();
+        const path=paths[profile];
+        const command=`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c '${scopedProfileProbe}' ${path}`;
+        const reply=await runOrdinaryScopedRead(command,{timeout:12000,maxOutputBytes:scopedProfileWireLimit});
+        if(reply?.code!==0||reply.stderr!==''||typeof reply.stdout!=='string'||reply.stdout.length>scopedProfileWireLimit)
+            throw refused();
+        const data=Buffer.from(reply.stdout,'base64');
+        if(!data.length||data.length>scopedProfileLimit||reply.stdout!==`${data.toString('base64')}\n`||profileSha256(data)!==sha256)
+            throw refused();
+        const text=data.toString('utf8');
+        if(!Buffer.from(text).equals(data))throw refused();
+        // Reuse the classic decoder after authenticating the raw bytes.
+        await readClassicProfile({exec:()=>({code:0,stdout:text,stderr:''})},path);
+        return data;
+    }
+    let observedDirect;
+    async function readOrdinaryScopedDirectAuthority(){
+        const observed=await require('./rebuildRelayDirect').observeOrdinaryScopedAuthority(runOrdinaryScopedRead,
+            authority.machineId,String(node._id??''),authority.installation);
+        // The held MAIN step can replace the receipt as it advances MAIN.
+        // Its bytes and physical generation must advance together.
+        if(observedDirect&&(observedDirect.receipt===observed.receipt)!==(observedDirect.generation===observed.generation))
+            throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        observedDirect=observed;
+        return observed.authority;
     }
     async function readMainSha256(){
         const command=require('./rebuildRelayDirect').bundledMainFingerprintCommand();
@@ -590,6 +654,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             if(issue)refuse(issue);
             return true;
         }, observeMain:command=>run(command,{timeout:12000,maxOutputBytes:65536})}),
+        ...(authority?.mainApply&&authority.verifyMainBinding&&{readOrdinaryScopedProfile,
+            ...(authority.relay&&authority.installation&&{readOrdinaryScopedDirectAuthority})}),
         ...(authority?.merged&&{verifyIdentity}),
         ...(authority?.relay&&{observeAccountPorts}),
         readExact:(profile,sha256)=>read(profile,sha256,true),
