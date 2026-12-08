@@ -56,6 +56,31 @@ safe_dir() {
 }
 `;
 
+// The upstream installer preserves a pre-existing config directory. Create an
+// idle MAIN for a fresh bridge before the installer can create its {} stub.
+const seedBridgeMainCommand = bash(`
+exec 2>/dev/null
+export LC_ALL=C
+umask 077
+${safeDir}
+dir=${quote(CONFIG_DIR)}
+if command -v xray >/dev/null || [[ -e "$dir" || -L "$dir" ]]; then exit 0; fi
+load_rc=0
+load=$(timeout 4s systemctl --no-pager --no-ask-password show --property=LoadState --value xray.service) || load_rc=$?
+if (( load_rc > 1 )); then exit 30; fi
+if [[ "$load" == loaded ]]; then exit 0; fi
+[[ "$load" == not-found ]] || exit 30
+parent="\${dir%/*}"
+safe_dir "$parent" || exit 34
+stage=$(mktemp -d "$parent/.celerity-first-bridge.XXXXXXXX") || exit 35
+trap 'rm -f -- "$stage/config.json"; rmdir -- "$stage"' EXIT
+printf '%s\\n' '{"inbounds":[],"outbounds":[{"tag":"block","protocol":"blackhole"}],"routing":{"rules":[]}}' > "$stage/config.json" || exit 35
+chmod 0640 -- "$stage/config.json" && chmod 0750 -- "$stage" || exit 35
+mv --no-clobber --no-target-directory -- "$stage" "$dir" || exit 35
+[[ ! -e "$stage" ]] || exit 35
+trap - EXIT
+`);
+
 function prepareAccessCommand(unitContent, { exitOnly = false } = {}) {
     const dropIn = setting => quote(`# Managed by Celerity Xray setup\n[Service]\n${setting}\n`);
     return bash(`
@@ -280,6 +305,6 @@ timeout 25s systemctl --no-pager --no-ask-password restart xray.service || exit 
 ${stableWindow}`);
 
 module.exports = {
-    XraySetupError, CONFIG_PATH, bash, quote, checkedExec, prepareAccessCommand, writeConfigCommand,
+    XraySetupError, CONFIG_PATH, bash, quote, checkedExec, seedBridgeMainCommand, prepareAccessCommand, writeConfigCommand,
     selfSignedCommand, tlsFileHelpers, restartCommand, verifyCommand,
 };

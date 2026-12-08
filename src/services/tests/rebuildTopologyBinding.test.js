@@ -140,7 +140,11 @@ function fixture(t, { injected = false, relayCount = 2, ordinaryRelay = false, m
                     }
                     if (command === READ_CHAIN || command === VERIFY_CHAIN) return finish(1);
                     for (const [path, unit] of [[MAIN, 'xray'], [BRIDGE, 'xray-bridge']]) {
-                        if (command === profileRead(path)) { overrides.onRead?.(host.id,path); return finish(0, JSON.stringify(host.files[path])); }
+                        if (command === profileRead(path)) {
+                            overrides.onRead?.(host.id, path);
+                            const profile = host.files[path];
+                            return finish(0, profile === undefined ? 'C3_CLASSIC_PROFILE_ABSENT' : JSON.stringify(profile));
+                        }
                         if (command === `systemctl show -p LoadState --value ${unit}.service`) return finish(0, 'loaded\n');
                         if (command === `systemctl show -p ExecStart --value ${unit}.service`) return finish(0, `path=/usr/local/bin/xray ; argv[]=/usr/local/bin/xray run -config ${path} ;`);
                         if (command.includes(`cat > ${path}.rebuild-`)) {
@@ -309,6 +313,25 @@ function previewRequest(f, lang = 'ru', path = '/rebuild/preview', data = f.requ
 }
 
 const observed = f => f.commands.filter(row => row.command === '/usr/bin/ss -Hltnu');
+
+test('B: first forward Preview accepts the idle MAIN installed on a fresh bridge', async t => {
+    const f = accountFixture(t);
+    const bridge = f.nodes[0];
+    Object.assign(bridge, { name: 'b7-fixture', ip: '10.218.19.2', status: 'offline' });
+    Object.assign(f.links[0], { mode: 'forward', tunnelPort: 41015, tunnelTransport: 'tcp' });
+    delete f.accounts[1].rebuildExit;
+    f.hosts[0].files[MAIN] = { inbounds: [], outbounds: [{ tag: 'block', protocol: 'blackhole' }], routing: { rules: [] } };
+    delete f.hosts[0].files[BRIDGE];
+    const seen = [];
+    f.overrides.onRead = (node, profile) => seen.push([node, profile]);
+
+    const reply = await previewRequest(f);
+
+    assert.equal(reply.status, 200, JSON.stringify(reply.body));
+    assert.equal(reply.body.allowed, true);
+    assert.ok(seen.some(([node, profile]) => node === bridge._id && profile === MAIN));
+    assertNoWrites(f);
+});
 
 test('B: ordinary HTTP Preview blocks a stored chained Geo selector with fixed RU/EN/ZH copy', async t => {
     const f = accountFixture(t, true);

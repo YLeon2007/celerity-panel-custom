@@ -32,6 +32,7 @@ function fixture(t, options = {}) {
     const dropdir = `${unit}.d`;
     const journal = at('calls');
     fs.mkdirSync(dir, { recursive: true });
+    fs.chmodSync(path.dirname(dir), 0o755);
     fs.chmodSync(dir, 0o750);
     fs.mkdirSync(dropdir, { recursive: true });
     // Match system unit-directory permissions independently of the runner's umask.
@@ -202,6 +203,10 @@ done`, { mode: 0o755 });
             } else if (command.includes('Installing Xray-core')) {
                 // Exercise the existing SSH output boundary, never the real installer.
                 local = 'printf "%s" "$FIXTURE_INSTALL_STDOUT"; printf "%s" "$FIXTURE_INSTALL_STDERR" >&2';
+                if (options.freshBridgeInstaller) {
+                    // The upstream installer creates {} only when its config directory is absent.
+                    local = 'if test ! -d "$FIXTURE_DIR"; then mkdir -m 0750 "$FIXTURE_DIR" && printf "{}\\n" > "$FIXTURE_DIR/config.json" || exit 1; fi';
+                }
             } else if (command.includes('Opening firewall ports')) {
                 local = ':';
             } else if (!(options.acme && command.includes('--install-cert'))) {
@@ -368,6 +373,37 @@ test('bridge without a normal unit prepares one but leaves config absent and def
     assert.equal(fs.existsSync(f.conf), false);
     assert.ok(fs.existsSync(path.join(f.dropdir, accessDrop)));
     assert.ok(!f.calls().some(c => /^(start|restart|reload|enable|sample)$/.test(c)));
+});
+
+test('first bridge setup supplies an idle MAIN that Rebuild can read', async t => {
+    const f = fixture(t, { noUnit: true, installOnly: true, freshBridgeInstaller: true });
+    fs.unlinkSync(path.join(f.dir, 'unrelated'));
+    fs.rmdirSync(f.dir);
+    const result = await f.run({ exitOnly: true });
+    assert.equal(result.success, true, result.error);
+    assert.equal(result.serviceVerified, false);
+    const { MAIN, readClassicProfile } = require('../classicAppliedConfig');
+    const config = await readClassicProfile({
+        exec: async () => ({ code: 0, stdout: fs.readFileSync(f.conf, 'utf8'), stderr: '' }),
+    }, MAIN);
+    assert.deepEqual(config.inbounds, []);
+    assert.deepEqual(config.routing.rules, []);
+    assert.deepEqual(config.outbounds.map(({ protocol }) => protocol), ['blackhole']);
+    assert.equal(mode(f.conf), 0o640);
+    const first = { inode: fs.statSync(f.conf).ino, bytes: fs.readFileSync(f.conf) };
+    assert.equal((await f.run({ exitOnly: true })).success, true);
+    assert.equal(fs.statSync(f.conf).ino, first.inode);
+    assert.deepEqual(fs.readFileSync(f.conf), first.bytes);
+    assert.ok(!f.calls().some(c => /^(start|restart|reload|enable|sample)$/.test(c)));
+});
+
+test('bridge setup preserves a previously installed empty object', async t => {
+    const f = fixture(t, { installOnly: true, freshBridgeInstaller: true });
+    fs.writeFileSync(f.conf, '{}\n', { mode: 0o640 });
+    const inode = fs.statSync(f.conf).ino;
+    assert.equal((await f.run({ exitOnly: true })).success, true);
+    assert.equal(fs.statSync(f.conf).ino, inode);
+    assert.equal(fs.readFileSync(f.conf, 'utf8'), '{}\n');
 });
 
 test('bridge repairs existing main config in place and leaves the cascade sidecar untouched', async t => {

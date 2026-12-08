@@ -1088,7 +1088,7 @@ async function setupXrayNode(node, options = {}) {
 
     let conn;
     let generatedKeys = null;
-    const { CONFIG_PATH, XraySetupError, checkedExec, prepareAccessCommand, writeConfigCommand,
+    const { CONFIG_PATH, XraySetupError, checkedExec, seedBridgeMainCommand, prepareAccessCommand, writeConfigCommand,
         selfSignedCommand, restartCommand } = xraySetupRuntime;
     const exec = (command, opts) => execSSH(conn, command, opts);
 
@@ -1098,6 +1098,10 @@ async function setupXrayNode(node, options = {}) {
         log('SSH connected');
 
         await runInitScript(conn, node, log, logs, { includeOutput: false });
+
+        if (exitOnly) {
+            await checkedExec(exec, seedBridgeMainCommand, 'Не удалось подготовить начальный профиль Xray для bridge.');
+        }
 
         // Install Xray
         log('Installing Xray-core...');
@@ -1117,7 +1121,7 @@ async function setupXrayNode(node, options = {}) {
         // Prepare main Xray access for a later deploy without replacing config.
         if (exitOnly) {
             await prepareAccess();
-            log('Exit node setup completed: xray.service config access prepared; no config deployed or service restart requested. Deploy using cascade links.');
+            log('Exit node setup completed: xray.service config access prepared. Apply a cascade link to deploy the routing profile.');
             return { success: true, serviceVerified: false, logs, realityKeys: null };
         }
 
