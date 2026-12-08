@@ -20,33 +20,62 @@ const exec = (cmd, args, opts = {}) => {
     return r.stdout;
 };
 
-test('no account overrides retain the exact v1.6.47 pinned unit and nft bytes', () => {
-    const source = exec('git', ['show', '39223f889df2d7c03c789cbfba0edc5ab2b7db55:src/services/rebuildRelayDirectHost.py'], { cwd: serviceDir });
+// Golden digests from the deployed v1.6.49 renderer, using the synthetic input above.
+const pinnedStart = 'b9e77186a8ddb513151712468ede843eed8504226ae23043f1c0e4da629a4d0a';
+const pinnedNft = '2e7c2817719e02031b0c4acc3b2add9ff830e98e525ce32de76f35362ede4c02';
+const pinnedUnits = [
+    'c0dc25d255f9605da0d4fddf65401027a6885e0731e8ddbe259d07afd7020420',
+    '12f4ed0d0f058d0902a4895db64d516d88c244e1d51c02e27d63246c512832ef',
+];
+const accountUnits = [
+    'c93fb1d0f8386a5a02c5c4dd81fd003457a83f689e7faf47c7baf67a3c2b0e28',
+    'b82b4c2a78b3b40d5fee482d5d4764b6f3ca571ebc09daf6520eedb49eb730ba',
+];
+
+test('matches the deployed v1.6.49 pinned NET and rejects foreign unit and manifest drift', () => {
     const stock = String.raw`
-import json, sys
-h = {'__name__': 'release_renderer'}
-exec(compile(sys.stdin.read(), '_v1.6.47', 'exec'), h)
-d, token, sidecar, account = json.loads(sys.argv[1])
+import json, runpy, sys
+h = runpy.run_path(sys.argv[1])
+d, token, sidecar, account = json.loads(sys.argv[2])
 nft = h['managed_nft_bytes'](d, token)
-net = h['network_unit'](d, sidecar, backup_id=token, nft_sha256=h['digest'](nft))
+nft_sha = h['digest'](nft)
+start = h['network_unit_start']()
+net = h['network_unit'](d, sidecar, backup_id=token, nft_sha256=nft_sha)
 for kind, data in [('requires', h['network_unit'](d, sidecar, legacy=True)),
                    ('wants', h['network_unit'](d, sidecar)), ('pinned', net)]:
-    assert h['network_kind'](h['entry'](data, 0o644), d, sidecar, token, h['digest'](nft)) == kind
-assert h['cleanup_nft'](nft, classic=False)
-assert not h['cleanup_nft'](account['nft'].encode(), classic=False)
-for old_sha, reason in [(h['digest'](nft), 'ROLLBACK_DRIFT'), (account['nftSha256'], 'CANDIDATE_INVALID')]:
+    assert h['network_kind'](h['entry'](data, 0o644), d, sidecar, token, nft_sha) == kind
+    assert h['network_kind']({'data': h['digest'](data), 'mode': 0o644, 'gid': 0},
+                             d, sidecar, token, nft_sha, manifest=True) == kind
+def refuses(record, expected_nft_sha, reason, *, manifest=False):
     try:
-        h['network_kind'](h['entry'](account['net'].encode(), 0o644), d, sidecar, token, old_sha)
+        h['network_kind'](record, d, sidecar, token, expected_nft_sha, manifest=manifest)
     except h['Refusal'] as exc:
         assert str(exc) == reason
     else:
-        raise AssertionError('the stable DIRECT receipt parser admitted a Preview account map')
-print(json.dumps({'nft': nft.decode(), 'net': net.decode()}))
+        raise AssertionError('foreign NET evidence admitted')
+changed = start + b'# foreign comment\n'
+foreign = net.replace(start.hex().encode(), changed.hex().encode())
+assert foreign != net
+refuses(h['entry'](foreign, 0o644), nft_sha, 'ROLLBACK_DRIFT')
+refuses({'data': h['digest'](foreign), 'mode': 0o644, 'gid': 0}, nft_sha, 'ROLLBACK_DRIFT', manifest=True)
+refuses(h['entry'](net, 0o600), nft_sha, 'ROLLBACK_DRIFT')
+refuses(h['entry'](net, 0o644), '0' * 64, 'CANDIDATE_INVALID')
+assert h['cleanup_nft'](nft, classic=False)
+assert not h['cleanup_nft'](account['nft'].encode(), classic=False)
+for old_sha, reason in [(nft_sha, 'ROLLBACK_DRIFT'), (account['nftSha256'], 'CANDIDATE_INVALID')]:
+    refuses(h['entry'](account['net'].encode(), 0o644), old_sha, reason)
+installed_account = h['account_map_unit'](d, sidecar, token, [12346, 12347])
+print(json.dumps({'nft': nft.decode(), 'net': net.decode(), 'startSha': h['digest'](start),
+                  'accountSha': h['digest'](installed_account)}))
 `;
     for (const sidecar of [false, true]) {
         const account = renderNetworkCandidate({ ...input, sidecar, accountMap: mixed });
         const before = JSON.parse(exec('/usr/bin/python3', ['-IB', '-c', stock,
-            JSON.stringify([network, backupId, sidecar, account])], { input: source }));
+            join(serviceDir, 'rebuildRelayDirectHost.py'), JSON.stringify([network, backupId, sidecar, account])]));
+        assert.equal(before.startSha, pinnedStart);
+        assert.equal(sha(before.nft), pinnedNft);
+        assert.equal(sha(before.net), pinnedUnits[Number(sidecar)]);
+        assert.equal(before.accountSha, accountUnits[Number(sidecar)]);
         for (const override of [{}, { accountMap: [] }]) {
             const after = renderNetworkCandidate({ ...input, sidecar, ...override });
             assert.equal(after.nft, before.nft);

@@ -1210,6 +1210,9 @@ const accountProfileReceivers = new Map([
     // DIRECT with the ordinary scoped authority observation.
     ['6a539d33da0d284301a278e1aa1667ae4d46ca48983148f5e15dc50533b2b378',
         '719a262f0fba640a157b9163e14ea333480ae64ea747dfc911ee6936dc02a98d'],
+    // 1.6.53 restores the installed stock pinned NET format.
+    ['219e70aa4ecf39bb2bea18cce9f4de2d0f4c3f566b238f1ba91398c327bc28dc',
+        'a8b2047f71826e93b30136072235824887a76176abe215b7b91c03654c4ee689'],
 ]);
 function supportsAccountProfileApply() {
     try {

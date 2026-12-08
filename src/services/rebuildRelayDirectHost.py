@@ -2320,6 +2320,10 @@ def network_witness_path(token):
 # The same fixed observer runs in the packed DIRECT helper and in the unit.
 # No /run receipt is created. A token alone is not proof of ownership: bind
 # the full ordered rules in each chain, plus the complete route and RPDB rows.
+# Keep the serialized source byte-exact for installed pinned units. The nft
+# digest omits handles and library version, which do not identify a policy
+# across a kernel boot. iproute2 omits table 254 for main-table routes.
+# The -N flag avoids arbitrary rt_tables aliases on other rows.
 NETWORK_POLICY_SOURCE = r'''import hashlib
 import json
 import os
@@ -2405,7 +2409,6 @@ def firewall(run, d, token, name):
             and canonical(chains) == canonical({key: dict(common, name=key, type='filter', hook=key,
                                                           prio=prio, policy='accept') for key, prio in hooks.items()})
             and canonical(rules) == canonical(expected))
-    # Handles and library version are not an identity across a kernel boot.
     return sha(canonical([table, chains, rules]))
 
 def observe_policy(run, d, token, name, priority, *, removing=False):
@@ -2436,8 +2439,6 @@ def observe_policy(run, d, token, name, priority, *, removing=False):
         require(len(others) == 3 and {r['priority'] for r in others} == set(stock)
                 and all(r['src'] == 'all' and table_id(r['table']) == stock[r['priority']]
                         and not (set(r) - {'priority', 'src', 'table', 'protocol'}) for r in others))
-    # iproute2 omits the table on main-table routes; their absence does not
-    # mean table 0. -N avoids arbitrary rt_tables aliases on other rows.
     selected = [r for r in routes if table_id(r.get('table', 254)) == table]
     cidr = d['clientCidr']
     address, length = cidr.split('/')
@@ -2466,6 +2467,8 @@ def pinned_network_projection(d, token, removing):
         raise Refusal('ROLLBACK_DRIFT') from error
 
 
+# Start may create policy after a boot has emptied the kernel. It must refuse
+# a partial policy. Creation begins with an atomic, exclusive nft batch.
 def network_unit_start():
     # The boot-time unit cannot depend on the transient DIRECT payload or
     # take its host flock (Install already holds it while starting XL).
@@ -2502,8 +2505,6 @@ def main():
     require(witness_absent(witness))
     if all(live.values()):
         return
-    # Never repair a partial policy on start. An empty kernel after boot is
-    # legitimate; creation starts with the atomic, exclusive nft batch.
     require(not any(live.values()))
     run(nft, '-f', '-', data=policy)
     created = firewall(run, d, token, name)
@@ -2674,6 +2675,11 @@ def account_map_policy_source():
     grammar, _, rest = rest.partition('    chains, rules, table =')
     walk, _, tail = rest.partition('    require(table == dict(family=')
     observe = '\ndef observe_policy(' + tail.split('\ndef observe_policy(', 1)[1]
+    # These bytes belong to the installed account-map unit format only.
+    route_selection = "    selected = [r for r in routes if table_id(r.get('table', 254)) == table]"
+    observe = replace_map_source(observe, route_selection,
+        '    # iproute2 omits the table on main-table routes; their absence does not\n'
+        '    # mean table 0. -N avoids arbitrary rt_tables aliases on other rows.\n' + route_selection)
     walk = replace_map_source(walk, "        elif key == 'chain':", """        elif key == 'map':
             require(account_map is None)
             account_map = value
