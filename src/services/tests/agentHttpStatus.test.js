@@ -136,10 +136,12 @@ test('a retained cutover blocks only its panel agent writers after local lease r
             async findOne(filter, options) {
                 if (filter.$expr) assert.deepEqual(row, filter.$expr.$eq[1].$literal);
                 else {
-                    assert.deepEqual(filter, { _id: 'apply', cutover: { $exists: true } });
+                    assert.deepEqual(filter, { _id: 'apply', $or: [
+                        { cutover: { $exists: true } }, { membershipOperation: { $exists: true } },
+                    ] });
                     assert.equal(options.readConcern.level, 'majority');
                     assert.equal(options.readPreference, 'primary');
-                    assert.deepEqual(options.projection, { _id: 0, cutoverNodes: 1 });
+                    assert.deepEqual(options.projection, { _id: 0, cutoverNodes: 1, membershipNodes: 1 });
                 }
                 return structuredClone(row);
             },
