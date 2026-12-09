@@ -38,6 +38,13 @@ class ReceiptFixture(unittest.TestCase):
         self.addCleanup(f.doCleanups)
         f.setUp()
         self.h = h = f.h
+        # The modeled units use Debian account IDs. Resolve them from the
+        # fixture even when the offline sandbox exposes only its own user.
+        accounts = {'root': SimpleNamespace(pw_uid=0, pw_gid=0),
+                    'nobody': SimpleNamespace(pw_uid=65534, pw_gid=65534)}
+        groups = {'root': SimpleNamespace(gr_gid=0), 'nogroup': SimpleNamespace(gr_gid=65534)}
+        h['pwd'] = SimpleNamespace(getpwnam=accounts.__getitem__)
+        h['grp'] = SimpleNamespace(getgrnam=groups.__getitem__)
         f.stage_pinned_network()
         self.x, self.xl, self.ike, self.net = f.watch
         b = h['B']
