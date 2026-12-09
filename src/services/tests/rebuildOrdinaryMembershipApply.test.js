@@ -278,10 +278,12 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) 
             }};
     };
     const lockCollection=collection(lockRows), journalCollection=collection(journalRows), legacyCollection=collection(new Map());
+    const mainRecoveryCollection=collection(new Map());
     const db={
         collection(name){assert.equal(name,'c3_rebuild_locks');return lockCollection;},
         db:{collection(name){
             if(name==='rebuild_operations')return legacyCollection;
+            if(name==='c3_rebuild_main_recovery')return mainRecoveryCollection;
             assert.equal(name,'c3_rebuild_membership_operations');return journalCollection;
         }},
         async startSession(){
