@@ -110,6 +110,7 @@ test('mounted relay Preview supplies the full report; separate Apply is refused 
         const report = preview.json;
         assert.equal(report.allowed, false);
         assert.equal(report.transitBlocked, true);
+        assert.equal(report.transitRefusal, 'REBUILD_ORDINARY_SCOPED_MODE');
         assert.equal(Object.hasOwn(report, 'acceptClientChanges'), false);
         assert.match(report.previewId, /^[a-f0-9]{128}$/);
         assert.deepEqual(report.extraInboundRelayPaths, [{ nodeId: source, inboundTag: relayTag,
@@ -126,11 +127,12 @@ test('mounted relay Preview supplies the full report; separate Apply is refused 
         assert.equal(confirmation.status, 409);
         assert.equal(confirmation.json.applyOutcome, 'not-dispatched');
         assert.equal(confirmation.json.operationId, operationId);
+        const reason = 'REBUILD_ORDINARY_SCOPED_CONFIRMATION_REQUIRED';
         assert.deepEqual(confirmation.json.error, {
             code: 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', outcome: 'not-dispatched', retryAllowed: false,
-            reason: 'guarded-preflight', message: translate('network.rebuildPreview.mainCutover.guardedPreflight', 'en'),
+            reason, message: translate(`network.rebuildPreview.ordinaryScopedRefusals.${reason}`, 'en'),
         });
-        assert.deepEqual(confirmation.json.preview, report);
+        assert.deepEqual(confirmation.json.preview, { ...report, transitRefusal: reason });
         const poll = await send('GET', `/api/cascade/rebuild/operations/${operationId}`);
         assert.equal(poll.status, 200);
         assert.deepEqual(poll.json, { operationId, status: 'not-dispatched' });
