@@ -1,6 +1,7 @@
 'use strict';
 const { randomUUID, createHash, createHmac, timingSafeEqual } = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
+const { isDeepStrictEqual } = require('node:util');
 const { createFileCutoverJournal, readMainCutover, MAIN_CUTOVER_JOURNAL_DIR } = require('./rebuildTransitCutoverJournal');
 const { projectFencePredicate } = require('./rebuildMainFenceChecks');
 const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
@@ -9,6 +10,8 @@ const installOwners = new WeakMap();
 const installOwner = retain => installOwners.get(retain);
 const cutoverOwners = new WeakMap();
 const cutoverOwner = retain => cutoverOwners.get(retain);
+const membershipOwners = new WeakMap(), recoveringMembership = new Set(), activeMembership = new Set();
+const membershipOwner = retain => membershipOwners.get(retain);
 const unreachableOwners = new WeakMap();
 const persistUnreachableIntent = async (retain, record) => {
     const writer = unreachableOwners.get(retain);
@@ -159,6 +162,33 @@ function applyWriterVerifier(db) {
 function mongoStore(){return require('mongoose').connection.collection(lockName);}
 function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=MAIN_CUTOVER_JOURNAL_DIR}={}) {
     const sameDb = db => db?.collection(lockName) === store;
+    const exactMembership = (row, id) => row?._id === rowId && validGeneration(row.token) &&
+        row.allowStaleUnlock === false && row.membershipOperation === id &&
+        Object.keys(row).length === 6 && row.heartbeat instanceof Date && Number.isFinite(+row.heartbeat) &&
+        isDeepStrictEqual(row.membershipNodes, writerRoster(row.membershipNodes));
+    const membershipFence = row => {
+        const filter = exactLock(row);
+        return Object.freeze({
+            ownerDigest: ownerDigest(row.token), nodes: row.membershipNodes,
+            async verify(session) {
+                if (!await store.findOne(filter, session ? { session, collation } : cutoverRead)) throw error('REBUILD_LOCK_LOST');
+                return true;
+            },
+            async release(session) {
+                if (!session?.inTransaction() || !one(await store.deleteMany(filter, { session, collation }), 'deletedCount'))
+                    throw error('REBUILD_LOCK_LOST');
+            },
+        });
+    };
+    async function withMembershipRecovery(db, id, recover) {
+        if (!sameDb(db) || !validGeneration(id)) throw error('REBUILD_LOCK_LOST');
+        const row = await store.findOne({ _id: rowId }, lockRead);
+        if (!exactMembership(row, id)) return 'evidence-missing';
+        if (active.has(row.token) || recoveringMembership.has(row.token)) return 'busy';
+        recoveringMembership.add(row.token);
+        try { return await recover(membershipFence(row)); }
+        finally { recoveringMembership.delete(row.token); }
+    }
     async function releaseOrphanHealth() {
         const prior=await store.findOne({_id:rowId,healthOnly:true},cutoverRead);
         const keys=['_id','token','heartbeat','allowStaleUnlock','healthOnly'];
@@ -229,6 +259,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         } catch(e) { if(health)active.delete(token); if(e?.code===11000)throw error('REBUILD_BUSY'); throw e; }
         active.add(token);let lost=false, heartbeat, reservation, handedBack=false;
         let live=true, lastBeat=row.heartbeat, cutoverPhase, cutoverFilter, checks=0, drainFailed=false;
+        let membershipOperation, membershipReleased=false;
         const canVerifyCutover = () => live && !lost && (cutoverPhase === 'promoted' || cutoverPhase === 'settling');
         const verifyCutover = async note => {
             if (!canVerifyCutover()) {
@@ -263,7 +294,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         };
         const verify=note=>verifyCurrent(undefined,typeof note==='function'?note:undefined);
         const timer=setInterval(()=>{
-            if (!heartbeat && !cutoverPhase) {
+            if (!heartbeat && !cutoverPhase && !membershipOperation) {
                 const nextBeat=beat();
                 heartbeat=store.updateOne({_id:rowId,token},{$set:{heartbeat:nextBeat}})
                     .then(x=>{if(x.matchedCount!==1)lost=true;else lastBeat=nextBeat;},()=>{lost=true;})
@@ -272,6 +303,32 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         },15000);timer.unref();
         let completed=false, retained=false, callbackResult, noDispatchProof, terminalProof, unreachableRecord, releaseNodeQueues;
         const retain=()=>{retained=true;};
+        if (ordinaryMembership === true && !row.allowStaleUnlock) membershipOwners.set(retain, {
+            async pin(db, id, nodes, persist) {
+                if (!live || lost || membershipOperation || retained || cutoverPhase || reservation ||
+                    !sameDb(db) || !validGeneration(id)) throw error('REBUILD_LOCK_LOST');
+                const membershipNodes = writerRoster(nodes);
+                const leases = membershipNodes.map(node => held.getStore()?.get(node));
+                if (leases.some(lease => !lease?.active || lease.handback)) throw error('REBUILD_LOCK_LOST');
+                membershipOperation = id; // suppress ordinary delete even after a lost COMMIT reply
+                activeMembership.add(id);
+                clearInterval(timer);
+                const handback = new Promise(resolve => { releaseNodeQueues = resolve; });
+                for (const lease of leases) lease.handback = handback;
+                await heartbeat;
+                if (!live || lost) throw error('REBUILD_LOCK_LOST');
+                const prior = {...row, heartbeat: lastBeat};
+                const change = { membershipNodes, membershipOperation: id };
+                await persist(ownerDigest(token), async session => {
+                    if (!session?.inTransaction() || !one(await store.updateMany(exactLock(prior),
+                        { $set: change }, { session, collation }), 'matchedCount')) throw error('REBUILD_LOCK_LOST');
+                });
+                const current = await store.findOne({_id:rowId,token},cutoverRead);
+                if (!isDeepStrictEqual(current,{...prior,...change})) throw error('REBUILD_LOCK_LOST');
+                return membershipFence(current);
+            },
+            released() { if (membershipOperation) membershipReleased = true; },
+        });
         if (!row.allowStaleUnlock && !health) {
             let writing = false;
             const phases = { 'apply-intent': ['settlement-intent'], 'settlement-intent': ['settled', 'refused'] };
@@ -398,6 +455,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             cutoverOwners.delete(retain);
             installOwners.delete(retain);
             unreachableOwners.delete(retain);
+            membershipOwners.delete(retain);
             let released=false;
             try {
                 // The exact singleton predicate matches at most one row. Use
@@ -413,6 +471,8 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                         if (!released) logTerminalCheck(ack?.acknowledged===true && ack.deletedCount===0
                             ? 'lock-delete-exact-row' : 'lock-delete-ack');
                     }
+                } else if (membershipOperation) {
+                    released = membershipReleased;
                 } else if (retained && reservation && handedBack) {
                     await heartbeat;
                     if (!lost) await store.updateMany({ _id: rowId, token, allowStaleUnlock: false,
@@ -436,6 +496,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             } finally {
                 // An unconfirmed local drain cannot hand back a live owner.
                 if(!drainFailed)active.delete(token);
+                if(membershipOperation)activeMembership.delete(membershipOperation);
                 // A missing row is not an ACK: a waiter submitted under this
                 // cutover must not proceed on ambiguous or retained release.
                 releaseNodeQueues?.(released);
@@ -454,7 +515,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
     const status=async({inspectCutover=false}={})=>{
         const row=await store.findOne({_id:rowId},inspectCutover ? cutoverRead : undefined);
         if(!row)return {locked:false};
-        const eligible=row.allowStaleUnlock===true&&!Object.hasOwn(row,'cutover');
+        const eligible=row.allowStaleUnlock===true&&!Object.hasOwn(row,'cutover')&&!Object.hasOwn(row,'membershipOperation');
         if(inspectCutover&&Object.hasOwn(row,'cutover')){
             let cutover={phase:'unavailable'};
             try {
@@ -511,6 +572,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         if(typeof token!=='string'||active.has(token))throw error('REBUILD_LOCK_NOT_STALE');
         // Check eligibility inside the delete. An unmarked legacy row could be an unresolved Install.
         const res=await store.deleteOne({_id:rowId,token,heartbeat:{$lte:new Date(clock()-staleMs)},cutover:{$exists:false},
+            membershipOperation:{$exists:false},
             $expr:{$eq:['$allowStaleUnlock',true]}});
         if(res?.acknowledged!==true||res.deletedCount!==1)throw error('REBUILD_LOCK_NOT_STALE');
         return {locked:false};
@@ -567,12 +629,13 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         const blocked = () => error('REBUILD_AGENT_WRITER_BLOCKED');
         if (!ownsNode()) throw blocked();
         try {
-            const row = await store.findOne({ _id: rowId, cutover: { $exists: true } },
-                { ...lockRead, projection: { _id: 0, cutoverNodes: 1 } });
-            if (!ownsNode() || (row !== null && writerRoster(row?.cutoverNodes).includes(nodeKey(nodeId)))) throw blocked();
+            const row = await store.findOne({ _id: rowId, $or: [{cutover: {$exists: true}}, {membershipOperation: {$exists: true}}] },
+                { ...lockRead, projection: { _id: 0, cutoverNodes: 1, membershipNodes: 1 } });
+            if (!ownsNode() || (row !== null && writerRoster(row.membershipNodes ?? row.cutoverNodes).includes(nodeKey(nodeId)))) throw blocked();
         } catch { throw blocked(); }
     }
-    return {run,runLinkHealth:fn=>run(fn,undefined,healthPublication),runRestore,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed};
+    return {run,runLinkHealth:fn=>run(fn,undefined,healthPublication),runRestore,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed,
+        withMembershipRecovery,membershipActive:id=>activeMembership.has(id)};
 }
 const assertAgentWriterAllowed = async nodeId => makeLocks().assertAgentWriterAllowed(nodeId);
-module.exports={withNode,withNodes,withClassicAgentWriter,nodeLockVerifier,applyWriterVerifier,makeLocks,installOwner,cutoverOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent,REBUILD_LOCK_COLLECTION:lockName};
+module.exports={withNode,withNodes,withClassicAgentWriter,nodeLockVerifier,applyWriterVerifier,makeLocks,installOwner,cutoverOwner,membershipOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent,REBUILD_LOCK_COLLECTION:lockName};

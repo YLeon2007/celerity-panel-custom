@@ -1,0 +1,104 @@
+'use strict';
+
+const { isDeepStrictEqual: equal } = require('node:util');
+const { mainCardBinding, observeMain } = require('./rebuildMainAuthority');
+const { observeProfilePins } = require('./rebuildOrdinaryLifecycle');
+const { linkSnapshotBytes, fullLinkRead } = require('./rebuildLinkSnapshot');
+const { publicationField, prepareExtraPublication } = require('./rebuildExtraInboundPublication');
+const { PRIVATE_KEY_SELECT } = require('../utils/vlessEncryption');
+const { PIN_FIELD } = require('./rebuildExtraInboundExitStore');
+const { createMembershipResolution, publicationPreimage, digest } = require('./rebuildMembershipResolution');
+const { membershipWriterDrained } = require('./rebuildMembershipWriterFence');
+const { realityEndpoints } = require('./rebuildRealityFingerprint');
+
+const fail = code => Object.assign(new Error(code), { code });
+const sortEntries = rows => [...rows].sort(([a], [b]) => a.localeCompare(b));
+const active = row => row.active === true && !row.rebuildDelete;
+const rolesFor = cards => new Map(cards.map(card => [String(card._id),card.role ?? card.cascadeRole]));
+
+function createMembershipRecoveryAdapter({ Link, Node, locks, installedStates, openTransports, usingTransports,
+    ordinaryRelayPeers, relayBindingIdentity, verifyTunnelTrust, assertNoRelayAccountIntent, invalidate, settle }) {
+    const hosts = (bindings, cores) => digest({
+        bindings: sortEntries(bindings).map(([id,grant]) => [id,relayBindingIdentity(grant)]), cores: sortEntries(cores),
+    });
+    function business(cards, links, states, ids) {
+        const incident = links.filter(row => ids.includes(String(row.portalNode)) || ids.includes(String(row.bridgeNode)))
+            .sort((a,b) => String(a._id).localeCompare(String(b._id)));
+        return digest({ cards: sortEntries(cards.map(card => [String(card._id), mainCardBinding(card), card.domain,
+            card.port, card.sni, card.groups, card.xray, card[PIN_FIELD], publicationPreimage(card)])),
+        links: incident.map(row => linkSnapshotBytes(row)), states: sortEntries(states) });
+    }
+    async function snapshot(ids, session) {
+        const use = query => (session ? query.session(session) : query.read('primary').readConcern('majority')).lean();
+        const cards = await use(Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${PIN_FIELD} +${publicationField}`));
+        const links = await use(Link.find({}, null, fullLinkRead));
+        const states = await installedStates(ids, {session});
+        return { cards, links, states, business: business(cards,links,states,ids) };
+    }
+    async function settleFromEvidence({ e, current, session, applied }) {
+        const ids = [e.nodeId,...e.peers.map(([id]) => id)];
+        const {business:observed,cards,links} = await snapshot(ids,session);
+        if (observed !== e.business) throw fail('REBUILD_LINK_CHANGED');
+        if (!applied) return;
+        if (!current.update || digest(current.update) !== e.publication.sha256) throw fail('REBUILD_LINK_CHANGED');
+        await settle({ links:links.filter(row => active(row) && ids.includes(String(row.bridgeNode))),
+            roles:rolesFor(cards), nodeId:e.nodeId, mainSha256:current.mainSha256 ?? e.target.main,
+            card:cards.find(row => String(row._id) === e.nodeId), update:current.update, session });
+    }
+    const resolution = createMembershipResolution({ Link, Node, locks, invalidate, settle: settleFromEvidence,
+        async observe(e, verify) {
+            const ids = [e.nodeId,...e.peers.map(([id]) => id)];
+            await verify();
+            await assertNoRelayAccountIntent();
+            const current = await snapshot(ids);
+            if (current.business !== e.business) return { reason:'mismatch' };
+            const { cards, links, states } = current;
+            const activeLinks = links.filter(row => ids.includes(String(row.portalNode)) && ids.includes(String(row.bridgeNode)) && active(row));
+            const card = cards.find(row => String(row._id) === e.nodeId);
+            const transports = new Map(), bindings = new Map();
+            return usingTransports(transports, async () => {
+                await openTransports(cards, states, transports, bindings, verify, undefined, true);
+                const cores = new Map();
+                const realityIds = new Set(activeLinks.filter(link => link.tunnelSecurity === 'reality')
+                    .flatMap(link => Object.values(realityEndpoints(link))));
+                for (const [id,host] of transports) {
+                    if (!realityIds.has(id)) { await host.requireSupportedCore(); continue; }
+                    const {version,buildDigest} = await host.requireSupportedCoreIdentity();
+                    cores.set(id, [version,buildDigest]);
+                }
+                if (!ordinaryRelayPeers(e.nodeId,states,bindings,rolesFor(cards)) || hosts(bindings,cores) !== e.hosts)
+                    return { reason:'mismatch' };
+                await verifyTunnelTrust(activeLinks, transports);
+                const reader = transports.get(e.nodeId);
+                async function sample() {
+                    await verify();
+                    if (!await membershipWriterDrained(reader,e.writerFence)) return null;
+                    const main = await observeMain(reader,card,true,true), pair = await observeProfilePins(reader);
+                    if (!equal([main.main,main.generation],pair[0])) throw fail('REBUILD_READBACK_MISMATCH');
+                    const peers = [];
+                    for (const [id] of e.peers) peers.push([id,await observeProfilePins(transports.get(id))]);
+                    return { main, pair, peers };
+                }
+                const first = await sample();
+                if (!first) return { reason:'busy' };
+                const { main, pair, peers } = first;
+                const image = { main:pair[0][0], bridge:pair[1][0], agent:main.agentConfigPin.sha256, flows:digest(main.flows) };
+                let update;
+                if (equal(image,e.target)) {
+                    const config = await reader.readExact('main',e.target.main);
+                    const {kind,tag} = e.publication;
+                    update = prepareExtraPublication(card,config,{nodeId:e.nodeId,edited:[],
+                        added:kind === 'add' ? [tag] : [], removed:kind === 'drop' ? [tag] : []})?.update;
+                    if (!update || digest(update) !== e.publication.sha256) return { reason:'mismatch' };
+                }
+                const second = await sample();
+                if (!second) return { reason:'busy' };
+                if (!equal(first,second)) return { reason:'mismatch' };
+                return { image, peers, xray:digest(main.xray), xrayLoadedMain:main.xrayLoadedMain, update };
+            });
+        },
+    });
+    return { ...resolution, snapshot, business, hosts, settleFromEvidence };
+}
+
+module.exports = { createMembershipRecoveryAdapter };

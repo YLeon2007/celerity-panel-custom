@@ -13,6 +13,7 @@ const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessag
 const {detectLanguage,t}=require('../middleware/i18n');
 const {sessionBinding}=require('../services/rebuildOperationProgress');
 const {createRebuildOperationStore}=require('../services/rebuildOperationStore');
+const {randomUUID}=require('node:crypto');
 const {listenerCollisionCode,listenerCollisionForError}=require('../modules/relay-l2tp/domain/rebuildListenerCollision');
 function formatListenerCollision(req,res,error){
     const {port,nodeName,inboundTag}=listenerCollisionForError(error)??{};
@@ -272,7 +273,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(!preview&&(typeof expectedPreview!=='string'||!/^[a-f0-9]{128}(?![\s\S])/.test(expectedPreview)))throw fail('REBUILD_INVALID_REQUEST');
     startingApply(true);
     return service.execute({nodeId:body.nodeId.toLowerCase(),nodeSelection:true,preview,expectedPreview,
-        ...(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1'&&{clientConfirmationOnly:true}),...confirmation,...observed});
+        ...(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1'&&{clientConfirmationOnly:true}),...confirmation,...observed,
+        ...(!preview&&consent&&outcome?.membershipRecovery&&{membershipRecovery:outcome.membershipRecovery})});
   }
   const linkId=req.params.id??body?.linkId??body?.domainLinkId;
   if(linkId!==undefined&&!objectId(linkId))throw fail('REBUILD_INVALID_REQUEST');
@@ -333,10 +335,15 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     const result=await service.locks.releaseCutover(req.body.releaseTicket);
     return {...result,message:t('network.rebuildPreview.mainCutover.lock.released',detectLanguage(req))};
  }));
- router.get('/rebuild/operations/:id',lockNoStore,read,(req,res)=>{
+ router.get('/rebuild/operations/:id',lockNoStore,read,async(req,res)=>{
     if(!applySession(req))return res.sendStatus(403);
     const id=req.params.id;
+    if(!applyId(id))return res.sendStatus(404);
     const row=applyId(id)?applyStatuses.get(id):null;
+    try{
+        const durable=await service.getMembershipOperation?.(id,journalBinding(req));
+        if(durable)return res.json({operationId:id,status:durable.status});
+    }catch{/* the existing local receipt remains independently usable */}
     if(!row||row.expires<=Date.now()||row.sessionId!==req.sessionID||row.actor!==req.session.adminUsername)return res.sendStatus(404);
     return res.json({operationId:id,status:row.status});
  });
@@ -353,9 +360,26 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     try{
         const binding=journalBinding(req);
         if(!binding)return res.sendStatus(403);
-        const journal=await operations.get(req.params.id,binding);
-        return journal?res.json(journal):res.sendStatus(404);
+        const id=req.params.id;
+        const [journal,durable]=await Promise.all([
+            operations.get(id,binding).catch(()=>undefined),service.getMembershipOperation?.(id,binding),
+        ]);
+        if(durable){
+            return res.json({operationId:id,kind:'apply',completed:0,total:0,percent:0,events:[],...journal,...durable,
+                recovery:'ordinary-membership'});
+        }
+        return journal===undefined?res.sendStatus(503):journal?res.json(journal):res.sendStatus(404);
     }catch{return res.sendStatus(503);}
+ });
+ router.post('/rebuild/operations/:id/resolve',lockNoStore,requireScope('nodes:write'),(req,res,next)=>{
+    if(!applySession(req))return res.sendStatus(403);
+    return requirePanelCsrf(req,res,next);
+ },async(req,res)=>{
+    const id=req.params.id, body=req.body;
+    if(!applyId(id)||!req.is('application/json')||!body||Object.getPrototypeOf(body)!==Object.prototype||Reflect.ownKeys(body).length)
+        return res.status(400).json({error:{code:'REBUILD_INVALID_REQUEST'}});
+    try{return res.json(await service.resolveMembershipOperation(id,journalBinding(req)));}
+    catch{return res.json({operationId:id,status:'unknown',applyOutcome:'unknown',reason:'unconfirmed'});}
  });
  router.post('/rebuild/preview',...write,wrap(req=>run(req,true,req.body?.remove===true,true)));
  for(const p of ['/topology/deploy','/links/:id/deploy','/chain/deploy'])router.post(p,...write,wrap(async (req,outcome)=>{
@@ -372,6 +396,10 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         applyStatuses.set(id,outcome.applyRow={sessionId:req.sessionID,actor:req.session.adminUsername,status:'unknown',expires:Infinity});
     }
     watch(req,outcome,'apply',id);
+    if(p==='/topology/deploy'&&req.body&&Object.hasOwn(req.body,'nodeId')&&Object.hasOwn(req.body,'acceptClientChanges')&&
+        typeof service.resolveMembershipOperation==='function'){
+        outcome.membershipRecovery={id:id??randomUUID(),binding:journalBinding(req)||null};
+    }
     const result=await run(req,false,false,p==='/topology/deploy',true,outcome);
     // Also outside the owning callback for unscoped Apply.
     if(result.status==='rolled-back'||result.status==='not-dispatched'){

@@ -5,7 +5,7 @@ const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,h
 const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired}=require('./rebuildOrdinaryScopedRefusals');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
-const {withNodes,makeLocks,cutoverOwner,nodeLockVerifier,persistUnreachableIntent}=require('./rebuildLocks');
+const {withNodes,makeLocks,cutoverOwner,membershipOwner,nodeLockVerifier,persistUnreachableIntent}=require('./rebuildLocks');
 const {composeRebuildProfiles,composeRebuildProfilesWithAccountExits,EXTRA_INBOUND_RULE_PREFIX,egressTag}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {resolveAccountExit}=require('../modules/relay-l2tp/domain/rebuildAccountExit');
 const {readRelayAccountExits,hasStoredAccountExit,RELAY_ACCOUNT_EXIT_STATE_FIELDS}=require('./rebuildRelayAccountInventory');
@@ -39,6 +39,9 @@ const {randomBytes,hkdfSync,createHash}=require('node:crypto');
 const {publicFromPrivate}=require('./rebuildClientChanges');
 const {publicationField,appliedExtraRows,prepareExtraPublication,managedInboundSha256,extraEndpointForCard}=require('./rebuildExtraInboundPublication');
 const {PRIVATE_KEY_SELECT}=require('../utils/vlessEncryption');
+const {createMembershipRecoveryAdapter}=require('./rebuildMembershipRecoveryAdapter');
+const {profileEvidence,publicationDescriptor,digest:membershipDigest}=require('./rebuildMembershipResolution');
+const {membershipWriterDrained}=require('./rebuildMembershipWriterFence');
 const scopedDigest=bytes=>createHash('sha256').update(bytes).digest('hex');
 const scopedMode=env=>env.NODE_ENV==='production'&&env.C3_REBUILD_CHAIN_APPLY===undefined&&
     process.env.NODE_ENV==='production'&&process.env.C3_REBUILD_CHAIN_APPLY===undefined;
@@ -317,6 +320,31 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const query=Link.find({},null,fullLinkRead).read('primary');
         return (session?query.session(session):query.readConcern('majority')).lean();
     };
+    async function settleMembership({links,roles,nodeId,mainSha256,card,update,session}){
+        for(const link of links){
+            if(String(link.portalNode)!==nodeId)continue;
+            const portalIngress=roles.get(nodeId)==='portal'&&roles.get(String(link.bridgeNode))==='relay';
+            const patch={$set:{...(isReverse(link)?unverified:{status:'deployed',lastError:''}),rebuildApplied:appliedLink(link),
+                rebuildApplyEpoch:randomBytes(16).toString('hex'),rebuildAppliedMainSha256:mainSha256,
+                ...(portalIngress&&{rebuildAppliedExit:storedExit(link.rebuildExit)??null})},
+            $unset:{rebuildReverseObservation:'',rebuildDesiredEdited:'',rebuildKcpApplied:'',
+                ...(!portalIngress&&Object.hasOwn(link,'rebuildAppliedExit')?{rebuildAppliedExit:''}:{})}};
+            const result=await Link.updateOne({_id:link._id,active:{$ne:false},rebuildDelete:{$ne:true},lifecycle:null,
+                rebuildApplyEpoch:link.rebuildApplyEpoch,rebuildAppliedMainSha256:link.rebuildAppliedMainSha256},patch,{session,runValidators:true});
+            if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
+        }
+        const prior=Object.hasOwn(card,publicationField)?{$eq:card[publicationField],$exists:true}:{$exists:false};
+        const result=await Node.updateOne({_id:card._id,active:true,type:'xray',ip:card.ip,cascadeRole:card.cascadeRole,
+            useCustomConfig:{$ne:true},[publicationField]:prior},update,{session,timestamps:false});
+        if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
+    }
+    const membershipRecovery=createMembershipRecoveryAdapter({Link,Node,locks,installedStates,openTransports,usingTransports,
+        ordinaryRelayPeers,relayBindingIdentity,assertNoRelayAccountIntent,settle:settleMembership,
+        verifyTunnelTrust:(links,transports)=>verifyTunnelTrust(links,panelTLS(),transports),
+        async invalidate(){
+            await cache.invalidateNodes?.();await cache.invalidateAllSubscriptions();require('./cascadeService')._invalidateTopologyCache();
+        },
+    });
     const verifyRetireLinks=async(nodeId,version,session)=>{
         const fresh=retirementScope(await observedLinks(session),nodeId);
         if(!version.startsWith(fingerprintLinks(fresh.links)))throw fail('REBUILD_LINK_CHANGED');
@@ -1051,7 +1079,22 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         const peerIds=nodes.filter(peer=>peer!==id);
                         const {activateOrdinaryMembership}=require('./rebuildOrdinaryMembershipApply');
                         const target={nodeId:id,ip:card.ip,agentTls:card.xray.agentTls!==false,agentPort:card.xray.agentPort??62080};
-                        return {binding,activateMembership:(input,finish)=>activateOrdinaryMembership({
+                        return {binding,async activateMembership(input,finish){
+                          let journal, evidence, writerFence, closeFence;
+                          const recovery=req.membershipRecovery;
+                          const update=preparedClientPublication?.update;
+                          const complete=(status,mainSha256)=>journal.finish(status,session=>membershipRecovery.settleFromEvidence({
+                              e:evidence,current:{update,mainSha256},session,applied:status==='succeeded',
+                          }));
+                          const closeReaders=async()=>{
+                              if(writerFence)await (closeFence??=(async()=>{
+                                  await writerFence.close();
+                                  if(!await membershipWriterDrained(transport,writerFence.fence))throw fail('REBUILD_MEMBERSHIP_WRITER_UNCONFIRMED');
+                              })());
+                              await closeTransports(ordinaryTransports);
+                          };
+                          try{
+                            const status=await activateOrdinaryMembership({
                             writer,reader:transport,pair,before,observed,agentConfig,successor,card,target,sync,
                             verify,verifyOwner,owned,verifyBindings:verifyApply,verifyTrust,verifyOptions,verifyProfiles,observeMain,observeProfilePins,
                             readMain:()=>readProfile(id,'main'),retain:retainApply,
@@ -1059,9 +1102,44 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                                 for(const peer of peerIds)if(!isDeepStrictEqual(await observeProfilePins(ordinaryTransports.get(peer)),pins.get(peer)))
                                     throw fail('REBUILD_PREVIEW_CHANGED');
                             },
-                            closeWriter:()=>closeTransports(transports),closeReaders:()=>closeTransports(ordinaryTransports),
-                            finish:membership=>finish({...input,membership}),progress:req.progress,
-                        })};
+                            closeWriter:()=>closeTransports(transports),closeReaders,
+                            ...(recovery&&{async beforeStop(){
+                                const owner=membershipOwner(retainApply);
+                                if(!owner)throw fail('REBUILD_LOCK_LOST');
+                                const snapshot=await membershipRecovery.snapshot(nodes);
+                                // Match the composition and all incident drafts at the
+                                // original confirmed boundary before persisting intent.
+                                if(snapshot.business!==membershipRecovery.business(composition.nodes,snapshot.links,states,nodes))
+                                    throw fail('REBUILD_PREVIEW_CHANGED');
+                                writerFence=await transport.openMembershipWriterFence(verifyOwner);
+                                evidence={version:1,nodeId:id,preview:membershipDigest(req.expectedPreview),business:snapshot.business,
+                                    hosts:membershipRecovery.hosts(freshBindings,coreIdentities),writerFence:writerFence.fence,
+                                    publication:publicationDescriptor(change,update),...profileEvidence({pair,pins,nodeId:id,observed,agentConfig,successor})};
+                                journal=await membershipRecovery.open(owner,recovery,evidence);
+                                await verify();
+                                await verifyProfiles(true);
+                                if(!isDeepStrictEqual(await observeMain(transport,card,true),observed))throw fail('REBUILD_PREVIEW_CHANGED');
+                                writer.bindMembershipWriterFence(writerFence.fence,journal.verify);
+                            },settledByFinish:true}),
+                            async finish(membership){
+                                if(!journal)return finish({...input,membership});
+                                // The original acknowledged writer already proved full
+                                // readback. It may settle with its witnessed runtime SHA.
+                                // A later resolver must use only the predicated byte SHA.
+                                await complete('succeeded',membership.mainSha256);
+                            },progress:req.progress,
+                            });
+                            if(status==='not-dispatched'&&journal)await complete(status);
+                            return status;
+                          }finally{
+                            // On unknown, retire writer commands before closing the
+                            // original holder. The resolver independently proves drain.
+                            if(writerFence){
+                                try{await closeTransports(transports);}catch{/* retained writer */}
+                                try{await closeReaders();}catch{/* retained writer */}
+                            }
+                          }
+                        }};
                     }
                     if(!req.preview){
                         stockInputs={env,transports:ordinaryTransports,bindings:freshBindings,composition,
@@ -1486,6 +1564,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         return unreachable;
     };
     return {execute,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,reattestRelayMain,...relayRemoval,...relayRetire,
+        resolveMembershipOperation:(id,binding)=>{gate();return membershipRecovery.resolve(id,binding);},
+        getMembershipOperation:(id,binding)=>membershipRecovery.get(id,binding),
         previewUnreachableLink:(...args)=>unreachableRemoval().preview(...args),
         confirmUnreachableLink:(...args)=>unreachableRemoval().confirm(...args),
         ...(serial&&{applySerialMain:linkId=>serial(linkId)}),

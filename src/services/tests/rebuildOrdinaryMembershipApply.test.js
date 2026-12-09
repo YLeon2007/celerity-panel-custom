@@ -6,6 +6,8 @@ const { createRequire } = require('node:module');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { compileFunction } = require('node:vm');
+const { isDeepStrictEqual } = require('node:util');
+const { randomUUID } = require('node:crypto');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { appliedLink } = require('../rebuildAppliedLink');
 const { buildAgentConfig } = require('../buildAgentConfig');
@@ -63,14 +65,14 @@ function source(name, dependencies) {
     return mod.exports;
 }
 function query(value) {
-    return {read(){return this;},readConcern(){return this;},select(){return this;},maxTimeMS(){return this;},
+    return {read(){return this;},readConcern(){return this;},select(){return this;},maxTimeMS(){return this;},session(){return this;},
         async lean(){return structuredClone(value);},async exec(){return this.lean();}};
 }
 
 // Run the actual service/coordinator, stock transport and stock authenticated
 // sync, with no listeners or live SSH/Mongo. File, manager and commit effects
 // are explicit state transitions at the wire and model boundaries.
-function fixture(t, {fault, flag, edited=false, healthProbe}={}) {
+function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) {
     const env={C3_REBUILD_ENABLED:'true',ENCRYPTION_KEY:'fixture-root'.repeat(4)};
     if(flag!==undefined)env.C3_REBUILD_CHAIN_APPLY=flag;
     // Do not load the panel's dotenv or log files from the fixture.
@@ -111,7 +113,10 @@ function fixture(t, {fault, flag, edited=false, healthProbe}={}) {
     load(t,'../../utils/logger',{debug(){},info(){},error(){},warn(message){
         if(message.startsWith('{"event":"rebuild.membership.unknown",'))warnings.push(JSON.parse(message));
     }});
-    const owns=()=>{assert.ok(held);assert.ok(ids.every(n=>nodeLockVerifier(n)()));};
+    let recoveringPanel=false, carrier=false, recoveryProbe;
+    const journalRows=new Map(), lockRows=new Map();
+    const carrierPin=['acbd1f83-4512-43c8-a319-587e58866577','1','2','100','20','3'];
+    const owns=()=>{assert.ok(held||durable||recoveringPanel);if(!recoveringPanel)assert.ok(ids.every(n=>nodeLockVerifier(n)()));};
     const originalPeer=[...files].filter(([name])=>!name.startsWith(`${P}:`)).map(([key,value])=>[key,{...value}]);
     const ports={main:'/usr/local/etc/xray/config.json',bridge:'/usr/local/etc/xray-bridge/config.json'};
     const profile=cmd=>cmd.includes('xray-bridge')?'bridge':'main';
@@ -120,6 +125,11 @@ function fixture(t, {fault, flag, edited=false, healthProbe}={}) {
         async connect(){owns();}
         async connectApplyOnce(){owns();return Object.assign((cmd,opts)=>this.exec(cmd,opts,true),{
             verifyConnection:()=>!readerLost&&!(fault==='post-reader-lost'&&mainPublished),
+            ...(durable&&{async openHeld(cmd,{verifyBeforeFrame}){
+                assert.ok(cmd.includes("'hold'"));assert.equal(carrier,false);carrier=true;
+                return {async request(x){assert.deepEqual(x,['ready']);assert.equal(await verifyBeforeFrame(),true);return carrierPin;},
+                    async finish(){carrier=false;},async abortAndDrain(){carrier=false;}};
+            }}),
         });}
         async execMembershipRecovery(cmd,opts,verify,verifyCurrent){
             assert.equal(typeof verify,'function');
@@ -138,6 +148,14 @@ function fixture(t, {fault, flag, edited=false, healthProbe}={}) {
         async exec(cmd, opts, reader=false, recovering=false){
             owns();const n=this.id;
             assert.ok(!cmd.includes(token));
+            if(durable&&cmd.includes('def proc_birth(pid):')){
+                if(cmd.includes("'drained' '")&&reader){await recoveryProbe?.();return carrier?{code:75,stderr:'',stdout:''}:ok('drained\n');}
+                assert.equal(carrier,true);
+                assert.equal(journalRows.get(lockRows.get('apply').membershipOperation)?.status,'unknown',
+                    'intent precedes each mutation');
+                const marker=`'${carrierPin.at(-1)}' '`;
+                cmd=cmd.slice(cmd.indexOf(marker)+marker.length,-1).replaceAll("'\\''", "'");
+            }
             if(cmd===READ_CHAIN){
                 assert.ok(sniDrift&&n===P&&active);assert.equal(opts.stdin,undefined);
                 trust.push(servedLeaf===matchingLeaf?'listener':'listener-different-san');
@@ -153,11 +171,12 @@ function fixture(t, {fault, flag, edited=false, healthProbe}={}) {
             if(cmd.startsWith('if test -f '))return ok(file(n,profile(cmd)).bytes);
             if(cmd.includes('from contextlib import ExitStack'))return ok(JSON.stringify(cmd.endsWith(` ${ports.main} ${ports.bridge}`)?
                 [pin(n),pin(n,'bridge')]:[pin(n,'bridge')]));
-            if(cmd.endsWith(' 62080 agent-config-pin')){
+            if(cmd.endsWith(' 62080 agent-config-pin')||cmd.endsWith(' 62080 membership-recovery')){
                 assert.ok(reader&&active);const [main,generation]=pin(n), agentConfig=['1','2',String(configGen)];
                 if(fault==='runtime-proof'&&mainPublished)return ok('{}');
                 return ok(JSON.stringify({main,generation,xray:[xray,'a'.repeat(32)],agent:[agent,'b'.repeat(32),100+agent],
                     agentConfig,agentConfigPin:{sha256:digest(config),generation:agentConfig,metadata:[384,0,0]},
+                    ...(cmd.endsWith(' membership-recovery')&&{xrayLoadedMain:true}),
                     metadata:[416,0,0],tls:true,token:digest(token),flows:JSON.parse(config).inbounds.map(({tag,flow})=>[tag,flow])}));
             }
             if(cmd.endsWith('exec /usr/bin/sha256sum -- /etc/cc-agent/config.json')){
@@ -166,14 +185,16 @@ function fixture(t, {fault, flag, edited=false, healthProbe}={}) {
                     'recovery-health-refused'].includes(fault)?'0'.repeat(64):digest(config);
                 return ok(`${sha}  /etc/cc-agent/config.json\n`);
             }
-            assert.ok(!reader&&(!edited?n===P:true),'only the selected stock writer may write');
+            assert.ok(!recoveringPanel&&!reader&&(!edited?n===P:true),'only the selected stock writer may write');
             if(cmd.includes(' stop cc-agent.service;')){
+                if(fault==='stop-unconfirmed-before-effect')throw Error('modeled lost unexecuted STOP');
                 events.push('stop');active=false;
                 replace(P,'main',JSON.stringify(JSON.parse(file(P).bytes),null,2));
                 if(fault==='owner-loss')lost=true;
                 return ok();
             }
             if(cmd.includes(' start cc-agent.service;')){
+                if(fault==='stop-unconfirmed-before-effect')return {code:1};
                 if(!recovering){
                     assert.equal(opts.stdin,undefined);
                     assert.ok(cmd.startsWith('set -eu; state=$('));
@@ -235,7 +256,31 @@ function fixture(t, {fault, flag, edited=false, healthProbe}={}) {
         PATHS:Object.fromEntries(Object.keys(storage.PATHS).map(key=>[key,join(directory,'rebuild-main',key)]))}}));
     load(t,'../../models/settingsModel',{findById:()=>query(settings)});
     load(t,'../cascadeService',{_invalidateTopologyCache(){events.push('topology');}});
+    const collection=rows=>{
+        const readRow=filter=>{
+            const row=rows.get(filter._id);
+            return row&&Object.entries(filter).every(([key,value])=>key==='$expr'
+                ? isDeepStrictEqual(row,value.$eq[1].$literal):isDeepStrictEqual(row[key],value))?row:null;
+        };
+        const stage=(action,options)=>options?.session?writes.push(action):action();
+        async function updateOne(filter,update,options){
+            const row=readRow(filter);
+            if(row)stage(()=>{Object.assign(row,structuredClone(update.$set??{}));for(const key of Object.keys(update.$unset??{}))delete row[key];},options);
+            return {acknowledged:true,matchedCount:Number(!!row),modifiedCount:Number(!!row)};
+        }
+        return {async findOne(filter){return structuredClone(readRow(filter));},updateOne,updateMany:updateOne,
+            async insertOne(row, options){
+                if(rows.has(row._id))throw Object.assign(new Error('duplicate'),{code:11000});
+                stage(()=>rows.set(row._id,structuredClone(row)),options);return {acknowledged:true};
+            },async deleteMany(filter,options){
+                const row=readRow(filter);if(row)stage(()=>rows.delete(row._id),options);
+                return {acknowledged:true,deletedCount:Number(!!row)};
+            }};
+    };
+    const lockCollection=collection(lockRows), journalCollection=collection(journalRows);
     const db={
+        collection(name){assert.equal(name,'c3_rebuild_locks');return lockCollection;},
+        db:{collection(name){assert.equal(name,'c3_rebuild_membership_operations');return journalCollection;}},
         async startSession(){
             writes=[];let inTransaction=false;
             return session={startTransaction(){inTransaction=true;},inTransaction:()=>inTransaction,
@@ -323,11 +368,13 @@ function fixture(t, {fault, flag, edited=false, healthProbe}={}) {
             return {status:200,data:JSON.stringify({added:0,removed:0,errors:0,total:users.length})};
         }});
     sync._getUsersForNode=async node=>String(node._id)===P?users:[];
-    const service=require('../rebuildService').createRebuildService({env,locks:lock,Node,sync,
+    const newService=()=>require('../rebuildService').createRebuildService({env,locks:durable?makeLocks(lockCollection):lock,Node,sync,
         Link:{db,find:()=>query(links),updateOne:update(links,'stamp-source')},State:{db,find:()=>query([])},L2tpUser:{db},
         assertNoRelayAccountIntent:async()=>{},cache:{async invalidateNodes(){events.push('nodes');},
             async invalidateAllSubscriptions(){events.push('subscriptions');}}});
+    const service=newService(), context={id:randomUUID(),binding:'fixture-session-binding'};
     const run=(preview,consent={})=>service.execute({nodeId:P,nodeSelection:true,preview,...consent,
+        ...(durable&&!preview&&{membershipRecovery:context}),
         ...(sniDrift&&!preview&&{progress:{success(){},start(phase){
             // The coordinator has rebuilt and accepted the real consent and
             // completed admission. Change only the ensuing listener reply.
@@ -336,11 +383,106 @@ function fixture(t, {fault, flag, edited=false, healthProbe}={}) {
     const consent=preview=>({expectedPreview:preview.previewId,acceptClientChanges:preview.acceptClientChanges});
     if(edited)card.port=444;else card.xray.extraInbounds=[extra];
     return {run,consent,card,links,events,acquisitions,originalPeer,oldMain,initialConfig,file,pin,stages,users,warnings,trust,stageRoster,
+        context,journalRows,lockRows,liveService:service,setProbe:fn=>{recoveryProbe=fn;},setFault:value=>{fault=value;},
+        restart:()=>{recoveringPanel=true;return newService();},
         peer:()=>[...files].filter(([name])=>!name.startsWith(`${P}:`)),config:()=>config,retained:()=>retained,active:()=>active};
 }
 
 const lifecycle=['stop','stage-main','stage-bridge','put','agent-config','start','health','sync','dispose',
     'stamp-source','save-receipt','commit','nodes','subscriptions','topology'];
+
+for(const [fault,expected,drift] of [
+    ['sync-lost','succeeded'], ['stop-unconfirmed-before-effect','not-dispatched'],
+    ['sync-lost','unknown','main'], ['sync-lost','unknown','peer'],
+])test(`durable restart resolves ${fault} as ${expected}${drift?` (${drift})`:''}`,async t=>{
+    const f=fixture(t,{fault,durable:true});
+    const preview=await f.run(true);
+    await assert.rejects(f.run(false,f.consent(preview)),unconfirmed);
+    const {id,binding}=f.context;
+    const journal=f.journalRows.get(id);
+    assert.equal(journal.status,'unknown');
+    assert.equal(f.pin(P)[0],fault==='sync-lost'?journal.evidence.target.main:journal.evidence.before.main);
+    assert.ok(!JSON.stringify(journal).includes(token));
+    assert.equal(f.lockRows.get('apply').membershipOperation,id);
+    if(drift==='main')f.file(P).bytes+='\n';
+    if(drift==='peer')f.file(Q).generation++;
+    const restarted=f.restart();
+    assert.equal((await restarted.getMembershipOperation(id,binding)).status,'unknown');
+    assert.equal((await restarted.resolveMembershipOperation(id,'different-session')).reason,'evidence-missing');
+    const oldEpoch=f.links[0].rebuildApplyEpoch;
+    if(expected==='succeeded'){
+        const pending=Promise.withResolvers(), resume=Promise.withResolvers();
+        f.setProbe(async()=>{pending.resolve();await resume.promise;});
+        const resolving=restarted.resolveMembershipOperation(id,binding);
+        await Promise.race([pending.promise,resolving.then(result=>assert.fail(JSON.stringify(result)))]);
+        assert.equal((await restarted.resolveMembershipOperation(id,binding)).reason,'busy');
+        await assert.rejects(restarted.locks.run(()=>assert.fail('competing writer entered')),{code:'REBUILD_BUSY'});
+        resume.resolve();
+        assert.equal((await resolving).status,expected);
+    }else assert.equal((await restarted.resolveMembershipOperation(id,binding)).status,expected);
+    assert.equal((await restarted.getMembershipOperation(id,binding)).status,expected);
+    assert.equal(f.lockRows.has('apply'),expected==='unknown');
+    assert.equal(Object.hasOwn(f.card,publicationField),expected==='succeeded');
+    assert.equal(f.links[0].rebuildApplyEpoch===oldEpoch,expected!=='succeeded');
+    assert.equal(f.events.filter(event=>event==='save-receipt').length,expected==='succeeded'?1:0);
+    assert.equal((await restarted.resolveMembershipOperation(id,binding)).status,expected);
+    assert.equal(f.events.filter(event=>event==='save-receipt').length,expected==='succeeded'?1:0);
+});
+
+test('durable Drop after a successful Add removes the published listener on restart',async t=>{
+    const f=fixture(t,{durable:true});
+    const add=await f.run(true);
+    assert.equal((await f.run(false,f.consent(add))).allowed,true);
+    assert.equal(f.journalRows.get(f.context.id).status,'succeeded');
+    assert.equal(f.lockRows.size,0);
+    assert.ok(f.card[publicationField]);
+    const other=structuredClone(f.links[1]);
+    f.context.id=randomUUID();
+    f.card.xray.extraInbounds=[];
+    f.setFault('sync-lost');
+    const drop=await f.run(true);
+    assert.deepEqual(drop.clientChanges[0].inbounds[0].changes,[{field:'removed'}]);
+    await assert.rejects(f.run(false,f.consent(drop)),unconfirmed);
+    assert.equal(f.journalRows.get(f.context.id).evidence.publication.kind,'drop');
+    assert.ok(f.card[publicationField]);
+    assert.equal((await f.restart().resolveMembershipOperation(f.context.id,f.context.binding)).status,'succeeded');
+    assert.equal(Object.hasOwn(f.card,publicationField),false);
+    assert.equal(f.lockRows.size,0);
+    assert.deepEqual(f.links[1],other);
+});
+
+test('mounted membership resolution survives a fresh service and keeps its session and CSRF boundary',async t=>{
+    const f=fixture(t,{fault:'sync-lost',durable:true});
+    const {base,pathFor,mount,persistence}=require('./helpers/rebuildOperationFixture');
+    const advisory=persistence(), id=randomUUID();
+    const app=await mount(t,f.liveService,advisory.operations);
+    const preview=await f.run(true);
+    const write=await app.send(base+'/topology/deploy',{method:'POST',id,body:{nodeId:P,...f.consent(preview)}}).result;
+    assert.equal(write.status,409);
+    assert.equal(write.body.applyOutcome,'unknown');
+    assert.equal(f.journalRows.get(id).status,'unknown');
+    const restarted=await mount(t,f.restart(),advisory.newStore());
+    const resolve=(options={})=>restarted.send(pathFor(id)+'/resolve',{method:'POST',body:{},...options}).result;
+    assert.equal((await resolve({csrf:'bad'})).status,403);
+    assert.equal((await resolve({session:'api'})).status,403);
+    assert.equal((await resolve({origin:'https://external.invalid'})).status,403);
+    assert.equal((await resolve({body:{nodeId:P}})).status,400);
+    assert.equal((await resolve({body:new URLSearchParams({value:'junk'})})).status,400);
+    assert.equal((await restarted.poll(id,'other')).status,404);
+    assert.equal((await restarted.status(id)).body.status,'unknown');
+    const result=await resolve();
+    assert.equal(result.status,200);
+    assert.equal(result.headers['cache-control'],'no-store');
+    assert.equal(result.headers['access-control-allow-origin'],undefined);
+    assert.deepEqual(result.body,{operationId:id,status:'succeeded',applyOutcome:'applied'});
+    const polled=(await restarted.poll(id)).body;
+    assert.equal(polled.status,'succeeded');
+    assert.equal(polled.recovery,'ordinary-membership');
+    assert.equal(f.lockRows.size,0);
+    assert.ok(f.card[publicationField]);
+    const legacy=await restarted.send(pathFor(randomUUID())+'/resolve',{method:'POST',body:{}}).result;
+    assert.deepEqual([legacy.status,legacy.body.status,legacy.body.reason],[200,'unknown','evidence-missing']);
+});
 
 test('unset Add waits for an agent listener that needs six seconds',async t=>{
     let listenerReady,probes=0;

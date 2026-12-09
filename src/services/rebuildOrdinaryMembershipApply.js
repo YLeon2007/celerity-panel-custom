@@ -34,7 +34,7 @@ async function checked(check, code) {
 // pinned transports are observation-only, never a fallback writer.
 async function activateOrdinaryMembership({ writer, reader, pair, before, observed, agentConfig, successor, card, target, sync,
     verify, verifyOwner, owned, verifyBindings, verifyTrust, verifyOptions, verifyProfiles, observeMain, observeProfilePins, readMain, retain,
-    verifyPeers, closeWriter, closeReaders, finish, progress }) {
+    verifyPeers, closeWriter, closeReaders, beforeStop, settledByFinish, finish, progress }) {
     let stopAttempted = false, liveProfiles = false, pairConfirmed = false;
     let configWriteUnconfirmed = false, startAttempted = false;
     let phase = 'preflight';
@@ -117,6 +117,7 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
         await profiles(true);
         need(equal(await observeMain(reader, card, true), observed), profilesCode);
         await snapshot();
+        await beforeStop?.();
         stopAttempted = true;
         phase = 'agent-stop';
         await writer.stopMembershipAgent();
@@ -182,7 +183,7 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
         progress?.start('finish');
         phase = 'finish';
         await finish({ mainSha256: mainPin[0], verify, verifyOwner });
-        await verifyOwner();
+        if (!settledByFinish) await verifyOwner();
         return 'applied';
     } catch (error) {
         if (!liveProfiles) {

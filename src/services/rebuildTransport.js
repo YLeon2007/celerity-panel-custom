@@ -88,7 +88,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     const ssh=new SSH(node,authority?.sshOptions), token=randomUUID(), staged=new Map();
     const ordinaryPortal=!authority&&node.cascadeRole==='portal';
     let connected=false, attemptedStage=false, attestationStarted=false, attested=false, closed=false;
-    let execPinned, runtimeUnsafe=false, mainWindowUsed=false;
+    let execPinned, runtimeUnsafe=false, mainWindowUsed=false, membershipWriterFence;
     // A pooled channel can reconnect between commands. A bound transport keeps
     // one direct client from machine-ID attestation through cleanup, with no replay.
     if(authority)ssh.usePool=false;
@@ -209,6 +209,10 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             else await authority.verify();
             if(closed||!connected)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
         }else if(!connected){await ssh.connect();connected=true;}
+        if(write&&membershipWriterFence){
+            await membershipWriterFence.verify();
+            command=require('./rebuildMembershipWriterFence').guardMembershipCommand(membershipWriterFence.fence,command);
+        }
         onExec?.();
         return execute ? execute(command,options) : authority?.mainApply ? execPinned(command,options) : ssh.exec(command,options);
     }
@@ -624,7 +628,14 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         // Synchronous phase notification, not an asynchronous authorization hook.
         return putPair(undefined,onMainPublication);
     },close,checkMainRoutingService,
-        ...(ordinaryPortal&&{stopMembershipAgent,putMembershipAgentConfig,startMembershipAgent,restoreMembershipAgent}),
+        ...(ordinaryPortal&&{stopMembershipAgent,putMembershipAgentConfig,startMembershipAgent,restoreMembershipAgent,
+            bindMembershipWriterFence(fence,verify){
+                requireMembershipPhase('unused');
+                if(membershipWriterFence||closed||!require('./rebuildMembershipWriterFence').validFence(fence)||typeof verify!=='function')
+                    throw fail('REBUILD_MEMBERSHIP_AGENT_SEQUENCE');
+                membershipWriterFence={fence,verify};
+            },
+        }),
         ...(authority&&{attest}),
         ...(authority?.unreachable&&{async unreachableExec(command,options,{verify,beforeEffect}={}){
             if(beforeEffect===undefined ? options?.stdin!==undefined
@@ -653,7 +664,17 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             const issue=mainConnectionIssue();
             if(issue)refuse(issue);
             return true;
-        }, observeMain:command=>run(command,{timeout:12000,maxOutputBytes:65536})}),
+        }, observeMain:command=>run(command,{timeout:12000,maxOutputBytes:65536}),
+            ...(!authority.relay&&{async openMembershipWriterFence(verifyOwner){
+                const verify=async()=>{
+                    if(mainConnectionIssue())throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                    await verifyOwner();await authority.verifyMainBinding();
+                    return !mainConnectionIssue();
+                };
+                if(!await verify())throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                return require('./rebuildMembershipWriterFence').openMembershipWriterFence(execPinned,verify);
+            }}),
+        }),
         ...(authority?.mainApply&&authority.verifyMainBinding&&{readOrdinaryScopedProfile,
             async observeOrdinaryScopedPath(command, stdin){
                 if(stdin!==undefined&&(!Buffer.isBuffer(stdin)||stdin.length<65||stdin.length>MAX_MAIN_PROOF_BYTES))

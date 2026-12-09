@@ -88,7 +88,7 @@ def unit(name, binary, argv):
         ticks = int(f.read(4096).rsplit(b') ',1)[1].split()[19])
     return pid, inv, ticks, fields['ExecStart']
 
-def owns_port(pid, port):
+def owns_port(pid, port, require_idle=False):
     own = set()
     path = '/proc/'+str(pid)
     for fd in os.listdir(path+'/fd'):
@@ -102,8 +102,13 @@ def owns_port(pid, port):
         assert len(lines) <= 8<<20
         for line in lines.splitlines()[1:]:
             fields = line.split(); addr, raw_port = fields[1].split(':')
-            if int(raw_port,16) == port and fields[3] == '0A':
+            if int(raw_port,16) != port: continue
+            if fields[3] == '0A':
                 found.append(addr == wildcard and fields[9] in own)
+            elif require_idle:
+                # A lost HTTP reply can leave an old /sync handler active
+                # after the SSH writer retires. TIME_WAIT has no live handler.
+                assert fields[3] == '06'
     assert found and all(found)
 
 def main():
@@ -134,7 +139,8 @@ def main():
         # Legacy agent probes the exact on-disk Xray transport at process birth.
         flows = [[cfg.get('inbound_tag','vless-in'),None]]
     check = 'observe-listener'
-    owns_port(a[0],port)
+    recovering = len(sys.argv) == 3 and sys.argv[2] == 'membership-recovery'
+    owns_port(a[0],port,recovering)
     check = 'observe-agent-config-epoch'
     off_max = max(off_before, boot_offset_lower())
     assert ac.st_ctime_ns - off_max <= a[2]*10**9//os.sysconf('SC_CLK_TCK')
@@ -148,7 +154,11 @@ def main():
     result = dict(main=hashlib.sha256(data).hexdigest(),metadata=[stat.S_IMODE(s.st_mode),s.st_uid,s.st_gid],
         generation=gen(s),xray=x[:2],agent=a[:3],agentConfig=gen(ac),token=hashlib.sha256(token.encode()).hexdigest(),tls=tls,flows=flows)
     if len(sys.argv) == 3:
-        assert sys.argv[2] == 'agent-config-pin'
+        assert sys.argv[2] in ('agent-config-pin','membership-recovery')
+        if recovering:
+            check = 'observe-listener'
+            owns_port(a[0],port,True)
+            result['xrayLoadedMain'] = s.st_ctime_ns - off_max <= x[2]*10**9//os.sysconf('SC_CLK_TCK')
         result['agentConfigPin'] = dict(sha256=hashlib.sha256(raw).hexdigest(),
             metadata=[stat.S_IMODE(ac.st_mode),ac.st_uid,ac.st_gid],generation=gen(ac))
         # Semantic admission is separate from the exact raw SHA/generation
@@ -170,13 +180,14 @@ const observerChecks = ['observe-init', 'observe-xray-unit', 'observe-agent-unit
     'observe-agent-config', 'observe-listener', 'observe-agent-config-epoch', 'observe-files-resample',
     'observe-xray-resample', 'observe-agent-resample', 'observe-encode'];
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
-async function observeMain(transport, node, rollover = false) {
+async function observeMain(transport, node, rollover = false, membershipRecovery = false) {
     const { agentPort, agentTls } = agentTarget(node);
     need(fenceFact('observe-target', Number.isInteger(agentPort) && agentPort > 0 && agentPort <= 65535 &&
         typeof node.xray?.agentToken === 'string' && node.xray.agentToken));
     let result;
     try {
-        result = await transport.observeMain(`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(observeScript)} ${agentPort}${rollover ? ' agent-config-pin' : ''}`);
+        const mode = membershipRecovery ? ' membership-recovery' : rollover ? ' agent-config-pin' : '';
+        result = await transport.observeMain(`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(observeScript)} ${agentPort}${mode}`);
     } catch (err) { logMainFenceCheck('observe-transport'); throw err; }
     if (result?.code !== 0 || result.stderr !== '' || typeof result.stdout !== 'string') {
         const known = result?.code === 70 && result.stderr === '' && observerChecks.find(id => result.stdout === id || result.stdout === `${id}\n`);
@@ -199,6 +210,7 @@ async function observeMain(transport, node, rollover = false) {
             Array.isArray(pin.metadata) && pin.metadata.length === 3 && pin.metadata.every(n => Number.isSafeInteger(n) && n >= 0));
         need(proof.agentConfigSemanticSha256 === undefined || hex(proof.agentConfigSemanticSha256, 64));
     }
+    if (membershipRecovery) need(typeof proof.xrayLoadedMain === 'boolean');
     return proof;
 }
 
