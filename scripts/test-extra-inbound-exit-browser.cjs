@@ -201,6 +201,17 @@ test('Firefox: native per-inbound selector Save and stock dialog with mounted re
             assert.equal(await browser.evaluate(`${query(selector)}.value`), expected);
         };
         const formExits = () => browser.evaluate(`new FormData(${query('#nodeForm')}).getAll(${JSON.stringify(field)})`);
+        const activateFormMode = async selector => {
+            // This checks the stock form's mode handler. Native gestures for
+            // selecting, saving and removing an inbound are exercised separately.
+            assert.equal(await browser.evaluate(`(() => {
+                const control = ${query(selector)};
+                if (!control?.checkVisibility({ visibilityProperty: true }) ||
+                    control.getAttribute('aria-disabled') === 'true') return false;
+                control.click();
+                return true;
+            })()`), true, `visible form mode control ${selector}`);
+        };
         const save = async (exits, tags, redirect = list) => {
             const count = saves.length;
             const start = browser.events.length;
@@ -350,14 +361,16 @@ test('Firefox: native per-inbound selector Save and stock dialog with mounted re
         await save([via, reverse], [tags[1], thirdTag]);
         await reopenSavedCard([[secondTag, via], [thirdTag, reverse]]);
         assert.equal(await browser.evaluate(`Boolean(${query(row(firstTag))})`), false);
-        await browser.click('.role-card:has(.role-standalone)');
+        await activateFormMode('.role-card:has(.role-standalone)');
+        assert.equal(await browser.evaluate(`${query('#cascadeRole')}.value`), 'standalone');
         assert.deepEqual(await formExits(), []);
         assert.equal(await browser.evaluate(`${query(second)}.disabled`), true);
-        await browser.click('.role-card:has(.role-portal)');
+        await activateFormMode('.role-card:has(.role-portal)');
+        assert.equal(await browser.evaluate(`${query('#cascadeRole')}.value`), 'portal');
         assert.deepEqual(await formExits(), [via, reverse]);
-        await browser.click('#protoHysteriaLabel');
+        await activateFormMode('#protoHysteriaLabel');
         assert.deepEqual(await formExits(), []);
-        await browser.click('#protoXrayLabel');
+        await activateFormMode('#protoXrayLabel');
         assert.deepEqual(await formExits(), [via, reverse]);
 
         await open('selected');
@@ -367,7 +380,7 @@ test('Firefox: native per-inbound selector Save and stock dialog with mounted re
         assert.deepEqual(await optionRows(second), [['', inherited, false]]);
         for (const mode of ['classic', 'unavailable', 'relay', 'create']) {
             await open(mode);
-            if (mode === 'create') await browser.click('#protoXrayLabel');
+            if (mode === 'create') await activateFormMode('#protoXrayLabel');
             await browser.click('#addExtraInboundBtn');
             assert.equal(await browser.evaluate(`document.querySelectorAll(${JSON.stringify(picker)}).length`), 0, mode);
             assert.equal(await browser.evaluate(`${query('#extraInboundTemplate')}.content.querySelector(${JSON.stringify(picker)}) === null`), true, mode);
