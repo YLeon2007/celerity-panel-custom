@@ -26,6 +26,7 @@ const api = '/api/cascade', preview = api + '/rebuild/preview', deploy = api + '
 const linkDeploy = deletePath + '/deploy', chainDeploy = api + '/chain/deploy';
 const base = api + '/rebuild/operations/';
 const apply = '#nodesTable [data-apply-node-settings]', approve = '#rebuildPreviewApply';
+const resolveApply = '#rebuildPreviewResolve';
 const meter = '#rebuildOperationProgress', journal = '#rebuildOperationJournal';
 const at = '2026-12-01T12:00:00.000Z';
 const marker = '40df2cda-4420-4cdb-9ea0-f9ec0f223a9e';
@@ -33,11 +34,14 @@ const writeShape = (kind, route) => ({ expectedPreview: token,
     ...(kind === 'apply' && (!route ? { nodeId } : route === chainDeploy ? { linkId } : {})) });
 
 for (const lang of ['en', 'ru', 'zh-CN']) test(`complete explicit journal locale: ${lang}`, async () => {
-    const dict = require(`../src/locales/${lang}.json`).network.rebuildProgress;
+    const { rebuildProgress: dict, rebuildPreview } = require(`../src/locales/${lang}.json`).network;
     assert.deepEqual(Object.keys(dict.stage).sort(), [...steps].sort());
     assert.deepEqual(dict.position.match(/\{\w+\}/g).sort(), ['{count}', '{index}']);
-    const html = await ejs.renderFile(join(root, 'views/partials/rebuild-operation-progress.ejs'), { lang, t: key => t(key, lang) });
-    for (const asset of ['css/rebuild-progress.css','js/rebuild-operation-progress.js']) {
+    for (const key of ['resolveApply', 'resolveMismatch', 'resolveEvidenceMissing', 'resolveUnconfirmed', 'resolveBusy']) {
+        assert.ok(typeof rebuildPreview[key] === 'string' && rebuildPreview[key].trim(), `${lang}: ${key}`);
+    }
+    const html = await ejs.renderFile(join(root, 'views/partials/rebuild-preview.ejs'), { lang, t: key => t(key, lang) });
+    for (const asset of ['css/rebuild-progress.css', 'js/rebuild-operation-progress.js', 'js/rebuild-preview.js']) {
         const hash = createHash('sha256').update(readFileSync(join(root, 'public', asset))).digest('hex').slice(0,16);
         assert.ok(html.includes(`/${asset}?v=${hash}`));
     }
@@ -57,7 +61,8 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
         };
         try {
             if (path === '/panel/nodes') {
-                const lang = 'en';
+                const lang = state.lang ?? 'en';
+                state.pageLoads++;
                 const html = await ejs.renderFile(join(root, 'views/nodes.ejs'), {
                     lang, t: key => t(key, lang), locales: getLocale(lang), c3Rebuild: true, c3RemoveUnreachable: true,
                     csrfToken: csrf, useModernMap: false, nodes: [node], groups: [], linksCount: 1,
@@ -86,9 +91,10 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
                 state.polls.push(detail ? 'journal' : state.kind === 'delete' ? 'delete-receipt' : 'receipt');
                 if (!detail) return state.kind === 'apply' ? send({ operationId: state.id,
                     status: state.phase === 'succeeded' && !state.noReceipt ? 'succeeded' : 'unknown' }) : send({}, 404);
-                const status = state.phase, done = status === 'succeeded';
+                const status = state.resolved ? 'succeeded' : state.phase, done = status === 'succeeded';
                 const current = { step: done ? 'finish' : 'publish', nodeName: done ? null : node.name, index: 1, count: 2 };
                 return send({ operationId: state.mismatch ? marker : state.id, kind: state.kind, percent: done ? 100 : 40,
+                    ...(state.resolved && { applyOutcome: 'applied' }),
                     total: 10, completed: done ? 10 : 4, status, current, events: [{ at, ...current,
                         result: status === 'unknown' ? 'unknown' : done ? 'succeeded' : 'started', error: marker, rawConfig: marker }] });
             }
@@ -117,6 +123,23 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
             const parts = [];
             for await (const part of req) parts.push(part);
             const body = JSON.parse(Buffer.concat(parts));
+            if (path === `${base}${state.id}/resolve`) {
+                assert.equal(req.method, 'POST');
+                assert.equal(req.headers['content-type'], 'application/json');
+                assert.equal(req.headers['x-rebuild-operation-id'], undefined);
+                assert.deepEqual(body, {});
+                const check = state.resolutions.push(state.id);
+                if (check === 1 && state.resolutionGate) {
+                    await state.resolutionGate.promise;
+                    return send({ operationId: state.id, status: 'unknown', applyOutcome: 'unknown', reason: 'mismatch' });
+                }
+                if (state.oldBackend) return send({}, 404);
+                if (state.loseResolveAck) {
+                    state.resolved = true;
+                    return send('{', 200, 'text/plain');
+                }
+                return send({ operationId: state.id, status: 'succeeded', applyOutcome: 'applied' });
+            }
             if (path === preview) {
                 assert.deepEqual(body, state.kind === 'delete' ? { linkId, remove: true } : state.route ? { linkId } : { nodeId });
                 assert.equal(req.headers['x-rebuild-operation-journal'], undefined);
@@ -140,7 +163,8 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
     await once(server, 'listening');
     const page = `http://127.0.0.1:${server.address().port}/panel/nodes`;
     async function open(kind, options) {
-        state = { kind, ...options, phase: 'running', gate: Promise.withResolvers(), polls: [], mutations: [], readbacks: 0 };
+        state = { kind, ...options, phase: 'running', gate: Promise.withResolvers(), polls: [], mutations: [], resolutions: [],
+            readbacks: 0, pageLoads: 0 };
         await browser.navigate(page);
         await browser.evaluate('void sessionStorage.clear()');
         await browser.navigate(page);
@@ -151,6 +175,26 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
     }
     const indicator = `document.querySelector('${meter}')`;
     const boxIs = status => `${indicator}.dataset.status === '${status}'`;
+    const visible = selector => `document.querySelector(${JSON.stringify(selector)})?.offsetWidth > 0`;
+    async function openUnknown(options) {
+        await open('apply', { lang: 'ru', ...options });
+        await browser.wait(`${boxIs('running')} && ${indicator}.innerText.includes('40%')`);
+        state.phase = 'unknown';
+        state.gate.resolve();
+        await browser.wait(visible('#rebuildPreviewLookup'));
+        assert.equal(await browser.evaluate(`document.querySelector('${resolveApply}')?.innerText`), 'Проверить и завершить');
+    }
+    async function reopenApply() {
+        await browser.evaluate(`(() => {
+            const dialog = document.querySelector('#rebuildPreview');
+            window.fixtureClosed = false;
+            dialog.addEventListener('close', () => { window.fixtureClosed = true; }, { once: true });
+        })()`);
+        await browser.click('#rebuildPreviewCancel');
+        await browser.wait(`window.fixtureClosed && !document.querySelector('${apply}').disabled`);
+        await browser.click(apply);
+        await browser.wait(visible(resolveApply));
+    }
     try {
         await browser.start(scratch);
         await suite.test('watch live percentage and node, recover on original exact Apply receipt', async () => {
@@ -169,7 +213,7 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
             assert.equal(state.readbacks, 1);
         });
         await suite.test('journal success does not override an unknown Apply receipt', async () => {
-            await open('apply', { noReceipt: true });
+            await open('apply', { noReceipt: true, oldBackend: true });
             await browser.wait(`${boxIs('running')} && ${indicator}.innerText.includes('40%')`);
             state.phase = 'succeeded'; state.gate.resolve();
             await browser.wait(`${boxIs('unknown')} && document.querySelector('#rebuildPreviewLookup').offsetWidth > 0`);
@@ -177,12 +221,59 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
             assert.equal(await browser.evaluate(`getComputedStyle(${indicator}).backgroundColor`), 'rgb(127, 29, 29)');
             await browser.click('#rebuildPreviewLookup');
             await browser.wait(`${boxIs('unknown')} && !document.querySelector('#rebuildPreviewLookup').disabled`);
-            await browser.click('#rebuildPreviewCancel');
-            await browser.wait('!document.querySelector("#rebuildPreview").open');
-            await browser.click(apply);
-            await browser.wait('document.querySelector("#rebuildPreview").open');
+            await browser.click(resolveApply);
+            const unconfirmed = t('network.rebuildPreview.resolveUnconfirmed', 'en');
+            await browser.wait(`document.querySelector('#rebuildPreviewResolution').textContent === ${JSON.stringify(unconfirmed)}`);
+            await reopenApply();
             assert.deepEqual(state.mutations, [state.id]);
+            assert.deepEqual(state.resolutions, [state.id]);
             assert.equal(state.readbacks, 0);
+        });
+        await suite.test('Resolve retains mismatch on re-entry and refreshes a confirmed node in place', async () => {
+            await openUnknown({ resolutionGate: Promise.withResolvers() });
+            const loads = state.pageLoads;
+            await browser.click(resolveApply);
+            await browser.wait(`document.querySelector('${resolveApply}').disabled`);
+            await browser.evaluate(`document.querySelector('${resolveApply}').click()`);
+            state.resolutionGate.resolve();
+            await browser.wait(`!document.querySelector('${resolveApply}').disabled`);
+            const mismatch = t('network.rebuildPreview.resolveMismatch', 'ru');
+            await browser.wait(`document.querySelector('#rebuildPreview').innerText.includes(${JSON.stringify(mismatch)})`);
+            assert.equal(await browser.evaluate(`sessionStorage.getItem('c3.rebuild.pendingApply')`), state.id);
+            assert.equal(state.readbacks, 0);
+            assert.deepEqual(state.resolutions, [state.id]);
+            await reopenApply();
+            assert.equal(await browser.evaluate(`document.querySelector('#rebuildPreview').innerText.includes(${JSON.stringify(mismatch)})`), true);
+            assert.deepEqual(state.resolutions, [state.id]);
+            await browser.click(resolveApply);
+            await browser.wait(`${boxIs('succeeded')} && !(${visible(resolveApply)})`);
+            const online = t('nodes.statusOnline', 'ru');
+            await browser.wait(`document.querySelector('#nodesTable [data-node-settings-status]').textContent.includes(${JSON.stringify(online)})`);
+            assert.equal(await browser.evaluate(`sessionStorage.getItem('c3.rebuild.pendingApply')`), null);
+            assert.equal(state.pageLoads, loads);
+            assert.equal(state.readbacks, 1);
+            assert.deepEqual(state.mutations, [state.id]);
+            assert.deepEqual(state.resolutions, [state.id, state.id]);
+        });
+        await suite.test('Lost Resolve acknowledgement reads the matching durable journal without replay', async () => {
+            await openUnknown({ loseResolveAck: true });
+            const loads = state.pageLoads;
+            state.mismatch = true;
+            await browser.click(resolveApply);
+            const unconfirmed = t('network.rebuildPreview.resolveUnconfirmed', 'ru');
+            await browser.wait(`document.querySelector('#rebuildPreviewResolution').textContent === ${JSON.stringify(unconfirmed)}`);
+            assert.equal(await browser.evaluate(`sessionStorage.getItem('c3.rebuild.pendingApply')`), state.id);
+            assert.equal(state.readbacks, 0);
+            state.mismatch = false;
+            await reopenApply();
+            await browser.click('#rebuildPreviewLookup');
+            await browser.wait(`${boxIs('succeeded')} && !(${visible(resolveApply)})`);
+            assert.equal(await browser.evaluate(`document.querySelector('#rebuildPreviewTitle').textContent`),
+                t('network.rebuildPreview.applyConfirmed', 'ru'));
+            assert.equal(await browser.evaluate(`sessionStorage.getItem('c3.rebuild.pendingApply')`), null);
+            assert.equal(state.pageLoads, loads);
+            assert.deepEqual(state.mutations, [state.id]);
+            assert.deepEqual(state.resolutions, [state.id]);
         });
         for (const route of [linkDeploy, chainDeploy]) await suite.test(`modern source: ${route} recovers the original Apply`, async () => {
             await open('apply', { route });
@@ -197,6 +288,7 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
             await browser.wait(`${boxIs('running')} && ${indicator}.innerText.includes('40%')`);
             state.phase = 'unknown'; state.gate.resolve();
             await browser.wait(`${boxIs('unknown')} && document.querySelector('#rebuildPreviewLookup').offsetWidth > 0`);
+            assert.equal(await browser.evaluate(visible(resolveApply)), false);
             assert.equal(await browser.evaluate(`!!document.querySelector('${journal} tbody tr[data-error]')`), true);
             assert.equal(await browser.evaluate(`document.querySelector('${journal}').textContent.includes('${marker}')`), false);
             assert.deepEqual(state.mutations, [state.id]);
@@ -218,6 +310,7 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
         assert.deepEqual(errors, []);
     } finally {
         state?.gate.resolve();
+        state?.resolutionGate?.resolve();
         if (browser.socket?.readyState === 1) {
             await browser.send('browser.close').catch(() => {});
             browser.socket.close();

@@ -11,6 +11,7 @@ const previewKeys = [
     'accountExitPortCollision', 'accountExitPortsUnconfirmed', 'accountExitGeoChainUnsupported', 'accountExitPlainChainUnverified',
     'accountExitLayoutLegacy', 'listenerCollision', 'listenerCollisionNamed',
     'applyUnknownTitle', 'applyUnknownWarning', 'lookupOperation', 'operationId', 'applyConfirmed', 'applyNotDispatched', 'applyStatusFull',
+    'resolveApply', 'resolveMismatch', 'resolveEvidenceMissing', 'resolveUnconfirmed', 'resolveBusy',
 ];
 const previewLabels = Object.fromEntries(previewKeys.map(key => [key, t('network.rebuildPreview.' + key)]));
 previewLabels.extraInboundExitInherit = t('nodes.xrayExtraInboundExitInherit');
@@ -111,6 +112,7 @@ previewLabels.close = t('common.close');
         line-height: 1.4;
     }
     #rebuildPreviewWarning, #rebuildPreviewDetails { white-space: pre-wrap; }
+    #rebuildPreviewResolution:empty { margin: 0; }
     .rebuild-preview-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: .5rem; margin-top: 1rem; }
     .rebuild-preview-actions button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 </style>
@@ -118,12 +120,14 @@ previewLabels.close = t('common.close');
     <h2 id="rebuildPreviewTitle"></h2>
     <div id="rebuildPreviewBody" tabindex="0" role="region" aria-labelledby="rebuildPreviewTitle">
         <p id="rebuildPreviewWarning" hidden></p>
+        <p id="rebuildPreviewResolution" role="status"></p>
         <div id="rebuildPreviewDetails"></div>
     </div>
     <div class="rebuild-preview-actions">
         <button type="button" class="btn btn-outline" id="rebuildPreviewCancel" autofocus></button>
         <button type="button" class="btn btn-primary" id="rebuildPreviewApply" hidden></button>
         <button type="button" class="btn btn-outline" id="rebuildPreviewLookup" hidden></button>
+        <button type="button" class="btn btn-primary" id="rebuildPreviewResolve" hidden></button>
         <% if (locals.canRemoveUnreachable === true) { %>
         <button type="button" class="btn btn-primary" id="rebuildPreviewFollowup" hidden></button>
         <% } %>
@@ -133,4 +137,4 @@ previewLabels.close = t('common.close');
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=fc85a8a492b42360"></script>
+<script src="/js/rebuild-preview.js?v=0385428edbae9951"></script>

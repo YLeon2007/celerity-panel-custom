@@ -128,10 +128,18 @@
         }
     }
 
+    // Require the durable resolution marker. Legacy Apply journal success is advisory.
+    function resolvedApplyStatus(detail) {
+        if (detail?.kind !== 'apply') return;
+        if (detail.status === 'succeeded' && detail.applyOutcome === 'applied') return 'succeeded';
+        if (detail.status === 'failed' && detail.applyOutcome === 'not-dispatched') return 'not-dispatched';
+    }
+
     async function restore(id, kind, isCurrent, receipt) {
         const epoch = generation;
         const detail = await readJournal(id, kind);
         if (isCurrent() && epoch === generation) {
+            receipt = resolvedApplyStatus(detail) ?? receipt;
             const status = receipt === 'succeeded' || detail?.kind === 'delete' && detail.status === 'succeeded' ? 'succeeded'
                 : receipt === 'not-dispatched' || detail?.status === 'failed' ? 'failed'
                     : detail?.status === 'running' ? 'running' : 'unknown';
@@ -140,5 +148,5 @@
         return detail;
     }
 
-    window.C3RebuildProgress = Object.freeze({ track, restore });
+    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus });
 })();

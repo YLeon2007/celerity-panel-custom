@@ -218,7 +218,7 @@
         return { details: details.join('\n\n'), warning: warnings.join('\n\n'), protectedChanged };
     }
 
-    async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel, explicit, lookup }, labels) {
+    async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel, explicit, lookup, resolution }, labels) {
         const dialog = document.getElementById('rebuildPreview');
         // Never replace a pending question with a different Preview.
         if (previewDialogPending || dialog?.open) return false;
@@ -229,12 +229,32 @@
         }
         const get = suffix => document.getElementById('rebuildPreview' + suffix);
         const warningElement = get('Warning'), apply = get('Apply'), cancel = get('Cancel'), followup = get('Followup');
-        const lookupButton = get('Lookup');
+        const lookupButton = get('Lookup'), resolveButton = get('Resolve'), resolutionStatus = get('Resolution');
         if (lookupButton) {
             lookupButton.textContent = labels.lookupOperation;
             lookupButton.hidden = !lookup;
             lookupButton.disabled = false;
         }
+        if (resolveButton) {
+            resolveButton.textContent = labels.resolveApply;
+            resolveButton.hidden = !resolution;
+            resolveButton.disabled = false;
+        }
+        const renderResolution = message => {
+            if (resolutionStatus) resolutionStatus.textContent = message || '';
+        };
+        renderResolution(resolution?.message);
+        const renderReceipt = title => {
+            get('Title').textContent = title;
+            warningElement.hidden = true;
+            if (lookupButton) lookupButton.hidden = true;
+            if (resolveButton) resolveButton.hidden = true;
+            renderResolution();
+        };
+        const disableChecks = disabled => {
+            if (lookupButton) lookupButton.disabled = disabled;
+            if (resolveButton) resolveButton.disabled = disabled;
+        };
         get('Title').textContent = title;
         get('Details').textContent = details;
         warningElement.textContent = warning;
@@ -264,19 +284,37 @@
                 };
                 if (lookup && lookupButton) {
                     const check = async () => {
-                        if (!dialog.open || lookupButton.disabled) return;
-                        lookupButton.disabled = true;
+                        if (!dialog.open || lookupButton.hidden || lookupButton.disabled) return;
+                        disableChecks(true);
                         try {
                             const current = () => dialog.open && lookupButton.onclick === check;
                             const result = await lookup(current);
                             if (!result || !current()) return;
-                            get('Title').textContent = result;
-                            warningElement.hidden = lookupButton.hidden = true;
+                            renderReceipt(result);
                         } finally {
-                            if (lookupButton.onclick === check) lookupButton.disabled = false;
+                            if (lookupButton.onclick === check) disableChecks(false);
                         }
                     };
                     lookupButton.onclick = check;
+                }
+                if (resolution && resolveButton) {
+                    const observe = async pending => {
+                        disableChecks(true);
+                        try {
+                            const result = await pending;
+                            if (!dialog.open || resolveButton.onclick !== check) return;
+                            if (result?.title) renderReceipt(result.title);
+                            else renderResolution(result?.message);
+                        } finally {
+                            if (resolveButton.onclick === check) disableChecks(false);
+                        }
+                    };
+                    const check = event => {
+                        if (!dialog.open || resolveButton.hidden || resolveButton.disabled || event?.detail > 1) return;
+                        return observe(resolution.start());
+                    };
+                    resolveButton.onclick = check;
+                    if (resolution.pending) void observe(resolution.pending);
                 }
                 dialog.showModal();
                 if (explicit) cancel.focus?.();
@@ -286,6 +324,7 @@
         } finally {
             dialog.onclose = apply.onclick = cancel.onclick = null;
             if (lookupButton) lookupButton.onclick = null;
+            if (resolveButton) resolveButton.onclick = null;
             if (followup) {
                 followup.onclick = null;
                 followup.hidden = true;
@@ -590,7 +629,7 @@
         bytes[8] = (bytes[8] & 63) | 128;
         const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
         const id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-        applyAttempt = { id, kind };
+        applyAttempt = { id, kind, csrf: window._networkCsrfToken };
         try { window.sessionStorage?.setItem(storageKey(kind), id); }
         catch (_) { /* The in-page guard remains active. */ }
         return id;
@@ -611,34 +650,83 @@
         if (status === 200 && applySucceeded(data, id, expectedPreview) && matchesTarget(data)) return 'succeeded';
         if (applyRefused(status, data, id) || csrfRejected(status, data)) return 'failed';
     }
+    async function readOperationReceipt(attempt, stillCurrent) {
+        const removing = attempt.kind === 'delete';
+        let reply;
+        try { reply = await cascadeJson(`/rebuild/operations/${attempt.id}${removing ? '/delete' : ''}`, { timeout: 5000 }); }
+        catch (_) { /* Only exact matching receipts can resolve the attempt. */ }
+        if (!stillCurrent()) return;
+        const data = reply?.data;
+        const receipt = reply?.status === 200 && data?.operationId === attempt.id && (removing
+            ? data.kind === 'delete' && data.status === 'not-dispatched' && Object.keys(data).length === 3
+            : Object.keys(data).length === 2) ? data.status : undefined;
+        const progress = window.C3RebuildProgress;
+        const detail = await progress?.restore(attempt.id, attempt.kind, stillCurrent, receipt);
+        if (!stillCurrent()) return;
+        if (removing) return !receipt && detail?.kind === 'delete' && detail.status === 'succeeded' ? 'succeeded' : receipt;
+        return progress?.resolvedApplyStatus?.(detail) ?? receipt;
+    }
+
+    function showOperationReceipt(attempt, status, labels) {
+        if (applyAttempt !== attempt || (status !== 'succeeded' && status !== 'not-dispatched')) return;
+        finishApply(attempt.id);
+        if (attempt.readback) void Promise.resolve().then(() => attempt.readback(status)).catch(() => {});
+        const removing = attempt.kind === 'delete';
+        if (status === 'succeeded') return removing ? labels.deleteConfirmed : labels.applyConfirmed;
+        return removing ? labels.refused : labels.applyNotDispatched;
+    }
+
+    async function resolveApply(attempt, labels) {
+        const csrf = window._networkCsrfToken;
+        const stillCurrent = () => applyAttempt === attempt && window._networkCsrfToken === csrf;
+        if (!stillCurrent() || !panelToken(csrf) || (attempt.csrf && attempt.csrf !== csrf)) {
+            return { message: labels.clientChanges.sessionChanged };
+        }
+        let reply;
+        try {
+            reply = await cascadeJson(`/rebuild/operations/${attempt.id}/resolve`, { method: 'POST', csrf, body: {}, timeout: 120000 });
+        } catch (_) { /* A lost acknowledgement can only be recovered by a read. */ }
+        if (!stillCurrent()) return { message: labels.clientChanges.sessionChanged };
+        const data = reply?.data;
+        const bound = reply?.status === 200 && data?.operationId === attempt.id &&
+            Object.keys(data).length === (Object.hasOwn(data, 'reason') ? 4 : 3);
+        let status;
+        if (bound && data.status === 'succeeded' && data.applyOutcome === 'applied') status = 'succeeded';
+        if (bound && data.status === 'not-dispatched' && data.applyOutcome === 'not-dispatched') status = 'not-dispatched';
+        if (status) {
+            void window.C3RebuildProgress?.restore(attempt.id, 'apply', () =>
+                (!applyAttempt || applyAttempt === attempt) && window._networkCsrfToken === csrf, status);
+        } else if (!(bound && data.status === 'unknown' && data.applyOutcome === 'unknown')) {
+            status = await readOperationReceipt(attempt, stillCurrent);
+        }
+        if (!stillCurrent()) return { message: labels.clientChanges.sessionChanged };
+        const title = showOperationReceipt(attempt, status, labels);
+        if (title) return { title };
+        const reason = bound && data.status === 'unknown' && data.applyOutcome === 'unknown' ? data.reason : undefined;
+        const message = (reason === 'mismatch' ? labels.resolveMismatch
+            : reason === 'evidence-missing' ? labels.resolveEvidenceMissing
+                : reason === 'busy' ? labels.resolveBusy : labels.resolveUnconfirmed);
+        attempt.resolutionMessage = message;
+        return { message };
+    }
+
     async function showApplyUnknown(id, detail, readback, { afterRemoval = false } = {}) {
         const labels = window._networkRebuildPreviewI18n;
         const attempt = applyAttempt;
         if (id && attempt?.id === id) Object.assign(attempt, { detail, readback, afterRemoval, unknown: true });
         if (!attempt?.unknown || !labels) return;
-        const safety = attempt.kind === 'delete' ? labels.deleteUnknownWarning : labels.applyUnknownWarning;
+        const removing = attempt.kind === 'delete';
+        const safety = removing ? labels.deleteUnknownWarning : labels.applyUnknownWarning;
+        const resolution = !removing && window.C3RebuildProgress && isOperationId(attempt.id) && labels.resolveApply ? {
+            message: attempt.resolutionMessage,
+            pending: attempt.resolving,
+            start: () => attempt.resolving ??= resolveApply(attempt, labels).finally(() => { attempt.resolving = undefined; }),
+        } : undefined;
         await showRebuildPreview({ title: labels.applyUnknownTitle,
             warning: (attempt.afterRemoval ? [attempt.detail, safety] : [safety, attempt.detail]).filter(Boolean).join(' '),
-            details: `${labels.operationId}: ${attempt.id}`, allowed: false, lookup: async current => {
-                let reply;
-                const removing = attempt.kind === 'delete';
-                try { reply = await cascadeJson(`/rebuild/operations/${attempt.id}${removing ? '/delete' : ''}`, { timeout: 5000 }); }
-                catch (_) { /* Only exact matching receipts can resolve the attempt. */ }
-                const stillCurrent = () => current() && applyAttempt === attempt;
-                if (!stillCurrent()) return;
-                const data = reply?.data;
-                const receipt = reply?.status === 200 && data?.operationId === attempt.id && (removing
-                    ? data.kind === 'delete' && data.status === 'not-dispatched' && Object.keys(data).length === 3
-                    : Object.keys(data).length === 2) ? data.status : undefined;
-                const detail = await window.C3RebuildProgress?.restore(attempt.id, attempt.kind, stillCurrent, receipt);
-                if (!stillCurrent()) return;
-                const deleted = removing && !receipt && detail?.kind === 'delete' && detail.status === 'succeeded';
-                const status = deleted ? 'succeeded' : receipt;
-                if (status !== 'succeeded' && status !== 'not-dispatched') return;
-                finishApply(attempt.id);
-                if (attempt.readback) void Promise.resolve().then(() => attempt.readback(status)).catch(() => {});
-                return status === 'succeeded' ? (deleted ? labels.deleteConfirmed : labels.applyConfirmed)
-                    : removing ? labels.refused : labels.applyNotDispatched;
+            details: `${labels.operationId}: ${attempt.id}`, allowed: false, resolution, lookup: async current => {
+                const status = await readOperationReceipt(attempt, () => current() && applyAttempt === attempt);
+                if (current()) return showOperationReceipt(attempt, status, labels);
             } }, labels);
     }
     const isPreviewId = id => typeof id === 'string' && /^(?:[a-f0-9]{64}|[a-f0-9]{128})(?![\s\S])/.test(id);
