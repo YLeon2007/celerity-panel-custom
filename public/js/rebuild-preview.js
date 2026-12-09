@@ -408,10 +408,10 @@
                 : labels.accountExitPortsUnconfirmed;
             return { title: labels.refused, message: message || labels.unavailable };
         }
-        if (error?.code === 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE' && error.outcome === 'not-dispatched' &&
-            error.retryAllowed === false && ['REBUILD_PORTAL_IDENTITY_REQUIRED', 'REBUILD_SCOPED_PEER_IDENTITY_REQUIRED'].includes(error.reason)) {
-            const message = error.reason === 'REBUILD_PORTAL_IDENTITY_REQUIRED' ? labels.portalIdentityRequired : labels.peerIdentityRequired;
-            return { title: labels.refused, message: message || labels.unavailable };
+        if (['REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY'].includes(error?.code) &&
+            error.outcome === 'not-dispatched' && error.retryAllowed === false) {
+            const message = ordinaryScopedRefusalText(labels, error.reason);
+            if (message) return { title: labels.refused, message };
         }
         if (error?.code === 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE' && error.outcome === 'not-dispatched' &&
             error.retryAllowed === false && error.reason === 'portal-scoped-lifecycle-unavailable') {
@@ -444,6 +444,13 @@
         const detail = error.outcome === 'unknown' && error.retryAllowed === false ? error.failure : null;
         return { title: copy.title, message: [copy.unknown, lookup(copy.phase, detail?.phase),
             lookup(copy.reason, detail?.reason), describeManagerChecks(detail)].filter(Boolean).join(' ') };
+    }
+
+    function ordinaryScopedRefusalText(labels, reason) {
+        if (reason === 'REBUILD_PORTAL_IDENTITY_REQUIRED') return labels.portalIdentityRequired;
+        if (reason === 'REBUILD_SCOPED_PEER_IDENTITY_REQUIRED') return labels.peerIdentityRequired;
+        const map = labels.ordinaryScopedRefusals;
+        return typeof reason === 'string' && map && Object.hasOwn(map, reason) ? map[reason] : undefined;
     }
 
     async function showRefusal(message, title) {
@@ -480,10 +487,9 @@
             text.warning = [labels.accountExitPreviewOnly, text.warning].filter(Boolean).join('\n');
         }
         if (report.transitBlocked === true) {
-            const reason = report.transitRefusal === 'REBUILD_PORTAL_IDENTITY_REQUIRED' ? labels.portalIdentityRequired || labels.transitBlocked
-                : report.transitRefusal === 'REBUILD_SCOPED_PEER_IDENTITY_REQUIRED' ? labels.peerIdentityRequired || labels.transitBlocked
-                : report.transitRefusal === 'portal-scoped-lifecycle-unavailable' ? labels.portalScopedLifecycleUnavailable
-                : report.transitRefusal === 'live-scoped-transition-unavailable' ? labels.liveScopedTransitionUnavailable : labels.transitBlocked;
+            const reason = ordinaryScopedRefusalText(labels, report.transitRefusal)
+                || (report.transitRefusal === 'portal-scoped-lifecycle-unavailable' ? labels.portalScopedLifecycleUnavailable
+                    : report.transitRefusal === 'live-scoped-transition-unavailable' ? labels.liveScopedTransitionUnavailable : labels.transitBlocked);
             text.warning = [text.warning, reason].filter(Boolean).join('\n\n');
         }
         if (report.noChanges === true && !removing) text.details = [labels.scopedNoChanges, text.details].filter(Boolean).join('\n\n');

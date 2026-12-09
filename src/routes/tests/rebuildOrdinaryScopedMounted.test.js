@@ -16,7 +16,7 @@ const { base, mount, persistence } = require('../../services/tests/helpers/rebui
 const { runRebuild } = require('../../services/rebuildCoordinator');
 const { deriveOrdinaryScopedStageImages } = require('../../services/rebuildOrdinaryScopedStageImages');
 const { planOrdinaryScopedActivation } = require('../../services/rebuildOrdinaryScopedApply');
-const { stockFixture, P, FIRST, MIDDLE, EAST, THIRD, EAST_EDGE, GEO_EDGE, tag, sha } = require('../../services/tests/helpers/stockOrdinaryScoped');
+const { stockFixture, P, R, EAST, THIRD, LOCAL, FIRST, MIDDLE, EAST_EDGE, GEO_EDGE, tag, sha } = require('../../services/tests/helpers/stockOrdinaryScoped');
 const Module = require('node:module');
 const { mongo: { BSON, ObjectId } } = require('mongoose');
 const { dbModel, raw } = require('../../services/tests/helpers/scopedBusinessModel');
@@ -25,6 +25,11 @@ const { createFileCutoverJournal } = require('../../services/rebuildTransitCutov
 const { createCutoverArtifactStore } = require('../../services/rebuildTransitCutoverArtifacts');
 const { prepareExtraPublication, publicationField } = require('../../services/rebuildExtraInboundPublication');
 const { PIN_FIELD } = require('../../services/rebuildExtraInboundExitStore');
+const { field: accountMapField } = require('../../services/rebuildAccountApply');
+const { ordinaryScopedReasons } = require('../../services/rebuildOrdinaryScopedRefusals');
+
+const privateObservation = 'fixture-private observation payload';
+const privateObservationError = () => Object.assign(new Error(privateObservation), { code: 'REBUILD_ORDINARY_SCOPED_UNLISTED' });
 
 // Drive the shipped mounted route and coordinator up to the native effect
 // entry. The sentinel always refuses. No successful proof or write is mocked.
@@ -39,7 +44,7 @@ for (const [prior, next, nodeSelected] of [[undefined, EAST, false], [EAST, THIR
         const parsed = rows => rows.map(({ nodeId, profile, bytes }) => ({ nodeId, profile, config: JSON.parse(bytes) }));
         const before = parsed(f.current), candidates = parsed(f.target);
         const events = [];
-        let owned = false, held, scopeBinding = plan.planDigest, hooksEnabled = true;
+        let owned = false, held, scopeBinding = plan.planDigest, hooksEnabled = true, inspectionRefusal;
         const env = { NODE_ENV: 'production', C3_REBUILD_ENABLED: 'true' };
         const service = { execute: req => runRebuild({
             async global(fn) {
@@ -62,7 +67,7 @@ for (const [prior, next, nodeSelected] of [[undefined, EAST, false], [EAST, THIR
                 assert.deepEqual(links, f.links);
                 assert.equal(preimages.length, candidates.length);
                 await checkSnapshot();
-                if (!hooksEnabled) return;
+                if (!hooksEnabled) return inspectionRefusal;
                 return { binding: scopeBinding, steps: plan.steps, async activate(input) {
                     assert.equal(input.desired.length, f.links.length);
                     assert.ok(owned && held);
@@ -99,7 +104,14 @@ for (const [prior, next, nodeSelected] of [[undefined, EAST, false], [EAST, THIR
         assert.equal((await confirm()).body.error.code, 'REBUILD_PREVIEW_CHANGED');
         scopeBinding = plan.planDigest;
         hooksEnabled = false;
-        assert.equal((await confirm()).status, 409);
+        const refused = await confirm();
+        assert.equal(refused.status, 409);
+        assert.equal(refused.body.preview.transitRefusal, 'REBUILD_ORDINARY_SCOPED_INSPECTION');
+        assert.equal(refused.body.error.reason, refused.body.preview.transitRefusal);
+        inspectionRefusal = 'REBUILD_ORDINARY_SCOPED_UNLISTED';
+        const unlisted = await confirm();
+        assert.equal(unlisted.body.error.reason, ordinaryScopedReasons.INSPECTION);
+        assert.doesNotMatch(JSON.stringify(unlisted.body), /REBUILD_ORDINARY_SCOPED_UNLISTED/);
         assert.deepEqual(events, []);
         hooksEnabled = true;
         assert.equal((await confirm()).status, 409);
@@ -107,7 +119,7 @@ for (const [prior, next, nodeSelected] of [[undefined, EAST, false], [EAST, THIR
     });
 }
 
-async function mountStockScoped(t, prepareNative, { business = false, hostWindow, panelSave = false } = {}) {
+async function mountStockScoped(t, prepareNative, { business = false, hostWindow, panelSave = false, faults = {} } = {}) {
     const previousMode = process.env.NODE_ENV;
     const previousFlag = process.env.C3_REBUILD_CHAIN_APPLY;
     const previousModeFlag = process.env.C3_REBUILD_ENABLED;
@@ -123,8 +135,10 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
         else process.env.C3_REBUILD_ENABLED = previousModeFlag;
     });
     const env = { NODE_ENV: 'production', C3_REBUILD_ENABLED: 'true', PANEL_DOMAIN: 'panel.invalid', ENCRYPTION_KEY: 'k'.repeat(32) };
+    const fixtureState = { node: faults.state?.node, status: 'installed', desiredState: 'installed',
+        routingMode: 'follow-relay', routingVersion: 1, secretRevision: 1, tproxyPort: 18000 };
     const f = stockFixture(undefined, panelSave ? undefined : EAST, { ...(panelSave && { inboundTag: 'Exact-Extra-1' }), edit(composition) {
-        composition.followRelayStates = [];
+        composition.followRelayStates = faults.state ? [fixtureState] : [];
         for (const card of composition.nodes) {
             card.ssh = { username: 'root', port: 22, machineId: sha(card.ip).slice(0, 32), hostKeySha256: sha(card.ip) };
         }
@@ -158,6 +172,9 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
     const { initializeRebuildMainStorage } = require('../../services/rebuildMainStorage');
     const PATHS = Object.fromEntries(['journal', 'artifacts'].map(name => [name, join(privateRoot, 'rebuild-main', name)]));
     const peers = new Map(), events = [];
+    const machineId = node => f.composition.nodes.find(card => card._id === node).ssh.machineId;
+    const relayState = node => ({ ...fixtureState, rebuildMachineId: machineId(node),
+        ...faults.state.fields });
     let owner, candidate;
     const noEffect = async () => { events.push('unexpected-effect'); assert.fail('fixture entered an effect'); };
     const modelTransport = node => {
@@ -168,17 +185,25 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
         const transport = {
             async attest() { events.push('attest'); },
             async requireSupportedCore() {},
-            async verifyMainConnection() { return peers.get(id) === transport && !!(store ? store.owner : owner); },
+            async verifyMainConnection() { return !faults.unverifiedConnection && peers.get(id) === transport && !!(store ? store.owner : owner); },
+            async readOrdinaryScopedDirectAuthority() { return 'unverified fixture DIRECT receipt'; },
             mainConnectionIssue() { return peers.get(id) === transport ? undefined : 'closed fixture reader'; },
             async read(profile) { return JSON.parse(row(profile).bytes); },
             async observeMain(command) {
                 const profiles = command.endsWith('/usr/local/etc/xray/config.json /usr/local/etc/xray-bridge/config.json')
                     ? ['main', 'bridge'] : ['bridge'];
-                return { code: 0, stderr: '', stdout: JSON.stringify(profiles.map(p => [row(p).sha256, row(p).native])) };
+                if (id === P && faults.pinRead) throw privateObservationError();
+                return { code: 0, stderr: '', stdout: JSON.stringify(profiles.map(p => {
+                    const {sha256, native} = row(p);
+                    return [sha256, id === P && faults.generation && events.includes(`raw:${P}:main`)
+                        ? [native[0], native[1], '1700000000001'] : native];
+                })) };
             },
             async readOrdinaryScopedProfile(profile, expected) {
                 assert.equal(expected, row(profile).sha256);
                 events.push(`raw:${node._id}:${profile}`);
+                if (id === P && faults.profile === 'throw') throw privateObservationError();
+                if (id === P && faults.profile === 'mismatch') return Buffer.from('{}');
                 return Buffer.from(row(profile).bytes);
             },
             async checkActivation(options) { assert.equal(options.readOnly, true); assert.equal(options.reattestRuntime, false); },
@@ -193,12 +218,25 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
     t.mock.method(Module, '_load', function (name, parent, main) {
         if (parent?.filename.endsWith('/rebuildService.js')) {
             if (name === './rebuildTransport') return { ...stockTransport, createMainApplyTransport: modelTransport,
+                ...(faults.state && { createBoundRelayTransport: modelTransport }),
                 createTransport: async node => { events.push('legacy-read'); return { ...modelTransport(node), checkActivation: undefined }; },
-                async prepareOrdinaryScopedNative(input) {
+                prepareOrdinaryScopedNative: faults.noNativeReader ? undefined : async input => {
                     candidate = input;
                     events.push('native-readiness');
                     return prepareNative(input, noEffect, bySlot);
                 } };
+            if (faults.state && name === './rebuildRelayEffectAuthority') return {
+                async readRelayAuthority() {},
+                captureRelayEffect(_env, _store, _snapshot, id) {
+                    if (id === faults.state.node) return { binding: { machineId: machineId(id) }, async check() {} };
+                },
+            };
+            if (name === './rebuildRelayAccountInventory' && (faults.accountExits || faults.state)) return {
+                ...load.call(this, name, parent, main),
+                async readRelayAccountExits() { return new Map(faults.accountExits ? [[R, [{ exit: null }]]] : []); },
+            };
+            if (name === './rebuildOrdinaryScopedBusiness' && faults.noBusiness) return {};
+            if (name === './rebuildOrdinaryScopedStageImages' && faults.noStage) return { deriveOrdinaryScopedStageImages() {} };
             if (name === './rebuildMainStorage') return { PATHS, initializeRebuildMainStorage() {
                 events.push('storage');
                 initializeRebuildMainStorage(privateRoot);
@@ -223,11 +261,12 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
         async lean() { return rows(this.transaction); } });
     const lean = (name, session) => [...(session?.rows ?? store.current)[name].values()].map(row => BSON.deserialize(raw(row)));
     const db = store ? store.Node.db : {};
-    const cards = session => store ? lean('nodes', session) : structuredClone(f.composition.nodes);
-    const Node = { ...store?.Node, db, find: () => query(cards),
+    const cards = (session, ids) => (store ? lean('nodes', session) : structuredClone(f.composition.nodes))
+        .filter(card => !ids || ids.includes(String(card._id)));
+    const Node = { ...store?.Node, db, find: filter => query(session => cards(session, filter?._id?.$in)),
         findOne: ({_id}) => query(session => cards(session).find(card => String(card._id) === String(_id))), updateOne: noEffect };
     const Link = { ...store?.Link, db, find: () => query(session => store ? lean('links', session) : structuredClone(f.links)), updateOne: noEffect };
-    const State = { db, find: () => query(() => []), updateOne: noEffect };
+    const State = { db: faults.splitDb ? {} : db, find: () => query(() => faults.state ? [relayState(faults.state.node)] : []), updateOne: noEffect };
     const locks = { async run(fn, options) {
         assert.equal(owner, undefined);
         owner = { options };
@@ -235,6 +274,7 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
         finally { owner = undefined; }
     } };
     const service = createRebuildService({ Link, Node, State, L2tpUser: { db }, locks: store ? store.locks : locks, env,
+        ...(faults.customCompose && { compose: input => require('../../modules/relay-l2tp/services/rebuildTopologyComposer').composeRebuildProfiles(input) }),
         sync: { _getUsersForNode: async card => f.composition.usersByNode[card._id] ?? [] },
         assertNoRelayAccountIntent: async () => assert.ok(store ? store.owner : owner), cache: store ? {
             invalidateAllSubscriptions() { store.trace.push('invalidate-subscriptions'); }, invalidateNodes() { store.trace.push('invalidate-nodes'); },
@@ -473,13 +513,16 @@ test('mounted stock service passes exact MAIN and BRIDGE bytes and native genera
     const report = preview.body, { candidate } = mounted;
     assert.equal(report.allowed, false);
     assert.equal(report.transitBlocked, true);
+    assert.equal(report.transitRefusal, 'REBUILD_ORDINARY_SCOPED_NATIVE_READINESS');
     assert.equal(events.at(-1), 'native-readiness');
     assert.equal(events.filter(value => value.startsWith('raw:')).length, f.current.length);
     for (const row of candidate.images.plannerInput.before) assert.deepEqual(row.bytes, bySlot.get(`${row.nodeId}:${row.profile}`).bytes);
     for (const row of candidate.images.cas.before) assert.equal(row.generation, bySlot.get(`${row.nodeId}:${row.profile}`).native.join(':'));
     assert.equal(candidate.inboundTag, tag);
     assert.equal(candidate.transports.size, 0, 'all original readers were disposed before HTTP returned');
-    assert.equal((await send(`/links/${FIRST}/deploy`, { expectedPreview: report.previewId })).status, 409);
+    const confirm = await send(`/links/${FIRST}/deploy`, { expectedPreview: report.previewId }, randomUUID());
+    assert.deepEqual([confirm.status, confirm.body.error.reason, confirm.body.preview.transitRefusal, confirm.body.applyOutcome],
+        [409, ordinaryScopedReasons.CONFIRMATION_REQUIRED, ordinaryScopedReasons.CONFIRMATION_REQUIRED, 'not-dispatched']);
     assert.equal(events.filter(value => value === 'native-readiness').length, 1);
     assert.ok(!events.includes('unexpected-effect'));
     for (const flag of ['', '0', '1']) {
@@ -487,14 +530,132 @@ test('mounted stock service passes exact MAIN and BRIDGE bytes and native genera
         const disabled = await send('/rebuild/preview', { linkId: FIRST });
         assert.equal(disabled.status, 200);
         assert.equal(disabled.body.allowed, false);
+        assert.equal(disabled.body.transitRefusal, 'REBUILD_ORDINARY_SCOPED_MODE');
     }
     delete env.C3_REBUILD_CHAIN_APPLY;
     process.env.NODE_ENV = 'test';
     const development = await send('/rebuild/preview', { linkId: FIRST });
     assert.equal(development.status, 200);
     assert.equal(development.body.allowed, false);
+    assert.equal(development.body.transitRefusal, 'REBUILD_ORDINARY_SCOPED_MODE');
     assert.equal(events.filter(value => value === 'native-readiness').length, 1);
 });
+
+const addresses = { fallbackIP: '192.0.2.254', geoIPs: { 'geoip:ru': '198.51.100.7' } };
+const nativeReady = ({ plan }, noEffect) => ({ binding: plan.planDigest, addresses,
+    bootstraps: new Map(plan.steps.map(({ nodeId }) => [nodeId, {}])),
+    readHost: noEffect, testMain: noEffect, verifyReconciled: noEffect, verifyOpening: noEffect });
+const editObserved = (mounted, edit) => {
+    const row = mounted.bySlot.get(`${P}:main`);
+    const config = JSON.parse(row.bytes);
+    edit(config);
+    row.bytes = Buffer.from(JSON.stringify(config));
+    row.sha256 = sha(row.bytes);
+};
+
+for (const [step, faults, setup, selector, prepare] of [
+    ['STOCK_DEPENDENCIES', { customCompose: true }],
+    ['ENCRYPTION_KEY', {}, m => { delete m.env.ENCRYPTION_KEY; }],
+    ['NATIVE_READER', { noNativeReader: true }],
+    ['DATABASE', { splitDb: true }],
+    ['LINK_KEYS', {}, m => { delete m.f.links[0].tunnelEncryption; }],
+    ['ACCOUNT_EXITS', { accountExits: true }],
+    ['ACCOUNT_MAPS', { state: { node: R, fields: { [accountMapField]: [] } } }],
+    ['ACCOUNT_SCOPE', {}, m => editObserved(m, c => { c.routing.rules.push({ inboundTag: ['relay-l2tp-x-fixture'] }); })],
+    ['CLIENT_AUTHORITY', { state: { node: R, fields: { routingMode: 'route-group' } } }],
+    ['REQUEST', {}, undefined, { linkId: GEO_EDGE, remove: true }],
+    ['ANCHOR', {}, m => {
+        m.f.links.length = 0;
+        for (const inbound of m.f.composition.nodes[0].xray.extraInbounds) {
+            delete inbound.exitLinkId;
+            delete inbound.relayExitNodeId;
+        }
+        m.f.composition.nodes[0][PIN_FIELD] = [FIRST];
+    }, { nodeId: P }],
+    ['COMPONENT_SCOPE', {}, m => {
+        m.f.links = m.f.links.filter(row => row.portalNode === P && row.bridgeNode === LOCAL);
+        delete m.f.composition.nodes[0].xray.extraInbounds[0].relayExitNodeId;
+        m.f.composition.nodes[0][PIN_FIELD] = [FIRST];
+    }, { nodeId: P }],
+    ['REMOVED_LINKS', {}, m => { m.f.links.find(row => row.bridgeNode === LOCAL && row.mode === 'forward').rebuildDelete = true; }],
+    ['EXACT_PROFILES', {}, m => {
+        for (const row of m.f.target) Object.assign(m.bySlot.get(`${row.nodeId}:${row.profile}`), { bytes: row.bytes, sha256: sha(row.bytes) });
+    }],
+    ['MEMBERSHIP', {}, m => editObserved(m, c => { c.inbounds = c.inbounds.filter(i => i.tag !== tag); })],
+    ['PROTECTED_CLIENTS', {}, m => editObserved(m, c => { c.inbounds.find(i => i.tag === tag).port += 100; })],
+    ['CLIENT_SAFETY', {}, m => editObserved(m, c => { c.api.services = []; })],
+    ['PREDECESSOR', {}, undefined, { nodeId: R }],
+    ['RELAY_PEERS', { state: { node: R, fields: { rebuildMachineId: undefined, rebuildInstallToken: 'fixture' } } }],
+    ['BUSINESS_READINESS', { noBusiness: true }],
+    ['AUTHORITY_OBSERVATION', { unverifiedConnection: true }],
+    ['DIRECT_AUTHORITY', { state: { node: R } }],
+    ['PROFILE_PINS', { pinRead: true }],
+    ['PROFILE_PREIMAGE', { profile: 'mismatch' }],
+    ['PROFILE_PREIMAGE', { profile: 'throw' }],
+    ['PROFILE_GENERATION', { generation: true }],
+    ['STAGE_IMAGES', { noStage: true }],
+    ['NATIVE_READINESS', {}, undefined, undefined, () => undefined],
+    ['PATH_READINESS', {}, undefined, undefined, (...args) => ({ ...nativeReady(...args), addresses: {} })],
+    ['WINDOW_READINESS', {}, undefined, undefined, (...args) => ({ ...nativeReady(...args), bootstraps: new Map() })],
+]) {
+    test(`mounted ordinary scoped refusal at ${step}${faults.profile ? ` (${faults.profile})` : ''}`, async t => {
+        const m = await mountStockScoped(t, prepare ?? nativeReady, { faults });
+        setup?.(m);
+        const before = m.snapshot();
+        const preview = await m.send('/rebuild/preview', selector ?? { linkId: FIRST });
+        const reason = `REBUILD_ORDINARY_SCOPED_${step}`;
+        assert.deepEqual([preview.status, preview.body.allowed, preview.body.transitBlocked, preview.body.transitRefusal],
+            [200, false, true, reason], preview.body.error?.code);
+        assert.doesNotMatch(JSON.stringify(preview.body), /fixture-private observation payload|REBUILD_ORDINARY_SCOPED_UNLISTED/);
+        assert.ok(!m.events.includes('unexpected-effect') && !m.events.includes('storage'));
+        assert.deepEqual(readdirSync(m.privateRoot), []);
+        assert.deepEqual(m.snapshot(), before);
+    });
+}
+
+for (const [step, outerCode, loseAuthority] of [
+    ['SCOPE_MISSING', 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', m => {
+        delete m.f.composition.nodes[0].xray.extraInbounds[0].relayExitNodeId;
+    }],
+    ['ACCOUNT_SCOPE', 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY', m => {
+        editObserved(m, c => { c.routing.rules.push({ inboundTag: ['relay-l2tp-x-fixture'] }); });
+    }],
+    ['NATIVE_READINESS', 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', (_m, refuseNative) => refuseNative()],
+]) {
+    test(`mounted ordinary scoped Confirm at ${step} is localized, read-only and fenced against replay`, async t => {
+        let ready = true;
+        const m = await mountStockScoped(t, (...args) => {
+            if (!ready) throw privateObservationError();
+            return nativeReady(...args);
+        });
+        const preview = await m.send('/rebuild/preview', { nodeId: P });
+        assert.equal(preview.body.allowed, true);
+        loseAuthority(m, () => { ready = false; });
+        const before = m.snapshot();
+        const reason = ordinaryScopedReasons[step];
+        for (const lang of ['ru', 'en', 'zh-CN']) {
+            const id = randomUUID();
+            const issue = () => m.app.send(`${base}/topology/deploy`, { method: 'POST', id, lang,
+                body: { nodeId: P, expectedPreview: preview.body.previewId } }).result;
+            const confirm = await issue();
+            assert.equal(confirm.status, 409);
+            assert.deepEqual(confirm.body.error, { code: outerCode, reason, retryAllowed: false, outcome: 'not-dispatched',
+                message: require(`../../locales/${lang}.json`).network.rebuildPreview.ordinaryScopedRefusals[reason] });
+            assert.deepEqual([confirm.body.preview.transitBlocked, confirm.body.preview.transitRefusal, confirm.body.applyOutcome],
+                [true, reason, 'not-dispatched']);
+            assert.equal(confirm.body.operationId, id);
+            assert.deepEqual((await m.app.status(id)).body, { operationId: id, status: 'not-dispatched' });
+            assert.doesNotMatch(JSON.stringify(confirm.body), /fixture-private observation payload|REBUILD_ORDINARY_SCOPED_UNLISTED/);
+            const count = m.events.length;
+            const duplicate = await issue();
+            assert.deepEqual([duplicate.status, duplicate.body.error.code], [409, 'REBUILD_APPLY_ID_IN_USE']);
+            assert.equal(m.events.length, count);
+        }
+        assert.ok(!m.events.includes('unexpected-effect') && !m.events.includes('storage'));
+        assert.deepEqual(readdirSync(m.privateRoot), []);
+        assert.deepEqual(m.snapshot(), before);
+    });
+}
 
 test('mounted forward Preview accepts the prepared receiver and stale Confirm stays read-only', { timeout: 10000 }, async t => {
     const addresses = { fallbackIP: '192.0.2.254', geoIPs: { 'geoip:ru': '198.51.100.7' } };

@@ -132,3 +132,17 @@ test('an unexplained managed pair without a scoped rule cannot be dropped by leg
     await assert.rejects(runRebuild(d,{...req,expectedPreview:preview.previewId}),{code:'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE'});
     assert.deepEqual(trace.filter(e=>!e.startsWith('build:')),[]);
 });
+
+test('blocked desired transit without a live channel or an ordinary scope has a safe fallback', async () => {
+    const { d, trace } = fixture();
+    const build = d.build;
+    d.build = async (...args) => ({ ...await build(...args), transit: { after: [{ id: 'fixture' }], blocked: true } });
+    d.inspectOrdinaryScoped = async () => assert.fail('unrelated transit must not enter ordinary scoped inspection');
+    const request = { linkId: 'm' };
+    const preview = await runRebuild(d, { ...request, preview: true });
+    assert.deepEqual([preview.allowed, preview.transitBlocked, preview.transitRefusal], [false, true, 'guarded-preflight']);
+    await assert.rejects(runRebuild(d, { ...request, expectedPreview: preview.previewId }), {
+        code: 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', preview,
+    });
+    assert.deepEqual(trace.filter(event => !event.startsWith('build:')), []);
+});

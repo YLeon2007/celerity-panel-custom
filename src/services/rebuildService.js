@@ -1,7 +1,8 @@
 'use strict';
 const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled}=require('./rebuildMode');
-const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,isOrdinaryMembershipConsent,isOrdinaryScopedPreview,portalIdentityRequired,peerIdentityRequired}=require('./rebuildCoordinator');
+const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,isOrdinaryMembershipConsent,isOrdinaryScopedPreview}=require('./rebuildCoordinator');
+const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired}=require('./rebuildOrdinaryScopedRefusals');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
 const {withNodes,makeLocks,cutoverOwner,nodeLockVerifier,persistUnreachableIntent}=require('./rebuildLocks');
@@ -349,14 +350,20 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         // The separate ordinary lifecycle hook gets only a proved anchor.
         const serialEligible=env.C3_REBUILD_CHAIN_APPLY==='1'&&(!!serial||stockSerialAvailable)&&!retire&&!nodeSelected&&!req.remove&&(req.preview===true||req.expectedPreview?.length===128);
         let stockInputs, accountPorts, accountExits, checkClientAuthority, selectedMainComposition, ordinaryMainComposition, ordinaryMainAdmission;
-        let scopedInputs;
+        let scopedInputs, scopedInputRefusal;
         const scopedOutcomes=new WeakSet();
-        const scopedEligible=scopedMode(env)&&alreadyHeld===undefined&&!retire&&!req.remove&&!settledRelay&&
-            (nodeSelected||!!req.linkId)&&!Object.hasOwn(req,'acceptClientChanges')&&stockSerialAvailable&&
-            connectBoundRelay===createBoundRelayTransport&&compose===composeRebuildProfiles&&
-            typeof env.ENCRYPTION_KEY==='string'&&env.ENCRYPTION_KEY.trim().length>=32;
-        const scopedConfirmed=scopedEligible&&!req.preview&&isOrdinaryScopedPreview(req);
-        const scopedRead=scopedEligible&&typeof prepareOrdinaryScopedNative==='function'&&(req.preview===true||scopedConfirmed);
+        const eligibilityRefusal=(()=>{
+            if(!scopedMode(env))return scopedReason.MODE;
+            if(alreadyHeld!==undefined||retire||req.remove||settledRelay||(!nodeSelected&&!req.linkId)||
+                Object.hasOwn(req,'acceptClientChanges'))return scopedReason.REQUEST;
+            if(!stockSerialAvailable||connectBoundRelay!==createBoundRelayTransport||compose!==composeRebuildProfiles)
+                return scopedReason.STOCK_DEPENDENCIES;
+            if(typeof env.ENCRYPTION_KEY!=='string'||env.ENCRYPTION_KEY.trim().length<32)return scopedReason.ENCRYPTION_KEY;
+        })();
+        const scopedConfirmed=!eligibilityRefusal&&!req.preview&&isOrdinaryScopedPreview(req);
+        const scopedReadRefusal=eligibilityRefusal??(typeof prepareOrdinaryScopedNative!=='function' ? scopedReason.NATIVE_READER
+            : req.preview===true||scopedConfirmed ? undefined : scopedReason.CONFIRMATION_REQUIRED);
+        const scopedRead=scopedReadRefusal===undefined;
         const ordinaryEligible=nodeSelected&&!settledRelay&&!req.remove&&alreadyHeld===undefined&&
             env.C3_REBUILD_CHAIN_APPLY==='1'&&stockSerialAvailable&&connectBoundRelay===createBoundRelayTransport&&
             compose===composeRebuildProfiles&&typeof env.ENCRYPTION_KEY==='string'&&env.ENCRYPTION_KEY.trim().length>=32;
@@ -548,8 +555,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 if(!req.preview&&!serialEligible&&transit?.blocked&&req.expectedPreview?.length!==128)
                     throw fail('REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE');
                 const stockMain=(transit?.blocked||withdrawal)&&serialEligible&&!serial;
-                const scopedMain=scopedRead&&(extraRelayDesired||extraRelayApplied)&&
-                    !singleton&&ids.length>=3&&ids.length<=128&&links.length>0&&links.length<=128;
+                const extraRelayScoped=extraRelayDesired||extraRelayApplied;
+                const scopedMainRefusal=scopedReadRefusal??(!extraRelayScoped ? scopedReason.SCOPE_MISSING
+                    : singleton||ids.length<3||ids.length>128||!links.length||links.length>128 ? scopedReason.COMPONENT_SCOPE : undefined);
+                const scopedMain=scopedMainRefusal===undefined;
                 states=await installedStates(ids,{});
                 const kcpLinks=links.filter(link=>link.tunnelTransport==='kcp');
                 let kcpVersions;
@@ -679,10 +688,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const clientAuthority=[...states.values()].every(state=>hasDirectLifecycle(state)&&state.routeGroup==null&&
                     state.routingMode==='follow-relay'&&state.routingVersion===1) && (!singleton||states.size===1)
                     ? ids.map(id=>[id,states.get(id)??null,bindings.get(id)?.generation??null,bindings.get(id)?.binding??null]) : false;
-                if(scopedMain&&!accountExitsByRelay.size&&!accountMaps.size&&clientAuthority!==false&&
-                    Link.db&&Link.db===Node.db&&Link.db===State.db&&
-                    prepared.every((row,i)=>!Object.hasOwn(row,'_rebuildVless')||Object.hasOwn(links[i],keyEnvelopeField)))
-                    scopedInputs={composition,coreIdentities};
+                if(!scopedMain)scopedInputRefusal=scopedMainRefusal;
+                else if(accountExitsByRelay.size)scopedInputRefusal=scopedReason.ACCOUNT_EXITS;
+                else if(accountMaps.size)scopedInputRefusal=scopedReason.ACCOUNT_MAPS;
+                else if(clientAuthority===false)scopedInputRefusal=scopedReason.CLIENT_AUTHORITY;
+                else if(!Link.db||Link.db!==Node.db||Link.db!==State.db)scopedInputRefusal=scopedReason.DATABASE;
+                else if(!prepared.every((row,i)=>!Object.hasOwn(row,'_rebuildVless')||Object.hasOwn(links[i],keyEnvelopeField)))
+                    scopedInputRefusal=scopedReason.LINK_KEYS;
+                else scopedInputs={composition,coreIdentities};
                 if(transit?.blocked||withdrawal){
                     const keysSettled=prepared.every((link,i)=>!Object.hasOwn(link,'_rebuildVless')||Object.hasOwn(links[i],keyEnvelopeField));
                     transit.serial=serialEligible&&keysSettled;
@@ -739,7 +752,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             ? {clientAuthority,extraEdit:{before:extraClientRoster.applied,after:editedExtraPublication.update}} : false;
                     }
                 }
-                return {coreIdentities,kcpVersions,transit,extraRelayScoped:extraRelayDesired||extraRelayApplied,extraRelayPaths,
+                return {coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,scopedInputRefusal,
                     accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,
                     ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true})}),candidates:candidates.map(p=>{
                     if(p.profile!=='main')return p;
@@ -748,7 +761,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 })};
             },
             async inspectOrdinaryScoped({nodes,links,preimages,candidates,anchor,linkVersion,checkSnapshot}){
-                if(!scopedInputs||!anchor)return;
+                if(!scopedInputs)return scopedInputRefusal??scopedReason.INSPECTION;
+                if(!anchor)return scopedReason.ANCHOR;
                 const {composition,coreIdentities}=scopedInputs;
                 const root=env.ENCRYPTION_KEY, owns=nodes.map(nodeLockVerifier);
                 const held=()=>scopedMode(env)&&root===env.ENCRYPTION_KEY&&owns.every(check=>check());
@@ -782,17 +796,22 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     await checkClientAuthority(true,{membershipWindow:true,session});
                     return verifyHostAuthority();
                 };
+                let observation=scopedReason.PREDECESSOR;
                 try {
                     const selection=ordinarySelectorPredecessors(composition,preimages,candidates,nodeSelected?req.nodeId:undefined);
-                    if(!selection||!ordinaryRelayPeers(selection.portalId,states,bindings,roles))return;
+                    if(!selection)return observation;
+                    observation=scopedReason.RELAY_PEERS;
+                    if(!ordinaryRelayPeers(selection.portalId,states,bindings,roles))return observation;
                     const {portalId,inboundTag,prior}=selection;
+                    observation=scopedReason.BUSINESS_READINESS;
                     const {observeProfilePins}=require('./rebuildOrdinaryLifecycle');
                     const {mainCardIdentity,mainCardBinding}=require('./rebuildMainAuthority');
                     const {deriveOrdinaryScopedStageImages}=require('./rebuildOrdinaryScopedStageImages');
                     const {planOrdinaryScopedActivation}=require('./rebuildOrdinaryScopedApply');
                     const { planOrdinaryScopedPathObservations, createOrdinaryScopedPathObserver }=require('./rebuildOrdinaryScopedPathProof');
                     const { prepareOrdinaryScopedBusiness }=require('./rebuildOrdinaryScopedBusiness');
-                    if(typeof prepareOrdinaryScopedBusiness!=='function')return;
+                    if(typeof prepareOrdinaryScopedBusiness!=='function')return observation;
+                    observation=scopedReason.AUTHORITY_OBSERVATION;
                     await verify();
                     const unpinned=composition.nodes.filter(node=>{
                         if(bindings.has(String(node._id)))return false;
@@ -811,21 +830,26 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     };
                     for(const node of composition.nodes){
                         const id=String(node._id), transport=transports.get(id);
+                        observation=scopedReason.DIRECT_AUTHORITY;
                         const direct=await readDirectAuthority(id,transport);
                         peers.set(id,{transport,direct});
                         roster.push({id,role:roles.get(id),...(direct&&{direct})});
+                        observation=scopedReason.PROFILE_PINS;
                         const pins=await observeProfilePins(transport);
+                        observation=scopedReason.PROFILE_PREIMAGE;
                         for(const [i,profile] of ['main','bridge'].entries()){
                             const [sha256,generation]=pins[i];
                             const bytes=await transport.readOrdinaryScopedProfile(profile,sha256);
                             if(!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>(8<<20)||scopedDigest(bytes)!==sha256||
-                                !isDeepStrictEqual(JSON.parse(bytes.toString('utf8')),preimages.find(row=>row.nodeId===id&&row.profile===profile)?.config))return;
+                                !isDeepStrictEqual(JSON.parse(bytes.toString('utf8')),preimages.find(row=>row.nodeId===id&&row.profile===profile)?.config))return observation;
                             const pin={nodeId:id,profile,sha256,generation:generation.join(':')};
                             before.push(pin);
                             current.push({...pin,bytes});
                         }
-                        if(!isDeepStrictEqual(await observeProfilePins(transport),pins))return;
+                        observation=scopedReason.PROFILE_GENERATION;
+                        if(!isDeepStrictEqual(await observeProfilePins(transport),pins))return observation;
                     }
+                    observation=scopedReason.STAGE_IMAGES;
                     const target=candidates.map(({nodeId,profile,config})=>({nodeId,profile,bytes:Buffer.from(profileBytes(config))}));
                     const admissionSha256=scopedDigest(linkSnapshotBytes({linkVersion,anchor:String(anchor._id),portalId,inboundTag,
                         cards:composition.nodes.map(node=>[String(node._id),mainCardBinding(node)]).sort(),
@@ -836,20 +860,24 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         const images=deriveOrdinaryScopedStageImages(stageInput), plan=images&&planOrdinaryScopedActivation(images.plannerInput);
                         return plan?[{stageInput,images,plan}]:[];
                     });
-                    if(qualified.length!==1)return;
+                    if(qualified.length!==1)return observation;
                     const [{stageInput,images,plan}]=qualified;
                     const timeout=30*60*1000;
+                    observation=scopedReason.NATIVE_READINESS;
                     const native=await prepareOrdinaryScopedNative({images,plan,composition,links,portalId,inboundTag,peers,transports,
                         states,bindings,sync,verify,verifyOwner,timeout});
                     if(!native||typeof native.binding!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(native.binding)||
                         !(native.bootstraps instanceof Map)||
-                        !['readHost','testMain','verifyReconciled','verifyOpening'].every(method=>typeof native[method]==='function'))return;
+                        !['readHost','testMain','verifyReconciled','verifyOpening'].every(method=>typeof native[method]==='function'))return observation;
+                    observation=scopedReason.PATH_READINESS;
                     const previewPath=planOrdinaryScopedPathObservations(images.plannerInput,native.addresses);
-                    if(previewPath.planDigest!==plan.planDigest)return;
+                    if(previewPath.planDigest!==plan.planDigest)return observation;
+                    observation=scopedReason.WINDOW_READINESS;
                     const touched=new Set(plan.steps.map(step=>step.nodeId));
                     if(native.bootstraps.size!==touched.size||[...touched].some(id=>!native.bootstraps.has(id)||
-                        typeof transports.get(id)?.openOrdinaryScopedMainWindow!=='function'))return;
+                        typeof transports.get(id)?.openOrdinaryScopedMainWindow!=='function'))return observation;
                     for(const id of touched)peers.get(id).bootstrap=native.bootstraps.get(id);
+                    observation=scopedReason.AUTHORITY_OBSERVATION;
                     await verify();
                     const binding=scopedDigest(JSON.stringify(['ordinary-scoped-mounted-v1',previewPath,native.binding]));
                     return {binding,steps:plan.steps,async activate(input,owner){
@@ -902,8 +930,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         return outcome;
                     }};
                 }catch{
-                    // Observation failure stays a blocked Preview or Confirm.
-                    return undefined;
+                    // Only the current fixed step crosses the public boundary.
+                    return observation;
                 }
             },
             async inspectOrdinaryLifecycle({nodes,links,preimages,candidates,lifecycle,anchor,singleton,checkSnapshot}){

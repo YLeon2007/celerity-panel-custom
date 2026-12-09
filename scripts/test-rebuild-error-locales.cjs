@@ -3,12 +3,14 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { readFileSync } = require('node:fs');
+const { createHash } = require('node:crypto');
 const { join } = require('node:path');
 const vm = require('node:vm');
 const ejs = require('ejs');
 const { t } = require('../src/middleware/i18n');
 const { installCheckIds, publicInstallFailure } = require('../src/services/rebuildRelayInstallDiagnostics');
 const { operationErrorMessage, publicOperationErrorCode } = require('../src/services/rebuildOperationErrors');
+const { ordinaryScopedReasons } = require('../src/services/rebuildOrdinaryScopedRefusals');
 
 const languages = ['en', 'ru', 'zh-CN'];
 const copy = Object.fromEntries(languages.map(lang => [lang, require(`../src/locales/${lang}.json`)]));
@@ -44,14 +46,16 @@ test('explicit RU/EN/ZH keys and placeholder parity on the rebuild reason surfac
     }
 });
 
-function preview(lang, canRemoveUnreachable) {
+function preview(lang, canRemoveUnreachable, document = {}) {
     const filename = join(__dirname, '..', 'views/partials/rebuild-preview.ejs');
     const html = ejs.render(readFileSync(filename, 'utf8'), {
         lang, t: key => t(key, lang), locales: copy[lang], canRemoveUnreachable,
     }, { filename });
-    const window = {}, context = vm.createContext({ window, document: {}, fetch() { assert.fail('display cannot dispatch'); } });
+    const window = {}, context = vm.createContext({ window, document, fetch() { assert.fail('display cannot dispatch'); } });
     vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
-    vm.runInContext(read('public/js/rebuild-preview.js'), context);
+    const asset = read('public/js/rebuild-preview.js');
+    assert.equal(html.match(/\/js\/rebuild-preview\.js\?v=([0-9a-f]{16})/)[1], createHash('sha256').update(asset).digest('hex').slice(0, 16));
+    vm.runInContext(asset, context);
     return window.C3RebuildPreview;
 }
 
@@ -96,6 +100,46 @@ test('scoped portal lifecycle has its own localized, bounded Apply refusal', () 
         assert.equal(browser.describeApplyFailure(409, error).message, expected[lang]);
         assert.notEqual(browser.describeApplyFailure(409, { ...error, outcome: 'unknown' }).message, expected[lang]);
         assert.notEqual(browser.describeApplyFailure(409, { ...error, reason: 'live-scoped-transition-unavailable' }).message, expected[lang]);
+    }
+});
+
+for (const lang of languages) test(`ordinary scoped Preview and Confirm display each fixed refusal (${lang})`, async () => {
+    const labels = copy[lang].network.rebuildPreview;
+    const reasons = labels.ordinaryScopedRefusals;
+    assert.deepEqual(Object.keys(reasons).sort(), Object.values(ordinaryScopedReasons).sort());
+    assert.equal(new Set(Object.values(reasons)).size, Object.keys(reasons).length);
+    const elements = new Map();
+    const get = (suffix = '') => {
+        if (!elements.has(suffix)) elements.set(suffix, {});
+        return elements.get(suffix);
+    };
+    get().showModal = () => { get().open = true; };
+    get().close = () => { get().open = false; get().onclose(); };
+    const browser = preview(lang, false, { getElementById: id => get(id.replace(/^rebuildPreview/, '')) });
+    const report = { allowed: false, transitBlocked: true, nodes: [], previewId: 'a'.repeat(128) };
+    for (const [reason, message] of Object.entries(reasons)) {
+        assert.ok(message.trim());
+        assert.deepEqual(params(message), []);
+        assert.equal(t(`network.rebuildPreview.ordinaryScopedRefusals.${reason}`, lang), message);
+        const pending = browser.confirmDeploy({ report: { ...report, transitRefusal: reason }, removing: false, lookupNode: () => null });
+        assert.equal(get().open, true);
+        assert.equal(get('Warning').hidden, false);
+        assert.ok(get('Warning').textContent.includes(message), reason);
+        assert.equal(get('Apply').hidden, true);
+        get('Apply').onclick();
+        assert.equal(get().open, true);
+        get('Cancel').onclick();
+        assert.equal(await pending, null);
+        const error = { code: 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', reason, outcome: 'not-dispatched', retryAllowed: false, message: marker };
+        assert.equal(browser.describeApplyFailure(409, error).message, message);
+        assert.notEqual(browser.describeApplyFailure(409, { ...error, outcome: 'unknown' }).message, message);
+    }
+    for (const reason of ['guarded-preflight', 'REBUILD_ORDINARY_SCOPED_UNLISTED', '__proto__', marker]) {
+        const pending = browser.confirmDeploy({ report: { ...report, transitRefusal: reason }, removing: false, lookupNode: () => null });
+        assert.ok(get('Warning').textContent.includes(labels.transitBlocked));
+        assert.ok(!get('Warning').textContent.includes(reason));
+        get('Cancel').onclick();
+        assert.equal(await pending, null);
     }
 });
 

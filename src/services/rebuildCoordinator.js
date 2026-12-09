@@ -8,6 +8,7 @@ const {refuseStaleKcpPreview}=require('./rebuildKcpAdmission');
 const {hasAccountProfile,planAccountApply}=require('./rebuildAccountApply');
 const {summarize,matchesMembership,proveManagedMembership,admitLifecycle}=require('./rebuildClientChanges');
 const {isExtraInboundExitRefusal}=require('./rebuildExit');
+const {ordinaryScopedReasons:scopedReason,isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired}=require('./rebuildOrdinaryScopedRefusals');
 // The preview fingerprint is opaque and expires when the panel restarts.
 const previewKey=randomBytes(32);
 // Only a real unset-membership Preview selects the non-stale Apply owner.
@@ -36,8 +37,7 @@ function isOrdinaryScopedPreview(req) {
 }
 const fail = code => Object.assign(new Error(code), {code});
 const liveScopedTransitionUnavailable = 'live-scoped-transition-unavailable';
-const portalIdentityRequired = 'REBUILD_PORTAL_IDENTITY_REQUIRED';
-const peerIdentityRequired = 'REBUILD_SCOPED_PEER_IDENTITY_REQUIRED';
+const guardedTransitRefusal = 'guarded-preflight';
 // Only coordinator-generated refusal reports are safe to send over HTTP.
 const publicPreviews = new WeakMap();
 function previewRefusal(code, preview) {
@@ -232,7 +232,7 @@ async function runGraph(d, req, retire = false) {
             const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
             progress?.success();
             progress?.start('servers');
-            const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,ordinaryMain,ordinaryMembership,lifecycleCard}=
+            const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,ordinaryMain,ordinaryMembership,lifecycleCard,scopedInputRefusal}=
                 await d.build(nodes,desired,retirement,singleton,explicitAnchor);
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
@@ -373,13 +373,29 @@ async function runGraph(d, req, retire = false) {
             const accountExitPreviewOnly=accountScope&&!accountActivation;
             const scopedConfirmation=!req.preview&&isOrdinaryScopedPreview(req);
             let ordinaryScoped, scopedRefusal;
-            if(extraRelayScoped&&(req.preview||scopedConfirmation)&&!retire&&!req.remove&&!accepts&&anchor&&!singleton&&!removed.length&&
-                !protectedChanged&&safeClients&&!lifecycleRefusal&&!memberships.length&&!accountScope&&
-                clientAuthority!==false&&!exactProfiles&&d.inspectOrdinaryScoped){
-                const inspection=await d.inspectOrdinaryScoped({nodes,links,preimages,candidates,
-                    anchor,linkVersion,checkSnapshot:()=>checkSnapshot(true)});
-                if(inspection===portalIdentityRequired||inspection===peerIdentityRequired)scopedRefusal=inspection;
-                else ordinaryScoped=inspection;
+            if((extraRelayScoped||scopedConfirmation)&&!lifecycleRefusal){
+                if(!extraRelayScoped)scopedRefusal=scopedReason.SCOPE_MISSING;
+                else if(retire||req.remove||accepts)scopedRefusal=scopedReason.REQUEST;
+                else if(!req.preview&&!scopedConfirmation)scopedRefusal=scopedReason.CONFIRMATION_REQUIRED;
+                else if(!anchor)scopedRefusal=scopedReason.ANCHOR;
+                else if(singleton)scopedRefusal=scopedReason.COMPONENT_SCOPE;
+                else if(removed.length)scopedRefusal=scopedReason.REMOVED_LINKS;
+                else if(memberships.length)scopedRefusal=scopedReason.MEMBERSHIP;
+                else if(protectedChanged)scopedRefusal=scopedReason.PROTECTED_CLIENTS;
+                else if(!safeClients)scopedRefusal=scopedReason.CLIENT_SAFETY;
+                else if(accountScope){
+                    scopedRefusal=scopedInputRefusal===scopedReason.ACCOUNT_EXITS ? scopedReason.ACCOUNT_EXITS
+                        : accountMaps?.size ? scopedReason.ACCOUNT_MAPS : scopedReason.ACCOUNT_SCOPE;
+                }else if(clientAuthority===false)scopedRefusal=scopedReason.CLIENT_AUTHORITY;
+                else if(exactProfiles)scopedRefusal=scopedReason.EXACT_PROFILES;
+                else if(typeof d.inspectOrdinaryScoped!=='function')scopedRefusal=scopedReason.INSPECTION;
+                else {
+                    const inspection=await d.inspectOrdinaryScoped({nodes,links,preimages,candidates,
+                        anchor,linkVersion,checkSnapshot:()=>checkSnapshot(true)});
+                    if(isOrdinaryScopedRefusal(inspection))scopedRefusal=inspection;
+                    else if(!inspection||typeof inspection!=='object')scopedRefusal=scopedReason.INSPECTION;
+                    else ordinaryScoped=inspection;
+                }
                 if(ordinaryScoped){
                     fingerprint.update(JSON.stringify(['ordinary-scoped-v1',ordinaryScoped.binding]));
                     const counts=new Map();
@@ -448,10 +464,10 @@ async function runGraph(d, req, retire = false) {
             if(clientChanges.length)result.clientChanges=clientChanges;
             if(admissible&&!clientAccepted)Object.assign(result,{clientChangesConfirmable:true,acceptClientChanges:consent});
             if(accountExitPreviewOnly)result.accountExitPreviewOnly=true;
-            if(transitBlocked)result.transitBlocked=true;
-            if(lifecycleRefusal)result.transitRefusal=lifecycleRefusal;
-            else if(transitBlocked&&scopedRefusal)result.transitRefusal=scopedRefusal;
-            else if(transitBlocked&&liveScoped)result.transitRefusal=liveScopedTransitionUnavailable;
+            if(transitBlocked){
+                result.transitBlocked=true;
+                result.transitRefusal=lifecycleRefusal??scopedRefusal??(liveScoped?liveScopedTransitionUnavailable:guardedTransitRefusal);
+            }
             if((scopedNoOp&&!accountScope)||accountActivation&&accountPlan.kind==='unchanged')result.noChanges=true;
             if(survivor)result.survivorPreview=linkVersion+survivor.digest('hex');
             if(d.nodeRole&&!scopedNoOp&&(req.preview||!result.allowed||stale))addExitImpacts(report,links,observedMain,candidates,d.nodeRole,d.nodeName,!!req.remove,transit);
@@ -482,7 +498,7 @@ async function runGraph(d, req, retire = false) {
                 throw previewRefusal('REBUILD_PREVIEW_CHANGED',result);
             }
             if(lifecycleRefusal)throw beforeDeleteDispatch(previewRefusal('REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE',result));
-            if(!result.allowed)throw previewRefusal(accountExitPreviewOnly?'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY':result.transitRefusal?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':
+            if(!result.allowed)throw previewRefusal(accountExitPreviewOnly?'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY':transitBlocked&&liveScoped?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':
                 routingNodes.size?'REBUILD_MAIN_ROUTING_SERVICE_REQUIRED':
                 transitBlocked?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':
                 !protectedChanged&&!singletonCompatible?'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED':'REBUILD_CLIENT_CHANGE',result);
@@ -597,4 +613,4 @@ async function runGraph(d, req, retire = false) {
         });
     });
 }
-module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview};
+module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview};
