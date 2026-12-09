@@ -1,5 +1,7 @@
 'use strict';
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const { join } = require('node:path');
 const test = require('node:test');
 const { createOrdinaryScopedPathNative } = require('../rebuildOrdinaryScopedPathNative');
 
@@ -21,4 +23,38 @@ test('successful observation requires a closing connection check', async () => {
     const native = createOrdinaryScopedPathNative({ transports: new Map([[nodeId, transport]]), touched: new Set(), verify: async () => true });
     await assert.rejects(native.readHost(request), { code: 'REBUILD_ORDINARY_SCOPED_PATH_UNPROVED' });
     assert.equal(calls, 2);
+});
+
+test('the host observer parses complete systemctl output and refuses duplicate or missing properties', () => {
+    const source = join(__dirname, '../rebuildOrdinaryScopedPathNative.py');
+    const python = String.raw`
+import runpy
+import subprocess
+import sys
+from unittest.mock import patch
+
+unit = runpy.run_path(sys.argv[1])['unit']
+rows = [b'LoadState=loaded', b'ActiveState=active', b'SubState=running',
+        b'MainPID=42', b'InvocationID=' + b'a' * 32, b'Job=0',
+        b'ExecStart={ path=/usr/local/bin/xray ; argv[]=/usr/local/bin/xray run ; }',
+        b'NeedDaemonReload=no']
+
+def observe(lines):
+    reply = subprocess.CompletedProcess([], 0, b'\n'.join(lines) + b'\n', b'')
+    with patch.object(subprocess, 'run', return_value=reply) as command:
+        result = unit('xray.service')
+    assert command.call_args.args[0][-2:] == ['--', 'xray.service']
+    return result
+
+assert observe(rows) == dict(line.decode().split('=', 1) for line in rows)
+for malformed in (rows + [b'MainPID=99'], rows[:-1]):
+    try:
+        observe(malformed)
+    except AssertionError:
+        continue
+    raise AssertionError('accepted a duplicate or missing property')
+`;
+    const result = spawnSync('/usr/bin/python3', ['-IB', '-c', python, source], { encoding: 'utf8', timeout: 5000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
 });

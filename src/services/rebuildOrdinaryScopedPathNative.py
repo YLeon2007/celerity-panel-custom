@@ -63,7 +63,7 @@ def unit(name):
     result = subprocess.run(['/usr/bin/systemctl', 'show', '--all', *['-p' + k for k in keys], '--', name],
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=2)
     assert not result.stderr and len(result.stdout) <= 16384
-    row = unique(line.split('=', 1) for line in result.stdout.decode().splitlines())
+    row = unique([line.split('=', 1) for line in result.stdout.decode().splitlines()])
     assert set(row) <= set(keys) and set(keys) - row.keys() <= {'ExecStart'}
     row.setdefault('ExecStart', '')
     assert row['Job'] in ('', '0') and row['NeedDaemonReload'] == 'no'
