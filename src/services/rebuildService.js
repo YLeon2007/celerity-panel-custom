@@ -375,6 +375,113 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         transports.clear();
         if(results.some(x=>x.status==='rejected'))throw fail('REBUILD_TRANSPORT_CLEANUP_FAILED');
     }
+    async function mainRecovery(id, readOnly) {
+        const db=Link.db;
+        if(!stockSerialAvailable||!db?.db||db!==Node.db||db!==State.db||
+            typeof locks.withMainCutoverRecovery!=='function'||!isRebuildEnabled(env))return null;
+        const {PATHS}=require('./rebuildMainStorage');
+        const {createFileCutoverJournal,readMainCutover}=require('./rebuildTransitCutoverJournal');
+        const {createCutoverArtifactStore}=require('./rebuildTransitCutoverArtifacts');
+        const {createMainCutoverResolution,collectionName}=require('./rebuildMainCutoverResolution');
+        const {COLLECTION:publications,withoutNodeTelemetry}=require('./rebuildMainPublicationEvidence');
+        const {mainCardIdentity,observeMain}=require('./rebuildMainAuthority');
+        const {bindLegacyMainPlan}=require('./rebuildMainResolvePlan');
+        const {createMainRecoveryBridge}=require('./rebuildMainRecoveryBridge');
+        const read={readPreference:'primary',readConcern:{level:'majority'},timeoutMS:5000};
+        const rows=db.db.collection(collectionName);
+        const retained=await db.collection('c3_rebuild_locks').findOne({_id:'apply'},read);
+        const identity=retained?.cutover;
+        const active=identity?.scope===id&&identity?.operationId===id;
+        const terminal=await rows.findOne({_id:id},read);
+        if(!active&&!terminal)return null;
+        const journal=createFileCutoverJournal({directory:PATHS.journal});
+        const root=env.ENCRYPTION_KEY;
+        const artifacts=typeof root==='string'&&root.trim().length>=32&&createCutoverArtifactStore({directory:PATHS.artifacts,
+            key:Buffer.from(hkdfSync('sha256',root,'celerity/rebuild/main/v1','artifacts',32))});
+        const need=(ok)=>{if(!ok)throw fail('REBUILD_MAIN_PLAN_UNPROVED');};
+        const resolver=createMainCutoverResolution({db,locks,journal,artifacts,async prepare({identity,roster,verify,state}) {
+            // A retained v3 write before panel publication is eligible. A paired
+            // agent-config transition needs both sealed profiles and is distinct.
+            need(artifacts&&state.status==='unknown'&&!state.terminalProof);
+            const transports=new Map(),bindings=new Map();
+            const inRoster=new Set(roster);
+            const readCards=()=>Node.find({_id:{$in:roster}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT}`)
+                .read('primary').readConcern('majority').lean();
+            const ordered=rows=>[...rows].sort((a,b)=>String(a._id).localeCompare(String(b._id)));
+            const scope=async()=>{
+                const inventory=(await observedLinks()).filter(row=>row.active===true||row.rebuildDelete);
+                need(inventory.length<=2048&&isDeepStrictEqual(componentFor(inventory,[roster[0]]),roster));
+                const links=ordered(inventory.filter(row=>inRoster.has(String(row.portalNode))&&inRoster.has(String(row.bridgeNode))));
+                need(links.length&&links.length<=128&&links.every(row=>row.active===true&&!row.rebuildDelete&&!row.lifecycle&&!isKcp(row)));
+                return links;
+            };
+            const panelPublication=()=>db.db.collection(publications).findOne({_id:id},read);
+            try {
+                await verify();
+                const cards=ordered(await readCards()),links=await scope(),states=await installedStates(roster,{});
+                need(cards.length===roster.length&&cards.every(node=>node.active===true&&node.type==='xray'&&!node.useCustomConfig&&
+                    !inconsistentPublishedKey(node))&&await panelPublication()===null);
+                const cardPins=cards.map(withoutNodeTelemetry),linkPins=links.map(linkSnapshotBytes);
+                const dbFence=async()=>{
+                    await verify();
+                    need(env.ENCRYPTION_KEY===root&&isDeepStrictEqual(ordered(await readCards()).map(withoutNodeTelemetry),cardPins)&&
+                        isDeepStrictEqual((await scope()).map(linkSnapshotBytes),linkPins)&&
+                        isDeepStrictEqual(await installedStates(roster,{}),states)&&await panelPublication()===null);
+                    await assertNoRelayAccountIntent();
+                    return verify();
+                };
+                await dbFence();
+                const checkBinding=await openTransports(cards,states,transports,bindings,verify,undefined,true);
+                const verifyAuthority=async()=>{
+                    await dbFence();
+                    for(const [peer,binding] of bindings)await checkBinding(peer,binding);
+                    return verify();
+                };
+                need(!(await readRelayAccountExits(L2tpUser,{states,bindings,verifyLock:verify})).size);
+                const roles=new Map(cards.map(node=>[String(node._id),node.role??node.cascadeRole]));
+                const {endpointVersions}=await observeCompositionCores({ids:roster,links,roles,transports});
+                const composition=await prepareComposition({nodes:cards,links,ids:roster,states,endpointVersions,
+                    readBridgeMain:peer=>transports.get(peer).read('main')});
+                need(composition.links.every((link,i)=>!Object.hasOwn(link,'_rebuildVless')||Object.hasOwn(links[i],keyEnvelopeField)));
+                composition.followRelayStates=[...states.values()];
+                await verifyTunnelTrust(composition.links,composition.panelTls,transports);
+                const before=[],peers=new Map();
+                const {hasAccountProfile}=require('./rebuildAccountApply');
+                for(const card of cards){
+                    const peer=String(card._id),transport=transports.get(peer),binding=bindings.get(peer)?.binding;
+                    const host=binding??mainCardIdentity(card);
+                    const authoritySha256=scopedDigest(JSON.stringify(['rebuild-main-apply-peer-v1',peer,binding?.host??card.ip,
+                        binding?.port??card.ssh?.port??22,binding?.username??card.ssh?.username??'root',host.machineId,host.sshHostKeySha256]));
+                    for(const profile of ['main','bridge']){
+                        const config=await transport.read(profile)??{inbounds:[]};
+                        need(!hasAccountProfile(config));
+                        before.push({nodeId:peer,profile,config});
+                    }
+                    // Untouched peers may have no agent. Only observed managed
+                    // tags may participate in the journal's planner digest.
+                    let managed;
+                    try { managed=(await observeMain(transport,card,false,false,true)).flows.map(([tag])=>tag); }
+                    catch { /* Its absence prevents this node taking a journal step. */ }
+                    peers.set(peer,{authoritySha256,managed});
+                }
+                const {stepNodes}=bindLegacyMainPlan({journal,artifacts,identity,head:state.head,heldNodeIds:roster,
+                    composition,appliedLinks:links,before,peers});
+                need([...state.confirmed,...(state.pending?[state.pending]:[])].every(entry=>!states.has(stepNodes[entry.step.id])));
+                await verifyAuthority();
+                return createMainRecoveryBridge({stepNodes,nodes:cards,transports,bindings,verify,verifyAuthority,closeTransports,
+                    async agentHealthy(card){
+                        return (await sync._sendAgentRequest(card,'GET','/health',null,{timeout:1000}))?.status===200;
+                    }});
+            }catch(error){
+                await closeTransports(transports);
+                throw error;
+            }
+        }});
+        if(!readOnly)return resolver.resolve(id);
+        if(active)readMainCutover(journal,identity);
+        const result=terminal?await resolver.getTerminal(id):{operationId:id,status:'unknown',applyOutcome:'unknown'};
+        return {...result,kind:'apply',recovery:'main-cutover'};
+    }
     async function verifyDraftKcp(link,nodes,alreadyHeld){
         gate();
         return underApply(alreadyHeld,async verify=>{
@@ -1641,6 +1748,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         return unreachable;
     };
     return {execute,recomposeLegacy,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,reattestRelayMain,...relayRemoval,...relayRetire,
+        resolveMainCutover:id=>mainRecovery(id,false),getMainCutover:id=>mainRecovery(id,true),
         resolveMembershipOperation:(id,binding)=>{gate();return membershipRecovery.resolve(id,binding);},
         getMembershipOperation:(id,binding)=>membershipRecovery.get(id,binding),
         previewUnreachableLink:(...args)=>unreachableRemoval().preview(...args),

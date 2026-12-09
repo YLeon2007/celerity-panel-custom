@@ -28,6 +28,7 @@ function need(condition, reason = 'evidence-missing') {
 const sameImage = (left, right) => left.bytes.equals(right.bytes) && equal(left.metadata, right.metadata);
 const imagePin = image => ({ sha256: digest(image.bytes), metadata: image.metadata });
 const publicProfiles = nodes => nodes.map(nodeId => ({ nodeId, label: 'main' }));
+const mismatch = nodeId => { throw { [refusal]: 'mismatch', profiles: publicProfiles([nodeId]) }; };
 
 function rawMain(data) {
     need(Buffer.isBuffer(data) && data.length > 0 && data.length <= MAX_MAIN);
@@ -222,7 +223,7 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare })
             for (const [nodeId, chain] of chains) {
                 const image = images.get(nodeId);
                 const position = chain.images.findLastIndex((candidate, index) => index <= chain.cap && sameImage(image, candidate));
-                need(position >= 0, 'mismatch');
+                if (position < 0) mismatch(nodeId);
                 const started = pending.get(nodeId);
                 if (started) {
                     need(position === started.index - 1 && image.agent === 'ready', 'unconfirmed');
@@ -298,8 +299,14 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare })
         return terminalResult(id, terminal);
     }
 
-    return Object.freeze({ async resolve(id) {
-        const unknown = reason => ({ operationId: valid(uuid, id) ? id : null, status: 'unknown', applyOutcome: 'unknown', reason });
+    return Object.freeze({ async getTerminal(id) {
+        const row = valid(uuid, id) && await get(id);
+        try { if (row) return await terminalResult(id, row); }
+        catch { /* An unreleased owner remains unknown. */ }
+        return { operationId: id, status: 'unknown', applyOutcome: 'unknown' };
+    }, async resolve(id) {
+        const unknown = (reason, profiles) => ({ operationId: valid(uuid, id) ? id : null, status: 'unknown', applyOutcome: 'unknown',
+            reason, ...(profiles && { profiles }) });
         if (!valid(uuid, id)) return unknown('evidence-missing');
         try {
             const prior = await get(id);
@@ -316,7 +323,7 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare })
             if (error?.code === 'REBUILD_MAIN_CUTOVER_NOT_RETAINED' || error?.code === 'REBUILD_MAIN_PROOF_UNCONFIRMED' ||
                 error?.code === 'REBUILD_CUTOVER_ARTIFACT_UNPROVED' || error?.code === 'REBUILD_CUTOVER_JOURNAL_UNCERTAIN' ||
                 error?.code === 'REBUILD_MAIN_PLAN_UNPROVED') return unknown('evidence-missing');
-            return unknown(error?.[refusal] ?? 'unconfirmed');
+            return unknown(error?.[refusal] ?? 'unconfirmed', error?.profiles);
         }
     } });
 }
