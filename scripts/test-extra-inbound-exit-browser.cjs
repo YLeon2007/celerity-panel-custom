@@ -455,7 +455,8 @@ test('Firefox: native per-inbound selector Save and stock dialog with mounted re
                 const el = ${query('#rebuildPreviewWarning')};
                 return [el.checkVisibility({visibilityProperty: true}), el.textContent];
             })()`);
-            assert.deepEqual(warned, [true, t('network.rebuildPreview.transitBlocked', language)]);
+            const scopedMode = t('network.rebuildPreview.ordinaryScopedRefusals.REBUILD_ORDINARY_SCOPED_MODE', language);
+            assert.deepEqual(warned, [true, scopedMode]);
             assert.equal(await browser.evaluate(`${query('#rebuildPreviewApply')}.hidden`), true);
             await browser.click('#rebuildPreviewCancel');
             await browser.wait(`!${query('#rebuildPreview')}.open && !${query(relayDeploy)}.disabled`);
