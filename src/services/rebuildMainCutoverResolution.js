@@ -1,0 +1,324 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { isDeepStrictEqual: equal, TextDecoder } = require('node:util');
+const { readMainCutover } = require('./rebuildTransitCutoverJournal');
+const { readMainOpening } = require('./rebuildTransitMainApply');
+
+const collectionName = 'c3_rebuild_main_recovery';
+const lockName = 'c3_rebuild_locks';
+const read = { readPreference: 'primary', readConcern: { level: 'majority' }, collation: { locale: 'simple' }, timeoutMS: 5000 };
+const write = { writeConcern: { w: 'majority' }, timeoutMS: 5000 };
+const identities = ['scope', 'operationId', 'fenceId', 'planDigest'];
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/;
+const sha = /^[a-f0-9]{64}(?![\s\S])/;
+const node = /^[a-f0-9]{24}(?![\s\S])/;
+const MAX_MAIN = 8 * 1024 * 1024;
+const valid = (re, value) => typeof value === 'string' && re.test(value);
+const plain = value => value && Object.getPrototypeOf(value) === Object.prototype;
+const own = (value, keys) => plain(value) && Reflect.ownKeys(value).length === keys.length &&
+    keys.every(key => Object.hasOwn(Object.getOwnPropertyDescriptor(value, key) ?? {}, 'value'));
+const json = data => JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data));
+const encode = value => Buffer.from(JSON.stringify(value));
+const digest = data => createHash('sha256').update(data).digest('hex');
+const refusal = Symbol('main recovery refusal');
+function need(condition, reason = 'evidence-missing') {
+    if (!condition) throw { [refusal]: reason };
+}
+const sameImage = (left, right) => left.bytes.equals(right.bytes) && equal(left.metadata, right.metadata);
+const imagePin = image => ({ sha256: digest(image.bytes), metadata: image.metadata });
+const publicProfiles = nodes => nodes.map(nodeId => ({ nodeId, label: 'main' }));
+
+function rawMain(data) {
+    need(Buffer.isBuffer(data) && data.length > 0 && data.length <= MAX_MAIN);
+    const config = json(data);
+    need(plain(config) && Array.isArray(config.inbounds));
+    return data;
+}
+
+function mainImage(value, withRuntime) {
+    need(own(value, ['data', 'metadata', 'generation', ...(withRuntime ? ['xray'] : [])]));
+    const { data, metadata, generation } = value;
+    const scalar = /^(0|[1-9][0-9]{0,24})(?![\s\S])/;
+    need(Array.isArray(metadata) && metadata.length === 3 && metadata.every(n => Number.isSafeInteger(n) && n >= 0) &&
+        Array.isArray(generation) && generation.length === 3 && generation.every(n => valid(scalar, n)) &&
+        typeof data === 'string' && data.length <= 4 * Math.ceil(MAX_MAIN / 3));
+    const bytes = withRuntime ? readMainOpening(encode(value)).bytes : Buffer.from(data, 'base64');
+    need(bytes.toString('base64') === data);
+    return { bytes: rawMain(bytes), metadata: Object.freeze([...metadata]) };
+}
+
+function readState(journal, identity, durable = false) {
+    const proof = readMainCutover(journal, identity, durable);
+    const state = journal.read(identity.scope);
+    need(state?.head === proof.head && state.version === 3 && state.status !== 'applied' &&
+        identities.every(key => state.plan[key] === identity[key]));
+    return state;
+}
+
+// Each node's authenticated images form a chain. ACKs cap the chain at the
+// last proven inverse, even if an older and a newer boundary have equal bytes.
+function history(state, artifacts, stepNodes, roster) {
+    const { plan, confirmed, pending, restored } = state;
+    need(own(stepNodes, plan.steps.map(step => step.id)) && plan.steps.every(step => roster.includes(stepNodes[step.id])));
+    const authenticate = (entry, side, pin) => artifacts.read({ plan, step: entry.step }, side, pin);
+    const snapshot = (entry, side, pin, runtime) => mainImage(json(authenticate(entry, side, pin)), runtime);
+    const publication = (entry, direction) => {
+        const before = snapshot(entry, `publication-${direction}-before`, entry.publication.before, false);
+        const bytes = rawMain(authenticate(entry, `publication-${direction}-desired`, entry.publication.desired));
+        return { before, after: { bytes, metadata: before.metadata } };
+    };
+    const steps = [], chains = new Map(), byId = new Map();
+    const entries = [...confirmed, ...(pending?.direction === 'forward' ? [pending] : [])];
+    need(entries.length > 0);
+    for (const entry of entries) {
+        const { id } = entry.step, nodeId = stepNodes[id];
+        const opening = snapshot(entry, 'before', entry.artifacts.before, true);
+        rawMain(authenticate(entry, 'desired', entry.artifacts.desired));
+        const pair = entry.publication ? publication(entry, 'forward') : { before: opening };
+        need(equal(pair.before.metadata, opening.metadata));
+        if (entry.artifacts.confirmed) {
+            need(pair.after && sameImage(pair.after, snapshot(entry, 'confirmed', entry.artifacts.confirmed, true)));
+        }
+        const chain = chains.get(nodeId) ?? { images: [pair.before], cap: 0 };
+        need(sameImage(chain.images.at(-1), pair.before));
+        chains.set(nodeId, chain);
+        const index = chain.images.length;
+        const row = { stepId: id, nodeId, index, ...pair };
+        byId.set(id, row);
+        if (pair.after) {
+            need(!sameImage(pair.before, pair.after));
+            chain.images.push(pair.after);
+            chain.cap = index;
+            steps.push(row);
+        }
+    }
+    for (const entry of [...restored, ...(pending?.direction === 'rollback' ? [pending] : [])]) {
+        const original = byId.get(entry.step.id);
+        need(original?.after);
+        if (entry.publication) {
+            const inverse = publication(entry, 'rollback');
+            need(sameImage(original.after, inverse.before) && sameImage(original.before, inverse.after));
+        }
+        if (entry.confirmed) {
+            need(entry.publication && sameImage(original.before, snapshot(entry, 'confirmed', entry.confirmed, true)));
+            chains.get(original.nodeId).cap = original.index - 1;
+        }
+    }
+    if (state.terminalProof) {
+        const terminal = { step: { id: 'terminal-rollback' } };
+        need(state.status === 'rolled-back' && authenticate(terminal, 'confirmed', state.terminalProof).length > 0);
+    }
+    return { steps: steps.reverse(), chains };
+}
+
+function checkedObservation(value, nodeId) {
+    need(plain(value) && ['ready', 'stopped'].includes(value.agent) && value.loaded === true, 'unconfirmed');
+    if (value.nodeId !== undefined) need(value.nodeId === nodeId);
+    const snapshot = structuredClone(value.snapshot);
+    return { ...mainImage(snapshot, true), snapshot, agent: value.agent, canStart: value.canStart === true };
+}
+
+function action(kind, stepId, nodeId, expected, target) {
+    const keep = image => Object.freeze({ bytes: Buffer.from(image.bytes), metadata: image.metadata });
+    return Object.freeze({ kind, stepId, nodeId, expected: keep(expected), target: keep(target) });
+}
+
+/**
+ * db is the Mongoose connection. journal and artifacts are the stock stores for
+ * the same directory and key used by the retained owner. prepare is private and
+ * must authenticate the legacy plan association and the unchanged business
+ * publication under that owner's fence. Prepare joins any resources it acquires
+ * before throwing. It returns { stepNodes, observe, open, close }. The node map
+ * covers every plan step. observe(nodeId) is independently
+ * joined, with {snapshot, agent: 'ready'|'stopped', loaded: true, canStart?}.
+ * snapshot is stock MAIN {data: canonical base64, metadata, generation, xray};
+ * loaded proves Xray uses those exact bytes. Ready includes agent reconciliation.
+ * canStart also proves an idle, safely startable agent with a supported native
+ * start-only path. A bridge unable to prove any part withholds that result.
+ *
+ * open(steps, verify) is read-only and obtains the needed native exclusions as
+ * a group. It returns {apply(step, currentSnapshot, currentAgent)}. The steps are ordered and each
+ * specifies {kind: 'restore'|'start', stepId, nodeId, expected, target}, with
+ * expected/target {bytes: Buffer, metadata}. For each effect the bridge must
+ * enforce verify and exact host identity, runtime (including the observation's
+ * agent state) and file CAS, preserve target bytes and metadata, and join its
+ * native actions before returning true. An uncertain result throws or refuses.
+ * close() joins and disposes even a partially opened bridge, returning true.
+ */
+function createMainCutoverResolution({ db, locks, journal, artifacts, prepare }) {
+    const get = id => db.db.collection(collectionName).findOne({ _id: id }, read);
+    async function persist(row) {
+        try { await db.db.collection(collectionName).insertOne(row, write); }
+        catch { /* A majority read decides a lost receipt acknowledgment. */ }
+        need(equal(await get(row._id), row), 'unconfirmed');
+    }
+
+    async function terminalResult(id, row) {
+        need(own(row, ['_id', 'version', 'kind', 'identity', 'head', 'status', 'nodes', 'finishedAt']) &&
+            row._id === id && row.kind === 'terminal' && row.version === 1 && row.status === 'rolled-back' &&
+            own(row.identity, identities) && row.identity.scope === id && row.identity.operationId === id &&
+            valid(uuid, row.identity.fenceId) && valid(sha, row.identity.planDigest) && valid(sha, row.head) &&
+            row.finishedAt instanceof Date && Number.isFinite(+row.finishedAt) &&
+            Array.isArray(row.nodes) && row.nodes.length > 0 && row.nodes.length <= 128 &&
+            row.nodes.every((value, index) => valid(node, value) && (!index || row.nodes[index - 1] < value)) &&
+            readState(journal, row.identity, true).head === row.head);
+        const lock = await db.collection(lockName).findOne({ _id: 'apply' }, read);
+        need(lock === null || (plain(lock) && lock._id === 'apply' &&
+            lock.cutover?.operationId !== id && lock.cutover?.scope !== id), 'release-unconfirmed');
+        return { operationId: id, status: 'rolled-back', applyOutcome: 'rolled-back', profiles: publicProfiles(row.nodes) };
+    }
+
+    async function recover(id, { identity, roster, verify: verifyOwner, release }) {
+        const prior = await get(id);
+        if (prior !== null) return terminalResult(id, prior);
+        need(identity.scope === id && identity.operationId === id);
+        const state = readState(journal, identity, true);
+        const verify = async () => {
+            need(await verifyOwner() === true && readMainCutover(journal, identity).head === state.head, 'unconfirmed');
+            return true;
+        };
+        await verify();
+        let bridgeLive = true, bridge, nodes;
+        const verifyBridge = async () => {
+            need(bridgeLive && await verify() && bridgeLive, 'unconfirmed');
+            return true;
+        };
+        try {
+            bridge = await prepare({ identity, roster, verify: verifyBridge, state: structuredClone(state) });
+            need(['observe', 'open', 'close'].every(method => typeof bridge?.[method] === 'function'));
+            const { chains, steps } = history(state, artifacts, bridge.stepNodes, roster);
+            nodes = [...chains.keys()].sort();
+            const images = new Map(), positions = new Map(), work = [], reconciled = [];
+            const observe = async nodeId => {
+                await verify();
+                const image = checkedObservation(await bridge.observe(nodeId), nodeId);
+                await verify();
+                return image;
+            };
+            // All touched nodes must be classified before any host window opens.
+            for (const nodeId of nodes) images.set(nodeId, await observe(nodeId));
+            const receipt = (kind, work) => ({ _id: `${id}:${kind}:${work.kind}:${work.stepId}`, version: 1, kind, operationId: id,
+                head: state.head, nodeId: work.nodeId, action: work.kind, stepId: work.stepId,
+                expected: imagePin(work.expected), target: imagePin(work.target) });
+            const progress = async step => {
+                const intent = receipt('intent', step), done = receipt('done', step);
+                const opened = await get(intent._id), closed = await get(done._id);
+                need((opened === null || equal(opened, intent)) && (closed === null || (opened !== null && equal(closed, done))));
+                return { opened, closed, done };
+            };
+            const pending = new Map();
+            const inverse = row => action('restore', row.stepId, row.nodeId, row.after, row.before);
+            for (const row of steps) {
+                const result = await progress(inverse(row));
+                if (result.closed) {
+                    const chain = chains.get(row.nodeId);
+                    chain.cap = Math.min(chain.cap, row.index - 1);
+                } else if (result.opened) {
+                    need(!pending.has(row.nodeId), 'unconfirmed');
+                    pending.set(row.nodeId, { index: row.index, done: result.done });
+                }
+            }
+            for (const [nodeId, chain] of chains) {
+                const image = images.get(nodeId);
+                const position = chain.images.findLastIndex((candidate, index) => index <= chain.cap && sameImage(image, candidate));
+                need(position >= 0, 'mismatch');
+                const started = pending.get(nodeId);
+                if (started) {
+                    need(position === started.index - 1 && image.agent === 'ready', 'unconfirmed');
+                    reconciled.push(started.done);
+                }
+                positions.set(nodeId, position);
+            }
+            for (const row of steps) {
+                if (row.index <= positions.get(row.nodeId)) work.push(inverse(row));
+            }
+            for (const [nodeId, chain] of chains) {
+                const image = images.get(nodeId);
+                const start = action('start', `initial-${nodeId}`, nodeId, chain.images[0], chain.images[0]);
+                const old = await progress(start);
+                if (positions.get(nodeId) !== 0) {
+                    need(!old.opened, 'mismatch');
+                    continue;
+                }
+                if (image.agent === 'ready') {
+                    if (old.opened && !old.closed) reconciled.push(old.done);
+                    continue;
+                }
+                need(!old.opened && image.canStart && state.status !== 'rolled-back', 'unconfirmed');
+                work.push(start);
+            }
+            need(state.status !== 'rolled-back' || work.length === 0);
+            for (const row of reconciled) { await verify(); await persist(row); }
+            if (work.length) {
+                await verify();
+                const opened = await bridge.open(Object.freeze(work), verifyBridge);
+                need(typeof opened?.apply === 'function');
+                // Join all native holds before handing off the first mutation.
+                for (const nodeId of nodes) {
+                    const fresh = await observe(nodeId);
+                    const previous = images.get(nodeId);
+                    need(equal(fresh.snapshot, previous.snapshot) && fresh.agent === previous.agent &&
+                        fresh.canStart === previous.canStart, 'mismatch');
+                }
+                for (const step of work) {
+                    const previous = images.get(step.nodeId);
+                    const current = await observe(step.nodeId);
+                    need(equal(current.snapshot, previous.snapshot) && current.agent === previous.agent &&
+                        sameImage(current, step.expected) && (step.kind !== 'start' ||
+                            (current.agent === 'stopped' && current.canStart)), 'mismatch');
+                    await verify();
+                    await persist(receipt('intent', step));
+                    await verify();
+                    need(await opened.apply(step, current.snapshot, current.agent) === true, 'unconfirmed');
+                    const after = await observe(step.nodeId);
+                    need(after.agent === 'ready' && sameImage(after, step.target), 'unconfirmed');
+                    await persist(receipt('done', step));
+                    images.set(step.nodeId, after);
+                }
+            }
+            for (const [nodeId, chain] of chains) {
+                const final = await observe(nodeId);
+                need(final.agent === 'ready' && sameImage(final, chain.images[0]), 'unconfirmed');
+            }
+        } finally {
+            try {
+                if (typeof bridge?.close === 'function') need(await bridge.close() === true, 'unconfirmed');
+            } finally { bridgeLive = false; }
+        }
+        const terminal = { _id: id, version: 1, kind: 'terminal', identity, head: state.head,
+            status: 'rolled-back', nodes, finishedAt: new Date() };
+        // The append-only receipt consumes release authorization. A subsequent
+        // request only reads it and the retained row after an ambiguous delete.
+        need(await release(async () => {
+            await verify();
+            await persist(terminal);
+            return verify();
+        }) === true, 'release-unconfirmed');
+        return terminalResult(id, terminal);
+    }
+
+    return Object.freeze({ async resolve(id) {
+        const unknown = reason => ({ operationId: valid(uuid, id) ? id : null, status: 'unknown', applyOutcome: 'unknown', reason });
+        if (!valid(uuid, id)) return unknown('evidence-missing');
+        try {
+            const prior = await get(id);
+            if (prior !== null) return await terminalResult(id, prior);
+            return await locks.withMainCutoverRecovery(db, id, owner => recover(id, owner));
+        } catch (error) {
+            // Release and receipt writes can lose their ACK. Read back the exact
+            // terminal and old owner, including when a concurrent Resolve won.
+            try {
+                const row = await get(id);
+                if (row !== null) return await terminalResult(id, row);
+            } catch (failure) { return unknown(failure?.[refusal] ?? 'unconfirmed'); }
+            if (error?.code === 'REBUILD_BUSY') return unknown('busy');
+            if (error?.code === 'REBUILD_MAIN_CUTOVER_NOT_RETAINED' || error?.code === 'REBUILD_MAIN_PROOF_UNCONFIRMED' ||
+                error?.code === 'REBUILD_CUTOVER_ARTIFACT_UNPROVED' || error?.code === 'REBUILD_CUTOVER_JOURNAL_UNCERTAIN' ||
+                error?.code === 'REBUILD_MAIN_PLAN_UNPROVED') return unknown('evidence-missing');
+            return unknown(error?.[refusal] ?? 'unconfirmed');
+        }
+    } });
+}
+
+module.exports = { createMainCutoverResolution, collectionName };

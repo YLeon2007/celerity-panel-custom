@@ -1,0 +1,305 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { createHash, randomBytes, randomUUID } = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const { createFileCutoverJournal, createScopedCutoverExecutor, reserveOrdinaryCutover } = require('../rebuildTransitCutoverJournal');
+const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
+const { createMainCutoverResolution, collectionName } = require('../rebuildMainCutoverResolution');
+
+const nodeA = 'a'.repeat(24), nodeB = 'b'.repeat(24);
+const phases = ['agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile'];
+const bytes = marker => Buffer.from(JSON.stringify({ inbounds: [], marker, secret: 'private fixture' }));
+const json = value => Buffer.from(JSON.stringify(value));
+const sha = value => createHash('sha256').update(value).digest('hex');
+
+async function fixture(t, options = {}) {
+    const directory = fs.mkdtempSync(path.join(process.env.TMPDIR || require('node:os').tmpdir(), 'main-resolve-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const journal = createFileCutoverJournal({ directory });
+    const artifacts = createCutoverArtifactStore({ directory, key: randomBytes(32) });
+    const scope = randomUUID(), fenceId = randomUUID();
+    const identity = { scope, operationId: scope, fenceId, planDigest: sha('fixture plan') };
+    const rows = options.rows ?? [[nodeA, 'initial-A', 'one-A'], [nodeB, 'initial-B', 'one-B'], [nodeA, 'one-A', 'two-A']];
+    const steps = rows.map((_, i) => ({ id: `prepare-${i + 1}`, phase: 'prepare', window: 'main-agent' }));
+    const roster = [...new Set(rows.map(([nodeId]) => nodeId))].sort();
+    const plan = { ...identity, steps }, current = new Map(), byStep = new Map(steps.map((step, i) => [step.id, rows[i]]));
+    const events = [], receipts = new Map();
+    let generation = 1;
+    function snapshot(data) {
+        return { data: data.toString('base64'), metadata: [384, 0, 0], generation: ['1', String(generation++), '3'], xray: [17, 'a'.repeat(32)] };
+    }
+    function set(node, data, agent = 'ready', loaded = true, canStart = false) {
+        current.set(node, { snapshot: snapshot(data), agent, loaded, canStart });
+    }
+    for (const [node, before] of rows) if (!current.has(node)) set(node, bytes(before));
+    const savedPublication = new Map();
+    const executor = createScopedCutoverExecutor({ journal, adapter: {
+        verifyFence: () => true,
+        capture(ctx) {
+            const [node, , after] = byStep.get(ctx.step.id);
+            const before = current.get(node).snapshot;
+            return { before: artifacts.seal(ctx, 'before', json(options.paired ? { ...before, agentConfig: {} } : before)),
+                desired: artifacts.seal(ctx, 'desired', bytes(after)) };
+        },
+        captureMainPublication(ctx) {
+            const [node, , after] = byStep.get(ctx.step.id);
+            const { xray, ...before } = current.get(node).snapshot;
+            const desired = ctx.direction === 'forward' ? bytes(after) : savedPublication.get(ctx.step.id);
+            if (ctx.direction === 'forward') savedPublication.set(ctx.step.id, Buffer.from(before.data, 'base64'));
+            return { before: artifacts.seal(ctx, `publication-${ctx.direction}-before`, json(before)),
+                desired: artifacts.seal(ctx, `publication-${ctx.direction}-desired`, desired) };
+        },
+        dispatch(ctx, submit) {
+            const [node, , after] = byStep.get(ctx.step.id);
+            return submit(async checkpoint => {
+                let receipt = null;
+                for (const phase of phases) {
+                    receipt = await checkpoint(phase, receipt, () => {
+                        const pending = options.pending ?? { stepId: steps.at(-1).id, direction: 'forward', phase: 'agent-start' };
+                        const intended = pending.stepId === ctx.step.id && pending.direction === ctx.direction && pending.phase === phase;
+                        if (intended && pending.before) throw Error('missing historical acknowledgment');
+                        if (phase === 'agent-stop') {
+                            current.get(node).agent = 'stopped';
+                            if (options.drained && ctx.direction === 'forward') set(node, bytes(options.drained), 'stopped');
+                        }
+                        if (phase === 'main-publication') set(node, ctx.direction === 'forward' ? bytes(after) : savedPublication.get(ctx.step.id), 'stopped', false);
+                        if (phase === 'xray-restart') current.get(node).loaded = true;
+                        if (phase === 'agent-start') current.get(node).agent = 'ready';
+                        if (intended) throw Error('missing historical acknowledgment');
+                    });
+                }
+                return receipt;
+            });
+        },
+        verify(ctx) {
+            const [node] = byStep.get(ctx.step.id);
+            return artifacts.seal(ctx, 'confirmed', json(current.get(node).snapshot));
+        },
+        prove: () => true,
+        verifyTerminal: ctx => ctx.direction === 'forward' && !options.applied ? false :
+            artifacts.seal(ctx, 'confirmed', Buffer.from('historic proof')),
+        observe: () => assert.fail('old executor must stay idle'),
+    } });
+    const execution = options.v4 ? await reserveOrdinaryCutover(journal, { ...identity, steps: [{ id: 'step-1', phase: 'cutover',
+        nodeId: nodeA, beforeSha256: sha('old'), afterSha256: sha('new') }] }, () => {}) : await executor.execute(plan);
+    const original = journal.read(scope);
+    const file = path.join(directory, `cutover-${sha(scope)}.jsonl`), oldBytes = fs.readFileSync(file);
+    const retained = { _id: 'apply', cutover: identity, cutoverNodes: roster };
+    let lock = retained, live = false;
+    const model = {
+        insertError: () => false, releaseMode: 'ok', apply: async (work) => {
+            set(work.nodeId, work.target.bytes);
+            return true;
+        },
+    };
+    const db = { db: { collection(name) {
+        assert.equal(name, collectionName);
+        return {
+            async findOne({ _id }, opts) {
+                assert.equal(opts.readPreference, 'primary');
+                assert.equal(opts.readConcern.level, 'majority');
+                return structuredClone(receipts.get(_id) ?? null);
+            },
+            async insertOne(row, opts) {
+                assert.equal(opts.writeConcern.w, 'majority');
+                assert(!receipts.has(row._id));
+                receipts.set(row._id, structuredClone(row));
+                events.push(`persist:${row.kind}`);
+                if (model.insertError(row)) throw Error('lost write ack');
+                return { acknowledged: true };
+            },
+        };
+    } }, collection(name) {
+        assert.equal(name, 'c3_rebuild_locks');
+        return { findOne: async () => structuredClone(lock) };
+    } };
+    const locks = { async withMainCutoverRecovery(connection, id, recover) {
+        assert.equal(connection, db);
+        assert.equal(id, scope);
+        if (!lock) throw Object.assign(Error(), { code: 'REBUILD_MAIN_CUTOVER_NOT_RETAINED' });
+        assert.equal(live, false);
+        live = true;
+        const verify = async () => live && lock === retained && journal.read(scope).head === original.head;
+        try {
+            return await recover({ identity, roster, verify, async release(prove) {
+                assert(live && lock === retained);
+                assert.equal(await prove(), true);
+                assert(receipts.has(scope));
+                events.push('release');
+                if (model.releaseMode !== 'retain') lock = null;
+                if (model.releaseMode !== 'ok') throw Object.assign(Error(), { code: 'REBUILD_MAIN_CUTOVER_RELEASE_UNCONFIRMED' });
+                return true;
+            } });
+        } finally { live = false; }
+    } };
+    const prepare = async ({ identity: given, roster: held, state, verify }) => {
+        assert.deepEqual(given, identity);
+        assert.deepEqual(held, roster);
+        assert.equal(state.head, original.head);
+        assert.equal(await verify(), true);
+        events.push('prepare');
+        return {
+            stepNodes: Object.fromEntries(steps.map((step, i) => [step.id, rows[i][0]])),
+            observe: async node => {
+                assert(live);
+                events.push(`observe:${node[0]}`);
+                return structuredClone(current.get(node));
+            },
+            async open(work, verify) {
+                assert.equal(await verify(), true);
+                events.push('open');
+                return { async apply(step) {
+                    assert(work.includes(step));
+                    assert.equal(await verify(), true);
+                    events.push(`${step.kind}:${step.stepId}`);
+                    return model.apply(step);
+                } };
+            },
+            async close() { events.push('close'); return true; },
+        };
+    };
+    function assertUntouchedJournal() { assert.deepEqual(fs.readFileSync(file), oldBytes); }
+    return { scope, journal, artifacts, db, locks, prepare, original, execution, events, receipts, model, current, set, assertUntouchedJournal,
+        resolver: (overrides = {}) => createMainCutoverResolution({ db, locks, journal, artifacts, prepare, ...overrides }),
+        retained: () => lock !== null };
+}
+
+const effects = f => f.events.filter(event => event.startsWith('restore:') || event.startsWith('start:'));
+
+test('resolves pending agent-start and reverses exact same-node and cross-node preimages in global order', async t => {
+    const f = await fixture(t);
+    assert.equal(f.original.pending.checkpoint, 'agent-start');
+    const result = await f.resolver().resolve(f.scope);
+    assert.deepEqual(result, { operationId: f.scope, status: 'rolled-back', applyOutcome: 'rolled-back',
+        profiles: [{ nodeId: nodeA, label: 'main' }, { nodeId: nodeB, label: 'main' }] });
+    assert.deepEqual(effects(f), ['restore:prepare-3', 'restore:prepare-2', 'restore:prepare-1']);
+    assert(f.events.indexOf('observe:b') < f.events.indexOf('open'));
+    assert(f.events.indexOf('close') < f.events.indexOf('release'));
+    assert.equal(f.current.get(nodeA).snapshot.data, bytes('initial-A').toString('base64'));
+    assert.equal(f.receipts.get(f.scope).head, f.original.head);
+    assert.equal(f.retained(), false);
+    const before = [...f.events];
+    assert.deepEqual(await f.resolver().resolve(f.scope), result);
+    assert.deepEqual(f.events, before);
+    f.assertUntouchedJournal();
+});
+
+test('refuses a mismatch anywhere in the touched roster before opening mutation windows', async t => {
+    const f = await fixture(t);
+    f.set(nodeB, bytes('foreign profile'));
+    const result = await f.resolver().resolve(f.scope);
+    assert.equal(result.status, 'unknown');
+    assert.equal(result.reason, 'mismatch');
+    assert(!f.events.includes('open'));
+    assert.equal(f.receipts.size, 0);
+    assert(f.retained());
+    f.assertUntouchedJournal();
+});
+
+test('only restores the remaining prefix from exact ready suffix preimages', async t => {
+    const f = await fixture(t);
+    f.set(nodeA, bytes('one-A'));
+    f.set(nodeB, bytes('initial-B'));
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'rolled-back');
+    assert.deepEqual(effects(f), ['restore:prepare-1']);
+});
+
+test('ambiguously released terminal receipt is replayed without a second host or release attempt', async t => {
+    for (const mode of ['retain', 'delete']) {
+        const f = await fixture(t);
+        f.model.releaseMode = mode;
+        assert.equal((await f.resolver().resolve(f.scope)).status, mode === 'retain' ? 'unknown' : 'rolled-back');
+        const before = [...f.events];
+        assert.equal((await f.resolver().resolve(f.scope)).status, mode === 'retain' ? 'unknown' : 'rolled-back');
+        assert.deepEqual(f.events, before);
+        f.assertUntouchedJournal();
+    }
+});
+
+test('lost host acknowledgment only advances on a separate observation proving exact ready completion', async t => {
+    const f = await fixture(t);
+    f.model.apply = work => {
+        f.set(work.nodeId, work.target.bytes, 'stopped', false);
+        throw Error('lost after mutation');
+    };
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'unknown');
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'unknown');
+    assert.deepEqual(effects(f), ['restore:prepare-3']);
+    f.set(nodeA, bytes('one-A'));
+    f.model.apply = work => { f.set(work.nodeId, work.target.bytes); return true; };
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'rolled-back');
+    assert.deepEqual(effects(f), ['restore:prepare-3', 'restore:prepare-2', 'restore:prepare-1']);
+});
+
+test('a pending v3 publication uses the sealed post-drain preimage, including its exact bytes', async t => {
+    const f = await fixture(t, { rows: [[nodeA, 'old', 'desired']], drained: 'old after drain' });
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'rolled-back');
+    assert.equal(f.current.get(nodeA).snapshot.data, bytes('old after drain').toString('base64'));
+    f.assertUntouchedJournal();
+});
+
+test('pending rollback honors original inverse publication and earlier durable rollback ACKs', async t => {
+    const f = await fixture(t, { pending: { stepId: 'prepare-2', direction: 'rollback', phase: 'agent-start' } });
+    assert.equal(f.original.pending.direction, 'rollback');
+    assert.deepEqual(f.original.restored.map(row => row.step.id), ['prepare-3']);
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'rolled-back');
+    assert.deepEqual(effects(f), ['restore:prepare-1']);
+    f.assertUntouchedJournal();
+});
+
+test('retained v3 rollback terminal releases from its original evidence without host writes', async t => {
+    const f = await fixture(t, { pending: {} });
+    assert.equal(f.original.status, 'rolled-back');
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'rolled-back');
+    assert.deepEqual(effects(f), []);
+    assert(f.events.includes('release'));
+    f.assertUntouchedJournal();
+});
+
+test('exact preimage with a stopped agent requires a supported start-only path and fresh readiness', async t => {
+    const f = await fixture(t, { rows: [[nodeA, 'old', 'desired']],
+        pending: { stepId: 'prepare-1', direction: 'forward', phase: 'agent-stop' } });
+    assert.equal(f.original.pending.publication, undefined);
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'unknown');
+    assert.equal(f.receipts.size, 0);
+    assert.deepEqual(effects(f), []);
+    f.set(nodeA, bytes('old'), 'stopped', true, true);
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'rolled-back');
+    assert.deepEqual(effects(f), [`start:initial-${nodeA}`]);
+    assert.equal(f.current.get(nodeA).agent, 'ready');
+    f.assertUntouchedJournal();
+});
+
+test('a stopped agent with a lost recovery start reply is not auto-started again', async t => {
+    const f = await fixture(t, { rows: [[nodeA, 'old', 'desired']] });
+    f.set(nodeA, bytes('old'), 'stopped', true, true);
+    f.model.apply = () => { throw Error('agent start reply lost'); };
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'unknown');
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'unknown');
+    assert.deepEqual(effects(f), [`start:initial-${nodeA}`]);
+    f.set(nodeA, bytes('old'));
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'rolled-back');
+    assert.deepEqual(effects(f), [`start:initial-${nodeA}`]);
+});
+
+test('receipt acknowledgment loss is joined through the exact majority read before release', async t => {
+    const f = await fixture(t, { rows: [[nodeA, 'old', 'desired']] });
+    f.model.insertError = () => true;
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'rolled-back');
+    assert.deepEqual(effects(f), ['restore:prepare-1']);
+    assert(f.events.includes('release'));
+});
+
+test('paired profiles, v4, and historically applied v3 remain outside rollback Resolve', async t => {
+    for (const options of [{ paired: true }, { v4: true }, { applied: true, pending: {} }]) {
+        const f = await fixture(t, { ...options, rows: [[nodeA, 'old', 'desired']] });
+        assert.equal((await f.resolver().resolve(f.scope)).status, 'unknown');
+        assert(!f.events.includes('open'));
+        assert.equal(f.receipts.size, 0);
+        assert(f.retained());
+        f.assertUntouchedJournal();
+    }
+});
