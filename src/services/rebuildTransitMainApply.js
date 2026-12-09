@@ -17,6 +17,9 @@ const TAG = /^[A-Za-z0-9_.:-]{1,128}(?![\s\S])/;
 
 const bytes = value => Buffer.from(JSON.stringify(value));
 const sha = value => createHash('sha256').update(value).digest('hex');
+const mainPlanDigest = (roster, rows) => sha(bytes([roster, rows.map(({ id, nodeId, phase, before, after, managed, authoritySha256, agentConfig }) =>
+    [id, nodeId, phase, sha(before), sha(after), managed, authoritySha256,
+        ...(agentConfig ? [[agentConfig.tag, agentConfig.beforeSha256, agentConfig.digest, agentConfig.successor]] : [])])]));
 const own = (value, keys) => value && Object.getPrototypeOf(value) === Object.prototype &&
     Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const match = (re, value) => typeof value === 'string' && re.test(value);
@@ -235,9 +238,7 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     const writerNodes = new Set([...rows.values()].map(row => row.nodeId));
     const writerRoster = roster.filter(nodeId => writerNodes.has(nodeId));
     const plan = Object.freeze({ scope: operationId, operationId, fenceId, steps: Object.freeze(steps),
-        planDigest: sha(bytes([roster, [...rows.values()].map(({ id, nodeId, phase, before, after, managed, authoritySha256, agentConfig }) =>
-            [id, nodeId, phase, sha(before), sha(after), managed, authoritySha256,
-                ...(agentConfig ? [[agentConfig.tag, agentConfig.beforeSha256, agentConfig.digest, agentConfig.successor]] : [])])])) });
+        planDigest: mainPlanDigest(roster, [...rows.values()]) });
     const { steps: _, ...identity } = plan;
     const ownsNodes = () => [...nodeFences.values()].every(owns => owns());
     need(ownsNodes() && await verifyFence(plan) === true && ownsNodes(), 'REBUILD_MAIN_AUTHORITY_UNPROVED');
@@ -733,4 +734,10 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     }
 }
 
-module.exports = { runJournaledMainApply, normalizeAgentConfig, stockSyncIsNoop };
+function readMainOpening(data) {
+    const snapshot = image(json(data), true);
+    const config = raw(snapshot.data);
+    return { bytes: config, config: json(config) };
+}
+
+module.exports = { runJournaledMainApply, normalizeAgentConfig, stockSyncIsNoop, mainPlanDigest, readMainOpening, sameTopology };
