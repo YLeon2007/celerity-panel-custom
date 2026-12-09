@@ -123,13 +123,13 @@ async function mount(t, service, operations, Link = {}, env = {}, mountPanel) {
         await new Promise(resolve => server.close(resolve));
         rmSync(directory, { recursive: true, force: true });
     });
-    const send = (path, { method = 'GET', id, csrf = token, body, session, origin = 'http://fixture.invalid', journal = !!id, lang = 'ru' } = {}) => {
+    const send = (path, { method = 'GET', id, csrf = token, body, session, origin = 'http://fixture.invalid', journal = !!id, lang = 'ru', ifMatch } = {}) => {
         let req;
         const result = new Promise((resolve, reject) => {
             const form = body instanceof URLSearchParams;
             const payload = body === undefined ? undefined : form ? body.toString() : JSON.stringify(body);
             req = request({ socketPath, path, method, agent: false, headers: { host: 'fixture.invalid', origin,
-                'x-csrf-token': csrf, 'accept-language': lang,
+                'x-csrf-token': csrf, 'accept-language': lang, ...(ifMatch && { 'if-match': ifMatch }),
                 ...(id !== undefined && { 'x-rebuild-operation-id': id }), ...(journal && { 'x-rebuild-operation-journal': '1' }), ...(session && { 'x-fixture-session': session }),
                 ...(payload && { 'content-type': form ? 'application/x-www-form-urlencoded' : 'application/json', 'content-length': Buffer.byteLength(payload) }),
             } }, async res => {

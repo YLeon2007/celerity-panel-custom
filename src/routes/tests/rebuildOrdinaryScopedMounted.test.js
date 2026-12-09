@@ -132,6 +132,7 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
             const portal = composition.nodes.find(card => card._id === P);
             delete portal.ssh.machineId;
             delete portal.ssh.hostKeySha256;
+            portal.ssh.password = 'fixture-encrypted-ssh-password';
             portal.xray.agentToken = 'fixture-agent';
             const inherited = portal.xray.extraInbounds;
             const hydrated = new (require('../../models/hyNodeModel'))(portal).toObject();
@@ -257,6 +258,27 @@ function mountPortalSave(t, store) {
     t.mock.method(Node.db, 'collection', function (name, ...args) {
         if (name === REBUILD_LOCK_COLLECTION) return store.Node.db.collection(name);
         if (name === collectionName) return { async findOne() { assert.ok(store.owner); return null; } };
+        if (name === Node.collection.name) return {
+            async findOne({ _id }, options) {
+                assert.equal(options.readConcern.level, 'majority');
+                const row = store.current.nodes.get(String(_id));
+                return row ? BSON.deserialize(raw(row)) : null;
+            },
+            async updateOne({ _id, $expr }, { $set }, options) {
+                assert.ok(store.owner);
+                assert.equal(options.writeConcern.w, 'majority');
+                const row = store.current.nodes.get(String(_id));
+                assert.ok(row);
+                const get = path => path.slice(1).split('.').reduce((value, key) => value?.[key], BSON.deserialize(raw(row)));
+                const matches = $expr.$and.every(({ $eq: [field, value] }) => typeof field === 'string'
+                    ? Object.is(get(field), value.$literal) : value === 'missing' && get(field.$type) === undefined);
+                if (!matches) return { acknowledged: true, matchedCount: 0, modifiedCount: 0 };
+                assert.deepEqual(Object.keys($set).sort(), ['machineId', 'sshHostKeySha256']);
+                Object.assign(row, $set);
+                store.trace.push(`portal-enroll:${P}`);
+                return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+            },
+        };
         return original.call(this, name, ...args);
     });
     const same = (left, right) => String(left) === String(right);
@@ -347,7 +369,36 @@ test('mounted portal Save → scoped Preview requires a complete identity on the
     const ssh = store.current.nodes.get(P).ssh;
     ssh.machineId = sha('enrolled portal').slice(0, 32);
     assert.equal((await preview()).body.transitRefusal, 'REBUILD_PORTAL_IDENTITY_REQUIRED');
-    ssh.hostKeySha256 = sha('enrolled portal public host key');
+    delete ssh.machineId;
+    const machineId = sha('enrolled portal').slice(0, 32);
+    const sshHostKeySha256 = sha('enrolled portal public host key');
+    const enrollment = `/panel/nodes/${P}/portal-identity`;
+    const reads = [];
+    t.mock.method(require('../../services/rebuildRelayIdentityProbe'), 'createRelayIdentityProbe', () => ({
+        async probeKey(node) {
+            assert.ok(store.owner);
+            assert.equal(node.ssh.password, undefined);
+            reads.push('key');
+            return { sshHostKeySha256 };
+        },
+        async readMachine(node, expectedKey) {
+            assert.ok(store.owner);
+            assert.equal(expectedKey, sshHostKeySha256);
+            assert.equal(node.ssh.password, 'fixture-encrypted-ssh-password');
+            reads.push('machine');
+            return machineId;
+        },
+    }));
+    const unbound = await app.send(enrollment).result;
+    assert.equal(unbound.status, 200);
+    assert.equal(unbound.body.status, 'unbound');
+    const enrolled = await app.send(enrollment, { method: 'POST', ifMatch: unbound.body.endpointTag,
+        body: { sshHostKeySha256: `SHA256:${Buffer.from(sshHostKeySha256, 'hex').toString('base64').slice(0, -1)}` } }).result;
+    assert.deepEqual([enrolled.status, enrolled.body], [200, { nodeId: P, status: 'pinned' }]);
+    assert.equal((await app.send(enrollment).result).body.status, 'pinned');
+    assert.deepEqual(reads, ['key', 'machine']);
+    assert.equal(store.trace.filter(event => event === `portal-enroll:${P}`).length, 1);
+    assert.deepEqual(readCard(), { ...saved, machineId, sshHostKeySha256 });
     // A missing identity on another peer is still a generic refusal.
     const sibling = [...store.current.nodes.values()].find(row => String(row._id) !== P).ssh;
     const oldKey = sibling.hostKeySha256;
@@ -365,7 +416,7 @@ test('mounted portal Save → scoped Preview requires a complete identity on the
     // The refused Preview never minted an ordinary-scoped Apply token.
     const rejectedToken = await send('/topology/deploy', { nodeId: P, expectedPreview: refusal.body.previewId }, randomUUID());
     assert.deepEqual([rejectedToken.status, rejectedToken.body.applyOutcome], [409, 'not-dispatched']);
-    delete ssh.hostKeySha256;
+    delete store.current.nodes.get(P).sshHostKeySha256;
     const beforeConfirm = estate();
     const id = randomUUID();
     const confirm = await send('/topology/deploy', { nodeId: P, expectedPreview: accepted.body.previewId }, id);
