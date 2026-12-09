@@ -382,11 +382,69 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) 
         }}})});
     const consent=preview=>({expectedPreview:preview.previewId,acceptClientChanges:preview.acceptClientChanges});
     if(edited)card.port=444;else card.xray.extraInbounds=[extra];
-    return {run,consent,card,links,events,acquisitions,originalPeer,oldMain,initialConfig,file,pin,stages,users,warnings,trust,stageRoster,
+    return {run,consent,card,cards,links,events,acquisitions,originalPeer,oldMain,initialConfig,file,pin,stages,users,warnings,trust,stageRoster,
         context,journalRows,lockRows,liveService:service,setProbe:fn=>{recoveryProbe=fn;},setFault:value=>{fault=value;},
         restart:()=>{recoveringPanel=true;return newService();},
         peer:()=>[...files].filter(([name])=>!name.startsWith(`${P}:`)),config:()=>config,retained:()=>retained,active:()=>active};
 }
+
+test('legacy recovery independently composes the exact stock Add and Drop targets', async t => {
+    const f = fixture(t);
+    const verify = async () => true;
+    const transports = new Map(ids.map(id => [id, {
+        requireSupportedCore: async () => '26.3.27',
+        async read(profile) { return JSON.parse(f.file(id,profile).bytes); },
+        async readExact(profile,sha) {
+            assert.equal(f.pin(id,profile)[0],sha);
+            return this.read(profile);
+        },
+    }]));
+    const recompose = () => f.liveService.recomposeLegacy({cards:f.cards, links:f.links, states:new Map(),
+        transports, bindings:new Map(), verify, nodeId:P});
+    const observe = () => ({ reader:transports.get(P), pair:[f.pin(P),f.pin(P,'bridge')],
+        peers:[B,Q].map(id=>[id,[f.pin(id),f.pin(id,'bridge')]]), observed:{
+        agentConfigPin:{sha256:digest(f.config())}, flows:JSON.parse(f.config()).inbounds.map(({tag,flow}) => [tag,flow]),
+    }});
+    const add = await recompose();
+    assert.equal(add.publication.kind,'add');
+    assert.deepEqual(await add.compare(observe()),['main','agent']);
+    assert.deepEqual(f.events,[]);
+    assert.deepEqual(f.acquisitions,[]);
+    assert.equal((await recompose()).fingerprint,add.fingerprint);
+    f.users.push(lateClient);
+    assert.notEqual((await recompose()).fingerprint,add.fingerprint);
+    f.users.pop();
+    f.card.xray.extraInbounds.push({...extra,inboundTag:'another-extra',port:9443});
+    await assert.rejects(recompose(),{code:'REBUILD_MEMBERSHIP_LEGACY_UNSUPPORTED'});
+    f.card.xray.extraInbounds.pop();
+    const preview = await f.run(true);
+    await f.run(false,f.consent(preview));
+    assert.deepEqual(await add.compare(observe()),[]); // stock agent reformats MAIN
+    assert.deepEqual(add.update.$set[publicationField],f.card[publicationField]);
+    const explicitDisabled = observe();
+    explicitDisabled.observed.agentConfigPin.sha256 = digest(JSON.stringify(buildAgentConfig(f.card,token,62080,61000,true,{enabled:false}),null,2));
+    assert.deepEqual(await add.compare(explicitDisabled),[]);
+    const post = observe();
+    post.observed.agentConfigPin.sha256 = digest('synthetic-secret-never-in-result');
+    assert.deepEqual(await add.compare(post),['agent']);
+    for (const [id,profile,mismatch] of [[P,'main','main'],[P,'bridge','bridge'],[B,'bridge','peer']]) {
+        const file = f.file(id,profile), {bytes} = file;
+        const changed = JSON.parse(bytes);
+        if(profile==='main') changed.inbounds.find(row=>row.tag==='vless-in').settings.clients[0].id=lateClient.xrayUuid;
+        else changed.synthetic = 'fixture-only-secret';
+        file.bytes = JSON.stringify(changed);
+        assert.deepEqual(await add.compare(observe()),[mismatch]);
+        file.bytes = bytes;
+    }
+    f.card.xray.extraInbounds = [];
+    const drop = await recompose();
+    assert.equal(drop.publication.kind,'drop');
+    assert.deepEqual(drop.update,{$unset:{[publicationField]:''}});
+    assert.deepEqual(await drop.compare(observe()),['main','agent']);
+    const dropPreview = await f.run(true);
+    await f.run(false,f.consent(dropPreview));
+    assert.deepEqual(await drop.compare(observe()),[]);
+});
 
 const lifecycle=['stop','stage-main','stage-bridge','put','agent-config','start','health','sync','dispose',
     'stamp-source','save-receipt','commit','nodes','subscriptions','topology'];

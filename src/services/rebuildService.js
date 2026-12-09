@@ -190,6 +190,110 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             hasDirectLifecycle(state) && state.routeGroup == null && state.routingMode === 'follow-relay' &&
             state.routingVersion === 1 && !Object.hasOwn(state, accountMapField) &&
             state.rebuildMachineId != null && state.rebuildMachineId === bindings.get(peer)?.binding.machineId);
+
+    async function observeCompositionCores({ids,links,roles,transports,preflight=(_,fn)=>fn(),anchor}){
+        const realityLinks=links.filter(link=>link.tunnelSecurity==='reality');
+        const realityIds=new Set(realityLinks.flatMap(link=>Object.values(realityEndpoints(link))));
+        const coreIdentities=new Map(), endpointVersions=new Map();
+        for(const id of ids){
+            const transport=transports.get(id);
+            if(!realityIds.has(id)){await preflight(id,()=>transport.requireSupportedCore(),anchor);continue;}
+            const identity=await preflight(id,()=>transport.requireSupportedCoreIdentity?.(),anchor);
+            if(typeof identity?.buildDigest!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(identity.buildDigest))throw fail('REBUILD_XRAY_VERSION_UNKNOWN');
+            coreIdentities.set(id,[identity.version,identity.buildDigest]);
+            endpointVersions.set(id,identity.version);
+        }
+        for(const link of realityLinks)assertRealityFingerprint(link,endpointVersions,roles);
+        return {coreIdentities,endpointVersions};
+    }
+
+    async function prepareComposition({nodes,links,ids,states,endpointVersions,readBridgeMain,keyStore=Link}){
+        const followRelayStates=[...states.values()].map(row=>({...row,routingMode:'follow-relay',routingVersion:1}));
+        const panelTls=panelTLS(), usersByNode=new Map();
+        // _getUsersForNode merges explicit and group assignments using only
+        // lean reads. The same membership feeds Preview, Apply and recovery.
+        for(const node of nodes){
+            const users=await sync._getUsersForNode(node);
+            usersByNode.set(String(node._id),users.filter(u=>u.xrayUuid));
+        }
+        const controlPlaneAddresses=[...new Set([env.PANEL_DOMAIN,...nodes.flatMap(n=>[n.ip,n.domain])].filter(Boolean))];
+        const prepared=await prepareLinks(keyStore,links,{env,privateInventory:true});
+        // A bridge can serve its managed client interface with no assigned users.
+        // Pass its presence to the generator without copying observed parameters.
+        const bridgesWithClientInbound=new Set();
+        for(const node of nodes){
+            const id=String(node._id);
+            if(node.cascadeRole!=='bridge'||usersByNode.get(id).length)continue;
+            const main=await readBridgeMain(id);
+            if(hasProtectedClientInbound(main,node.xray?.inboundTag||'vless-in'))bridgesWithClientInbound.add(id);
+        }
+        return {nodes,links:prepared,dialerVersions:endpointVersions,affectedNodeIds:ids,usersByNode,
+            bridgesWithClientInbound,panelTls,followRelayStates,controlPlaneAddresses};
+    }
+
+    async function readMembershipAgentOptions(card){
+        const {readAgentRefreshOptions}=require('./rebuildOrdinaryLifecycle');
+        const fresh=await Node.findOne({_id:card._id,active:true,type:'xray'})
+            .select('xray.accessLogs.ingestTokenHash +xray.accessLogs.ingestTokenEncrypted')
+            .read('primary').readConcern('majority').lean();
+        if(!fresh)throw fail('REBUILD_PREVIEW_CHANGED');
+        return readAgentRefreshOptions({...card,xray:{...card.xray,accessLogs:fresh.xray?.accessLogs}});
+    }
+
+    async function recomposeLegacy({cards,links,states,transports,bindings,verify,nodeId}){
+        const {legacyMembershipChange,legacyMembershipTarget,unsupported}=require('./rebuildLegacyMembershipTarget');
+        const {hasAccountProfile}=require('./rebuildAccountApply');
+        const {hasObservedScopedTransit}=require('./rebuildPreviewExitImpact');
+        gate();
+        const root=env.ENCRYPTION_KEY;
+        const requireFence=async()=>{
+            if(typeof verify!=='function'||await verify()===false)throw fail('REBUILD_LOCK_LOST');
+            if(env.ENCRYPTION_KEY!==root||env.C3_REBUILD_CHAIN_APPLY!==undefined)throw unsupported();
+        };
+        await requireFence();
+        if(!stockSerialAvailable||connectBoundRelay!==createBoundRelayTransport||compose!==composeRebuildProfiles||
+            typeof root!=='string'||root.trim().length<32||typeof nodeId!=='string'||
+            !/^[a-f0-9]{24}(?![\s\S])/.test(nodeId))throw unsupported();
+        const ids=cards.map(card=>String(card._id)).sort(), scope=new Set(ids);
+        const card=cards.find(row=>String(row._id)===nodeId);
+        const roles=new Map(cards.map(row=>[String(row._id),row.role??row.cascadeRole]));
+        if(card?.cascadeRole!=='portal'||roles.get(nodeId)!=='portal'||ids.length<2||ids.length>128||
+            !isDeepStrictEqual(ids,componentFor(links,[nodeId]))||transports.size!==ids.length||!ids.every(id=>transports.has(id))||
+            cards.some(row=>row.type!=='xray'||row.active!==true||(row.useCustomConfig!==undefined&&row.useCustomConfig!==false)||
+                row.xray?.extraInbounds?.some(inbound=>inbound?.relayExitNodeId!=null)||
+                hasPossiblyAppliedRelayExitPins(row[extraRelayPinField]))||
+            !ordinaryRelayPeers(nodeId,states,bindings,roles))throw unsupported();
+        const change=legacyMembershipChange(card);
+        const conflictingInactive=links.some(row=>row.active===false&&
+            [row.portalNode,row.bridgeNode,row.source,row.target,row.rebuildApplied?.listener].some(id=>scope.has(String(id)))&&
+            (row.rebuildApplied!==null||row.lifecycle||row.rebuildDelete||row.rebuildApplyEpoch||
+                row.rebuildAppliedMainSha256||row.rebuildKcpApplied||row.rebuildAppliedExit));
+        if(conflictingInactive)throw unsupported();
+        // Use the same component and desired-row ordering as the coordinator.
+        const desired=links.filter(row=>scope.has(String(row.portalNode))&&scope.has(String(row.bridgeNode))&&row.active!==false);
+        if(!desired.some(row=>row.active===true&&String(row.portalNode)===nodeId)||desired.some(row=>
+            row.active!==true||row.lifecycle||row.rebuildDelete||isKcp(row)||
+            !/^[a-f0-9]{32}(?![\s\S])/.test(row.rebuildApplyEpoch??'')||
+            !/^[a-f0-9]{64}(?![\s\S])/.test(row.rebuildAppliedMainSha256??'')||
+            !isDeepStrictEqual(row.rebuildApplied,appliedLink(row))||
+            !isDeepStrictEqual(storedExit(row.rebuildExit)??null,storedExit(row.rebuildAppliedExit)??null)))throw unsupported();
+        if((await readRelayAccountExits(L2tpUser,{states,bindings,verifyLock:requireFence})).size)throw unsupported();
+        const {coreIdentities,endpointVersions}=await observeCompositionCores({ids,links:desired,roles,transports});
+        const composition=await prepareComposition({nodes:cards,links:desired,ids,states,endpointVersions,
+            readBridgeMain:id=>transports.get(id).read('main')});
+        if(composition.links.some((link,i)=>Object.hasOwn(link,'_rebuildVless')&&!Object.hasOwn(desired[i],keyEnvelopeField)))throw unsupported();
+        if(buildTransitChannels(compileRebuildGraph(composition)).artifacts.length)throw unsupported();
+        const candidates=compose(composition);
+        const mains=new Map(candidates.filter(row=>row.profile==='main').map(row=>[row.nodeId,row.config]));
+        if(candidates.some(row=>hasAccountProfile(row.config))||hasObservedScopedTransit(mains,desired)||
+            cards.some(row=>inconsistentKeyTags(row).some(tag=>
+                mains.get(String(row._id))?.inbounds.some(inbound=>inbound.tag===tag&&inbound.protocol==='vless'))))throw unsupported();
+        await verifyTunnelTrust(composition.links,composition.panelTls,transports);
+        const accessLogs=await readMembershipAgentOptions(card);
+        await requireFence();
+        return legacyMembershipTarget({card,change,candidates,users:composition.usersByNode.get(nodeId),
+            accessLogs,transports,links:desired,coreIdentities,verify:requireFence});
+    }
     async function openTransports(nodes,states,transports,bindings,verifyLock,preflight=(_,fn)=>fn(),mainApply=false){
         await verifyLock();
         const cards=mainApply?require('./rebuildMainAuthority'):undefined;
@@ -339,7 +443,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
     }
     const membershipRecovery=createMembershipRecoveryAdapter({Link,Node,locks,installedStates,openTransports,usingTransports,
-        ordinaryRelayPeers,relayBindingIdentity,assertNoRelayAccountIntent,settle:settleMembership,
+        ordinaryRelayPeers,relayBindingIdentity,assertNoRelayAccountIntent,settle:settleMembership,recomposeLegacy,
         verifyTunnelTrust:(links,transports)=>verifyTunnelTrust(links,panelTLS(),transports),
         async invalidate(){
             await cache.invalidateNodes?.();await cache.invalidateAllSubscriptions();require('./cascadeService')._invalidateTopologyCache();
@@ -610,35 +714,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 // `links` is the complete desired component, excluding both
                 // the requested removal and any retained deletion tombstones.
-                const realityLinks=links.filter(link=>link.tunnelSecurity==='reality');
-                const realityIds=new Set(realityLinks.flatMap(link=>Object.values(realityEndpoints(link))));
-                const coreIdentities=new Map(), endpointVersions=new Map();
-                for(const id of ids){
-                    const transport=transports.get(id);
-                    if(!realityIds.has(id)){await preflight(id,()=>transport.requireSupportedCore(),anchor);continue;}
-                    const identity=await preflight(id,()=>transport.requireSupportedCoreIdentity?.(),anchor);
-                    if(typeof identity?.buildDigest!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(identity.buildDigest))throw fail('REBUILD_XRAY_VERSION_UNKNOWN');
-                    coreIdentities.set(id,[identity.version,identity.buildDigest]);
-                    endpointVersions.set(id,identity.version);
-                }
-                for(const link of realityLinks)assertRealityFingerprint(link,endpointVersions,roles);
-                const followRelayStates=[...states.values()].map(row=>({...row,routingMode:'follow-relay',routingVersion:1}));
-                const panelTls=panelTLS();
-                const usersByNode=new Map();for(const node of nodes){
-                    const users=await sync._getUsersForNode(node);usersByNode.set(String(node._id),users.filter(u=>u.xrayUuid));
-                }
-                const controlPlaneAddresses=[...new Set([env.PANEL_DOMAIN,...nodes.flatMap(n=>[n.ip,n.domain])].filter(Boolean))];
-                prepared=await prepareLinks(keyStore,links,{env,privateInventory:true});
-                // A bridge can still serve its managed client interface with no assigned users.
-                // Pass only its presence to the generator, never observed MAIN parameters.
-                const bridgesWithClientInbound=new Set();
-                for(const node of nodes){
-                    const id=String(node._id);
-                    if(node.cascadeRole!=='bridge'||usersByNode.get(id).length)continue;
-                    const main=retire?baseline.get(id).main:await transports.get(id).read('main');
-                    if(hasProtectedClientInbound(main,node.xray?.inboundTag||'vless-in'))bridgesWithClientInbound.add(id);
-                }
-                const composition={nodes,links:prepared,dialerVersions:endpointVersions,affectedNodeIds:ids,usersByNode,bridgesWithClientInbound,panelTls,followRelayStates,controlPlaneAddresses};
+                const {coreIdentities,endpointVersions}=await observeCompositionCores({ids,links,roles,transports,preflight,anchor});
+                const composition=await prepareComposition({nodes,links,ids,states,endpointVersions,keyStore,
+                    readBridgeMain:id=>retire?baseline.get(id).main:transports.get(id).read('main')});
+                const {links:preparedLinks,panelTls,usersByNode}=composition;
+                prepared=preparedLinks;
                 // This constructor seam supplies an independent read census only.
                 // Never borrow the already-held Full Sync path or a custom composer.
                 if(typeof selectedMainReader?.observeProfiles==='function'&&compose===composeRebuildProfiles&&
@@ -991,7 +1071,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 };
                 try {
                     const {observeMain,mainCardIdentity,mainCardBinding,deriveRoutes}=require('./rebuildMainAuthority');
-                    const {readAgentRefreshOptions,agentConfigSuccessor,observeProfilePins,digest}=require('./rebuildOrdinaryLifecycle');
+                    const {agentConfigSuccessor,observeProfilePins,digest}=require('./rebuildOrdinaryLifecycle');
                     await verify();
                     const freshBindings=new Map();
                     await openTransports(composition.nodes,states,ordinaryTransports,freshBindings,verifyLock,preflight,true);
@@ -1034,13 +1114,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         !isDeepStrictEqual(storedExit(row.rebuildExit)??null,storedExit(row.rebuildAppliedExit)??null)))return;
                     const observed=await observeMain(transport,card,true);
                     if(!isDeepStrictEqual([observed.main,observed.generation],pins.get(id)[0]))return;
-                    const readOptions=async()=>{
-                        const fresh=await Node.findOne({_id:card._id,active:true,type:'xray'})
-                            .select('xray.accessLogs.ingestTokenHash +xray.accessLogs.ingestTokenEncrypted')
-                            .read('primary').readConcern('majority').lean();
-                        if(!fresh)throw fail('REBUILD_PREVIEW_CHANGED');
-                        return readAgentRefreshOptions({...card,xray:{...card.xray,accessLogs:fresh.xray?.accessLogs}});
-                    };
+                    const readOptions=()=>readMembershipAgentOptions(card);
                     const agentConfig=agentConfigSuccessor(card,change,observed,await readOptions());
                     if(!agentConfig)return;
                     const proposed=JSON.parse(agentConfig.after).inbounds;
@@ -1563,7 +1637,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         }
         return unreachable;
     };
-    return {execute,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,reattestRelayMain,...relayRemoval,...relayRetire,
+    return {execute,recomposeLegacy,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,reattestRelayMain,...relayRemoval,...relayRetire,
         resolveMembershipOperation:(id,binding)=>{gate();return membershipRecovery.resolve(id,binding);},
         getMembershipOperation:(id,binding)=>membershipRecovery.get(id,binding),
         previewUnreachableLink:(...args)=>unreachableRemoval().preview(...args),
