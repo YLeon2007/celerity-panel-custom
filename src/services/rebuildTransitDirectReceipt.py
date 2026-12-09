@@ -1,11 +1,12 @@
-"""Stage b only: advance a settled DIRECT receipt inside a held MAIN step.
+"""Advance the DIRECT receipt inside a held MAIN step.
 
-This is neither the DIRECT CLI nor a recovery/adoption path. Use the original
-HostMainSession, in order: read -> capture receipt -> stop -> capture MAIN ->
+Use the original HostMainSession, in order: read -> capture receipt -> stop -> capture MAIN ->
 check_drained -> publish/restart/start/reconcile MAIN -> advance receipt. An
 inverse is a *new* held step against the current predecessor, never a replay
 of this capability or restoration of old manifest bytes. The caller retains
-its operation intent and treats any failure after stop as unresolved.
+its operation intent and treats any failure after stop as unresolved. The
+retained rollback of one pending publication can join the still-unchanged
+receipt to its sealed preimage before restoring that exact MAIN.
 
 Stock finalize-apply-profiles produces currentApply, but doesn't advance
 runtime. MAIN's live generation comes from the held session; boot and the
@@ -63,6 +64,26 @@ class _Observation(NamedTuple):
     starts: dict
     policy: dict
     listeners: list
+    tcp: str
+
+
+def _rollback_evidence(row):
+    keys = {'stepId', 'currentSha256', 'targetSha256'}
+    require(type(row) is dict and row.keys() in (keys, keys | {'preimageGeneration'}, keys | {'startOnly'}), UNPROVED)
+    step, current, target = (row[field] for field in ('stepId', 'currentSha256', 'targetSha256'))
+    require(type(step) is str and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}', step)
+            and all(type(sha) is str and re.fullmatch(r'[a-f0-9]{64}', sha) for sha in (current, target)), UNPROVED)
+    start_only = row.get('startOnly', False)
+    require(('startOnly' not in row or start_only is True) and start_only == (current == target), UNPROVED)
+    generation = None
+    if 'preimageGeneration' in row:
+        values = row['preimageGeneration']
+        if type(values) is not list:
+            raise WindowError(UNPROVED)
+        require(len(values) == 3 and all(
+            type(value) is str and re.fullmatch(r'0|[1-9][0-9]{0,24}', value) for value in values), UNPROVED)
+        generation = [int(value) for value in values]
+    return current, target, start_only, generation
 
 
 class DirectReceipt:
@@ -84,25 +105,28 @@ class DirectReceipt:
     """
 
     @classmethod
-    def capture(cls, session, baseline, *, direct, machine_id, backup_id, node_id, network, verify_writers):
+    def capture(cls, session, baseline, *, direct, machine_id, backup_id, node_id, network, verify_writers, rollback=None):
         require(type(session) is HostMainSession, UNPROVED)
         with session._action(('ready',)):
             require(type(baseline) is MainSnapshot and baseline is session._baseline and callable(verify_writers), UNPROVED)
             require(all(type(v) is str and re.fullmatch('[a-f0-9]{%d}' % n, v)
                         for v, n in ((machine_id, 32), (backup_id, 32), (node_id, 24))), UNPROVED)
             try:
-                return cls(session, baseline, direct, machine_id, backup_id, node_id, network, verify_writers)
+                require((rollback is None) == (session._verify_rollback_scope is None), UNPROVED)
+                return cls(session, baseline, direct, machine_id, backup_id, node_id, network, verify_writers, rollback)
             except WindowError:
                 raise
             except Exception:
                 raise WindowError(UNPROVED) from None
 
-    def __init__(self, session, baseline, direct: Any, machine_id, backup_id, node_id, network, verify_writers):
+    def __init__(self, session, baseline, direct: Any, machine_id, backup_id, node_id, network, verify_writers, rollback):
         require(session._busy and session._state == 'ready', UNPROVED)  # internal to capture
         self._session, self._direct = session, direct
         self._baseline, self._verify_writers = baseline, verify_writers
         self._publication: MainPublication | None = None
         self._request = dict(machineId=machine_id, backupId=backup_id, nodeId=node_id, network=direct.routing(dict(network)))
+        self._rollback_target = None
+        self._start_only = self._mixed = False
         self._authority()
         with _check('install-owner'):
             self._path = direct.manifest_path(backup_id)
@@ -132,12 +156,40 @@ class DirectReceipt:
             record = direct.read(direct.NET, 65536)
             self._kind = direct.network_kind(record, self._request['network'], False, backup_id, backup['after']['nft']['data'])
         require(self._kind != 'requires', LEGACY_NET)
+        self._live_backup = backup
+        if rollback is not None:
+            self._live_backup = self._rollback_backup(backup, baseline, rollback)
         with _check('profile-pin'):
-            self._old_main = direct.reattest_files(backup)['main']
+            self._old_main = direct.reattest_files(self._live_backup)['main']
             self._owned = self._owned_profile(self._old_main)
-        self._observed = self._sample(backup, baseline)
-        self._boundary(backup, baseline, self._observed, self._manifest, self._generation)
+        self._observed = self._sample(self._live_backup, baseline, mixed=self._mixed)
+        if self._mixed:
+            self._live_backup['currentApply']['tcp'] = self._observed.tcp
+        self._boundary(self._live_backup, baseline, self._observed, self._manifest, self._generation)
         self.predecessor = ManifestPin(direct.digest(direct.raw(self._manifest)), tuple(self._generation))
+
+    def _rollback_backup(self, backup, baseline, row):
+        current, self._rollback_target, self._start_only, generation = _rollback_evidence(row)
+        d, apply = self._direct, backup['currentApply']
+        live = d.file_pin(self._record(baseline), list(baseline.main.generation))
+        require(live[0]['data'] == current, MAIN_DRIFT)
+        require(type(apply['tcp']) is str and re.fullmatch(r'[a-f0-9]{64}', apply['tcp']), UNPROVED)
+        journal = backup.get('foreignJournal')
+        require('foreignJournal' not in backup or (type(journal) is dict and journal.get('installSettled') is True
+                and not {'reloadPending', 'rollbackTail'} & journal.keys()), UNPROVED)
+        predecessor = apply['files']['main']
+        if d.encode(predecessor) == d.encode(live):
+            return backup
+        # Match every persisted MAIN field to the sealed preimage. The stock
+        # publisher retains metadata and replaces the inode. A stale pin at
+        # the same exact bytes (including start-only) has no such authority.
+        require(generation is not None and generation[:2] != live[1][:2]
+                and d.encode(predecessor) == d.encode([{**live[0], 'data': self._rollback_target}, generation])
+                and self._session._rollback_agent['ActiveState'] == 'inactive', MAIN_DRIFT)
+        self._mixed = True
+        # Project only for read-only stock checks of the loaded image. The
+        # manifest and its CAS predecessor continue to be the original receipt.
+        return {**backup, 'currentApply': {**apply, 'files': {**apply['files'], 'main': live}}}
 
     def _authority(self):
         s, d = self._session, self._direct
@@ -175,7 +227,7 @@ class DirectReceipt:
         d.subtract_follow_relay(main, current, side, request['nodeId'], request['network']['tproxyPort'])
         return d.encode(own)
 
-    def _sample(self, backup, main):
+    def _sample(self, backup, main, *, mixed=False):
         d, s = self._direct, self._session
         with _check('ppp-observer'):
             d.require_network_observers()
@@ -183,7 +235,9 @@ class DirectReceipt:
         with _check('profile-pin'):
             d.removal_owned_dirs()
         with _check('runtime-sample'):
-            epoch, units, processes, connections, policy, listeners = d.reattest_sample(self._request, backup)
+            opening_tcp = []
+            options = {'observe_main_tcp': lambda tcp, bridge: opening_tcp.append((tcp, bridge))} if mixed else {}
+            epoch, units, processes, connections, policy, listeners = d.reattest_sample(self._request, backup, **options)
         runtime = backup['runtime']
         with _check('runtime-epoch'):
             # Ordinary Apply restarts MAIN without updating slot zero. Its
@@ -213,7 +267,8 @@ class DirectReceipt:
                          bridge_unit[0]['data'] == d.APPLY_BRIDGE_UNIT_SHA), UNPROVED)
         with _check('live-sockets'):
             rows = d.sock_rows()
-        require(d.apply_tcp_pin(rows, x, b) == applied['tcp']
+        tcp = d.apply_tcp_pin(rows, x, b)
+        require((opening_tcp == [(tcp, b)] if mixed else tcp == applied['tcp'])
                 and d.encode(d.file_pin(self._record(main), list(main.main.generation))) == d.encode(applied['files']['main'])
                 and (x['MainPID'], x['InvocationID']) == (str(main.xray.pid), main.xray.invocation_id)
                 and s._sample(main=main.main) == main, MAIN_DRIFT)
@@ -230,7 +285,7 @@ class DirectReceipt:
                  {**{n: row for n, row in units.items() if n != d.X}, d.B: b},
                  {p: tick for p, tick in processes.items() if p != x['MainPID']},
                  connections, policy, [row for row in listeners if x['MainPID'] not in row[3]], bridge_tcp)
-        return _Observation(fixed, files, binary, {**units, d.B: b}, processes, policy, listeners)
+        return _Observation(fixed, files, binary, {**units, d.B: b}, processes, policy, listeners, tcp)
 
     def _boundary(self, backup, main, observed, record, generation=None):
         self._authority()
@@ -275,12 +330,14 @@ class DirectReceipt:
         s, d = self._session, self._direct
         with s._action(('captured',)):
             try:
-                require(type(publication) is MainPublication and self._publication is None and publication is s._publication
+                require(type(publication) is MainPublication and not self._start_only
+                        and self._publication is None and publication is s._publication
                         and publication.before == self._baseline.main, MAIN_DRIFT)
                 # Never rebase the receipt onto an agent's shutdown rewrite.
                 s._window.require_quiet()
                 self._require_only_manifest()
-                self._boundary(self._backup, self._baseline, self._observed, self._manifest, self._generation)
+                self._boundary(self._live_backup, self._baseline, self._observed, self._manifest, self._generation)
+                require(self._rollback_target is None or d.digest(publication.desired) == self._rollback_target, MAIN_DRIFT)
                 desired = {**self._old_main, 'data': d.b64(publication.desired)}
                 require(self._owned_profile(desired) == self._owned, MAIN_DRIFT)
                 self._publication = publication
@@ -288,6 +345,25 @@ class DirectReceipt:
                 raise
             except Exception:
                 raise WindowError(UNPROVED) from None
+
+    def verify_unchanged(self, final, *, prove_final):
+        """Verify an agent-only start with the same MAIN and settled manifest."""
+        s = self._session
+        try:
+            with s._action(('reconciled',), 'reconciled'):
+                require(self._start_only and self._baseline is s._baseline
+                        and type(final) is MainSnapshot and final == self._baseline, FINAL)
+                self._start_only = False
+                self._authority()
+                require(prove_final(final) is True, FINAL)
+                self._require_only_manifest()
+                s._check_started()
+                self._boundary(self._backup, final, self._observed, self._manifest, self._generation)
+                s._check_started()
+        except WindowError:
+            raise
+        except Exception:
+            raise WindowError(UNPROVED) from None
 
     def advance(self, final, *, prove_final):
         s, d = self._session, self._direct
@@ -314,9 +390,13 @@ class DirectReceipt:
                 require(self._owned_profile(main) == self._owned, MAIN_DRIFT)
                 apply, runtime = self._backup['currentApply'], self._backup['runtime']
                 x, b = d.unit(d.X), d.unit(d.B)
+                tcp = d.apply_tcp_pin(d.sock_rows(), x, b)
+                # The mixed opening used a temporary TCP observation. Restore
+                # the receipted combined roster before writing a successor.
+                require(not self._mixed or tcp == apply['tcp'], MAIN_DRIFT)
                 updated = {**self._backup,
                            'currentApply': {**apply, 'files': {**apply['files'], 'main': d.file_pin(main, list(final.main.generation))},
-                                            'tcp': d.apply_tcp_pin(d.sock_rows(), x, b)},
+                                            'tcp': tcp},
                            'runtime': {**runtime, 'pids': [str(final.xray.pid), *runtime['pids'][1:]],
                                        'invocations': [final.xray.invocation_id, *runtime['invocations'][1:]]}}
                 observed = self._sample(updated, final)
@@ -353,25 +433,50 @@ class DirectReceipt:
 
 
 def direct_main_wire(session_factory, *, direct, machine_id, backup_id, node_id, network, verify_writers, prove_final,
-                     scoped_stop=None):
+                     scoped_stop=None, rollback_steps=None):
     """Use the same held session for the wire and the owned DIRECT receipt.
 
     Installation binding and both proof callbacks are trusted host inputs,
     never wire values. `prove_final(snapshot, deadline)` is a read-only proof
     of the settled MAIN/runtime; it must not send or retry an agent request.
+
+    `rollback_steps` is the authenticated ordered receiver roster. Only its
+    first inverse may carry `preimageGeneration`, the original pending
+    forward publication's sealed before-image generation (decimal strings).
+    Supply it only after authenticating that exact pair under the retained
+    owner. `startOnly: True` has equal current/target SHA and validates the
+    unchanged receipt on read and verify. A stale MAIN pin refuses start-only.
     """
     from rebuildTransitMainWire import HostMainWire
 
     receipt: DirectReceipt | None = None
+    steps = []
+    wire_steps = None
+    position = 0
+    if rollback_steps is not None:
+        require(scoped_stop is None and type(rollback_steps) is list and 0 < len(rollback_steps) <= 128, UNPROVED)
+        for i, row in enumerate(rollback_steps):
+            _rollback_evidence(row)
+            saved = dict(row)
+            if 'preimageGeneration' in row:
+                require(i == 0, UNPROVED)
+                saved['preimageGeneration'] = list(row['preimageGeneration'])
+            steps.append(saved)
+        wire_steps = [{k: v for k, v in row.items() if k != 'preimageGeneration'} for row in steps]
 
     def pin_baseline(session, baseline, deadline):
-        nonlocal receipt
+        nonlocal receipt, position
         require(receipt is None and direct.time.monotonic() < deadline <= direct.DEADLINE, UNPROVED)
+        evidence = None
+        if wire_steps is not None:
+            require(position < len(steps), UNPROVED)
+            evidence = steps[position]
+            position += 1
         def fence():
             return direct.time.monotonic() < deadline and verify_writers() is True and direct.time.monotonic() < deadline
         receipt = DirectReceipt.capture(session, baseline, direct=direct, machine_id=machine_id,
                                         backup_id=backup_id, node_id=node_id, network=network,
-                                        verify_writers=fence)
+                                        verify_writers=fence, rollback=evidence)
         return True
 
     def pin_drained(session, publication, deadline):
@@ -386,7 +491,8 @@ def direct_main_wire(session_factory, *, direct, machine_id, backup_id, node_id,
         current = receipt
         if current is None or direct.time.monotonic() >= deadline:
             raise WindowError(FINAL)
-        current.advance(final, prove_final=lambda snapshot: prove_final(snapshot, deadline))
+        settle = current.verify_unchanged if current._start_only else current.advance
+        settle(final, prove_final=lambda snapshot: prove_final(snapshot, deadline))
         receipt = None  # The next step must pin the new exact durable predecessor.
         return True
 
@@ -403,4 +509,4 @@ def direct_main_wire(session_factory, *, direct, machine_id, backup_id, node_id,
         return True
 
     return HostMainWire(session_factory, on_read=pin_baseline, on_capture=pin_drained, on_verify=finish,
-                        on_discard=discard, scoped_stop=scoped_stop)
+                        on_discard=discard, scoped_stop=scoped_stop, rollback_steps=wire_steps)

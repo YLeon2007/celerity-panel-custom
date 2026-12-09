@@ -146,13 +146,15 @@ class ReceiptFixture(unittest.TestCase):
         self.proofs.append('independent')
         return self.permit_final and final.main.data == self.loaded
 
-    def session(self, flock=None):
+    def session(self, flock=None, *, rollback=False):
         return HostMainSession(self.run_model, lambda: True, self.runtime, frozenset({'client'}),
                                main=self.main, cgroup_root=self.cg, lock_dir=self.lock,
-                               clock=lambda: self.manager.now, sleep=self.manager.sleep, flock=flock)
+                               clock=lambda: self.manager.now, sleep=self.manager.sleep, flock=flock,
+                               verify_rollback_scope=(lambda: True) if rollback else None)
 
     def capture(self, session, **overrides):
-        baseline = session.read()
+        rollback = overrides.get('rollback')
+        baseline = session.read() if rollback is None else session.read_rollback(rollback['currentSha256'])
         kwargs = dict(direct=SimpleNamespace(**self.h), machine_id=self.f.machine, backup_id=self.f.token,
                       node_id=self.f.node, network=self.f.network, verify_writers=lambda: self.permit_writers)
         return baseline, DirectReceipt.capture(session, baseline, **(kwargs | overrides))
@@ -178,6 +180,187 @@ class ReceiptFixture(unittest.TestCase):
         stage.write_bytes(path.read_bytes())
         stage.chmod(path.stat().st_mode & 0o777)
         stage.replace(path)
+
+
+class RecoveryReceiptHost(ReceiptFixture):
+    def pending_publication(self):
+        # Execute through restart then lose the channel before agent start and
+        # receipt settlement. Keep the actual capture image as sealed evidence.
+        with self.session() as session:
+            baseline, receipt = self.capture(session)
+            session.stop()
+            publication = session.capture(baseline, self.candidate)
+            receipt.check_drained(publication)
+            session.publish(*publication)
+            session.restart()
+        # Model the stock check for escaped BRIDGE listeners when the
+        # observed combined TCP roster differs from the manifest's pin.
+        h = self.h
+        executables = {f'/proc/{pid}/exe': executable for name, executable in (
+            (self.xl, '/usr/sbin/xl2tpd'), (self.ike, '/usr/lib/ipsec/charon'))
+            for pid in self.f.units[name]['ModelCgroup']}
+        readlink = h['os'].readlink
+        h['os'].readlink = lambda path, **kwargs: executables[path] if path in executables else readlink(path, **kwargs)
+        return dict(stepId='step-1', currentSha256=self.h['digest'](publication.desired),
+                    targetSha256=self.h['digest'](publication.before.data),
+                    preimageGeneration=list(map(str, publication.before.generation)))
+
+    def test_pending_inverse_restores_raw_preimage_with_stock_receipt_cas(self):
+        prior = self.manifest()
+        old_pin = prior['currentApply']['files']['main']
+        proof = self.pending_publication()
+        self.assertEqual(old_pin[1], list(map(int, proof['preimageGeneration'])))
+        self.assertNotEqual(old_pin, self.h['file_pin'](*self.h['apply_profile_read'](self.h['MAIN'])))
+        x, b = self.f.units[self.x], self.f.units[self.h['B']]
+        self.assertNotEqual(prior['currentApply']['tcp'], self.h['apply_tcp_pin'](self.f.rows, x, b))
+        with self.session() as session, self.assertRaises(WindowError):
+            self.capture(session)  # The ordinary path still refuses this exact mixed state.
+        deadline = time.monotonic() + 10
+        wire = direct_main_wire(lambda _, flock: self.session(flock, rollback=True),
+                                direct=SimpleNamespace(**(self.h | {'DEADLINE': deadline})),
+                                machine_id=self.f.machine, backup_id=self.f.token, node_id=self.f.node,
+                                network=self.f.network, verify_writers=lambda: True,
+                                prove_final=lambda final, _: self.final_proof(final), rollback_steps=[proof])
+        query, tx = os.pipe()
+        rx, reply = os.pipe()
+        result = []
+
+        def server():
+            try:
+                result.append(wire.serve_held(query, reply, deadline=deadline,
+                                              lock_factory=lambda: HostMainFlock(self.lock), verify_hold=lambda _: True))
+            finally:
+                os.close(query)
+                os.close(reply)
+
+        thread = threading.Thread(target=server, daemon=True)
+        thread.start()
+        try:
+            with os.fdopen(tx, 'wb', buffering=0) as send, os.fdopen(rx, 'rb') as recv:
+                def request(action, **fields):
+                    send.write(json.dumps(dict(action=action, **fields)).encode('ascii') + b'\n')
+                    response = json.loads(recv.readline())
+                    self.assertIs(response['ok'], True, response.get('reason'))
+                    return response['value']
+
+                request('hold')
+                opening = request('read', stepId=proof['stepId'], direction='rollback')
+                request('stop')
+                target = base64.b64encode(self.original).decode('ascii')
+                pair = request('capture', target=target)
+                self.assertEqual(pair['desired'], target)
+                self.assertEqual(pair['before'], {k: opening[k] for k in ('data', 'metadata', 'generation')})
+                compact = json.dumps(pair['before'], separators=(',', ':')).encode('ascii')
+                request('publish', beforeSha256=hashlib.sha256(compact).hexdigest(),
+                        desiredSha256=proof['targetSha256'])
+                request('restart')
+                request('start')
+                final = request('reconcile')
+                self.assertEqual(self.manifest(), prior)
+                self.assertEqual(request('verify'), final)
+                request('release')
+                send.close()
+                self.assertEqual(recv.read(), b'')
+        finally:
+            thread.join(timeout=11)
+        self.assertEqual(result, [0])
+        self.assertEqual(self.write_calls, 1)
+        self.assertEqual(self.effects(), ['stop', 'restart', 'restart', 'start'])
+        self.assertEqual(self.main.read_bytes(), self.original)
+        final_generation = list(map(int, final['generation']))
+        self.assertNotEqual(final_generation, old_pin[1])
+        prior['currentApply']['files']['main'][1] = final_generation
+        prior['runtime']['pids'][0] = str(final['xray'][0])
+        prior['runtime']['invocations'][0] = final['xray'][1]
+        self.assertEqual(self.manifest(), prior)
+        self.call('reattest-runtime')
+        self.assertEqual(self.manifest(), prior)
+
+    def test_pending_read_rejects_wrong_receipt_pins_and_other_live_drift(self):
+        proof = self.pending_publication()
+        prior = self.manifest()
+        path = self.f.manifest_path
+        for field in ('data', 'mode', 'generation', 'phase', 'bridge'):
+            with self.subTest(field=field):
+                modified = copy.deepcopy(prior)
+                pin = modified['currentApply']['files']['main']
+                if field == 'generation':
+                    pin[1][2] += 1
+                elif field == 'phase':
+                    modified['phase'] = self.h['APPLY_PROFILES_PHASE']
+                elif field == 'bridge':
+                    modified['currentApply']['files']['bridge'][1][2] += 1
+                else:
+                    pin[0][field] = 'a' * 64 if field == 'data' else 0o644
+                self.f.put(path, self.h['encode'](modified), 0o600)
+                with self.session(rollback=True) as session, self.assertRaises(WindowError):
+                    self.capture(session, rollback=proof)
+        self.f.put(path, self.h['encode'](prior), 0o600)
+        for field in ('currentSha256', 'targetSha256', 'preimageGeneration'):
+            with self.subTest(authority=field):
+                wrong = dict(proof)
+                wrong[field] = ['1', '2', '3'] if field == 'preimageGeneration' else 'b' * 64
+                with self.session(rollback=True) as session, self.assertRaises(WindowError):
+                    self.capture(session, rollback=wrong)
+        self.assertEqual(self.effects(), ['stop', 'restart'])
+        self.assertEqual(self.write_calls, 0)
+
+    def test_mixed_inverse_cannot_stamp_an_unproved_historical_tcp_pin(self):
+        proof = self.pending_publication()
+        prior = self.manifest()
+        prior['currentApply']['tcp'] = 'f' * 64
+        self.f.put(self.f.manifest_path, self.h['encode'](prior), 0o600)
+        with self.session(rollback=True) as session:
+            baseline, receipt = self.capture(session, rollback=proof)
+            final = self.cutover(session, baseline, receipt, self.original)
+            with self.assertRaisesRegex(WindowError, MAIN_DRIFT):
+                receipt.advance(final, prove_final=self.final_proof)
+        self.assertEqual(self.main.read_bytes(), self.original)
+        self.assertEqual(self.manifest(), prior)
+        self.assertEqual(self.write_calls, 0)
+
+    def test_settled_inverse_uses_stock_receipt_writer(self):
+        with self.session() as session:
+            baseline, receipt = self.capture(session)
+            receipt.advance(self.cutover(session, baseline, receipt), prove_final=self.final_proof)
+        proof = dict(stepId='step-1', currentSha256=self.h['digest'](self.candidate),
+                     targetSha256=self.h['digest'](self.original))
+        with self.session(rollback=True) as session:
+            baseline, receipt = self.capture(session, rollback=proof)
+            final = self.cutover(session, baseline, receipt, self.original)
+            receipt.advance(final, prove_final=self.final_proof)
+        self.assertEqual(self.write_calls, 2)
+        self.assertEqual(self.main.read_bytes(), self.original)
+        self.call('reattest-runtime')
+
+    def test_start_only_checks_exact_main_and_manifest_after_agent_start(self):
+        with self.session() as session:
+            self.capture(session)
+            session.stop()
+        digest = self.h['digest'](self.original)
+        manifest = self.h['apply_profile_read'](self.f.manifest_path)
+        with self.session(rollback=True) as session:
+            baseline, receipt = self.capture(session, rollback=dict(
+                stepId='step-1', currentSha256=digest, targetSha256=digest, startOnly=True))
+            # Model the start-only session seam here. START and reconcile are
+            # the real stock session methods and preserve the opening image.
+            with session._action(('ready',), 'restarted'):
+                session._window.join_stopped(session._rollback_agent, session._rollback_xray)
+                session._written = baseline.main
+            session.start()
+            receipt.verify_unchanged(session.reconcile(), prove_final=self.final_proof)
+        self.assertEqual(self.effects(), ['stop', 'start'])
+        self.assertEqual(self.h['apply_profile_read'](self.f.manifest_path), manifest)
+        self.assertEqual(self.h['remove_generation'](self.h['MAIN']), list(baseline.main.generation))
+        self.assertEqual(self.write_calls, 0)
+
+    def test_start_only_refuses_matching_bytes_with_unsettled_file_generation(self):
+        digest = self.h['digest'](self.original)
+        self.rewrite_same(self.main)
+        with self.session(rollback=True) as session, self.assertRaisesRegex(WindowError, MAIN_DRIFT):
+            self.capture(session, rollback=dict(stepId='step-1', currentSha256=digest, targetSha256=digest, startOnly=True))
+        self.assertEqual(self.effects(), [])
+        self.assertEqual(self.write_calls, 0)
 
 
 class ReceiptHost(ReceiptFixture):
