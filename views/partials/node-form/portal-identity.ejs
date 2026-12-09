@@ -1,0 +1,21 @@
+<% const identityMessages = Object.fromEntries(['loading', 'unbound', 'pinned', 'review', 'working', 'invalid',
+    'mismatch', 'busy', 'changed', 'unavailable', 'uncertain'].map(key => [key, t(`nodes.portalIdentity.${key}`)])); %>
+<section class="form-section" data-portal-identity data-node-id="<%= node._id %>"
+         data-csrf="<%= csrfToken %>" data-messages="<%= JSON.stringify(identityMessages) %>">
+    <h3><%= t('nodes.portalIdentity.title') %></h3>
+    <p data-identity-status role="status"><%= identityMessages.loading %></p>
+    <p data-identity-endpoint hidden><%= t('nodes.portalIdentity.endpoint') %> <code></code></p>
+    <form data-identity-confirm hidden>
+        <p><%= t('nodes.portalIdentity.help') %></p>
+        <div class="form-group">
+            <label for="portal-identity-fingerprint"><%= t('nodes.portalIdentity.fingerprint') %></label>
+            <input id="portal-identity-fingerprint" type="text" placeholder="SHA256:…"
+                   autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="50" required>
+        </div>
+        <button type="submit" class="btn btn-primary"><%= t('nodes.portalIdentity.confirm') %></button>
+    </form>
+    <div data-identity-recheck hidden>
+        <button type="button" class="btn"><%= t('nodes.portalIdentity.recheck') %></button>
+    </div>
+</section>
+<script src="/js/rebuild-portal-identity.js?v=1" defer></script>

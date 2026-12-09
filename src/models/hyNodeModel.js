@@ -336,6 +336,19 @@ const virtualConfigSchema = new mongoose.Schema({
     },
 }, { _id: false });
 
+// The dedicated status endpoint only reports whether the pair is set.
+// Rebuild uses the raw/lean row. Ordinary forms and management responses
+// serialize hydrated documents and do not need these physical identifiers.
+function hidePhysicalIdentity(_doc, plain) {
+    delete plain.machineId;
+    delete plain.sshHostKeySha256;
+    if (plain.ssh) {
+        delete plain.ssh.machineId;
+        delete plain.ssh.hostKeySha256;
+    }
+    return plain;
+}
+
 const hyNodeSchema = new mongoose.Schema({
     // 'hysteria' (default), 'xray' or 'virtual' (balancer aggregator).
     type: { type: String, enum: ['hysteria', 'xray', 'virtual'], default: 'hysteria' },
@@ -389,6 +402,11 @@ const hyNodeSchema = new mongoose.Schema({
     
     // Dormant execution-binding CAS nonce, not endpoint/physical authority.
     executionBindingCheck: { type: String, select: false },
+
+    // Physical identity for Rebuild MAIN. Only the verified enrollment writes
+    // these leaves. Legacy cards remain sparse until an operator enrolls them.
+    machineId: { type: String, match: /^[a-f0-9]{32}(?![\s\S])/ },
+    sshHostKeySha256: { type: String, match: /^[a-f0-9]{64}(?![\s\S])/ },
 
     ssh: {
         port: { type: Number, default: 22 },
@@ -445,7 +463,7 @@ const hyNodeSchema = new mongoose.Schema({
     },
     country: { type: String, default: '' },
 
-}, { timestamps: true });
+}, { timestamps: true, toObject: { transform: hidePhysicalIdentity }, toJSON: { transform: hidePhysicalIdentity } });
 
 // One IP may host at most one node per protocol type. Virtual nodes have no IP
 // (null), so the partial filter excludes them from the unique constraint.

@@ -112,6 +112,9 @@ Object.assign(locals, {
         <h2><%= node?._id ? t('nodes.editNode') : t('nodes.newNode') %></h2>
     </div>
     <div class="card-body">
+        <% if (locals.c3Rebuild && locals.portalIdentityEnabled && locals.csrfToken) { %>
+            <%- include('partials/node-form/portal-identity') %>
+        <% } %>
         <form id="nodeForm" method="POST" action="/panel/nodes<%= node?._id ? '/' + node._id : '' %>" class="form">
             <% if (locals.csrfToken) { %><input type="hidden" name="_csrf" value="<%= csrfToken %>"><% } %>
             <input type="hidden" name="useTlsFiles" value="<%= node?.useTlsFiles ? '1' : '0' %>">

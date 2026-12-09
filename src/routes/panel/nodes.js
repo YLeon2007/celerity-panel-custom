@@ -41,6 +41,7 @@ const { canPreviewRemoval, issueRemovalTicket, identityReviewUrl, admitPreview }
 const { rebuildL2tpScriptVersion } = require('./rebuildL2tpObservation');
 const { ACCOUNT_EXIT_ASSIGNED, ACCOUNT_EXIT_ASSIGNED_KEY } = require('../../services/rebuildAccountExitGuard');
 const { identityChanged } = require('./rebuildRelayAdmission');
+const portalIdentity = require('../../services/rebuildPortalIdentity');
 
 const {
     render,
@@ -733,6 +734,7 @@ router.get('/nodes/:id', async (req, res) => {
             title: `${res.locals.t('nodes.editNode')}: ${node.name}`,
             page: 'nodes',
             node: renderNode,
+            portalIdentityEnabled: rebuild && portalIdentity.eligible(exitPortal),
             realityGuardView: realityGuardView(guardEnabled, guardRows),
             l2tpRoleBlock: roleBlock ? describeRoleError(roleBlock, res.locals.t).message : '',
             rebuildRemoval: removal,
@@ -750,6 +752,56 @@ router.get('/nodes/:id', async (req, res) => {
         res.status(500).send('Error: ' + error.message);
     }
 });
+
+// Raw path matching keeps this approval bound to a single canonical card URL.
+const portalIdentityPath = /^\/nodes\/([a-f0-9]{24})\/portal-identity$/;
+const portalIdentityStatuses = new Map([
+    ['PORTAL_IDENTITY_INVALID', 400],
+    ['PORTAL_IDENTITY_DISABLED', 404],
+    ['PORTAL_IDENTITY_INELIGIBLE', 404],
+    ['PORTAL_IDENTITY_ENDPOINT_CHANGED', 412],
+    ['PORTAL_IDENTITY_ALREADY_SET', 409],
+    ['PORTAL_IDENTITY_KEY_MISMATCH', 409],
+    ['REBUILD_BUSY', 409],
+    ['REBUILD_LOCK_LOST', 409],
+    ['REBUILD_L2TP_ACCOUNTS_BLOCKED', 409],
+]);
+const portalIdentityError = (res, status, code) => res.status(status).json({ error: { code } });
+router.all(portalIdentityPath, (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    if (req.session?.authenticated !== true || typeof req.sessionID !== 'string' || !req.sessionID
+        || typeof req.session.adminUsername !== 'string' || !req.session.adminUsername.trim()) {
+        return portalIdentityError(res, 403, 'PORTAL_IDENTITY_SESSION_REQUIRED');
+    }
+    if (req.url.includes('?')) return portalIdentityError(res, 400, 'PORTAL_IDENTITY_INVALID');
+    next();
+});
+const portalIdentityHandler = run => async (req, res) => {
+    try { return res.json(await run(req, req.params[0])); }
+    catch (error) {
+        const status = portalIdentityStatuses.get(error?.code);
+        return status ? portalIdentityError(res, status, error.code)
+            : portalIdentityError(res, 503, 'PORTAL_IDENTITY_UNAVAILABLE');
+    }
+};
+router.get(portalIdentityPath, portalIdentityHandler((_req, id) => portalIdentity.readPortalIdentity(id)));
+router.post(portalIdentityPath, (req, res, next) => {
+    // Like relay enrollment, accept only a canonical session token header.
+    const token = req.get('X-CSRF-Token');
+    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}(?![\s\S])/.test(token)) {
+        return res.status(403).json({ error: 'CSRF validation failed', code: 'CSRF_TOKEN_INVALID' });
+    }
+    return requirePanelCsrf(req, res, next);
+}, portalIdentityHandler((req, id) => {
+    const tag = req.get('If-Match');
+    const body = req.body;
+    if (!req.is('application/json') || !body || Object.getPrototypeOf(body) !== Object.prototype
+        || Object.keys(body).length !== 1 || !Object.hasOwn(body, 'sshHostKeySha256')) {
+        throw Object.assign(new Error('PORTAL_IDENTITY_INVALID'), { code: 'PORTAL_IDENTITY_INVALID' });
+    }
+    return portalIdentity.enrollPortalIdentity(id, tag, body.sshHostKeySha256);
+}));
+router.all(portalIdentityPath, (_req, res) => portalIdentityError(res.set('Allow', 'GET, HEAD, POST'), 405, 'METHOD_NOT_ALLOWED'));
 
 router.post('/nodes/:id/reality-guard', requirePanelCsrf, async (req, res) => {
     const path = `/panel/nodes/${req.params.id}`;
