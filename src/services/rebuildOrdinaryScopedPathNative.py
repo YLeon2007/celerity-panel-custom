@@ -67,7 +67,7 @@ def unit(name):
     assert set(row) <= set(keys) and set(keys) - row.keys() <= {'ExecStart'}
     row.setdefault('ExecStart', '')
     assert row['Job'] in ('', '0') and row['NeedDaemonReload'] == 'no'
-    assert (row['LoadState'], result.returncode) in (('loaded', 0), ('not-found', 1))
+    assert (row['LoadState'], result.returncode) in (('loaded', 0), ('not-found', 0), ('not-found', 1))
     return row
 
 

@@ -5,7 +5,7 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { isDeepStrictEqual: equal } = require('node:util');
 
-const SOURCE_SHA256 = '98816fe02a359365ea3feeb4e0988ff08746fd4b72a17aa4035abda8a42c8268';
+const SOURCE_SHA256 = 'df3700fcf8f1f84130a7e21057971015d3e4c0d27c7be34f649e7a25e1675ee9';
 const ARCH = new Map([['x86_64\n', ['amd64', 62]], ['aarch64\n', ['arm64', 183]]]);
 const digest = data => createHash('sha256').update(data).digest('hex');
 const quote = string => `'${string.replaceAll("'", "'\\''")}'`;

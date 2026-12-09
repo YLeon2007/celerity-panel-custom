@@ -39,11 +39,11 @@ rows = [b'LoadState=loaded', b'ActiveState=active', b'SubState=running',
         b'ExecStart={ path=/usr/local/bin/xray ; argv[]=/usr/local/bin/xray run ; }',
         b'NeedDaemonReload=no']
 
-def observe(lines):
-    reply = subprocess.CompletedProcess([], 0, b'\n'.join(lines) + b'\n', b'')
+def observe(lines, name='xray.service', rc=0):
+    reply = subprocess.CompletedProcess([], rc, b'\n'.join(lines) + b'\n', b'')
     with patch.object(subprocess, 'run', return_value=reply) as command:
-        result = unit('xray.service')
-    assert command.call_args.args[0][-2:] == ['--', 'xray.service']
+        result = unit(name)
+    assert command.call_args.args[0][-2:] == ['--', name]
     return result
 
 assert observe(rows) == dict(line.decode().split('=', 1) for line in rows)
@@ -53,6 +53,18 @@ for malformed in (rows + [b'MainPID=99'], rows[:-1]):
     except AssertionError:
         continue
     raise AssertionError('accepted a duplicate or missing property')
+
+missing = [b'LoadState=not-found', b'ActiveState=inactive', b'SubState=dead',
+           b'MainPID=0', b'InvocationID=', b'Job=', b'NeedDaemonReload=no']
+for code in (0, 1):
+    absent = observe(missing, 'xray-bridge.service', code)
+    assert absent['LoadState'] == 'not-found' and absent['ExecStart'] == ''
+for report, code in ((rows, 1), (missing, 2)):
+    try:
+        observe(report, rc=code)
+    except AssertionError:
+        continue
+    raise AssertionError('accepted a failed systemctl query')
 `;
     const result = spawnSync('/usr/bin/python3', ['-IB', '-c', python, source], { encoding: 'utf8', timeout: 5000 });
     assert.ifError(result.error);
