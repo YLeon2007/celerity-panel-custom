@@ -5,9 +5,10 @@ from pathlib import Path
 import shlex
 import sys
 import time
+from types import SimpleNamespace
 from typing import Any
 
-root, env, mode = sys.argv[1:]
+root, env, mode, modeled_owners = sys.argv[1:]
 argv = shlex.split(sys.stdin.read())
 assert argv[:12] == ['exec', '/usr/bin/timeout', '-k', '1s', '10s', '/usr/bin/env', '-i', 'LC_ALL=C',
                      '/usr/bin/python3', '-I', '-B', '-c']
@@ -17,6 +18,30 @@ exec(argv[12], ns)
 ns['ROOT'] = Path(root)
 ns['OWNER'] = os.geteuid()
 env = {key.encode(): value for key, value in json.loads(env).items()}
+modeled_owners = json.loads(modeled_owners)
+
+if modeled_owners:
+    # Only account ownership is modeled. Type, mode, generation and bytes are real.
+    real_lstat, real_fstat = Path.lstat, os.fstat
+    inode_owners = {}
+    for name, owner in modeled_owners.items():
+        info = real_lstat(Path(root) / name.lstrip('/'))
+        inode_owners[info.st_dev, info.st_ino] = owner
+
+    def with_owner(info):
+        owner = inode_owners.get((info.st_dev, info.st_ino))
+        if not owner:
+            return info
+        fields = {name: getattr(info, name) for name in dir(info) if name.startswith('st_')}
+        return SimpleNamespace(**(fields | {'st_uid': owner[0], 'st_gid': owner[1]}))
+
+    setattr(Path, 'lstat', lambda path: with_owner(real_lstat(path)))
+    setattr(os, 'fstat', lambda fd: with_owner(real_fstat(fd)))
+
+    etc = Path(root) / 'etc'
+    etc.mkdir(exist_ok=True)
+    (etc / 'passwd').write_bytes(b'xray:x:988:987::/nonexistent:/usr/sbin/nologin\n')
+    (etc / 'group').write_bytes(b'xray:x:987:\n')
 
 
 def observe(profile, opening):

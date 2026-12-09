@@ -54,13 +54,14 @@ function fixture(t, edit) {
                 assert.deepEqual(extra, []);
                 calls.push(node);
                 const result = spawnSync('/usr/bin/python3', ['-I', '-B', join(__dirname, 'helpers/rebuildOrdinaryScopedGeoFixture.py'),
-                    join(root, node), JSON.stringify(host.env), host.mode ?? ''], { input: command, encoding: 'utf8', timeout: 10000 });
+                    join(root, node), JSON.stringify(host.env), host.mode ?? '', JSON.stringify(host.owners ?? {})],
+                    { input: command, encoding: 'utf8', timeout: 10000 });
                 assert.ifError(result.error);
                 assert(Buffer.byteLength(result.stdout) <= 65536);
                 return { code: result.status, stdout: result.stdout, stderr: result.stderr };
             } });
     }
-    return { images, transports, hosts, calls, asset, verify: async () => true };
+    return { images, transports, hosts, calls, asset, root, verify: async () => true };
 }
 
 test('selects shared RU and literal network witnesses and an unshadowed fallback', async t => {
@@ -93,6 +94,32 @@ test('refuses inconsistent, missing, malformed, and replaced chosen assets', asy
         fault(f);
         await assert.rejects(prepareOrdinaryScopedGeoWitnesses(f), REFUSED);
     }
+});
+
+test('accepts the official xray:xray GeoIP layout and rejects other ownership or writable permissions', async t => {
+    const f = fixture(t);
+    const host = f.hosts.get(P);
+    const stockResult = await prepareOrdinaryScopedGeoWitnesses(f);
+    const file = `${DEFAULT}/geoip.dat`;
+    host.owners = { [DEFAULT]: [988, 987], [file]: [988, 987] };
+    assert.deepEqual(await prepareOrdinaryScopedGeoWitnesses(f), stockResult);
+
+    host.owners[file] = [988, 986];
+    await assert.rejects(prepareOrdinaryScopedGeoWitnesses(f), REFUSED);
+    host.owners[file] = [988, 987];
+    chmodSync(join(f.root, P, file), 0o664);
+    await assert.rejects(prepareOrdinaryScopedGeoWitnesses(f), REFUSED);
+    chmodSync(join(f.root, P, file), 0o644);
+    chmodSync(join(f.root, P, DEFAULT), 0o775);
+    await assert.rejects(prepareOrdinaryScopedGeoWitnesses(f), REFUSED);
+    chmodSync(join(f.root, P, DEFAULT), 0o755);
+    host.owners[DEFAULT] = [989, 987];
+    await assert.rejects(prepareOrdinaryScopedGeoWitnesses(f), REFUSED);
+
+    host.env = { XRAY_LOCATION_ASSET: '/custom' };
+    f.asset(P, '/custom', { PRIVATE, RU: [['198.51.100.0', 24]] });
+    host.owners = { '/custom': [988, 987], '/custom/geoip.dat': [988, 987] };
+    await assert.rejects(prepareOrdinaryScopedGeoWitnesses(f), REFUSED);
 });
 
 test('avoids overlapping earlier selectors and refuses a completely shadowed Geo branch', async t => {

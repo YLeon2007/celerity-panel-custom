@@ -17,6 +17,7 @@ XRAY = '/usr/local/bin/xray'
 PROFILES = {'main': ('xray.service', '/usr/local/etc/xray/config.json'),
             'bridge': ('xray-bridge.service', '/usr/local/etc/xray-bridge/config.json')}
 ASSET_DIRS = ('/usr/local/share/xray', '/usr/share/xray', '/opt/share/xray')
+INSTALLER_ASSET_DIR = ('usr', 'local', 'share', 'xray')
 MAX_ASSET = 64 << 20
 PAGE = 48000  # base64 plus the receipt fits the stock observer's 64 KiB
 ROOT = Path('/')
@@ -38,10 +39,14 @@ def read(path, maximum):
     return data
 
 
-def pinned_file(path, maximum, birth, asset=False):
+def pinned_file(path, maximum, birth, asset=False, package_owner=None):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
         info = os.fstat(stream.fileno())
-        assert stat.S_ISREG(info.st_mode) and info.st_uid == OWNER and info.st_nlink == 1
+        assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        if package_owner is None:
+            assert info.st_uid == OWNER
+        else:
+            assert asset and (info.st_uid, info.st_gid) == package_owner
         assert not info.st_mode & 0o7022 and info.st_ctime_ns <= birth
         assert not asset or info.st_mode & 0o004
         assert 0 < info.st_size <= maximum
@@ -95,18 +100,39 @@ def asset_candidates(env):
     return tuple(dict.fromkeys(str(Path(directory) / 'geoip.dat') for directory in (first, *ASSET_DIRS)))
 
 
+def installer_asset_owner():
+    # The official installer provisions local accounts. Avoid NSS lookups
+    # because this observer must not open sockets or resolve remote accounts.
+    ids = []
+    for name in ('passwd', 'group'):
+        entries = [line.split(b':') for line in read(ROOT / 'etc' / name, 1 << 20).splitlines()
+                   if line.startswith(b'xray:')]
+        assert len(entries) == 1 and len(entries[0]) >= 4
+        identifier = entries[0][2]
+        assert re.fullmatch(rb'[1-9][0-9]{0,9}', identifier) and int(identifier) < 2**32 - 1
+        ids.append(int(identifier))
+    return tuple(ids)
+
+
 def select_asset(env, birth):
     missing = []
     for candidate in asset_candidates(env):
         parts = Path(candidate).parts[1:]
         parent = ROOT
-        for part in parts[:-1]:
+        package_owner = None
+        for index, part in enumerate(parts[:-1]):
             path = parent / part
             try:
                 info = path.lstat()
             except FileNotFoundError:
                 break
-            assert stat.S_ISDIR(info.st_mode) and info.st_uid == OWNER and not info.st_mode & 0o022 and info.st_mode & 0o001
+            assert stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o022 and info.st_mode & 0o001
+            if info.st_uid != OWNER:
+                # Xray-install owns this leaf and geoip.dat as xray:xray.
+                # Its ancestors, override paths and profile files remain root-owned.
+                assert parts[:-1] == INSTALLER_ASSET_DIR and index == len(parts) - 2
+                package_owner = installer_asset_owner()
+                assert (info.st_uid, info.st_gid) == package_owner
             assert info.st_ctime_ns <= birth
             parent = path
         else:
@@ -116,7 +142,7 @@ def select_asset(env, birth):
             except FileNotFoundError:
                 pass
             else:
-                pin, data = pinned_file(path, MAX_ASSET, birth, asset=True)
+                pin, data = pinned_file(path, MAX_ASSET, birth, asset=True, package_owner=package_owner)
                 return [candidate, *pin, missing], data
         # A removed higher-priority entry can otherwise make the fallback
         # file look like the one loaded at startup.
