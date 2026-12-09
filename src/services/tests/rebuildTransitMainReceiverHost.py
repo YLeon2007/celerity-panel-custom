@@ -185,6 +185,30 @@ class PackagedReceiver(unittest.TestCase):
             self.assertEqual(receiver.serve({**ordinary, 'machineId': 'a' * 32, 'direct': grant}, ELF, direct, deadline=end), 17)
             self.assertEqual(direct.DEADLINE, 1)
 
+    def test_rollback_bootstrap_refuses_mixed_modes_and_malformed_pins(self):
+        base = dict(machineId=None, managed=['vless-in'], direct=None, routes=[ROUTE])
+        row = dict(stepId='listeners-1', currentSha256='a' * 64, targetSha256='b' * 64)
+        rollback = dict(base, rollbackOnly=True, rollbackSteps=[row])
+        direct = SimpleNamespace(DEADLINE=1)
+        variants = [
+            (dict(rollback, rollbackOnly=1), None),
+            (dict(rollback, rollbackSteps=[]), None),
+            (dict(rollback, rollbackSteps=[row, row]), None),
+            (dict(rollback, rollbackSteps=[dict(row, currentSha256='A' * 64)]), None),
+            (dict(rollback, agentConfig={}), None),
+            (dict(rollback, scopedStop={}), None),
+            (dict(rollback, machineId='a' * 32,
+                  direct=dict(backupId='b' * 32, nodeId='c' * 24, network={})), direct),
+        ]
+        end = time.monotonic() + 5
+        with patch.object(receiver.HostMainWire, 'serve_held', return_value=17) as held:
+            for boot, module in variants:
+                with self.subTest(boot=boot):
+                    self.assertEqual(receiver.serve(boot, ELF, module, deadline=end), 1)
+            held.assert_not_called()
+            self.assertEqual(receiver.serve(rollback, ELF, None, deadline=end), 17)
+            held.assert_called_once()
+
     def test_ip_if_nonmatch_probes_literal_context_without_domain(self):
         config = profile()
         config['routing']['domainStrategy'] = 'IPIfNonMatch'

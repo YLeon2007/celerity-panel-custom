@@ -1,4 +1,5 @@
 """Offline MAIN session: real file CAS/flock, modeled systemd/journal/runtime."""
+from hashlib import sha256
 import json
 import os
 import pathlib
@@ -92,10 +93,10 @@ class Host(unittest.TestCase):
             self.manager.cg.rmdir()
         return result
 
-    def session(self, *, deadline=None):
+    def session(self, *, deadline=None, **options):
         return HostMainSession(self.run_model, self.authority, self.runtime, frozenset({'vless-in'}),
                                main=self.main, cgroup_root=self.cg, lock_dir=self.lock,
-                               clock=lambda: self.manager.now, sleep=self.manager.sleep, deadline=deadline)
+                               clock=lambda: self.manager.now, sleep=self.manager.sleep, deadline=deadline, **options)
 
     def competitor_args(self, path, mode):
         return [sys.executable, '-BI', '-c', COMPETITOR, str(path), mode]
@@ -131,8 +132,80 @@ class Host(unittest.TestCase):
         self.assertEqual(self.effects(), [])
         self.assertEqual(self.main.read_bytes(), original)
 
+    def inactive(self):
+        self.manager.active = False
+        self.manager.events.unlink()
+        self.manager.cg.rmdir()
+
+    def test_rollback_joins_stopped_agent_without_stop_or_old_journal(self):
+        self.inactive()
+        original = self.main.read_bytes()
+        target = config('b', [{'id': 'initial'}])
+        with self.session(verify_rollback_scope=self.authority) as session:
+            before = session.read_rollback(sha256(original).hexdigest())
+            session.stop()
+            self.assertEqual(self.effects(), [])
+            self.assertFalse(any(argv[0] == '/usr/bin/journalctl' for argv in self.manager.trace))
+            captured = session.capture(before, target)
+            self.assertEqual(captured.before, before.main)
+            written = session.publish(*captured)
+            self.assertIsInstance(written, window.MainImage)
+            assert isinstance(written, window.MainImage)
+            session.restart()
+            session.start()
+            self.assertEqual(session.reconcile(), session.read())
+            self.assertEqual(self.main.read_bytes(), written.data)
+        self.assertEqual(self.effects(), ['restart', 'start'])
+        self.assertEqual(self.runtime_proofs, ['baseline', 'capture', 'restart', 'reconcile'])
+
+    def test_rollback_refuses_wrong_sha_or_stopped_epoch_drift(self):
+        self.inactive()
+        digest = sha256(self.main.read_bytes()).hexdigest()
+        with self.session(verify_rollback_scope=self.authority) as session:
+            self.assert_sticky(session, window.MAIN_DRIFT, lambda: session.read_rollback('0' * 64))
+        with self.session(verify_rollback_scope=self.authority) as session:
+            session.read_rollback(digest)
+            self.manager.agent_props['InactiveEnterTimestampMonotonic'] = '42'
+            self.assert_sticky(session, 'REBUILD_AGENT_EXCLUSION_UNPROVED', session.stop)
+        with self.session(verify_rollback_scope=self.authority) as session:
+            session.read_rollback(digest)
+            stage = self.main.with_name('replacement')
+            stage.write_bytes(self.main.read_bytes())
+            stage.chmod(0o640)
+            stage.replace(self.main)
+            self.assert_sticky(session, window.MAIN_DRIFT, session.stop)
+        self.assertEqual(self.effects(), [])
+
+    def test_rollback_refuses_populated_inactive_cgroup_and_existing_temp(self):
+        self.manager.active = False
+        digest = sha256(self.main.read_bytes()).hexdigest()
+        with self.session(verify_rollback_scope=self.authority) as session:
+            self.assert_sticky(session, 'REBUILD_AGENT_EXCLUSION_UNPROVED', lambda: session.read_rollback(digest))
+        self.manager.events.write_text('populated 0\n')
+        temp = self.main.with_name('.config.json-private.tmp')
+        temp.touch()
+        with self.session(verify_rollback_scope=self.authority) as session:
+            self.assert_sticky(session, 'REBUILD_AGENT_EXCLUSION_UNPROVED', lambda: session.read_rollback(digest))
+        self.assertEqual(self.effects(), [])
+
+    def test_rollback_reconcile_stops_at_thirty_seconds(self):
+        self.inactive()
+        self.manager.terminal_time = 31
+        with self.session(verify_rollback_scope=self.authority) as session:
+            before = session.read_rollback(sha256(self.main.read_bytes()).hexdigest())
+            session.stop()
+            session.publish(*session.capture(before, config('b')))
+            session.restart()
+            session.start()
+            started = self.manager.now
+            self.manager.sleep(5)
+            with self.assertRaises(WindowError) as caught:
+                session.reconcile()
+            self.assertEqual(caught.exception.code, window.RECONCILE_UNPROVED)
+            self.assertEqual(caught.exception.check_id, 'deadline')
+            self.assertAlmostEqual(self.manager.now - started, 30)
+
     def test_agent_config_rollover_uses_drained_clients_and_exact_preimage(self):
-        from hashlib import sha256
         agent = self.main.with_name('agent.json')
         old = b'{"inbound_tag":"vless-in","inbounds":[{"tag":"vless-in","flow":""}]}\n'
         new = b'{"inbound_tag":"vless-in","inbounds":[{"tag":"vless-in","flow":""},{"tag":"extra","flow":""}]}'

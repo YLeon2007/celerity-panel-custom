@@ -329,8 +329,8 @@ class AgentWindow:
         return text.splitlines()
 
     def _cgroup_populated(self):
-        # A missing service cgroup is admissible only beneath a readable
-        # system.slice that was checked while the original incarnation ran.
+        # Observe absence under a readable, pinned system.slice. For a stock
+        # drain the parent was first checked while the original agent ran.
         parent = os.open(self._cgroup_root, DIR)
         try:
             inode = os.fstat(parent)
@@ -401,6 +401,22 @@ class AgentWindow:
             self.phase = 'exclusion-lost'
             raise WindowError('REBUILD_AGENT_EXCLUSION_UNPROVED') from None
         self._quiet = stopped
+        self.phase = 'quiet'
+
+    def observe_rollback_agent(self):
+        row = self._unit()
+        if row['ActiveState'] == 'inactive':
+            require(self._stopped() == row)
+        else:
+            require(_running(row) and self._cgroup_populated() and self._unit() == row)
+        return row
+
+    def join_stopped(self, stopped, xray):
+        """Join the exact inactive epoch without dispatching systemctl stop."""
+        require(self.phase == 'initial', 'REBUILD_AGENT_WINDOW_STATE')
+        require(self._stopped() == stopped and self._main_unit() == xray and self._unit() == stopped)
+        self._old = self._quiet = stopped
+        self._xray = xray
         self.phase = 'quiet'
 
     def _check_quiet(self, xray):
@@ -599,7 +615,7 @@ class AgentWindow:
         self._new = row
         self.phase = 'started'
 
-    def wait_reconciled(self):
+    def wait_reconciled(self, *, timeout=85):
         new = self._new
         if self.phase != 'started' or new is None:
             raise WindowError('REBUILD_AGENT_WINDOW_STATE')
@@ -608,7 +624,7 @@ class AgentWindow:
 
         # The known agent waits 3 s + 15 s before the reflush, with up to 60 s
         # for the final RPC. An active unit or a 5–10 s sleep is not settlement.
-        deadline = self._clock() + 85
+        deadline = self._clock() + timeout
         def refuse(check) -> NoReturn:
             raise WindowError(RECONCILE_UNPROVED, check_id=check) from None
 

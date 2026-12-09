@@ -54,6 +54,7 @@ _SHA256 = re.compile(r'[0-9a-f]{64}')
 _UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 _NODE_ID = re.compile(r'[0-9a-f]{24}')
 _STEP = re.compile(r'step-([1-9][0-9]{0,2})')
+_CUTOVER_STEP = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}')
 _SCOPE_FIELDS = ('scope', 'operationId', 'fenceId', 'planDigest', 'nodeId')
 _SMALL_FRAME = 1024  # including LF
 _B64_MAX = 4 * ((MAX_MAIN + 2) // 3)
@@ -105,6 +106,19 @@ def _scope_binding(scoped_stop):
     return operands
 
 
+def _rollback_pins(steps):
+    require(type(steps) is list and 0 < len(steps) <= 128, REQUEST)
+    pins = {}
+    for step in steps:
+        if type(step) is not dict or step.keys() != {'stepId', 'currentSha256', 'targetSha256'}:
+            raise WindowError(REQUEST)
+        step_id, current, target = step['stepId'], step['currentSha256'], step['targetSha256']
+        require(type(step_id) is str and _CUTOVER_STEP.fullmatch(step_id) and step_id not in pins
+                and all(type(digest) is str and _SHA256.fullmatch(digest) for digest in (current, target)), REQUEST)
+        pins[step_id] = (current, target)
+    return tuple(pins.items())
+
+
 def _published(main, agent):
     image = _image(main)
     if agent is not None:
@@ -124,7 +138,7 @@ def _reject_number(_):
     raise WindowError(REQUEST)
 
 
-def _request(line, expected, rollover=False, scoped_stop=False):
+def _request(line, expected, rollover=False, scoped_stop=False, rollback_only=False):
     try:
         obj = json.loads(line.decode('utf-8'), object_pairs_hook=_pairs,
                          parse_int=_reject_number, parse_float=_reject_number, parse_constant=_reject_number)
@@ -137,6 +151,8 @@ def _request(line, expected, rollover=False, scoped_stop=False):
         fields = ('agentConfigTag', 'agentConfigBeforeSha256', 'agentConfigTarget')
     if scoped_stop and action in ('read', 'stop'):
         fields = ('stepId', 'direction') if action == 'read' else ('beforeSha256',)
+    if rollback_only and action == 'read':
+        fields = ('stepId', 'direction')
     require(obj.keys() == {'action', *fields} and all(type(obj[key]) is str for key in fields), REQUEST)
     require(action in expected, PHASE)
     return obj
@@ -162,12 +178,13 @@ class _TransportLost(Exception):
 
 
 class _Channel:
-    def __init__(self, read_fd, write_fd, deadline, rollover=False, scoped_stop=False):
+    def __init__(self, read_fd, write_fd, deadline, rollover=False, scoped_stop=False, rollback_only=False):
         self.read_fd = read_fd
         self.write_fd = write_fd
         self.deadline = deadline
         self.rollover = rollover
         self.scoped_stop = scoped_stop
+        self.rollback_only = rollback_only
         self.stop_possible = False
         self.reader = select.poll()
         self.reader.register(read_fd, select.POLLIN)
@@ -225,7 +242,7 @@ class _Channel:
                 continue
             require(end == len(chunk) - 1, PHASE)
             line.extend(chunk[:end])
-            result = _request(line, actions, self.rollover, self.scoped_stop)
+            result = _request(line, actions, self.rollover, self.scoped_stop, self.rollback_only)
             # The caller must wait for this phase's reply, including verify.
             # Check already available bytes/EOF before dispatch, without waiting.
             self._peer_waiting()
@@ -293,10 +310,14 @@ class HostMainWire:
     A generic refusal or missing acknowledgement provides no effect proof.
     The trusted scoped_stop binding selects the distinct held STOP contract
     documented in docs/development/rebuild-ordinary-scoped-activation.md.
+    A held rollback_only wire instead takes an ordered rollback_steps roster.
+    Each read supplies stepId and direction='rollback'. The read joins the
+    pinned current raw MAIN and capture must produce the pinned target bytes.
+    All subsequent requests and successful values use the stock frame shape.
     """
 
     def __init__(self, session_factory, *, on_read=None, on_capture=None, on_reconcile=None, on_verify=None, on_discard=None,
-                 rollover=False, scoped_stop=None):
+                 rollover=False, scoped_stop=None, rollback_steps=None):
         self._factory = session_factory
         self._on_read = on_read
         self._on_capture = on_capture
@@ -306,6 +327,8 @@ class HostMainWire:
         self._rollover = rollover
         require(scoped_stop is None or not rollover, REQUEST)
         self._scope = None if scoped_stop is None else _scope_binding(scoped_stop)
+        require(rollback_steps is None or (not rollover and scoped_stop is None), REQUEST)
+        self._rollback = None if rollback_steps is None else _rollback_pins(rollback_steps)
         self._admission = Lock()
 
     def _settle(self, channel, session, callback, snapshot):
@@ -317,7 +340,7 @@ class HostMainWire:
             require(session.read() == snapshot, MAIN_DRIFT)
         channel.ok(_snapshot(snapshot))
 
-    def _exchange(self, channel, session, *, held=False, first=None):
+    def _exchange(self, channel, session, *, held=False, first=None, rollback=None):
         if self._rollover:
             if first is None:
                 raise WindowError(PHASE)
@@ -331,7 +354,7 @@ class HostMainWire:
             snapshot = _guarded_snapshot(guarded)
             before_sha = _stop_before_sha(guarded, snapshot)
         else:
-            baseline = session.read()
+            baseline = session.read() if rollback is None else session.read_rollback(rollback[0])
             snapshot = _snapshot(baseline)
         if self._on_read is not None:
             require(self._on_read(session, baseline, channel.deadline) is True, SETTLEMENT)
@@ -360,7 +383,11 @@ class HostMainWire:
 
         target = _target(channel.request('capture')['target'])
         channel.remaining()
+        if rollback is not None:
+            require(_digest_matches(rollback[1], target), MAIN_DRIFT)
         capture = session.capture(baseline, target)
+        if rollback is not None:
+            require(capture.desired == target, MAIN_DRIFT)
         if self._on_capture is not None:
             require(self._on_capture(session, capture, channel.deadline) is True, SETTLEMENT)
         del baseline, target
@@ -424,6 +451,11 @@ class HostMainWire:
                     steps += 1
                     require(steps <= 256, LIMIT)
                     step = ()
+                    rollback = None
+                    if self._rollback is not None:
+                        require(steps <= len(self._rollback), PHASE)
+                        step_id, rollback = self._rollback[steps - 1]
+                        require(request['direction'] == 'rollback' and request['stepId'] == step_id, PHASE)
                     if self._scope is not None:
                         step = request['stepId'], request['direction']
                         match = _STEP.fullmatch(step[0])
@@ -433,7 +465,7 @@ class HostMainWire:
                     # The original flock survives step cleanup, later steps,
                     # journal ACK, graph COMMIT and exact panel readback.
                     with self._factory(channel.deadline, flock) as session:
-                        complete = self._exchange(channel, session, held=True, first=request)
+                        complete = self._exchange(channel, session, held=True, first=request, rollback=rollback)
                     confirm()
                     if type(complete) is str and self._scope is not None:
                         # A scoped refusal exists only after the read session
@@ -470,14 +502,16 @@ class HostMainWire:
         if not self._admission.acquire(blocking=False):  # deliberately never reopened
             return 1
         try:
-            if not math.isfinite(deadline) or ((self._rollover or self._scope is not None) and lock_factory is None):
+            if not math.isfinite(deadline) or (lock_factory is None and
+                    (self._rollover or self._scope is not None or self._rollback is not None)):
                 return 1
             with ExitStack() as restore:
                 for fd in dict.fromkeys((read_fd, write_fd)):
                     if os.get_blocking(fd):
                         os.set_blocking(fd, False)
                         restore.callback(os.set_blocking, fd, True)
-                channel = _Channel(read_fd, write_fd, deadline, self._rollover, self._scope is not None)
+                channel = _Channel(read_fd, write_fd, deadline, self._rollover, self._scope is not None,
+                                   self._rollback is not None)
                 try:
                     if lock_factory is None:
                         channel.request('read')

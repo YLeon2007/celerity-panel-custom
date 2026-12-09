@@ -252,12 +252,12 @@ def _bridge_invocation(active):
 
 
 def create_main_session(deadline, flock, *, managed, verify_authority, verify_manager_scope, routes_for,
-                        packaged_proof=None, rollover=None, scoped_stop=False):
+                        packaged_proof=None, rollover=None, scoped_stop=False, rollback_only=False):
     """Join the supplied original held flock and clip all native commands."""
     require(type(deadline) in (int, float) and math.isfinite(deadline)
             and all(callable(cb) for cb in (verify_authority, verify_manager_scope)), AUTHORITY)
     require(type(flock) is HostMainFlock and flock.path == DIRECT_LOCK, LOCK)
-    require(not (rollover is not None and scoped_stop), AUTHORITY)
+    require(sum((rollover is not None, scoped_stop, rollback_only)) <= 1, AUTHORITY)
     flock.check()
 
     def run(argv, timeout):
@@ -282,6 +282,14 @@ def create_main_session(deadline, flock, *, managed, verify_authority, verify_ma
         flock.check()
         if guarded:
             session._guard_stop_handoff(agent, xray, _bridge_invocation(before))
+        elif rollback_only:
+            # Scope/job checks above may take time. Rejoin the stopped epoch
+            # before RESTART and START and the exact file before every effect.
+            if action != STOP:
+                require(window._stopped() == window._quiet and window._main_unit() == window._xray, AUTHORITY)
+            baseline = session._baseline
+            expected_image = baseline.main if action == STOP and baseline is not None else session._written
+            require(expected_image is not None and window.read_main() == expected_image, 'REBUILD_MAIN_CAS_UNPROVED')
         result = _run(deadline, argv, timeout)
         _require_idle(deadline)
         expected = 'active' if action == START else 'inactive'
@@ -297,6 +305,8 @@ def create_main_session(deadline, flock, *, managed, verify_authority, verify_ma
 
     observer = MainRuntimeObserver(managed, routes_for, deadline=deadline, packaged_proof=packaged_proof)
     options = {}
+    if rollback_only:
+        options['verify_rollback_scope'] = lambda: verify_manager_scope(deadline)
     if scoped_stop:
         def observe_bridge():
             snapshot = _active_invocations(deadline, {XRAY: True}, changed=UNIT)

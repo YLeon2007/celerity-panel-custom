@@ -8,6 +8,7 @@ any lost phase acknowledgement stays unresolved. Closing this local session
 only releases its descriptor; it never retries, restores MAIN or starts a unit.
 """
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -197,7 +198,8 @@ class HostMainSession:
                  main=MAIN, cgroup_root=CGROUP_ROOT, lock_dir=DIRECT_LOCK,
                  clock=time.monotonic, sleep=time.sleep, flock=None, deadline=None,
                  agent_config=None, agent_tag=None, next_managed=None, validate_main=None, accept_agent_config=None,
-                 bridge=None, bridge_invocation: Callable[[], str | None] | None = None):
+                 bridge=None, bridge_invocation: Callable[[], str | None] | None = None,
+                 verify_rollback_scope=None):
         require(all(callable(f) for f in (run, verify_authority, verify_runtime)), STATE)
         require(type(managed) in (set, frozenset) and managed
                 and all(type(tag) is str and TAG.fullmatch(tag) for tag in managed),
@@ -229,6 +231,11 @@ class HostMainSession:
                 (flock is not None and agent_config is None and bridge is not None and callable(bridge_invocation)), STATE)
         self._bridge = None if bridge is None else Path(bridge)
         self._bridge_invocation = bridge_invocation
+        require(verify_rollback_scope is None or
+                (callable(verify_rollback_scope) and bridge is None and agent_config is None), STATE)
+        self._verify_rollback_scope = verify_rollback_scope
+        self._rollback_agent = self._rollback_xray = None
+        self._rollback_health_deadline = None
         self._guarded_before = None
         self._original_agent = None
         self._stop_peer = None
@@ -333,9 +340,15 @@ class HostMainSession:
             self._check_agent_config()
             if command == STOP:
                 if self._bridge is None:
-                    require(self._baseline is not None and self._window._xray is not None
-                            and _generation(self._window._xray) == self._baseline.xray, RUNTIME)
-                    self._check_baseline_image(self._window.read_main())
+                    baseline = self._baseline
+                    if baseline is None or self._window._xray is None or _generation(self._window._xray) != baseline.xray:
+                        raise WindowError(RUNTIME)
+                    image = self._window.read_main()
+                    if self._verify_rollback_scope is not None:
+                        require(image == baseline.main and self._window._old == self._rollback_agent
+                                and self._window._xray == self._rollback_xray, MAIN_DRIFT)
+                    else:
+                        self._check_baseline_image(image)
                 else:
                     require(self._stop_peer is not None and not self._stop_handed_off, STATE)
             else:
@@ -429,9 +442,11 @@ class HostMainSession:
             self._window.require_quiet()
         require(self._sample(xray=self._window._xray, main=snapshot.main) == snapshot, RUNTIME)
 
-    def _read_baseline(self):
+    def _read_baseline(self, *, current_sha256=None, xray=None):
         require(self._agent_path is None or self._agent_before is not None, STATE)
-        baseline = self._sample()
+        baseline = self._sample(xray=xray)
+        if current_sha256 is not None:
+            require(hashlib.sha256(baseline.main.data).hexdigest() == current_sha256, MAIN_DRIFT)
         topology = topology_bytes(parse_json(baseline.main.data), self._managed)
         # Prove live MAIN before STOP and against the drained image at capture.
         self._prove_runtime('baseline', baseline)
@@ -446,8 +461,23 @@ class HostMainSession:
                 if self._bridge is not None:
                     self._check_bridge()
                 return self._sample(xray=self._window._xray, main=self._written)
-            require(self._bridge is None, STATE)
+            require(self._bridge is None and self._verify_rollback_scope is None, STATE)
             return self._read_baseline()
+
+    def read_rollback(self, current_sha256):
+        with self._action(('ready',)):
+            scope = self._verify_rollback_scope
+            if scope is None or self._baseline is not None or type(current_sha256) is not str:
+                raise WindowError(STATE)
+            require(scope() is True, AUTHORITY)
+            agent = self._window.observe_rollback_agent()
+            xray = self._window._main_unit()
+            baseline = self._read_baseline(current_sha256=current_sha256, xray=xray)
+            require(scope() is True, AUTHORITY)
+            require(self._window.observe_rollback_agent() == agent)
+            require(self._sample(xray=xray, main=baseline.main) == baseline, MAIN_DRIFT)
+            self._rollback_agent, self._rollback_xray = agent, xray
+            return baseline
 
     def read_guarded(self):
         with self._action(('ready',)):
@@ -466,7 +496,21 @@ class HostMainSession:
 
     def stop(self):
         with self._action(('ready',), 'quiet'):
-            require(self._bridge is None and self._baseline is not None, STATE)
+            baseline = self._baseline
+            if self._bridge is not None or baseline is None:
+                raise WindowError(STATE)
+            scope = self._verify_rollback_scope
+            if scope is not None:
+                agent, xray = self._rollback_agent, self._rollback_xray
+                if agent is None or xray is None:
+                    raise WindowError(STATE)
+                require(scope() is True, AUTHORITY)
+                require(self._window.observe_rollback_agent() == agent)
+                require(self._sample(xray=xray, main=baseline.main) == baseline, MAIN_DRIFT)
+                if agent['ActiveState'] == 'inactive':
+                    self._window.join_stopped(agent, xray)
+                    require(self._sample(xray=xray, main=baseline.main) == baseline, MAIN_DRIFT)
+                    return
             self._window.quiesce()
 
     def stop_guarded(self, peer_ready):
@@ -491,6 +535,7 @@ class HostMainSession:
             require(fresh.xray == expected.xray, RUNTIME)
             if self._bridge is not None:
                 self._check_bridge()
+            if self._bridge is not None or self._verify_rollback_scope is not None:
                 require(fresh == expected, MAIN_DRIFT)
             self._check_baseline_image(fresh.main)
             candidate = parse_json(target)
@@ -522,7 +567,7 @@ class HostMainSession:
                 self._check_bridge()
             if isinstance(publication, MainPublication):
                 self._written = self._window.publish_main(before, desired)
-                if self._bridge is not None:
+                if self._bridge is not None or self._verify_rollback_scope is not None:
                     # The held path observer compares file ctime with the
                     # lower bound of the new process birth tick.
                     self._main_earliest_start = self._clock() + 2 / os.sysconf('SC_CLK_TCK')
@@ -566,11 +611,16 @@ class HostMainSession:
                     self._window._sleep(remaining)
                 require(self._clock() >= self._agent_earliest_start, AUTHORITY)
             self._window.resume()
+            if self._verify_rollback_scope is not None:
+                self._rollback_health_deadline = self._clock() + 30
             self._sample(xray=self._window._xray, main=self._written)
 
     def reconcile(self):
         with self._action(('started',), 'reconciled'):
-            self._window.wait_reconciled()
+            if self._rollback_health_deadline is None:
+                self._window.wait_reconciled()
+            else:
+                self._window.wait_reconciled(timeout=self._rollback_health_deadline - self._clock())
             self._check_started()
             current = self._sample(xray=self._window._xray, main=self._written)
             self._prove_runtime('reconcile', current)

@@ -11,14 +11,14 @@ import re
 import time
 
 from rebuildTransitDirectReceipt import direct_main_wire
-from rebuildTransitMainHost import _trusted_file, create_main_session, verify_manager_scope
+from rebuildTransitMainHost import _run, _trusted_file, create_main_session, verify_manager_scope
 from rebuildTransitMainRuntime import (
     MAX_INBOUNDS, MAX_ROUTES, MainRuntimeObserver, RouteCheck, _PackagedProof,
     _alive, _boot_offset_lower, _bounded_read, _config_predates_birth, _exec_identity,
 )
 from rebuildTransitMainSession import AUTHORITY, HostMainFlock
 from rebuildTransitMainWindow import (
-    AGENT_CONFIG, INVOCATION, MAX_AGENT_CONFIG, PID, TAG, WindowError, _file_generation, _file_metadata,
+    AGENT_CONFIG, INVOCATION, MAX_AGENT_CONFIG, PID, TAG, AgentWindow, WindowError, _file_generation, _file_metadata,
     managed_inbounds, parse_json, require,
 )
 from rebuildTransitMainWire import HostMainWire
@@ -36,7 +36,8 @@ def _hex(value, size):
 
 def _bootstrap(bootstrap, direct):
     keys = {'machineId', 'managed', 'direct', 'routes'}
-    require(type(bootstrap) is dict and bootstrap.keys() in (keys, keys | {'agentConfig'}, keys | {'scopedStop'}), AUTHORITY)
+    require(type(bootstrap) is dict and bootstrap.keys() in (
+        keys, keys | {'agentConfig'}, keys | {'scopedStop'}, keys | {'rollbackOnly', 'rollbackSteps'}), AUTHORITY)
     machine = bootstrap['machineId']
     tags = bootstrap['managed']
     grant = bootstrap['direct']
@@ -44,6 +45,11 @@ def _bootstrap(bootstrap, direct):
     require(machine is None or _hex(machine, 32), AUTHORITY)
     tags = _tags(tags)
     require((direct is None) == (grant is None), AUTHORITY)
+    if 'rollbackOnly' in bootstrap:
+        # A pre-reconcile DIRECT cutover may have a stale currentApply
+        # receipt. Recovery must never bypass or rebase that receipt.
+        require(bootstrap['rollbackOnly'] is True and type(bootstrap['rollbackSteps']) is list
+                and grant is None, AUTHORITY)
     if grant is not None:
         require(machine is not None and type(grant) is dict and grant.keys() == {'backupId', 'nodeId', 'network'}
                 and _hex(grant['backupId'], 32) and _hex(grant['nodeId'], 24) and type(grant['network']) is dict, AUTHORITY)
@@ -165,7 +171,7 @@ class _Authority:
         finally:
             os.close(fd)
 
-    def scope(self, deadline, *, active=False):
+    def scope(self, deadline, *, active=False, observe_stopped=None):
         require(deadline == self.deadline and self.check() is True, AUTHORITY)
         row = verify_manager_scope(deadline)
         try:
@@ -173,6 +179,10 @@ class _Authority:
                 self._loaded_agent(row)
             else:
                 require(not active, AUTHORITY)
+                if observe_stopped is not None:
+                    stopped = observe_stopped()
+                    require(all(stopped[k] == row[k] for k in (
+                        'ActiveState', 'SubState', 'MainPID', 'InvocationID', 'Job')), AUTHORITY)
         except (OSError, ValueError, WindowError):
             raise WindowError(AUTHORITY) from None
         return self.check()
@@ -185,6 +195,11 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
     plus LIFETIME; this entry does not renew that budget. A null machineId
     uses the existing ordinary NodeSSH peer and the held boot identity.
     DIRECT must provide its existing granted machineId.
+
+    A trusted rollbackOnly:true bootstrap adds ordered rollbackSteps, with
+    stepId, currentSha256 (current raw MAIN) and targetSha256 (inverse raw
+    MAIN) for each step. This is only available without DIRECT, scoped STOP,
+    or an agent-config rollover.
     """
     now = time.monotonic()
     try:
@@ -193,6 +208,8 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
         require(type(deadline) in (int, float) and math.isfinite(deadline) and now < deadline <= now + LIFETIME, AUTHORITY)
         machine, managed, grant, routes = _bootstrap(bootstrap, direct)
         rollover = 'agentConfig' in bootstrap
+        rollback_only = 'rollbackOnly' in bootstrap
+        rollback_steps = bootstrap.get('rollbackSteps')
         scoped_stop = bootstrap.get('scopedStop')
         if 'scopedStop' in bootstrap:
             require(type(scoped_stop) is dict and (grant is None or scoped_stop.get('nodeId') == grant['node_id']), AUTHORITY)
@@ -206,6 +223,8 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
         proof = _PackagedProof(proof_bytes)
         flock = HostMainFlock()
         authority = _Authority(flock, deadline, machine, managed)
+        stopped = AgentWindow(lambda argv, timeout: _run(deadline, argv, timeout))._stopped if rollback_only else None
+        joined = False
 
         def routes_for(phase, snapshot):
             return routes
@@ -223,14 +242,19 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
                                                lambda before, after: authority.advance_config(before, after, target)))
             return create_main_session(end, held, managed=managed, routes_for=routes_for, packaged_proof=proof,
                                        verify_authority=authority.check, verify_manager_scope=authority.scope,
-                                       scoped_stop=scoped_stop is not None)
+                                       scoped_stop=scoped_stop is not None, rollback_only=rollback_only)
 
         def verify_hold(end):
-            return authority.scope(end, active=True)
+            return authority.scope(end, active=True) if not rollback_only or joined else authority.scope(end, observe_stopped=stopped)
+
+        def verify_rollback_final(_snapshot, end):
+            nonlocal joined
+            joined = authority.scope(end, active=True)
+            return joined
 
         if grant is None:
-            wire = HostMainWire(factory, on_verify=lambda _snapshot, end: verify_hold(end), rollover=rollover,
-                                scoped_stop=scoped_stop)
+            wire = HostMainWire(factory, on_verify=verify_rollback_final if rollback_only else lambda _, end: verify_hold(end),
+                                rollover=rollover, scoped_stop=scoped_stop, rollback_steps=rollback_steps)
             return wire.serve_held(0, 1, deadline=deadline, lock_factory=lambda: flock, verify_hold=verify_hold)
 
         final_observer = MainRuntimeObserver(managed, routes_for, deadline=deadline, packaged_proof=proof)

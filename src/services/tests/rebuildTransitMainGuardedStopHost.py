@@ -1,4 +1,4 @@
-"""Scoped STOP over real pipes, flock and files. Only native command results are modeled."""
+"""Scoped STOP and rollback over real pipes, flock and files with modeled host authority."""
 import base64
 import contextlib
 from pathlib import Path
@@ -24,6 +24,8 @@ IDENTITY = dict(scope='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
 BRIDGE_UNIT = 'xray-bridge.service'
 NO_EFFECT = 'REBUILD_MAIN_STOP_NO_EFFECT'
 UNKNOWN = 'REBUILD_MAIN_WIRE_UNCONFIRMED'
+ROLLBACK_STEP = 'listeners-1'
+ROLLBACK_TARGET = model.config('b', [{'id': 'initial'}])
 
 
 def before_sha(read):
@@ -45,9 +47,15 @@ def replace(path, data=None):
     stage.replace(path)
 
 
-def fixture(root, fault):
+def fixture(root, fault, rollback=False):
     main, bridge, cgroup, lock = (root / name for name in ('MAIN', 'BRIDGE', 'slice', 'lock'))
     manager = model.System(cgroup)
+    if rollback:
+        manager.active = False
+        manager.xray_generation = 2  # The interrupted forward Xray restart already joined.
+        if fault != 'populated':
+            manager.events.unlink()
+            manager.cg.rmdir()
     bridge_inv = 'd' * 32
     armed = False
     trace = root / 'trace'
@@ -126,9 +134,15 @@ def fixture(root, fault):
             obj._close = lose_close
         return obj
 
-    bootstrap = dict(machineId=None, managed=['vless-in'], direct=None,
-                     routes=[dict(inboundTag='vless-in', network='tcp', targetPort=443,
-                                  outboundTag='selected', targetIP='127.0.0.1')], scopedStop=IDENTITY)
+    bootstrap: dict[str, object] = dict(machineId=None, managed=['vless-in'], direct=None,
+                                       routes=[dict(inboundTag='vless-in', network='tcp', targetPort=443,
+                                                    outboundTag='selected', targetIP='127.0.0.1')])
+    if rollback:
+        bootstrap.update(rollbackOnly=True, rollbackSteps=[dict(stepId=ROLLBACK_STEP,
+                         currentSha256='0' * 64 if fault == 'wrong-current' else digest(main.read_bytes()),
+                         targetSha256=digest(ROLLBACK_TARGET))])
+    else:
+        bootstrap['scopedStop'] = IDENTITY
     with contextlib.ExitStack() as stack:
         stack.enter_context(patch.object(host, 'DIRECT_LOCK', lock))
         stack.enter_context(patch.object(host, 'BRIDGE_CONFIG', bridge, create=True))
@@ -141,7 +155,20 @@ def fixture(root, fault):
             if fault == 'hold-lost' and (root / 'stop').exists():
                 return False
             return self.check()
-        stack.enter_context(patch.object(receiver._Authority, 'scope', scope))
+        if rollback:
+            def verify_manager_scope(end):
+                host._require_idle(end)
+                return host._unit(end, UNIT, host.PROPERTIES)
+
+            def observe_window(run):
+                return receiver_window(run, main=main, cgroup_root=cgroup)
+
+            receiver_window = receiver.AgentWindow
+            stack.enter_context(patch.object(receiver, 'AgentWindow', observe_window))
+            stack.enter_context(patch.object(receiver, 'verify_manager_scope', verify_manager_scope))
+            stack.enter_context(patch.object(receiver._Authority, '_loaded_agent', lambda *_: None))
+        else:
+            stack.enter_context(patch.object(receiver._Authority, 'scope', scope))
         return receiver.serve(bootstrap, b'\x7fELFmodeled', None, deadline=time.monotonic() + 8)
 
 
@@ -152,7 +179,7 @@ class GuardedStop(unittest.TestCase):
         stock.Wire.reply, stock.Wire.write, stock.Wire.send, stock.Wire.ok, stock.Wire.finish,
         stock.Wire.trace, stock.Wire.assert_lock, stock.Wire.publication)
 
-    def open(self, fault=''):
+    def open(self, fault='', *, rollback=False, expect_hold=True):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -163,7 +190,8 @@ class GuardedStop(unittest.TestCase):
         self.main.write_bytes(self.original)
         self.main.chmod(0o640)
         self.bridge.write_bytes(b'{"inbounds":[]}\n')
-        self.child = child = subprocess.Popen([sys.executable, '-B', __file__, '--fixture', str(self.root), fault],
+        self.child = child = subprocess.Popen([sys.executable, '-B', __file__, '--fixture', str(self.root), fault,
+                                               *(['rollback'] if rollback else [])],
                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         assert child.stdin is not None and child.stdout is not None and child.stderr is not None
         self.input, self.output, self.errors = streams = child.stdin, child.stdout, child.stderr
@@ -175,8 +203,9 @@ class GuardedStop(unittest.TestCase):
             for stream in streams:
                 stream.close()
         self.addCleanup(cleanup)
-        self.ok('hold')
-        self.assert_lock(True)
+        if expect_hold:
+            self.ok('hold')
+            self.assert_lock(True)
 
     def read(self, step='step-1', direction='forward'):
         read = self.ok('read', stepId=step, direction=direction)
@@ -299,8 +328,57 @@ class GuardedStop(unittest.TestCase):
         (self.root / 'continue').touch()
         self.finish(1, drained=False)
 
+    def test_rollback_receiver_restarts_and_proves_terminal_with_zero_stop(self):
+        self.open(rollback=True)
+        before = self.ok('read', stepId=ROLLBACK_STEP, direction='rollback')
+        self.assertEqual(base64.b64decode(before['data']), self.original)
+        self.assertEqual(before['xray'][0], 502)
+        self.assertIsNone(self.ok('stop'))
+        self.assertEqual(self.trace(), [])
+        capture = self.ok('capture', target=target(ROLLBACK_TARGET))
+        self.assertEqual(capture['before'], {key: before[key] for key in ('data', 'metadata', 'generation')})
+        self.assertEqual(capture['desired'], target(ROLLBACK_TARGET))
+        self.assertEqual(self.ok('publish', **self.publication(capture))['data'], target(ROLLBACK_TARGET))
+        restarted = self.ok('restart')
+        self.assertEqual(restarted['xray'][0], 503)
+        self.ok('start')
+        self.assertEqual(restarted, self.ok('reconcile'))
+        self.assertEqual(restarted, self.ok('verify'))
+        self.ok('check')
+        self.release()
+        self.assertEqual(self.trace(), ['restart', 'start'])
+        self.assertEqual(self.main.read_bytes(), ROLLBACK_TARGET)
+
+    def test_rollback_receiver_refuses_forward_unregistered_and_wrong_sha(self):
+        for fault, step, direction, reason in (
+            ('', ROLLBACK_STEP, 'forward', 'REBUILD_MAIN_WIRE_PHASE'),
+            ('', 'listeners-3', 'rollback', 'REBUILD_MAIN_WIRE_PHASE'),
+            ('wrong-current', ROLLBACK_STEP, 'rollback', 'REBUILD_MAIN_CAS_UNPROVED'),
+        ):
+            with self.subTest(fault=fault, step=step, direction=direction):
+                self.open(fault, rollback=True)
+                self.assertEqual(self.send('read', stepId=step, direction=direction), {'ok': False, 'reason': reason})
+                self.finish(1)
+                self.assertEqual(self.trace(), [])
+                self.assertEqual(self.main.read_bytes(), self.original)
+
+    def test_rollback_receiver_refuses_populated_cgroup_or_wrong_target(self):
+        self.open('populated', rollback=True, expect_hold=False)
+        self.assertEqual(self.send('hold'), {'ok': False, 'reason': 'REBUILD_MAIN_AUTHORITY_UNPROVED'})
+        self.finish(1)
+        self.assertEqual(self.trace(), [])
+
+        self.open(rollback=True)
+        self.ok('read', stepId=ROLLBACK_STEP, direction='rollback')
+        self.ok('stop')
+        self.assertEqual(self.send('capture', target=target(self.original)),
+                         {'ok': False, 'reason': 'REBUILD_MAIN_CAS_UNPROVED'})
+        self.finish(1)
+        self.assertEqual(self.trace(), [])
+        self.assertEqual(self.main.read_bytes(), self.original)
+
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--fixture']:
-        raise SystemExit(fixture(Path(sys.argv[2]), sys.argv[3]))
+        raise SystemExit(fixture(Path(sys.argv[2]), sys.argv[3], sys.argv[4:] == ['rollback']))
     unittest.main()
