@@ -20,9 +20,18 @@ test('mounted membership Resolve uses the original operation and exposes settlem
     const path = `${base}/rebuild/operations/${id}/resolve`;
     const store = persistence();
     const resolutions = [];
+    const nativeLookups = [];
     let originalBinding;
     let verdict;
     const service = () => ({
+        async getMainCutover(operation) {
+            assert.equal(operation, id);
+            return null;
+        },
+        async resolveMainCutover(operation) {
+            nativeLookups.push(operation);
+            return null;
+        },
         async execute({ membershipRecovery }) {
             assert.equal(membershipRecovery.id, id);
             assert.equal(typeof membershipRecovery.binding, 'string');
@@ -61,7 +70,89 @@ test('mounted membership Resolve uses the original operation and exposes settlem
     assert.equal((await replacement.poll(id)).body.status, 'succeeded');
     assert.equal((await replacement.poll(id, 'other')).status, 404);
     assert.deepEqual(resolutions, [id]);
+    assert.deepEqual(nativeLookups, [id]);
     assert.equal(store.commands.length, 1);
+});
+
+test('mounted MAIN Resolve uses the native UUID and publishes a safe terminal journal without an advisory row', async t => {
+    const id = randomUUID(), unrelated = randomUUID();
+    const path = `${base}/rebuild/operations/${id}/resolve`;
+    const store = persistence();
+    const writes = [], reads = [];
+    const profiles = [{ nodeId: portal, label: 'main' }, { nodeId: relay, label: 'main' }];
+    const unknown = { operationId: id, status: 'unknown', applyOutcome: 'unknown' };
+    const terminal = { operationId: id, status: 'rolled-back', applyOutcome: 'rolled-back', profiles };
+    const journal = { kind: 'apply', recovery: 'main-cutover' };
+    let settled = false;
+    const service = () => ({
+        async getMainCutover(operation) {
+            reads.push(operation);
+            if (operation !== id) return null;
+            return { ...journal, ...(settled ? terminal : unknown), private: 'fixture-private-artifact' };
+        },
+        async resolveMainCutover(operation) {
+            writes.push(operation);
+            assert.equal(operation, id);
+            settled = true;
+            return { ...terminal, profiles: profiles.map(row => ({ ...row, raw: 'fixture-private-profile' })),
+                token: 'fixture-private-lock' };
+        },
+        async resolveMembershipOperation() { assert.fail('native Resolve reached membership'); },
+    });
+    const app = await mount(t, service(), store.operations);
+    const resolve = options => app.send(path, { method: 'POST', body: {}, ...options }).result;
+    assert.equal((await resolve({ session: 'anonymous' })).status, 401);
+    const denied = await resolve({ session: 'api-read' });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.body.required, 'nodes:write');
+    assert.equal((await resolve({ session: 'api' })).status, 403);
+    assert.equal((await resolve({ csrf: 'invalid' })).status, 403);
+    assert.equal((await resolve({ origin: 'https://other.invalid' })).status, 403);
+    assert.equal((await resolve({ body: { force: true } })).status, 400);
+    assert.equal((await app.send(`${base}/rebuild/operations/${id.toUpperCase()}/resolve`,
+        { method: 'POST', body: {} }).result).status, 400);
+    assert.deepEqual(writes, []);
+
+    assert.equal((await app.poll(id, 'api')).status, 403);
+    assert.equal((await app.poll(id, 'same', 'https://other.invalid')).status, 403);
+    assert.deepEqual(reads, []);
+    assert.deepEqual((await app.poll(id)).body, { ...unknown, ...journal });
+    assert.equal((await app.poll(unrelated)).status, 404);
+    const response = await resolve();
+    assert.equal(response.status, 200);
+    assert.equal(response.headers['cache-control'], 'no-store');
+    assert.equal(response.headers['access-control-allow-origin'], undefined);
+    assert.deepEqual(response.body, terminal);
+
+    const fresh = await mount(t, service(), store.newStore());
+    const readback = await fresh.poll(id);
+    assert.equal(readback.status, 200);
+    assert.equal(readback.headers['cache-control'], 'no-store');
+    assert.deepEqual(readback.body, { ...terminal, ...journal });
+    assert.equal((await fresh.status(id)).status, 404);
+    assert.deepEqual(writes, [id]);
+    assert.equal(store.rows.size, 0);
+    assert.equal(store.commands.length, 0);
+});
+
+test('mounted MAIN Resolve keeps unknown public reasons bounded and suppresses malformed profile labels', async t => {
+    const id = randomUUID(), wrongId = randomUUID();
+    const path = `${base}/rebuild/operations/${id}/resolve`;
+    const unknown = { operationId: id, status: 'unknown', applyOutcome: 'unknown' };
+    let verdict = { ...unknown, reason: 'mismatch', profiles: [{ nodeId: portal, label: 'main' }] };
+    const app = await mount(t, {
+        async resolveMainCutover() { return verdict; },
+        async getMainCutover() { return { ...verdict, kind: 'apply', recovery: 'main-cutover' }; },
+        async resolveMembershipOperation() { assert.fail('uncertain native Resolve reached membership'); },
+    }, persistence().operations);
+    const resolve = () => app.send(path, { method: 'POST', body: {} }).result;
+    assert.deepEqual((await resolve()).body, verdict);
+    verdict = { ...unknown, reason: 'fixture-private-error', profiles: [{ nodeId: portal, label: 'fixture-private-path' }] };
+    assert.deepEqual((await resolve()).body, { ...unknown, reason: 'unconfirmed' });
+    assert.deepEqual((await app.poll(id)).body, { ...unknown, kind: 'apply', recovery: 'main-cutover' });
+    verdict = { operationId: wrongId, status: 'rolled-back', applyOutcome: 'rolled-back' };
+    assert.deepEqual((await resolve()).body, { ...unknown, reason: 'unconfirmed' });
+    assert.equal((await app.poll(id)).status, 503);
 });
 
 async function terminal(app, id) {

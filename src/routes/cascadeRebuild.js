@@ -47,6 +47,32 @@ const applySession=req=>!req.apiKey&&req.session?.authenticated===true&&typeof r
     &&typeof req.session.adminUsername==='string'&&!!req.session.adminUsername&&originMatchesHost(req)&&[undefined,'same-origin'].includes(req.get('Sec-Fetch-Site'));
 const applyStatusLimit=512, applyStatusTtl=15*60*1000;
 const objectId=id=>typeof id==='string'&&/^[a-f\d]{24}(?![\s\S])/i.test(id);
+const mainResolveReasons=new Set(['busy','evidence-missing','mismatch','release-unconfirmed','unconfirmed']);
+function projectMainRecovery(id, result, journal=false){
+    if(!result||ownValue(result,'operationId')!==id||
+        (journal&&(ownValue(result,'kind')!=='apply'||ownValue(result,'recovery')!=='main-cutover')))return;
+    const status=ownValue(result,'status'), applyOutcome=ownValue(result,'applyOutcome');
+    if(!['unknown','rolled-back'].includes(status)||applyOutcome!==status)return;
+    const reply={operationId:id,status,applyOutcome};
+    if(journal)Object.assign(reply,{kind:'apply',recovery:'main-cutover'});
+    const reason=ownValue(result,'reason');
+    if(!journal&&status==='unknown'&&reason!==undefined)
+        reply.reason=mainResolveReasons.has(reason)?reason:'unconfirmed';
+
+    // MAIN profiles are a closed inventory projection. Never serialize the source rows.
+    const profiles=ownValue(result,'profiles');
+    if(Array.isArray(profiles)&&profiles.length>0&&profiles.length<=128){
+        const projected=[];
+        for(let i=0;i<profiles.length;i++){
+            const profile=ownValue(profiles,i);
+            const nodeId=profile&&ownValue(profile,'nodeId');
+            if(typeof nodeId!=='string'||!/^[a-f0-9]{24}(?![\s\S])$/.test(nodeId)||ownValue(profile,'label')!=='main')return reply;
+            projected.push({nodeId,label:'main'});
+        }
+        if(new Set(projected.map(profile=>profile.nodeId)).size===projected.length)reply.profiles=projected;
+    }
+    return reply;
+}
 // Public projection of rebuildTransitMainApply's failure, not of its wire,
 // journal record, or nested exception. Missing details never change outcome.
 const mainCutoverPhases=new Set(['agent-stop','main-publication','xray-restart','agent-start','agent-reconcile']);
@@ -361,15 +387,21 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const binding=journalBinding(req);
         if(!binding)return res.sendStatus(403);
         const id=req.params.id;
-        const [journal,durable]=await Promise.allSettled([
+        const [journal,durable,main]=await Promise.allSettled([
             operations.get(id,binding),service.getMembershipOperation?.(id,binding),
+            (async()=>service.getMainCutover?.(id))(),
         ]);
+        // A retained MAIN scope is independent of the session-bound advisory ID.
+        if(main.value!=null){
+            const receipt=projectMainRecovery(id,main.value,true);
+            return receipt?res.json(receipt):res.sendStatus(503);
+        }
         if(durable.value){
             return res.json({operationId:id,kind:'apply',completed:0,total:0,percent:0,events:[],...journal.value,...durable.value,
                 recovery:'ordinary-membership'});
         }
         if(journal.value)return res.json(journal.value);
-        return journal.status==='rejected'||durable.status==='rejected'?res.sendStatus(503):res.sendStatus(404);
+        return [journal,durable,main].some(read=>read.status==='rejected')?res.sendStatus(503):res.sendStatus(404);
     }catch{return res.sendStatus(503);}
  });
  router.post('/rebuild/operations/:id/resolve',lockNoStore,requireScope('nodes:write'),(req,res,next)=>{
@@ -379,8 +411,12 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     const id=req.params.id, body=req.body;
     if(!applyId(id)||!req.is('application/json')||!body||Object.getPrototypeOf(body)!==Object.prototype||Reflect.ownKeys(body).length)
         return res.status(400).json({error:{code:'REBUILD_INVALID_REQUEST'}});
-    try{return res.json(await service.resolveMembershipOperation(id,journalBinding(req)));}
-    catch{return res.json({operationId:id,status:'unknown',applyOutcome:'unknown',reason:'unconfirmed'});}
+    const unknown={operationId:id,status:'unknown',applyOutcome:'unknown',reason:'unconfirmed'};
+    try{
+        const main=await service.resolveMainCutover?.(id);
+        if(main!=null)return res.json(projectMainRecovery(id,main)??unknown);
+        return res.json(await service.resolveMembershipOperation(id,journalBinding(req)));
+    }catch{return res.json(unknown);}
  });
  router.post('/rebuild/preview',...write,wrap(req=>run(req,true,req.body?.remove===true,true)));
  for(const p of ['/topology/deploy','/links/:id/deploy','/chain/deploy'])router.post(p,...write,wrap(async (req,outcome)=>{

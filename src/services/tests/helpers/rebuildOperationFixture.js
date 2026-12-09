@@ -110,6 +110,7 @@ async function mount(t, service, operations, Link = {}, env = {}, mountPanel) {
         req.session = sessions[who];
         req.sessionID = who === 'actor' ? 'fixture-private-session-same' : 'fixture-private-session-' + who;
         if (who === 'api') req.apiKey = { scopes: ['nodes:read', 'nodes:write'] };
+        if (who === 'api-read') req.apiKey = { scopes: ['nodes:read'] };
         next();
     });
     app.use(base, (req, res, next) => req.apiKey ? next() : requireAuth(req, res, next),
