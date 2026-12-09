@@ -64,10 +64,14 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false } = {}) {
                 assert.equal(options.readConcern.level, 'majority');
                 return row?.healthOnly === true ? row : null;
             }
-            if (query.cutover?.$exists === true) {
+            if (query.$or?.some(term => term.cutover?.$exists === true)) {
+                assert.deepEqual(query, { _id: 'apply', $or: [
+                    { cutover: { $exists: true } }, { membershipOperation: { $exists: true } },
+                ] });
                 assert.equal(options.readPreference, 'primary');
                 assert.equal(options.readConcern.level, 'majority');
-                const found = retained ?? (row?.cutover ? row : null);
+                assert.deepEqual(options.projection, { _id: 0, cutoverNodes: 1, membershipNodes: 1 });
+                const found = retained ?? (row?.cutover || row?.membershipOperation ? row : null);
                 if (found) blockedRead.resolve();
                 return found;
             }

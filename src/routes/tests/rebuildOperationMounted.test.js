@@ -14,6 +14,56 @@ const opaque = 'b'.repeat(64);
 const staleMs = 60 * 60 * 1000, ttlMs = 30 * 24 * staleMs;
 const post = (app, id, options = {}) => app.send(deploy, { method: 'POST', id, body: { expectedPreview: opaque, linkId }, ...options });
 const deferred = () => Promise.withResolvers();
+
+test('mounted membership Resolve uses the original operation and exposes settlement on a fresh router', async t => {
+    const id = randomUUID();
+    const path = `${base}/rebuild/operations/${id}/resolve`;
+    const store = persistence();
+    const resolutions = [];
+    let originalBinding;
+    let verdict;
+    const service = () => ({
+        async execute({ membershipRecovery }) {
+            assert.equal(membershipRecovery.id, id);
+            assert.equal(typeof membershipRecovery.binding, 'string');
+            originalBinding = membershipRecovery.binding;
+            verdict = { operationId: id, status: 'unknown', applyOutcome: 'unknown' };
+            return { allowed: true };
+        },
+        async getMembershipOperation(operation, binding) {
+            return operation === id && binding === originalBinding ? verdict : null;
+        },
+        async resolveMembershipOperation(operation, binding) {
+            assert.equal(operation, id);
+            assert.equal(binding, originalBinding);
+            resolutions.push(operation);
+            verdict = { operationId: id, status: 'succeeded', applyOutcome: 'applied' };
+            return verdict;
+        },
+    });
+    const original = await mount(t, service(), store.operations);
+    const apply = await post(original, id, { body: {
+        nodeId: portal, expectedPreview: opaque.repeat(2), acceptClientChanges: opaque,
+    } }).result;
+    assert.equal(apply.status, 200);
+    const replacement = await mount(t, service(), store.newStore());
+    const resolve = options => replacement.send(path, { method: 'POST', body: {}, ...options }).result;
+    assert.equal((await resolve({ csrf: 'invalid' })).status, 403);
+    assert.equal((await resolve({ session: 'api' })).status, 403);
+    assert.equal((await resolve({ body: { force: true } })).status, 400);
+    const pending = await replacement.poll(id);
+    assert.equal(pending.body.status, 'unknown');
+    assert.equal(pending.body.recovery, 'ordinary-membership');
+    const confirmed = await resolve();
+    assert.equal(confirmed.status, 200);
+    assert.equal(confirmed.headers['cache-control'], 'no-store');
+    assert.deepEqual(confirmed.body, { operationId: id, status: 'succeeded', applyOutcome: 'applied' });
+    assert.equal((await replacement.poll(id)).body.status, 'succeeded');
+    assert.equal((await replacement.poll(id, 'other')).status, 404);
+    assert.deepEqual(resolutions, [id]);
+    assert.equal(store.commands.length, 1);
+});
+
 async function terminal(app, id) {
     for (let i = 0; i < 50; i++) {
         const response = await app.poll(id);

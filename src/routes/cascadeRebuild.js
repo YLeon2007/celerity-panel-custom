@@ -361,14 +361,15 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const binding=journalBinding(req);
         if(!binding)return res.sendStatus(403);
         const id=req.params.id;
-        const [journal,durable]=await Promise.all([
-            operations.get(id,binding).catch(()=>undefined),service.getMembershipOperation?.(id,binding),
+        const [journal,durable]=await Promise.allSettled([
+            operations.get(id,binding),service.getMembershipOperation?.(id,binding),
         ]);
-        if(durable){
-            return res.json({operationId:id,kind:'apply',completed:0,total:0,percent:0,events:[],...journal,...durable,
+        if(durable.value){
+            return res.json({operationId:id,kind:'apply',completed:0,total:0,percent:0,events:[],...journal.value,...durable.value,
                 recovery:'ordinary-membership'});
         }
-        return journal===undefined?res.sendStatus(503):journal?res.json(journal):res.sendStatus(404);
+        if(journal.value)return res.json(journal.value);
+        return journal.status==='rejected'||durable.status==='rejected'?res.sendStatus(503):res.sendStatus(404);
     }catch{return res.sendStatus(503);}
  });
  router.post('/rebuild/operations/:id/resolve',lockNoStore,requireScope('nodes:write'),(req,res,next)=>{
