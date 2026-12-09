@@ -466,9 +466,17 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 const {stepNodes}=bindLegacyMainPlan({journal,artifacts,identity,head:state.head,heldNodeIds:roster,
                     composition,appliedLinks:links,before,peers});
-                need([...state.confirmed,...(state.pending?[state.pending]:[])].every(entry=>!states.has(stepNodes[entry.step.id])));
+                const directStates=new Map();
+                for(const entry of [...state.confirmed,...(state.pending?[state.pending]:[])]){
+                    const peer=stepNodes[entry.step.id],relay=states.get(peer);
+                    if(!relay)continue;
+                    need(roles.get(peer)==='relay'&&hasDirectLifecycle(relay)&&relay.routeGroup==null&&
+                        relay.routingMode==='follow-relay'&&relay.routingVersion===1&&!Object.hasOwn(relay,accountMapField)&&
+                        relay.rebuildMachineId===bindings.get(peer)?.binding.machineId);
+                    directStates.set(peer,relay);
+                }
                 await verifyAuthority();
-                return createMainRecoveryBridge({stepNodes,nodes:cards,transports,bindings,verify,verifyAuthority,closeTransports,
+                return createMainRecoveryBridge({stepNodes,nodes:cards,transports,bindings,directStates,verify,verifyAuthority,closeTransports,
                     async agentHealthy(card){
                         return (await sync._sendAgentRequest(card,'GET','/health',null,{timeout:1000}))?.status===200;
                     }});

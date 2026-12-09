@@ -9,14 +9,24 @@ const fixtures = ['1'.repeat(24), '2'.repeat(24)];
 const image = sequence => Buffer.from(JSON.stringify({ inbounds: [{ tag: 'vless-in', protocol: 'vless' }],
     routing: { rules: [{ type: 'field', inboundTag: ['vless-in'], outboundTag: 'direct' }] }, sequence }) + '\n');
 
-function fixture({ stopped = false, secondOpenFails = false, badClose = false, health = true, tamper } = {}) {
+function fixture({ stopped = false, startOnly = false, direct = false, secondOpenFails = false, badClose = false,
+    health = true, tamper } = {}) {
     const nodes = fixtures.map(_id => ({ _id, xray: { agentToken: token }, machineId: 'a'.repeat(32) }));
-    const events = [], transports = new Map(), bindings = new Map();
+    const events = [], transports = new Map(), bindings = new Map(), directStates = new Map();
     const work = []; let owned = true, authorized = true;
     for (const [i, id] of fixtures.entries()) {
-        const expected = image(2 + i), target = image(i);
+        const expected = image(2 + i), target = startOnly ? expected : image(i);
         const stepId = `test-${i}`;
-        work.push({ kind: 'restore', stepId, nodeId: id, expected: { bytes: expected, metadata }, target: { bytes: target, metadata } });
+        const network = { clientCidr: '192.0.2.0/24', tproxyPort: 12345, fwmark: 123, routeTable: 123 };
+        const grant = direct && i === 0 ? { nodeId: id, backupId: 'b'.repeat(32), network } : null;
+        const preimageGeneration = ['1', '1', '2'];
+        if (grant) {
+            directStates.set(id, { node: id, backupId: grant.backupId, rebuildMachineId: nodes[i].machineId, ...network });
+            bindings.set(id, { binding: { machineId: nodes[i].machineId } });
+        }
+        work.push({ kind: startOnly ? 'start' : 'restore', stepId: startOnly ? `initial-${id}` : stepId, nodeId: id,
+            expected: { bytes: expected, metadata }, target: { bytes: target, metadata },
+            ...(grant && !startOnly && { preimageGeneration }) });
         let bytes = expected, generation = ['1', '2', '3'], xray = [12, 'a'.repeat(32)], ready = !stopped, agentPid = 13;
         const file = () => ({ data: bytes.toString('base64'), metadata, generation });
         const snapshot = () => ({ ...file(), xray });
@@ -33,12 +43,18 @@ function fixture({ stopped = false, secondOpenFails = false, badClose = false, h
             async readOrdinaryScopedProfile(profile, digest) {
                 assert.equal(profile, 'main'); assert.equal(digest, sha(bytes)); return bytes;
             },
+            async readOrdinaryScopedDirectAuthority() {
+                assert(grant && ready && bytes.equals(target));
+                events.push([id, 'direct-readback']);
+                return '0'.repeat(64);
+            },
             async openMainWindow(options) {
                 events.push([id, 'open']);
                 if (i === 1 && secondOpenFails) throw Error('fixture failure');
-                assert.deepEqual(options.bootstrap, { machineId: 'a'.repeat(32), managed: ['vless-in'], direct: null,
+                assert.deepEqual(options.bootstrap, { machineId: 'a'.repeat(32), managed: ['vless-in'], direct: grant,
                     routes: [{ inboundTag: 'vless-in', network: 'tcp', targetPort: 443, outboundTag: 'direct', targetIP: '127.0.0.1' }],
-                    rollbackOnly: true, rollbackSteps: [{ stepId, currentSha256: sha(expected), targetSha256: sha(target) }] });
+                    rollbackOnly: true, rollbackSteps: [{ stepId: work[i].stepId, currentSha256: sha(expected), targetSha256: sha(target),
+                        ...(startOnly && { startOnly: true }), ...(grant && !startOnly && { preimageGeneration }) }] });
                 assert.equal(options.attestExit, true);
                 return {
                     async request(frame) {
@@ -64,8 +80,8 @@ function fixture({ stopped = false, secondOpenFails = false, badClose = false, h
         });
     }
     const { createMainRecoveryBridge } = require('../rebuildMainRecoveryBridge');
-    const bridge = createMainRecoveryBridge({ stepNodes: Object.fromEntries(work.map(row => [row.stepId, row.nodeId])),
-        nodes, transports, bindings, verify: () => owned, verifyAuthority: () => authorized,
+    const bridge = createMainRecoveryBridge({ stepNodes: Object.fromEntries(fixtures.map((id, i) => [`test-${i}`, id])),
+        nodes, transports, bindings, directStates, verify: () => owned, verifyAuthority: () => authorized,
         closeTransports(actual) { assert.equal(actual, transports); events.push(['all', 'close']); },
         agentHealthy(card) { events.push([card._id, 'health']); return health; } });
     return { bridge, work, events, setOwner: value => { owned = value; }, setAuthority: value => { authorized = value; } };
@@ -77,7 +93,7 @@ const actions = events => events.filter(([, name]) => name !== 'health');
 test('joins stopped observation, opens every native hold before the first inverse, and closes naturally', async () => {
     const { bridge, work, events } = fixture({ stopped: true });
     const before = await Promise.all(fixtures.map(id => bridge.observe(id)));
-    assert(before.every(result => result.agent === 'stopped' && result.canStart === false && result.loaded === true));
+    assert(before.every(result => result.agent === 'stopped' && result.canStart === true && result.loaded === true));
     assert.deepEqual(events, []);
     const opened = await bridge.open(work, () => true);
     for (const [i, step] of work.entries()) {
@@ -89,15 +105,15 @@ test('joins stopped observation, opens every native hold before the first invers
     assert.equal(await bridge.close(), true);
     assert.equal(await bridge.close(), true);
     assert.deepEqual(actions(events), [...fixtures.flatMap(id => [[id, 'open'], [id, 'hold']]),
-        ...fixtures.flatMap(id => phases.map(phase => [id, phase])),
+        ...fixtures.map(id => [id, 'read']), ...fixtures.flatMap(id => phases.slice(1).map(phase => [id, phase])),
         ...fixtures.flatMap(id => [[id, 'release'], [id, 'finish']]), ['all', 'close']]);
 });
 
 test('refuses unsafe inverse handoff on a same-byte generation change in the held read', async () => {
     const { bridge, work, events } = fixture({ tamper: (action, value) => action === 'read' ? { ...value, generation: ['1', '8', '3'] } : value });
-    const [step] = work, previous = await bridge.observe(step.nodeId);
-    const window = await bridge.open([step], () => true);
-    await assert.rejects(window.apply(step, previous.snapshot, previous.agent));
+    const [step] = work;
+    await bridge.observe(step.nodeId);
+    await assert.rejects(bridge.open([step], () => true));
     assert.equal(await bridge.close(), true);
     assert.deepEqual(actions(events), [[step.nodeId, 'open'], [step.nodeId, 'hold'], [step.nodeId, 'read'], [step.nodeId, 'abort'], ['all', 'close']]);
 });
@@ -119,7 +135,7 @@ test('joins a partially opened group and a failed native EOF before closing tran
     assert.deepEqual(actions(unjoined.events).slice(-4), [[step.nodeId, 'release'], [step.nodeId, 'finish'], [step.nodeId, 'abort'], ['all', 'close']]);
 });
 
-test('requires live health and both authority checks, and refuses start-only work before opening', async () => {
+test('requires live health and both authority checks, and refuses an invalid start-only request', async () => {
     const unhealthy = fixture({ health: false });
     await assert.rejects(unhealthy.bridge.observe(fixtures[0]));
     assert.equal(await unhealthy.bridge.close(), true);
@@ -135,6 +151,32 @@ test('requires live health and both authority checks, and refuses start-only wor
         drift[set](false);
         await assert.rejects(held.apply(step, prior.snapshot, prior.agent));
         assert.equal(await drift.bridge.close(), true);
-        assert.deepEqual(actions(drift.events), [[step.nodeId, 'open'], [step.nodeId, 'hold'], [step.nodeId, 'abort'], ['all', 'close']]);
+        assert.deepEqual(actions(drift.events), [[step.nodeId, 'open'], [step.nodeId, 'hold'], [step.nodeId, 'read'],
+            [step.nodeId, 'abort'], ['all', 'close']]);
     }
+});
+
+test('installed DIRECT inverse binds the sealed predecessor and verifies settled authority', async () => {
+    const { bridge, work: [step], events } = fixture({ stopped: true, direct: true });
+    const before = await bridge.observe(step.nodeId);
+    const { apply } = await bridge.open([step], () => true);
+    assert.equal(await apply(step, before.snapshot, before.agent), true);
+    const after = await bridge.observe(step.nodeId);
+    assert.equal(await bridge.verifyFinal(step.nodeId, after.snapshot), true);
+    assert.equal(await bridge.close(), true);
+    assert.deepEqual(actions(events).map(([, action]) => action), ['open', 'hold', ...phases, 'direct-readback', 'release', 'finish', 'close']);
+});
+
+test('exact DIRECT preimage starts and verifies the agent while MAIN and Xray retain their generations', async () => {
+    const { bridge, work: [step], events } = fixture({ stopped: true, direct: true, startOnly: true });
+    const before = await bridge.observe(step.nodeId);
+    const { apply } = await bridge.open([step], () => true);
+    assert.equal(await apply(step, before.snapshot, before.agent), true);
+    const after = await bridge.observe(step.nodeId);
+    assert.deepEqual(after.snapshot, before.snapshot);
+    assert.equal(after.agent, 'ready');
+    assert.equal(await bridge.verifyFinal(step.nodeId, after.snapshot), true);
+    assert.equal(await bridge.close(), true);
+    assert.deepEqual(actions(events).map(([, action]) => action), ['open', 'hold', 'read', 'start', 'reconcile', 'verify',
+        'direct-readback', 'release', 'finish', 'close']);
 });

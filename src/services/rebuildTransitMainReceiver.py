@@ -47,10 +47,7 @@ def _bootstrap(bootstrap, direct):
     tags = _tags(tags)
     require((direct is None) == (grant is None), AUTHORITY)
     if 'rollbackOnly' in bootstrap:
-        # A pre-reconcile DIRECT cutover may have a stale currentApply
-        # receipt. Recovery must never bypass or rebase that receipt.
-        require(bootstrap['rollbackOnly'] is True and type(bootstrap['rollbackSteps']) is list
-                and grant is None, AUTHORITY)
+        require(bootstrap['rollbackOnly'] is True and type(bootstrap['rollbackSteps']) is list, AUTHORITY)
     if grant is not None:
         require(machine is not None and type(grant) is dict and grant.keys() == {'backupId', 'nodeId', 'network'}
                 and _hex(grant['backupId'], 32) and _hex(grant['nodeId'], 24) and type(grant['network']) is dict, AUTHORITY)
@@ -253,8 +250,8 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
     A trusted rollbackOnly:true bootstrap adds ordered rollbackSteps, with
     stepId, currentSha256 (current raw MAIN) and targetSha256 (inverse raw
     MAIN) for each step. A startOnly:true row uses equal digests and joins
-    the already inactive agent and unchanged MAIN. This is only available
-    without DIRECT, scoped STOP, or an agent-config rollover.
+    the already inactive agent and unchanged MAIN. DIRECT additionally
+    verifies its installation receipt in the same held session.
     """
     now = time.monotonic()
     try:
@@ -316,11 +313,14 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
         final_observer = MainRuntimeObserver(managed, routes_for, deadline=deadline, packaged_proof=proof)
 
         def prove_final(snapshot, end):
+            if rollback_only and not verify_rollback_final(snapshot, end):
+                return False
             return (verify_hold(end) is True and final_observer('reconcile', snapshot) is True
                     and verify_hold(end) is True)
 
         wire = direct_main_wire(factory, direct=direct, machine_id=machine, **grant,
-                                verify_writers=authority.check, prove_final=prove_final, scoped_stop=scoped_stop)
+                                verify_writers=authority.check, prove_final=prove_final, scoped_stop=scoped_stop,
+                                rollback_steps=rollback_steps)
         original_deadline = direct.DEADLINE
         try:
             direct.DEADLINE = deadline  # The loaded DIRECT observers use this same absolute end.

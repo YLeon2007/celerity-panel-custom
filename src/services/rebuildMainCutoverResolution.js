@@ -46,7 +46,7 @@ function mainImage(value, withRuntime) {
         typeof data === 'string' && data.length <= 4 * Math.ceil(MAX_MAIN / 3));
     const bytes = withRuntime ? readMainOpening(encode(value)).bytes : Buffer.from(data, 'base64');
     need(bytes.toString('base64') === data);
-    return { bytes: rawMain(bytes), metadata: Object.freeze([...metadata]) };
+    return { bytes: rawMain(bytes), metadata: Object.freeze([...metadata]), generation: Object.freeze([...generation]) };
 }
 
 function readState(journal, identity, durable = false) {
@@ -85,7 +85,7 @@ function history(state, artifacts, stepNodes, roster) {
         need(sameImage(chain.images.at(-1), pair.before));
         chains.set(nodeId, chain);
         const index = chain.images.length;
-        const row = { stepId: id, nodeId, index, ...pair };
+        const row = { stepId: id, nodeId, index, ...pair, pendingForward: entry === pending };
         byId.set(id, row);
         if (pair.after) {
             need(!sameImage(pair.before, pair.after));
@@ -120,9 +120,10 @@ function checkedObservation(value, nodeId) {
     return { ...mainImage(snapshot, true), snapshot, agent: value.agent, canStart: value.canStart === true };
 }
 
-function action(kind, stepId, nodeId, expected, target) {
+function action(kind, stepId, nodeId, expected, target, preimageGeneration) {
     const keep = image => Object.freeze({ bytes: Buffer.from(image.bytes), metadata: image.metadata });
-    return Object.freeze({ kind, stepId, nodeId, expected: keep(expected), target: keep(target) });
+    return Object.freeze({ kind, stepId, nodeId, expected: keep(expected), target: keep(target),
+        ...(preimageGeneration && { preimageGeneration }) });
 }
 
 /**
@@ -209,7 +210,8 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare })
                 return { opened, closed, done };
             };
             const pending = new Map();
-            const inverse = row => action('restore', row.stepId, row.nodeId, row.after, row.before);
+            const inverse = row => action('restore', row.stepId, row.nodeId, row.after, row.before,
+                row.pendingForward ? row.before.generation : undefined);
             for (const row of steps) {
                 const result = await progress(inverse(row));
                 if (result.closed) {
@@ -281,6 +283,7 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare })
             for (const [nodeId, chain] of chains) {
                 const final = await observe(nodeId);
                 need(final.agent === 'ready' && sameImage(final, chain.images[0]), 'unconfirmed');
+                if (bridge.verifyFinal) need(await bridge.verifyFinal(nodeId, final.snapshot) === true, 'unconfirmed');
             }
         } finally {
             try {

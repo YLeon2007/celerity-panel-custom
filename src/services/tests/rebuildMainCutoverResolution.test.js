@@ -236,6 +236,13 @@ test('lost host acknowledgment only advances on a separate observation proving e
 
 test('a pending v3 publication uses the sealed post-drain preimage, including its exact bytes', async t => {
     const f = await fixture(t, { rows: [[nodeA, 'old', 'desired']], drained: 'old after drain' });
+    const apply = f.model.apply;
+    const { plan, pending } = f.original;
+    const preimage = JSON.parse(f.artifacts.read({ plan, step: pending.step }, 'publication-forward-before', pending.publication.before));
+    f.model.apply = step => {
+        assert.deepEqual(step.preimageGeneration, preimage.generation);
+        return apply(step);
+    };
     assert.equal((await f.resolver().resolve(f.scope)).status, 'rolled-back');
     assert.equal(f.current.get(nodeA).snapshot.data, bytes('old after drain').toString('base64'));
     f.assertUntouchedJournal();
@@ -270,6 +277,9 @@ test('exact preimage with a stopped agent requires a supported start-only path a
     assert.equal((await f.resolver().resolve(f.scope)).status, 'rolled-back');
     assert.deepEqual(effects(f), [`start:initial-${nodeA}`]);
     assert.equal(f.current.get(nodeA).agent, 'ready');
+    const before = [...f.events];
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'rolled-back');
+    assert.deepEqual(f.events, before);
     f.assertUntouchedJournal();
 });
 

@@ -47,15 +47,21 @@ function bindSteps(steps) {
     const ids = new Set();
     const bound = [];
     for (const row of steps) {
-        requireFact(own(row, ['stepId', 'before', 'current']) && match(STEP, row.stepId) && !ids.has(row.stepId) &&
+        const fields = ['stepId', 'before', 'current'];
+        requireFact((own(row, fields) || own(row, [...fields, 'startOnly']) ||
+            own(row, [...fields, 'preimageGeneration'])) && match(STEP, row.stepId) && !ids.has(row.stepId) &&
             isImageBytes(row.before) && isImageBytes(row.current), AUTHORITY);
+        const { startOnly, preimageGeneration } = row;
+        requireFact(!Object.hasOwn(row, 'startOnly') || (startOnly === true && row.before.equals(row.current)), AUTHORITY);
+        requireFact(!Object.hasOwn(row, 'preimageGeneration') || (bound.length === 0 && Array.isArray(preimageGeneration) &&
+            preimageGeneration.length === 3 && [...preimageGeneration].every(n => match(DECIMAL, n))), AUTHORITY);
         const previous = bound.at(-1);
         requireFact(!previous || previous.target.equals(row.current), AUTHORITY);
         const target = Buffer.from(row.before);
         const current = previous?.target ?? Buffer.from(row.current);
         ids.add(row.stepId);
         bound.push({ stepId: row.stepId, current, target, currentSha256: previous?.targetSha256 ?? sha(current),
-            targetSha256: sha(target) });
+            targetSha256: sha(target), ...(startOnly && { startOnly }), ...(preimageGeneration && { preimageGeneration }) });
     }
     return bound;
 }
@@ -71,15 +77,17 @@ async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, 
     requireFact(typeof transport?.openMainWindow === 'function' && typeof verifyOwner === 'function' &&
         typeof verify === 'function' && typeof verifyBeforeFrame === 'function' &&
         Number.isInteger(timeout) && timeout > 0 && timeout <= LIFETIME &&
-        own(bootstrap, ['machineId', 'managed', 'direct', 'routes']) && bootstrap.direct === null, AUTHORITY);
+        own(bootstrap, ['machineId', 'managed', 'direct', 'routes']) && (bootstrap.direct === null ||
+            own(bootstrap.direct, ['nodeId', 'backupId', 'network'])), AUTHORITY);
     const bound = bindSteps(steps);
     const rollbackBootstrap = structuredClone({ ...bootstrap, rollbackOnly: true,
-        rollbackSteps: bound.map(({ stepId, currentSha256, targetSha256 }) => ({ stepId, currentSha256, targetSha256 })) });
+        rollbackSteps: bound.map(({ current, target, preimageGeneration, ...pin }) => ({ ...pin,
+            ...(bootstrap.direct && preimageGeneration && { preimageGeneration }) })) });
     requireFact(Buffer.byteLength(JSON.stringify(rollbackBootstrap)) <= 16384, AUTHORITY);
 
     let state = 'opening';
     let channel, frame, postVerification, drain;
-    let position = 0, lastSnapshot;
+    let position = 0, lastSnapshot, opening;
     const active = () => state !== 'aborted' && state !== 'failed' && state !== 'finished';
 
     function abort() {
@@ -136,16 +144,22 @@ async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, 
     }
     state = 'idle';
 
-    async function rollback(stepId) {
+    async function preflight(stepId) {
         const step = bound[position];
-        requireFact(state === 'idle' && step && stepId === step.stepId, PHASE);
-        state = 'step';
-        const target = step.target.toString('base64');
-        const read = await send('read', stepId, { stepId, direction: 'rollback' }, value => {
+        requireFact(state === 'idle' && !opening && step && stepId === step.stepId, PHASE);
+        state = 'reading';
+        opening = await send('read', stepId, { stepId, direction: 'rollback' }, value => {
             const snapshot = readImage(value, true);
             requireFact(snapshot.data === step.current.toString('base64') && (!lastSnapshot || equal(snapshot, lastSnapshot)));
             return snapshot;
         });
+        state = 'idle';
+        return opening;
+    }
+
+    async function restore(step, read) {
+        const { stepId } = step;
+        const target = step.target.toString('base64');
         await send('stop', stepId, undefined, expectNull);
         const captured = await send('capture', stepId, { target }, value => {
             requireFact(own(value, ['before', 'desired']));
@@ -160,19 +174,28 @@ async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, 
                 !equal(image.generation.slice(0, 2), captured.before.generation.slice(0, 2)));
             return image;
         });
-        const restarted = await send('restart', stepId, undefined, value => {
+        return send('restart', stepId, undefined, value => {
             const snapshot = readImage(value, true);
             requireFact(equal(imageOf(snapshot), written) && snapshot.xray[1] !== read.xray[1]);
             return snapshot;
         });
+    }
+
+    async function rollback(stepId) {
+        const step = bound[position];
+        requireFact(state === 'idle' && step && stepId === step.stepId, PHASE);
+        const read = opening ?? await preflight(stepId);
+        state = 'step';
+        opening = undefined;
+        const expected = step.startOnly ? read : await restore(step, read);
         await send('start', stepId, undefined, expectNull);
-        const expectRestarted = value => {
+        const expectReady = value => {
             const snapshot = readImage(value, true);
-            requireFact(equal(snapshot, restarted));
+            requireFact(equal(snapshot, expected));
             return snapshot;
         };
-        await send('reconcile', stepId, undefined, expectRestarted);
-        const snapshot = await send('verify', stepId, undefined, expectRestarted);
+        await send('reconcile', stepId, undefined, expectReady);
+        const snapshot = await send('verify', stepId, undefined, expectReady);
         requireFact(active(), UNKNOWN);
         lastSnapshot = snapshot;
         position++;
@@ -181,7 +204,7 @@ async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, 
     }
 
     async function finish() {
-        requireFact(state === 'idle' && position === bound.length, PHASE);
+        requireFact(state === 'idle' && !opening && position === bound.length, PHASE);
         state = 'finishing';
         await send('release', null, undefined, expectNull);
         try {
@@ -196,7 +219,7 @@ async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, 
         }
     }
 
-    return Object.freeze({ rollback, finish, abort });
+    return Object.freeze({ preflight, rollback, finish, abort });
 }
 
 module.exports = { openMainRollbackWire };

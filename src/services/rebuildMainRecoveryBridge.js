@@ -2,7 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { isDeepStrictEqual: equal } = require('node:util');
-const { deriveRoutes, mainCardBinding, mainCardIdentity, observeMain } = require('./rebuildMainAuthority');
+const { bootstrapDirect, deriveRoutes, mainCardBinding, mainCardIdentity, observeMain } = require('./rebuildMainAuthority');
 const { openMainRollbackWire } = require('./rebuildMainRollbackWire');
 
 const LIMIT = 8 << 20;
@@ -17,8 +17,9 @@ function need(condition) { if (!condition) throw fail(); }
 
 // The resolver owns the durable intent and retained owner. This request-local
 // bridge owns the original SSH transports and the stock receiver lifetimes.
-function createMainRecoveryBridge({ stepNodes, nodes, transports, bindings, verify, verifyAuthority, closeTransports, agentHealthy }) {
-    need(Array.isArray(nodes) && transports instanceof Map && bindings instanceof Map &&
+function createMainRecoveryBridge({ stepNodes, nodes, transports, bindings, directStates = new Map(),
+    verify, verifyAuthority, closeTransports, agentHealthy }) {
+    need(Array.isArray(nodes) && transports instanceof Map && bindings instanceof Map && directStates instanceof Map &&
         [verify, verifyAuthority, closeTransports, agentHealthy].every(fn => typeof fn === 'function'));
     const roster = Object.freeze({ ...stepNodes });
     const entries = new Map(nodes.map(card => [String(card._id), { card, cardPin: mainCardBinding(card) }]));
@@ -71,25 +72,42 @@ function createMainRecoveryBridge({ stepNodes, nodes, transports, bindings, veri
         const current = await sample(entry);
         if (entry.observed) need(equal(current, entry.observed));
         else entry.observed = current;
-        return { nodeId, snapshot: structuredClone(current.snapshot), agent: current.agent, loaded: true, canStart: false };
+        return { nodeId, snapshot: structuredClone(current.snapshot), agent: current.agent,
+            loaded: true, canStart: current.agent === 'stopped' };
+    }
+
+    async function verifyFinal(nodeId, snapshot) {
+        if (!directStates.has(nodeId)) return true;
+        const entry = getEntry(nodeId);
+        await fence(entry);
+        need(entry.observed.agent === 'ready' && equal(entry.observed.snapshot, snapshot) &&
+            typeof entry.transport.readOrdinaryScopedDirectAuthority === 'function');
+        // This observer does not take a second flock. It independently reads
+        // back currentApply even when a prior Resolve already restored MAIN.
+        need(typeof await entry.transport.readOrdinaryScopedDirectAuthority() === 'string' &&
+            equal(await stockProof(entry), entry.observed.proof));
+        return fence(entry);
     }
 
     function planWork(steps) {
         need(Array.isArray(steps) && steps.length > 0);
         const perNode = new Map(), used = new Set();
         ordered = steps.map(step => {
-            // The receiver has no start-only action and cannot roll back DIRECT
-            // or an agent-config change. The caller proves no DIRECT ownership.
-            need(step?.kind === 'restore' && Object.hasOwn(roster, step.stepId) && roster[step.stepId] === step.nodeId &&
+            const start = step?.kind === 'start';
+            const sameNode = start ? step.stepId === `initial-${step.nodeId}` && Object.values(roster).includes(step.nodeId) :
+                step?.kind === 'restore' && Object.hasOwn(roster, step.stepId) && roster[step.stepId] === step.nodeId;
+            need(sameNode &&
                 !used.has(step.stepId) && validBytes(step.expected?.bytes) && validBytes(step.target?.bytes) &&
-                !step.expected.bytes.equals(step.target.bytes) && equal(step.expected.metadata, step.target.metadata));
+                step.expected.bytes.equals(step.target.bytes) === start && equal(step.expected.metadata, step.target.metadata));
             used.add(step.stepId);
             const sequence = perNode.get(step.nodeId) ?? [];
             const entry = getEntry(step.nodeId);
+            if (start) need(sequence.length === 0 && entry.observed?.agent === 'stopped' && !step.preimageGeneration);
             if (sequence.length) need(equal(sequence.at(-1).target, step.expected));
             else need(entry.observed && imageMatches(entry.observed.snapshot, step.expected));
             const pin = value => ({ bytes: Buffer.from(value.bytes), metadata: [...value.metadata] });
-            const bound = { kind: step.kind, stepId: step.stepId, nodeId: step.nodeId, expected: pin(step.expected), target: pin(step.target) };
+            const bound = { kind: step.kind, stepId: step.stepId, nodeId: step.nodeId, expected: pin(step.expected), target: pin(step.target),
+                ...(step.preimageGeneration && { preimageGeneration: [...step.preimageGeneration] }) };
             sequence.push(bound);
             perNode.set(step.nodeId, sequence);
             return bound;
@@ -105,27 +123,38 @@ function createMainRecoveryBridge({ stepNodes, nodes, transports, bindings, veri
                 const rows = image.inbounds.filter(inbound => inbound.tag === tag);
                 return rows.length === 1 && rows[0].protocol === 'vless';
             })));
-            const bootstrap = { machineId: binding?.machineId ?? card.machineId, managed, direct: null, routes: deriveRoutes(images, managed) };
-            const steps = sequence.map(({ stepId, expected, target }) => ({ stepId, current: expected.bytes, before: target.bytes }));
+            const machineId = binding?.machineId ?? card.machineId;
+            if (directStates.has(id)) need(binding && typeof entry.transport.readOrdinaryScopedDirectAuthority === 'function');
+            const direct = bootstrapDirect(directStates.get(id), id, machineId);
+            const bootstrap = { machineId, managed, direct, routes: deriveRoutes(images, managed) };
+            const steps = sequence.map(({ kind, stepId, expected, target, preimageGeneration }) => ({
+                stepId, current: expected.bytes, before: target.bytes, ...(kind === 'start' && { startOnly: true }),
+                ...(direct && preimageGeneration && { preimageGeneration }),
+            }));
             return { id, entry, bootstrap, steps };
         });
     }
 
     async function openGroup(steps) {
-        for (const { id, entry, bootstrap, steps: local } of planWork(steps)) {
+        const group = planWork(steps);
+        for (const { id, entry, bootstrap, steps: local } of group) {
             await fence(entry);
             const wire = await openMainRollbackWire({ transport: entry.transport, bootstrap, steps: local,
                 verifyOwner: () => fence(entry),
                 async verifyBeforeFrame({ action }) {
                     await fence(entry);
-                    if (action === 'stop' || action === 'release') {
+                    if (action === 'stop' || action === 'release' ||
+                        (action === 'start' && ordered[position]?.kind === 'start')) {
                         need(equal(await stockProof(entry), entry.observed.proof) && await fence(entry));
                     }
                     return true;
                 },
                 async verify({ action, stepId, value }) {
                     await fence(entry);
-                    if (stepId !== null) need(ordered[position]?.nodeId === id && ordered[position]?.stepId === stepId);
+                    if (stepId !== null) {
+                        if (state === 'opening') need(action === 'read' && stepId === local[0].stepId);
+                        else need(ordered[position]?.nodeId === id && ordered[position]?.stepId === stepId);
+                    }
                     if (action === 'hold') need(equal(await stockProof(entry), entry.observed.proof) && await fence(entry));
                     if (action === 'read') need(equal(value, entry.observed.snapshot) &&
                         equal(await stockProof(entry), entry.observed.proof) && await fence(entry));
@@ -141,6 +170,7 @@ function createMainRecoveryBridge({ stepNodes, nodes, transports, bindings, veri
             });
             windows.set(id, wire);
         }
+        for (const { id, steps: local } of group) await windows.get(id).preflight(local[0].stepId);
         state = 'held';
         return Object.freeze({ apply });
     }
@@ -176,7 +206,7 @@ function createMainRecoveryBridge({ stepNodes, nodes, transports, bindings, veri
         return run(() => applyStep(step, currentSnapshot, currentAgent));
     }
 
-    return Object.freeze({ stepNodes: roster, observe,
+    return Object.freeze({ stepNodes: roster, observe, verifyFinal,
         async open(steps, owner) {
             need(state === 'observing' && !close && typeof owner === 'function');
             state = 'opening';
