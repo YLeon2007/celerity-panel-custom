@@ -93,6 +93,54 @@ function relayPath(graph, portalId, nodeId) {
 
 const pathPins = ({ path, geo }) => [...path, ...geo];
 
+// Keep the plain link IDs for every existing guard. A marker is added only
+// alongside a newly pinned ID. Even an older scoped writer replaces the
+// entire array on verified settlement, consuming the markers atomically.
+const draftMarker = id => `draft:${id}`;
+const canonicalLinkId = /^[a-f0-9]{24}(?![\s\S])/u;
+function draftPinEntries(pins) {
+    const entries = new Set(pins);
+    const draft = new Set();
+    for (const id of entries) {
+        if (typeof id !== 'string' || !canonicalLinkId.test(id) || !entries.has(draftMarker(id))) continue;
+        draft.add(id);
+        draft.add(draftMarker(id));
+    }
+    return draft;
+}
+
+function hasPossiblyAppliedRelayExitPins(pins) {
+    if (!Array.isArray(pins)) return pins != null;
+    const draft = draftPinEntries(pins);
+    return pins.some(entry => !draft.has(entry));
+}
+
+function updatePanelRelayExitPins(pins, extras, added) {
+    if (pins != null && !Array.isArray(pins)) {
+        if (added.length) throw invalid();
+        return;
+    }
+    const current = pins ?? [];
+    if (!extras.some(extra => extra.relayExitNodeId != null)) {
+        // Clear or Drop of the last relay selection releases only draft pins.
+        const draft = draftPinEntries(current);
+        if (draft.size) return current.filter(entry => !draft.has(entry));
+        return;
+    }
+    const next = new Set(current);
+    const count = next.size;
+    for (const id of added) {
+        // An old unmarked pin may already be applied, even if this Save
+        // picks the same path. Preserve that uncertainty on later clears.
+        if (next.has(id)) continue;
+        const marker = draftMarker(id);
+        if (next.has(marker)) throw invalid(); // An orphan marker cannot certify a draft.
+        next.add(id);
+        next.add(marker);
+    }
+    if (next.size > count) return [...next].sort();
+}
+
 async function readRelayExitOptions(portal, links) {
     if (!isPortalCard(portal) || portal.active !== true) return [];
     // Older cards and standalone portals need no additional inventory read.
@@ -149,7 +197,7 @@ async function applyPanelExtraInboundExits(current, source, profile, extras, cho
     const selected = field => [...new Set([...choices.values()].filter(choice => choice.field === field && !choice.keep)
         .map(choice => choice.id))];
     const direct = selected('exitLinkId'), relay = selected('relayExitNodeId');
-    const pins = new Set(source[PIN_FIELD] ?? []);
+    const pins = new Set();
     if (direct.length || relay.length) {
         // A hydrated default or a checkbox is not evidence of an active row.
         if (source.active !== true || profile.active !== true) throw invalid();
@@ -183,7 +231,7 @@ async function applyPanelExtraInboundExits(current, source, profile, extras, cho
             if (saved.relayExitNodeId !== undefined) extra.relayExitNodeId = null;
         }
     }
-    if (pins.size !== (source[PIN_FIELD]?.length ?? 0)) return [...pins].sort();
+    return [...pins];
 }
 
 // Foreign writers must not set either leaf or the private guard; inspect the
@@ -256,4 +304,5 @@ function withoutExtraInboundExits(xray) {
 
 module.exports = { FORM_FIELD, PIN_FIELD, IN_USE, invalid, parseChoice, projectExtraInboundExitOptions, readRelayExitOptions,
     carryExtraInboundExits, hasStoredExtraInboundExit, applyPanelExtraInboundExits, rejectForeignExtraInboundExit,
-    assertExtraInboundEndpointsUnused, assertRelayExitDraftAllowed, confirmedRelayExitPins, withoutExtraInboundExits };
+    assertExtraInboundEndpointsUnused, assertRelayExitDraftAllowed, confirmedRelayExitPins, withoutExtraInboundExits,
+    hasPossiblyAppliedRelayExitPins, updatePanelRelayExitPins };

@@ -32,7 +32,7 @@ const { assertRebuildVlessEditAllowed } = require('../../services/rebuildClientC
 const { projectLinkHealth, observationSelect } = require('../../services/rebuildReverseLinkHealth');
 const { EXTRA_INBOUND_EXIT_INVALID } = require('../../services/rebuildExtraInboundExits');
 const { FORM_FIELD, PIN_FIELD, invalid: invalidExtraExit, projectExtraInboundExitOptions, readRelayExitOptions, carryExtraInboundExits,
-    applyPanelExtraInboundExits, withoutExtraInboundExits } = require('../../services/rebuildExtraInboundExitStore');
+    applyPanelExtraInboundExits, updatePanelRelayExitPins, withoutExtraInboundExits } = require('../../services/rebuildExtraInboundExitStore');
 const { relayRoleBlock, withNodeWrite, assertNodeEditAllowed, describeRoleError } = require('../../services/rebuildRelayRoleGuard');
 const { publicationField, revokesExtraPublication } = require('../../services/rebuildExtraInboundPublication');
 const { formatRelayCounts } = require('../../services/rebuildRelayCounts');
@@ -775,10 +775,10 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
             const read = () => HyNode.findById(nodeId).select(vless.EDIT_XRAY_SELECT);
             // Check raw policy/portal eligibility, not hydrated defaults. Use
             // the captured row to construct the same hydrated form save.
-            const captureRaw = guardMode !== undefined || exitChoices !== undefined;
+            const readPins = exitChoices !== undefined || current?.get(PIN_FIELD) != null;
+            const captureRaw = guardMode !== undefined || readPins;
             const rawRead = captureRaw && read().lean();
-            if (exitChoices) rawRead.select(`+${PIN_FIELD}`);
-            if (exitChoices) rawRead.read('primary').readConcern('majority').maxTimeMS(5000);
+            if (readPins) rawRead.select(`+${PIN_FIELD}`).read('primary').readConcern('majority').maxTimeMS(5000);
             const raw = captureRaw ? await rawRead : null;
             const existingNode = captureRaw ? raw && HyNode.hydrate(raw) : current ?? await read();
             if (!existingNode) {
@@ -862,11 +862,16 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
                 const domainForValidate = String(req.body.domain || '').trim();
                 const profile = { ...updates, cascadeRole: updates.cascadeRole ?? existingNode.cascadeRole,
                     role: existingNode.get('role'), name: existingNode.name, _id: existingNode._id };
+                let addedPins = [];
                 if (exitChoices) {
-                    const pins = await applyPanelExtraInboundExits(current, raw, profile, parsedXray.extraInbounds, exitChoices);
-                    if (pins) updates[PIN_FIELD] = pins;
+                    addedPins = await applyPanelExtraInboundExits(current, raw, profile, parsedXray.extraInbounds, exitChoices);
+                } else {
+                    carryExtraInboundExits(existingXray, parsedXray);
                 }
-                else carryExtraInboundExits(existingXray, parsedXray);
+                if (readPins) {
+                    const pins = updatePanelRelayExitPins(raw[PIN_FIELD], parsedXray.extraInbounds, addedPins);
+                    if (pins) updates[PIN_FIELD] = pins.length ? pins : undefined;
+                }
                 const xrayError = validateXrayFormFields(updates.xray, { port: portForValidate, domain: domainForValidate })
                     || await settleVlessEncryption(updates.xray, existingXray, profile,
                         ip === existingNode.ip && existingNode.type === 'xray' ? existingNode.xrayVersion : undefined,

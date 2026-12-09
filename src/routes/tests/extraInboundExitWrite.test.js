@@ -27,6 +27,10 @@ const mcp = require('../../mcp/tools/nodes');
 const { PIN_FIELD, assertRelayExitDraftAllowed } = require('../../services/rebuildExtraInboundExitStore');
 const { assertExtraInboundExitsUnused } = require('../../services/rebuildExit');
 const { withNodeWrite, assertNodeEditAllowed } = require('../../services/rebuildRelayRoleGuard');
+const { createRebuildService } = require('../../services/rebuildService');
+const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+const { appliedLink } = require('../../services/rebuildAppliedLink');
+const { routerForRebuild } = require('../cascadeRebuild');
 
 after(() => pool.closeAll());
 
@@ -86,8 +90,9 @@ function form(rows, exits, fields = {}) {
     return data;
 }
 
-function call(socketPath, method, path, body) {
+function call(socketPath, method, path, body, token) {
     const headers = { host, origin: `http://${host}`, 'accept-language': 'en' };
+    if (token) headers['x-csrf-token'] = token;
     let data;
     if (body !== undefined) {
         const form = body instanceof URLSearchParams;
@@ -153,6 +158,7 @@ function fixture(t) {
         if (!row) return null;
         writes.push(bson(update));
         for (const [key, value] of Object.entries(update.$set || {})) set(row, key, value);
+        for (const key of Object.keys(update.$unset || {})) delete row[key];
         for (const [key, value] of Object.entries(update.$inc || {})) set(row, key, (at(row, key) || 0) + value);
         return row;
     };
@@ -190,7 +196,7 @@ function fixture(t) {
     return { rows, node: nodeRows[0], bridge: nodeRows[1], nodeRows, links, writes, pushes, invalidations, store, get reads() { return reads; } };
 }
 
-async function server(t) {
+async function server(t, rebuild) {
     const app = express();
     const session = { authenticated: true };
     const token = issuePanelCsrfToken({ session });
@@ -204,6 +210,7 @@ async function server(t) {
     });
     app.use('/panel', require('../panel/helpers').requireAuth, panel);
     app.use('/api/nodes', require('../../middleware/auth'), api);
+    if (rebuild) app.use('/api/cascade', require('../../middleware/auth'), routerForRebuild(rebuild));
     const dir = mkdtempSync(join(tmpdir(), 'exit-wire-'));
     const socket = join(dir, 'http');
     const listener = app.listen(socket);
@@ -219,6 +226,7 @@ async function server(t) {
         },
         get: id => call(socket, 'GET', `/panel/nodes/${id}`),
         rest: (id, body, method = 'PUT') => call(socket, method, `/api/nodes${id ? `/${id}` : ''}`, body),
+        preview: body => call(socket, 'POST', '/api/cascade/rebuild/preview', body, token),
     };
 }
 
@@ -239,7 +247,77 @@ test('legacy selector is exclusive with a canonical relay target in persisted ro
     assert.equal(Object.hasOwn(model({}).toObject().xray.extraInbounds[0], 'relayExitNodeId'), false);
 });
 
-test('mounted relay selector preserves stable IDs, refuses foreign writes, and retains both pins after Clear', async t => {
+test('mounted Preview allows an unchanged component after Save relay then revert to inherit', async t => {
+    const f = fixture(t);
+    const [relay, tail, exit, alternative] = [7, 8, 9, 0].map(oid);
+    for (const [_id, cascadeRole, lastOctet] of [[relay, 'relay', 17], [tail, 'relay', 18],
+        [exit, 'bridge', 19], [alternative, 'bridge', 20]]) {
+        f.nodeRows.push({ _id, cascadeRole, type: 'xray', active: true, ip: `192.0.2.${lastOctet}`, name: `fixture-${lastOctet}`,
+            xray: { security: 'none', transport: 'tcp', inboundTag: `main-${lastOctet}`, apiPort: 13000 + lastOctet } });
+    }
+    const graph = [[portal, relay], [relay, tail], [tail, exit], [tail, alternative]].map(([portalNode, bridgeNode], i) => {
+        const row = { _id: oid('abcd'[i]), portalNode, bridgeNode, active: true, mode: i === 0 ? 'forward' : 'reverse',
+            priority: i + 1, tunnelPort: 15000 + i, tunnelTransport: 'tcp', tunnelEncryption: 'none',
+            tunnelUuid: `00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}` };
+        return { ...row, rebuildApplied: appliedLink(row) };
+    });
+    // An independently settled scoped link makes `noChanges` a stock result.
+    graph[0].rebuildExit = graph[0].rebuildAppliedExit = { nodeId: String(alternative), relayGeo: false };
+    f.links.splice(0, f.links.length, ...graph);
+
+    const env = { C3_REBUILD_ENABLED: 'true', PANEL_DOMAIN: 'panel.invalid' };
+    t.mock.method(require('../../services/configGenerator'), 'buildPanelInlineCertificate', () => null);
+    const observed = new Map(), effects = [];
+    const unexpected = () => { effects.push('write'); assert.fail('Preview attempted an effect'); };
+    const service = createRebuildService({ env, Node, Link, State: RelayState,
+        assertNoRelayAccountIntent: async () => {}, cache: { invalidateAllSubscriptions: unexpected },
+        sync: { _getUsersForNode: async () => [] },
+        connect: node => ({ requireSupportedCore: async () => {}, close: async () => {},
+            read: async profile => structuredClone(observed.get(`${node._id}:${profile}`)),
+            stagePair: unexpected, putPair: unexpected }) });
+    const wire = await server(t, { env, service });
+    saved(await wire.post(portal, form(f.rows, ['', ''])));
+    const nodes = f.nodeRows.filter(node => node !== f.bridge && String(node._id) !== String(other));
+    for (const row of composeRebuildProfiles({ nodes, links: graph, panelTls: { serverName: env.PANEL_DOMAIN },
+        controlPlaneAddresses: [env.PANEL_DOMAIN, ...nodes.map(node => node.ip)] })) {
+        observed.set(`${row.nodeId}:${row.profile}`, row.config);
+    }
+    const preview = async () => {
+        const reply = await wire.preview({ nodeId: String(portal) });
+        const result = JSON.parse(reply.text);
+        assert.equal(reply.status, 200, result.error?.code);
+        assert.equal(result.nodes.length, nodes.length);
+        for (const row of result.nodes) assert.deepEqual(row.profiles.map(({ profile, change, protectedChanged }) =>
+            [profile, change, protectedChanged]), [['main', 'unchanged', false], ['bridge', 'unchanged', false]]);
+        return [result.allowed, result.noChanges, result.transitBlocked];
+    };
+    assert.deepEqual(await preview(), [true, true, undefined]);
+    f.pushes.length = 0;
+    saved(await wire.post(portal, form(f.rows, [`relay:${exit}`, ''])));
+    assert.equal(f.node.xray.extraInbounds[0].relayExitNodeId, String(exit));
+    const chosen = graph.slice(0, 3);
+    for (const edge of chosen) await assert.rejects(assertExtraInboundExitsUnused(Node, [edge]), { code: 'REBUILD_EXIT_IN_USE' });
+    const draftPins = f.node[PIN_FIELD];
+    saved(await wire.post(portal, form(f.rows, ['', ''])));
+    assert.equal(f.node.xray.extraInbounds[0].relayExitNodeId, null);
+    const writes = f.writes.length;
+    assert.deepEqual(await preview(), [true, true, undefined]);
+    assert.equal(f.writes.length, writes);
+    assert.equal(Object.hasOwn(f.node, PIN_FIELD), false);
+    for (const edge of chosen) await assertExtraInboundExitsUnused(Node, [edge]);
+    // An older Save can leave the paired draft markers behind after inherit.
+    f.node[PIN_FIELD] = draftPins;
+    assert.deepEqual(await preview(), [true, true, undefined]);
+    for (const pin of [String(chosen[0]._id), `draft:${chosen[0]._id}`]) {
+        f.node[PIN_FIELD] = [pin];
+        assert.deepEqual(await preview(), [false, undefined, true], 'unpaired pins still hold scoped');
+    }
+    assert.equal(f.writes.length, writes);
+    assert.deepEqual(f.pushes, []);
+    assert.deepEqual(effects, []);
+});
+
+test('mounted relay selector guards drafts and retains an unmarked legacy pin after Clear and Drop', async t => {
     const f = fixture(t), wire = await server(t);
     const gateway = oid(7), relay = oid(8), entrance = oid(9), exit = oid(0), competing = oid('a');
     f.links[0].priority = 90;
@@ -272,13 +350,14 @@ test('mounted relay selector preserves stable IDs, refuses foreign writes, and r
     last.rebuildApplied = null;
     refused(await wire.post(portal, form(f.rows, [chosen, ''])));
     last.rebuildApplied = oldApplied;
+    f.node[PIN_FIELD] = [String(entrance)];
     f.pushes.length = 0;
     saved(await wire.post(portal, form(f.rows, [chosen, ''])));
     const leaf = () => f.node.xray.extraInbounds.find(extra => extra.id === 'a');
     assert.equal(leaf().relayExitNodeId, String(gateway));
     assert.ok(!Object.hasOwn(leaf(), 'exitLinkId'));
     assert.ok(!Object.hasOwn(f.node.xray.extraInbounds[1], 'relayExitNodeId'));
-    assert.deepEqual(f.node[PIN_FIELD], [String(exit), String(entrance)].sort());
+    assert.deepEqual(f.node[PIN_FIELD], [String(exit), String(entrance), `draft:${exit}`].sort());
     assert.equal(f.pushes.length, 0);
     saved(await wire.post(portal, form([...f.rows].reverse())));
     assert.equal(leaf().relayExitNodeId, String(gateway));
@@ -286,6 +365,7 @@ test('mounted relay selector preserves stable IDs, refuses foreign writes, and r
     assert.equal((await wire.rest(portal, forced)).status, 400);
     assert.equal((await mcp.manageNode({ action: 'update', id: String(portal), data: forced })).code, 400);
     assert.equal((await wire.rest(portal, { [PIN_FIELD]: [] })).status, 400);
+    assert.equal((await mcp.manageNode({ action: 'update', id: String(portal), data: { [PIN_FIELD]: [`draft:${entrance}`] } })).code, 400);
     assert.equal((await wire.rest(portal, { xray: { extraInbounds: [f.rows[1]] } })).status, 409);
     assert.equal((await wire.rest(relay, { active: false })).status, 409);
     assert.equal((await wire.rest(gateway, { active: false })).status, 409);
@@ -301,11 +381,17 @@ test('mounted relay selector preserves stable IDs, refuses foreign writes, and r
     saved(await wire.post(portal, form(f.rows, [String(reverse), ''])));
     assert.equal(leaf().exitLinkId, String(reverse));
     assert.ok(!Object.hasOwn(leaf(), 'relayExitNodeId'));
+    assert.deepEqual(f.node[PIN_FIELD], [String(entrance)]);
     saved(await wire.post(portal, form(f.rows, ['', ''])));
-    for (const edge of [first, last]) await assert.rejects(assertExtraInboundExitsUnused(Node, [edge]), { code: 'REBUILD_EXIT_IN_USE' });
-    // Modeled verified settlement release, not authority inferred from Save.
-    delete f.node[PIN_FIELD];
-    for (const edge of [first, last]) await assertExtraInboundExitsUnused(Node, [edge]);
+    await assert.rejects(assertExtraInboundExitsUnused(Node, [first]), { code: 'REBUILD_EXIT_IN_USE' });
+    await assertExtraInboundExitsUnused(Node, [last]);
+    saved(await wire.post(portal, form(f.rows, [chosen, ''])));
+    // Deleting the selected row via an older form omits the selector field.
+    saved(await wire.post(portal, form([f.rows[1]])));
+    assert.equal(leaf(), undefined);
+    assert.deepEqual(f.node[PIN_FIELD], [String(entrance)]);
+    await assertExtraInboundExitsUnused(Node, [last]);
+    assert.ok(f.pushes.every(([, payload]) => !Object.hasOwn(payload, PIN_FIELD)));
 });
 
 test('real card POST round-trips direct exits by stable ID, omission, and explicit inherit', async t => {

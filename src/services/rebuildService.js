@@ -31,7 +31,7 @@ const {resolveRelayBinding,relayInstallEnabled}=require('./rebuildRelayAuthoriza
 const {readRelayAuthority,captureRelayEffect,identityChanged}=require('./rebuildRelayEffectAuthority');
 const {appliedLink}=require('./rebuildAppliedLink');
 const {assertExitsUnused,assertObservedExtraInboundExitsUnused,storedExit,plainName}=require('./rebuildExit');
-const {PIN_FIELD:extraRelayPinField}=require('./rebuildExtraInboundExitStore');
+const {PIN_FIELD:extraRelayPinField,hasPossiblyAppliedRelayExitPins}=require('./rebuildExtraInboundExitStore');
 const {isReverse,isKcp,kcpApplyFingerprint,unverified}=require('./rebuildReverseLinkHealth');
 const {transactOnce,AcknowledgedCommitCleanupError}=require('./rebuildRelayInstallTransaction');
 const {randomBytes,hkdfSync,createHash}=require('node:crypto');
@@ -510,8 +510,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 // from the fresh desired scope before opening host transports.
                 let transit;
                 const extraRelayDesired=nodes.some(node=>node.xray?.extraInbounds?.some(inbound=>inbound?.relayExitNodeId!=null));
-                const extraRelayApplied=nodes.some(node=>node[extraRelayPinField]!=null&&
-                    (!Array.isArray(node[extraRelayPinField])||node[extraRelayPinField].length>0));
+                const extraRelayApplied=nodes.some(node=>hasPossiblyAppliedRelayExitPins(node[extraRelayPinField]));
                 let extraRelayPaths;
                 if(extraRelayDesired||links.some(link=>link.rebuildExit!=null)){
                     const graph=compileRebuildGraph({nodes,links,affectedNodeIds:ids});

@@ -15,7 +15,7 @@ const { base, mount, persistence } = require('../../services/tests/helpers/rebui
 const { runRebuild } = require('../../services/rebuildCoordinator');
 const { deriveOrdinaryScopedStageImages } = require('../../services/rebuildOrdinaryScopedStageImages');
 const { planOrdinaryScopedActivation } = require('../../services/rebuildOrdinaryScopedApply');
-const { stockFixture, P, FIRST, MIDDLE, EAST, THIRD, tag, sha } = require('../../services/tests/helpers/stockOrdinaryScoped');
+const { stockFixture, P, FIRST, MIDDLE, EAST, THIRD, EAST_EDGE, GEO_EDGE, tag, sha } = require('../../services/tests/helpers/stockOrdinaryScoped');
 const Module = require('node:module');
 const { mongo: { BSON, ObjectId } } = require('mongoose');
 const { dbModel, raw } = require('../../services/tests/helpers/scopedBusinessModel');
@@ -416,6 +416,10 @@ test('mounted scoped forward and inverse Confirm settle and restore the exact pr
     const opening = estate();
     const readCard = () => BSON.deserialize(raw(store.current.nodes.get(P)));
     const openingPublication = readCard()[publicationField];
+    const pathPins = [FIRST, MIDDLE, EAST_EDGE, GEO_EDGE].sort();
+    const saveDraft = await store.Node.collection.updateMany({ _id: readCard()._id },
+        { $set: { [PIN_FIELD]: [...pathPins, ...pathPins.map(id => `draft:${id}`)] } });
+    assert.equal(saveDraft.modifiedCount, 1);
     const diagnostic = response => JSON.stringify({ code: response.body.error?.code, outcome: response.body.applyOutcome,
         commits: store.commits.length, storageCalls: events.filter(event => event === 'storage').length,
         frameActions: host.frames.map(([, action]) => action), phases: host.phases });
@@ -496,7 +500,7 @@ test('mounted scoped forward and inverse Confirm settle and restore the exact pr
     }
     await apply(1);
     assert.equal(readCard().xray.extraInbounds.find(row => row.inboundTag === tag).relayExitNodeId, EAST);
-    assert.ok(readCard()[PIN_FIELD]?.length);
+    assert.deepEqual(readCard()[PIN_FIELD], pathPins);
     const applied = estate();
 
     // Model only the desired-card Save result, keeping the actual forward
