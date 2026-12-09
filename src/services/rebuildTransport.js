@@ -150,8 +150,13 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         if(mainWindowUsed)throw fail('REBUILD_MAIN_WINDOW_USED');
         const {timeout,maxFrameBytes,verifyOwner,verifyBeforeFrame,verifyCommittedRelease,bootstrap}=options??{};
         if(typeof verifyOwner!=='function'||typeof verifyBeforeFrame!=='function')throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        const rollback = Object.hasOwn(bootstrap??{},'rollbackOnly');
         if(scoped!==Object.hasOwn(bootstrap??{},'scopedStop')||scoped&&(process.env.NODE_ENV!=='production'||
             process.env.C3_REBUILD_CHAIN_APPLY!==undefined||options.attestExit!==true||verifyCommittedRelease!==undefined)){
+            throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        }
+        if(rollback!==Object.hasOwn(bootstrap??{},'rollbackSteps')||rollback&&(scoped||bootstrap.rollbackOnly!==true||
+            bootstrap.direct!==null||Object.hasOwn(bootstrap,'agentConfig')||options.attestExit!==true||verifyCommittedRelease!==undefined)){
             throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
         }
         const verify=async (frame,json)=>{
@@ -197,7 +202,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             proofs.set(arch,proof);
         }
         const {command,preamble}=require('./rebuildRelayDirect').bundledMainReceiverCommand(bootstrap,proof);
-        const limits=heldOptions(command,{timeout,maxFrameBytes,preamble,attestExit:scoped,verifyBeforeFrame:json=>verify(true,json)});
+        const limits=heldOptions(command,{timeout,maxFrameBytes,preamble,attestExit:scoped||rollback,verifyBeforeFrame:json=>verify(true,json)});
         await verify(false);
         live();
         return execPinned.openHeld(command,limits);

@@ -29,9 +29,10 @@ const ARCH = '/usr/bin/uname -m';
 const MAIN = 'fixture bundled MAIN receiver';
 const PREAMBLE = 'fixture binary preamble';
 const bootstrap = machineId => ({ machineId, managed: ['fixture-tag'], direct: null, routes: [] });
+const rollbackSteps = [{ stepId: 'step-1', currentSha256: 'a'.repeat(64), targetSha256: 'b'.repeat(64) }];
 const directModule = require.resolve('../rebuildRelayDirect');
 require.cache[directModule] = { exports: { bundledMainReceiverCommand(options, proof) {
-    assert.deepEqual(options, bootstrap(options.machineId));
+    assert.deepEqual(options, { ...bootstrap(options.machineId), ...(options.rollbackOnly && { rollbackOnly: true, rollbackSteps }) });
     assert.equal(proof, proofBytes);
     return { command: MAIN, preamble: Buffer.from(PREAMBLE) };
 }, bundledMainFingerprintCommand: () => 'fixture fingerprint' } };
@@ -72,6 +73,7 @@ function fixture(t, { machine = MACHINE, deferOpen = false, factory = createBoun
         end(done) {
             eof++;
             done();
+            if (state.attestExit) this.emit('exit', 0);
             this.emit('end');
             this.stderr.emit('end');
             this.emit('close', 0);
@@ -146,6 +148,26 @@ test('only an attested bound transport opens the fixed receiver; held frames and
     assert.deepEqual(f.writes, [PREAMBLE, '{"action":"read"}\n']);
     assert.deepEqual(f.calls, [ATTEST, ARCH, MAIN]);
     assert.deepEqual(f.counts(), { dials: 1, eof: 1, closes: 0 });
+});
+
+test('rollback uses the original socket and requires its successful SSH exit status', async t => {
+    for (const attestExit of [true, false]) await t.test(`exit event=${attestExit}`, async t => {
+        const f = fixture(t);
+        f.state.attestExit = attestExit;
+        await f.transport.attest();
+        const options = { ...f.options, maxFrameBytes: 1024, attestExit: true,
+            bootstrap: { ...f.options.bootstrap, rollbackOnly: true, rollbackSteps } };
+        await fails(f.transport.openMainWindow({ ...options, attestExit: false }), OWNER);
+        await fails(f.transport.openMainWindow({ ...options, verifyCommittedRelease: () => true }), OWNER);
+        await fails(f.transport.openMainWindow({ ...options, bootstrap: { ...options.bootstrap, direct: {} } }), OWNER);
+        assert.deepEqual(f.calls, [ATTEST]);
+        const held = await f.transport.openMainWindow(options);
+        assert.deepEqual(await held.request({ action: 'release' }), { ok: true });
+        if (attestExit) await held.finish();
+        else await fails(held.finish(), 'SSH_HELD_PROTOCOL');
+        assert.deepEqual(f.calls, [ATTEST, ARCH, MAIN]);
+        assert.deepEqual(f.writes, [PREAMBLE, '{"action":"release"}\n']);
+    });
 });
 
 test('failed machine attestation cannot launch MAIN', async t => {

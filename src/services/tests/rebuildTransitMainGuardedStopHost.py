@@ -1,6 +1,7 @@
 """Scoped STOP and rollback over real pipes, flock and files with modeled host authority."""
 import base64
 import contextlib
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -47,7 +48,7 @@ def replace(path, data=None):
     stage.replace(path)
 
 
-def fixture(root, fault, rollback=False):
+def fixture(root, fault, rollback=False, rollback_bootstrap=None):
     main, bridge, cgroup, lock = (root / name for name in ('MAIN', 'BRIDGE', 'slice', 'lock'))
     manager = model.System(cgroup)
     if rollback:
@@ -137,7 +138,10 @@ def fixture(root, fault, rollback=False):
     bootstrap: dict[str, object] = dict(machineId=None, managed=['vless-in'], direct=None,
                                        routes=[dict(inboundTag='vless-in', network='tcp', targetPort=443,
                                                     outboundTag='selected', targetIP='127.0.0.1')])
-    if rollback:
+    if rollback_bootstrap is not None:
+        assert rollback
+        bootstrap = rollback_bootstrap
+    elif rollback:
         bootstrap.update(rollbackOnly=True, rollbackSteps=[dict(stepId=ROLLBACK_STEP,
                          currentSha256='0' * 64 if fault == 'wrong-current' else digest(main.read_bytes()),
                          targetSha256=digest(ROLLBACK_TARGET))])
@@ -380,5 +384,7 @@ class GuardedStop(unittest.TestCase):
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--fixture']:
-        raise SystemExit(fixture(Path(sys.argv[2]), sys.argv[3], sys.argv[4:] == ['rollback']))
+        rollback = sys.argv[4:5] == ['rollback']
+        bootstrap = json.loads(sys.argv[5]) if rollback and len(sys.argv) == 6 else None
+        raise SystemExit(fixture(Path(sys.argv[2]), sys.argv[3], rollback, bootstrap))
     unittest.main()

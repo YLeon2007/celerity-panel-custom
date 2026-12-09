@@ -1,0 +1,202 @@
+'use strict';
+const { createHash } = require('node:crypto');
+const { isDeepStrictEqual: equal } = require('node:util');
+
+const MAX_MAIN = 8 * 1024 * 1024;
+const MAX_FRAME = 8 * Math.ceil(MAX_MAIN / 3) + 1024;
+const LIFETIME = 30 * 60 * 1000;
+const DRAIN_TIMEOUT = 5000;
+const AUTHORITY = 'REBUILD_MAIN_ROLLBACK_AUTHORITY';
+const PHASE = 'REBUILD_MAIN_ROLLBACK_PHASE';
+const UNKNOWN = 'REBUILD_MAIN_ROLLBACK_UNCONFIRMED';
+const DRAIN = 'SSH_HELD_DRAIN_UNCONFIRMED';
+const STEP = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}(?![\s\S])/;
+const DECIMAL = /^(0|[1-9][0-9]{0,24})(?![\s\S])/;
+const INVOCATION = /^(?!0{32})[a-f0-9]{32}(?![\s\S])/;
+const own = (value, keys) => value && Object.getPrototypeOf(value) === Object.prototype &&
+    Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const sha = input => createHash('sha256').update(input).digest('hex');
+const match = (pattern, value) => typeof value === 'string' && pattern.test(value);
+const error = (code, action) => Object.assign(new Error(code), { code, retryAllowed: false, ...(action && { action }) });
+function requireFact(condition, code = UNKNOWN) {
+    if (!condition) throw error(code);
+}
+
+const imageKeys = ['data', 'metadata', 'generation'];
+function readImage(value, withRuntime = false) {
+    requireFact(own(value, withRuntime ? [...imageKeys, 'xray'] : imageKeys));
+    const { data, metadata, generation, xray } = value;
+    requireFact(typeof data === 'string' && Array.isArray(metadata) && metadata.length === 3 &&
+        [...metadata].every(n => Number.isSafeInteger(n) && n >= 0) && Array.isArray(generation) &&
+        generation.length === 3 && [...generation].every(n => match(DECIMAL, n)));
+    if (withRuntime) {
+        requireFact(Array.isArray(xray) && xray.length === 2 && Number.isSafeInteger(xray[0]) &&
+            xray[0] > 0 && match(INVOCATION, xray[1]));
+    }
+    // Stock publication hashes JSON in this key order. Individual phases
+    // compare data with exact canonical base64 from the pinned raw buffers.
+    return Object.freeze({ data, metadata: Object.freeze([...metadata]), generation: Object.freeze([...generation]),
+        ...(withRuntime && { xray: Object.freeze([...xray]) }) });
+}
+
+const imageOf = ({ data, metadata, generation }) => ({ data, metadata, generation });
+const isImageBytes = bytes => Buffer.isBuffer(bytes) && bytes.length > 0 && bytes.length <= MAX_MAIN;
+
+function bindSteps(steps) {
+    requireFact(Array.isArray(steps) && steps.length > 0 && steps.length <= 128, AUTHORITY);
+    const ids = new Set();
+    const bound = [];
+    for (const row of steps) {
+        requireFact(own(row, ['stepId', 'before', 'current']) && match(STEP, row.stepId) && !ids.has(row.stepId) &&
+            isImageBytes(row.before) && isImageBytes(row.current), AUTHORITY);
+        const previous = bound.at(-1);
+        requireFact(!previous || previous.target.equals(row.current), AUTHORITY);
+        const target = Buffer.from(row.before);
+        const current = previous?.target ?? Buffer.from(row.current);
+        ids.add(row.stepId);
+        bound.push({ stepId: row.stepId, current, target, currentSha256: previous?.targetSha256 ?? sha(current),
+            targetSha256: sha(target) });
+    }
+    return bound;
+}
+
+// The caller supplies authenticated plaintext for one host in inverse order,
+// owns durable intent and retains its locks until independent settlement.
+// verifyBeforeFrame runs at transport handoff. verify runs on each validated
+// reply while the receiver is held. Control frames use a null stepId. Both
+// hooks must be bounded and return true. They must not reenter this adapter.
+// The stock receiver owns the 30-second readiness wait in reconcile.
+async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, verify,
+    verifyBeforeFrame = () => true, timeout = LIFETIME } = {}) {
+    requireFact(typeof transport?.openMainWindow === 'function' && typeof verifyOwner === 'function' &&
+        typeof verify === 'function' && typeof verifyBeforeFrame === 'function' &&
+        Number.isInteger(timeout) && timeout > 0 && timeout <= LIFETIME &&
+        own(bootstrap, ['machineId', 'managed', 'direct', 'routes']) && bootstrap.direct === null, AUTHORITY);
+    const bound = bindSteps(steps);
+    const rollbackBootstrap = structuredClone({ ...bootstrap, rollbackOnly: true,
+        rollbackSteps: bound.map(({ stepId, currentSha256, targetSha256 }) => ({ stepId, currentSha256, targetSha256 })) });
+    requireFact(Buffer.byteLength(JSON.stringify(rollbackBootstrap)) <= 16384, AUTHORITY);
+
+    let state = 'opening';
+    let channel, frame, postVerification, drain;
+    let position = 0, lastSnapshot;
+    const active = () => state !== 'aborted' && state !== 'failed' && state !== 'finished';
+
+    function abort() {
+        if (state === 'finished') return Promise.resolve();
+        state = 'aborted';
+        drain ??= (async () => {
+            let timer;
+            // The stock SSH drain joins its pre-frame verifier. Join our
+            // separate post-frame hook before handing the channel back.
+            const post = postVerification?.catch(() => {});
+            try {
+                await Promise.race([Promise.all([channel.abortAndDrain(), post]), new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(error(DRAIN)), DRAIN_TIMEOUT);
+                })]);
+            } catch { throw error(DRAIN); }
+            finally { clearTimeout(timer); }
+        })();
+        return drain;
+    }
+
+    async function send(action, stepId, fields, validate) {
+        const event = Object.freeze({ action, stepId });
+        try {
+            requireFact(active() && !frame, PHASE);
+            frame = event;
+            const response = await channel.request({ action, ...fields });
+            requireFact(active() && own(response, ['ok', 'value']) && response.ok === true);
+            const value = validate(response.value);
+            postVerification = Promise.resolve().then(() => active() && verify(Object.freeze({ ...event, value })));
+            requireFact(await postVerification === true && active());
+            return value;
+        } catch {
+            if (state !== 'aborted') state = 'failed';
+            throw error(UNKNOWN, action);
+        } finally {
+            frame = postVerification = undefined;
+        }
+    }
+
+    const expectNull = value => { requireFact(value === null); return null; };
+    try {
+        channel = await transport.openMainWindow({ timeout, maxFrameBytes: MAX_FRAME, attestExit: true,
+            bootstrap: rollbackBootstrap, verifyOwner,
+            async verifyBeforeFrame() {
+                const event = frame;
+                return !!event && active() && await verifyBeforeFrame(event) === true && active() && frame === event;
+            },
+        });
+        requireFact(['request', 'finish', 'abortAndDrain'].every(method => typeof channel?.[method] === 'function'));
+        await send('hold', null, undefined, expectNull);
+    } catch (cause) {
+        if (channel) await abort();
+        throw error(cause?.code === DRAIN ? DRAIN : UNKNOWN, 'hold');
+    }
+    state = 'idle';
+
+    async function rollback(stepId) {
+        const step = bound[position];
+        requireFact(state === 'idle' && step && stepId === step.stepId, PHASE);
+        state = 'step';
+        const target = step.target.toString('base64');
+        const read = await send('read', stepId, { stepId, direction: 'rollback' }, value => {
+            const snapshot = readImage(value, true);
+            requireFact(snapshot.data === step.current.toString('base64') && (!lastSnapshot || equal(snapshot, lastSnapshot)));
+            return snapshot;
+        });
+        await send('stop', stepId, undefined, expectNull);
+        const captured = await send('capture', stepId, { target }, value => {
+            requireFact(own(value, ['before', 'desired']));
+            const before = readImage(value.before);
+            requireFact(equal(before, imageOf(read)) && value.desired === target);
+            return Object.freeze({ before, desired: target });
+        });
+        const written = await send('publish', stepId, { beforeSha256: sha(JSON.stringify(captured.before)),
+            desiredSha256: step.targetSha256 }, value => {
+            const image = readImage(value);
+            requireFact(image.data === target && equal(image.metadata, captured.before.metadata) &&
+                !equal(image.generation.slice(0, 2), captured.before.generation.slice(0, 2)));
+            return image;
+        });
+        const restarted = await send('restart', stepId, undefined, value => {
+            const snapshot = readImage(value, true);
+            requireFact(equal(imageOf(snapshot), written) && snapshot.xray[1] !== read.xray[1]);
+            return snapshot;
+        });
+        await send('start', stepId, undefined, expectNull);
+        const expectRestarted = value => {
+            const snapshot = readImage(value, true);
+            requireFact(equal(snapshot, restarted));
+            return snapshot;
+        };
+        await send('reconcile', stepId, undefined, expectRestarted);
+        const snapshot = await send('verify', stepId, undefined, expectRestarted);
+        requireFact(active(), UNKNOWN);
+        lastSnapshot = snapshot;
+        position++;
+        state = 'idle';
+        return Object.freeze({ stepId, currentSha256: step.currentSha256, targetSha256: step.targetSha256, snapshot });
+    }
+
+    async function finish() {
+        requireFact(state === 'idle' && position === bound.length, PHASE);
+        state = 'finishing';
+        await send('release', null, undefined, expectNull);
+        try {
+            requireFact(active());
+            await channel.finish();
+            requireFact(active());
+            state = 'finished';
+            return true;
+        } catch {
+            if (state !== 'aborted') state = 'failed';
+            throw error(UNKNOWN, 'finish');
+        }
+    }
+
+    return Object.freeze({ rollback, finish, abort });
+}
+
+module.exports = { openMainRollbackWire };
