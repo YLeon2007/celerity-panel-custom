@@ -1,7 +1,7 @@
 'use strict';
 const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled}=require('./rebuildMode');
-const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,isOrdinaryMembershipConsent,isOrdinaryScopedPreview}=require('./rebuildCoordinator');
+const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,isOrdinaryMembershipConsent,isOrdinaryScopedPreview,portalIdentityRequired}=require('./rebuildCoordinator');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
 const {withNodes,makeLocks,cutoverOwner,nodeLockVerifier,persistUnreachableIntent}=require('./rebuildLocks');
@@ -804,7 +804,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     };
                     for(const node of composition.nodes){
                         const id=String(node._id), transport=transports.get(id), identity=mainCardIdentity(node), grant=bindings.get(id);
-                        if(!grant&&(!identity.machineId||!identity.sshHostKeySha256))return;
+                        if(!grant&&(!identity.machineId||!identity.sshHostKeySha256)){
+                            return id===portalId ? portalIdentityRequired : undefined;
+                        }
                         const direct=await readDirectAuthority(id,transport);
                         peers.set(id,{transport,direct});
                         roster.push({id,role:roles.get(id),...(direct&&{direct})});

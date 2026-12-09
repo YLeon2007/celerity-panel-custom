@@ -786,6 +786,25 @@ async function mountPreview(view, lang, { exitImpact, protectedChanged = false, 
     return { ...ui, opened: opened.promise, get, writes: () => ui.requests.filter(call => call.method) };
 }
 
+test('Classic Deploy shows the portal identity instruction and sends no Apply', async () => {
+    const lang = 'ru';
+    const ui = await mountPreview('network', lang, { allowed: false, clientChanges: {
+        transitBlocked: true, transitRefusal: 'REBUILD_PORTAL_IDENTITY_REQUIRED',
+    } });
+    const action = ui.context._cascadeDeploy(linkId);
+    const dialog = await openedBy(ui, action);
+    assert.ok(ui.resources.includes(assetUrl('network.js')));
+    assert.ok(ui.resources.includes(assetUrl('rebuild-preview.js')));
+    assert.equal(ui.get('Warning').textContent, t('network.rebuildPreview.portalIdentityRequired', lang));
+    assert.match(ui.get('Warning').textContent, /«Закрепить идентичность узла»/);
+    assert.equal(ui.get('Apply').hidden, true);
+    ui.get('Apply').onclick();
+    assert.equal(dialog.open, true);
+    ui.get('Cancel').onclick();
+    await action;
+    assert.deepEqual(ui.writes().map(call => [call.method, call.pathname]), [['POST', previewPath]]);
+});
+
 test('Classic Deploy sends the two Preview-bound tokens only after its explicit client-change confirmation', async () => {
     const consent = 'e'.repeat(64), reportId = 'b'.repeat(128), lang = 'ru';
     const deploy = makeApp(undefined, undefined, undefined, async () => ({ allowed: true, previewId: reportId }));

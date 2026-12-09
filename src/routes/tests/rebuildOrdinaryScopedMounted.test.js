@@ -2,10 +2,11 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { mkdtempSync, readdirSync, rmSync } = require('node:fs');
+const { mkdtempSync, readFileSync, readdirSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { hkdfSync, randomUUID } = require('node:crypto');
+const { runInNewContext } = require('node:vm');
 const express = require('express');
 const auth = require('../../middleware/auth');
 const { routerForRebuild } = require('../cascadeRebuild');
@@ -106,25 +107,41 @@ for (const [prior, next, nodeSelected] of [[undefined, EAST, false], [EAST, THIR
     });
 }
 
-async function mountStockScoped(t, prepareNative, { business = false, hostWindow } = {}) {
+async function mountStockScoped(t, prepareNative, { business = false, hostWindow, panelSave = false } = {}) {
     const previousMode = process.env.NODE_ENV;
     const previousFlag = process.env.C3_REBUILD_CHAIN_APPLY;
+    const previousModeFlag = process.env.C3_REBUILD_ENABLED;
     process.env.NODE_ENV = 'production';
     delete process.env.C3_REBUILD_CHAIN_APPLY;
+    if (panelSave) process.env.C3_REBUILD_ENABLED = 'true';
     t.after(() => {
         if (previousMode === undefined) delete process.env.NODE_ENV;
         else process.env.NODE_ENV = previousMode;
         if (previousFlag === undefined) delete process.env.C3_REBUILD_CHAIN_APPLY;
         else process.env.C3_REBUILD_CHAIN_APPLY = previousFlag;
+        if (previousModeFlag === undefined) delete process.env.C3_REBUILD_ENABLED;
+        else process.env.C3_REBUILD_ENABLED = previousModeFlag;
     });
     const env = { NODE_ENV: 'production', C3_REBUILD_ENABLED: 'true', PANEL_DOMAIN: 'panel.invalid', ENCRYPTION_KEY: 'k'.repeat(32) };
-    const f = stockFixture(undefined, EAST, { edit(composition) {
+    const f = stockFixture(undefined, panelSave ? undefined : EAST, { ...(panelSave && { inboundTag: 'Exact-Extra-1' }), edit(composition) {
         composition.followRelayStates = [];
         for (const card of composition.nodes) {
             card.ssh = { username: 'root', port: 22, machineId: sha(card.ip).slice(0, 32), hostKeySha256: sha(card.ip) };
         }
+        if (panelSave) {
+            const portal = composition.nodes.find(card => card._id === P);
+            delete portal.ssh.machineId;
+            delete portal.ssh.hostKeySha256;
+            portal.xray.agentToken = 'fixture-agent';
+            const inherited = portal.xray.extraInbounds;
+            const hydrated = new (require('../../models/hyNodeModel'))(portal).toObject();
+            Object.assign(portal, hydrated, { _id: P });
+            inherited.splice(0, inherited.length, ...portal.xray.extraInbounds);
+            portal.xray.extraInbounds = inherited;
+        }
         composition.controlPlaneAddresses.push(...composition.nodes.map(node => node.ip));
     } });
+    if (panelSave) f.composition.nodes.find(card => card._id === P).xray.extraInbounds = f.previousExtras;
     const stockTransport = require('../../services/rebuildTransport');
     const bySlot = new Map(f.current.map((row, i) => {
         // Installed MAIN was serialized by the same stock writer that will undo the edit.
@@ -221,13 +238,181 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
         assertNoRelayAccountIntent: async () => assert.ok(store ? store.owner : owner), cache: store ? {
             invalidateAllSubscriptions() { store.trace.push('invalidate-subscriptions'); }, invalidateNodes() { store.trace.push('invalidate-nodes'); },
         } : { invalidateAllSubscriptions: noEffect, invalidateNodes: noEffect } });
-    const app = await mount(t, service, persistence().operations, Link, env);
+    const panel = panelSave ? mountPortalSave(t, store) : undefined;
+    const app = await mount(t, service, persistence().operations, Link, env, panel);
     const send = (path, body, id) => app.send(base + path, { method: 'POST', body, id }).result;
     const snapshot = () => ({ links: structuredClone(f.links), nodes: structuredClone(f.composition.nodes),
         profiles: [...bySlot.values()].map(({ bytes, native }) => ({ digest: sha(bytes), native: [...native] })) });
     return { env, f, bySlot, events, send, app, privateRoot, PATHS, snapshot, store,
         get candidate() { return candidate; }, get owner() { return store ? store.owner : owner; } };
 }
+
+// The panel and Rebuild handlers use the same BSON store and writer lock.
+function mountPortalSave(t, store) {
+    const Node = require('../../models/hyNodeModel');
+    const Link = require('../../models/cascadeLinkModel');
+    const { REBUILD_LOCK_COLLECTION } = require('../../services/rebuildLocks');
+    const { collectionName } = require('../../services/rebuildRelayDirectory');
+    const original = Node.db.collection;
+    t.mock.method(Node.db, 'collection', function (name, ...args) {
+        if (name === REBUILD_LOCK_COLLECTION) return store.Node.db.collection(name);
+        if (name === collectionName) return { async findOne() { assert.ok(store.owner); return null; } };
+        return original.call(this, name, ...args);
+    });
+    const same = (left, right) => String(left) === String(right);
+    const matches = (row, filter) => Object.entries(filter).every(([key, value]) => {
+        if (value?.$in) return value.$in.some(id => same(row[key], id));
+        return same(row[key], value);
+    });
+    const collection = name => {
+        const read = filter => [...store.current[name].values()].map(row => BSON.deserialize(raw(row))).filter(row => matches(row, filter));
+        return {
+            async findOne(filter) { assert.ok(store.owner); return read(filter)[0] ?? null; },
+            find(filter) { assert.ok(store.owner); return { async toArray() { return read(filter); } }; },
+        };
+    };
+    const replace = (model, methods) => {
+        const { collection, buffer } = model.collection;
+        Object.assign(model.collection, { collection: methods, buffer: false });
+        t.after(() => Object.assign(model.collection, { collection, buffer }));
+    };
+    replace(Link, collection('links'));
+    replace(Node, { ...collection('nodes'), async updateOne(filter, update, options) {
+        assert.ok(store.owner);
+        assert.equal(options.writeConcern.w, 'majority');
+        assert.equal(String(filter._id), P);
+        const row = store.current.nodes.get(P);
+        assert.ok(matches(row, filter));
+        const write = (path, value, remove = false) => {
+            const keys = path.split('.'), key = keys.pop();
+            const parent = keys.reduce((doc, part) => doc[part] ??= {}, row);
+            if (remove) delete parent[key]; else parent[key] = value;
+        };
+        for (const [path, value] of Object.entries(update.$set ?? {})) write(path, value);
+        for (const path of Object.keys(update.$unset ?? {})) write(path, undefined, true);
+        for (const [key, value] of Object.entries(update.$inc ?? {})) row[key] = Number(row[key] ?? 0) + value;
+        store.trace.push(`panel-save:${P}`);
+        return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+    } });
+    const cache = require('../../services/cacheService');
+    for (const method of ['invalidateNodes', 'invalidateAllSubscriptions', 'invalidateDashboardCounts']) t.mock.method(cache, method, async () => {});
+    t.mock.method(require('../../services/syncService'), 'schedulePush', () => store.trace.push('scheduled-sync'));
+    const { i18nMiddleware } = require('../../middleware/i18n');
+    const { requireAuth } = require('../panel/helpers');
+    return app => app.use('/panel', requireAuth, i18nMiddleware, require('../panel/nodes'));
+}
+
+test('mounted portal Save → scoped Preview requires a complete identity on the selected portal', { timeout: 10000 }, async t => {
+    const addresses = { fallbackIP: '192.0.2.254', geoIPs: { 'geoip:ru': '198.51.100.7' } };
+    const mounted = await mountStockScoped(t, ({ plan }, noEffect) => ({
+        addresses, binding: sha('fixture native preflight'), bootstraps: new Map(plan.steps.map(({ nodeId }) => [nodeId, {}])),
+        readHost: noEffect, testMain: noEffect, verifyReconciled: noEffect, verifyOpening: noEffect,
+    }), { business: true, panelSave: true });
+    const { app, send, events, store, privateRoot } = mounted;
+    const readCard = () => BSON.deserialize(raw(store.current.nodes.get(P)));
+    const portal = readCard();
+    assert.equal(Object.hasOwn(portal, PIN_FIELD), false);
+    assert.equal(portal.ssh.machineId == null, true);
+    assert.equal(portal.ssh.hostKeySha256 == null, true);
+    const form = new URLSearchParams({ name: portal.name, ip: portal.ip, port: portal.port, active: 'on', type: 'xray', cascadeRole: 'portal' });
+    for (const [index, extra] of portal.xray.extraInbounds.entries()) {
+        for (const key of ['id', 'port', 'inboundTag', 'transport', 'security', 'flow']) form.append(`xray_extra_${key}`, extra[key]);
+        form.append('xray_extra_exitLinkId', index === 0 ? `relay:${EAST}` : extra.exitLinkId ? `keep:${extra.exitLinkId}` : '');
+    }
+    const save = await app.send(`/panel/nodes/${P}`, { method: 'POST', body: form }).result;
+    assert.deepEqual([save.status, save.headers.location], [302, '/panel/nodes']);
+    assert.equal(store.trace.filter(event => event === `panel-save:${P}`).length, 1);
+    const saved = readCard();
+    assert.equal(saved.xray.extraInbounds[0].relayExitNodeId, EAST);
+    assert.deepEqual(saved.xray.extraInbounds.slice(1), portal.xray.extraInbounds.slice(1));
+    assert.deepEqual(saved[publicationField], portal[publicationField]);
+    const pathPins = [FIRST, MIDDLE, EAST_EDGE, GEO_EDGE];
+    assert.deepEqual(saved[PIN_FIELD], [...pathPins, ...pathPins.map(id => `draft:${id}`)].sort());
+    assert.ok(!store.trace.includes('scheduled-sync'));
+
+    const preview = () => send('/rebuild/preview', { nodeId: P });
+    const estate = () => ({
+        rows: [...store.current.nodes.values(), ...store.current.links.values()].map(raw),
+        profiles: mounted.snapshot().profiles,
+    });
+    const before = estate();
+    const refusal = await preview();
+    assert.equal(refusal.status, 200, refusal.body.error?.code);
+    assert.deepEqual([refusal.body.allowed, refusal.body.transitBlocked], [false, true]);
+    assert.equal(events.includes('native-readiness'), false);
+    assert.equal(refusal.body.transitRefusal, 'REBUILD_PORTAL_IDENTITY_REQUIRED');
+    assert.equal(refusal.body.clientChangesConfirmable, undefined);
+    assert.deepEqual(estate(), before);
+
+    const ssh = store.current.nodes.get(P).ssh;
+    ssh.machineId = sha('enrolled portal').slice(0, 32);
+    assert.equal((await preview()).body.transitRefusal, 'REBUILD_PORTAL_IDENTITY_REQUIRED');
+    ssh.hostKeySha256 = sha('enrolled portal public host key');
+    // A missing identity on another peer is still a generic refusal.
+    const sibling = [...store.current.nodes.values()].find(row => String(row._id) !== P).ssh;
+    const oldKey = sibling.hostKeySha256;
+    delete sibling.hostKeySha256;
+    const blocked = await preview();
+    assert.deepEqual([blocked.status, blocked.body.allowed, blocked.body.transitBlocked, blocked.body.transitRefusal], [200, false, true, undefined]);
+    sibling.hostKeySha256 = oldKey;
+    const accepted = await preview();
+    assert.equal(accepted.status, 200, accepted.body.error?.code);
+    assert.equal(accepted.body.allowed, true);
+    assert.equal(accepted.body.transitRefusal, undefined);
+    assert.equal(accepted.body.transitBlocked, undefined);
+    assert.equal(events.filter(event => event === 'native-readiness').length, 1);
+
+    // The refused Preview never minted an ordinary-scoped Apply token.
+    const rejectedToken = await send('/topology/deploy', { nodeId: P, expectedPreview: refusal.body.previewId }, randomUUID());
+    assert.deepEqual([rejectedToken.status, rejectedToken.body.applyOutcome], [409, 'not-dispatched']);
+    delete ssh.hostKeySha256;
+    const beforeConfirm = estate();
+    const id = randomUUID();
+    const confirm = await send('/topology/deploy', { nodeId: P, expectedPreview: accepted.body.previewId }, id);
+    assert.equal(confirm.status, 409);
+    assert.equal(confirm.body.error?.reason, 'REBUILD_PORTAL_IDENTITY_REQUIRED');
+    assert.match(confirm.body.error.message, /«Закрепить идентичность узла»/);
+    assert.equal(confirm.body.preview?.transitRefusal, 'REBUILD_PORTAL_IDENTITY_REQUIRED');
+    assert.equal(confirm.body.applyOutcome, 'not-dispatched');
+    assert.deepEqual((await app.status(id)).body, { operationId: id, status: 'not-dispatched' });
+    assert.equal(events.filter(event => event === 'native-readiness').length, 1);
+    assert.ok(!events.includes('unexpected-effect') && !events.includes('storage'));
+    assert.deepEqual(readdirSync(privateRoot), []);
+    assert.deepEqual(store.commits, []);
+    assert.equal(mounted.owner, undefined);
+    assert.deepEqual(estate(), beforeConfirm);
+
+    // Pass the unmodified HTTP report and typed confirmation error into the
+    // shipped dialog, using the asset revision emitted by the actual partial.
+    const lang = 'ru', locales = require('../../locales/ru.json');
+    const { t: translate } = require('../../middleware/i18n');
+    const root = join(__dirname, '../../..');
+    const html = await require('ejs').renderFile(join(root, 'views/partials/rebuild-preview.ejs'),
+        { lang, locales, modernMap: false, t: key => translate(key, lang) });
+    const elements = new Map([...html.matchAll(/id="(rebuildPreview\w*)"/g)].map(([, id]) => [id, {}]));
+    const get = (suffix = '') => elements.get('rebuildPreview' + suffix);
+    const context = { document: { getElementById: id => elements.get(id) } };
+    context.window = context;
+    get().showModal = () => { get().open = true; };
+    get().close = () => { get().open = false; get().onclose(); };
+    const [, asset, revision] = html.match(/<script src="(\/js\/rebuild-preview\.js)\?v=([a-f0-9]{16})"/);
+    const code = readFileSync(join(root, 'public', asset));
+    assert.equal(sha(code).slice(0, 16), revision);
+    runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
+    runInNewContext(code.toString('utf8'), context);
+    const dialog = context.C3RebuildPreview;
+    const approval = dialog.confirmDeploy({ report: refusal.body, removing: false, lookupNode: () => null });
+    assert.equal(get().open, true);
+    assert.equal(get('Warning').hidden, false);
+    assert.match(get('Warning').textContent, /«Закрепить идентичность узла»/);
+    assert.equal(get('Apply').hidden, true);
+    get('Apply').onclick();
+    assert.equal(get().open, true);
+    get('Cancel').onclick();
+    assert.equal(await approval, null);
+    const described = dialog.describeApplyFailure(confirm.status, { ...confirm.body.error, message: 'raw server text' });
+    assert.equal(described.message, locales.network.rebuildPreview.portalIdentityRequired);
+});
 
 test('mounted stock service passes exact MAIN and BRIDGE bytes and native generations to path readiness', async t => {
     const mounted = await mountStockScoped(t, () => { throw new Error('fixture stops before the affirmative native proof'); });

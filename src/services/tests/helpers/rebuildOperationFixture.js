@@ -98,13 +98,13 @@ function persistence() {
         now: () => new Date(clock), advance: ms => { clock += ms; } };
 }
 
-async function mount(t, service, operations, Link = {}, env = {}) {
+async function mount(t, service, operations, Link = {}, env = {}, mountPanel) {
     const app = express();
     const sessions = { same: { authenticated: true, adminUsername: 'fixture-private-actor' },
         other: { authenticated: true, adminUsername: 'fixture-private-actor' },
         actor: { authenticated: true, adminUsername: 'other-actor' } };
     const token = issuePanelCsrfToken({ session: sessions.same });
-    app.use(express.json(), (req, res, next) => {
+    app.use(express.json(), express.urlencoded({ extended: true }), (req, res, next) => {
         res.set('Access-Control-Allow-Origin', 'https://other.invalid');
         const who = req.get('x-fixture-session') || 'same';
         req.session = sessions[who];
@@ -114,6 +114,7 @@ async function mount(t, service, operations, Link = {}, env = {}) {
     });
     app.use(base, (req, res, next) => req.apiKey ? next() : requireAuth(req, res, next),
         routerForRebuild({ service, operations, Link, env, Node: {}, operationSessionSecret: 'fixture-private-signing-secret' }));
+    mountPanel?.(app);
     const directory = mkdtempSync(join(tmpdir(), 'rj-'));
     const socketPath = join(directory, 'http');
     const server = app.listen(socketPath);
@@ -125,11 +126,12 @@ async function mount(t, service, operations, Link = {}, env = {}) {
     const send = (path, { method = 'GET', id, csrf = token, body, session, origin = 'http://fixture.invalid', journal = !!id, lang = 'ru' } = {}) => {
         let req;
         const result = new Promise((resolve, reject) => {
-            const payload = body === undefined ? undefined : JSON.stringify(body);
+            const form = body instanceof URLSearchParams;
+            const payload = body === undefined ? undefined : form ? body.toString() : JSON.stringify(body);
             req = request({ socketPath, path, method, agent: false, headers: { host: 'fixture.invalid', origin,
                 'x-csrf-token': csrf, 'accept-language': lang,
                 ...(id !== undefined && { 'x-rebuild-operation-id': id }), ...(journal && { 'x-rebuild-operation-journal': '1' }), ...(session && { 'x-fixture-session': session }),
-                ...(payload && { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) }),
+                ...(payload && { 'content-type': form ? 'application/x-www-form-urlencoded' : 'application/json', 'content-length': Buffer.byteLength(payload) }),
             } }, async res => {
                 try {
                     let text = '';

@@ -16,14 +16,14 @@ const conf = (rows, nodeId, profile) => JSON.parse(row(rows, nodeId, profile).by
 const pack = (rows, pretty) => rows.map(({ config, ...key }) => ({ ...key,
     bytes: Buffer.from(pretty ? JSON.stringify(config, null, 2) + '\n' : JSON.stringify(config)) }));
 
-function stockFixture(prior, desired, { first = 'forward', middle = 'forward', legacy = false, sharedFirst, terminalTransport = 'tcp', edit } = {}) {
+function stockFixture(prior, desired, { first = 'forward', middle = 'forward', legacy = false, sharedFirst, terminalTransport = 'tcp', inboundTag = tag, edit } = {}) {
     const nodes = [P, Q, R, S, WEST, EAST, THIRD, GEO, LOCAL, IDLE].map((nodeId, i) => ({
         _id: nodeId, name: `fixture-${i}`, cascadeRole: i < 2 ? 'portal' : i < 4 || nodeId === IDLE ? 'relay' : 'bridge',
         active: true, type: 'xray', ip: `192.0.2.${i + 1}`, port: 12000 + i,
         xray: { inboundTag: `main-${i}`, transport: 'tcp', security: 'none', apiPort: 13000 + i },
     }));
     const [portal] = nodes;
-    const extras = [tag, 'Other-Extra', 'Direct-Extra'].map((inboundTag, i) => ({
+    const extras = [inboundTag, 'Other-Extra', 'Direct-Extra'].map((inboundTag, i) => ({
         id: `fixture-${i}`, inboundTag, port: 14000 + i, transport: 'tcp', security: 'none',
     }));
     extras[2].exitLinkId = id(108);
@@ -65,7 +65,7 @@ function stockFixture(prior, desired, { first = 'forward', middle = 'forward', l
     const target = pack(composeRebuildProfiles(composition));
     const roster = nodes.map(node => ({ id: node._id, role: node.cascadeRole,
         ...(node.cascadeRole === 'relay' && { direct: sha(`synthetic DIRECT ${node._id}`) }) }));
-    return { portalId: P, inboundTag: tag, admissionSha256: sha(JSON.stringify(['synthetic confirmation and bindings', prior, desired])),
+    return { portalId: P, inboundTag, admissionSha256: sha(JSON.stringify(['synthetic confirmation and bindings', prior, desired])),
         nodes: roster, previousExtras, links, composition, before, current, target };
 }
 

@@ -36,6 +36,7 @@ function isOrdinaryScopedPreview(req) {
 }
 const fail = code => Object.assign(new Error(code), {code});
 const liveScopedTransitionUnavailable = 'live-scoped-transition-unavailable';
+const portalIdentityRequired = 'REBUILD_PORTAL_IDENTITY_REQUIRED';
 // Only coordinator-generated refusal reports are safe to send over HTTP.
 const publicPreviews = new WeakMap();
 function previewRefusal(code, preview) {
@@ -370,12 +371,14 @@ async function runGraph(d, req, retire = false) {
             }
             const accountExitPreviewOnly=accountScope&&!accountActivation;
             const scopedConfirmation=!req.preview&&isOrdinaryScopedPreview(req);
-            let ordinaryScoped;
+            let ordinaryScoped, scopedRefusal;
             if(extraRelayScoped&&(req.preview||scopedConfirmation)&&!retire&&!req.remove&&!accepts&&anchor&&!singleton&&!removed.length&&
                 !protectedChanged&&safeClients&&!lifecycleRefusal&&!memberships.length&&!accountScope&&
                 clientAuthority!==false&&!exactProfiles&&d.inspectOrdinaryScoped){
-                ordinaryScoped=await d.inspectOrdinaryScoped({nodes,links,preimages,candidates,
+                const inspection=await d.inspectOrdinaryScoped({nodes,links,preimages,candidates,
                     anchor,linkVersion,checkSnapshot:()=>checkSnapshot(true)});
+                if(inspection===portalIdentityRequired)scopedRefusal=portalIdentityRequired;
+                else ordinaryScoped=inspection;
                 if(ordinaryScoped){
                     fingerprint.update(JSON.stringify(['ordinary-scoped-v1',ordinaryScoped.binding]));
                     const counts=new Map();
@@ -446,6 +449,7 @@ async function runGraph(d, req, retire = false) {
             if(accountExitPreviewOnly)result.accountExitPreviewOnly=true;
             if(transitBlocked)result.transitBlocked=true;
             if(lifecycleRefusal)result.transitRefusal=lifecycleRefusal;
+            else if(transitBlocked&&scopedRefusal)result.transitRefusal=scopedRefusal;
             else if(transitBlocked&&liveScoped)result.transitRefusal=liveScopedTransitionUnavailable;
             if((scopedNoOp&&!accountScope)||accountActivation&&accountPlan.kind==='unchanged')result.noChanges=true;
             if(survivor)result.survivorPreview=linkVersion+survivor.digest('hex');
@@ -592,4 +596,4 @@ async function runGraph(d, req, retire = false) {
         });
     });
 }
-module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,isOrdinaryMembershipConsent,isOrdinaryScopedPreview};
+module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,portalIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview};

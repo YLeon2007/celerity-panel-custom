@@ -409,6 +409,10 @@
             return { title: labels.refused, message: message || labels.unavailable };
         }
         if (error?.code === 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE' && error.outcome === 'not-dispatched' &&
+            error.retryAllowed === false && error.reason === 'REBUILD_PORTAL_IDENTITY_REQUIRED') {
+            return { title: labels.refused, message: labels.portalIdentityRequired || labels.unavailable };
+        }
+        if (error?.code === 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE' && error.outcome === 'not-dispatched' &&
             error.retryAllowed === false && error.reason === 'portal-scoped-lifecycle-unavailable') {
             return { title: labels.refused, message: labels.portalScopedLifecycleUnavailable || labels.unavailable };
         }
@@ -475,7 +479,8 @@
             text.warning = [labels.accountExitPreviewOnly, text.warning].filter(Boolean).join('\n');
         }
         if (report.transitBlocked === true) {
-            const reason = report.transitRefusal === 'portal-scoped-lifecycle-unavailable' ? labels.portalScopedLifecycleUnavailable
+            const reason = report.transitRefusal === 'REBUILD_PORTAL_IDENTITY_REQUIRED' ? labels.portalIdentityRequired || labels.transitBlocked
+                : report.transitRefusal === 'portal-scoped-lifecycle-unavailable' ? labels.portalScopedLifecycleUnavailable
                 : report.transitRefusal === 'live-scoped-transition-unavailable' ? labels.liveScopedTransitionUnavailable : labels.transitBlocked;
             text.warning = [text.warning, reason].filter(Boolean).join('\n\n');
         }

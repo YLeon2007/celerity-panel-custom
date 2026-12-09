@@ -1870,6 +1870,7 @@
       "transitBlocked": "The path is valid, but safe activation of multi-relay exits is not available. No profiles were changed.",
       "liveScopedTransitionUnavailable": "This component contains configuration for a dedicated multi-relay channel. No safe cutover is available for these changes. No node profiles or applied link records were changed. Any saved draft remains unapplied.",
       "portalScopedLifecycleUnavailable": "First disable split routing on the portal",
+      "portalIdentityRequired": "Open the portal’s node card and click “Pin node identity”. Then open the Rebuild preview again.",
       "scopedNoChanges": "The node profiles already match the desired configuration, including the dedicated multi-relay channel. Confirming will not rewrite profiles, restart services, or update applied link records.",
       "mainCutover": {
         "title": "Rebuild outcome unknown",
