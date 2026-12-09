@@ -109,13 +109,16 @@ def _scope_binding(scoped_stop):
 def _rollback_pins(steps):
     require(type(steps) is list and 0 < len(steps) <= 128, REQUEST)
     pins = {}
+    fields = {'stepId', 'currentSha256', 'targetSha256'}
     for step in steps:
-        if type(step) is not dict or step.keys() != {'stepId', 'currentSha256', 'targetSha256'}:
+        if type(step) is not dict or step.keys() not in (fields, fields | {'startOnly'}):
             raise WindowError(REQUEST)
         step_id, current, target = step['stepId'], step['currentSha256'], step['targetSha256']
+        start_only = 'startOnly' in step
         require(type(step_id) is str and _CUTOVER_STEP.fullmatch(step_id) and step_id not in pins
-                and all(type(digest) is str and _SHA256.fullmatch(digest) for digest in (current, target)), REQUEST)
-        pins[step_id] = (current, target)
+                and all(type(digest) is str and _SHA256.fullmatch(digest) for digest in (current, target))
+                and (not start_only or step['startOnly'] is True and current == target), REQUEST)
+        pins[step_id] = (current, target, start_only)
     return tuple(pins.items())
 
 
@@ -313,7 +316,10 @@ class HostMainWire:
     A held rollback_only wire instead takes an ordered rollback_steps roster.
     Each read supplies stepId and direction='rollback'. The read joins the
     pinned current raw MAIN and capture must produce the pinned target bytes.
-    All subsequent requests and successful values use the stock frame shape.
+    A row with startOnly:true and equal current and target digests instead
+    takes only start, reconcile and verify after the opening read. Both
+    settlement replies must match that read. The read and verify hooks run
+    under the same flock in either lane.
     """
 
     def __init__(self, session_factory, *, on_read=None, on_capture=None, on_reconcile=None, on_verify=None, on_discard=None,
@@ -348,18 +354,25 @@ class HostMainWire:
             require(TAG.fullmatch(tag) and _SHA256.fullmatch(digest), REQUEST)
             session.configure_agent_config(tag, digest, _target(first['agentConfigTarget'], MAX_AGENT_CONFIG))
         before_sha = None
+        start_only = rollback is not None and rollback[2]
         if self._scope is not None:
             guarded = session.read_guarded()
             baseline = guarded.main
             snapshot = _guarded_snapshot(guarded)
             before_sha = _stop_before_sha(guarded, snapshot)
         else:
-            baseline = session.read() if rollback is None else session.read_rollback(rollback[0])
+            baseline = session.read() if rollback is None else session.read_rollback(rollback[0], start_only=start_only)
             snapshot = _snapshot(baseline)
         if self._on_read is not None:
             require(self._on_read(session, baseline, channel.deadline) is True, SETTLEMENT)
         channel.ok(snapshot)
         del snapshot
+
+        if start_only:
+            channel.request('start')
+            session.start(peer_ready=channel._peer_waiting)
+            channel.ok()
+            return self._finish_step(channel, session, held=held, unchanged=baseline)
 
         first = channel.request('stop', 'discard-read') if held else channel.request('stop')
         if first['action'] == 'discard-read':
@@ -413,8 +426,12 @@ class HostMainWire:
         channel.request('start')
         session.start()
         channel.ok()
+        return self._finish_step(channel, session, held=held)
+
+    def _finish_step(self, channel, session, *, held, unchanged=None):
         channel.request('reconcile')
         reconciled = session.reconcile()
+        require(unchanged is None or reconciled == unchanged, MAIN_DRIFT)
         self._settle(channel, session, self._on_reconcile, reconciled)
         channel.request('verify')
         verified = session.read()

@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import select
 import stat
 import subprocess
 import threading
@@ -36,6 +37,7 @@ STATE = 'REBUILD_MAIN_SESSION_STATE'
 STOP = ('/usr/bin/systemctl', 'stop', '--job-mode=fail', '--', UNIT)
 RESTART = ('/usr/bin/systemctl', 'restart', '--job-mode=fail', '--', XRAY)
 START = ('/usr/bin/systemctl', 'start', '--job-mode=fail', '--', UNIT)
+ROLLBACK_READY_SECONDS = 30
 
 
 class XrayGeneration(NamedTuple):
@@ -199,7 +201,7 @@ class HostMainSession:
                  clock=time.monotonic, sleep=time.sleep, flock=None, deadline=None,
                  agent_config=None, agent_tag=None, next_managed=None, validate_main=None, accept_agent_config=None,
                  bridge=None, bridge_invocation: Callable[[], str | None] | None = None,
-                 verify_rollback_scope=None):
+                 verify_rollback_scope=None, observe_start_scope=None):
         require(all(callable(f) for f in (run, verify_authority, verify_runtime)), STATE)
         require(type(managed) in (set, frozenset) and managed
                 and all(type(tag) is str and TAG.fullmatch(tag) for tag in managed),
@@ -234,7 +236,14 @@ class HostMainSession:
         require(verify_rollback_scope is None or
                 (callable(verify_rollback_scope) and bridge is None and agent_config is None), STATE)
         self._verify_rollback_scope = verify_rollback_scope
+        require(observe_start_scope is None or (verify_rollback_scope is not None and flock is not None
+                                                and callable(observe_start_scope)), STATE)
+        self._observe_start_scope = observe_start_scope
+        self._start_scope = None
         self._rollback_agent = self._rollback_xray = None
+        self._rollback_start_only = False
+        self._xray_pidfd = None
+        self._start_peer = None
         self._rollback_health_deadline = None
         self._guarded_before = None
         self._original_agent = None
@@ -275,6 +284,19 @@ class HostMainSession:
 
     def _close(self, error):
         self._state = 'closed'
+        fd, self._xray_pidfd = self._xray_pidfd, None
+        try:
+            if fd is not None:
+                os.close(fd)
+        except OSError:
+            if error is None:
+                failure = WindowError(RUNTIME)
+                self._close_lock(failure)
+                raise failure from None
+            error.add_note(RUNTIME)
+        self._close_lock(error)
+
+    def _close_lock(self, error):
         if self._lock_entered:
             self._lock_entered = False
             if self._lock_context is self._flock:
@@ -304,6 +326,13 @@ class HostMainSession:
         self._check_lock()
         self._check_deadline()
         require(allowed is True, AUTHORITY)
+        self._check_xray_process()
+
+    def _check_xray_process(self):
+        if self._xray_pidfd is not None:
+            poll = select.poll()
+            poll.register(self._xray_pidfd, select.POLLIN)
+            require(not poll.poll(0), RUNTIME)
 
     def _check_deadline(self):
         require(self._deadline is None or self._clock() < self._deadline, AUTHORITY)
@@ -352,19 +381,27 @@ class HostMainSession:
                 else:
                     require(self._stop_peer is not None and not self._stop_handed_off, STATE)
             else:
-                require(self._written is not None and self._window.read_main() == self._written, MAIN_DRIFT)
+                expected = self._expected_main()
+                require(expected is not None and self._window.read_main() == expected, MAIN_DRIFT)
             self._check_lock()
         result = self._runner(argv, timeout)
         self._check_lock()
         return result
 
     def _sample(self, *, xray=None, main=None):
+        self._check_xray_process()
         row = self._window._main_unit()
         require(xray is None or row == xray, RUNTIME)
         image = self._window.read_main()
         require(self._window._main_unit() == row, RUNTIME)
         require(main is None or image == main, MAIN_DRIFT)
+        self._check_xray_process()
         return MainSnapshot(image, _generation(row), self._check_agent_config())
+
+    def _expected_main(self):
+        if self._rollback_start_only and self._baseline is not None:
+            return self._baseline.main
+        return self._written
 
     def _check_agent_config(self):
         if self._agent_before is None:
@@ -426,6 +463,18 @@ class HostMainSession:
         peer()
         self._stop_handed_off = True
 
+    def _guard_start_handoff(self):
+        require(self._rollback_start_only and self._rollback_health_deadline is None, STATE)
+        peer = self._start_peer
+        if peer is None:
+            raise WindowError(STATE)
+        self._check_xray_process()
+        self._check_lock()
+        self._check_deadline()
+        peer()
+        health_end = self._clock() + ROLLBACK_READY_SECONDS
+        self._rollback_health_deadline = min(self._deadline, health_end) if self._deadline is not None else health_end
+
     def _check_started(self):
         window = self._window
         require(window._new is not None and window._unit() == window._new and window._cgroup_populated()
@@ -460,23 +509,33 @@ class HostMainSession:
                 self._check_started()
                 if self._bridge is not None:
                     self._check_bridge()
-                return self._sample(xray=self._window._xray, main=self._written)
+                return self._sample(xray=self._window._xray, main=self._expected_main())
             require(self._bridge is None and self._verify_rollback_scope is None, STATE)
             return self._read_baseline()
 
-    def read_rollback(self, current_sha256):
+    def read_rollback(self, current_sha256, *, start_only=False):
         with self._action(('ready',)):
             scope = self._verify_rollback_scope
             if scope is None or self._baseline is not None or type(current_sha256) is not str:
                 raise WindowError(STATE)
+            require(type(start_only) is bool, STATE)
             require(scope() is True, AUTHORITY)
             agent = self._window.observe_rollback_agent()
             xray = self._window._main_unit()
+            if start_only:
+                require(agent['ActiveState'] == 'inactive', 'REBUILD_AGENT_EXCLUSION_UNPROVED')
+                self._xray_pidfd = os.pidfd_open(int(xray['MainPID']))
+                self._window.join_stopped(agent, xray)
             baseline = self._read_baseline(current_sha256=current_sha256, xray=xray)
+            if start_only:
+                if self._observe_start_scope is None:
+                    raise WindowError(STATE)
+                self._start_scope = self._observe_start_scope(xray, baseline)
             require(scope() is True, AUTHORITY)
             require(self._window.observe_rollback_agent() == agent)
             require(self._sample(xray=xray, main=baseline.main) == baseline, MAIN_DRIFT)
             self._rollback_agent, self._rollback_xray = agent, xray
+            self._rollback_start_only = start_only
             return baseline
 
     def read_guarded(self):
@@ -497,7 +556,7 @@ class HostMainSession:
     def stop(self):
         with self._action(('ready',), 'quiet'):
             baseline = self._baseline
-            if self._bridge is not None or baseline is None:
+            if self._bridge is not None or baseline is None or self._rollback_start_only:
                 raise WindowError(STATE)
             scope = self._verify_rollback_scope
             if scope is not None:
@@ -602,8 +661,11 @@ class HostMainSession:
             self._prove_runtime('restart', current)
             return current
 
-    def start(self):
-        with self._action(('restarted',), 'started'):
+    def start(self, *, peer_ready=None):
+        start_only = self._rollback_start_only
+        with self._action(('ready',) if start_only else ('restarted',), 'started'):
+            require(callable(peer_ready) if start_only else peer_ready is None, STATE)
+            self._start_peer = peer_ready
             if self._agent_earliest_start is not None:
                 require(self._deadline is None or self._agent_earliest_start < self._deadline, AUTHORITY)
                 remaining = self._agent_earliest_start - self._clock()
@@ -611,17 +673,23 @@ class HostMainSession:
                     self._window._sleep(remaining)
                 require(self._clock() >= self._agent_earliest_start, AUTHORITY)
             self._window.resume()
-            if self._verify_rollback_scope is not None:
-                self._rollback_health_deadline = self._clock() + 30
-            self._sample(xray=self._window._xray, main=self._written)
+            if start_only:
+                health_end = self._rollback_health_deadline
+                require(health_end is not None and self._clock() < health_end, 'REBUILD_AGENT_START_UNCONFIRMED')
+            elif self._verify_rollback_scope is not None:
+                self._rollback_health_deadline = self._clock() + ROLLBACK_READY_SECONDS
+            self._sample(xray=self._window._xray, main=self._expected_main())
 
     def reconcile(self):
         with self._action(('started',), 'reconciled'):
             if self._rollback_health_deadline is None:
                 self._window.wait_reconciled()
+            elif self._rollback_start_only:
+                self._window.wait_reconciled(deadline=self._rollback_health_deadline)
+                self._rollback_health_deadline = None  # Readiness passed. Use the held deadline for readback.
             else:
                 self._window.wait_reconciled(timeout=self._rollback_health_deadline - self._clock())
             self._check_started()
-            current = self._sample(xray=self._window._xray, main=self._written)
+            current = self._sample(xray=self._window._xray, main=self._expected_main())
             self._prove_runtime('reconcile', current)
             return current

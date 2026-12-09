@@ -252,18 +252,24 @@ def _bridge_invocation(active):
 
 
 def create_main_session(deadline, flock, *, managed, verify_authority, verify_manager_scope, routes_for,
-                        packaged_proof=None, rollover=None, scoped_stop=False, rollback_only=False):
+                        packaged_proof=None, rollover=None, scoped_stop=False, rollback_only=False, verify_start_users=None):
     """Join the supplied original held flock and clip all native commands."""
     require(type(deadline) in (int, float) and math.isfinite(deadline)
             and all(callable(cb) for cb in (verify_authority, verify_manager_scope)), AUTHORITY)
     require(type(flock) is HostMainFlock and flock.path == DIRECT_LOCK, LOCK)
     require(sum((rollover is not None, scoped_stop, rollback_only)) <= 1, AUTHORITY)
+    require(verify_start_users is None or (rollback_only and callable(verify_start_users)), AUTHORITY)
     flock.check()
+
+    def command_deadline():
+        if rollback_only and session._rollback_start_only and session._rollback_health_deadline is not None:
+            return min(deadline, session._rollback_health_deadline)
+        return deadline
 
     def run(argv, timeout):
         action = tuple(argv)
         if action not in _LIMITS:
-            return _run(deadline, argv, timeout)
+            return _run(command_deadline(), argv, timeout)
         changed = XRAY if action == RESTART else UNIT
         guarded = scoped_stop and action == STOP
         states = {UNIT: action == STOP, XRAY: True}
@@ -278,6 +284,12 @@ def create_main_session(deadline, flock, *, managed, verify_authority, verify_ma
         if guarded:
             before = _active_invocations(deadline, states, changed=changed)
             require(before.get(XRAY) == xray['InvocationID'], AUTHORITY)
+        elif rollback_only and session._rollback_start_only:
+            require(verify_start_users is not None and session._start_scope is not None, AUTHORITY)
+            roster, users_pin = session._start_scope
+            if before != roster:
+                raise ManagerScopeError(('active-invocations',))
+            require(verify_start_users(session._baseline) == users_pin, 'REBUILD_MAIN_CAS_UNPROVED')
         _require_idle(deadline)
         flock.check()
         if guarded:
@@ -288,25 +300,37 @@ def create_main_session(deadline, flock, *, managed, verify_authority, verify_ma
             if action != STOP:
                 require(window._stopped() == window._quiet and window._main_unit() == window._xray, AUTHORITY)
             baseline = session._baseline
-            expected_image = baseline.main if action == STOP and baseline is not None else session._written
+            expected_image = baseline.main if action == STOP and baseline is not None else session._expected_main()
             require(expected_image is not None and window.read_main() == expected_image, 'REBUILD_MAIN_CAS_UNPROVED')
-        result = _run(deadline, argv, timeout)
-        _require_idle(deadline)
+            if action == START and session._rollback_start_only:
+                session._guard_start_handoff()
+        end = command_deadline()
+        result = _run(end, argv, timeout)
+        _require_idle(end)
         expected = 'active' if action == START else 'inactive'
         checks = [f'{name}:ActiveState' for name, props, state in ((UNIT, PROPERTIES, expected), (XRAY, XRAY_PROPS, 'active'))
-                  if _unit(deadline, name, props)['ActiveState'] != state]
+                  if _unit(end, name, props)['ActiveState'] != state]
         if checks:
             raise ManagerScopeError(checks)
-        after = _active_invocations(deadline, {UNIT: action == START, XRAY: True}, changed=changed)
+        after = _active_invocations(end, {UNIT: action == START, XRAY: True}, changed=changed)
         if after != before:
             raise ManagerScopeError(('active-invocations',))
-        _require_idle(deadline)
+        _require_idle(end)
         return result
 
     observer = MainRuntimeObserver(managed, routes_for, deadline=deadline, packaged_proof=packaged_proof)
     options = {}
     if rollback_only:
-        options['verify_rollback_scope'] = lambda: verify_manager_scope(deadline)
+        def observe_start_scope(xray, baseline):
+            if verify_start_users is None:
+                raise WindowError(AUTHORITY)
+            users_pin = verify_start_users(baseline)
+            roster = _active_invocations(deadline, {UNIT: False, XRAY: True}, changed=UNIT)
+            require(roster.get(XRAY) == xray['InvocationID'], AUTHORITY)
+            _require_idle(deadline)
+            return roster, users_pin
+
+        options.update(verify_rollback_scope=lambda: verify_manager_scope(deadline), observe_start_scope=observe_start_scope)
     if scoped_stop:
         def observe_bridge():
             snapshot = _active_invocations(deadline, {XRAY: True}, changed=UNIT)

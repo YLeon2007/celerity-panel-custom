@@ -2,6 +2,7 @@
 import base64
 import contextlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from unittest.mock import patch
 import rebuildTransitMainHost as host
 import rebuildTransitMainReceiver as receiver
 from rebuildTransitMainSession import HostMainFlock, STOP
-from rebuildTransitMainWindow import UNIT, XRAY
+from rebuildTransitMainWindow import UNIT, XRAY, read_agent_config
 import rebuildTransitMainSessionHost as model
 import rebuildTransitMainWireHost as stock
 from rebuildTransitMainWireHost import compact, digest, target
@@ -27,6 +28,7 @@ NO_EFFECT = 'REBUILD_MAIN_STOP_NO_EFFECT'
 UNKNOWN = 'REBUILD_MAIN_WIRE_UNCONFIRMED'
 ROLLBACK_STEP = 'listeners-1'
 ROLLBACK_TARGET = model.config('b', [{'id': 'initial'}])
+START_USER = {'id': 'initial', 'email': 'initial@example.invalid'}
 
 
 def before_sha(read):
@@ -51,7 +53,15 @@ def replace(path, data=None):
 def fixture(root, fault, rollback=False, rollback_bootstrap=None):
     main, bridge, cgroup, lock = (root / name for name in ('MAIN', 'BRIDGE', 'slice', 'lock'))
     manager = model.System(cgroup)
-    if rollback:
+    start_only = rollback_bootstrap == 'start-only'
+    agent_config, store = root / 'agent.json', root / 'users.json'
+    monotonic = time.monotonic
+    def clock():
+        return monotonic() + manager.now if start_only else monotonic()
+
+    if fault == 'readiness-deadline':
+        manager.terminal_time = 31
+    if rollback and fault != 'already-active':
         manager.active = False
         manager.xray_generation = 2  # The interrupted forward Xray restart already joined.
         if fault != 'populated':
@@ -59,6 +69,7 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
             manager.cg.rmdir()
     bridge_inv = 'd' * 32
     armed = False
+    started = None
     trace = root / 'trace'
 
     def record(event):
@@ -66,7 +77,7 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
             stream.write(event + '\n')
 
     def exchange(args, data, *, timeout, limit, end):
-        nonlocal bridge_inv, armed
+        nonlocal bridge_inv, armed, started
         assert data == b'' and timeout > 0
         if args == host._ACTIVE_SHOW:
             active = {XRAY: f'{manager.xray_generation + 300:032x}'}
@@ -77,6 +88,16 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
             return '\n'.join(f'Id={name}\nLoadState=loaded\nActiveState=active\nInvocationID={inv}\n'
                              for name, inv in active.items()).encode()
         if args == host._JOBS:
+            if start_only and (root / 'start').exists() and not armed:
+                armed = True
+                if fault == 'late-start-main':
+                    replace(main)
+                if fault == 'late-start-xray':
+                    manager.xray_generation += 1
+                if fault == 'late-store':
+                    replace(store)
+                if fault == 'pending-start-job':
+                    return b'1 cc-agent.service start waiting\n'
             if fault.startswith('late-') and (root / 'stop').exists() and not armed:
                 armed = True
                 record('manager-preflight')
@@ -111,7 +132,20 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
             if args == host.RESTART:
                 manager.xray_generation += 1
                 return b''
+            if start_only:
+                started = clock()
+                assert end <= started + 30
+                assert timeout <= 15
+                if fault == 'readiness-deadline':
+                    manager.now += 12  # Spend part of the single readiness budget in systemctl.
             manager.cg.mkdir()
+            if fault == 'start-reply-loss':
+                manager(list(args), timeout)
+                raise subprocess.SubprocessError('modeled loss after dispatch')
+            if fault == 'startup-rewrite':
+                replace(main)
+        if start_only and args[0] == '/usr/bin/journalctl':
+            assert started is not None and end <= started + 30 and clock() < end
         return manager(list(args), timeout).encode()
 
     original = host.HostMainSession
@@ -123,7 +157,7 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
             time.sleep(seconds)
 
     def session(*args, **kw):
-        obj = original(*args, **kw, main=main, cgroup_root=cgroup)
+        obj = original(*args, **kw, main=main, cgroup_root=cgroup, clock=clock)
         # The MAIN birth delay uses real time. Polling the successor's journal advances the model.
         obj._window._sleep = sleep
         if fault == 'dispose':
@@ -138,7 +172,20 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
     bootstrap: dict[str, object] = dict(machineId=None, managed=['vless-in'], direct=None,
                                        routes=[dict(inboundTag='vless-in', network='tcp', targetPort=443,
                                                     outboundTag='selected', targetIP='127.0.0.1')])
-    if rollback_bootstrap is not None:
+    if start_only:
+        agent_config.write_bytes(b'{"inbounds":[{"tag":"vless-in","flow":""}]}')
+        users = [{'id': 'other', 'email': START_USER['email']}] if fault == 'wrong-store' else [START_USER]
+        store.write_bytes(compact({'users': users, 'lastSync': '2026-12-10T12:00:00Z'}))
+        sha = digest(main.read_bytes()) if fault != 'wrong-current' else '0' * 64
+        row = dict(stepId=ROLLBACK_STEP, currentSha256=sha, targetSha256=sha, startOnly=True)
+        if fault == 'other-target':
+            row['targetSha256'] = '1' * 64
+        if fault == 'false-flag':
+            row['startOnly'] = False
+        if fault == 'extra-field':
+            row['extra'] = True
+        bootstrap.update(rollbackOnly=True, rollbackSteps=[row])
+    elif rollback_bootstrap is not None:
         assert rollback
         bootstrap = rollback_bootstrap
     elif rollback:
@@ -148,13 +195,35 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
     else:
         bootstrap['scopedStop'] = IDENTITY
     with contextlib.ExitStack() as stack:
+        def check(authority):
+            authority.flock.check()
+            if start_only and authority.pin is None:
+                authority.pin = (None, None, trusted_file(agent_config, 65536)[1], None)
+            return True
+
+        def trusted_file(path, limit):
+            assert path in (agent_config, store)
+            image = read_agent_config(path)
+            assert len(image.data) <= limit
+            return image.data, (image.generation, image.metadata)
+
+        if start_only:
+            stack.enter_context(patch.object(time, 'monotonic', clock))
+            stack.enter_context(patch.object(receiver, '_AGENT_CONFIG', agent_config))
+            stack.enter_context(patch.object(receiver, '_AGENT_USERS', store))
+            stack.enter_context(patch.object(receiver, '_trusted_file', trusted_file))
+            pidfd_open = os.pidfd_open
+            def open_xray(pid):
+                assert pid == 502  # The unit PID is modeled; the pidfd is real.
+                return pidfd_open(os.getpid())
+            stack.enter_context(patch.object(os, 'pidfd_open', open_xray))
         stack.enter_context(patch.object(host, 'DIRECT_LOCK', lock))
         stack.enter_context(patch.object(host, 'BRIDGE_CONFIG', bridge, create=True))
         stack.enter_context(patch.object(host, '_exchange', exchange))
         stack.enter_context(patch.object(host, 'MainRuntimeObserver', lambda *a, **k: lambda *_: True))
         stack.enter_context(patch.object(host, 'HostMainSession', session))
         stack.enter_context(patch.object(receiver, 'HostMainFlock', lambda: HostMainFlock(lock)))
-        stack.enter_context(patch.object(receiver._Authority, 'check', lambda self: self.flock.check() is None))
+        stack.enter_context(patch.object(receiver._Authority, 'check', check))
         def scope(self, deadline, *, active=False):
             if fault == 'hold-lost' and (root / 'stop').exists():
                 return False
@@ -173,7 +242,7 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
             stack.enter_context(patch.object(receiver._Authority, '_loaded_agent', lambda *_: None))
         else:
             stack.enter_context(patch.object(receiver._Authority, 'scope', scope))
-        return receiver.serve(bootstrap, b'\x7fELFmodeled', None, deadline=time.monotonic() + 8)
+        return receiver.serve(bootstrap, b'\x7fELFmodeled', None, deadline=clock() + (60 if start_only else 8))
 
 
 class GuardedStop(unittest.TestCase):
@@ -183,19 +252,19 @@ class GuardedStop(unittest.TestCase):
         stock.Wire.reply, stock.Wire.write, stock.Wire.send, stock.Wire.ok, stock.Wire.finish,
         stock.Wire.trace, stock.Wire.assert_lock, stock.Wire.publication)
 
-    def open(self, fault='', *, rollback=False, expect_hold=True):
+    def open(self, fault='', *, rollback=False, expect_hold=True, start_only=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.main, self.bridge, self.lock = (self.root / name for name in ('MAIN', 'BRIDGE', 'lock'))
         self.lock.mkdir()
         (self.root / 'slice').mkdir()
-        self.original = model.config(users=[{'id': 'initial'}]) + b'\n'
+        self.original = model.config(users=[START_USER if start_only else {'id': 'initial'}]) + b'\n'
         self.main.write_bytes(self.original)
         self.main.chmod(0o640)
         self.bridge.write_bytes(b'{"inbounds":[]}\n')
-        self.child = child = subprocess.Popen([sys.executable, '-B', __file__, '--fixture', str(self.root), fault,
-                                               *(['rollback'] if rollback else [])],
+        mode = ['rollback', 'start-only'] if start_only else ['rollback'] if rollback else []
+        self.child = child = subprocess.Popen([sys.executable, '-B', __file__, '--fixture', str(self.root), fault, *mode],
                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         assert child.stdin is not None and child.stdout is not None and child.stderr is not None
         self.input, self.output, self.errors = streams = child.stdin, child.stdout, child.stderr
@@ -382,9 +451,94 @@ class GuardedStop(unittest.TestCase):
         self.assertEqual(self.main.read_bytes(), self.original)
 
 
+    def test_start_only_keeps_exact_main_and_xray_under_one_flock(self):
+        self.open(start_only=True)
+        inode = self.main.stat()
+        before = self.ok('read', stepId=ROLLBACK_STEP, direction='rollback')
+        self.assertEqual(base64.b64decode(before['data']), self.original)
+        self.assertEqual(before['xray'], [502, '0000000000000000000000000000012e'])
+        self.assertEqual(self.trace(), [])
+        self.assert_lock(True)
+        self.assertIsNone(self.ok('start'))
+        self.assertEqual(self.ok('reconcile'), before)
+        self.assertEqual(self.ok('verify'), before)
+        self.ok('check')
+        self.release()
+        self.assertEqual(self.trace(), ['start'])
+        self.assertEqual(self.main.read_bytes(), self.original)
+        after = self.main.stat()
+        self.assertEqual((after.st_ino, after.st_mode, after.st_uid, after.st_gid, after.st_ctime_ns),
+                         (inode.st_ino, inode.st_mode, inode.st_uid, inode.st_gid, inode.st_ctime_ns))
+
+    def test_start_only_refuses_bad_pins_and_wrong_initial_state(self):
+        for fault in ('other-target', 'false-flag', 'extra-field'):
+            with self.subTest(fault=fault):
+                self.open(fault, start_only=True, expect_hold=False)
+                self.finish(1)
+                self.assertEqual(self.trace(), [])
+        for fault in ('wrong-current', 'already-active', 'wrong-store'):
+            with self.subTest(fault=fault):
+                self.open(fault, start_only=True)
+                self.assertFalse(self.send('read', stepId=ROLLBACK_STEP, direction='rollback')['ok'])
+                self.finish(1)
+                self.assertEqual(self.trace(), [])
+
+    def test_start_only_refuses_wrong_phase_and_drift_before_dispatch(self):
+        for fault, action in (('', 'stop'), ('late-start-main', 'start'), ('late-start-xray', 'start'),
+                              ('pending-start-job', 'start'), ('late-roster', 'start'), ('late-store', 'start')):
+            with self.subTest(fault=fault, action=action):
+                self.open(fault, start_only=True)
+                self.ok('read', stepId=ROLLBACK_STEP, direction='rollback')
+                (self.root / 'start').touch()
+                if fault == 'late-roster':
+                    (self.root / 'runtime-drift').touch()
+                self.assertFalse(self.send(action)['ok'])
+                self.finish(1)
+                self.assertEqual(self.trace(), [])
+
+    def test_start_only_never_retries_after_dispatch(self):
+        for fault in ('start-reply-loss', 'startup-rewrite', 'repeat-start', 'repeat-step'):
+            with self.subTest(fault=fault):
+                self.open(fault, start_only=True)
+                before = self.ok('read', stepId=ROLLBACK_STEP, direction='rollback')
+                if fault in ('start-reply-loss', 'startup-rewrite'):
+                    self.assertFalse(self.send('start')['ok'])
+                else:
+                    self.ok('start')
+                    if fault == 'repeat-step':
+                        self.assertEqual(self.ok('reconcile'), before)
+                        self.assertEqual(self.ok('verify'), before)
+                        self.assertFalse(self.send('read', stepId=ROLLBACK_STEP, direction='rollback')['ok'])
+                    else:
+                        self.assertFalse(self.send('start')['ok'])
+                self.finish(1)
+                self.assertEqual(self.trace(), ['start'])
+
+    def test_start_only_readiness_has_one_budget_from_dispatch(self):
+        self.open('readiness-deadline', start_only=True)
+        self.ok('read', stepId=ROLLBACK_STEP, direction='rollback')
+        self.ok('start')
+        self.assertEqual(self.send('reconcile'), {'ok': False, 'reason': 'REBUILD_AGENT_RECONCILE_UNPROVED',
+                                                  'checkId': 'deadline'})
+        self.finish(1)
+        self.assertEqual(self.trace(), ['start'])
+
+    def test_start_only_refuses_drift_between_reconcile_and_verify(self):
+        self.open(start_only=True)
+        before = self.ok('read', stepId=ROLLBACK_STEP, direction='rollback')
+        self.ok('start')
+        self.assertEqual(self.ok('reconcile'), before)
+        replace(self.main)
+        self.assertEqual(self.send('verify'), {'ok': False, 'reason': 'REBUILD_MAIN_CAS_UNPROVED'})
+        self.finish(1)
+        self.assertEqual(self.trace(), ['start'])
+
+
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--fixture']:
         rollback = sys.argv[4:5] == ['rollback']
-        bootstrap = json.loads(sys.argv[5]) if rollback and len(sys.argv) == 6 else None
+        bootstrap = None
+        if rollback and len(sys.argv) == 6:
+            bootstrap = sys.argv[5] if sys.argv[5] == 'start-only' else json.loads(sys.argv[5])
         raise SystemExit(fixture(Path(sys.argv[2]), sys.argv[3], rollback, bootstrap))
     unittest.main()

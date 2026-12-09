@@ -13,13 +13,13 @@ import time
 from rebuildTransitDirectReceipt import direct_main_wire
 from rebuildTransitMainHost import _run, _trusted_file, create_main_session, verify_manager_scope
 from rebuildTransitMainRuntime import (
-    MAX_INBOUNDS, MAX_ROUTES, MainRuntimeObserver, RouteCheck, _PackagedProof,
+    MAX_INBOUNDS, MAX_ROUTES, MAX_USERS, MainRuntimeObserver, RouteCheck, _PackagedProof,
     _alive, _boot_offset_lower, _bounded_read, _config_predates_birth, _exec_identity,
 )
 from rebuildTransitMainSession import AUTHORITY, HostMainFlock
 from rebuildTransitMainWindow import (
-    AGENT_CONFIG, INVOCATION, MAX_AGENT_CONFIG, PID, TAG, AgentWindow, WindowError, _file_generation, _file_metadata,
-    managed_inbounds, parse_json, require,
+    AGENT_CONFIG, INVOCATION, MAIN_DRIFT, MAX_AGENT_CONFIG, MAX_MAIN, PID, TAG, AgentWindow, WindowError,
+    _file_generation, _file_metadata, client_settings, managed_inbounds, parse_json, require,
 )
 from rebuildTransitMainWire import HostMainWire
 
@@ -28,6 +28,7 @@ _MACHINE = Path('/etc/machine-id')
 _BOOT = Path('/proc/sys/kernel/random/boot_id')
 _AGENT = Path('/usr/local/bin/cc-agent')
 _AGENT_CONFIG = AGENT_CONFIG
+_AGENT_USERS = Path('/var/lib/cc-agent/users.json')
 
 
 def _hex(value, size):
@@ -140,6 +141,59 @@ class _Authority:
         self.pin, self.managed = expected, managed
         return self.check()
 
+    def start_users(self, snapshot):
+        # The stock startup flush must be a no-op. If it changes client keys,
+        # the same invocation can also ask systemd to restart Xray.
+        require(self.check() is True, AUTHORITY)
+        config, config_pin = _trusted_file(_AGENT_CONFIG, MAX_AGENT_CONFIG)
+        require(self.pin is not None and config_pin == self.pin[2], AUTHORITY)
+        cfg = parse_json(config.decode('utf-8'))
+        require(cfg.get('data_dir', '/var/lib/cc-agent') == '/var/lib/cc-agent'
+                and all(key.casefold() != 'data_dir' or key == 'data_dir' for key in cfg), AUTHORITY)
+        raw, pin = _trusted_file(_AGENT_USERS, MAX_MAIN)
+        saved = parse_json(raw.decode('utf-8'))
+        if type(saved) is not dict or saved.keys() != {'users', 'lastSync'} or type(saved['lastSync']) is not str:
+            raise WindowError(MAIN_DRIFT)
+        rows = saved['users']
+        if type(rows) is not list or len(rows) > MAX_USERS:
+            raise WindowError(MAIN_DRIFT)
+        users = set()
+        for row in rows:
+            if type(row) is not dict or row.keys() - {'id', 'email', 'flow'}:
+                raise WindowError(MAIN_DRIFT)
+            require(all(type(row.get(k)) is str and row[k] for k in ('id', 'email'))
+                    and type(row.get('flow', '')) is str, MAIN_DRIFT)
+            users.add((row['id'], row['email']))
+        require(len({email for _, email in users}) == len(rows), MAIN_DRIFT)
+        main = parse_json(snapshot.main.data.decode('utf-8'))
+        scoped = client_settings(main, self.managed)
+        entries = cfg.get('inbounds')
+        if not entries:
+            # The legacy loader decodes the whole profile to probe the first
+            # client's flow. Reject inputs where it can silently default it.
+            for inbound in main['inbounds']:
+                settings = inbound.get('settings')
+                if settings is None:
+                    continue
+                require(type(settings) is dict and all(k.casefold() != 'clients' or k == 'clients' for k in settings),
+                        MAIN_DRIFT)
+                rows = settings.get('clients')
+                require(rows is None or (type(rows) is list and all(type(row) is dict
+                        and type(row.get('flow', '')) is str and all(k.casefold() != 'flow' or k == 'flow' for k in row)
+                        for row in rows)), MAIN_DRIFT)
+            tag, settings = next(iter(scoped.items()))
+            rows = settings['clients']
+            entries = [{'tag': tag, 'flow': rows[0].get('flow', '') if rows else ''}]
+        for entry in entries:
+            flow = entry.get('flow', '')
+            rows = scoped[entry['tag']]['clients']
+            require(flow in ('', 'xtls-rprx-vision') and all(k.casefold() != 'flow' or k == 'flow' for k in entry)
+                    and len(rows) == len(users) and all(row.get('flow', '') == flow and all(
+                        type(row.get(k)) is str for k in ('id', 'email')) for row in rows)
+                    and {(row['id'], row['email']) for row in rows} == users, MAIN_DRIFT)
+        require(self.check() is True, AUTHORITY)
+        return pin
+
     def _loaded_agent(self, row):
         # The fixed ExecStart and manager's invocation alone do not prove
         # this process loaded the pinned config. Reject post-birth edits,
@@ -198,8 +252,9 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
 
     A trusted rollbackOnly:true bootstrap adds ordered rollbackSteps, with
     stepId, currentSha256 (current raw MAIN) and targetSha256 (inverse raw
-    MAIN) for each step. This is only available without DIRECT, scoped STOP,
-    or an agent-config rollover.
+    MAIN) for each step. A startOnly:true row uses equal digests and joins
+    the already inactive agent and unchanged MAIN. This is only available
+    without DIRECT, scoped STOP, or an agent-config rollover.
     """
     now = time.monotonic()
     try:
@@ -242,7 +297,8 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
                                                lambda before, after: authority.advance_config(before, after, target)))
             return create_main_session(end, held, managed=managed, routes_for=routes_for, packaged_proof=proof,
                                        verify_authority=authority.check, verify_manager_scope=authority.scope,
-                                       scoped_stop=scoped_stop is not None, rollback_only=rollback_only)
+                                       scoped_stop=scoped_stop is not None, rollback_only=rollback_only,
+                                       verify_start_users=authority.start_users if rollback_only else None)
 
         def verify_hold(end):
             return authority.scope(end, active=True) if not rollback_only or joined else authority.scope(end, observe_stopped=stopped)

@@ -615,7 +615,7 @@ class AgentWindow:
         self._new = row
         self.phase = 'started'
 
-    def wait_reconciled(self, *, timeout=85):
+    def wait_reconciled(self, *, timeout=85, deadline=None):
         new = self._new
         if self.phase != 'started' or new is None:
             raise WindowError('REBUILD_AGENT_WINDOW_STATE')
@@ -624,7 +624,8 @@ class AgentWindow:
 
         # The known agent waits 3 s + 15 s before the reflush, with up to 60 s
         # for the final RPC. An active unit or a 5–10 s sleep is not settlement.
-        deadline = self._clock() + timeout
+        if deadline is None:
+            deadline = self._clock() + timeout
         def refuse(check) -> NoReturn:
             raise WindowError(RECONCILE_UNPROVED, check_id=check) from None
 
