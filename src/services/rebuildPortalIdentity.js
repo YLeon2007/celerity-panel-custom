@@ -36,8 +36,9 @@ function fingerprintHex(value) {
     return digest.toString('hex');
 }
 
-const eligible = row => row?.type === 'xray' && row.active === true && row.cascadeRole === 'portal'
-    && (row.role == null || row.role === 'portal') && (row.useCustomConfig == null || row.useCustomConfig === false);
+const identityRoles = new Set(['portal', 'bridge', 'relay']);
+const eligible = row => row?.type === 'xray' && row.active === true && identityRoles.has(row.cascadeRole)
+    && (row.role == null || row.role === row.cascadeRole) && (row.useCustomConfig == null || row.useCustomConfig === false);
 
 function endpointFor(row, nodeId) {
     if (!eligible(row) || String(row._id) !== nodeId) throw ineligible();

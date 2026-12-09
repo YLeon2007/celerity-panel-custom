@@ -37,6 +37,7 @@ function isOrdinaryScopedPreview(req) {
 const fail = code => Object.assign(new Error(code), {code});
 const liveScopedTransitionUnavailable = 'live-scoped-transition-unavailable';
 const portalIdentityRequired = 'REBUILD_PORTAL_IDENTITY_REQUIRED';
+const peerIdentityRequired = 'REBUILD_SCOPED_PEER_IDENTITY_REQUIRED';
 // Only coordinator-generated refusal reports are safe to send over HTTP.
 const publicPreviews = new WeakMap();
 function previewRefusal(code, preview) {
@@ -377,7 +378,7 @@ async function runGraph(d, req, retire = false) {
                 clientAuthority!==false&&!exactProfiles&&d.inspectOrdinaryScoped){
                 const inspection=await d.inspectOrdinaryScoped({nodes,links,preimages,candidates,
                     anchor,linkVersion,checkSnapshot:()=>checkSnapshot(true)});
-                if(inspection===portalIdentityRequired)scopedRefusal=portalIdentityRequired;
+                if(inspection===portalIdentityRequired||inspection===peerIdentityRequired)scopedRefusal=inspection;
                 else ordinaryScoped=inspection;
                 if(ordinaryScoped){
                     fingerprint.update(JSON.stringify(['ordinary-scoped-v1',ordinaryScoped.binding]));
@@ -596,4 +597,4 @@ async function runGraph(d, req, retire = false) {
         });
     });
 }
-module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,portalIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview};
+module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview};

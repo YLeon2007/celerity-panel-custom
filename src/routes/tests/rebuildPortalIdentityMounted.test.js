@@ -337,10 +337,10 @@ test('after a lost write acknowledgement GET reconciles the pin and a second POS
     assert.equal(f.writes, 1);
 }));
 
-test('reads and confirmation refuse cards outside the managed Rebuild portal role', t => fixture(t, async f => {
+test('reads and confirmation refuse cards outside the managed Rebuild Xray roles', t => fixture(t, async f => {
     const tag = (await f.call()).body.endpointTag;
     const confirm = () => f.call({ method: 'POST', headers: { 'if-match': tag }, body: { sshHostKeySha256: fingerprint(key) } });
-    for (const [key, value] of [['type', 'virtual'], ['cascadeRole', 'bridge'], ['role', 'relay'], ['active', false], ['useCustomConfig', true]]) {
+    for (const [key, value] of [['type', 'virtual'], ['cascadeRole', 'ordinary'], ['role', 'relay'], ['active', false], ['useCustomConfig', true]]) {
         const saved = f.row[key];
         f.row[key] = value;
         error(await f.call(), 404, 'PORTAL_IDENTITY_INELIGIBLE');
@@ -356,6 +356,18 @@ test('reads and confirmation refuse cards outside the managed Rebuild portal rol
     assert.deepEqual(f.events, []);
     assert.equal(f.writes, 0);
 }));
+
+for (const role of ['bridge', 'relay']) {
+    test(`the ${role} card can pin an SSH identity without granting a relay effect`, t => fixture(t, async f => {
+        f.row.cascadeRole = role;
+        assert.equal((await f.call()).body.status, 'unbound');
+        const result = await f.confirm();
+        assert.equal(result.status, 200);
+        assert.equal((await f.call()).body.status, 'pinned');
+        assert.equal(f.row.cascadeRole, role);
+        assert.equal(f.writes, 1);
+    }));
+}
 
 test('rendered card ships the localized isolated form and reads back via the real route after a lost POST reply', t => fixture(t, async f => {
     const page = await f.call({ url: `/panel/nodes/${id}?lang=ru` });

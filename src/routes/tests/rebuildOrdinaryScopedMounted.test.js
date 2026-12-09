@@ -399,12 +399,12 @@ test('mounted portal Save → scoped Preview requires a complete identity on the
     assert.deepEqual(reads, ['key', 'machine']);
     assert.equal(store.trace.filter(event => event === `portal-enroll:${P}`).length, 1);
     assert.deepEqual(readCard(), { ...saved, machineId, sshHostKeySha256 });
-    // A missing identity on another peer is still a generic refusal.
-    const sibling = [...store.current.nodes.values()].find(row => String(row._id) !== P).ssh;
+    const sibling = [...store.current.nodes.values()].find(row => row.cascadeRole === 'bridge').ssh;
     const oldKey = sibling.hostKeySha256;
     delete sibling.hostKeySha256;
     const blocked = await preview();
-    assert.deepEqual([blocked.status, blocked.body.allowed, blocked.body.transitBlocked, blocked.body.transitRefusal], [200, false, true, undefined]);
+    assert.deepEqual([blocked.status, blocked.body.allowed, blocked.body.transitBlocked, blocked.body.transitRefusal],
+        [200, false, true, 'REBUILD_SCOPED_PEER_IDENTITY_REQUIRED']);
     sibling.hostKeySha256 = oldKey;
     const accepted = await preview();
     assert.equal(accepted.status, 200, accepted.body.error?.code);

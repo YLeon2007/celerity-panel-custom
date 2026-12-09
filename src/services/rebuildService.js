@@ -1,7 +1,7 @@
 'use strict';
 const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled}=require('./rebuildMode');
-const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,isOrdinaryMembershipConsent,isOrdinaryScopedPreview,portalIdentityRequired}=require('./rebuildCoordinator');
+const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,isOrdinaryMembershipConsent,isOrdinaryScopedPreview,portalIdentityRequired,peerIdentityRequired}=require('./rebuildCoordinator');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
 const {withNodes,makeLocks,cutoverOwner,nodeLockVerifier,persistUnreachableIntent}=require('./rebuildLocks');
@@ -794,6 +794,13 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const { prepareOrdinaryScopedBusiness }=require('./rebuildOrdinaryScopedBusiness');
                     if(typeof prepareOrdinaryScopedBusiness!=='function')return;
                     await verify();
+                    const unpinned=composition.nodes.filter(node=>{
+                        if(bindings.has(String(node._id)))return false;
+                        const {machineId,sshHostKeySha256}=mainCardIdentity(node);
+                        return !machineId||!sshHostKeySha256;
+                    });
+                    if(unpinned.some(node=>String(node._id)===portalId))return portalIdentityRequired;
+                    if(unpinned.length)return peerIdentityRequired;
                     const peers=new Map(), roster=[], before=[], current=[];
                     const readDirectAuthority=async(id,transport)=>{
                         if(transport!==transports.get(id))throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
@@ -803,10 +810,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         return pin;
                     };
                     for(const node of composition.nodes){
-                        const id=String(node._id), transport=transports.get(id), identity=mainCardIdentity(node), grant=bindings.get(id);
-                        if(!grant&&(!identity.machineId||!identity.sshHostKeySha256)){
-                            return id===portalId ? portalIdentityRequired : undefined;
-                        }
+                        const id=String(node._id), transport=transports.get(id);
                         const direct=await readDirectAuthority(id,transport);
                         peers.set(id,{transport,direct});
                         roster.push({id,role:roles.get(id),...(direct&&{direct})});

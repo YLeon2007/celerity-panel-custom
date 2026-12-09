@@ -538,11 +538,11 @@
       "deleting": "正在删除中继…"
     },
     "portalIdentity": {
-      "title": "入口节点身份",
+      "title": "节点身份",
       "endpoint": "已保存的 SSH 连接地址",
       "loading": "正在读取已保存的身份…",
-      "unbound": "入口节点身份尚未绑定。",
-      "pinned": "入口节点身份已绑定。",
+      "unbound": "节点身份尚未绑定。",
+      "pinned": "节点身份已绑定。",
       "review": "需要检查已保存的身份。此操作无法替换该身份。",
       "help": "请输入从独立可信来源（例如服务器控制台）获得的 SSH 主机密钥指纹。通过未经验证的 SSH 连接取得的指纹无法证明节点身份。",
       "fingerprint": "OpenSSH 主机密钥 SHA-256 指纹",
@@ -2028,6 +2028,7 @@
       "liveScopedTransitionUnavailable": "此级联组件包含专用多级中继通道的配置。目前无法安全切换以应用这些更改。节点配置和已应用的链路记录均未更改。已保存的草稿仍未应用。",
       "portalScopedLifecycleUnavailable": "请先关闭入口节点的分流",
       "portalIdentityRequired": "请打开入口节点的卡片并点击“固定节点身份”，然后重新打开 Rebuild 预览。",
+      "peerIdentityRequired": "请检查受影响链路中的节点卡片。对每个尚未绑定身份且没有 DIRECT 授权的节点点击“绑定节点身份”，然后重新打开 Rebuild 预览。",
       "scopedNoChanges": "节点配置已与目标配置一致，包括专用的多级中继通道。确认后不会重写配置、重启服务或更新已应用的链路记录。",
       "mainCutover": {
         "title": "重建结果未知",

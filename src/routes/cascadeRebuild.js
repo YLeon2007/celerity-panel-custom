@@ -4,7 +4,7 @@ const {requireScope}=require('../middleware/auth');
 const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./panel/csrf');
 const {createRebuildService}=require('../services/rebuildService');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
-const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,portalIdentityRequired}=require('../services/rebuildCoordinator');
+const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,portalIdentityRequired,peerIdentityRequired}=require('../services/rebuildCoordinator');
 const {lifecycleScopedRefusal}=require('../services/rebuildClientChanges');
 const {neighborRefusalForError,componentSshUnavailable}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
@@ -102,8 +102,8 @@ function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
     const copy=key=>t(`network.rebuildPreview.mainCutover.${key}`,lang);
     if(code==='REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE'){
         const reason=previewForError(error)?.transitRefusal;
-        if(reason===portalIdentityRequired)return {code,reason,outcome:'not-dispatched',retryAllowed:false,
-            message:t('network.rebuildPreview.portalIdentityRequired',lang)};
+        if(reason===portalIdentityRequired||reason===peerIdentityRequired)return {code,reason,outcome:'not-dispatched',retryAllowed:false,
+            message:t(`network.rebuildPreview.${reason===portalIdentityRequired?'portalIdentityRequired':'peerIdentityRequired'}`,lang)};
         const live=reason===liveScopedTransitionUnavailable, lifecycle=reason===lifecycleScopedRefusal;
         return {code,outcome:'not-dispatched',retryAllowed:false,
             reason:live||lifecycle?reason:'guarded-preflight',
