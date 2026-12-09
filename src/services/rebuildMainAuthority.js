@@ -70,16 +70,29 @@ def unique(pairs):
     assert len(d) == len(pairs)
     return d
 
-def unit(name, binary, argv):
-    keys = ('ActiveState','SubState','MainPID','InvocationID','Job','ExecStart','NeedDaemonReload')
+def show(name, keys):
     data = subprocess.run(['/usr/bin/systemctl','show','--all',*['-p'+k for k in keys],'--',name],
         stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=3)
     assert not data.stderr and len(data.stdout) <= 16384
-    fields = unique(line.split('=',1) for line in data.stdout.decode().splitlines())
-    assert set(fields) == set(keys) and fields['ActiveState'] == 'active' and fields['SubState'] == 'running'
+    return unique(line.split('=',1) for line in data.stdout.decode().splitlines())
+
+def unit(name, binary, argv, recovery=False):
+    keys = ('ActiveState','SubState','MainPID','InvocationID','Job','ExecStart','NeedDaemonReload')
+    if recovery:
+        keys += ('Id','LoadState')
+    fields = show(name, keys)
+    assert set(fields) == set(keys)
+    if recovery:
+        assert fields['Id'] == name and fields['LoadState'] == 'loaded'
+        execs = [b' '.join(args[:-1]).decode('ascii') for args in argv]
+        assert any(re.fullmatch(re.escape('{ path='+binary+' ; argv[]='+cmd+' ; ignore_errors=no ; ')+'[^{}]*}', fields['ExecStart']) for cmd in execs)
+    return process(fields, binary, argv)
+
+def process(fields, binary, argv):
+    assert fields['ActiveState'] == 'active' and fields['SubState'] == 'running'
     assert fields['Job'] in ('','0') and fields['NeedDaemonReload'] == 'no'
     pid = int(fields['MainPID']); inv = fields['InvocationID']
-    assert 0 < pid < 2**31 and re.fullmatch('[a-f0-9]{32}', inv)
+    assert 0 < pid < 2**31 and re.fullmatch('[a-f0-9]{32}', inv) and inv != '0'*32
     path = '/proc/'+str(pid)
     assert os.readlink(path+'/exe') == binary
     with open(path+'/cmdline','rb') as f:
@@ -88,13 +101,67 @@ def unit(name, binary, argv):
         ticks = int(f.read(4096).rsplit(b') ',1)[1].split()[19])
     return pid, inv, ticks, fields['ExecStart']
 
-def owns_port(pid, port, require_idle=False):
+def recovery_agent(binary):
+    name = 'cc-agent.service'; group = '/system.slice/'+name
+    empty = ('DropInPaths SourcePath ExecCondition ExecStartPre ExecStartPost ExecStop ExecStopPost '
+             'TriggeredBy Triggers BoundBy PartOf ConsistsOf PropagatesStopTo StopPropagatedFrom Upholds UpheldBy').split()
+    omitted = ('ExecCondition ExecStartPre ExecStartPost ExecStop ExecStopPost').split()
+    keys = ('Id LoadState NeedDaemonReload Type KillMode ExecStart FragmentPath Requires BindsTo Wants Conflicts ConflictedBy '
+            'ActiveState SubState Job ControlGroup MainPID InvocationID Result ExecMainCode ExecMainStatus InactiveEnterTimestampMonotonic').split()+empty
+    row = show(name, keys)
+    assert set(row) <= set(keys) and set(keys)-set(row) <= set(omitted)
+    assert (row['Id'], row['LoadState'], row['NeedDaemonReload'], row['Type'], row['KillMode'], row['FragmentPath']) == (
+        name, 'loaded', 'no', 'simple', 'control-group', '/etc/systemd/system/'+name)
+    assert not any(row.get(k) for k in empty) and row['Job'] in ('','0') and row['Result'] == 'success'
+    assert all(set(row[k].split()) <= {'sysinit.target','system.slice','-.mount','network-online.target','network.target'} for k in ('Requires','BindsTo','Wants'))
+    assert all(set(row[k].split()) <= {'shutdown.target'} for k in ('Conflicts','ConflictedBy'))
+    assert re.fullmatch(re.escape('{ path='+binary+' ; argv[]='+binary+' ; ignore_errors=no ; ')+'[^{}]*}', row['ExecStart'])
+    running = row['ActiveState'] == 'active'
+    path = os.open('/sys/fs/cgroup/system.slice',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        try: fd = os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=path)
+        except FileNotFoundError: populated = False
+        else:
+            try:
+                with os.fdopen(os.open('cgroup.events',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd),'rb') as f:
+                    data = f.read(1025)
+                states = re.findall(rb'^populated ([01])$',data,re.M)
+                assert len(data) <= 1024 and data.endswith(b'\n') and len(states) == 1
+                populated = states == [b'1']
+            finally: os.close(fd)
+    finally: os.close(path)
+    if running:
+        assert row['ControlGroup'] == group and populated
+        a = process(row,binary,[[binary.encode(),b'']])
+        with open('/proc/'+str(a[0])+'/cgroup','rb') as f:
+            assert f.read(4096) == ('0::'+group+'\n').encode()
+        return row, a
+    assert row['ActiveState'] == 'inactive' and row['SubState'] == 'dead' and row['MainPID'] == '0'
+    assert row['ControlGroup'] in ('',group) and not populated
+    assert re.fullmatch('[1-9][0-9]{0,19}',row['InactiveEnterTimestampMonotonic'])
+    assert row['InvocationID'] == '' or re.fullmatch('[a-f0-9]{32}',row['InvocationID'])
+    return row, None
+
+def reconciled(inv):
+    data = subprocess.run(['/usr/bin/journalctl','--quiet','--no-pager','--output=cat','--lines=128',
+        '_SYSTEMD_UNIT=cc-agent.service','_SYSTEMD_INVOCATION_ID='+inv],stdin=subprocess.DEVNULL,
+        capture_output=True,check=True,timeout=3)
+    assert not data.stderr and len(data.stdout) <= 65536 and data.stdout.endswith(b'\n')
+    lines = data.stdout.splitlines()
+    denied = (b'[main] Preserving Xray config and runtime',b'[main] Startup config flush:',b'[main] Startup config reflush:',
+        b'[main] Stale Xray config on startup, restarting',b'[store] Preserving users and Xray config until full /sync',
+        b'[main] Startup stats discard failed:')
+    assert len(lines) < 128 and sum(line.endswith(b'[main] Startup stats discarded (cold-start reset)') for line in lines) == 1
+    assert not any(marker in line for marker in denied for line in lines)
+
+def owns_port(pid, port, require_idle=False, retiring_ok=False):
     own = set()
-    path = '/proc/'+str(pid)
-    for fd in os.listdir(path+'/fd'):
-        try: link = os.readlink(path+'/fd/'+fd)
-        except FileNotFoundError: continue
-        if link.startswith('socket:['): own.add(link[8:-1])
+    path = '/proc/'+str(pid) if pid else '/proc/self'
+    if pid:
+        for fd in os.listdir(path+'/fd'):
+            try: link = os.readlink(path+'/fd/'+fd)
+            except FileNotFoundError: continue
+            if link.startswith('socket:['): own.add(link[8:-1])
     found = []
     for p, wildcard in (('tcp','0'*8),('tcp6','0'*32)):
         with open(path+'/net/'+p) as f:
@@ -106,20 +173,24 @@ def owns_port(pid, port, require_idle=False):
             if fields[3] == '0A':
                 found.append(addr == wildcard and fields[9] in own)
             elif require_idle:
-                # A lost HTTP reply can leave an old /sync handler active
-                # after the SSH writer retires. TIME_WAIT has no live handler.
-                assert fields[3] == '06'
-    assert found and all(found)
+                # Recovery health can leave a socket in TCP teardown. Do
+                # not admit a connection still open on the server side.
+                assert fields[3] == '06' or retiring_ok and fields[3] in ('04','05','09','0B')
+    assert (found and all(found)) if pid else not found
 
 def main():
     global check
     xbin = '/usr/local/bin/xray'; abin = '/usr/local/bin/cc-agent'; main = '/usr/local/etc/xray/config.json'
     args = [[xbin.encode(),b'run',flag,main.encode(),b''] for flag in (b'-c', b'-config')]
+    recovering = len(sys.argv) == 3 and sys.argv[2] in ('membership-recovery','main-recovery')
+    inverse = recovering and sys.argv[2] == 'main-recovery'
+    xray_unit = lambda: unit('xray.service',xbin,args,True) if inverse else unit('xray.service',xbin,args)
+    agent_unit = lambda: recovery_agent(abin) if inverse else (None,unit('cc-agent.service',abin,[[abin.encode(),b'']]))
     check = 'observe-xray-unit'
-    x = unit('xray.service',xbin,args)
+    x = xray_unit()
     check = 'observe-agent-unit'
     off_before = boot_offset_lower()
-    a = unit('cc-agent.service',abin,[[abin.encode(),b'']])
+    arow, a = agent_unit()
     check = 'observe-main-file'
     s, data = file(main,8<<20)
     check = 'observe-agent-config'
@@ -139,26 +210,38 @@ def main():
         # Legacy agent probes the exact on-disk Xray transport at process birth.
         flows = [[cfg.get('inbound_tag','vless-in'),None]]
     check = 'observe-listener'
-    recovering = len(sys.argv) == 3 and sys.argv[2] == 'membership-recovery'
-    owns_port(a[0],port,recovering)
+    if inverse and a:
+        assert os.readlink('/proc/'+str(a[0])+'/ns/net') == os.readlink('/proc/self/ns/net')
+    if inverse: owns_port(a[0] if a else None,port,True,True)
+    else: owns_port(a[0],port,recovering)
     check = 'observe-agent-config-epoch'
     off_max = max(off_before, boot_offset_lower())
-    assert ac.st_ctime_ns - off_max <= a[2]*10**9//os.sysconf('SC_CLK_TCK')
+    if a:
+        assert ac.st_ctime_ns - off_max <= a[2]*10**9//os.sysconf('SC_CLK_TCK')
+    if inverse:
+        assert gen(s) == gen(os.stat('/proc/'+str(x[0])+'/root'+main,follow_symlinks=False))
+        if a:
+            assert gen(ac) == gen(os.stat('/proc/'+str(a[0])+'/root'+path,follow_symlinks=False))
+            check = 'observe-agent-reconcile'
+            reconciled(a[1])
     check = 'observe-files-resample'
     assert gen(s) == gen(os.stat(main,follow_symlinks=False)) and gen(ac) == gen(os.stat(path,follow_symlinks=False))
     check = 'observe-xray-resample'
-    assert x == unit('xray.service',xbin,args)
+    assert x == xray_unit()
     check = 'observe-agent-resample'
-    assert a == unit('cc-agent.service',abin,[[abin.encode(),b'']])
+    assert (arow,a) == agent_unit()
     check = 'observe-encode'
     result = dict(main=hashlib.sha256(data).hexdigest(),metadata=[stat.S_IMODE(s.st_mode),s.st_uid,s.st_gid],
-        generation=gen(s),xray=x[:2],agent=a[:3],agentConfig=gen(ac),token=hashlib.sha256(token.encode()).hexdigest(),tls=tls,flows=flows)
+        generation=gen(s),xray=x[:2],agent=a[:3] if a else None,agentConfig=gen(ac),token=hashlib.sha256(token.encode()).hexdigest(),tls=tls,flows=flows)
     if len(sys.argv) == 3:
-        assert sys.argv[2] in ('agent-config-pin','membership-recovery')
+        assert sys.argv[2] in ('agent-config-pin','membership-recovery','main-recovery')
         if recovering:
             check = 'observe-listener'
-            owns_port(a[0],port,True)
+            if inverse: owns_port(a[0] if a else None,port,True,True)
+            else: owns_port(a[0],port,True)
             result['xrayLoadedMain'] = s.st_ctime_ns - off_max <= x[2]*10**9//os.sysconf('SC_CLK_TCK')
+        if inverse and a is None:
+            result['agentStoppedEpoch'] = [arow['InvocationID'],arow['InactiveEnterTimestampMonotonic']]
         result['agentConfigPin'] = dict(sha256=hashlib.sha256(raw).hexdigest(),
             metadata=[stat.S_IMODE(ac.st_mode),ac.st_uid,ac.st_gid],generation=gen(ac))
         # Semantic admission is separate from the exact raw SHA/generation
@@ -177,16 +260,21 @@ except Exception:
     sys.exit(70)
 `;
 const observerChecks = ['observe-init', 'observe-xray-unit', 'observe-agent-unit', 'observe-main-file',
-    'observe-agent-config', 'observe-listener', 'observe-agent-config-epoch', 'observe-files-resample',
+    'observe-agent-config', 'observe-listener', 'observe-agent-config-epoch', 'observe-agent-reconcile', 'observe-files-resample',
     'observe-xray-resample', 'observe-agent-resample', 'observe-encode'];
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
-async function observeMain(transport, node, rollover = false, membershipRecovery = false) {
+const generation = value => Array.isArray(value) && value.length === 3 &&
+    value.every(n => typeof n === 'string' && /^(0|[1-9][0-9]{0,24})(?![\s\S])/.test(n));
+const metadata = value => Array.isArray(value) && value.length === 3 && value.every(n => Number.isSafeInteger(n) && n >= 0);
+const runtime = value => Array.isArray(value) && [2, 3].includes(value.length) &&
+    Number.isSafeInteger(value[0]) && value[0] > 0 && hex(value[1], 32) && value[1] !== '0'.repeat(32);
+async function observeMain(transport, node, rollover = false, membershipRecovery = false, mainRecovery = false) {
     const { agentPort, agentTls } = agentTarget(node);
     need(fenceFact('observe-target', Number.isInteger(agentPort) && agentPort > 0 && agentPort <= 65535 &&
         typeof node.xray?.agentToken === 'string' && node.xray.agentToken));
     let result;
     try {
-        const mode = membershipRecovery ? ' membership-recovery' : rollover ? ' agent-config-pin' : '';
+        const mode = mainRecovery ? ' main-recovery' : membershipRecovery ? ' membership-recovery' : rollover ? ' agent-config-pin' : '';
         result = await transport.observeMain(`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(observeScript)} ${agentPort}${mode}`);
     } catch (err) { logMainFenceCheck('observe-transport'); throw err; }
     if (result?.code !== 0 || result.stderr !== '' || typeof result.stdout !== 'string') {
@@ -202,15 +290,22 @@ async function observeMain(transport, node, rollover = false, membershipRecovery
     need(fenceFact('observe-flow-shape', Array.isArray(proof.flows) && proof.flows.length > 0 && proof.flows.length <= 16 &&
         proof.flows.every(pair => Array.isArray(pair) && pair.length === 2 && tag(pair[0]) && [null, '', 'xtls-rprx-vision'].includes(pair[1])) &&
         new Set(proof.flows.map(pair => pair[0])).size === proof.flows.length));
-    if (rollover) {
+    if (rollover || mainRecovery) {
         const pin = proof.agentConfigPin;
         need(pin && hex(pin.sha256, 64) && equal(pin.generation, proof.agentConfig) &&
-            Array.isArray(pin.generation) && pin.generation.length === 3 &&
-            pin.generation.every(n => typeof n === 'string' && /^(0|[1-9][0-9]{0,24})(?![\s\S])/.test(n)) &&
-            Array.isArray(pin.metadata) && pin.metadata.length === 3 && pin.metadata.every(n => Number.isSafeInteger(n) && n >= 0));
+            generation(pin.generation) && metadata(pin.metadata));
         need(proof.agentConfigSemanticSha256 === undefined || hex(proof.agentConfigSemanticSha256, 64));
     }
     if (membershipRecovery) need(typeof proof.xrayLoadedMain === 'boolean');
+    if (mainRecovery) {
+        const stopped = proof.agentStoppedEpoch;
+        need(proof.xrayLoadedMain === true && generation(proof.generation) && metadata(proof.metadata) &&
+            runtime(proof.xray) && proof.xray.length === 2);
+        need(proof.agent === null ? (Array.isArray(stopped) && stopped.length === 2 &&
+            (stopped[0] === '' || hex(stopped[0], 32)) && typeof stopped[1] === 'string' &&
+            /^[1-9][0-9]{0,19}(?![\s\S])/.test(stopped[1])) : (stopped === undefined && runtime(proof.agent) &&
+            proof.agent.length === 3 && Number.isSafeInteger(proof.agent[2]) && proof.agent[2] > 0));
+    }
     return proof;
 }
 
