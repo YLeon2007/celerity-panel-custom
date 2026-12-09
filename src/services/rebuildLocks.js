@@ -5,6 +5,7 @@ const { isDeepStrictEqual } = require('node:util');
 const { createFileCutoverJournal, readMainCutover, MAIN_CUTOVER_JOURNAL_DIR } = require('./rebuildTransitCutoverJournal');
 const { projectFencePredicate } = require('./rebuildMainFenceChecks');
 const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
+const { legacyOwner, proveLegacyOwner } = require('./rebuildLegacyMembershipJournal');
 const error = code => Object.assign(new Error(code), {code});
 const installOwners = new WeakMap();
 const installOwner = retain => installOwners.get(retain);
@@ -180,13 +181,22 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             },
         });
     };
-    async function withMembershipRecovery(db, id, recover) {
+    async function withMembershipRecovery(db, id, recover, legacy) {
         if (!sameDb(db) || !validGeneration(id)) throw error('REBUILD_LOCK_LOST');
         const row = await store.findOne({ _id: rowId }, lockRead);
-        if (!exactMembership(row, id)) return 'evidence-missing';
+        const bound = exactMembership(row, id);
+        if (!bound && !(legacy?._id === id && legacyOwner(row))) return 'evidence-missing';
         if (active.has(row.token) || recoveringMembership.has(row.token)) return 'busy';
         recoveringMembership.add(row.token);
-        try { return await recover(membershipFence(row)); }
+        try {
+            if (!bound) {
+                const reason = await proveLegacyOwner(db.db, legacy, row, new Date(clock()));
+                if (reason) return reason;
+            } else if (legacy) return 'evidence-missing';
+            const fence = membershipFence(row);
+            await fence.verify();
+            return await recover(fence);
+        }
         finally { recoveringMembership.delete(row.token); }
     }
     async function releaseOrphanHealth() {

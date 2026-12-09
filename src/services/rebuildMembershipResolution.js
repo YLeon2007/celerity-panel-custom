@@ -7,6 +7,7 @@ const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 const { publicationField } = require('./rebuildExtraInboundPublication');
 const { validFence } = require('./rebuildMembershipWriterFence');
 const { profileBytes } = require('./rebuildTransport');
+const { legacyCollection, legacyJournal } = require('./rebuildLegacyMembershipJournal');
 
 const collectionName = 'c3_rebuild_membership_operations'; // no TTL for unresolved writer ownership
 const read = { readConcern: { level: 'majority' }, readPreference: 'primary', timeoutMS: 5000 };
@@ -68,7 +69,7 @@ function publicationDescriptor(change, update) {
 
 const publicationPreimage = card => Object.hasOwn(card, publicationField) ? [card[publicationField]] : [];
 
-function createMembershipResolution({ Link, Node, locks, invalidate, observe, settle }) {
+function createMembershipResolution({ Link, Node, locks, invalidate, observe, settle, observeLegacy }) {
     const collection = () => {
         // Use Mongoose's collection wrapper as for the stock exact lock, and
         // verify the same database in its pin/recovery methods.
@@ -76,6 +77,47 @@ function createMembershipResolution({ Link, Node, locks, invalidate, observe, se
         return Link.db.db.collection(collectionName);
     };
     const get = (id, binding) => collection().findOne({ _id: id, binding }, read);
+    const receipt = id => collection().findOne({ _id:id }, read);
+    const legacyRows = () => Link.db.db.collection(legacyCollection);
+    const unknown = (id, reason, profiles) => ({...disposition(id,'unknown',reason),
+        ...(Array.isArray(profiles) && {profiles: ['main','bridge','agent','peer'].filter(name => profiles.includes(name))})});
+    async function resolveLegacy(id, binding) {
+        if (!binding || !observeLegacy) return unknown(id,'evidence-missing');
+        // This branch is entered only by the authenticated nodes:write Resolve
+        // route. A replacement session can recover a proved legacy owner.
+        const prior = await receipt(id);
+        if (prior) return prior.legacy === true && terminal(prior.status) ? disposition(id,prior.status) : unknown(id,'evidence-missing');
+        const old = await legacyRows().findOne({_id:id},read);
+        if (!legacyJournal(old,new Date())) return unknown(id,'evidence-missing');
+        const verdict = await locks.withMembershipRecovery(Link.db,id,async fence => {
+            const landed = await receipt(id);
+            if (landed) return landed.legacy === true && terminal(landed.status) ? landed.status : 'evidence-missing';
+            const verdict = await observeLegacy(old,fence.verify);
+            if (!terminal(verdict.status)) return verdict;
+            const {status,settle:work} = verdict;
+            need(typeof work === 'function');
+            try {
+                await transactOnce(Link,Node,async session => {
+                    await fence.verify(session);
+                    need(await legacyRows().findOne({_id:id,$expr:{$eq:['$$ROOT',{$literal:old}]}},{session}));
+                    await work(session);
+                    need((await collection().insertOne({_id:id,binding,status,legacy:true,
+                        ownerDigest:fence.ownerDigest,finishedAt:new Date()},{session}))?.acknowledged === true);
+                    await fence.release(session);
+                });
+            } catch { /* Independent receipt decides a lost commit acknowledgment. */ }
+            const saved = await receipt(id);
+            if (saved?.legacy !== true || saved.status !== status || saved.ownerDigest !== fence.ownerDigest) return 'unconfirmed';
+            if (status === 'succeeded') try { await invalidate(); } catch { /* publication committed */ }
+            return status;
+        },old);
+        if (terminal(verdict)) return disposition(id,verdict);
+        if (typeof verdict === 'string') {
+            const saved = await receipt(id);
+            return saved?.legacy === true && terminal(saved.status) ? disposition(id,saved.status) : unknown(id,verdict);
+        }
+        return unknown(id,verdict?.reason ?? 'unconfirmed',verdict?.profiles);
+    }
     const valid = (row, fence) => row?.status === 'unknown' && row.ownerDigest === fence.ownerDigest && evidenceValid(row.evidence) &&
         equal([...row.evidence.peers.map(([id]) => id),row.evidence.nodeId].sort(), fence.nodes);
     const filter = row => ({ _id: row._id, binding: row.binding, status:'unknown', ownerDigest: row.ownerDigest,
@@ -128,14 +170,15 @@ function createMembershipResolution({ Link, Node, locks, invalidate, observe, se
             return disposition(id, row.status);
         },
         async resolve(id, binding) {
-            const unknown = reason => disposition(id, 'unknown', reason);
+            const undecided = reason => unknown(id,reason);
             try {
                 const original = await get(id, binding);
                 if (terminal(original?.status)) {
-                    if (original.status === 'succeeded') try { await invalidate(); } catch { /* durable terminal */ }
+                    if (original.status === 'succeeded' && !original.legacy) try { await invalidate(); } catch { /* durable terminal */ }
                     return disposition(id, original.status);
                 }
-                if (!evidenceValid(original?.evidence)) return unknown('evidence-missing');
+                if (!original) return await resolveLegacy(id,binding);
+                if (!evidenceValid(original.evidence)) return undecided('evidence-missing');
                 const result = await locks.withMembershipRecovery(Link.db, id, async fence => {
                     const row = await get(id, binding);
                     if (terminal(row?.status)) return row.status;
@@ -148,9 +191,9 @@ function createMembershipResolution({ Link, Node, locks, invalidate, observe, se
                     await finish(row, fence, status, session => settle({ e, current, session, applied: status === 'succeeded' }));
                     return status;
                 });
-                return terminal(result) ? disposition(id, result) : unknown(result);
+                return terminal(result) ? disposition(id, result) : undecided(result);
             } catch (error) {
-                return unknown(error?.code === 'REBUILD_MEMBERSHIP_EVIDENCE_MISSING' ? 'evidence-missing' : 'unconfirmed');
+                return undecided(error?.code === 'REBUILD_MEMBERSHIP_EVIDENCE_MISSING' ? 'evidence-missing' : 'unconfirmed');
             }
         },
     };

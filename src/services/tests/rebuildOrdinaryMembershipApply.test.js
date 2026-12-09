@@ -277,10 +277,13 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) 
                 return {acknowledged:true,deletedCount:Number(!!row)};
             }};
     };
-    const lockCollection=collection(lockRows), journalCollection=collection(journalRows);
+    const lockCollection=collection(lockRows), journalCollection=collection(journalRows), legacyCollection=collection(new Map());
     const db={
         collection(name){assert.equal(name,'c3_rebuild_locks');return lockCollection;},
-        db:{collection(name){assert.equal(name,'c3_rebuild_membership_operations');return journalCollection;}},
+        db:{collection(name){
+            if(name==='rebuild_operations')return legacyCollection;
+            assert.equal(name,'c3_rebuild_membership_operations');return journalCollection;
+        }},
         async startSession(){
             writes=[];let inTransaction=false;
             return session={startTransaction(){inTransaction=true;},inTransaction:()=>inTransaction,
@@ -419,7 +422,9 @@ test('legacy recovery independently composes the exact stock Add and Drop target
     f.card.xray.extraInbounds.pop();
     const preview = await f.run(true);
     await f.run(false,f.consent(preview));
-    assert.deepEqual(await add.compare(observe()),[]); // stock agent reformats MAIN
+    assert.deepEqual(await add.compare(observe()),['main']); // the fixture reformats MAIN after publication
+    f.file(P).bytes=JSON.stringify(JSON.parse(f.file(P).bytes)); // exact publisher bytes
+    assert.deepEqual(await add.compare(observe()),[]);
     assert.deepEqual(add.update.$set[publicationField],f.card[publicationField]);
     const explicitDisabled = observe();
     explicitDisabled.observed.agentConfigPin.sha256 = digest(JSON.stringify(buildAgentConfig(f.card,token,62080,61000,true,{enabled:false}),null,2));
@@ -443,6 +448,8 @@ test('legacy recovery independently composes the exact stock Add and Drop target
     assert.deepEqual(await drop.compare(observe()),['main','agent']);
     const dropPreview = await f.run(true);
     await f.run(false,f.consent(dropPreview));
+    assert.deepEqual(await drop.compare(observe()),['main']);
+    f.file(P).bytes=JSON.stringify(JSON.parse(f.file(P).bytes));
     assert.deepEqual(await drop.compare(observe()),[]);
 });
 

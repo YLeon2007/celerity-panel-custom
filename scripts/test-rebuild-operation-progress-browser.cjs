@@ -131,7 +131,7 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
                 const check = state.resolutions.push(state.id);
                 if (check === 1 && state.resolutionGate) {
                     await state.resolutionGate.promise;
-                    return send({ operationId: state.id, status: 'unknown', applyOutcome: 'unknown', reason: 'mismatch' });
+                    return send({ operationId: state.id, status: 'unknown', applyOutcome: 'unknown', reason: 'mismatch', profiles:['bridge','agent'] });
                 }
                 if (state.oldBackend) return send({}, 404);
                 if (state.loseResolveAck) {
@@ -237,7 +237,7 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
             await browser.evaluate(`document.querySelector('${resolveApply}').click()`);
             state.resolutionGate.resolve();
             await browser.wait(`!document.querySelector('${resolveApply}').disabled`);
-            const mismatch = t('network.rebuildPreview.resolveMismatch', 'ru');
+            const mismatch = `${t('network.rebuildPreview.resolveMismatch', 'ru')} (BRIDGE, cc-agent)`;
             await browser.wait(`document.querySelector('#rebuildPreview').innerText.includes(${JSON.stringify(mismatch)})`);
             assert.equal(await browser.evaluate(`sessionStorage.getItem('c3.rebuild.pendingApply')`), state.id);
             assert.equal(state.readbacks, 0);

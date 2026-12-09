@@ -444,6 +444,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     }
     const membershipRecovery=createMembershipRecoveryAdapter({Link,Node,locks,installedStates,openTransports,usingTransports,
         ordinaryRelayPeers,relayBindingIdentity,assertNoRelayAccountIntent,settle:settleMembership,recomposeLegacy,
+        async agentHealthy(card){
+            return (await sync._sendAgentRequest(card,'GET','/health',null,{timeout:1000}))?.status===200;
+        },
         verifyTunnelTrust:(links,transports)=>verifyTunnelTrust(links,panelTLS(),transports),
         async invalidate(){
             await cache.invalidateNodes?.();await cache.invalidateAllSubscriptions();require('./cascadeService')._invalidateTopologyCache();

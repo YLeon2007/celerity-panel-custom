@@ -79,9 +79,8 @@ function legacyMembershipTarget({ card, change, candidates, users, accessLogs, t
     return {target,update,publication,fingerprint,async compare({reader,pair,observed,peers}) {
         await verify();
         const mismatches = [];
-        // Stock user persistence can reserialize MAIN. Preserve exact JSON
-        // values and array order while accepting different whitespace or key order.
-        if (reader !== transports.get(nodeId) || !await exact(reader,'main',pair?.[0],main)) mismatches.push('main');
+        if (reader !== transports.get(nodeId) || pair?.[0]?.[0] !== target.main ||
+            !await exact(reader,'main',pair[0],main)) mismatches.push('main');
         // BRIDGE has no post-Apply serializer. Require the actual write bytes.
         if (reader !== transports.get(nodeId) || pair?.[1]?.[0] !== target.bridge ||
             !await exact(reader,'bridge',pair[1],bridge)) mismatches.push('bridge');

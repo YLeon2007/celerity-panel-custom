@@ -10,6 +10,8 @@ const { PIN_FIELD } = require('./rebuildExtraInboundExitStore');
 const { createMembershipResolution, publicationPreimage, digest } = require('./rebuildMembershipResolution');
 const { membershipWriterDrained } = require('./rebuildMembershipWriterFence');
 const { realityEndpoints } = require('./rebuildRealityFingerprint');
+const { legacyMembershipChange } = require('./rebuildLegacyMembershipTarget');
+const { componentFor } = require('./rebuildCoordinator');
 
 const fail = code => Object.assign(new Error(code), { code });
 const sortEntries = rows => [...rows].sort(([a], [b]) => a.localeCompare(b));
@@ -17,7 +19,8 @@ const active = row => row.active === true && !row.rebuildDelete;
 const rolesFor = cards => new Map(cards.map(card => [String(card._id),card.role ?? card.cascadeRole]));
 
 function createMembershipRecoveryAdapter({ Link, Node, locks, installedStates, openTransports, usingTransports,
-    ordinaryRelayPeers, relayBindingIdentity, verifyTunnelTrust, assertNoRelayAccountIntent, invalidate, settle }) {
+    ordinaryRelayPeers, relayBindingIdentity, verifyTunnelTrust, assertNoRelayAccountIntent, invalidate, settle,
+    recomposeLegacy, agentHealthy }) {
     const hosts = (bindings, cores) => digest({
         bindings: sortEntries(bindings).map(([id,grant]) => [id,relayBindingIdentity(grant)]), cores: sortEntries(cores),
     });
@@ -45,7 +48,62 @@ function createMembershipRecoveryAdapter({ Link, Node, locks, installedStates, o
             roles:rolesFor(cards), nodeId:e.nodeId, mainSha256:current.mainSha256 ?? e.target.main,
             card:cards.find(row => String(row._id) === e.nodeId), update:current.update, session });
     }
+    async function observeLegacy(old, verify) {
+        await verify();
+        await assertNoRelayAccountIntent();
+        // The v1 row has no selector. Only an unambiguous pending ordinary
+        // membership change in the saved portal cards can select a component.
+        const portals = await Node.find({type:'xray',active:true,cascadeRole:'portal',useCustomConfig:{$ne:true}})
+            .select(`xray.inboundTag xray.extraInbounds ip active type cascadeRole +${publicationField}`)
+            .read('primary').readConcern('majority').lean();
+        const possible = portals.flatMap(card => {
+            try { return [legacyMembershipChange(card).nodeId]; } catch { return []; }
+        });
+        if (possible.length !== 1 || old.preimage && old.preimage.nodeId !== possible[0]) return {reason:'evidence-missing'};
+        const [nodeId] = possible;
+        const inventory = await Link.find({},null,fullLinkRead).read('primary').readConcern('majority').lean();
+        const ids = componentFor(inventory,[nodeId]);
+        if (ids.length < 2 || ids.length > 128) return {reason:'evidence-missing'};
+        const original = await snapshot(ids);
+        const card = original.cards.find(row => String(row._id) === nodeId);
+        const transports = new Map(), bindings = new Map();
+        return usingTransports(transports, async () => {
+            await openTransports(original.cards,original.states,transports,bindings,verify,undefined,true);
+            const reader = transports.get(nodeId);
+            const compose = current => recomposeLegacy({...current,transports,bindings,verify,nodeId});
+            async function sample() {
+                await verify();
+                const main = await observeMain(reader,card,true,true), pair = await observeProfilePins(reader);
+                if (!equal([main.main,main.generation],pair[0])) throw fail('REBUILD_READBACK_MISMATCH');
+                const peers = [];
+                for (const id of ids) if (id !== nodeId) peers.push([id,await observeProfilePins(transports.get(id))]);
+                return {main,pair,peers};
+            }
+            const target = await compose(original);
+            const first = await sample();
+            const profiles = await target.compare({reader,pair:first.pair,observed:first.main,peers:first.peers});
+            const preimage = old.preimage;
+            const before = preimage && preimage.main === first.pair[0][0] && preimage.bridge === first.pair[1][0] &&
+                preimage.agent === first.main.agentConfigPin.sha256 && !profiles.includes('peer');
+            if (profiles.length && !before) return {reason:'mismatch',profiles};
+            if (before && !profiles.length) return {reason:'mismatch'};
+            if (!first.main.xrayLoadedMain || !await agentHealthy(card)) return {reason:'unconfirmed'};
+            const second = await sample(), current = await snapshot(ids);
+            if (!equal(first,second) || current.business !== original.business ||
+                (await compose(current)).fingerprint !== target.fingerprint) return {reason:'mismatch'};
+            await verify();
+            return {status:before ? 'not-dispatched' : 'succeeded',async settle(session) {
+                const latest = await snapshot(ids,session);
+                if (latest.business !== original.business) throw fail('REBUILD_LINK_CHANGED');
+                if (before) return;
+                await settle({ links:latest.links.filter(row => active(row) && ids.includes(String(row.bridgeNode))),
+                    roles:rolesFor(latest.cards), nodeId, mainSha256:first.pair[0][0],
+                    card:latest.cards.find(row => String(row._id) === nodeId), update:target.update, session });
+            }};
+        });
+    }
     const resolution = createMembershipResolution({ Link, Node, locks, invalidate, settle: settleFromEvidence,
+        observeLegacy: recomposeLegacy && observeLegacy,
         async observe(e, verify) {
             const ids = [e.nodeId,...e.peers.map(([id]) => id)];
             await verify();

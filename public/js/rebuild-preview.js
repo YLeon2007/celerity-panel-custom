@@ -688,8 +688,13 @@
         } catch (_) { /* A lost acknowledgement can only be recovered by a read. */ }
         if (!stillCurrent()) return { message: labels.clientChanges.sessionChanged };
         const data = reply?.data;
+        const profileNames = {main:'MAIN', bridge:'BRIDGE', agent:'cc-agent', peer:'MAIN/BRIDGE (peer)'};
+        const profiles = data?.profiles;
+        const comparison = data?.reason === 'mismatch' && Array.isArray(profiles) && profiles.length > 0 &&
+            profiles.length <= Object.keys(profileNames).length && new Set(profiles).size === profiles.length &&
+            profiles.every(name => typeof name === 'string' && Object.hasOwn(profileNames,name));
         const bound = reply?.status === 200 && data?.operationId === attempt.id &&
-            Object.keys(data).length === (Object.hasOwn(data, 'reason') ? 4 : 3);
+            Object.keys(data).length === 3 + Number(Object.hasOwn(data, 'reason')) + Number(comparison);
         let status;
         if (bound && data.status === 'succeeded' && data.applyOutcome === 'applied') status = 'succeeded';
         if (bound && data.status === 'not-dispatched' && data.applyOutcome === 'not-dispatched') status = 'not-dispatched';
@@ -703,7 +708,7 @@
         const title = showOperationReceipt(attempt, status, labels);
         if (title) return { title };
         const reason = bound && data.status === 'unknown' && data.applyOutcome === 'unknown' ? data.reason : undefined;
-        const message = (reason === 'mismatch' ? labels.resolveMismatch
+        const message = (reason === 'mismatch' ? `${labels.resolveMismatch}${comparison ? ` (${profiles.map(name => profileNames[name]).join(', ')})` : ''}`
             : reason === 'evidence-missing' ? labels.resolveEvidenceMissing
                 : reason === 'busy' ? labels.resolveBusy : labels.resolveUnconfirmed);
         attempt.resolutionMessage = message;

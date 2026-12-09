@@ -147,6 +147,7 @@ test('real replica set settles restart outcomes with publication and lock in one
         if(status==='unknown'){
             assert.deepEqual(await lock.findOne({_id:'apply'},read),retained);
             assert.equal(await published.findOne({_id:id},read),null);
+            await lock.deleteOne({_id:'apply',token:retained.token},{writeConcern:{w:'majority'}}); // disposable fixture between cases
             continue;
         }
         assert.equal(await lock.findOne({_id:'apply'},read),null);
@@ -162,5 +163,56 @@ test('real replica set settles restart outcomes with publication and lock in one
             ['update',journal.collectionName],['delete','c3_rebuild_locks'],
         ]);
         assert.ok(writes.every(call=>call.lsid===commit.lsid&&call.txnNumber===commit.txnNumber&&call.autocommit===false));
+    }
+
+    // Use Mongo's real majority oplog and transaction for a 1.6.52-style
+    // retained owner. Only the read-only host comparison is modeled here.
+    for (const state of ['target','mismatch','preimage']) {
+        const id=randomUUID(), token=randomUUID();
+        const start=Date.now()-1, at=n=>new Date(start+n);
+        const head={_id:'apply',token,heartbeat:at(1),allowStaleUnlock:false};
+        await lock.insertOne(head,{writeConcern:{w:'majority'}});
+        const phase=step=>({step,nodeName:null,index:1,count:1});
+        const events=[
+            ['snapshot','started',0],['snapshot','succeeded',100],['servers','started',100],['servers','succeeded',200],
+            ['prepare','started',200],['prepare','succeeded',300],['publish','started',300],['publish','unknown',8000],
+        ].map(([step,result,time])=>({...phase(step),result,at:at(time),...(result==='unknown'&&{error:'unconfirmed'})}));
+        const old={_id:id,binding:sha('a'),kind:'apply',status:'unknown',error:'unconfirmed',current:phase('publish'),
+            events,revision:7,completed:0,total:0,finishedAt:at(8000),updatedAt:at(8000),expiresAt:at(1_000_000),
+            ...(state==='preimage'&&{preimage:{main:before.main,bridge:before.bridge,agent:before.agent,nodeId:evidence.nodeId}})};
+        const oldJournal=db.db.collection('rebuild_operations');
+        await oldJournal.insertOne(old,{writeConcern:{w:'majority'}});
+        await lock.updateOne({_id:'apply',token},{$set:{heartbeat:at(400)}},{writeConcern:{w:'majority'}});
+        let observations=0, effects=0;
+        const recovery=()=>createMembershipResolution({Link,Node,locks:makeLocks(lock,()=>start+200_000),
+            invalidate:async()=>{effects++;},async observeLegacy(row,verify){
+                observations++;
+                assert.deepEqual(row,old);
+                assert.equal(await verify(),true);
+                if(state==='mismatch') return {reason:'mismatch', profiles:['main','agent','private fixture sentinel']};
+                return {status:state==='target'?'succeeded':'not-dispatched',async settle(session){
+                    if(state==='target') await published.insertOne({_id:id},{session});
+                }};
+            },
+        });
+        const result=await recovery().resolve(id,sha('b'));
+        const expected=state==='target'?'succeeded':state==='preimage'?'not-dispatched':'unknown';
+        assert.equal(result.status,expected,JSON.stringify(result));
+        assert.equal(observations,1);
+        if (state==='mismatch') {
+            assert.deepEqual(result.profiles,['main','agent']);
+            assert.equal(await journal.findOne({_id:id},read),null);
+            assert.deepEqual(await lock.findOne({_id:'apply'},read),{...head,heartbeat:at(400)});
+            await lock.deleteOne({_id:'apply',token},{writeConcern:{w:'majority'}}); // disposable fixture between cases
+        } else {
+            assert.deepEqual(await recovery().resolve(id,sha('b')),result);
+            assert.deepEqual(await recovery().resolve(id,sha('c')),result);
+            assert.equal(observations,1);
+            assert.equal(effects,state==='target'?1:0);
+            assert.equal((await journal.findOne({_id:id},read)).status,expected);
+            assert.equal(await lock.findOne({_id:'apply'},read),null);
+        }
+        assert.equal(Boolean(await published.findOne({_id:id},read)),state==='target');
+        assert.deepEqual(await oldJournal.findOne({_id:id},read),old);
     }
 });
