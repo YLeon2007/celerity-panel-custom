@@ -8,6 +8,7 @@ const { stockSyncIsNoop } = require('./rebuildTransitMainApply');
 const failure = code => Object.assign(new Error(code), { code });
 const need = (value, code = 'REBUILD_PREVIEW_CHANGED') => { if (!value) throw failure(code); };
 const configPath = '/etc/cc-agent/config.json';
+const agentReadinessBudgetMs = 30_000;
 const transportReasons = new Set(['ssh-timeout', 'ssh-no-reply', 'missing-exit', 'invalid-reply', 'remote-refused', 'sequence']);
 const localReasons = new Map([['REBUILD_PREVIEW_CHANGED', 'preimage'], ['REBUILD_LOCK_LOST', 'lock'],
     ['REBUILD_MEMBERSHIP_AGENT_CONNECTION_CHANGED', 'agent-connection'],
@@ -82,24 +83,33 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
         return proof;
     };
     const ready = async guard => {
-        const until = performance.now() + 5000;
-        do {
+        const until = performance.now() + agentReadinessBudgetMs;
+        const unready = 'REBUILD_MEMBERSHIP_AGENT_UNREADY';
+        while (performance.now() < until) {
             await guard();
             const timeout = Math.min(1000, Math.floor(until - performance.now()));
-            need(timeout > 0, 'REBUILD_MEMBERSHIP_AGENT_UNREADY');
+            need(timeout > 0, unready);
+            let reply;
             try {
-                const reply = await sync._sendAgentRequest(card, 'GET', '/health', null, { timeout });
-                need(reply?.status === 200 && performance.now() < until, 'REBUILD_MEMBERSHIP_AGENT_UNREADY');
-                await guard();
-                return;
+                reply = await sync._sendAgentRequest(card, 'GET', '/health', null, { timeout });
             } catch (error) {
                 // A started Type=simple unit may not yet listen. Retry only
                 // bounded readiness observations, never the start or /sync.
-                if (!['ECONNREFUSED', 'AGENT_OBSERVATION_TIMEOUT'].includes(error?.code)) throw error;
-                await pause(100);
+                // Axios can report its request timer before the AbortSignal.
+                const axiosTimeout = error?.isAxiosError === true && error.request && error.code === 'ECONNABORTED';
+                if (error?.response || error?.request?.res || error?.httpStatus != null ||
+                    (!axiosTimeout && !['ECONNREFUSED', 'AGENT_OBSERVATION_TIMEOUT'].includes(error?.code))) throw error;
+                const remaining = until - performance.now();
+                if (remaining <= 0) break;
+                await pause(Math.min(100, remaining));
+                continue;
             }
-        } while (performance.now() < until);
-        throw failure('REBUILD_MEMBERSHIP_AGENT_UNREADY');
+            need(reply?.status === 200 && performance.now() < until, unready);
+            await guard();
+            need(performance.now() < until, unready);
+            return;
+        }
+        throw failure(unready);
     };
     try {
         await verifyTrust();

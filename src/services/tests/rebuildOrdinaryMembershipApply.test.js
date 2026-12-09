@@ -70,7 +70,7 @@ function query(value) {
 // Run the actual service/coordinator, stock transport and stock authenticated
 // sync, with no listeners or live SSH/Mongo. File, manager and commit effects
 // are explicit state transitions at the wire and model boundaries.
-function fixture(t, {fault, flag, edited=false}={}) {
+function fixture(t, {fault, flag, edited=false, healthProbe}={}) {
     const env={C3_REBUILD_ENABLED:'true',ENCRYPTION_KEY:'fixture-root'.repeat(4)};
     if(flag!==undefined)env.C3_REBUILD_CHAIN_APPLY=flag;
     // Do not load the panel's dotenv or log files from the fixture.
@@ -155,6 +155,7 @@ function fixture(t, {fault, flag, edited=false}={}) {
                 [pin(n),pin(n,'bridge')]:[pin(n,'bridge')]));
             if(cmd.endsWith(' 62080 agent-config-pin')){
                 assert.ok(reader&&active);const [main,generation]=pin(n), agentConfig=['1','2',String(configGen)];
+                if(fault==='runtime-proof'&&mainPublished)return ok('{}');
                 return ok(JSON.stringify({main,generation,xray:[xray,'a'.repeat(32)],agent:[agent,'b'.repeat(32),100+agent],
                     agentConfig,agentConfigPin:{sha256:digest(config),generation:agentConfig,metadata:[384,0,0]},
                     metadata:[416,0,0],tls:true,token:digest(token),flows:JSON.parse(config).inbounds.map(({tag,flow})=>[tag,flow])}));
@@ -310,6 +311,7 @@ function fixture(t, {fault, flag, edited=false}={}) {
             if(options.url.endsWith('/health')){
                 events.push('health');assert.equal(options.method,'GET');
                 assert.equal(options.url,`https://${card.ip}:62080/health`);
+                if(healthProbe)return healthProbe(options);
                 return {status:fault==='recovery-health-refused'?401:fault==='health'?204:200};
             }
             assert.equal(options.url,`https://${card.ip}:62080/sync`);assert.equal(options.method,'POST');
@@ -339,6 +341,79 @@ function fixture(t, {fault, flag, edited=false}={}) {
 
 const lifecycle=['stop','stage-main','stage-bridge','put','agent-config','start','health','sync','dispose',
     'stamp-source','save-receipt','commit','nodes','subscriptions','topology'];
+
+test('unset Add waits for an agent listener that needs six seconds',async t=>{
+    let listenerReady,probes=0;
+    const f=fixture(t,{healthProbe:({timeout})=>{
+        const now=performance.now();
+        listenerReady??=now+6000;
+        assert.ok(timeout>0&&timeout<=1000);
+        probes++;
+        if(now<listenerReady)throw Object.assign(new Error('listener has not bound'),{code:'ECONNREFUSED'});
+        return {status:200};
+    }}),p=await f.run(true);
+    assert.equal(p.clientChangesConfirmable,true);
+    try { assert.equal((await f.run(false,f.consent(p))).allowed,true); }
+    catch(error) { assert.fail(`${error.code} ${JSON.stringify(f.warnings)}`); }
+    assert.ok(probes>1);
+    const firstProbe=lifecycle.indexOf('health');
+    assert.deepEqual(f.events,[...lifecycle.slice(0,firstProbe),...Array(probes).fill('health'),...lifecycle.slice(firstProbe+1)]);
+    assert.equal(f.retained(),false);
+    assert.deepEqual(f.warnings,[]);
+});
+
+test('unset Add retains uncertainty when health answers but runtime proof is unavailable',async t=>{
+    const f=fixture(t,{fault:'runtime-proof'}),p=await f.run(true);
+    assert.equal(p.clientChangesConfirmable,true);
+    await assert.rejects(f.run(false,f.consent(p)),unconfirmed);
+    assert.deepEqual(f.events,[...lifecycle.slice(0,7),'dispose']);
+    assert.equal(f.retained(),true);
+    assert.deepEqual(f.warnings,[{event:'rebuild.membership.unknown',phase:'agent-health',reason:'agent-connection'}]);
+});
+
+test('unset Add retries an Axios readiness timeout with no HTTP reply',async t=>{
+    let probes=0;
+    const f=fixture(t,{healthProbe:()=>{
+        if(++probes===1)throw new (require('axios').AxiosError)('synthetic timeout','ECONNABORTED',{},{});
+        return {status:200};
+    }}),p=await f.run(true);
+    assert.equal(p.clientChangesConfirmable,true);
+    try { assert.equal((await f.run(false,f.consent(p))).allowed,true); }
+    catch(error) { assert.fail(`${error.code} ${JSON.stringify(f.warnings)}`); }
+    assert.deepEqual(f.events,[...lifecycle.slice(0,7),'health',...lifecycle.slice(7)]);
+    assert.deepEqual(f.warnings,[]);
+});
+
+test('unset Add refuses to retry an HTTP authentication failure',async t=>{
+    const f=fixture(t,{healthProbe:()=>({status:401})}),p=await f.run(true);
+    assert.equal(p.clientChangesConfirmable,true);
+    await assert.rejects(f.run(false,f.consent(p)),unconfirmed);
+    assert.deepEqual(f.events,[...lifecycle.slice(0,7),'dispose']);
+    assert.equal(f.retained(),true);
+    assert.deepEqual(f.warnings,[{event:'rebuild.membership.unknown',phase:'agent-health',reason:'unconfirmed'}]);
+});
+
+test('unset Add clips the final health probe to the 30-second deadline and rejects a late 200',async t=>{
+    let now=0;
+    t.mock.method(performance,'now',()=>now);
+    const timeouts=[];
+    const f=fixture(t,{healthProbe:({timeout})=>{
+        timeouts.push(timeout);
+        if(timeouts.length===1){
+            now=29_750;
+            throw Object.assign(new Error('listener has not bound'),{code:'ECONNREFUSED'});
+        }
+        now=30_000;
+        return {status:200};
+    }}),p=await f.run(true);
+    assert.equal(p.clientChangesConfirmable,true);
+    await assert.rejects(f.run(false,f.consent(p)),unconfirmed);
+    assert.deepEqual(timeouts,[1000,250]);
+    assert.deepEqual(f.events,[...lifecycle.slice(0,7),'health','dispose']);
+    assert.equal(f.retained(),true);
+    assert.deepEqual(f.warnings,[{event:'rebuild.membership.unknown',phase:'agent-health',reason:'health'}]);
+});
+
 test('unset Add completes after stock health and online publication while the agent is stopped',async t=>{
     const f=fixture(t,{fault:'post-node-health'}),p=await f.run(true);
     assert.equal(p.clientChangesConfirmable,true);
