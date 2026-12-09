@@ -6,6 +6,7 @@ const { createFileCutoverJournal, readMainCutover, MAIN_CUTOVER_JOURNAL_DIR } = 
 const { projectFencePredicate } = require('./rebuildMainFenceChecks');
 const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 const { legacyOwner, proveLegacyOwner } = require('./rebuildLegacyMembershipJournal');
+const { proveMainCutoverOwner } = require('./rebuildMainCutoverOwnerHistory');
 const error = code => Object.assign(new Error(code), {code});
 const installOwners = new WeakMap();
 const installOwner = retain => installOwners.get(retain);
@@ -198,6 +199,101 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             return await recover(fence);
         }
         finally { recoveringMembership.delete(row.token); }
+    }
+    // Internal restart recovery of the exact promoted owner. The application
+    // supplies its durable terminal proof and handles reads of completed work.
+    async function withMainCutoverRecovery(db, id, recover) {
+        const lost = () => error('REBUILD_LOCK_LOST');
+        if (!validGeneration(id) || typeof recover !== 'function' || typeof db?.collection !== 'function' ||
+            !db.db || !sameDb(db)) throw lost();
+        if ([...(held.getStore()?.values() ?? [])].some(lease => lease.active)) throw lost();
+        let row, identity, roster;
+        try {
+            row = await store.findOne({ _id: rowId }, cutoverRead);
+            if (row !== null) {
+                identity = Object.freeze(mainRowIdentity(row));
+                if (identity.scope !== id || identity.operationId !== id) throw lost();
+                roster = Object.freeze(writerRoster(row.cutoverNodes));
+            }
+        } catch { throw lost(); }
+        if (row === null) throw error('REBUILD_MAIN_CUTOVER_NOT_RETAINED');
+        if (active.has(row.token) || releasingCutovers.has(row.token)) throw error('REBUILD_BUSY');
+        releasingCutovers.add(row.token);
+        try {
+            return await withNodes(roster, async () => {
+                const leases = roster.map(id => held.getStore()?.get(id));
+                if (leases.some(lease => !lease?.active || lease.handback)) throw lost();
+                let handBack;
+                const settled = new Promise(resolve => { handBack = resolve; });
+                for (const lease of leases) lease.handback = settled;
+
+                const filter = exactLock(row);
+                let live = true, phase = 'open', released = false, checks = 0, pendingRelease, deleting = false, journal, head;
+                const owns = () => live && releasingCutovers.has(row.token) && !active.has(row.token) &&
+                    roster.every((id, i) => leases[i].active && held.getStore()?.get(id) === leases[i]);
+                const check = async (durable = false) => {
+                    if (!owns() || !['open', 'proving'].includes(phase)) throw lost();
+                    checks++;
+                    try {
+                        if (!await proveMainCutoverOwner(db.db, lockName, row)) throw lost();
+                        const exact = await store.findOne(filter, cutoverRead);
+                        if (!owns() || !exact || !isDeepStrictEqual(exact, row) ||
+                            !['open', 'proving'].includes(phase) || readMainCutover(journal, identity, durable).head !== head) throw lost();
+                        return true;
+                    } catch {
+                        phase = 'closed';
+                        throw lost();
+                    } finally { checks--; }
+                };
+                const verify = () => check();
+                async function releaseExact(prove) {
+                    try {
+                        await verify();
+                        if (await prove() !== true) throw lost();
+                        await check(true);
+                        if (!owns() || phase !== 'proving' || checks) throw lost();
+                    } catch {
+                        phase = 'closed';
+                        throw lost();
+                    }
+                    phase = 'closed';
+                    deleting = true;
+                    const unconfirmed = () => error('REBUILD_MAIN_CUTOVER_RELEASE_UNCONFIRMED');
+                    let ack;
+                    try {
+                        // The exact singleton preimage permits at most one
+                        // deletion. deleteMany has no retryable-write replay.
+                        ack = await store.deleteMany(filter, cutoverWrite);
+                    } catch { throw unconfirmed(); }
+                    if (ack?.acknowledged === true && ack.deletedCount === 0) throw lost();
+                    if (!one(ack, 'deletedCount')) throw unconfirmed();
+                    try { if (await store.findOne({ _id: rowId, token: row.token }, cutoverRead) !== null) throw unconfirmed(); }
+                    catch { throw unconfirmed(); }
+                    released = true;
+                    return true;
+                }
+                function release(prove) {
+                    if (!owns() || phase !== 'open' || checks || typeof prove !== 'function') return Promise.reject(lost());
+                    phase = 'proving';
+                    pendingRelease = releaseExact(prove);
+                    void pendingRelease.catch(() => {});
+                    return pendingRelease;
+                }
+                try {
+                    try {
+                        journal = createFileCutoverJournal({ directory: cutoverJournalDirectory });
+                        head = readMainCutover(journal, identity, true).head;
+                    } catch { throw lost(); }
+                    await check(true);
+                    return await recover(Object.freeze({ identity, roster, verify, release }));
+                } finally {
+                    live = false;
+                    // Keep the leases until an already-started delete settles.
+                    if (deleting) await pendingRelease.catch(() => {});
+                    handBack(released);
+                }
+            });
+        } finally { releasingCutovers.delete(row.token); }
     }
     async function releaseOrphanHealth() {
         const prior=await store.findOne({_id:rowId,healthOnly:true},cutoverRead);
@@ -645,7 +741,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         } catch { throw blocked(); }
     }
     return {run,runLinkHealth:fn=>run(fn,undefined,healthPublication),runRestore,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed,
-        withMembershipRecovery,membershipActive:id=>activeMembership.has(id)};
+        withMainCutoverRecovery,withMembershipRecovery,membershipActive:id=>activeMembership.has(id)};
 }
 const assertAgentWriterAllowed = async nodeId => makeLocks().assertAgentWriterAllowed(nodeId);
 module.exports={withNode,withNodes,withClassicAgentWriter,nodeLockVerifier,applyWriterVerifier,makeLocks,installOwner,cutoverOwner,membershipOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent,REBUILD_LOCK_COLLECTION:lockName};
