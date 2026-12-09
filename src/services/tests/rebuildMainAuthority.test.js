@@ -7,7 +7,7 @@ const { join } = require('node:path');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { appliedLink } = require('../rebuildAppliedLink');
 const { planSerialScopedTransition } = require('../rebuildTransitActivationPlan');
-const { createSerialMainAuthority, mainCardIdentity } = require('../rebuildMainAuthority');
+const { createSerialMainAuthority, mainCardIdentity, observeMain } = require('../rebuildMainAuthority');
 const { geoFixture, expectedTailRoute } = require('./helpers/rebuildMainAuthorityGeoFixture');
 
 const id = n => n.toString(16).padStart(24, '0');
@@ -110,6 +110,21 @@ for (const [scenario, expected] of [['write-then-restart', true], ['write-then-r
         assert.deepEqual(JSON.parse(result.stdout), { observer: expected, receiver: expected, membership: expected });
     });
 }
+
+test('only MAIN recovery plan reads accept established sockets owned by the verified agent', async () => {
+    const node = { ip: '192.0.2.1', xray: { agentTls: false, agentToken: 'synthetic-agent-token' } };
+    for (const [mode, expectedMode, expected] of [['plan', 'main-recovery-plan', true], [true, 'main-recovery', false]]) {
+        let command;
+        const transport = { async observeMain(input) { command = input; return { code: 70, stderr: '', stdout: 'observe-listener' }; } };
+        await assert.rejects(observeMain(transport, node, false, false, mode), refused);
+        assert.match(command, new RegExp(` 62080 ${expectedMode}$`));
+        const result = spawnSync('/usr/bin/python3', ['-IB', join(__dirname, 'helpers/agentConfigEpochFixture.py'), 'listener-roster'],
+            { input: command, encoding: 'utf8', timeout: 5000 });
+        assert.ifError(result.error);
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout), { owned: expected, foreign: false, inactive: false, idle: true });
+    }
+});
 
 test('selected authority advances only the matching staged agent config pin and binds terminal evidence', async () => {
     const f = fixture(false, { rollover: true }), step = f.selectedMainTransition;

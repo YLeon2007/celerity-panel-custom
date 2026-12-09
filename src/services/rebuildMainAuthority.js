@@ -154,7 +154,7 @@ def reconciled(inv):
     assert len(lines) < 128 and sum(line.endswith(b'[main] Startup stats discarded (cold-start reset)') for line in lines) == 1
     assert not any(marker in line for marker in denied for line in lines)
 
-def owns_port(pid, port, require_idle=False, retiring_ok=False):
+def owns_port(pid, port, require_idle=False, retiring_ok=False, established_ok=False):
     own = set()
     path = '/proc/'+str(pid) if pid else '/proc/self'
     if pid:
@@ -172,6 +172,8 @@ def owns_port(pid, port, require_idle=False, retiring_ok=False):
             if int(raw_port,16) != port: continue
             if fields[3] == '0A':
                 found.append(addr == wildcard and fields[9] in own)
+            elif established_ok and fields[3] == '01' and fields[9] in own:
+                continue
             elif require_idle:
                 # Recovery health can leave a socket in TCP teardown. Do
                 # not admit a connection still open on the server side.
@@ -182,8 +184,9 @@ def main():
     global check
     xbin = '/usr/local/bin/xray'; abin = '/usr/local/bin/cc-agent'; main = '/usr/local/etc/xray/config.json'
     args = [[xbin.encode(),b'run',flag,main.encode(),b''] for flag in (b'-c', b'-config')]
-    recovering = len(sys.argv) == 3 and sys.argv[2] in ('membership-recovery','main-recovery')
-    inverse = recovering and sys.argv[2] == 'main-recovery'
+    plan_read = len(sys.argv) == 3 and sys.argv[2] == 'main-recovery-plan'
+    recovering = len(sys.argv) == 3 and sys.argv[2] in ('membership-recovery','main-recovery','main-recovery-plan')
+    inverse = recovering and sys.argv[2] != 'membership-recovery'
     xray_unit = lambda: unit('xray.service',xbin,args,True) if inverse else unit('xray.service',xbin,args)
     agent_unit = lambda: recovery_agent(abin) if inverse else (None,unit('cc-agent.service',abin,[[abin.encode(),b'']]))
     check = 'observe-xray-unit'
@@ -212,7 +215,9 @@ def main():
     check = 'observe-listener'
     if inverse and a:
         assert os.readlink('/proc/'+str(a[0])+'/ns/net') == os.readlink('/proc/self/ns/net')
-    if inverse: owns_port(a[0] if a else None,port,True,True)
+    # Reading managed tags to reconstruct a plan is compatible with active
+    # health traffic owned by the verified listener process.
+    if inverse: owns_port(a[0] if a else None,port,True,True,plan_read)
     else: owns_port(a[0],port,recovering)
     check = 'observe-agent-config-epoch'
     off_max = max(off_before, boot_offset_lower())
@@ -234,10 +239,10 @@ def main():
     result = dict(main=hashlib.sha256(data).hexdigest(),metadata=[stat.S_IMODE(s.st_mode),s.st_uid,s.st_gid],
         generation=gen(s),xray=x[:2],agent=a[:3] if a else None,agentConfig=gen(ac),token=hashlib.sha256(token.encode()).hexdigest(),tls=tls,flows=flows)
     if len(sys.argv) == 3:
-        assert sys.argv[2] in ('agent-config-pin','membership-recovery','main-recovery')
+        assert sys.argv[2] in ('agent-config-pin','membership-recovery','main-recovery','main-recovery-plan')
         if recovering:
             check = 'observe-listener'
-            if inverse: owns_port(a[0] if a else None,port,True,True)
+            if inverse: owns_port(a[0] if a else None,port,True,True,plan_read)
             else: owns_port(a[0],port,True)
             result['xrayLoadedMain'] = s.st_ctime_ns - off_max <= x[2]*10**9//os.sysconf('SC_CLK_TCK')
         if inverse and a is None:
@@ -274,7 +279,8 @@ async function observeMain(transport, node, rollover = false, membershipRecovery
         typeof node.xray?.agentToken === 'string' && node.xray.agentToken));
     let result;
     try {
-        const mode = mainRecovery ? ' main-recovery' : membershipRecovery ? ' membership-recovery' : rollover ? ' agent-config-pin' : '';
+        const mode = mainRecovery === 'plan' ? ' main-recovery-plan' : mainRecovery ? ' main-recovery' :
+            membershipRecovery ? ' membership-recovery' : rollover ? ' agent-config-pin' : '';
         result = await transport.observeMain(`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(observeScript)} ${agentPort}${mode}`);
     } catch (err) { logMainFenceCheck('observe-transport'); throw err; }
     if (result?.code !== 0 || result.stderr !== '' || typeof result.stdout !== 'string') {

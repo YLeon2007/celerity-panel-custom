@@ -105,9 +105,51 @@ def exercise(command, case, config=None):
     print(json.dumps({'observer': observed, 'receiver': loaded, 'membership': window}))
 
 
+def exercise_listener_roster(command):
+    args = shlex.split(command)
+    flag = args.index('-c')
+    source, sentinel, tail = args[flag+1].partition('\ntry: main()\n')
+    assert sentinel and tail
+    ns = {}
+    exec(compile(source, '<observer>', 'exec'), ns)
+    info = SimpleNamespace(st_dev=1, st_ino=2, st_ctime_ns=0,
+                           st_mode=stat.S_IFREG | 0o600, st_uid=0, st_gid=0)
+    unit = (42, 'a'*32, 100, '')
+
+    def attempt(accepted_inode=None, active=True):
+        row = {'InvocationID': 'a'*32, 'InactiveEnterTimestampMonotonic': '1'}
+        port = f'{int(args[flag+2]):04X}'
+        sockets = [f'0: 00000000:{port} 00000000:0000 0A 0 0 0 0 0 20'] if active else []
+        if accepted_inode:
+            sockets.append(f'1: 0100007F:{port} 0100007F:1234 01 0 0 0 0 0 {accepted_inode}')
+
+        def fake_open(path):
+            return io.StringIO('\n'.join(['header', *(sockets if path.endswith('/tcp') else [])]))
+
+        ns.update(unit=lambda *_: (43, 'b'*32, 100, ''), recovery_agent=lambda *_: (row, unit if active else None),
+                  reconciled=lambda *_: None, boot_offset_lower=lambda: 0, open=fake_open,
+                  file=lambda *_: (info, b'{"token":"fixture"}'),
+                  os=SimpleNamespace(readlink=lambda path: {'/proc/42/fd/1':'socket:[20]',
+                      '/proc/42/fd/2':'socket:[22]'}.get(path, 'net:[1]'), listdir=lambda *_: ['1','2'],
+                      stat=lambda *_, **__: info, sysconf=lambda _: 100))
+        out = io.StringIO()
+        with patch.object(sys, 'argv', ['observer', *args[flag+2:]]), contextlib.redirect_stdout(out):
+            try:
+                exec(compile(sentinel+tail, '<observer>', 'exec'), ns)
+            except SystemExit as exc:
+                assert exc.code == 70 and out.getvalue() == 'observe-listener\n'
+                return False
+        assert json.loads(out.getvalue())['flows'] == [['vless-in', None]]
+        return True
+
+    print(json.dumps({'owned': attempt(22), 'foreign': attempt(23), 'inactive': attempt(22, False), 'idle': attempt()}))
+
+
 if __name__ == '__main__':
     text = sys.stdin.read()
     if sys.argv[1] == 'semantic':
         exercise(case='write-then-restart', **json.loads(text))
+    elif sys.argv[1] == 'listener-roster':
+        exercise_listener_roster(text)
     else:
         exercise(text, sys.argv[1])

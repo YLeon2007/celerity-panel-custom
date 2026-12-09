@@ -460,7 +460,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     // Untouched peers may have no agent. Only observed managed
                     // tags may participate in the journal's planner digest.
                     let managed;
-                    try { managed=(await observeMain(transport,card,false,false,true)).flows.map(([tag])=>tag); }
+                    try { managed=(await observeMain(transport,card,false,false,'plan')).flows.map(([tag])=>tag); }
                     catch { /* Its absence prevents this node taking a journal step. */ }
                     peers.set(peer,{authoritySha256,managed});
                 }
