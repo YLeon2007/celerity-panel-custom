@@ -111,18 +111,22 @@ for (const [scenario, expected] of [['write-then-restart', true], ['write-then-r
     });
 }
 
-test('only MAIN recovery plan reads accept established sockets owned by the verified agent', async () => {
+test('recovery observers accept established sockets only from the verified agent', async () => {
     const node = { ip: '192.0.2.1', xray: { agentTls: false, agentToken: 'synthetic-agent-token' } };
-    for (const [mode, expectedMode, expected] of [['plan', 'main-recovery-plan', true], [true, 'main-recovery', false]]) {
+    for (const [main, membership, expectedMode] of [
+        ['plan', false, 'main-recovery-plan'], [true, false, 'main-recovery'], [false, true, 'membership-recovery'],
+    ]) {
         let command;
         const transport = { async observeMain(input) { command = input; return { code: 70, stderr: '', stdout: 'observe-listener' }; } };
-        await assert.rejects(observeMain(transport, node, false, false, mode), refused);
+        await assert.rejects(observeMain(transport, node, false, membership, main), refused);
         assert.match(command, new RegExp(` 62080 ${expectedMode}$`));
         const result = spawnSync('/usr/bin/python3', ['-IB', join(__dirname, 'helpers/agentConfigEpochFixture.py'), 'listener-roster'],
             { input: command, encoding: 'utf8', timeout: 5000 });
         assert.ifError(result.error);
         assert.equal(result.status, 0, result.stderr);
-        assert.deepEqual(JSON.parse(result.stdout), { owned: expected, foreign: false, inactive: false, idle: true });
+        assert.deepEqual(JSON.parse(result.stdout), { mode: expectedMode, owned: true, foreign: false,
+            inactive: expectedMode === 'membership-recovery' ? null : false, idle: true,
+            wrongListener: false, timeWait: true, closing: expectedMode !== 'membership-recovery' });
     }
 });
 

@@ -64,7 +64,7 @@ def exercise(command, case, config=None):
     ns = {}
     exec(compile(source, '<observer>', 'exec'), ns)
     ns.update(file=lambda *_: (info, b'{"token":"fixture"}' if config is None else config.encode()), unit=lambda *_: (PID, row['InvocationID'], TICKS, ''),
-              owns_port=lambda *_: None, open=lambda *_: io.BytesIO(legacy),
+              owns_port=lambda *_, **__: None, open=lambda *_: io.BytesIO(legacy),
               os=SimpleNamespace(sysconf=lambda _: 100, stat=lambda *a, **kw: info))
     buf = io.StringIO()
     with patch.object(sys, 'argv', ['observer', *args[flag+2:]]), patch.object(time, 'clock_gettime_ns', clocks()), contextlib.redirect_stdout(buf):
@@ -116,17 +116,20 @@ def exercise_listener_roster(command):
                            st_mode=stat.S_IFREG | 0o600, st_uid=0, st_gid=0)
     unit = (42, 'a'*32, 100, '')
 
-    def attempt(accepted_inode=None, active=True):
+    mode = args[flag+3]
+
+    def attempt(accepted_inode=None, active=True, state='01', listener_inode=20):
         row = {'InvocationID': 'a'*32, 'InactiveEnterTimestampMonotonic': '1'}
         port = f'{int(args[flag+2]):04X}'
-        sockets = [f'0: 00000000:{port} 00000000:0000 0A 0 0 0 0 0 20'] if active else []
+        sockets = [f'0: 00000000:{port} 00000000:0000 0A 0 0 0 0 0 {listener_inode}'] if active else []
         if accepted_inode:
-            sockets.append(f'1: 0100007F:{port} 0100007F:1234 01 0 0 0 0 0 {accepted_inode}')
+            sockets.append(f'1: 0100007F:{port} 0100007F:1234 {state} 0 0 0 0 0 {accepted_inode}')
 
         def fake_open(path):
             return io.StringIO('\n'.join(['header', *(sockets if path.endswith('/tcp') else [])]))
 
-        ns.update(unit=lambda *_: (43, 'b'*32, 100, ''), recovery_agent=lambda *_: (row, unit if active else None),
+        ns.update(unit=lambda name, *_: unit if name == 'cc-agent.service' else (43, 'b'*32, 100, ''),
+                  recovery_agent=lambda *_: (row, unit if active else None),
                   reconciled=lambda *_: None, boot_offset_lower=lambda: 0, open=fake_open,
                   file=lambda *_: (info, b'{"token":"fixture"}'),
                   os=SimpleNamespace(readlink=lambda path: {'/proc/42/fd/1':'socket:[20]',
@@ -142,7 +145,10 @@ def exercise_listener_roster(command):
         assert json.loads(out.getvalue())['flows'] == [['vless-in', None]]
         return True
 
-    print(json.dumps({'owned': attempt(22), 'foreign': attempt(23), 'inactive': attempt(22, False), 'idle': attempt()}))
+    print(json.dumps({'mode': mode, 'owned': attempt(22), 'foreign': attempt(23),
+                      'inactive': None if mode == 'membership-recovery' else attempt(22, False),
+                      'idle': attempt(), 'wrongListener': attempt(listener_inode=23),
+                      'timeWait': attempt(23, state='06'), 'closing': attempt(23, state='04')}))
 
 
 if __name__ == '__main__':

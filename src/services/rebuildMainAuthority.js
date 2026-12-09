@@ -175,8 +175,7 @@ def owns_port(pid, port, require_idle=False, retiring_ok=False, established_ok=F
             elif established_ok and fields[3] == '01' and fields[9] in own:
                 continue
             elif require_idle:
-                # Recovery health can leave a socket in TCP teardown. Do
-                # not admit a connection still open on the server side.
+                # Recovery health can leave a socket in TCP teardown.
                 assert fields[3] == '06' or retiring_ok and fields[3] in ('04','05','09','0B')
     assert (found and all(found)) if pid else not found
 
@@ -184,7 +183,6 @@ def main():
     global check
     xbin = '/usr/local/bin/xray'; abin = '/usr/local/bin/cc-agent'; main = '/usr/local/etc/xray/config.json'
     args = [[xbin.encode(),b'run',flag,main.encode(),b''] for flag in (b'-c', b'-config')]
-    plan_read = len(sys.argv) == 3 and sys.argv[2] == 'main-recovery-plan'
     recovering = len(sys.argv) == 3 and sys.argv[2] in ('membership-recovery','main-recovery','main-recovery-plan')
     inverse = recovering and sys.argv[2] != 'membership-recovery'
     xray_unit = lambda: unit('xray.service',xbin,args,True) if inverse else unit('xray.service',xbin,args)
@@ -215,10 +213,12 @@ def main():
     check = 'observe-listener'
     if inverse and a:
         assert os.readlink('/proc/'+str(a[0])+'/ns/net') == os.readlink('/proc/self/ns/net')
-    # Reading managed tags to reconstruct a plan is compatible with active
-    # health traffic owned by the verified listener process.
-    if inverse: owns_port(a[0] if a else None,port,True,True,plan_read)
-    else: owns_port(a[0],port,recovering)
+    # Recovery observations allow active health traffic owned by the
+    # verified listener process.
+    def observe_listener():
+        owns_port(a[0] if a else None, port, require_idle=recovering,
+                  retiring_ok=inverse, established_ok=recovering)
+    observe_listener()
     check = 'observe-agent-config-epoch'
     off_max = max(off_before, boot_offset_lower())
     if a:
@@ -242,8 +242,7 @@ def main():
         assert sys.argv[2] in ('agent-config-pin','membership-recovery','main-recovery','main-recovery-plan')
         if recovering:
             check = 'observe-listener'
-            if inverse: owns_port(a[0] if a else None,port,True,True,plan_read)
-            else: owns_port(a[0],port,True)
+            observe_listener()
             result['xrayLoadedMain'] = s.st_ctime_ns - off_max <= x[2]*10**9//os.sysconf('SC_CLK_TCK')
         if inverse and a is None:
             result['agentStoppedEpoch'] = [arow['InvocationID'],arow['InactiveEnterTimestampMonotonic']]
