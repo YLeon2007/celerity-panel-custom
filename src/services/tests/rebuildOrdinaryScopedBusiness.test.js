@@ -83,6 +83,12 @@ function fixture(t, { fault, prior = EAST, desired = THIRD, options } = {}) {
             async invalidate({ subscriberPublication }) { assert.equal(subscriberPublication, true); trace.push('invalidate'); },
         });
         if (fault === 'before-open') store.current.links.get(FIRST).foreign = true;
+        if (fault === 'opening-telemetry') {
+            Object.assign(store.current.nodes.get(P), {
+                agentLastSeen: new Date(1700000000000), updatedAt: new Date(1700000000001),
+            });
+            store.current.links.get(FIRST).latencyMs = new BSON.Int32(72);
+        }
         const result = await prepared.run({ journal, artifacts, peers, timeout: 30000,
             readDirectAuthority: async id => peers.get(id).direct,
             async openGuardedWindow(id, transport, opts) {
@@ -200,6 +206,17 @@ test('acknowledged commit admits an independent health sample', async t => {
     assert.equal((await f.run()).status, 'applied');
     assertApplied(f);
     assert.equal(f.store.current.links.get(FIRST).latencyMs.valueOf(), 96);
+});
+
+test('opening admits newer telemetry and settles against exact transaction rows', async t => {
+    const f = fixture(t, { fault: 'opening-telemetry' });
+    assert.deepEqual(await f.run(), { status: 'applied', retryAllowed: false });
+    assert.equal(f.store.commits.length, 1);
+    assert.equal(f.store.owner, undefined);
+    const card = f.store.current.nodes.get(P);
+    assert.equal(card.agentLastSeen.getTime(), 1700000000000);
+    assert.equal(card.updatedAt.getTime(), 1700000000001);
+    assert.equal(f.store.current.links.get(FIRST).latencyMs.valueOf(), 72);
 });
 
 for (const fault of ['cas', 'commit', 'connections-at-ack', 'postimage', 'release', 'handback']) {

@@ -169,12 +169,19 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
     const guard = confirmedRelayExitPins(compileRebuildGraph(composition), portalId);
     const cardUpdate = { $set: { [publicationField]: publication, ...(guard.length && { [PIN_FIELD]: guard }) },
         ...(!guard.length && { $unset: { [PIN_FIELD]: '' } }) };
-    const cardAfter = postimage(admittedCard.exact, cardUpdate);
+    const admittedCardImage = mainPublicationNodeImage(admittedCard.exact);
+    const admittedLinkImages = new Map([...admittedLinks].map(([id, { exact }]) => [id, mainPublicationImage(exact)]));
     const checkPreimages = async session => {
         try {
-            need((await readCard(session)).bytes.equals(admittedCard.bytes));
+            const card = await readCard(session);
+            need(mainPublicationNodeImage(card.exact).equals(admittedCardImage));
             const links = await readLinks(session);
-            need(links.size === admittedLinks.size && [...admittedLinks].every(([id, row]) => links.get(id)?.bytes.equals(row.bytes)));
+            need(links.size === admittedLinkImages.size);
+            for (const [id, image] of admittedLinkImages) {
+                const link = links.get(id);
+                need(link && mainPublicationImage(link.exact).equals(image));
+            }
+            return { card, links };
         } catch (error) { throw businessFailure(error); }
     };
     await checkPreimages();
@@ -195,7 +202,7 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
             held();
             need(typeof verifyRelease === 'function' && typeof verifyCommitConnections === 'function' &&
                 peers instanceof Map && peers.size === direct.size && [...direct].every(([id, pin]) => peers.get(id)?.direct === pin));
-            let identity, terminal, committed = false, published = false, expectedLinks;
+            let identity, terminal, committed = false, published = false, expectedCard, expectedLinks;
             const checkAuthority = async candidate => {
                 identity ??= candidate;
                 need(candidate === identity && identity.planDigest === plan.planDigest);
@@ -220,7 +227,7 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
                 return { phase: value.status === 'applied' ? 'final' : 'restored', pins, evidenceSha256: sha(proof.subarray(newline + 1)) };
             }
             const verifyRows = async (applied, session) => {
-                const exact = !!session, selected = applied ? cardAfter : admittedCard.exact;
+                const exact = !!session, selected = applied ? expectedCard : admittedCard.exact;
                 need(mainPublicationNodeImage((await readCard(session)).exact, exact).equals(mainPublicationNodeImage(selected, exact)));
                 const rows = await readLinks(session);
                 need(rows.size === admittedLinks.size);
@@ -267,8 +274,6 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
                             need(row[MAIN_PIN] === before[source] && next === after[source]);
                             return next === before[source] ? [] : [[id, publishLink(row, roles, next)]];
                         }));
-                        expectedLinks = new Map([...admittedLinks].map(([id, { exact }]) =>
-                            [id, updates.has(id) ? postimage(exact, updates.get(id)) : exact]));
                         const commitFence = () => {
                             held();
                             need(verifyCommitConnections() === true);
@@ -277,7 +282,11 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
                         await transactOnce(Node, Link, async session => {
                             need(session.inTransaction() && session.client === db.getClient());
                             await scope(identity, session);
-                            await checkPreimages(session);
+                            const { card, links } = await checkPreimages(session);
+                            // Use the exact transaction rows for CAS and readback, including newer telemetry.
+                            expectedCard = postimage(card.exact, cardUpdate);
+                            expectedLinks = new Map([...links].map(([id, { exact }]) =>
+                                [id, updates.has(id) ? postimage(exact, updates.get(id)) : exact]));
                             await check();
                             checkTerminal(value);
                             const options = majorityOrSession(session);
@@ -286,11 +295,11 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
                             // its original value before committing the business rows.
                             const touch = await lockCollection.updateMany(exact(owner), { $set: { heartbeat: fenced.heartbeat } }, options);
                             need(matched(touch) && touch.modifiedCount === 1);
-                            const cardAck = await Node.collection.updateMany(exact(admittedCard.exact), cardUpdate, options);
-                            const cardChanged = !mainPublicationNodeImage(cardAfter, true).equals(mainPublicationNodeImage(admittedCard.exact, true));
+                            const cardAck = await Node.collection.updateMany(exact(card.exact), cardUpdate, options);
+                            const cardChanged = !mainPublicationNodeImage(expectedCard, true).equals(mainPublicationNodeImage(card.exact, true));
                             need(matched(cardAck) && cardAck.modifiedCount === Number(cardChanged));
                             for (const [id, update] of updates) {
-                                const ack = await Link.collection.updateMany(exact(admittedLinks.get(id).exact), update, options);
+                                const ack = await Link.collection.updateMany(exact(links.get(id).exact), update, options);
                                 need(matched(ack) && ack.modifiedCount === 1);
                             }
                             await verifyRows(true, session);
