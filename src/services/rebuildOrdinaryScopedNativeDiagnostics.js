@@ -38,6 +38,9 @@ const codes = Object.freeze([
 ]);
 const allowed = new Set(codes);
 const nodePattern = /^[a-f0-9]{24}(?![\s\S])/;
+const pathExecStages = ['arch', 'host', 'rpc'];
+const pathExecReasons = ['timeout', 'output-limit', 'ssh'];
+const exitReasons = new Set(Array.from({ length: 255 }, (_, i) => `exit:${i + 1}`));
 const failures = new WeakMap();
 
 function own(value, key) {
@@ -46,15 +49,22 @@ function own(value, key) {
 
 function projectNativeDetail(value) {
     const code = own(value, 'code'), nodeId = own(value, 'nodeId');
-    if (allowed.has(code) && typeof nodeId === 'string' && nodePattern.test(nodeId)) return { code, nodeId };
+    if (!allowed.has(code) || typeof nodeId !== 'string' || !nodePattern.test(nodeId)) return;
+    if (code === 'PATH_EXEC') {
+        const reason = own(value, 'reason'), stage = own(value, 'stage');
+        if (pathExecStages.includes(stage) && (pathExecReasons.includes(reason) || exitReasons.has(reason))) {
+            return { code, nodeId, reason, stage };
+        }
+    }
+    return { code, nodeId };
 }
 
 const nativeDetailForError = error => failures.get(error);
 
 // Keep each caller's original public Error.code when a nested reader is
 // wrapped. A plain transport exception cannot supply a diagnostic.
-function markNativeFailure(error, code, nodeId, cause) {
-    const detail = nativeDetailForError(cause) ?? projectNativeDetail({ code, nodeId });
+function markNativeFailure(error, code, nodeId, cause, pathExec) {
+    const detail = nativeDetailForError(cause) ?? projectNativeDetail({ code, nodeId, ...pathExec });
     if (detail) failures.set(error, Object.freeze(detail));
     return error;
 }

@@ -5,6 +5,7 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { markNativeFailure, pathReplyChecks } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { execFailureReason } = require('./sshExecFailure');
 
 const SOURCE_SHA256 = '1294e1ada63708b8006f2b3702741c71de25dfafcb74658fdf7b90411b58d2da';
 const pathRefusals = new Map(pathReplyChecks.map(check => [`${check}\n`, `PATH_REPLY:${check}`]));
@@ -56,8 +57,9 @@ function createOrdinaryScopedPathNative({ transports, touched, verify, portalId 
     const check = async transport => {
         need(ordinary() && !invalid && await verify() === true && await transport.verifyMainConnection() === true && ordinary() && !invalid);
     };
-    const execute = async (nodeId, transport, command, stdin) => {
+    const execute = async (nodeId, transport, stage, command, stdin) => {
         let step = 'PATH_AUTHORITY';
+        const execFailure = reason => markNativeFailure(failure(), 'PATH_EXEC', nodeId, undefined, { reason, stage });
         try {
             await check(transport);
             step = 'PATH_EXEC';
@@ -69,9 +71,16 @@ function createOrdinaryScopedPathNative({ transports, touched, verify, portalId 
                 const refusal = pathRefusals.get(result.stdout);
                 if (refusal) throw refuse(refusal, nodeId);
             }
+            if (result?.code !== 0 && result?.code !== 70) {
+                const status = result?.code;
+                throw execFailure(Number.isInteger(status) && status > 0 && status <= 255 ? `exit:${status}` : 'ssh');
+            }
             need(result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string' && Buffer.byteLength(result.stdout) <= maxReply);
             return result.stdout;
-        } catch (error) { throw refuse(step, nodeId, error); }
+        } catch (error) {
+            if (step === 'PATH_EXEC') throw execFailure(execFailureReason(error) ?? 'ssh');
+            throw refuse(step, nodeId, error);
+        }
     };
     async function observe({ nodeId, phase, binding, pins, checks, runtime }, rpc) {
         if (occupied) { invalid = true; throw refuse('PATH_REQUEST', nodeId); }
@@ -87,7 +96,7 @@ function createOrdinaryScopedPathNative({ transports, touched, verify, portalId 
             if (rpc) {
                 need(runtime && Array.isArray(checks.routes) && checks.routes.length <= 32 && Array.isArray(checks.named) && checks.named.length <= 16);
                 step = 'PATH_ARCH';
-                const architecture = host.architecture ??= ARCH.get(await execute(nodeId, transport, 'exec /usr/bin/uname -m'));
+                const architecture = host.architecture ??= ARCH.get(await execute(nodeId, transport, 'arch', 'exec /usr/bin/uname -m'));
                 need(architecture);
                 step = 'PATH_PROOF';
                 proof = host.proof ??= bundledProof(architecture);
@@ -96,7 +105,8 @@ function createOrdinaryScopedPathNative({ transports, touched, verify, portalId 
             step = 'PATH_WIRE';
             const encoded = Buffer.from(JSON.stringify(wire)).toString('base64');
             need(encoded.length <= 49152);
-            const raw = await execute(nodeId, transport, `${prefix} ${encoded}${proof ? ` ${proof.length} ${digest(proof)}` : ''}`, proof);
+            const raw = await execute(nodeId, transport, rpc ? 'rpc' : 'host',
+                `${prefix} ${encoded}${proof ? ` ${proof.length} ${digest(proof)}` : ''}`, proof);
             step = 'PATH_DECODE';
             const { flock, ...receipt } = JSON.parse(raw);
             step = 'PATH_FLOCK';

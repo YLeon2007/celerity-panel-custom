@@ -7,6 +7,7 @@ const test = require('node:test');
 
 const NodeSSH = require('../nodeSSH');
 const sshPool = require('../sshPoolService');
+const { execFailureReason } = require('../sshExecFailure');
 
 const SANITIZED_STDIN_ERROR = 'SSH stdin transfer failed';
 
@@ -133,8 +134,11 @@ test('one-shot exec joins exit status with stderr EOF and writes subsequent payl
 
 test('one-shot exec bounds observation bytes across both streams without sending stdin', async () => {
     const f = await createGuardedChannel();
-    const probe = assert.rejects(f.execPinned('/fixed/observation', { timeout: 5000, maxOutputBytes: 34 }),
-        { message: 'SSH exec output exceeded its limit' });
+    const probe = assert.rejects(f.execPinned('/fixed/observation', { timeout: 5000, maxOutputBytes: 34 }), error => {
+        assert.equal(error.message, 'SSH exec output exceeded its limit');
+        assert.equal(execFailureReason(error), 'output-limit');
+        return true;
+    });
     f.open();
     f.stream.emit('data', Buffer.from('b'.repeat(32) + '\n'));
     f.stream.stderr.emit('data', Buffer.from('xx'));
@@ -142,6 +146,27 @@ test('one-shot exec bounds observation bytes across both streams without sending
     assert.deepEqual(f.counts(), { ends: 0, disposed: 1 });
     assert.deepEqual(f.writes, []);
     f.direct.disconnect();
+});
+
+test('the pinned stdin deadline retains a safe timeout class before and during payload transfer', async () => {
+    for (const started of [false, true]) {
+        const f = await createGuardedChannel();
+        f.stream.end = () => {}; // No SSH completion after the payload write.
+        const gate = Promise.withResolvers();
+        const reply = assert.rejects(f.execPinned('/fixed/receiver', { ...guardedOptions, timeout: 100 },
+            async () => started ? true : gate.promise), error => {
+            assert.equal(execFailureReason(error), 'timeout');
+            assert.equal(NodeSSH.execStdinWasNotAttempted(error), !started);
+            return stdinFailure(error);
+        });
+        f.open();
+        await reply;
+        gate.resolve(true);
+        await nextTurn();
+        assert.deepEqual(f.writes, started ? ['fixture-payload'] : []);
+        assert.equal(f.counts().disposed, 1);
+        f.direct.disconnect();
+    }
 });
 
 test('one-shot exec cannot open a payload channel on an independently pinned replacement', async () => {

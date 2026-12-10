@@ -6,6 +6,7 @@ const test = require('node:test');
 const { createOrdinaryScopedPathNative } = require('../rebuildOrdinaryScopedPathNative');
 const { nativeDetailForError } = require('../rebuildOrdinaryScopedNativeDiagnostics');
 const { projectNativeTransitRefusal } = require('../rebuildOrdinaryScopedRefusals');
+const { markExecFailure } = require('../sshExecFailure');
 
 const nodeId = '0'.repeat(24);
 const request = { nodeId, phase: 'prepared', binding: 'a'.repeat(64), checks: { nodeId, apiPort: 61000, listeners: [] },
@@ -94,6 +95,31 @@ test('remote text cannot invent a path check or append to an allowlisted line', 
         const native = createOrdinaryScopedPathNative({ transports: new Map([[nodeId, transport]]), touched: new Set(), verify: async () => true });
         await assert.rejects(native.readHost(request), error => {
             assert.deepEqual(nativeDetailForError(error), { code: 'PATH_REPLY', nodeId });
+            return true;
+        });
+    }
+});
+
+test('PATH_EXEC projects only bounded numeric exit status or the SSH failure class', async () => {
+    for (const [observeOrdinaryScopedPath, reason] of [
+        [async () => { throw markExecFailure(new Error('private host'), 'timeout'); }, 'timeout'],
+        [async () => { throw markExecFailure(new Error('private output'), 'output-limit'); }, 'output-limit'],
+        [async () => ({ code: 124, stdout: 'private output', stderr: 'private host' }), 'exit:124'],
+        [async () => ({ code: 256, stdout: '', stderr: '' }), 'ssh'],
+        [async () => { throw Object.assign(new Error('private hostname'), { code: 'ETIMEDOUT', reason: 'timeout' }); }, 'ssh'],
+    ]) {
+        const transport = { verifyMainConnection: async () => true, observeOrdinaryScopedPath };
+        const native = createOrdinaryScopedPathNative({ transports: new Map([[nodeId, transport]]),
+            touched: new Set(), verify: async () => true });
+        await assert.rejects(native.readHost(request), error => {
+            const detail = { code: 'PATH_EXEC', nodeId, reason, stage: 'host' };
+            const code = 'REBUILD_ORDINARY_SCOPED_NATIVE_READINESS';
+            assert.deepEqual(nativeDetailForError(error), detail);
+            assert.deepEqual(projectNativeTransitRefusal({ code, detail: { ...detail, message: 'private' } }), { code, detail });
+            for (const invalid of [{ reason: 'exit:256' }, { stage: 'private' }, { reason: 'exit:124\n' }]) {
+                assert.deepEqual(projectNativeTransitRefusal({ code, detail: { ...detail, ...invalid } }),
+                    { code, detail: { code: 'PATH_EXEC', nodeId } });
+            }
             return true;
         });
     }

@@ -38,6 +38,7 @@ const {
     hasExecStdin,
     writeExecStdin,
 } = require('./sshExecStdin');
+const { markExecFailure, execFailureReason } = require('./sshExecFailure');
 const { heldOptions, openHeldExec } = require('./sshHeldExec');
 
 // Hard cap to keep CPU usage bounded on weak hardware (1 vCPU).
@@ -675,7 +676,7 @@ class NodeSSH {
             // request or a stdin-free command did not reach the peer. Never
             // certify recovery, including refusals before the permit write.
             if (guarded && assertConnection && !stdinAttempted) {
-                const refusal = createExecStdinError();
+                const refusal = markExecFailure(createExecStdinError(), execFailureReason(error));
                 stdinNotAttempted.add(refusal);
                 return refusal;
             }
@@ -724,14 +725,17 @@ class NodeSSH {
             // direct default. Neither a timeout nor a late reply permits replay.
             const execTimeout = options.timeout;
             const deadline = watched && execTimeout ? performance.now() + Number(execTimeout) : Infinity;
+            const timeoutError = () => markExecFailure(includesStdin
+                ? createExecStdinError() : new Error(`Exec timeout (${execTimeout}ms)`), 'timeout');
+            const failHandoff = error => settle(markExecFailure(createExecStdinError(), execFailureReason(error)));
             const assertHandoff = () => {
                 if (assertConnection) assertConnection(); else this.#assertPinnedEndpoint();
-                if ((!recovering && (this.usePool || client !== this.directClient)) || performance.now() >= deadline) {
+                if (!recovering && (this.usePool || client !== this.directClient)) {
                     throw createExecStdinError();
                 }
+                if (performance.now() >= deadline) throw timeoutError();
             };
-            const timer = execTimeout ? setTimeout(() => settle(includesStdin
-                ? createExecStdinError() : new Error(`Exec timeout (${execTimeout}ms)`)), execTimeout) : undefined;
+            const timer = execTimeout ? setTimeout(() => settle(timeoutError()), execTimeout) : undefined;
             // The pooled socket callback may belong to a different request.
             // Re-enter the current Apply's scope for both authority checks;
             // the lease verifier still rejects a revoked or released lease.
@@ -758,7 +762,7 @@ class NodeSSH {
                         if (!assertConnection || options.maxOutputBytes === undefined) return true;
                         outputBytes += Buffer.byteLength(data);
                         if (outputBytes <= options.maxOutputBytes) return true;
-                        settle(new Error('SSH exec output exceeded its limit'));
+                        settle(markExecFailure(new Error('SSH exec output exceeded its limit'), 'output-limit'));
                         return false;
                     };
                     let stdinComplete = !includesStdin;
@@ -768,7 +772,7 @@ class NodeSSH {
                     const finish = () => {
                         if (!channelClosed || !stderrEnded) return;
                         if (assertConnection) {
-                            try { assertHandoff(); } catch { return revoke(); }
+                            try { assertHandoff(); } catch (error) { return failHandoff(error); }
                         }
                         settle(null, { code: exitCode, stdout, stderr });
                     };
@@ -835,13 +839,13 @@ class NodeSSH {
                                     pendingStream = undefined;
                                 }
                                 startStdin();
-                            } catch { revoke(); }
+                            } catch (error) { failHandoff(error); }
                         };
                         if (recovering) void recoverInApplyScope(handoff);
                         else void handoff();
                     } else if (includesStdin) {
                         if (assertConnection) {
-                            try { assertHandoff(); } catch { return revoke(); }
+                            try { assertHandoff(); } catch (error) { return failHandoff(error); }
                         }
                         startStdin();
                     }
