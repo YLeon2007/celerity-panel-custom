@@ -36,6 +36,8 @@ const { deriveOrdinaryScopedStageImages } = require('../rebuildOrdinaryScopedSta
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const json = value => Buffer.from(JSON.stringify(value));
 const { P: portal, R: relay, S: first, IDLE: idle } = stock;
+const { markNativeFailure } = require('../rebuildOrdinaryScopedNativeDiagnostics');
+const { scopedUnknownRefusalForError, projectOperationTransitRefusal } = require('../rebuildOrdinaryScopedRefusals');
 const read = name => {
     const bytes = fs.readFileSync(name), s = fs.statSync(name, { bigint: true });
     return { bytes, generation: [s.dev, s.ino, s.ctimeNs].map(String) };
@@ -161,7 +163,7 @@ function fixture(t, fault) {
         },
     } }]));
     const adapter = createOrdinaryScopedAdapter({ plan, journal, peers, timeout: 15000,
-        async verifyAuthority() { return row?.allowStaleUnlock === false && !committed; },
+        async verifyAuthority() { return fault !== 'scope-authority' && row?.allowStaleUnlock === false && !committed; },
         async verifyRelease(identity) {
             const status = journal.read(identity.scope).status;
             return fault !== 'release' && equal(row?.cutover, identity) &&
@@ -174,6 +176,12 @@ function fixture(t, fault) {
         async openGuardedWindow(id, transport, options) {
             assert.equal(transport, peers.get(id).transport);
             assert.equal(await options.verifyOwner(), true);
+            if (fault === 'acquire-open') throw new Error('fixture-private');
+            if (fault === 'acquire-hold') return {
+                async request() { throw new Error('fixture-private'); },
+                async finish() { assert.fail('refused hold must be aborted'); },
+                async abortAndDrain() { exits.set(id, 'drained'); },
+            };
             assert.ok(!children.has(id));
             assert.equal(options.attestExit, true);
             const trace = path.join(root, id + '.trace');
@@ -230,7 +238,8 @@ function fixture(t, fault) {
         async verifyOpening() {
             assert.equal(row.cutover, undefined);
             assert.deepEqual([...children.keys()].sort(), [first, portal, relay].sort());
-            return fault !== 'opening-drift';
+            if (fault === 'opening-drift') throw markNativeFailure(new Error('fixture-private'), 'PATH_FLOCK', first);
+            return true;
         },
     });
     return { data, plan, journal, exits, proved, settlements, peers, get row() { return row; }, get committed() { return committed; },
@@ -280,7 +289,7 @@ test('bound no-effect STOP reply settles only the acknowledged inverse on the or
 test('drift at the held opening check drains the windows before any STOP or journal', async t => {
     const f = fixture(t, 'opening-drift');
     assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false,
-        transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail: { code: 'SCOPE' } } });
+        transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail: { code: 'SCOPE:OPENING', nodeId: first } } });
     for (const id of [relay, first, portal]) assert(!f.trace(id).includes('stop'));
     assert.deepEqual(f.proved, []);
     assert.equal(f.row, null);
@@ -323,8 +332,54 @@ for (const fault of ['nonzero', 'foreign', 'capture', 'runtime', 'path', 'exit',
 test('observational DIRECT drift refuses before promotion or host window open', async t => {
     const f = fixture(t, 'direct');
     assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false,
-        transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail: { code: 'DIRECT', nodeId: idle } } });
+        transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail: { code: 'SCOPE:DIRECT', nodeId: idle } } });
     assert.equal(f.row, null);
     assert.equal(f.exits.size, 0);
     f.assertEstate('before');
+});
+
+test('scope authority refusal precedes all acquisitions', async t => {
+    const f = fixture(t, 'scope-authority');
+    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false,
+        transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail: { code: 'SCOPE:AUTHORITY' } } });
+    assert.equal(f.row, null);
+    assert.equal(f.exits.size, 0);
+});
+
+test('refused hold classifies the node and reason after a clean drain', async t => {
+    const f = fixture(t, 'acquire-hold');
+    const result = await f.run();
+    const [[nodeId, disposition]] = [...f.exits];
+    assert.equal(f.exits.size, 1);
+    assert.equal(disposition, 'drained');
+    assert.deepEqual(result, { status: 'not-dispatched', retryAllowed: false,
+        transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail: { code: 'SCOPE:ACQUIRE', nodeId, reason: 'HOLD' } } });
+    assert.equal(f.row, null);
+});
+
+test('unjoined open retains the owner and reports the open stage as unknown', async t => {
+    const f = fixture(t, 'acquire-open');
+    await assert.rejects(f.run(), error => {
+        assert.equal(error.code, 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN');
+        assert.equal(error.retryAllowed, false);
+        const diagnostic = scopedUnknownRefusalForError(error);
+        assert.equal(diagnostic.code, error.code);
+        assert.ok([portal, relay, first].includes(diagnostic.detail.nodeId));
+        assert.deepEqual(diagnostic.detail, { code: 'SCOPE:ACQUIRE', nodeId: diagnostic.detail.nodeId, reason: 'OPEN' });
+        return true;
+    });
+    assert.equal(f.row?.allowStaleUnlock, false);
+    assert.equal(f.row?.cutover, undefined);
+    assert.equal(f.exits.size, 0);
+});
+
+test('scope projection rejects unbound errors, mismatched dispositions and raw acquire messages', () => {
+    const code = 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN';
+    const detail = { code: 'SCOPE:ACQUIRE', nodeId: portal, reason: 'OPEN' };
+    const forged = Object.assign(new Error('fixture-private'), { code, detail });
+    assert.equal(scopedUnknownRefusalForError(forged), undefined);
+    assert.equal(projectOperationTransitRefusal({ code, detail }, 'refused'), undefined);
+    assert.equal(projectOperationTransitRefusal({ code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail }, 'unknown'), undefined);
+    assert.equal(projectOperationTransitRefusal({ code, detail: { ...detail, reason: 'fixture-private' } }, 'unknown'), undefined);
+    assert.deepEqual(projectOperationTransitRefusal({ code, detail: { ...detail, stderr: 'fixture-private' } }, 'unknown'), { code, detail });
 });

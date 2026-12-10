@@ -8,6 +8,7 @@ const { transactOnce } = require('./rebuildRelayInstallTransaction');
 const { deriveOrdinaryScopedStageImages } = require('./rebuildOrdinaryScopedStageImages');
 const { activateOrdinaryScoped, planOrdinaryScopedActivation } = require('./rebuildOrdinaryScopedApply');
 const { createOrdinaryScopedAdapter } = require('./rebuildOrdinaryScopedAdapter');
+const { markScopeFailure } = require('./rebuildOrdinaryScopedRefusals');
 const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const { mainPublicationImage, mainPublicationNodeImage } = require('./rebuildMainPublicationEvidence');
 const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
@@ -30,6 +31,7 @@ const failed = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_BUSINESS_U
     code: 'REBUILD_ORDINARY_SCOPED_BUSINESS_UNPROVED', retryAllowed: false,
 });
 const need = condition => { if (!condition) throw failed(); };
+const businessFailure = error => markScopeFailure(error instanceof Error ? error : failed(), { code: 'SCOPE:BUSINESS_VERIFY' });
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const majorityOrSession = session => session ? { session, collation, timeoutMS: 5000 } : majority;
 const readOptions = session => ({ ...majorityOrSession(session), raw: true });
@@ -122,11 +124,13 @@ async function prepareOrdinaryScopedBusiness({ Node, Link, stageInput, verify, r
         return rows;
     }
     const scope = async (identity, session) => {
-        held();
-        await verifyWriter();
-        need(await verify() !== false);
-        need(await verifyScope(Object.freeze({ identity, session })) === true);
-        held();
+        try {
+            held();
+            await verifyWriter();
+            need(await verify() !== false);
+            need(await verifyScope(Object.freeze({ identity, session })) === true);
+            held();
+        } catch (error) { throw businessFailure(error); }
     };
     await scope();
     const admittedCard = await readCard(), admittedLinks = await readLinks();
@@ -167,9 +171,11 @@ async function prepareOrdinaryScopedBusiness({ Node, Link, stageInput, verify, r
         ...(!guard.length && { $unset: { [PIN_FIELD]: '' } }) };
     const cardAfter = postimage(admittedCard.exact, cardUpdate);
     const checkPreimages = async session => {
-        need((await readCard(session)).bytes.equals(admittedCard.bytes));
-        const links = await readLinks(session);
-        need(links.size === admittedLinks.size && [...admittedLinks].every(([id, row]) => links.get(id)?.bytes.equals(row.bytes)));
+        try {
+            need((await readCard(session)).bytes.equals(admittedCard.bytes));
+            const links = await readLinks(session);
+            need(links.size === admittedLinks.size && [...admittedLinks].every(([id, row]) => links.get(id)?.bytes.equals(row.bytes)));
+        } catch (error) { throw businessFailure(error); }
     };
     await checkPreimages();
     await scope();

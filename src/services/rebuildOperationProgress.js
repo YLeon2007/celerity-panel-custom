@@ -1,7 +1,7 @@
 'use strict';
 
 const { createHmac } = require('node:crypto');
-const { projectTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
+const { projectOperationTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
 const mainSteps = Object.freeze(['agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile']);
 const steps = Object.freeze(['snapshot', 'servers', 'prepare', 'keys', 'publish', 'verify', 'finish', 'account-activation', ...mainSteps, 'rollback']);
 const kinds = Object.freeze(['apply', 'delete', 'preview']);
@@ -96,7 +96,7 @@ function createProgress(save, now) {
                 const settled = disposition === 'refused' || disposition === 'rolled-back';
                 status = settled ? 'failed' : 'unknown';
                 error = settled ? disposition : mismatch ? 'readback-mismatch' : 'unconfirmed';
-                if (disposition === 'refused') transitRefusal = projectTransitRefusal(refusal);
+                transitRefusal = projectOperationTransitRefusal(refusal, disposition);
                 changed(status);
             }
             await draining;

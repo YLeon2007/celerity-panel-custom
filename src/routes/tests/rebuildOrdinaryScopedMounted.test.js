@@ -27,6 +27,7 @@ const { prepareExtraPublication, publicationField } = require('../../services/re
 const { PIN_FIELD } = require('../../services/rebuildExtraInboundExitStore');
 const { field: accountMapField } = require('../../services/rebuildAccountApply');
 const { ordinaryScopedReasons } = require('../../services/rebuildOrdinaryScopedRefusals');
+const { markNativeFailure } = require('../../services/rebuildOrdinaryScopedNativeDiagnostics');
 
 const privateObservation = 'fixture-private observation payload';
 const privateObservationError = () => Object.assign(new Error(privateObservation), { code: 'REBUILD_ORDINARY_SCOPED_UNLISTED' });
@@ -876,6 +877,7 @@ test('mounted scoped Apply journals only the first safe pre-promotion refusal af
         const native = await host.prepareNative(...args);
         return { ...native, async verifyOpening(...input) {
             const verified = await native.verifyOpening(...input);
+            if (fault === 'opening') throw markNativeFailure(privateObservationError(), 'PATH_FLOCK', P);
             faults.heldEstate = fault;
             return verified;
         } };
@@ -884,12 +886,13 @@ test('mounted scoped Apply journals only the first safe pre-promotion refusal af
     const before = mounted.snapshot();
     const preview = await send('/rebuild/preview', { linkId: FIRST });
     assert.deepEqual([preview.status, preview.body.allowed, preview.body.transitRefusal], [200, true, undefined]);
-    for (fault of ['BUSINESS', 'generation', 'read']) {
+    for (fault of ['BUSINESS', 'generation', 'read', 'opening']) {
         faults.businessStorage = fault === 'BUSINESS';
         delete faults.heldEstate;
         const id = randomUUID(), frameOffset = host.frames.length;
         const code = 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED';
-        const detail = fault === 'BUSINESS' ? { code: fault } : { code: 'ESTATE', nodeId: P, profile: 'main', pinDiff: fault };
+        const detail = fault === 'BUSINESS' ? { code: fault } : fault === 'opening' ? { code: 'SCOPE:OPENING', nodeId: P }
+            : { code: 'ESTATE', nodeId: P, profile: 'main', pinDiff: fault };
         const expected = { code, detail };
         const apply = await send(`/links/${FIRST}/deploy`, { expectedPreview: preview.body.previewId }, id);
         assert.deepEqual([apply.status, apply.body.error?.code, apply.body.applyOutcome, apply.body.transitRefusal],
@@ -906,6 +909,39 @@ test('mounted scoped Apply journals only the first safe pre-promotion refusal af
     }
     assert.deepEqual(mounted.snapshot(), before);
     assert.deepEqual(readdirSync(PATHS.journal), []);
+});
+
+test('mounted scoped Apply reports unjoined acquisition without claiming handback', async t => {
+    const host = scopedHostModel();
+    let nodeId;
+    const { send, app, journal, store, PATHS, snapshot } = await mountStockScoped(t, host.prepareNative, {
+        business: true, async hostWindow({ id, opts }) {
+            nodeId = id;
+            assert.equal(await opts.verifyOwner(), true);
+            throw privateObservationError();
+        },
+    });
+    const before = snapshot();
+    const preview = await send('/rebuild/preview', { linkId: FIRST });
+    assert.deepEqual([preview.status, preview.body.allowed], [200, true]);
+    const id = randomUUID();
+    const apply = await send(`/links/${FIRST}/deploy`, { expectedPreview: preview.body.previewId }, id);
+    assert.match(nodeId, /^[a-f0-9]{24}$/);
+    const code = 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN';
+    const expected = { code, detail: { code: 'SCOPE:ACQUIRE', nodeId, reason: 'OPEN' } };
+    assert.deepEqual([apply.status, apply.body.error?.code, apply.body.error?.retryAllowed, apply.body.applyOutcome, apply.body.transitRefusal],
+        [409, code, false, 'unknown', expected]);
+    const polled = await app.poll(id);
+    assert.deepEqual([polled.status, polled.body.status, polled.body.error, polled.body.current.step, polled.body.transitRefusal],
+        [200, 'unknown', 'unconfirmed', 'prepare', expected]);
+    assert.deepEqual(journal.rows.get(id).transitRefusal, expected);
+    assert.doesNotMatch(JSON.stringify([apply.body, polled.body]), /fixture-private|UNLISTED/);
+    assert.deepEqual((await app.status(id)).body, { operationId: id, status: 'unknown' });
+    assert.equal(store.owner?.allowStaleUnlock, false);
+    assert.equal(store.owner?.cutover, undefined);
+    assert.equal(store.commits.length, 0);
+    assert.deepEqual(readdirSync(PATHS.journal), []);
+    assert.deepEqual(snapshot(), before);
 });
 
 test('mounted scoped forward and inverse Confirm settle and restore the exact profile bytes', { timeout: 30000 }, async t => {

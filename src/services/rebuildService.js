@@ -2,7 +2,7 @@
 const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled}=require('./rebuildMode');
 const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,isOrdinaryMembershipConsent,isOrdinaryScopedPreview}=require('./rebuildCoordinator');
-const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired,activationNotDispatched}=require('./rebuildOrdinaryScopedRefusals');
+const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired,activationNotDispatched,scopeFailureDetail}=require('./rebuildOrdinaryScopedRefusals');
 const {nativeDetailForError,projectNativeDetail}=require('./rebuildOrdinaryScopedNativeDiagnostics');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
@@ -1112,7 +1112,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         if(owner!==verifyApply||!scopedConfirmed||cutoverOwner(retainApply)?.nonStale!==true||input.removed.length||input.retirement)
                             throw fail('REBUILD_LOCK_LOST');
                         let business,path,observer,journal,artifacts;
-                        let step='SCOPE';
+                        let step='SCOPE:AUTHORITY';
                         try {
                             await verify();
                             step='BUSINESS';
@@ -1138,10 +1138,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             step='PATH_PLAN';
                             observer=createOrdinaryScopedPathObserver({plan:path,deadline:performance.now()+timeout,
                                 verify:()=>verify(),readHost:request=>native.readHost(request),testMain:request=>native.testMain(request)});
-                        } catch {
+                        } catch(error) {
                             // Hand back only while the owning Apply is still verified.
                             await verify();
-                            return activationNotDispatched({code:step});
+                            return activationNotDispatched(scopeFailureDetail(error)??{code:step});
                         }
                         const verifyCommitConnections=()=>held()&&[...transports.values()].every(transport=>
                             typeof transport.mainConnectionIssue==='function'&&transport.mainConnectionIssue()===undefined);

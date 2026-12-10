@@ -428,4 +428,15 @@ test('native Mongo journal survives a fresh reader and enforces inactive retenti
     assert.deepEqual(await collection.findOne({ _id: legacy._id }), { ...legacy, expiresAt: new Date(+legacy.updatedAt + ttlMs) });
     assert.equal((await collection.indexes()).find(index => index.key.expiresAt === 1)?.expireAfterSeconds, 0);
     assert(mongo.commands.some(c => c.name === 'insert' && c.collection === model.collection.name && c.writeConcern?.w === 'majority'));
+
+    const openId = randomUUID(), openBinding = 'f'.repeat(64);
+    const transitRefusal = { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN',
+        detail: { code: 'SCOPE:ACQUIRE', nodeId: 'a'.repeat(24), reason: 'OPEN' } };
+    const opening = writer.track(openId, openBinding, 'apply');
+    opening.start('prepare');
+    await opening.finish('unknown', transitRefusal);
+    const persisted = await collection.findOne({ _id: openId }, { readConcern: { level: 'majority' } });
+    assert.equal(model.hydrate(persisted).validateSync(), undefined);
+    assert.deepEqual([persisted.status, persisted.error, persisted.transitRefusal], ['unknown', 'unconfirmed', transitRefusal]);
+    assert.deepEqual((await createRebuildOperationStore().get(openId, openBinding)).transitRefusal, transitRefusal);
 });

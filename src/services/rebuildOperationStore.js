@@ -1,7 +1,7 @@
 'use strict';
 
 const { createProgress, initial, kinds, errors, maxEvents, projectStage, results, statuses, unit } = require('./rebuildOperationProgress');
-const { projectTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
+const { projectOperationTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
 
 const history = 50;
 const ttlMs = 30 * 24 * 60 * 60 * 1000;
@@ -82,7 +82,9 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
             if (!expiresAt || +expiresAt <= +at) return null;
             const stale = row.status === 'running' && (!date(row.updatedAt) || +at - +row.updatedAt >= staleMs);
             const status = stale || !statuses.includes(row.status) ? 'unknown' : row.status;
-            const transitRefusal = status === 'failed' && row.error === 'refused' && projectTransitRefusal(row.transitRefusal);
+            const disposition = status === 'failed' && row.error === 'refused' ? 'refused'
+                : row.status === 'unknown' && row.error === 'unconfirmed' ? 'unknown' : undefined;
+            const transitRefusal = projectOperationTransitRefusal(row.transitRefusal, disposition);
             const total = unit(row.total) ? row.total : 0;
             const completed = unit(row.completed) ? Math.min(row.completed, total) : 0;
             const events = (Array.isArray(row.events) ? row.events.slice(-maxEvents) : []).flatMap(event => {

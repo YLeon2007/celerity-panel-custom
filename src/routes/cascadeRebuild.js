@@ -5,7 +5,8 @@ const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./pane
 const {createRebuildService}=require('../services/rebuildService');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
 const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal}=require('../services/rebuildCoordinator');
-const {isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,projectNativeTransitRefusal,projectTransitRefusal,activationRefusalCode}=require('../services/rebuildOrdinaryScopedRefusals');
+const {isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,projectNativeTransitRefusal,projectTransitRefusal,
+    projectOperationTransitRefusal,activationRefusalCode,scopedUnknownRefusalForError}=require('../services/rebuildOrdinaryScopedRefusals');
 const {lifecycleScopedRefusal}=require('../services/rebuildClientChanges');
 const {neighborRefusalForError,componentSshUnavailable}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
@@ -103,7 +104,7 @@ function safeFencePredicate(value){
     try{return projectFencePredicate(ownValue(value,'fencePredicate'));}catch{return undefined;}
 }
 function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
-    if(code==='REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN')return {code,outcome:'unknown',retryAllowed:false,
+    if(code==='REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN'||scopedUnknownRefusalForError(error))return {code,outcome:'unknown',retryAllowed:false,
         message:t('network.rebuildPreview.mainCutover.unknown',res.locals.lang||detectLanguage(req))};
     if(code==='REBUILD_MAIN_ROUTING_SERVICE_REQUIRED')return {code,outcome:'not-dispatched',retryAllowed:false,
         message:t('network.rebuildPreview.routingServiceRequired',res.locals.lang||detectLanguage(req))};
@@ -241,7 +242,6 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             ??formatAccountPortRefusal(req,res,e)??formatTransitRefusal(req,res,e,code,outcome)
             ??exitRefusalForError(e)??formatOperationRefusal(req,res,e)??neighborRefusalForError(e);
         const preview=previewForError(e);
-        const transitRefusal=outcome.activationRefusal??projectNativeTransitRefusal(preview?.transitRefusal);
         const fingerprintIssue=fingerprintIssueForError(e,code);
         let error=refusal;
         if(!error){
@@ -271,7 +271,10 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const deleteRefused=deleteOperation&&(outcome.applyStarted ? deleteRefusedBeforeDispatch(e,outcome.deleteInput)
             : code==='REBUILD_INVALID_REQUEST'||code==='REBUILD_PREVIEW_REQUIRED');
         if(deleteRefused)deleteOperation.row.status='not-dispatched';
-        record(outcome,outcome.rolledBack?'rolled-back':outcome.applyRow?.status==='not-dispatched'||outcome.noDispatchConfirmed===true||deleteRefused?'refused':'unknown',transitRefusal);
+        const disposition=outcome.rolledBack?'rolled-back':outcome.applyRow?.status==='not-dispatched'||outcome.noDispatchConfirmed===true||deleteRefused?'refused':'unknown';
+        const transitRefusal=outcome.activationRefusal??projectNativeTransitRefusal(preview?.transitRefusal)
+            ??projectOperationTransitRefusal(scopedUnknownRefusalForError(e),disposition);
+        record(outcome,disposition,transitRefusal);
         const status=code==='REBUILD_APPLY_STATUS_FULL'?429:code==='REBUILD_PREVIEW_REQUIRED'?428:code==='REBUILD_LINK_NOT_FOUND'?404:
             (['REBUILD_INVALID_REQUEST',PORTAL_EXIT_INVALID,INVALID_KCP_LINK_SETTINGS].includes(code))?400:409;
         res.status(status).json({error,...(outcome.operationId&&{operationId:outcome.operationId,

@@ -76,7 +76,10 @@ function fixture(t, { fault, prior = EAST, desired = THIRD, options } = {}) {
     let prepared, commitChecks = 0;
     const run = () => store.locks.run((verify, retain) => withNodes(stageInput.nodes.map(node => node.id), async () => {
         prepared = await prepareOrdinaryScopedBusiness({ ...store, stageInput, verify, retain,
-            async verifyScope({ session }) { if (session) { assert.equal(session, store.session); trace.push('transaction-scope'); } return true; },
+            async verifyScope({ identity, session }) {
+                if (session) { assert.equal(session, store.session); trace.push('transaction-scope'); }
+                return !identity || fault !== 'before-open-verification';
+            },
             async invalidate({ subscriberPublication }) { assert.equal(subscriberPublication, true); trace.push('invalidate'); },
         });
         if (fault === 'before-open') store.current.links.get(FIRST).foreign = true;
@@ -225,13 +228,15 @@ for (const [fault, status] of [['refused', 'refused'], ['rollback', 'rolled-back
     });
 }
 
-test('exact preimage drift after prepare refuses before any held windows open', async t => {
-    const f = fixture(t, { fault: 'before-open' });
-    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false,
-        transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail: { code: 'SCOPE' } } });
-    assert.ok(!f.trace.some(item => item.startsWith('open:')));
-    assert.equal(f.store.commits.length, 0);
-});
+for (const [fault, description] of [['before-open', 'exact preimage drift'], ['before-open-verification', 'scope verifier refusal']]) {
+    test(`${description} after prepare refuses before any held windows open`, async t => {
+        const f = fixture(t, { fault });
+        assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false,
+            transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail: { code: 'SCOPE:BUSINESS_VERIFY' } } });
+        assert.ok(!f.trace.some(item => item.startsWith('open:')));
+        assert.equal(f.store.commits.length, 0);
+    });
+}
 
 test('a stale-unlockable original owner supplies no business authority', async t => {
     const f = fixture(t, { fault: 'stale-owner' });

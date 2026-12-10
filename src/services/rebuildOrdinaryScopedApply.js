@@ -5,15 +5,15 @@ const { isDeepStrictEqual: equal } = require('node:util');
 const { cutoverOwner, nodeLockVerifier } = require('./rebuildLocks');
 const { reserveOrdinaryCutover } = require('./rebuildTransitCutoverJournal');
 const { getOrdinaryScopedStageProof } = require('./rebuildOrdinaryScopedStageImages');
-const { activationNotDispatched, directFailureNode } = require('./rebuildOrdinaryScopedRefusals');
+const { activationNotDispatched, markScopeFailure, scopeFailureDetail, scopedUnknownCode } = require('./rebuildOrdinaryScopedRefusals');
 
 const sha = data => createHash('sha256').update(data).digest('hex');
 const hex = (value, n) => typeof value === 'string' && value.length === n && /^[a-f0-9]+$/.test(value);
 const tag = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}(?![\s\S])/.test(value);
 const plain = values => values && Object.getPrototypeOf(values) === Object.prototype;
 const need = ok => { if (!ok) throw new Error('REBUILD_ORDINARY_SCOPED_UNPROVED'); };
-const unknown = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN'), {
-    code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN', remoteOutcomeUncertain: true, retryAllowed: false,
+const unknown = () => Object.assign(new Error(scopedUnknownCode), {
+    code: scopedUnknownCode, remoteOutcomeUncertain: true, retryAllowed: false,
 });
 const plans = new WeakMap(), used = new WeakSet();
 const profiles = ['main', 'bridge'];
@@ -91,7 +91,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
     const identity = Object.freeze({ scope: operationId, operationId, fenceId: randomUUID(), planDigest: plan.planDigest });
     const manifest = Object.freeze({ ...identity, steps: plan.steps });
     let reservation, closeAttempted = false, promoted = false, scopeLost = false;
-    let detail = { code: 'SCOPE' };
+    let detail;
     const current = () => process.env.C3_REBUILD_CHAIN_APPLY === undefined && owns.every(check => check());
     const verifyLocal = async () => {
         need(current() && await (reservation ? reservation.verify() : verify()) !== false && current());
@@ -105,6 +105,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             need(!scopeLost);
         } catch (error) {
             scopeLost = true;
+            if (!promoted) detail = scopeFailureDetail(error) ?? { code: 'SCOPE:AUTHORITY' };
             throw error;
         }
     };
@@ -158,7 +159,6 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         await check();
         await checkDirect();
         await checkEstate(before);
-        detail = { code: 'SCOPE' };
         await check();
         promoted = true; // a lost promotion ACK is not ordinary handback
         reservation = await owner.promote(identity, roster.map(({ id }) => id));
@@ -302,17 +302,16 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             return true;
         });
         result = { status: final.status, retryAllowed: false };
-    } catch (error) {
+    } catch {
         if (!promoted) {
             try {
                 await close();
                 await verifyLocal();
-                const nodeId = detail.code === 'SCOPE' && directFailureNode(error);
-                return activationNotDispatched(nodeId ? { code: 'DIRECT', nodeId } : detail);
+                return activationNotDispatched(detail);
             } catch { /* Unacknowledged close/ownership is not clean handback. */ }
         }
         retain();
-        throw unknown();
+        throw promoted ? unknown() : markScopeFailure(unknown(), detail);
     } finally {
         if (!closeAttempted) {
             try { await close(); }

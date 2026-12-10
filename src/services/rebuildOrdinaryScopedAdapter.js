@@ -1,6 +1,7 @@
 'use strict';
 
-const { scopedDirectFailure } = require('./rebuildOrdinaryScopedRefusals');
+const { markScopeFailure, scopeFailureDetail } = require('./rebuildOrdinaryScopedRefusals');
+const { nativeDetailForError } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
 const { createHash } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
@@ -105,14 +106,15 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
         need(await (release ? verifyRelease(identity, terminal) : verifyAuthority(identity)) === true);
         live();
     };
-    const directRead = async (host, scopeCheck = false) => {
+    const scopeAuthority = async () => {
+        try { await authority(false); }
+        catch (error) { throw markScopeFailure(failure(), scopeFailureDetail(error) ?? { code: 'SCOPE:AUTHORITY' }); }
+    };
+    const directRead = async host => {
         await connection(host);
-        let observed;
-        try { observed = await readDirectAuthority(host.id, host.transport); }
-        catch (error) { throw scopeCheck ? scopedDirectFailure(failure(), host.id) : error; }
+        const observed = await readDirectAuthority(host.id, host.transport);
         await connection(host);
         live();
-        if (scopeCheck && observed !== host.direct) throw scopedDirectFailure(failure(), host.id);
         need(observed === host.direct);
         return observed;
     };
@@ -153,18 +155,26 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
 
     async function acquire() {
         for (const host of windows) {
-            await authority(false);
-            await connection(host);
-            live();
-            host.openStarted = true;
-            host.channel = await openGuardedWindow(host.id, host.transport, {
-                bootstrap: { ...host.bootstrap, scopedStop: { ...identity, nodeId: host.id } },
-                timeout: Math.floor(deadline - performance.now()), maxFrameBytes: MAX_FRAME, attestExit: true,
-                async verifyOwner() { await authority(false); await connection(host); return !closing; },
-                verifyBeforeFrame: encoded => verifyFrame(host, encoded),
-            });
-            need(['request', 'finish', 'abortAndDrain'].every(k => typeof host.channel?.[k] === 'function'));
-            await control(host, 'hold');
+            await scopeAuthority();
+            let reason = 'CONNECTION';
+            try {
+                await connection(host);
+                live();
+                host.openStarted = true;
+                reason = 'OPEN';
+                host.channel = await openGuardedWindow(host.id, host.transport, {
+                    bootstrap: { ...host.bootstrap, scopedStop: { ...identity, nodeId: host.id } },
+                    timeout: Math.floor(deadline - performance.now()), maxFrameBytes: MAX_FRAME, attestExit: true,
+                    async verifyOwner() { await authority(false); await connection(host); return !closing; },
+                    verifyBeforeFrame: encoded => verifyFrame(host, encoded),
+                });
+                reason = 'CHANNEL';
+                need(['request', 'finish', 'abortAndDrain'].every(k => typeof host.channel?.[k] === 'function'));
+                reason = 'HOLD';
+                await control(host, 'hold');
+            } catch {
+                throw markScopeFailure(failure(), { code: 'SCOPE:ACQUIRE', nodeId: host.id, reason });
+            }
         }
     }
 
@@ -261,16 +271,23 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             need(!closing && candidate?.planDigest === plan.planDigest);
             if (!identity) { identity = candidate; deadline = performance.now() + timeout; }
             need(candidate === identity);
-            await authority(false);
+            await scopeAuthority();
             // This authority read precedes the Apply engine's separate DIRECT check.
-            for (const host of hosts.values()) await directRead(host, true);
-            await authority(false);
+            for (const host of hosts.values()) {
+                try { await directRead(host); }
+                catch { throw markScopeFailure(failure(), { code: 'SCOPE:DIRECT', nodeId: host.id }); }
+            }
+            await scopeAuthority();
             acquisition ??= (async () => {
                 await acquire();
-                if (verifyOpening) need(await verifyOpening(identity) === true);
+                try { if (verifyOpening) need(await verifyOpening(identity) === true); }
+                catch (error) {
+                    const nodeId = nativeDetailForError(error)?.nodeId;
+                    throw markScopeFailure(failure(), { code: 'SCOPE:OPENING', ...(hosts.has(nodeId) && { nodeId }) });
+                }
             })();
             await acquisition;
-            await authority(false);
+            await scopeAuthority();
             return true;
         },
         async readProfile(id, profile) {

@@ -17,11 +17,14 @@ const peerIdentityRequired = 'REBUILD_SCOPED_PEER_IDENTITY_REQUIRED';
 const allowlist = new Set([...Object.values(ordinaryScopedReasons), portalIdentityRequired, peerIdentityRequired]);
 const isOrdinaryScopedRefusal = reason => allowlist.has(reason);
 const activationRefusalCode = 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED';
-const activationDetailCodes = Object.freeze(['SCOPE', 'DIRECT', 'ESTATE', 'BUSINESS', 'PATH_PLAN', 'PREVIEW_CHANGED']);
+const scopedUnknownCode = 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN';
+const scopeCodes = Object.freeze(['SCOPE:AUTHORITY', 'SCOPE:DIRECT', 'SCOPE:ACQUIRE', 'SCOPE:OPENING', 'SCOPE:BUSINESS_VERIFY']);
+const acquisitionReasons = Object.freeze(['CONNECTION', 'OPEN', 'CHANNEL', 'HOLD']);
+const activationDetailCodes = Object.freeze(['SCOPE', 'DIRECT', 'ESTATE', 'BUSINESS', 'PATH_PLAN', 'PREVIEW_CHANGED', ...scopeCodes]);
 const pinDiffs = Object.freeze(['read', 'digest', 'generation', 'digest-and-generation']);
 const nodePattern = /^[a-f0-9]{24}(?![\s\S])/;
 const own = (value, key) => value && Object.getOwnPropertyDescriptor(value, key)?.value;
-const directFailures = new WeakMap();
+const scopeFailures = new WeakMap();
 
 function projectNativeTransitRefusal(value) {
     if (!value || Object.getOwnPropertyDescriptor(value, 'code')?.value !== ordinaryScopedReasons.NATIVE_READINESS) return;
@@ -30,8 +33,15 @@ function projectNativeTransitRefusal(value) {
 }
 
 function projectTransitRefusal(value) {
-    if (own(value, 'code') !== activationRefusalCode) return projectNativeTransitRefusal(value);
+    const refusal = own(value, 'code');
+    if (refusal !== activationRefusalCode && refusal !== scopedUnknownCode) return projectNativeTransitRefusal(value);
     const detail = own(value, 'detail'), code = own(detail, 'code');
+    if (scopeCodes.includes(code)) {
+        const projected = projectScopeDetail(detail);
+        if (projected) return { code: refusal, detail: projected };
+        return;
+    }
+    if (refusal === scopedUnknownCode) return;
     if (!activationDetailCodes.includes(code)) return;
     if (code !== 'DIRECT' && code !== 'ESTATE') return { code: activationRefusalCode, detail: { code } };
     const nodeId = own(detail, 'nodeId');
@@ -43,16 +53,37 @@ function projectTransitRefusal(value) {
     }
 }
 
+function projectScopeDetail(detail) {
+    const code = own(detail, 'code'), nodeId = own(detail, 'nodeId');
+    if (code === 'SCOPE:AUTHORITY' || code === 'SCOPE:BUSINESS_VERIFY') return { code };
+    if (code === 'SCOPE:OPENING' && nodeId === undefined) return { code };
+    if (typeof nodeId !== 'string' || !nodePattern.test(nodeId)) return;
+    if (code === 'SCOPE:DIRECT' || code === 'SCOPE:OPENING') return { code, nodeId };
+    const reason = own(detail, 'reason');
+    if (code === 'SCOPE:ACQUIRE' && acquisitionReasons.includes(reason)) return { code, nodeId, reason };
+}
+
 function activationNotDispatched(detail) {
     return { status: 'not-dispatched', retryAllowed: false,
         transitRefusal: projectTransitRefusal({ code: activationRefusalCode, detail }) };
 }
 
-function scopedDirectFailure(error, nodeId) {
-    directFailures.set(error, nodeId);
+function markScopeFailure(error, detail) {
+    const projected = projectScopeDetail(detail);
+    if (projected && !scopeFailures.has(error)) scopeFailures.set(error, Object.freeze(projected));
     return error;
 }
 
+const scopeFailureDetail = error => scopeFailures.get(error);
+const scopedUnknownRefusalForError = error => own(error, 'code') === scopedUnknownCode &&
+    projectTransitRefusal({ code: scopedUnknownCode, detail: scopeFailureDetail(error) });
+
+function projectOperationTransitRefusal(value, disposition) {
+    const refusal = projectTransitRefusal(value);
+    if (!refusal) return;
+    if (disposition === (refusal.code === scopedUnknownCode ? 'unknown' : 'refused')) return refusal;
+}
+
 module.exports = { ordinaryScopedReasons, isOrdinaryScopedRefusal, portalIdentityRequired, peerIdentityRequired,
-    projectNativeTransitRefusal, projectTransitRefusal, activationRefusalCode, activationDetailCodes, pinDiffs,
-    activationNotDispatched, scopedDirectFailure, directFailureNode: error => directFailures.get(error) };
+    projectNativeTransitRefusal, projectTransitRefusal, projectOperationTransitRefusal, activationRefusalCode, activationDetailCodes, pinDiffs,
+    activationNotDispatched, acquisitionReasons, markScopeFailure, scopeFailureDetail, scopedUnknownCode, scopedUnknownRefusalForError };
