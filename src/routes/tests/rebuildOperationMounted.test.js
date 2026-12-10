@@ -6,7 +6,7 @@ const { setImmediate: tick } = require('node:timers/promises');
 const test = require('node:test');
 const { runRebuild } = require('../../services/rebuildCoordinator');
 const { createRebuildOperationStore } = require('../../services/rebuildOperationStore');
-const { base, mount, persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
+const { base, pathFor, mount, persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
 
 const portal = '1'.repeat(24), relay = '2'.repeat(24), linkId = 'a'.repeat(24);
 const deploy = base + '/topology/deploy';
@@ -14,6 +14,17 @@ const opaque = 'b'.repeat(64);
 const staleMs = 60 * 60 * 1000, ttlMs = 30 * 24 * staleMs;
 const post = (app, id, options = {}) => app.send(deploy, { method: 'POST', id, body: { expectedPreview: opaque, linkId }, ...options });
 const deferred = () => Promise.withResolvers();
+const accepted = id => ({ operationId: id, status: 'running' });
+const resolution = { kind: 'apply', recovery: 'resolve' };
+
+async function resolveStatus(app, id) {
+    for (let i = 0; i < 50; i++) {
+        const response = await app.status(id);
+        if (response.status === 200 && response.body.recovery === 'resolve' && response.body.status !== 'running') return response.body;
+        await tick();
+    }
+    assert.fail('Resolve did not settle');
+}
 
 test('mounted membership Resolve uses the original operation and exposes settlement on a fresh router', async t => {
     const id = randomUUID();
@@ -64,9 +75,10 @@ test('mounted membership Resolve uses the original operation and exposes settlem
     assert.equal(pending.body.status, 'unknown');
     assert.equal(pending.body.recovery, 'ordinary-membership');
     const confirmed = await resolve();
-    assert.equal(confirmed.status, 200);
+    assert.equal(confirmed.status, 202);
     assert.equal(confirmed.headers['cache-control'], 'no-store');
-    assert.deepEqual(confirmed.body, { operationId: id, status: 'succeeded', applyOutcome: 'applied' });
+    assert.deepEqual(confirmed.body, accepted(id));
+    assert.deepEqual(await resolveStatus(replacement, id), { ...resolution, operationId: id, status: 'succeeded', applyOutcome: 'applied' });
     assert.equal((await replacement.poll(id)).body.status, 'succeeded');
     assert.equal((await replacement.poll(id, 'other')).status, 404);
     assert.deepEqual(resolutions, [id]);
@@ -74,7 +86,7 @@ test('mounted membership Resolve uses the original operation and exposes settlem
     assert.equal(store.commands.length, 1);
 });
 
-test('mounted MAIN Resolve uses the native UUID and publishes a safe terminal journal without an advisory row', async t => {
+test('mounted MAIN Resolve acknowledges before work and deduplicates while progress is running', { timeout: 5000 }, async t => {
     const id = randomUUID(), unrelated = randomUUID();
     const path = `${base}/rebuild/operations/${id}/resolve`;
     const store = persistence();
@@ -83,6 +95,8 @@ test('mounted MAIN Resolve uses the native UUID and publishes a safe terminal jo
     const unknown = { operationId: id, status: 'unknown', applyOutcome: 'unknown' };
     const terminal = { operationId: id, status: 'rolled-back', applyOutcome: 'rolled-back', profiles };
     const journal = { kind: 'apply', recovery: 'main-cutover' };
+    const entered = deferred(), next = deferred(), rollingBack = deferred(), finish = deferred();
+    t.after(() => { next.resolve(); finish.resolve(); });
     let settled = false;
     const service = () => ({
         async getMainCutover(operation) {
@@ -90,9 +104,16 @@ test('mounted MAIN Resolve uses the native UUID and publishes a safe terminal jo
             if (operation !== id) return null;
             return { ...journal, ...(settled ? terminal : unknown), private: 'fixture-private-artifact' };
         },
-        async resolveMainCutover(operation) {
+        async resolveMainCutover(operation, report) {
             writes.push(operation);
             assert.equal(operation, id);
+            report('resolve-observe', 1, 2);
+            entered.resolve();
+            await next.promise;
+            report('fixture-private-stage', 1, 2);
+            report('resolve-rollback', 2, 3);
+            rollingBack.resolve();
+            await finish.promise;
             settled = true;
             return { ...terminal, profiles: profiles.map(row => ({ ...row, raw: 'fixture-private-profile' })),
                 token: 'fixture-private-lock' };
@@ -118,18 +139,31 @@ test('mounted MAIN Resolve uses the native UUID and publishes a safe terminal jo
     assert.deepEqual(reads, []);
     assert.deepEqual((await app.poll(id)).body, { ...unknown, ...journal });
     assert.equal((await app.poll(unrelated)).status, 404);
-    const response = await resolve();
-    assert.equal(response.status, 200);
+    const [response, duplicate] = await Promise.all([resolve(), resolve()]);
+    assert.equal(response.status, 202);
+    assert.deepEqual(duplicate.body, accepted(id));
     assert.equal(response.headers['cache-control'], 'no-store');
     assert.equal(response.headers['access-control-allow-origin'], undefined);
-    assert.deepEqual(response.body, terminal);
-
+    assert.deepEqual(response.body, accepted(id));
+    await entered.promise;
+    assert.deepEqual((await app.status(id)).body, { ...resolution, ...accepted(id), current: { step: 'resolve-observe', index: 1, count: 2 } });
+    assert.equal((await app.send(pathFor(id), { session: 'other' }).result).status, 404);
+    assert.deepEqual((await app.poll(id, 'other')).body, { ...unknown, ...journal });
+    next.resolve();
+    await rollingBack.promise;
+    assert.deepEqual((await app.status(id)).body.current, { step: 'resolve-rollback', index: 2, count: 3 });
     const fresh = await mount(t, service(), store.newStore());
+    assert.equal((await fresh.status(id)).status, 404);
+    assert.deepEqual((await fresh.poll(id)).body, { ...unknown, ...journal });
+    finish.resolve();
+    assert.deepEqual(await resolveStatus(app, id), { ...terminal, ...resolution });
+    assert.deepEqual((await resolve()).body, accepted(id));
+
     const readback = await fresh.poll(id);
     assert.equal(readback.status, 200);
     assert.equal(readback.headers['cache-control'], 'no-store');
     assert.deepEqual(readback.body, { ...terminal, ...journal });
-    assert.equal((await fresh.status(id)).status, 404);
+    assert.deepEqual((await fresh.status(id)).body, { ...terminal, ...journal });
     assert.deepEqual(writes, [id]);
     assert.equal(store.rows.size, 0);
     assert.equal(store.commands.length, 0);
@@ -145,7 +179,12 @@ test('mounted MAIN Resolve keeps unknown public reasons bounded and suppresses m
         async getMainCutover() { return { ...verdict, kind: 'apply', recovery: 'main-cutover' }; },
         async resolveMembershipOperation() { assert.fail('uncertain native Resolve reached membership'); },
     }, persistence().operations);
-    const resolve = () => app.send(path, { method: 'POST', body: {} }).result;
+    const resolve = async () => {
+        const reply = await app.send(path, { method: 'POST', body: {} }).result;
+        assert.equal(reply.status, 202);
+        assert.deepEqual(reply.body, accepted(id));
+        return { body: await resolveStatus(app, id).then(({ kind, recovery, ...outcome }) => outcome) };
+    };
     assert.deepEqual((await resolve()).body, verdict);
     verdict = { ...unknown, reason: `observe-target:${portal}` };
     assert.deepEqual((await resolve()).body, verdict);

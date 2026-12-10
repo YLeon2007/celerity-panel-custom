@@ -3,6 +3,7 @@
 const { createHmac } = require('node:crypto');
 const { projectOperationTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
 const mainSteps = Object.freeze(['agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile']);
+const resolveSteps = Object.freeze(['resolve-prepare', 'resolve-observe', 'resolve-rollback', 'resolve-final']);
 const steps = Object.freeze(['snapshot', 'servers', 'prepare', 'keys', 'publish', 'verify', 'finish', 'account-activation', ...mainSteps, 'rollback']);
 const kinds = Object.freeze(['apply', 'delete', 'preview']);
 const statuses = Object.freeze(['running', 'succeeded', 'failed', 'unknown']);
@@ -104,5 +105,5 @@ function createProgress(save, now) {
     };
 }
 
-module.exports = { mainSteps, steps, kinds, statuses, results, errors, maxEvents, unit, initial,
+module.exports = { mainSteps, resolveSteps, steps, kinds, statuses, results, errors, maxEvents, unit, initial,
     projectStage, sessionBinding, createProgress };

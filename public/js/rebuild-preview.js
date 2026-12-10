@@ -298,6 +298,8 @@
                     lookupButton.onclick = check;
                 }
                 if (resolution && resolveButton) {
+                    const unsubscribe = resolution.subscribe(renderResolution);
+                    dialog.addEventListener('close', unsubscribe, { once: true });
                     const observe = async pending => {
                         disableChecks(true);
                         try {
@@ -665,10 +667,11 @@
         catch (_) { /* Only exact matching receipts can resolve the attempt. */ }
         if (!stillCurrent()) return;
         const data = reply?.data;
-        const receipt = reply?.status === 200 && data?.operationId === attempt.id && (removing
-            ? data.kind === 'delete' && data.status === 'not-dispatched' && Object.keys(data).length === 3
-            : Object.keys(data).length === 2) ? data.status : undefined;
         const progress = window.C3RebuildProgress;
+        const resolved = !removing && reply?.status === 200 && data?.operationId === attempt.id ? progress?.resolutionStatus(data) : undefined;
+        const receipt = resolved ?? (reply?.status === 200 && data?.operationId === attempt.id && (removing
+            ? data.kind === 'delete' && data.status === 'not-dispatched' && Object.keys(data).length === 3
+            : Object.keys(data).length === 2) ? data.status : undefined);
         const detail = await progress?.restore(attempt.id, attempt.kind, stillCurrent, receipt);
         if (!stillCurrent()) return;
         if (removing) return !receipt && detail?.kind === 'delete' && detail.status === 'succeeded' ? 'succeeded' : receipt;
@@ -676,11 +679,12 @@
     }
 
     function showOperationReceipt(attempt, status, labels) {
-        if (applyAttempt !== attempt || (status !== 'succeeded' && status !== 'not-dispatched')) return;
+        if (applyAttempt !== attempt || !['succeeded', 'not-dispatched', 'rolled-back'].includes(status)) return;
         finishApply(attempt.id);
         if (attempt.readback) void Promise.resolve().then(() => attempt.readback(status)).catch(() => {});
         const removing = attempt.kind === 'delete';
         if (status === 'succeeded') return removing ? labels.deleteConfirmed : labels.applyConfirmed;
+        if (status === 'rolled-back') return labels.resolveRolledBack;
         return removing ? labels.refused : labels.applyNotDispatched;
     }
 
@@ -692,24 +696,30 @@
         }
         let reply;
         try {
-            reply = await cascadeJson(`/rebuild/operations/${attempt.id}/resolve`, { method: 'POST', csrf, body: {}, timeout: 120000 });
+            reply = await cascadeJson(`/rebuild/operations/${attempt.id}/resolve`, { method: 'POST', csrf, body: {}, timeout: 5000 });
         } catch (_) { /* A lost acknowledgement can only be recovered by a read. */ }
         if (!stillCurrent()) return { message: labels.clientChanges.sessionChanged };
-        const data = reply?.data;
+        const progress = window.C3RebuildProgress;
+        const observed = reply?.status !== 200 && await progress.watchResolution(attempt.id, stillCurrent, message => {
+            attempt.resolutionMessage = message;
+            attempt.renderResolutionProgress?.(message);
+        });
+        if (!stillCurrent()) return { message: labels.clientChanges.sessionChanged };
+        const data = observed || reply?.data;
         const profileNames = {main:'MAIN', bridge:'BRIDGE', agent:'cc-agent', peer:'MAIN/BRIDGE (peer)'};
         const profiles = data?.profiles;
         const comparison = data?.reason === 'mismatch' && Array.isArray(profiles) && profiles.length > 0 &&
             profiles.length <= Object.keys(profileNames).length && new Set(profiles).size === profiles.length &&
             profiles.every(name => typeof name === 'string' && Object.hasOwn(profileNames,name));
-        const bound = reply?.status === 200 && data?.operationId === attempt.id &&
+        const bound = observed || reply?.status === 200 && data?.operationId === attempt.id &&
             Object.keys(data).length === 3 + Number(Object.hasOwn(data, 'reason')) + Number(comparison);
-        let status;
+        let status = progress.resolutionStatus(observed);
         if (bound && data.status === 'succeeded' && data.applyOutcome === 'applied') status = 'succeeded';
         if (bound && data.status === 'not-dispatched' && data.applyOutcome === 'not-dispatched') status = 'not-dispatched';
-        if (status) {
-            void window.C3RebuildProgress?.restore(attempt.id, 'apply', () =>
+        if (status && !observed) {
+            void progress.restore(attempt.id, 'apply', () =>
                 (!applyAttempt || applyAttempt === attempt) && window._networkCsrfToken === csrf, status);
-        } else if (!(bound && data.status === 'unknown' && data.applyOutcome === 'unknown')) {
+        } else if (!status && !(bound && data.status === 'unknown' && data.applyOutcome === 'unknown')) {
             status = await readOperationReceipt(attempt, stillCurrent);
         }
         if (!stillCurrent()) return { message: labels.clientChanges.sessionChanged };
@@ -733,6 +743,10 @@
         const resolution = !removing && window.C3RebuildProgress && isOperationId(attempt.id) && labels.resolveApply ? {
             message: attempt.resolutionMessage,
             pending: attempt.resolving,
+            subscribe: render => {
+                attempt.renderResolutionProgress = render;
+                return () => { if (attempt.renderResolutionProgress === render) delete attempt.renderResolutionProgress; };
+            },
             start: () => attempt.resolving ??= resolveApply(attempt, labels).finally(() => { attempt.resolving = undefined; }),
         } : undefined;
         await showRebuildPreview({ title: labels.applyUnknownTitle,
@@ -1192,8 +1206,15 @@
             };
             const unknown = async detail => {
                 setStatus(window._networkRebuildPreviewI18n.applyUnknownTitle || copy.unconfirmed);
-                if (operationId) await showApplyUnknown(operationId, detail, status => status === 'succeeded'
-                    ? refresh() : setStatus(window._networkRebuildPreviewI18n.applyNotDispatched));
+                if (operationId) await showApplyUnknown(operationId, detail, async status => {
+                    const labels = window._networkRebuildPreviewI18n;
+                    if (status === 'succeeded') return refresh();
+                    if (status === 'rolled-back') {
+                        const observed = !linkId && sameSession() ? await readNodeStatus(nodeId, copy) : '';
+                        return setStatus([labels.resolveRolledBack, observed].filter(Boolean).join(' '));
+                    }
+                    setStatus(labels.applyNotDispatched);
+                });
             };
             busy = true;
             buttons.forEach(control => { control.disabled = true; });

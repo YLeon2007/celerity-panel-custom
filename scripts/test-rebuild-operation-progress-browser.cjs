@@ -14,7 +14,7 @@ const { test } = require('node:test');
 const ejs = require('ejs');
 const { Firefox, sleep } = require('../browser-assets-wave8/firefox-bidi.cjs');
 const { t, getLocale } = require('../src/middleware/i18n');
-const { steps } = require('../src/services/rebuildOperationProgress');
+const { steps, resolveSteps } = require('../src/services/rebuildOperationProgress');
 
 const root = resolve(__dirname, '..');
 const nodeId = '1'.repeat(24), linkId = '2'.repeat(24), token = 'a'.repeat(128), csrf = 'A'.repeat(43);
@@ -35,7 +35,8 @@ const writeShape = (kind, route) => ({ expectedPreview: token,
 
 for (const lang of ['en', 'ru', 'zh-CN']) test(`complete explicit journal locale: ${lang}`, async () => {
     const { rebuildProgress: dict, rebuildPreview } = require(`../src/locales/${lang}.json`).network;
-    assert.deepEqual(Object.keys(dict.stage).sort(), [...steps].sort());
+    assert.deepEqual(Object.keys(dict.stage).sort(), [...steps, ...resolveSteps].sort());
+    assert.ok(dict.status['rolled-back']);
     assert.deepEqual(dict.position.match(/\{\w+\}/g).sort(), ['{count}', '{index}']);
     for (const key of ['resolveApply', 'resolveMismatch', 'resolveEvidenceMissing', 'resolveUnconfirmed', 'resolveBusy']) {
         assert.ok(typeof rebuildPreview[key] === 'string' && rebuildPreview[key].trim(), `${lang}: ${key}`);
@@ -47,7 +48,7 @@ for (const lang of ['en', 'ru', 'zh-CN']) test(`complete explicit journal locale
     }
 });
 
-test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 70000 }, async suite => {
+test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { timeout: 95000 }, async suite => {
     assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
     assert.ok(process.env.TMPDIR);
     const scratch = mkdtempSync(join(process.env.TMPDIR, 'progress-firefox-'));
@@ -89,6 +90,13 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
                 const suffix = detail ? '/journal' : state.kind === 'delete' ? '/delete' : '';
                 assert.equal(path, base + state.id + suffix);
                 state.polls.push(detail ? 'journal' : state.kind === 'delete' ? 'delete-receipt' : 'receipt');
+                if (!detail && state.asyncResolve && state.resolutions.length) {
+                    const operationId = state.id;
+                    if (state.recoveryStatus === 'rolled-back') return send({ operationId, kind: 'apply', recovery: 'main-cutover',
+                        status: 'rolled-back', applyOutcome: 'rolled-back', profiles: [{ nodeId, label: 'main' }] });
+                    return send({ operationId, kind: 'apply', recovery: 'resolve', status: 'running',
+                        current: { step: state.recoveryStatus, index: 2, count: 3 } });
+                }
                 if (!detail) return state.kind === 'apply' ? send({ operationId: state.id,
                     status: state.phase === 'succeeded' && !state.noReceipt ? 'succeeded' : 'unknown' }) : send({}, 404);
                 const status = state.resolved ? 'succeeded' : state.phase, done = status === 'succeeded';
@@ -129,6 +137,16 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
                 assert.equal(req.headers['x-rebuild-operation-id'], undefined);
                 assert.deepEqual(body, {});
                 const check = state.resolutions.push(state.id);
+                if (state.asyncResolve) {
+                    state.recoveryStatus = 'resolve-observe';
+                    if (state.loseResolveAck) {
+                        res.writeHead(202, { 'Content-Type': 'application/json', 'Content-Length': 100 });
+                        res.write('{');
+                        await sleep(100);
+                        return res.destroy();
+                    }
+                    return send({ operationId: state.id, status: 'running' }, 202);
+                }
                 if (check === 1 && state.resolutionGate) {
                     await state.resolutionGate.promise;
                     return send({ operationId: state.id, status: 'unknown', applyOutcome: 'unknown', reason: 'mismatch', profiles:['bridge','agent'] });
@@ -270,6 +288,31 @@ test('Firefox: node and map Apply and ordinary DELETE progress', { timeout: 7000
             await browser.wait(`${boxIs('succeeded')} && !(${visible(resolveApply)})`);
             assert.equal(await browser.evaluate(`document.querySelector('#rebuildPreviewTitle').textContent`),
                 t('network.rebuildPreview.applyConfirmed', 'ru'));
+            assert.equal(await browser.evaluate(`sessionStorage.getItem('c3.rebuild.pendingApply')`), null);
+            assert.equal(state.pageLoads, loads);
+            assert.deepEqual(state.mutations, [state.id]);
+            assert.deepEqual(state.resolutions, [state.id]);
+        });
+        for (const loseResolveAck of [false, true]) await suite.test(`async MAIN Resolve renders and settles after ${loseResolveAck ? 'lost' : 'received'} 202`, async () => {
+            await openUnknown({ asyncResolve: true, loseResolveAck, route: linkDeploy });
+            const loads = state.pageLoads;
+            const initialGraphReads = await browser.evaluate('window.fixtureGraphReads');
+            assert.equal(initialGraphReads, 1);
+            const resolutionText = `document.querySelector('#rebuildPreviewResolution').innerText`;
+            const stage = key => JSON.stringify(t(`network.rebuildProgress.stage.${key}`, 'ru'));
+            await browser.click(resolveApply);
+            await browser.wait(`${resolutionText}.includes(${stage('resolve-observe')})`);
+            await browser.evaluate(`document.querySelector('${resolveApply}').click()`);
+            state.recoveryStatus = 'resolve-rollback';
+            await browser.wait(`${resolutionText}.includes(${stage('resolve-rollback')}) && ${resolutionText}.includes('2')`);
+            state.recoveryStatus = 'resolve-final';
+            await browser.wait(`${resolutionText}.includes(${stage('resolve-final')})`);
+            assert.equal(await browser.evaluate(`sessionStorage.getItem('c3.rebuild.pendingApply')`), state.id);
+            state.recoveryStatus = 'rolled-back';
+            await browser.wait(`${boxIs('rolled-back')} && !(${visible(resolveApply)})`);
+            assert.equal(await browser.evaluate("document.querySelector('#rebuildPreviewTitle').textContent"),
+                t('network.rebuildProgress.status.rolled-back', 'ru'));
+            await browser.wait(`window.fixtureGraphReads === ${initialGraphReads + 1}`);
             assert.equal(await browser.evaluate(`sessionStorage.getItem('c3.rebuild.pendingApply')`), null);
             assert.equal(state.pageLoads, loads);
             assert.deepEqual(state.mutations, [state.id]);

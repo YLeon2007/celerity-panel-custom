@@ -1766,6 +1766,7 @@
       "unknownStage": "未知阶段",
       "status": {
         "running": "正在重建",
+        "rolled-back": "已确认回滚",
         "succeeded": "重建已完成",
         "failed": "重建失败或被拒绝",
         "unknown": "重建结果未知。请先核对拓扑，再进行其他操作。"
@@ -1784,6 +1785,10 @@
         "agent-start": "启动代理",
         "agent-reconcile": "核对代理状态",
         "rollback": "回滚",
+        "resolve-prepare": "核查恢复凭据",
+        "resolve-observe": "检查节点状态",
+        "resolve-rollback": "恢复先前状态",
+        "resolve-final": "验证回滚结果",
         "account-activation": "准备并应用账户更改"
       },
       "result": {

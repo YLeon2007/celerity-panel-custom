@@ -22,6 +22,7 @@
     };
     const step = phase => label(words.stage, phase.step, words.unknownStage);
     const errorText = code => label(words.error, code, words.error.unconfirmed);
+    const stageText = current => current ? [step(current), node(current)].filter(Boolean).join(' · ') : '';
     let generation = 0;
     root.querySelector('button').addEventListener('click', () => journal.showModal());
 
@@ -31,7 +32,7 @@
         root.querySelector('[data-operation-status]').textContent = [words.status[status],
             ['failed', 'unknown'].includes(status) && errorText(detail?.error)].filter(Boolean).join(' · ');
         const current = detail?.current;
-        root.querySelector('[data-progress-text]').textContent = current ? [step(current), node(current)].filter(Boolean).join(' · ') : '';
+        root.querySelector('[data-progress-text]').textContent = stageText(current);
         const hasPlan = detail?.total > 0;
         if (hasPlan) bar.value = detail.percent;
         else bar.removeAttribute('value');
@@ -135,18 +136,58 @@
         if (detail.status === 'failed' && detail.applyOutcome === 'not-dispatched') return 'not-dispatched';
     }
 
+    function resolutionStatus(detail) {
+        if (!['resolve', 'main-cutover'].includes(detail?.recovery) || detail.kind !== 'apply') return;
+        if (detail.status === 'rolled-back' && detail.applyOutcome === 'rolled-back') return 'rolled-back';
+        if (detail.recovery === 'resolve' && detail.status === 'not-dispatched' && detail.applyOutcome === 'not-dispatched') return 'not-dispatched';
+        return resolvedApplyStatus(detail);
+    }
+
+    async function watchResolution(id, isCurrent, onStage) {
+        const epoch = ++generation;
+        const active = () => epoch === generation && isCurrent();
+        const deadline = performance.now() + 15 * 60 * 1000;
+        let missingDeadline = performance.now() + 4000;
+        while (active()) {
+            const detail = await read(id, '');
+            if (!active()) return;
+            const receipt = resolutionStatus(detail);
+            if (receipt) {
+                render(receipt === 'not-dispatched' ? 'failed' : receipt, receipt === 'not-dispatched' ? { error: 'refused' } : undefined);
+                return detail;
+            }
+            if (detail?.kind === 'apply' && detail.recovery === 'resolve') {
+                if (detail.status === 'unknown' && detail.applyOutcome === 'unknown') {
+                    render('unknown');
+                    return detail;
+                }
+                const current = detail.current;
+                if (detail.status === 'running' && typeof current?.step === 'string' && current.step.startsWith('resolve-') &&
+                    Object.hasOwn(words.stage, current.step) && integer(current.index) && integer(current.count) &&
+                    current.index >= 1 && current.index <= current.count && current.count <= 1000000) {
+                    const safe = { step: current.step, index: current.index, count: current.count };
+                    render('running', { current: safe });
+                    onStage(stageText(safe));
+                    missingDeadline = performance.now() + 4000;
+                }
+            }
+            if (performance.now() >= Math.min(deadline, missingDeadline)) return;
+            await pause();
+        }
+    }
+
     async function restore(id, kind, isCurrent, receipt) {
         const epoch = generation;
-        const detail = await readJournal(id, kind);
+        const detail = receipt === 'rolled-back' ? null : await readJournal(id, kind);
         if (isCurrent() && epoch === generation) {
             receipt = resolvedApplyStatus(detail) ?? receipt;
             const status = receipt === 'succeeded' || detail?.kind === 'delete' && detail.status === 'succeeded' ? 'succeeded'
-                : receipt === 'not-dispatched' || detail?.status === 'failed' ? 'failed'
+                : receipt === 'rolled-back' ? 'rolled-back' : receipt === 'not-dispatched' || detail?.status === 'failed' ? 'failed'
                     : detail?.status === 'running' ? 'running' : 'unknown';
             render(status, detail);
         }
         return detail;
     }
 
-    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus });
+    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus, resolutionStatus, watchResolution });
 })();

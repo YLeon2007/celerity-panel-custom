@@ -12,7 +12,7 @@ const {neighborRefusalForError,componentSshUnavailable}=require('../services/reb
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
 const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessage}=require('../services/rebuildOperationErrors');
 const {detectLanguage,t}=require('../middleware/i18n');
-const {sessionBinding}=require('../services/rebuildOperationProgress');
+const {sessionBinding,resolveSteps,unit}=require('../services/rebuildOperationProgress');
 const {createRebuildOperationStore}=require('../services/rebuildOperationStore');
 const {randomUUID}=require('node:crypto');
 const {listenerCollisionCode,listenerCollisionForError}=require('../modules/relay-l2tp/domain/rebuildListenerCollision');
@@ -72,6 +72,22 @@ function projectMainRecovery(id, result, journal=false){
         if(new Set(projected.map(profile=>profile.nodeId)).size===projected.length)reply.profiles=projected;
     }
     return reply;
+}
+function projectMembershipRecovery(id, result){
+    const unknown={operationId:id,status:'unknown',applyOutcome:'unknown',reason:'unconfirmed'};
+    if(!result||ownValue(result,'operationId')!==id)return unknown;
+    const status=ownValue(result,'status'), applyOutcome=ownValue(result,'applyOutcome');
+    if(status==='succeeded'&&applyOutcome==='applied'||status==='not-dispatched'&&applyOutcome===status)
+        return {operationId:id,status,applyOutcome};
+    if(status!=='unknown'||applyOutcome!==status)return unknown;
+    const reason=ownValue(result,'reason');
+    if(['evidence-missing','busy','mismatch'].includes(reason))unknown.reason=reason;
+    const profiles=ownValue(result,'profiles');
+    if(reason==='mismatch'&&Array.isArray(profiles)&&profiles.length<=4){
+        const names=profiles.filter(name=>['main','bridge','agent','peer'].includes(name));
+        if(names.length&&names.length===profiles.length&&new Set(names).size===names.length)unknown.profiles=names;
+    }
+    return unknown;
 }
 // Public projection of rebuildTransitMainApply's failure, not of its wire,
 // journal record, or nested exception. Missing details never change outcome.
@@ -211,10 +227,9 @@ function formatOperationRefusal(req,res,error){
 function routerForRebuild({env=process.env,service=createRebuildService({env}),Link=require('../models/cascadeLinkModel'),Node=require('../models/hyNodeModel'),
     operations=createRebuildOperationStore(),operationSessionSecret}={}){
  const router=express.Router(), write=[requireScope('nodes:write'),(req,res,next)=>req.apiKey?next():requirePanelCsrf(req,res,next)], read=requireScope('nodes:read');
- // Short-lived, session-bound acknowledgements only. No writes, progress,
- // persistence or recovery authority from this lookup. Active IDs are never
- // evicted while their original request may still be running.
- const applyStatuses=new Map(), deleteStatuses=new Map();
+ // Process-local, session-bound observations. Active IDs remain until work
+ // returns. Durable recovery receipts live with the retained writer protocol.
+ const applyStatuses=new Map(), deleteStatuses=new Map(), resolveStatuses=new Map();
  const pruneStatuses=statuses=>{
     const now=Date.now();
     for(const [id,row] of statuses)if(row.expires<=now)statuses.delete(id);
@@ -373,13 +388,25 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(!applySession(req))return res.sendStatus(403);
     const id=req.params.id;
     if(!applyId(id))return res.sendStatus(404);
-    const row=applyId(id)?applyStatuses.get(id):null;
+    const resolve=resolveStatuses.get(id);
+    const row=applyStatuses.get(id);
+    const ownApply=row?.expires>Date.now()&&row.sessionId===req.sessionID&&row.actor===req.session.adminUsername;
+    let localResolve,durable;
     try{
-        const durable=await service.getMembershipOperation?.(id,journalBinding(req));
-        if(durable)return res.json({operationId:id,status:durable.status});
+        const binding=journalBinding(req);
+        if(resolve?.binding===binding&&resolve.expires>Date.now())localResolve=resolve.reply;
+        if(localResolve&&localResolve.status!=='unknown')return res.json(localResolve);
+        durable=await service.getMembershipOperation?.(id,binding);
+        if(durable&&durable.status!=='unknown')return res.json({operationId:id,status:durable.status});
     }catch{/* the existing local receipt remains independently usable */}
-    if(!row||row.expires<=Date.now()||row.sessionId!==req.sessionID||row.actor!==req.session.adminUsername)return res.sendStatus(404);
-    return res.json({operationId:id,status:row.status});
+    if(ownApply&&row.status!=='unknown')return res.json({operationId:id,status:row.status});
+    try{
+        const main=projectMainRecovery(id,await service.getMainCutover?.(id),true);
+        if(main?.status==='rolled-back')return res.json(main);
+    }catch{/* No terminal proof is available. */}
+    if(localResolve)return res.json(localResolve);
+    if(durable)return res.json({operationId:id,status:durable.status});
+    return ownApply?res.json({operationId:id,status:row.status}):res.sendStatus(404);
  });
  router.get('/rebuild/operations/:id/delete',lockNoStore,read,(req,res)=>{
     if(!applySession(req))return res.sendStatus(403);
@@ -415,21 +442,48 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  router.post('/rebuild/operations/:id/resolve',lockNoStore,requireScope('nodes:write'),(req,res,next)=>{
     if(!applySession(req))return res.sendStatus(403);
     return requirePanelCsrf(req,res,next);
- },async(req,res)=>{
+ },(req,res)=>{
     const id=req.params.id, body=req.body;
     if(!applyId(id)||!req.is('application/json')||!body||Object.getPrototypeOf(body)!==Object.prototype||Reflect.ownKeys(body).length)
         return res.status(400).json({error:{code:'REBUILD_INVALID_REQUEST'}});
-    const unknown={operationId:id,status:'unknown',applyOutcome:'unknown',reason:'unconfirmed'};
-    let main;
-    try { main=await service.resolveMainCutover?.(id); }
-    catch { return res.json(recoveryUnknown(id,'resolve:entry')); }
-    if(main!=null){
-        const projected=projectMainRecovery(id,main);
-        if(!projected||projected.reason==='resolve:projection')return res.json(recoveryUnknown(id,'resolve:projection',projected?.profiles));
-        return res.json(projected);
+    const binding=journalBinding(req);
+    pruneStatuses(resolveStatuses);
+    const prior=resolveStatuses.get(id);
+    const accepted={operationId:id,status:'running'};
+    if(prior?.reply.status==='running'){
+        if(prior.binding!==binding)return res.status(409).json({error:{code:'REBUILD_BUSY'}});
+        return res.status(202).json(accepted);
     }
-    try { return res.json(await service.resolveMembershipOperation(id,journalBinding(req))); }
-    catch { return res.json(unknown); }
+    if(prior?.binding===binding&&prior.reply.status!=='unknown')return res.status(202).json(accepted);
+    if(!prior&&resolveStatuses.size>=applyStatusLimit)return res.status(429).json({error:{code:'REBUILD_APPLY_STATUS_FULL'}});
+
+    const envelope={kind:'apply',recovery:'resolve'};
+    const row={binding,expires:Infinity,reply:{...envelope,...accepted}};
+    const report=(step,index=1,count=1)=>{
+        if(row.reply.status==='running'&&resolveSteps.includes(step)&&unit(index)&&unit(count)&&index>=1&&index<=count)
+            row.reply.current={step,index,count};
+    };
+    report('resolve-prepare');
+    resolveStatuses.set(id,row);
+    // The request is finished before the recovery starts. The status row has
+    // no effect authority. The retained owner and native receipts decide that.
+    setImmediate(async()=>{
+        let result;
+        try{
+            const main=await service.resolveMainCutover?.(id,report);
+            if(main!=null){
+                result=projectMainRecovery(id,main);
+                if(!result||result.reason==='resolve:projection')result=recoveryUnknown(id,'resolve:projection',result?.profiles);
+            }else{
+                report('resolve-observe');
+                try{result=projectMembershipRecovery(id,await service.resolveMembershipOperation(id,binding));}
+                catch{result=projectMembershipRecovery(id);}
+            }
+        }catch{result={operationId:id,status:'unknown',applyOutcome:'unknown',reason:'resolve:entry'};}
+        row.reply={...envelope,...result};
+        row.expires=Date.now()+applyStatusTtl;
+    });
+    return res.status(202).json(accepted);
  });
  router.post('/rebuild/preview',...write,wrap(async(req,outcome)=>{
     watch(req,outcome,'preview',req.get('X-Rebuild-Operation-Id'));

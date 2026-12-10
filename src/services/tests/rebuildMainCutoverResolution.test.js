@@ -229,7 +229,18 @@ test('names an invalid agent target on an actual journal writer and retains the 
 test('resolves pending agent-start and reverses exact same-node and cross-node preimages in global order', async t => {
     const f = await fixture(t);
     assert.equal(f.original.pending.checkpoint, 'agent-start');
-    const result = await f.resolver().resolve(f.scope);
+    const stages = [];
+    const result = await f.resolver().resolve(f.scope, (...stage) => {
+        stages.push(stage);
+        f.events.push(stage.join(':'));
+    });
+    assert.deepEqual(stages, [
+        ['resolve-observe', 1, 2], ['resolve-observe', 2, 2],
+        ['resolve-rollback', 1, 3], ['resolve-rollback', 2, 3], ['resolve-rollback', 3, 3],
+        ['resolve-final', 1, 2], ['resolve-final', 2, 2],
+    ]);
+    assert(f.events.indexOf('resolve-observe:1:2') < f.events.indexOf('open'));
+    assert(f.events.indexOf('resolve-final:2:2') < f.events.indexOf('release'));
     assert.deepEqual(result, { operationId: f.scope, status: 'rolled-back', applyOutcome: 'rolled-back',
         profiles: [{ nodeId: nodeA, label: 'main' }, { nodeId: nodeB, label: 'main' }] });
     assert.deepEqual(effects(f), ['restore:prepare-3', 'restore:prepare-2', 'restore:prepare-1']);

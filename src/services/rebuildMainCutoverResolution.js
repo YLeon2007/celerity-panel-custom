@@ -177,7 +177,7 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
         return { operationId: id, status: 'rolled-back', applyOutcome: 'rolled-back', profiles: publicProfiles(row.nodes) };
     }
 
-    async function recover(id, { identity, roster, verify: verifyOwner, release }) {
+    async function recover(id, { identity, roster, verify: verifyOwner, release }, report) {
         const prior = await recoveryPhase('receipt:read', () => get(id));
         if (prior !== null) return terminalResult(id, prior);
         need(identity.scope === id && identity.operationId === id);
@@ -206,7 +206,10 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
                 return image;
             };
             // All touched nodes must be classified before any host window opens.
-            for (const nodeId of nodes) images.set(nodeId, await observe(nodeId));
+            for (const [index, nodeId] of nodes.entries()) {
+                report('resolve-observe', index + 1, nodes.length);
+                images.set(nodeId, await observe(nodeId));
+            }
             const receipt = (kind, work) => ({ _id: `${id}:${kind}:${work.kind}:${work.stepId}`, version: 1, kind, operationId: id,
                 head: state.head, nodeId: work.nodeId, action: work.kind, stepId: work.stepId,
                 expected: imagePin(work.expected), target: imagePin(work.target) });
@@ -272,7 +275,8 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
                     need(equal(fresh.snapshot, previous.snapshot) && fresh.agent === previous.agent &&
                         fresh.canStart === previous.canStart, `observe:${nodeId}:drift`);
                 }
-                for (const step of work) {
+                for (const [index, step] of work.entries()) {
+                    report('resolve-rollback', index + 1, work.length);
                     const previous = images.get(step.nodeId);
                     const current = await observe(step.nodeId);
                     need(equal(current.snapshot, previous.snapshot) && current.agent === previous.agent &&
@@ -289,7 +293,9 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
                     images.set(step.nodeId, after);
                 }
             }
-            for (const [nodeId, chain] of chains) {
+            for (const [index, nodeId] of nodes.entries()) {
+                report('resolve-final', index + 1, nodes.length);
+                const chain = chains.get(nodeId);
                 const final = await observe(nodeId);
                 need(final.agent === 'ready' && sameImage(final, chain.images[0]), `final:${nodeId}:image`);
                 const reason = `final:${nodeId}:authority`;
@@ -335,13 +341,16 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
         try { if (row) return await terminalResult(id, row); }
         catch { /* An unreleased owner remains unknown. */ }
         return { operationId: id, status: 'unknown', applyOutcome: 'unknown' };
-    }, async resolve(id) {
+    }, async resolve(id, onProgress) {
+        const report = (...phase) => {
+            try { onProgress?.(...phase); } catch { /* Progress is advisory. */ }
+        };
         const unknown = (reason, profiles) => recoveryUnknown(valid(uuid, id) ? id : null, reason, profiles, warn);
         if (!valid(uuid, id)) return unknown('evidence-missing');
         try {
             const prior = await recoveryPhase('receipt:read', () => get(id));
             if (prior !== null) return await recoveryPhase('receipt:terminal-read', () => terminalResult(id, prior));
-            return await locks.withMainCutoverRecovery(db, id, owner => recover(id, owner));
+            return await locks.withMainCutoverRecovery(db, id, owner => recover(id, owner, report));
         } catch (error) {
             // Release and receipt writes can lose their ACK. Read back the exact
             // terminal and old owner, including when a concurrent Resolve won.

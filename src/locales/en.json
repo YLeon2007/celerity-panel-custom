@@ -1590,6 +1590,7 @@
       "unknownStage": "Unknown stage",
       "status": {
         "running": "Rebuild in progress",
+        "rolled-back": "Rollback confirmed",
         "succeeded": "Rebuild completed",
         "failed": "Rebuild failed or was refused",
         "unknown": "Rebuild outcome unknown. Check the topology before taking another action."
@@ -1608,6 +1609,10 @@
         "agent-start": "Start agent",
         "agent-reconcile": "Reconcile agent state",
         "rollback": "Rollback",
+        "resolve-prepare": "Check recovery evidence",
+        "resolve-observe": "Observe nodes",
+        "resolve-rollback": "Restore the previous state",
+        "resolve-final": "Verify the restored state",
         "account-activation": "Prepare and apply account changes"
       },
       "result": {

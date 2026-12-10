@@ -377,7 +377,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         transports.clear();
         if(results.some(x=>x.status==='rejected'))throw fail('REBUILD_TRANSPORT_CLEANUP_FAILED');
     }
-    async function mainRecovery(id, readOnly) {
+    async function mainRecovery(id, readOnly, report) {
         const db=Link.db;
         if(!stockSerialAvailable||!db?.db||db!==Node.db||db!==State.db||
             typeof locks.withMainCutoverRecovery!=='function'||!isRebuildEnabled(env))return null;
@@ -502,7 +502,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 finally { throw recoveryFailure(error,phase); }
             }
         }});
-        if(!readOnly)return resolver.resolve(id);
+        if(!readOnly)return resolver.resolve(id,report);
         if(active)readMainCutover(journal,identity);
         const result=terminal?await resolver.getTerminal(id):{operationId:id,status:'unknown',applyOutcome:'unknown'};
         return {...result,kind:'apply',recovery:'main-cutover'};
@@ -1809,7 +1809,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         return unreachable;
     };
     return {execute,recomposeLegacy,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,reattestRelayMain,...relayRemoval,...relayRetire,
-        resolveMainCutover:id=>mainRecovery(id,false),getMainCutover:id=>mainRecovery(id,true),
+        resolveMainCutover:(id,report)=>mainRecovery(id,false,report),getMainCutover:id=>mainRecovery(id,true),
         resolveMembershipOperation:(id,binding)=>{gate();return membershipRecovery.resolve(id,binding);},
         getMembershipOperation:(id,binding)=>membershipRecovery.get(id,binding),
         previewUnreachableLink:(...args)=>unreachableRemoval().preview(...args),
