@@ -18,7 +18,7 @@ const { hasObservedScopedTransit } = require('../../services/rebuildPreviewExitI
 const { admitLifecycle, lifecycleScopedRefusal, matchesMembership, proveManagedMembership, summarize } = require('../../services/rebuildClientChanges');
 const { createRebuildService } = require('../../services/rebuildService');
 const { legacyJournal } = require('../../services/rebuildLegacyMembershipJournal');
-const { base, mount, persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
+const { base, mount, persistence, waitForResolution } = require('../../services/tests/helpers/rebuildOperationFixture');
 
 const { hynodes: cards, cascadelinks: links, relayl2tpstates: states } = archive.db;
 const { profiles } = archive.observed;
@@ -141,15 +141,28 @@ async function assertMountedResolve(t, findOne) {
     for (const { _id: id } of [advisory, publication]) {
         calls.length = 0;
         const response = await resolve(id);
-        assert.equal(response.status, 200);
-        assert.deepEqual(response.body, { operationId: id, status: 'unknown', applyOutcome: 'unknown', reason: 'evidence-missing' });
-        assert.deepEqual(calls, [
+        assert.equal(response.status, 202);
+        assert.deepEqual(response.body, { operationId: id, status: 'running' });
+        assert.deepEqual(await waitForResolution(app, id), {
+            operationId: id, kind: 'apply', recovery: 'resolve', status: 'unknown', applyOutcome: 'unknown', reason: 'evidence-missing',
+        });
+        // Polling may separately look up the membership and MAIN receipts.
+        // The recovery-only preimage and advisory lookups must still run once.
+        const recoveryReads = [
             { name: 'c3_rebuild_locks', filter: ['_id'] },
             { name: 'c3_rebuild_main_recovery', filter: ['_id'] },
             { name: 'c3_rebuild_membership_operations', filter: ['_id', 'binding'] },
             { name: 'c3_rebuild_membership_operations', filter: ['_id'] },
             { name: 'rebuild_operations', filter: ['_id'] },
-        ]);
+        ];
+        let matched = 0;
+        for (const call of calls) {
+            const expected = recoveryReads[matched];
+            if (expected && call.name === expected.name && call.filter.join(',') === expected.filter.join(',')) matched++;
+        }
+        assert.equal(matched, recoveryReads.length);
+        for (const call of recoveryReads.slice(3)) assert.equal(calls.filter(read => read.name === call.name &&
+            read.filter.join(',') === call.filter.join(',')).length, 1);
         assert.equal((await app.poll(id)).status, 404);
     }
 }

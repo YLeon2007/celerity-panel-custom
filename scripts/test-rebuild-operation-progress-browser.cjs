@@ -92,6 +92,12 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
                 state.polls.push(detail ? 'journal' : state.kind === 'delete' ? 'delete-receipt' : 'receipt');
                 if (!detail && state.asyncResolve && state.resolutions.length) {
                     const operationId = state.id;
+                    if (state.slowResolvePoll) {
+                        state.slowResolvePoll = false;
+                        state.slowResolveReads++;
+                        await sleep(4300);
+                        return send({}, 503);
+                    }
                     if (state.recoveryStatus === 'rolled-back') return send({ operationId, kind: 'apply', recovery: 'main-cutover',
                         status: 'rolled-back', applyOutcome: 'rolled-back', profiles: [{ nodeId, label: 'main' }] });
                     return send({ operationId, kind: 'apply', recovery: 'resolve', status: 'running',
@@ -303,8 +309,11 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
             await browser.click(resolveApply);
             await browser.wait(`${resolutionText}.includes(${stage('resolve-observe')})`);
             await browser.evaluate(`document.querySelector('${resolveApply}').click()`);
+            state.slowResolveReads = 0;
+            state.slowResolvePoll = !loseResolveAck;
             state.recoveryStatus = 'resolve-rollback';
-            await browser.wait(`${resolutionText}.includes(${stage('resolve-rollback')}) && ${resolutionText}.includes('2')`);
+            await browser.wait(`${resolutionText}.includes(${stage('resolve-rollback')}) && ${resolutionText}.includes('2')`, 12_000);
+            assert.equal(state.slowResolveReads, loseResolveAck ? 0 : 1);
             state.recoveryStatus = 'resolve-final';
             await browser.wait(`${resolutionText}.includes(${stage('resolve-final')})`);
             assert.equal(await browser.evaluate(`sessionStorage.getItem('c3.rebuild.pendingApply')`), state.id);

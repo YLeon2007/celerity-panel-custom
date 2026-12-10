@@ -700,10 +700,12 @@
         } catch (_) { /* A lost acknowledgement can only be recovered by a read. */ }
         if (!stillCurrent()) return { message: labels.clientChanges.sessionChanged };
         const progress = window.C3RebuildProgress;
+        const accepted = reply?.status === 202 && reply.data?.operationId === attempt.id &&
+            reply.data.status === 'running' && Object.keys(reply.data).length === 2;
         const observed = reply?.status !== 200 && await progress.watchResolution(attempt.id, stillCurrent, message => {
             attempt.resolutionMessage = message;
             attempt.renderResolutionProgress?.(message);
-        });
+        }, accepted);
         if (!stillCurrent()) return { message: labels.clientChanges.sessionChanged };
         const data = observed || reply?.data;
         const profileNames = {main:'MAIN', bridge:'BRIDGE', agent:'cc-agent', peer:'MAIN/BRIDGE (peer)'};

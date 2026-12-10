@@ -6,6 +6,7 @@ const { mkdtempSync, rmSync } = require('node:fs');
 const { request } = require('node:http');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
+const { setTimeout: delay } = require('node:timers/promises');
 const express = require('express');
 const requireAuth = require('../../../middleware/auth');
 const { issuePanelCsrfToken } = require('../../../routes/panel/csrf');
@@ -148,4 +149,16 @@ async function mount(t, service, operations, Link = {}, env = {}, mountPanel) {
         poll: (id, session, origin) => send(pathFor(id) + '/journal', { session, origin }).result };
 }
 
-module.exports = { base, pathFor, persistence, mount };
+async function waitForResolution(app, id) {
+    const deadline = performance.now() + 5_000;
+    do {
+        const { status, body } = await app.status(id);
+        if (status === 200 && body.operationId === id && body.recovery === 'resolve' && body.status !== 'running') {
+            return body;
+        }
+        await delay(20);
+    } while (performance.now() < deadline);
+    assert.fail('Resolve did not return an operation-bound terminal receipt');
+}
+
+module.exports = { base, pathFor, persistence, mount, waitForResolution };

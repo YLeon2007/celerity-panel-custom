@@ -527,7 +527,7 @@ test('durable Drop after a successful Add removes the published listener on rest
 
 test('mounted membership resolution survives a fresh service and keeps its session and CSRF boundary',async t=>{
     const f=fixture(t,{fault:'sync-lost',durable:true});
-    const {base,pathFor,mount,persistence}=require('./helpers/rebuildOperationFixture');
+    const {base,pathFor,mount,persistence,waitForResolution}=require('./helpers/rebuildOperationFixture');
     const advisory=persistence(), id=randomUUID();
     const app=await mount(t,f.liveService,advisory.operations);
     const preview=await f.run(true);
@@ -545,17 +545,24 @@ test('mounted membership resolution survives a fresh service and keeps its sessi
     assert.equal((await restarted.poll(id,'other')).status,404);
     assert.equal((await restarted.status(id)).body.status,'unknown');
     const result=await resolve();
-    assert.equal(result.status,200);
+    assert.equal(result.status,202);
     assert.equal(result.headers['cache-control'],'no-store');
     assert.equal(result.headers['access-control-allow-origin'],undefined);
-    assert.deepEqual(result.body,{operationId:id,status:'succeeded',applyOutcome:'applied'});
+    assert.deepEqual(result.body,{operationId:id,status:'running'});
+    assert.deepEqual(await waitForResolution(restarted,id),{
+        operationId:id,kind:'apply',recovery:'resolve',status:'succeeded',applyOutcome:'applied',
+    });
     const polled=(await restarted.poll(id)).body;
     assert.equal(polled.status,'succeeded');
     assert.equal(polled.recovery,'ordinary-membership');
     assert.equal(f.lockRows.size,0);
     assert.ok(f.card[publicationField]);
-    const legacy=await restarted.send(pathFor(randomUUID())+'/resolve',{method:'POST',body:{}}).result;
-    assert.deepEqual([legacy.status,legacy.body.status,legacy.body.reason],[200,'unknown','evidence-missing']);
+    const absentId=randomUUID();
+    const legacy=await restarted.send(pathFor(absentId)+'/resolve',{method:'POST',body:{}}).result;
+    assert.deepEqual([legacy.status,legacy.body],[202,{operationId:absentId,status:'running'}]);
+    assert.deepEqual(await waitForResolution(restarted,absentId),{
+        operationId:absentId,kind:'apply',recovery:'resolve',status:'unknown',applyOutcome:'unknown',reason:'evidence-missing',
+    });
 });
 
 test('mounted legacy membership Resolve observes a slow authenticated 200 before handing back',async t=>{
@@ -565,7 +572,7 @@ test('mounted legacy membership Resolve observes a slow authenticated 200 before
         if(timeout<=1600)throw Object.assign(new Error('modeled request deadline'),{code:'AGENT_OBSERVATION_TIMEOUT'});
         return {status:200};
     }});
-    const {pathFor,mount,persistence}=require('./helpers/rebuildOperationFixture');
+    const {pathFor,mount,persistence,waitForResolution}=require('./helpers/rebuildOperationFixture');
     const id=randomUUID(), t0=Date.now()-180_000;
     const owner={_id:'apply',token:randomUUID(),allowStaleUnlock:false,heartbeat:new Date(t0+3)};
     const phase=step=>({step,nodeName:null,index:1,count:1});
@@ -582,9 +589,11 @@ test('mounted legacy membership Resolve observes a slow authenticated 200 before
         {op:'u',o2:{_id:'apply'},o:{$v:2,diff:{u:{heartbeat:owner.heartbeat}}},ts:ts(2)});
     const restarted=await mount(t,f.restart(),persistence().operations);
     const result=await restarted.send(pathFor(id)+'/resolve',{method:'POST',body:{}}).result;
-    assert.deepEqual(timeouts,[4000],JSON.stringify(result.body));
-    assert.equal(result.status,200);
-    assert.deepEqual(result.body,{operationId:id,status:'not-dispatched',applyOutcome:'not-dispatched'});
+    assert.equal(result.status,202);
+    assert.deepEqual(result.body,{operationId:id,status:'running'});
+    const terminal=await waitForResolution(restarted,id);
+    assert.deepEqual(timeouts,[4000],JSON.stringify(terminal));
+    assert.deepEqual(terminal,{operationId:id,kind:'apply',recovery:'resolve',status:'not-dispatched',applyOutcome:'not-dispatched'});
     assert.deepEqual(f.events,['health','commit']);
     assert.equal(f.lockRows.size,0);
 });

@@ -143,11 +143,13 @@
         return resolvedApplyStatus(detail);
     }
 
-    async function watchResolution(id, isCurrent, onStage) {
+    async function watchResolution(id, isCurrent, onStage, accepted = false) {
         const epoch = ++generation;
         const active = () => epoch === generation && isCurrent();
         const deadline = performance.now() + 15 * 60 * 1000;
-        let missingDeadline = performance.now() + 4000;
+        // Once admitted, allow a transient status request timeout and keep the last stage visible.
+        const statusGrace = 15_000;
+        let missingDeadline = performance.now() + (accepted ? statusGrace : 4000);
         while (active()) {
             const detail = await read(id, '');
             if (!active()) return;
@@ -168,7 +170,7 @@
                     const safe = { step: current.step, index: current.index, count: current.count };
                     render('running', { current: safe });
                     onStage(stageText(safe));
-                    missingDeadline = performance.now() + 4000;
+                    missingDeadline = performance.now() + statusGrace;
                 }
             }
             if (performance.now() >= Math.min(deadline, missingDeadline)) return;
