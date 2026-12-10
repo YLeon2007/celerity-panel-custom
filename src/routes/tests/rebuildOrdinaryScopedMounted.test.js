@@ -21,7 +21,9 @@ const Module = require('node:module');
 const { mongo: { BSON, ObjectId } } = require('mongoose');
 const { dbModel, raw } = require('../../services/tests/helpers/scopedBusinessModel');
 const { planOrdinaryScopedPathObservations, createOrdinaryScopedPathObserver } = require('../../services/rebuildOrdinaryScopedPathProof');
-const { createFileCutoverJournal } = require('../../services/rebuildTransitCutoverJournal');
+const { createFileCutoverJournal, reserveOrdinaryCutover } = require('../../services/rebuildTransitCutoverJournal');
+const { makeLocks, REBUILD_LOCK_COLLECTION } = require('../../services/rebuildLocks');
+const { collectionName: mainRecoveryRows } = require('../../services/rebuildMainCutoverResolution');
 const { createCutoverArtifactStore } = require('../../services/rebuildTransitCutoverArtifacts');
 const { prepareExtraPublication, publicationField } = require('../../services/rebuildExtraInboundPublication');
 const { PIN_FIELD } = require('../../services/rebuildExtraInboundExitStore');
@@ -298,7 +300,7 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
     const send = (path, body, id) => app.send(base + path, { method: 'POST', body, id }).result;
     const snapshot = () => ({ links: structuredClone(f.links), nodes: structuredClone(f.composition.nodes),
         profiles: [...bySlot.values()].map(({ bytes, native }) => ({ digest: sha(bytes), native: [...native] })) });
-    return { env, f, bySlot, events, send, app, privateRoot, PATHS, snapshot, store, journal,
+    return { env, f, bySlot, events, send, app, privateRoot, PATHS, snapshot, store, journal, service,
         get candidate() { return candidate; }, get owner() { return store ? store.owner : owner; } };
 }
 
@@ -990,7 +992,7 @@ test('mounted scoped Apply and its status expose the durable barrier diagnostic'
             return native.testMain(request);
         } };
     }, { business: true, hostWindow: host.hostWindow });
-    const { send, app, journal, store, PATHS } = mounted;
+    const { send, app, journal, store, PATHS, service } = mounted;
     const preview = await send('/rebuild/preview', { linkId: FIRST });
     assert.deepEqual([preview.status, preview.body.allowed], [200, true]);
     const id = randomUUID();
@@ -1005,10 +1007,42 @@ test('mounted scoped Apply and its status expose the durable barrier diagnostic'
     const status = await app.status(id);
     assert.deepEqual(status.body, { operationId: id, status: 'unknown', transitRefusal: expected });
     assert.deepEqual(journal.rows.get(id).transitRefusal, expected);
-    assert.deepEqual(createFileCutoverJournal({ directory: PATHS.journal }).read(store.owner.cutover.scope).failure, { detail });
+    assert.equal(store.owner.cutover.operationId, id);
+    const nativeJournal = createFileCutoverJournal({ directory: PATHS.journal });
+    const recorded = nativeJournal.read(store.owner.cutover.scope);
+    assert.deepEqual(recorded.failure, { detail });
     assert.doesNotMatch(JSON.stringify([apply.body, polled.body, status.body]), /fixture-private|UNLISTED/);
     assert.equal(store.owner.allowStaleUnlock, false);
     assert.equal(store.commits.length, 0);
+
+    // The fresh router has no local Apply row or advisory journal. Its only
+    // evidence is the retained owner and the real on-disk v4 journal.
+    let lookupId = id;
+    store.Node.db.db = { collection(name) {
+        assert.equal(name, mainRecoveryRows);
+        return { async findOne(filter, { readPreference, readConcern }) {
+            assert.deepEqual([filter, readPreference, readConcern], [{ _id: lookupId }, 'primary', { level: 'majority' }]);
+            return null;
+        } };
+    } };
+    const locks = makeLocks(store.Node.db.collection(REBUILD_LOCK_COLLECTION), Date.now, { cutoverJournalDirectory: PATHS.journal });
+    const fresh = await mount(t, { ...service, locks }, persistence().operations);
+    const durable = { operationId: id, kind: 'apply', recovery: 'main-cutover', status: 'unknown', applyOutcome: 'unknown', detail };
+    assert.deepEqual((await fresh.status(id)).body, durable);
+    assert.deepEqual((await fresh.poll(id)).body, durable);
+
+    // Model the historical format with a separately generated native UUID
+    // and a journal prefix from before the diagnostic field was introduced.
+    const legacy = randomUUID();
+    const cutover = { ...store.owner.cutover, scope: legacy, operationId: legacy, fenceId: randomUUID() };
+    await reserveOrdinaryCutover(nativeJournal, { ...recorded.plan, ...cutover }, () => {});
+    store.owner.cutover = cutover;
+    const { detail: _detail, ...legacyPending } = durable;
+    lookupId = legacy;
+    assert.deepEqual((await fresh.poll(legacy)).body, { ...legacyPending, operationId: legacy });
+    assert.deepEqual((await fresh.status(legacy)).body, { ...legacyPending, operationId: legacy });
+    lookupId = id;
+    assert.equal((await fresh.status(id)).status, 404);
 });
 
 test('mounted scoped forward and inverse Confirm settle across reverse observations and restore the exact profile bytes', { timeout: 30000 }, async t => {

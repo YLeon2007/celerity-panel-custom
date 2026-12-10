@@ -4,7 +4,8 @@ const {requireScope}=require('../middleware/auth');
 const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./panel/csrf');
 const {createRebuildService}=require('../services/rebuildService');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
-const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal}=require('../services/rebuildCoordinator');
+const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal,
+    isOrdinaryScopedPreview}=require('../services/rebuildCoordinator');
 const {isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,projectNativeTransitRefusal,projectTransitRefusal,
     projectOperationTransitRefusal,activationRefusalCode,scopedUnknownCode,scopedUnknownRefusalForError}=require('../services/rebuildOrdinaryScopedRefusals');
 const {projectCutoverFailureDetail}=require('../services/rebuildOrdinaryScopedNativeDiagnostics');
@@ -321,15 +322,20 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
       typeof expectedPreview!=='string'||!/^[a-f0-9]{128}(?![\s\S])/.test(expectedPreview)||
       typeof body.acceptClientChanges!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(body.acceptClientChanges)))throw fail('REBUILD_INVALID_REQUEST');
   const confirmation=consent?{acceptClientChanges:body.acceptClientChanges}:{};
-  const observed={...(outcome?.progress&&{progress:outcome.progress}),
-      ...(!preview&&outcome?.operationId&&{scopedOperationId:outcome.operationId})};
+  const observed=outcome?.progress?{progress:outcome.progress}:{};
+  const executeSelected=input=>{
+    if(!preview&&!remove&&!consent&&outcome?.operationId&&isOrdinaryScopedPreview(input)){
+        input.scopedOperationId=outcome.operationId;
+    }
+    return service.execute(input);
+  };
   if(body&&Object.hasOwn(body,'nodeId')){
     if(!allowNode||!req.is('application/json')||Object.getPrototypeOf(body)!==Object.prototype||!objectId(body.nodeId)||
         Object.keys(body).some(key=>key!=='nodeId'&&(preview||!['expectedPreview','acceptClientChanges'].includes(key))))throw fail('REBUILD_INVALID_REQUEST');
     if(!preview&&expectedPreview===undefined)throw fail('REBUILD_PREVIEW_REQUIRED');
     if(!preview&&(typeof expectedPreview!=='string'||!/^[a-f0-9]{128}(?![\s\S])/.test(expectedPreview)))throw fail('REBUILD_INVALID_REQUEST');
     startingApply(true);
-    return service.execute({nodeId:body.nodeId.toLowerCase(),nodeSelection:true,preview,expectedPreview,
+    return executeSelected({nodeId:body.nodeId.toLowerCase(),nodeSelection:true,preview,expectedPreview,
         ...(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1'&&{clientConfirmationOnly:true}),...confirmation,...observed,
         ...(!preview&&consent&&outcome?.membershipRecovery&&{membershipRecovery:outcome.membershipRecovery})});
   }
@@ -345,7 +351,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     startingApply(consent);
     const input={linkId:linkId.toLowerCase(),preview,remove,expectedPreview,...confirmation,...observed};
     if(outcome?.deleteOperation)outcome.deleteInput=input;
-    return service.execute(input);
+    return executeSelected(input);
   }
   // Unscoped Apply is only unambiguous if the DB contains one component.
   if(remove)throw fail('REBUILD_INVALID_REQUEST');
@@ -399,7 +405,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     const resolve=resolveStatuses.get(id);
     const row=applyStatuses.get(id);
     const ownApply=row?.expires>Date.now()&&row.sessionId===req.sessionID&&row.actor===req.session.adminUsername;
-    let localResolve,durable,main;
+    let localResolve,durable;
     try{
         const binding=journalBinding(req);
         if(resolve?.binding===binding&&resolve.expires>Date.now())localResolve=resolve.reply;
@@ -409,14 +415,20 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }catch{/* the existing local receipt remains independently usable */}
     if(ownApply&&row.status!=='unknown')return res.json({operationId:id,status:row.status});
     try{
-        main=projectMainRecovery(id,await service.getMainCutover?.(id),true);
+        const main=projectMainRecovery(id,await service.getMainCutover?.(id),true);
         if(main?.status&&main.status!=='unknown')return res.json(main);
         if(main?.detail)return res.json(localResolve?{...localResolve,detail:main.detail}:main);
+        if(main&&!localResolve&&!durable&&!ownApply){
+            // Older v4 journals can lack a diagnostic and have a separate
+            // native ID. Only the inspected v4 owner publishes this ID.
+            const lock=await service.locks?.status?.({inspectCutover:true});
+            if(lock?.cutover?.phase==='unknown'&&lock.cutover.operationId===id)return res.json(main);
+        }
     }catch{/* No terminal proof is available. */}
     if(localResolve)return res.json(localResolve);
     if(durable)return res.json({operationId:id,status:durable.status});
     return ownApply?res.json({operationId:id,status:row.status,
-        ...(row.transitRefusal&&{transitRefusal:row.transitRefusal})}):main?res.json(main):res.sendStatus(404);
+        ...(row.transitRefusal&&{transitRefusal:row.transitRefusal})}):res.sendStatus(404);
  });
  router.get('/rebuild/operations/:id/delete',lockNoStore,read,(req,res)=>{
     if(!applySession(req))return res.sendStatus(403);

@@ -1335,7 +1335,9 @@ test('chain Apply accepts only explicit link-bound consent and tracks validation
     assert.equal(app.calls.length, 0);
     assert.equal((await confirm({ ...consent, linkId })).status, 200);
     assert.equal((await confirm({ ...consent, linkId }, randomUUID(), app.stale, deployPath)).status, 200);
-    assert.deepEqual(app.calls, Array(2).fill({ linkId, preview: false, remove: false, ...consent }));
+    assert.equal((await confirm({ linkId, expectedPreview })).status, 200);
+    const input = { linkId, preview: false, remove: false, expectedPreview };
+    assert.deepEqual(app.calls, [{ ...input, acceptClientChanges }, { ...input, acceptClientChanges }, input]);
 });
 
 test('reload retains only the Apply ID and a missing receipt never reopens Rebuild writes', async t => {
