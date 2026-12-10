@@ -54,6 +54,7 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
     main, bridge, cgroup, lock = (root / name for name in ('MAIN', 'BRIDGE', 'slice', 'lock'))
     manager = model.System(cgroup)
     start_only = rollback_bootstrap == 'start-only'
+    scoped_inverse = rollback_bootstrap == 'scoped-inverse'
     agent_config, store = root / 'agent.json', root / 'users.json'
     monotonic = time.monotonic
     def clock():
@@ -61,7 +62,7 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
 
     if fault == 'readiness-deadline':
         manager.terminal_time = 31
-    if rollback and fault != 'already-active':
+    if rollback and not scoped_inverse and fault != 'already-active':
         manager.active = False
         manager.xray_generation = 2  # The interrupted forward Xray restart already joined.
         if fault != 'populated':
@@ -185,6 +186,9 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
         if fault == 'extra-field':
             row['extra'] = True
         bootstrap.update(rollbackOnly=True, rollbackSteps=[row])
+    elif scoped_inverse:
+        bootstrap.update(scopedStop=IDENTITY, rollbackOnly=True, rollbackSteps=[dict(stepId='step-1',
+                         currentSha256=digest(main.read_bytes()), targetSha256=digest(ROLLBACK_TARGET))])
     elif rollback_bootstrap is not None:
         assert rollback
         bootstrap = rollback_bootstrap
@@ -228,7 +232,7 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
             if fault == 'hold-lost' and (root / 'stop').exists():
                 return False
             return self.check()
-        if rollback:
+        if rollback and not scoped_inverse:
             def verify_manager_scope(end):
                 host._require_idle(end)
                 return host._unit(end, UNIT, host.PROPERTIES)
@@ -252,7 +256,7 @@ class GuardedStop(unittest.TestCase):
         stock.Wire.reply, stock.Wire.write, stock.Wire.send, stock.Wire.ok, stock.Wire.finish,
         stock.Wire.trace, stock.Wire.assert_lock, stock.Wire.publication)
 
-    def open(self, fault='', *, rollback=False, expect_hold=True, start_only=False):
+    def open(self, fault='', *, rollback=False, expect_hold=True, start_only=False, scoped_inverse=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -264,6 +268,8 @@ class GuardedStop(unittest.TestCase):
         self.main.chmod(0o640)
         self.bridge.write_bytes(b'{"inbounds":[]}\n')
         mode = ['rollback', 'start-only'] if start_only else ['rollback'] if rollback else []
+        if scoped_inverse:
+            mode = ['rollback', 'scoped-inverse']
         self.child = child = subprocess.Popen([sys.executable, '-B', __file__, '--fixture', str(self.root), fault, *mode],
                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         assert child.stdin is not None and child.stdout is not None and child.stderr is not None
@@ -335,6 +341,20 @@ class GuardedStop(unittest.TestCase):
                 self.assert_lock(True)
                 self.ok('check')
                 self.release()
+
+    def test_scoped_inverse_requires_guarded_stop_and_publishes_original_preimage(self):
+        self.open(scoped_inverse=True)
+        before, _ = self.read(direction='rollback')
+        self.ok('stop', beforeSha256=before)
+        capture = self.ok('capture', target=target(ROLLBACK_TARGET))
+        self.assertEqual(capture['desired'], target(ROLLBACK_TARGET))
+        self.assertEqual(self.ok('publish', **self.publication(capture))['data'], target(ROLLBACK_TARGET))
+        self.ok('restart')
+        self.ok('start')
+        self.assertEqual(self.ok('reconcile'), self.ok('verify'))
+        self.release()
+        self.assertEqual(self.main.read_bytes(), ROLLBACK_TARGET)
+        self.assertEqual(self.trace(), ['stop', 'restart', 'start'])
 
     def test_runtime_generation_drift_refuses_before_stop(self):
         self.open()
@@ -539,6 +559,6 @@ if __name__ == '__main__':
         rollback = sys.argv[4:5] == ['rollback']
         bootstrap = None
         if rollback and len(sys.argv) == 6:
-            bootstrap = sys.argv[5] if sys.argv[5] == 'start-only' else json.loads(sys.argv[5])
+            bootstrap = sys.argv[5] if sys.argv[5] in ('start-only', 'scoped-inverse') else json.loads(sys.argv[5])
         raise SystemExit(fixture(Path(sys.argv[2]), sys.argv[3], rollback, bootstrap))
     unittest.main()

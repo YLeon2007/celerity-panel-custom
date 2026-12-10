@@ -20,7 +20,7 @@ function need(condition) { if (!condition) throw fail(); }
 // The resolver owns the durable intent and retained owner. This request-local
 // bridge owns the original SSH transports and the stock receiver lifetimes.
 function createMainRecoveryBridge({ stepNodes, touchedNodes, managedByNode, nodes, transports, bindings, directStates = new Map(),
-    verify, verifyAuthority, closeTransports, sync }) {
+    verify, verifyAuthority, closeTransports, sync, scopedIdentity }) {
     need(Array.isArray(nodes) && transports instanceof Map && bindings instanceof Map && directStates instanceof Map &&
         [verify, verifyAuthority, closeTransports, sync?._sendAgentRequest].every(fn => typeof fn === 'function'));
     const roster = Object.freeze({ ...stepNodes });
@@ -164,6 +164,7 @@ function createMainRecoveryBridge({ stepNodes, touchedNodes, managedByNode, node
         for (const { id, entry, bootstrap, steps: local } of group) {
             await fence(entry);
             const wire = await recoveryPhase(`bridge:${id}:open-wire`, () => openMainRollbackWire({ transport: entry.transport, bootstrap, steps: local,
+                ...(scopedIdentity && { scopedStop: { ...scopedIdentity, nodeId: id } }),
                 verifyOwner: () => fence(entry),
                 async verifyBeforeFrame({ action }) {
                     await fence(entry);

@@ -54,11 +54,13 @@ function projectMainRecovery(id, result, journal=false){
     if(!result||ownValue(result,'operationId')!==id||
         (journal&&(ownValue(result,'kind')!=='apply'||ownValue(result,'recovery')!=='main-cutover')))return;
     const status=ownValue(result,'status'), applyOutcome=ownValue(result,'applyOutcome');
-    if(!['unknown','rolled-back'].includes(status)||applyOutcome!==status)return;
+    if(!['unknown','rolled-back','not-dispatched'].includes(status)||applyOutcome!==status)return;
     const reply={operationId:id,status,applyOutcome};
     if(journal)Object.assign(reply,{kind:'apply',recovery:'main-cutover'});
     const reason=ownValue(result,'reason');
     if(!journal&&status==='unknown')reply.reason=projectRecoveryReason(reason)??'resolve:projection';
+    const detail=projectCutoverFailureDetail(ownValue(result,'detail'));
+    if(status==='unknown'&&detail)reply.detail=detail;
 
     // MAIN profiles are a closed inventory projection. Never serialize the source rows.
     const profiles=ownValue(result,'profiles');
@@ -319,7 +321,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
       typeof expectedPreview!=='string'||!/^[a-f0-9]{128}(?![\s\S])/.test(expectedPreview)||
       typeof body.acceptClientChanges!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(body.acceptClientChanges)))throw fail('REBUILD_INVALID_REQUEST');
   const confirmation=consent?{acceptClientChanges:body.acceptClientChanges}:{};
-  const observed=outcome?.progress?{progress:outcome.progress}:{};
+  const observed={...(outcome?.progress&&{progress:outcome.progress}),
+      ...(!preview&&outcome?.operationId&&{scopedOperationId:outcome.operationId})};
   if(body&&Object.hasOwn(body,'nodeId')){
     if(!allowNode||!req.is('application/json')||Object.getPrototypeOf(body)!==Object.prototype||!objectId(body.nodeId)||
         Object.keys(body).some(key=>key!=='nodeId'&&(preview||!['expectedPreview','acceptClientChanges'].includes(key))))throw fail('REBUILD_INVALID_REQUEST');
@@ -396,7 +399,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     const resolve=resolveStatuses.get(id);
     const row=applyStatuses.get(id);
     const ownApply=row?.expires>Date.now()&&row.sessionId===req.sessionID&&row.actor===req.session.adminUsername;
-    let localResolve,durable;
+    let localResolve,durable,main;
     try{
         const binding=journalBinding(req);
         if(resolve?.binding===binding&&resolve.expires>Date.now())localResolve=resolve.reply;
@@ -406,13 +409,14 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }catch{/* the existing local receipt remains independently usable */}
     if(ownApply&&row.status!=='unknown')return res.json({operationId:id,status:row.status});
     try{
-        const main=projectMainRecovery(id,await service.getMainCutover?.(id),true);
-        if(main?.status==='rolled-back')return res.json(main);
+        main=projectMainRecovery(id,await service.getMainCutover?.(id),true);
+        if(main?.status&&main.status!=='unknown')return res.json(main);
+        if(main?.detail)return res.json(localResolve?{...localResolve,detail:main.detail}:main);
     }catch{/* No terminal proof is available. */}
     if(localResolve)return res.json(localResolve);
     if(durable)return res.json({operationId:id,status:durable.status});
     return ownApply?res.json({operationId:id,status:row.status,
-        ...(row.transitRefusal&&{transitRefusal:row.transitRefusal})}):res.sendStatus(404);
+        ...(row.transitRefusal&&{transitRefusal:row.transitRefusal})}):main?res.json(main):res.sendStatus(404);
  });
  router.get('/rebuild/operations/:id/delete',lockNoStore,read,(req,res)=>{
     if(!applySession(req))return res.sendStatus(403);

@@ -2,7 +2,7 @@
 const { randomUUID, createHash, createHmac, timingSafeEqual } = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { isDeepStrictEqual } = require('node:util');
-const { createFileCutoverJournal, readMainCutover, readCutoverStatus, MAIN_CUTOVER_JOURNAL_DIR } = require('./rebuildTransitCutoverJournal');
+const { createFileCutoverJournal, readMainCutover, readRecoverableCutover, readCutoverStatus, MAIN_CUTOVER_JOURNAL_DIR } = require('./rebuildTransitCutoverJournal');
 const { projectFencePredicate } = require('./rebuildMainFenceChecks');
 const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 const { legacyOwner, proveLegacyOwner } = require('./rebuildLegacyMembershipJournal');
@@ -238,7 +238,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                         if (!await proveMainCutoverOwner(db.db, lockName, row)) throw lost();
                         const exact = await store.findOne(filter, cutoverRead);
                         if (!owns() || !exact || !isDeepStrictEqual(exact, row) ||
-                            !['open', 'proving'].includes(phase) || readMainCutover(journal, identity, durable).head !== head) throw lost();
+                            !['open', 'proving'].includes(phase) || readRecoverableCutover(journal, identity, durable).head !== head) throw lost();
                         return true;
                     } catch {
                         phase = 'closed';
@@ -282,7 +282,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                 try {
                     try {
                         journal = createFileCutoverJournal({ directory: cutoverJournalDirectory });
-                        head = readMainCutover(journal, identity, true).head;
+                        head = readRecoverableCutover(journal, identity, true).head;
                     } catch { throw lost(); }
                     await check(true);
                     return await recover(Object.freeze({ identity, roster, verify, release }));
@@ -629,6 +629,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                 const journal=createFileCutoverJournal({directory:cutoverJournalDirectory});
                 const proof=readCutoverStatus(journal,identity,row.cutoverNodes);
                 if(journalPhases.has(proof?.phase))cutover={phase:proof.phase,
+                    ...(proof.operationId&&{operationId:proof.operationId}),
                     ...(journalCheckpoints.has(proof.checkpoint)&&{checkpoint:proof.checkpoint}),
                     ...(proof.fencePredicate&&{fencePredicate:proof.fencePredicate}),
                     ...(proof.detail&&{detail:proof.detail})};

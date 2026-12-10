@@ -38,7 +38,8 @@ def _hex(value, size):
 def _bootstrap(bootstrap, direct):
     keys = {'machineId', 'managed', 'direct', 'routes'}
     require(type(bootstrap) is dict and bootstrap.keys() in (
-        keys, keys | {'agentConfig'}, keys | {'scopedStop'}, keys | {'rollbackOnly', 'rollbackSteps'}), AUTHORITY)
+        keys, keys | {'agentConfig'}, keys | {'scopedStop'}, keys | {'rollbackOnly', 'rollbackSteps'},
+        keys | {'scopedStop', 'rollbackOnly', 'rollbackSteps'}), AUTHORITY)
     machine = bootstrap['machineId']
     tags = bootstrap['managed']
     grant = bootstrap['direct']
@@ -292,13 +293,18 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
                                            verify_manager_scope=authority.scope, rollover=(
                                                _AGENT_CONFIG, tag, target, lambda *_: route_sets[target],
                                                lambda before, after: authority.advance_config(before, after, target)))
+            # A scoped inverse requires an active agent and the guarded STOP.
+            # Keep the rollback roster in the wire even in this session mode.
+            start_only_supported = rollback_only and scoped_stop is None
             return create_main_session(end, held, managed=managed, routes_for=routes_for, packaged_proof=proof,
                                        verify_authority=authority.check, verify_manager_scope=authority.scope,
-                                       scoped_stop=scoped_stop is not None, rollback_only=rollback_only,
-                                       verify_start_users=authority.start_users if rollback_only else None)
+                                       scoped_stop=scoped_stop is not None, rollback_only=start_only_supported,
+                                       verify_start_users=authority.start_users if start_only_supported else None)
 
         def verify_hold(end):
-            return authority.scope(end, active=True) if not rollback_only or joined else authority.scope(end, observe_stopped=stopped)
+            if scoped_stop is not None or not rollback_only or joined:
+                return authority.scope(end, active=True)
+            return authority.scope(end, observe_stopped=stopped)
 
         def verify_rollback_final(_snapshot, end):
             nonlocal joined

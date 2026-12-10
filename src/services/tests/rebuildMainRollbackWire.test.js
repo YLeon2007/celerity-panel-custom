@@ -24,24 +24,28 @@ const runtime = { ...next, xray: [2, 'b'.repeat(32)] };
 const phases = ['read', 'stop', 'capture', 'publish', 'restart', 'start', 'reconcile', 'verify'];
 const adapter = opts => require('../rebuildMainRollbackWire').openMainRollbackWire(opts);
 
-function fixture({ alter = (_, reply) => reply, finish, abortAndDrain, verify, verifyBeforeFrame } = {}) {
+function fixture({ alter = (_, reply) => reply, finish, abortAndDrain, verify, verifyBeforeFrame, scopedStop } = {}) {
     const frames = [], verified = [];
+    const id = scopedStop ? 'step-1' : stepId;
+    const guarded = { agent: [10, '3'.repeat(32), '4'],
+        bridge: { sha256: sha('bridge'), metadata: [0o640, 0, 0], generation: ['1', '8', '9'], invocationId: null } };
     const replies = { hold: null, read: oldRuntime, stop: null, capture: { before: image, desired: next.data },
         publish: next, restart: runtime, start: null, reconcile: runtime, verify: runtime, release: null };
+    if (scopedStop) replies.read = { ...oldRuntime, ...guarded };
     let opened = 0, finished = 0, drains = 0;
     return {
-        frames, verified, stats: () => ({ opened, finished, drains }),
+        frames, verified, guarded, stats: () => ({ opened, finished, drains }),
         options: {
-            bootstrap, steps, verifyOwner: () => true, verifyBeforeFrame,
+            bootstrap, steps: [{ stepId: id, before, current }], verifyOwner: () => true, verifyBeforeFrame, scopedStop,
             async verify(event) { verified.push(event.action); return verify ? verify(event) : true; },
-            transport: { async openMainWindow(options) {
+            transport: { async [scopedStop ? 'openOrdinaryScopedMainWindow' : 'openMainWindow'](options) {
                 opened++;
                 assert.equal(options.attestExit, true);
                 assert.deepEqual(options.bootstrap, { ...bootstrap, rollbackOnly: true,
-                    rollbackSteps: [{ stepId, currentSha256: sha(current), targetSha256: sha(before) }] });
+                    ...(scopedStop && { scopedStop }), rollbackSteps: [{ stepId: id, currentSha256: sha(current), targetSha256: sha(before) }] });
                 return {
                     async request(frame) {
-                        if (!await options.verifyOwner() || !await options.verifyBeforeFrame()) throw Error('fixture verifier refused');
+                        if (!await options.verifyOwner() || !await options.verifyBeforeFrame(JSON.stringify(frame))) throw Error('fixture verifier refused');
                         frames.push(frame);
                         assert(Object.hasOwn(replies, frame.action));
                         return alter(frame, { ok: true, value: structuredClone(replies[frame.action]) });
@@ -53,6 +57,21 @@ function fixture({ alter = (_, reply) => reply, finish, abortAndDrain, verify, v
         },
     };
 }
+
+test('scoped inverse binds guarded main, bridge and agent to STOP and keeps the sealed rollback roster', async () => {
+    const scopedStop = { scope: '023b0eb6-c927-4f02-86c6-46978d77250e', operationId: '023b0eb6-c927-4f02-86c6-46978d77250e',
+        fenceId: 'e4fa3548-b631-4d80-a41d-28397ebb86de', planDigest: sha('plan'), nodeId: 'a'.repeat(24) };
+    const f = fixture({ scopedStop });
+    const wire = await adapter(f.options);
+    await wire.rollback('step-1');
+    assert.equal(await wire.finish(), true);
+    const { bridge, agent } = f.guarded;
+    assert.deepEqual(f.frames[1], { action: 'read', stepId: 'step-1', direction: 'rollback' });
+    assert.deepEqual(f.frames[2], { action: 'stop', beforeSha256: sha(JSON.stringify(['rebuild-main-stop-before-v1',
+        [sha(current), image.metadata, image.generation, oldRuntime.xray],
+        [bridge.sha256, bridge.metadata, bridge.generation, bridge.invocationId], agent])) });
+    assert.deepEqual(f.frames.map(frame => frame.action), ['hold', ...phases, 'release']);
+});
 
 test('sends only stock inverse frames and joins release then EOF', async () => {
     const checked = [];

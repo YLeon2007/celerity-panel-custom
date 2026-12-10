@@ -21,7 +21,7 @@ const activationRefusalCode = 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED';
 const scopedUnknownCode = 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN';
 const scopeCodes = Object.freeze(['SCOPE:AUTHORITY', 'SCOPE:DIRECT', 'SCOPE:ACQUIRE', 'SCOPE:OPENING', 'SCOPE:BUSINESS_VERIFY']);
 const acquisitionReasons = Object.freeze(['CONNECTION', 'OPEN', 'CHANNEL', 'HOLD']);
-const activationDetailCodes = Object.freeze(['SCOPE', 'DIRECT', 'ESTATE', 'BUSINESS', 'PATH_PLAN', 'PREVIEW_CHANGED', ...scopeCodes]);
+const activationDetailCodes = Object.freeze(['SCOPE', 'DIRECT', 'ESTATE', 'BUSINESS', 'PATH_PLAN', 'PREVIEW_CHANGED', 'OPERATION_ID', ...scopeCodes]);
 const pinDiffs = Object.freeze(['read', 'digest', 'generation', 'digest-and-generation']);
 const nodePattern = /^[a-f0-9]{24}(?![\s\S])/;
 const own = (value, key) => value && Object.getOwnPropertyDescriptor(value, key)?.value;

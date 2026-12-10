@@ -25,7 +25,9 @@ async function fixture(t, options = {}) {
     const scope = randomUUID(), fenceId = randomUUID();
     const identity = { scope, operationId: scope, fenceId, planDigest: sha('fixture plan') };
     const rows = options.rows ?? [[nodeA, 'initial-A', 'one-A'], [nodeB, 'initial-B', 'one-B'], [nodeA, 'one-A', 'two-A']];
-    const steps = rows.map((_, i) => ({ id: `prepare-${i + 1}`, phase: 'prepare', window: 'main-agent' }));
+    const steps = rows.map(([nodeId, before, after], i) => options.scoped
+        ? { id: `step-${i + 1}`, phase: i ? 'retire' : 'cutover', nodeId, beforeSha256: sha(bytes(before)), afterSha256: sha(bytes(after)) }
+        : { id: `prepare-${i + 1}`, phase: 'prepare', window: 'main-agent' });
     const roster = [...new Set([...rows.map(([nodeId]) => nodeId), ...(options.observerPeers ?? [])])].sort();
     const plan = { ...identity, steps }, current = new Map(), byStep = new Map(steps.map((step, i) => [step.id, rows[i]]));
     const events = [], receipts = new Map();
@@ -85,7 +87,25 @@ async function fixture(t, options = {}) {
             artifacts.seal(ctx, 'confirmed', Buffer.from('historic proof')),
         observe: () => assert.fail('old executor must stay idle'),
     } });
-    const execution = options.v4 ? await reserveOrdinaryCutover(journal, { ...identity, steps: [{ id: 'step-1', phase: 'cutover',
+    const execution = options.scoped ? await reserveOrdinaryCutover(journal, plan, tx => {
+        const step = steps[0];
+        const [nodeId, source, target] = rows[0];
+        const seal = (id, side, data) => artifacts.seal({ plan, step: { id } }, side, data);
+        tx.record({ type: 'barrier', phase: 'prepared', proof: seal('barrier-prepared', 'confirmed', bytes('path')) });
+        const start = current.get(nodeId).snapshot;
+        tx.record({ type: 'intent', direction: 'forward', stepId: step.id,
+            before: seal(step.id, 'before', bytes(source)), desired: seal(step.id, 'desired', bytes(target)),
+            generation: seal(step.id, 'confirmed', json({ sha256: step.beforeSha256, generation: start.generation.join(':') })) });
+        if (options.noAck) return;
+        set(nodeId, bytes(target));
+        const { generation, metadata, xray } = current.get(nodeId).snapshot;
+        const readback = { sha256: step.afterSha256, generation: generation.join(':') };
+        const evidence = { journalHead: tx.state().head, beforeSha256: sha('guarded before'), metadata, generation, xray,
+            runtimeProofSha256: sha('runtime fixture') };
+        tx.record({ type: 'ack', confirmed: seal(`${step.id}-result`, 'confirmed',
+            Buffer.from(`${JSON.stringify(readback)}\n${JSON.stringify(evidence)}\nruntime fixture`)) });
+        if (options.failure) tx.record({ type: 'failure', detail: { code: `BARRIER:cutover:PATH_EXEC:${nodeId}`, nodeId } });
+    }) : options.v4 ? await reserveOrdinaryCutover(journal, { ...identity, steps: [{ id: 'step-1', phase: 'cutover',
         nodeId: nodeA, beforeSha256: sha('old'), afterSha256: sha('new') }] }, () => {}) : await executor.execute(plan);
     const original = journal.read(scope);
     const file = path.join(directory, `cutover-${sha(scope)}.jsonl`), oldBytes = fs.readFileSync(file);
@@ -170,6 +190,40 @@ async function fixture(t, options = {}) {
 }
 
 const effects = f => f.events.filter(event => event.startsWith('restore:') || event.startsWith('start:'));
+
+test('scoped v4 after the cutover ACK restores only the sealed preimage and never resumes forward', async t => {
+    for (const failure of [false, true]) {
+        await t.test(failure ? 'recorded barrier failure' : 'historic ACK-only journal', async t => {
+            const f = await fixture(t, { scoped: true, failure });
+            const result = await f.resolver().resolve(f.scope);
+            assert.equal(result.status, 'rolled-back');
+            assert.deepEqual(effects(f), ['restore:step-1']);
+            assert.equal(f.retained(), false);
+            assert.deepEqual(await f.resolver().getTerminal(f.scope), result);
+            f.assertUntouchedJournal();
+        });
+    }
+});
+
+test('scoped v4 proves the opening state before releasing a no-dispatch owner', async t => {
+    const f = await fixture(t, { scoped: true, noAck: true });
+    assert.equal((await f.resolver().resolve(f.scope)).status, 'not-dispatched');
+    assert.equal(f.retained(), false);
+    assert(!f.events.includes('open'));
+    f.assertUntouchedJournal();
+});
+
+test('scoped v4 mismatch on a later planned node retains the owner and sends no inverse', async t => {
+    const f = await fixture(t, { scoped: true });
+    f.set(nodeB, bytes('foreign MAIN'));
+    const result = await f.resolver({ warn() {} }).resolve(f.scope);
+    assert.equal(result.status, 'unknown');
+    assert.equal(result.reason, 'mismatch');
+    assert.deepEqual(result.profiles, [{ nodeId: nodeB, label: 'main' }]);
+    assert.equal(f.retained(), true);
+    assert(!f.events.includes('open'));
+    f.assertUntouchedJournal();
+});
 
 test('returns a specific phase and warns once without exception text', async t => {
     for (const phase of ['owner-head', 'prepare:callback', `observe:${nodeA}:loaded`, `start:${nodeA}:unsafe`]) {

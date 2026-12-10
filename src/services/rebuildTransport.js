@@ -163,7 +163,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             process.env.C3_REBUILD_CHAIN_APPLY!==undefined||options.attestExit!==true||verifyCommittedRelease!==undefined)){
             throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
         }
-        if(rollback!==Object.hasOwn(bootstrap??{},'rollbackSteps')||rollback&&(scoped||bootstrap.rollbackOnly!==true||
+        if(rollback!==Object.hasOwn(bootstrap??{},'rollbackSteps')||rollback&&(bootstrap.rollbackOnly!==true||
             (bootstrap.direct!==null)!==!!(authority.relay&&authority.installation)||
             Object.hasOwn(bootstrap,'agentConfig')||options.attestExit!==true||verifyCommittedRelease!==undefined)){
             throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');

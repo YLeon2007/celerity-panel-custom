@@ -79,7 +79,8 @@ const receiptPin = value => {
     return Object.freeze({ sha256: value.sha256, generation: value.generation });
 };
 
-async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verify, retain, settleBusiness, verifyBusiness }) {
+async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verify, retain, settleBusiness, verifyBusiness,
+    operationId = randomUUID() }) {
     const admitted = plans.get(plan), owner = cutoverOwner(retain);
     if (!admitted || owner?.nonStale !== true || used.has(plan) || process.env.C3_REBUILD_CHAIN_APPLY !== undefined ||
         adapter?.protocol !== 'ordinary-scoped-exact-v1' ||
@@ -90,7 +91,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
     const nodes = new Set(roster.map(({ id }) => id));
     const portalId = plan.steps.find(step => step.phase === 'cutover').nodeId;
     const owns = roster.map(({ id }) => nodeLockVerifier(id));
-    const operationId = randomUUID();
+
     const identity = Object.freeze({ scope: operationId, operationId, fenceId: randomUUID(), planDigest: plan.planDigest });
     const manifest = Object.freeze({ ...identity, steps: plan.steps });
     let reservation, closeAttempted = false, promoted = false, scopeLost = false;
@@ -163,6 +164,10 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         await checkDirect();
         await checkEstate(before);
         await check();
+        if (journal.read(operationId) !== null) {
+            detail = { code: 'OPERATION_ID' };
+            need(false);
+        }
         promoted = true; // a lost promotion ACK is not ordinary handback
         detail = undefined;
         reservation = await owner.promote(identity, roster.map(({ id }) => id));

@@ -269,7 +269,8 @@ for (const [fault, diagnostic, stepId, direction] of [
     assert.doesNotMatch(raw, /fixture-private|SSH exit|inverse reply lost/);
     assert.equal(f.trace.includes('commit'), false);
     assert.deepEqual(f.store.trace, ['promote']);
-    assert.deepEqual(await f.lockStatus(), { locked: true, stale: false, cutover: { phase: 'unknown', detail } });
+    assert.deepEqual(await f.lockStatus(), { locked: true, stale: false,
+        cutover: { phase: 'unknown', operationId: saved.plan.operationId, detail } });
     await assert.rejects(() => f.releaseCutover('a'.repeat(64)), { code: 'REBUILD_MAIN_CUTOVER_RELEASE_BLOCKED' });
 });
 

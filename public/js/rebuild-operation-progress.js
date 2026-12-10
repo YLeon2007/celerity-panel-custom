@@ -139,7 +139,7 @@
     function resolutionStatus(detail) {
         if (!['resolve', 'main-cutover'].includes(detail?.recovery) || detail.kind !== 'apply') return;
         if (detail.status === 'rolled-back' && detail.applyOutcome === 'rolled-back') return 'rolled-back';
-        if (detail.recovery === 'resolve' && detail.status === 'not-dispatched' && detail.applyOutcome === 'not-dispatched') return 'not-dispatched';
+        if (detail.status === 'not-dispatched' && detail.applyOutcome === 'not-dispatched') return 'not-dispatched';
         return resolvedApplyStatus(detail);
     }
 

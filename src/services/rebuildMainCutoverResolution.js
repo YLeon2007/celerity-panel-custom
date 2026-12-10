@@ -2,7 +2,8 @@
 
 const { createHash } = require('node:crypto');
 const { isDeepStrictEqual: equal, TextDecoder } = require('node:util');
-const { readMainCutover } = require('./rebuildTransitCutoverJournal');
+const { readRecoverableCutover } = require('./rebuildTransitCutoverJournal');
+const { scopedHistory, matchesImage } = require('./rebuildOrdinaryScopedRecoveryHistory');
 const { readMainOpening } = require('./rebuildTransitMainApply');
 const { recoveryRefusal, recoveryReason, recoveryFailure, recoveryPhase, recoveryUnknown } = require('./rebuildMainRecoveryDiagnostics');
 
@@ -50,10 +51,8 @@ function mainImage(value, withRuntime) {
 }
 
 function readState(journal, identity, durable = false) {
-    const proof = readMainCutover(journal, identity, durable);
-    const state = journal.read(identity.scope);
-    need(state?.head === proof.head && state.version === 3 && state.status !== 'applied' &&
-        identities.every(key => state.plan[key] === identity[key]));
+    const state = readRecoverableCutover(journal, identity, durable);
+    need(state.status !== 'applied');
     return state;
 }
 
@@ -164,17 +163,18 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
 
     async function terminalResult(id, row) {
         need(own(row, ['_id', 'version', 'kind', 'identity', 'head', 'status', 'nodes', 'finishedAt']) &&
-            row._id === id && row.kind === 'terminal' && row.version === 1 && row.status === 'rolled-back' &&
+            row._id === id && row.kind === 'terminal' && row.version === 1 && ['rolled-back', 'not-dispatched'].includes(row.status) &&
             own(row.identity, identities) && row.identity.scope === id && row.identity.operationId === id &&
             valid(uuid, row.identity.fenceId) && valid(sha, row.identity.planDigest) && valid(sha, row.head) &&
             row.finishedAt instanceof Date && Number.isFinite(+row.finishedAt) &&
             Array.isArray(row.nodes) && row.nodes.length > 0 && row.nodes.length <= 128 &&
-            row.nodes.every((value, index) => valid(node, value) && (!index || row.nodes[index - 1] < value)) &&
-            readState(journal, row.identity, true).head === row.head);
+            row.nodes.every((value, index) => valid(node, value) && (!index || row.nodes[index - 1] < value)));
+        const state = readState(journal, row.identity, true);
+        need(state.head === row.head && (row.status !== 'not-dispatched' || state.version === 4 && !state.restored.length));
         const lock = await db.collection(lockName).findOne({ _id: 'apply' }, read);
         need(lock === null || (plain(lock) && lock._id === 'apply' &&
             lock.cutover?.operationId !== id && lock.cutover?.scope !== id), 'release-unconfirmed');
-        return { operationId: id, status: 'rolled-back', applyOutcome: 'rolled-back', profiles: publicProfiles(row.nodes) };
+        return { operationId: id, status: row.status, applyOutcome: row.status, profiles: publicProfiles(row.nodes) };
     }
 
     async function recover(id, { identity, roster, verify: verifyOwner, release }, report) {
@@ -183,11 +183,12 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
         need(identity.scope === id && identity.operationId === id);
         const state = await recoveryPhase('history:read', () => readState(journal, identity, true));
         const verify = () => recoveryPhase('owner-head', async () => {
-            need(await verifyOwner() === true && readMainCutover(journal, identity).head === state.head, 'owner-head');
+            need(await verifyOwner() === true && readRecoverableCutover(journal, identity).head === state.head, 'owner-head');
             return true;
         });
         await verify();
         let bridgeLive = true, bridge, nodes, failed = false;
+        let restored = state.restored.length > 0;
         const verifyBridge = async () => {
             need(bridgeLive && await verify() && bridgeLive, 'bridge-liveness');
             return true;
@@ -195,7 +196,9 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
         try {
             bridge = await recoveryPhase('prepare:callback', () => prepare({ identity, roster, verify: verifyBridge, state: structuredClone(state) }));
             need(['observe', 'open', 'close'].every(method => typeof bridge?.[method] === 'function'), 'prepare:bridge-contract');
-            const { chains, steps } = await recoveryPhase('history:chain', () => history(state, artifacts, bridge.stepNodes, roster));
+            const scoped = state.version === 4;
+            const { chains, steps, pendingPins } = await recoveryPhase('history:chain', () =>
+                (scoped ? scopedHistory : history)(state, artifacts, bridge.stepNodes, roster));
             nodes = [...chains.keys()].sort();
             const images = new Map(), positions = new Map(), work = [], reconciled = [];
             const observe = async nodeId => {
@@ -226,6 +229,7 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
             for (const row of steps) {
                 const result = await progress(inverse(row));
                 if (result.closed) {
+                    restored = true;
                     const chain = chains.get(row.nodeId);
                     chain.cap = Math.min(chain.cap, row.index - 1);
                 } else if (result.opened) {
@@ -235,11 +239,20 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
             }
             for (const [nodeId, chain] of chains) {
                 const image = images.get(nodeId);
-                const position = chain.images.findLastIndex((candidate, index) => index <= chain.cap && sameImage(image, candidate));
+                const position = chain.images.findLastIndex((candidate, index) => index <= chain.cap && matchesImage(image, candidate));
                 if (position < 0) mismatch(nodeId);
                 const started = pending.get(nodeId);
+                if (scoped) {
+                    const pin = pendingPins.get(nodeId);
+                    const original = !started && chain.cap === chain.images.length - 1;
+                    const liveGeneration = image.generation.join(':');
+                    if (image.agent !== 'ready' || (original && pin &&
+                        (digest(image.bytes) !== pin.sha256 || liveGeneration !== pin.generation))) mismatch(nodeId);
+                    if (original && position > 0 && chain.images[position].generation !== liveGeneration) mismatch(nodeId);
+                }
                 if (started) {
                     need(position === started.index - 1 && image.agent === 'ready', `pending:${nodeId}:state`);
+                    restored = true;
                     reconciled.push(started.done);
                 }
                 positions.set(nodeId, position);
@@ -248,6 +261,7 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
                 if (row.index <= positions.get(row.nodeId)) work.push(inverse(row));
             }
             for (const [nodeId, chain] of chains) {
+                if (scoped) continue;
                 const image = images.get(nodeId);
                 const start = action('start', `initial-${nodeId}`, nodeId, chain.images[0], chain.images[0]);
                 const old = await progress(start);
@@ -265,6 +279,7 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
             need(state.status !== 'rolled-back' || work.length === 0);
             for (const row of reconciled) { await verify(); await persist(row, `receipt:${row.nodeId}:reconcile`); }
             if (work.length) {
+                restored = true;
                 await verify();
                 const opened = await recoveryPhase('bridge:open', () => bridge.open(Object.freeze(work), verifyBridge));
                 need(typeof opened?.apply === 'function', 'bridge:apply-contract');
@@ -297,7 +312,7 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
                 report('resolve-final', index + 1, nodes.length);
                 const chain = chains.get(nodeId);
                 const final = await observe(nodeId);
-                need(final.agent === 'ready' && sameImage(final, chain.images[0]), `final:${nodeId}:image`);
+                need(final.agent === 'ready' && matchesImage(final, chain.images[0]), `final:${nodeId}:image`);
                 const reason = `final:${nodeId}:authority`;
                 if (bridge.verifyFinal) need(await recoveryPhase(reason, () => bridge.verifyFinal(nodeId, final.snapshot)) === true, reason);
             }
@@ -314,7 +329,7 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
             } finally { bridgeLive = false; }
         }
         const terminal = { _id: id, version: 1, kind: 'terminal', identity, head: state.head,
-            status: 'rolled-back', nodes, finishedAt: new Date() };
+            status: state.version === 4 && !restored ? 'not-dispatched' : 'rolled-back', nodes, finishedAt: new Date() };
         // The append-only receipt consumes release authorization. A subsequent
         // request only reads it and the retained row after an ambiguous delete.
         let releaseProofFailure;

@@ -205,6 +205,7 @@ function decode(scope, bytes) {
         need(record.bytes.toString('utf8') === line + '\n');
         state = advance(state, event, scope);
         need(state.version === 3 || lines.length <= legacyLimit);
+        if (state.version === 4 && event.type === 'intent') state.pending.intentHead = record.head;
         head = record.head;
     }
     return { ...state, head };
@@ -294,6 +295,7 @@ function createFileCutoverJournal({ directory } = {}) {
                     assertCurrent();
                     const candidate = advance(structuredClone(state), event, plan.scope);
                     const { head, bytes } = encode(state?.head ?? ZERO, event);
+                    if (candidate.version === 4 && event.type === 'intent') candidate.pending.intentHead = head;
                     need(expected.length + bytes.length <= MAX_BYTES);
                     // Never repair partial writes. A torn tail is a fence, not
                     // permission to use a previous valid prefix or dispatch again.
@@ -654,9 +656,22 @@ function readCutoverStatus(journal, identity, roster) {
     if (state?.version !== 4) return mainCutoverProof(state, identity);
     need(['scope', 'operationId', 'fenceId', 'planDigest'].every(key => state.plan[key] === identity[key]));
     const detail = state.failure?.detail;
-    if (state.status === 'unknown' && detail && Array.isArray(roster) && roster.includes(detail.nodeId))
-        return { phase: state.status, detail };
+    need(Array.isArray(roster) && state.plan.steps.every(step => roster.includes(step.nodeId)));
+    return { phase: 'unknown', operationId: identity.operationId,
+        ...(detail && roster.includes(detail.nodeId) && { detail }) };
+}
+
+// Resolve uses its own durable inverse and release receipts. Automatic
+// no-dispatch release still uses the strictly v3 reader above.
+function readRecoverableCutover(journal, identity, durable = false) {
+    need(stores.has(journal) && identity?.scope === identity.operationId);
+    const state = journal.read(identity.scope, durable);
+    if (state?.version === 4) {
+        need(['scope', 'operationId', 'fenceId', 'planDigest'].every(key => state.plan[key] === identity[key]) &&
+            state.status !== 'applied');
+    } else mainCutoverProof(state, identity);
+    return state;
 }
 
 module.exports = { createFileCutoverJournal, createScopedCutoverExecutor, reserveOrdinaryCutover, readMainCutover,
-    readCutoverStatus, MAIN_CUTOVER_JOURNAL_DIR, cutoverPhaseOrder };
+    readRecoverableCutover, readCutoverStatus, MAIN_CUTOVER_JOURNAL_DIR, cutoverPhaseOrder };

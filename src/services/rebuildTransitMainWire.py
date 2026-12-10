@@ -333,8 +333,9 @@ class HostMainWire:
         self._rollover = rollover
         require(scoped_stop is None or not rollover, REQUEST)
         self._scope = None if scoped_stop is None else _scope_binding(scoped_stop)
-        require(rollback_steps is None or (not rollover and scoped_stop is None), REQUEST)
+        require(rollback_steps is None or not rollover, REQUEST)
         self._rollback = None if rollback_steps is None else _rollback_pins(rollback_steps)
+        require(self._scope is None or self._rollback is None or all(not pin[2] for _, pin in self._rollback), REQUEST)
         self._admission = Lock()
 
     def _settle(self, channel, session, callback, snapshot):
@@ -358,6 +359,8 @@ class HostMainWire:
         if self._scope is not None:
             guarded = session.read_guarded()
             baseline = guarded.main
+            if rollback is not None:
+                require(_digest_matches(rollback[0], baseline.main.data), MAIN_DRIFT)
             snapshot = _guarded_snapshot(guarded)
             before_sha = _stop_before_sha(guarded, snapshot)
         else:

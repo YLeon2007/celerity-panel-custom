@@ -454,9 +454,10 @@ def direct_main_wire(session_factory, *, direct, machine_id, backup_id, node_id,
     wire_steps = None
     position = 0
     if rollback_steps is not None:
-        require(scoped_stop is None and type(rollback_steps) is list and 0 < len(rollback_steps) <= 128, UNPROVED)
+        require(type(rollback_steps) is list and 0 < len(rollback_steps) <= 128, UNPROVED)
         for i, row in enumerate(rollback_steps):
             _rollback_evidence(row)
+            require(scoped_stop is None or 'startOnly' not in row, UNPROVED)
             saved = dict(row)
             if 'preimageGeneration' in row:
                 require(i == 0, UNPROVED)

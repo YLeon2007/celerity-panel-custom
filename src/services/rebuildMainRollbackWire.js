@@ -72,22 +72,25 @@ function bindSteps(steps) {
 // reply while the receiver is held. Control frames use a null stepId. Both
 // hooks must be bounded and return true. They must not reenter this adapter.
 // The stock receiver owns the 30-second readiness wait in reconcile.
-async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, verify,
+async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, verify, scopedStop,
     verifyBeforeFrame = () => true, timeout = LIFETIME } = {}) {
-    requireFact(typeof transport?.openMainWindow === 'function' && typeof verifyOwner === 'function' &&
+    const open = scopedStop ? transport?.openOrdinaryScopedMainWindow : transport?.openMainWindow;
+    requireFact(typeof open === 'function' && typeof verifyOwner === 'function' &&
         typeof verify === 'function' && typeof verifyBeforeFrame === 'function' &&
         Number.isInteger(timeout) && timeout > 0 && timeout <= LIFETIME &&
         own(bootstrap, ['machineId', 'managed', 'direct', 'routes']) && (bootstrap.direct === null ||
             own(bootstrap.direct, ['nodeId', 'backupId', 'network'])), AUTHORITY);
     const bound = bindSteps(steps);
+    requireFact(!scopedStop || bound.every(row => !row.startOnly && /^step-[1-9][0-9]*$/.test(row.stepId)), AUTHORITY);
     const rollbackBootstrap = structuredClone({ ...bootstrap, rollbackOnly: true,
+        ...(scopedStop && { scopedStop }),
         rollbackSteps: bound.map(({ current, target, preimageGeneration, ...pin }) => ({ ...pin,
             ...(bootstrap.direct && preimageGeneration && { preimageGeneration }) })) });
     requireFact(Buffer.byteLength(JSON.stringify(rollbackBootstrap)) <= 16384, AUTHORITY);
 
     let state = 'opening';
     let channel, frame, postVerification, drain;
-    let position = 0, lastSnapshot, opening;
+    let position = 0, lastSnapshot, opening, stopHash;
     const active = () => state !== 'aborted' && state !== 'failed' && state !== 'finished';
 
     function abort() {
@@ -129,10 +132,11 @@ async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, 
 
     const expectNull = value => { requireFact(value === null); return null; };
     try {
-        channel = await transport.openMainWindow({ timeout, maxFrameBytes: MAX_FRAME, attestExit: true,
+        channel = await open.call(transport, { timeout, maxFrameBytes: MAX_FRAME, attestExit: true,
             bootstrap: rollbackBootstrap, verifyOwner,
-            async verifyBeforeFrame() {
+            async verifyBeforeFrame(encoded) {
                 const event = frame;
+                if (scopedStop && (!event || JSON.parse(encoded).action !== event.action || !await verifyOwner())) return false;
                 return !!event && active() && await verifyBeforeFrame(event) === true && active() && frame === event;
             },
         });
@@ -149,6 +153,21 @@ async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, 
         requireFact(state === 'idle' && !opening && step && stepId === step.stepId, PHASE);
         state = 'reading';
         opening = await send('read', stepId, { stepId, direction: 'rollback' }, value => {
+            if (scopedStop) {
+                requireFact(own(value, [...imageKeys, 'xray', 'agent', 'bridge']));
+                const { agent, bridge, ...main } = value;
+                requireFact(Array.isArray(agent) && agent.length === 3 && Number.isSafeInteger(agent[0]) && agent[0] > 0 &&
+                    match(INVOCATION, agent[1]) && match(DECIMAL, agent[2]) && own(bridge, ['sha256', 'metadata', 'generation', 'invocationId']) &&
+                    match(/^[a-f0-9]{64}(?![\s\S])/, bridge.sha256) && Array.isArray(bridge.metadata) && bridge.metadata.length === 3 &&
+                    bridge.metadata.every(n => Number.isSafeInteger(n) && n >= 0) && Array.isArray(bridge.generation) &&
+                    bridge.generation.length === 3 && bridge.generation.every(n => match(DECIMAL, n)) &&
+                    (bridge.invocationId === null || match(INVOCATION, bridge.invocationId)));
+                const snapshot = readImage(main, true);
+                stopHash = sha(JSON.stringify(['rebuild-main-stop-before-v1',
+                    [sha(step.current), snapshot.metadata, snapshot.generation, snapshot.xray],
+                    [bridge.sha256, bridge.metadata, bridge.generation, bridge.invocationId], agent]));
+                value = main;
+            }
             const snapshot = readImage(value, true);
             requireFact(snapshot.data === step.current.toString('base64') && (!lastSnapshot || equal(snapshot, lastSnapshot)));
             return snapshot;
@@ -160,7 +179,7 @@ async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, 
     async function restore(step, read) {
         const { stepId } = step;
         const target = step.target.toString('base64');
-        await send('stop', stepId, undefined, expectNull);
+        await send('stop', stepId, scopedStop ? { beforeSha256: stopHash } : undefined, expectNull);
         const captured = await send('capture', stepId, { target }, value => {
             requireFact(own(value, ['before', 'desired']));
             const before = readImage(value.before);

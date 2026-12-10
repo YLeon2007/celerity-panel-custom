@@ -382,7 +382,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         if(!stockSerialAvailable||!db?.db||db!==Node.db||db!==State.db||
             typeof locks.withMainCutoverRecovery!=='function'||!isRebuildEnabled(env))return null;
         const {PATHS}=require('./rebuildMainStorage');
-        const {createFileCutoverJournal,readMainCutover}=require('./rebuildTransitCutoverJournal');
+        const {createFileCutoverJournal,readRecoverableCutover}=require('./rebuildTransitCutoverJournal');
         const {createCutoverArtifactStore}=require('./rebuildTransitCutoverArtifacts');
         const {createMainCutoverResolution,collectionName,forwardEntries}=require('./rebuildMainCutoverResolution');
         const {COLLECTION:publications,withoutNodeTelemetry}=require('./rebuildMainPublicationEvidence');
@@ -403,20 +403,31 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             key:Buffer.from(hkdfSync('sha256',root,'celerity/rebuild/main/v1','artifacts',32))});
         const need=(ok)=>{if(!ok)throw fail('REBUILD_MAIN_PLAN_UNPROVED');};
         const resolver=createMainCutoverResolution({db,locks,journal,artifacts,async prepare({identity,roster,verify,state}) {
-            // A retained v3 write before panel publication is eligible. A paired
-            // agent-config transition needs both sealed profiles and is distinct.
+            // Both dialects can recover before business publication. Paired
+            // agent-config transitions require their separate proof protocol.
             if(!artifacts)throw recoveryRefusal('prepare:artifact-key');
-            if(state.status!=='unknown'||state.terminalProof)throw recoveryRefusal('prepare:state');
+            const scoped=state.version===4;
+            if(scoped ? state.status==='applied' : state.status!=='unknown'||state.terminalProof)
+                throw recoveryRefusal('prepare:state');
             const transports=new Map(),bindings=new Map();
             const inRoster=new Set(roster);
             const readCards=()=>Node.find({_id:{$in:roster}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${publicationField}`)
                 .read('primary').readConcern('majority').lean();
             const ordered=rows=>[...rows].sort((a,b)=>String(a._id).localeCompare(String(b._id)));
             const scope=async()=>{
-                const inventory=(await observedLinks()).filter(row=>row.active===true||row.rebuildDelete);
+                const all=await observedLinks();
+                const inventory=all.filter(row=>row.active===true||row.rebuildDelete);
                 need(inventory.length<=2048&&isDeepStrictEqual(componentFor(inventory,[roster[0]]),roster));
                 const links=ordered(inventory.filter(row=>inRoster.has(String(row.portalNode))&&inRoster.has(String(row.bridgeNode))));
                 need(links.length&&links.length<=128&&links.every(row=>row.active===true&&!row.rebuildDelete&&!row.lifecycle&&!isKcp(row)));
+                if(scoped){
+                    const opening=new Map();
+                    for(const step of state.plan.steps)if(!opening.has(step.nodeId))opening.set(step.nodeId,step.beforeSha256);
+                    need(!all.some(row=>row.active!==true&&row.rebuildApplied!=null&&
+                        (inRoster.has(String(row.portalNode))||inRoster.has(String(row.bridgeNode)))));
+                    need(links.every(row=>!opening.has(String(row.portalNode))||
+                        row.rebuildApplied!=null&&row.rebuildAppliedMainSha256===opening.get(String(row.portalNode))));
+                }
                 return links;
             };
             const panelPublication=()=>db.db.collection(publications).findOne({_id:id},read);
@@ -448,6 +459,34 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 phase='prepare:accounts';
                 need(!(await readRelayAccountExits(L2tpUser,{states,bindings,verifyLock:verify})).size);
                 const roles=new Map(cards.map(node=>[String(node._id),node.role??node.cascadeRole]));
+                const directStatesFor=touchedNodes=>{
+                    const directStates=new Map();
+                    for(const peer of touchedNodes){
+                        const relay=states.get(peer);
+                        if(!relay)continue;
+                        need(roles.get(peer)==='relay'&&hasDirectLifecycle(relay)&&relay.routeGroup==null&&
+                            relay.routingMode==='follow-relay'&&relay.routingVersion===1&&!Object.hasOwn(relay,accountMapField)&&
+                            relay.rebuildMachineId===bindings.get(peer)?.binding.machineId);
+                        directStates.set(peer,relay);
+                    }
+                    return directStates;
+                };
+                if(scoped){
+                    // V4 already binds node IDs and exact image hashes in the
+                    // retained plan. Recomposition would read today's draft.
+                    phase='prepare:plan';
+                    const stepNodes=Object.fromEntries(state.plan.steps.map(step=>[step.id,step.nodeId]));
+                    const touchedNodes=new Set(Object.values(stepNodes));
+                    need([...touchedNodes].every(peer=>inRoster.has(peer)));
+                    phase='prepare:direct';
+                    const directStates=directStatesFor(touchedNodes);
+                    const managedByNode=new Map(cards.filter(card=>touchedNodes.has(String(card._id))).map(card=>
+                        [String(card._id),[card.xray?.inboundTag||'vless-in',...appliedExtraRows(card).map(row=>row.tag)].sort()]));
+                    await verifyAuthority();
+                    phase='prepare:bridge';
+                    return createMainRecoveryBridge({stepNodes,touchedNodes,managedByNode,nodes:cards,transports,bindings,directStates,
+                        verify,verifyAuthority,closeTransports,sync,scopedIdentity:identity});
+                }
                 phase='prepare:core-versions';
                 const {endpointVersions}=await observeCompositionCores({ids:roster,links,roles,transports});
                 phase='prepare:composition';
@@ -481,15 +520,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     composition,appliedLinks:links,before,peers});
                 const touchedNodes=new Set(forwardEntries(state).map(({step})=>stepNodes[step.id]));
                 phase='prepare:direct';
-                const directStates=new Map();
-                for(const peer of touchedNodes){
-                    const relay=states.get(peer);
-                    if(!relay)continue;
-                    need(roles.get(peer)==='relay'&&hasDirectLifecycle(relay)&&relay.routeGroup==null&&
-                        relay.routingMode==='follow-relay'&&relay.routingVersion===1&&!Object.hasOwn(relay,accountMapField)&&
-                        relay.rebuildMachineId===bindings.get(peer)?.binding.machineId);
-                    directStates.set(peer,relay);
-                }
+                const directStates=directStatesFor(touchedNodes);
                 await verifyAuthority();
                 phase='prepare:bridge';
                 const managedByNode=new Map([...touchedNodes].map(peer=>[peer,peers.get(peer).managed]));
@@ -501,8 +532,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             }
         }});
         if(!readOnly)return resolver.resolve(id,report);
-        if(active)readMainCutover(journal,identity);
-        const result=terminal?await resolver.getTerminal(id):{operationId:id,status:'unknown',applyOutcome:'unknown'};
+        const state=active?readRecoverableCutover(journal,identity):undefined;
+        const result=terminal?await resolver.getTerminal(id):{operationId:id,status:'unknown',applyOutcome:'unknown',
+            ...(state?.failure?.detail&&{detail:state.failure.detail})};
         return {...result,kind:'apply',recovery:'main-cutover'};
     }
     async function verifyDraftKcp(link,nodes,alreadyHeld){
@@ -1176,6 +1208,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         const verifyCommitConnections=()=>held()&&[...transports.values()].every(transport=>
                             typeof transport.mainConnectionIssue==='function'&&transport.mainConnectionIssue()===undefined);
                         const outcome=await business.run({journal,artifacts,peers,timeout,readDirectAuthority,
+                            scopedOperationId:req.scopedOperationId,
                             openGuardedWindow(id,transport,options){
                                 if(transport!==peers.get(id)?.transport||!touched.has(id))throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
                                 return transport.openOrdinaryScopedMainWindow(options);
