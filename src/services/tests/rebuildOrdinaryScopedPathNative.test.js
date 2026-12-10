@@ -5,6 +5,7 @@ const { join } = require('node:path');
 const test = require('node:test');
 const { createOrdinaryScopedPathNative } = require('../rebuildOrdinaryScopedPathNative');
 const { nativeDetailForError } = require('../rebuildOrdinaryScopedNativeDiagnostics');
+const { projectNativeTransitRefusal } = require('../rebuildOrdinaryScopedRefusals');
 
 const nodeId = '0'.repeat(24);
 const request = { nodeId, phase: 'prepared', binding: 'a'.repeat(64), checks: { nodeId, apiPort: 61000, listeners: [] },
@@ -48,6 +49,54 @@ with patch.object(os, 'geteuid', return_value=0), patch.object(subprocess, 'run'
         assert.deepEqual(nativeDetailForError(error), { code: 'PATH_SYSTEMD', nodeId });
         return true;
     });
+});
+
+test('the shipped observer identifies lock and executable pin refusals without reporting the underlying exception', async () => {
+    const python = String.raw`
+import os, shlex, sys
+from unittest.mock import patch
+command = shlex.split(sys.stdin.read())
+sys.argv = ['observer', command[13]]
+namespace = {'__name__': 'fixture'}
+exec(command[12], namespace)
+def fail(*args, **kwargs):
+    raise ValueError('private diagnostic')
+if namespace['decode'](__import__('base64').b64decode(sys.argv[1]))['held']:
+    namespace['lock_owner'] = fail
+else:
+    namespace['checked_unit'] = lambda *args: {}
+    namespace['file_pin'] = fail
+with patch.object(os, 'geteuid', return_value=0):
+    namespace['run']()
+`;
+    for (const [held, phase] of [[true, 'path-lock'], [false, 'path-xray-pin']]) {
+        const transport = { verifyMainConnection: async () => true, async observeOrdinaryScopedPath(command) {
+            const result = spawnSync('/usr/bin/python3', ['-IB', '-c', python], { encoding: 'utf8', input: command, timeout: 5000 });
+            assert.ifError(result.error);
+            assert.deepEqual([result.status, result.stdout, result.stderr], [70, `${phase}\n`, '']);
+            return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+        } };
+        const native = createOrdinaryScopedPathNative({ transports: new Map([[nodeId, transport]]),
+            touched: new Set(held ? [nodeId] : []), verify: async () => true });
+        await assert.rejects(native.readHost(request), error => {
+            const detail = { code: `PATH_REPLY:${phase}`, nodeId };
+            const code = 'REBUILD_ORDINARY_SCOPED_NATIVE_READINESS';
+            assert.deepEqual(nativeDetailForError(error), detail);
+            assert.deepEqual(projectNativeTransitRefusal({ code, detail }), { code, detail });
+            return true;
+        });
+    }
+});
+
+test('remote text cannot invent a path check or append to an allowlisted line', async () => {
+    for (const stdout of ['path-private\n', 'path-lock\nprivate\n', 'path-lock\r\n']) {
+        const transport = { verifyMainConnection: async () => true, observeOrdinaryScopedPath: async () => ({ code: 70, stdout, stderr: '' }) };
+        const native = createOrdinaryScopedPathNative({ transports: new Map([[nodeId, transport]]), touched: new Set(), verify: async () => true });
+        await assert.rejects(native.readHost(request), error => {
+            assert.deepEqual(nativeDetailForError(error), { code: 'PATH_REPLY', nodeId });
+            return true;
+        });
+    }
 });
 
 test('the host observer parses complete systemctl output and refuses duplicate or missing properties', () => {

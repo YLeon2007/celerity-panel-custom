@@ -225,33 +225,46 @@ def listeners(checks, runtime, api_port):
     return result
 
 
-def observe(request, proof, *, profiles=PROFILES, xray=XRAY, unit_reader=unit, lock_reader=lock_owner):
+def observe(request, proof, *, profiles=PROFILES, xray=XRAY, unit_reader=unit, lock_reader=lock_owner,
+            mark=lambda _: None):
     with ExitStack() as stack:
+        mark('path-lock')
         opening_lock = lock_reader() if request['held'] else None
+        mark('path-xray-pin')
         boot = offset()
         opening_units = {profile: checked_unit(unit_reader, name) for profile, (name, _) in profiles.items()}
         installed, _, _ = file_pin(xray, executable=True)
-        rows = {profile: load_profile(stack, profile, opening_units[profile], path, xray, installed, boot)
-                for profile, (_, path) in profiles.items()}
+        rows = {}
+        for profile, (_, path) in profiles.items():
+            mark('path-profile-main' if profile == 'main' else 'path-profile-bridge')
+            rows[profile] = load_profile(stack, profile, opening_units[profile], path, xray, installed, boot)
         pins = {profile: row[0] for profile, row in rows.items()}
         runtime = {profile: row[1] for profile, row in rows.items()}
         main, bridge = runtime['main'], runtime['bridge']
-        assert main is not None and pins == request['pins']
-        assert bridge is None or main['pid'] != bridge['pid']
+        mark('path-profile-main')
+        assert main is not None and pins['main'] == request['pins']['main']
+        mark('path-profile-bridge')
+        assert pins == request['pins'] and (bridge is None or main['pid'] != bridge['pid'])
+        mark('path-listeners')
         scoped = listeners(request['listeners'], runtime, request['apiPort'])
         payload = dict(pins=pins, **runtime, listeners=scoped)
         if proof is not None:
+            mark('path-profile-main')
             assert request['runtime'] == runtime['main']
             cfg = rows['main'][2]
+            mark('path-routing')
             routing = cfg['routing']
             assert routing['domainStrategy'] in ('AsIs', 'IPOnDemand', 'IPIfNonMatch') and not routing.get('balancers')
             assert all('balancerTag' not in rule for rule in routing['rules'])
             check_route_inputs(request['contexts'], routing['domainStrategy'])
+            mark('path-api')
             api = [r for r in cfg['inbounds'] if r['tag'] == 'API_INBOUND']
             assert len(api) == 1 and api[0]['port'] == request['apiPort'] and api[0]['listen'] == '127.0.0.1'
             assert {'RoutingService', 'HandlerService'} <= set(cfg['api']['services'])
-            payload = prove(stack, proof, request)
+            payload = prove(stack, proof, request, mark)
+            mark('path-outbounds')
             check_outbounds(cfg, payload)
+        mark('path-resample')
         assert scoped == listeners(request['listeners'], runtime, request['apiPort'])
         for profile, (name, path) in profiles.items():
             require_unit(opening_units[profile] == checked_unit(unit_reader, name))
@@ -296,7 +309,8 @@ def check_outbounds(config, payload):
     payload['configuredOutbounds'] = [tag for tag in observed if tag in configured]
 
 
-def prove(stack, proof, request):
+def prove(stack, proof, request, mark):
+    mark('path-proof-exec')
     assert 64 < len(proof) <= MAX_PROOF and proof[:6] == b'\x7fELF\x02\x01'
     fd = os.memfd_create('celerity-scoped-path', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     stack.callback(os.close, fd)
@@ -307,29 +321,44 @@ def prove(stack, proof, request):
     data = json.dumps(dict(Contexts=request['contexts'], Tags=request['tags']), separators=(',', ':')).encode()
     assert len(data) <= 32768
     result = subprocess.run([f'/proc/self/fd/{fd}', str(request['apiPort'])], pass_fds=(fd,), input=data,
-                            capture_output=True, check=True, timeout=5)
+                            capture_output=True, timeout=5)
+    mark('path-proof-reply')
+    result.check_returncode()
     assert not result.stderr and len(result.stdout) <= 64000
     return decode(result.stdout)
 
 
-def main():
+def main(mark):
     assert os.geteuid() == 0 and len(sys.argv) in (2, 4)
     request = decode(base64.b64decode(sys.argv[1], validate=True))
     assert DIGEST.fullmatch(request['binding']) and type(request['held']) is bool
     proof = None
     if len(sys.argv) == 4:
+        mark('path-proof-exec')
         length = int(sys.argv[2])
         assert 64 < length <= MAX_PROOF and DIGEST.fullmatch(sys.argv[3])
         proof = bounded(sys.stdin.buffer, length)
         assert len(proof) == length and hashlib.sha256(proof).hexdigest() == sys.argv[3]
-    print(json.dumps(observe(request, proof), separators=(',', ':')))
+    print(json.dumps(observe(request, proof, lock_reader=lock_owner, mark=mark), separators=(',', ':')))
 
 
-if __name__ == '__main__':
+def run():
+    check = None
+
+    def mark(step):
+        nonlocal check
+        check = step
+
     try:
-        main()
+        main(mark)
     except SystemdUnproved:
         print('path-systemd')
         sys.exit(70)
     except Exception:
+        if check is not None:
+            print(check)
         sys.exit(70)
+
+
+if __name__ == '__main__':
+    run()

@@ -2,6 +2,10 @@
 
 // Wire vocabulary. Host output is only matched against exact, source-defined
 // observer labels at the respective reader, never copied into this envelope.
+const pathReplyChecks = Object.freeze([
+    'path-lock', 'path-xray-pin', 'path-profile-main', 'path-profile-bridge', 'path-listeners', 'path-api',
+    'path-routing', 'path-proof-exec', 'path-proof-reply', 'path-outbounds', 'path-resample',
+]);
 const codes = Object.freeze([
     'ADMISSION_INPUT', 'ADMISSION_DEADLINE', 'ADMISSION_OWNER', 'ADMISSION_SNAPSHOT', 'ADMISSION_CONNECTION',
     'ADMISSION_PEER', 'ADMISSION_IDENTITY', 'ADMISSION_IMAGE_MISSING', 'ADMISSION_IMAGE_DIGEST', 'ADMISSION_IMAGE_DECODE',
@@ -20,6 +24,7 @@ const codes = Object.freeze([
     'GEO_REPLY', 'GEO_ASSET_OWNER', 'GEO_PAGE', 'GEO_SEAL', 'GEO_CHUNK', 'GEO_RANGES', 'GEO_CONSTRAINT',
     'GEO_FALLBACK', 'GEO_PATH_PLAN', 'PATH_INPUT', 'PATH_PEER', 'PATH_SOURCE', 'PATH_AUTHORITY',
     'PATH_REQUEST', 'PATH_PIN', 'PATH_ARCH', 'PATH_PROOF', 'PATH_WIRE', 'PATH_EXEC', 'PATH_REPLY',
+    ...pathReplyChecks.map(check => `PATH_REPLY:${check}`),
     'PATH_SYSTEMD', 'PATH_DECODE', 'PATH_FLOCK', 'PATH_BINDING', 'PATH_RUNTIME', 'PATH_LISTENERS',
     'PATH_ROUTE_PROOF', 'PATH_BOOKEND', 'NATIVE_INPUT', 'NATIVE_OPENING', 'NATIVE_RESULT',
 ]);
@@ -46,4 +51,4 @@ function markNativeFailure(error, code, nodeId, cause) {
     return error;
 }
 
-module.exports = { nativeDetailCodes: codes, projectNativeDetail, nativeDetailForError, markNativeFailure };
+module.exports = { nativeDetailCodes: codes, pathReplyChecks, projectNativeDetail, nativeDetailForError, markNativeFailure };

@@ -4,9 +4,11 @@ const { createHash } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { isDeepStrictEqual: equal } = require('node:util');
-const { markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { markNativeFailure, pathReplyChecks } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
-const SOURCE_SHA256 = '95562bb4cb82731c3339402797d7ed0da949303d0eb1714b09a2e457b425a0e3';
+const SOURCE_SHA256 = '64235b37708a9a5067f3a48571a745dbcac70d62465ad8e2025d1d1777a80ad2';
+const pathRefusals = new Map(pathReplyChecks.map(check => [`${check}\n`, `PATH_REPLY:${check}`]));
+pathRefusals.set('path-systemd\n', 'PATH_SYSTEMD');
 const ARCH = new Map([['x86_64\n', ['amd64', 62]], ['aarch64\n', ['arm64', 183]]]);
 const digest = data => createHash('sha256').update(data).digest('hex');
 const quote = string => `'${string.replaceAll("'", "'\\''")}'`;
@@ -63,8 +65,10 @@ function createOrdinaryScopedPathNative({ transports, touched, verify, portalId 
             step = 'PATH_AUTHORITY';
             await check(transport);
             step = 'PATH_REPLY';
-            if (result?.code === 70 && result.stderr === '' && result.stdout === 'path-systemd\n')
-                throw refuse('PATH_SYSTEMD', nodeId);
+            if (result?.code === 70 && result.stderr === '') {
+                const refusal = pathRefusals.get(result.stdout);
+                if (refusal) throw refuse(refusal, nodeId);
+            }
             need(result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string' && Buffer.byteLength(result.stdout) <= maxReply);
             return result.stdout;
         } catch (error) { throw refuse(step, nodeId, error); }
