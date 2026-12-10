@@ -141,6 +141,7 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
         composition.followRelayStates = faults.state ? [fixtureState] : [];
         for (const card of composition.nodes) {
             card.ssh = { username: 'root', port: 22, machineId: sha(card.ip).slice(0, 32), hostKeySha256: sha(card.ip) };
+            if (faults.nativeApi) Object.assign(card.xray, { apiPort: 61000, agentToken: 'fixture-private-agent-token' });
         }
         if (panelSave) {
             const portal = composition.nodes.find(card => card._id === P);
@@ -280,11 +281,12 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
             invalidateAllSubscriptions() { store.trace.push('invalidate-subscriptions'); }, invalidateNodes() { store.trace.push('invalidate-nodes'); },
         } : { invalidateAllSubscriptions: noEffect, invalidateNodes: noEffect } });
     const panel = panelSave ? mountPortalSave(t, store) : undefined;
-    const app = await mount(t, service, persistence().operations, Link, env, panel);
+    const journal = persistence();
+    const app = await mount(t, service, journal.operations, Link, env, panel);
     const send = (path, body, id) => app.send(base + path, { method: 'POST', body, id }).result;
     const snapshot = () => ({ links: structuredClone(f.links), nodes: structuredClone(f.composition.nodes),
         profiles: [...bySlot.values()].map(({ bytes, native }) => ({ digest: sha(bytes), native: [...native] })) });
-    return { env, f, bySlot, events, send, app, privateRoot, PATHS, snapshot, store,
+    return { env, f, bySlot, events, send, app, privateRoot, PATHS, snapshot, store, journal,
         get candidate() { return candidate; }, get owner() { return store ? store.owner : owner; } };
 }
 
@@ -541,6 +543,65 @@ test('mounted stock service passes exact MAIN and BRIDGE bytes and native genera
     assert.equal(events.filter(value => value === 'native-readiness').length, 1);
 });
 
+test('mounted Preview and Apply agree on fixed native refusal steps and journal only the safe projection', async t => {
+    const native = require('../../services/rebuildOrdinaryScopedNative');
+    let fault;
+    const mounted = await mountStockScoped(t, (input, noEffect, bySlot) => {
+        if (!fault) return nativeReady(input, noEffect);
+        for (const [id, transport] of input.transports) {
+            const card = input.composition.nodes.find(card => String(card._id) === id);
+            const main = bySlot.get(`${id}:main`);
+            const flows = [card.xray.inboundTag, ...(card.xray.extraInbounds ?? []).map(row => row.inboundTag)].map(name => [name, '']);
+            transport.checkMainRoutingService = async () => true;
+            transport.observeMain = async command => {
+                if (command.includes('inboundusercount')) return { code: 0, stderr: '', stdout: JSON.stringify({ roster: privateObservation }) };
+                assert.match(command, /agent-config-pin$/);
+                if (fault === 'MAIN_OBSERVE_EXEC') throw Object.assign(privateObservationError(), {
+                    detail: { code: 'PATH_SYSTEMD', nodeId: R, raw: privateObservation },
+                });
+                if (fault === 'MAIN_OBSERVE_XRAY_UNIT') return { code: 70, stderr: '', stdout: 'observe-xray-unit\n' };
+                const agentConfig = ['1', '2', '3'];
+                return { code: 0, stderr: '', stdout: JSON.stringify({ main: main.sha256, metadata: [420, 0, 0],
+                    generation: main.native, xray: [100, 'a'.repeat(32)], agent: [200, 'b'.repeat(32), 300], agentConfig,
+                    agentConfigPin: { sha256: sha('fixture-private agent config'), generation: agentConfig, metadata: [384, 0, 0] },
+                    token: sha(card.xray.agentToken), tls: true, flows }) };
+            };
+        }
+        return native.prepareOrdinaryScopedNative(input);
+    }, { faults: { nativeApi: true } });
+    const { send, app, journal, events } = mounted;
+    const before = mounted.snapshot();
+    const approved = await send('/rebuild/preview', { linkId: FIRST });
+    assert.equal(approved.status, 200);
+    assert.equal(approved.body.allowed, true);
+    assert.equal(approved.body.transitRefusal, undefined);
+    for (fault of ['MAIN_OBSERVE_EXEC', 'MAIN_OBSERVE_XRAY_UNIT', 'USERS_RPC_ROSTER']) {
+        const previewId = randomUUID(), applyId = randomUUID();
+        const expected = { code: ordinaryScopedReasons.NATIVE_READINESS, detail: { code: fault, nodeId: P } };
+        const refusal = await send('/rebuild/preview', { linkId: FIRST }, previewId);
+        assert.deepEqual([refusal.status, refusal.body.allowed, refusal.body.transitBlocked, refusal.body.transitRefusal], [200, false, true, expected]);
+        const confirm = await send(`/links/${FIRST}/deploy`, { expectedPreview: approved.body.previewId }, applyId);
+        assert.deepEqual([confirm.status, confirm.body.error.reason, confirm.body.preview.transitRefusal, confirm.body.transitRefusal, confirm.body.applyOutcome],
+            [409, expected.code, expected, expected, 'not-dispatched']);
+        assert.deepEqual((await app.status(applyId)).body, { operationId: applyId, status: 'not-dispatched' });
+        for (const [kind, id, http] of [['preview', previewId, refusal], ['apply', applyId, confirm]]) {
+            const polled = await app.poll(id);
+            assert.deepEqual([polled.status, polled.body.kind, polled.body.status, polled.body.transitRefusal], [200, kind, 'failed', expected]);
+            assert.deepEqual(journal.rows.get(id).transitRefusal, expected);
+            assert.doesNotMatch(JSON.stringify([http.body, polled.body, journal.rows.get(id).transitRefusal]), /fixture-private|UNLISTED/);
+            const foreign = await app.poll(id, 'other');
+            assert.equal(foreign.status, 503, 'the fixture has no Mongo membership fallback');
+            assert.doesNotMatch(JSON.stringify(foreign.body), /transitRefusal|fixture-private/);
+            assert.equal(await journal.newStore().get(id, 'f'.repeat(64)), null);
+        }
+    }
+    assert.equal(events.filter(event => event === 'native-readiness').length, 7);
+    assert.ok(!events.includes('unexpected-effect') && !events.includes('storage'));
+    assert.equal(mounted.owner, undefined);
+    assert.deepEqual(mounted.snapshot(), before);
+    assert.deepEqual(readdirSync(mounted.privateRoot), []);
+});
+
 const addresses = { fallbackIP: '192.0.2.254', geoIPs: { 'geoip:ru': '198.51.100.7' } };
 const nativeReady = ({ plan }, noEffect) => ({ binding: plan.planDigest, addresses,
     bootstraps: new Map(plan.steps.map(({ nodeId }) => [nodeId, {}])),
@@ -603,7 +664,8 @@ for (const [step, faults, setup, selector, prepare] of [
         setup?.(m);
         const before = m.snapshot();
         const preview = await m.send('/rebuild/preview', selector ?? { linkId: FIRST });
-        const reason = `REBUILD_ORDINARY_SCOPED_${step}`;
+        const code = `REBUILD_ORDINARY_SCOPED_${step}`;
+        const reason = step === 'NATIVE_READINESS' ? { code, detail: { code: 'NATIVE_RESULT', nodeId: P } } : code;
         assert.deepEqual([preview.status, preview.body.allowed, preview.body.transitBlocked, preview.body.transitRefusal],
             [200, false, true, reason], preview.body.error?.code);
         assert.doesNotMatch(JSON.stringify(preview.body), /fixture-private observation payload|REBUILD_ORDINARY_SCOPED_UNLISTED/);

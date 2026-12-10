@@ -7,6 +7,7 @@ const { prepareOrdinaryScopedNativeAdmission } = require('./rebuildOrdinaryScope
 const { prepareOrdinaryScopedGeoWitnesses } = require('./rebuildOrdinaryScopedGeoWitnesses');
 const { createOrdinaryScopedPathNative } = require('./rebuildOrdinaryScopedPathNative');
 const { planOrdinaryScopedPathObservations, createOrdinaryScopedPathObserver } = require('./rebuildOrdinaryScopedPathProof');
+const { markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
 const unproved = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_PATH_UNPROVED'), {
     code: 'REBUILD_ORDINARY_SCOPED_PATH_UNPROVED',
@@ -14,14 +15,18 @@ const unproved = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_PATH_UNP
 const runtimeOf = ({ nodeId, main, bridge, listeners }) => [nodeId, main, bridge, listeners];
 
 async function prepareOrdinaryScopedNative(input) {
-    const { images, plan, transports, verify, timeout } = input;
-    const proof = getOrdinaryScopedStageProof(images.plannerInput);
+    const { images, plan, transports, verify, timeout, portalId } = input;
+    let proof;
+    try { proof = getOrdinaryScopedStageProof(images.plannerInput); }
+    catch (error) { throw markNativeFailure(error, 'NATIVE_INPUT', portalId); }
     const deadline = performance.now() + timeout;
     const admission = await prepareOrdinaryScopedNativeAdmission(input);
     const addresses = await prepareOrdinaryScopedGeoWitnesses(input);
-    const path = planOrdinaryScopedPathObservations(images.plannerInput, addresses);
-    const opening = createOrdinaryScopedPathNative({ transports, touched: new Set(), verify });
-    const observer = createOrdinaryScopedPathObserver({ plan: path, deadline, verify, ...opening });
+    let path;
+    try { path = planOrdinaryScopedPathObservations(images.plannerInput, addresses); }
+    catch (error) { throw markNativeFailure(error, 'GEO_PATH_PLAN', portalId); }
+    const opening = createOrdinaryScopedPathNative({ transports, touched: new Set(), verify, portalId });
+    const observer = createOrdinaryScopedPathObserver({ plan: path, deadline, verify, portalId, ...opening });
     const scope = randomUUID();
     const pins = Object.fromEntries(proof.openingPins.map(({ nodeId, profile, sha256, generation }) =>
         [`${nodeId}:${profile}`, { sha256, generation }]));
@@ -36,19 +41,22 @@ async function prepareOrdinaryScopedNative(input) {
         'ordinary-scoped-native-v1', admission.binding, addresses, generations,
     ])).digest('hex');
     const touched = new Set(admission.bootstraps.keys());
-    const operation = createOrdinaryScopedPathNative({ transports, touched, verify });
+    const operation = createOrdinaryScopedPathNative({ transports, touched, verify, portalId });
     async function readHost(request) {
         const observed = await operation.readHost(request);
         const original = openingByNode.get(request.nodeId);
         if (observed.main?.executable !== original?.main.executable || observed.main?.netns !== original?.main.netns ||
-            !equal(observed.bridge, original?.bridge)) throw unproved();
+            !equal(observed.bridge, original?.bridge)) throw markNativeFailure(unproved(), 'PATH_RUNTIME', request.nodeId);
         return observed;
     }
     const testMain = operation.testMain;
     async function verifyOpening(path, identity) {
-        const heldObserver = createOrdinaryScopedPathObserver({ plan: path, deadline, verify, readHost, testMain });
+        const heldObserver = createOrdinaryScopedPathObserver({ plan: path, deadline, verify, portalId, readHost, testMain });
         const confirmed = await heldObserver.observePath('restored', identity, pins);
-        if (!equal(confirmed.hosts.map(runtimeOf), generations)) throw unproved();
+        if (!equal(confirmed.hosts.map(runtimeOf), generations)) {
+            const changed = confirmed.hosts.find((host, i) => !equal(runtimeOf(host), generations[i]));
+            throw markNativeFailure(unproved(), 'NATIVE_OPENING', changed?.nodeId ?? portalId);
+        }
         return true;
     }
     return Object.freeze({ ...admission, binding, addresses, readHost, testMain, verifyOpening });

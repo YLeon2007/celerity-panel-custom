@@ -1,5 +1,7 @@
 'use strict';
 
+const { projectNativeDetail } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+
 // Public vocabulary only. Never project a host error code, message, or payload.
 const steps = [
     'MODE', 'REQUEST', 'STOCK_DEPENDENCIES', 'ENCRYPTION_KEY', 'NATIVE_READER', 'CONFIRMATION_REQUIRED',
@@ -15,4 +17,10 @@ const peerIdentityRequired = 'REBUILD_SCOPED_PEER_IDENTITY_REQUIRED';
 const allowlist = new Set([...Object.values(ordinaryScopedReasons), portalIdentityRequired, peerIdentityRequired]);
 const isOrdinaryScopedRefusal = reason => allowlist.has(reason);
 
-module.exports = { ordinaryScopedReasons, isOrdinaryScopedRefusal, portalIdentityRequired, peerIdentityRequired };
+function projectNativeTransitRefusal(value) {
+    if (!value || Object.getOwnPropertyDescriptor(value, 'code')?.value !== ordinaryScopedReasons.NATIVE_READINESS) return;
+    const detail = projectNativeDetail(Object.getOwnPropertyDescriptor(value, 'detail')?.value);
+    if (detail) return { code: ordinaryScopedReasons.NATIVE_READINESS, detail };
+}
+
+module.exports = { ordinaryScopedReasons, isOrdinaryScopedRefusal, portalIdentityRequired, peerIdentityRequired, projectNativeTransitRefusal };

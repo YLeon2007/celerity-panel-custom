@@ -526,7 +526,8 @@
             text.warning = [labels.accountExitPreviewOnly, text.warning].filter(Boolean).join('\n');
         }
         if (report.transitBlocked === true) {
-            const reason = ordinaryScopedRefusalText(labels, report.transitRefusal)
+            const code = typeof report.transitRefusal === 'object' ? report.transitRefusal?.code : report.transitRefusal;
+            const reason = ordinaryScopedRefusalText(labels, code)
                 || (report.transitRefusal === 'portal-scoped-lifecycle-unavailable' ? labels.portalScopedLifecycleUnavailable
                     : report.transitRefusal === 'live-scoped-transition-unavailable' ? labels.liveScopedTransitionUnavailable : labels.transitBlocked);
             text.warning = [text.warning, reason].filter(Boolean).join('\n\n');

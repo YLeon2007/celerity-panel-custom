@@ -1,0 +1,49 @@
+'use strict';
+
+// Wire vocabulary. Host output is only matched against exact, source-defined
+// observer labels at the respective reader, never copied into this envelope.
+const codes = Object.freeze([
+    'ADMISSION_INPUT', 'ADMISSION_DEADLINE', 'ADMISSION_OWNER', 'ADMISSION_SNAPSHOT', 'ADMISSION_CONNECTION',
+    'ADMISSION_PEER', 'ADMISSION_IDENTITY', 'ADMISSION_IMAGE_MISSING', 'ADMISSION_IMAGE_DIGEST', 'ADMISSION_IMAGE_DECODE',
+    'ADMISSION_API', 'MAIN_OBSERVE_EXEC', 'MAIN_OBSERVE_TARGET', 'MAIN_OBSERVE_REPLY', 'MAIN_OBSERVE_DECODE',
+    'MAIN_OBSERVE_INIT', 'MAIN_OBSERVE_XRAY_UNIT', 'MAIN_OBSERVE_AGENT_UNIT', 'MAIN_OBSERVE_MAIN_FILE',
+    'MAIN_OBSERVE_AGENT_CONFIG', 'MAIN_OBSERVE_LISTENER', 'MAIN_OBSERVE_AGENT_CONFIG_EPOCH', 'MAIN_OBSERVE_AGENT_RECONCILE',
+    'MAIN_OBSERVE_FILES_RESAMPLE', 'MAIN_OBSERVE_XRAY_RESAMPLE', 'MAIN_OBSERVE_AGENT_RESAMPLE', 'MAIN_OBSERVE_ENCODE',
+    'MAIN_OBSERVE_MAIN_DIGEST', 'MAIN_OBSERVE_AGENT_AUTH', 'MAIN_OBSERVE_AGENT_TLS', 'MAIN_OBSERVE_FLOW_SHAPE',
+    'MAIN_OBSERVE_AGENT_CONFIG_PIN', 'MAIN_OBSERVE_AGENT_CONFIG_SEMANTIC', 'MAIN_RUNTIME', 'MAIN_OPENING_PIN',
+    'MAIN_OBSERVE_CHANGED', 'MANAGED_TAGS', 'MANAGED_FLOW_INBOUND', 'MANAGED_FLOW_VALUE', 'MANAGED_FLOW_DRIFT',
+    'USERS_STOCK_SYNC', 'USERS_INBOUND', 'USERS_CONFIG', 'USERS_CLIENT', 'USERS_FLOW', 'USERS_DUPLICATE',
+    'USERS_PHASE_DRIFT', 'USERS_RPC_EXEC', 'USERS_RPC_REPLY', 'USERS_RPC_DECODE', 'USERS_RPC_ROSTER',
+    'ROUTING_SERVICE', 'BOOTSTRAP_DIRECT', 'BOOTSTRAP_ROUTES', 'RECONCILE_CONTEXT', 'RECONCILE_ORDER',
+    'RECONCILE_SNAPSHOT', 'RECONCILE_GENERATION', 'RECONCILE_CONCURRENT',
+    'GEO_INPUT', 'GEO_SOURCE', 'GEO_IMAGES', 'GEO_PEER', 'GEO_OWNER', 'GEO_CONNECTION', 'GEO_EXEC',
+    'GEO_REPLY', 'GEO_ASSET_OWNER', 'GEO_PAGE', 'GEO_SEAL', 'GEO_CHUNK', 'GEO_RANGES', 'GEO_CONSTRAINT',
+    'GEO_FALLBACK', 'GEO_PATH_PLAN', 'PATH_INPUT', 'PATH_PEER', 'PATH_SOURCE', 'PATH_AUTHORITY',
+    'PATH_REQUEST', 'PATH_PIN', 'PATH_ARCH', 'PATH_PROOF', 'PATH_WIRE', 'PATH_EXEC', 'PATH_REPLY',
+    'PATH_SYSTEMD', 'PATH_DECODE', 'PATH_FLOCK', 'PATH_BINDING', 'PATH_RUNTIME', 'PATH_LISTENERS',
+    'PATH_ROUTE_PROOF', 'PATH_BOOKEND', 'NATIVE_INPUT', 'NATIVE_OPENING', 'NATIVE_RESULT',
+]);
+const allowed = new Set(codes);
+const nodePattern = /^[a-f0-9]{24}(?![\s\S])/;
+const failures = new WeakMap();
+
+function own(value, key) {
+    return value && Object.getOwnPropertyDescriptor(value, key)?.value;
+}
+
+function projectNativeDetail(value) {
+    const code = own(value, 'code'), nodeId = own(value, 'nodeId');
+    if (allowed.has(code) && typeof nodeId === 'string' && nodePattern.test(nodeId)) return { code, nodeId };
+}
+
+const nativeDetailForError = error => failures.get(error);
+
+// Keep each caller's original public Error.code when a nested reader is
+// wrapped. A plain transport exception cannot supply a diagnostic.
+function markNativeFailure(error, code, nodeId, cause) {
+    const detail = nativeDetailForError(cause) ?? projectNativeDetail({ code, nodeId });
+    if (detail) failures.set(error, Object.freeze(detail));
+    return error;
+}
+
+module.exports = { nativeDetailCodes: codes, projectNativeDetail, nativeDetailForError, markNativeFailure };

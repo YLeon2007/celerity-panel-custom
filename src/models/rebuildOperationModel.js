@@ -2,6 +2,8 @@
 
 const { Schema, model } = require('mongoose');
 const { steps, statuses, results, errors, kinds } = require('../services/rebuildOperationProgress');
+const { nativeDetailCodes } = require('../services/rebuildOrdinaryScopedNativeDiagnostics');
+const { ordinaryScopedReasons } = require('../services/rebuildOrdinaryScopedRefusals');
 const phase = {
     step: { type: String, enum: steps }, nodeName: String, index: Number, count: Number,
 };
@@ -13,6 +15,9 @@ const event = new Schema({ ...phase, at: Date, result: { type: String, enum: res
 const schema = new Schema({ _id: String, binding: String, kind: { type: String, enum: kinds }, status: { type: String, enum: statuses },
     completed: Number, total: Number, current: stage,
     error: { type: String, enum: errors }, events: { type: [event], default: undefined },
+    transitRefusal: new Schema({ code: { type: String, enum: [ordinaryScopedReasons.NATIVE_READINESS] },
+        detail: { code: { type: String, enum: nativeDetailCodes }, nodeId: { type: String, match: /^[a-f0-9]{24}(?![\s\S])/ } },
+    }, { _id: false, strict: 'throw' }),
     revision: Number, updatedAt: Date, finishedAt: Date, expiresAt: Date,
 }, { strict: 'throw', versionKey: false, collection: 'rebuild_operations' });
 schema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });

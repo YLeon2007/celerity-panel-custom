@@ -4,6 +4,7 @@ const { spawnSync } = require('node:child_process');
 const { join } = require('node:path');
 const test = require('node:test');
 const { createOrdinaryScopedPathNative } = require('../rebuildOrdinaryScopedPathNative');
+const { nativeDetailForError } = require('../rebuildOrdinaryScopedNativeDiagnostics');
 
 const nodeId = '0'.repeat(24);
 const request = { nodeId, phase: 'prepared', binding: 'a'.repeat(64), checks: { nodeId, apiPort: 61000, listeners: [] },
@@ -23,6 +24,30 @@ test('successful observation requires a closing connection check', async () => {
     const native = createOrdinaryScopedPathNative({ transports: new Map([[nodeId, transport]]), touched: new Set(), verify: async () => true });
     await assert.rejects(native.readHost(request), { code: 'REBUILD_ORDINARY_SCOPED_PATH_UNPROVED' });
     assert.equal(calls, 2);
+});
+
+test('the native systemd diagnosis is bound to the observed node and never includes unit output', async () => {
+    const python = String.raw`
+import os, shlex, subprocess, sys
+from unittest.mock import patch
+command = shlex.split(sys.stdin.read())
+assert len(command) == 14
+sys.argv = ['observer', command[13]]
+with patch.object(os, 'geteuid', return_value=0), patch.object(subprocess, 'run', side_effect=ValueError('private unit response')):
+    exec(command[12], {'__name__': '__main__'})
+`;
+    const transport = { verifyMainConnection: async () => true, async observeOrdinaryScopedPath(command) {
+        const result = spawnSync('/usr/bin/python3', ['-IB', '-c', python], { encoding: 'utf8', input: command, timeout: 5000 });
+        assert.ifError(result.error);
+        assert.deepEqual([result.status, result.stdout, result.stderr], [70, 'path-systemd\n', '']);
+        return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+    } };
+    const native = createOrdinaryScopedPathNative({ transports: new Map([[nodeId, transport]]), touched: new Set(), verify: async () => true });
+    await assert.rejects(native.readHost(request), error => {
+        assert.equal(error.code, 'REBUILD_ORDINARY_SCOPED_PATH_UNPROVED');
+        assert.deepEqual(nativeDetailForError(error), { code: 'PATH_SYSTEMD', nodeId });
+        return true;
+    });
 });
 
 test('the host observer parses complete systemctl output and refuses duplicate or missing properties', () => {

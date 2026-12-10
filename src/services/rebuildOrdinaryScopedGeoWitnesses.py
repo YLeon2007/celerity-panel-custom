@@ -39,14 +39,23 @@ def read(path, maximum):
     return data
 
 
+class AssetOwnerUnproved(AssertionError):
+    pass
+
+
+def require_owner(condition, asset=True):
+    if not condition:
+        raise AssetOwnerUnproved() if asset else AssertionError()
+
+
 def pinned_file(path, maximum, birth, asset=False, package_owner=None):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
         info = os.fstat(stream.fileno())
         assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1
         if package_owner is None:
-            assert info.st_uid == OWNER
+            require_owner(info.st_uid == OWNER, asset)
         else:
-            assert asset and (info.st_uid, info.st_gid) == package_owner
+            require_owner(asset and (info.st_uid, info.st_gid) == package_owner)
         assert not info.st_mode & 0o7022 and info.st_ctime_ns <= birth
         assert not asset or info.st_mode & 0o004
         assert 0 < info.st_size <= maximum
@@ -130,9 +139,12 @@ def select_asset(env, birth):
             if info.st_uid != OWNER:
                 # Xray-install owns this leaf and geoip.dat as xray:xray.
                 # Its ancestors, override paths and profile files remain root-owned.
-                assert parts[:-1] == INSTALLER_ASSET_DIR and index == len(parts) - 2
-                package_owner = installer_asset_owner()
-                assert (info.st_uid, info.st_gid) == package_owner
+                require_owner(parts[:-1] == INSTALLER_ASSET_DIR and index == len(parts) - 2)
+                try:
+                    package_owner = installer_asset_owner()
+                except Exception:
+                    raise AssetOwnerUnproved() from None
+                require_owner((info.st_uid, info.st_gid) == package_owner)
             assert info.st_ctime_ns <= birth
             parent = path
         else:
@@ -256,5 +268,8 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except AssetOwnerUnproved:
+        print('geo-asset-owner')
+        sys.exit(70)
     except Exception:
         sys.exit(70)

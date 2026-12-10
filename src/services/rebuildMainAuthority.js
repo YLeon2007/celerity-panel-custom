@@ -8,6 +8,7 @@ const { createCutoverArtifactStore } = require('./rebuildTransitCutoverArtifacts
 const { planSerialScopedTransition } = require('./rebuildTransitActivationPlan');
 const { normalizeAgentConfig } = require('./rebuildTransitMainApply');
 const { logMainFenceCheck, fenceFact, fenceProbe, fencePredicateFact } = require('./rebuildMainFenceChecks');
+const { markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
 const { PATHS } = require('./rebuildMainStorage');
 const MAIN_CARD_SELECT = 'ip ssh.port ssh.username cascadeRole role active type useCustomConfig machineId ssh.machineId ssh.hostKeySha256 sshHostKeySha256 xray.agentPort xray.agentTls xray.agentToken';
@@ -266,6 +267,7 @@ except Exception:
 const observerChecks = ['observe-init', 'observe-xray-unit', 'observe-agent-unit', 'observe-main-file',
     'observe-agent-config', 'observe-listener', 'observe-agent-config-epoch', 'observe-agent-reconcile', 'observe-files-resample',
     'observe-xray-resample', 'observe-agent-resample', 'observe-encode'];
+const observationFailure = (nodeId, check) => markNativeFailure(fail(), `MAIN_${check.toUpperCase().replaceAll('-', '_')}`, nodeId);
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 const generation = value => Array.isArray(value) && value.length === 3 &&
     value.every(n => typeof n === 'string' && /^(0|[1-9][0-9]{0,24})(?![\s\S])/.test(n));
@@ -273,9 +275,10 @@ const metadata = value => Array.isArray(value) && value.length === 3 && value.ev
 const runtime = value => Array.isArray(value) && [2, 3].includes(value.length) &&
     Number.isSafeInteger(value[0]) && value[0] > 0 && hex(value[1], 32) && value[1] !== '0'.repeat(32);
 async function observeMain(transport, node, rollover = false, membershipRecovery = false, mainRecovery = false) {
-    const { agentPort, agentTls } = agentTarget(node);
-    need(fenceFact('observe-target', Number.isInteger(agentPort) && agentPort > 0 && agentPort <= 65535 &&
-        typeof node.xray?.agentToken === 'string' && node.xray.agentToken));
+    const { nodeId, agentPort, agentTls } = agentTarget(node);
+    const check = (id, predicate) => { if (!fenceFact(id, predicate)) throw observationFailure(nodeId, id); };
+    check('observe-target', Number.isInteger(agentPort) && agentPort > 0 && agentPort <= 65535 &&
+        typeof node.xray?.agentToken === 'string' && node.xray.agentToken);
     let result;
     try {
         const mode = mainRecovery === 'plan' ? ' main-recovery-plan' : mainRecovery ? ' main-recovery' :
@@ -285,21 +288,22 @@ async function observeMain(transport, node, rollover = false, membershipRecovery
     if (result?.code !== 0 || result.stderr !== '' || typeof result.stdout !== 'string') {
         const known = result?.code === 70 && result.stderr === '' && observerChecks.find(id => result.stdout === id || result.stdout === `${id}\n`);
         logMainFenceCheck(known || 'observe-reply');
-        throw fail();
+        throw observationFailure(nodeId, known || 'observe-reply');
     }
     let proof;
-    try { proof = JSON.parse(result.stdout); } catch { logMainFenceCheck('observe-decode'); throw fail(); }
-    need(fenceFact('observe-main-digest', hex(proof?.main, 64)));
-    need(fenceFact('observe-agent-auth', equal(proof.token, sha(node.xray.agentToken))));
-    need(fenceFact('observe-agent-tls', proof.tls === agentTls));
-    need(fenceFact('observe-flow-shape', Array.isArray(proof.flows) && proof.flows.length > 0 && proof.flows.length <= 16 &&
+    try { proof = JSON.parse(result.stdout); } catch { logMainFenceCheck('observe-decode'); throw observationFailure(nodeId, 'observe-decode'); }
+    check('observe-main-digest', hex(proof?.main, 64));
+    check('observe-agent-auth', equal(proof.token, sha(node.xray.agentToken)));
+    check('observe-agent-tls', proof.tls === agentTls);
+    check('observe-flow-shape', Array.isArray(proof.flows) && proof.flows.length > 0 && proof.flows.length <= 16 &&
         proof.flows.every(pair => Array.isArray(pair) && pair.length === 2 && tag(pair[0]) && [null, '', 'xtls-rprx-vision'].includes(pair[1])) &&
-        new Set(proof.flows.map(pair => pair[0])).size === proof.flows.length));
+        new Set(proof.flows.map(pair => pair[0])).size === proof.flows.length);
     if (rollover || mainRecovery) {
         const pin = proof.agentConfigPin;
-        need(pin && hex(pin.sha256, 64) && equal(pin.generation, proof.agentConfig) &&
-            generation(pin.generation) && metadata(pin.metadata));
-        need(proof.agentConfigSemanticSha256 === undefined || hex(proof.agentConfigSemanticSha256, 64));
+        if (!(pin && hex(pin.sha256, 64) && equal(pin.generation, proof.agentConfig) &&
+            generation(pin.generation) && metadata(pin.metadata))) throw observationFailure(nodeId, 'observe-agent-config-pin');
+        if (!(proof.agentConfigSemanticSha256 === undefined || hex(proof.agentConfigSemanticSha256, 64)))
+            throw observationFailure(nodeId, 'observe-agent-config-semantic');
     }
     if (membershipRecovery) need(typeof proof.xrayLoadedMain === 'boolean');
     if (mainRecovery) {

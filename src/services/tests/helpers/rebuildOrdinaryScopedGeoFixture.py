@@ -60,7 +60,6 @@ def observe(profile, opening):
 
 ns['observe'] = observe
 sys.argv = ['observer', argv[13]]
-try:
-    ns['main']()
-except Exception:
-    sys.exit(70)
+ns['__name__'] = '__main__'
+entrypoint = argv[12][argv[12].rindex("if __name__ == '__main__':"):]
+exec(entrypoint, ns)

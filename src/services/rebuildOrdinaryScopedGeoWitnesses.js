@@ -7,6 +7,7 @@ const { join } = require('node:path');
 const { inflateSync } = require('node:zlib');
 const { getOrdinaryScopedStageProof } = require('./rebuildOrdinaryScopedStageImages');
 const { planOrdinaryScopedPathObservations } = require('./rebuildOrdinaryScopedPathProof');
+const { markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
 const ordinary = () => process.env.NODE_ENV === 'production' && process.env.C3_REBUILD_CHAIN_APPLY === undefined;
 const failure = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_GEO_UNPROVED'), { code: 'REBUILD_ORDINARY_SCOPED_GEO_UNPROVED' });
@@ -113,7 +114,8 @@ function observations(images, proof) {
 
 async function readCountries(profile, execute) {
     const result = new Map();
-    const { profile: kind, sha256, generation } = profile.pin;
+    const { nodeId, profile: kind, sha256, generation } = profile.pin;
+    const check = (condition, code) => { if (!condition) throw markNativeFailure(failure(), code, nodeId); };
     let seal;
     for (const code of [...profile.codes].sort()) {
         const chunks = [];
@@ -121,22 +123,24 @@ async function readCountries(profile, execute) {
         for (let page = 0; length === undefined || page * pageSize < length; page++) {
             const binding = randomBytes(16).toString('hex');
             const reply = JSON.parse(await execute([binding, kind, [sha256, generation], code, page]));
-            need(Array.isArray(reply) && reply.length === 4 && reply[0] === binding &&
+            check(Array.isArray(reply) && reply.length === 4 && reply[0] === binding &&
                 typeof reply[1] === 'string' && /^[0-9a-f]{64}$/.test(reply[1]) &&
-                Number.isSafeInteger(reply[2]) && reply[2] > 0 && reply[2] <= 8 * pageSize && typeof reply[3] === 'string');
+                Number.isSafeInteger(reply[2]) && reply[2] > 0 && reply[2] <= 8 * pageSize && typeof reply[3] === 'string', 'GEO_PAGE');
             seal ??= reply[1];
             length ??= reply[2];
-            need(seal === reply[1] && length === reply[2]);
+            check(seal === reply[1] && length === reply[2], 'GEO_SEAL');
             const chunk = Buffer.from(reply[3], 'base64');
-            need(chunk.length === Math.min(pageSize, length - page * pageSize) && chunk.toString('base64') === reply[3]);
+            check(chunk.length === Math.min(pageSize, length - page * pageSize) && chunk.toString('base64') === reply[3], 'GEO_CHUNK');
             chunks.push(chunk);
         }
-        const bytes = inflateSync(Buffer.concat(chunks, length), { maxOutputLength: 8 << 20 });
-        need(bytes.length % 8 === 0);
+        let bytes;
+        try { bytes = inflateSync(Buffer.concat(chunks, length), { maxOutputLength: 8 << 20 }); }
+        catch { throw markNativeFailure(failure(), 'GEO_RANGES', nodeId); }
+        check(bytes.length % 8 === 0, 'GEO_RANGES');
         const ranges = [];
         for (let i = 0; i < bytes.length; i += 8) {
             const p = [bytes.readUInt32BE(i), bytes.readUInt32BE(i + 4)];
-            need(p[0] <= p[1] && (!i || ranges.at(-1)[1] + 1 < p[0]));
+            check(p[0] <= p[1] && (!i || ranges.at(-1)[1] + 1 < p[0]), 'GEO_RANGES');
             ranges.push(p);
         }
         result.set(code, ranges);
@@ -178,33 +182,55 @@ function constrain(scopes, countries, matches, fallbacks) {
 // This is a preflight for the planner's literal TestRoute contexts. The caller
 // still owns writer exclusion and the later RPCs against the serving routers.
 async function prepareOrdinaryScopedGeoWitnesses({ images, transports, verify } = {}) {
+    let nodeId = images?.plannerInput?.portalId, step = 'GEO_INPUT';
     try {
         const input = images?.plannerInput;
         const proof = getOrdinaryScopedStageProof(input);
         need(ordinary() && proof && transports instanceof Map && transports.size === input.nodes.length && typeof verify === 'function');
         const authority = async transport => {
-            need(ordinary() && await verify() === true && (!transport || await transport.verifyMainConnection() === true) && ordinary());
+            step = 'GEO_OWNER';
+            need(ordinary() && await verify() === true);
+            step = 'GEO_CONNECTION';
+            need(!transport || await transport.verifyMainConnection() === true);
+            step = 'GEO_OWNER';
+            need(ordinary());
         };
+        step = 'GEO_SOURCE';
         const source = readFileSync(join(__dirname, 'rebuildOrdinaryScopedGeoWitnesses.py'), 'utf8');
         need(source.length > 0 && source.length <= 16384);
         const prefix = `exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(source)}`;
+        step = 'GEO_IMAGES';
         const profiles = observations(input, proof);
         const matches = new Map(), fallbacks = [[[loopback, loopback]]];
         const hosts = new Map(transports);
-        need(input.nodes.every(({ id }) => typeof hosts.get(id)?.observeMain === 'function' &&
-            typeof hosts.get(id)?.verifyMainConnection === 'function') && new Set(hosts.values()).size === hosts.size);
+        step = 'GEO_PEER';
+        need(input.nodes.every(({ id }) => {
+            nodeId = id;
+            return typeof hosts.get(id)?.observeMain === 'function' && typeof hosts.get(id)?.verifyMainConnection === 'function';
+        }));
+        nodeId = input.portalId;
+        need(new Set(hosts.values()).size === hosts.size);
         await authority();
         for (const profile of profiles) {
-            const transport = hosts.get(profile.pin.nodeId);
+            nodeId = profile.pin.nodeId;
+            const transport = hosts.get(nodeId);
             const countries = await readCountries(profile, async request => {
                 await authority(transport);
+                step = 'GEO_EXEC';
                 const reply = await transport.observeMain(`${prefix} ${Buffer.from(JSON.stringify(request)).toString('base64')}`);
                 await authority(transport);
+                step = 'GEO_REPLY';
+                if (reply?.code === 70 && reply.stderr === '' && reply.stdout === 'geo-asset-owner\n')
+                    throw markNativeFailure(failure(), 'GEO_ASSET_OWNER', nodeId);
                 need(reply?.code === 0 && reply.stderr === '' && typeof reply.stdout === 'string' && Buffer.byteLength(reply.stdout) <= 65536);
+                step = 'GEO_PAGE';
                 return reply.stdout;
             });
+            step = 'GEO_CONSTRAINT';
             constrain(profile.scopes, countries, matches, fallbacks);
         }
+        nodeId = input.portalId;
+        step = 'GEO_FALLBACK';
         const available = fallbacks.reduce((left, right) => combine(left, right, true), domain);
         need(available.length);
         const preferred = ['192.0.2.1', '198.51.100.1', '203.0.113.1'].map(encodeIP);
@@ -212,9 +238,10 @@ async function prepareOrdinaryScopedGeoWitnesses({ images, transports, verify } 
         const geoIPs = Object.freeze(Object.fromEntries([...matches.keys()].sort().map(selector => [selector, decodeIP(matches.get(selector)[0][0])])));
         const witnesses = Object.freeze({ fallbackIP, geoIPs });
         await authority();
+        step = 'GEO_PATH_PLAN';
         planOrdinaryScopedPathObservations(input, witnesses);
         return witnesses;
-    } catch { throw failure(); }
+    } catch (error) { throw markNativeFailure(failure(), step, nodeId, error); }
 }
 
 module.exports = { prepareOrdinaryScopedGeoWitnesses };

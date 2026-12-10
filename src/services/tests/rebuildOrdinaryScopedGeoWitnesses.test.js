@@ -10,6 +10,7 @@ const { stockFixture, EAST, THIRD, P, S } = require('./helpers/stockOrdinaryScop
 const { deriveOrdinaryScopedStageImages } = require('../rebuildOrdinaryScopedStageImages');
 const { planOrdinaryScopedPathObservations } = require('../rebuildOrdinaryScopedPathProof');
 const { prepareOrdinaryScopedGeoWitnesses } = require('../rebuildOrdinaryScopedGeoWitnesses');
+const { nativeDetailForError } = require('../rebuildOrdinaryScopedNativeDiagnostics');
 
 const REFUSED = { code: 'REBUILD_ORDINARY_SCOPED_GEO_UNPROVED' };
 const DEFAULT = '/usr/local/share/xray';
@@ -105,7 +106,11 @@ test('accepts the official xray:xray GeoIP layout and rejects other ownership or
     assert.deepEqual(await prepareOrdinaryScopedGeoWitnesses(f), stockResult);
 
     host.owners[file] = [988, 986];
-    await assert.rejects(prepareOrdinaryScopedGeoWitnesses(f), REFUSED);
+    await assert.rejects(prepareOrdinaryScopedGeoWitnesses(f), error => {
+        assert.equal(error.code, REFUSED.code);
+        assert.deepEqual(nativeDetailForError(error), { code: 'GEO_ASSET_OWNER', nodeId: P });
+        return true;
+    });
     host.owners[file] = [988, 987];
     chmodSync(join(f.root, P, file), 0o664);
     await assert.rejects(prepareOrdinaryScopedGeoWitnesses(f), REFUSED);

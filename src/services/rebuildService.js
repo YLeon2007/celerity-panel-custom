@@ -3,6 +3,7 @@ const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled}=require('./rebuildMode');
 const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,isOrdinaryMembershipConsent,isOrdinaryScopedPreview}=require('./rebuildCoordinator');
 const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired}=require('./rebuildOrdinaryScopedRefusals');
+const {nativeDetailForError,projectNativeDetail}=require('./rebuildOrdinaryScopedNativeDiagnostics');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
 const {withNodes,makeLocks,cutoverOwner,membershipOwner,nodeLockVerifier,persistUnreachableIntent}=require('./rebuildLocks');
@@ -1094,7 +1095,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         states,bindings,sync,verify,verifyOwner,timeout});
                     if(!native||typeof native.binding!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(native.binding)||
                         !(native.bootstraps instanceof Map)||
-                        !['readHost','testMain','verifyReconciled','verifyOpening'].every(method=>typeof native[method]==='function'))return observation;
+                        !['readHost','testMain','verifyReconciled','verifyOpening'].every(method=>typeof native[method]==='function'))
+                        return {code:observation,detail:projectNativeDetail({code:'NATIVE_RESULT',nodeId:portalId})};
                     observation=scopedReason.PATH_READINESS;
                     const previewPath=planOrdinaryScopedPathObservations(images.plannerInput,native.addresses);
                     if(previewPath.planDigest!==plan.planDigest)return observation;
@@ -1155,8 +1157,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         scopedOutcomes.add(outcome);
                         return outcome;
                     }};
-                }catch{
-                    // Only the current fixed step crosses the public boundary.
+                }catch(error){
+                    if(observation===scopedReason.NATIVE_READINESS){
+                        const detail=nativeDetailForError(error);
+                        if(detail)return {code:observation,detail};
+                    }
                     return observation;
                 }
             },

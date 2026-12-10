@@ -134,6 +134,12 @@ for (const lang of languages) test(`ordinary scoped Preview and Confirm display 
         assert.equal(browser.describeApplyFailure(409, error).message, message);
         assert.notEqual(browser.describeApplyFailure(409, { ...error, outcome: 'unknown' }).message, message);
     }
+    const detailed = { code: ordinaryScopedReasons.NATIVE_READINESS, detail: { code: 'MAIN_OBSERVE_XRAY_UNIT', nodeId: '1'.repeat(24) } };
+    const pending = browser.confirmDeploy({ report: { ...report, transitRefusal: detailed }, removing: false, lookupNode: () => null });
+    assert.ok(get('Warning').textContent.includes(reasons[detailed.code]));
+    assert.equal(get('Apply').hidden, true);
+    get('Cancel').onclick();
+    assert.equal(await pending, null);
     for (const reason of ['guarded-preflight', 'REBUILD_ORDINARY_SCOPED_UNLISTED', '__proto__', marker]) {
         const pending = browser.confirmDeploy({ report: { ...report, transitRefusal: reason }, removing: false, lookupNode: () => null });
         assert.ok(get('Warning').textContent.includes(labels.transitBlocked));

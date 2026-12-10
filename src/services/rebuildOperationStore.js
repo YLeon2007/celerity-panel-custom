@@ -1,6 +1,7 @@
 'use strict';
 
 const { createProgress, initial, kinds, errors, maxEvents, projectStage, results, statuses, unit } = require('./rebuildOperationProgress');
+const { projectNativeTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
 
 const history = 50;
 const ttlMs = 30 * 24 * 60 * 60 * 1000;
@@ -65,22 +66,23 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                 }
             }, now);
             const { heartbeat: _heartbeat, finish, ...observer } = progress;
-            return { ...observer, finish(disposition) {
+            return { ...observer, finish(disposition, transitRefusal) {
                 finished = true;
                 clearInterval(heartbeat);
-                return finish(disposition);
+                return finish(disposition, transitRefusal);
             } };
         },
         async get(id, binding) {
             const { collection } = connect();
             const row = await collection.findOne({ _id: id, binding }, { ...read, projection: { _id: 0, kind: 1, status: 1, current: 1,
-                error: 1, updatedAt: 1, expiresAt: 1, completed: 1, total: 1, events: 1 } });
+                error: 1, transitRefusal: 1, updatedAt: 1, expiresAt: 1, completed: 1, total: 1, events: 1 } });
             const at = now();
             if (!row || !kinds.includes(row.kind)) return null;
             const expiresAt = date(row.expiresAt) ? row.expiresAt : date(row.updatedAt) ? expiry(row.updatedAt) : null;
             if (!expiresAt || +expiresAt <= +at) return null;
             const stale = row.status === 'running' && (!date(row.updatedAt) || +at - +row.updatedAt >= staleMs);
             const status = stale || !statuses.includes(row.status) ? 'unknown' : row.status;
+            const transitRefusal = status === 'failed' && row.error === 'refused' && projectNativeTransitRefusal(row.transitRefusal);
             const total = unit(row.total) ? row.total : 0;
             const completed = unit(row.completed) ? Math.min(row.completed, total) : 0;
             const events = (Array.isArray(row.events) ? row.events.slice(-maxEvents) : []).flatMap(event => {
@@ -91,6 +93,7 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
             });
             return { operationId: id, kind: row.kind, status, completed, total, percent: total ? Math.floor(100 * completed / total) : 0,
                 current: projectStage(row.current) || initial(), events,
+                ...(transitRefusal && { transitRefusal }),
                 ...(['failed', 'unknown'].includes(status) && { error: stale ? 'unconfirmed' : projectError(row.error) }) };
         },
     };

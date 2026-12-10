@@ -1,5 +1,7 @@
 'use strict';
 
+const { markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+
 const { createHash } = require('node:crypto');
 const { BlockList, isIPv4 } = require('node:net');
 const { performance } = require('node:perf_hooks');
@@ -268,16 +270,18 @@ function runtime(value) {
 // The callbacks must observe the original authenticated host, with writer
 // exclusion and PID/FD bookends around every RPC. Whole-estate bookends below
 // also fence cross-host generation changes. No callback may dial a data target.
-function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, testMain }) {
-    need(ordinary() && issued.has(plan) && Number.isFinite(deadline) && deadline > performance.now() &&
-        [verify, readHost, testMain].every(fn => typeof fn === 'function'));
+function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, testMain, portalId }) {
+    const refuse = (code, nodeId, cause) => markNativeFailure(failure(), code, nodeId, cause);
+    if (!(ordinary() && issued.has(plan) && Number.isFinite(deadline) && deadline > performance.now() &&
+        [verify, readHost, testMain].every(fn => typeof fn === 'function'))) throw refuse('PATH_INPUT', portalId);
     let previous, operation, occupied = false, poisoned = false;
     const phases = { start: ['prepared', 'restored'], prepared: ['cutover', 'restored'], cutover: ['final', 'restored'] };
     const live = () => need(ordinary() && !poisoned && performance.now() < deadline);
     const authority = async () => { live(); need(await verify(operation) === true); live(); };
     return Object.freeze({ async observePath(phase, identity, pins) {
-        if (occupied) { poisoned = true; throw failure(); }
+        if (occupied) { poisoned = true; throw refuse('PATH_REQUEST', portalId); }
         occupied = true;
+        let step = 'PATH_REQUEST', subject = portalId;
         try {
             live();
             need(phases[previous?.phase ?? 'start']?.includes(phase) &&
@@ -292,6 +296,8 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
                 expected.hosts.map(({ nodeId }) => profiles.map(profile => pins[slot(nodeId, profile)]['generation']))]);
             const requests = expected.hosts.map(checks => {
                 const { nodeId } = checks;
+                subject = nodeId;
+                step = 'PATH_PIN';
                 const pair = Object.fromEntries(profiles.map(profile => {
                     const pin = pins[slot(nodeId, profile)];
                     need(exact(pin, ['sha256', 'generation']) && pin.sha256 === checks.pins[profile] && tag(pin.generation));
@@ -300,14 +306,20 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
                 return freeze({ nodeId, phase, pins: pair, checks, binding: hash([binding, nodeId, pair]) });
             });
             const read = async (request, point) => {
+                subject = request.nodeId;
+                step = 'PATH_AUTHORITY';
                 await authority();
                 const binding = hash([request.binding, point]);
+                step = 'PATH_RUNTIME';
                 const got = await readHost(freeze({ ...request, binding }));
+                step = 'PATH_AUTHORITY';
                 live();
+                step = 'PATH_RUNTIME';
                 need(exact(got, ['binding', 'pins', 'main', 'bridge', 'listeners']) && got.binding === binding && equal(got.pins, request.pins) &&
                     runtime(got.main) && (request.checks.bridgeActive ? runtime(got.bridge) &&
                         got.main.pid !== got.bridge.pid && got.main.netns === got.bridge.netns : got.bridge === null) &&
                     Array.isArray(got.listeners));
+                step = 'PATH_LISTENERS';
                 const wanted = request.checks.listeners.filter(row => row.present);
                 need(got.listeners.length === wanted.length && got.listeners.every((row, index) => {
                     if (!exact(row, ['profile', 'tag', 'port', 'network', 'present', 'inode']) || !decimal(row.inode)) return false;
@@ -319,20 +331,32 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
             const before = [];
             for (const request of requests) before.push(await read(request, 'opening'));
             for (const [i, request] of requests.entries()) {
+                subject = request.nodeId;
+                step = 'PATH_BOOKEND';
                 const prior = previous?.hosts[i];
                 if (prior) for (const profile of profiles) {
                     const sameImage = equal(prior.pins[profile], before[i].pins[profile]);
                     const a = prior[profile], b = before[i][profile];
                     need(sameImage ? equal(a, b) : profile === 'main' && a.invocation !== b.invocation && a.netns === b.netns && a.executable === b.executable);
                 }
+                step = 'PATH_AUTHORITY';
                 await authority();
+                step = 'PATH_ROUTE_PROOF';
                 const reply = await testMain(freeze({ ...request, runtime: before[i].main }));
+                step = 'PATH_AUTHORITY';
                 live();
+                step = 'PATH_ROUTE_PROOF';
                 need(exact(reply, ['binding', 'routes', 'named', 'orderedRules', 'configuredOutbounds']) && reply.binding === request.binding &&
                     equal(reply.routes, request.checks.routes) && equal(reply.named, request.checks.named) &&
                     equal(reply.orderedRules, request.checks.orderedRules) && equal(reply.configuredOutbounds, request.checks.configuredOutbounds));
             }
-            for (const [i, request] of requests.entries()) need(equal(await read(request, 'closing'), before[i]));
+            for (const [i, request] of requests.entries()) {
+                const closing = await read(request, 'closing');
+                step = 'PATH_BOOKEND';
+                need(equal(closing, before[i]));
+            }
+            subject = portalId;
+            step = 'PATH_AUTHORITY';
             await authority();
             previous = freeze({ phase, hosts: before });
             return freeze({ evidenceKind: 'serving-router-observations', phase, binding,
@@ -343,7 +367,7 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
                     routesSha256: hash(requests[i].checks.routes),
                     orderedRulesSha256: hash(requests[i].checks.orderedRules), configuredOutboundsSha256: hash(requests[i].checks.configuredOutbounds),
                     gaps: requests[i].checks.gaps })) });
-        } catch { poisoned = true; throw failure(); }
+        } catch (error) { poisoned = true; throw refuse(step, subject, error); }
         finally { occupied = false; }
     } });
 }

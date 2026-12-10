@@ -1,9 +1,10 @@
 'use strict';
 
 const { createHmac } = require('node:crypto');
+const { projectNativeTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
 const mainSteps = Object.freeze(['agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile']);
 const steps = Object.freeze(['snapshot', 'servers', 'prepare', 'keys', 'publish', 'verify', 'finish', 'account-activation', ...mainSteps, 'rollback']);
-const kinds = Object.freeze(['apply', 'delete']);
+const kinds = Object.freeze(['apply', 'delete', 'preview']);
 const statuses = Object.freeze(['running', 'succeeded', 'failed', 'unknown']);
 const results = Object.freeze(['started', 'succeeded', 'failed', 'unknown']);
 const errors = Object.freeze(['refused', 'readback-mismatch', 'rolled-back', 'unconfirmed']);
@@ -33,7 +34,7 @@ function projectStage(value) {
 // This observer is request-owned, not a writer or admission gate. It never
 // awaits persistence in a host phase. Only the route can record the outcome.
 function createProgress(save, now) {
-    let current = initial(), started = true, status = 'running', error, mismatch = false;
+    let current = initial(), started = true, status = 'running', error, transitRefusal, mismatch = false;
     let completed = 0, total = 0, revision = 0, scheduled = 0, draining;
     const events = [{ at: now(), ...current, result: 'started' }];
     function changed(result) {
@@ -47,7 +48,7 @@ function createProgress(save, now) {
                 scheduled = revision;
                 try {
                     await save({ status, current, completed: total ? completed : 0, total,
-                        events: [...events], ...(error && { error }), revision, updatedAt: now() });
+                        events: [...events], ...(error && { error }), ...(transitRefusal && { transitRefusal }), revision, updatedAt: now() });
                 } catch { /* Advisory I/O does not change the write receipt. */ }
             }
             draining = undefined;
@@ -81,7 +82,7 @@ function createProgress(save, now) {
             started = false;
             start('rollback', nodeName, index, count);
         },
-        async finish(disposition) {
+        async finish(disposition, refusal) {
             if (status !== 'running') return;
             if (disposition === 'succeeded') {
                 // Untapped success paths still record the original receipt,
@@ -95,6 +96,7 @@ function createProgress(save, now) {
                 const settled = disposition === 'refused' || disposition === 'rolled-back';
                 status = settled ? 'failed' : 'unknown';
                 error = settled ? disposition : mismatch ? 'readback-mismatch' : 'unconfirmed';
+                if (disposition === 'refused') transitRefusal = projectNativeTransitRefusal(refusal);
                 changed(status);
             }
             await draining;

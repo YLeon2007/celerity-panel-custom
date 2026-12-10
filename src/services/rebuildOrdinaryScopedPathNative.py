@@ -58,6 +58,22 @@ def proc_stat(pid):
     return read(f'/proc/{pid}/stat', 4096).rsplit(b') ', 1)[1].split()
 
 
+class SystemdUnproved(AssertionError):
+    pass
+
+
+def require_unit(condition):
+    if not condition:
+        raise SystemdUnproved()
+
+
+def checked_unit(reader, name):
+    try:
+        return reader(name)
+    except Exception:
+        raise SystemdUnproved() from None
+
+
 def unit(name):
     keys = ('LoadState', 'ActiveState', 'SubState', 'MainPID', 'InvocationID', 'Job', 'ExecStart', 'NeedDaemonReload')
     result = subprocess.run(['/usr/bin/systemctl', 'show', '--all', *['-p' + k for k in keys], '--', name],
@@ -110,16 +126,19 @@ def file_pin(path, executable=False, proc_fd=False):
 
 
 def load_process(stack, row, path, xray, installed, offsets):
-    assert row['LoadState'] == 'loaded' and row['ActiveState'] == 'active' and row['SubState'] == 'running'
-    pid = int(row['MainPID'])
+    require_unit(row['LoadState'] == 'loaded' and row['ActiveState'] == 'active' and row['SubState'] == 'running')
+    try:
+        pid = int(row['MainPID'])
+    except (TypeError, ValueError):
+        raise SystemdUnproved() from None
     invocation = row['InvocationID']
-    assert 0 < pid < 2**31 and re.fullmatch(r'[a-f0-9]{32}', invocation) and int(invocation, 16)
+    require_unit(0 < pid < 2**31 and re.fullmatch(r'[a-f0-9]{32}', invocation) and int(invocation, 16))
     proc = f'/proc/{pid}'
     assert os.readlink(proc + '/exe') == xray
     assert read(proc + '/cmdline', 4096).split(b'\0') in [list(map(os.fsencode, (xray, 'run', flag, path, '')))
                                                         for flag in ('-c', '-config')]
-    assert any(row['ExecStart'].startswith(f'{{ path={xray} ; argv[]={xray} run {flag} {path} ; ')
-               for flag in ('-c', '-config')) and row['ExecStart'].count('{') == 1
+    require_unit(any(row['ExecStart'].startswith(f'{{ path={xray} ; argv[]={xray} run {flag} {path} ; ')
+                     for flag in ('-c', '-config')) and row['ExecStart'].count('{') == 1)
     ticks = proc_stat(pid)[19].decode()
     assert DECIMAL.fullmatch(ticks)
     netns = os.stat(proc + '/ns/net').st_ino
@@ -140,11 +159,11 @@ def load_profile(stack, profile, row, path, xray, installed, offsets):
     if profile == 'bridge' and not config['inbounds'] and not any(
             outbound['protocol'] == 'vless' and outbound.get('settings', {}).get('reverse', {}).get('tag')
             for outbound in config['outbounds']):
-        assert row['LoadState'] in ('loaded', 'not-found')
-        assert (row['ActiveState'], row['SubState'], row['MainPID']) == ('inactive', 'dead', '0')
-        assert row['InvocationID'] in ('', '0' * 32)
+        require_unit(row['LoadState'] in ('loaded', 'not-found'))
+        require_unit((row['ActiveState'], row['SubState'], row['MainPID']) == ('inactive', 'dead', '0'))
+        require_unit(row['InvocationID'] in ('', '0' * 32))
         if row['LoadState'] == 'not-found':
-            assert not row['ExecStart']
+            require_unit(not row['ExecStart'])
         return pin, None, config, None
     observed = load_process(stack, row, path, xray, installed, offsets)
     assert observed[0] == pin
@@ -210,7 +229,7 @@ def observe(request, proof, *, profiles=PROFILES, xray=XRAY, unit_reader=unit, l
     with ExitStack() as stack:
         opening_lock = lock_reader() if request['held'] else None
         boot = offset()
-        opening_units = {profile: unit_reader(name) for profile, (name, _) in profiles.items()}
+        opening_units = {profile: checked_unit(unit_reader, name) for profile, (name, _) in profiles.items()}
         installed, _, _ = file_pin(xray, executable=True)
         rows = {profile: load_profile(stack, profile, opening_units[profile], path, xray, installed, boot)
                 for profile, (_, path) in profiles.items()}
@@ -235,7 +254,7 @@ def observe(request, proof, *, profiles=PROFILES, xray=XRAY, unit_reader=unit, l
             check_outbounds(cfg, payload)
         assert scoped == listeners(request['listeners'], runtime, request['apiPort'])
         for profile, (name, path) in profiles.items():
-            assert opening_units[profile] == unit_reader(name)
+            require_unit(opening_units[profile] == checked_unit(unit_reader, name))
             assert pins[profile]['generation'] == generation(os.lstat(path))
             process = runtime[profile]
             if process is None:
@@ -309,5 +328,8 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except SystemdUnproved:
+        print('path-systemd')
+        sys.exit(70)
     except Exception:
         sys.exit(70)

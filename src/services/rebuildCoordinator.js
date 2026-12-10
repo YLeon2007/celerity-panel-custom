@@ -8,7 +8,8 @@ const {refuseStaleKcpPreview}=require('./rebuildKcpAdmission');
 const {hasAccountProfile,planAccountApply}=require('./rebuildAccountApply');
 const {summarize,matchesMembership,proveManagedMembership,admitLifecycle}=require('./rebuildClientChanges');
 const {isExtraInboundExitRefusal}=require('./rebuildExit');
-const {ordinaryScopedReasons:scopedReason,isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired}=require('./rebuildOrdinaryScopedRefusals');
+const {ordinaryScopedReasons:scopedReason,isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,
+    projectNativeTransitRefusal}=require('./rebuildOrdinaryScopedRefusals');
 // The preview fingerprint is opaque and expires when the panel restarts.
 const previewKey=randomBytes(32);
 // Only a real unset-membership Preview selects the non-stale Apply owner.
@@ -392,8 +393,10 @@ async function runGraph(d, req, retire = false) {
                 else {
                     const inspection=await d.inspectOrdinaryScoped({nodes,links,preimages,candidates,
                         anchor,linkVersion,checkSnapshot:()=>checkSnapshot(true)});
+                    const nativeRefusal=projectNativeTransitRefusal(inspection);
                     if(isOrdinaryScopedRefusal(inspection))scopedRefusal=inspection;
-                    else if(!inspection||typeof inspection!=='object')scopedRefusal=scopedReason.INSPECTION;
+                    else if(nativeRefusal)scopedRefusal=nativeRefusal;
+                    else if(typeof inspection?.activate!=='function')scopedRefusal=scopedReason.INSPECTION;
                     else ordinaryScoped=inspection;
                 }
                 if(ordinaryScoped){
