@@ -5,6 +5,7 @@ const { isDeepStrictEqual: equal } = require('node:util');
 const { cutoverOwner, nodeLockVerifier } = require('./rebuildLocks');
 const { reserveOrdinaryCutover } = require('./rebuildTransitCutoverJournal');
 const { getOrdinaryScopedStageProof } = require('./rebuildOrdinaryScopedStageImages');
+const { activationNotDispatched, directFailureNode } = require('./rebuildOrdinaryScopedRefusals');
 
 const sha = data => createHash('sha256').update(data).digest('hex');
 const hex = (value, n) => typeof value === 'string' && value.length === n && /^[a-f0-9]+$/.test(value);
@@ -90,6 +91,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
     const identity = Object.freeze({ scope: operationId, operationId, fenceId: randomUUID(), planDigest: plan.planDigest });
     const manifest = Object.freeze({ ...identity, steps: plan.steps });
     let reservation, closeAttempted = false, promoted = false, scopeLost = false;
+    let detail = { code: 'SCOPE' };
     const current = () => process.env.C3_REBUILD_CHAIN_APPLY === undefined && owns.every(check => check());
     const verifyLocal = async () => {
         need(current() && await (reservation ? reservation.verify() : verify()) !== false && current());
@@ -124,8 +126,17 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
     const open = (id, side, pin) => artifacts.read(artifactCtx(id), side, pin);
     const checkEstate = async (estate, tx) => {
         for (const { id } of roster) for (const profile of profiles) {
-            const key = slot(id, profile), read = await observe(id, profile);
-            need(read.sha256 === estate.get(key).digest && equal(read, tx ? get(id, profile) : opening.get(key)));
+            const key = slot(id, profile);
+            if (!promoted) detail = { code: 'ESTATE', nodeId: id, profile, pinDiff: 'read' };
+            const read = await observe(id, profile);
+            const expected = tx ? get(id, profile) : opening.get(key);
+            const matches = read.sha256 === estate.get(key).digest && equal(read, expected);
+            if (!matches && !promoted) {
+                const digestMatches = read.sha256 === estate.get(key).digest && read.sha256 === expected.sha256;
+                const generationMatches = read.generation === expected.generation;
+                detail.pinDiff = digestMatches ? 'generation' : generationMatches ? 'digest' : 'digest-and-generation';
+            }
+            need(matches);
             if (!tx) latest.set(key, read);
         }
     };
@@ -135,7 +146,10 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         }
     };
     const checkDirect = async () => {
-        for (const { id, direct } of roster) if (direct !== undefined) need(await adapter.readDirect(id) === direct);
+        for (const { id, direct } of roster) if (direct !== undefined) {
+            if (!promoted) detail = { code: 'DIRECT', nodeId: id };
+            need(await adapter.readDirect(id) === direct);
+        }
     };
     let result;
     try {
@@ -144,6 +158,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         await check();
         await checkDirect();
         await checkEstate(before);
+        detail = { code: 'SCOPE' };
         await check();
         promoted = true; // a lost promotion ACK is not ordinary handback
         reservation = await owner.promote(identity, roster.map(({ id }) => id));
@@ -287,12 +302,13 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             return true;
         });
         result = { status: final.status, retryAllowed: false };
-    } catch {
+    } catch (error) {
         if (!promoted) {
             try {
                 await close();
                 await verifyLocal();
-                return { status: 'not-dispatched', retryAllowed: false };
+                const nodeId = detail.code === 'SCOPE' && directFailureNode(error);
+                return activationNotDispatched(nodeId ? { code: 'DIRECT', nodeId } : detail);
             } catch { /* Unacknowledged close/ownership is not clean handback. */ }
         }
         retain();

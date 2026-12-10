@@ -278,7 +278,8 @@ for (const fault of ['generic', 'lost', 'fence', 'detached', 'prepared', 'cutove
 
 test('unchanged DIRECT peer drift stops the whole cohort before promotion or submission', async t => {
     const f = fixture(t, 'direct-drift');
-    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false });
+    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false,
+        transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail: { code: 'DIRECT', nodeId: idle } } });
     assert.deepEqual(f.trace, [['direct', receiver], ['direct', downstream], ['direct', idle], 'close']);
     assert.equal(f.store.row, null);
 });
@@ -288,7 +289,9 @@ test('opening same-SHA drift refuses the admitted generation before promotion', 
     const opening = row(f.images.cas.before, idle);
     assert.equal(f.read(idle, 'main').sha256, opening.sha256);
     assert.notEqual(f.read(idle, 'main').generation, opening.generation);
-    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false });
+    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false,
+        transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED',
+            detail: { code: 'ESTATE', nodeId: idle, profile: 'main', pinDiff: 'generation' } } });
     assert.equal(f.dispatches.length, 0);
     assert.deepEqual(f.store.trace, ['delete']);
     assert.deepEqual(fs.readdirSync(f.directory), []);

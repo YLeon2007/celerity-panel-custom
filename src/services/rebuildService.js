@@ -2,7 +2,7 @@
 const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled}=require('./rebuildMode');
 const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,isOrdinaryMembershipConsent,isOrdinaryScopedPreview}=require('./rebuildCoordinator');
-const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired}=require('./rebuildOrdinaryScopedRefusals');
+const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired,activationNotDispatched}=require('./rebuildOrdinaryScopedRefusals');
 const {nativeDetailForError,projectNativeDetail}=require('./rebuildOrdinaryScopedNativeDiagnostics');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
@@ -1111,29 +1111,40 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     return {binding,steps:plan.steps,async activate(input,owner){
                         if(owner!==verifyApply||!scopedConfirmed||cutoverOwner(retainApply)?.nonStale!==true||input.removed.length||input.retirement)
                             throw fail('REBUILD_LOCK_LOST');
-                        await verify();
-                        const {PATHS,initializeRebuildMainStorage}=require('./rebuildMainStorage');
-                        initializeRebuildMainStorage();
-                        const journal=require('./rebuildTransitCutoverJournal').createFileCutoverJournal({directory:PATHS.journal});
-                        const artifacts=require('./rebuildTransitCutoverArtifacts').createCutoverArtifactStore({directory:PATHS.artifacts,
-                            key:Buffer.from(hkdfSync('sha256',root,'celerity/rebuild/main/v1','artifacts',32))});
+                        let business,path,observer,journal,artifacts;
+                        let step='SCOPE';
+                        try {
+                            await verify();
+                            step='BUSINESS';
+                            const {PATHS,initializeRebuildMainStorage}=require('./rebuildMainStorage');
+                            initializeRebuildMainStorage();
+                            journal=require('./rebuildTransitCutoverJournal').createFileCutoverJournal({directory:PATHS.journal});
+                            artifacts=require('./rebuildTransitCutoverArtifacts').createCutoverArtifactStore({directory:PATHS.artifacts,
+                                key:Buffer.from(hkdfSync('sha256',root,'celerity/rebuild/main/v1','artifacts',32))});
+                            business=await prepareOrdinaryScopedBusiness({Node,Link,stageInput,verify:verifyOwner,retain:retainApply,
+                                verifyScope:verify,async invalidate(){
+                                    await cache.invalidateNodes();
+                                    await cache.invalidateAllSubscriptions();
+                                    require('./cascadeService')._invalidateTopologyCache();
+                                }});
+                            // The business helper joins raw Mongo admission to the composer proof.
+                            step='PATH_PLAN';
+                            path=planOrdinaryScopedPathObservations(business.plannerInput,native.addresses);
+                            const phases=['prepared','cutover','final','restored'];
+                            step='PREVIEW_CHANGED';
+                            if(path.planDigest!==business.plan.planDigest||!isDeepStrictEqual(business.plan.steps,plan.steps)||
+                                phases.some(phase=>!isDeepStrictEqual(path[phase],previewPath[phase])))
+                                throw fail('REBUILD_PREVIEW_CHANGED');
+                            step='PATH_PLAN';
+                            observer=createOrdinaryScopedPathObserver({plan:path,deadline:performance.now()+timeout,
+                                verify:()=>verify(),readHost:request=>native.readHost(request),testMain:request=>native.testMain(request)});
+                        } catch {
+                            // Hand back only while the owning Apply is still verified.
+                            await verify();
+                            return activationNotDispatched({code:step});
+                        }
                         const verifyCommitConnections=()=>held()&&[...transports.values()].every(transport=>
                             typeof transport.mainConnectionIssue==='function'&&transport.mainConnectionIssue()===undefined);
-                        const business=await prepareOrdinaryScopedBusiness({Node,Link,stageInput,verify:verifyOwner,retain:retainApply,
-                            verifyScope:verify,async invalidate(){
-                                await cache.invalidateNodes();
-                                await cache.invalidateAllSubscriptions();
-                                require('./cascadeService')._invalidateTopologyCache();
-                            }});
-                        // The business helper adds its raw Mongo admission to
-                        // the composer proof. Join the observer to that plan.
-                        const path=planOrdinaryScopedPathObservations(business.plannerInput,native.addresses);
-                        const phases=['prepared','cutover','final','restored'];
-                        if(path.planDigest!==business.plan.planDigest||!isDeepStrictEqual(business.plan.steps,plan.steps)||
-                            phases.some(phase=>!isDeepStrictEqual(path[phase],previewPath[phase])))
-                            throw fail('REBUILD_PREVIEW_CHANGED');
-                        const observer=createOrdinaryScopedPathObserver({plan:path,deadline:performance.now()+timeout,
-                            verify:()=>verify(),readHost:request=>native.readHost(request),testMain:request=>native.testMain(request)});
                         const outcome=await business.run({journal,artifacts,peers,timeout,readDirectAuthority,
                             openGuardedWindow(id,transport,options){
                                 if(transport!==peers.get(id)?.transport||!touched.has(id))throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');

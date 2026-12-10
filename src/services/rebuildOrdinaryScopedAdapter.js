@@ -1,5 +1,7 @@
 'use strict';
 
+const { scopedDirectFailure } = require('./rebuildOrdinaryScopedRefusals');
+
 const { createHash } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
 const { isDeepStrictEqual: equal } = require('node:util');
@@ -103,11 +105,14 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
         need(await (release ? verifyRelease(identity, terminal) : verifyAuthority(identity)) === true);
         live();
     };
-    const directRead = async host => {
+    const directRead = async (host, scopeCheck = false) => {
         await connection(host);
-        const observed = await readDirectAuthority(host.id, host.transport);
+        let observed;
+        try { observed = await readDirectAuthority(host.id, host.transport); }
+        catch (error) { throw scopeCheck ? scopedDirectFailure(failure(), host.id) : error; }
         await connection(host);
         live();
+        if (scopeCheck && observed !== host.direct) throw scopedDirectFailure(failure(), host.id);
         need(observed === host.direct);
         return observed;
     };
@@ -257,7 +262,8 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             if (!identity) { identity = candidate; deadline = performance.now() + timeout; }
             need(candidate === identity);
             await authority(false);
-            for (const host of hosts.values()) await directRead(host);
+            // This authority read precedes the Apply engine's separate DIRECT check.
+            for (const host of hosts.values()) await directRead(host, true);
             await authority(false);
             acquisition ??= (async () => {
                 await acquire();

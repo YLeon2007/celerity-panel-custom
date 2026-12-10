@@ -193,10 +193,11 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
             async observeMain(command) {
                 const profiles = command.endsWith('/usr/local/etc/xray/config.json /usr/local/etc/xray-bridge/config.json')
                     ? ['main', 'bridge'] : ['bridge'];
-                if (id === P && faults.pinRead) throw privateObservationError();
+                if (id === P && (faults.pinRead || faults.heldEstate === 'read')) throw privateObservationError();
                 return { code: 0, stderr: '', stdout: JSON.stringify(profiles.map(p => {
                     const {sha256, native} = row(p);
-                    return [sha256, id === P && faults.generation && events.includes(`raw:${P}:main`)
+                    return [sha256, id === P && (faults.heldEstate === 'generation' && p === 'main' ||
+                        faults.generation && events.includes(`raw:${P}:main`))
                         ? [native[0], native[1], '1700000000001'] : native];
                 })) };
             },
@@ -239,6 +240,7 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
             if (name === './rebuildOrdinaryScopedBusiness' && faults.noBusiness) return {};
             if (name === './rebuildOrdinaryScopedStageImages' && faults.noStage) return { deriveOrdinaryScopedStageImages() {} };
             if (name === './rebuildMainStorage') return { PATHS, initializeRebuildMainStorage() {
+                if (faults.businessStorage) throw privateObservationError();
                 events.push('storage');
                 initializeRebuildMainStorage(privateRoot);
             } };
@@ -866,6 +868,45 @@ function scopedHostModel() {
         },
     };
 }
+
+test('mounted scoped Apply journals only the first safe pre-promotion refusal after handback', async t => {
+    const host = scopedHostModel(), faults = {};
+    let fault;
+    const mounted = await mountStockScoped(t, async (...args) => {
+        const native = await host.prepareNative(...args);
+        return { ...native, async verifyOpening(...input) {
+            const verified = await native.verifyOpening(...input);
+            faults.heldEstate = fault;
+            return verified;
+        } };
+    }, { business: true, hostWindow: host.hostWindow, faults });
+    const { send, app, journal, store, PATHS } = mounted;
+    const before = mounted.snapshot();
+    const preview = await send('/rebuild/preview', { linkId: FIRST });
+    assert.deepEqual([preview.status, preview.body.allowed, preview.body.transitRefusal], [200, true, undefined]);
+    for (fault of ['BUSINESS', 'generation', 'read']) {
+        faults.businessStorage = fault === 'BUSINESS';
+        delete faults.heldEstate;
+        const id = randomUUID(), frameOffset = host.frames.length;
+        const code = 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED';
+        const detail = fault === 'BUSINESS' ? { code: fault } : { code: 'ESTATE', nodeId: P, profile: 'main', pinDiff: fault };
+        const expected = { code, detail };
+        const apply = await send(`/links/${FIRST}/deploy`, { expectedPreview: preview.body.previewId }, id);
+        assert.deepEqual([apply.status, apply.body.error?.code, apply.body.applyOutcome, apply.body.transitRefusal],
+            [409, code, 'not-dispatched', expected]);
+        const polled = await app.poll(id);
+        assert.deepEqual([polled.status, polled.body.status, polled.body.current.step, polled.body.transitRefusal],
+            [200, 'failed', 'prepare', expected]);
+        assert.deepEqual(journal.rows.get(id).transitRefusal, expected);
+        assert.doesNotMatch(JSON.stringify([apply.body, polled.body]), /fixture-private|UNLISTED/);
+        assert.deepEqual((await app.status(id)).body, { operationId: id, status: 'not-dispatched' });
+        assert.equal(mounted.owner, undefined);
+        assert.equal(store.commits.length, 0);
+        assert.ok(host.frames.slice(frameOffset).every(([, action]) => ['hold', 'abort'].includes(action)));
+    }
+    assert.deepEqual(mounted.snapshot(), before);
+    assert.deepEqual(readdirSync(PATHS.journal), []);
+});
 
 test('mounted scoped forward and inverse Confirm settle and restore the exact profile bytes', { timeout: 30000 }, async t => {
     const host = scopedHostModel();

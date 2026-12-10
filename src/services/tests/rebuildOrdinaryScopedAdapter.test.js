@@ -279,7 +279,8 @@ test('bound no-effect STOP reply settles only the acknowledged inverse on the or
 
 test('drift at the held opening check drains the windows before any STOP or journal', async t => {
     const f = fixture(t, 'opening-drift');
-    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false });
+    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false,
+        transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail: { code: 'SCOPE' } } });
     for (const id of [relay, first, portal]) assert(!f.trace(id).includes('stop'));
     assert.deepEqual(f.proved, []);
     assert.equal(f.row, null);
@@ -321,7 +322,8 @@ for (const fault of ['nonzero', 'foreign', 'capture', 'runtime', 'path', 'exit',
 
 test('observational DIRECT drift refuses before promotion or host window open', async t => {
     const f = fixture(t, 'direct');
-    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false });
+    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false,
+        transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail: { code: 'DIRECT', nodeId: idle } } });
     assert.equal(f.row, null);
     assert.equal(f.exits.size, 0);
     f.assertEstate('before');

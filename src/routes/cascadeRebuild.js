@@ -5,7 +5,7 @@ const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./pane
 const {createRebuildService}=require('../services/rebuildService');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
 const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal}=require('../services/rebuildCoordinator');
-const {isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,projectNativeTransitRefusal}=require('../services/rebuildOrdinaryScopedRefusals');
+const {isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,projectNativeTransitRefusal,projectTransitRefusal,activationRefusalCode}=require('../services/rebuildOrdinaryScopedRefusals');
 const {lifecycleScopedRefusal}=require('../services/rebuildClientChanges');
 const {neighborRefusalForError,componentSshUnavailable}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
@@ -241,7 +241,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             ??formatAccountPortRefusal(req,res,e)??formatTransitRefusal(req,res,e,code,outcome)
             ??exitRefusalForError(e)??formatOperationRefusal(req,res,e)??neighborRefusalForError(e);
         const preview=previewForError(e);
-        const transitRefusal=projectNativeTransitRefusal(preview?.transitRefusal);
+        const transitRefusal=outcome.activationRefusal??projectNativeTransitRefusal(preview?.transitRefusal);
         const fingerprintIssue=fingerprintIssueForError(e,code);
         let error=refusal;
         if(!error){
@@ -449,6 +449,10 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     // Also outside the owning callback for unscoped Apply.
     if(result.status==='rolled-back'||result.status==='not-dispatched'){
         outcome.noDispatchConfirmed=noDispatchHandedBack(result);
+        if(result.status==='not-dispatched'&&outcome.noDispatchConfirmed){
+            const diagnostic=projectTransitRefusal(result.transitRefusal);
+            if(diagnostic?.code===activationRefusalCode)outcome.activationRefusal=diagnostic;
+        }
         outcome.rolledBack=result.status==='rolled-back';
         const fencePredicate=safeFencePredicate(result);
         throw Object.assign(fail(result.status==='rolled-back'?'REBUILD_MAIN_CUTOVER_ROLLED_BACK':'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED'),

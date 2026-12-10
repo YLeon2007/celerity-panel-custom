@@ -16,6 +16,12 @@ const portalIdentityRequired = 'REBUILD_PORTAL_IDENTITY_REQUIRED';
 const peerIdentityRequired = 'REBUILD_SCOPED_PEER_IDENTITY_REQUIRED';
 const allowlist = new Set([...Object.values(ordinaryScopedReasons), portalIdentityRequired, peerIdentityRequired]);
 const isOrdinaryScopedRefusal = reason => allowlist.has(reason);
+const activationRefusalCode = 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED';
+const activationDetailCodes = Object.freeze(['SCOPE', 'DIRECT', 'ESTATE', 'BUSINESS', 'PATH_PLAN', 'PREVIEW_CHANGED']);
+const pinDiffs = Object.freeze(['read', 'digest', 'generation', 'digest-and-generation']);
+const nodePattern = /^[a-f0-9]{24}(?![\s\S])/;
+const own = (value, key) => value && Object.getOwnPropertyDescriptor(value, key)?.value;
+const directFailures = new WeakMap();
 
 function projectNativeTransitRefusal(value) {
     if (!value || Object.getOwnPropertyDescriptor(value, 'code')?.value !== ordinaryScopedReasons.NATIVE_READINESS) return;
@@ -23,4 +29,30 @@ function projectNativeTransitRefusal(value) {
     if (detail) return { code: ordinaryScopedReasons.NATIVE_READINESS, detail };
 }
 
-module.exports = { ordinaryScopedReasons, isOrdinaryScopedRefusal, portalIdentityRequired, peerIdentityRequired, projectNativeTransitRefusal };
+function projectTransitRefusal(value) {
+    if (own(value, 'code') !== activationRefusalCode) return projectNativeTransitRefusal(value);
+    const detail = own(value, 'detail'), code = own(detail, 'code');
+    if (!activationDetailCodes.includes(code)) return;
+    if (code !== 'DIRECT' && code !== 'ESTATE') return { code: activationRefusalCode, detail: { code } };
+    const nodeId = own(detail, 'nodeId');
+    if (typeof nodeId !== 'string' || !nodePattern.test(nodeId)) return;
+    if (code === 'DIRECT') return { code: activationRefusalCode, detail: { code, nodeId } };
+    const profile = own(detail, 'profile'), pinDiff = own(detail, 'pinDiff');
+    if (['main', 'bridge'].includes(profile) && pinDiffs.includes(pinDiff)) {
+        return { code: activationRefusalCode, detail: { code, nodeId, profile, pinDiff } };
+    }
+}
+
+function activationNotDispatched(detail) {
+    return { status: 'not-dispatched', retryAllowed: false,
+        transitRefusal: projectTransitRefusal({ code: activationRefusalCode, detail }) };
+}
+
+function scopedDirectFailure(error, nodeId) {
+    directFailures.set(error, nodeId);
+    return error;
+}
+
+module.exports = { ordinaryScopedReasons, isOrdinaryScopedRefusal, portalIdentityRequired, peerIdentityRequired,
+    projectNativeTransitRefusal, projectTransitRefusal, activationRefusalCode, activationDetailCodes, pinDiffs,
+    activationNotDispatched, scopedDirectFailure, directFailureNode: error => directFailures.get(error) };
