@@ -96,6 +96,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
     const manifest = Object.freeze({ ...identity, steps: plan.steps });
     let reservation, closeAttempted = false, promoted = false, scopeLost = false;
     let detail;
+    let terminalStage;
     const current = () => process.env.C3_REBUILD_CHAIN_APPLY === undefined && owns.every(check => check());
     const verifyLocal = async () => {
         need(current() && await (reservation ? reservation.verify() : verify()) !== false && current());
@@ -301,10 +302,17 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             assertTail();
             need(open('terminal', 'confirmed', final.terminalProof).equals(pins));
         };
+        terminalStage = 'post-finish-authority';
         exactTail();
         await check();
+        terminalStage = 'settle-business';
         if (final.status === 'applied') need(await settleBusiness(terminal, check) === true);
-        const business = async () => { need(await verifyBusiness(terminal) === true); };
+        const business = async () => {
+            terminalStage = 'verify-business';
+            need(await verifyBusiness(terminal) === true);
+            terminalStage = 'settle-reservation';
+        };
+        terminalStage = 'settle-reservation';
         await reservation.settle(async () => {
             exactTail();
             // Settlement may advance DB bindings. Do not rebase native pins
@@ -314,6 +322,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             await checkPins();
             await verifyLocal();
             await business();
+            terminalStage = 'close';
             await close();
             await business();
             exactTail();
@@ -326,6 +335,11 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         });
         result = { status: final.status, retryAllowed: false };
     } catch {
+        if (terminalStage) {
+            try { require('../utils/logger').warn(JSON.stringify({
+                event: 'rebuild.ordinary_scoped.post_finish_refused', operationId, phase: terminalStage,
+            })); } catch { /* Preserve the original retained outcome. */ }
+        }
         if (!promoted) {
             try {
                 await close();

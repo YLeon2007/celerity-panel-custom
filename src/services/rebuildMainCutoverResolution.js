@@ -52,8 +52,32 @@ function mainImage(value, withRuntime) {
 
 function readState(journal, identity, durable = false) {
     const state = readRecoverableCutover(journal, identity, durable);
-    need(state.status !== 'applied');
+    need(state.version === 4 || state.status !== 'applied');
     return state;
+}
+
+function appliedEvidence(state, artifacts, roster) {
+    need(state.version === 4 && state.status === 'applied' && !state.pending && !state.refusal &&
+        state.restored.length === 0 && state.confirmed.length === state.plan.steps.length, 'history:applied');
+    const stepNodes = Object.fromEntries(state.plan.steps.map(step => [step.id, step.nodeId]));
+    const { chains } = scopedHistory(state, artifacts, stepNodes, roster);
+    const raw = artifacts.read({ plan: state.plan, step: { id: 'terminal' } }, 'confirmed', state.terminalProof);
+    const newline = raw.indexOf(10);
+    need(newline > 0 && newline < raw.length - 1, 'history:applied');
+    const pins = json(raw.subarray(0, newline)), proof = json(raw.subarray(newline + 1));
+    const pinPattern = /^(?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2}(?![\s\S])/;
+    need(own(pins, roster.flatMap(id => [`${id}:main`, `${id}:bridge`])) &&
+        Object.values(pins).every(pin => own(pin, ['sha256', 'generation']) && valid(sha, pin.sha256) &&
+            valid(pinPattern, pin.generation)) && proof.evidenceKind === 'serving-router-observations' &&
+        proof.phase === 'final' && valid(sha, proof.binding) && Array.isArray(proof.hosts) &&
+        proof.hosts.length === roster.length && proof.hosts.every(row => Array.isArray(row) && row.length === 2 &&
+            valid(node, row[0]) && valid(sha, row[1])) && equal(proof.hosts.map(row => row[0]).sort(), roster), 'history:applied');
+    for (const [id, chain] of chains) {
+        const last = chain.images.at(-1);
+        need(last.generation === pins[`${id}:main`].generation &&
+            digest(last.bytes) === pins[`${id}:main`].sha256, 'history:applied');
+    }
+    return { pins, chains };
 }
 
 const forwardEntries = ({ confirmed, pending }) => [...confirmed, ...(pending?.direction === 'forward' ? [pending] : [])];
@@ -153,7 +177,7 @@ function action(kind, stepId, nodeId, expected, target, preimageGeneration) {
  * native actions before returning true. An uncertain result throws or refuses.
  * close() joins and disposes even a partially opened bridge, returning true.
  */
-function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, warn }) {
+function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, prepareApplied, warn }) {
     const get = id => db.db.collection(collectionName).findOne({ _id: id }, read);
     async function persist(row, reason) {
         try { await db.db.collection(collectionName).insertOne(row, write); }
@@ -163,21 +187,79 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
 
     async function terminalResult(id, row) {
         need(own(row, ['_id', 'version', 'kind', 'identity', 'head', 'status', 'nodes', 'finishedAt']) &&
-            row._id === id && row.kind === 'terminal' && row.version === 1 && ['rolled-back', 'not-dispatched'].includes(row.status) &&
+            row._id === id && row.kind === 'terminal' && row.version === 1 && ['rolled-back', 'not-dispatched', 'applied'].includes(row.status) &&
             own(row.identity, identities) && row.identity.scope === id && row.identity.operationId === id &&
             valid(uuid, row.identity.fenceId) && valid(sha, row.identity.planDigest) && valid(sha, row.head) &&
             row.finishedAt instanceof Date && Number.isFinite(+row.finishedAt) &&
             Array.isArray(row.nodes) && row.nodes.length > 0 && row.nodes.length <= 128 &&
             row.nodes.every((value, index) => valid(node, value) && (!index || row.nodes[index - 1] < value)));
         const state = readState(journal, row.identity, true);
+        need((row.status === 'applied') === (state.status === 'applied'));
         need(state.head === row.head && (row.status !== 'not-dispatched' || state.version === 4 && !state.restored.length));
+        if (row.status === 'applied') await recoveryPhase('history:applied', () => appliedEvidence(state, artifacts, row.nodes));
         const lock = await db.collection(lockName).findOne({ _id: 'apply' }, read);
         need(lock === null || (plain(lock) && lock._id === 'apply' &&
             lock.cutover?.operationId !== id && lock.cutover?.scope !== id), 'release-unconfirmed');
-        return { operationId: id, status: row.status, applyOutcome: row.status, profiles: publicProfiles(row.nodes) };
+        return { operationId: id, status: row.status === 'applied' ? 'succeeded' : row.status,
+            applyOutcome: row.status, profiles: publicProfiles(row.nodes) };
     }
 
-    async function recover(id, { identity, roster, verify: verifyOwner, release }, report) {
+    async function recoverApplied(id, { identity, roster, commitApplied, proveBusiness, businessPublished }, state, verify, report) {
+        const evidence = await recoveryPhase('history:applied', () => appliedEvidence(state, artifacts, roster));
+        need(typeof prepareApplied === 'function' && typeof commitApplied === 'function', 'prepare:applied');
+        const bridge = await recoveryPhase('prepare:applied', () => prepareApplied({
+            identity, roster, state, verify, evidence, proveBusiness, businessPublished,
+        }));
+        let failed = true;
+        const samples = new Map();
+        try {
+            need(['observe', 'close', 'settle'].every(key => typeof bridge?.[key] === 'function'), 'prepare:bridge-contract');
+            for (const [index, nodeId] of roster.entries()) {
+                report('resolve-observe', index + 1, roster.length);
+                await verify();
+                const result = await recoveryPhase(`observe:${nodeId}:reply`, () => bridge.observe(nodeId));
+                const last = evidence.chains.get(nodeId)?.images.at(-1);
+                if (!Buffer.isBuffer(result?.mainBytes) || digest(result.mainBytes) !== evidence.pins[`${nodeId}:main`].sha256 ||
+                    !equal(result.main, evidence.pins[`${nodeId}:main`]) || !equal(result.bridge, evidence.pins[`${nodeId}:bridge`]) ||
+                    (last && !last.bytes.equals(result.mainBytes))) mismatch(nodeId);
+                samples.set(nodeId, result);
+                await verify();
+            }
+            if (bridge.confirm) await recoveryPhase('prepare:applied', () => bridge.confirm(samples));
+            failed = false;
+        } finally {
+            try { need(await recoveryPhase('bridge:close', () => bridge?.close()) === true, 'bridge:close'); }
+            catch (error) { if (!failed) throw error; }
+        }
+        const terminal = { _id: id, version: 1, kind: 'terminal', identity, head: state.head,
+            status: 'applied', nodes: roster, finishedAt: new Date() };
+        let attempted = false;
+        let settleFailure;
+        try {
+            await recoveryPhase('business:settle', () => bridge.settle({ terminal, complete: update => {
+                need(!attempted && typeof update === 'function', 'business:settle');
+                attempted = true;
+                return commitApplied(async session => {
+                    need(await update(session) === true, 'business:settle');
+                    const claim = await db.db.collection(collectionName).insertOne(terminal, { session, timeoutMS: 5000 });
+                    need(claim?.acknowledged === true, 'receipt:terminal');
+                });
+            } }));
+        } catch (error) {
+            if (!attempted) throw error;
+            settleFailure = error;
+        }
+        need(attempted, 'receipt:terminal');
+        // The terminal and the exact owner deletion share the transaction.
+        // Read back that exact terminal to decide a lost commit acknowledgement.
+        const row = await recoveryPhase('receipt:terminal', () => get(id));
+        if (!equal(row, terminal) && settleFailure) throw settleFailure;
+        need(equal(row, terminal), 'receipt:terminal');
+        return terminalResult(id, row);
+    }
+
+    async function recover(id, owner, report) {
+        const { identity, roster, verify: verifyOwner, release } = owner;
         const prior = await recoveryPhase('receipt:read', () => get(id));
         if (prior !== null) return terminalResult(id, prior);
         need(identity.scope === id && identity.operationId === id);
@@ -187,6 +269,7 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, w
             return true;
         });
         await verify();
+        if (state.status === 'applied') return recoverApplied(id, owner, state, verify, report);
         let bridgeLive = true, bridge, nodes, failed = false;
         let restored = state.restored.length > 0;
         const verifyBridge = async () => {

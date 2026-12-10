@@ -9,7 +9,8 @@ const fixed = new Set([
     'prepare:callback', 'prepare:artifact-key', 'prepare:state', 'prepare:scope', 'prepare:cards', 'prepare:db-fence', 'prepare:transports',
     'prepare:accounts', 'prepare:core-versions', 'prepare:composition', 'prepare:tunnel-trust', 'prepare:profiles',
     'prepare:plan', 'prepare:direct', 'prepare:authority', 'prepare:bridge', 'prepare:bridge-contract',
-    'bridge:open', 'bridge:apply-contract', 'bridge:close', 'history:read', 'history:chain',
+    'bridge:open', 'bridge:apply-contract', 'bridge:close', 'history:read', 'history:chain', 'history:applied',
+    'prepare:applied', 'business:settle', 'business:preimage',
     'receipt:read', 'receipt:terminal', 'receipt:terminal-read', 'receipt:recheck', 'release:dispatch',
     'resolve:entry', 'resolve:projection', 'resolve:unexpected',
 ]);

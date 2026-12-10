@@ -9,7 +9,7 @@ const { appendFileSync, mkdtempSync, renameSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { makeLocks, cutoverOwner, withNodes, withNode, nodeLockVerifier } = require('../rebuildLocks');
-const { createFileCutoverJournal, createScopedCutoverExecutor } = require('../rebuildTransitCutoverJournal');
+const { createFileCutoverJournal, createScopedCutoverExecutor, reserveOrdinaryCutover } = require('../rebuildTransitCutoverJournal');
 
 const roster = ['a'.repeat(24), 'b'.repeat(24)];
 const lockName = 'c3_rebuild_locks';
@@ -75,6 +75,62 @@ if (process.argv[2] === '--seed') {
         try { await seed(db, directory, id, { heartbeat: true }); } finally { await db.close(); }
     })().catch(err => { console.error(err); process.exitCode = 1; });
 } else {
+    test('real Mongo adopts applied publication history and commits receipt with exact owner deletion',
+        { skip: !process.env.C3_MONGOD, timeout: 45_000 }, async t => {
+            const mongo = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture').fixture();
+            t.after(() => mongo.stop());
+            await mongo.start();
+            const db = mongo.connection, store = db.collection(lockName);
+            const { BUSINESS_COLLECTION, proveMainCutoverOwner } = require('../rebuildMainCutoverOwnerHistory');
+            const { transactOnce } = require('../rebuildRelayInstallTransaction');
+            const directory = mkdtempSync(join(tmpdir(), 'rebuild-main-applied-recovery-'));
+            t.after(() => rmSync(directory, { recursive: true, force: true }));
+            const locks = makeLocks(store, Date.now, { cutoverJournalDirectory: directory });
+            const journal = createFileCutoverJournal({ directory });
+            const id = randomUUID(), identity = { scope: id, operationId: id, fenceId: randomUUID(), planDigest: 'c'.repeat(64) };
+            const seal = () => ({ id: randomUUID(), sha256: 'e'.repeat(64) });
+            const step = { id: 'step-1', phase: 'cutover', nodeId: roster[0], beforeSha256: '3'.repeat(64), afterSha256: '4'.repeat(64) };
+            const receipt = db.db.collection(BUSINESS_COLLECTION), terminal = db.db.collection('fixture_applied_terminal');
+            let head;
+            await assert.rejects(locks.run((_, retain) => withNodes(roster, async () => {
+                await cutoverOwner(retain).promote(identity, roster);
+                await reserveOrdinaryCutover(journal, { ...identity, steps: [step] }, tx => {
+                    tx.record({ type: 'barrier', phase: 'prepared', proof: seal() });
+                    tx.record({ type: 'intent', direction: 'forward', stepId: step.id, before: seal(), desired: seal(), generation: seal() });
+                    tx.record({ type: 'ack', confirmed: seal() });
+                    tx.record({ type: 'barrier', phase: 'cutover', proof: seal() });
+                    tx.record({ type: 'finish', status: 'applied', proof: seal() });
+                    head = tx.state().head;
+                });
+                const owner = await store.findOne({ _id: 'apply' }, read);
+                assert.equal(await proveMainCutoverOwner(db.db, lockName, owner, head), 'original');
+                await transactOnce({ db }, { db }, async session => {
+                    const update = heartbeat => store.updateMany({ _id: 'apply' }, { $set: { heartbeat } }, { session });
+                    assert.equal((await update(new Date(+owner.heartbeat + 1))).modifiedCount, 1);
+                    await receipt.insertOne({ _id: id, identity, head }, { session });
+                    assert.equal((await update(owner.heartbeat)).modifiedCount, 1);
+                });
+                assert.equal(await proveMainCutoverOwner(db.db, lockName, owner, head), 'published');
+                assert.equal(await proveMainCutoverOwner(db.db, lockName, owner, '0'.repeat(64)), false);
+                throw Error('fixture retained');
+            }), { allowStaleUnlock: false }), { message: 'fixture retained' });
+            await assert.rejects(locks.withMainCutoverRecovery(db, id, async ({ commitApplied }) => {
+                return commitApplied(async session => {
+                    await terminal.insertOne({ _id: id, status: 'applied' }, { session });
+                    throw Error('fixture abort');
+                });
+            }), { message: 'fixture abort' });
+            assert.equal(await terminal.findOne({ _id: id }, read), null);
+            assert.deepEqual((await store.findOne({ _id: 'apply' }, read)).cutover, identity);
+            assert.equal(await locks.withMainCutoverRecovery(db, id, async ({ commitApplied, businessPublished }) => {
+                assert.equal(businessPublished, true);
+                return commitApplied(session => terminal.insertOne({ _id: id, status: 'applied' }, { session }));
+            }), true);
+            assert.deepEqual(await terminal.findOne({ _id: id }, read), { _id: id, status: 'applied' });
+            assert.equal(await store.findOne({ _id: 'apply' }, read), null);
+            assert.equal(journal.read(id).head, head);
+        });
+
     test('detached MAIN recovery uses the original owner, holds its roster and releases after a durable app receipt',
         { skip: !process.env.C3_MONGOD, timeout: 45_000 }, async t => {
             const mongo = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture').fixture();

@@ -39,6 +39,11 @@ async function fixture(t, options = {}) {
         current.set(node, { snapshot: snapshot(data), agent, loaded, canStart });
     }
     for (const [node, before] of rows) if (!current.has(node)) set(node, bytes(before));
+    for (const node of roster) if (!current.has(node)) set(node, bytes('unchanged'));
+    const pinFor = (node, profile) => profile === 'bridge' ? { sha256: sha('bridge'), generation: '0:0:0' } : {
+        sha256: sha(Buffer.from(current.get(node).snapshot.data, 'base64')),
+        generation: current.get(node).snapshot.generation.join(':'),
+    };
     const savedPublication = new Map();
     const executor = createScopedCutoverExecutor({ journal, adapter: {
         verifyFence: () => true,
@@ -105,6 +110,16 @@ async function fixture(t, options = {}) {
         tx.record({ type: 'ack', confirmed: seal(`${step.id}-result`, 'confirmed',
             Buffer.from(`${JSON.stringify(readback)}\n${JSON.stringify(evidence)}\nruntime fixture`)) });
         if (options.failure) tx.record({ type: 'failure', detail: { code: `BARRIER:cutover:PATH_EXEC:${nodeId}`, nodeId } });
+        if (options.scopedApplied) {
+            tx.record({ type: 'barrier', phase: 'cutover', proof: seal('barrier-cutover', 'confirmed', bytes('path')) });
+            const pins = Object.fromEntries(roster.flatMap(peer => [
+                [`${peer}:main`, pinFor(peer, 'main')], [`${peer}:bridge`, pinFor(peer, 'bridge')],
+            ]));
+            const evidence = { evidenceKind: 'serving-router-observations', phase: 'final', binding: sha('binding'),
+                hosts: roster.map(peer => [peer, sha(peer)]) };
+            tx.record({ type: 'finish', status: 'applied', proof: seal('terminal', 'confirmed',
+                Buffer.from(`${JSON.stringify(pins)}\n${JSON.stringify(evidence)}`)) });
+        }
     }) : options.v4 ? await reserveOrdinaryCutover(journal, { ...identity, steps: [{ id: 'step-1', phase: 'cutover',
         nodeId: nodeA, beforeSha256: sha('old'), afterSha256: sha('new') }] }, () => {}) : await executor.execute(plan);
     const original = journal.read(scope);
@@ -126,7 +141,8 @@ async function fixture(t, options = {}) {
                 return structuredClone(receipts.get(_id) ?? null);
             },
             async insertOne(row, opts) {
-                assert.equal(opts.writeConcern.w, 'majority');
+                if (opts.session) assert.equal(opts.session, model.session);
+                else assert.equal(opts.writeConcern.w, 'majority');
                 assert(!receipts.has(row._id));
                 receipts.set(row._id, structuredClone(row));
                 events.push(`persist:${row.kind}`);
@@ -146,7 +162,12 @@ async function fixture(t, options = {}) {
         live = true;
         const verify = async () => live && lock === retained && journal.read(scope).head === original.head;
         try {
-            return await recover({ identity, roster, verify, async release(prove) {
+            return await recover({ identity, roster, verify, async commitApplied(work) {
+                model.session = {};
+                await work(model.session);
+                lock = null;
+                return true;
+            }, async release(prove) {
                 assert(live && lock === retained);
                 assert.equal(await prove(), true);
                 assert(receipts.has(scope));
@@ -183,13 +204,72 @@ async function fixture(t, options = {}) {
             async close() { events.push('close'); return true; },
         };
     };
+    const prepareApplied = async ({ verify }) => ({
+        async observe(node) {
+            assert.equal(await verify(), true);
+            events.push(`sample:${node}`);
+            return { main: pinFor(node, 'main'), bridge: pinFor(node, 'bridge'),
+                mainBytes: Buffer.from(current.get(node).snapshot.data, 'base64') };
+        },
+        async settle(context) {
+            assert.equal(await verify(), true);
+            events.push('business');
+            assert.equal(context.terminal.status, 'applied');
+            assert.deepEqual(context.terminal.nodes, roster);
+            const result = await context.complete(async session => session === model.session);
+            if (options.lostAppliedAck) throw Error('fixture lost commit acknowledgement');
+            return result;
+        },
+        async close() { events.push('close'); return true; },
+    });
     function assertUntouchedJournal() { assert.deepEqual(fs.readFileSync(file), oldBytes); }
     return { scope, journal, artifacts, db, locks, prepare, original, execution, events, receipts, model, current, set, assertUntouchedJournal,
-        resolver: (overrides = {}) => createMainCutoverResolution({ db, locks, journal, artifacts, prepare, ...overrides }),
+        resolver: (overrides = {}) => createMainCutoverResolution({ db, locks, journal, artifacts, prepare, prepareApplied, ...overrides }),
         retained: () => lock !== null };
 }
 
 const effects = f => f.events.filter(event => event.startsWith('restore:') || event.startsWith('start:'));
+
+test('scoped applied v4 completes publication after finish with no terminal receipt', async t => {
+    const f = await fixture(t, { scoped: true, scopedApplied: true, rows: [[nodeA, 'old', 'desired']], observerPeers: [nodeB] });
+    assert.equal(f.original.status, 'applied');
+    assert.equal(f.receipts.size, 0);
+    const resolver = f.resolver();
+    const outcome = await resolver.resolve(f.scope);
+    assert.equal(outcome.status, 'succeeded');
+    assert.equal(outcome.applyOutcome, 'applied');
+    assert.deepEqual(outcome.profiles.map(row => row.nodeId), [nodeA, nodeB]);
+    assert.equal(f.retained(), false);
+    assert.deepEqual(await resolver.resolve(f.scope), outcome);
+    assert.deepEqual(f.events, [`sample:${nodeA}`, `sample:${nodeB}`, 'close', 'business', 'persist:terminal']);
+    f.assertUntouchedJournal();
+});
+
+test('scoped applied v4 reports the mismatching node and preserves the owner', async t => {
+    for (const changed of [nodeA, nodeB]) {
+        const f = await fixture(t, { scoped: true, scopedApplied: true, rows: [[nodeA, 'old', 'desired']], observerPeers: [nodeB] });
+        f.set(changed, bytes('foreign MAIN'));
+        const outcome = await f.resolver({ warn() {} }).resolve(f.scope);
+        assert.equal(outcome.status, 'unknown');
+        assert.equal(outcome.reason, 'mismatch');
+        assert.deepEqual(outcome.profiles, [{ nodeId: changed, label: 'main' }]);
+        assert.equal(f.retained(), true);
+        assert.equal(f.receipts.size, 0);
+        assert(!f.events.includes('business'));
+        assert.deepEqual(effects(f), []);
+        f.assertUntouchedJournal();
+    }
+});
+
+test('scoped applied v4 reads back the exact terminal after a lost settlement acknowledgement', async t => {
+    const f = await fixture(t, { scoped: true, scopedApplied: true, lostAppliedAck: true,
+        rows: [[nodeA, 'old', 'desired']], observerPeers: [nodeB] });
+    const result = await f.resolver().resolve(f.scope);
+    assert.equal(result.applyOutcome, 'applied');
+    assert.equal(f.retained(), false);
+    assert.equal(f.events.filter(event => event === 'persist:terminal').length, 1);
+    f.assertUntouchedJournal();
+});
 
 test('scoped v4 after the cutover ACK restores only the sealed preimage and never resumes forward', async t => {
     for (const failure of [false, true]) {

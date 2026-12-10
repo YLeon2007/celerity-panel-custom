@@ -386,7 +386,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const {createCutoverArtifactStore}=require('./rebuildTransitCutoverArtifacts');
         const {createMainCutoverResolution,collectionName,forwardEntries}=require('./rebuildMainCutoverResolution');
         const {COLLECTION:publications,withoutNodeTelemetry}=require('./rebuildMainPublicationEvidence');
-        const {mainCardIdentity}=require('./rebuildMainAuthority');
+        const {mainCardIdentity,observeMain}=require('./rebuildMainAuthority');
         const {bindLegacyMainPlan}=require('./rebuildMainResolvePlan');
         const {createMainRecoveryBridge}=require('./rebuildMainRecoveryBridge');
         const {recoveryRefusal,recoveryFailure,recoveryPhase}=require('./rebuildMainRecoveryDiagnostics');
@@ -402,20 +402,22 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const artifacts=typeof root==='string'&&root.trim().length>=32&&createCutoverArtifactStore({directory:PATHS.artifacts,
             key:Buffer.from(hkdfSync('sha256',root,'celerity/rebuild/main/v1','artifacts',32))});
         const need=(ok)=>{if(!ok)throw fail('REBUILD_MAIN_PLAN_UNPROVED');};
-        const resolver=createMainCutoverResolution({db,locks,journal,artifacts,async prepare({identity,roster,verify,state}) {
+        async function prepareRecovery({identity,roster,verify,state,evidence,proveBusiness,businessPublished}) {
             // Both dialects can recover before business publication. Paired
             // agent-config transitions require their separate proof protocol.
             if(!artifacts)throw recoveryRefusal('prepare:artifact-key');
             const scoped=state.version===4;
-            if(scoped ? state.status==='applied' : state.status!=='unknown'||state.terminalProof)
+            if(scoped ? (state.status==='applied')!==!!evidence : state.status!=='unknown'||state.terminalProof)
                 throw recoveryRefusal('prepare:state');
             const transports=new Map(),bindings=new Map();
             const inRoster=new Set(roster);
-            const readCards=()=>Node.find({_id:{$in:roster}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${publicationField}`)
-                .read('primary').readConcern('majority').lean();
+            const readCards=session=>{
+                const query=Node.find({_id:{$in:roster}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${publicationField} +${extraRelayPinField}`).read('primary');
+                return (session?query.session(session):query.readConcern('majority')).lean();
+            };
             const ordered=rows=>[...rows].sort((a,b)=>String(a._id).localeCompare(String(b._id)));
-            const scope=async()=>{
-                const all=await observedLinks();
+            const scope=async session=>{
+                const all=await observedLinks(session);
                 const inventory=all.filter(row=>row.active===true||row.rebuildDelete);
                 need(inventory.length<=2048&&isDeepStrictEqual(componentFor(inventory,[roster[0]]),roster));
                 const links=ordered(inventory.filter(row=>inRoster.has(String(row.portalNode))&&inRoster.has(String(row.bridgeNode))));
@@ -425,8 +427,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     for(const step of state.plan.steps)if(!opening.has(step.nodeId))opening.set(step.nodeId,step.beforeSha256);
                     need(!all.some(row=>row.active!==true&&row.rebuildApplied!=null&&
                         (inRoster.has(String(row.portalNode))||inRoster.has(String(row.bridgeNode)))));
-                    need(links.every(row=>!opening.has(String(row.portalNode))||
-                        row.rebuildApplied!=null&&row.rebuildAppliedMainSha256===opening.get(String(row.portalNode))));
+                    need(links.every(row=>!opening.has(String(row.portalNode))||row.rebuildApplied!=null&&
+                        row.rebuildAppliedMainSha256===(businessPublished
+                            ? evidence.pins[`${row.portalNode}:main`].sha256 : opening.get(String(row.portalNode)))));
                 }
                 return links;
             };
@@ -440,11 +443,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 need(cards.length===roster.length&&cards.every(node=>node.active===true&&node.type==='xray'&&!node.useCustomConfig&&
                     !inconsistentPublishedKey(node))&&await panelPublication()===null);
                 const cardPins=cards.map(withoutNodeTelemetry),linkPins=links.map(linkSnapshotBytes);
-                const dbFence=()=>recoveryPhase('prepare:db-fence',async()=>{
+                const dbFence=({session}={})=>recoveryPhase('prepare:db-fence',async()=>{
                     await verify();
-                    need(env.ENCRYPTION_KEY===root&&isDeepStrictEqual(ordered(await readCards()).map(withoutNodeTelemetry),cardPins)&&
-                        isDeepStrictEqual((await scope()).map(linkSnapshotBytes),linkPins)&&
-                        isDeepStrictEqual(await installedStates(roster,{}),states)&&await panelPublication()===null);
+                    need(env.ENCRYPTION_KEY===root&&isDeepStrictEqual(ordered(await readCards(session)).map(withoutNodeTelemetry),cardPins)&&
+                        isDeepStrictEqual((await scope(session)).map(linkSnapshotBytes),linkPins)&&
+                        isDeepStrictEqual(await installedStates(roster,{session}),states)&&await panelPublication()===null);
                     await assertNoRelayAccountIntent();
                     return verify();
                 });
@@ -480,6 +483,106 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     need([...touchedNodes].every(peer=>inRoster.has(peer)));
                     phase='prepare:direct';
                     const directStates=directStatesFor(touchedNodes);
+                    if(evidence){
+                        phase='prepare:applied';
+                        const {observeProfilePins}=require('./rebuildOrdinaryLifecycle');
+                        const {prepareOrdinaryScopedBusiness,verifyPublishedOrdinaryScopedBusiness}=require('./rebuildOrdinaryScopedBusiness');
+                        const portalId=state.plan.steps.find(step=>step.phase==='cutover').nodeId;
+                        need(scopedMode(env)&&ordinaryRelayPeers(portalId,states,bindings,roles));
+                        const byId=new Map(cards.map(card=>[String(card._id),card]));
+                        const readPair=async nodeId=>{
+                            const transport=transports.get(nodeId);
+                            const pair=await observeProfilePins(transport);
+                            const [main,bridge]=pair.map(([sha256,generation])=>({sha256,generation:generation.join(':')}));
+                            const mainBytes=await transport.readOrdinaryScopedProfile('main',main.sha256);
+                            if(!isDeepStrictEqual(main,evidence.pins[`${nodeId}:main`])||
+                                !isDeepStrictEqual(bridge,evidence.pins[`${nodeId}:bridge`]))
+                                return {main,bridge,mainBytes};
+                            let live;
+                            if(touchedNodes.has(nodeId)){
+                                live=await observeMain(transport,byId.get(nodeId),false,false,true);
+                                need(live.main===main.sha256&&live.generation.join(':')===main.generation&&live.agent!==null);
+                            }else need(await transport.checkMainRoutingService(JSON.parse(mainBytes))===true);
+                            need(isDeepStrictEqual(await observeProfilePins(transport),pair));
+                            return {main,bridge,mainBytes,live};
+                        };
+                        let business;
+                        return {
+                            observe:readPair,
+                            async confirm(samples){
+                                await verifyAuthority();
+                                if(businessPublished){
+                                    const observed={Node,Link,identity,head:state.head,portalId,linkIds:links.map(link=>String(link._id))};
+                                    need(await verifyPublishedOrdinaryScopedBusiness(observed));
+                                    business={async settleBusiness(session){
+                                        await dbFence({session});
+                                        return verifyPublishedOrdinaryScopedBusiness({...observed,session});
+                                    }};
+                                }else{
+                                    const {endpointVersions}=await observeCompositionCores({ids:roster,links,roles,transports});
+                                    const composition=await prepareComposition({nodes:cards,links,ids:roster,states,endpointVersions,
+                                        readBridgeMain:peer=>JSON.parse(samples.get(peer).mainBytes)});
+                                    need(composition.links.every((link,i)=>!Object.hasOwn(link,'_rebuildVless')||Object.hasOwn(links[i],keyEnvelopeField)));
+                                    await verifyTunnelTrust(composition.links,composition.panelTls,transports);
+                                    const before=[],current=[];
+                                    for(const nodeId of roster){
+                                        const sample=samples.get(nodeId), first=evidence.chains.get(nodeId)?.images[0];
+                                        const transport=transports.get(nodeId);
+                                        const bridgeBytes=await transport.readOrdinaryScopedProfile('bridge',sample.bridge.sha256);
+                                        const originalMain=first ? {sha256:scopedDigest(first.bytes),generation:first.generation} : sample.main;
+                                        for(const [profile,pin,bytes] of [['main',originalMain,first?.bytes??sample.mainBytes],['bridge',sample.bridge,bridgeBytes]]){
+                                            before.push({nodeId,profile,...pin});
+                                            current.push({nodeId,profile,...pin,bytes});
+                                        }
+                                    }
+                                    const candidates=compose(composition);
+                                    const selected=ordinarySelectorPredecessors(composition,
+                                        current.map(({nodeId,profile,bytes})=>({nodeId,profile,config:JSON.parse(bytes)})),candidates,portalId);
+                                    if(!selected)throw recoveryRefusal('business:preimage');
+                                    const {inboundTag,prior}=selected;
+                                    const nodes=[];
+                                    for(const card of composition.nodes){
+                                        const id=String(card._id), transport=transports.get(id);
+                                        const direct=states.has(id)?await transport.readOrdinaryScopedDirectAuthority():null;
+                                        need(!states.has(id)||typeof direct==='string'&&/^[a-f0-9]{64}$/.test(direct));
+                                        nodes.push({id,role:roles.get(id),...(direct&&{direct})});
+                                    }
+                                    const target=candidates.map(({nodeId,profile,config})=>({nodeId,profile,bytes:Buffer.from(profileBytes(config))}));
+                                    const mainPins=Object.fromEntries(roster.map(id=>[id,evidence.pins[`${id}:main`].sha256]));
+                                    const admissionSha256=identity.planDigest;
+                                    const proveOriginal=ids=>proveBusiness([
+                                        {collection:Node.collection.name,ids:roster},
+                                        {collection:Link.collection.name,ids},
+                                    ]);
+                                    const matches=[];
+                                    for(const previousExtras of prior){
+                                        const stageInput={portalId,inboundTag,previousExtras,admissionSha256,composition,links,nodes,before,current,target};
+                                        try {
+                                            matches.push(await prepareOrdinaryScopedBusiness({Node,Link,stageInput,verify,
+                                                verifyScope:dbFence,recovery:{identity,steps:state.plan.steps,mainPins,proveBusiness:proveOriginal}}));
+                                        } catch { /* Only the original business plan may match. */ }
+                                    }
+                                    if(matches.length!==1)throw recoveryRefusal('business:preimage');
+                                    business=matches[0];
+                                }
+                                for(const [nodeId,sample] of samples){
+                                    if(!isDeepStrictEqual(await readPair(nodeId),sample))
+                                        throw recoveryRefusal('mismatch',[{nodeId,label:'main'}]);
+                                }
+                                await verifyAuthority();
+                            },
+                            async settle({complete}){
+                                need(business);
+                                try { return await complete(session=>business.settleBusiness(session)); }
+                                finally {
+                                    await cache.invalidateNodes();
+                                    await cache.invalidateAllSubscriptions();
+                                    require('./cascadeService')._invalidateTopologyCache();
+                                }
+                            },
+                            async close(){ await closeTransports(transports); return true; },
+                        };
+                    }
                     const managedByNode=new Map(cards.filter(card=>touchedNodes.has(String(card._id))).map(card=>
                         [String(card._id),[card.xray?.inboundTag||'vless-in',...appliedExtraRows(card).map(row=>row.tag)].sort()]));
                     await verifyAuthority();
@@ -530,7 +633,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 try { await closeTransports(transports); }
                 finally { throw recoveryFailure(error,phase); }
             }
-        }});
+        }
+        const resolver=createMainCutoverResolution({db,locks,journal,artifacts,prepare:prepareRecovery,prepareApplied:prepareRecovery});
         if(!readOnly)return resolver.resolve(id,report);
         const state=active?readRecoverableCutover(journal,identity):undefined;
         const result=terminal?await resolver.getTerminal(id):{operationId:id,status:'unknown',applyOutcome:'unknown',

@@ -15,10 +15,12 @@ const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 const { prepareExtraPublication, publicationField } = require('./rebuildExtraInboundPublication');
 const { confirmedRelayExitPins, PIN_FIELD } = require('./rebuildExtraInboundExitStore');
 const { appliedLink } = require('./rebuildAppliedLink');
+const { BUSINESS_COLLECTION } = require('./rebuildMainCutoverOwnerHistory');
 const { isKcp, isReverse, kcpApplyFingerprint, unverified } = require('./rebuildReverseLinkHealth');
 const { storedExit } = require('./rebuildExit');
 
 const MAIN_PIN = 'rebuildAppliedMainSha256';
+
 const LIMIT = 128;
 const MAX_BYTES = 16 * 1024 * 1024;
 const collation = { locale: 'simple' };
@@ -37,6 +39,27 @@ const majorityOrSession = session => session ? { session, collation, timeoutMS: 
 const readOptions = session => ({ ...majorityOrSession(session), raw: true });
 const exact = row => ({ _id: row._id, $expr: { $eq: ['$$ROOT', { $literal: row }] } });
 const matched = reply => reply?.acknowledged === true && reply.matchedCount === 1;
+
+const businessId = (identity, head) => ({ _id: identity.operationId, version: 1, identity, head });
+const commitments = (card, links) => ({
+    card: sha(mainPublicationNodeImage(card)),
+    links: [...links].sort(([a], [b]) => a.localeCompare(b)).map(([id, row]) => [id, sha(mainPublicationImage(row))]),
+});
+
+async function verifyPublishedOrdinaryScopedBusiness({ Node, Link, identity, head, portalId, linkIds, session }) {
+    const db = Node.db;
+    const receipt = await db.collection(BUSINESS_COLLECTION).findOne({ _id: identity.operationId }, majorityOrSession(session));
+    if (receipt === null) return false;
+    need(db === Link.db && id(portalId) && linkIds.every(id) && new Set(linkIds).size === linkIds.length);
+    const card = decode(await Node.collection.findOne({ _id: new ObjectId(portalId) }, readOptions(session))).exact;
+    const links = new Map();
+    for (const id of linkIds) {
+        const row = decode(await Link.collection.findOne({ _id: new ObjectId(id) }, readOptions(session))).exact;
+        links.set(id, row);
+    }
+    need(equal(receipt, { ...businessId(identity, head), portalId, ...commitments(card, links) }));
+    return true;
+}
 
 function decode(data) {
     need(Buffer.isBuffer(data) && data.length <= MAX_BYTES);
@@ -85,13 +108,13 @@ function publishLink(link, roles, mainSha256) {
  * consulting the pre-settlement database binding. `verifyCommitConnections`
  * is the synchronous check of the original, non-reconnectable connections.
  */
-async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyScope, invalidate }, preview) {
+async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyScope, invalidate, recovery }, preview) {
     const db = Node?.db;
     const portalId = stageInput?.portalId, inboundTag = stageInput?.inboundTag;
-    need(ordinary() && (preview || cutoverOwner(retain)?.nonStale === true && typeof invalidate === 'function') && db && db === Link?.db &&
+    need(ordinary() && (preview || recovery || cutoverOwner(retain)?.nonStale === true && typeof invalidate === 'function') && db && db === Link?.db &&
         [verify, verifyScope].every(fn => typeof fn === 'function') && id(portalId) && digest(stageInput.admissionSha256) &&
         Array.isArray(stageInput.nodes) && Array.isArray(stageInput.links) && Array.isArray(stageInput.composition?.nodes));
-    const verifyWriter = applyWriterVerifier(db);
+    const verifyWriter = recovery ? verify : applyWriterVerifier(db);
     const nodeIds = stageInput.nodes.map(node => node.id).sort(), members = new Set(nodeIds);
     need(nodeIds.length >= 3 && nodeIds.length <= LIMIT && members.size === nodeIds.length && members.has(portalId) &&
         nodeIds.every(id));
@@ -187,6 +210,64 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
     await checkPreimages();
     await scope();
     if (preview) return Object.freeze({ plan, plannerInput: images.plannerInput });
+
+    function updatesFor(mainPins) {
+        return new Map([...admittedLinks].flatMap(([id, { row }]) => {
+            const source = String(row.portalNode), next = mainPins[source];
+            need(row[MAIN_PIN] === before[source] && next === after[source]);
+            return next === before[source] ? [] : [[id, publishLink(row, roles, next)]];
+        }));
+    }
+
+    function expectedRows(card, links, updates) {
+        return {
+            card: postimage(card.exact, cardUpdate),
+            links: new Map([...links].map(([id, { exact }]) =>
+                [id, updates.has(id) ? postimage(exact, updates.get(id)) : exact])),
+        };
+    }
+
+    async function writeRows(session, card, links, updates, expected) {
+        const options = majorityOrSession(session);
+        const cardAck = await Node.collection.updateMany(exact(card.exact), cardUpdate, options);
+        const cardChanged = !mainPublicationNodeImage(expected.card, true).equals(mainPublicationNodeImage(card.exact, true));
+        need(matched(cardAck) && cardAck.modifiedCount === Number(cardChanged));
+        for (const [id, update] of updates) {
+            const ack = await Link.collection.updateMany(exact(links.get(id).exact), update, options);
+            need(matched(ack) && ack.modifiedCount === 1);
+        }
+        await verifyRows(expected, session);
+    }
+
+    async function verifyRows(expected, session) {
+        const exact = !!session;
+        need(mainPublicationNodeImage((await readCard(session)).exact, exact).equals(mainPublicationNodeImage(expected.card, exact)));
+        const rows = await readLinks(session);
+        need(rows.size === expected.links.size);
+        for (const [id, prior] of expected.links) {
+            const current = rows.get(id);
+            const image = exact ? row => mainPublicationNodeImage(row, true) : mainPublicationImage;
+            need(current && image(current.exact).equals(image(prior)));
+        }
+    }
+
+    if (recovery) {
+        // The historical v4 digest includes a process-local Preview HMAC.
+        // On restart, require the sealed step sequence and the complete final
+        // estate, plus original publication authority from the majority oplog.
+        need(equal(recovery.steps, plan.steps) && equal(recovery.mainPins, after) &&
+            await recovery.proveBusiness([...admittedLinks.keys()].sort()) === true);
+        const updates = updatesFor(recovery.mainPins);
+        return Object.freeze({ async settleBusiness(session) {
+            need(session.inTransaction() && session.client === db.getClient());
+            await scope(recovery.identity, session);
+            const { card, links } = await checkPreimages(session);
+            need(await recovery.proveBusiness([...links.keys()].sort()) === true);
+            await writeRows(session, card, links, updates, expectedRows(card, links, updates));
+            held();
+            return true;
+        } });
+    }
     let started = false;
     return Object.freeze({
         // Expose the immutable plan for host-window admission and keep the
@@ -202,7 +283,7 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
             held();
             need(typeof verifyRelease === 'function' && typeof verifyCommitConnections === 'function' &&
                 peers instanceof Map && peers.size === direct.size && [...direct].every(([id, pin]) => peers.get(id)?.direct === pin));
-            let identity, terminal, committed = false, published = false, expectedCard, expectedLinks;
+            let identity, terminal, committed = false, published = false, expected;
             const checkAuthority = async candidate => {
                 identity ??= candidate;
                 need(candidate === identity && identity.planDigest === plan.planDigest);
@@ -226,22 +307,14 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
                     .map(([key, pin]) => [key.slice(0, 24), pin.sha256]))));
                 return { phase: value.status === 'applied' ? 'final' : 'restored', pins, evidenceSha256: sha(proof.subarray(newline + 1)) };
             }
-            const verifyRows = async (applied, session) => {
-                const exact = !!session, selected = applied ? expectedCard : admittedCard.exact;
-                need(mainPublicationNodeImage((await readCard(session)).exact, exact).equals(mainPublicationNodeImage(selected, exact)));
-                const rows = await readLinks(session);
-                need(rows.size === admittedLinks.size);
-                for (const [id, prior] of admittedLinks) {
-                    const current = rows.get(id), expected = applied ? expectedLinks.get(id) : prior.exact;
-                    const image = exact ? row => mainPublicationNodeImage(row, true) : mainPublicationImage;
-                    need(current && image(current.exact).equals(image(expected)));
-                }
-            };
             const verifyBusiness = async value => {
                 checkTerminal(value);
                 terminal ??= value;
                 need(value.status === 'applied' ? committed && published : !committed);
-                await verifyRows(value.status === 'applied');
+                await verifyRows(value.status === 'applied' ? expected : {
+                    card: admittedCard.exact,
+                    links: new Map([...admittedLinks].map(([id, row]) => [id, row.exact])),
+                });
                 checkTerminal(value);
                 return true;
             };
@@ -262,6 +335,7 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
                     need(!terminal && value.status === 'applied');
                     checkTerminal(value);
                     terminal = value;
+                    let stage = 'authority';
                     try {
                         await check();
                         const owner = await lockCollection.findOne({ _id: 'apply', cutover: identity }, majority);
@@ -269,11 +343,7 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
                             owner.heartbeat instanceof Date && Number.isFinite(owner.heartbeat.getTime()) &&
                             equal(owner.cutover, identity) && equal(owner.cutoverNodes, nodeIds) && Object.keys(owner).length === 6);
                         const fenced = { ...owner, heartbeat: new Date(owner.heartbeat.getTime() + 1) };
-                        const updates = new Map([...admittedLinks].flatMap(([id, { row }]) => {
-                            const source = String(row.portalNode), next = value.mainPins[source];
-                            need(row[MAIN_PIN] === before[source] && next === after[source]);
-                            return next === before[source] ? [] : [[id, publishLink(row, roles, next)]];
-                        }));
+                        const updates = updatesFor(value.mainPins);
                         const commitFence = () => {
                             held();
                             need(verifyCommitConnections() === true);
@@ -281,38 +351,42 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
                         };
                         await transactOnce(Node, Link, async session => {
                             need(session.inTransaction() && session.client === db.getClient());
+                            stage = 'transaction-preimages';
                             await scope(identity, session);
                             const { card, links } = await checkPreimages(session);
                             // Use the exact transaction rows for CAS and readback, including newer telemetry.
-                            expectedCard = postimage(card.exact, cardUpdate);
-                            expectedLinks = new Map([...links].map(([id, { exact }]) =>
-                                [id, updates.has(id) ? postimage(exact, updates.get(id)) : exact]));
+                            expected = expectedRows(card, links, updates);
+                            stage = 'transaction-authority';
                             await check();
                             checkTerminal(value);
                             const options = majorityOrSession(session);
                             // Join the exact promoted owner to the transaction.
                             // A real write fences it until commit or abort. Restore
                             // its original value before committing the business rows.
+                            stage = 'transaction-write';
                             const touch = await lockCollection.updateMany(exact(owner), { $set: { heartbeat: fenced.heartbeat } }, options);
                             need(matched(touch) && touch.modifiedCount === 1);
-                            const cardAck = await Node.collection.updateMany(exact(card.exact), cardUpdate, options);
-                            const cardChanged = !mainPublicationNodeImage(expectedCard, true).equals(mainPublicationNodeImage(card.exact, true));
-                            need(matched(cardAck) && cardAck.modifiedCount === Number(cardChanged));
-                            for (const [id, update] of updates) {
-                                const ack = await Link.collection.updateMany(exact(links.get(id).exact), update, options);
-                                need(matched(ack) && ack.modifiedCount === 1);
-                            }
-                            await verifyRows(true, session);
+                            await writeRows(session, card, links, updates, expected);
+                            const receipt = { ...businessId(identity, value.head), portalId, ...commitments(expected.card, expected.links) };
+                            const receipts = db.collection(BUSINESS_COLLECTION);
+                            const written = await receipts.insertOne(receipt, options);
+                            need(written.acknowledged && equal(await receipts.findOne({ _id: receipt._id }, options), receipt));
                             const restore = await lockCollection.updateMany(exact(fenced), { $set: { heartbeat: owner.heartbeat } }, options);
                             need(matched(restore) && restore.modifiedCount === 1);
                             await check();
+                            stage = 'transaction-commit';
                         }, commitFence, () => { committed = true; commitFence(); });
-                        await verifyRows(true);
+                        stage = 'majority-readback';
+                        await verifyRows(expected);
                         checkTerminal(value);
+                        stage = 'invalidate';
                         await invalidate({ subscriberPublication: true });
                         published = true;
                         return true;
                     } catch {
+                        try { require('../utils/logger').warn(JSON.stringify({
+                            event: 'rebuild.ordinary_scoped.business_refused', operationId: identity.operationId, stage,
+                        })); } catch { /* Preserve the retained outcome. */ }
                         retain();
                         throw failed();
                     }
@@ -324,4 +398,4 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
 
 const inspectOrdinaryScopedBusiness = input => prepareBusiness(input ?? {}, true);
 const prepareOrdinaryScopedBusiness = input => prepareBusiness(input ?? {}, false);
-module.exports = { prepareOrdinaryScopedBusiness, inspectOrdinaryScopedBusiness };
+module.exports = { prepareOrdinaryScopedBusiness, inspectOrdinaryScopedBusiness, verifyPublishedOrdinaryScopedBusiness, BUSINESS_COLLECTION };

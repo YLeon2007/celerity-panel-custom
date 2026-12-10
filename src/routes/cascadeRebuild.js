@@ -55,7 +55,8 @@ function projectMainRecovery(id, result, journal=false){
     if(!result||ownValue(result,'operationId')!==id||
         (journal&&(ownValue(result,'kind')!=='apply'||ownValue(result,'recovery')!=='main-cutover')))return;
     const status=ownValue(result,'status'), applyOutcome=ownValue(result,'applyOutcome');
-    if(!['unknown','rolled-back','not-dispatched'].includes(status)||applyOutcome!==status)return;
+    if(!(status==='succeeded'&&applyOutcome==='applied')&&
+        (!['unknown','rolled-back','not-dispatched'].includes(status)||applyOutcome!==status))return;
     const reply={operationId:id,status,applyOutcome};
     if(journal)Object.assign(reply,{kind:'apply',recovery:'main-cutover'});
     const reason=ownValue(result,'reason');

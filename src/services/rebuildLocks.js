@@ -6,7 +6,8 @@ const { createFileCutoverJournal, readMainCutover, readRecoverableCutover, readC
 const { projectFencePredicate } = require('./rebuildMainFenceChecks');
 const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 const { legacyOwner, proveLegacyOwner } = require('./rebuildLegacyMembershipJournal');
-const { proveMainCutoverOwner } = require('./rebuildMainCutoverOwnerHistory');
+const { proveMainCutoverOwner, proveUnchangedCutoverBusiness } = require('./rebuildMainCutoverOwnerHistory');
+const { transactOnce } = require('./rebuildRelayInstallTransaction');
 const error = code => Object.assign(new Error(code), {code});
 const installOwners = new WeakMap();
 const installOwner = retain => installOwners.get(retain);
@@ -228,14 +229,16 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                 for (const lease of leases) lease.handback = settled;
 
                 const filter = exactLock(row);
-                let live = true, phase = 'open', released = false, checks = 0, pendingRelease, deleting = false, journal, head;
+                let live = true, phase = 'open', released = false, checks = 0, pendingRelease, deleting = false, journal, head, appliedHead, businessHistory;
                 const owns = () => live && releasingCutovers.has(row.token) && !active.has(row.token) &&
                     roster.every((id, i) => leases[i].active && held.getStore()?.get(id) === leases[i]);
                 const check = async (durable = false) => {
                     if (!owns() || !['open', 'proving'].includes(phase)) throw lost();
                     checks++;
                     try {
-                        if (!await proveMainCutoverOwner(db.db, lockName, row)) throw lost();
+                        const history = await proveMainCutoverOwner(db.db, lockName, row, appliedHead);
+                        if (!history || (businessHistory && businessHistory !== history)) throw lost();
+                        businessHistory = history;
                         const exact = await store.findOne(filter, cutoverRead);
                         if (!owns() || !exact || !isDeepStrictEqual(exact, row) ||
                             !['open', 'proving'].includes(phase) || readRecoverableCutover(journal, identity, durable).head !== head) throw lost();
@@ -279,13 +282,50 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                     void pendingRelease.catch(() => {});
                     return pendingRelease;
                 }
+                function commitApplied(work) {
+                    if (!owns() || phase !== 'open' || checks || typeof work !== 'function' ||
+                        readRecoverableCutover(journal, identity, true).status !== 'applied') throw lost();
+                    phase = 'proving';
+                    deleting = true;
+                    pendingRelease = (async () => {
+                        try {
+                            await check(true);
+                            await transactOnce({ db }, { db }, async session => {
+                                const options = { session, collation, timeoutMS: 5000 };
+                                if (!isDeepStrictEqual(await store.findOne(filter, options), row)) throw lost();
+                                await work(session);
+                                if (!one(await store.deleteMany(filter, options), 'deletedCount')) throw lost();
+                                await check(true);
+                            }, () => {
+                                if (!owns() || phase !== 'proving' || checks) throw lost();
+                            });
+                        } finally {
+                            phase = 'closed';
+                            // Read after the session has joined, including an ambiguous commit ACK.
+                            released = await store.findOne({ _id: rowId, token: row.token }, cutoverRead) === null;
+                        }
+                        if (!released) throw error('REBUILD_MAIN_CUTOVER_RELEASE_UNCONFIRMED');
+                        return true;
+                    })();
+                    void pendingRelease.catch(() => {});
+                    return pendingRelease;
+                }
                 try {
                     try {
                         journal = createFileCutoverJournal({ directory: cutoverJournalDirectory });
-                        head = readRecoverableCutover(journal, identity, true).head;
+                        const state = readRecoverableCutover(journal, identity, true);
+                        head = state.head;
+                        if (state.status === 'applied') appliedHead = head;
                     } catch { throw lost(); }
                     await check(true);
-                    return await recover(Object.freeze({ identity, roster, verify, release }));
+                    const proveBusiness = async scope => {
+                        await check(true);
+                        if (readRecoverableCutover(journal, identity, true).status !== 'applied' ||
+                            !await proveUnchangedCutoverBusiness(db.db, lockName, row, scope)) return false;
+                        return check(true);
+                    };
+                    return await recover(Object.freeze({ identity, roster, verify, release, commitApplied, proveBusiness,
+                        businessPublished: businessHistory === 'published' }));
                 } finally {
                     live = false;
                     // Keep the leases until an already-started delete settles.

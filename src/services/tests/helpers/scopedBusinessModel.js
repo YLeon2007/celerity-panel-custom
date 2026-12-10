@@ -29,7 +29,7 @@ const update = (doc, { $set, $unset }) => {
 
 function dbModel(cards, links, fault) {
     const current = { nodes: new Map(cards.map(card => [String(card._id), copy(card)])), links: new Map(links.map(row => [String(row._id), copy(row)])),
-        [REBUILD_LOCK_COLLECTION]: new Map() };
+        [REBUILD_LOCK_COLLECTION]: new Map(), c3_rebuild_scoped_business: new Map() };
     const trace = [], commits = [], session = {
         inTransaction: () => session.active,
         startTransaction(options) { assert.deepEqual(options, { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' }, readPreference: 'primary' });
@@ -45,7 +45,7 @@ function dbModel(cards, links, fault) {
             return current[name];
         };
         const results = (filter, options) => {
-            if (name !== REBUILD_LOCK_COLLECTION) {
+            if (name === 'nodes' || name === 'links') {
                 assert.equal(options.raw, true);
                 if (!options.session) {
                     assert.equal(options.readPreference, 'primary'); assert.deepEqual(options.readConcern, { level: 'majority' });

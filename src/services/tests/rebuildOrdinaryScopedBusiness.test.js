@@ -18,13 +18,13 @@ const { stockFixture, P, Q, R, S, EAST, THIRD, FIRST, EAST_EDGE, tag, sha } = re
 
 const MAIN = '/usr/local/etc/xray/config.json', BRIDGE = '/usr/local/etc/xray-bridge/config.json';
 const load = Module._load;
-let prepareOrdinaryScopedBusiness;
+let prepareOrdinaryScopedBusiness, verifyPublishedOrdinaryScopedBusiness;
 try {
     Module._load = function (name, parent, ...args) {
         if (name === './classicAppliedConfig' && parent.filename === require.resolve('../rebuildOrdinaryLifecycle')) return { MAIN, BRIDGE };
         return load.call(this, name, parent, ...args);
     };
-    ({ prepareOrdinaryScopedBusiness } = require('../rebuildOrdinaryScopedBusiness'));
+    ({ prepareOrdinaryScopedBusiness, verifyPublishedOrdinaryScopedBusiness } = require('../rebuildOrdinaryScopedBusiness'));
 } finally { Module._load = load; }
 
 const { dbModel, clone, copy, raw, same } = require('./helpers/scopedBusinessModel');
@@ -149,15 +149,15 @@ function fixture(t, { fault, prior = EAST, desired = THIRD, options } = {}) {
             async verifyReconciled() { return Buffer.from('modeled runtime and users'); },
             async proveRoute(phase) { trace.push(phase); return Buffer.from('modeled route'); },
             async verifyRelease() { return true; },
-            verifyCommitConnections() { return ++commitChecks !== 2 || fault !== 'connections-at-ack'; },
+            verifyCommitConnections() { return fault !== 'precommit' && (++commitChecks !== 2 || fault !== 'connections-at-ack'); },
         });
         if (fault === 'handback') store.current.nodes.get(P).foreign = true;
         return result;
     }), { allowStaleUnlock: fault === 'stale-owner' });
-    return { stageInput, store, trace, run, get prepared() { return prepared; }, originalLinks, card, files };
+    return { stageInput, store, trace, run, journal, artifacts, get prepared() { return prepared; }, originalLinks, card, files };
 }
 
-function assertApplied(f) {
+function assertApplied(f, recovered = false) {
     const { stageInput, store, card, trace, originalLinks } = f;
     const actualCard = BSON.deserialize(raw(store.current.nodes.get(P)));
     const actualMain = fs.readFileSync(f.files.get(`${P}:main`));
@@ -175,6 +175,7 @@ function assertApplied(f) {
             kcpApplyFingerprint(BSON.deserialize(raw(stored)), stored.rebuildApplyEpoch));
     }
     assert.equal(store.commits.length, 1);
+    if (recovered) return;
     assert.ok(trace.indexOf('transaction-scope') < trace.indexOf('commit'));
     assert.ok(trace.indexOf('commit') < trace.indexOf('invalidate'));
     assert.ok(trace.indexOf('invalidate') < trace.indexOf(`release:${P}`));
@@ -259,4 +260,41 @@ test('a stale-unlockable original owner supplies no business authority', async t
     const f = fixture(t, { fault: 'stale-owner' });
     await assert.rejects(f.run(), { code: 'REBUILD_ORDINARY_SCOPED_BUSINESS_UNPROVED' });
     assert.ok(!f.trace.some(item => item.startsWith('open:')));
+});
+
+test('applied recovery computes and verifies the stock business publication after a precommit failure', async t => {
+    const f = fixture(t, { fault: 'precommit' });
+    await assert.rejects(f.run(), { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN' });
+    const identity = f.store.owner.cutover;
+    const state = f.journal.read(identity.scope);
+    assert.equal(state.status, 'applied');
+    const proof = f.artifacts.read({ plan: state.plan, step: { id: 'terminal' } }, 'confirmed', state.terminalProof);
+    const pins = JSON.parse(proof.subarray(0, proof.indexOf(10)));
+    const recovery = { identity, steps: state.plan.steps, mainPins: Object.fromEntries(f.stageInput.nodes.map(({ id }) =>
+        [id, pins[`${id}:main`].sha256])), proveBusiness: async ids => ids.length === f.originalLinks.size };
+    const { transactOnce } = require('../rebuildRelayInstallTransaction');
+    await withNodes(f.stageInput.nodes.map(({ id }) => id), async () => {
+        const { settleBusiness } = await prepareOrdinaryScopedBusiness({ ...f.store, stageInput: f.stageInput,
+            verify: async () => true, verifyScope: async () => true, recovery });
+        assert.equal(await transactOnce(f.store.Node, f.store.Link, settleBusiness), true);
+    });
+    assertApplied(f, true);
+    assert.equal(f.journal.read(identity.scope).head, state.head);
+});
+
+test('majority business receipt verifies an already committed applied operation without republishing', async t => {
+    const f = fixture(t, { fault: 'commit' });
+    await assert.rejects(f.run(), { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN' });
+    const identity = f.store.owner.cutover;
+    const state = f.journal.read(identity.scope);
+    assert.equal(state.status, 'applied');
+    const { Node, Link } = f.store;
+    const input = { Node, Link, identity, head: state.head, portalId: P, linkIds: [...f.originalLinks.keys()] };
+    const seen = [...f.trace];
+    const epoch = f.store.current.links.get(FIRST).rebuildApplyEpoch;
+    assert.equal(await verifyPublishedOrdinaryScopedBusiness(input), true);
+    assert.deepEqual(f.trace, seen);
+    assert.equal(f.store.current.links.get(FIRST).rebuildApplyEpoch, epoch);
+    f.store.current.links.get(FIRST).rebuildAppliedMainSha256 = sha('drifted business');
+    await assert.rejects(verifyPublishedOrdinaryScopedBusiness(input), { code: 'REBUILD_ORDINARY_SCOPED_BUSINESS_UNPROVED' });
 });

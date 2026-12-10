@@ -667,8 +667,7 @@ function readRecoverableCutover(journal, identity, durable = false) {
     need(stores.has(journal) && identity?.scope === identity.operationId);
     const state = journal.read(identity.scope, durable);
     if (state?.version === 4) {
-        need(['scope', 'operationId', 'fenceId', 'planDigest'].every(key => state.plan[key] === identity[key]) &&
-            state.status !== 'applied');
+        need(['scope', 'operationId', 'fenceId', 'planDigest'].every(key => state.plan[key] === identity[key]));
     } else mainCutoverProof(state, identity);
     return state;
 }
