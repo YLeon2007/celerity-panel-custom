@@ -493,10 +493,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 await verifyAuthority();
                 phase='prepare:bridge';
                 const managedByNode=new Map([...touchedNodes].map(peer=>[peer,peers.get(peer).managed]));
-                return createMainRecoveryBridge({stepNodes,touchedNodes,managedByNode,nodes:cards,transports,bindings,directStates,verify,verifyAuthority,closeTransports,
-                    async agentHealthy(card,options){
-                        return (await sync._sendAgentRequest(card,'GET','/health',null,options))?.status===200;
-                    }});
+                return createMainRecoveryBridge({stepNodes,touchedNodes,managedByNode,nodes:cards,transports,bindings,directStates,
+                    verify,verifyAuthority,closeTransports,sync});
             }catch(error){
                 try { await closeTransports(transports); }
                 finally { throw recoveryFailure(error,phase); }
@@ -575,10 +573,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
     }
     const membershipRecovery=createMembershipRecoveryAdapter({Link,Node,locks,installedStates,openTransports,usingTransports,
-        ordinaryRelayPeers,relayBindingIdentity,assertNoRelayAccountIntent,settle:settleMembership,recomposeLegacy,
-        async agentHealthy(card){
-            return (await sync._sendAgentRequest(card,'GET','/health',null,{timeout:1000}))?.status===200;
-        },
+        ordinaryRelayPeers,relayBindingIdentity,assertNoRelayAccountIntent,settle:settleMembership,recomposeLegacy,sync,
         verifyTunnelTrust:(links,transports)=>verifyTunnelTrust(links,panelTLS(),transports),
         async invalidate(){
             await cache.invalidateNodes?.();await cache.invalidateAllSubscriptions();require('./cascadeService')._invalidateTopologyCache();

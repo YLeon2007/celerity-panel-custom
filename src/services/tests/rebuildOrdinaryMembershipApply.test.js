@@ -114,7 +114,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) 
         if(message.startsWith('{"event":"rebuild.membership.unknown",'))warnings.push(JSON.parse(message));
     }});
     let recoveringPanel=false, carrier=false, recoveryProbe;
-    const journalRows=new Map(), lockRows=new Map();
+    const journalRows=new Map(), lockRows=new Map(), legacyRows=new Map(), legacyOplog=[];
     const carrierPin=['acbd1f83-4512-43c8-a319-587e58866577','1','2','100','20','3'];
     const owns=()=>{assert.ok(held||durable||recoveringPanel);if(!recoveringPanel)assert.ok(ids.every(n=>nodeLockVerifier(n)()));};
     const originalPeer=[...files].filter(([name])=>!name.startsWith(`${P}:`)).map(([key,value])=>[key,{...value}]);
@@ -277,15 +277,22 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) 
                 return {acknowledged:true,deletedCount:Number(!!row)};
             }};
     };
-    const lockCollection=collection(lockRows), journalCollection=collection(journalRows), legacyCollection=collection(new Map());
+    const lockCollection=collection(lockRows), journalCollection=collection(journalRows), legacyCollection=collection(legacyRows);
     const mainRecoveryCollection=collection(new Map());
     const db={
         collection(name){assert.equal(name,'c3_rebuild_locks');return lockCollection;},
-        db:{collection(name){
+        db:{databaseName:'fixture',collection(name){
             if(name==='rebuild_operations')return legacyCollection;
             if(name==='c3_rebuild_main_recovery')return mainRecoveryCollection;
             assert.equal(name,'c3_rebuild_membership_operations');return journalCollection;
-        }},
+        },client:{db(name){
+            if(name==='admin')return {async command(){return {optimes:{lastCommittedOpTime:{ts:legacyOplog.at(-1).ts}}};}};
+            assert.equal(name,'local');
+            return {collection(){return {
+                async findOne({op}){return legacyOplog.find(row=>row.op===op)??null;},
+                find(){return {sort(){return this;},limit(){return this;},async toArray(){return legacyOplog;}};},
+            };}};
+        }}},
         async startSession(){
             writes=[];let inTransaction=false;
             return session={startTransaction(){inTransaction=true;},inTransaction:()=>inTransaction,
@@ -388,7 +395,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) 
     const consent=preview=>({expectedPreview:preview.previewId,acceptClientChanges:preview.acceptClientChanges});
     if(edited)card.port=444;else card.xray.extraInbounds=[extra];
     return {run,consent,card,cards,links,events,acquisitions,originalPeer,oldMain,initialConfig,file,pin,stages,users,warnings,trust,stageRoster,
-        context,journalRows,lockRows,liveService:service,setProbe:fn=>{recoveryProbe=fn;},setFault:value=>{fault=value;},
+        context,journalRows,lockRows,legacyRows,legacyOplog,liveService:service,setProbe:fn=>{recoveryProbe=fn;},setFault:value=>{fault=value;},
         restart:()=>{recoveringPanel=true;return newService();},
         peer:()=>[...files].filter(([name])=>!name.startsWith(`${P}:`)),config:()=>config,retained:()=>retained,active:()=>active};
 }
@@ -551,12 +558,43 @@ test('mounted membership resolution survives a fresh service and keeps its sessi
     assert.deepEqual([legacy.status,legacy.body.status,legacy.body.reason],[200,'unknown','evidence-missing']);
 });
 
+test('mounted legacy membership Resolve observes a slow authenticated 200 before handing back',async t=>{
+    const timeouts=[];
+    const f=fixture(t,{durable:true,healthProbe:({timeout})=>{
+        timeouts.push(timeout);
+        if(timeout<=1600)throw Object.assign(new Error('modeled request deadline'),{code:'AGENT_OBSERVATION_TIMEOUT'});
+        return {status:200};
+    }});
+    const {pathFor,mount,persistence}=require('./helpers/rebuildOperationFixture');
+    const id=randomUUID(), t0=Date.now()-180_000;
+    const owner={_id:'apply',token:randomUUID(),allowStaleUnlock:false,heartbeat:new Date(t0+3)};
+    const phase=step=>({step,nodeName:null,index:1,count:1});
+    const steps=['snapshot','servers','prepare','publish'];
+    const events=steps.flatMap((step,i)=>['started',i===3?'unknown':'succeeded'].map((result,j)=>({
+        ...phase(step),at:new Date(t0+(2*i+2*j)),result,...(result==='unknown'&&{error:'unconfirmed'}),
+    })));
+    f.legacyRows.set(id,{_id:id,binding:'a'.repeat(64),kind:'apply',status:'unknown',error:'unconfirmed',total:0,completed:0,
+        current:phase('publish'),events,revision:7,finishedAt:new Date(t0+8),expiresAt:new Date(t0+360_000),
+        preimage:{nodeId:P,main:f.pin(P)[0],bridge:f.pin(P,'bridge')[0],agent:digest(f.config())}});
+    f.lockRows.set('apply',owner);
+    const ts=value=>({value,compare:other=>value-other.value});
+    f.legacyOplog.push({op:'i',o:{...owner,heartbeat:new Date(t0+1)},ts:ts(1)},
+        {op:'u',o2:{_id:'apply'},o:{$v:2,diff:{u:{heartbeat:owner.heartbeat}}},ts:ts(2)});
+    const restarted=await mount(t,f.restart(),persistence().operations);
+    const result=await restarted.send(pathFor(id)+'/resolve',{method:'POST',body:{}}).result;
+    assert.deepEqual(timeouts,[4000],JSON.stringify(result.body));
+    assert.equal(result.status,200);
+    assert.deepEqual(result.body,{operationId:id,status:'not-dispatched',applyOutcome:'not-dispatched'});
+    assert.deepEqual(f.events,['health','commit']);
+    assert.equal(f.lockRows.size,0);
+});
+
 test('unset Add waits for an agent listener that needs six seconds',async t=>{
     let listenerReady,probes=0;
     const f=fixture(t,{healthProbe:({timeout})=>{
         const now=performance.now();
         listenerReady??=now+6000;
-        assert.ok(timeout>0&&timeout<=1000);
+        assert.equal(timeout,4000);
         probes++;
         if(now<listenerReady)throw Object.assign(new Error('listener has not bound'),{code:'ECONNREFUSED'});
         return {status:200};
@@ -593,6 +631,24 @@ test('unset Add retries an Axios readiness timeout with no HTTP reply',async t=>
     assert.deepEqual(f.warnings,[]);
 });
 
+test('unset Add gets a slow HTTP 200 on the first authenticated health request',async t=>{
+    const timeouts=[];
+    const f=fixture(t,{healthProbe:({timeout,signal,maxRedirects})=>{
+        timeouts.push(timeout);
+        assert.ok(signal instanceof AbortSignal);
+        assert.equal(maxRedirects,0);
+        if(timeout<=1600)throw Object.assign(new Error('modeled request deadline'),{code:'AGENT_OBSERVATION_TIMEOUT'});
+        return {status:200};
+    }}),p=await f.run(true);
+    // A one-second timeout on every attempt would only burn the readiness budget.
+    const realNow=performance.now.bind(performance);
+    t.mock.method(performance,'now',()=>realNow()+timeouts.length*16_000);
+    const result=await f.run(false,f.consent(p)).catch(error=>error.code);
+    assert.deepEqual(timeouts,[4000]);
+    assert.equal(result.allowed,true);
+    assert.deepEqual(f.events,lifecycle);
+});
+
 test('unset Add refuses to retry an HTTP authentication failure',async t=>{
     const f=fixture(t,{healthProbe:()=>({status:401})}),p=await f.run(true);
     assert.equal(p.clientChangesConfirmable,true);
@@ -617,7 +673,7 @@ test('unset Add clips the final health probe to the 30-second deadline and rejec
     }}),p=await f.run(true);
     assert.equal(p.clientChangesConfirmable,true);
     await assert.rejects(f.run(false,f.consent(p)),unconfirmed);
-    assert.deepEqual(timeouts,[1000,250]);
+    assert.deepEqual(timeouts,[4000,250]);
     assert.deepEqual(f.events,[...lifecycle.slice(0,7),'health','dispose']);
     assert.equal(f.retained(),true);
     assert.deepEqual(f.warnings,[{event:'rebuild.membership.unknown',phase:'agent-health',reason:'health'}]);

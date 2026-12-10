@@ -5,9 +5,9 @@ const { isDeepStrictEqual: equal } = require('node:util');
 const { bootstrapDirect, deriveRoutes, mainCardBinding, mainCardIdentity, observeMain } = require('./rebuildMainAuthority');
 const { openMainRollbackWire } = require('./rebuildMainRollbackWire');
 const { recoveryPhase, recoveryRefusal } = require('./rebuildMainRecoveryDiagnostics');
+const { observeAgentHealth } = require('./rebuildAgentHealth');
 
 const LIMIT = 8 << 20;
-const AGENT_HEALTH_TIMEOUT_MS = 4000;
 const sha = data => createHash('sha256').update(data).digest('hex');
 const validBytes = bytes => Buffer.isBuffer(bytes) && bytes.length > 0 && bytes.length <= LIMIT;
 const imageMatches = (snapshot, image) => equal(snapshot.metadata, image.metadata) &&
@@ -20,9 +20,9 @@ function need(condition) { if (!condition) throw fail(); }
 // The resolver owns the durable intent and retained owner. This request-local
 // bridge owns the original SSH transports and the stock receiver lifetimes.
 function createMainRecoveryBridge({ stepNodes, touchedNodes, managedByNode, nodes, transports, bindings, directStates = new Map(),
-    verify, verifyAuthority, closeTransports, agentHealthy }) {
+    verify, verifyAuthority, closeTransports, sync }) {
     need(Array.isArray(nodes) && transports instanceof Map && bindings instanceof Map && directStates instanceof Map &&
-        [verify, verifyAuthority, closeTransports, agentHealthy].every(fn => typeof fn === 'function'));
+        [verify, verifyAuthority, closeTransports, sync?._sendAgentRequest].every(fn => typeof fn === 'function'));
     const roster = Object.freeze({ ...stepNodes });
     const entries = new Map(nodes.map(card => [String(card._id), { card, cardPin: mainCardBinding(card) }]));
     need(entries.size === nodes.length && touchedNodes instanceof Set && touchedNodes.size > 0);
@@ -77,7 +77,7 @@ function createMainRecoveryBridge({ stepNodes, touchedNodes, managedByNode, node
         const snapshot = { data: bytes.toString('base64'), metadata: proof.metadata, generation: proof.generation, xray: proof.xray };
         const agent = proof.agent === null ? 'stopped' : 'ready';
         if (agent === 'ready') {
-            await check('health', async () => need(await agentHealthy(entry.card, { timeout: AGENT_HEALTH_TIMEOUT_MS }) === true));
+            await check('health', async () => need(await observeAgentHealth(sync, entry.card, { guard: () => fence(entry) })));
         }
         await check('resample', async () => need(equal(await stockProof(entry), proof)));
         await check('fence', () => fence(entry));

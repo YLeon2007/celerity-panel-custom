@@ -87,10 +87,11 @@ function fixture({ stopped = false, startOnly = false, direct = false, secondOpe
         managedByNode: new Map(fixtures.map(id => [id, ['vless-in']])),
         nodes, transports, bindings, directStates, verify: () => owned, verifyAuthority: () => authorized,
         closeTransports(actual) { assert.equal(actual, transports); events.push(['all', 'close']); },
-        agentHealthy(card, options) {
+        sync: { _sendAgentRequest(card, method, path, body, options) {
+            assert.deepEqual([method, path, body], ['GET', '/health', null]);
             events.push([card._id, 'health']);
-            return typeof health === 'function' ? health(card, options) : health;
-        } });
+            return typeof health === 'function' ? health(card, options) : { status: health ? 200 : 204 };
+        } } });
     return { bridge, work, events, setOwner: value => { owned = value; }, setAuthority: value => { authorized = value; } };
 }
 
@@ -132,11 +133,29 @@ test('recovery accepts a bounded health reply slower than one second', async () 
             code: 'AGENT_OBSERVATION_TIMEOUT',
         });
         assert.equal(timeout, 4000);
-        return true;
+        return { status: 200 };
     } });
     assert.equal((await bridge.observe(nodeId)).agent, 'ready');
     assert.deepEqual(events, [[nodeId, 'health']]);
     assert.equal(await bridge.close(), true);
+});
+
+test('recovery retries a transient health observation once under the current owner', async () => {
+    for (const scenario of ['healthy', 'unavailable', 'owner-lost']) {
+        let probes = 0;
+        const f = fixture({ health(_card, { timeout }) {
+            assert.equal(timeout, 4000);
+            if (++probes === 2 && scenario === 'healthy') return { status: 200 };
+            if (scenario === 'owner-lost') f.setOwner(false);
+            throw Object.assign(new Error('listener refused'), { code: 'ECONNREFUSED' });
+        } });
+        const observation = f.bridge.observe(fixtures[0]);
+        if (scenario === 'healthy') assert.equal((await observation).agent, 'ready');
+        else await assert.rejects(observation);
+        assert.equal(probes, scenario === 'owner-lost' ? 1 : 2);
+        assert.deepEqual(actions(f.events), []);
+        assert.equal(await f.bridge.close(), true);
+    }
 });
 
 test('refuses unsafe inverse handoff on a same-byte generation change in the held read', async () => {

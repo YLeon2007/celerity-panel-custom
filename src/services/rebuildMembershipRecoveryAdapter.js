@@ -12,6 +12,7 @@ const { membershipWriterDrained } = require('./rebuildMembershipWriterFence');
 const { realityEndpoints } = require('./rebuildRealityFingerprint');
 const { legacyMembershipChange } = require('./rebuildLegacyMembershipTarget');
 const { componentFor } = require('./rebuildCoordinator');
+const { observeAgentHealth } = require('./rebuildAgentHealth');
 
 const fail = code => Object.assign(new Error(code), { code });
 const sortEntries = rows => [...rows].sort(([a], [b]) => a.localeCompare(b));
@@ -20,7 +21,7 @@ const rolesFor = cards => new Map(cards.map(card => [String(card._id),card.role 
 
 function createMembershipRecoveryAdapter({ Link, Node, locks, installedStates, openTransports, usingTransports,
     ordinaryRelayPeers, relayBindingIdentity, verifyTunnelTrust, assertNoRelayAccountIntent, invalidate, settle,
-    recomposeLegacy, agentHealthy }) {
+    recomposeLegacy, sync }) {
     const hosts = (bindings, cores) => digest({
         bindings: sortEntries(bindings).map(([id,grant]) => [id,relayBindingIdentity(grant)]), cores: sortEntries(cores),
     });
@@ -87,7 +88,11 @@ function createMembershipRecoveryAdapter({ Link, Node, locks, installedStates, o
                 preimage.agent === first.main.agentConfigPin.sha256 && !profiles.includes('peer');
             if (profiles.length && !before) return {reason:'mismatch',profiles};
             if (before && !profiles.length) return {reason:'mismatch'};
-            if (!first.main.xrayLoadedMain || !await agentHealthy(card)) return {reason:'unconfirmed'};
+            if (!first.main.xrayLoadedMain || !await observeAgentHealth(sync, card, { guard: async () => {
+                await verify();
+                if (await reader.verifyMainConnection() !== true) throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                await verify();
+            } })) return {reason:'unconfirmed'};
             const second = await sample(), current = await snapshot(ids);
             if (!equal(first,second) || current.business !== original.business ||
                 (await compose(current)).fingerprint !== target.fingerprint) return {reason:'mismatch'};

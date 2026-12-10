@@ -1,9 +1,9 @@
 'use strict';
 
 const { isDeepStrictEqual: equal } = require('node:util');
-const { setTimeout: pause } = require('node:timers/promises');
 const { profileBytes, profileSha256 } = require('./rebuildTransport');
 const { stockSyncIsNoop } = require('./rebuildTransitMainApply');
+const { observeAgentHealth } = require('./rebuildAgentHealth');
 
 const failure = code => Object.assign(new Error(code), { code });
 const need = (value, code = 'REBUILD_PREVIEW_CHANGED') => { if (!value) throw failure(code); };
@@ -83,33 +83,11 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
         return proof;
     };
     const ready = async guard => {
-        const until = performance.now() + agentReadinessBudgetMs;
+        const deadline = performance.now() + agentReadinessBudgetMs;
         const unready = 'REBUILD_MEMBERSHIP_AGENT_UNREADY';
-        while (performance.now() < until) {
-            await guard();
-            const timeout = Math.min(1000, Math.floor(until - performance.now()));
-            need(timeout > 0, unready);
-            let reply;
-            try {
-                reply = await sync._sendAgentRequest(card, 'GET', '/health', null, { timeout });
-            } catch (error) {
-                // A started Type=simple unit may not yet listen. Retry only
-                // bounded readiness observations, never the start or /sync.
-                // Axios can report its request timer before the AbortSignal.
-                const axiosTimeout = error?.isAxiosError === true && error.request && error.code === 'ECONNABORTED';
-                if (error?.response || error?.request?.res || error?.httpStatus != null ||
-                    (!axiosTimeout && !['ECONNREFUSED', 'AGENT_OBSERVATION_TIMEOUT'].includes(error?.code))) throw error;
-                const remaining = until - performance.now();
-                if (remaining <= 0) break;
-                await pause(Math.min(100, remaining));
-                continue;
-            }
-            need(reply?.status === 200 && performance.now() < until, unready);
-            await guard();
-            need(performance.now() < until, unready);
-            return;
-        }
-        throw failure(unready);
+        need(await observeAgentHealth(sync, card, { guard, deadline }), unready);
+        await guard();
+        need(performance.now() < deadline, unready);
     };
     try {
         await verifyTrust();
