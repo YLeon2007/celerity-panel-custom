@@ -2067,6 +2067,7 @@
         "REBUILD_ORDINARY_SCOPED_NATIVE_READINESS": "节点未确认已具备安全切换条件。",
         "REBUILD_ORDINARY_SCOPED_PATH_READINESS": "无法确认切换方案所需的路由检查已就绪。",
         "REBUILD_ORDINARY_SCOPED_WINDOW_READINESS": "无法确认所有相关节点已为受保护的切换窗口做好准备。",
+        "REBUILD_NODE_PYTHON_STDLIB_MISSING": "节点缺少 Python 标准库（python3 / libpython3-stdlib 软件包）",
         "REBUILD_ORDINARY_SCOPED_INSPECTION": "无法获得专用路由的检查结果。"
       },
       "scopedNoChanges": "节点配置已与目标配置一致，包括专用的多级中继通道。确认后不会重写配置、重启服务或更新已应用的链路记录。",

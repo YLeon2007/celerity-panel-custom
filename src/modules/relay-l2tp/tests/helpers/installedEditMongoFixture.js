@@ -17,7 +17,7 @@ const portClosed = port => new Promise(resolve => {
     socket.once('connect', () => { socket.destroy(); resolve(false); });
     socket.once('error', error => resolve(error.code === 'ECONNREFUSED'));
 });
-function fixture() {
+function fixture({ shutdownTimeoutMs = 15000 } = {}) {
     let child, directory, connection, database, port, models, evidence;
     const commands = [], lifecycle = {}, sessions = [];
     const guarded = () => {
@@ -115,7 +115,7 @@ function fixture() {
                     assert.equal(await startTicks(child.pid), lifecycle.startTicks, 'signal only the exact owned child');
                     const exit = new Promise(resolve => child.once('exit', resolve)); child.kill('SIGTERM');
                     await Promise.race([exit, new Promise((_, reject) => {
-                        const timer = setTimeout(() => reject(Error('owned mongod did not terminate')), 15000); timer.unref();
+                        const timer = setTimeout(() => reject(Error('owned mongod did not terminate')), shutdownTimeoutMs); timer.unref();
                     })]);
                 } catch (error) { errors.push(error.message); }
             }

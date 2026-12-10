@@ -11,7 +11,7 @@ const STAT = { bigint: true };
 
 // Only the three private directories are managed here. The existing /app/data
 // mount is a deployment prerequisite; never provision or repair its ancestors.
-function initializeRebuildMainStorage(dataDirectory = DATA_DIRECTORY) {
+function checkStorage(dataDirectory, initialize) {
     const opened = [];
     let location = dataDirectory;
     try {
@@ -35,6 +35,10 @@ function initializeRebuildMainStorage(dataDirectory = DATA_DIRECTORY) {
                 fd = fs.openSync(at, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
             } catch (error) {
                 if (!privateDir || error.code !== 'ENOENT') throw error;
+                if (!initialize) {
+                    fs.accessSync(`/proc/self/fd/${parent.fd}`, fs.constants.W_OK | fs.constants.X_OK);
+                    return;
+                }
                 try { fs.mkdirSync(at, { mode: 0o700 }); }
                 catch (error) { if (error.code !== 'EEXIST') throw error; }
                 // Validate the observed inode even if a concurrent start made it.
@@ -42,17 +46,20 @@ function initializeRebuildMainStorage(dataDirectory = DATA_DIRECTORY) {
             }
             const dir = { fd, absolute: location, privateDir };
             opened.push(dir);
-            if (privateDir) checkPrivate(fs.fstatSync(fd, STAT));
+            if (privateDir) {
+                checkPrivate(fs.fstatSync(fd, STAT));
+                if (!initialize) fs.accessSync(`/proc/self/fd/${fd}`, fs.constants.W_OK | fs.constants.X_OK);
+            }
             return dir;
         };
         let data = open();
         for (const part of dataDirectory.slice(1).split('/')) data = open(data, part);
         const root = open(data, ROOT_NAME, true);
-        const leaves = NAMES.map(name => open(root, name, true));
+        const leaves = root ? NAMES.map(name => open(root, name, true)).filter(Boolean) : [];
 
         // Sync children before the parent entries, including after an interrupted
         // startup that may already have created some of these directories.
-        for (const dir of [...leaves, root, data]) {
+        for (const dir of initialize ? [...leaves, root, data] : []) {
             location = dir.absolute;
             fs.fsyncSync(dir.fd);
         }
@@ -73,4 +80,6 @@ function initializeRebuildMainStorage(dataDirectory = DATA_DIRECTORY) {
     }
 }
 
-module.exports = { initializeRebuildMainStorage, PATHS };
+const inspectRebuildMainStorage = (dataDirectory = DATA_DIRECTORY) => checkStorage(dataDirectory, false);
+const initializeRebuildMainStorage = (dataDirectory = DATA_DIRECTORY) => checkStorage(dataDirectory, true);
+module.exports = { initializeRebuildMainStorage, inspectRebuildMainStorage, PATHS };

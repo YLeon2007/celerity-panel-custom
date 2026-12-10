@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { initializeRebuildMainStorage, PATHS } = require('../rebuildMainStorage');
+const { initializeRebuildMainStorage, inspectRebuildMainStorage, PATHS } = require('../rebuildMainStorage');
 const { createFileCutoverJournal } = require('../rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
 const REFUSED = { code: 'REBUILD_MAIN_STORAGE_REFUSED' };
@@ -26,6 +26,23 @@ test('MAIN authority and startup share the fixed absolute storage paths', () => 
     assert.deepEqual(PATHS, {
         journal: '/app/data/rebuild-main/journal', artifacts: '/app/data/rebuild-main/artifacts',
     });
+});
+
+test('Preview checks the same private state directory without creating or repairing it', t => {
+    const f = fixture(t);
+    const before = metadata(f.data);
+    inspectRebuildMainStorage(f.data);
+    assert.deepEqual(metadata(f.data), before);
+    assert.deepEqual(fs.readdirSync(f.data), []);
+    initializeRebuildMainStorage(f.data);
+    const paths = Object.values(f);
+    const pins = paths.map(metadata);
+    inspectRebuildMainStorage(f.data);
+    assert.deepEqual(paths.map(metadata), pins);
+    fs.chmodSync(f.journal, 0o750);
+    assert.throws(() => inspectRebuildMainStorage(f.data), REFUSED);
+    assert.throws(() => initializeRebuildMainStorage(f.data), REFUSED);
+    assert.equal(fs.statSync(f.journal).mode & 0o7777, 0o750);
 });
 
 test('creates private directories usable by the stores and leaves existing state alone on restart', t => {

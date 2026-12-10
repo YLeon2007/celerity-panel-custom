@@ -32,7 +32,8 @@ const bootstrap = machineId => ({ machineId, managed: ['fixture-tag'], direct: n
 const rollbackSteps = [{ stepId: 'step-1', currentSha256: 'a'.repeat(64), targetSha256: 'b'.repeat(64) }];
 const directModule = require.resolve('../rebuildRelayDirect');
 require.cache[directModule] = { exports: { bundledMainReceiverCommand(options, proof) {
-    assert.deepEqual(options, { ...bootstrap(options.machineId), ...(options.rollbackOnly && { rollbackOnly: true, rollbackSteps }) });
+    assert.deepEqual(options, { ...bootstrap(options.machineId), ...(options.rollbackOnly && { rollbackOnly: true, rollbackSteps }),
+        ...(options.scopedStop && { scopedStop: options.scopedStop }) });
     assert.equal(proof, proofBytes);
     return { command: MAIN, preamble: Buffer.from(PREAMBLE) };
 }, bundledMainFingerprintCommand: () => 'fixture fingerprint' } };
@@ -67,7 +68,7 @@ function fixture(t, { machine = MACHINE, deferOpen = false, factory = createBoun
             }
             writes.push(String(bytes));
             done();
-            if (String(bytes) !== PREAMBLE) this.emit('data', Buffer.from('{"ok":true}\n'));
+            if (String(bytes) !== PREAMBLE) this.emit('data', Buffer.from(state.scopedReply ?? '{"ok":true}\n'));
             return true;
         },
         end(done) {
@@ -148,6 +149,35 @@ test('only an attested bound transport opens the fixed receiver; held frames and
     assert.deepEqual(f.writes, [PREAMBLE, '{"action":"read"}\n']);
     assert.deepEqual(f.calls, [ATTEST, ARCH, MAIN]);
     assert.deepEqual(f.counts(), { dials: 1, eof: 1, closes: 0 });
+});
+
+test('read-only scoped MAIN uses the original socket and requires hold, release and attested exit', async t => {
+    const priorEnv = process.env;
+    process.env = { ...priorEnv, NODE_ENV: 'production' };
+    delete process.env.C3_REBUILD_CHAIN_APPLY;
+    t.after(() => { process.env = priorEnv; });
+    for (const mode of ['success', 'hold refused', 'missing exit']) await t.test(mode, async t => {
+        const f = fixture(t);
+        f.state.scopedReply = mode === 'hold refused' ? '{"ok":false,"reason":"REBUILD_MAIN_FLOCK"}\n' : '{"ok":true,"value":null}\n';
+        f.state.attestExit = mode === 'success';
+        await f.transport.attest();
+        const options = { ...f.options, bootstrap: { ...f.options.bootstrap, scopedStop: {} } };
+        const opening = f.transport.openOrdinaryScopedReadWindow(options);
+        if (mode === 'hold refused') {
+            await fails(opening, OWNER);
+            assert.deepEqual(f.writes, [PREAMBLE, '{"action":"hold"}\n']);
+            assert.equal(f.socket.destroyed, true);
+            return;
+        }
+        const window = await opening;
+        assert.deepEqual(Object.keys(window), ['release']);
+        assert.deepEqual(f.writes, [PREAMBLE, '{"action":"hold"}\n']);
+        if (mode === 'success') await window.release();
+        else await fails(window.release(), 'SSH_HELD_PROTOCOL');
+        await fails(window.release(), USED);
+        assert.deepEqual(f.writes, [PREAMBLE, '{"action":"hold"}\n', '{"action":"release"}\n']);
+        assert.equal(f.counts().dials, 1);
+    });
 });
 
 test('rollback uses the original socket and requires its successful SSH exit status', async t => {

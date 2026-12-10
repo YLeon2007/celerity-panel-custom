@@ -447,6 +447,11 @@
                 : labels.accountExitPortsUnconfirmed;
             return { title: labels.refused, message: message || labels.unavailable };
         }
+        if (error?.code === 'REBUILD_NODE_PYTHON_STDLIB_MISSING' && error.outcome === 'not-dispatched' &&
+            error.retryAllowed === false && publicId(error.nodeId)) {
+            const message = ordinaryScopedRefusalText(labels, error.code);
+            if (message) return { title: labels.refused, message: `${message} (#${error.nodeId})` };
+        }
         if (['REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY'].includes(error?.code) &&
             error.outcome === 'not-dispatched' && error.retryAllowed === false) {
             const message = ordinaryScopedRefusalText(labels, error.reason);
@@ -530,7 +535,9 @@
             const reason = ordinaryScopedRefusalText(labels, code)
                 || (report.transitRefusal === 'portal-scoped-lifecycle-unavailable' ? labels.portalScopedLifecycleUnavailable
                     : report.transitRefusal === 'live-scoped-transition-unavailable' ? labels.liveScopedTransitionUnavailable : labels.transitBlocked);
-            text.warning = [text.warning, reason].filter(Boolean).join('\n\n');
+            const nodeId = report.transitRefusal?.detail?.nodeId;
+            const node = code === 'REBUILD_NODE_PYTHON_STDLIB_MISSING' && publicId(nodeId) ? ` (#${nodeId})` : '';
+            text.warning = [text.warning, reason && `${reason}${node}`].filter(Boolean).join('\n\n');
         }
         if (report.noChanges === true && !removing) text.details = [labels.scopedNoChanges, text.details].filter(Boolean).join('\n\n');
         const blocked = Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||

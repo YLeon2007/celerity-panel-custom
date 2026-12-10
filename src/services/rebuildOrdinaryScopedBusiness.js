@@ -85,11 +85,11 @@ function publishLink(link, roles, mainSha256) {
  * consulting the pre-settlement database binding. `verifyCommitConnections`
  * is the synchronous check of the original, non-reconnectable connections.
  */
-async function prepareOrdinaryScopedBusiness({ Node, Link, stageInput, verify, retain, verifyScope, invalidate } = {}) {
+async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyScope, invalidate }, preview) {
     const db = Node?.db;
     const portalId = stageInput?.portalId, inboundTag = stageInput?.inboundTag;
-    need(ordinary() && cutoverOwner(retain)?.nonStale === true && db && db === Link?.db &&
-        [verify, verifyScope, invalidate].every(fn => typeof fn === 'function') && id(portalId) && digest(stageInput.admissionSha256) &&
+    need(ordinary() && (preview || cutoverOwner(retain)?.nonStale === true && typeof invalidate === 'function') && db && db === Link?.db &&
+        [verify, verifyScope].every(fn => typeof fn === 'function') && id(portalId) && digest(stageInput.admissionSha256) &&
         Array.isArray(stageInput.nodes) && Array.isArray(stageInput.links) && Array.isArray(stageInput.composition?.nodes));
     const verifyWriter = applyWriterVerifier(db);
     const nodeIds = stageInput.nodes.map(node => node.id).sort(), members = new Set(nodeIds);
@@ -179,6 +179,7 @@ async function prepareOrdinaryScopedBusiness({ Node, Link, stageInput, verify, r
     };
     await checkPreimages();
     await scope();
+    if (preview) return Object.freeze({ plan, plannerInput: images.plannerInput });
     let started = false;
     return Object.freeze({
         // Expose the immutable plan for host-window admission and keep the
@@ -312,4 +313,6 @@ async function prepareOrdinaryScopedBusiness({ Node, Link, stageInput, verify, r
     });
 }
 
-module.exports = { prepareOrdinaryScopedBusiness };
+const inspectOrdinaryScopedBusiness = input => prepareBusiness(input ?? {}, true);
+const prepareOrdinaryScopedBusiness = input => prepareBusiness(input ?? {}, false);
+module.exports = { prepareOrdinaryScopedBusiness, inspectOrdinaryScopedBusiness };

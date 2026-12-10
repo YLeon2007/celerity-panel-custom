@@ -8,6 +8,8 @@ const { prepareOrdinaryScopedGeoWitnesses } = require('./rebuildOrdinaryScopedGe
 const { createOrdinaryScopedPathNative } = require('./rebuildOrdinaryScopedPathNative');
 const { planOrdinaryScopedPathObservations, createOrdinaryScopedPathObserver } = require('./rebuildOrdinaryScopedPathProof');
 const { markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { markScopeFailure } = require('./rebuildOrdinaryScopedRefusals');
+const { observeProfilePins } = require('./rebuildOrdinaryLifecycle');
 
 const unproved = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_PATH_UNPROVED'), {
     code: 'REBUILD_ORDINARY_SCOPED_PATH_UNPROVED',
@@ -59,7 +61,56 @@ async function prepareOrdinaryScopedNative(input) {
         }
         return true;
     }
-    return Object.freeze({ ...admission, binding, addresses, readHost, testMain, verifyOpening });
+    async function verifyPreviewOpening(businessPath) {
+        const operationId = randomUUID();
+        const identity = { scope: operationId, operationId, fenceId: randomUUID(), planDigest: businessPath.planDigest };
+        const windows = [];
+        const verifyOwner = async () => performance.now() < deadline && await verify() === true;
+        let failure;
+        async function verifyDirect() {
+            for (const [nodeId, peer] of input.peers) {
+                try {
+                    const { transport } = peer;
+                    if (await transport.verifyMainConnection() !== true ||
+                        await input.readDirectAuthority(nodeId, transport) !== peer.direct ||
+                        await transport.verifyMainConnection() !== true) throw unproved();
+                } catch { throw markScopeFailure(unproved(), { code: 'SCOPE:DIRECT', nodeId }); }
+            }
+        }
+        try {
+            await verifyDirect();
+            for (const [nodeId, { transport }] of input.peers) {
+                if (!admission.bootstraps.has(nodeId)) continue;
+                const bootstrap = admission.bootstraps.get(nodeId);
+                const verifyWindowOwner = async () => await verifyOwner() && await transport.verifyMainConnection() === true;
+                try {
+                    const window = await transport.openOrdinaryScopedReadWindow({
+                        bootstrap: { ...bootstrap, scopedStop: { ...identity, nodeId } },
+                        timeout: Math.floor(deadline - performance.now()), maxFrameBytes: 1024, verifyOwner: verifyWindowOwner,
+                    });
+                    windows.push({ nodeId, window });
+                } catch (error) {
+                    throw markScopeFailure(error, { code: 'SCOPE:ACQUIRE', nodeId, reason: 'OPEN' });
+                }
+            }
+            await verifyOpening(businessPath, identity);
+            await verifyDirect();
+            for (const [nodeId, peer] of input.peers) {
+                for (const profile of ['main', 'bridge']) try {
+                    const [[sha256, generation]] = await observeProfilePins(peer.transport, profile === 'bridge');
+                    if (!equal({ sha256, generation: generation.join(':') }, pins[`${nodeId}:${profile}`])) throw unproved();
+                } catch { throw markScopeFailure(unproved(), { code: 'SCOPE:OPENING', nodeId }); }
+            }
+            await verifyDirect();
+        } catch (error) { failure = error; }
+        for (const { nodeId, window } of windows.reverse()) {
+            try { await window.release(); }
+            catch (error) { failure ??= markScopeFailure(error, { code: 'SCOPE:OPENING', nodeId }); }
+        }
+        if (failure) throw failure;
+        if (!await verifyOwner()) throw markScopeFailure(unproved(), { code: 'SCOPE:AUTHORITY' });
+    }
+    return Object.freeze({ ...admission, binding, addresses, readHost, testMain, verifyOpening, verifyPreviewOpening });
 }
 
 module.exports = { prepareOrdinaryScopedNative };

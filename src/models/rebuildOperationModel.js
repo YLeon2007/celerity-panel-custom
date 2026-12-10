@@ -3,7 +3,7 @@
 const { Schema, model } = require('mongoose');
 const { steps, statuses, results, errors, kinds } = require('../services/rebuildOperationProgress');
 const { nativeDetailCodes } = require('../services/rebuildOrdinaryScopedNativeDiagnostics');
-const { ordinaryScopedReasons, activationRefusalCode, scopedUnknownCode, activationDetailCodes, pinDiffs, acquisitionReasons } = require('../services/rebuildOrdinaryScopedRefusals');
+const { ordinaryScopedReasons, pythonStdlibMissing, activationRefusalCode, scopedUnknownCode, activationDetailCodes, pinDiffs, acquisitionReasons } = require('../services/rebuildOrdinaryScopedRefusals');
 const phase = {
     step: { type: String, enum: steps }, nodeName: String, index: Number, count: Number,
 };
@@ -15,8 +15,9 @@ const event = new Schema({ ...phase, at: Date, result: { type: String, enum: res
 const schema = new Schema({ _id: String, binding: String, kind: { type: String, enum: kinds }, status: { type: String, enum: statuses },
     completed: Number, total: Number, current: stage,
     error: { type: String, enum: errors }, events: { type: [event], default: undefined },
-    transitRefusal: new Schema({ code: { type: String, enum: [ordinaryScopedReasons.NATIVE_READINESS, activationRefusalCode, scopedUnknownCode] },
-        detail: { code: { type: String, enum: [...nativeDetailCodes, ...activationDetailCodes] },
+    transitRefusal: new Schema({ code: { type: String, enum: [ordinaryScopedReasons.NATIVE_READINESS, ordinaryScopedReasons.WINDOW_READINESS,
+        pythonStdlibMissing, activationRefusalCode, scopedUnknownCode] },
+        detail: { code: { type: String, enum: [...nativeDetailCodes, ...activationDetailCodes, pythonStdlibMissing] },
             nodeId: { type: String, match: /^[a-f0-9]{24}(?![\s\S])/ },
             profile: { type: String, enum: ['main', 'bridge'] }, pinDiff: { type: String, enum: pinDiffs },
             reason: { type: String, enum: acquisitionReasons } },

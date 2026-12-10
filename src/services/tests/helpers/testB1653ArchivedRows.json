@@ -1,0 +1,860 @@
+{
+  "db": {
+    "hynodes": [
+      {
+        "_id": "a00000000000000000000001",
+        "type": "xray",
+        "active": true,
+        "cascadeRole": "portal",
+        "useCustomConfig": false,
+        "status": "online",
+        "port": 18443,
+        "xray": {
+          "inboundTag": "vless-in",
+          "security": "reality",
+          "transport": "tcp",
+          "flow": "xtls-rprx-vision",
+          "extraInbounds": [
+            {
+              "inboundTag": "vless-extra",
+              "port": 18444,
+              "transport": "tcp",
+              "security": "reality",
+              "flow": "xtls-rprx-vision",
+              "relayExitNodeId": "a00000000000000000000006"
+            }
+          ]
+        },
+        "rebuildExtraInboundRelayExitPins": [
+          "b00000000000000000000001",
+          "b00000000000000000000005",
+          "b00000000000000000000006",
+          "draft:b00000000000000000000001",
+          "draft:b00000000000000000000005",
+          "draft:b00000000000000000000006"
+        ],
+        "rebuildAppliedExtraInbounds": {
+          "v": 1,
+          "extras": [
+            {
+              "tag": "vless-extra",
+              "client": {
+                "port": 18444,
+                "transport": "tcp",
+                "security": "reality",
+                "flow": "xtls-rprx-vision"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "_id": "a00000000000000000000002",
+        "type": "xray",
+        "active": true,
+        "cascadeRole": "relay",
+        "useCustomConfig": false,
+        "status": "online",
+        "port": 18443,
+        "xray": {
+          "inboundTag": "vless-in",
+          "security": "reality",
+          "transport": "tcp",
+          "flow": "xtls-rprx-vision",
+          "extraInbounds": []
+        }
+      },
+      {
+        "_id": "a00000000000000000000003",
+        "type": "xray",
+        "active": true,
+        "cascadeRole": "relay",
+        "useCustomConfig": false,
+        "status": "online",
+        "port": 18443,
+        "xray": {
+          "inboundTag": "vless-in",
+          "security": "reality",
+          "transport": "tcp",
+          "flow": "xtls-rprx-vision",
+          "extraInbounds": []
+        }
+      },
+      {
+        "_id": "a00000000000000000000004",
+        "type": "xray",
+        "active": false,
+        "cascadeRole": "relay",
+        "useCustomConfig": false,
+        "status": "unknown",
+        "port": 8443,
+        "xray": {
+          "inboundTag": "vless-in",
+          "security": "reality",
+          "transport": "tcp",
+          "flow": "xtls-rprx-vision",
+          "extraInbounds": []
+        }
+      },
+      {
+        "_id": "a00000000000000000000005",
+        "type": "xray",
+        "active": true,
+        "cascadeRole": "bridge",
+        "useCustomConfig": false,
+        "status": "unknown",
+        "port": 443,
+        "xray": {
+          "inboundTag": "vless-in",
+          "security": "reality",
+          "transport": "tcp",
+          "flow": "xtls-rprx-vision",
+          "extraInbounds": []
+        }
+      },
+      {
+        "_id": "a00000000000000000000006",
+        "type": "xray",
+        "active": true,
+        "cascadeRole": "bridge",
+        "useCustomConfig": false,
+        "status": "unknown",
+        "port": 443,
+        "xray": {
+          "inboundTag": "vless-in",
+          "security": "reality",
+          "transport": "tcp",
+          "flow": "xtls-rprx-vision",
+          "extraInbounds": []
+        }
+      }
+    ],
+    "cascadelinks": [
+      {
+        "_id": "b00000000000000000000001",
+        "portalNode": "a00000000000000000000001",
+        "bridgeNode": "a00000000000000000000002",
+        "active": true,
+        "mode": "reverse",
+        "status": "deployed",
+        "autoDeploy": false,
+        "priority": 100,
+        "tunnelPort": 41000,
+        "tunnelProtocol": "vless",
+        "tunnelSecurity": "none",
+        "tunnelTransport": "tcp",
+        "geoRouting": {
+          "enabled": false,
+          "domains": [],
+          "geoip": []
+        },
+        "rebuildApplied": {
+          "mode": "reverse",
+          "protocol": "vless",
+          "port": 41000,
+          "listener": "a00000000000000000000001"
+        },
+        "rebuildExit": null,
+        "rebuildAppliedExit": null
+      },
+      {
+        "_id": "b00000000000000000000002",
+        "portalNode": "a00000000000000000000003",
+        "bridgeNode": "a00000000000000000000005",
+        "active": true,
+        "mode": "reverse",
+        "status": "deployed",
+        "autoDeploy": false,
+        "priority": 100,
+        "tunnelPort": 41009,
+        "tunnelProtocol": "vless",
+        "tunnelSecurity": "reality",
+        "tunnelEncryption": "vless-enc",
+        "tunnelTransport": "tcp",
+        "geoRouting": {
+          "enabled": false,
+          "domains": [],
+          "geoip": []
+        },
+        "rebuildApplied": {
+          "mode": "reverse",
+          "protocol": "vless",
+          "port": 41009,
+          "listener": "a00000000000000000000003"
+        }
+      },
+      {
+        "_id": "b00000000000000000000003",
+        "portalNode": "a00000000000000000000002",
+        "bridgeNode": "a00000000000000000000003",
+        "active": true,
+        "mode": "reverse",
+        "status": "deployed",
+        "autoDeploy": false,
+        "priority": 100,
+        "tunnelPort": 41011,
+        "tunnelProtocol": "vless",
+        "tunnelSecurity": "reality",
+        "tunnelEncryption": "vless-enc",
+        "tunnelTransport": "tcp",
+        "geoRouting": {
+          "enabled": false,
+          "domains": [],
+          "geoip": []
+        },
+        "rebuildApplied": {
+          "mode": "reverse",
+          "protocol": "vless",
+          "port": 41011,
+          "listener": "a00000000000000000000002"
+        }
+      },
+      {
+        "_id": "b00000000000000000000004",
+        "portalNode": "a00000000000000000000003",
+        "bridgeNode": "a00000000000000000000005",
+        "active": true,
+        "mode": "reverse",
+        "status": "deployed",
+        "autoDeploy": false,
+        "priority": 200,
+        "tunnelPort": 41012,
+        "tunnelProtocol": "vless",
+        "tunnelSecurity": "reality",
+        "tunnelEncryption": "vless-enc",
+        "tunnelTransport": "tcp",
+        "geoRouting": {
+          "enabled": true,
+          "domains": [
+            "full:geo-1.invalid"
+          ],
+          "geoip": [
+            "192.0.2.2"
+          ]
+        },
+        "rebuildApplied": {
+          "mode": "reverse",
+          "protocol": "vless",
+          "port": 41012,
+          "listener": "a00000000000000000000003"
+        }
+      },
+      {
+        "_id": "b00000000000000000000005",
+        "portalNode": "a00000000000000000000002",
+        "bridgeNode": "a00000000000000000000005",
+        "active": true,
+        "mode": "forward",
+        "status": "offline",
+        "autoDeploy": false,
+        "priority": 200,
+        "tunnelPort": 41003,
+        "tunnelProtocol": "vless",
+        "tunnelSecurity": "none",
+        "tunnelEncryption": "vless-enc",
+        "tunnelTransport": "tcp",
+        "geoRouting": {
+          "enabled": true,
+          "domains": [
+            "full:geo-1.invalid"
+          ],
+          "geoip": [
+            "192.0.2.2"
+          ]
+        },
+        "rebuildApplied": {
+          "mode": "forward",
+          "protocol": "vless",
+          "port": 41003,
+          "listener": "a00000000000000000000005"
+        }
+      },
+      {
+        "_id": "b00000000000000000000006",
+        "portalNode": "a00000000000000000000002",
+        "bridgeNode": "a00000000000000000000006",
+        "active": true,
+        "mode": "forward",
+        "status": "offline",
+        "autoDeploy": false,
+        "priority": 110,
+        "tunnelPort": 41015,
+        "tunnelProtocol": "vless",
+        "tunnelSecurity": "none",
+        "tunnelEncryption": "vless-enc",
+        "tunnelTransport": "tcp",
+        "geoRouting": {
+          "enabled": false,
+          "domains": [],
+          "geoip": []
+        },
+        "rebuildApplied": {
+          "mode": "forward",
+          "protocol": "vless",
+          "port": 41015,
+          "listener": "a00000000000000000000006"
+        }
+      }
+    ],
+    "relayl2tpstates": [
+      {
+        "_id": "a00000000000000000000002",
+        "node": "a00000000000000000000002",
+        "desiredState": "installed",
+        "status": "installed",
+        "routingMode": "follow-relay",
+        "routingVersion": 1,
+        "tproxyPort": 12345,
+        "fwmark": 100,
+        "routeTable": 100
+      },
+      {
+        "_id": "a00000000000000000000004",
+        "node": "a00000000000000000000004",
+        "desiredState": "absent",
+        "status": "not_installed"
+      }
+    ],
+    "c3_rebuild_locks": [],
+    "rebuild_operations": [
+      {
+        "_id": "00000000-0000-4000-8000-000000000001",
+        "kind": "apply",
+        "status": "succeeded",
+        "completed": 6,
+        "total": 6,
+        "revision": 13
+      }
+    ],
+    "c3_rebuild_main_publications": [
+      {
+        "_id": "00000000-0000-4000-8000-000000000002",
+        "version": "rebuild-main-publication-v1"
+      }
+    ]
+  },
+  "observed": {
+    "profiles": [
+      {
+        "nodeId": "a00000000000000000000001",
+        "profile": "main",
+        "config": {
+          "inbounds": [
+            {
+              "protocol": "dokodemo-door",
+              "port": 61000,
+              "tag": "API_INBOUND"
+            },
+            {
+              "protocol": "vless",
+              "port": 18443,
+              "tag": "vless-in",
+              "streamSettings": {
+                "network": "tcp",
+                "security": "reality"
+              }
+            },
+            {
+              "protocol": "vless",
+              "port": 18444,
+              "tag": "vless-extra",
+              "streamSettings": {
+                "network": "tcp",
+                "security": "reality"
+              }
+            },
+            {
+              "protocol": "vless",
+              "port": 41000,
+              "tag": "rebuild-rp-conn-00000001",
+              "streamSettings": {
+                "network": "tcp",
+                "security": "none"
+              }
+            }
+          ],
+          "outbounds": [
+            {
+              "protocol": "blackhole",
+              "tag": "block"
+            }
+          ],
+          "routing": {
+            "rules": [
+              {
+                "type": "field",
+                "outboundTag": "API",
+                "inboundTag": [
+                  "API_INBOUND"
+                ]
+              },
+              {
+                "type": "field",
+                "ruleTag": "rebuild-policy-default",
+                "outboundTag": "rebuild-rp-egress-00000001",
+                "inboundTag": [
+                  "vless-in",
+                  "vless-extra"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      {
+        "nodeId": "a00000000000000000000001",
+        "profile": "bridge",
+        "config": {
+          "inbounds": [],
+          "outbounds": [
+            {
+              "protocol": "blackhole",
+              "tag": "block"
+            }
+          ],
+          "routing": {
+            "rules": []
+          }
+        }
+      },
+      {
+        "nodeId": "a00000000000000000000002",
+        "profile": "main",
+        "config": {
+          "inbounds": [
+            {
+              "protocol": "dokodemo-door",
+              "port": 61000,
+              "tag": "API_INBOUND"
+            },
+            {
+              "protocol": "vless",
+              "port": 18443,
+              "tag": "vless-in",
+              "streamSettings": {
+                "network": "tcp",
+                "security": "reality"
+              }
+            },
+            {
+              "protocol": "vless",
+              "port": 41011,
+              "tag": "rebuild-rp-conn-00000003",
+              "streamSettings": {
+                "network": "tcp",
+                "security": "reality"
+              }
+            },
+            {
+              "protocol": "dokodemo-door",
+              "port": 12345,
+              "tag": "relay-l2tp-a00000000000000000000002",
+              "streamSettings": {}
+            },
+            {
+              "protocol": "socks",
+              "port": 19874,
+              "tag": "rebuild-relay-ingress"
+            }
+          ],
+          "outbounds": [
+            {
+              "protocol": "blackhole",
+              "tag": "block"
+            },
+            {
+              "protocol": "vless",
+              "tag": "rebuild-rp-dial-00000001"
+            },
+            {
+              "protocol": "vless",
+              "tag": "fwd-00000005"
+            },
+            {
+              "protocol": "vless",
+              "tag": "fwd-00000006"
+            },
+            {
+              "protocol": "blackhole",
+              "tag": "rebuild-l2tp-block"
+            },
+            {
+              "protocol": "socks",
+              "tag": "rebuild-l2tp-handoff"
+            }
+          ],
+          "routing": {
+            "rules": [
+              {
+                "type": "field",
+                "outboundTag": "API",
+                "inboundTag": [
+                  "API_INBOUND"
+                ]
+              },
+              {
+                "type": "field",
+                "outboundTag": "rebuild-l2tp-block",
+                "inboundTag": [
+                  "rebuild-relay-ingress"
+                ]
+              },
+              {
+                "type": "field",
+                "outboundTag": "rebuild-l2tp-block",
+                "inboundTag": [
+                  "rebuild-relay-ingress"
+                ]
+              },
+              {
+                "type": "field",
+                "outboundTag": "rebuild-l2tp-block",
+                "inboundTag": [
+                  "relay-l2tp-a00000000000000000000002"
+                ]
+              },
+              {
+                "type": "field",
+                "outboundTag": "rebuild-l2tp-block",
+                "inboundTag": [
+                  "relay-l2tp-a00000000000000000000002"
+                ]
+              },
+              {
+                "type": "field",
+                "ruleTag": "rebuild-policy-geo-0-domain",
+                "outboundTag": "fwd-00000005",
+                "inboundTag": [
+                  "vless-in",
+                  "rebuild-rp-ingress-00000001",
+                  "rebuild-relay-ingress"
+                ]
+              },
+              {
+                "type": "field",
+                "ruleTag": "rebuild-policy-geo-0-ip",
+                "outboundTag": "fwd-00000005",
+                "inboundTag": [
+                  "vless-in",
+                  "rebuild-rp-ingress-00000001",
+                  "rebuild-relay-ingress"
+                ]
+              },
+              {
+                "type": "field",
+                "ruleTag": "rebuild-policy-default",
+                "outboundTag": "rebuild-rp-egress-00000003",
+                "inboundTag": [
+                  "vless-in",
+                  "rebuild-rp-ingress-00000001",
+                  "rebuild-relay-ingress"
+                ]
+              },
+              {
+                "type": "field",
+                "outboundTag": "rebuild-l2tp-handoff",
+                "inboundTag": [
+                  "relay-l2tp-a00000000000000000000002"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      {
+        "nodeId": "a00000000000000000000002",
+        "profile": "bridge",
+        "config": {
+          "inbounds": [],
+          "outbounds": [
+            {
+              "protocol": "blackhole",
+              "tag": "block"
+            }
+          ],
+          "routing": {
+            "rules": []
+          }
+        }
+      },
+      {
+        "nodeId": "a00000000000000000000003",
+        "profile": "main",
+        "config": {
+          "inbounds": [
+            {
+              "protocol": "dokodemo-door",
+              "port": 61000,
+              "tag": "API_INBOUND"
+            },
+            {
+              "protocol": "vless",
+              "port": 18443,
+              "tag": "vless-in",
+              "streamSettings": {
+                "network": "tcp",
+                "security": "reality"
+              }
+            },
+            {
+              "protocol": "vless",
+              "port": 41009,
+              "tag": "rebuild-rp-conn-00000002",
+              "streamSettings": {
+                "network": "tcp",
+                "security": "reality"
+              }
+            },
+            {
+              "protocol": "vless",
+              "port": 41012,
+              "tag": "rebuild-rp-conn-00000004",
+              "streamSettings": {
+                "network": "tcp",
+                "security": "reality"
+              }
+            }
+          ],
+          "outbounds": [
+            {
+              "protocol": "blackhole",
+              "tag": "block"
+            },
+            {
+              "protocol": "vless",
+              "tag": "rebuild-rp-dial-00000003"
+            }
+          ],
+          "routing": {
+            "rules": [
+              {
+                "type": "field",
+                "outboundTag": "API",
+                "inboundTag": [
+                  "API_INBOUND"
+                ]
+              },
+              {
+                "type": "field",
+                "ruleTag": "rebuild-policy-geo-0-domain",
+                "outboundTag": "rebuild-rp-egress-00000004",
+                "inboundTag": [
+                  "vless-in",
+                  "rebuild-rp-ingress-00000003"
+                ]
+              },
+              {
+                "type": "field",
+                "ruleTag": "rebuild-policy-geo-0-ip",
+                "outboundTag": "rebuild-rp-egress-00000004",
+                "inboundTag": [
+                  "vless-in",
+                  "rebuild-rp-ingress-00000003"
+                ]
+              },
+              {
+                "type": "field",
+                "ruleTag": "rebuild-policy-default",
+                "outboundTag": "rebuild-rp-egress-00000002",
+                "inboundTag": [
+                  "vless-in",
+                  "rebuild-rp-ingress-00000003"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      {
+        "nodeId": "a00000000000000000000003",
+        "profile": "bridge",
+        "config": {
+          "inbounds": [],
+          "outbounds": [
+            {
+              "protocol": "blackhole",
+              "tag": "block"
+            }
+          ],
+          "routing": {
+            "rules": []
+          }
+        }
+      },
+      {
+        "nodeId": "a00000000000000000000005",
+        "profile": "main",
+        "config": {
+          "inbounds": [
+            {
+              "protocol": "dokodemo-door",
+              "port": 61000,
+              "tag": "API_INBOUND"
+            }
+          ],
+          "outbounds": [
+            {
+              "protocol": "blackhole",
+              "tag": "block"
+            }
+          ],
+          "routing": {
+            "rules": [
+              {
+                "type": "field",
+                "outboundTag": "API",
+                "inboundTag": [
+                  "API_INBOUND"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      {
+        "nodeId": "a00000000000000000000005",
+        "profile": "bridge",
+        "config": {
+          "inbounds": [
+            {
+              "protocol": "vless",
+              "port": 41003,
+              "tag": "fwd-hop-00000005",
+              "streamSettings": {
+                "network": "tcp",
+                "security": "none"
+              }
+            }
+          ],
+          "outbounds": [
+            {
+              "protocol": "blackhole",
+              "tag": "block"
+            },
+            {
+              "protocol": "vless",
+              "tag": "rebuild-rp-dial-00000002"
+            },
+            {
+              "protocol": "vless",
+              "tag": "rebuild-rp-dial-00000004"
+            },
+            {
+              "protocol": "freedom",
+              "tag": "freedom"
+            }
+          ],
+          "routing": {
+            "rules": [
+              {
+                "type": "field",
+                "outboundTag": "block",
+                "inboundTag": [
+                  "rebuild-rp-ingress-00000002",
+                  "rebuild-rp-ingress-00000004",
+                  "fwd-hop-00000005"
+                ]
+              },
+              {
+                "type": "field",
+                "outboundTag": "freedom",
+                "inboundTag": [
+                  "rebuild-rp-ingress-00000002",
+                  "rebuild-rp-ingress-00000004",
+                  "fwd-hop-00000005"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      {
+        "nodeId": "a00000000000000000000006",
+        "profile": "main",
+        "config": {
+          "inbounds": [
+            {
+              "protocol": "dokodemo-door",
+              "port": 61000,
+              "tag": "API_INBOUND"
+            }
+          ],
+          "outbounds": [
+            {
+              "protocol": "blackhole",
+              "tag": "block"
+            }
+          ],
+          "routing": {
+            "rules": [
+              {
+                "type": "field",
+                "outboundTag": "API",
+                "inboundTag": [
+                  "API_INBOUND"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      {
+        "nodeId": "a00000000000000000000006",
+        "profile": "bridge",
+        "config": {
+          "inbounds": [
+            {
+              "protocol": "vless",
+              "port": 41015,
+              "tag": "fwd-hop-00000006",
+              "streamSettings": {
+                "network": "tcp",
+                "security": "none"
+              }
+            }
+          ],
+          "outbounds": [
+            {
+              "protocol": "blackhole",
+              "tag": "block"
+            },
+            {
+              "protocol": "freedom",
+              "tag": "freedom"
+            }
+          ],
+          "routing": {
+            "rules": [
+              {
+                "type": "field",
+                "outboundTag": "block",
+                "inboundTag": [
+                  "fwd-hop-00000006"
+                ]
+              },
+              {
+                "type": "field",
+                "outboundTag": "freedom",
+                "inboundTag": [
+                  "fwd-hop-00000006"
+                ]
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "audit": {
+    "collections": 34,
+    "advisoryCount": 45,
+    "publicationCount": 37,
+    "absentCollections": [
+      "c3_rebuild_main_recovery",
+      "c3_rebuild_membership_operations"
+    ],
+    "portal": "a00000000000000000000001",
+    "relay": "a00000000000000000000002",
+    "exit": "a00000000000000000000006"
+  }
+}

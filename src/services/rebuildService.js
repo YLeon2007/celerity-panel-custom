@@ -2,7 +2,7 @@
 const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled}=require('./rebuildMode');
 const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,isOrdinaryMembershipConsent,isOrdinaryScopedPreview}=require('./rebuildCoordinator');
-const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired,activationNotDispatched,scopeFailureDetail}=require('./rebuildOrdinaryScopedRefusals');
+const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,activationNotDispatched,scopeFailureDetail}=require('./rebuildOrdinaryScopedRefusals');
 const {nativeDetailForError,projectNativeDetail}=require('./rebuildOrdinaryScopedNativeDiagnostics');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
@@ -46,6 +46,7 @@ const {membershipWriterDrained}=require('./rebuildMembershipWriterFence');
 const scopedDigest=bytes=>createHash('sha256').update(bytes).digest('hex');
 const scopedMode=env=>env.NODE_ENV==='production'&&env.C3_REBUILD_CHAIN_APPLY===undefined&&
     process.env.NODE_ENV==='production'&&process.env.C3_REBUILD_CHAIN_APPLY===undefined;
+const pythonStdlibProbe="exec /usr/bin/timeout -k 1s 5s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -IB -c 'import lzma,hashlib,json,select'";
 
 // The publication intentionally has no selector. Infer a predecessor from
 // the single changed composer rule, then require the stock builder to prove
@@ -1036,8 +1037,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const {deriveOrdinaryScopedStageImages}=require('./rebuildOrdinaryScopedStageImages');
                     const {planOrdinaryScopedActivation}=require('./rebuildOrdinaryScopedApply');
                     const { planOrdinaryScopedPathObservations, createOrdinaryScopedPathObserver }=require('./rebuildOrdinaryScopedPathProof');
-                    const { prepareOrdinaryScopedBusiness }=require('./rebuildOrdinaryScopedBusiness');
-                    if(typeof prepareOrdinaryScopedBusiness!=='function')return observation;
+                    const { prepareOrdinaryScopedBusiness,inspectOrdinaryScopedBusiness }=require('./rebuildOrdinaryScopedBusiness');
+                    if(typeof prepareOrdinaryScopedBusiness!=='function'||typeof inspectOrdinaryScopedBusiness!=='function')return observation;
                     observation=scopedReason.AUTHORITY_OBSERVATION;
                     await verify();
                     const unpinned=composition.nodes.filter(node=>{
@@ -1047,6 +1048,13 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     });
                     if(unpinned.some(node=>String(node._id)===portalId))return portalIdentityRequired;
                     if(unpinned.length)return peerIdentityRequired;
+                    for(const node of composition.nodes){
+                        const nodeId=String(node._id);
+                        const reply=await transports.get(nodeId).observeMain(pythonStdlibProbe);
+                        if([1,127].includes(reply?.code)&&reply.stdout==='')
+                            return {code:pythonStdlibMissing,detail:{code:pythonStdlibMissing,nodeId}};
+                        if(reply?.code!==0||reply.stdout!==''||reply.stderr!=='')return observation;
+                    }
                     const peers=new Map(), roster=[], before=[], current=[];
                     const readDirectAuthority=async(id,transport)=>{
                         if(transport!==transports.get(id))throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
@@ -1092,10 +1100,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const timeout=30*60*1000;
                     observation=scopedReason.NATIVE_READINESS;
                     const native=await prepareOrdinaryScopedNative({images,plan,composition,links,portalId,inboundTag,peers,transports,
-                        states,bindings,sync,verify,verifyOwner,timeout});
+                        states,bindings,sync,verify,verifyOwner,timeout,readDirectAuthority});
                     if(!native||typeof native.binding!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(native.binding)||
                         !(native.bootstraps instanceof Map)||
-                        !['readHost','testMain','verifyReconciled','verifyOpening'].every(method=>typeof native[method]==='function'))
+                        !['readHost','testMain','verifyReconciled','verifyOpening','verifyPreviewOpening'].every(method=>typeof native[method]==='function'))
                         return {code:observation,detail:projectNativeDetail({code:'NATIVE_RESULT',nodeId:portalId})};
                     observation=scopedReason.PATH_READINESS;
                     const previewPath=planOrdinaryScopedPathObservations(images.plannerInput,native.addresses);
@@ -1105,6 +1113,23 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(native.bootstraps.size!==touched.size||[...touched].some(id=>!native.bootstraps.has(id)||
                         typeof transports.get(id)?.openOrdinaryScopedMainWindow!=='function'))return observation;
                     for(const id of touched)peers.get(id).bootstrap=native.bootstraps.get(id);
+                    const verifyBusinessPath=business=>{
+                        const path=planOrdinaryScopedPathObservations(business.plannerInput,native.addresses);
+                        const phases=['prepared','cutover','final','restored'];
+                        if(path.planDigest!==business.plan.planDigest||!isDeepStrictEqual(business.plan.steps,plan.steps)||
+                            phases.some(phase=>!isDeepStrictEqual(path[phase],previewPath[phase])))
+                            throw fail('REBUILD_PREVIEW_CHANGED');
+                        return path;
+                    };
+                    if(req.preview===true){
+                        observation=scopedReason.BUSINESS_READINESS;
+                        require('./rebuildMainStorage').inspectRebuildMainStorage();
+                        const business=await inspectOrdinaryScopedBusiness({Node,Link,stageInput,verify:verifyOwner,verifyScope:verify});
+                        observation=scopedReason.PATH_READINESS;
+                        const businessPath=verifyBusinessPath(business);
+                        observation=scopedReason.NATIVE_READINESS;
+                        await native.verifyPreviewOpening(businessPath);
+                    }
                     observation=scopedReason.AUTHORITY_OBSERVATION;
                     await verify();
                     const binding=scopedDigest(JSON.stringify(['ordinary-scoped-mounted-v1',previewPath,native.binding]));
@@ -1128,13 +1153,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                                     require('./cascadeService')._invalidateTopologyCache();
                                 }});
                             // The business helper joins raw Mongo admission to the composer proof.
-                            step='PATH_PLAN';
-                            path=planOrdinaryScopedPathObservations(business.plannerInput,native.addresses);
-                            const phases=['prepared','cutover','final','restored'];
                             step='PREVIEW_CHANGED';
-                            if(path.planDigest!==business.plan.planDigest||!isDeepStrictEqual(business.plan.steps,plan.steps)||
-                                phases.some(phase=>!isDeepStrictEqual(path[phase],previewPath[phase])))
-                                throw fail('REBUILD_PREVIEW_CHANGED');
+                            path=verifyBusinessPath(business);
                             step='PATH_PLAN';
                             observer=createOrdinaryScopedPathObserver({plan:path,deadline:performance.now()+timeout,
                                 verify:()=>verify(),readHost:request=>native.readHost(request),testMain:request=>native.testMain(request)});
@@ -1170,6 +1190,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     }};
                 }catch(error){
                     if(observation===scopedReason.NATIVE_READINESS){
+                        const opening=scopeFailureDetail(error);
+                        if(opening)return {code:scopedReason.WINDOW_READINESS,detail:opening};
                         const detail=nativeDetailForError(error);
                         if(detail)return {code:observation,detail};
                     }

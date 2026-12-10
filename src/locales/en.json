@@ -1910,6 +1910,7 @@
         "REBUILD_ORDINARY_SCOPED_NATIVE_READINESS": "The nodes did not confirm readiness for safe cutover.",
         "REBUILD_ORDINARY_SCOPED_PATH_READINESS": "Route checks could not be verified for the cutover plan.",
         "REBUILD_ORDINARY_SCOPED_WINDOW_READINESS": "The guarded cutover window could not be verified on all required nodes.",
+        "REBUILD_NODE_PYTHON_STDLIB_MISSING": "The node is missing the Python standard library (python3 / libpython3-stdlib package)",
         "REBUILD_ORDINARY_SCOPED_INSPECTION": "No dedicated route verification result was available."
       },
       "scopedNoChanges": "The node profiles already match the desired configuration, including the dedicated multi-relay channel. Confirming will not rewrite profiles, restart services, or update applied link records.",

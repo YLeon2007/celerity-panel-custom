@@ -488,7 +488,7 @@ async function runGraph(d, req, retire = false) {
             if(req.preview){
                 if(nodeSelectionDisabled)throw fail('REBUILD_NODE_SELECTION_DISABLED');
                 await checkSnapshot();
-                if(d.checkActivation&&!accountActivation&&!ordinaryScoped){await verify(); await d.checkActivation(nodes,retirement,{transitBlocked:scoped,
+                if(d.checkActivation&&!accountActivation&&!ordinaryScoped&&!(transitBlocked&&scopedRefusal)){await verify(); await d.checkActivation(nodes,retirement,{transitBlocked:scoped,
                     ...(admissible&&{clientConsentPreview:true}),
                     ...(accountExitPreviewOnly&&{accountExitPreviewOnly:true})});}
                 await checkSnapshot();

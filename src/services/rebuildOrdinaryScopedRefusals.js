@@ -14,7 +14,8 @@ const steps = [
 const ordinaryScopedReasons = Object.freeze(Object.fromEntries(steps.map(step => [step, `REBUILD_ORDINARY_SCOPED_${step}`])));
 const portalIdentityRequired = 'REBUILD_PORTAL_IDENTITY_REQUIRED';
 const peerIdentityRequired = 'REBUILD_SCOPED_PEER_IDENTITY_REQUIRED';
-const allowlist = new Set([...Object.values(ordinaryScopedReasons), portalIdentityRequired, peerIdentityRequired]);
+const pythonStdlibMissing = 'REBUILD_NODE_PYTHON_STDLIB_MISSING';
+const allowlist = new Set([...Object.values(ordinaryScopedReasons), portalIdentityRequired, peerIdentityRequired, pythonStdlibMissing]);
 const isOrdinaryScopedRefusal = reason => allowlist.has(reason);
 const activationRefusalCode = 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED';
 const scopedUnknownCode = 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN';
@@ -27,9 +28,18 @@ const own = (value, key) => value && Object.getOwnPropertyDescriptor(value, key)
 const scopeFailures = new WeakMap();
 
 function projectNativeTransitRefusal(value) {
-    if (!value || Object.getOwnPropertyDescriptor(value, 'code')?.value !== ordinaryScopedReasons.NATIVE_READINESS) return;
-    const detail = projectNativeDetail(Object.getOwnPropertyDescriptor(value, 'detail')?.value);
-    if (detail) return { code: ordinaryScopedReasons.NATIVE_READINESS, detail };
+    const code = own(value, 'code'), source = own(value, 'detail');
+    if (code === pythonStdlibMissing) {
+        const nodeId = own(source, 'nodeId');
+        if (own(source, 'code') === code && typeof nodeId === 'string' && nodePattern.test(nodeId))
+            return { code, detail: { code, nodeId } };
+    } else if (code === ordinaryScopedReasons.NATIVE_READINESS) {
+        const detail = projectNativeDetail(source);
+        if (detail) return { code, detail };
+    } else if (code === ordinaryScopedReasons.WINDOW_READINESS) {
+        const detail = projectScopeDetail(source);
+        if (detail) return { code, detail };
+    }
 }
 
 function projectTransitRefusal(value) {
@@ -84,6 +94,6 @@ function projectOperationTransitRefusal(value, disposition) {
     if (disposition === (refusal.code === scopedUnknownCode ? 'unknown' : 'refused')) return refusal;
 }
 
-module.exports = { ordinaryScopedReasons, isOrdinaryScopedRefusal, portalIdentityRequired, peerIdentityRequired,
+module.exports = { ordinaryScopedReasons, isOrdinaryScopedRefusal, portalIdentityRequired, peerIdentityRequired, pythonStdlibMissing,
     projectNativeTransitRefusal, projectTransitRefusal, projectOperationTransitRefusal, activationRefusalCode, activationDetailCodes, pinDiffs,
     activationNotDispatched, acquisitionReasons, markScopeFailure, scopeFailureDetail, scopedUnknownCode, scopedUnknownRefusalForError };

@@ -897,15 +897,23 @@ async function getNodeLogs(node, lines = 50) {
 
 // ==================== XRAY SETUP ====================
 
-const XRAY_INSTALL_SCRIPT = `#!/bin/bash
+const xrayInstallScript = needsPython => `#!/bin/bash
 
 echo "=== [1/4] Installing Xray-core ==="
 echo "Checking system..."
 echo "OS: $(cat /etc/os-release 2>/dev/null | grep PRETTY_NAME | cut -d'"' -f2 || uname -a)"
 echo "Arch: $(uname -m)"
 
-# Check if curl is available
-if ! command -v curl &> /dev/null; then
+${needsPython ? `# Keep Python prerequisites in the existing Debian package step.
+if command -v apt-get &> /dev/null; then
+    check_python() { /usr/bin/python3 -IB -c 'import lzma,hashlib,json,select'; }
+    if ! command -v curl &> /dev/null ||
+        [ "$(dpkg-query -W -f='\${db:Status-Status}' python3 2>/dev/null)" != installed ] ||
+        ! check_python 2>/dev/null; then
+        apt-get update && apt-get install -y curl python3 || exit 1
+    fi
+    check_python 2>/dev/null || { echo 'ERROR: Python standard library is unavailable'; exit 1; }
+el` : ''}if ! command -v curl &> /dev/null; then
     echo "curl not found, installing..."
     apt-get update && apt-get install -y curl || yum install -y curl || apk add curl
 fi
@@ -1105,7 +1113,7 @@ async function setupXrayNode(node, options = {}) {
 
         // Install Xray
         log('Installing Xray-core...');
-        const installOutput = await checkedExec(exec, XRAY_INSTALL_SCRIPT, 'Не удалось установить Xray-core.',
+        const installOutput = await checkedExec(exec, xrayInstallScript(exitOnly || ['bridge', 'relay'].includes(node.cascadeRole)), 'Не удалось установить Xray-core.',
             { timeoutMs: 0, usePhaseCodes: false });
         log('Xray-core installed');
         if (installedXrayIs2611(installOutput)) {

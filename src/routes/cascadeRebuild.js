@@ -5,7 +5,7 @@ const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./pane
 const {createRebuildService}=require('../services/rebuildService');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
 const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal}=require('../services/rebuildCoordinator');
-const {isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,projectNativeTransitRefusal,projectTransitRefusal,
+const {isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,projectNativeTransitRefusal,projectTransitRefusal,
     projectOperationTransitRefusal,activationRefusalCode,scopedUnknownRefusalForError}=require('../services/rebuildOrdinaryScopedRefusals');
 const {lifecycleScopedRefusal}=require('../services/rebuildClientChanges');
 const {neighborRefusalForError,componentSshUnavailable}=require('../services/rebuildNeighborRefusal');
@@ -132,7 +132,10 @@ function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
     const copy=key=>t(`network.rebuildPreview.mainCutover.${key}`,lang);
     if(code==='REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE'||account){
         const transitRefusal=previewForError(error)?.transitRefusal;
-        const reason=projectNativeTransitRefusal(transitRefusal)?.code??transitRefusal;
+        const diagnostic=projectNativeTransitRefusal(transitRefusal);
+        const reason=diagnostic?.code??transitRefusal;
+        if(diagnostic?.code===pythonStdlibMissing)return {code:reason,nodeId:diagnostic.detail.nodeId,
+            outcome:'not-dispatched',retryAllowed:false,message:t(`network.rebuildPreview.ordinaryScopedRefusals.${reason}`,lang)};
         if(isOrdinaryScopedRefusal(reason)){
             const key=reason===portalIdentityRequired?'portalIdentityRequired'
                 :reason===peerIdentityRequired?'peerIdentityRequired':`ordinaryScopedRefusals.${reason}`;

@@ -171,7 +171,7 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
             rebuildAppliedMainSha256: bySlot.get(`${link.portalNode}:main`).sha256 })));
     const privateRoot = mkdtempSync(join(tmpdir(), 'scoped-'));
     t.after(() => rmSync(privateRoot, { recursive: true, force: true }));
-    const { initializeRebuildMainStorage } = require('../../services/rebuildMainStorage');
+    const { initializeRebuildMainStorage, inspectRebuildMainStorage } = require('../../services/rebuildMainStorage');
     const PATHS = Object.fromEntries(['journal', 'artifacts'].map(name => [name, join(privateRoot, 'rebuild-main', name)]));
     const peers = new Map(), events = [];
     const machineId = node => f.composition.nodes.find(card => card._id === node).ssh.machineId;
@@ -192,6 +192,11 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
             mainConnectionIssue() { return peers.get(id) === transport ? undefined : 'closed fixture reader'; },
             async read(profile) { return JSON.parse(row(profile).bytes); },
             async observeMain(command) {
+                if (command.includes('import lzma,hashlib,json,select')) {
+                    events.push(`python:${id}`);
+                    return faults.pythonNode === id ? { code: 1, stderr: privateObservation, stdout: '' }
+                        : { code: 0, stderr: '', stdout: '' };
+                }
                 const profiles = command.endsWith('/usr/local/etc/xray/config.json /usr/local/etc/xray-bridge/config.json')
                     ? ['main', 'bridge'] : ['bridge'];
                 if (id === P && (faults.pinRead || faults.heldEstate === 'read')) throw privateObservationError();
@@ -239,8 +244,12 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
                 async readRelayAccountExits() { return new Map(faults.accountExits ? [[R, [{ exit: null }]]] : []); },
             };
             if (name === './rebuildOrdinaryScopedBusiness' && faults.noBusiness) return {};
+            if (name === './rebuildOrdinaryScopedBusiness' && !store) return {
+                ...load.call(this, name, parent, main),
+                inspectOrdinaryScopedBusiness: () => ({ plan: candidate.plan, plannerInput: candidate.images.plannerInput }),
+            };
             if (name === './rebuildOrdinaryScopedStageImages' && faults.noStage) return { deriveOrdinaryScopedStageImages() {} };
-            if (name === './rebuildMainStorage') return { PATHS, initializeRebuildMainStorage() {
+            if (name === './rebuildMainStorage') return { PATHS, inspectRebuildMainStorage() { inspectRebuildMainStorage(privateRoot); }, initializeRebuildMainStorage() {
                 if (faults.businessStorage) throw privateObservationError();
                 events.push('storage');
                 initializeRebuildMainStorage(privateRoot);
@@ -373,7 +382,7 @@ test('mounted portal Save → scoped Preview requires a complete identity on the
     const addresses = { fallbackIP: '192.0.2.254', geoIPs: { 'geoip:ru': '198.51.100.7' } };
     const mounted = await mountStockScoped(t, ({ plan }, noEffect) => ({
         addresses, binding: sha('fixture native preflight'), bootstraps: new Map(plan.steps.map(({ nodeId }) => [nodeId, {}])),
-        readHost: noEffect, testMain: noEffect, verifyReconciled: noEffect, verifyOpening: noEffect,
+        readHost: noEffect, testMain: noEffect, verifyReconciled: noEffect, verifyOpening: noEffect, async verifyPreviewOpening() {},
     }), { business: true, panelSave: true });
     const { app, send, events, store, privateRoot } = mounted;
     const readCard = () => BSON.deserialize(raw(store.current.nodes.get(P)));
@@ -608,7 +617,32 @@ test('mounted Preview and Apply agree on fixed native refusal steps and journal 
 const addresses = { fallbackIP: '192.0.2.254', geoIPs: { 'geoip:ru': '198.51.100.7' } };
 const nativeReady = ({ plan }, noEffect) => ({ binding: plan.planDigest, addresses,
     bootstraps: new Map(plan.steps.map(({ nodeId }) => [nodeId, {}])),
-    readHost: noEffect, testMain: noEffect, verifyReconciled: noEffect, verifyOpening: noEffect });
+    readHost: noEffect, testMain: noEffect, verifyReconciled: noEffect, verifyOpening: noEffect, async verifyPreviewOpening() {} });
+
+test('mounted Preview and Apply identify missing Python stdlib on a chain peer before opening any window', async t => {
+    const faults = {};
+    const m = await mountStockScoped(t, nativeReady, { faults });
+    const before = m.snapshot();
+    const approved = await m.send('/rebuild/preview', { linkId: FIRST });
+    assert.equal(approved.body.allowed, true);
+    assert.ok(m.events.includes(`python:${P}`) && m.events.includes(`python:${R}`));
+    // Fail on a non-portal so a portal-only probe cannot satisfy the test.
+    faults.pythonNode = R;
+    const previewId = randomUUID(), applyId = randomUUID();
+    const preview = await m.send('/rebuild/preview', { linkId: FIRST }, previewId);
+    const apply = await m.send(`/links/${FIRST}/deploy`, { expectedPreview: approved.body.previewId }, applyId);
+    const code = 'REBUILD_NODE_PYTHON_STDLIB_MISSING';
+    const detail = { code, nodeId: R };
+    const refusal = { code, detail };
+    assert.deepEqual([preview.status, preview.body.allowed, preview.body.transitRefusal], [200, false, refusal]);
+    assert.deepEqual([apply.status, apply.body.error.code, apply.body.error.nodeId, apply.body.transitRefusal, apply.body.applyOutcome],
+        [409, code, R, refusal, 'not-dispatched']);
+    assert.equal(apply.body.error.message, 'На узле не хватает стандартной библиотеки Python (пакет python3 / libpython3-stdlib)');
+    for (const id of [previewId, applyId]) assert.deepEqual((await m.app.poll(id)).body.transitRefusal, refusal);
+    assert.doesNotMatch(JSON.stringify([preview.body, apply.body]), /fixture-private/);
+    assert.ok(!m.events.includes('storage') && !m.events.includes('unexpected-effect'));
+    assert.deepEqual(m.snapshot(), before);
+});
 const editObserved = (mounted, edit) => {
     const row = mounted.bySlot.get(`${P}:main`);
     const config = JSON.parse(row.bytes);
@@ -727,7 +761,7 @@ test('mounted forward Preview accepts the prepared receiver and stale Confirm st
     let admission = 'opening generation';
     const mounted = await mountStockScoped(t, ({ plan }, noEffect) => ({
         addresses, binding: sha(admission), bootstraps: new Map(plan.steps.map(({ nodeId }) => [nodeId, {}])),
-        readHost: noEffect, testMain: noEffect, verifyReconciled: noEffect, verifyOpening: noEffect,
+        readHost: noEffect, testMain: noEffect, verifyReconciled: noEffect, verifyOpening: noEffect, async verifyPreviewOpening() {},
     }));
     const { app, send, events, privateRoot } = mounted;
     const before = mounted.snapshot();
@@ -808,6 +842,7 @@ function scopedHostModel() {
             const opening = await observeOpening(path, { scope, operationId: scope, fenceId: randomUUID(), planDigest: plan.planDigest });
             return { addresses, binding: sha(opening.hosts.map(row => JSON.stringify([row.nodeId, row.main, row.bridge])).join('\n')),
                 bootstraps: new Map(plan.steps.map(({ nodeId }) => [nodeId, {}])), readHost, testMain,
+                async verifyPreviewOpening() {},
                 async verifyOpening(path, identity) {
                     const held = await observeOpening(path, identity);
                     return held.hosts.every((row, i) => row.main.invocation === opening.hosts[i].main.invocation);

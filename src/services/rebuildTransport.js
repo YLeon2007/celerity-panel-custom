@@ -208,6 +208,28 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         live();
         return execPinned.openHeld(command,limits);
     }
+    async function openOrdinaryScopedReadWindow({bootstrap,timeout,maxFrameBytes,verifyOwner}){
+        // Use the identical receiver and flock. The caller only receives a
+        // release capability, while the SSH frame gate excludes step actions.
+        let frame='hold';
+        const channel=await openMainWindow({bootstrap,timeout,maxFrameBytes,verifyOwner,attestExit:true,
+            async verifyBeforeFrame(encoded){
+                return encoded===JSON.stringify({action:frame})&&await verifyOwner()===true;
+            }},true);
+        const exchange=async action=>{
+            const reply=await channel.request({action});
+            if(reply?.ok!==true||reply.value!==null||Object.keys(reply).length!==2)
+                throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        };
+        try{await exchange('hold');}
+        catch(error){await channel.abortAndDrain();throw error;}
+        return Object.freeze({async release(){
+            if(frame!=='hold')throw fail('REBUILD_MAIN_WINDOW_USED');
+            frame='release';
+            try{await exchange('release');await channel.finish();}
+            catch(error){await channel.abortAndDrain();throw error;}
+        }});
+    }
     async function run(command,options,write=false,onExec,execute){
         if(closed || runtimeUnsafe || authority && !attested)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
         if(authority){
@@ -660,7 +682,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             return reply;
         }}),
         ...(authority?.verifyMainBinding&&{openMainWindow:options=>openMainWindow(options),
-            openOrdinaryScopedMainWindow:options=>openMainWindow(options,true)}),
+            openOrdinaryScopedMainWindow:options=>openMainWindow(options,true),openOrdinaryScopedReadWindow}),
         ...(authority?.mainApply&&{mainConnectionIssue,async verifyMainConnection(note){
             const refuse=issue=>{note?.(issue);throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');};
             const initial=mainStateIssue();
