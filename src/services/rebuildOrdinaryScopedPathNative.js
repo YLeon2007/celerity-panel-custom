@@ -6,7 +6,7 @@ const { join } = require('node:path');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { markNativeFailure, pathReplyChecks } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
-const SOURCE_SHA256 = '64235b37708a9a5067f3a48571a745dbcac70d62465ad8e2025d1d1777a80ad2';
+const SOURCE_SHA256 = '1294e1ada63708b8006f2b3702741c71de25dfafcb74658fdf7b90411b58d2da';
 const pathRefusals = new Map(pathReplyChecks.map(check => [`${check}\n`, `PATH_REPLY:${check}`]));
 pathRefusals.set('path-systemd\n', 'PATH_SYSTEMD');
 const ARCH = new Map([['x86_64\n', ['amd64', 62]], ['aarch64\n', ['arm64', 183]]]);

@@ -26,6 +26,7 @@ SYSTEMCTL = '/usr/bin/systemctl'
 FILESYSTEM_ROOT = Path('/')
 LIMIT = 1 << 20
 END = 0.0
+check = 'bridge-input'
 EMPTY = ('DropInPaths SourcePath ExecCondition ExecStartPre ExecStartPost ExecStop ExecStopPost ExecReload '
          'PropagatesStopTo PropagatesReloadTo RequiredBy RequisiteOf BoundBy ConsistsOf UpheldBy '
          'TriggeredBy Triggers OnFailure OnSuccess PartOf StopPropagatedFrom').split()
@@ -185,29 +186,44 @@ def unpopulated():
 
 
 def observe(lock, machine, unit_hash, port, running) -> dict[str, Any]:
+    global check
+    check = 'bridge-lock'
     need(directories(SYSTEM)[-1][:2] == [os.fstat(lock).st_dev, os.fstat(lock).st_ino])
+    check = 'bridge-machine'
     need(bounded(MACHINE, 34) in (machine, machine + b'\n'))
+    check = 'bridge-vault'
     need(not os.path.lexists(VAULT))
+    check = 'bridge-boot'
     boot = bounded(PROC / 'sys/kernel/random/boot_id', 37)
     need(re.fullmatch(rb'[0-9a-f-]{36}\n', boot))
+    check = 'bridge-manager-idle'
     idle()
+    check = 'bridge-unit'
     row = bridge_unit(running)
+    check = 'bridge-neighbor-units'
     neighbors = [unit(name, NEIGHBOR) for name in ('xray.service', 'cc-agent.service')]
+    check = 'bridge-fragment'
     fragment, frag, _, _ = read_profile(SYSTEM / UNIT, 16384)
     need(digest(fragment) == unit_hash)
     # No need to read or hash the full executable; inode/proc identity pins it.
+    check = 'bridge-binary'
     directories(XRAY.parent)
     binary = XRAY.lstat()
     need(stat.S_ISREG(binary.st_mode) and binary.st_uid == 0 and not binary.st_mode & 0o7022)
+    check = 'bridge-main-file'
     main, main_pin, _, _ = read_profile(MAIN)
+    check = 'bridge-file'
     bridge, bridge_pin, info, attrs = read_profile(BRIDGE)
     need(not attrs and stat.S_IMODE(info.st_mode) in (0o640, 0o644))
     pid = int(row['MainPID'])
     if running:
+        check = 'bridge-process'
         pid_fd = os.pidfd_open(pid)
         try:
             ticks = process(pid, info, binary)
+            check = 'bridge-listeners'
             sockets(port, pid)
+            check = 'bridge-process'
             poll = select.poll()
             poll.register(pid_fd, select.POLLIN)
             need(not poll.poll(0))
@@ -215,10 +231,15 @@ def observe(lock, machine, unit_hash, port, running) -> dict[str, Any]:
             os.close(pid_fd)
     else:
         ticks = 0
+        check = 'bridge-cgroup'
         unpopulated()
+        check = 'bridge-listeners'
         sockets(port)
+    check = 'bridge-unit-resample'
     need(row == bridge_unit(running))
+    check = 'bridge-manager-idle'
     idle()
+    check = 'bridge-observation'
     immutable = [boot.decode('ascii'), frag, generation(binary), neighbors, main_pin]
     identity = [pid, row['InvocationID'], ticks]
     return dict(generation=digest(encode([immutable, bridge_pin, identity])), identity=identity,
@@ -226,12 +247,16 @@ def observe(lock, machine, unit_hash, port, running) -> dict[str, Any]:
 
 
 def stage_and_publish(lock, machine, unit_hash, port, request):
+    global check
     before = observe(lock, machine, unit_hash, port, True)
+    check = 'bridge-preimage'
     need(request.keys() == {'generation', 'bytes', 'sha256'} and before['generation'] == request['generation'])
+    check = 'bridge-request'
     raw = request['bytes'].encode('utf-8')
     need(0 < len(raw) <= LIMIT and digest(raw) == request['sha256'])
     # Scope defense in depth: the only publication this receiver handles is
     # the listener-free BRIDGE subtraction (no new API/routing or dialer).
+    check = 'bridge-candidate'
     candidate = json.loads(raw)
     need(candidate.keys() == {'log', 'inbounds', 'outbounds', 'routing'} and candidate['inbounds'] == []
          and candidate['outbounds'] == [{'tag': 'block', 'protocol': 'blackhole'},
@@ -240,10 +265,12 @@ def stage_and_publish(lock, machine, unit_hash, port, request):
          and candidate['log'] == {'loglevel': 'warning', 'access': 'none'}
          and candidate['routing'] == {'domainStrategy': 'IPIfNonMatch', 'rules': []})
     pid = before['identity'][0]
+    check = 'bridge-file'
     dir_fd = os.open(BRIDGE.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         s = os.fstat(dir_fd)
         need([s.st_dev, s.st_ino] == before['bridgePin'][1][-1][:2])
+        check = 'bridge-process'
         pid_fd = os.pidfd_open(pid)
         try:
             return publish(lock, machine, unit_hash, port, before, raw, dir_fd, pid_fd)
@@ -254,9 +281,12 @@ def stage_and_publish(lock, machine, unit_hash, port, request):
 
 
 def publish(lock, machine, unit_hash, port, before, raw, directory, pid_fd):
+    global check
+    check = 'bridge-process'
     poll = select.poll()
     poll.register(pid_fd, select.POLLIN)
     need(not poll.poll(0))
+    check = 'bridge-stage'
     remaining(1)
     fd, name = tempfile.mkstemp(prefix='.config.rebuild-unreachable-', suffix='.json', dir=BRIDGE.parent)
     stage = Path(name)
@@ -274,37 +304,51 @@ def publish(lock, machine, unit_hash, port, before, raw, directory, pid_fd):
         need(staged == raw and not attrs and tuple(stage_pin[0][:2]) == own)
         # Same native parser/argv as stock stagePair, but stage only one file
         # inside the DIRECT lock. Never call pair publication or enable units.
+        check = 'bridge-validator'
         subprocess.run([str(XRAY), 'run', '-test', '-config', name], stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=remaining(12), check=True,
                        env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
-        need(observe(lock, machine, unit_hash, port, True)['generation'] == before['generation']
+        resampled = observe(lock, machine, unit_hash, port, True)
+        check = 'bridge-stage-resample'
+        need(resampled['generation'] == before['generation']
              and not poll.poll(0) and read_profile(stage)[1] == stage_pin)
         # Last exact file and digest CAS immediately before the only rename.
+        check = 'bridge-preimage'
         need(read_profile(BRIDGE)[1] == before['bridgePin'])
+        check = 'bridge-publish'
         remaining(1)
         os.replace(stage.name, BRIDGE.name, src_dir_fd=directory, dst_dir_fd=directory)
         own = None
         os.fsync(directory)
         published = observe(lock, machine, unit_hash, port, True)
+        check = 'bridge-publication-proof'
         need(published['bridgePin'][0][:2] == list(stage_pin[0][:2]) and published['bridgePin'][2] == digest(raw)
              and published['immutable'] == before['immutable'] and published['identity'] == before['identity']
              and not poll.poll(0))
         # Stop just the retired invocation. No restart, disable, or daemon-reload.
+        check = 'bridge-stop'
         remaining(1)
         need(command([SYSTEMCTL, 'stop', '--job-mode=fail', '--', UNIT], timeout=25) == '')
+        check = 'bridge-process-death'
         need(poll.poll(0) in ([(pid_fd, select.POLLIN)], [(pid_fd, select.POLLIN | select.POLLHUP)]))
         after = observe(lock, machine, unit_hash, port, False)
+        check = 'bridge-readback-proof'
         need(after['immutable'] == before['immutable'] and after['bridgePin'] == published['bridgePin'])
         return {'generation': after['generation']}
     finally:
         if own is not None:
-            s = os.stat(stage.name, dir_fd=directory, follow_symlinks=False)
-            need((s.st_dev, s.st_ino) == own)
-            os.unlink(stage.name, dir_fd=directory)
+            try:
+                s = os.stat(stage.name, dir_fd=directory, follow_symlinks=False)
+                need((s.st_dev, s.st_ino) == own)
+                os.unlink(stage.name, dir_fd=directory)
+            except Exception:
+                check = 'bridge-cleanup'
+                raise
 
 
 def main():
-    global END
+    global END, check
+    check = 'bridge-input'
     action, machine, unit_hash, port = sys.argv[1:]
     END = time.monotonic() + (75 if action == 'apply' else 15)
     need(os.geteuid() == 0 and re.fullmatch('[0-9a-f]{32}', machine) and re.fullmatch('[0-9a-f]{64}', unit_hash)
@@ -312,9 +356,11 @@ def main():
     machine, port = machine.encode('ascii'), int(port)
     request = None
     if action == 'apply':
+        check = 'bridge-request'
         data = sys.stdin.buffer.read(6 * LIMIT + 4097)
         need(0 < len(data) <= 6 * LIMIT + 4096)
         request = json.loads(data)
+    check = 'bridge-lock'
     directories(SYSTEM)
     fd = os.open(SYSTEM, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -322,18 +368,28 @@ def main():
         if action == 'apply':
             reply = stage_and_publish(fd, machine, unit_hash, port, request)
         else:
+            check = 'bridge-input'
             need(action in ('observe', 'readback'))
             state = observe(fd, machine, unit_hash, port, action == 'observe')
             reply = dict(generation=state['generation'], profiles=state['profiles'])
     finally:
         os.close(fd)
+    check = 'bridge-reply'
     remaining(1)
     sys.stdout.buffer.write(encode(reply) + b'\n')
 
 
-if __name__ == '__main__':
+def run():
     try:
         main()
     except Exception:
-        # Do not transmit profile data, native diagnostics or request contents.
+        # Emit only a source-defined label. Preserve refusal on a closed pipe.
+        try:
+            os.write(1, ('STEP:' + check + '\n').encode('ascii'))
+        except OSError:
+            pass
         sys.exit(70)
+
+
+if __name__ == '__main__':
+    run()

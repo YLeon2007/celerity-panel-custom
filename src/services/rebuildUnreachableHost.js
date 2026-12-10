@@ -8,6 +8,8 @@ const { generateBridgeSystemdService } = require('./configGenerator');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { createUnreachableTransport, profileSha256, profileBytes } = require('./rebuildTransport');
 const { buildUnreachableProfilePlan, verifyUnreachableProfilePlan } = require('./rebuildUnreachableProfiles');
+const { markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { bridgeReplyChecks } = require('./rebuildUnreachableBridgeReplyChecks');
 
 const LIMIT = 1 << 20;
 const UNIT_HASH = profileSha256(generateBridgeSystemdService());
@@ -34,6 +36,7 @@ const keys = (value, expected) => value && equal(Object.keys(value).sort(), expe
 const plannerCodes = new Set(['SCOPE_UNPROVED', 'DEPENDENCY', 'UNSUPPORTED_ROLES', 'APPLIED_UNPROVED', 'SHARED_TOPOLOGY',
     'SHARED_CREDENTIAL', 'PROJECTION_UNPROVED', 'PROFILE_UNPROVED', 'REFERENCE_REMAINS', 'OBSERVATION_MISMATCH',
     'ARTIFACT_UNPROVED', 'LISTENER_SHARED', 'RULE_UNPROVED']);
+const bridgeRefusals = new Map(bridgeReplyChecks.map(check => [`STEP:${check}\n`, `BRIDGE_REPLY:${check}`]));
 
 async function guarded(verify) {
     let result;
@@ -117,6 +120,10 @@ function createUnreachableHost({ SSH, prepareLink, panelTls } = {}) {
             const argv = `/usr/bin/python3 -IB -c ${quote(source)} ${action} ${identity.machineId} ${UNIT_HASH} ${listener}`;
             const reply = await transport.unreachableExec(argv, { timeout: action === 'apply' ? 90000 : 18000,
                 maxOutputBytes: action === 'apply' ? 1024 : 12 * LIMIT + 8192, ...options }, hooks);
+            if (reply?.code === 70 && reply.stderr === '') {
+                const detail = bridgeRefusals.get(reply.stdout);
+                if (detail) throw markNativeFailure(error('HOST_PREFLIGHT_UNPROVED'), detail, nodeId);
+            }
             need(reply?.code === 0 && reply.stderr === '' && typeof reply.stdout === 'string', 'HOST_PREFLIGHT_UNPROVED');
             return JSON.parse(reply.stdout);
         };
@@ -153,7 +160,7 @@ function createUnreachableHost({ SSH, prepareLink, panelTls } = {}) {
             await close();
             const ownReason = cause?.code?.startsWith?.('REBUILD_UNREACHABLE_') && cause.code.slice('REBUILD_UNREACHABLE_'.length);
             const known = plannerCodes.has(ownReason) || ['HOST_AUTHORITY_UNPROVED', 'BRIDGE_RUNTIME_UNSUPPORTED'].includes(ownReason);
-            throw error(known ? ownReason : 'HOST_PREFLIGHT_UNPROVED');
+            throw markNativeFailure(error(known ? ownReason : 'HOST_PREFLIGHT_UNPROVED'), undefined, nodeId, cause);
         }
         const plan = Object.freeze(Object.defineProperties({ changes: subtraction.changes }, {
             nodeId: { value: subtraction.nodeId }, baseline: { value: subtraction.baseline },
@@ -182,9 +189,12 @@ function createUnreachableHost({ SSH, prepareLink, panelTls } = {}) {
                 need(final.generation === ack.generation && verifyUnreachableProfilePlan(subtraction, final), 'HOST_READBACK_UNPROVED');
                 return true;
             } catch (cause) {
-                if (handedOff) throw Object.assign(error('HOST_OUTCOME_UNKNOWN'), { remoteOutcomeUncertain: true });
+                if (handedOff) {
+                    const outcome = Object.assign(error('HOST_OUTCOME_UNKNOWN'), { remoteOutcomeUncertain: true });
+                    throw markNativeFailure(outcome, undefined, nodeId, cause);
+                }
                 const reason = cause?.code === 'REBUILD_UNREACHABLE_HOST_PREIMAGE_CHANGED' ? 'HOST_PREIMAGE_CHANGED' : 'HOST_PREFLIGHT_UNPROVED';
-                throw error(reason);
+                throw markNativeFailure(error(reason), undefined, nodeId, cause);
             }
         } });
     }

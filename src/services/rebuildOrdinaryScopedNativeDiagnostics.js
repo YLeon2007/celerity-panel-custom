@@ -1,8 +1,13 @@
 'use strict';
 
+const { geoReplyChecks } = require('./rebuildOrdinaryScopedGeoReplyChecks');
+const { usersReplyChecks } = require('./rebuildOrdinaryScopedUsersReplyChecks');
+const { bridgeReplyChecks } = require('./rebuildUnreachableBridgeReplyChecks');
+
 // Wire vocabulary. Host output is only matched against exact, source-defined
 // observer labels at the respective reader, never copied into this envelope.
 const pathReplyChecks = Object.freeze([
+    'path-request-entry', 'path-request-decode', 'path-reply-encode',
     'path-lock', 'path-xray-pin', 'path-profile-main', 'path-profile-bridge', 'path-listeners', 'path-api',
     'path-routing', 'path-proof-exec', 'path-proof-reply', 'path-outbounds', 'path-resample',
 ]);
@@ -25,6 +30,9 @@ const codes = Object.freeze([
     'GEO_FALLBACK', 'GEO_PATH_PLAN', 'PATH_INPUT', 'PATH_PEER', 'PATH_SOURCE', 'PATH_AUTHORITY',
     'PATH_REQUEST', 'PATH_PIN', 'PATH_ARCH', 'PATH_PROOF', 'PATH_WIRE', 'PATH_EXEC', 'PATH_REPLY',
     ...pathReplyChecks.map(check => `PATH_REPLY:${check}`),
+    ...geoReplyChecks.map(check => `GEO_REPLY:${check}`),
+    ...usersReplyChecks.map(check => `USERS_RPC_REPLY:${check}`),
+    ...bridgeReplyChecks.map(check => `BRIDGE_REPLY:${check}`),
     'PATH_SYSTEMD', 'PATH_DECODE', 'PATH_FLOCK', 'PATH_BINDING', 'PATH_RUNTIME', 'PATH_LISTENERS',
     'PATH_ROUTE_PROOF', 'PATH_BOOKEND', 'NATIVE_INPUT', 'NATIVE_OPENING', 'NATIVE_RESULT',
 ]);

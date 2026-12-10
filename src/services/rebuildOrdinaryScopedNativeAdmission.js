@@ -7,6 +7,7 @@ const { planOrdinaryScopedActivation } = require('./rebuildOrdinaryScopedApply')
 const { getOrdinaryScopedStageProof } = require('./rebuildOrdinaryScopedStageImages');
 const { stockSyncIsNoop } = require('./rebuildTransitMainApply');
 const { markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { usersReplyChecks } = require('./rebuildOrdinaryScopedUsersReplyChecks');
 
 const ordinary = () => process.env.NODE_ENV === 'production' && process.env.C3_REBUILD_CHAIN_APPLY === undefined;
 const failure = () => Object.assign(new Error('REBUILD_MAIN_AUTHORITY_UNPROVED'), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
@@ -25,13 +26,12 @@ const runtime = (value, agent = false) => Array.isArray(value) && value.length =
     Number.isSafeInteger(value[0]) && value[0] > 0 && value[0] < 2 ** 31 && hex(value[1], 32) && !/^0+$/.test(value[1]) &&
     (!agent || Number.isSafeInteger(value[2]) && value[2] > 0);
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
+const userObserverRefusals = new Map(usersReplyChecks.map(check => [`STEP:${check}\n`, `USERS_RPC_REPLY:${check}`]));
 
 // Count/list/count uses the same unfiltered HandlerService API as the held
 // observer. Project only a digest to SSH. The loopback API must have exactly
 // one listener owned by the observed MAIN process in this network namespace.
 const userObserver = String.raw`import hashlib, json, os, subprocess, sys
-pid, *tags = sys.argv[1:]
-root = '/proc/' + pid
 
 def listener():
     assert os.readlink(root + '/ns/net') == os.readlink('/proc/self/ns/net')
@@ -60,6 +60,8 @@ def unique(pairs):
     return output
 
 def rpc(method, tag):
+    global check
+    check = 'users-rpc-exec'
     args = ['/usr/local/bin/xray', 'api', method, '--server=127.0.0.1:61000', '-t=2', '-tag=' + tag]
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
         raw = p.stdout.read((8 << 20) + 1)
@@ -67,23 +69,33 @@ def rpc(method, tag):
             p.kill()
             raise ValueError()
         assert p.wait(timeout=3) == 0
+    check = 'users-rpc-decode'
     result = json.loads(raw, object_pairs_hook=unique)
     assert type(result) is dict
     return result
 
 def count(tag):
+    global check
+    previous = check
     result = rpc('inboundusercount', tag)
+    check = 'users-count'
     assert result.keys() <= {'count'}
     n = result.get('count', 0)
     assert type(n) is int and 0 <= n <= 10000
+    check = previous
     return n
 
+check = 'users-input'
 try:
+    pid, *tags = sys.argv[1:]
+    root = '/proc/' + pid
+    check = 'users-listener'
     before = listener()
     all_users = []
     for tag in tags:
         first = count(tag)
         data = rpc('inbounduser', tag)
+        check = 'users-roster'
         assert data.keys() <= {'users'} and type(data.get('users', [])) is list
         users = []
         for user in data.get('users', []):
@@ -95,12 +107,19 @@ try:
             assert type(email) is str and email.isascii() and type(uid) is str and uid.isascii()
             assert type(level) is int and type(flow) is str and flow.isascii()
             users.append([email, uid, flow, level])
+        check = 'users-roster-resample'
         assert len(users) == first == count(tag) and len({u[0] for u in users}) == first
         all_users.append([tag, sorted(users)])
+    check = 'users-listener-resample'
     assert listener() == before
+    check = 'users-encode'
     raw = json.dumps(all_users, ensure_ascii=True, separators=(',', ':')).encode('ascii')
     print(json.dumps(dict(roster=hashlib.sha256(raw).hexdigest())))
 except Exception:
+    try:
+        os.write(1, ('STEP:' + check + '\n').encode('ascii'))
+    except OSError:
+        pass
     sys.exit(70)
 `;
 
@@ -143,6 +162,9 @@ async function observeServing(transport, node, before, managed, config, roster, 
         step = 'USERS_RPC_EXEC';
         const result = await transport.observeMain(command);
         step = 'USERS_RPC_REPLY';
+        if (result?.code === 70 && result.stderr === '') {
+            step = userObserverRefusals.get(result.stdout) ?? step;
+        }
         need(result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string' && result.stdout.length <= 128);
         step = 'USERS_RPC_DECODE';
         const observed = JSON.parse(result.stdout);

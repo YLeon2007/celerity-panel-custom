@@ -329,7 +329,9 @@ def prove(stack, proof, request, mark):
 
 
 def main(mark):
+    mark('path-request-entry')
     assert os.geteuid() == 0 and len(sys.argv) in (2, 4)
+    mark('path-request-decode')
     request = decode(base64.b64decode(sys.argv[1], validate=True))
     assert DIGEST.fullmatch(request['binding']) and type(request['held']) is bool
     proof = None
@@ -339,11 +341,13 @@ def main(mark):
         assert 64 < length <= MAX_PROOF and DIGEST.fullmatch(sys.argv[3])
         proof = bounded(sys.stdin.buffer, length)
         assert len(proof) == length and hashlib.sha256(proof).hexdigest() == sys.argv[3]
-    print(json.dumps(observe(request, proof, lock_reader=lock_owner, mark=mark), separators=(',', ':')))
+    result = observe(request, proof, lock_reader=lock_owner, mark=mark)
+    mark('path-reply-encode')
+    print(json.dumps(result, separators=(',', ':')))
 
 
 def run():
-    check = None
+    check = 'path-request-entry'
 
     def mark(step):
         nonlocal check
@@ -355,8 +359,7 @@ def run():
         print('path-systemd')
         sys.exit(70)
     except Exception:
-        if check is not None:
-            print(check)
+        print(check)
         sys.exit(70)
 
 

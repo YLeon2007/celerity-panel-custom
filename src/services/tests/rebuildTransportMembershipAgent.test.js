@@ -421,3 +421,36 @@ test('failed staging never signals, while a lost first live reply does',async t=
     await assert.rejects(lost.transport.putPair(pair,()=>lost.trace.push('signal')),/lost bridge stop reply/);
     assert.deepEqual(lost.trace,['stage:main','stage:bridge','signal','stop:bridge']);
 });
+
+const writerFence = ['10000000-0000-0000-0000-000000000000', '20000000-0000-0000-0000-000000000000', '1', '2', '3', '4', '5'];
+
+test('writer-fenced agent dispatch retains its uncertain phase with advisory detail',async t=>{
+    const terminal={code:70,stdout:'STEP:writer-fence-exec-carrier\n',stderr:''};
+    for(const [bind,reply,detail] of [[true,terminal,'STEP:writer-fence-exec-carrier'],[false,terminal],
+        [true,{...terminal,code:75}],[true,{...terminal,stderr:'private'}],[true,{...terminal,stdout:'STEP:writer-fence-hold-ready\n'}]]){
+        let calls=0;
+        const transport=createTransport(portal,fake(command=>{
+            calls++;
+            assert.equal(command.startsWith('exec /usr/bin/env -i '),bind);
+            return reply;
+        }));
+        t.after(()=>transport.close());
+        if(bind)transport.bindMembershipWriterFence(writerFence,async()=>true);
+        await assert.rejects(transport.stopMembershipAgent(),error=>unknown(error)&&error.membershipReason==='remote-refused'&&
+            error.detail===detail&&Object.hasOwn(error,'detail')===(detail!==undefined));
+        await assert.rejects(transport.stopMembershipAgent(),unknown);
+        assert.equal(calls,1);
+    }
+});
+
+test('writer-fenced profile staging retains the original command failure code',async t=>{
+    const transport=createTransport(portal,fake(command=>{
+        if(command.includes('LoadState'))return ok('loaded');
+        if(command.includes('ExecStart'))return ok(`path=/usr/local/bin/xray ; -config ${MAIN} ;`);
+        assert.match(command,/^exec \/usr\/bin\/env -i /);
+        return command.includes(' run -test -config ')?{code:70,stdout:'STEP:writer-fence-exec-carrier\n',stderr:''}:ok();
+    }));
+    t.after(()=>transport.close());
+    transport.bindMembershipWriterFence(writerFence,async()=>true);
+    await assert.rejects(transport.stagePair(pair),{code:'REBUILD_NODE_COMMAND_FAILED',detail:'STEP:writer-fence-exec-carrier'});
+});

@@ -10,6 +10,7 @@ const { createUnreachableHost } = require('../rebuildUnreachableHost');
 const { appliedLink } = require('../rebuildAppliedLink');
 const { profileSha256 } = require('../rebuildTransport');
 const { generateBridgeSystemdService } = require('../configGenerator');
+const { nativeDetailForError } = require('../rebuildOrdinaryScopedNativeDiagnostics');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 
 const relay = '000000000000000000000001';
@@ -116,12 +117,14 @@ async function fixture(t) {
                     await flags.onDispatch?.();
                     await beforeStdin();
                 } else assert.equal(options.stdin, undefined);
+                if (flags.reply) return flags.reply;
                 const diagnose = process.env.UNREACHABLE_FIXTURE_DIAGNOSE === '1';
                 const reply = spawnSync('/usr/bin/python3', ['-IB', join(__dirname, 'helpers/rebuildUnreachableBridgeFixture.py'), root, pid], {
                     input: JSON.stringify({ command, stdin: options.stdin ?? null, fault: flags[action], diagnose }),
                     encoding: 'utf8', timeout: 5000,
                 });
                 assert.ifError(reply.error);
+                flags.lastReceiverReply = { code: reply.status, stdout: reply.stdout, stderr: reply.stderr };
                 if (diagnose && reply.stderr) process.stderr.write(reply.stderr);
                 if (action === 'apply' && flags.loseAck && reply.status === 0) throw new Error(privateValue);
                 if (action === 'apply' && flags.afterApply && reply.status === 0) await flags.afterApply();
@@ -199,19 +202,54 @@ test('failed read-only open does not hide unconfirmed SSH disposal', async t => 
     assert.deepEqual(f.disk(), f.files);
 });
 
-for (const [name, alter] of [
+test('the BRIDGE receiver labels malformed input without exposing its value', () => {
+    const reply = spawnSync('/usr/bin/python3', ['-IB', join(__dirname, '../rebuildUnreachableBridge.py'), privateValue], {
+        encoding: 'utf8', timeout: 3000,
+    });
+    assert.ifError(reply.error);
+    assert.deepEqual({ code: reply.status, stdout: reply.stdout, stderr: reply.stderr },
+        { code: 70, stdout: 'STEP:bridge-input\n', stderr: '' });
+});
+
+test('one exact BRIDGE refusal frame produces detail and all malformed frames still refuse', async t => {
+    const f = await fixture(t);
+    for (const [overrides, expected] of [
+        [{}, { code: 'BRIDGE_REPLY:bridge-lock', nodeId: bridge }],
+        [{ stdout: 'STEP:bridge-lock' }, undefined],
+        [{ stdout: 'STEP:bridge-lock\r\n' }, undefined],
+        [{ stdout: `STEP:bridge-lock\n${privateValue}\n` }, undefined],
+        [{ stdout: `STEP:${privateValue}\n` }, undefined],
+        [{ stderr: privateValue }, undefined],
+        [{ code: 75 }, undefined],
+        [{ code: 0 }, undefined],
+    ]) {
+        f.flags.reply = { code: 70, stdout: 'STEP:bridge-lock\n', stderr: '', ...overrides };
+        await assert.rejects(f.open(), error => {
+            assert.deepEqual(nativeDetailForError(error), expected);
+            return errorIsPrivate(error, 'HOST_PREFLIGHT_UNPROVED');
+        });
+    }
+    assert.deepEqual(f.effects(), []);
+    assert.deepEqual(f.disk(), f.files);
+});
+
+for (const [name, alter, check] of [
     ['machine mismatch', f => { f.flags.badMachine = true; }],
-    ['DIRECT lifecycle vault', f => fs.mkdirSync(f.p('vault'))],
-    ['reverse systemd stop dependency', f => { f.flags.observe = 'dependency'; }],
-    ['manager job', f => { f.flags.observe = 'job'; }],
-    ['unavailable pidfd proof', f => { f.flags.observe = 'pidfd-unsupported'; }],
-    ['DIRECT contender', f => { f.flags.observe = 'lock-contended'; }],
-    ['foreign TCP listener', f => fs.appendFileSync(f.p('proc/net/tcp6'), f.row.replace('424242', '31337'))],
-    ['UDP listener', f => fs.appendFileSync(f.p('proc/net/udp6'), f.row)],
+    ['DIRECT lifecycle vault', f => fs.mkdirSync(f.p('vault')), 'bridge-vault'],
+    ['reverse systemd stop dependency', f => { f.flags.observe = 'dependency'; }, 'bridge-unit'],
+    ['manager job', f => { f.flags.observe = 'job'; }, 'bridge-manager-idle'],
+    ['unavailable pidfd proof', f => { f.flags.observe = 'pidfd-unsupported'; }, 'bridge-process'],
+    ['DIRECT contender', f => { f.flags.observe = 'lock-contended'; }, 'bridge-lock'],
+    ['foreign TCP listener', f => fs.appendFileSync(f.p('proc/net/tcp6'), f.row.replace('424242', '31337')), 'bridge-listeners'],
+    ['UDP listener', f => fs.appendFileSync(f.p('proc/net/udp6'), f.row), 'bridge-listeners'],
 ]) test(`preview refuses ${name} without effects`, async t => {
     const f = await fixture(t);
     alter(f);
-    await assert.rejects(f.open(), mistake('HOST_PREFLIGHT_UNPROVED'));
+    await assert.rejects(f.open(), error => {
+        assert.deepEqual(nativeDetailForError(error), check ? { code: `BRIDGE_REPLY:${check}`, nodeId: bridge } : undefined);
+        return errorIsPrivate(error, 'HOST_PREFLIGHT_UNPROVED');
+    });
+    assert.deepEqual(f.flags.lastReceiverReply, check ? { code: 70, stdout: `STEP:${check}\n`, stderr: '' } : undefined);
     assert.deepEqual(f.disk(), f.files);
     assert.deepEqual(f.effects(), []);
     assert.equal(f.trace.at(-1), 'disconnect');
@@ -255,8 +293,12 @@ test('receiver rechecks the same-byte CAS after intent and before staging', asyn
     const f = await fixture(t);
     const h = await f.open();
     f.flags.onDispatch = () => f.replace('bridge/config.json');
-    await assert.rejects(h.apply({ verify, beforeEffect: verify }), err => err.remoteOutcomeUncertain === true
-        && errorIsPrivate(err, 'HOST_OUTCOME_UNKNOWN'));
+    await assert.rejects(h.apply({ verify, beforeEffect: verify }), error => {
+        assert.equal(error.remoteOutcomeUncertain, true);
+        assert.deepEqual(nativeDetailForError(error), { code: 'BRIDGE_REPLY:bridge-preimage', nodeId: bridge });
+        return errorIsPrivate(error, 'HOST_OUTCOME_UNKNOWN');
+    });
+    assert.deepEqual(f.flags.lastReceiverReply, { code: 70, stdout: 'STEP:bridge-preimage\n', stderr: '' });
     assert.deepEqual(f.disk(), f.files);
     assert.deepEqual(f.effects(), []);
     assert.deepEqual(f.trace, ['attest', 'observe', 'observe', 'apply']);
@@ -281,15 +323,23 @@ test('intent rejection and a late owner loss both withhold stdin', async t => {
     await c.close();
 });
 
-for (const [fault, labels, installed] of [
-    ['during-validate', ['validate'], false], ['stage-drift', ['validate'], false], ['validator', ['validate'], false],
-    ['directory-sync', ['validate'], true], ['no-death', ['validate','stop'], true], ['lingering', ['validate','stop'], true],
+for (const [fault, labels, installed, check] of [
+    ['during-validate', ['validate'], false, 'bridge-stage-resample'],
+    ['stage-drift', ['validate'], false, 'bridge-stage-resample'],
+    ['validator', ['validate'], false, 'bridge-validator'],
+    ['directory-sync', ['validate'], true, 'bridge-publish'],
+    ['no-death', ['validate','stop'], true, 'bridge-process-death'],
+    ['lingering', ['validate','stop'], true, 'bridge-listeners'],
 ]) test(`receiver refuses ${fault} and never retries`, async t => {
     const f = await fixture(t);
     const h = await f.open();
     f.flags.apply = fault;
-    await assert.rejects(h.apply({ verify, beforeEffect: verify }), err => err.remoteOutcomeUncertain === true
-        && errorIsPrivate(err, 'HOST_OUTCOME_UNKNOWN'));
+    await assert.rejects(h.apply({ verify, beforeEffect: verify }), error => {
+        assert.equal(error.remoteOutcomeUncertain, true);
+        assert.deepEqual(nativeDetailForError(error), { code: `BRIDGE_REPLY:${check}`, nodeId: bridge });
+        return errorIsPrivate(error, 'HOST_OUTCOME_UNKNOWN');
+    });
+    assert.deepEqual(f.flags.lastReceiverReply, { code: 70, stdout: `STEP:${check}\n`, stderr: '' });
     assert.deepEqual(f.effects(), labels);
     assert.equal(f.disk().bridge, installed ? h.plan.candidate.bridge.bytes : f.files.bridge);
     assert.equal(f.disk().main, f.files.main);

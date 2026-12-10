@@ -44,21 +44,31 @@ if modeled_owners:
     (etc / 'group').write_bytes(b'xray:x:987:\n')
 
 
-def observe(profile, opening):
+def observe(profile, opening, mark):
     assert profile in ns['PROFILES'] and len(opening) == 2 and len(opening[0]) == 64
     birth = time.time_ns()
-    pin, raw = ns['select_asset'](env, birth)
+    if mode == 'stale-directory':
+        birth = (Path(root) / 'standalone').lstat().st_ctime_ns - 1
+    elif mode == 'stale-fallback':
+        birth = Path(root).lstat().st_ctime_ns - 1
+    pin, raw = ns['select_asset'](env, birth, mark)
     if mode == 'replaced':
         file = Path(root + pin[0])
         replacement = file.with_suffix('.new')
         replacement.write_bytes(raw)
         replacement.chmod(0o644)
         replacement.replace(file)
-    assert ns['select_asset'](env, birth)[0] == pin
+    assert ns['select_asset'](env, birth, mark)[0] == pin
     return pin, raw
 
 
-ns['observe'] = observe
+if mode == 'unit-error':
+    def fail_unit(*args, **kwargs):
+        raise ValueError('private unit output')
+
+    ns['subprocess'].run = fail_unit
+else:
+    ns['observe'] = observe
 sys.argv = ['observer', argv[13]]
 ns['__name__'] = '__main__'
 entrypoint = argv[12][argv[12].rindex("if __name__ == '__main__':"):]

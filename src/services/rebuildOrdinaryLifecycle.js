@@ -14,7 +14,8 @@ const semanticAgentDigest = config => digest(JSON.stringify(config, (_, value) =
 const sha = value => typeof value === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(value);
 const port = n => Number.isInteger(n) && n >= 1 && n <= 65535;
 const tag = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}(?![\s\S])/.test(value);
-const unavailable = () => Object.assign(new Error('REBUILD_MAIN_AUTHORITY_UNPROVED'), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
+const unavailable = detail => Object.assign(new Error('REBUILD_MAIN_AUTHORITY_UNPROVED'),
+    { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED', ...(detail && { detail }) });
 const need = condition => { if (!condition) throw unavailable(); };
 
 // Same option resolution as classic refresh, without Settings.get() (which
@@ -79,6 +80,8 @@ function agentConfigSuccessor(node, change, observed, accessLogs) {
 // Only fixed paths and a bounded, stdin-free observer, on the existing
 // attested MAIN transport. Compare both open descriptors and both original
 // names before returning hashes; no profile or agent content leaves here.
+const profilePinChecks = new Map(['profile-pins-open', 'profile-pins-metadata', 'profile-pins-read', 'profile-pins-json',
+    'profile-pins-hash', 'profile-pins-generation', 'profile-pins-encode'].map(check => [`STEP:${check}\n`, `STEP:${check}`]));
 const profileProbe = String.raw`import hashlib, json, os, stat, sys
 from contextlib import ExitStack
 
@@ -91,21 +94,31 @@ def unique(items):
     return result
 
 try:
+    check = 'profile-pins-open'
     with ExitStack() as stack:
         rows = []
         for path in sys.argv[1:]:
+            check = 'profile-pins-open'
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             stack.callback(os.close, fd)
+            check = 'profile-pins-metadata'
             s = os.fstat(fd)
             assert stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == 0 and not s.st_mode & 0o7022
+            check = 'profile-pins-read'
             with open(fd, 'rb', closefd=False) as f:
                 raw = f.read((8 << 20) + 1)
-            assert 0 < len(raw) <= 8 << 20 and type(json.loads(raw.decode('utf-8'), object_pairs_hook=unique)) is dict
+            assert 0 < len(raw) <= 8 << 20
+            check = 'profile-pins-json'
+            assert type(json.loads(raw.decode('utf-8'), object_pairs_hook=unique)) is dict
+            check = 'profile-pins-hash'
             rows.append((path, fd, stamp(s), hashlib.sha256(raw).hexdigest()))
+        check = 'profile-pins-generation'
         for path, fd, generation, _ in rows:
             assert stamp(os.fstat(fd)) == stamp(os.stat(path, follow_symlinks=False)) == generation
+    check = 'profile-pins-encode'
     print(json.dumps([[value, generation] for _, _, generation, value in rows]))
 except Exception:
+    print('STEP:' + check)
     sys.exit(70)
 `;
 const quote = str => `'${str.replaceAll("'", "'\\''")}'`;
@@ -116,6 +129,7 @@ const generation = value => Array.isArray(value) && value.length === 3 && value.
 async function observeProfilePins(transport, bridgeOnly = false) {
     need(await transport.verifyMainConnection() === true);
     const result = await transport.observeMain(bridgeOnly ? observedBridge : observedPair);
+    if (result?.code === 70 && result.stderr === '') throw unavailable(profilePinChecks.get(result.stdout));
     need(result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string' && result.stdout.length <= 512);
     let rows;
     try { rows = JSON.parse(result.stdout); } catch { throw unavailable(); }

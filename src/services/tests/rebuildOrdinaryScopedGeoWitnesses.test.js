@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } = require('node:fs');
+const { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join, dirname } = require('node:path');
 const { test } = require('node:test');
@@ -10,7 +10,8 @@ const { stockFixture, EAST, THIRD, P, S } = require('./helpers/stockOrdinaryScop
 const { deriveOrdinaryScopedStageImages } = require('../rebuildOrdinaryScopedStageImages');
 const { planOrdinaryScopedPathObservations } = require('../rebuildOrdinaryScopedPathProof');
 const { prepareOrdinaryScopedGeoWitnesses } = require('../rebuildOrdinaryScopedGeoWitnesses');
-const { nativeDetailForError } = require('../rebuildOrdinaryScopedNativeDiagnostics');
+const { geoReplyChecks } = require('../rebuildOrdinaryScopedGeoReplyChecks');
+const { nativeDetailForError, projectNativeDetail } = require('../rebuildOrdinaryScopedNativeDiagnostics');
 
 const REFUSED = { code: 'REBUILD_ORDINARY_SCOPED_GEO_UNPROVED' };
 const DEFAULT = '/usr/local/share/xray';
@@ -39,6 +40,7 @@ function fixture(t, edit) {
     const hosts = new Map();
     const transports = new Map();
     const calls = [];
+    const replies = [];
     function asset(node, path, groups) {
         const filename = join(root, node, path, 'geoip.dat');
         mkdirSync(dirname(filename), { recursive: true });
@@ -59,10 +61,12 @@ function fixture(t, edit) {
                     { input: command, encoding: 'utf8', timeout: 10000 });
                 assert.ifError(result.error);
                 assert(Buffer.byteLength(result.stdout) <= 65536);
-                return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+                const reply = { code: result.status, stdout: result.stdout, stderr: result.stderr };
+                replies.push({ node, ...reply });
+                return reply;
             } });
     }
-    return { images, transports, hosts, calls, asset, root, verify: async () => true };
+    return { images, transports, hosts, calls, replies, asset, root, verify: async () => true };
 }
 
 test('selects shared RU and literal network witnesses and an unshadowed fallback', async t => {
@@ -97,6 +101,70 @@ test('refuses inconsistent, missing, malformed, and replaced chosen assets', asy
     }
 });
 
+test('the shipped observer reports fixed predicates for native, asset, and projection refusals', async t => {
+    for (const [check, node, fault] of [
+        ['geo-unit-exec', P, f => { f.hosts.get(P).mode = 'unit-error'; }],
+        ['geo-asset-file-mode', P, f => chmodSync(join(f.root, P, DEFAULT, 'geoip.dat'), 0o664)],
+        ['geo-asset-dir-ctime', P, f => {
+            f.hosts.get(P).mode = 'stale-directory';
+            f.hosts.get(P).env = { XRAY_LOCATION_ASSET: '/standalone' };
+            f.asset(P, '/standalone', { PRIVATE, RU: [['198.51.100.0', 24]] });
+        }],
+        ['geo-asset-fallback-ctime', P, f => {
+            f.hosts.get(P).mode = 'stale-fallback';
+            f.hosts.get(P).env = { XRAY_LOCATION_ASSET: '/missing' };
+        }],
+        ['geo-project-country', S, f => f.asset(S, EXEC, { PRIVATE })],
+        ['geo-project-field-length', P, f => f.asset(P, EXEC, Buffer.from([10, 32, 10]))],
+    ]) {
+        const f = fixture(t);
+        fault(f);
+        let detail;
+        await assert.rejects(prepareOrdinaryScopedGeoWitnesses(f), error => {
+            assert.equal(error.code, REFUSED.code);
+            detail = nativeDetailForError(error);
+            return true;
+        });
+        assert.deepEqual(f.replies.at(-1), { node, code: 70, stdout: `${check}\n`, stderr: '' });
+        assert.deepEqual(detail, { code: `GEO_REPLY:${check}`, nodeId: node });
+    }
+});
+
+test('the Geo diagnostic vocabulary matches the shipped observer and central projection', () => {
+    const source = readFileSync(join(__dirname, '../rebuildOrdinaryScopedGeoWitnesses.py'), 'utf8');
+    const checks = [...new Set(Array.from(source.matchAll(/'(geo-[a-z-]+)'/g), match => match[1]))];
+    assert.deepEqual([...geoReplyChecks, 'geo-asset-owner'].sort(), checks.sort());
+    for (const check of geoReplyChecks) {
+        const detail = { code: `GEO_REPLY:${check}`, nodeId: P };
+        assert.deepEqual(projectNativeDetail(detail), detail);
+    }
+    assert.equal(projectNativeDetail({ code: 'GEO_REPLY:geo-asset-owner', nodeId: P }), undefined);
+});
+
+test('remote replies must match the exact allowlisted line and refusal status', async t => {
+    const f = fixture(t);
+    const check = 'geo-asset-dir-ctime';
+    for (const [code, stdout, stderr] of [
+        [70, '', ''],
+        [70, `${check}`, ''],
+        [70, `${check}\r\n`, ''],
+        [70, `${check}\nprivate\n`, ''],
+        [70, Buffer.from(`${check}\n`), ''],
+        [70, 'geo-private\n', ''],
+        [70, `${check}\n`, 'private'],
+        ['70', `${check}\n`, ''],
+        [71, `${check}\n`, ''],
+        [0, `${check}\n`, ''],
+    ]) {
+        f.transports.get(P).observeMain = async () => ({ code, stdout, stderr });
+        await assert.rejects(prepareOrdinaryScopedGeoWitnesses(f), error => {
+            assert.equal(error.code, REFUSED.code);
+            assert.deepEqual(nativeDetailForError(error), { code: code === 0 ? 'GEO_PAGE' : 'GEO_REPLY', nodeId: P });
+            return true;
+        });
+    }
+});
+
 test('accepts the official xray:xray GeoIP layout and rejects other ownership or writable permissions', async t => {
     const f = fixture(t);
     const host = f.hosts.get(P);
@@ -111,6 +179,7 @@ test('accepts the official xray:xray GeoIP layout and rejects other ownership or
         assert.deepEqual(nativeDetailForError(error), { code: 'GEO_ASSET_OWNER', nodeId: P });
         return true;
     });
+    assert.deepEqual(f.replies.at(-1), { node: P, code: 70, stdout: 'geo-asset-owner\n', stderr: '' });
     host.owners[file] = [988, 987];
     chmodSync(join(f.root, P, file), 0o664);
     await assert.rejects(prepareOrdinaryScopedGeoWitnesses(f), REFUSED);

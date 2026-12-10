@@ -136,8 +136,22 @@ test('native profile probe hashes bytes, distinguishes inode replacement, and re
     assert.notDeepEqual(after[0][1], before[0][1]);
     assert.deepEqual(after[1], before[1]);
     fs.writeFileSync(bridge, '{"a":1,"a":2}');
-    await assert.rejects(observeProfilePins(transport), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
+    await assert.rejects(observeProfilePins(transport), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED', detail: 'STEP:profile-pins-json' });
     fs.unlinkSync(bridge);
     fs.symlinkSync(main, bridge);
-    await assert.rejects(observeProfilePins(transport, true), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
+    await assert.rejects(observeProfilePins(transport, true), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED', detail: 'STEP:profile-pins-open' });
+});
+
+test('profile pin detail rejects missing status, foreign labels and extra bytes', async () => {
+    const code = 'REBUILD_MAIN_AUTHORITY_UNPROVED';
+    const wire = { code: 70, stdout: 'STEP:profile-pins-generation\n', stderr: '' };
+    let reply = wire;
+    const transport = { verifyMainConnection: async () => true, observeMain: async () => reply };
+    await assert.rejects(observeProfilePins(transport), { code, detail: 'STEP:profile-pins-generation' });
+    for (reply of [{ ...wire, code: null }, { ...wire, code: 0 }, { ...wire, stderr: 'private' },
+        { ...wire, stdout: `${wire.stdout}\n` }, { ...wire, stdout: 'STEP:scoped-profile-generation\n' },
+        { ...wire, stdout: wire.stdout.replace('\n', '\r\n') }]) {
+        await assert.rejects(observeProfilePins(transport), error =>
+            error.code === code && error.message === code && !Object.hasOwn(error, 'detail'));
+    }
 });

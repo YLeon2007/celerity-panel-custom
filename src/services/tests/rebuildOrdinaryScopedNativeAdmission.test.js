@@ -2,10 +2,12 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const { spawnSync } = require('node:child_process');
 const { stockFixture, P, R, S, EAST, row, sha, tag } = require('./helpers/stockOrdinaryScoped');
 const { deriveOrdinaryScopedStageImages } = require('../rebuildOrdinaryScopedStageImages');
 const { planOrdinaryScopedActivation } = require('../rebuildOrdinaryScopedApply');
 const { prepareOrdinaryScopedNativeAdmission: prepare } = require('../rebuildOrdinaryScopedNativeAdmission');
+const { nativeDetailForError } = require('../rebuildOrdinaryScopedNativeDiagnostics');
 
 process.env.NODE_ENV = 'production';
 delete process.env.C3_REBUILD_CHAIN_APPLY;
@@ -45,6 +47,7 @@ function fixture() {
             checkMainRoutingService: async () => host.routing,
             async observeMain(command) {
                 if (command.includes('inboundusercount')) {
+                    if (host.userObserver) return host.userObserver(command);
                     const config = JSON.parse(host.main);
                     const users = managed.map(inboundTag => {
                         const { clients, flow: defaultFlow = '' } = config.inbounds.find(inbound => inbound.tag === inboundTag).settings;
@@ -115,6 +118,53 @@ test('missing native API, bad opening pin and a changed agent during readiness r
         const f = fixture();
         mutate(f.hosts.get(P));
         await assert.rejects(prepare(f.args), refused);
+    }
+});
+
+test('the embedded users observer reports a fixed step on listener failure', async () => {
+    const f = fixture();
+    let observed;
+    f.hosts.get(P).userObserver = command => {
+        // Run the actual embedded source with a modeled procfs failure.
+        const harness = `import json, os, shlex, sys
+argv = shlex.split(json.load(sys.stdin))
+def fail(*args):
+    raise OSError('fixture-private-path')
+os.readlink = fail
+i = argv.index('-c')
+sys.argv = ['observer', *argv[i + 2:]]
+exec(compile(argv[i + 1], '<users-observer>', 'exec'), {})`;
+        const reply = spawnSync('/usr/bin/python3', ['-IB', '-c', harness], {
+            input: JSON.stringify(command), encoding: 'utf8', timeout: 3000,
+        });
+        assert.ifError(reply.error);
+        observed = { code: reply.status, stdout: reply.stdout, stderr: reply.stderr };
+        return observed;
+    };
+    await assert.rejects(prepare(f.args), refused);
+    assert.deepEqual(observed, { code: 70, stdout: 'STEP:users-listener\n', stderr: '' });
+});
+
+test('users reply detail requires the exact known frame and exit status', async () => {
+    for (const [overrides, expected] of [
+        [{}, 'USERS_RPC_REPLY:users-listener'],
+        [{ stdout: 'STEP:users-listener' }, 'USERS_RPC_REPLY'],
+        [{ stdout: 'STEP:users-listener\r\n' }, 'USERS_RPC_REPLY'],
+        [{ stdout: 'STEP:users-listener\nprivate-runtime-data\n' }, 'USERS_RPC_REPLY'],
+        [{ stdout: 'STEP:users-private-runtime-data\n' }, 'USERS_RPC_REPLY'],
+        [{ stderr: 'private-runtime-data' }, 'USERS_RPC_REPLY'],
+        [{ code: 75 }, 'USERS_RPC_REPLY'],
+        [{ code: 0 }, 'USERS_RPC_DECODE'],
+    ]) {
+        const f = fixture();
+        f.hosts.get(P).userObserver = () => ({ code: 70, stdout: 'STEP:users-listener\n', stderr: '', ...overrides });
+        await assert.rejects(prepare(f.args), error => {
+            assert.equal(error.code, refused.code);
+            assert.equal(error.message, refused.code);
+            assert.deepEqual(nativeDetailForError(error), { code: expected, nodeId: P });
+            assert.equal(error.cause, undefined);
+            return true;
+        });
     }
 });
 

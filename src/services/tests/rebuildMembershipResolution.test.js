@@ -58,7 +58,7 @@ test('Linux flock proves the holder and an already accepted writer both retired'
     const drained=run('drained');
     assert.deepEqual([drained.status,drained.stdout,drained.stderr],[0,'drained\n','']);
     const late=run('exec',[...fence,'printf "late"']);
-    assert.deepEqual([late.status,late.stdout,late.stderr],[70,'','']);
+    assert.deepEqual([late.status,late.stdout,late.stderr],[70,'STEP:writer-fence-exec-carrier\n','']);
 });
 
 test('the stock listener probe refuses an established or closing agent connection during recovery',()=>{

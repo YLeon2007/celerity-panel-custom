@@ -59,8 +59,26 @@ test('scoped raw MAIN preserves exact bytes and rejects drift and a symlink', as
     const other = join(directory, 'other.json');
     writeFileSync(other, raw, { mode: 0o640 });
     symlinkSync(other, path);
-    await assert.rejects(() => transport.readOrdinaryScopedProfile('main', digest), refused);
+    await assert.rejects(() => transport.readOrdinaryScopedProfile('main', digest), { ...refused, detail: 'STEP:scoped-profile-open' });
     assert.equal(f.opens(), 1);
+});
+
+test('scoped raw profile detail requires its exact terminal reply', async t => {
+    let observed;
+    const f = fixture(() => observed);
+    t.after(() => f.transport.close());
+    await f.transport.attest();
+    const wire = { code: 70, stdout: 'STEP:scoped-profile-generation\n', stderr: '' };
+    observed = wire;
+    await assert.rejects(() => f.transport.readOrdinaryScopedProfile('bridge', pin),
+        { ...refused, detail: 'STEP:scoped-profile-generation' });
+    for (observed of [{ ...wire, code: 75 }, { ...wire, code: '70' }, { ...wire, code: 0 }, { ...wire, stderr: 'private\n' },
+        { ...wire, stdout: `${wire.stdout}private\n` }, { ...wire, stdout: wire.stdout.trimEnd() },
+        { ...wire, stdout: 'STEP:profile-pins-generation\n' }, { ...wire, stdout: 'STEP:scoped-profile-private\n' },
+        { ...wire, stdout: 'scoped-profile-generation\n' }]) {
+        await assert.rejects(() => f.transport.readOrdinaryScopedProfile('bridge', pin), error =>
+            error.code === refused.code && error.message === refused.code && !Object.hasOwn(error, 'detail'));
+    }
 });
 
 test('scoped DIRECT uses the original connection and accepts only an exact digest reply', async t => {

@@ -11,13 +11,15 @@ const {heldOptions}=require('./sshHeldExec');
 const {noteDirectCheckRefusal}=require('./rebuildRelayMainReattestDiagnostics');
 const {SS_COMMAND,MAX_SS_BYTES}=require('./rebuildAccountPortPreview');
 const {coreVersionConnectionError}=require('./rebuildOperationErrors');
-const fail=code=>Object.assign(new Error(code),{code});
+const fail=(code,detail)=>Object.assign(new Error(code),{code,...(detail&&{detail})});
 const profileBytes=config=>JSON.stringify(config);
 const profileSha256=bytes=>createHash('sha256').update(bytes).digest('hex');
 const paths={main:MAIN,bridge:BRIDGE},services={main:'xray',bridge:'xray-bridge'};
 const readMachineId='/usr/bin/head -c 34 /etc/machine-id';
 const scopedSha256=/^[a-f0-9]{64}(?![\s\S])/;
 const scopedProfileLimit=8<<20, scopedProfileWireLimit=Math.ceil(scopedProfileLimit/3)*4+1;
+const scopedProfileChecks=new Map(['scoped-profile-open','scoped-profile-metadata','scoped-profile-read',
+    'scoped-profile-generation','scoped-profile-encode'].map(check=>[`STEP:${check}\n`,`STEP:${check}`]));
 // ASCII framing preserves bytes even when SSH chunks split a UTF-8 character.
 // Compare the open file and its original name with the same generation
 // definition used by observeProfilePins, which also brackets these reads.
@@ -27,16 +29,22 @@ def generation(st):
     return st.st_dev, st.st_ino, st.st_ctime_ns
 
 try:
+    check = "scoped-profile-open"
     path = sys.argv[1]
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as file:
+        check = "scoped-profile-metadata"
         st = os.fstat(fd)
         assert stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == 0 and not st.st_mode & 0o7022
+        check = "scoped-profile-read"
         data = file.read(${scopedProfileLimit + 1})
         assert 0 < len(data) == st.st_size <= ${scopedProfileLimit}
+        check = "scoped-profile-generation"
         assert generation(st) == generation(os.fstat(fd)) == generation(os.stat(path, follow_symlinks=False))
+    check = "scoped-profile-encode"
     print(base64.b64encode(data).decode("ascii"))
 except Exception:
+    print("STEP:" + check)
     sys.exit(70)`;
 const readArchitecture='/usr/bin/uname -m';
 const proofArchitectures=new Map([['x86_64\n',['amd64',62]],['aarch64\n',['arm64',183]]]);
@@ -237,27 +245,33 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             else await authority.verify();
             if(closed||!connected)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
         }else if(!connected){await ssh.connect();connected=true;}
-        if(write&&membershipWriterFence){
+        const fenced=Boolean(write&&membershipWriterFence);
+        if(fenced){
             await membershipWriterFence.verify();
             command=require('./rebuildMembershipWriterFence').guardMembershipCommand(membershipWriterFence.fence,command);
         }
-        onExec?.();
+        onExec?.(fenced);
         return execute ? execute(command,options) : authority?.mainApply ? execPinned(command,options) : ssh.exec(command,options);
     }
+    const writerFenceDetail=(fenced,result)=>fenced ? require('./rebuildMembershipWriterFence').membershipExecDetail(result) : undefined;
     async function check(command,stdin,write=false,account=false,onExec) {
         const guarded=authority?.machineId!=null&&write;
         const cmd=guarded?guardMutation(authority.machineId,command):command;
         const options={timeout:60000,...(stdin===undefined?{}:{stdin})};
-        const result=await (account ? runAccount(cmd,options) : run(cmd,options,write,onExec));
+        let fenced;
+        const result=await (account ? runAccount(cmd,options) : run(cmd,options,write,wrapped=>{
+            fenced=wrapped;
+            onExec?.();
+        }));
         // This refusal only describes this command, not earlier Apply effects.
         if(guarded&&result?.code===guardExit&&result.stdout===''){
             if(result.stderr===`${machineMismatch}\n`)throw authority.merged?identityChanged():fail('REBUILD_L2TP_MACHINE_ID_MISMATCH');
             if(result.stderr===`${machineUnavailable}\n`)throw fail(authority.merged?'REBUILD_L2TP_SSH_CONNECT_FAILED':'REBUILD_L2TP_MACHINE_ID_MISMATCH');
         }
-        if(result?.code!==0)throw fail('REBUILD_NODE_COMMAND_FAILED');return result.stdout;
+        if(result?.code!==0)throw fail('REBUILD_NODE_COMMAND_FAILED',writerFenceDetail(fenced,result));return result.stdout;
     }
     let membershipPhase='unused';
-    const membershipUnknown=(membershipReason='sequence')=>Object.assign(fail('REBUILD_MEMBERSHIP_AGENT_OUTCOME_UNKNOWN'),
+    const membershipUnknown=(membershipReason='sequence',detail)=>Object.assign(fail('REBUILD_MEMBERSHIP_AGENT_OUTCOME_UNKNOWN',detail),
         {remoteOutcomeUncertain:true,membershipReason});
     function requireMembershipPhase(...allowed){
         if((membershipPhase==='uncertain'||membershipPhase==='stop-unconfirmed')&&!allowed.includes(membershipPhase))throw membershipUnknown();
@@ -266,14 +280,15 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     async function membershipCommand(command,success,stdin,unconfirmed='uncertain',execute){
         // Reserve before awaiting dispatch. No mutation may be replayed.
         membershipPhase=unconfirmed;
-        let result;
-        try{result=await run(`set -eu; ${command}`,{timeout:60000,...(stdin===undefined?{}:{stdin})},true,undefined,execute);}
+        let result, fenced;
+        try{result=await run(`set -eu; ${command}`,{timeout:60000,...(stdin===undefined?{}:{stdin})},true,wrapped=>{fenced=wrapped;},execute);}
         catch(error){throw membershipUnknown(['ETIMEDOUT','ESOCKETTIMEDOUT'].includes(error?.code)?'ssh-timeout':'ssh-no-reply');}
         if(result?.code===0&&result.stdout===''&&result.stderr===''){
             membershipPhase=success;
             return;
         }
-        throw membershipUnknown(!Number.isInteger(result?.code)?'missing-exit':result.code===0?'invalid-reply':'remote-refused');
+        throw membershipUnknown(!Number.isInteger(result?.code)?'missing-exit':result.code===0?'invalid-reply':'remote-refused',
+            writerFenceDetail(fenced,result));
     }
     async function stopMembershipAgent(){
         requireMembershipPhase('unused');
@@ -339,12 +354,13 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         return reply;
     }
     async function readOrdinaryScopedProfile(profile,sha256){
-        const refused=()=>fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        const refused=detail=>fail('REBUILD_MAIN_AUTHORITY_UNPROVED',detail);
         if(typeof profile!=='string'||!Object.hasOwn(paths,profile)||typeof sha256!=='string'||!scopedSha256.test(sha256))
             throw refused();
         const path=paths[profile];
         const command=`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c '${scopedProfileProbe}' ${path}`;
         const reply=await runOrdinaryScopedRead(command,{timeout:12000,maxOutputBytes:scopedProfileWireLimit});
+        if(reply?.code===70&&reply.stderr==='')throw refused(scopedProfileChecks.get(reply.stdout));
         if(reply?.code!==0||reply.stderr!==''||typeof reply.stdout!=='string'||reply.stdout.length>scopedProfileWireLimit)
             throw refused();
         const data=Buffer.from(reply.stdout,'base64');

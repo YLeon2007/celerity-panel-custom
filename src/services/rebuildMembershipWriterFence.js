@@ -23,34 +23,50 @@ def current():
         return [f.read(64).strip(), *inode(os.fstat(fd))]
 
 try:
+    check = 'writer-fence-open'
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    check = 'writer-fence-metadata'
     info = os.fstat(fd)
     assert info.st_uid == 0 and not info.st_mode & 0o022
+    check = 'writer-fence-lock'
     fcntl.flock(fd, (fcntl.LOCK_EX if mode == 'drained' else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+    check = 'writer-fence-generation'
     assert inode(info) == inode(os.stat(path, follow_symlinks=False))
     if mode == 'hold':
+        check = 'writer-fence-hold-ready'
         assert sys.stdin.buffer.readline(64) == b'["ready"]\n'
+        check = 'writer-fence-hold-identity'
         pid = os.getpid()
         print(json.dumps([*current(),str(pid),proc_birth(pid),str(fd)], separators=(',',':')), flush=True)
+        check = 'writer-fence-hold-eof'
         assert not sys.stdin.buffer.read(1)
     else:
+        check = 'writer-fence-binding'
         boot, dev, ino, pid, birth, hold_fd = sys.argv[4:10]
         assert current() == [boot,dev,ino]
         if mode == 'drained':
+            check = 'writer-fence-drained'
             print('drained', flush=True)
         else:
+            check = 'writer-fence-mode'
             assert mode == 'exec'
             proc = '/proc/'+pid
+            check = 'writer-fence-exec-carrier'
             assert proc_birth(pid) == birth
+            check = 'writer-fence-exec-command'
             with open(proc+'/cmdline','rb') as f:
                 assert f.read(16384).split(b'\0')[-4:] == [b'hold',nonce.encode(),path.encode(),b'']
+            check = 'writer-fence-exec-fd'
             assert inode(os.stat(proc+'/fd/'+hold_fd)) == [dev,ino]
+            check = 'writer-fence-exec-carrier'
             assert proc_birth(pid) == birth
+            check = 'writer-fence-exec-dispatch'
             os.set_inheritable(fd, True)
             os.execv('/bin/sh', ['/bin/sh','-c',sys.argv[10]])
 except BlockingIOError:
     sys.exit(75)
 except Exception:
+    print('STEP:' + check)
     sys.exit(70)`;
 
 const path = '/usr/local/etc/xray';
@@ -63,7 +79,16 @@ function command(mode, nonce, args = [], directory = path) {
     return `exec /usr/bin/env -i LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/python3 -I -B -c ${
         [script, mode, nonce, directory, ...args].map(quote).join(' ')}`;
 }
-const fail = () => Object.assign(new Error('REBUILD_MEMBERSHIP_WRITER_UNCONFIRMED'), { code: 'REBUILD_MEMBERSHIP_WRITER_UNCONFIRMED' });
+const fail = detail => Object.assign(new Error('REBUILD_MEMBERSHIP_WRITER_UNCONFIRMED'),
+    { code: 'REBUILD_MEMBERSHIP_WRITER_UNCONFIRMED', ...(detail && { detail }) });
+const commonChecks = ['writer-fence-open', 'writer-fence-metadata', 'writer-fence-lock', 'writer-fence-generation'];
+const boundChecks = [...commonChecks, 'writer-fence-binding'];
+const terminalReplies = checks => new Map(checks.map(check => [`STEP:${check}\n`, `STEP:${check}`]));
+const drainedReplies = terminalReplies([...boundChecks, 'writer-fence-drained']);
+const execReplies = terminalReplies([...boundChecks, 'writer-fence-exec-carrier',
+    'writer-fence-exec-command', 'writer-fence-exec-fd', 'writer-fence-exec-dispatch']);
+const terminalDetail = (replies, reply) => reply?.code === 70 && reply.stderr === '' ? replies.get(reply.stdout) : undefined;
+const membershipExecDetail = reply => terminalDetail(execReplies, reply);
 
 async function openMembershipWriterFence(exec, verify) {
     const nonce = randomUUID();
@@ -96,8 +121,8 @@ async function membershipWriterDrained(transport, fence) {
     const reply = await transport.observeMain(command('drained', fence[0], fence.slice(1)));
     if (reply?.stderr !== '') throw fail();
     if (reply.code === 75 && reply.stdout === '') return false;
-    if (reply.code !== 0 || reply.stdout !== 'drained\n') throw fail();
+    if (reply.code !== 0 || reply.stdout !== 'drained\n') throw fail(terminalDetail(drainedReplies, reply));
     return true;
 }
 
-module.exports = { openMembershipWriterFence, guardMembershipCommand, membershipWriterDrained, validFence, command };
+module.exports = { openMembershipWriterFence, guardMembershipCommand, membershipWriterDrained, membershipExecDetail, validFence, command };

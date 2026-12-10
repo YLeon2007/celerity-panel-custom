@@ -125,9 +125,7 @@ with (root/'receiver-stdin').open('w+') as request:
     else:
         assert wire.get('stdin') is None
     sys.stdin = request
-    try:
+    if wire.get('diagnose'):
         ns['main']()
-    except Exception:
-        if wire.get('diagnose'):
-            raise
-        sys.exit(70)
+    else:
+        ns['run']()

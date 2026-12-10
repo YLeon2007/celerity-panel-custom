@@ -8,6 +8,7 @@ const { inflateSync } = require('node:zlib');
 const { getOrdinaryScopedStageProof } = require('./rebuildOrdinaryScopedStageImages');
 const { planOrdinaryScopedPathObservations } = require('./rebuildOrdinaryScopedPathProof');
 const { markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { geoReplyChecks } = require('./rebuildOrdinaryScopedGeoReplyChecks');
 
 const ordinary = () => process.env.NODE_ENV === 'production' && process.env.C3_REBUILD_CHAIN_APPLY === undefined;
 const failure = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_GEO_UNPROVED'), { code: 'REBUILD_ORDINARY_SCOPED_GEO_UNPROVED' });
@@ -15,6 +16,7 @@ const need = condition => { if (!condition) throw failure(); };
 const sha = data => createHash('sha256').update(data).digest('hex');
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 const pageSize = 48000;
+const geoRefusals = new Map(geoReplyChecks.map(check => [`${check}\n`, `GEO_REPLY:${check}`]));
 const domain = [[1, 0xffffffff]];
 const encodeIP = address => address.split('.').reduce((n, byte) => n * 256 + Number(byte), 0);
 const decodeIP = n => [24, 16, 8, 0].map(shift => n >>> shift & 255).join('.');
@@ -197,7 +199,8 @@ async function prepareOrdinaryScopedGeoWitnesses({ images, transports, verify } 
         };
         step = 'GEO_SOURCE';
         const source = readFileSync(join(__dirname, 'rebuildOrdinaryScopedGeoWitnesses.py'), 'utf8');
-        need(source.length > 0 && source.length <= 16384);
+        need(source.length > 0 && source.length <= 16384 &&
+            sha(source) === '62509e941e62e6047f9b03b93a95d4033c6043de47075f7a4e21877a46e34a72');
         const prefix = `exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(source)}`;
         step = 'GEO_IMAGES';
         const profiles = observations(input, proof);
@@ -220,8 +223,10 @@ async function prepareOrdinaryScopedGeoWitnesses({ images, transports, verify } 
                 const reply = await transport.observeMain(`${prefix} ${Buffer.from(JSON.stringify(request)).toString('base64')}`);
                 await authority(transport);
                 step = 'GEO_REPLY';
-                if (reply?.code === 70 && reply.stderr === '' && reply.stdout === 'geo-asset-owner\n')
-                    throw markNativeFailure(failure(), 'GEO_ASSET_OWNER', nodeId);
+                if (reply?.code === 70 && reply.stderr === '') {
+                    const diagnostic = reply.stdout === 'geo-asset-owner\n' ? 'GEO_ASSET_OWNER' : geoRefusals.get(reply.stdout);
+                    if (diagnostic) throw markNativeFailure(failure(), diagnostic, nodeId);
+                }
                 need(reply?.code === 0 && reply.stderr === '' && typeof reply.stdout === 'string' && Buffer.byteLength(reply.stdout) <= 65536);
                 step = 'GEO_PAGE';
                 return reply.stdout;
