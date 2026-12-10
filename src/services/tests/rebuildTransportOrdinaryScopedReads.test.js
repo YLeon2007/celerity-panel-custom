@@ -115,11 +115,12 @@ test('scoped DIRECT uses the original connection and accepts only an exact diges
 test('scoped path forwards binary input on the attested executor under the stdin gate', async t => {
     const proof = Buffer.alloc(134, 0xff);
     let calls = 0;
+    let proofTimeout = 30000;
     const f = fixture(async (command, options, verify) => {
         calls++;
         assert.equal(command, options.stdin ? 'fixture path proof' : 'fixture host observation');
         assert.equal(options.stdin, command === 'fixture path proof' ? proof : undefined);
-        assert.equal(options.timeout, command === 'fixture path proof' ? 30000 : 12000);
+        assert.equal(options.timeout, command === 'fixture path proof' ? proofTimeout : 12000);
         assert.equal(options.maxOutputBytes, 65536);
         assert.equal(typeof verify, options.stdin ? 'function' : 'undefined');
         if (options.stdin) await verify();
@@ -127,11 +128,16 @@ test('scoped path forwards binary input on the attested executor under the stdin
     });
     t.after(() => f.transport.close());
     await f.transport.attest();
-    await assert.rejects(() => f.transport.observeOrdinaryScopedPath('fixture path proof', 'text'), refused);
+    await assert.rejects(() => f.transport.observeOrdinaryScopedPath('fixture path proof', 'text', 30000), refused);
+    for (const timeout of [undefined, 0, 30001, 1.5, Infinity]) {
+        await assert.rejects(() => f.transport.observeOrdinaryScopedPath('fixture path proof', proof, timeout), refused);
+    }
     assert.deepEqual(await f.transport.observeOrdinaryScopedPath('fixture host observation'), reply('fixture path receipt'));
-    assert.deepEqual(await f.transport.observeOrdinaryScopedPath('fixture path proof', proof), reply('fixture path receipt'));
+    assert.deepEqual(await f.transport.observeOrdinaryScopedPath('fixture path proof', proof, proofTimeout), reply('fixture path receipt'));
+    proofTimeout = 23000;
+    assert.deepEqual(await f.transport.observeOrdinaryScopedPath('fixture path proof', proof, proofTimeout), reply('fixture path receipt'));
     f.unbind();
-    await assert.rejects(() => f.transport.observeOrdinaryScopedPath('fixture path proof', proof), refused);
-    assert.equal(calls, 2);
+    await assert.rejects(() => f.transport.observeOrdinaryScopedPath('fixture path proof', proof, proofTimeout), refused);
+    assert.equal(calls, 3);
     assert.equal(f.opens(), 1);
 });

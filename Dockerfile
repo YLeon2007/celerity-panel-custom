@@ -1,5 +1,6 @@
 # Hysteria Backend - Docker Image
 FROM --platform=$BUILDPLATFORM golang:1.25.7-alpine AS rebuild-proof
+RUN apk add --no-cache xz
 WORKDIR /build
 COPY cc-agent/go.mod cc-agent/go.sum ./cc-agent/
 COPY scripts/native-xray-main-proof/proof.go ./scripts/native-xray-main-proof/

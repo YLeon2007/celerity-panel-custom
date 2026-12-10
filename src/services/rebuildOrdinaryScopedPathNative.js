@@ -6,13 +6,22 @@ const { join } = require('node:path');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { markNativeFailure, pathReplyChecks } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 const { execFailureReason } = require('./sshExecFailure');
+const { MAX_MAIN_PROOF_BYTES: maxProof, SCOPED_PATH_RPC_TIMEOUT_MS } = require('./rebuildSshLimits');
 
-const SOURCE_SHA256 = '8ff80ddb3227666dfa638b719bc90e4673112925ccaa03e62b55138f660391d6';
+const SOURCE_SHA256 = '8316b2e47214c2bb4ecb709c63d3fad57baeda369a82516d9c763cf629eddac6';
 const pathRefusals = new Map(pathReplyChecks.map(check => [`${check}\n`, `PATH_REPLY:${check}`]));
 pathRefusals.set('path-systemd\n', 'PATH_SYSTEMD');
 const ARCH = new Map([['x86_64\n', ['amd64', 62]], ['aarch64\n', ['arm64', 183]]]);
 const digest = data => createHash('sha256').update(data).digest('hex');
 const quote = string => `'${string.replaceAll("'", "'\\''")}'`;
+const python = '/usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c';
+const architectureProbe = `exec /usr/bin/timeout -k 1s 10s ${python} ${quote(`import os
+try:
+    import lzma
+except ImportError:
+    print('path-proof-xz')
+    raise SystemExit(70)
+print(os.uname().machine)`)}`;
 const ordinary = () => process.env.NODE_ENV === 'production' && process.env.C3_REBUILD_CHAIN_APPLY === undefined;
 const failure = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_PATH_UNPROVED'), { code: 'REBUILD_ORDINARY_SCOPED_PATH_UNPROVED' });
 const refuse = (code, nodeId, cause) => markNativeFailure(failure(), code, nodeId, cause);
@@ -25,16 +34,19 @@ const pid = value => Number.isInteger(value) && value > 1 && value < 2 ** 31;
 const types = ['main', 'bridge'];
 const phases = ['prepared', 'cutover', 'final', 'restored'];
 const maxReply = 65536;
-const maxProof = 32 << 20;
+const xzMagic = Buffer.from([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]);
 const validPin = pin => isDigest(pin?.sha256) && typeof pin.generation === 'string' &&
     pin.generation.split(':').length === 3 && pin.generation.split(':').every(decimal);
 
 function bundledProof(architecture) {
     const [arch, machine] = architecture;
-    const bytes = readFileSync(join(__dirname, '../../libexec', `rebuild-scoped-path-proof-linux-${arch}`));
+    const path = join(__dirname, '../../libexec', `rebuild-scoped-path-proof-linux-${arch}`);
+    const bytes = readFileSync(path);
     need(bytes.length > 64 && bytes.length <= maxProof && bytes.subarray(0, 6).equals(Buffer.from([127, 69, 76, 70, 2, 1])) &&
         bytes.readUInt16LE(18) === machine);
-    return bytes;
+    const packed = readFileSync(`${path}.xz`);
+    need(packed.length > 64 && packed.length < bytes.length && packed.subarray(0, xzMagic.length).equals(xzMagic));
+    return { packed, length: bytes.length, sha256: digest(bytes) };
 }
 
 // The caller supplies original authenticated transports, the set of hosts with
@@ -52,18 +64,18 @@ function createOrdinaryScopedPathNative({ transports, touched, verify, portalId 
     try { source = readFileSync(join(__dirname, 'rebuildOrdinaryScopedPathNative.py')); }
     catch (error) { throw markNativeFailure(error, 'PATH_SOURCE', portalId); }
     need(source.length <= 24576 && digest(source) === SOURCE_SHA256, 'PATH_SOURCE', portalId);
-    const observer = `/usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(source.toString('utf8'))}`;
+    const observer = `${python} ${quote(source.toString('utf8'))}`;
     let occupied = false, invalid = false;
     const check = async transport => {
         need(ordinary() && !invalid && await verify() === true && await transport.verifyMainConnection() === true && ordinary() && !invalid);
     };
-    const execute = async (nodeId, transport, stage, command, stdin) => {
+    const execute = async (nodeId, transport, stage, command, stdin, rpcTimeout) => {
         let step = 'PATH_AUTHORITY';
         const execFailure = reason => markNativeFailure(failure(), 'PATH_EXEC', nodeId, undefined, { reason, stage });
         try {
             await check(transport);
             step = 'PATH_EXEC';
-            const result = await transport.observeOrdinaryScopedPath(command, stdin);
+            const result = await transport.observeOrdinaryScopedPath(command, stdin, rpcTimeout);
             step = 'PATH_AUTHORITY';
             await check(transport);
             step = 'PATH_REPLY';
@@ -82,6 +94,7 @@ function createOrdinaryScopedPathNative({ transports, touched, verify, portalId 
             throw refuse(step, nodeId, error);
         }
     };
+    const proofs = new Map();
     async function observe({ nodeId, phase, binding, pins, checks, runtime }, rpc) {
         if (occupied) { invalid = true; throw refuse('PATH_REQUEST', nodeId); }
         occupied = true;
@@ -96,17 +109,21 @@ function createOrdinaryScopedPathNative({ transports, touched, verify, portalId 
             if (rpc) {
                 need(runtime && Array.isArray(checks.routes) && checks.routes.length <= 32 && Array.isArray(checks.named) && checks.named.length <= 16);
                 step = 'PATH_ARCH';
-                const architecture = host.architecture ??= ARCH.get(await execute(nodeId, transport, 'arch', 'exec /usr/bin/uname -m'));
+                const architecture = host.architecture ??= ARCH.get(await execute(nodeId, transport, 'arch', architectureProbe));
                 need(architecture);
                 step = 'PATH_PROOF';
-                proof = host.proof ??= bundledProof(architecture);
+                if (!proofs.has(architecture)) proofs.set(architecture, bundledProof(architecture));
+                proof = proofs.get(architecture);
                 Object.assign(wire, { runtime, contexts: checks.routes.map(({ context }) => context), tags: checks.named.map(({ tag }) => tag) });
             }
             step = 'PATH_WIRE';
             const encoded = Buffer.from(JSON.stringify(wire)).toString('base64');
             need(encoded.length <= 49152);
+            const rpcTimeout = rpc ? SCOPED_PATH_RPC_TIMEOUT_MS : undefined;
+            const remoteSeconds = rpc ? rpcTimeout / 1000 : 10;
+            const proofArgs = proof ? ` ${proof.packed.length} ${proof.length} ${proof.sha256}` : '';
             const raw = await execute(nodeId, transport, rpc ? 'rpc' : 'host',
-                `exec /usr/bin/timeout -k 1s ${rpc ? '30s' : '10s'} ${observer} ${encoded}${proof ? ` ${proof.length} ${digest(proof)}` : ''}`, proof);
+                `exec /usr/bin/timeout -k 1s ${remoteSeconds}s ${observer} ${encoded}${proofArgs}`, proof?.packed, rpcTimeout);
             step = 'PATH_DECODE';
             const { flock, ...receipt } = JSON.parse(raw);
             step = 'PATH_FLOCK';

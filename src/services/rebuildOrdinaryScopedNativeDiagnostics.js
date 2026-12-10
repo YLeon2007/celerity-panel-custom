@@ -9,7 +9,7 @@ const { bridgeReplyChecks } = require('./rebuildUnreachableBridgeReplyChecks');
 const pathReplyChecks = Object.freeze([
     'path-request-entry', 'path-request-decode', 'path-reply-encode',
     'path-lock', 'path-xray-pin', 'path-profile-main', 'path-profile-bridge', 'path-listeners', 'path-api',
-    'path-routing', 'path-proof-exec', 'path-proof-reply', 'path-outbounds', 'path-resample',
+    'path-routing', 'path-proof-xz', 'path-proof-exec', 'path-proof-reply', 'path-outbounds', 'path-resample',
 ]);
 const codes = Object.freeze([
     'ADMISSION_INPUT', 'ADMISSION_DEADLINE', 'ADMISSION_OWNER', 'ADMISSION_SNAPSHOT', 'ADMISSION_CONNECTION',

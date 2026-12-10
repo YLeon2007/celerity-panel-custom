@@ -1,9 +1,12 @@
 """Use native procfs and Xray RPCs with the fixture's modeled manager."""
 import hashlib
+import io
 import json
+import lzma
 import os
 from pathlib import Path
 import sys
+from contextlib import ExitStack
 from typing import Any
 
 source = Path(__file__).resolve().parents[2] / 'src/services/rebuildOrdinaryScopedPathNative.py'
@@ -27,7 +30,12 @@ def unit(profile):
             'ExecStart': f"{{ path={xray} ; argv[]={xray} run -config {row['file']} ; }}"}
 
 
-proof = Path(helper).read_bytes() if mode == 'rpc' else None
-result = namespace['observe'](wire, proof, profiles=profiles, xray=xray, unit_reader=unit)
+with ExitStack() as stack:
+    proof_fd = None
+    if mode == 'rpc':
+        proof = Path(helper).read_bytes()
+        packed = lzma.compress(proof)
+        proof_fd = namespace['receive_proof'](stack, io.BytesIO(packed), len(packed), len(proof), hashlib.sha256(proof).hexdigest())
+    result = namespace['observe'](wire, proof_fd, profiles=profiles, xray=xray, unit_reader=unit)
 del result['flock']
 print(json.dumps(result, separators=(',', ':')))

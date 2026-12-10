@@ -225,7 +225,7 @@ def listeners(checks, runtime, api_port):
     return result
 
 
-def observe(request, proof, *, profiles=PROFILES, xray=XRAY, unit_reader=unit, lock_reader=lock_owner,
+def observe(request, proof_fd, *, profiles=PROFILES, xray=XRAY, unit_reader=unit, lock_reader=lock_owner,
             mark=lambda _: None):
     with ExitStack() as stack:
         mark('path-lock')
@@ -248,7 +248,7 @@ def observe(request, proof, *, profiles=PROFILES, xray=XRAY, unit_reader=unit, l
         mark('path-listeners')
         scoped = listeners(request['listeners'], runtime, request['apiPort'])
         payload = dict(pins=pins, **runtime, listeners=scoped)
-        if proof is not None:
+        if proof_fd is not None:
             mark('path-profile-main')
             assert request['runtime'] == runtime['main']
             cfg = rows['main'][2]
@@ -261,7 +261,7 @@ def observe(request, proof, *, profiles=PROFILES, xray=XRAY, unit_reader=unit, l
             api = [r for r in cfg['inbounds'] if r['tag'] == 'API_INBOUND']
             assert len(api) == 1 and api[0]['port'] == request['apiPort'] and api[0]['listen'] == '127.0.0.1'
             assert {'RoutingService', 'HandlerService'} <= set(cfg['api']['services'])
-            payload = prove(stack, proof, request, mark)
+            payload = prove(proof_fd, request, mark)
             mark('path-outbounds')
             check_outbounds(cfg, payload)
         mark('path-resample')
@@ -309,15 +309,38 @@ def check_outbounds(config, payload):
     payload['configuredOutbounds'] = [tag for tag in observed if tag in configured]
 
 
-def prove(stack, proof, request, mark):
-    mark('path-proof-exec')
-    assert 64 < len(proof) <= MAX_PROOF and proof[:6] == b'\x7fELF\x02\x01'
+def receive_proof(stack, stream, packed_length, length, expected_sha256):
+    import lzma
+
+    assert 64 < packed_length < length <= MAX_PROOF and DIGEST.fullmatch(expected_sha256)
     fd = os.memfd_create('celerity-scoped-path', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     stack.callback(os.close, fd)
-    assert os.write(fd, proof) == len(proof)
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=MAX_PROOF)
+    digest = hashlib.sha256()
+    remaining = packed_length
+    size = 0
+    while not decoder.eof:
+        data = b''
+        if decoder.needs_input:
+            assert remaining > 0
+            data = stream.read(min(remaining, 64 << 10))
+            assert data
+            remaining -= len(data)
+        chunk = decoder.decompress(data, max_length=min(1 << 20, length - size + 1))
+        size += len(chunk)
+        assert size <= length and os.write(fd, chunk) == len(chunk)
+        digest.update(chunk)
+    assert remaining == 0 and not decoder.unused_data and stream.read(1) == b''
+    assert size == length and digest.hexdigest() == expected_sha256
+    assert os.pread(fd, 6, 0) == b'\x7fELF\x02\x01'
     os.fchmod(fd, 0o500)
     seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
     fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
+    return fd
+
+
+def prove(fd, request, mark):
+    mark('path-proof-exec')
     data = json.dumps(dict(Contexts=request['contexts'], Tags=request['tags']), separators=(',', ':')).encode()
     assert len(data) <= 32768
     result = subprocess.run([f'/proc/self/fd/{fd}', str(request['apiPort'])], pass_fds=(fd,), input=data,
@@ -330,18 +353,16 @@ def prove(stack, proof, request, mark):
 
 def main(mark):
     mark('path-request-entry')
-    assert os.geteuid() == 0 and len(sys.argv) in (2, 4)
+    assert os.geteuid() == 0 and len(sys.argv) in (2, 5)
     mark('path-request-decode')
     request = decode(base64.b64decode(sys.argv[1], validate=True))
     assert DIGEST.fullmatch(request['binding']) and type(request['held']) is bool
-    proof = None
-    if len(sys.argv) == 4:
-        mark('path-proof-exec')
-        length = int(sys.argv[2])
-        assert 64 < length <= MAX_PROOF and DIGEST.fullmatch(sys.argv[3])
-        proof = bounded(sys.stdin.buffer, length)
-        assert len(proof) == length and hashlib.sha256(proof).hexdigest() == sys.argv[3]
-    result = observe(request, proof, lock_reader=lock_owner, mark=mark)
+    with ExitStack() as stack:
+        proof_fd = None
+        if len(sys.argv) == 5:
+            mark('path-proof-xz')
+            proof_fd = receive_proof(stack, sys.stdin.buffer, int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])
+        result = observe(request, proof_fd, lock_reader=lock_owner, mark=mark)
     mark('path-reply-encode')
     print(json.dumps(result, separators=(',', ':')))
 

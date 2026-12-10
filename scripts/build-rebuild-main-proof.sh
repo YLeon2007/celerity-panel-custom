@@ -13,4 +13,5 @@ for arch in amd64 arm64; do
         -o "$output/rebuild-main-proof-linux-$arch" ../scripts/native-xray-main-proof/proof.go
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go -C cc-agent build -mod=readonly -trimpath -ldflags='-s -w' \
         -o "$output/rebuild-scoped-path-proof-linux-$arch" ../scripts/native-portal-exit/scoped-path-rpc.go
+    xz --format=xz --threads=1 -6 --force --keep -- "$output/rebuild-scoped-path-proof-linux-$arch"
 done

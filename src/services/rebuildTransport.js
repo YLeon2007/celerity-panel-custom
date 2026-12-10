@@ -6,7 +6,7 @@ const { MAIN, BRIDGE, readClassicProfile }=require('./classicAppliedConfig');
 const {generateBridgeSystemdService}=require('./configGenerator');
 const {READ_CHAIN,VERIFY_CHAIN}=require('./rebuildTunnelTls');
 const {identityChanged,isIdentityChanged,isGrantAuthorityError}=require('./rebuildRelayEffectAuthority');
-const {CONNECT_TIMEOUT_MS,MAX_MAIN_PROOF_BYTES}=require('./rebuildSshLimits');
+const {CONNECT_TIMEOUT_MS,MAX_MAIN_PROOF_BYTES,SCOPED_PATH_RPC_TIMEOUT_MS}=require('./rebuildSshLimits');
 const {heldOptions}=require('./sshHeldExec');
 const {noteDirectCheckRefusal}=require('./rebuildRelayMainReattestDiagnostics');
 const {SS_COMMAND,MAX_SS_BYTES}=require('./rebuildAccountPortPreview');
@@ -720,10 +720,15 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             }}),
         }),
         ...(authority?.mainApply&&authority.verifyMainBinding&&{readOrdinaryScopedProfile,
-            async observeOrdinaryScopedPath(command, stdin){
-                if(stdin!==undefined&&(!Buffer.isBuffer(stdin)||stdin.length<65||stdin.length>MAX_MAIN_PROOF_BYTES))
+            async observeOrdinaryScopedPath(command, stdin, rpcTimeout){
+                if(stdin===undefined){
+                    if(rpcTimeout!==undefined)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                    return runOrdinaryScopedRead(command,{timeout:12000,maxOutputBytes:65536});
+                }
+                if(!Buffer.isBuffer(stdin)||stdin.length<65||stdin.length>MAX_MAIN_PROOF_BYTES||
+                    !Number.isInteger(rpcTimeout)||rpcTimeout<1||rpcTimeout>SCOPED_PATH_RPC_TIMEOUT_MS)
                     throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
-                return runOrdinaryScopedRead(command,{timeout:stdin===undefined?12000:30000,maxOutputBytes:65536,...(stdin!==undefined&&{stdin})});
+                return runOrdinaryScopedRead(command,{timeout:rpcTimeout,maxOutputBytes:65536,stdin});
             },
             ...(authority.relay&&authority.installation&&{readOrdinaryScopedDirectAuthority})}),
         ...(authority?.merged&&{verifyIdentity}),
