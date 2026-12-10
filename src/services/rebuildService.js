@@ -494,8 +494,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 phase='prepare:bridge';
                 const managedByNode=new Map([...touchedNodes].map(peer=>[peer,peers.get(peer).managed]));
                 return createMainRecoveryBridge({stepNodes,touchedNodes,managedByNode,nodes:cards,transports,bindings,directStates,verify,verifyAuthority,closeTransports,
-                    async agentHealthy(card){
-                        return (await sync._sendAgentRequest(card,'GET','/health',null,{timeout:1000}))?.status===200;
+                    async agentHealthy(card,options){
+                        return (await sync._sendAgentRequest(card,'GET','/health',null,options))?.status===200;
                     }});
             }catch(error){
                 try { await closeTransports(transports); }

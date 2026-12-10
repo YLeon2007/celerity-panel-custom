@@ -7,6 +7,7 @@ const { openMainRollbackWire } = require('./rebuildMainRollbackWire');
 const { recoveryPhase, recoveryRefusal } = require('./rebuildMainRecoveryDiagnostics');
 
 const LIMIT = 8 << 20;
+const AGENT_HEALTH_TIMEOUT_MS = 4000;
 const sha = data => createHash('sha256').update(data).digest('hex');
 const validBytes = bytes => Buffer.isBuffer(bytes) && bytes.length > 0 && bytes.length <= LIMIT;
 const imageMatches = (snapshot, image) => equal(snapshot.metadata, image.metadata) &&
@@ -75,7 +76,9 @@ function createMainRecoveryBridge({ stepNodes, touchedNodes, managedByNode, node
         });
         const snapshot = { data: bytes.toString('base64'), metadata: proof.metadata, generation: proof.generation, xray: proof.xray };
         const agent = proof.agent === null ? 'stopped' : 'ready';
-        if (agent === 'ready') await check('health', async () => need(await agentHealthy(entry.card) === true));
+        if (agent === 'ready') {
+            await check('health', async () => need(await agentHealthy(entry.card, { timeout: AGENT_HEALTH_TIMEOUT_MS }) === true));
+        }
         await check('resample', async () => need(equal(await stockProof(entry), proof)));
         await check('fence', () => fence(entry));
         return { proof, snapshot, agent };

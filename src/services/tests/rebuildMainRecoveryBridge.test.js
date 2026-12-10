@@ -87,7 +87,10 @@ function fixture({ stopped = false, startOnly = false, direct = false, secondOpe
         managedByNode: new Map(fixtures.map(id => [id, ['vless-in']])),
         nodes, transports, bindings, directStates, verify: () => owned, verifyAuthority: () => authorized,
         closeTransports(actual) { assert.equal(actual, transports); events.push(['all', 'close']); },
-        agentHealthy(card) { events.push([card._id, 'health']); return health; } });
+        agentHealthy(card, options) {
+            events.push([card._id, 'health']);
+            return typeof health === 'function' ? health(card, options) : health;
+        } });
     return { bridge, work, events, setOwner: value => { owned = value; }, setAuthority: value => { authorized = value; } };
 }
 
@@ -117,6 +120,22 @@ test('roster-only bridge with no agent never enters the host observer', async ()
     const { bridge, events } = fixture({ agentless: true });
     assert.deepEqual(await bridge.observe(bridgeOnly), { nodeId: bridgeOnly, agent: 'absent' });
     assert.deepEqual(events, []);
+    assert.equal(await bridge.close(), true);
+});
+
+test('recovery accepts a bounded health reply slower than one second', async () => {
+    const nodeId = fixtures[0];
+    const responseMs = 1085;
+    const { bridge, events } = fixture({ health(card, { timeout } = { timeout: 1000 }) {
+        assert.equal(card._id, nodeId);
+        if (timeout <= responseMs) throw Object.assign(new Error('Agent observation timed out'), {
+            code: 'AGENT_OBSERVATION_TIMEOUT',
+        });
+        assert.equal(timeout, 4000);
+        return true;
+    } });
+    assert.equal((await bridge.observe(nodeId)).agent, 'ready');
+    assert.deepEqual(events, [[nodeId, 'health']]);
     assert.equal(await bridge.close(), true);
 });
 
