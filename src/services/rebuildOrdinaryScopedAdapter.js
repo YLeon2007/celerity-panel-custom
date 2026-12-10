@@ -1,7 +1,7 @@
 'use strict';
 
 const { markScopeFailure, scopeFailureDetail } = require('./rebuildOrdinaryScopedRefusals');
-const { nativeDetailForError } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { nativeDetailForError, markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
 const { createHash } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
@@ -314,9 +314,9 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
                     ready = false;
                     return runStep(ctx, hosts.get(ctx.nodeId), operands);
                 });
-            } catch {
+            } catch (error) {
                 poisoned = true;
-                throw failure();
+                throw markNativeFailure(failure(), undefined, undefined, error);
             } finally { ready = false; }
         },
         async verifyNative(ctx, token) {

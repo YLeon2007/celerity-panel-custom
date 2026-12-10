@@ -6,6 +6,7 @@ const { cutoverOwner, nodeLockVerifier } = require('./rebuildLocks');
 const { reserveOrdinaryCutover } = require('./rebuildTransitCutoverJournal');
 const { getOrdinaryScopedStageProof } = require('./rebuildOrdinaryScopedStageImages');
 const { activationNotDispatched, markScopeFailure, scopeFailureDetail, scopedUnknownCode } = require('./rebuildOrdinaryScopedRefusals');
+const { cutoverFailureDetail } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
 const sha = data => createHash('sha256').update(data).digest('hex');
 const hex = (value, n) => typeof value === 'string' && value.length === n && /^[a-f0-9]+$/.test(value);
@@ -86,6 +87,8 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         typeof verify !== 'function' || typeof settleBusiness !== 'function' || typeof verifyBusiness !== 'function') throw unknown();
     used.add(plan);
     const { roster, before, after, opening, actual } = admitted;
+    const nodes = new Set(roster.map(({ id }) => id));
+    const portalId = plan.steps.find(step => step.phase === 'cutover').nodeId;
     const owns = roster.map(({ id }) => nodeLockVerifier(id));
     const operationId = randomUUID();
     const identity = Object.freeze({ scope: operationId, operationId, fenceId: randomUUID(), planDigest: plan.planDigest });
@@ -161,10 +164,21 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         await checkEstate(before);
         await check();
         promoted = true; // a lost promotion ACK is not ordinary handback
+        detail = undefined;
         reservation = await owner.promote(identity, roster.map(({ id }) => id));
         const { final, assertTail } = await reserveOrdinaryCutover(journal, manifest, async tx => {
             const record = event => tx.record(event);
-            const barrier = async phase => {
+            const diagnose = async (kind, phase, run, planned, direction) => {
+                try { return await run(); }
+                catch (error) {
+                    detail = cutoverFailureDetail(kind, phase, error, planned?.nodeId ?? portalId,
+                        id => planned ? id === planned.nodeId : nodes.has(id));
+                    try { record({ type: 'failure', detail, ...(planned && { stepId: planned.id, direction }) }); }
+                    catch { /* A failed append leaves the promoted fence in place. */ }
+                    throw error;
+                }
+            };
+            const barrier = phase => diagnose('BARRIER', phase, async () => {
                 await check();
                 await checkPins();
                 const evidence = await adapter.provePath(phase, identity, Object.freeze(Object.fromEntries(latest)));
@@ -172,8 +186,8 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                 await checkPins();
                 await check();
                 record({ type: 'barrier', phase, proof });
-            };
-            const step = async ({ step: planned, before, desired }, inverse) => {
+            });
+            const perform = async ({ step: planned, before, desired }, inverse) => {
                 const { id, phase, nodeId } = planned;
                 const direction = inverse ? 'rollback' : 'forward', key = slot(nodeId, 'main');
                 await check();
@@ -241,6 +255,8 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                 latest.set(key, pin);
                 return true;
             };
+            const step = (row, inverse) => diagnose('STEP', row.step.phase, () => perform(row, inverse), row.step,
+                inverse ? 'rollback' : 'forward');
             let status = 'applied';
             for (const row of actual) {
                 if (row.step.phase === 'cutover') await barrier('prepared');
@@ -257,16 +273,18 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                 }
                 if (row.step.phase === 'cutover') await barrier('cutover');
             }
-            await check();
-            await checkEstate(status === 'applied' ? after : before, tx);
             const terminalPhase = status === 'applied' ? 'final' : 'restored';
-            const complete = Object.freeze(Object.fromEntries(latest));
-            const evidence = await adapter.provePath(terminalPhase, identity, complete);
-            await checkPins();
-            need(Buffer.isBuffer(evidence) && evidence.length > 0);
-            const proof = seal('terminal', 'confirmed', Buffer.concat([Buffer.from(JSON.stringify(complete) + '\n'), evidence]));
-            await check();
-            const final = record({ type: 'finish', status, proof });
+            const final = await diagnose('BARRIER', terminalPhase, async () => {
+                await check();
+                await checkEstate(status === 'applied' ? after : before, tx);
+                const complete = Object.freeze(Object.fromEntries(latest));
+                const evidence = await adapter.provePath(terminalPhase, identity, complete);
+                await checkPins();
+                need(Buffer.isBuffer(evidence) && evidence.length > 0);
+                const proof = seal('terminal', 'confirmed', Buffer.concat([Buffer.from(JSON.stringify(complete) + '\n'), evidence]));
+                await check();
+                return record({ type: 'finish', status, proof });
+            });
             return { final, assertTail: tx.bindTail() };
         });
         need(final?.version === 4 && final.terminalProof);
@@ -311,7 +329,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             } catch { /* Unacknowledged close/ownership is not clean handback. */ }
         }
         retain();
-        throw promoted ? unknown() : markScopeFailure(unknown(), detail);
+        throw markScopeFailure(unknown(), detail);
     } finally {
         if (!closeAttempted) {
             try { await close(); }

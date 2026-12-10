@@ -7,7 +7,7 @@ const { isDeepStrictEqual: equal } = require('node:util');
 const { markNativeFailure, pathReplyChecks } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 const { execFailureReason } = require('./sshExecFailure');
 
-const SOURCE_SHA256 = '1294e1ada63708b8006f2b3702741c71de25dfafcb74658fdf7b90411b58d2da';
+const SOURCE_SHA256 = '8ff80ddb3227666dfa638b719bc90e4673112925ccaa03e62b55138f660391d6';
 const pathRefusals = new Map(pathReplyChecks.map(check => [`${check}\n`, `PATH_REPLY:${check}`]));
 pathRefusals.set('path-systemd\n', 'PATH_SYSTEMD');
 const ARCH = new Map([['x86_64\n', ['amd64', 62]], ['aarch64\n', ['arm64', 183]]]);
@@ -52,7 +52,7 @@ function createOrdinaryScopedPathNative({ transports, touched, verify, portalId 
     try { source = readFileSync(join(__dirname, 'rebuildOrdinaryScopedPathNative.py')); }
     catch (error) { throw markNativeFailure(error, 'PATH_SOURCE', portalId); }
     need(source.length <= 24576 && digest(source) === SOURCE_SHA256, 'PATH_SOURCE', portalId);
-    const prefix = `exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(source.toString('utf8'))}`;
+    const observer = `/usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(source.toString('utf8'))}`;
     let occupied = false, invalid = false;
     const check = async transport => {
         need(ordinary() && !invalid && await verify() === true && await transport.verifyMainConnection() === true && ordinary() && !invalid);
@@ -106,7 +106,7 @@ function createOrdinaryScopedPathNative({ transports, touched, verify, portalId 
             const encoded = Buffer.from(JSON.stringify(wire)).toString('base64');
             need(encoded.length <= 49152);
             const raw = await execute(nodeId, transport, rpc ? 'rpc' : 'host',
-                `${prefix} ${encoded}${proof ? ` ${proof.length} ${digest(proof)}` : ''}`, proof);
+                `exec /usr/bin/timeout -k 1s ${rpc ? '30s' : '10s'} ${observer} ${encoded}${proof ? ` ${proof.length} ${digest(proof)}` : ''}`, proof);
             step = 'PATH_DECODE';
             const { flock, ...receipt } = JSON.parse(raw);
             step = 'PATH_FLOCK';

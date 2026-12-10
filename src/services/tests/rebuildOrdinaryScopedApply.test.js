@@ -11,6 +11,8 @@ const { makeLocks, withNodes } = require('../rebuildLocks');
 const { createFileCutoverJournal } = require('../rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
 const { planOrdinaryScopedActivation, activateOrdinaryScoped } = require('../rebuildOrdinaryScopedApply');
+const { markNativeFailure } = require('../rebuildOrdinaryScopedNativeDiagnostics');
+const { scopedUnknownRefusalForError, projectOperationTransitRefusal } = require('../rebuildOrdinaryScopedRefusals');
 
 const { deriveOrdinaryScopedStageImages } = require('../rebuildOrdinaryScopedStageImages');
 const { stockFixture, P: portal, R: receiver, S: downstream, IDLE: idle, EAST, THIRD, sha, row } = require('./helpers/stockOrdinaryScoped');
@@ -47,7 +49,7 @@ function fixture(t, fault, stock = stockFixture(EAST, THIRD), preceding) {
     if (!preceding) { fs.mkdirSync(directory, { mode: 0o700 }); fs.mkdirSync(blobs, { mode: 0o700 }); }
     const journal = preceding?.journal ?? createFileCutoverJournal({ directory });
     const artifacts = preceding?.artifacts ?? createCutoverArtifactStore({ directory: blobs, key: randomBytes(32) });
-    const store = preceding?.store ?? model(), locks = makeLocks(store);
+    const store = preceding?.store ?? model(), locks = makeLocks(store, Date.now, { cutoverJournalDirectory: directory });
     const file = (node, profile) => path.join(root, node + '-' + profile);
     if (!preceding) for (const { nodeId, profile, bytes } of stock.current) fs.writeFileSync(file(nodeId, profile), bytes);
     const initialIdle = fs.statSync(file(idle, 'main')).ino;
@@ -84,6 +86,8 @@ function fixture(t, fault, stock = stockFixture(EAST, THIRD), preceding) {
             const estate = input[{ prepared: 'prepared', cutover: 'switched', final: 'after', restored: 'before' }[phase]];
             for (const { nodeId, profile, bytes } of estate) assert.deepEqual(fs.readFileSync(file(nodeId, profile)), bytes);
             if (fault === 'same-byte-peer-replace' && phase === 'prepared') change(idle, fs.readFileSync(file(idle, 'main')));
+            if (fault === `throw-${phase}`) throw markNativeFailure(Object.assign(Error('fixture-private'),
+                { code: 'GEO_EXEC', nodeId: idle }), 'PATH_REPLY:path-proof-exec', receiver);
             return fault !== phase && Buffer.from('fixture path proof');
         },
         async dispatch(ctx, submit) {
@@ -136,6 +140,7 @@ function fixture(t, fault, stock = stockFixture(EAST, THIRD), preceding) {
         async verifyBusiness({ status }) { trace.push('business-read'); return ran === (status === 'applied'); },
     })), { allowStaleUnlock: false });
     return { run, plan, trace, dispatches, operands, store, journal, artifacts, root, directory,
+        lockStatus: () => locks.status({ inspectCutover: true }), releaseCutover: ticket => locks.releaseCutover(ticket),
         input, images, read, initialIdle, file, get identity() { return identity; } };
 }
 
@@ -235,6 +240,57 @@ test('an unproved withdrawal fallback stops before the first dispatch and retain
     await assert.rejects(f.run, { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN' });
     assert.equal(f.dispatches.length, 0);
     assert.deepEqual(f.journal.read(f.store.row.cutover.scope).barriers, []);
+});
+
+const unknownCode = 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN';
+for (const [fault, diagnostic, stepId, direction] of [
+    ['throw-prepared', `BARRIER:prepared:PATH_REPLY:path-proof-exec:${receiver}`],
+    ['throw-cutover', `BARRIER:cutover:PATH_REPLY:path-proof-exec:${receiver}`],
+    ['throw-final', `BARRIER:final:PATH_REPLY:path-proof-exec:${receiver}`],
+    ['generic', `STEP:cutover:PATH_UNPROVED:${portal}`, 'step-3', 'forward'],
+    ['inverse-lost', `STEP:prepare:PATH_UNPROVED:${receiver}`, 'step-2', 'rollback'],
+]) test(`${fault}: append a redacted v4 failure and expose the same unknown detail`, async t => {
+    const f = fixture(t, fault);
+    const detail = { code: diagnostic, nodeId: diagnostic.split(':').at(-1) };
+    const expected = { code: unknownCode, detail };
+    await assert.rejects(f.run, error => {
+        assert.equal(error.retryAllowed, false);
+        assert.deepEqual(scopedUnknownRefusalForError(error), expected);
+        assert.deepEqual(projectOperationTransitRefusal(expected, 'unknown'), expected);
+        assert.equal(projectOperationTransitRefusal(expected, 'refused'), undefined);
+        return true;
+    });
+    const saved = createFileCutoverJournal({ directory: f.directory }).read(f.store.row.cutover.scope);
+    assert.equal(saved.status, 'unknown');
+    assert.deepEqual(saved.failure, { detail, ...(stepId && { stepId, direction }) });
+    assert.equal(saved.pending?.step.id, stepId);
+    const raw = fs.readFileSync(path.join(f.directory, fs.readdirSync(f.directory)[0]), 'utf8');
+    assert.deepEqual(JSON.parse(raw.trimEnd().split('\n').at(-1)).event, { type: 'failure', ...saved.failure });
+    assert.doesNotMatch(raw, /fixture-private|SSH exit|inverse reply lost/);
+    assert.equal(f.trace.includes('commit'), false);
+    assert.deepEqual(f.store.trace, ['promote']);
+    assert.deepEqual(await f.lockStatus(), { locked: true, stale: false, cutover: { phase: 'unknown', detail } });
+    await assert.rejects(() => f.releaseCutover('a'.repeat(64)), { code: 'REBUILD_MAIN_CUTOVER_RELEASE_BLOCKED' });
+});
+
+test('failure append refusal leaves the original diagnostic and the lock in place', async t => {
+    const f = fixture(t, 'throw-prepared'), write = fs.writeSync;
+    let refused = false;
+    t.mock.method(fs, 'writeSync', (fd, data, ...args) => {
+        if (Buffer.isBuffer(data) && data.includes(Buffer.from('"type":"failure"'))) {
+            refused = true;
+            throw Error('fixture-private write failure');
+        }
+        return write(fd, data, ...args);
+    });
+    await assert.rejects(f.run, error => {
+        assert.equal(scopedUnknownRefusalForError(error)?.detail.code, `BARRIER:prepared:PATH_REPLY:path-proof-exec:${receiver}`);
+        return true;
+    });
+    assert.equal(refused, true);
+    assert.deepEqual(f.store.trace, ['promote']);
+    assert.equal(f.journal.read(f.store.row.cutover.scope).failure, undefined);
+    assert.equal(f.dispatches.length, 2);
 });
 
 test('certified refusal reverses only durable ACKs, in reverse order, and never commits', async t => {

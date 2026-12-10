@@ -1,5 +1,7 @@
 'use strict';
 
+const { projectCutoverFailureDetail } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+
 const exact = (row, keys) => row && Object.getPrototypeOf(row) === Object.prototype &&
     Reflect.ownKeys(row).length === keys.length && keys.every(key => Object.hasOwn(row, key));
 const sha = value => typeof value === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(value);
@@ -32,7 +34,7 @@ function advanceOrdinaryScoped(state, event, scope) {
         need(plan.steps.filter(step => step.phase === 'cutover').length === 1);
         return { plan, version: 4, status: 'interrupted', confirmed: [], restored: [], barriers: [], pending: null, refusal: null };
     }
-    need(['interrupted', 'unknown'].includes(state.status));
+    need(['interrupted', 'unknown'].includes(state.status) && !state.failure);
     const next = state.plan.steps[state.confirmed.length];
     const inverse = state.confirmed[state.confirmed.length - state.restored.length - 1];
     switch (event.type) {
@@ -74,6 +76,32 @@ function advanceOrdinaryScoped(state, event, scope) {
         state.pending = null;
         state.status = 'interrupted';
         break;
+    case 'failure': {
+        const detail = projectCutoverFailureDetail(event.detail);
+        need(detail && exact(event.detail, ['code', 'nodeId']));
+        const [kind, phase] = detail.code.split(':', 2);
+        if (kind === 'STEP') {
+            need(exact(event, ['type', 'detail', 'stepId', 'direction']));
+            const step = event.direction === 'forward' && !state.refusal ? next
+                : event.direction === 'rollback' && state.refusal ? inverse?.step : undefined;
+            need(step && step.id === event.stepId && step.phase === phase && step.nodeId === detail.nodeId &&
+                (state.pending ? state.pending.step.id === step.id && state.pending.direction === event.direction
+                    : event.direction === 'rollback' || state.barriers.length === phases.indexOf(phase)));
+            state.failure = { detail, stepId: event.stepId, direction: event.direction };
+        } else {
+            need(exact(event, ['type', 'detail']) && !state.pending);
+            switch (phase) {
+            case 'prepared': need(!state.refusal && state.barriers.length === 0 && next?.phase === 'cutover'); break;
+            case 'cutover': need(!state.refusal && state.barriers.length === 1 && state.confirmed.at(-1)?.step.phase === 'cutover'); break;
+            case 'final': need(!state.refusal && state.barriers.length === 2 && !next); break;
+            case 'restored': need(state.refusal && !inverse); break;
+            }
+            state.failure = { detail };
+        }
+        // Diagnostics leave any pending intent and previously verified prefix intact.
+        state.status = 'unknown';
+        break;
+    }
     case 'finish':
         need(!state.pending && exact(event, ['type', 'status', 'proof']));
         if (event.status === 'applied') need(!next && !state.refusal && state.barriers.length === 2);

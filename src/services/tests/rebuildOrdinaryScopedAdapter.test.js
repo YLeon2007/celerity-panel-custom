@@ -225,6 +225,7 @@ function fixture(t, fault) {
         async verifyReconciled(ctx, snapshot, transport) {
             assert.equal(transport, peers.get(ctx.nodeId).transport);
             settlements.push(ctx.nodeId);
+            if (fault === 'typed-step') throw markNativeFailure(new Error('fixture-private'), 'GEO_EXEC', ctx.nodeId);
             const runtimeSha256 = sha(Buffer.from(snapshot.data, 'base64'));
             if (fault !== 'runtime' && runtimeSha256 === sha(read(file(ctx.nodeId, 'main')).bytes))
                 return json({ runtimeSha256, xray: snapshot.xray });
@@ -371,6 +372,17 @@ test('unjoined open retains the owner and reports the open stage as unknown', as
     assert.equal(f.row?.allowStaleUnlock, false);
     assert.equal(f.row?.cutover, undefined);
     assert.equal(f.exits.size, 0);
+});
+
+test('the held adapter keeps a typed step diagnostic through its failed dispatch', async t => {
+    const f = fixture(t, 'typed-step');
+    const { nodeId, phase } = f.plan.steps[0];
+    const detail = { code: `STEP:${phase}:GEO_EXEC:${nodeId}`, nodeId };
+    await assert.rejects(f.run, error => {
+        assert.deepEqual(scopedUnknownRefusalForError(error)?.detail, detail);
+        return true;
+    });
+    assert.deepEqual(f.journal.read(f.row.cutover.scope).failure, { detail, direction: 'forward', stepId: 'step-1' });
 });
 
 test('scope projection rejects unbound errors, mismatched dispositions and raw acquire messages', () => {

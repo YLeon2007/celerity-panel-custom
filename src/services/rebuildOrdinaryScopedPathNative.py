@@ -321,7 +321,7 @@ def prove(stack, proof, request, mark):
     data = json.dumps(dict(Contexts=request['contexts'], Tags=request['tags']), separators=(',', ':')).encode()
     assert len(data) <= 32768
     result = subprocess.run([f'/proc/self/fd/{fd}', str(request['apiPort'])], pass_fds=(fd,), input=data,
-                            capture_output=True, timeout=5)
+                            capture_output=True, timeout=30)
     mark('path-proof-reply')
     result.check_returncode()
     assert not result.stderr and len(result.stdout) <= 64000

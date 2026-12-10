@@ -1,6 +1,6 @@
 'use strict';
 
-const { projectNativeDetail } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { projectNativeDetail, projectCutoverFailureDetail } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
 // Public vocabulary only. Never project a host error code, message, or payload.
 const steps = [
@@ -51,7 +51,11 @@ function projectTransitRefusal(value) {
         if (projected) return { code: refusal, detail: projected };
         return;
     }
-    if (refusal === scopedUnknownCode) return;
+    if (refusal === scopedUnknownCode) {
+        const projected = projectCutoverFailureDetail(detail);
+        if (projected) return { code: refusal, detail: projected };
+        return;
+    }
     if (!activationDetailCodes.includes(code)) return;
     if (code !== 'DIRECT' && code !== 'ESTATE') return { code: activationRefusalCode, detail: { code } };
     const nodeId = own(detail, 'nodeId');
@@ -79,7 +83,7 @@ function activationNotDispatched(detail) {
 }
 
 function markScopeFailure(error, detail) {
-    const projected = projectScopeDetail(detail);
+    const projected = projectScopeDetail(detail) ?? (own(error, 'code') === scopedUnknownCode && projectCutoverFailureDetail(detail));
     if (projected && !scopeFailures.has(error)) scopeFailures.set(error, Object.freeze(projected));
     return error;
 }

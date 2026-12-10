@@ -633,7 +633,10 @@ function createScopedCutoverExecutor({ journal, adapter } = {}) {
 // rows produced before the release endpoint. It is not a host-state inference.
 function readMainCutover(journal, identity, durable = false) {
     need(stores.has(journal) && identity?.scope === identity.operationId);
-    const state = journal.read(identity.scope, durable);
+    return mainCutoverProof(journal.read(identity.scope, durable), identity);
+}
+
+function mainCutoverProof(state, identity) {
     need(state?.version === 3 && state.plan.steps.every(mainWindow) &&
         ['scope', 'operationId', 'fenceId', 'planDigest'].every(key => state.plan[key] === identity[key]));
     const noDispatch = state.status === 'not-dispatched' && !state.pending && state.confirmed.length === 0 &&
@@ -643,4 +646,17 @@ function readMainCutover(journal, identity, durable = false) {
         ...fenceDetail(diagnostic?.fencePredicate) };
 }
 
-module.exports = { createFileCutoverJournal, createScopedCutoverExecutor, reserveOrdinaryCutover, readMainCutover, MAIN_CUTOVER_JOURNAL_DIR, cutoverPhaseOrder };
+// A retained v4 diagnostic is observable under its exact owner identity.
+// Release and legacy Resolve keep using the separate v3 reader.
+function readCutoverStatus(journal, identity, roster) {
+    need(stores.has(journal) && identity?.scope === identity.operationId);
+    const state = journal.read(identity.scope);
+    if (state?.version !== 4) return mainCutoverProof(state, identity);
+    need(['scope', 'operationId', 'fenceId', 'planDigest'].every(key => state.plan[key] === identity[key]));
+    const detail = state.failure?.detail;
+    if (state.status === 'unknown' && detail && Array.isArray(roster) && roster.includes(detail.nodeId))
+        return { phase: state.status, detail };
+}
+
+module.exports = { createFileCutoverJournal, createScopedCutoverExecutor, reserveOrdinaryCutover, readMainCutover,
+    readCutoverStatus, MAIN_CUTOVER_JOURNAL_DIR, cutoverPhaseOrder };

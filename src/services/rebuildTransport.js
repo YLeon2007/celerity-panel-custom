@@ -723,7 +723,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             async observeOrdinaryScopedPath(command, stdin){
                 if(stdin!==undefined&&(!Buffer.isBuffer(stdin)||stdin.length<65||stdin.length>MAX_MAIN_PROOF_BYTES))
                     throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
-                return runOrdinaryScopedRead(command,{timeout:12000,maxOutputBytes:65536,...(stdin!==undefined&&{stdin})});
+                return runOrdinaryScopedRead(command,{timeout:stdin===undefined?12000:30000,maxOutputBytes:65536,...(stdin!==undefined&&{stdin})});
             },
             ...(authority.relay&&authority.installation&&{readOrdinaryScopedDirectAuthority})}),
         ...(authority?.merged&&{verifyIdentity}),

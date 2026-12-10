@@ -2,7 +2,7 @@
 const { randomUUID, createHash, createHmac, timingSafeEqual } = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { isDeepStrictEqual } = require('node:util');
-const { createFileCutoverJournal, readMainCutover, MAIN_CUTOVER_JOURNAL_DIR } = require('./rebuildTransitCutoverJournal');
+const { createFileCutoverJournal, readMainCutover, readCutoverStatus, MAIN_CUTOVER_JOURNAL_DIR } = require('./rebuildTransitCutoverJournal');
 const { projectFencePredicate } = require('./rebuildMainFenceChecks');
 const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 const { legacyOwner, proveLegacyOwner } = require('./rebuildLegacyMembershipJournal');
@@ -627,11 +627,12 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             try {
                 const identity=mainRowIdentity(row);
                 const journal=createFileCutoverJournal({directory:cutoverJournalDirectory});
-                const proof=readMainCutover(journal,identity);
-                if(journalPhases.has(proof.phase))cutover={phase:proof.phase,
+                const proof=readCutoverStatus(journal,identity,row.cutoverNodes);
+                if(journalPhases.has(proof?.phase))cutover={phase:proof.phase,
                     ...(journalCheckpoints.has(proof.checkpoint)&&{checkpoint:proof.checkpoint}),
-                    ...(proof.fencePredicate&&{fencePredicate:proof.fencePredicate})};
-                if(proof.noDispatch&&!active.has(row.token)&&!releasingCutovers.has(row.token)){
+                    ...(proof.fencePredicate&&{fencePredicate:proof.fencePredicate}),
+                    ...(proof.detail&&{detail:proof.detail})};
+                if(proof?.noDispatch&&!active.has(row.token)&&!releasingCutovers.has(row.token)){
                     const durable=readMainCutover(journal,identity,true);
                     if(durable.noDispatch&&durable.head===proof.head)cutover.releaseTicket=releaseTicket(row,proof.head);
                 }

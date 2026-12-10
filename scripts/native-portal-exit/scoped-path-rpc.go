@@ -65,7 +65,7 @@ func observe() error {
 		len(request.Contexts) > 32 || len(request.Tags) > 16 {
 		return fmt.Errorf("request")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	address := "127.0.0.1:" + strconv.FormatUint(port, 10)
 	var dialed atomic.Bool

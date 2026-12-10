@@ -6,7 +6,8 @@ const {createRebuildService}=require('../services/rebuildService');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
 const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal}=require('../services/rebuildCoordinator');
 const {isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,projectNativeTransitRefusal,projectTransitRefusal,
-    projectOperationTransitRefusal,activationRefusalCode,scopedUnknownRefusalForError}=require('../services/rebuildOrdinaryScopedRefusals');
+    projectOperationTransitRefusal,activationRefusalCode,scopedUnknownCode,scopedUnknownRefusalForError}=require('../services/rebuildOrdinaryScopedRefusals');
+const {projectCutoverFailureDetail}=require('../services/rebuildOrdinaryScopedNativeDiagnostics');
 const {lifecycleScopedRefusal}=require('../services/rebuildClientChanges');
 const {neighborRefusalForError,componentSshUnavailable}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
@@ -245,6 +246,10 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }catch{/* Journal failure does not change the original route. */}
  };
  const record=(outcome,status,transitRefusal)=>{
+    if(outcome.applyRow&&status==='unknown'&&transitRefusal?.code===scopedUnknownCode){
+        const detail=projectCutoverFailureDetail(transitRefusal.detail);
+        if(detail)outcome.applyRow.transitRefusal={code:scopedUnknownCode,detail};
+    }
     if(outcome.progress)void outcome.progress.finish(status,transitRefusal).catch(()=>{});
  };
  const wrap=fn=>async(req,res)=>{
@@ -406,7 +411,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }catch{/* No terminal proof is available. */}
     if(localResolve)return res.json(localResolve);
     if(durable)return res.json({operationId:id,status:durable.status});
-    return ownApply?res.json({operationId:id,status:row.status}):res.sendStatus(404);
+    return ownApply?res.json({operationId:id,status:row.status,
+        ...(row.transitRefusal&&{transitRefusal:row.transitRefusal})}):res.sendStatus(404);
  });
  router.get('/rebuild/operations/:id/delete',lockNoStore,read,(req,res)=>{
     if(!applySession(req))return res.sendStatus(403);

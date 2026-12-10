@@ -979,6 +979,38 @@ test('mounted scoped Apply reports unjoined acquisition without claiming handbac
     assert.deepEqual(snapshot(), before);
 });
 
+test('mounted scoped Apply and its status expose the durable barrier diagnostic', async t => {
+    const host = scopedHostModel();
+    const mounted = await mountStockScoped(t, async (...args) => {
+        const native = await host.prepareNative(...args);
+        return { ...native, async testMain(request) {
+            if (request.phase === 'prepared' && request.nodeId === R) {
+                throw markNativeFailure(privateObservationError(), 'PATH_EXEC', R, undefined, { reason: 'timeout', stage: 'rpc' });
+            }
+            return native.testMain(request);
+        } };
+    }, { business: true, hostWindow: host.hostWindow });
+    const { send, app, journal, store, PATHS } = mounted;
+    const preview = await send('/rebuild/preview', { linkId: FIRST });
+    assert.deepEqual([preview.status, preview.body.allowed], [200, true]);
+    const id = randomUUID();
+    const apply = await send(`/links/${FIRST}/deploy`, { expectedPreview: preview.body.previewId }, id);
+    const code = 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN';
+    const detail = { code: `BARRIER:prepared:PATH_EXEC:${R}`, nodeId: R };
+    const expected = { code, detail };
+    assert.deepEqual([apply.status, apply.body.error?.code, apply.body.error?.retryAllowed, apply.body.applyOutcome, apply.body.transitRefusal],
+        [409, code, false, 'unknown', expected]);
+    const polled = await app.poll(id);
+    assert.deepEqual([polled.status, polled.body.status, polled.body.transitRefusal], [200, 'unknown', expected]);
+    const status = await app.status(id);
+    assert.deepEqual(status.body, { operationId: id, status: 'unknown', transitRefusal: expected });
+    assert.deepEqual(journal.rows.get(id).transitRefusal, expected);
+    assert.deepEqual(createFileCutoverJournal({ directory: PATHS.journal }).read(store.owner.cutover.scope).failure, { detail });
+    assert.doesNotMatch(JSON.stringify([apply.body, polled.body, status.body]), /fixture-private|UNLISTED/);
+    assert.equal(store.owner.allowStaleUnlock, false);
+    assert.equal(store.commits.length, 0);
+});
+
 test('mounted scoped forward and inverse Confirm settle across reverse observations and restore the exact profile bytes', { timeout: 30000 }, async t => {
     const host = scopedHostModel();
     const mounted = await mountStockScoped(t, host.prepareNative, { business: true, hostWindow: host.hostWindow });

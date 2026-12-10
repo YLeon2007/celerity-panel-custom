@@ -37,6 +37,9 @@ const codes = Object.freeze([
     'PATH_ROUTE_PROOF', 'PATH_BOOKEND', 'NATIVE_INPUT', 'NATIVE_OPENING', 'NATIVE_RESULT',
 ]);
 const allowed = new Set(codes);
+const cutoverChecks = new Set(['PATH_UNPROVED', ...codes.filter(code => /^(?:PATH|GEO)_/.test(code))]);
+const cutoverPhases = { BARRIER: ['prepared', 'cutover', 'final', 'restored'], STEP: ['prepare', 'cutover', 'retire'] };
+const cutoverLabel = /^(BARRIER|STEP):([a-z]+):(.+):([a-f0-9]{24})(?![\s\S])/;
 const nodePattern = /^[a-f0-9]{24}(?![\s\S])/;
 const pathExecStages = ['arch', 'host', 'rpc'];
 const pathExecReasons = ['timeout', 'output-limit', 'ssh'];
@@ -61,6 +64,22 @@ function projectNativeDetail(value) {
 
 const nativeDetailForError = error => failures.get(error);
 
+function projectCutoverFailureDetail(value) {
+    const code = own(value, 'code'), nodeId = own(value, 'nodeId');
+    if (typeof code !== 'string' || code.length > 128) return;
+    const match = cutoverLabel.exec(code);
+    if (!match) return;
+    const [, kind, phase, check, node] = match;
+    if (nodeId === node && cutoverPhases[kind].includes(phase) && cutoverChecks.has(check)) return { code, nodeId };
+}
+
+function cutoverFailureDetail(kind, phase, error, fallbackNode, acceptNode) {
+    const detail = nativeDetailForError(error);
+    const trusted = detail && cutoverChecks.has(detail.code) && acceptNode(detail.nodeId);
+    const nodeId = trusted ? detail.nodeId : fallbackNode;
+    return { code: `${kind}:${phase}:${trusted ? detail.code : 'PATH_UNPROVED'}:${nodeId}`, nodeId };
+}
+
 // Keep each caller's original public Error.code when a nested reader is
 // wrapped. A plain transport exception cannot supply a diagnostic.
 function markNativeFailure(error, code, nodeId, cause, pathExec) {
@@ -69,4 +88,5 @@ function markNativeFailure(error, code, nodeId, cause, pathExec) {
     return error;
 }
 
-module.exports = { nativeDetailCodes: codes, pathReplyChecks, projectNativeDetail, nativeDetailForError, markNativeFailure };
+module.exports = { nativeDetailCodes: codes, pathReplyChecks, projectNativeDetail, nativeDetailForError, markNativeFailure,
+    cutoverFailureDetail, projectCutoverFailureDetail };
