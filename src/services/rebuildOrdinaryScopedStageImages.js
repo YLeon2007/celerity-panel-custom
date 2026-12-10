@@ -11,7 +11,7 @@ const { composeRebuildProfiles, ingressTag, egressTag, EXTRA_INBOUND_RULE_PREFIX
 const { xrayListenerProtocols } = require('../utils/cascadeTransport');
 const { appliedLink } = require('./rebuildAppliedLink');
 const { kcpApplyFingerprint } = require('./rebuildReverseLinkHealth');
-const { keyEnvelopeField, linkSnapshotBytes } = require('./rebuildLinkSnapshot');
+const { keyEnvelopeField, linkSnapshot, linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 const { prepareExtraPublication, subscriberTag, publicationField } = require('./rebuildExtraInboundPublication');
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -356,7 +356,10 @@ function deriveOrdinaryScopedStageImages(input) {
         });
         const estates = [before, prepared, switched, after];
         const phaseDigests = Object.freeze(estates.map(rows => Object.freeze(rows.map(row => sha(row.bytes)))));
-        const evidenceSha256 = sha(linkSnapshotBytes({ links: [...links].sort((a, b) => id(a._id).localeCompare(id(b._id))),
+        // Project each row before nesting it. The canonical encoder excludes
+        // live link telemetry only at the top level of a link snapshot.
+        const workingLinks = [...links].sort((a, b) => id(a._id).localeCompare(id(b._id))).map(linkSnapshot);
+        const evidenceSha256 = sha(linkSnapshotBytes({ links: workingLinks,
             previousExtras, desired, publication, publicationAfter: successor.update.$set[publicationField] }));
         const bound = sha(JSON.stringify(['ordinary-extra-relay-stage-images-v1', admissionSha256, portalId, inboundTag, ruleTag, oldRoute,
             newRoute, roster, orderedPins, phaseDigests, evidenceSha256, prepareOrder, retireOrder, ownership]));

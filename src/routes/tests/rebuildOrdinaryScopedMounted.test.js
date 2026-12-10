@@ -979,7 +979,7 @@ test('mounted scoped Apply reports unjoined acquisition without claiming handbac
     assert.deepEqual(snapshot(), before);
 });
 
-test('mounted scoped forward and inverse Confirm settle and restore the exact profile bytes', { timeout: 30000 }, async t => {
+test('mounted scoped forward and inverse Confirm settle across reverse observations and restore the exact profile bytes', { timeout: 30000 }, async t => {
     const host = scopedHostModel();
     const mounted = await mountStockScoped(t, host.prepareNative, { business: true, hostWindow: host.hostWindow });
     const { send, app, store, events, bySlot, PATHS } = mounted;
@@ -999,7 +999,6 @@ test('mounted scoped forward and inverse Confirm settle and restore the exact pr
         const frameOffset = host.frames.length, phaseOffset = host.phases.length;
         const traceOffset = store.trace.length;
         const oldScopes = new Set(host.scopes), before = estate(), card = readCard();
-        const links = new Map([...store.current.links].map(([id, row]) => [id, raw(row)]));
         const preview = await send('/rebuild/preview', { nodeId: P });
         assert.equal(preview.status, 200);
         assert.equal(preview.body.allowed, true, diagnostic(preview));
@@ -1009,6 +1008,11 @@ test('mounted scoped forward and inverse Confirm settle and restore the exact pr
         assert.equal(host.frames.length, frameOffset);
         assert.equal(store.commits.length, leg - 1);
         assert.equal(events.filter(event => event === 'storage').length, leg - 1);
+        // The sweep publishes liveness while the operator holds the Preview.
+        const observation = await store.Link.collection.updateMany({ _id: new ObjectId(EAST_EDGE) },
+            { $set: { rebuildReverseObservation: { observedAt: new Date(1700000000000 + leg) } } });
+        assert.equal(observation.modifiedCount, 1);
+        const links = new Map([...store.current.links].map(([id, row]) => [id, raw(row)]));
         const expected = mounted.candidate.images.plannerInput.after;
         const id = randomUUID();
         const ack = await send('/topology/deploy', { nodeId: P, expectedPreview: preview.body.previewId }, id);
