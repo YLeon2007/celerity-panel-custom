@@ -10,7 +10,7 @@ const ejs = require('ejs');
 const { t } = require('../src/middleware/i18n');
 const { installCheckIds, publicInstallFailure } = require('../src/services/rebuildRelayInstallDiagnostics');
 const { operationErrorMessage, publicOperationErrorCode } = require('../src/services/rebuildOperationErrors');
-const { ordinaryScopedReasons } = require('../src/services/rebuildOrdinaryScopedRefusals');
+const { ordinaryScopedReasons, pythonStdlibMissing } = require('../src/services/rebuildOrdinaryScopedRefusals');
 
 const languages = ['en', 'ru', 'zh-CN'];
 const copy = Object.fromEntries(languages.map(lang => [lang, require(`../src/locales/${lang}.json`)]));
@@ -106,7 +106,7 @@ test('scoped portal lifecycle has its own localized, bounded Apply refusal', () 
 for (const lang of languages) test(`ordinary scoped Preview and Confirm display each fixed refusal (${lang})`, async () => {
     const labels = copy[lang].network.rebuildPreview;
     const reasons = labels.ordinaryScopedRefusals;
-    assert.deepEqual(Object.keys(reasons).sort(), Object.values(ordinaryScopedReasons).sort());
+    assert.deepEqual(Object.keys(reasons).sort(), [...Object.values(ordinaryScopedReasons), pythonStdlibMissing].sort());
     assert.equal(new Set(Object.values(reasons)).size, Object.keys(reasons).length);
     const elements = new Map();
     const get = (suffix = '') => {
@@ -121,6 +121,19 @@ for (const lang of languages) test(`ordinary scoped Preview and Confirm display 
         assert.ok(message.trim());
         assert.deepEqual(params(message), []);
         assert.equal(t(`network.rebuildPreview.ordinaryScopedRefusals.${reason}`, lang), message);
+        if (reason === pythonStdlibMissing) {
+            const detail = { code: reason, nodeId: id };
+            const pending = browser.confirmDeploy({ report: { ...report, transitRefusal: { code: reason, detail } },
+                removing: false, lookupNode: () => null });
+            assert.ok(get('Warning').textContent.includes(message));
+            assert.equal(get('Apply').hidden, true);
+            get('Cancel').onclick();
+            assert.equal(await pending, null);
+            const error = { ...detail, outcome: 'not-dispatched', retryAllowed: false, message: marker };
+            assert.equal(browser.describeApplyFailure(409, error).message, `${message} (#${id})`);
+            assert.equal(browser.describeApplyFailure(409, { ...error, nodeId: marker }), null);
+            continue;
+        }
         const pending = browser.confirmDeploy({ report: { ...report, transitRefusal: reason }, removing: false, lookupNode: () => null });
         assert.equal(get().open, true);
         assert.equal(get('Warning').hidden, false);
