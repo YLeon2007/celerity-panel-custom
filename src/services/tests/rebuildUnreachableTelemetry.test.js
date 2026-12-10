@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { createHash, randomUUID } = require('node:crypto');
 const { readlinkSync } = require('node:fs');
 const { networkInterfaces } = require('node:os');
-const { mongo: { BSON, ObjectId } } = require('mongoose');
+const { mongo: { BSON, MongoServerError, ObjectId } } = require('mongoose');
 const { fixture } = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture');
 const { makeLocks, persistUnreachableIntent } = require('../rebuildLocks');
 const { createUnreachableFlow } = require('../rebuildUnreachableFlow');
@@ -228,6 +228,95 @@ run('publication loss is not a probe failure or a clean busy skip; feature-off k
         assert.equal(await check(), true, 'legacy health does not contend on Rebuild lock');
         assert.ok((await readFields()).updatedAt.getTime() > 1, 'legacy timestamps are unchanged');
     });
+});
+
+run('scheduled link health recovers from Mongo code 50 on the first cycle at the stale cutoff', async (f, t) => {
+    const { cascade, db, Link, lockStore, owner, read, readFields, raw } = f;
+    const start = Date.now();
+    let now = start, latency = 12;
+    t.mock.method(Date, 'now', () => now);
+    const locks = makeLocks();
+    t.mock.method(cascade, '_measureTcpLatency', async () => latency);
+    const warn = t.mock.method(require('../../utils/logger'), 'warn', () => {});
+
+    const deletes = [];
+    const client = db.connection.getClient();
+    const recordDelete = ({ commandName, command }) => {
+        if (commandName === 'delete' && command.delete === lockStore.name) deletes.push(command);
+    };
+    client.on('commandStarted', recordDelete);
+    t.after(() => client.off('commandStarted', recordDelete));
+
+    const ownersAtWrite = [];
+    const nativeUpdate = Link.collection.updateOne.bind(Link.collection);
+    const write = t.mock.method(Link.collection, 'updateOne', async (...args) => {
+        ownersAtWrite.push(await owner());
+        const result = await nativeUpdate(...args);
+        // Let the real write land, then give the publisher the ambiguous result.
+        if (ownersAtWrite.length === 1) throw new MongoServerError({
+            code: 50, codeName: 'MaxTimeMSExpired', errmsg: 'fixture publication deadline expired',
+        });
+        return result;
+    });
+    const sweep = () => cascade.healthCheckAll(); // The link sweep invoked by the minute cron.
+
+    await assert.rejects(sweep(), { code: 'REBUILD_HEALTH_PUBLICATION_UNCONFIRMED' });
+    assert.ok(warn.mock.calls.some(({ arguments: args }) => args[0] === '[Rebuild] Link health write failed: code=50'));
+    assert.equal(write.mock.callCount(), 1, 'the failed cycle must not replay or publish status:error');
+    const orphan = await owner();
+    assert.ok(orphan);
+    assert.deepEqual(orphan, ownersAtWrite[0]);
+    const first = await readFields();
+    assert.equal(first.status, 'online');
+    assert.equal(first.latencyMs, 12);
+    assert.equal(+first.lastHealthCheck, start);
+    const afterFirst = await read();
+    const deletesBeforeRecovery = deletes.length;
+
+    latency = 37;
+    now = start + 119_999;
+    await sweep();
+    assert.equal(write.mock.callCount(), 1, 'the fresh orphan still excludes publication');
+    assert.equal(deletes.length, deletesBeforeRecovery);
+    assert.deepEqual(await owner(), orphan);
+    assert.deepEqual(await read(), afterFirst);
+    assert.equal((await locks.status()).stale, false);
+
+    now = start + 120_000;
+    const statusAtCutoff = await locks.status();
+    await sweep();
+    assert.equal(write.mock.callCount(), 2, 'the first eligible scheduler cycle must publish a new sample');
+    assert.deepEqual(statusAtCutoff, { locked: true, stale: false });
+    assert.deepEqual(orphan, { _id: 'apply', token: orphan.token, heartbeat: new Date(start),
+        allowStaleUnlock: false, healthOnly: true });
+    assert.notEqual(ownersAtWrite[1]?.token, orphan.token);
+    assert.equal(ownersAtWrite[1]?.healthOnly, true);
+    const reclamation = deletes[deletesBeforeRecovery];
+    assert.deepEqual(reclamation?.deletes, [{ q: { _id: 'apply', token: orphan.token,
+        $expr: { $eq: ['$$ROOT', { $literal: orphan }] } }, limit: 0, collation: { locale: 'simple' } }]);
+    assert.equal(reclamation.writeConcern.w, 'majority');
+    const recovered = await readFields();
+    assert.equal(recovered.status, 'online');
+    assert.equal(recovered.latencyMs, 37);
+    assert.equal(+recovered.lastHealthCheck, now);
+    assert.equal(+recovered.updatedAt, +raw.updatedAt);
+    assert.equal(await owner(), null);
+
+    // Even a much older unmarked Apply owner must survive health admission.
+    const applyFailure = new Error('fixture ordinary Apply outcome unknown');
+    await assert.rejects(locks.run(async (_, retain) => { retain(); throw applyFailure; }), applyFailure);
+    const ordinaryOwner = await owner();
+    assert.ok(ordinaryOwner);
+    assert.equal(Object.hasOwn(ordinaryOwner, 'healthOnly'), false);
+    now += 10 * 60 * 60 * 1000;
+    assert.deepEqual(await locks.status(), { locked: true, token: ordinaryOwner.token, stale: true });
+    const deletesBeforeBusy = deletes.length;
+    const afterRecovery = await read();
+    await sweep();
+    assert.equal(write.mock.callCount(), 2);
+    assert.equal(deletes.length, deletesBeforeBusy);
+    assert.deepEqual(await owner(), ordinaryOwner);
+    assert.deepEqual(await read(), afterRecovery);
 });
 
 run('only an Apply-blocked publication retains same-generation map color beyond real TTL', async (f, t) => {
