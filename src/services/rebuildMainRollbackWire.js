@@ -17,6 +17,8 @@ const own = (value, keys) => value && Object.getPrototypeOf(value) === Object.pr
     Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const sha = input => createHash('sha256').update(input).digest('hex');
 const match = (pattern, value) => typeof value === 'string' && pattern.test(value);
+const unitGeneration = value => Array.isArray(value) && value.length === 2 && Number.isSafeInteger(value[0]) &&
+    value[0] > 0 && match(INVOCATION, value[1]);
 const error = (code, action) => Object.assign(new Error(code), { code, retryAllowed: false, ...(action && { action }) });
 function requireFact(condition, code = UNKNOWN) {
     if (!condition) throw error(code);
@@ -29,10 +31,7 @@ function readImage(value, withRuntime = false) {
     requireFact(typeof data === 'string' && Array.isArray(metadata) && metadata.length === 3 &&
         [...metadata].every(n => Number.isSafeInteger(n) && n >= 0) && Array.isArray(generation) &&
         generation.length === 3 && [...generation].every(n => match(DECIMAL, n)));
-    if (withRuntime) {
-        requireFact(Array.isArray(xray) && xray.length === 2 && Number.isSafeInteger(xray[0]) &&
-            xray[0] > 0 && match(INVOCATION, xray[1]));
-    }
+    if (withRuntime) requireFact(unitGeneration(xray));
     // Stock publication hashes JSON in this key order. Individual phases
     // compare data with exact canonical base64 from the pinned raw buffers.
     return Object.freeze({ data, metadata: Object.freeze([...metadata]), generation: Object.freeze([...generation]),
@@ -156,8 +155,7 @@ async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, 
             if (scopedStop) {
                 requireFact(own(value, [...imageKeys, 'xray', 'agent', 'bridge']));
                 const { agent, bridge, ...main } = value;
-                requireFact(Array.isArray(agent) && agent.length === 3 && Number.isSafeInteger(agent[0]) && agent[0] > 0 &&
-                    match(INVOCATION, agent[1]) && match(DECIMAL, agent[2]) && own(bridge, ['sha256', 'metadata', 'generation', 'invocationId']) &&
+                requireFact(unitGeneration(agent) && own(bridge, ['sha256', 'metadata', 'generation', 'invocationId']) &&
                     match(/^[a-f0-9]{64}(?![\s\S])/, bridge.sha256) && Array.isArray(bridge.metadata) && bridge.metadata.length === 3 &&
                     bridge.metadata.every(n => Number.isSafeInteger(n) && n >= 0) && Array.isArray(bridge.generation) &&
                     bridge.generation.length === 3 && bridge.generation.every(n => match(DECIMAL, n)) &&

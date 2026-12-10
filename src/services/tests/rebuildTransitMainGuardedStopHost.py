@@ -54,7 +54,8 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
     main, bridge, cgroup, lock = (root / name for name in ('MAIN', 'BRIDGE', 'slice', 'lock'))
     manager = model.System(cgroup)
     start_only = rollback_bootstrap == 'start-only'
-    scoped_inverse = rollback_bootstrap == 'scoped-inverse'
+    scoped_inverse = rollback_bootstrap == 'scoped-inverse' or (
+        isinstance(rollback_bootstrap, dict) and 'scopedStop' in rollback_bootstrap)
     agent_config, store = root / 'agent.json', root / 'users.json'
     monotonic = time.monotonic
     def clock():
@@ -186,7 +187,7 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
         if fault == 'extra-field':
             row['extra'] = True
         bootstrap.update(rollbackOnly=True, rollbackSteps=[row])
-    elif scoped_inverse:
+    elif rollback_bootstrap == 'scoped-inverse':
         bootstrap.update(scopedStop=IDENTITY, rollbackOnly=True, rollbackSteps=[dict(stepId='step-1',
                          currentSha256=digest(main.read_bytes()), targetSha256=digest(ROLLBACK_TARGET))])
     elif rollback_bootstrap is not None:

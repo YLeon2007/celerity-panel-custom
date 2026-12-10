@@ -23,11 +23,13 @@ const oldRuntime = { ...image, xray: [1, 'a'.repeat(32)] };
 const runtime = { ...next, xray: [2, 'b'.repeat(32)] };
 const phases = ['read', 'stop', 'capture', 'publish', 'restart', 'start', 'reconcile', 'verify'];
 const adapter = opts => require('../rebuildMainRollbackWire').openMainRollbackWire(opts);
+const scopedIdentity = { scope: '023b0eb6-c927-4f02-86c6-46978d77250e', operationId: '023b0eb6-c927-4f02-86c6-46978d77250e',
+    fenceId: 'e4fa3548-b631-4d80-a41d-28397ebb86de', planDigest: sha('plan'), nodeId: 'a'.repeat(24) };
 
 function fixture({ alter = (_, reply) => reply, finish, abortAndDrain, verify, verifyBeforeFrame, scopedStop } = {}) {
     const frames = [], verified = [];
     const id = scopedStop ? 'step-1' : stepId;
-    const guarded = { agent: [10, '3'.repeat(32), '4'],
+    const guarded = { agent: [10, '3'.repeat(32)],
         bridge: { sha256: sha('bridge'), metadata: [0o640, 0, 0], generation: ['1', '8', '9'], invocationId: null } };
     const replies = { hold: null, read: oldRuntime, stop: null, capture: { before: image, desired: next.data },
         publish: next, restart: runtime, start: null, reconcile: runtime, verify: runtime, release: null };
@@ -59,9 +61,7 @@ function fixture({ alter = (_, reply) => reply, finish, abortAndDrain, verify, v
 }
 
 test('scoped inverse binds guarded main, bridge and agent to STOP and keeps the sealed rollback roster', async () => {
-    const scopedStop = { scope: '023b0eb6-c927-4f02-86c6-46978d77250e', operationId: '023b0eb6-c927-4f02-86c6-46978d77250e',
-        fenceId: 'e4fa3548-b631-4d80-a41d-28397ebb86de', planDigest: sha('plan'), nodeId: 'a'.repeat(24) };
-    const f = fixture({ scopedStop });
+    const f = fixture({ scopedStop: scopedIdentity });
     const wire = await adapter(f.options);
     await wire.rollback('step-1');
     assert.equal(await wire.finish(), true);
@@ -71,6 +71,20 @@ test('scoped inverse binds guarded main, bridge and agent to STOP and keeps the 
         [sha(current), image.metadata, image.generation, oldRuntime.xray],
         [bridge.sha256, bridge.metadata, bridge.generation, bridge.invocationId], agent])) });
     assert.deepEqual(f.frames.map(frame => frame.action), ['hold', ...phases, 'release']);
+});
+
+test('refuses malformed guarded agent generations before STOP', async () => {
+    for (const agent of [[10], [10, '3'.repeat(32), '4'], [0, '3'.repeat(32)], [10, '0'.repeat(32)]]) {
+        const f = fixture({ scopedStop: scopedIdentity, alter(frame, reply) {
+            if (frame.action === 'read') reply.value.agent = agent;
+            return reply;
+        } });
+        const wire = await adapter(f.options);
+        try {
+            await assert.rejects(wire.preflight('step-1'), { code: 'REBUILD_MAIN_ROLLBACK_UNCONFIRMED', action: 'read' });
+            assert.deepEqual(f.frames.map(frame => frame.action), ['hold', 'read']);
+        } finally { await wire.abort(); }
+    }
 });
 
 test('sends only stock inverse frames and joins release then EOF', async () => {
@@ -194,7 +208,10 @@ test('a verifier that outlives abort cannot certify handback', async t => {
     assert.deepEqual(f.frames.map(frame => frame.action), ['hold', 'read']);
 });
 
-test('runs rollback against the stock receiver with real pipes, MAIN and flock', async t => {
+for (const mode of ['legacy', 'scoped']) test(`runs ${mode} rollback against the stock receiver with real pipes, MAIN and flock`, async t => {
+    const scopedStop = mode === 'scoped' ? scopedIdentity : undefined;
+    const firstStep = scopedStop ? 'step-2' : stepId;
+    const earlierStep = scopedStop ? 'step-1' : 'listeners-earlier';
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'c3-rollback-wire.'));
     t.after(() => fs.rmSync(root, { recursive: true }));
     const main = path.join(root, 'MAIN'), lock = path.join(root, 'lock');
@@ -211,7 +228,7 @@ test('runs rollback against the stock receiver with real pipes, MAIN and flock',
     fs.writeFileSync(path.join(root, 'BRIDGE'), '{"inbounds":[]}\n');
     const locked = () => spawnSync('/usr/bin/flock', ['--nonblock', lock, '/usr/bin/true']).status;
     const frameNames = [];
-    const transport = { async openMainWindow(options) {
+    const transport = { async [scopedStop ? 'openOrdinaryScopedMainWindow' : 'openMainWindow'](options) {
         const child = spawn('/usr/bin/python3', ['-B', path.join(__dirname, 'rebuildTransitMainGuardedStopHost.py'),
             '--fixture', root, '', 'rollback', JSON.stringify(options.bootstrap)], {
             env: { PATH: '/usr/bin:/bin', TMPDIR: root, PYTHONPATH: path.resolve(__dirname, '..') },
@@ -227,7 +244,7 @@ test('runs rollback against the stock receiver with real pipes, MAIN and flock',
         return {
             async request(frame) {
                 assert(await options.verifyOwner());
-                assert(await options.verifyBeforeFrame());
+                assert(await options.verifyBeforeFrame(JSON.stringify(frame)));
                 frameNames.push(frame.action);
                 child.stdin.write(`${JSON.stringify(frame)}\n`);
                 const reply = await lines.next();
@@ -244,22 +261,24 @@ test('runs rollback against the stock receiver with real pipes, MAIN and flock',
         };
     } };
     const wire = await adapter({
-        transport, bootstrap, steps: [{ stepId, before, current }, { stepId: 'listeners-earlier', before: earliest, current: before }],
+        transport, bootstrap, scopedStop,
+        steps: [{ stepId: firstStep, before, current }, { stepId: earlierStep, before: earliest, current: before }],
         verifyOwner: () => true,
         verify: ({ action }) => { assert.equal(locked(), 1, action); return true; },
     });
     try {
-        const receipt = await wire.rollback(stepId);
+        const receipt = await wire.rollback(firstStep);
         assert.equal(receipt.snapshot.data, before.toString('base64'));
         assert.deepEqual(fs.readFileSync(main), before);
-        assert.equal(fs.readFileSync(path.join(root, 'trace'), 'utf8'), 'restart\nstart\n');
-        const earlierReceipt = await wire.rollback('listeners-earlier');
+        const firstTrace = scopedStop ? 'stop\nrestart\nstart\n' : 'restart\nstart\n';
+        assert.equal(fs.readFileSync(path.join(root, 'trace'), 'utf8'), firstTrace);
+        const earlierReceipt = await wire.rollback(earlierStep);
         assert.equal(earlierReceipt.snapshot.data, earliest.toString('base64'));
         assert.deepEqual(fs.readFileSync(main), earliest);
         assert.equal(locked(), 1);
         assert(await wire.finish());
         assert.equal(locked(), 0);
         assert.deepEqual(frameNames, ['hold', ...phases, ...phases, 'release']);
-        assert.equal(fs.readFileSync(path.join(root, 'trace'), 'utf8'), 'restart\nstart\nstop\nrestart\nstart\n');
+        assert.equal(fs.readFileSync(path.join(root, 'trace'), 'utf8'), firstTrace + 'stop\nrestart\nstart\n');
     } finally { await wire.abort(); }
 });
