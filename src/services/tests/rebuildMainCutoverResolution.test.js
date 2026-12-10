@@ -171,6 +171,34 @@ async function fixture(t, options = {}) {
 
 const effects = f => f.events.filter(event => event.startsWith('restore:') || event.startsWith('start:'));
 
+test('returns a specific phase and warns once without exception text', async t => {
+    for (const phase of ['owner-head', 'prepare:callback', `observe:${nodeA}:loaded`, `start:${nodeA}:unsafe`]) {
+        await t.test(phase, async t => {
+            const f = await fixture(t, { rows: [[nodeA, 'initial-A', 'one-A']],
+                pending: { stepId: 'prepare-1', direction: 'forward', phase: 'agent-stop' } });
+            const warnings = [];
+            const resolver = f.resolver({ warn: record => warnings.push(record), locks: {
+                withMainCutoverRecovery: (db, id, recover) => f.locks.withMainCutoverRecovery(db, id, context =>
+                    recover(phase === 'owner-head' ? { ...context, verify: () => false } : context)),
+            }, async prepare(context) {
+                if (phase === 'prepare:callback') throw Error('private fixture exception');
+                const bridge = await f.prepare(context);
+                if (phase.endsWith(':loaded')) {
+                    f.current.get(nodeA).loaded = false;
+                    return { ...bridge, close: () => false }; // Join uncertainty must preserve the first refusal.
+                }
+                return bridge;
+            } });
+            const result = await resolver.resolve(f.scope);
+            assert.equal(result.reason, phase);
+            assert.equal(result.status, 'unknown');
+            assert.deepEqual(warnings, [{ event: 'rebuild.main_recovery.refused', operationId: f.scope, reason: phase }]);
+            assert(f.retained());
+            assert.deepEqual(effects(f), []);
+        });
+    }
+});
+
 test('rolls back an ACK and a pending agent-stop with an agentless peer in the retained roster', async t => {
     const f = await fixture(t, { rows: [[nodeA, 'initial-A', 'one-A'], [nodeB, 'initial-B', 'one-B']],
         pending: { stepId: 'prepare-2', direction: 'forward', phase: 'agent-stop' }, observerPeers: [agentlessPeer] });

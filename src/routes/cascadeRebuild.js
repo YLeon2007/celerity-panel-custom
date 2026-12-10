@@ -36,6 +36,7 @@ const {exitRefusalForError,PORTAL_EXIT_INVALID}=require('../services/rebuildExit
 const {authorityReason,projectManagerChecks}=require('../services/rebuildMainManagerChecks');
 const {reconcileReason,projectReconcileCheck}=require('../services/rebuildMainReconcileChecks');
 const {projectFencePredicate}=require('../services/rebuildMainFenceChecks');
+const {projectRecoveryReason,recoveryUnknown}=require('../services/rebuildMainRecoveryDiagnostics');
 const {portRefusalForError}=require('../services/rebuildAccountPortPreview');
 const {ACCOUNT_EXIT_LAYOUT_LEGACY}=require('../services/rebuildRelayDirect');
 const {GEO_CHAIN_UNSUPPORTED,PLAIN_CHAIN_UNVERIFIED,accountExitReason}=require('../modules/relay-l2tp/domain/rebuildAccountExit');
@@ -48,8 +49,6 @@ const applySession=req=>!req.apiKey&&req.session?.authenticated===true&&typeof r
     &&typeof req.session.adminUsername==='string'&&!!req.session.adminUsername&&originMatchesHost(req)&&[undefined,'same-origin'].includes(req.get('Sec-Fetch-Site'));
 const applyStatusLimit=512, applyStatusTtl=15*60*1000;
 const objectId=id=>typeof id==='string'&&/^[a-f\d]{24}(?![\s\S])/i.test(id);
-const mainResolveReasons=new Set(['busy','evidence-missing','mismatch','release-unconfirmed','unconfirmed']);
-const mainResolveTarget=/^observe-target:[a-f0-9]{24}(?![\s\S])/;
 function projectMainRecovery(id, result, journal=false){
     if(!result||ownValue(result,'operationId')!==id||
         (journal&&(ownValue(result,'kind')!=='apply'||ownValue(result,'recovery')!=='main-cutover')))return;
@@ -58,8 +57,7 @@ function projectMainRecovery(id, result, journal=false){
     const reply={operationId:id,status,applyOutcome};
     if(journal)Object.assign(reply,{kind:'apply',recovery:'main-cutover'});
     const reason=ownValue(result,'reason');
-    if(!journal&&status==='unknown'&&reason!==undefined)
-        reply.reason=mainResolveReasons.has(reason)||(typeof reason==='string'&&mainResolveTarget.test(reason))?reason:'unconfirmed';
+    if(!journal&&status==='unknown')reply.reason=projectRecoveryReason(reason)??'resolve:projection';
 
     // MAIN profiles are a closed inventory projection. Never serialize the source rows.
     const profiles=ownValue(result,'profiles');
@@ -422,11 +420,16 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(!applyId(id)||!req.is('application/json')||!body||Object.getPrototypeOf(body)!==Object.prototype||Reflect.ownKeys(body).length)
         return res.status(400).json({error:{code:'REBUILD_INVALID_REQUEST'}});
     const unknown={operationId:id,status:'unknown',applyOutcome:'unknown',reason:'unconfirmed'};
-    try{
-        const main=await service.resolveMainCutover?.(id);
-        if(main!=null)return res.json(projectMainRecovery(id,main)??unknown);
-        return res.json(await service.resolveMembershipOperation(id,journalBinding(req)));
-    }catch{return res.json(unknown);}
+    let main;
+    try { main=await service.resolveMainCutover?.(id); }
+    catch { return res.json(recoveryUnknown(id,'resolve:entry')); }
+    if(main!=null){
+        const projected=projectMainRecovery(id,main);
+        if(!projected||projected.reason==='resolve:projection')return res.json(recoveryUnknown(id,'resolve:projection',projected?.profiles));
+        return res.json(projected);
+    }
+    try { return res.json(await service.resolveMembershipOperation(id,journalBinding(req))); }
+    catch { return res.json(unknown); }
  });
  router.post('/rebuild/preview',...write,wrap(async(req,outcome)=>{
     watch(req,outcome,'preview',req.get('X-Rebuild-Operation-Id'));

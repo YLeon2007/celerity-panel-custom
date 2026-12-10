@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { bootstrapDirect, deriveRoutes, mainCardBinding, mainCardIdentity, observeMain } = require('./rebuildMainAuthority');
 const { openMainRollbackWire } = require('./rebuildMainRollbackWire');
+const { recoveryPhase, recoveryRefusal } = require('./rebuildMainRecoveryDiagnostics');
 
 const LIMIT = 8 << 20;
 const sha = data => createHash('sha256').update(data).digest('hex');
@@ -55,21 +56,28 @@ function createMainRecoveryBridge({ stepNodes, touchedNodes, managedByNode, node
     }
 
     async function stockProof(entry) {
+        const nodeId = String(entry.card._id);
         const proof = await observeMain(entry.transport, entry.card, false, false, true);
-        need(equal(proof.flows.map(([tag]) => tag).sort(), managedByNode.get(String(entry.card._id))));
+        if (!equal(proof.flows.map(([tag]) => tag).sort(), managedByNode.get(nodeId))) {
+            throw recoveryRefusal(`observe:${nodeId}:managed`);
+        }
         return proof;
     }
 
     async function sample(entry) {
-        await fence(entry);
-        const proof = await stockProof(entry);
-        const bytes = await entry.transport.readOrdinaryScopedProfile('main', proof.main);
-        need(validBytes(bytes) && sha(bytes) === proof.main);
+        const check = (step, action) => recoveryPhase(`observe:${String(entry.card._id)}:${step}`, action);
+        await check('fence', () => fence(entry));
+        const proof = await check('proof', () => stockProof(entry));
+        const bytes = await check('profile', async () => {
+            const bytes = await entry.transport.readOrdinaryScopedProfile('main', proof.main);
+            need(validBytes(bytes) && sha(bytes) === proof.main);
+            return bytes;
+        });
         const snapshot = { data: bytes.toString('base64'), metadata: proof.metadata, generation: proof.generation, xray: proof.xray };
         const agent = proof.agent === null ? 'stopped' : 'ready';
-        if (agent === 'ready') need(await agentHealthy(entry.card) === true);
-        need(equal(await stockProof(entry), proof));
-        await fence(entry);
+        if (agent === 'ready') await check('health', async () => need(await agentHealthy(entry.card) === true));
+        await check('resample', async () => need(equal(await stockProof(entry), proof)));
+        await check('fence', () => fence(entry));
         return { proof, snapshot, agent };
     }
 
@@ -81,7 +89,9 @@ function createMainRecoveryBridge({ stepNodes, touchedNodes, managedByNode, node
         }
         const entry = getEntry(nodeId);
         const current = await sample(entry);
-        if (entry.observed) need(equal(current, entry.observed));
+        if (entry.observed) {
+            if (!equal(current, entry.observed)) throw recoveryRefusal(`observe:${nodeId}:drift`);
+        }
         else entry.observed = current;
         return { nodeId, snapshot: structuredClone(current.snapshot), agent: current.agent,
             loaded: true, canStart: current.agent === 'stopped' };
@@ -150,7 +160,7 @@ function createMainRecoveryBridge({ stepNodes, touchedNodes, managedByNode, node
         const group = planWork(steps);
         for (const { id, entry, bootstrap, steps: local } of group) {
             await fence(entry);
-            const wire = await openMainRollbackWire({ transport: entry.transport, bootstrap, steps: local,
+            const wire = await recoveryPhase(`bridge:${id}:open-wire`, () => openMainRollbackWire({ transport: entry.transport, bootstrap, steps: local,
                 verifyOwner: () => fence(entry),
                 async verifyBeforeFrame({ action }) {
                     await fence(entry);
@@ -178,10 +188,12 @@ function createMainRecoveryBridge({ stepNodes, touchedNodes, managedByNode, node
                     }
                     return true;
                 },
-            });
+            }));
             windows.set(id, wire);
         }
-        for (const { id, steps: local } of group) await windows.get(id).preflight(local[0].stepId);
+        for (const { id, steps: local } of group) {
+            await recoveryPhase(`bridge:${id}:preflight`, () => windows.get(id).preflight(local[0].stepId));
+        }
         state = 'held';
         return Object.freeze({ apply });
     }

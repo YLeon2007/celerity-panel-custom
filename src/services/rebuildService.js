@@ -389,6 +389,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const {mainCardIdentity}=require('./rebuildMainAuthority');
         const {bindLegacyMainPlan}=require('./rebuildMainResolvePlan');
         const {createMainRecoveryBridge}=require('./rebuildMainRecoveryBridge');
+        const {recoveryRefusal,recoveryFailure,recoveryPhase}=require('./rebuildMainRecoveryDiagnostics');
         const read={readPreference:'primary',readConcern:{level:'majority'},timeoutMS:5000};
         const rows=db.db.collection(collectionName);
         const retained=await db.collection('c3_rebuild_locks').findOne({_id:'apply'},read);
@@ -404,7 +405,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const resolver=createMainCutoverResolution({db,locks,journal,artifacts,async prepare({identity,roster,verify,state}) {
             // A retained v3 write before panel publication is eligible. A paired
             // agent-config transition needs both sealed profiles and is distinct.
-            need(artifacts&&state.status==='unknown'&&!state.terminalProof);
+            if(!artifacts)throw recoveryRefusal('prepare:artifact-key');
+            if(state.status!=='unknown'||state.terminalProof)throw recoveryRefusal('prepare:state');
             const transports=new Map(),bindings=new Map();
             const inRoster=new Set(roster);
             const readCards=()=>Node.find({_id:{$in:roster}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${publicationField}`)
@@ -418,35 +420,44 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 return links;
             };
             const panelPublication=()=>db.db.collection(publications).findOne({_id:id},read);
+            let phase='prepare:cards';
             try {
                 await verify();
-                const cards=ordered(await readCards()),links=await scope(),states=await installedStates(roster,{});
+                const cards=ordered(await readCards());
+                const links=await recoveryPhase('prepare:scope',scope);
+                const states=await recoveryPhase('prepare:direct',()=>installedStates(roster,{}));
                 need(cards.length===roster.length&&cards.every(node=>node.active===true&&node.type==='xray'&&!node.useCustomConfig&&
                     !inconsistentPublishedKey(node))&&await panelPublication()===null);
                 const cardPins=cards.map(withoutNodeTelemetry),linkPins=links.map(linkSnapshotBytes);
-                const dbFence=async()=>{
+                const dbFence=()=>recoveryPhase('prepare:db-fence',async()=>{
                     await verify();
                     need(env.ENCRYPTION_KEY===root&&isDeepStrictEqual(ordered(await readCards()).map(withoutNodeTelemetry),cardPins)&&
                         isDeepStrictEqual((await scope()).map(linkSnapshotBytes),linkPins)&&
                         isDeepStrictEqual(await installedStates(roster,{}),states)&&await panelPublication()===null);
                     await assertNoRelayAccountIntent();
                     return verify();
-                };
+                });
                 await dbFence();
+                phase='prepare:transports';
                 const checkBinding=await openTransports(cards,states,transports,bindings,verify,undefined,true);
-                const verifyAuthority=async()=>{
+                const verifyAuthority=()=>recoveryPhase('prepare:authority',async()=>{
                     await dbFence();
                     for(const [peer,binding] of bindings)await checkBinding(peer,binding);
                     return verify();
-                };
+                });
+                phase='prepare:accounts';
                 need(!(await readRelayAccountExits(L2tpUser,{states,bindings,verifyLock:verify})).size);
                 const roles=new Map(cards.map(node=>[String(node._id),node.role??node.cascadeRole]));
+                phase='prepare:core-versions';
                 const {endpointVersions}=await observeCompositionCores({ids:roster,links,roles,transports});
+                phase='prepare:composition';
                 const composition=await prepareComposition({nodes:cards,links,ids:roster,states,endpointVersions,
                     readBridgeMain:peer=>transports.get(peer).read('main')});
                 need(composition.links.every((link,i)=>!Object.hasOwn(link,'_rebuildVless')||Object.hasOwn(links[i],keyEnvelopeField)));
                 composition.followRelayStates=[...states.values()];
+                phase='prepare:tunnel-trust';
                 await verifyTunnelTrust(composition.links,composition.panelTls,transports);
+                phase='prepare:profiles';
                 const before=[],peers=new Map();
                 const {hasAccountProfile}=require('./rebuildAccountApply');
                 for(const card of cards){
@@ -465,9 +476,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const managed=[card.xray?.inboundTag||'vless-in',...appliedExtraRows(card).map(row=>row.tag)].sort();
                     peers.set(peer,{authoritySha256,managed});
                 }
+                phase='prepare:plan';
                 const {stepNodes}=bindLegacyMainPlan({journal,artifacts,identity,head:state.head,heldNodeIds:roster,
                     composition,appliedLinks:links,before,peers});
                 const touchedNodes=new Set(forwardEntries(state).map(({step})=>stepNodes[step.id]));
+                phase='prepare:direct';
                 const directStates=new Map();
                 for(const peer of touchedNodes){
                     const relay=states.get(peer);
@@ -478,14 +491,15 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     directStates.set(peer,relay);
                 }
                 await verifyAuthority();
+                phase='prepare:bridge';
                 const managedByNode=new Map([...touchedNodes].map(peer=>[peer,peers.get(peer).managed]));
                 return createMainRecoveryBridge({stepNodes,touchedNodes,managedByNode,nodes:cards,transports,bindings,directStates,verify,verifyAuthority,closeTransports,
                     async agentHealthy(card){
                         return (await sync._sendAgentRequest(card,'GET','/health',null,{timeout:1000}))?.status===200;
                     }});
             }catch(error){
-                await closeTransports(transports);
-                throw error;
+                try { await closeTransports(transports); }
+                finally { throw recoveryFailure(error,phase); }
             }
         }});
         if(!readOnly)return resolver.resolve(id);

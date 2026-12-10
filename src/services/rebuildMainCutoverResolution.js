@@ -4,7 +4,7 @@ const { createHash } = require('node:crypto');
 const { isDeepStrictEqual: equal, TextDecoder } = require('node:util');
 const { readMainCutover } = require('./rebuildTransitCutoverJournal');
 const { readMainOpening } = require('./rebuildTransitMainApply');
-const { nativeDetailForError } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { recoveryRefusal, recoveryReason, recoveryFailure, recoveryPhase, recoveryUnknown } = require('./rebuildMainRecoveryDiagnostics');
 
 const collectionName = 'c3_rebuild_main_recovery';
 const lockName = 'c3_rebuild_locks';
@@ -22,14 +22,13 @@ const own = (value, keys) => plain(value) && Reflect.ownKeys(value).length === k
 const json = data => JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data));
 const encode = value => Buffer.from(JSON.stringify(value));
 const digest = data => createHash('sha256').update(data).digest('hex');
-const refusal = Symbol('main recovery refusal');
 function need(condition, reason = 'evidence-missing') {
-    if (!condition) throw { [refusal]: reason };
+    if (!condition) throw recoveryRefusal(reason);
 }
 const sameImage = (left, right) => left.bytes.equals(right.bytes) && equal(left.metadata, right.metadata);
 const imagePin = image => ({ sha256: digest(image.bytes), metadata: image.metadata });
 const publicProfiles = nodes => nodes.map(nodeId => ({ nodeId, label: 'main' }));
-const mismatch = nodeId => { throw { [refusal]: 'mismatch', profiles: publicProfiles([nodeId]) }; };
+const mismatch = nodeId => { throw recoveryRefusal('mismatch', publicProfiles([nodeId])); };
 
 function rawMain(data) {
     need(Buffer.isBuffer(data) && data.length > 0 && data.length <= MAX_MAIN);
@@ -117,10 +116,14 @@ function history(state, artifacts, stepNodes, roster) {
 }
 
 function checkedObservation(value, nodeId) {
-    need(plain(value) && ['ready', 'stopped'].includes(value.agent) && value.loaded === true, 'unconfirmed');
-    if (value.nodeId !== undefined) need(value.nodeId === nodeId);
-    const snapshot = structuredClone(value.snapshot);
-    return { ...mainImage(snapshot, true), snapshot, agent: value.agent, canStart: value.canStart === true };
+    need(plain(value), `observe:${nodeId}:shape`);
+    need(['ready', 'stopped'].includes(value.agent), `observe:${nodeId}:agent`);
+    need(value.loaded === true, `observe:${nodeId}:loaded`);
+    need(value.nodeId === undefined || value.nodeId === nodeId, `observe:${nodeId}:node`);
+    try {
+        const snapshot = structuredClone(value.snapshot);
+        return { ...mainImage(snapshot, true), snapshot, agent: value.agent, canStart: value.canStart === true };
+    } catch { throw recoveryRefusal(`observe:${nodeId}:snapshot`); }
 }
 
 function action(kind, stepId, nodeId, expected, target, preimageGeneration) {
@@ -151,12 +154,12 @@ function action(kind, stepId, nodeId, expected, target, preimageGeneration) {
  * native actions before returning true. An uncertain result throws or refuses.
  * close() joins and disposes even a partially opened bridge, returning true.
  */
-function createMainCutoverResolution({ db, locks, journal, artifacts, prepare }) {
+function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, warn }) {
     const get = id => db.db.collection(collectionName).findOne({ _id: id }, read);
-    async function persist(row) {
+    async function persist(row, reason) {
         try { await db.db.collection(collectionName).insertOne(row, write); }
         catch { /* A majority read decides a lost receipt acknowledgment. */ }
-        need(equal(await get(row._id), row), 'unconfirmed');
+        need(equal(await recoveryPhase(reason, () => get(row._id)), row), reason);
     }
 
     async function terminalResult(id, row) {
@@ -175,29 +178,30 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare })
     }
 
     async function recover(id, { identity, roster, verify: verifyOwner, release }) {
-        const prior = await get(id);
+        const prior = await recoveryPhase('receipt:read', () => get(id));
         if (prior !== null) return terminalResult(id, prior);
         need(identity.scope === id && identity.operationId === id);
-        const state = readState(journal, identity, true);
-        const verify = async () => {
-            need(await verifyOwner() === true && readMainCutover(journal, identity).head === state.head, 'unconfirmed');
+        const state = await recoveryPhase('history:read', () => readState(journal, identity, true));
+        const verify = () => recoveryPhase('owner-head', async () => {
+            need(await verifyOwner() === true && readMainCutover(journal, identity).head === state.head, 'owner-head');
             return true;
-        };
+        });
         await verify();
-        let bridgeLive = true, bridge, nodes;
+        let bridgeLive = true, bridge, nodes, failed = false;
         const verifyBridge = async () => {
-            need(bridgeLive && await verify() && bridgeLive, 'unconfirmed');
+            need(bridgeLive && await verify() && bridgeLive, 'bridge-liveness');
             return true;
         };
         try {
-            bridge = await prepare({ identity, roster, verify: verifyBridge, state: structuredClone(state) });
-            need(['observe', 'open', 'close'].every(method => typeof bridge?.[method] === 'function'));
-            const { chains, steps } = history(state, artifacts, bridge.stepNodes, roster);
+            bridge = await recoveryPhase('prepare:callback', () => prepare({ identity, roster, verify: verifyBridge, state: structuredClone(state) }));
+            need(['observe', 'open', 'close'].every(method => typeof bridge?.[method] === 'function'), 'prepare:bridge-contract');
+            const { chains, steps } = await recoveryPhase('history:chain', () => history(state, artifacts, bridge.stepNodes, roster));
             nodes = [...chains.keys()].sort();
             const images = new Map(), positions = new Map(), work = [], reconciled = [];
             const observe = async nodeId => {
                 await verify();
-                const image = checkedObservation(await bridge.observe(nodeId), nodeId);
+                const reply = await recoveryPhase(`observe:${nodeId}:reply`, () => bridge.observe(nodeId));
+                const image = checkedObservation(reply, nodeId);
                 await verify();
                 return image;
             };
@@ -208,8 +212,9 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare })
                 expected: imagePin(work.expected), target: imagePin(work.target) });
             const progress = async step => {
                 const intent = receipt('intent', step), done = receipt('done', step);
-                const opened = await get(intent._id), closed = await get(done._id);
-                need((opened === null || equal(opened, intent)) && (closed === null || (opened !== null && equal(closed, done))));
+                const reason = `receipt:${step.nodeId}:progress`;
+                const [opened, closed] = await recoveryPhase(reason, async () => [await get(intent._id), await get(done._id)]);
+                need((opened === null || equal(opened, intent)) && (closed === null || (opened !== null && equal(closed, done))), reason);
                 return { opened, closed, done };
             };
             const pending = new Map();
@@ -221,7 +226,7 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare })
                     const chain = chains.get(row.nodeId);
                     chain.cap = Math.min(chain.cap, row.index - 1);
                 } else if (result.opened) {
-                    need(!pending.has(row.nodeId), 'unconfirmed');
+                    need(!pending.has(row.nodeId), `pending:${row.nodeId}:duplicate`);
                     pending.set(row.nodeId, { index: row.index, done: result.done });
                 }
             }
@@ -231,7 +236,7 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare })
                 if (position < 0) mismatch(nodeId);
                 const started = pending.get(nodeId);
                 if (started) {
-                    need(position === started.index - 1 && image.agent === 'ready', 'unconfirmed');
+                    need(position === started.index - 1 && image.agent === 'ready', `pending:${nodeId}:state`);
                     reconciled.push(started.done);
                 }
                 positions.set(nodeId, position);
@@ -244,64 +249,84 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare })
                 const start = action('start', `initial-${nodeId}`, nodeId, chain.images[0], chain.images[0]);
                 const old = await progress(start);
                 if (positions.get(nodeId) !== 0) {
-                    need(!old.opened, 'mismatch');
+                    need(!old.opened, `start:${nodeId}:intent-position`);
                     continue;
                 }
                 if (image.agent === 'ready') {
                     if (old.opened && !old.closed) reconciled.push(old.done);
                     continue;
                 }
-                need(!old.opened && image.canStart && state.status !== 'rolled-back', 'unconfirmed');
+                need(!old.opened && image.canStart && state.status !== 'rolled-back', `start:${nodeId}:unsafe`);
                 work.push(start);
             }
             need(state.status !== 'rolled-back' || work.length === 0);
-            for (const row of reconciled) { await verify(); await persist(row); }
+            for (const row of reconciled) { await verify(); await persist(row, `receipt:${row.nodeId}:reconcile`); }
             if (work.length) {
                 await verify();
-                const opened = await bridge.open(Object.freeze(work), verifyBridge);
-                need(typeof opened?.apply === 'function');
+                const opened = await recoveryPhase('bridge:open', () => bridge.open(Object.freeze(work), verifyBridge));
+                need(typeof opened?.apply === 'function', 'bridge:apply-contract');
                 // Join all native holds before handing off the first mutation.
                 for (const nodeId of nodes) {
                     const fresh = await observe(nodeId);
                     const previous = images.get(nodeId);
                     need(equal(fresh.snapshot, previous.snapshot) && fresh.agent === previous.agent &&
-                        fresh.canStart === previous.canStart, 'mismatch');
+                        fresh.canStart === previous.canStart, `observe:${nodeId}:drift`);
                 }
                 for (const step of work) {
                     const previous = images.get(step.nodeId);
                     const current = await observe(step.nodeId);
                     need(equal(current.snapshot, previous.snapshot) && current.agent === previous.agent &&
                         sameImage(current, step.expected) && (step.kind !== 'start' ||
-                            (current.agent === 'stopped' && current.canStart)), 'mismatch');
+                            (current.agent === 'stopped' && current.canStart)), `bridge:${step.nodeId}:before-apply`);
                     await verify();
-                    await persist(receipt('intent', step));
+                    await persist(receipt('intent', step), `receipt:${step.nodeId}:intent`);
                     await verify();
-                    need(await opened.apply(step, current.snapshot, current.agent) === true, 'unconfirmed');
+                    const applyReason = `bridge:${step.nodeId}:apply`;
+                    need(await recoveryPhase(applyReason, () => opened.apply(step, current.snapshot, current.agent)) === true, applyReason);
                     const after = await observe(step.nodeId);
-                    need(after.agent === 'ready' && sameImage(after, step.target), 'unconfirmed');
-                    await persist(receipt('done', step));
+                    need(after.agent === 'ready' && sameImage(after, step.target), `bridge:${step.nodeId}:after-apply`);
+                    await persist(receipt('done', step), `receipt:${step.nodeId}:done`);
                     images.set(step.nodeId, after);
                 }
             }
             for (const [nodeId, chain] of chains) {
                 const final = await observe(nodeId);
-                need(final.agent === 'ready' && sameImage(final, chain.images[0]), 'unconfirmed');
-                if (bridge.verifyFinal) need(await bridge.verifyFinal(nodeId, final.snapshot) === true, 'unconfirmed');
+                need(final.agent === 'ready' && sameImage(final, chain.images[0]), `final:${nodeId}:image`);
+                const reason = `final:${nodeId}:authority`;
+                if (bridge.verifyFinal) need(await recoveryPhase(reason, () => bridge.verifyFinal(nodeId, final.snapshot)) === true, reason);
             }
+        } catch (error) {
+            failed = true;
+            throw error;
         } finally {
             try {
-                if (typeof bridge?.close === 'function') need(await bridge.close() === true, 'unconfirmed');
+                if (typeof bridge?.close === 'function') {
+                    need(await recoveryPhase('bridge:close', () => bridge.close()) === true, 'bridge:close');
+                }
+            } catch (error) {
+                if (!failed) throw error;
             } finally { bridgeLive = false; }
         }
         const terminal = { _id: id, version: 1, kind: 'terminal', identity, head: state.head,
             status: 'rolled-back', nodes, finishedAt: new Date() };
         // The append-only receipt consumes release authorization. A subsequent
         // request only reads it and the retained row after an ambiguous delete.
-        need(await release(async () => {
-            await verify();
-            await persist(terminal);
-            return verify();
-        }) === true, 'release-unconfirmed');
+        let releaseProofFailure;
+        const authorizeRelease = async () => {
+            try {
+                await verify();
+                await persist(terminal, 'receipt:terminal');
+                return await verify();
+            } catch (error) {
+                releaseProofFailure = error;
+                throw error;
+            }
+        };
+        try {
+            need(await release(authorizeRelease) === true, 'release-unconfirmed');
+        } catch (error) {
+            throw releaseProofFailure ?? recoveryFailure(error, 'release:dispatch');
+        }
         return terminalResult(id, terminal);
     }
 
@@ -311,12 +336,11 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare })
         catch { /* An unreleased owner remains unknown. */ }
         return { operationId: id, status: 'unknown', applyOutcome: 'unknown' };
     }, async resolve(id) {
-        const unknown = (reason, profiles) => ({ operationId: valid(uuid, id) ? id : null, status: 'unknown', applyOutcome: 'unknown',
-            reason, ...(profiles && { profiles }) });
+        const unknown = (reason, profiles) => recoveryUnknown(valid(uuid, id) ? id : null, reason, profiles, warn);
         if (!valid(uuid, id)) return unknown('evidence-missing');
         try {
-            const prior = await get(id);
-            if (prior !== null) return await terminalResult(id, prior);
+            const prior = await recoveryPhase('receipt:read', () => get(id));
+            if (prior !== null) return await recoveryPhase('receipt:terminal-read', () => terminalResult(id, prior));
             return await locks.withMainCutoverRecovery(db, id, owner => recover(id, owner));
         } catch (error) {
             // Release and receipt writes can lose their ACK. Read back the exact
@@ -324,16 +348,14 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare })
             try {
                 const row = await get(id);
                 if (row !== null) return await terminalResult(id, row);
-            } catch (failure) { return unknown(failure?.[refusal] ?? 'unconfirmed'); }
+            } catch (failure) { return unknown(recoveryReason(failure) ?? 'receipt:recheck'); }
             if (error?.code === 'REBUILD_BUSY') return unknown('busy');
+            if (error?.code === 'REBUILD_LOCK_LOST') return unknown('owner-acquire');
             if (error?.code === 'REBUILD_MAIN_CUTOVER_NOT_RETAINED' || error?.code === 'REBUILD_MAIN_PROOF_UNCONFIRMED' ||
                 error?.code === 'REBUILD_CUTOVER_ARTIFACT_UNPROVED' || error?.code === 'REBUILD_CUTOVER_JOURNAL_UNCERTAIN' ||
                 error?.code === 'REBUILD_MAIN_PLAN_UNPROVED') return unknown('evidence-missing');
-            const detail = nativeDetailForError(error);
-            if (detail?.code === 'MAIN_OBSERVE_TARGET' && valid(node, detail.nodeId)) {
-                return unknown(`observe-target:${detail.nodeId}`);
-            }
-            return unknown(error?.[refusal] ?? 'unconfirmed', error?.profiles);
+            const refusal = recoveryFailure(error, 'resolve:unexpected');
+            return unknown(recoveryReason(refusal), refusal.profiles);
         }
     } });
 }

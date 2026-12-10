@@ -149,13 +149,17 @@ test('mounted MAIN Resolve keeps unknown public reasons bounded and suppresses m
     assert.deepEqual((await resolve()).body, verdict);
     verdict = { ...unknown, reason: `observe-target:${portal}` };
     assert.deepEqual((await resolve()).body, verdict);
+    verdict = { ...unknown, reason: `observe:${portal}:loaded` };
+    assert.deepEqual((await resolve()).body, verdict);
+    verdict = { ...unknown, reason: 'prepare:tunnel-trust' };
+    assert.deepEqual((await resolve()).body, verdict);
     verdict = { ...unknown, reason: `observe-target:${portal}\n` };
-    assert.deepEqual((await resolve()).body, { ...unknown, reason: 'unconfirmed' });
+    assert.deepEqual((await resolve()).body, { ...unknown, reason: 'resolve:projection' });
     verdict = { ...unknown, reason: 'fixture-private-error', profiles: [{ nodeId: portal, label: 'fixture-private-path' }] };
-    assert.deepEqual((await resolve()).body, { ...unknown, reason: 'unconfirmed' });
+    assert.deepEqual((await resolve()).body, { ...unknown, reason: 'resolve:projection' });
     assert.deepEqual((await app.poll(id)).body, { ...unknown, kind: 'apply', recovery: 'main-cutover' });
     verdict = { operationId: wrongId, status: 'rolled-back', applyOutcome: 'rolled-back' };
-    assert.deepEqual((await resolve()).body, { ...unknown, reason: 'unconfirmed' });
+    assert.deepEqual((await resolve()).body, { ...unknown, reason: 'resolve:projection' });
     assert.equal((await app.poll(id)).status, 503);
 });
 
