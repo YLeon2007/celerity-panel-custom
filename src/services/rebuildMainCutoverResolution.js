@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { isDeepStrictEqual: equal, TextDecoder } = require('node:util');
 const { readMainCutover } = require('./rebuildTransitCutoverJournal');
 const { readMainOpening } = require('./rebuildTransitMainApply');
+const { nativeDetailForError } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
 const collectionName = 'c3_rebuild_main_recovery';
 const lockName = 'c3_rebuild_locks';
@@ -57,10 +58,12 @@ function readState(journal, identity, durable = false) {
     return state;
 }
 
+const forwardEntries = ({ confirmed, pending }) => [...confirmed, ...(pending?.direction === 'forward' ? [pending] : [])];
+
 // Each node's authenticated images form a chain. ACKs cap the chain at the
 // last proven inverse, even if an older and a newer boundary have equal bytes.
 function history(state, artifacts, stepNodes, roster) {
-    const { plan, confirmed, pending, restored } = state;
+    const { plan, pending, restored } = state;
     need(own(stepNodes, plan.steps.map(step => step.id)) && plan.steps.every(step => roster.includes(stepNodes[step.id])));
     const authenticate = (entry, side, pin) => artifacts.read({ plan, step: entry.step }, side, pin);
     const snapshot = (entry, side, pin, runtime) => mainImage(json(authenticate(entry, side, pin)), runtime);
@@ -70,7 +73,7 @@ function history(state, artifacts, stepNodes, roster) {
         return { before, after: { bytes, metadata: before.metadata } };
     };
     const steps = [], chains = new Map(), byId = new Map();
-    const entries = [...confirmed, ...(pending?.direction === 'forward' ? [pending] : [])];
+    const entries = forwardEntries(state);
     need(entries.length > 0);
     for (const entry of entries) {
         const { id } = entry.step, nodeId = stepNodes[id];
@@ -326,9 +329,13 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare })
             if (error?.code === 'REBUILD_MAIN_CUTOVER_NOT_RETAINED' || error?.code === 'REBUILD_MAIN_PROOF_UNCONFIRMED' ||
                 error?.code === 'REBUILD_CUTOVER_ARTIFACT_UNPROVED' || error?.code === 'REBUILD_CUTOVER_JOURNAL_UNCERTAIN' ||
                 error?.code === 'REBUILD_MAIN_PLAN_UNPROVED') return unknown('evidence-missing');
+            const detail = nativeDetailForError(error);
+            if (detail?.code === 'MAIN_OBSERVE_TARGET' && valid(node, detail.nodeId)) {
+                return unknown(`observe-target:${detail.nodeId}`);
+            }
             return unknown(error?.[refusal] ?? 'unconfirmed', error?.profiles);
         }
     } });
 }
 
-module.exports = { createMainCutoverResolution, collectionName };
+module.exports = { createMainCutoverResolution, collectionName, forwardEntries };

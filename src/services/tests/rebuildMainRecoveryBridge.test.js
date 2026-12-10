@@ -6,11 +6,12 @@ const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const token = 'fixture-agent-token';
 const metadata = [0o640, 0, 0];
 const fixtures = ['1'.repeat(24), '2'.repeat(24)];
+const bridgeOnly = '3'.repeat(24);
 const image = sequence => Buffer.from(JSON.stringify({ inbounds: [{ tag: 'vless-in', protocol: 'vless' }],
     routing: { rules: [{ type: 'field', inboundTag: ['vless-in'], outboundTag: 'direct' }] }, sequence }) + '\n');
 
 function fixture({ stopped = false, startOnly = false, direct = false, secondOpenFails = false, badClose = false,
-    health = true, tamper } = {}) {
+    health = true, tamper, agentless = false } = {}) {
     const nodes = fixtures.map(_id => ({ _id, xray: { agentToken: token }, machineId: 'a'.repeat(32) }));
     const events = [], transports = new Map(), bindings = new Map(), directStates = new Map();
     const work = []; let owned = true, authorized = true;
@@ -80,7 +81,10 @@ function fixture({ stopped = false, startOnly = false, direct = false, secondOpe
         });
     }
     const { createMainRecoveryBridge } = require('../rebuildMainRecoveryBridge');
-    const bridge = createMainRecoveryBridge({ stepNodes: Object.fromEntries(fixtures.map((id, i) => [`test-${i}`, id])),
+    if (agentless) nodes.push({ _id: bridgeOnly, xray: { agentPort: 0, agentToken: '' } });
+    const stepNodes = Object.fromEntries(fixtures.map((id, i) => [`test-${i}`, id]));
+    const bridge = createMainRecoveryBridge({ stepNodes, touchedNodes: new Set(fixtures),
+        managedByNode: new Map(fixtures.map(id => [id, ['vless-in']])),
         nodes, transports, bindings, directStates, verify: () => owned, verifyAuthority: () => authorized,
         closeTransports(actual) { assert.equal(actual, transports); events.push(['all', 'close']); },
         agentHealthy(card) { events.push([card._id, 'health']); return health; } });
@@ -107,6 +111,13 @@ test('joins stopped observation, opens every native hold before the first invers
     assert.deepEqual(actions(events), [...fixtures.flatMap(id => [[id, 'open'], [id, 'hold']]),
         ...fixtures.map(id => [id, 'read']), ...fixtures.flatMap(id => phases.slice(1).map(phase => [id, phase])),
         ...fixtures.flatMap(id => [[id, 'release'], [id, 'finish']]), ['all', 'close']]);
+});
+
+test('roster-only bridge with no agent never enters the host observer', async () => {
+    const { bridge, events } = fixture({ agentless: true });
+    assert.deepEqual(await bridge.observe(bridgeOnly), { nodeId: bridgeOnly, agent: 'absent' });
+    assert.deepEqual(events, []);
+    assert.equal(await bridge.close(), true);
 });
 
 test('refuses unsafe inverse handoff on a same-byte generation change in the held read', async () => {

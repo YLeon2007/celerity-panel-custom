@@ -8,8 +8,10 @@ const test = require('node:test');
 const { createFileCutoverJournal, createScopedCutoverExecutor, reserveOrdinaryCutover } = require('../rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
 const { createMainCutoverResolution, collectionName } = require('../rebuildMainCutoverResolution');
+const { observeMain } = require('../rebuildMainAuthority');
 
 const nodeA = 'a'.repeat(24), nodeB = 'b'.repeat(24);
+const agentlessPeer = 'c'.repeat(24);
 const phases = ['agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile'];
 const bytes = marker => Buffer.from(JSON.stringify({ inbounds: [], marker, secret: 'private fixture' }));
 const json = value => Buffer.from(JSON.stringify(value));
@@ -24,7 +26,7 @@ async function fixture(t, options = {}) {
     const identity = { scope, operationId: scope, fenceId, planDigest: sha('fixture plan') };
     const rows = options.rows ?? [[nodeA, 'initial-A', 'one-A'], [nodeB, 'initial-B', 'one-B'], [nodeA, 'one-A', 'two-A']];
     const steps = rows.map((_, i) => ({ id: `prepare-${i + 1}`, phase: 'prepare', window: 'main-agent' }));
-    const roster = [...new Set(rows.map(([nodeId]) => nodeId))].sort();
+    const roster = [...new Set([...rows.map(([nodeId]) => nodeId), ...(options.observerPeers ?? [])])].sort();
     const plan = { ...identity, steps }, current = new Map(), byStep = new Map(steps.map((step, i) => [step.id, rows[i]]));
     const events = [], receipts = new Map();
     let generation = 1;
@@ -168,6 +170,33 @@ async function fixture(t, options = {}) {
 }
 
 const effects = f => f.events.filter(event => event.startsWith('restore:') || event.startsWith('start:'));
+
+test('rolls back an ACK and a pending agent-stop with an agentless peer in the retained roster', async t => {
+    const f = await fixture(t, { rows: [[nodeA, 'initial-A', 'one-A'], [nodeB, 'initial-B', 'one-B']],
+        pending: { stepId: 'prepare-2', direction: 'forward', phase: 'agent-stop' }, observerPeers: [agentlessPeer] });
+    f.current.get(nodeB).canStart = true;
+    const resolved = await f.resolver().resolve(f.scope);
+    assert.equal(resolved.status, 'rolled-back');
+    assert.deepEqual(resolved.profiles, [nodeA, nodeB].map(nodeId => ({ nodeId, label: 'main' })));
+    assert.deepEqual(effects(f), ['restore:prepare-1', `start:initial-${nodeB}`]);
+    assert.equal(f.events.includes('observe:c'), false);
+    assert.equal(f.retained(), false);
+    f.assertUntouchedJournal();
+});
+
+test('names an invalid agent target on an actual journal writer and retains the owner', async t => {
+    const f = await fixture(t);
+    const resolver = f.resolver({ async prepare(context) {
+        const bridge = await f.prepare(context);
+        return { ...bridge, observe: id => observeMain({ observeMain: () => assert.fail('invalid target contacted the host') },
+            { _id: id, xray: { agentPort: 62080, agentToken: '' } }, false, false, true) };
+    } });
+    const resolved = await resolver.resolve(f.scope);
+    assert.equal(resolved.status, 'unknown');
+    assert.equal(resolved.reason, `observe-target:${nodeA}`);
+    assert(f.retained());
+    assert.equal(f.receipts.size, 0);
+});
 
 test('resolves pending agent-start and reverses exact same-node and cross-node preimages in global order', async t => {
     const f = await fixture(t);

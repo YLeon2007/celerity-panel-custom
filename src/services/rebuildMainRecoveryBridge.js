@@ -17,13 +17,18 @@ function need(condition) { if (!condition) throw fail(); }
 
 // The resolver owns the durable intent and retained owner. This request-local
 // bridge owns the original SSH transports and the stock receiver lifetimes.
-function createMainRecoveryBridge({ stepNodes, nodes, transports, bindings, directStates = new Map(),
+function createMainRecoveryBridge({ stepNodes, touchedNodes, managedByNode, nodes, transports, bindings, directStates = new Map(),
     verify, verifyAuthority, closeTransports, agentHealthy }) {
     need(Array.isArray(nodes) && transports instanceof Map && bindings instanceof Map && directStates instanceof Map &&
         [verify, verifyAuthority, closeTransports, agentHealthy].every(fn => typeof fn === 'function'));
     const roster = Object.freeze({ ...stepNodes });
     const entries = new Map(nodes.map(card => [String(card._id), { card, cardPin: mainCardBinding(card) }]));
-    need(entries.size === nodes.length);
+    need(entries.size === nodes.length && touchedNodes instanceof Set && touchedNodes.size > 0);
+    const touched = new Set(touchedNodes);
+    const planned = new Set(Object.values(roster));
+    need([...touched].every(id => planned.has(id) && entries.has(id)) &&
+        [...directStates.keys()].every(id => touched.has(id)) &&
+        managedByNode instanceof Map && [...touched].every(id => Array.isArray(managedByNode.get(id))));
     let state = 'observing', close, verifyGroup, inFlight, drainUnknown = false;
     let ordered = [], position = 0;
     const windows = new Map();
@@ -41,7 +46,7 @@ function createMainRecoveryBridge({ stepNodes, nodes, transports, bindings, dire
 
     function getEntry(nodeId) {
         const entry = entries.get(nodeId), transport = transports.get(nodeId);
-        need(entry && transport);
+        need(touched.has(nodeId) && entry && transport);
         if (!entry.transport) {
             entry.transport = transport;
             entry.binding = bindings.get(nodeId);
@@ -50,7 +55,9 @@ function createMainRecoveryBridge({ stepNodes, nodes, transports, bindings, dire
     }
 
     async function stockProof(entry) {
-        return observeMain(entry.transport, entry.card, false, false, true);
+        const proof = await observeMain(entry.transport, entry.card, false, false, true);
+        need(equal(proof.flows.map(([tag]) => tag).sort(), managedByNode.get(String(entry.card._id))));
+        return proof;
     }
 
     async function sample(entry) {
@@ -68,6 +75,10 @@ function createMainRecoveryBridge({ stepNodes, nodes, transports, bindings, dire
 
     async function observe(nodeId) {
         need(['observing', 'held'].includes(state));
+        if (!touched.has(nodeId)) {
+            need(entries.has(nodeId));
+            return { nodeId, agent: 'absent' };
+        }
         const entry = getEntry(nodeId);
         const current = await sample(entry);
         if (entry.observed) need(equal(current, entry.observed));

@@ -49,6 +49,7 @@ const applySession=req=>!req.apiKey&&req.session?.authenticated===true&&typeof r
 const applyStatusLimit=512, applyStatusTtl=15*60*1000;
 const objectId=id=>typeof id==='string'&&/^[a-f\d]{24}(?![\s\S])/i.test(id);
 const mainResolveReasons=new Set(['busy','evidence-missing','mismatch','release-unconfirmed','unconfirmed']);
+const mainResolveTarget=/^observe-target:[a-f0-9]{24}(?![\s\S])/;
 function projectMainRecovery(id, result, journal=false){
     if(!result||ownValue(result,'operationId')!==id||
         (journal&&(ownValue(result,'kind')!=='apply'||ownValue(result,'recovery')!=='main-cutover')))return;
@@ -58,7 +59,7 @@ function projectMainRecovery(id, result, journal=false){
     if(journal)Object.assign(reply,{kind:'apply',recovery:'main-cutover'});
     const reason=ownValue(result,'reason');
     if(!journal&&status==='unknown'&&reason!==undefined)
-        reply.reason=mainResolveReasons.has(reason)?reason:'unconfirmed';
+        reply.reason=mainResolveReasons.has(reason)||(typeof reason==='string'&&mainResolveTarget.test(reason))?reason:'unconfirmed';
 
     // MAIN profiles are a closed inventory projection. Never serialize the source rows.
     const profiles=ownValue(result,'profiles');

@@ -384,9 +384,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const {PATHS}=require('./rebuildMainStorage');
         const {createFileCutoverJournal,readMainCutover}=require('./rebuildTransitCutoverJournal');
         const {createCutoverArtifactStore}=require('./rebuildTransitCutoverArtifacts');
-        const {createMainCutoverResolution,collectionName}=require('./rebuildMainCutoverResolution');
+        const {createMainCutoverResolution,collectionName,forwardEntries}=require('./rebuildMainCutoverResolution');
         const {COLLECTION:publications,withoutNodeTelemetry}=require('./rebuildMainPublicationEvidence');
-        const {mainCardIdentity,observeMain}=require('./rebuildMainAuthority');
+        const {mainCardIdentity}=require('./rebuildMainAuthority');
         const {bindLegacyMainPlan}=require('./rebuildMainResolvePlan');
         const {createMainRecoveryBridge}=require('./rebuildMainRecoveryBridge');
         const read={readPreference:'primary',readConcern:{level:'majority'},timeoutMS:5000};
@@ -407,7 +407,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             need(artifacts&&state.status==='unknown'&&!state.terminalProof);
             const transports=new Map(),bindings=new Map();
             const inRoster=new Set(roster);
-            const readCards=()=>Node.find({_id:{$in:roster}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT}`)
+            const readCards=()=>Node.find({_id:{$in:roster}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${publicationField}`)
                 .read('primary').readConcern('majority').lean();
             const ordered=rows=>[...rows].sort((a,b)=>String(a._id).localeCompare(String(b._id)));
             const scope=async()=>{
@@ -459,18 +459,18 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         need(!hasAccountProfile(config));
                         before.push({nodeId:peer,profile,config});
                     }
-                    // Untouched peers may have no agent. Only observed managed
-                    // tags may participate in the journal's planner digest.
-                    let managed;
-                    try { managed=(await observeMain(transport,card,false,false,'plan')).flows.map(([tag])=>tag); }
-                    catch { /* Its absence prevents this node taking a journal step. */ }
+                    // Replay candidate pins from the published card. Only the
+                    // original manifest digest can bind them to a legacy step.
+                    // The recovery bridge then proves live managed tags on each writer.
+                    const managed=[card.xray?.inboundTag||'vless-in',...appliedExtraRows(card).map(row=>row.tag)].sort();
                     peers.set(peer,{authoritySha256,managed});
                 }
                 const {stepNodes}=bindLegacyMainPlan({journal,artifacts,identity,head:state.head,heldNodeIds:roster,
                     composition,appliedLinks:links,before,peers});
+                const touchedNodes=new Set(forwardEntries(state).map(({step})=>stepNodes[step.id]));
                 const directStates=new Map();
-                for(const entry of [...state.confirmed,...(state.pending?[state.pending]:[])]){
-                    const peer=stepNodes[entry.step.id],relay=states.get(peer);
+                for(const peer of touchedNodes){
+                    const relay=states.get(peer);
                     if(!relay)continue;
                     need(roles.get(peer)==='relay'&&hasDirectLifecycle(relay)&&relay.routeGroup==null&&
                         relay.routingMode==='follow-relay'&&relay.routingVersion===1&&!Object.hasOwn(relay,accountMapField)&&
@@ -478,7 +478,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     directStates.set(peer,relay);
                 }
                 await verifyAuthority();
-                return createMainRecoveryBridge({stepNodes,nodes:cards,transports,bindings,directStates,verify,verifyAuthority,closeTransports,
+                const managedByNode=new Map([...touchedNodes].map(peer=>[peer,peers.get(peer).managed]));
+                return createMainRecoveryBridge({stepNodes,touchedNodes,managedByNode,nodes:cards,transports,bindings,directStates,verify,verifyAuthority,closeTransports,
                     async agentHealthy(card){
                         return (await sync._sendAgentRequest(card,'GET','/health',null,{timeout:1000}))?.status===200;
                     }});
