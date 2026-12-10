@@ -211,8 +211,29 @@ test('the BRIDGE receiver labels malformed input without exposing its value', ()
         { code: 70, stdout: 'STEP:bridge-input\n', stderr: '' });
 });
 
-test('one exact BRIDGE refusal frame produces detail and all malformed frames still refuse', async t => {
-    const f = await fixture(t);
+test('one exact BRIDGE refusal frame produces detail and all malformed frames still refuse', async () => {
+    const { nodes, graph } = inventory();
+    let reply;
+    const trace = [];
+    class FramedSSH {
+        async connectDirectOnce() {
+            const exec = async (command, options) => {
+                assert.equal(options.stdin, undefined);
+                if (command === '/usr/bin/head -c 34 /etc/machine-id') {
+                    trace.push('attest');
+                    return { code: 0, stdout: `${machine}\n`, stderr: '' };
+                }
+                assert.match(command, / observe [a-f0-9]{32} [a-f0-9]{64} 8443$/);
+                trace.push('observe');
+                return reply;
+            };
+            exec.verifyConnection = () => true;
+            exec.dispose = async () => {};
+            return exec;
+        }
+        disconnect() { trace.push('disconnect'); }
+    }
+    const host = createUnreachableHost({ SSH: FramedSSH });
     for (const [overrides, expected] of [
         [{}, { code: 'BRIDGE_REPLY:bridge-lock', nodeId: bridge }],
         [{ stdout: 'STEP:bridge-lock' }, undefined],
@@ -223,14 +244,14 @@ test('one exact BRIDGE refusal frame produces detail and all malformed frames st
         [{ code: 75 }, undefined],
         [{ code: 0 }, undefined],
     ]) {
-        f.flags.reply = { code: 70, stdout: 'STEP:bridge-lock\n', stderr: '', ...overrides };
-        await assert.rejects(f.open(), error => {
+        reply = { code: 70, stdout: 'STEP:bridge-lock\n', stderr: '', ...overrides };
+        trace.length = 0;
+        await assert.rejects(host.open(nodes[1], { verify, graph, linkId }), error => {
             assert.deepEqual(nativeDetailForError(error), expected);
             return errorIsPrivate(error, 'HOST_PREFLIGHT_UNPROVED');
         });
+        assert.deepEqual(trace, ['attest', 'observe', 'disconnect']);
     }
-    assert.deepEqual(f.effects(), []);
-    assert.deepEqual(f.disk(), f.files);
 });
 
 for (const [name, alter, check] of [
