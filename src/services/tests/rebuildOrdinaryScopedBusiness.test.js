@@ -227,7 +227,8 @@ for (const [fault, status] of [['refused', 'refused'], ['rollback', 'rolled-back
 
 test('exact preimage drift after prepare refuses before any held windows open', async t => {
     const f = fixture(t, { fault: 'before-open' });
-    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false });
+    assert.deepEqual(await f.run(), { status: 'not-dispatched', retryAllowed: false,
+        transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail: { code: 'SCOPE' } } });
     assert.ok(!f.trace.some(item => item.startsWith('open:')));
     assert.equal(f.store.commits.length, 0);
 });
