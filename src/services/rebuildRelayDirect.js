@@ -1227,8 +1227,8 @@ const accountProfileReceivers = new Map([
     ['f84e41d9a0f8a458a832eca54a7ed6879e273319a804e9fa5bcfcc36bb390b95',
         '757644a6c3f1c6a4e65ab5047b6740026c82a60631c8c29a5a5cf6795fba0346'],
     // DIRECT with exact historical pinned NET recognition and restoration.
-    ['695ce0d2bf2b64fb2a9603ecdc4714b49f2f8c2e08b839f2287ed816bf6ae353',
-        '25a99776216c72b5b3a740a4444bd15d8a2139f4fd91c2d4eb695617807eaf4e'],
+    ['40468f026a481601c9401099cfd4c062ed3eaa0aaa211d8d15227c0931e63e1f',
+        '1ea58d7b19cd8a58180b1cde19384b5ef95603690f99783d849ed0921caadbb4'],
 ]);
 function supportsAccountProfileApply() {
     try {

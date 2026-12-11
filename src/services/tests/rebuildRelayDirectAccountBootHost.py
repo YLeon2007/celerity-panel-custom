@@ -283,7 +283,7 @@ if __name__ == '__main__':
         F['private_empty'](args[1])
         unittest.main(argv=[__file__, '-v', args[2]])
     else:
-        names = args or ['test_boot_ordinary', 'test_historical_pinned_net_account_map',
+        names = args or ['test_boot_ordinary', 'test_historical_pinned_net_account_map', 'test_unmap_pre_1655_receipt',
                          'test_cut_after_durable_ingress', 'test_cut_after_durable_main',
                          'test_restart_guard_requires_submitted_attempt', 'test_cut_after_restart_attempt',
                          'test_cut_after_durable_net', 'test_cut_after_narrowing', 'test_reattest_new_owner']

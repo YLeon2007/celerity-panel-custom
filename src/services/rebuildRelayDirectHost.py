@@ -6343,7 +6343,7 @@ def publish_account_network(backup, finished, account, nft, record, generation, 
         stock_kind, net = account_original_network(backup)
         finished.pop('accountMapPorts')
         finished.pop('accountGuard', None)
-        finished.pop('accountStockNet')
+        finished.pop('accountStockNet', None)
     candidate = entry(policy, 0o644)
     need(time.monotonic() < DEADLINE and apply_profile_read(NET) == (record, generation)
          and apply_profile_read(NFT_FILE) == nft, bad)
