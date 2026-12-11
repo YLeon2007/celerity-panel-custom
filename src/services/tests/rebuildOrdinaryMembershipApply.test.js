@@ -640,6 +640,73 @@ test('unset Add retries an Axios readiness timeout with no HTTP reply',async t=>
     assert.deepEqual(f.warnings,[]);
 });
 
+test('unset Add reaches ready after two ECONNRESETs without an HTTP reply',async t=>{
+    let probes=0;
+    const f=fixture(t,{healthProbe:({timeout})=>{
+        assert.equal(timeout,4000);
+        if(++probes<=2)throw new (require('axios').AxiosError)(
+            'Client network socket disconnected before secure TLS connection was established','ECONNRESET',{},{});
+        return {status:200};
+    }}),p=await f.run(true);
+    assert.equal(p.clientChangesConfirmable,true);
+    assert.equal((await f.run(false,f.consent(p))).allowed,true);
+    assert.equal(probes,3);
+    assert.deepEqual(f.events,[...lifecycle.slice(0,7),'health','health',...lifecycle.slice(7)]);
+    assert.equal(f.retained(),false);
+    assert.deepEqual(f.warnings,[]);
+});
+
+test('mounted Add reports the last health error when the readiness budget expires',async t=>{
+    let now=0,probes=0;
+    t.mock.method(performance,'now',()=>now);
+    const f=fixture(t,{durable:true,healthProbe:()=>{
+        const code=++probes===1?'ECONNREFUSED':'EPIPE';
+        now=probes===1?29_750:30_000;
+        throw new (require('axios').AxiosError)('private transport message',code,{},{});
+    }});
+    const {base,mount,persistence}=require('./helpers/rebuildOperationFixture');
+    const id=randomUUID();
+    const app=await mount(t,f.liveService,persistence().operations);
+    const preview=await f.run(true);
+    const write=await app.send(base+'/topology/deploy',{method:'POST',id,body:{nodeId:P,...f.consent(preview)}}).result;
+    assert.equal(probes,2);
+    assert.equal(write.status,409);
+    assert.equal(write.body.applyOutcome,'unknown');
+    assert.equal(write.body.error.reason,'agent-health:EPIPE');
+    assert.equal(write.body.error.retryAllowed,false);
+    assert.equal(JSON.stringify(write.body).includes('private transport message'),false);
+    assert.deepEqual(f.warnings,[{event:'rebuild.membership.unknown',phase:'agent-health',reason:'agent-health:EPIPE'}]);
+    assert.equal(f.journalRows.get(id).status,'unknown');
+    assert.equal(f.lockRows.has('apply'),true);
+});
+
+test('readiness retries only allowlisted transport failures without an HTTP reply',async()=>{
+    const {observeAgentHealth}=require('../rebuildAgentHealth');
+    const disconnected='Client network socket disconnected before secure TLS connection was established';
+    const cases=[
+        [{code:'EPIPE'},true],
+        [{code:'ECONNABORTED'},true],
+        [{message:disconnected},true],
+        [{code:'ECONNRESET',response:{}},false],
+        [{code:'EPIPE',request:{res:{}}},false],
+        [{message:disconnected,httpStatus:503},false],
+        [{code:'ERR_TLS_CERT_ALTNAME_INVALID'},false],
+    ];
+    for(const [fields,retry] of cases){
+        let probes=0,guards=0;
+        const error=Object.assign(new Error(),fields);
+        const sync={async _sendAgentRequest(){
+            if(++probes===1)throw error;
+            return {status:200};
+        }};
+        const result=observeAgentHealth(sync,{}, {guard:async()=>{guards++;},deadline:performance.now()+30_000});
+        if(retry)assert.equal(await result,true);
+        else await assert.rejects(result,actual=>actual===error);
+        assert.equal(probes,retry?2:1);
+        assert.equal(guards,probes);
+    }
+});
+
 test('unset Add gets a slow HTTP 200 on the first authenticated health request',async t=>{
     const timeouts=[];
     const f=fixture(t,{healthProbe:({timeout,signal,maxRedirects})=>{
@@ -664,7 +731,7 @@ test('unset Add refuses to retry an HTTP authentication failure',async t=>{
     await assert.rejects(f.run(false,f.consent(p)),unconfirmed);
     assert.deepEqual(f.events,[...lifecycle.slice(0,7),'dispose']);
     assert.equal(f.retained(),true);
-    assert.deepEqual(f.warnings,[{event:'rebuild.membership.unknown',phase:'agent-health',reason:'unconfirmed'}]);
+    assert.deepEqual(f.warnings,[{event:'rebuild.membership.unknown',phase:'agent-health',reason:'agent-health:AGENT_HTTP_ERROR'}]);
 });
 
 test('unset Add clips the final health probe to the 30-second deadline and rejects a late 200',async t=>{
@@ -685,7 +752,7 @@ test('unset Add clips the final health probe to the 30-second deadline and rejec
     assert.deepEqual(timeouts,[4000,250]);
     assert.deepEqual(f.events,[...lifecycle.slice(0,7),'health','dispose']);
     assert.equal(f.retained(),true);
-    assert.deepEqual(f.warnings,[{event:'rebuild.membership.unknown',phase:'agent-health',reason:'health'}]);
+    assert.deepEqual(f.warnings,[{event:'rebuild.membership.unknown',phase:'agent-health',reason:'agent-health:ECONNREFUSED'}]);
 });
 
 test('unset Add completes after stock health and online publication while the agent is stopped',async t=>{

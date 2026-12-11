@@ -10,6 +10,7 @@ const {isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,pytho
     projectOperationTransitRefusal,activationRefusalCode,scopedUnknownCode,scopedUnknownRefusalForError}=require('../services/rebuildOrdinaryScopedRefusals');
 const {projectCutoverFailureDetail}=require('../services/rebuildOrdinaryScopedNativeDiagnostics');
 const {lifecycleScopedRefusal}=require('../services/rebuildClientChanges');
+const {projectAgentHealthReason}=require('../services/rebuildAgentHealth');
 const {neighborRefusalForError,componentSshUnavailable}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
 const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessage}=require('../services/rebuildOperationErrors');
@@ -124,8 +125,12 @@ function safeFencePredicate(value){
     try{return projectFencePredicate(ownValue(value,'fencePredicate'));}catch{return undefined;}
 }
 function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
-    if(code==='REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN'||scopedUnknownRefusalForError(error))return {code,outcome:'unknown',retryAllowed:false,
-        message:t('network.rebuildPreview.mainCutover.unknown',res.locals.lang||detectLanguage(req))};
+    const membership=code==='REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN';
+    if(membership||scopedUnknownRefusalForError(error)){
+        const reason=membership&&projectAgentHealthReason(ownValue(error,'agentHealthReason'));
+        return {code,outcome:'unknown',retryAllowed:false,...(reason&&{reason}),
+            message:t('network.rebuildPreview.mainCutover.unknown',res.locals.lang||detectLanguage(req))};
+    }
     if(code==='REBUILD_MAIN_ROUTING_SERVICE_REQUIRED')return {code,outcome:'not-dispatched',retryAllowed:false,
         message:t('network.rebuildPreview.routingServiceRequired',res.locals.lang||detectLanguage(req))};
     if(code==='REBUILD_LOCK_RELEASE_UNCONFIRMED'&&settledMain(error)){

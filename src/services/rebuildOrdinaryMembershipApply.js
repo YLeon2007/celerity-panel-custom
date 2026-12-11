@@ -38,6 +38,7 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
     let stopAttempted = false, liveProfiles = false, pairConfirmed = false;
     let configWriteUnconfirmed = false, startAttempted = false;
     let phase = 'preflight';
+    let agentHealthReason;
     const bridge = pair.find(row => row.profile === 'bridge').config;
     const main = pair.find(row => row.profile === 'main').config;
     const bridgeSha = profileSha256(profileBytes(bridge)), configSha = profileSha256(agentConfig.after);
@@ -82,10 +83,10 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
         need(proof.agentConfigPin.sha256 === sha256 && equal(proof.flows, flows));
         return proof;
     };
-    const ready = async guard => {
+    const ready = async (guard, onRequestFailure) => {
         const deadline = performance.now() + agentReadinessBudgetMs;
         const unready = 'REBUILD_MEMBERSHIP_AGENT_UNREADY';
-        need(await observeAgentHealth(sync, card, { guard, deadline }), unready);
+        need(await observeAgentHealth(sync, card, { guard, deadline, onRequestFailure }), unready);
         await guard();
         need(performance.now() < deadline, unready);
     };
@@ -122,7 +123,8 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
         startAttempted = true;
         await writer.startMembershipAgent();
         phase = 'agent-health';
-        await ready(snapshot);
+        await ready(snapshot, reason => { agentHealthReason = reason; });
+        agentHealthReason = undefined;
         const resume = await running(configSha, successor);
         need(!equal(resume.agent, observed.agent));
         const verifyResume = async endpoint => {
@@ -193,10 +195,12 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
                 await ready(recoveryGuard);
             } catch { /* Best effort cannot change the original unknown. */ }
         }
-        const reason = transportReasons.has(error?.membershipReason) ? error.membershipReason : localReasons.get(error?.code) ?? 'unconfirmed';
+        const reason = agentHealthReason ?? (transportReasons.has(error?.membershipReason)
+            ? error.membershipReason : localReasons.get(error?.code) ?? 'unconfirmed');
         try { require('../utils/logger').warn(JSON.stringify({ event: 'rebuild.membership.unknown', phase, reason })); }
         catch { /* Do not change the outcome for a log failure. */ }
-        throw Object.assign(failure('REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN'), { remoteOutcomeUncertain: true, retryAllowed: false });
+        throw Object.assign(failure('REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN'), { remoteOutcomeUncertain: true, retryAllowed: false,
+            ...(agentHealthReason && { agentHealthReason }) });
     }
 }
 
