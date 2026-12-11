@@ -349,7 +349,8 @@ class NetworkUnit(unittest.TestCase):
                  operation_order=lambda _: [], original_files=lambda *_: {}, directory_absent=lambda _: True,
                  sc=sc, command=command,
                  verify_rollback=lambda *_: self.assertEqual(self.projection(), dict(nft=None, route=False, rule=False)),
-                 read=lambda *args: writes[-1], release_module_boot=lambda _: None)
+                 read=lambda path, *rest: None if path == h['NETWORKD_PATH'] else writes[-1],
+                 release_module_boot=lambda _: None)
         units[xl]['UnitFileState'] = units[ike]['UnitFileState'] = 'disabled'
         h['rollback'](dict(network=D, backupId=TOKEN), 'fixture-manifest', None, backup)
         self.assertEqual(backup['phase'], 'rolled-back')
@@ -389,7 +390,7 @@ class NetworkUnit(unittest.TestCase):
             raise StoppedWithPolicy
 
         h.update(no_jobs=lambda _: None, unit=lambda n: dict(manager[n]), sc=sc, sock_rows=lambda: [],
-                 remove_chap=lambda *_: (None, 'owned'), read=lambda _: None,
+                 remove_chap=lambda *_: (None, 'owned'), read=lambda path, *rest: None,
                  ipsec_session_sample=lambda _: (0, None), removal_idle=lambda *_: None,
                  check_module_boot_owner=lambda _: None, write=lambda *_: None,
                  removal_dependencies=lambda *_, **kw: None, removal_native=lambda *_, **kw: True,
