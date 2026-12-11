@@ -242,7 +242,7 @@ test('stock panel accepts an independently supplied OpenSSH fingerprint and read
         assert.equal(Object.hasOwn(json, 'machineId'), false);
         assert.equal(Object.hasOwn(json, 'sshHostKeySha256'), false);
     }
-    assert.deepEqual((await f.call()).body, { ...initial.body, status: 'pinned' });
+    assert.deepEqual((await f.call()).body, { ...initial.body, status: 'pinned', pinnedFingerprint: fingerprint(key) });
     assert.equal(f.writes, 1);
     assert.equal(Node.schema.path('machineId').options.default, undefined);
     assert.equal(Node.schema.path('sshHostKeySha256').options.default, undefined);
@@ -269,13 +269,10 @@ test('competing writer prevents even discovery and leaves the original owner in 
     });
 }));
 
-test('full, partial and legacy pins are never overwritten', t => fixture(t, async f => {
+test('partial and legacy pin fragments require review and are never overwritten', t => fixture(t, async f => {
     f.row.machineId = machineId;
     error(await f.confirm(), 409, 'PORTAL_IDENTITY_ALREADY_SET');
-    f.row.sshHostKeySha256 = hexPin;
-    error(await f.confirm(fingerprint(changedKey)), 409, 'PORTAL_IDENTITY_ALREADY_SET');
     delete f.row.machineId;
-    delete f.row.sshHostKeySha256;
     f.row.ssh.hostKeySha256 = hexPin;
     error(await f.confirm(), 409, 'PORTAL_IDENTITY_ALREADY_SET');
     assert.deepEqual(f.events, []);
@@ -369,7 +366,8 @@ for (const role of ['bridge', 'relay']) {
     }));
 }
 
-test('rendered card ships the localized isolated form and reads back via the real route after a lost POST reply', t => fixture(t, async f => {
+test('rendered card ships the localized isolated form and reads back via the real route after a lost POST reply',
+    { timeout: 10_000 }, t => fixture(t, async f => {
     const page = await f.call({ url: `/panel/nodes/${id}?lang=ru` });
     assert.equal(page.status, 200);
     const source = page.body.match(/<script src="(\/js\/rebuild-portal-identity\.js)\?v=[^"<>]+" defer>/)?.[1];
@@ -386,17 +384,21 @@ test('rendered card ships the localized isolated form and reads back via the rea
     const el = (hidden = false) => ({ hidden, textContent: '', handlers: new Map(),
         addEventListener(type, listener) { this.handlers.set(type, listener); } });
     const status = el(), input = el(), button = el(), recheckButton = el(), code = el();
-    const form = query({ input, button }, el(true));
+    const form = query({ input, '[data-identity-help]': el(), 'button[type="submit"]': button }, el(true));
     const recheck = query({ button: recheckButton }, el(true));
     const endpoint = query({ code }, el(true));
     const card = query({ '[data-identity-status]': status, '[data-identity-endpoint]': endpoint,
-        '[data-identity-confirm]': form, '[data-identity-recheck]': recheck }, { dataset: {
+        '[data-identity-confirm]': form, '[data-identity-recheck]': recheck, '[data-identity-probe]': el(),
+        '[data-identity-pinned]': query({ code: el() }, el(true)), '[data-identity-observed]': query({ code: el() }, el(true)),
+        '[data-identity-rotation]': el() }, { dataset: {
         nodeId: section.match(/data-node-id="([^"]+)"/)[1], csrf: section.match(/data-csrf="([^"]+)"/)[1],
         messages: JSON.stringify(messages),
     } });
     const requests = [];
     let resolveStarted;
     const started = new Promise(resolve => { resolveStarted = resolve; });
+    let resolveReadback;
+    const readback = new Promise(resolve => { resolveReadback = resolve; });
     runInNewContext(readFileSync(join(__dirname, '../../../public', source), 'utf8'), {
         document: query({ '[data-portal-identity]': card }),
         async fetch(url, options) {
@@ -414,7 +416,8 @@ test('rendered card ships the localized isolated form and reads back via the rea
                 assert.equal(result.status, 200);
                 throw new Error('fixture dropped POST reply after commit');
             }
-            resolveStarted();
+            if (requests.length === 1) resolveStarted();
+            else resolveReadback();
             return { ok: result.status === 200, status: result.status, json: async () => result.body };
         },
     });
@@ -426,11 +429,13 @@ test('rendered card ships the localized isolated form and reads back via the rea
     const submit = () => form.handlers.get('submit')({ preventDefault() {} });
     input.value = fingerprint(key);
     await Promise.all([submit(), submit()]);
+    await readback;
+    await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(requests, ['GET', 'POST', 'GET']);
     assert.equal(status.textContent, messages.pinned);
-    assert.equal(form.hidden, true);
     assert.equal(recheck.hidden, true);
     assert.equal(input.value, '');
+    assert.equal(f.writes, 1);
     const fresh = await f.call({ url: `/panel/nodes/${id}?lang=ru` });
     assert.equal(fresh.status, 200);
     assert.doesNotMatch(fresh.body, new RegExp(`${hexPin}|${machineId}`));

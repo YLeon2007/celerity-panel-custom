@@ -73,6 +73,22 @@ test('one-shot RTT observer requires an explicit pin and a fresh direct connecti
     assert.equal(counts.exec, 0);
 });
 
+test('rotation revokes previously opened pinned NodeSSH handles in both modes', async t => {
+    const { node, options, counts } = await serverFixture(t);
+    const direct = new NodeSSH(node, options), pooled = new NodeSSH(node, options);
+    direct.usePool = false;
+    t.after(() => direct.disconnect());
+    await direct.connect();
+    await pooled.connect();
+    NodeSSH.invalidateIdentityConnections(node._id, options.expectedHostKeySha256);
+    const before = { ...counts };
+    for (const handle of [direct, pooled]) {
+        await assert.rejects(handle.exec('fixture'), { code: 'SSH_IDENTITY_INVALIDATED' });
+        await assert.rejects(handle.connect(), { code: 'SSH_IDENTITY_INVALIDATED' });
+    }
+    assert.deepEqual(counts, before);
+});
+
 test('pinned pool request cannot reuse an existing unpinned nodeId connection', async t => {
     const { node, options, counts } = await serverFixture(t);
     const legacy = new NodeSSH(node);

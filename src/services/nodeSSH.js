@@ -130,6 +130,8 @@ function watchBridgeSocket(client, socket) {
 
 class NodeSSH {
     #hostKeyOptions;
+    #identityEpoch;
+    #cardId;
     #verifiedDirectClient = null;
     #pendingDirect = null;
     #oneShotExec = null;
@@ -139,6 +141,10 @@ class NodeSSH {
     constructor(node, options) {
         this.#hostKeyOptions = options === undefined ? undefined : managementPool().hostKeyOptions(node, options);
         this.node = node;
+        if (this.#hostKeyOptions) {
+            this.#cardId = (node._id ?? node.id)?.toString();
+            this.#identityEpoch = managementPool().identityEpoch(this.#cardId, this.#hostKeyOptions);
+        }
         this.usePool = true;
         this.directClient = null;
     }
@@ -147,12 +153,14 @@ class NodeSSH {
      * Connect to node via SSH (via pool or direct)
      */
     async connect() {
+        this.#assertIdentityEpoch();
         managementPool().hostKeyOptions(this.node, this.#hostKeyOptions);
         if (this.usePool) {
             try {
                 await managementPool().getConnection(this.node, this.#hostKeyOptions);
                 return;
             } catch (error) {
+                if (error?.code === 'SSH_IDENTITY_INVALIDATED') throw error;
                 // A failed pinned pool handshake must never downgrade or silently
                 // try another transport. Only an explicitly disabled pool may use
                 // the equally pinned direct path. Legacy callers retain fallback.
@@ -175,12 +183,14 @@ class NodeSSH {
      * cannot saturate CPU during network instability.
      */
     async connectDirect() {
+        this.#assertIdentityEpoch();
         managementPool().hostKeyOptions(this.node, this.#hostKeyOptions);
         if (this.#hostKeyOptions) this.disconnect();
         await NodeSSH._acquireDirectSlot();
         try {
             this.directClient = await this._connectDirectWithRetry();
             this.#verifiedDirectClient = this.directClient;
+            this.#assertIdentityEpoch();
         } finally {
             NodeSSH._releaseDirectSlot();
         }
@@ -484,6 +494,7 @@ class NodeSSH {
      * One handshake attempt. Resolves with a ready Client or rejects.
      */
     async _openDirectClient(signal, keepOriginal = false, captureBridgeSocket) {
+        this.#assertIdentityEpoch();
         return this.#openClient({
             host: this.node.ip,
             port: this.node.ssh?.port || 22,
@@ -624,7 +635,16 @@ class NodeSSH {
         // Pool connections are NOT closed - they are reused
     }
 
+    #assertIdentityEpoch() {
+        if (this.#hostKeyOptions && (this.#cardId !== (this.node._id ?? this.node.id)?.toString()
+            || this.#identityEpoch !== managementPool().identityEpoch(this.#cardId, this.#hostKeyOptions))) {
+            this.disconnect();
+            throw Object.assign(new Error('SSH connection identity invalidated'), { code: 'SSH_IDENTITY_INVALIDATED' });
+        }
+    }
+
     #assertPinnedEndpoint() {
+        this.#assertIdentityEpoch();
         managementPool().hostKeyOptions(this.node, this.#hostKeyOptions);
         if (this.#hostKeyOptions && !this.usePool
             && (!this.directClient || this.directClient !== this.#verifiedDirectClient)) {
@@ -1430,4 +1450,5 @@ NodeSSH._waitQueue = [];
 
 const stdinNotAttempted = new WeakSet();
 module.exports = NodeSSH;
+module.exports.invalidateIdentityConnections = (nodeId, oldPin) => managementPool().invalidateIdentityConnections(nodeId, oldPin);
 module.exports.execStdinWasNotAttempted = error => stdinNotAttempted.has(error);

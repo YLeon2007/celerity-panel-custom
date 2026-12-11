@@ -19,6 +19,9 @@ function pinError() {
     return error;
 }
 
+const invalidated = () => Object.assign(new Error('SSH connection identity invalidated'), { code: 'SSH_IDENTITY_INVALIDATED' });
+const cardKey = node => (node._id ?? node.id)?.toString();
+
 // This is an internal server-authority option, never a field read from node/DB.
 // Canonical digest: lowercase 64-character hex SHA-256 of the raw SSH public
 // key blob (ssh2 hostVerifier receives a Buffer when hostHash is not set).
@@ -62,6 +65,8 @@ class SSHPool {
     constructor() {
         // Connection pool: nodeId -> { client, meta }
         this.connections = new Map();
+        this.identityEpochs = new Map();
+        this.invalidatedClients = new WeakSet();
         
         // Default settings (will be updated from DB)
         this.config = {
@@ -122,19 +127,50 @@ class SSHPool {
      * @returns {Client} - SSH client
      */
     connectionKey(node, options) {
-        const nodeId = node._id?.toString() || node.id;
+        const nodeId = cardKey(node);
         const pin = hostKeyOptions(node, options);
         return pin ? `pinned:${JSON.stringify([nodeId, pin.expectedEndpoint, pin.expectedHostKeySha256])}` : nodeId;
+    }
+
+    identityEpoch(cardId, pin) {
+        return this.identityEpochs.get(cardId)?.get(pin?.expectedHostKeySha256);
+    }
+
+    assertIdentityConnection(client) {
+        if (this.invalidatedClients.has(client)) throw invalidated();
+        return client;
+    }
+
+    invalidateIdentityConnections(nodeId, oldPin) {
+        const cardId = String(nodeId);
+        if (!this.identityEpochs.has(cardId)) this.identityEpochs.set(cardId, new Map());
+        const epochs = this.identityEpochs.get(cardId);
+        const epoch = Symbol();
+        // Legacy nodeId-only entries and all endpoints for the superseded pin.
+        epochs.set(undefined, epoch);
+        epochs.set(oldPin, epoch);
+        for (const [key, entry] of this.connections) {
+            if (entry.cardId !== cardId || (entry.pin && entry.pin.expectedHostKeySha256 !== oldPin)) continue;
+            this.invalidatedClients.add(entry.client);
+            this.removeConnection(key, 'identity invalidated', invalidated());
+        }
     }
 
     async getConnection(node, options) {
         // Snapshot authority before any await; never adopt fields from the node.
         const pin = hostKeyOptions(node, options);
+        const cardId = cardKey(node);
+        const epoch = this.identityEpoch(cardId, pin);
+        const verify = client => {
+            if (cardKey(node) !== cardId || this.identityEpoch(cardId, pin) !== epoch) throw invalidated();
+            return this.assertIdentityConnection(client);
+        };
         // Load settings on first request
         if (!this.settingsLoaded) {
             await this.loadSettings();
         }
         
+        verify();
         // If pool disabled, throw to trigger direct connection
         if (!this.config.enabled) {
             throw new Error('SSH Pool disabled');
@@ -151,7 +187,7 @@ class SSHPool {
         //    (issue #70: prevents parallel handshakes during the race window
         //    between createConnection() and its 'ready' handler).
         if (existing && existing.connecting && existing.promise) {
-            return existing.promise;
+            return verify(await existing.promise);
         }
         
         // 2. Alive connection - reuse.
@@ -168,7 +204,7 @@ class SSHPool {
         
         // createConnection registers its own placeholder (with client identity)
         // so all event handlers can verify they are still the active attempt.
-        return this.createConnection(node, 0, pin);
+        return verify(await this.createConnection(node, 0, pin));
     }
     
     /**
@@ -184,6 +220,8 @@ class SSHPool {
     createConnection(node, retryCount = 0, options) {
         const pin = hostKeyOptions(node, options);
         const nodeId = this.connectionKey(node, pin);
+        const cardId = cardKey(node);
+        const epoch = this.identityEpoch(cardId, pin);
         const nodeName = node.name || nodeId;
         
         let resolveOuter;
@@ -195,12 +233,20 @@ class SSHPool {
         
         const client = new Client();
         
-        // Connection timeout (covers cases where ssh2 emits no error event)
+        const ownsSlot = () => this.connections.get(nodeId)?.client === client;
+        const ownsIdentity = () => cardKey(node) === cardId && this.identityEpoch(cardId, pin) === epoch;
+        let retryTimer, retrying = false;
+        const rejectAttempt = error => {
+            clearTimeout(timeout);
+            clearTimeout(retryTimer);
+            rejectOuter(error);
+        };
+        // Covers cases where ssh2 emits no error event.
         const timeout = setTimeout(() => {
-            try { client.end(); } catch (e) {}
-            rejectOuter(new Error(`Connection timeout (${this.config.connectTimeout}ms)`));
+            if (ownsSlot()) this.removeConnection(nodeId, 'connect timeout',
+                new Error(`Connection timeout (${this.config.connectTimeout}ms)`));
         }, this.config.connectTimeout);
-        
+
         const sshConfig = {
             host: node.ip,
             port: node.ssh?.port || 22,
@@ -225,7 +271,9 @@ class SSHPool {
         // can verify ownership before mutating this.connections.
         this.connections.set(nodeId, {
             connecting: true,
+            cardId,
             pin,
+            rejectAttempt,
             client,
             promise: outerPromise,
             lastUsed: Date.now(),
@@ -234,63 +282,49 @@ class SSHPool {
         client
             .on('ready', () => {
                 clearTimeout(timeout);
-                
-                // Promote placeholder to full meta only if WE are still
-                // the registered attempt for this nodeId.
-                const cur = this.connections.get(nodeId);
-                if (!cur || cur.client === client) {
-                    this.connections.set(nodeId, {
-                        client,
-                        pin,
-                        nodeId,
-                        nodeName,
-                        host: node.ip,
-                        createdAt: Date.now(),
-                        lastUsed: Date.now(),
-                        useCount: 1,
-                    });
+                if (!ownsSlot() || !ownsIdentity() || retrying) {
+                    try { client._sock?.destroy(); } catch { /* The client is unreachable from the pool. */ }
+                    if (ownsSlot() && !ownsIdentity()) this.removeConnection(nodeId, 'identity changed', invalidated());
+                    return;
                 }
-                
+                this.connections.set(nodeId, { client, cardId, pin, nodeName, host: node.ip,
+                    createdAt: Date.now(), lastUsed: Date.now(), useCount: 1 });
                 logger.info(`[SSHPool] ✓ Connected: ${nodeName} (${node.ip}) [pool: ${this.connections.size}]`);
                 resolveOuter(client);
             })
-            .on('error', async (err) => {
+            .on('error', err => {
                 clearTimeout(timeout);
-                
-                // Identity-aware delete: never touch another attempt's entry.
-                const cur = this.connections.get(nodeId);
-                if (cur && cur.client === client) {
-                    this.connections.delete(nodeId);
-                }
-                
-                if (retryCount < this.config.maxRetries) {
+                if (!ownsSlot() || retrying) return;
+                if (ownsIdentity() && this.connections.get(nodeId).connecting && retryCount < this.config.maxRetries) {
                     const delay = Math.pow(2, retryCount) * 500;
                     logger.warn(`[SSHPool] ${nodeName}: retry ${retryCount + 1}/${this.config.maxRetries} in ${delay}ms`);
-                    
-                    await new Promise(r => setTimeout(r, delay));
-                    
-                    try {
-                        const newClient = await this.createConnection(node, retryCount + 1, pin);
-                        resolveOuter(newClient);
-                    } catch (retryErr) {
-                        rejectOuter(retryErr);
-                    }
+                    // The pending borrowers remain revocable throughout backoff.
+                    retrying = true;
+                    retryTimer = setTimeout(() => {
+                        if (!ownsSlot()) return;
+                        if (!ownsIdentity()) {
+                            this.removeConnection(nodeId, 'identity changed', invalidated());
+                            return;
+                        }
+                        this.connections.delete(nodeId);
+                        try { this.createConnection(node, retryCount + 1, pin).then(resolveOuter, rejectOuter); }
+                        catch (error) { rejectOuter(error); }
+                    }, delay);
                 } else {
-                    logger.error(`[SSHPool] ✗ Failed: ${nodeName} - ${err.message}`);
-                    rejectOuter(err);
+                    this.removeConnection(nodeId, 'connect error', err);
                 }
             })
             .on('close', () => {
                 // Late 'close' from a terminated connection must not
                 // clobber a newly-registered attempt for the same nodeId.
                 const cur = this.connections.get(nodeId);
-                if (cur && cur.client === client) {
+                if (cur && cur.client === client && !retrying) {
                     this.removeConnection(nodeId, 'closed');
                 }
             })
             .on('end', () => {
                 const cur = this.connections.get(nodeId);
-                if (cur && cur.client === client) {
+                if (cur && cur.client === client && !retrying) {
                     this.removeConnection(nodeId, 'ended');
                 }
             });
@@ -315,13 +349,15 @@ class SSHPool {
     /**
      * Remove connection from pool
      */
-    removeConnection(nodeId, reason = 'unknown') {
+    removeConnection(nodeId, reason = 'unknown', error = new Error('SSH connection closed')) {
         const conn = this.connections.get(nodeId);
         if (conn) {
-            try {
-                conn.client.end();
-            } catch (e) {}
             this.connections.delete(nodeId);
+            conn.rejectAttempt?.(error);
+            try {
+                if (error.code === 'SSH_IDENTITY_INVALIDATED' && conn.client._sock) conn.client._sock.destroy();
+                else conn.client.end();
+            } catch (e) {}
             logger.debug(`[SSHPool] Removed: ${conn.nodeName || nodeId} (${reason})`);
         }
     }
@@ -334,7 +370,7 @@ class SSHPool {
         const includesStdin = hasExecStdin(options);
         let client;
         try {
-            client = await this.getConnection(node, pin);
+            client = this.assertIdentityConnection(await this.getConnection(node, pin));
         } catch (error) {
             throw includesStdin ? createExecStdinError() : error;
         }
@@ -368,7 +404,7 @@ class SSHPool {
                     }
                     if (err) {
                         // Connection broken - remove from pool
-                        this.removeConnection(nodeId, 'exec error');
+                        if (this.connections.get(nodeId)?.client === client) this.removeConnection(nodeId, 'exec error');
                         settle(includesStdin ? createExecStdinError() : err);
                         return;
                     }
@@ -419,13 +455,13 @@ class SSHPool {
      */
     async writeFile(node, remotePath, content, connectionOptions) {
         const pin = hostKeyOptions(node, connectionOptions);
-        const client = await this.getConnection(node, pin);
+        const client = this.assertIdentityConnection(await this.getConnection(node, pin));
         const nodeId = this.connectionKey(node, pin);
         
         return new Promise((resolve, reject) => {
             client.sftp((err, sftp) => {
                 if (err) {
-                    this.removeConnection(nodeId, 'sftp error');
+                    if (this.connections.get(nodeId)?.client === client) this.removeConnection(nodeId, 'sftp error');
                     reject(err);
                     return;
                 }
@@ -469,13 +505,13 @@ class SSHPool {
      */
     async readFile(node, remotePath, connectionOptions) {
         const pin = hostKeyOptions(node, connectionOptions);
-        const client = await this.getConnection(node, pin);
+        const client = this.assertIdentityConnection(await this.getConnection(node, pin));
         const nodeId = this.connectionKey(node, pin);
         
         return new Promise((resolve, reject) => {
             client.sftp((err, sftp) => {
                 if (err) {
-                    this.removeConnection(nodeId, 'sftp error');
+                    if (this.connections.get(nodeId)?.client === client) this.removeConnection(nodeId, 'sftp error');
                     reject(err);
                     return;
                 }
@@ -549,13 +585,7 @@ class SSHPool {
         
         clearInterval(this.cleanupTimer);
         
-        for (const [nodeId, conn] of this.connections) {
-            try {
-                conn.client.end();
-            } catch (e) {}
-        }
-        
-        this.connections.clear();
+        for (const nodeId of this.connections.keys()) this.removeConnection(nodeId, 'shutdown');
     }
     
     /**
@@ -604,4 +634,3 @@ class SSHPool {
 module.exports = new SSHPool();
 module.exports.hostKeyOptions = hostKeyOptions;
 module.exports.hostKeyConfig = hostKeyConfig;
-

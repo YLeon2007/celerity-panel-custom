@@ -1,21 +1,48 @@
 <% const identityMessages = Object.fromEntries(['loading', 'unbound', 'pinned', 'review', 'working', 'invalid',
-    'mismatch', 'busy', 'changed', 'unavailable', 'uncertain'].map(key => [key, t(`nodes.portalIdentity.${key}`)])); %>
+    'mismatch', 'busy', 'changed', 'unavailable', 'uncertain', 'confirm', 'checkPinned', 'help', 'pinnedHelp', 'probing', 'probeObserved',
+    'probeMatches', 'probeUnavailable', 'keyChanged', 'rotationCancelled', 'alreadySet', 'inUse',
+    'bindingIdentifier', 'pendingAccounts'].map(key => [key, t(`nodes.portalIdentity.${key}`)]));
+    identityMessages.bindingTypes = Object.fromEntries(["node-card-alias", "relay-grant", "relay-environment", "relay-state", "relay-account", "topology-enrollment", "topology-owner"]
+        .map(type => [type, t(`nodes.portalIdentity.bindingTypes.${type}`)])); %>
+<style>
+    [data-portal-identity] { padding-bottom: 1rem; }
+    [data-identity-endpoint], [data-identity-pinned], [data-identity-observed] { overflow-wrap: anywhere; }
+    [data-identity-rotation] { position: fixed; color: inherit; margin: auto; padding: 1.25rem;
+        width: min(38rem, calc(100% - 2rem)); overflow: auto; overflow-wrap: anywhere; }
+    [data-identity-rotation]::backdrop { background: rgb(0 0 0 / 55%); }
+    [data-identity-rotation]:not([open]) { display: none; }
+    [data-identity-rotation] form { margin-top: 1rem; }
+</style>
 <section class="form-section" data-portal-identity data-node-id="<%= node._id %>"
          data-csrf="<%= csrfToken %>" data-messages="<%= JSON.stringify(identityMessages) %>">
     <h3><%= t('nodes.portalIdentity.title') %></h3>
     <p data-identity-status role="status"><%= identityMessages.loading %></p>
     <p data-identity-endpoint hidden><%= t('nodes.portalIdentity.endpoint') %> <code></code></p>
+    <p data-identity-pinned hidden><%= t('nodes.portalIdentity.pinnedFingerprint') %> <code dir="ltr"></code></p>
+    <p data-identity-observed hidden><%= t('nodes.portalIdentity.observedFingerprint') %> <code dir="ltr"></code></p>
     <form data-identity-confirm hidden>
-        <p><%= t('nodes.portalIdentity.help') %></p>
+        <p data-identity-help><%= identityMessages.help %></p>
         <div class="form-group">
             <label for="portal-identity-fingerprint"><%= t('nodes.portalIdentity.fingerprint') %></label>
             <input id="portal-identity-fingerprint" type="text" placeholder="SHA256:…"
-                   autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="50" required>
+                   autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="50">
         </div>
-        <button type="submit" class="btn btn-primary"><%= t('nodes.portalIdentity.confirm') %></button>
+        <button type="submit" class="btn btn-primary"><%= identityMessages.confirm %></button>
+        <button type="button" class="btn btn-outline" data-identity-probe><%= t('nodes.portalIdentity.probe') %></button>
     </form>
     <div data-identity-recheck hidden>
         <button type="button" class="btn"><%= t('nodes.portalIdentity.recheck') %></button>
     </div>
+    <dialog class="card" data-identity-rotation aria-labelledby="portal-identity-rotation-title"
+            aria-describedby="portal-identity-rotation-warning portal-identity-was portal-identity-now">
+        <h3 id="portal-identity-rotation-title"><%= t('nodes.portalIdentity.rotationTitle') %></h3>
+        <p id="portal-identity-rotation-warning"><%= t('nodes.portalIdentity.rotationWarning') %></p>
+        <p id="portal-identity-was" data-identity-was><%= t('nodes.portalIdentity.previousFingerprint') %> <code dir="ltr"></code></p>
+        <p id="portal-identity-now" data-identity-now><%= t('nodes.portalIdentity.currentFingerprint') %> <code dir="ltr"></code></p>
+        <form method="dialog">
+            <button type="submit" value="no" class="btn btn-outline" data-identity-cancel autofocus><%= t('common.no') %></button>
+            <button type="submit" value="yes" class="btn btn-danger" data-identity-replace><%= t('common.yes') %></button>
+        </form>
+    </dialog>
 </section>
-<script src="/js/rebuild-portal-identity.js?v=1" defer></script>
+<script src="/js/rebuild-portal-identity.js?v=2" defer></script>

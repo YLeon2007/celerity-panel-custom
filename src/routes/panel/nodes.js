@@ -755,7 +755,14 @@ router.get('/nodes/:id', async (req, res) => {
 
 // Raw path matching keeps this approval bound to a single canonical card URL.
 const portalIdentityPath = /^\/nodes\/([a-f0-9]{24})\/portal-identity$/;
+const portalIdentityProbePath = /^\/nodes\/([a-f0-9]{24})\/portal-identity\/probe$/;
+const portalIdentityBindings = new Set(['node-card-alias', 'relay-grant', 'relay-environment', 'topology-owner',
+    'topology-enrollment', 'relay-state', 'relay-account']);
+const publicFingerprint = value => typeof value === 'string' && /^SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048](?![\s\S])/.test(value);
 const portalIdentityStatuses = new Map([
+    ['PORTAL_IDENTITY_BUSY', 409],
+    ['PORTAL_IDENTITY_IN_USE', 409],
+    ['PORTAL_IDENTITY_KEY_CHANGED', 409],
     ['PORTAL_IDENTITY_INVALID', 400],
     ['PORTAL_IDENTITY_DISABLED', 404],
     ['PORTAL_IDENTITY_INELIGIBLE', 404],
@@ -766,8 +773,8 @@ const portalIdentityStatuses = new Map([
     ['REBUILD_LOCK_LOST', 409],
     ['REBUILD_L2TP_ACCOUNTS_BLOCKED', 409],
 ]);
-const portalIdentityError = (res, status, code) => res.status(status).json({ error: { code } });
-router.all(portalIdentityPath, (req, res, next) => {
+const portalIdentityError = (res, status, code, detail) => res.status(status).json({ error: { code, ...(detail && { detail }) } });
+function portalIdentitySession(req, res, next) {
     res.set('Cache-Control', 'no-store');
     if (req.session?.authenticated !== true || typeof req.sessionID !== 'string' || !req.sessionID
         || typeof req.session.adminUsername !== 'string' || !req.session.adminUsername.trim()) {
@@ -775,33 +782,46 @@ router.all(portalIdentityPath, (req, res, next) => {
     }
     if (req.url.includes('?')) return portalIdentityError(res, 400, 'PORTAL_IDENTITY_INVALID');
     next();
-});
+}
 const portalIdentityHandler = run => async (req, res) => {
     try { return res.json(await run(req, req.params[0])); }
     catch (error) {
-        const status = portalIdentityStatuses.get(error?.code);
-        return status ? portalIdentityError(res, status, error.code)
-            : portalIdentityError(res, 503, 'PORTAL_IDENTITY_UNAVAILABLE');
+        const code = error?.code;
+        if (!portalIdentityStatuses.has(code)) return portalIdentityError(res, 503, 'PORTAL_IDENTITY_UNAVAILABLE');
+        let detail;
+        if (code === 'PORTAL_IDENTITY_KEY_CHANGED') {
+            const { pinnedFingerprint, observedFingerprint } = error.detail ?? {};
+            if (publicFingerprint(pinnedFingerprint) && publicFingerprint(observedFingerprint)) detail = { pinnedFingerprint, observedFingerprint };
+        } else if (code === 'PORTAL_IDENTITY_IN_USE' && Array.isArray(error.detail?.bindings)) {
+            detail = { bindings: [...portalIdentityBindings].filter(type => error.detail.bindings.includes(type)).sort() };
+        }
+        return portalIdentityError(res, portalIdentityStatuses.get(code), code, detail);
     }
 };
-router.get(portalIdentityPath, portalIdentityHandler((_req, id) => portalIdentity.readPortalIdentity(id)));
-router.post(portalIdentityPath, (req, res, next) => {
-    // Like relay enrollment, accept only a canonical session token header.
+function portalIdentityCsrf(req, res, next) {
     const token = req.get('X-CSRF-Token');
     if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}(?![\s\S])/.test(token)) {
         return res.status(403).json({ error: 'CSRF validation failed', code: 'CSRF_TOKEN_INVALID' });
     }
     return requirePanelCsrf(req, res, next);
-}, portalIdentityHandler((req, id) => {
-    const tag = req.get('If-Match');
-    const body = req.body;
-    if (!req.is('application/json') || !body || Object.getPrototypeOf(body) !== Object.prototype
-        || Object.keys(body).length !== 1 || !Object.hasOwn(body, 'sshHostKeySha256')) {
+}
+function identityJson(req) {
+    if (!req.is('application/json') || !req.body || Object.getPrototypeOf(req.body) !== Object.prototype) {
         throw Object.assign(new Error('PORTAL_IDENTITY_INVALID'), { code: 'PORTAL_IDENTITY_INVALID' });
     }
-    return portalIdentity.enrollPortalIdentity(id, tag, body.sshHostKeySha256);
+    return req.body;
+}
+router.all(portalIdentityPath, portalIdentitySession);
+router.all(portalIdentityProbePath, portalIdentitySession);
+router.get(portalIdentityPath, portalIdentityHandler((_req, id) => portalIdentity.readPortalIdentity(id)));
+router.post(portalIdentityPath, portalIdentityCsrf, portalIdentityHandler((req, id) =>
+    portalIdentity.enrollPortalIdentity(id, req.get('If-Match'), identityJson(req))));
+router.post(portalIdentityProbePath, portalIdentityCsrf, portalIdentityHandler((req, id) => {
+    if (Object.keys(identityJson(req)).length) throw Object.assign(new Error('PORTAL_IDENTITY_INVALID'), { code: 'PORTAL_IDENTITY_INVALID' });
+    return portalIdentity.probePortalIdentity(id);
 }));
 router.all(portalIdentityPath, (_req, res) => portalIdentityError(res.set('Allow', 'GET, HEAD, POST'), 405, 'METHOD_NOT_ALLOWED'));
+router.all(portalIdentityProbePath, (_req, res) => portalIdentityError(res.set('Allow', 'POST'), 405, 'METHOD_NOT_ALLOWED'));
 
 router.post('/nodes/:id/reality-guard', requirePanelCsrf, async (req, res) => {
     const path = `/panel/nodes/${req.params.id}`;
