@@ -1996,6 +1996,26 @@ def ike_include_matches(starter, expected, *, check_tree=False, removed=False):
     return True
 
 
+def swan_conffile_sha(path, record, bad):
+    data = raw(record)
+    sha = digest(data)
+    if path != '/etc/strongswan.d/charon.conf' or sha != '2c0fa4d43768c3dec9c49d81688743d1bbf147794cc63a63555752a87de81f9b':
+        return sha
+    # These two Debian updates ship the same charon.conf. Project its hash
+    # only after proving the installed package still claims these exact bytes.
+    need(record['mode'] == 0o644 and record['gid'] == 0 and record.get('uid', 0) == 0, bad)
+    reply = command('/usr/bin/dpkg-query', '-W', r'-f=${Package}\t${Status}\t${Version}\n${Conffiles}',
+                    'strongswan-charon', quiet=True, refusal=bad)
+    heading, separator, entries = reply.partition(b'\n')
+    need(separator and len(entries) <= 65536 and heading in (
+        b'strongswan-charon\tinstall ok installed\t6.0.1-6+deb13u8',
+        b'strongswan-charon\tinstall ok installed\t6.0.1-6+deb13u9'), bad)
+    owned = [line.split() for line in entries.splitlines() if line.split()[:1] == [os.fsencode(path)]]
+    md5 = hashlib.md5(data, usedforsecurity=False).hexdigest().encode('ascii')
+    need(owned == [[os.fsencode(path), md5]], bad)
+    return 'ba9ed7bfda96859009390d88454035d8f4d297b32fc5eb3543df0374a342c348'
+
+
 def swan_inputs(present, bad, *, removed=False):
 
 
@@ -2018,7 +2038,7 @@ def swan_inputs(present, bad, *, removed=False):
             record = read(path, 262144)
             if record is None or record.get('uid', 0) != 0:
                 raise Refusal(bad)
-            rows[path.removeprefix('/etc/')] = [record['mode'], record['gid'], digest(raw(record))]
+            rows[path.removeprefix('/etc/')] = [record['mode'], record['gid'], swan_conffile_sha(path, record, bad)]
     except (OSError, Refusal):
         raise Refusal(bad) from None
 
@@ -2028,7 +2048,7 @@ def swan_inputs(present, bad, *, removed=False):
         addon = {key: base.pop(key) for key in keys if key in base}
         need(not addon or (len(addon) == len(keys) and digest(encode(addon)) == expected), bad)
     need(digest(encode(base)) == STOCK_SWAN_SHA, bad)
-    # Pin the actual complete tree for phase comparisons, not the base projection.
+    # Include every enrolled optional leaf in the receipt's canonical tree.
     return digest(encode(rows))
 
 
