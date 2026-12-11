@@ -87,6 +87,55 @@ print(json.dumps({'nft': nft.decode(), 'net': net.decode(), 'startSha': h['diges
     }
 });
 
+test('DIRECT recognizes both exact pinned NET formats without changing Preview output', () => {
+    const probe = String.raw`
+import json, re, runpy, sys
+from pathlib import Path
+host = Path(sys.argv[1])
+h = runpy.run_path(str(host))
+old = runpy.run_path(str(host.parent / 'tests/helpers/rebuildRelayHistoricalPinnedNet.py'))['historical_pinned_net']
+d, token, sidecar, candidate = json.loads(sys.argv[2])
+net, nft = old('previewSidecar' if sidecar else 'preview')
+current = candidate['net'].encode()
+assert net != current and nft == candidate['nft'].encode()
+def classify(data, mode, gid, pin, manifest):
+    record = h['entry'](data, mode, gid)
+    if manifest:
+        record['data'] = h['digest'](data)
+    return h['network_kind'](record, d, sidecar, token, pin, manifest=manifest)
+def refuse(data, mode, gid, pin, manifest, code):
+    try:
+        classify(data, mode, gid, pin, manifest)
+    except h['Refusal'] as exc:
+        assert str(exc) == code, (exc, code)
+    else:
+        raise AssertionError('unexpected NET admitted')
+hex_source, = re.findall(rb"bytes.fromhex\('([0-9a-f]+)'\)", net)
+source = bytes.fromhex(hex_source.decode())
+line = b'    # Handles and library version are not an identity across a kernel boot.\n'
+assert source.count(line) == 1
+hybrid = net.replace(hex_source, source.replace(line, b'').hex().encode())
+assert hybrid != net and hybrid != current
+for manifest in (False, True):
+    for version, data in [('current', current), ('historical', net)]:
+        try:
+            assert classify(data, 0o644, 0, candidate['nftSha256'], manifest) == 'pinned'
+        except h['Refusal'] as exc:
+            raise AssertionError(f'{version} pinned NET (manifest={manifest}): {exc}') from exc
+        refuse(data, 0o600, 0, candidate['nftSha256'], manifest, 'ROLLBACK_DRIFT')
+        refuse(data, 0o644, 1, candidate['nftSha256'], manifest, 'ROLLBACK_DRIFT')
+        refuse(data, 0o644, 0, '0' * 64, manifest, 'CANDIDATE_INVALID')
+    refuse(hybrid, 0o644, 0, candidate['nftSha256'], manifest, 'ROLLBACK_DRIFT')
+    refuse(net + b'\n', 0o644, 0, candidate['nftSha256'], manifest, 'ROLLBACK_DRIFT')
+`;
+    for (const sidecar of [false, true]) {
+        const candidate = renderNetworkCandidate({ ...input, sidecar });
+        assert.equal(candidate.netSha256, pinnedUnits[Number(sidecar)]);
+        exec('/usr/bin/python3', ['-IB', '-c', probe, join(serviceDir, 'rebuildRelayDirectHost.py'),
+            JSON.stringify([network, backupId, sidecar, candidate])]);
+    }
+});
+
 test('mixed account map is deterministic, scoped, pinned, and keeps the default fallback', () => {
     const { nft, net, nftSha256, netSha256, accountMapCount } = renderNetworkCandidate({ ...input, accountMap: mixed });
     assert.deepEqual(renderNetworkCandidate({ ...input, accountMap: [...mixed].reverse() }), { nft, net, nftSha256, netSha256, accountMapCount });

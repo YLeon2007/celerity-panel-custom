@@ -19,3 +19,18 @@ git --no-lazy-fetch --no-replace-objects cat-file blob 6b604ba42e0c385731faa269c
 ```
 
 `gzip -n` stores neither a timestamp nor an original filename.
+
+`rebuildRelayHistoricalPinnedNet.json.gz` contains the exact NET and nft
+outputs for synthetic service fixtures. The producer is the stock DIRECT host
+renderer from `380021f65f74ff2d3ac0c6528761849dd90c03fa` (`ffe81547^`), blob
+`aece30ddb476ea166dd488072cb1c6a498a56c07`. Its pinned NET embeds the
+startup comments as executable source bytes. The expanded JSON has SHA-256
+`fdae8183647c02846157f4c36f1b6cbaa47e70504757a7284742e8c25e2dc911`.
+Reproduce from a checkout with the historical blob already available locally:
+
+```bash
+set -o pipefail
+git --no-lazy-fetch --no-replace-objects cat-file blob aece30ddb476ea166dd488072cb1c6a498a56c07 \
+  | unshare -Urn -- env -i LC_ALL=C /usr/bin/python3 -IB tests/fixtures/render-historical-pinned-net.py \
+  | gzip -n -9 > tests/fixtures/rebuildRelayHistoricalPinnedNet.json.gz
+```

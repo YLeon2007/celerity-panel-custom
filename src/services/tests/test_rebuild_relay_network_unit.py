@@ -21,6 +21,8 @@ HOST = Path(__file__).resolve().parents[1] / 'rebuildRelayDirectHost.py'
 D = dict(clientCidr='10.255.1.0/24', tproxyPort=12345, fwmark=77, routeTable=177)
 TOKEN = 'd' * 32
 FIXTURE = runpy.run_path(str(Path(__file__).with_name('helpers') / 'rebuildRelayNetworkFixture.py'))
+HISTORICAL_PINNED_NET = runpy.run_path(str(Path(__file__).with_name('helpers') / 'rebuildRelayHistoricalPinnedNet.py'))[
+    'historical_pinned_net']
 
 
 class NetworkUnit(unittest.TestCase):
@@ -290,8 +292,19 @@ class NetworkUnit(unittest.TestCase):
                 self.assertEqual(self.effects, ['create nft', 'add route', 'add rule'])
 
     def test_partial_failed_start_leaves_cleanup_to_actual_host_rollback(self):
+        self.check_partial_failed_start_rollback(historical=False)
+
+    def test_historical_pinned_net_failed_start_rollback(self):
+        self.check_partial_failed_start_rollback(historical=True)
+
+    def check_partial_failed_start_rollback(self, *, historical):
         h = self.host
         unit = self.render()
+        if historical:
+            old_unit, old_nft = HISTORICAL_PINNED_NET('preview', network_run=h['NETWORK_RUN'])
+            self.assertEqual(old_nft, self.nft)
+            self.assertNotEqual(old_unit, unit.encode())
+            unit = old_unit.decode()
         self.fail_rule = True
         self.assertNotEqual(self.start(unit), 0)
         self.assertEqual(self.effects, ['create nft', 'add route', 'add rule'])

@@ -11,6 +11,8 @@ import sys
 import unittest
 
 F = runpy.run_path(str(Path(__file__).with_name('rebuildRelayDirectApplyMapHost.py')))
+HISTORICAL_PINNED_NET = runpy.run_path(str(Path(__file__).with_name('helpers') / 'rebuildRelayHistoricalPinnedNet.py'))[
+    'historical_pinned_net']
 N, T, P = F['NETWORK'], F['TOKEN'], F['PORTS'][0]
 A = [[F['TARGET'], P]]
 
@@ -202,8 +204,24 @@ class Boot(F['ApplyMap']):
         self.assertEqual((new['runtime']['boot'], new['runtime']['pids']), (boot, ['100', '101', '102', '0']))
 
     def test_boot_ordinary(self):
+        self.check_boot_ordinary(historical=False)
+
+    def test_historical_pinned_net_account_map(self):
+        self.check_boot_ordinary(historical=True)
+
+    def test_unmap_pre_1655_receipt(self):
+        self.check_boot_ordinary(historical=False, legacy_receipt=True)
+
+    def check_boot_ordinary(self, *, historical, legacy_receipt=False):
         self.setup_stock()
         h = self.h
+        if historical:
+            old_net, old_nft = HISTORICAL_PINNED_NET('native', nft_file=h['NFT_FILE'], network_run=h['NETWORK_RUN'])
+            self.assertEqual(old_nft, self.nft.read_bytes())
+            self.assertNotEqual(old_net, self.net.read_bytes())
+            self.persist(self.net, old_net, 0o644)
+            self.reload_net()
+            self.backup['after']['net'], self.backup['runtime']['files']['net'] = h['file_pin'](*h['apply_profile_read'](h['NET']))
         # First Apply on an install that has not needed runtime reattestation.
         del self.backup['runtime']['boot']
         self.persist(self.manifest, h['encode'](self.backup), 0o600)
@@ -215,6 +233,9 @@ class Boot(F['ApplyMap']):
         self.finish(fields, proof)
         self.cold_early(True)
         backup = json.loads(self.manifest.read_bytes())
+        if legacy_receipt:
+            del backup['accountStockNet']
+            self.persist(self.manifest, h['encode'](backup), 0o600)
         self.assertEqual(h['reattest_account_policy'](backup), h['file_pin'](*h['apply_profile_read'](h['NFT_FILE'])))
         # Canonical disk bytes alone cannot attest a different live element set.
         F['native']('/usr/sbin/nft', '-f', '-', data=f'delete element inet {F["TABLE"]} acct {{ {A[0][0]} }}\n'.encode())
@@ -222,14 +243,25 @@ class Boot(F['ApplyMap']):
             h['reattest_account_policy'](backup)
         F['native']('/usr/sbin/nft', '-f', '-', data=f'add element inet {F["TABLE"]} acct {{ {A[0][0]} : {P} }}\n'.encode())
         self.profile = h['digest'](Path(h['MAIN']).read_bytes())
-        self.ack(self.wire(), A)
-        self.ack(self.apply(A, []), [])
+        def image():
+            return ([h['apply_profile_read'](str(p)) for p in (self.manifest, self.net, self.nft, Path(h['MAIN']))],
+                    F['table_rows'](), len(self.events), len(self.policy_batches), len(self.batches))
+
+        before_observe = image()
+        observed = self.ack(self.wire(), A)
+        self.assertEqual(image(), before_observe)
+        self.assertEqual(self.apply(A, [], '0' * 64), (70, None, 'DIRECT_ACCOUNT_MAP_UNPROVED\n'))
+        self.assertEqual(image(), before_observe)
+        self.ack(self.apply(A, [], observed), [])
         fields, proof = self.publish([], [])
         self.assertIn(f'{N["tproxyPort"]}, {P}'.encode(), self.nft.read_bytes())
         self.cold_early(False)
         self.finish(fields, proof)
         self.assertEqual((self.nft.read_bytes(), self.net.read_bytes()), stock)
         self.assertFalse(Path(h['account_guard_path']()).exists())
+        self.assertEqual(self.events, [('daemon-reload',)] + [('restart', h['X']), ('daemon-reload',)] * 2)
+        self.assertEqual((len(self.policy_batches), len(self.batches)), (3, 1))
+        self.assertNotIn('accountMapPorts', json.loads(self.manifest.read_bytes()))
 
 
 if __name__ == '__main__':
@@ -251,7 +283,8 @@ if __name__ == '__main__':
         F['private_empty'](args[1])
         unittest.main(argv=[__file__, '-v', args[2]])
     else:
-        names = args or ['test_boot_ordinary', 'test_cut_after_durable_ingress', 'test_cut_after_durable_main',
+        names = args or ['test_boot_ordinary', 'test_historical_pinned_net_account_map',
+                         'test_cut_after_durable_ingress', 'test_cut_after_durable_main',
                          'test_restart_guard_requires_submitted_attempt', 'test_cut_after_restart_attempt',
                          'test_cut_after_durable_net', 'test_cut_after_narrowing', 'test_reattest_new_owner']
         results = [subprocess.run(['/usr/bin/unshare', '-Urn', '--', sys.executable, '-IB', __file__,

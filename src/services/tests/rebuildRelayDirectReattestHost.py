@@ -19,6 +19,8 @@ import unittest
 SOURCE = (Path(sys.argv.pop(1)) if len(sys.argv) > 1 and not sys.argv[1].startswith('-')
           else Path(__file__).resolve().parents[1] / 'rebuildRelayDirectHost.py')
 NETWORK_FIXTURE = runpy.run_path(str(Path(__file__).with_name('helpers') / 'rebuildRelayNetworkFixture.py'))
+HISTORICAL_PINNED_NET = runpy.run_path(str(Path(__file__).with_name('helpers') / 'rebuildRelayHistoricalPinnedNet.py'))[
+    'historical_pinned_net']
 
 # Exact generateBridgeSystemdService() output at 4615c511, including its single final LF.
 CLASSIC_BRIDGE_426 = b'''[Unit]
@@ -282,11 +284,16 @@ class RuntimeReattest(unittest.TestCase):
     def reattest(self):
         return self.call('reattest-runtime')
 
-    def stage_pinned_network(self):
+    def stage_pinned_network(self, *, historical=False):
         h = self.h
         self.nft = NETWORK_FIXTURE['nft_rows'](self.network, self.token)
         nft = NETWORK_FIXTURE['nft_source'](SOURCE, self.network, self.token)
         unit = h['network_unit'](self.network, False, backup_id=self.token, nft_sha256=h['digest'](nft))
+        if historical:
+            old_unit, old_nft = HISTORICAL_PINNED_NET('runtime', network_run=h['NETWORK_RUN'])
+            self.assertEqual(nft, old_nft)
+            self.assertNotEqual(unit, old_unit)
+            unit = old_unit
         for key, data in (('nft', nft), ('net', unit)):
             path = h['NAMES'][key]
             self.put(path, data, 0o644)
@@ -755,7 +762,13 @@ class RuntimeReattest(unittest.TestCase):
                  select=SimpleNamespace(POLLIN=1, poll=lambda: SimpleNamespace(register=lambda *a: None, poll=lambda n: [])))
 
     def test_apply_writer_then_same_boot_restart_and_reboot(self):
-        self.stage_pinned_network()
+        self.check_pinned_network_lifecycle(historical=False)
+
+    def test_historical_pinned_net_apply_writer_then_same_boot_restart_and_reboot(self):
+        self.check_pinned_network_lifecycle(historical=True)
+
+    def check_pinned_network_lifecycle(self, *, historical):
+        self.stage_pinned_network(historical=historical)
         h, (x, xl, ike, net) = self.h, self.watch
         self.units[x]['UnitFileState'] = self.manifest['before']['units'][x]['UnitFileState'] = 'disabled'
         self.units[xl]['ControlGroup'] = h['SESSION_GROUP']
@@ -767,6 +780,18 @@ class RuntimeReattest(unittest.TestCase):
         self.boot = self.old_boot
         self.manifest['runtime']['invocations'] = [self.units[n]['InvocationID'] for n in self.watch]
         self.save_manifest()
+        net_file = self.physical(h['NET'])
+        original_net = net_file.read_bytes(), net_file.stat().st_ino, net_file.stat().st_ctime_ns
+        # Neither read-side frame may repair or replace an installed NET.
+        request = self.request
+        self.request = {k: v for k, v in request.items() if k != 'nodeId'}
+        before_observers = self.image()
+        for action in ('check-apply-network', 'prepare-apply-network'):
+            rc, out, err = self.call(action)
+            self.assertEqual((rc, err), (0, ''), (action, out, err))
+            self.assertTrue(json.loads(out)['ok'])
+            self.assertEqual(self.image(), before_observers)
+        self.request = request
         users = [dict(login='synthetic', password='fixture-only', ipAddress='10.60.0.4', enabled=True)]
         self.assertEqual(self.call('sync-chap', currentUsers=[], desiredUsers=users)[0], 0)
         chap = h['read_manifest'](self.token)[2]['currentChap']
@@ -810,8 +835,11 @@ class RuntimeReattest(unittest.TestCase):
         census = json.loads(out)['census']
         self.assertEqual(len(census), 64)
         self.assertIsNone(json.loads(self.call('session-count', currentUsers=[])[1])['activeSessions'])
+        before_preview = self.image()
         rc, out, err = self.call('prepare-remove', currentUsers=users)
         self.assertEqual((rc, err), (0, ''))
+        self.assertEqual(self.image(), before_preview)
+        self.assertEqual((net_file.read_bytes(), net_file.stat().st_ino, net_file.stat().st_ctime_ns), original_net)
         baseline = json.loads(out)['baseline']
         self.assertEqual(len(baseline), 64)
         self.has_ppp_link = True

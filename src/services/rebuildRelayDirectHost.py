@@ -2469,10 +2469,10 @@ def pinned_network_projection(d, token, removing):
 
 # Start may create policy after a boot has emptied the kernel. It must refuse
 # a partial policy. Creation begins with an atomic, exclusive nft batch.
-def network_unit_start():
+def network_unit_start(*, pre_1653=False):
     # The boot-time unit cannot depend on the transient DIRECT payload or
     # take its host flock (Install already holds it while starting XL).
-    return (NETWORK_POLICY_SOURCE + r'''
+    source = NETWORK_POLICY_SOURCE + r'''
 import stat
 import subprocess
 import sys
@@ -2518,7 +2518,25 @@ try:
     main()
 except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError):
     raise SystemExit('Celerity L2TP policy missing, conflicting or unverified') from None
-''').encode()
+'''
+    if pre_1653:
+        # The shipped renderer at 380021f6 (also v1.6.38) serialized these
+        # comments. Only rebuild the known template, never transform disk bytes.
+        for anchor, comment in (
+            ('    return sha(canonical([table, chains, rules]))\n',
+             '    # Handles and library version are not an identity across a kernel boot.\n'),
+            (NETWORK_ROUTE_SELECTION, NETWORK_ROUTE_COMMENT),
+            ('    require(not any(live.values()))\n',
+             '    # Never repair a partial policy on start. An empty kernel after boot is\n'
+             '    # legitimate; creation starts with the atomic, exclusive nft batch.\n'),
+        ):
+            source = replace_map_source(source, anchor, comment + anchor)
+    return source.encode()
+
+
+NETWORK_ROUTE_SELECTION = "    selected = [r for r in routes if table_id(r.get('table', 254)) == table]"
+NETWORK_ROUTE_COMMENT = ('    # iproute2 omits the table on main-table routes; their absence does not\n'
+                         '    # mean table 0. -N avoids arbitrary rt_tables aliases on other rows.\n')
 
 
 def managed_nft_bytes(d, backup_id):
@@ -2544,7 +2562,7 @@ def managed_nft_bytes(d, backup_id):
 '''.encode()
 
 
-def network_unit(d, sidecar, *, legacy=False, backup_id=None, nft_sha256=None):
+def network_unit(d, sidecar, *, legacy=False, backup_id=None, nft_sha256=None, pre_1653=False):
     """Render historical bytes, or explicitly construct a new install generation.
 
     Without install pins, legacy=True is the original Requires template and
@@ -2576,7 +2594,7 @@ TimeoutStartSec=20s
         # already pinned file must not smuggle another nft command into startup.
         policy = managed_nft_bytes(d, backup_id)
         need(digest(policy) == nft_sha256, 'CANDIDATE_INVALID')
-        code = network_unit_start().hex()
+        code = network_unit_start(pre_1653=pre_1653).hex()
         # No ExecStop or ExecStopPost: Remove stops the unit before it tears
         # down the still-resident policy. Only host Remove/rollback delete it.
         return (header + f'ExecStart=/usr/bin/python3 -I -B -S -c "exec(bytes.fromhex(\'{code}\'))" '
@@ -2675,11 +2693,9 @@ def account_map_policy_source():
     grammar, _, rest = rest.partition('    chains, rules, table =')
     walk, _, tail = rest.partition('    require(table == dict(family=')
     observe = '\ndef observe_policy(' + tail.split('\ndef observe_policy(', 1)[1]
-    # These bytes belong to the installed account-map unit format only.
-    route_selection = "    selected = [r for r in routes if table_id(r.get('table', 254)) == table]"
-    observe = replace_map_source(observe, route_selection,
-        '    # iproute2 omits the table on main-table routes; their absence does not\n'
-        '    # mean table 0. -N avoids arbitrary rt_tables aliases on other rows.\n' + route_selection)
+    # The original account-map renderer kept this comment and discarded the
+    # other two. NET and its Xray guard have one exact format across releases.
+    observe = replace_map_source(observe, NETWORK_ROUTE_SELECTION, NETWORK_ROUTE_COMMENT + NETWORK_ROUTE_SELECTION)
     walk = replace_map_source(walk, "        elif key == 'chain':", """        elif key == 'map':
             require(account_map is None)
             account_map = value
@@ -4842,16 +4858,28 @@ def removal_profiles(main, side, node_id, tproxy, backup, units, main_generation
             'bridge': {**side, 'data': original['bridge']['data']}}, port, B
 
 
-def network_kind(record, d, sidecar, token, nft_sha, *, manifest=False):
-    def matches(data):
-        expected = entry(data, 0o644)
-        return after_match(expected, record) if manifest else expected == record
-
+def stock_network_units(d, sidecar, token, nft_sha):
     for legacy, kind in ((True, 'requires'), (False, 'wants')):
-        if matches(network_unit(d, sidecar, legacy=legacy)):
-            return kind
-    need(matches(network_unit(d, sidecar, backup_id=token, nft_sha256=nft_sha)), 'ROLLBACK_DRIFT')
-    return 'pinned'
+        yield kind, entry(network_unit(d, sidecar, legacy=legacy), 0o644)
+    for pre_1653 in (False, True):
+        yield 'pinned', entry(network_unit(d, sidecar, backup_id=token, nft_sha256=nft_sha, pre_1653=pre_1653), 0o644)
+
+
+def match_stock_network(record, d, sidecar, token, nft_sha, *, manifest=False):
+    for kind, expected in stock_network_units(d, sidecar, token, nft_sha):
+        if manifest:
+            pin = {**expected, 'data': digest(raw(expected))}
+            matches = encode(pin) == encode(record)
+        else:
+            matches = expected == record
+        if matches:
+            return kind, expected
+    raise Refusal('ROLLBACK_DRIFT')
+
+
+def network_kind(record, d, sidecar, token, nft_sha, *, manifest=False):
+    kind, _ = match_stock_network(record, d, sidecar, token, nft_sha, manifest=manifest)
+    return kind
 
 
 def pinned_network_manifest(d, token, backup):
@@ -5896,6 +5924,24 @@ def pending_account_policy(d, token, backup, account, nft):
     return ports, rows
 
 
+def account_stock_network(backup, pin):
+    d, token = backup['network'], backup['backupId']
+    stock_sha = digest(managed_nft_bytes(d, token))
+    kind, record = match_stock_network(pin, d, 'bridge' in backup['after'], token, stock_sha, manifest=True)
+    need(kind != 'requires', 'ROLLBACK_DRIFT')
+    return kind, record
+
+
+def account_original_network(backup):
+    if 'accountStockNet' in backup:
+        return account_stock_network(backup, backup['accountStockNet'])
+    # Pre-1.6.55 mapped receipts never stored the pre-map unit. Preserve the
+    # shipped unmap operation for these receipts: install the current stock NET.
+    d, token = backup['network'], backup['backupId']
+    data = network_unit(d, 'bridge' in backup['after'], backup_id=token, nft_sha256=digest(managed_nft_bytes(d, token)))
+    return 'pinned', entry(data, 0o644)
+
+
 def account_apply_owner(d, ports, excluded, invocation, main=None, *, wait=False):
     bad = 'RUNTIME_UNPROVED'
     x = unit(X)
@@ -5994,6 +6040,10 @@ def publish_apply_profiles(request, path, manifest, backup, live):
         added = sorted(set(ports) - set(old_ports))
         need((bool(added) != bool(missing)) and rows == prior
              and not any(p in missing for _, p in rows) and sorted({p for _, p in desired}) == ports, bad)
+        if not old_ports:
+            account_stock_network(backup, after['net'])
+        elif 'accountStockNet' in backup:
+            account_original_network(backup)
         if old_ports:
             account_policy_live(d, token, old_ports, rows)
         else:
@@ -6117,6 +6167,8 @@ def apply_network(request, action):
         if account is not None:
             pending_account_policy(d, token, backup, account, nft)
             old_ports = backup.get('accountMapPorts', [])
+            if not account['ports']:
+                account_original_network(backup)
             added = sorted(set(account['ports']) - set(old_ports))
             removed = sorted(set(old_ports) - set(account['ports']))
         else:
@@ -6279,15 +6331,20 @@ def publish_account_network(backup, finished, account, nft, record, generation, 
     stock = managed_nft_bytes(d, token)
     if ports:
         policy, unit_bytes, mapped_hash = render_account_map_layout(d, token, sidecar, ports, rows)
+        net = entry(unit_bytes, 0o644)
+        if 'accountMapPorts' not in backup:
+            pin = backup['after']['net']
+            need(account_stock_network(backup, pin)[1] == record, bad)
+            finished['accountStockNet'] = pin
         finished['accountMapPorts'] = ports
         finished['accountGuard'] = account['guard']
     else:
         policy = stock
-        unit_bytes = network_unit(d, sidecar, backup_id=token, nft_sha256=digest(stock))
-
+        stock_kind, net = account_original_network(backup)
         finished.pop('accountMapPorts')
         finished.pop('accountGuard', None)
-    candidate, net = entry(policy, 0o644), entry(unit_bytes, 0o644)
+        finished.pop('accountStockNet')
+    candidate = entry(policy, 0o644)
     need(time.monotonic() < DEADLINE and apply_profile_read(NET) == (record, generation)
          and apply_profile_read(NFT_FILE) == nft, bad)
     # MAIN now runs the successor and withdrawn sockets have gone. Only now
@@ -6301,6 +6358,9 @@ def publish_account_network(backup, finished, account, nft, record, generation, 
             return mapped_hash
         live = pinned_network_projection(d, token, False)
         need(all(live.values()), bad)
+        if stock_kind == 'wants':
+            live = network_projection(d, token, removing=True)
+            need(all(live.values()), bad)
         return live['nft']
 
     live_hash = observe()
