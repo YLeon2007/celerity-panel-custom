@@ -35,6 +35,8 @@ class LegacyAccountLayout(unittest.TestCase):
                  os=SimpleNamespace(geteuid=lambda: 0, path=h['os'].path, umask=lambda _: None),
                  require_machine=lambda machine: h['need'](machine == self.machine, 'IDENTITY'), foreign_no_pending=lambda: None,
                  removal_boot=lambda *_: None, no_jobs=lambda *_: None, unit=self.unit,
+                 networkd_protection_check=lambda *_: None,
+                 ensure_networkd_protection=self.protect_network,
                  removal_units=lambda units, _, __, ___, legacy, record: h['need'](
                      h['network_unit_loaded'](units[h['NET_UNIT']], legacy, record), 'ROLLBACK_DRIFT'),
                  xray_argv=lambda info: info['MainPID'], sock_rows=lambda: [
@@ -85,6 +87,13 @@ class LegacyAccountLayout(unittest.TestCase):
         self.effects.append((verb,))
         self.loaded = self.files[self.h['NET']]
 
+    def protect_network(self, backup):
+        self.assertEqual(backup['backupId'], self.token)
+        path = self.h['NETWORKD_PATH']
+        if path not in self.files:
+            self.effects.append(('write', path))
+            self.files[path] = self.h['networkd_protection_record'](self.token)
+
     def call(self, action, account=None, *, raw=None):
         self.h['NETWORK_UPGRADE_ENTERED'] = False  # a fresh receiver for each RPC
         frame = dict(action=action, machineId=self.machine, backupId=self.token, network=self.network)
@@ -112,19 +121,24 @@ class LegacyAccountLayout(unittest.TestCase):
         self.assertEqual(self.call('check-apply-network')[0], 0)
         self.assertEqual(self.sample(), before)
         self.assertEqual(self.call('prepare-apply-network')[0], 0)
-        self.assertEqual(self.effects, [('write', self.manifest), ('write', h['NET']), ('daemon-reload',), ('write', self.manifest)])
+        self.assertEqual(self.effects, [('write', h['NETWORKD_PATH']), ('write', self.manifest),
+                                        ('write', h['NET']), ('daemon-reload',), ('write', self.manifest)])
         self.assertEqual(h['raw'](self.loaded), h['network_unit'](self.network, False))
         changed = self.sample()
         self.assertEqual(self.call('prepare-apply-network', True)[0], 0)
         self.assertEqual(self.sample(), changed)
 
-    def test_pinned_account_layout_remains_read_only_during_preparation(self):
+    def test_pinned_account_preparation_only_enrolls_networkd_protection(self):
         self.seed(False, pinned=True)
         before = self.sample()
         status, checked, err = self.call('check-apply-network', True)
         self.assertEqual((status, err), (0, ''))
-        self.assertEqual(self.call('prepare-apply-network', True), (0, checked, ''))
         self.assertEqual(self.sample(), before)
+        self.assertEqual(self.call('prepare-apply-network', True), (0, checked, ''))
+        path = self.h['NETWORKD_PATH']
+        self.assertEqual(self.effects, [('write', path)])
+        self.assertEqual(self.files, {**before[0], path: self.h['networkd_protection_record'](self.token)})
+        self.assertEqual((self.generation, self.loaded), before[1:3])
 
     def test_drift_and_unknown_have_no_legacy_frame(self):
         h = self.h

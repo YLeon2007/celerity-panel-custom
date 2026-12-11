@@ -122,6 +122,8 @@ class RuntimeReattest(unittest.TestCase):
         self.rules.insert(1, dict(priority=h['PRIORITY'], table=210, src='10.60.0.0/24', fwmark='0x325'))
         self.routes = [dict(type='local', dst='default', dev='lo', scope='host', table='210', flags=[])]
         self.nft_reads = 0
+        self.rule_writes = []
+        self.after_rule_write = lambda: None
         self.rotate_between = False
         self.rotate_pid_between = False
         self.write_at_second_sample = None
@@ -149,6 +151,14 @@ class RuntimeReattest(unittest.TestCase):
                 return h['encode'](self.rules)
             if args == ('/usr/sbin/ip', '-j', '-N', '-4', 'route', 'show', 'table', 'all'):
                 return h['encode'](self.routes)
+            if args[:4] == ('/usr/sbin/ip', '-4', 'rule', 'add'):
+                self.rule_writes.append(args)
+                assert args[4:] == ('priority', '10077', 'from', self.network['clientCidr'],
+                                    'fwmark', str(self.network['fwmark']), 'table', str(self.network['routeTable']))
+                assert not any(row['priority'] == 10077 for row in self.rules)
+                self.rules.insert(1, dict(priority=10077, table=210, src='10.60.0.0/24', fwmark='0x325'))
+                self.after_rule_write()
+                return b''
             if args == ('/usr/sbin/ipsec', 'statusall'):
                 return b'Connections:\n celerity-l2tp: %any...%any IKEv1\nSecurity Associations (0 up, 0 connecting):\n none\n'
             if args == (h['XRAY'], 'api', 'inbounduser', '--server=127.0.0.1:10085', '-tag=client'):
@@ -305,6 +315,129 @@ class RuntimeReattest(unittest.TestCase):
         self.units[self.watch[-1]]['ExecStart'] = NETWORK_FIXTURE['systemctl_start'](unit, 'quoted')
         self.manifest['runtime']['nft'] = h['network_projection'](self.network, self.token, pinned=True)['nft']
         self.save_manifest()
+
+    def repair_rule(self, **kwargs):
+        wire = dict(self.request, action='repair-missing-rule')
+        wire.pop('network')
+        return self.call('repair-missing-rule', wire=json.dumps({**wire, **kwargs}).encode())
+
+    def image_after_protection(self):
+        image = self.image()
+        dropin = image.pop(self.h['NETWORKD_PATH'].lstrip('/'))
+        self.assertEqual(stat.S_IMODE(dropin[2]), 0o644)
+        self.assertEqual(dropin[3], self.h['raw'](self.h['networkd_protection_record'](self.token)))
+        return image
+
+    def test_repair_historical_partial_policy_and_reattest(self):
+        self.stage_pinned_network(historical=True)
+        h = self.h
+        expected_policy = copy.deepcopy((self.rules, self.routes, self.nft))
+        self.rules.pop(1)
+        before = self.image()
+        self.assert_foreign()
+        self.request.pop('nodeId')
+        self.assertNotEqual(self.call('check-apply-network')[0], 0)
+        self.request['nodeId'] = self.node
+        self.assertEqual(self.rule_writes, [])
+        self.assertEqual(self.image(), before)
+
+        code, out, err = self.repair_rule()
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(json.loads(out), {'ok': True, 'backupId': self.token, 'repaired': True})
+        self.assertEqual((self.rules, self.routes, self.nft), expected_policy)
+        self.assertEqual(len(self.rule_writes), 1)
+        receipt = h['read_manifest'](self.token)[2]
+        epoch = {k: receipt['runtime'][k] for k in ('boot', 'invocations', 'pids')}
+        self.assertEqual(epoch['boot'], self.boot)
+        self.assertEqual(receipt, {**self.manifest, 'runtime': {**self.manifest['runtime'], **epoch}})
+        after = self.image()
+        self.assertEqual({k: v for k, v in self.image_after_protection().items() if k != self.manifest_path[1:]},
+                         {k: v for k, v in before.items() if k != self.manifest_path[1:]})
+        self.assertEqual(self.reattest()[0], 0)
+        self.assertEqual(self.repair_rule(), (70, '', 'DIRECT_RULE_REPAIR_REFUSED\n'))
+        self.assertEqual(self.image(), after)
+        self.assertEqual(len(self.rule_writes), 1)
+
+    def test_repair_refuses_foreign_or_different_partial_state(self):
+        self.stage_pinned_network()
+        rules, routes, nft = copy.deepcopy((self.rules, self.routes, self.nft))
+        expected = rules.pop(1)
+        cases = {
+            'rule-selectors': ([{**expected, 'fwmask': '0xff'}], routes, nft),
+            'rule-priority': ([{**expected, 'priority': 10078}], routes, nft),
+            'rule-address': ([{**expected, 'src': '10.60.1.0/24'}], routes, nft),
+            'rule-table': ([{**expected, 'table': 211}], routes, nft),
+            'rule-mark': ([{**expected, 'fwmark': '0x326'}], routes, nft),
+            'malformed-rule': ([{**expected, 'priority': '10077'}], routes, nft),
+            'duplicate-rule': ([expected, expected], routes, nft),
+            'route-missing': ([], [], nft),
+            'route-address': ([], [{**routes[0], 'dst': '10.60.0.0/24'}], nft),
+            'route-table': ([], [{**routes[0], 'table': '211'}], nft),
+            'route-flags': ([], [{**routes[0], 'flags': ['linkdown']}], nft),
+            'route-duplicate': ([], routes * 2, nft),
+            'malformed-route-row': ([], [*routes, {}], nft),
+            'nft-missing': ([], routes, nft[:1]),
+            'nft-changed': ([], routes, [*nft[:-1], {'rule': {**nft[-1]['rule'], 'expr': [{'accept': None}]}}]),
+            'empty': ([], [], nft[:1]),
+        }
+        before = self.image()
+        for name, (extra_rules, self.routes, self.nft) in cases.items():
+            with self.subTest(name):
+                self.rules = [*rules, *extra_rules]
+                self.assertEqual(self.repair_rule(), (70, '', 'DIRECT_RULE_REPAIR_REFUSED\n'))
+        self.assertEqual(self.rule_writes, [])
+        self.assertEqual(self.image(), before)
+
+    def test_repair_rejects_unpinned_manifest_and_pending_apply(self):
+        self.stage_pinned_network()
+        self.rules.pop(1)
+        runtime = self.manifest['runtime']
+        nft = runtime['nft']
+        runtime['nft'] = '0' * 64
+        self.save_manifest()
+        self.assertEqual(self.repair_rule(), (70, '', 'DIRECT_RULE_REPAIR_REFUSED\n'))
+        runtime['nft'] = nft
+        self.manifest['applyPending'] = {}
+        self.save_manifest()
+        self.assertEqual(self.repair_rule(), (70, '', 'DIRECT_RULE_REPAIR_REFUSED\n'))
+        self.assertEqual(self.rule_writes, [])
+
+    def test_repair_refuses_wrong_identity_drift_and_lock(self):
+        self.stage_pinned_network()
+        h = self.h
+        self.rules.pop(1)
+        before = self.image()
+        with self.directory(h['SYSTEM']) as fd:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.assertEqual(self.repair_rule(), (75, '', ''))
+        self.assertEqual(self.repair_rule(nodeId='f' * 24), (70, '', 'DIRECT_RULE_REPAIR_REFUSED\n'))
+        self.assertEqual(self.repair_rule(machineId='f' * 32), (70, '', 'DIRECT_RULE_REPAIR_REFUSED\n'))
+        self.assertEqual(self.repair_rule(network=self.network), (70, '', 'DIRECT_RULE_REPAIR_REFUSED\n'))
+        self.assertEqual(self.image(), before)
+        self.put(h['NET'], self.physical(h['NET']).read_bytes(), 0o644)
+        self.assertEqual(self.repair_rule(), (70, '', 'DIRECT_RULE_REPAIR_REFUSED\n'))
+        self.assertEqual(self.rule_writes, [])
+
+    def test_repair_returns_uncertain_after_failed_proof(self):
+        self.stage_pinned_network()
+        self.rules.pop(1)
+        before = self.image()
+        self.after_rule_write = lambda: self.starts.__setitem__('12', self.starts['12'] + 1)
+        self.assertEqual(self.repair_rule(), (75, '', ''))
+        self.assertEqual(len(self.rule_writes), 1)
+        self.assertEqual(self.rules[1]['priority'], 10077)
+        self.assertEqual(self.image_after_protection(), before)
+        self.assertEqual(self.repair_rule(), (70, '', 'DIRECT_RULE_REPAIR_REFUSED\n'))
+        self.assertEqual(len(self.rule_writes), 1)
+
+    def test_repair_returns_uncertain_when_add_does_not_prove_postimage(self):
+        self.stage_pinned_network()
+        self.rules.pop(1)
+        before = self.image()
+        self.after_rule_write = lambda: self.rules[1].update(src='10.60.1.0/24')
+        self.assertEqual(self.repair_rule(), (75, '', ''))
+        self.assertEqual(len(self.rule_writes), 1)
+        self.assertEqual(self.image_after_protection(), before)
 
     def test_previous_install_new_kernel_nft_handles(self):
         h = self.h
@@ -785,7 +918,7 @@ class RuntimeReattest(unittest.TestCase):
         self.save_manifest()
         net_file = self.physical(h['NET'])
         original_net = net_file.read_bytes(), net_file.stat().st_ino, net_file.stat().st_ctime_ns
-        # Neither read-side frame may repair or replace an installed NET.
+        # Apply preparation can enroll preservation separately from NET.
         request = self.request
         self.request = {k: v for k, v in request.items() if k != 'nodeId'}
         before_observers = self.image()
@@ -793,7 +926,11 @@ class RuntimeReattest(unittest.TestCase):
             rc, out, err = self.call(action)
             self.assertEqual((rc, err), (0, ''), (action, out, err))
             self.assertTrue(json.loads(out)['ok'])
-            self.assertEqual(self.image(), before_observers)
+            image = self.image()
+            if action == 'prepare-apply-network':
+                self.assertEqual(image.pop(h['NETWORKD_PATH'].lstrip('/'))[3],
+                                 h['raw'](h['networkd_protection_record'](self.token)))
+            self.assertEqual(image, before_observers)
         self.request = request
         users = [dict(login='synthetic', password='fixture-only', ipAddress='10.60.0.4', enabled=True)]
         self.assertEqual(self.call('sync-chap', currentUsers=[], desiredUsers=users)[0], 0)

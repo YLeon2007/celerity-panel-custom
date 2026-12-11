@@ -91,6 +91,9 @@ h['signal'] = types.SimpleNamespace(pidfd_send_signal=forbidden_signal, SIGTERM=
 for k in ('MAIN', 'BRIDGE', 'XRAY', 'SYSTEM', 'NET', 'DROP_DIR', 'DROP', 'NFT_DIR', 'NFT_FILE', 'VAULT', 'SWAN_DIR', 'SWAN_CONF', 'SWAN_PROFILE', 'LEGACY_MODULES', 'LEGACY_NFT'):
     h[k] = str(root) + h[k]
 h['NAMES'] = {k: str(root) + v for k, v in h['NAMES'].items()}
+if 'NETWORKD_DIRS' in h:
+    h['NETWORKD_DIRS'] = tuple(str(root) + p for p in h['NETWORKD_DIRS'])
+    h['NETWORKD_PATH'] = str(root) + h['NETWORKD_PATH']
 P, R, Refusal = h['NAMES'], h['read'], h['Refusal']
 X, B, XL, IKE, NET = [h[k] for k in ('X', 'B', 'XL', 'IKE', 'NET_UNIT')]
 for k, p in P.items():
@@ -1552,6 +1555,8 @@ else:
         assert R(P['chap'])['mode'] == 0o600
         assert not any(policy.values()) and intent.is_file() and wire('prepare-remove')[0] != 0
         assert not Path(h['DROP_DIR']).exists() and not Path(h['NFT_DIR']).exists()
+        if 'NETWORKD_PATH' in h:
+            assert not Path(h['NETWORKD_PATH']).exists()
         assert not list((root / 'run').glob('celerity-rebuild-l2tp-network-*'))
         assert all(B not in cmd for cmd in changes) and ('restart',X) in changes
         if scenario == 'xtls-apply-remove':

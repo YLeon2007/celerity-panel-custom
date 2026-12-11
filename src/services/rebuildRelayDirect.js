@@ -1232,6 +1232,9 @@ const accountProfileReceivers = new Map([
     // DIRECT with Debian strongswan-charon conffile provenance checks.
     ['0986f7e759923e87e4a811cbe4291014831c8d960d48a8615af9f87994798e46',
         '278899c8eb923e679314309d8c542334c49e952b50bfe216802c7d3607eaf5bd'],
+    // Preserve the enrolled L2TP policy across networkd restarts.
+    ['45e9b9ad0a25ed819c4b905615a9ca626bca707ddd46426545662f91ec6f90f3',
+        '32e61263dd9a9fbee44738c4a3129727ee4cd75594bc037dda446df851c23f44'],
 ]);
 function supportsAccountProfileApply() {
     try {

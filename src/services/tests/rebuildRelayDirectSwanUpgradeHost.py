@@ -103,10 +103,10 @@ class SwanUpgrade(fixture['RuntimeReattest']):
         for query in self.queries:
             self.assertEqual((query.returncode, query.stdout, query.stderr), (0, expected, b''))
 
-    def seed_u7(self, addons=()):
+    def seed_u7(self, addons=(), *, historical_net=False):
         h = self.h
         self.addons = addons
-        self.stage_pinned_network()
+        self.stage_pinned_network(historical=historical_net)
         for path, row in files('u7', addons).items():
             if path != '/etc/ipsec.conf':
                 self.put(path, data(row), row['mode'])
@@ -166,6 +166,22 @@ class SwanUpgrade(fixture['RuntimeReattest']):
         self.assertEqual(updated['before'], self.manifest['before'])
         self.assertEqual(updated['after'], self.manifest['after'])
         self.assertEqual(updated['runtime']['boot'], self.boot)
+
+    def test_repair_historical_pinned_rule_with_u9_and_settled_epoch(self):
+        self.seed_u7(ADDONS, historical_net=True)
+        self.upgrade('u9')
+        self.reply('reattest-runtime')
+        before = self.image()
+        rule = self.rules.pop(1)
+        self.queries.clear()
+        status, reply, err = self.repair_rule()
+        self.assertEqual((status, err), (0, ''))
+        self.assertEqual(json.loads(reply), {'ok': True, 'backupId': self.token, 'repaired': True})
+        self.assertEqual(self.rules[1], rule)
+        self.assertEqual(len(self.rule_writes), 1)
+        self.assertEqual(self.image_after_protection(), before)
+        self.assert_query('u9')
+        self.assertTrue(self.reply('check-apply-network', node=False)['ok'])
 
     def test_accept_u9_full_receipt_through_preview_apply_and_remove(self):
         self.seed_u7(ADDONS)

@@ -69,6 +69,8 @@ h['NETWORK_RUN'] = str(root / 'run')
 for k in ('MAIN', 'BRIDGE', 'SYSTEM', 'NET', 'DROP_DIR', 'DROP', 'NFT_DIR', 'NFT_FILE', 'VAULT'):
     h[k] = str(root) + h[k]
 h['NAMES'] = {k: str(root) + v for k, v in h['NAMES'].items()}
+h['NETWORKD_DIRS'] = tuple(str(root) + p for p in h['NETWORKD_DIRS'])
+h['NETWORKD_PATH'] = str(root) + h['NETWORKD_PATH']
 XL, IKE, X, B, NET = (h[k] for k in ('XL','IKE','X','B','NET_UNIT'))
 names = h['NAMES']
 R = h['Refusal']
@@ -213,12 +215,27 @@ raw = dict(main=h['encode']({'inbounds': [{'tag':'relay-l2tp-a','port':12345},
 files = {k: h['b64'](v) for k,v in raw.items()}
 assert h['dispatch'](dict(req, action='check', files=files)) == {'ok': True, 'backupId': token}
 assert not commands and not os.path.exists(h['VAULT'])
+assert not os.path.exists(h['NETWORKD_DIRS'][0])
+write = h['write']
+def lose_ack(path, *args, **kw):
+    result = write(path, *args, **kw)
+    if path == h['NETWORKD_PATH']:
+        raise OSError('modeled failure after publication')
+    return result
+if scenario == 'protection-lost-ack':
+    h['write'] = lose_ack
 try:
     assert h['dispatch'](dict(req, action='install', files=files)) == {'ok': True, 'backupId': token}
-    assert scenario != 'known-failure'
+    assert scenario not in ('known-failure', 'protection-lost-ack')
 except R as e:
-    assert scenario == 'known-failure' and str(e) == 'COMMAND_FAILED'
+    assert (scenario, str(e)) in (('known-failure', 'COMMAND_FAILED'), ('protection-lost-ack', 'IN_FLIGHT'))
+finally:
+    h['write'] = write
+if scenario == 'protection-lost-ack':
+    assert not any(policy.values()) and not any(args[0] in ('start', 'restart', 'daemon-reload') for args in commands)
 assert h['read'](names['main']) != before['files']['main']
+assert h['read'](h['NETWORKD_PATH']) == h['networkd_protection_record'](token)
+assert not any('systemd-networkd.service' in args for args in commands)
 assert os.stat(h['manifest_path'](token)).st_mode & 0o777 == 0o600
 if scenario == 'fenced-restore':
     path, original, backup = h['read_manifest'](token)
@@ -234,7 +251,7 @@ if scenario == 'fenced-restore':
             assert len(commands) == count and h['read'](path) == replacement
         original = replacement
     h['write'](path, original, h['entry'](h['encode'](dict(backup, phase=epoch))))
-if scenario != 'known-failure':
+if scenario not in ('known-failure', 'protection-lost-ack'):
     assert h['dispatch'](dict(req, action='verify')) == {'ok': True, 'backupId': token}
 if scenario in ('same-bytes-drift', 'changed-file'):
     p = pathlib.Path(names['main'])
@@ -251,6 +268,7 @@ if scenario in ('same-bytes-drift', 'changed-file'):
     assert len(commands) == count
 else:
     assert h['dispatch'](dict(req, action='rollback')) == {'ok': True, 'backupId': token}
+    assert not os.path.exists(h['NETWORKD_PATH'])
     assert {k: h['read'](p) for k,p in names.items()} == before['files']
     assert not any(policy.values())
     manifest = json.loads(h['raw'](h['read'](h['manifest_path'](token), h['MAX_FILE'])))
@@ -266,7 +284,7 @@ else:
 print('ok')
 `;
 
-for (const scenario of ['install-and-restore', 'fenced-restore', 'known-failure', 'same-bytes-drift', 'changed-file']) {
+for (const scenario of ['install-and-restore', 'fenced-restore', 'known-failure', 'protection-lost-ack', 'same-bytes-drift', 'changed-file']) {
     test(`host payload: ${scenario} (real files, modeled systemd/nft/PPP)`, () => {
         const dir = mkdtempSync(join(process.cwd(), '.direct-local-fixture-'));
         try {

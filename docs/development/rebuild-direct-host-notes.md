@@ -191,6 +191,44 @@ If Rebuild reports MAIN profile drift after an out-of-panel file restore, first 
 
 A signed-in, onboarded operator can explicitly POST `{"confirm":true}` to `/panel/rebuild/relays/:id/l2tp/reattest-main` with the panel CSRF token. The server supplies the digest from the last settled topology, not from the caller and not from the node under examination. The relay must have the exact published MAIN bytes and pass its unchanged VPN/network/BRIDGE observations. Success changes only the DIRECT MAIN manifest pin; no configuration, topology or service is modified. Issue a separate Preview before a fresh Apply. An unknown response is not permission to replay or unlock.
 
+## Restore a missing pinned IPv4 policy rule
+
+Use the root operator's existing authenticated relay maintenance session. Stage
+the reviewed `src/services/rebuildRelayDirectHost.py` from this release at
+`/root/celerity-maintenance/rebuildRelayDirectHost.py` in a root-owned private
+directory. Take the usual maintenance exclusion for other routing, package and
+topology writers, including any pending Apply or cutover. Use the relay's
+accepted machine ID and installed DIRECT backup ID and the enrolled panel node
+ID. In the following command substitute the 32-hex machine ID, 32-hex backup ID
+and 24-hex node ID.
+
+```sh
+sudo /usr/bin/python3 -I -B -S /root/celerity-maintenance/rebuildRelayDirectHost.py <<'JSON'
+{"action":"repair-missing-rule","machineId":"MACHINE_ID","backupId":"BACKUP_ID","nodeId":"NODE_ID"}
+JSON
+```
+
+The DIRECT host flock serializes this operation with the existing DIRECT
+writers. The host reads all rule selectors from the settled manifest, checks the
+pinned file and loaded NET generations and proves the complete protected runtime.
+The eligible preimage has the exact enrolled nft policy and local route and an
+empty priority 10077. Recovery installs the backup-tagged networkd drop-in, adds one IPv4 rule, verifies the full postimage and
+reattests the runtime. Reattestation refreshes only the standard runtime epoch
+fields when needed.
+
+- Exit 0 with `{"ok":true,"backupId":"…","repaired":true}` confirms recovery.
+  Run ordinary Preview before any later Apply.
+- Exit 70 with `DIRECT_RULE_REPAIR_REFUSED` confirms no repair write was
+  attempted. An already present rule also returns this status.
+- Exit 75, an interrupted session or a missing acknowledgement requires
+  read-only reconciliation of the drop-in, rule, route, nft and receipt before deciding
+  on another maintenance action.
+
+Install, Apply preparation and explicit recovery set `ManageForeignRoutingPolicyRules=no`
+and `ManageForeignRoutes=no` in `/etc/systemd/networkd.conf.d/90-celerity-rebuild-l2tp.conf`.
+These settings affect all foreign rules and routes on the relay when networkd next starts.
+The historical NET unit and its manifest pin retain their original bytes.
+
 ## Ordinary scoped authority observation
 
 The pinned SSH client reads the settled DIRECT receipt and independently samples

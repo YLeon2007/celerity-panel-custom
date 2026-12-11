@@ -40,6 +40,10 @@ XRAY = '/usr/local/bin/xray'
 SYSTEM = '/etc/systemd/system'
 NET_UNIT = 'celerity-rebuild-l2tp-network.service'
 NET = SYSTEM + '/' + NET_UNIT
+NETWORKD_DIRS = tuple(prefix + '/systemd/networkd.conf.d' for prefix in ('/etc', '/run', '/usr/local/lib', '/usr/lib'))
+NETWORKD_NAME = '90-celerity-rebuild-l2tp.conf'
+NETWORKD_PATH = NETWORKD_DIRS[0] + '/' + NETWORKD_NAME
+NETWORKD_KEYS = (b'ManageForeignRoutingPolicyRules', b'ManageForeignRoutes')
 DROP_DIR = SYSTEM + '/xl2tpd.service.d'
 DROP = DROP_DIR + '/50-celerity-rebuild-l2tp.conf'
 NFT_DIR = '/etc/celerity-rebuild-l2tp'
@@ -1562,8 +1566,118 @@ def check_module_boot_owner(owner):
 def release_module_boot(owner):
     if owner is not None:
         before, after, generation = owner
-
         write(PPP_PATH, after, before, generation=generation)
+
+
+def networkd_protection_record(token):
+    need(type(token) is str and re.fullmatch(r'[a-f0-9]{32}', token), 'ROLLBACK_DRIFT')
+    return entry(f'# Celerity Rebuild L2TP backup {token}\n[Network]\n'.encode() +
+                 b''.join(key + b'=no\n' for key in NETWORKD_KEYS), 0o644)
+
+
+def networkd_protection_owner(token=None, *, fresh=False):
+    """Bind the exact root-owned file to the authenticated Install backup ID."""
+    bad = 'PREREQUISITE' if fresh else 'ROLLBACK_DRIFT'
+    try:
+        generation = remove_generation(NETWORKD_PATH)
+        record = read(NETWORKD_PATH, 4096)
+        need(remove_generation(NETWORKD_PATH) == generation, bad)
+        if record is None:
+            need(generation is None, bad)
+            return None
+        need(not fresh and record == networkd_protection_record(token) and generation is not None, bad)
+        return generation
+    except (OSError, Refusal):
+        raise Refusal(bad) from None
+
+
+def check_networkd_dropin(data, bad):
+    """Admit later drop-ins only if they cannot re-enable either setting."""
+    whitespace = b' \t\n\r'
+    bom_seen, continued = False, b''
+    need(b'\x00' not in data, bad)
+    for physical in data.splitlines() + [b'']:
+        if physical.lstrip(whitespace).startswith((b'#', b';')):
+            continue
+        if not bom_seen and physical.startswith(b'\xef\xbb\xbf'):
+            physical = physical[3:]
+            bom_seen = True
+        line = continued + physical
+        if (len(line) - len(line.rstrip(b'\\'))) % 2:
+            continued = line[:-1] + b' '
+            continue
+        continued = b''
+        line = line.strip(whitespace)
+        # Treat a conflicting directive in any section as ambiguous rather
+        # than relying on the rest of networkd's configuration grammar.
+        key, sep, value = line.partition(b'=')
+        if sep and key.strip(whitespace) in NETWORKD_KEYS:
+            need(value.strip(whitespace).lower() in (b'no', b'false', b'off', b'0'), bad)
+
+
+def networkd_protection_check(token=None, *, fresh=False):
+    bad = 'PREREQUISITE' if fresh else 'ROLLBACK_DRIFT'
+    owner = networkd_protection_owner(token, fresh=fresh)
+    # networkd.conf(5): an earlier directory wins for the same basename,
+    # then remaining files are processed in lexical order across directories.
+    seen = set()
+    try:
+        for index, folder in enumerate(NETWORKD_DIRS):
+            try:
+                with directory(folder) as fd, os.scandir(fd) as rows:
+                    # Debian networkd runs as systemd-network. An unreadable
+                    # higher-priority directory must not hide a lower entry.
+                    need(os.fstat(fd).st_mode & 0o005 == 0o005, bad)
+                    for row in rows:
+                        name = row.name
+                        need(index == 0 or name != NETWORKD_NAME, bad)
+                        if name in seen or name <= NETWORKD_NAME or not name.endswith('.conf'):
+                            continue
+                        seen.add(name)
+                        if row.is_symlink():
+                            need(os.readlink(name, dir_fd=fd) == '/dev/null', bad)
+                        else:
+                            record = read(folder + '/' + name, 65536)
+                            need(record is not None and record['mode'] & 0o004, bad)
+                            check_networkd_dropin(raw(record), bad)
+            except FileNotFoundError:
+                # An absent drop-in directory is valid. A disappearing entry
+                # during inspection leaves precedence unproved.
+                need(remove_generation(folder) is None, bad)
+    except (OSError, Refusal):
+        raise Refusal(bad) from None
+    return owner
+
+
+def ensure_networkd_protection(backup, *, fresh=False):
+    """Use only on a mutating path under the DIRECT host flock and a bound manifest."""
+    token = backup['backupId']
+    owner = networkd_protection_check(token, fresh=fresh)
+    try:
+        if owner is None:
+            old_umask = os.umask(0o022)
+            try:
+                mkdir(NETWORKD_DIRS[0], 0o755, exist_ok=True)
+            finally:
+                os.umask(old_umask)
+            networkd_protection_check(fresh=True)
+            owner = write(NETWORKD_PATH, None, networkd_protection_record(token), witness=True)
+        with directory(NETWORKD_DIRS[0]) as fd:
+            os.fsync(fd)
+        # An earlier attempt may have lost its acknowledgement during mkdir
+        # or publication. Rejoin only the exact image with this backup ID.
+        with directory(os.path.dirname(NETWORKD_DIRS[0])) as fd:
+            os.fsync(fd)
+        need(owner is not None and networkd_protection_check(token) == owner, 'IN_FLIGHT')
+    except (OSError, Refusal):
+        raise Refusal('IN_FLIGHT') from None
+    return owner
+
+
+def release_networkd_protection(token, owner):
+    need(networkd_protection_owner(token) == owner, 'ROLLBACK_DRIFT')
+    if owner is not None:
+        write(NETWORKD_PATH, networkd_protection_record(token), None, generation=owner)
 
 
 def sock_rows():
@@ -3767,6 +3881,9 @@ def install(request, before, after, lock_fd=None, *, cleanup_edits=None):
         for key in (*ORDER, 'bridge') if 'bridge' in after else ORDER:
             if originals[key] != after[key]:
                 write(paths[key], originals[key], after[key])
+    # The shipped NET installs a foreign RPDB rule and a proto boot route.
+    # networkd reads the drop-in on startup. Leave the running manager alone.
+    networkd_owner = ensure_networkd_protection(backup, fresh=True)
     if before.get('installBoot'):
         target = before['units'][XL]['FragmentPath']
         checkpoint(False)
@@ -3825,6 +3942,7 @@ def install(request, before, after, lock_fd=None, *, cleanup_edits=None):
              and runtime['invocations'][1:4] == backup['swanStart'], 'ROLLBACK_DRIFT')
     if cleanup_edits:
         verify_retained_cleanup_edits(backup)
+    need(networkd_protection_check(token) == networkd_owner, 'IN_FLIGHT')
     backup.update(phase='installed', runtime=runtime)
     write(path, old_manifest, entry(encode(backup)))
     if cleanup_edits:
@@ -4133,6 +4251,7 @@ def rollback(request, path, old_manifest, backup, *, cleanup=False):
     module_owner = module_boot_owner(backup, unwritten=True) if unwritten else module_boot_owner(backup)
     check_module_boot_owner(module_owner)
     before, d, token = runtime_before(backup), request['network'], request['backupId']
+    networkd_owner = networkd_protection_owner(token)
     no_jobs(UNITS)
     sidecar = 'bridge' in backup['after']
     neighbors(before, sidecar)
@@ -4327,6 +4446,7 @@ def rollback(request, path, old_manifest, backup, *, cleanup=False):
         else:
             need(nft_projection(token) == policy['nft'], 'ROLLBACK_DRIFT')
         command('/usr/sbin/nft', 'delete', 'table', 'inet', TABLE)
+    release_networkd_protection(token, networkd_owner)
     for k in order:
         if current[k] != originals[k]:
             if k == 'swan':
@@ -4395,6 +4515,7 @@ def rollback(request, path, old_manifest, backup, *, cleanup=False):
 
 def verify_rollback(d, token, backup, *, projection=None, pending_main_pid=None):
     projection = projection or {}
+    need(networkd_protection_owner(token) is None, 'ROLLBACK_DRIFT')
     before = runtime_before(backup)
     paths = operation_files(backup['after'])
     originals = original_files(before, paths)
@@ -5251,7 +5372,7 @@ def checked_installed_policy(backup, kind, *, removing=False, exact_flags=False)
     return live
 
 
-def reattest_sample(request, backup, *, observe_main_tcp=None):
+def reattest_sample(request, backup, *, observe_main_tcp=None, observe_pinned_policy=None):
     bad = RUNTIME_FOREIGN_CHANGE
     d, token = request['network'], request['backupId']
     epoch = boot()
@@ -5354,8 +5475,12 @@ def reattest_sample(request, backup, *, observe_main_tcp=None):
     connections = re.search(rb'^Connections:[ \t]*\n(.*?)^Security Associations ', status, re.M | re.S)
     need(connections is not None and connections[1].strip()
          and all(line.lstrip().startswith(b'celerity-l2tp:') for line in connections[1].splitlines() if line.strip()), bad)
-    policy = (reattest_account_policy(backup, records['nft']) if ports else
-              checked_installed_policy(backup, kind, exact_flags=True))
+    if observe_pinned_policy is not None:
+        need(kind == 'pinned', bad)
+        policy = observe_pinned_policy()
+    else:
+        policy = (reattest_account_policy(backup, records['nft']) if ports else
+                  checked_installed_policy(backup, kind, exact_flags=True))
     no_jobs(UNITS)
     need(all(unit(name) == info for name, info in infos.items()) and epoch == boot(), bad)
     if check_idle_bridge or applied is not None:
@@ -5493,13 +5618,17 @@ def observe_ordinary_scoped_authority(request):
     return {'authority': first[0], 'receipt': first[2], 'generation': ':'.join(map(str, first[1]))}
 
 
-def reattest_runtime(request, lock_fd):
+def reattest_runtime(request, lock_fd, *, repair_witness=None):
     global REATTEST_ENTERED
     bad = RUNTIME_FOREIGN_CHANGE
     try:
         lock_id = install_lock_identity(lock_fd)
         manifest_generation = remove_generation(manifest_path(request['backupId']))
         path, record, backup, intent = owned_installation(request, reattest=True)
+        confirm = None
+        if repair_witness is not None:
+            expected_record, expected_generation, confirm = repair_witness
+            need((record, manifest_generation) == (expected_record, expected_generation), bad)
         require_network_observers()
         need(ppp_device() is True and ppp_registered(), bad)
         first = reattest_sample(request, backup)
@@ -5512,6 +5641,8 @@ def reattest_runtime(request, lock_fd):
              and manifest_generation is not None and read(path, 2 * MAX_FILE) == record
              and remove_generation(path) == manifest_generation, bad)
         need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
+        if confirm is not None:
+            confirm(first)
         runtime = backup['runtime']
         # No publication for an already-attested legacy epoch. In particular
         # do not replace the original Install rollback witness for a no-op.
@@ -5526,9 +5657,16 @@ def reattest_runtime(request, lock_fd):
                      and boot() == epoch['boot'] and install_lock_identity(lock_fd) == lock_id, bad)
 
             # Refresh only runtime identity; never adopt a new table file pin.
-            write(path, record, replacement, generation=manifest_generation,
-                  staged_check=mapped_boundary if 'accountMapPorts' in backup else None)
+            generation = write(path, record, replacement, generation=manifest_generation, witness=confirm is not None,
+                               staged_check=(lambda *_: confirm(first)) if confirm is not None else
+                               mapped_boundary if 'accountMapPorts' in backup else None)
+            if confirm is not None:
+                record, manifest_generation = replacement, generation
             need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
+        if confirm is not None:
+            confirm(first)
+            need(manifest_generation is not None and read(path, 2 * MAX_FILE) == record
+                 and remove_generation(path) == manifest_generation, bad)
     except (BlockingIOError, subprocess.TimeoutExpired):
         raise
     except (Refusal, OSError, ValueError, KeyError, TypeError, IndexError) as error:
@@ -5536,6 +5674,145 @@ def reattest_runtime(request, lock_fd):
             raise
         raise Refusal(bad) from None
     return {'ok': True, 'backupId': request['backupId']}
+
+
+RULE_REPAIR = 'repair-missing-rule'
+RULE_REPAIR_REFUSED = 'RULE_REPAIR_REFUSED'
+RULE_REPAIR_ENTERED = False
+
+
+def rule_repair_policy(d, token):
+    # Reuse the pinned NET predicate verbatim. On this writer's path also
+    # demand quiet, unambiguous output and retain the protected live rows.
+    observed = {}
+
+    def unique(pairs):
+        row = dict(pairs)
+        need(len(row) == len(pairs), RULE_REPAIR_REFUSED)
+        return row
+
+    def invalid_constant(_):
+        raise Refusal(RULE_REPAIR_REFUSED)
+
+    def run(*args):
+        data = command(*args, quiet=True, refusal=RULE_REPAIR_REFUSED)
+        rows = json.loads(data, object_pairs_hook=unique, parse_constant=invalid_constant)
+        if args[0] == '/usr/sbin/ip':
+            kind = args[4]
+            need(type(rows) is list and all(type(row) is dict for row in rows), RULE_REPAIR_REFUSED)
+            if kind == 'route':
+                need(all(type(row.get('dst')) is str and row['dst'] for row in rows), RULE_REPAIR_REFUSED)
+                rows = [row for row in rows if str(row.get('table', '')).lstrip('0') == str(d['routeTable'])]
+            for row in rows:
+                protocol = row.get('protocol', 0)
+                need((type(protocol) is int and 0 <= protocol <= 255) or
+                     (type(protocol) is str and re.fullmatch(r'[0-9]{1,3}', protocol) and int(protocol) <= 255),
+                     RULE_REPAIR_REFUSED)
+            observed[kind] = [row for row in rows if row.get('priority') != PRIORITY] if kind == 'rule' else rows
+        elif 'table' in args:
+            observed['nft'] = rows
+        return data
+
+    path = network_witness_path(token)
+    need(network_witness_absent(path), RULE_REPAIR_REFUSED)
+    policy = _NETWORK_POLICY['observe_policy'](run, d, token, TABLE, PRIORITY)
+    need(network_witness_absent(path), RULE_REPAIR_REFUSED)
+    return policy, encode(observed)
+
+
+def repair_missing_rule(request):
+    global RULE_REPAIR_ENTERED
+    bad = RULE_REPAIR_REFUSED
+    need(set(request) == {'action', 'machineId', 'backupId', 'nodeId'}
+         and all(type(request[key]) is str and re.fullmatch(pattern, request[key])
+                 for key, pattern in (('machineId', r'[a-f0-9]{32}'), ('backupId', r'[a-f0-9]{32}'),
+                                      ('nodeId', r'[a-f0-9]{24}'))), bad)
+    machine, token = request['machineId'], request['backupId']
+    with directory(SYSTEM) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require_machine(machine)
+        lock = install_lock_identity(fd)
+        owner = os.path.dirname(manifest_path(token))
+
+        def vault_pins():
+            with directory(VAULT, private=True) as root, directory(owner, private=True) as leaf:
+                return [directory_pin(os.fstat(v)) for v in (root, leaf)]
+
+        dirs = vault_pins()
+        stamp = remove_generation(manifest_path(token))
+        path, record, backup = read_manifest(token)
+        d = routing(backup['network'])
+        request = {**request, 'network': d}
+        owned_path, owned_record, _, intent = owned_installation(request, reattest=True)
+        journal = backup.get('foreignJournal')
+        need(path == owned_path and stamp is not None and record == owned_record == entry(encode(backup))
+             and not {'accountMapPorts', 'applyPending', 'networkUpgrade'}.intersection(backup)
+             and ('foreignJournal' not in backup or journal.get('installSettled') is True
+                  and not {'reloadPending', 'rollbackTail'}.intersection(journal))
+             and pinned_network_manifest(d, token, backup)
+             and backup['after']['nft']['data'] == digest(managed_nft_bytes(d, token)), bad)
+        nft = backup['runtime']['nft']
+        need(type(nft) is str and re.fullmatch(r'[a-f0-9]{64}', nft), bad)
+
+        def boundary():
+            require_machine(machine)
+            foreign_no_pending()
+            package_no_pending()
+            removal_owned_dirs()
+            recovery_scan(VAULT, lambda name: name.startswith('.direct-'), private=True)
+            recovery_scan(owner, lambda name: name != 'manifest.json', private=True)
+            reattest_files(backup)
+            removal_boot(runtime_before(backup), backup, backup['runtime'])
+            need(directory_absent(intent) and install_lock_identity(fd) == lock and vault_pins() == dirs
+                 and remove_generation(path) == stamp and read(path, 2 * MAX_FILE) == record
+                 and remove_generation(path) == stamp, bad)
+            need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
+
+        def pre_policy():
+            policy, witness = rule_repair_policy(d, token)
+            need(policy == dict(nft=nft, rule=False, route=True), bad)
+            return policy, witness
+
+        def sample():
+            require_network_observers()
+            need(ppp_device() is True and ppp_registered(), bad)
+            return reattest_sample(request, backup, observe_pinned_policy=pre_policy)
+
+        boundary()
+        first = sample()
+        need(first == sample(), bad)
+        boundary()
+        need(first[0]['boot'] == boot() and first[4] == pre_policy(), bad)
+        postimage = dict(nft=nft, rule=True, route=True)
+
+        def confirm(observed):
+            require_machine(machine)
+            foreign_no_pending()
+            package_no_pending()
+            reattest_files(backup)
+            removal_boot(runtime_before(backup), backup, backup['runtime'])
+            no_jobs(UNITS)
+            need(observed[:4] == first[:4] and observed[4] == postimage and observed[5:] == first[5:]
+                 and networkd_protection_check(token) == protection
+                 and rule_repair_policy(d, token) == (postimage, first[4][1])
+                 and boot() == first[0]['boot'] and all(unit(name) == info for name, info in first[1].items())
+                 and install_lock_identity(fd) == lock and vault_pins() == dirs, bad)
+
+        # Validate precedence before the first possible write. A failure after
+        # that boundary requires reconciliation of both the drop-in and rule.
+        networkd_protection_check(token)
+        RULE_REPAIR_ENTERED = True
+        protection = ensure_networkd_protection(backup)
+        boundary()
+        need(networkd_protection_check(token) == protection and first[4] == pre_policy(), bad)
+        need(command('/usr/sbin/ip', '-4', 'rule', 'add', 'priority', str(PRIORITY), 'from', d['clientCidr'],
+                     'fwmark', str(d['fwmark']), 'table', str(d['routeTable']), quiet=True) == b'', bad)
+        boundary()
+        need(rule_repair_policy(d, token) == (postimage, first[4][1]), bad)
+        need(reattest_runtime(request, fd, repair_witness=(record, stamp, confirm)) ==
+             {'ok': True, 'backupId': token}, bad)
+        need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
+    return {'ok': True, 'backupId': token, 'repaired': True}
 
 
 def main_loaded_after_file(x, ticks, generation):
@@ -6154,6 +6431,7 @@ def apply_network(request, action):
     token, d = request['backupId'], request['network']
     finalizing = action == 'finalize-apply-profiles'
     path, manifest, backup, _ = owned_installation(request, pending_apply=finalizing or action == 'restart-apply-network')
+    networkd_protection_check(token)
     pending = backup.get('applyPending')
 
     if pending is not None:
@@ -6200,6 +6478,8 @@ def apply_network(request, action):
             check_runtime_unit_epoch(backup['runtime'], X, unit(X))
             account_apply_owner(d, old_ports, [], main_invocation, main[1])
         need(apply_profile_read(NFT_FILE) == nft, 'ROLLBACK_DRIFT')
+    if action == 'prepare-apply-network':
+        ensure_networkd_protection(backup)
     if legacy and action == 'prepare-apply-network':
         replacement = entry(network_unit(d, 'bridge' in backup['after']), 0o644)
         pin = digest(raw(replacement))
@@ -6838,6 +7118,7 @@ def observe_removal(request, *, quiescent=False, active=False, remove_intent=Non
     token, d = request['backupId'], request['network']
     path, manifest, backup, intent = owned_installation(request, remove_intent=remove_intent)
     need('accountMapPorts' not in backup, bad)
+    networkd_owner = networkd_protection_owner(token)
     module_owner = module_boot_owner(backup)
     check_module_boot_owner(module_owner)
     before, runtime = runtime_before(backup), backup['runtime']
@@ -6905,10 +7186,13 @@ def observe_removal(request, *, quiescent=False, active=False, remove_intent=Non
     binary = remove_generation(XRAY)
     need(binary is not None, bad)
     manifest_generation = remove_generation(path)
-    baseline = digest(encode([request['nodeId'], digest(raw(manifest)), manifest_generation, generations, boot_enrollment,
-                              current['main'], {k: digest(raw(v)) for k, v in profiles.items()}, binary,
-                              side, side_generation, units, policy, sockets, bridge_sockets, sorted(reserved),
-                              handoff, handoff_unit, transit, chap_digest]))
+    baseline_inputs = [request['nodeId'], digest(raw(manifest)), manifest_generation, generations, boot_enrollment,
+                       current['main'], {k: digest(raw(v)) for k, v in profiles.items()}, binary,
+                       side, side_generation, units, policy, sockets, bridge_sockets, sorted(reserved),
+                       handoff, handoff_unit, transit, chap_digest]
+    if networkd_owner is not None:
+        baseline_inputs.append(networkd_owner)
+    baseline = digest(encode(baseline_inputs))
     return dict(baseline=baseline, intent=intent, path=path, manifest=manifest, before=before, current=current,
                 runtime_boot=installed_boot(backup),
                 profiles=profiles, units=units, side=side, side_generation=side_generation, sockets=sockets,
@@ -6917,7 +7201,7 @@ def observe_removal(request, *, quiescent=False, active=False, remove_intent=Non
                 reserved=reserved, policy=policy, pinned_network=pinned, generations=generations, binary=binary,
                 boot_enrollment=boot_enrollment, ike_sockets=original_ike, manifest_generation=manifest_generation,
                 transit=transit, chap_after=chap_after, chap_digest=chap_digest, chap_expected=expected_chap, chap_backup=backup,
-                module_owner=module_owner,
+                module_owner=module_owner, networkd_owner=networkd_owner,
                 **({'swanBackup': backup} if 'swan' in current else {}))
 
 
@@ -7088,6 +7372,8 @@ def remove_installation(request, state, *, drain=None):
     if drain is None:
         removal_idle(request, sock_rows(), units)
     check_module_boot_owner(state.get('module_owner'))
+    networkd_owner = state.get('networkd_owner')
+    need(networkd_protection_owner(token) == networkd_owner, 'ROLLBACK_DRIFT')
     # Retain the install manifest unchanged. Durable no-replace intent
     # prevents blind replay even if the first stop's result is unknown.
     intent_record = entry(encode({'baseline': state['baseline']}))
@@ -7224,6 +7510,7 @@ def remove_installation(request, state, *, drain=None):
     removal_files_after(state)
     removal_neighbors(state)
     release_module_boot(state.get('module_owner'))
+    release_networkd_protection(token, networkd_owner)
     discard_removed_cleanup_backup(state, intent_record)
 
 
@@ -9116,10 +9403,10 @@ def recovery_cold_vpn():
 
 def recovery_empty(request):
     d, token = request['network'], request['backupId']
-    fixed = (NFT_DIR, DROP_DIR, SWAN_PROFILE, PPP_PATH, XL_BOOT, SYSTEM + '/' + XL,
+    fixed = (NFT_DIR, DROP_DIR, SWAN_PROFILE, PPP_PATH, NETWORKD_PATH, XL_BOOT, SYSTEM + '/' + XL,
              '/etc/nftables.d/celerity-l2tp.nft', NAMES['ike'], NAMES['options'], NET)
     need(all(recovery_stat(path) is None for path in fixed), 'IN_FLIGHT')
-    for path in {SYSTEM, SWAN_DIR, *(os.path.dirname(p) for p in (*NAMES.values(), BRIDGE, PPP_PATH, XL_BOOT))}:
+    for path in {SYSTEM, SWAN_DIR, *(os.path.dirname(p) for p in (*NAMES.values(), BRIDGE, PPP_PATH, NETWORKD_PATH, XL_BOOT))}:
         if recovery_stat(path) is not None:
             recovery_scan(path, lambda name: name.startswith('.direct-'))
     for path in (MAIN, BRIDGE):
@@ -9280,6 +9567,7 @@ def reconcile_install(request):
 
 def observe_install(machine, network, transit, lock_fd, *, diagnose_profile_owner=False, edits=None):
     lock_id = install_lock_identity(lock_fd)
+    networkd_protection_check(fresh=True)
     projection = cleanup_view(edits) if edits else {}
     if edits is None:
         fresh_install_conflicts(machine, lock_fd, network['fwmark'], detailed=True)
@@ -9314,6 +9602,8 @@ def dispatch(request: dict[str, Any]):
     CLEANUP_ENTERED = False
     if action == 'reattest-main':
         return reattest_main(request)
+    if action == RULE_REPAIR:
+        return repair_missing_rule(request)
     if action == SCOPED_AUTHORITY_READ:
         return observe_ordinary_scoped_authority(request)
     if action in ACCOUNT_MAP_ACTIONS:
@@ -9362,6 +9652,7 @@ def dispatch(request: dict[str, Any]):
                 ready = preflight(machine, fresh=True)
                 foreign_no_pending()
                 if not ready['masked']:
+                    networkd_protection_check(fresh=True)
                     observe_ppp_preparation(precheck=True)
                     xl = unit(XL)
                     pending = pending_xl(xl)
@@ -9518,8 +9809,9 @@ def dispatch(request: dict[str, Any]):
 
 
 def main():
-    global DEADLINE, ROLLBACK_STEP
+    global DEADLINE, ROLLBACK_STEP, RULE_REPAIR_ENTERED
     ROLLBACK_STEP = None
+    RULE_REPAIR_ENTERED = False
     os.umask(0o077)
     action = None
     original_deadline = DEADLINE
@@ -9536,7 +9828,7 @@ def main():
         account_publication = action == 'publish-apply-profiles' and 'accountMap' in request
         account_layout = action in ACCOUNT_LAYOUT_CHECKS and 'account' in request
         if action in ('preflight', 'prove-applied-main', 'prepare-packages', 'reconcile-install', 'reattest-runtime', 'reattest-main',
-                      SCOPED_AUTHORITY_READ) + ACCOUNT_MAP_ACTIONS \
+                      SCOPED_AUTHORITY_READ, RULE_REPAIR) + ACCOUNT_MAP_ACTIONS \
                 or account_publication or account_layout or type(request) is dict and 'foreignCleanup' in request:
             def exact(condition):
                 if not condition and action == 'reattest-main':
@@ -9573,9 +9865,14 @@ def main():
             print('DIRECT_MAIN_REATTEST_REFUSED BRIDGE_ACTIVE' if str(error) == 'BRIDGE_ACTIVE'
                   else 'DIRECT_MAIN_REATTEST_REFUSED', file=sys.stderr)
             return 70
-        if (action == 'reconcile-install' or REATTEST_ENTERED or REMOVE_ENTERED or CHAP_ENTERED or NETWORK_UPGRADE_ENTERED
-                or NATIVE_PREPARING or CLEANUP_ENTERED or str(error) == 'IN_FLIGHT'):
+        if (action == 'reconcile-install' or RULE_REPAIR_ENTERED or REATTEST_ENTERED or REMOVE_ENTERED or CHAP_ENTERED
+                or NETWORK_UPGRADE_ENTERED or NATIVE_PREPARING or CLEANUP_ENTERED or str(error) == 'IN_FLIGHT'):
             return unknown_rollback('DRIFT' if str(error) == 'ROLLBACK_DRIFT' else 'UNPROVED')
+        if action == RULE_REPAIR:
+            if time.monotonic() >= DEADLINE:
+                return 75
+            print('DIRECT_' + RULE_REPAIR_REFUSED, file=sys.stderr)
+            return 70
         if (str(error) in (RUNTIME_REATTEST_REQUIRED, RUNTIME_FOREIGN_CHANGE) or
                 action == 'reattest-runtime' and str(error) == OBSERVATION_REQUIRED) and time.monotonic() >= DEADLINE:
             return 75
@@ -9623,9 +9920,14 @@ def main():
         return 70
     except Exception:
         # Trap parser failures without ever echoing file contents/child stderr.
-        if (action in ('reconcile-install', 'reattest-main') or REATTEST_ENTERED or REMOVE_ENTERED or CHAP_ENTERED or NETWORK_UPGRADE_ENTERED
-                or PPP_PREPARING or NATIVE_PREPARING or CLEANUP_ENTERED):
+        if (action in ('reconcile-install', 'reattest-main') or RULE_REPAIR_ENTERED or REATTEST_ENTERED or REMOVE_ENTERED
+                or CHAP_ENTERED or NETWORK_UPGRADE_ENTERED or PPP_PREPARING or NATIVE_PREPARING or CLEANUP_ENTERED):
             return unknown_rollback('UNPROVED')
+        if action == RULE_REPAIR:
+            if time.monotonic() >= DEADLINE:
+                return 75
+            print('DIRECT_' + RULE_REPAIR_REFUSED, file=sys.stderr)
+            return 70
         print(('DIRECT_NO_WRITE_' if NO_INSTALL_WRITES else 'DIRECT_') + ('REMOVE_REFUSED' if action == 'remove' else
               'CHAP_REFUSED' if action in CHAP_ACTIONS else
               SESSION_UNKNOWN if action in ('session-count', 'retirement-count') else STAGE), file=sys.stderr)
