@@ -369,7 +369,7 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
                             await writeRows(session, card, links, updates, expected);
                             const receipt = { ...businessId(identity, value.head), portalId, ...commitments(expected.card, expected.links) };
                             const receipts = db.collection(BUSINESS_COLLECTION);
-                            const written = await receipts.insertOne(receipt, options);
+                            const written = await receipts.insertOne(receipt, { session, timeoutMS: 5000 });
                             need(written.acknowledged && equal(await receipts.findOne({ _id: receipt._id }, options), receipt));
                             const restore = await lockCollection.updateMany(exact(fenced), { $set: { heartbeat: owner.heartbeat } }, options);
                             need(matched(restore) && restore.modifiedCount === 1);

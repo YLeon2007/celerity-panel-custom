@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Module = require('node:module');
 const { mongo: { BSON, ObjectId } } = require('mongoose');
-const { withNodes } = require('../rebuildLocks');
+const { makeLocks, REBUILD_LOCK_COLLECTION, withNodes } = require('../rebuildLocks');
 const { createFileCutoverJournal } = require('../rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
 const { prepareExtraPublication, publicationField } = require('../rebuildExtraInboundPublication');
@@ -18,18 +18,18 @@ const { stockFixture, P, Q, R, S, EAST, THIRD, FIRST, EAST_EDGE, tag, sha } = re
 
 const MAIN = '/usr/local/etc/xray/config.json', BRIDGE = '/usr/local/etc/xray-bridge/config.json';
 const load = Module._load;
-let prepareOrdinaryScopedBusiness, verifyPublishedOrdinaryScopedBusiness;
+let prepareOrdinaryScopedBusiness, verifyPublishedOrdinaryScopedBusiness, BUSINESS_COLLECTION;
 try {
     Module._load = function (name, parent, ...args) {
         if (name === './classicAppliedConfig' && parent.filename === require.resolve('../rebuildOrdinaryLifecycle')) return { MAIN, BRIDGE };
         return load.call(this, name, parent, ...args);
     };
-    ({ prepareOrdinaryScopedBusiness, verifyPublishedOrdinaryScopedBusiness } = require('../rebuildOrdinaryScopedBusiness'));
+    ({ prepareOrdinaryScopedBusiness, verifyPublishedOrdinaryScopedBusiness, BUSINESS_COLLECTION } = require('../rebuildOrdinaryScopedBusiness'));
 } finally { Module._load = load; }
 
 const { dbModel, clone, copy, raw, same } = require('./helpers/scopedBusinessModel');
 
-function fixture(t, { fault, prior = EAST, desired = THIRD, options } = {}) {
+function fixture(t, { fault, prior = EAST, desired = THIRD, options, mongo } = {}) {
     const stageInput = stockFixture(prior, desired, options);
     for (const link of [...stageInput.links, ...stageInput.composition.links]) {
         for (const field of ['_id', 'portalNode', 'bridgeNode']) link[field] = new ObjectId(link[field]);
@@ -46,8 +46,11 @@ function fixture(t, { fault, prior = EAST, desired = THIRD, options } = {}) {
     for (const dir of ['journal', 'artifacts']) fs.mkdirSync(path.join(root, dir), { mode: 0o700 });
     const journal = createFileCutoverJournal({ directory: path.join(root, 'journal') });
     const artifacts = createCutoverArtifactStore({ directory: path.join(root, 'artifacts'), key: randomBytes(32) });
-    const store = dbModel([card], stageInput.links, fault);
-    const originalLinks = clone(store.current.links), trace = store.trace;
+    const store = mongo ? {
+        Node: mongo.models.HyNode, Link: mongo.models.CascadeLink,
+        locks: makeLocks(mongo.connection.collection(REBUILD_LOCK_COLLECTION)), trace: [],
+    } : dbModel([card], stageInput.links, fault);
+    const originalLinks = clone(new Map(stageInput.links.map(link => [String(link._id), link]))), trace = store.trace;
     const files = new Map();
     const createFile = ({ nodeId, profile }) => `${root}/${nodeId}-${profile}`;
     for (const file of stageInput.current) {
@@ -65,11 +68,12 @@ function fixture(t, { fault, prior = EAST, desired = THIRD, options } = {}) {
     const peers = new Map(stageInput.nodes.map(({ id, direct }) => [id, { direct: direct ?? null, transport: {
         async verifyMainConnection() { return true; },
         async observeMain(command) {
-            assert.ok(command.endsWith(` ${BRIDGE}`));
-            const profiles = command.endsWith(` ${MAIN} ${BRIDGE}`) ? ['main', 'bridge'] : ['bridge'];
+            const withMetadata = command.endsWith(` --metadata ${MAIN}`);
+            assert.ok(withMetadata || command.endsWith(` ${BRIDGE}`));
+            const profiles = withMetadata ? ['main'] : command.endsWith(` ${MAIN} ${BRIDGE}`) ? ['main', 'bridge'] : ['bridge'];
             return { code: 0, stderr: '', stdout: JSON.stringify(profiles.map(profile => {
-                const { data, generation } = image(id, profile);
-                return [sha(Buffer.from(data, 'base64')), generation];
+                const { data, generation, metadata } = image(id, profile);
+                return [sha(Buffer.from(data, 'base64')), generation, ...(withMetadata ? [metadata] : [])];
             })) };
         },
     } }]));
@@ -77,7 +81,13 @@ function fixture(t, { fault, prior = EAST, desired = THIRD, options } = {}) {
     const run = () => store.locks.run((verify, retain) => withNodes(stageInput.nodes.map(node => node.id), async () => {
         prepared = await prepareOrdinaryScopedBusiness({ ...store, stageInput, verify, retain,
             async verifyScope({ identity, session }) {
-                if (session) { assert.equal(session, store.session); trace.push('transaction-scope'); }
+                if (session) {
+                    if (mongo) {
+                        assert.equal(session.client, mongo.connection.getClient());
+                        assert.equal(session.inTransaction(), true);
+                    } else assert.equal(session, store.session);
+                    trace.push('transaction-scope');
+                }
                 return !identity || fault !== 'before-open-verification';
             },
             async invalidate({ subscriberPublication }) { assert.equal(subscriberPublication, true); trace.push('invalidate'); },
@@ -194,6 +204,106 @@ test('settles the exact selected receipt, guard and changed source pins through 
     assertApplied(f);
     await assert.rejects(f.prepared.run({}), { code: 'REBUILD_ORDINARY_SCOPED_BUSINESS_UNPROVED' });
 });
+
+test('local replica set: ordinary scoped Apply commits the business receipt and restores the owner before handback',
+    { skip: !process.env.C3_MONGOD, timeout: 55_000 }, async t => {
+        const mongo = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture').fixture();
+        t.after(() => mongo.stop());
+        await mongo.start();
+        const f = fixture(t, { mongo });
+        const { Node, Link } = f.store;
+        const db = mongo.connection;
+        const locks = db.collection(REBUILD_LOCK_COLLECTION), receipts = db.collection(BUSINESS_COLLECTION);
+        await db.createCollection(BUSINESS_COLLECTION);
+        await Node.collection.insertOne(f.card);
+        await Link.collection.insertMany(f.stageInput.links);
+
+        // Observe the stock Mongo transaction while the shared fixture models
+        // the host windows. No Mongo operation is intercepted.
+        const wire = [], pending = new Map();
+        const client = db.getClient();
+        client.on('commandStarted', ({ commandName, command, requestId }) => {
+            const collection = command[commandName];
+            if (command.autocommit !== false || !(commandName === 'update' ||
+                collection === BUSINESS_COLLECTION || ['commitTransaction', 'abortTransaction'].includes(commandName))) return;
+            const entry = { name: commandName, collection, command };
+            wire.push(entry);
+            pending.set(requestId, entry);
+        });
+        client.on('commandSucceeded', ({ requestId, reply }) => {
+            const entry = pending.get(requestId);
+            if (entry) entry.reply = reply;
+        });
+        client.on('commandFailed', ({ requestId, failure }) => {
+            const entry = pending.get(requestId);
+            if (entry) entry.failure = failure;
+        });
+
+        let result;
+        try { result = await f.run(); }
+        finally {
+            t.diagnostic(JSON.stringify(wire.map(({ name, collection, command, reply, failure }) => {
+                const error = failure ?? reply?.writeErrors?.[0];
+                return { name, collection, collation: command.collation, ok: reply?.ok,
+                    n: reply?.n, nModified: reply?.nModified,
+                    ...(error && { code: error.code, codeName: error.codeName, message: error.errmsg ?? error.message }) };
+            })));
+        }
+        assert.deepEqual(result, { status: 'applied', retryAllowed: false });
+
+        const majority = { readConcern: { level: 'majority' } };
+        const [receipt, ...extra] = await receipts.find({}, majority).toArray();
+        assert.ok(receipt);
+        assert.deepEqual(extra, []);
+        const terminal = f.journal.read(receipt.identity.scope);
+        assert.equal(terminal.status, 'applied');
+        assert.equal(receipt.head, terminal.head);
+        assert.equal(await verifyPublishedOrdinaryScopedBusiness({ Node, Link, identity: receipt.identity,
+            head: terminal.head, portalId: P, linkIds: [...f.originalLinks.keys()] }), true);
+        assert.equal(await locks.findOne({ _id: 'apply' }, majority), null);
+
+        const card = await Node.collection.findOne({ _id: new ObjectId(P) }, majority);
+        const finalMain = JSON.parse(fs.readFileSync(f.files.get(`${P}:main`), 'utf8'));
+        const publication = prepareExtraPublication(f.card, finalMain, { nodeId: P, added: [], removed: [], edited: [tag] });
+        assert.deepEqual(card[publicationField], publication.update.$set[publicationField]);
+        assert.deepEqual(card[PIN_FIELD], confirmedRelayExitPins(compileRebuildGraph(f.stageInput.composition), P));
+        assert.deepEqual(card.xray, f.card.xray);
+        const changed = [];
+        for (const link of await Link.collection.find({}, majority).toArray()) {
+            const id = String(link._id), before = f.originalLinks.get(id);
+            const main = fs.readFileSync(f.files.get(`${link.portalNode}:main`));
+            assert.equal(link.rebuildAppliedMainSha256, sha(main));
+            if (link.rebuildAppliedMainSha256 !== before.rebuildAppliedMainSha256) {
+                assert.notEqual(link.rebuildApplyEpoch, before.rebuildApplyEpoch);
+                changed.push(id);
+            } else assert.ok(same(link, before));
+        }
+        assert.ok(changed.length > 0);
+
+        assert.deepEqual(wire.map(({ name, collection }) => [name, collection]), [
+            ['update', locks.collectionName], ['update', Node.collection.collectionName],
+            ...changed.map(() => ['update', Link.collection.collectionName]),
+            ['insert', receipts.collectionName], ['find', receipts.collectionName],
+            ['update', locks.collectionName], ['commitTransaction', 1],
+        ]);
+        const [touch] = wire;
+        const [insert, readback, restore, commit] = wire.slice(-4);
+        assert.ok(touch.command.lsid && touch.command.txnNumber);
+        for (const { command, reply } of wire) {
+            assert.deepEqual(command.lsid, touch.command.lsid);
+            assert.deepEqual(command.txnNumber, touch.command.txnNumber);
+            assert.equal(reply.ok, 1);
+        }
+        assert.equal(touch.reply.nModified, 1);
+        assert.equal(restore.reply.nModified, 1);
+        const heartbeat = entry => +entry.command.updates[0].u.$set.heartbeat;
+        assert.equal(heartbeat(touch), heartbeat(restore) + 1);
+        assert.equal(heartbeat(restore), +touch.command.updates[0].q.$expr.$eq[1].$literal.heartbeat);
+        assert.equal(insert.reply.n, 1);
+        assert.equal(Object.hasOwn(insert.command, 'collation'), false);
+        assert.deepEqual(readback.command.collation, { locale: 'simple' });
+        assert.equal(commit.command.writeConcern.w, 'majority');
+    });
 
 test('withdrawal clears stale guards while the published listener persists', async t => {
     const f = fixture(t, { desired: null });
