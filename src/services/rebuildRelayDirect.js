@@ -1229,6 +1229,9 @@ const accountProfileReceivers = new Map([
     // DIRECT with exact historical pinned NET recognition and restoration.
     ['40468f026a481601c9401099cfd4c062ed3eaa0aaa211d8d15227c0931e63e1f',
         '1ea58d7b19cd8a58180b1cde19384b5ef95603690f99783d849ed0921caadbb4'],
+    // DIRECT with Debian strongswan-charon conffile provenance checks.
+    ['0986f7e759923e87e4a811cbe4291014831c8d960d48a8615af9f87994798e46',
+        '278899c8eb923e679314309d8c542334c49e952b50bfe216802c7d3607eaf5bd'],
 ]);
 function supportsAccountProfileApply() {
     try {
