@@ -24,7 +24,10 @@ const acquisitionReasons = Object.freeze(['CONNECTION', 'OPEN', 'CHANNEL', 'HOLD
 const activationDetailCodes = Object.freeze(['SCOPE', 'DIRECT', 'ESTATE', 'BUSINESS', 'PATH_PLAN', 'PREVIEW_CHANGED', 'OPERATION_ID', ...scopeCodes]);
 const pinDiffs = Object.freeze(['read', 'digest', 'generation', 'digest-and-generation']);
 const nodePattern = /^[a-f0-9]{24}(?![\s\S])/;
-const own = (value, key) => value && Object.getOwnPropertyDescriptor(value, key)?.value;
+function own(value, key) {
+    try { return value && Object.getOwnPropertyDescriptor(value, key)?.value; }
+    catch { return undefined; }
+}
 const scopeFailures = new WeakMap();
 
 function projectNativeTransitRefusal(value) {

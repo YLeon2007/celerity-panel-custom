@@ -96,6 +96,8 @@ test('mounted rebuild drafts preserve the acknowledged write and primary refusal
         [{ code: 'REBUILD_PREVIEW_CHANGED', preview: revoked.proxy }, 'REBUILD_PREVIEW_CHANGED'],
         [undefined, 'REBUILD_FAILED'],
         [revoked.proxy, 'REBUILD_FAILED'],
+        [{ get code() { throw new Error('unreadable code'); } }, 'REBUILD_FAILED'],
+        [new Proxy({}, { getOwnPropertyDescriptor() { throw new Error('unreadable descriptor'); } }), 'REBUILD_FAILED'],
     ]) {
         previewError = cause;
         assert.deepEqual(await send({ name: 'edited', autoDeploy: true }, linkId), refused(code, linkId));
@@ -106,7 +108,7 @@ test('mounted rebuild drafts preserve the acknowledged write and primary refusal
     assert.deepEqual(await send({ name: 'previewed', autoDeploy: true }, linkId), refused(cleanup, linkId));
     assert.equal((await Link.findById(linkId).lean()).name, 'previewed');
     assert.equal((await store.findOne({ _id: 'apply' })).token, 'fixture-replacement');
-    assert.equal(releases, 9);
+    assert.equal(releases, 11);
     const deletes = f.commands.filter(command => command.name === 'delete' && command.collection === 'c3_rebuild_locks');
     assert.equal(deletes.length, releases);
     assert.ok(deletes.every(command => command.txnNumber === undefined), 'release is not a retryable MongoDB write');
