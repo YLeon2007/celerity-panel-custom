@@ -46,7 +46,7 @@ test('rpc sends xz with a 30-second budget and the host seals only the exact dec
     mkdirSync(join(directory, 'libexec'));
     for (const file of ['rebuildOrdinaryScopedPathNative.js', 'rebuildOrdinaryScopedPathNative.py',
         'rebuildOrdinaryScopedNativeDiagnostics.js', 'rebuildOrdinaryScopedGeoReplyChecks.js', 'rebuildOrdinaryScopedUsersReplyChecks.js',
-        'rebuildUnreachableBridgeReplyChecks.js', 'rebuildSshLimits.js', 'sshExecFailure.js']) {
+        'rebuildUnreachableBridgeReplyChecks.js', 'rebuildMainReconcileChecks.js', 'rebuildSshLimits.js', 'sshExecFailure.js']) {
         cpSync(join(__dirname, '..', file), join(services, file));
     }
     const proof = Buffer.alloc(2 << 20);
