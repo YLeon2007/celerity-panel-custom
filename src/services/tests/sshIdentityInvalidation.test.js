@@ -49,6 +49,67 @@ test('evicts legacy and old-pin SSH sessions and keeps unrelated sessions', asyn
     assert.notEqual(await open(node, first), original); // Same digest can be legitimately enrolled again.
 });
 
+test('rotating A preserves both classic B and pinned C sockets without redialing', async () => {
+    const [a, b, c] = ['isolate-A', 'isolate-B', 'isolate-C'].map(fixture);
+    const open = async (card, pin) => {
+        const opening = pool.getConnection(card.node, pin);
+        clients.at(-1).ready();
+        return opening;
+    };
+    const firstA = await open(a, a.first);
+    const firstB = await open(b);
+    const firstC = await open(c, c.first);
+    const attempts = clients.length;
+    invalidateIdentityConnections(a.node._id, a.first.expectedHostKeySha256);
+    assert.equal(firstA._sock.writable, false);
+    const [againB, againC] = await Promise.all([pool.getConnection(b.node), pool.getConnection(c.node, c.first)]);
+    assert.equal(againB, firstB);
+    assert.equal(againC, firstC);
+    assert.ok(againB._sock.writable && againC._sock.writable);
+    assert.equal(clients.length, attempts);
+});
+
+test('concurrent borrowers settle and the dial and retry timers are cancelled on rotation', { timeout: 3000 }, async t => {
+    // Track only timers installed during these synchronous pool calls. Keep
+    // real handles so clearing them also exercises the production lifecycle.
+    const timers = new Set();
+    const schedule = global.setTimeout, cancel = global.clearTimeout;
+    t.mock.method(global, 'setTimeout', (...args) => {
+        const timer = schedule(...args);
+        timers.add(timer);
+        return timer;
+    });
+    t.mock.method(global, 'clearTimeout', timer => {
+        timers.delete(timer);
+        return cancel(timer);
+    });
+    for (const duringRetry of [false, true]) {
+        const { node, first, second } = fixture(`concurrent-${duringRetry}`);
+        const before = clients.length;
+        const waiters = Array.from({ length: 12 }, () => pool.getConnection(node, first));
+        const settled = Promise.allSettled(waiters);
+        const oldClient = clients.at(-1);
+        assert.equal(clients.length, before + 1);
+        assert.equal(timers.size, 1);
+        if (duringRetry) oldClient.emit('error', new Error('fixture handshake failure'));
+        assert.equal(timers.size, 1);
+        invalidateIdentityConnections(node._id, first.expectedHostKeySha256);
+        assert.equal(timers.size, 0);
+        const next = Array.from({ length: 12 }, () => pool.getConnection(node, second));
+        const newClient = clients.at(-1);
+        oldClient.ready();
+        newClient.ready();
+        for (const result of await settled) {
+            assert.equal(result.status, 'rejected');
+            assert.equal(result.reason.code, refused.code);
+        }
+        for (const result of await Promise.all(next)) assert.equal(result, newClient);
+        assert.equal(clients.length, before + 2);
+        assert.equal(timers.size, 0);
+        assert.equal(oldClient._sock.writable, false);
+    }
+});
+
 test('cancels pending borrowers and late SSH events cannot resurrect an evicted socket', async () => {
     const { node, first } = fixture('pending-node');
     const pending = assert.rejects(pool.getConnection(node, first), refused);

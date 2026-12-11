@@ -162,6 +162,23 @@ async function main() {
             const checkDialog = async () => {
                 await dialogOpen();
                 await controls(false);
+                const styles = await browser.evaluate(`(() => {
+                    const dialog = ${element('dialog')};
+                    const style = getComputedStyle(dialog);
+                    return { fill: style.backgroundColor, backdrop: getComputedStyle(dialog, '::backdrop').backgroundColor,
+                        keys: Array.from(dialog.querySelectorAll('code'), code => {
+                            const s = getComputedStyle(code);
+                            return [s.display, s.fontFamily, s.wordBreak];
+                        }) };
+                })()`);
+                assert.match(styles.fill, /^rgb\(\d+, \d+, \d+\)$/);
+                assert.equal(styles.backdrop, 'rgba(0, 0, 0, 0.8)');
+                assert.equal(styles.keys.length, 2);
+                for (const [display, font, wrap] of styles.keys) {
+                    assert.equal(display, 'block');
+                    assert.match(font, /monospace/);
+                    assert.equal(wrap, 'break-all');
+                }
                 assert.equal(await value('was'), `${msg.previousFingerprint} ${oldPin}`);
                 assert.equal(await value('now'), `${msg.currentFingerprint} ${newPin}`);
                 assert.equal(await value('yes'), locale.common.yes);

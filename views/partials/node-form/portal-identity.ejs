@@ -9,7 +9,10 @@
     [data-identity-endpoint], [data-identity-pinned], [data-identity-observed] { overflow-wrap: anywhere; }
     [data-identity-rotation] { position: fixed; color: inherit; margin: auto; padding: 1.25rem;
         width: min(38rem, calc(100% - 2rem)); overflow: auto; overflow-wrap: anywhere; }
-    [data-identity-rotation]::backdrop { background: rgb(0 0 0 / 55%); }
+    dialog[data-identity-rotation] { background: var(--bg-elevated, #1f1f23); }
+    [data-identity-rotation]::backdrop { background: rgb(0 0 0 / 80%); }
+    [data-identity-rotation] code { display: block; margin-top: .25rem;
+        font-family: ui-monospace, monospace; white-space: normal; word-break: break-all; }
     [data-identity-rotation]:not([open]) { display: none; }
     [data-identity-rotation] form { margin-top: 1rem; }
 </style>
