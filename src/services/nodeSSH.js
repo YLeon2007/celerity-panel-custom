@@ -38,7 +38,7 @@ const {
     hasExecStdin,
     writeExecStdin,
 } = require('./sshExecStdin');
-const { markExecFailure, execFailureReason } = require('./sshExecFailure');
+const { markExecFailure, execFailureReason, markExecConnectionFailure, isExecConnectionFailure } = require('./sshExecFailure');
 const { heldOptions, openHeldExec } = require('./sshHeldExec');
 
 // Hard cap to keep CPU usage bounded on weak hardware (1 vCPU).
@@ -367,11 +367,13 @@ class NodeSSH {
                 if (this.#oneShotExec === exec) this.#oneShotExec = null;
             };
             const assertConnection = () => {
-                this.#assertPinnedEndpoint();
-                if (this.usePool || this.#oneShotExec !== exec || this.directClient !== client
-                    || client._sock !== socket || socket?.destroyed || socket?.readableEnded || socket?.writableEnded) {
-                    throw new Error('SSH one-shot connection is no longer active');
-                }
+                try {
+                    this.#assertPinnedEndpoint();
+                    if (this.usePool || this.#oneShotExec !== exec || this.directClient !== client
+                        || client._sock !== socket || socket?.destroyed || socket?.readableEnded || socket?.writableEnded) {
+                        throw new Error('SSH one-shot connection is no longer active');
+                    }
+                } catch (error) { throw markExecConnectionFailure(error); }
             };
             const exec = (command, options, verify) => this.#exec(command, options, verify, assertConnection);
             if (hold) Object.defineProperty(exec, 'verifyConnection', { value() { assertConnection(); return true; } });
@@ -703,7 +705,7 @@ class NodeSSH {
             let settled = false;
             let stdinController = null;
             let pendingStream;
-            const revoke = () => settle(createExecStdinError());
+            const revoke = () => settle(markExecConnectionFailure(createExecStdinError()));
             const stopWatchingHandoff = () => {
                 if (!this.#pendingStdin.delete(revoke)) return;
                 client.off('end', revoke).off('close', revoke).off('error', revoke);
@@ -727,7 +729,11 @@ class NodeSSH {
             const deadline = watched && execTimeout ? performance.now() + Number(execTimeout) : Infinity;
             const timeoutError = () => markExecFailure(includesStdin
                 ? createExecStdinError() : new Error(`Exec timeout (${execTimeout}ms)`), 'timeout');
-            const failHandoff = error => settle(markExecFailure(createExecStdinError(), execFailureReason(error)));
+            const failHandoff = error => {
+                const failure = markExecFailure(createExecStdinError(), execFailureReason(error));
+                if (isExecConnectionFailure(error)) markExecConnectionFailure(failure);
+                settle(failure);
+            };
             const assertHandoff = () => {
                 if (assertConnection) assertConnection(); else this.#assertPinnedEndpoint();
                 if (!recovering && (this.usePool || client !== this.directClient)) {

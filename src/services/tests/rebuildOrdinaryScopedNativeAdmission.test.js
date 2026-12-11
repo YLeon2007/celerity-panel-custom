@@ -76,8 +76,10 @@ function fixture() {
             bindings.set(id, { binding: { nodeId: id, machineId: node.machineId, sshHostKeySha256: node.sshHostKeySha256 } });
         }
     }
+    const checks = {};
     const args = { ...input, images, plan, transports, peers, bindings, states,
-        verify: async () => true, verifyOwner: async () => true, timeout: 1800000 };
+        verify: async () => (await checks.verify?.()) ?? true,
+        verifyOwner: async () => (await checks.verifyOwner?.()) ?? true, timeout: 1800000 };
     const identity = { scope: 'd3d0eb42-6ead-481a-8dea-41792ae32f1e', operationId: 'd3d0eb42-6ead-481a-8dea-41792ae32f1e',
         fenceId: 'e3d0eb42-6ead-481a-8dea-41792ae32f1e', planDigest: 'c'.repeat(64) };
     const resume = (step, direction = 'forward') => {
@@ -92,7 +94,7 @@ function fixture() {
             { data: host.main.toString('base64'), metadata: [420, 0, 0], generation: host.generation, xray: host.xray },
             transports.get(step.nodeId)];
     };
-    return { args, hosts, resume, plan };
+    return { args, hosts, resume, plan, checks };
 }
 
 const refused = { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' };
@@ -193,6 +195,33 @@ test('reconcile rejects a foreign transport, stale agent, changed agent config, 
         await assert.rejects(admission.verifyReconciled(...argv), refused);
         argv[2] = f.args.transports.get(step.nodeId);
         await assert.rejects(admission.verifyReconciled(...argv), refused);
+    }
+});
+
+test('reconcile preserves the failed check in each panel fence', async t => {
+    for (const [fence, index] of [['before-observe', 1], ['after-serving', 2]]) {
+        for (const [check, code] of [['verifyOwner', 'ADMISSION_OWNER'], ['verify', 'ADMISSION_SNAPSHOT'],
+            ['verifyMainConnection', 'ADMISSION_CONNECTION'], ['mainConnectionIssue', 'ADMISSION_CONNECTION_ISSUE']]) {
+            await t.test(`${fence} ${check}`, async () => {
+                const f = fixture(), admission = await prepare(f.args), step = f.plan.steps[0];
+                const argv = f.resume(step), host = f.hosts.get(step.nodeId), before = host.observations;
+                const target = Object.hasOwn(argv[2], check) ? argv[2] : f.checks;
+                const original = target[check];
+                let calls = 0;
+                target[check] = () => {
+                    if (++calls === index) throw new Error('fixture-private fence payload');
+                    return original?.();
+                };
+                await assert.rejects(admission.verifyReconciled(...argv), error => {
+                    assert.equal(error.code, refused.code);
+                    assert.equal(error.message, refused.code);
+                    assert.deepEqual(nativeDetailForError(error), { code, nodeId: step.nodeId, fence });
+                    return true;
+                });
+                assert.equal(calls, index);
+                assert.equal(host.observations - before, index === 1 ? 0 : 2);
+            });
+        }
     }
 });
 

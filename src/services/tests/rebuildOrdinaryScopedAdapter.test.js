@@ -123,6 +123,7 @@ lines.on('close', () => { assert.equal(expected, 'EOF'); record(['EOF', steps]);
 function fixture(t, fault) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ordinary-held-'));
     const traces = new Map(), exits = new Map(), children = new Map(), proved = [], settlements = [];
+    let reconciledProofReturned = false;
     t.after(async () => {
         for (const { child, done } of children.values()) {
             if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
@@ -175,7 +176,10 @@ function fixture(t, fault) {
         },
     } }]));
     const adapter = createOrdinaryScopedAdapter({ plan, journal, peers, timeout: 15000,
-        async verifyAuthority() { return fault !== 'scope-authority' && row?.allowStaleUnlock === false && !committed; },
+        async verifyAuthority() {
+            return fault !== 'scope-authority' && !(fault === 'pre-verify-authority' && reconciledProofReturned) &&
+                row?.allowStaleUnlock === false && !committed;
+        },
         async verifyRelease(identity) {
             const status = journal.read(identity.scope).status;
             return fault !== 'release' && equal(row?.cutover, identity) &&
@@ -240,8 +244,10 @@ function fixture(t, fault) {
             settlements.push(ctx.nodeId);
             if (fault === 'typed-step') throw markNativeFailure(new Error('fixture-private'), 'GEO_EXEC', ctx.nodeId);
             const runtimeSha256 = sha(Buffer.from(snapshot.data, 'base64'));
-            if (fault !== 'runtime' && runtimeSha256 === sha(read(file(ctx.nodeId, 'main')).bytes))
+            if (fault !== 'runtime' && runtimeSha256 === sha(read(file(ctx.nodeId, 'main')).bytes)) {
+                reconciledProofReturned = true;
                 return json({ runtimeSha256, xray: snapshot.xray });
+            }
         },
         async proveRoute(phase, identity, pins) {
             assert.equal(Object.keys(pins).length, ids.length * 2);
@@ -390,13 +396,26 @@ test('unjoined open retains the owner and reports the open stage as unknown', as
 test('the held adapter keeps a typed step diagnostic through its failed dispatch', async t => {
     const f = fixture(t, 'typed-step');
     const { nodeId, phase } = f.plan.steps[0];
-    const detail = { code: `STEP:${phase}:GEO_EXEC:${nodeId}`, nodeId, action: 'reconcile' };
+    const detail = { code: `STEP:${phase}:GEO_EXEC:${nodeId}`, nodeId, action: 'verify-reconciled' };
     await assert.rejects(f.run, error => {
         assert.deepEqual(scopedUnknownRefusalForError(error)?.detail, detail);
         return true;
     });
     assert.deepEqual(f.journal.read(f.row.cutover.scope).failure, { detail, direction: 'forward', stepId: 'step-1' });
 });
+
+for (const [fault, action] of [['runtime', 'verify-reconciled'], ['pre-verify-authority', 'verify']]) {
+    test(`held adapter records ${action} before the native verify frame`, async t => {
+        const f = fixture(t, fault);
+        const { id: stepId, nodeId, phase } = f.plan.steps[0];
+        await assert.rejects(f.run(), { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN', retryAllowed: false });
+        const tail = f.journal.read(f.row.cutover.scope);
+        assert.deepEqual(tail.failure, { detail: { code: `STEP:${phase}:NATIVE_STEP:${nodeId}`, nodeId, action },
+            direction: 'forward', stepId });
+        assert.equal(tail.pending.step.id, stepId);
+        assert.deepEqual(f.trace(nodeId), ['hold', ...step.slice(0, step.indexOf('verify'))]);
+    });
+}
 
 for (const action of step) test(`held adapter records terminal receiver refusal for ${action}`, async t => {
     const f = fixture(t, `receiver-${action}`);

@@ -2,6 +2,7 @@
 const { createHash, randomUUID } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
+const { performance } = require('node:perf_hooks');
 const { MAIN, BRIDGE, readClassicProfile }=require('./classicAppliedConfig');
 const {generateBridgeSystemdService}=require('./configGenerator');
 const {READ_CHAIN,VERIFY_CHAIN}=require('./rebuildTunnelTls');
@@ -11,6 +12,8 @@ const {heldOptions}=require('./sshHeldExec');
 const {noteDirectCheckRefusal}=require('./rebuildRelayMainReattestDiagnostics');
 const {SS_COMMAND,MAX_SS_BYTES}=require('./rebuildAccountPortPreview');
 const {coreVersionConnectionError}=require('./rebuildOperationErrors');
+const {markMainObserveFailure}=require('./rebuildOrdinaryScopedNativeDiagnostics');
+const {execFailureReason,isExecConnectionFailure}=require('./sshExecFailure');
 const fail=(code,detail)=>Object.assign(new Error(code),{code,...(detail&&{detail})});
 const profileBytes=config=>JSON.stringify(config);
 const profileSha256=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -248,11 +251,14 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             catch(error){await channel.abortAndDrain();throw error;}
         }});
     }
-    async function run(command,options,write=false,onExec,execute){
+    async function run(command,options,write=false,onExec,execute,noteStage){
+        noteStage?.('attest');
         if(closed || runtimeUnsafe || authority && !attested)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
         if(authority){
+            noteStage?.('authority');
             if(authority.merged && write)await verifyIdentity();
             else await authority.verify();
+            noteStage?.('attest');
             if(closed||!connected)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
         }else if(!connected){await ssh.connect();connected=true;}
         const fenced=Boolean(write&&membershipWriterFence);
@@ -261,7 +267,22 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             command=require('./rebuildMembershipWriterFence').guardMembershipCommand(membershipWriterFence.fence,command);
         }
         onExec?.(fenced);
+        noteStage?.('exec');
         return execute ? execute(command,options) : authority?.mainApply ? execPinned(command,options) : ssh.exec(command,options);
+    }
+    async function observeMain(command){
+        const started=performance.now();
+        let stage;
+        try {
+            return await run(command,{timeout:12000,maxOutputBytes:65536},false,undefined,undefined,value=>{stage=value;});
+        } catch(error) {
+            let cause=stage;
+            if(stage==='exec'){
+                const reason=execFailureReason(error);
+                cause=isExecConnectionFailure(error) ? 'connection' : reason ? `exec-${reason}` : 'exec-error';
+            }
+            throw markMainObserveFailure(error,cause,Math.floor(performance.now()-started));
+        }
     }
     const writerFenceDetail=(fenced,result)=>fenced ? require('./rebuildMembershipWriterFence').membershipExecDetail(result) : undefined;
     async function check(command,stdin,write=false,account=false,onExec) {
@@ -720,7 +741,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             const issue=mainConnectionIssue();
             if(issue)refuse(issue);
             return true;
-        }, observeMain:command=>run(command,{timeout:12000,maxOutputBytes:65536}),
+        }, observeMain,
             ...(!authority.relay&&{async openMembershipWriterFence(verifyOwner){
                 const verify=async()=>{
                     if(mainConnectionIssue())throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');

@@ -1,11 +1,16 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { performance } = require('node:perf_hooks');
 const { spawnSync } = require('node:child_process');
 const { mkdtempSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { createTransport, profileSha256 } = require('../rebuildTransport');
+const NodeSSH = require('../nodeSSH');
+const { observeMain } = require('../rebuildMainAuthority');
+const { markNativeFailure, nativeDetailForError } = require('../rebuildOrdinaryScopedNativeDiagnostics');
 const { MAIN } = require('../classicAppliedConfig');
 
 const machineId = 'a'.repeat(32);
@@ -32,6 +37,89 @@ function fixture(handle, relay = false) {
         ...(relay && { relay, installation }) });
     return { transport, drop: () => { live = false; }, unbind: () => { authority = false; }, opens: () => opens };
 }
+
+test('MAIN observation classifies failures at the production authority and one-shot SSH boundaries', async t => {
+    t.after(() => require('../sshPoolService').closeAll());
+    for (const [fault, observeCause, dispatched] of [
+        ['unattested', 'attest', 0], ['closed', 'attest', 0], ['authority', 'authority', 0],
+        ['closed-during-authority', 'attest', 0], ['assert-entry', 'connection', 0], ['assert-exit', 'connection', 1],
+        ['socket-revoked', 'connection', 1], ['timeout', 'exec-timeout', 1],
+        ['output-limit', 'exec-output-limit', 1], ['exec-error', 'exec-error', 1],
+    ]) await t.test(fault, async t => {
+        const warn = t.mock.method(require('../../utils/logger'), 'warn', () => {});
+        const card = { _id: nodeId, ip: '192.0.2.10', ssh: { port: 22, username: 'test' },
+            xray: { agentPort: 61001, agentToken: 'fixture-private-agent-token' } };
+        const privateError = Object.assign(new Error('fixture-private exec payload'), {
+            code: 'ETIMEDOUT', observeCause: 'exec-timeout', elapsedMs: 9999,
+        });
+        const client = Object.assign(new EventEmitter(), { _sock: {}, end() {} });
+        let calls = 0, opens = 0, verifies = 0, armed = false, now = 4000;
+        const invoked = Promise.withResolvers();
+        client.exec = (command, done) => {
+            const stream = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), destroy() {} });
+            const emit = stdout => {
+                stream.emit('data', stdout);
+                stream.stderr.emit('end');
+                stream.emit('close', 0);
+            };
+            if (command === '/usr/bin/head -c 34 /etc/machine-id') {
+                done(null, stream);
+                emit(`${machineId}\n`);
+                return;
+            }
+            assert.match(command, /^exec \/usr\/bin\/timeout -k 1s 10s /);
+            calls++;
+            invoked.resolve();
+            if (fault === 'timeout') return;
+            if (fault === 'exec-error') {
+                now += 17.25;
+                done(privateError);
+                return;
+            }
+            done(null, stream);
+            if (fault === 'assert-exit') client._sock.destroyed = true;
+            if (fault === 'socket-revoked') client.emit('end');
+            emit(fault === 'output-limit' ? Buffer.alloc(65537) : 'fixture-private reply');
+        };
+        const transport = createTransport(card, class extends NodeSSH {
+            async _openDirectClient() { opens++; return client; }
+        }, { mainApply: true, machineId, sshOptions: { expectedHostKeySha256: pin,
+            expectedEndpoint: { ip: card.ip, ...card.ssh } }, async verify() {
+            if (!armed) return;
+            verifies++;
+            if (fault === 'authority') throw privateError;
+            if (fault === 'closed-during-authority') await transport.close();
+        } });
+        t.after(() => transport.close());
+        if (fault !== 'unattested') await transport.attest();
+        if (fault === 'closed') await transport.close();
+        if (fault === 'assert-entry') client._sock.destroyed = true;
+        t.mock.method(performance, 'now', () => now);
+        t.mock.method(Date, 'now', () => -now);
+        if (fault === 'timeout') t.mock.timers.enable({ apis: ['setTimeout'] });
+        armed = true;
+        const read = assert.rejects(observeMain(transport, card), error => {
+            const wrapped = markNativeFailure(new Error('safe wrapper'), 'MAIN_OBSERVE_EXEC', nodeId, error);
+            const elapsedMs = fault === 'timeout' ? 12000 : fault === 'exec-error' ? 17 : 0;
+            assert.deepEqual(nativeDetailForError(wrapped), { code: 'MAIN_OBSERVE_EXEC', nodeId, observeCause, elapsedMs });
+            assert.deepEqual(warn.mock.calls.map(({ arguments: [message] }) => JSON.parse(message)),
+                [{ event: 'rebuild.main_fence.refused', checkId: 'observe-transport', observeCause, elapsedMs }]);
+            if (fault === 'authority' || fault === 'exec-error') assert.equal(error, privateError);
+            return true;
+        });
+        if (fault === 'timeout') {
+            await invoked.promise;
+            now += 11999;
+            t.mock.timers.tick(11999);
+            now++;
+            t.mock.timers.tick(1);
+        }
+        await read;
+        assert.equal(opens, fault === 'unattested' ? 0 : 1);
+        assert.equal(verifies, ['unattested', 'closed'].includes(fault) ? 0 : 1);
+        assert.equal(calls, dispatched);
+    });
+});
 
 test('scoped raw MAIN preserves exact bytes and rejects drift and a symlink', async t => {
     const directory = mkdtempSync(join(tmpdir(), 'scoped-raw-profile-'));

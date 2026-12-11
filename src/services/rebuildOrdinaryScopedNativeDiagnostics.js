@@ -13,7 +13,7 @@ const pathReplyChecks = Object.freeze([
     'path-routing', 'path-proof-xz', 'path-proof-exec', 'path-proof-reply', 'path-outbounds', 'path-resample',
 ]);
 const codes = Object.freeze([
-    'ADMISSION_INPUT', 'ADMISSION_DEADLINE', 'ADMISSION_OWNER', 'ADMISSION_SNAPSHOT', 'ADMISSION_CONNECTION',
+    'ADMISSION_INPUT', 'ADMISSION_DEADLINE', 'ADMISSION_OWNER', 'ADMISSION_SNAPSHOT', 'ADMISSION_CONNECTION', 'ADMISSION_CONNECTION_ISSUE',
     'ADMISSION_PEER', 'ADMISSION_IDENTITY', 'ADMISSION_IMAGE_MISSING', 'ADMISSION_IMAGE_DIGEST', 'ADMISSION_IMAGE_DECODE',
     'ADMISSION_API', 'MAIN_OBSERVE_EXEC', 'MAIN_OBSERVE_TARGET', 'MAIN_OBSERVE_REPLY', 'MAIN_OBSERVE_DECODE',
     'MAIN_OBSERVE_INIT', 'MAIN_OBSERVE_XRAY_UNIT', 'MAIN_OBSERVE_AGENT_UNIT', 'MAIN_OBSERVE_MAIN_FILE',
@@ -39,6 +39,15 @@ const codes = Object.freeze([
 ]);
 const allowed = new Set(codes);
 const cutoverChecks = new Set(['PATH_UNPROVED', ...codes.filter(code => /^(?:PATH|GEO)_/.test(code))]);
+const fenceChecks = new Set(['ADMISSION_DEADLINE', 'ADMISSION_OWNER', 'ADMISSION_SNAPSHOT', 'ADMISSION_CONNECTION', 'ADMISSION_CONNECTION_ISSUE']);
+const fencePositions = ['before-observe', 'after-serving'];
+const observeChecks = new Set(['MAIN_OBSERVE_EXEC', 'USERS_RPC_EXEC']);
+const observeCauses = ['authority', 'attest', 'connection', 'exec-timeout', 'exec-output-limit', 'exec-error'];
+// Scope admission is bounded to 30 minutes. Keep the cause if an in-flight
+// check takes longer, and omit that elapsed reading instead of clamping it.
+const maxObserveElapsedMs = 30 * 60 * 1000;
+const reconcileChecks = new Set([...fenceChecks, 'MAIN_RUNTIME', 'ROUTING_SERVICE',
+    ...codes.filter(code => /^(?:RECONCILE_|MAIN_OBSERVE_|USERS_RPC_)/.test(code))]);
 const cutoverPhases = { BARRIER: ['prepared', 'cutover', 'final', 'restored'], STEP: ['prepare', 'cutover', 'retire'] };
 const cutoverLabel = /^(BARRIER|STEP):([a-z]+):(.+):([a-f0-9]{24})(?![\s\S])/;
 const nodePattern = /^[a-f0-9]{24}(?![\s\S])/;
@@ -46,8 +55,9 @@ const pathExecStages = ['arch', 'host', 'rpc'];
 const pathExecReasons = ['timeout', 'output-limit', 'ssh'];
 const exitReasons = new Set(Array.from({ length: 255 }, (_, i) => `exit:${i + 1}`));
 const failures = new WeakMap();
+const mainObserveFailures = new WeakMap();
 const nativeStep = 'NATIVE_STEP';
-const stepActions = ['read', 'stop', 'capture', 'publish', 'restart', 'start', 'reconcile', 'verify', 'check'];
+const stepActions = ['read', 'stop', 'capture', 'publish', 'restart', 'start', 'reconcile', 'verify-reconciled', 'verify', 'check'];
 const frameChecks = ['frame-binding', 'authority', 'connection', 'liveness', 'frame-state', 'active-intent', 'journal-intent',
     'terminal-journal', 'transport-live', 'transport-binding'];
 const keepaliveTimeout = 'Keepalive timeout'; // Exact ssh2 client error message.
@@ -90,7 +100,29 @@ function markScopedReceiverRefusal(error, reply) {
     return error;
 }
 
-function projectStepFields(value) {
+function projectReconciledFields(value, check) {
+    const fence = own(value, 'fence');
+    if (fenceChecks.has(check) && fencePositions.includes(fence)) return { fence };
+    const observeCause = own(value, 'observeCause');
+    if (observeChecks.has(check) && observeCauses.includes(observeCause)) {
+        const elapsedMs = own(value, 'elapsedMs');
+        return { observeCause, ...(Number.isSafeInteger(elapsedMs) && elapsedMs >= 0 && elapsedMs <= maxObserveElapsedMs && { elapsedMs }) };
+    }
+}
+
+function markMainObserveFailure(error, observeCause, elapsedMs) {
+    const fields = projectReconciledFields({ observeCause, elapsedMs }, 'MAIN_OBSERVE_EXEC');
+    if (fields && error && (typeof error === 'object' || typeof error === 'function')) mainObserveFailures.set(error, Object.freeze(fields));
+    return error;
+}
+
+const mainObserveDetailForError = error => mainObserveFailures.get(error);
+
+function stepCheck(check, action) {
+    return cutoverChecks.has(check) || (action === 'verify-reconciled' && reconcileChecks.has(check));
+}
+
+function projectStepFields(value, check) {
     const action = own(value, 'action'), reason = own(value, 'reason'), checkId = own(value, 'checkId');
     const transportCode = own(value, 'transportCode'), frameCheck = own(value, 'frameCheck');
     if (!stepActions.includes(action) || (reason !== undefined && !receiverReasons.has(reason)) ||
@@ -98,7 +130,7 @@ function projectStepFields(value) {
         (transportCode !== undefined && transportCode !== keepaliveTimeout && !transportCodes.has(transportCode)) ||
         (frameCheck !== undefined && !frameChecks.includes(frameCheck))) return;
     return { action, ...(reason && { reason }), ...(checkId && { checkId }), ...(transportCode && { transportCode }),
-        ...(frameCheck && { frameCheck }) };
+        ...(frameCheck && { frameCheck }), ...(action === 'verify-reconciled' && projectReconciledFields(value, check)) };
 }
 
 function markScopedStepFailure(error, nodeId, { action, frameCheck }, cause) {
@@ -107,9 +139,9 @@ function markScopedStepFailure(error, nodeId, { action, frameCheck }, cause) {
     const transportCode = isKeepaliveTimeout(cause) ? keepaliveTimeout
         : transportCodes.has(rawCode) ? rawCode : undefined;
     const previous = nativeDetailForError(cause);
-    const code = previous?.nodeId === nodeId && cutoverChecks.has(previous.code) ? previous.code : nativeStep;
-    const fields = projectStepFields({ action, ...refusal, transportCode,
-        frameCheck: frameChecks.includes(frameCheck) ? frameCheck : undefined });
+    const code = previous?.nodeId === nodeId && stepCheck(previous.code, action) ? previous.code : nativeStep;
+    const fields = projectStepFields({ ...(code !== nativeStep && previous), action, ...refusal, transportCode,
+        frameCheck: frameChecks.includes(frameCheck) ? frameCheck : undefined }, code);
     if (fields && typeof nodeId === 'string' && nodePattern.test(nodeId)) failures.set(error, Object.freeze({ code, nodeId, ...fields }));
     return error;
 }
@@ -123,7 +155,7 @@ function projectNativeDetail(value) {
             return { code, nodeId, reason, stage };
         }
     }
-    return { code, nodeId };
+    return { code, nodeId, ...projectReconciledFields(value, code) };
 }
 
 const nativeDetailForError = error => failures.get(error);
@@ -135,8 +167,9 @@ function projectCutoverFailureDetail(value) {
     if (!match) return;
     const [, kind, phase, check, node] = match;
     if (nodeId !== node || !cutoverPhases[kind].includes(phase)) return;
-    if (kind === 'STEP' && (check === nativeStep || (cutoverChecks.has(check) && own(value, 'action') !== undefined))) {
-        const fields = projectStepFields(value);
+    const action = own(value, 'action');
+    if (kind === 'STEP' && (check === nativeStep || (action !== undefined && stepCheck(check, action)))) {
+        const fields = projectStepFields(value, check);
         if (fields) return { code, nodeId, ...fields };
         return;
     }
@@ -145,19 +178,21 @@ function projectCutoverFailureDetail(value) {
 
 function cutoverFailureDetail(kind, phase, error, fallbackNode, acceptNode) {
     const detail = nativeDetailForError(error);
-    const trusted = detail && (cutoverChecks.has(detail.code) || (kind === 'STEP' && detail.code === nativeStep)) && acceptNode(detail.nodeId);
+    const trusted = detail && (cutoverChecks.has(detail.code) ||
+        (kind === 'STEP' && (detail.code === nativeStep || stepCheck(detail.code, detail.action)))) && acceptNode(detail.nodeId);
     const nodeId = trusted ? detail.nodeId : fallbackNode;
     return { code: `${kind}:${phase}:${trusted ? detail.code : 'PATH_UNPROVED'}:${nodeId}`, nodeId,
-        ...(kind === 'STEP' && trusted && detail.action && projectStepFields(detail)) };
+        ...(kind === 'STEP' && trusted && detail.action && projectStepFields(detail, detail.code)) };
 }
 
 // Keep each caller's original public Error.code when a nested reader is
 // wrapped. A plain transport exception cannot supply a diagnostic.
-function markNativeFailure(error, code, nodeId, cause, pathExec) {
-    const detail = nativeDetailForError(cause) ?? projectNativeDetail({ code, nodeId, ...pathExec });
+function markNativeFailure(error, code, nodeId, cause, fields) {
+    const detail = nativeDetailForError(cause) ?? projectNativeDetail({ code, nodeId, ...fields, ...mainObserveDetailForError(cause) });
     if (detail) failures.set(error, Object.freeze(detail));
     return error;
 }
 
 module.exports = { nativeDetailCodes: codes, pathReplyChecks, projectNativeDetail, nativeDetailForError, markNativeFailure,
+    markMainObserveFailure, mainObserveDetailForError,
     cutoverFailureDetail, projectCutoverFailureDetail, markScopedStepFailure, markScopedReceiverRefusal, isKeepaliveTimeout, keepaliveTimeout };

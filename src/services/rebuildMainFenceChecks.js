@@ -1,5 +1,7 @@
 'use strict';
 
+const { mainObserveDetailForError } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+
 const peerFencePredicates = new Map([
     ['closed', 'panel-peer-closed'], ['attested', 'panel-peer-attestation'],
     ['runtimeUnsafe', 'panel-peer-runtime-safe'], ['binding', 'panel-peer-binding-unproved'],
@@ -38,8 +40,9 @@ function logFencePredicate(value) {
 
 // Only source-defined IDs cross this log boundary; never log the exception or
 // the value being checked. Keep both false and thrown errors unchanged.
-function logMainFenceCheck(checkId) {
-    try { require('../utils/logger').warn(JSON.stringify({ event: 'rebuild.main_fence.refused', checkId })); }
+function logMainFenceCheck(checkId, error) {
+    const observation = checkId === 'observe-transport' ? mainObserveDetailForError(error) : undefined;
+    try { require('../utils/logger').warn(JSON.stringify({ event: 'rebuild.main_fence.refused', checkId, ...observation })); }
     catch { /* Diagnostics must not change the outcome. */ }
 }
 

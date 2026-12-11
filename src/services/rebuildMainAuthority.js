@@ -284,7 +284,7 @@ async function observeMain(transport, node, rollover = false, membershipRecovery
         const mode = mainRecovery === 'plan' ? ' main-recovery-plan' : mainRecovery ? ' main-recovery' :
             membershipRecovery ? ' membership-recovery' : rollover ? ' agent-config-pin' : '';
         result = await transport.observeMain(`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(observeScript)} ${agentPort}${mode}`);
-    } catch (err) { logMainFenceCheck('observe-transport'); throw err; }
+    } catch (err) { logMainFenceCheck('observe-transport', err); throw err; }
     if (result?.code !== 0 || result.stderr !== '' || typeof result.stdout !== 'string') {
         const known = result?.code === 70 && result.stderr === '' && observerChecks.find(id => result.stdout === id || result.stdout === `${id}\n`);
         logMainFenceCheck(known || 'observe-reply');

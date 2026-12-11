@@ -12,7 +12,7 @@ const { usersReplyChecks } = require('./rebuildOrdinaryScopedUsersReplyChecks');
 const ordinary = () => process.env.NODE_ENV === 'production' && process.env.C3_REBUILD_CHAIN_APPLY === undefined;
 const failure = () => Object.assign(new Error('REBUILD_MAIN_AUTHORITY_UNPROVED'), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
 const need = ok => { if (!ok) throw failure(); };
-const refuse = (code, nodeId, cause) => markNativeFailure(failure(), code, nodeId, cause);
+const refuse = (code, nodeId, cause, fields) => markNativeFailure(failure(), code, nodeId, cause, fields);
 const needStep = (ok, code, nodeId) => { if (!ok) throw refuse(code, nodeId); };
 const sha = value => createHash('sha256').update(value).digest('hex');
 const hex = (value, size) => typeof value === 'string' && value.length === size && /^[a-f0-9]+$/.test(value);
@@ -195,7 +195,7 @@ async function prepareOrdinaryScopedNativeAdmission(input) {
             typeof verify === 'function' && typeof verifyOwner === 'function' &&
             Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 30 * 60 * 1000);
         const deadline = performance.now() + timeout;
-        const fence = async (id, transport) => {
+        const fence = async (id, transport, position) => {
             let check = 'ADMISSION_DEADLINE';
             const live = () => need(ordinary() && performance.now() < deadline);
             try {
@@ -205,10 +205,14 @@ async function prepareOrdinaryScopedNativeAdmission(input) {
                 check = 'ADMISSION_SNAPSHOT';
                 need(await verify() === true);
                 check = 'ADMISSION_CONNECTION';
-                if (transport) need(await transport.verifyMainConnection() === true && transport.mainConnectionIssue() === undefined);
+                if (transport) {
+                    need(await transport.verifyMainConnection() === true);
+                    if (position) check = 'ADMISSION_CONNECTION_ISSUE';
+                    need(transport.mainConnectionIssue() === undefined);
+                }
                 check = 'ADMISSION_DEADLINE';
                 live();
-            } catch (error) { throw refuse(check, id, error); }
+            } catch (error) { throw refuse(check, id, position ? undefined : error, { fence: position }); }
         };
         const cards = new Map(composition.nodes.map(node => [String(node._id), node]));
         const steps = new Map(plan.steps.map(step => [step.id, Object.freeze({ ...step })]));
@@ -329,7 +333,7 @@ async function prepareOrdinaryScopedNativeAdmission(input) {
                     equal(snapshot.metadata, previous.metadata) && generation(snapshot.generation) &&
                     !equal(snapshot.generation.slice(0, 2), previous.generation.slice(0, 2)) &&
                     runtime(snapshot.xray) && snapshot.xray[1] !== previous.xray[1]);
-                await fence(nodeId, transport);
+                await fence(nodeId, transport, 'before-observe');
                 stepCode = 'MAIN_OBSERVE_EXEC';
                 const live = await observeMain(transport, host.node, true);
                 stepCode = 'MAIN_RUNTIME';
@@ -339,7 +343,7 @@ async function prepareOrdinaryScopedNativeAdmission(input) {
                     equal(live.xray, snapshot.xray) && equal(live.agentConfigPin, host.first.agentConfigPin) &&
                     equal(live.flows, host.first.flows) && live.agent[1] !== previous.agent[1] && live.agent[2] > previous.agent[2]);
                 await observeServing(transport, host.node, live, host.managed, expected.config, expected.roster, nodeId);
-                await fence(nodeId, transport);
+                await fence(nodeId, transport, 'after-serving');
                 stepCode = 'RECONCILE_CONCURRENT';
                 need(!invalid);
                 // Native restart and reconcile already prove the named users,

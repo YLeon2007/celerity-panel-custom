@@ -984,13 +984,28 @@ test('mounted scoped Apply reports unjoined acquisition without claiming handbac
     assert.deepEqual(snapshot(), before);
 });
 
-test('mounted scoped Apply emits and reads back a redacted native reconcile failure', async t => {
+for (const fault of ['receiver', 'observer', 'fence']) test(`mounted scoped Apply emits and reads back a redacted reconcile failure (${fault})`, async t => {
     const warn = t.mock.method(require('../../utils/logger'), 'warn', () => {});
-    const host = scopedHostModel(action => action === 'reconcile' && {
+    const host = scopedHostModel(action => fault === 'receiver' && action === 'reconcile' && {
         ok: false, reason: 'REBUILD_AGENT_RECONCILE_UNPROVED', checkId: 'journal-timeout',
     });
-    const { send, app, journal, store, PATHS, service } = await mountStockScoped(t, host.prepareNative,
-        { business: true, hostWindow: host.hostWindow });
+    const { send, app, journal, store, PATHS, service } = await mountStockScoped(t, async (...args) => {
+        const native = await host.prepareNative(...args);
+        if (fault === 'receiver') return native;
+        return { ...native, async verifyReconciled({ nodeId }) {
+            if (fault === 'fence') throw markNativeFailure(privateObservationError(), 'ADMISSION_CONNECTION_ISSUE', nodeId,
+                undefined, { fence: 'after-serving' });
+            const { createTransport } = require('../../services/rebuildTransport');
+            const { observeMain } = require('../../services/rebuildMainAuthority');
+            const card = args[0].composition.nodes.find(card => String(card._id) === nodeId);
+            const probe = createTransport(card, class {}, { mainApply: true });
+            const { performance } = require('node:perf_hooks');
+            const clock = t.mock.method(performance, 'now', () => 4000);
+            try { await observeMain(probe, card, true); }
+            catch (error) { throw markNativeFailure(privateObservationError(), 'MAIN_OBSERVE_EXEC', nodeId, error); }
+            finally { clock.mock.restore(); }
+        } };
+    }, { business: true, hostWindow: host.hostWindow, faults: { nativeApi: fault === 'observer' } });
     const preview = await send('/rebuild/preview', { linkId: FIRST });
     assert.deepEqual([preview.status, preview.body.allowed], [200, true]);
     const id = randomUUID();
@@ -998,8 +1013,11 @@ test('mounted scoped Apply emits and reads back a redacted native reconcile fail
     const native = createFileCutoverJournal({ directory: PATHS.journal });
     const saved = native.read(id);
     const { id: stepId, nodeId, phase } = saved.plan.steps[0];
-    const detail = { code: `STEP:${phase}:NATIVE_STEP:${nodeId}`, nodeId, action: 'reconcile',
-        reason: 'REBUILD_AGENT_RECONCILE_UNPROVED', checkId: 'journal-timeout' };
+    const [check, fields] = fault === 'observer' ? ['MAIN_OBSERVE_EXEC', { observeCause: 'attest', elapsedMs: 0 }]
+        : fault === 'fence' ? ['ADMISSION_CONNECTION_ISSUE', { fence: 'after-serving' }]
+            : ['NATIVE_STEP', { reason: 'REBUILD_AGENT_RECONCILE_UNPROVED', checkId: 'journal-timeout' }];
+    const detail = { code: `STEP:${phase}:${check}:${nodeId}`, nodeId,
+        action: fault === 'receiver' ? 'reconcile' : 'verify-reconciled', ...fields };
     const transitRefusal = { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN', detail };
     assert.deepEqual([apply.status, apply.body.applyOutcome, apply.body.transitRefusal], [409, 'unknown', transitRefusal]);
     assert.deepEqual(saved.failure, { detail, stepId, direction: 'forward' });
@@ -1013,6 +1031,7 @@ test('mounted scoped Apply emits and reads back a redacted native reconcile fail
     const warnings = warn.mock.calls.map(({ arguments: [message] }) => message).filter(message =>
         message.includes('rebuild.ordinary_scoped.step_failed')).map(JSON.parse);
     assert.deepEqual(warnings, [{ event: 'rebuild.ordinary_scoped.step_failed', operationId: id, stepId, direction: 'forward', ...detail }]);
+    assert.doesNotMatch(JSON.stringify(warn.mock.calls.map(({ arguments: [message] }) => message)), /fixture-private|UNLISTED/);
 
     store.Node.db.db = { collection(name) {
         assert.equal(name, mainRecoveryRows);

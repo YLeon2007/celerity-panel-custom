@@ -308,6 +308,32 @@ test('v4 native failure rejects raw values and binds new fields to the pending i
         { detail, stepId, direction: 'forward' });
 });
 
+test('v4 binds panel observation timing and fence fields to the reconcile check', async t => {
+    const f = fixture(t);
+    for (const [check, fields] of [['MAIN_OBSERVE_EXEC', { observeCause: 'exec-timeout', elapsedMs: 0 }],
+        ['ADMISSION_CONNECTION_ISSUE', { fence: 'after-serving' }]]) {
+        const scope = randomUUID(), plan = { scope, operationId: scope, fenceId: randomUUID(), ...f.plan };
+        const { id: stepId, phase, nodeId } = plan.steps[0];
+        const detail = { code: `STEP:${phase}:${check}:${nodeId}`, nodeId, action: 'verify-reconciled', ...fields };
+        const failure = { type: 'failure', stepId, direction: 'forward', detail };
+        const pin = () => ({ id: randomUUID(), sha256: 'a'.repeat(64) });
+        await reserveOrdinaryCutover(f.journal, plan, ({ record }) => {
+            assert.throws(() => record(failure), /JOURNAL_INVALID/);
+            record({ type: 'intent', direction: 'forward', stepId, before: pin(), desired: pin(), generation: pin() });
+            for (const mutation of [{ action: 'reconcile' }, { elapsedMs: -1 }, { elapsedMs: 1800001 },
+                { elapsedMs: '0' }, { elapsedMs: 0.25 }, { observeCause: 'fixture-private' },
+                { fence: 'fixture-private' }, { stderr: 'fixture-private' },
+                ...(check === 'MAIN_OBSERVE_EXEC' ? [{ fence: 'after-serving' }, { observeCause: undefined }] :
+                    [{ observeCause: 'authority', elapsedMs: 0 }])]) {
+                assert.throws(() => record({ ...failure, detail: { ...detail, ...mutation } }), /JOURNAL_INVALID/);
+            }
+            record(failure);
+        });
+        assert.deepEqual(createFileCutoverJournal({ directory: f.directory }).read(scope).failure,
+            { detail, stepId, direction: 'forward' });
+    }
+});
+
 test('failure append refusal leaves the original diagnostic and the lock in place', async t => {
     const f = fixture(t, 'throw-prepared'), write = fs.writeSync;
     let refused = false;

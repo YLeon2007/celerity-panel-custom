@@ -248,10 +248,12 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             need(await frame('start') === null);
             const reconciled = image(await frame('reconcile'), true);
             need(equal(reconciled, restarted));
+            progress.action = 'verify-reconciled';
             await authority(false);
             const proved = await verifyReconciled(ctx, reconciled, host.transport);
             need(Buffer.isBuffer(proved) && proved.length > 0 && proved.length <= MAX_EVIDENCE);
             const evidence = Buffer.from(proved);
+            progress.action = 'verify';
             await authority(false);
             need(equal(image(await frame('verify'), true), reconciled));
             const result = json({ journalHead, beforeSha256, metadata: written.metadata, generation: written.generation,
