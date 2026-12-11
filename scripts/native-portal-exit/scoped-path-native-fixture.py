@@ -2,7 +2,6 @@
 import hashlib
 import io
 import json
-import lzma
 import os
 from pathlib import Path
 import sys
@@ -34,7 +33,8 @@ with ExitStack() as stack:
     proof_fd = None
     if mode == 'rpc':
         proof = Path(helper).read_bytes()
-        packed = lzma.compress(proof)
+        # The product ships a prebuilt .xz; the caller compresses once per run.
+        packed = Path(os.environ['C3_SCOPED_RPC_XZ']).read_bytes()
         proof_fd = namespace['receive_proof'](stack, io.BytesIO(packed), len(packed), len(proof), hashlib.sha256(proof).hexdigest())
     result = namespace['observe'](wire, proof_fd, profiles=profiles, xray=xray, unit_reader=unit)
 del result['flock']

@@ -111,6 +111,11 @@ async function main() {
         throw new Error(`native stage readiness failed at ${name}${failed ? `: ${failed.diagnostic}` : ''}`);
     }
     const { planDigest } = evidencePlan;
+    // Compress the RPC helper once, as the product ships a prebuilt .xz.
+    const rpcXz = path.join(work, 'scoped-rpc.xz');
+    fs.writeFileSync(rpcXz, require('node:child_process').execFileSync('/usr/bin/python3', ['-I', '-B', '-c',
+        'import lzma,sys;sys.stdout.buffer.write(lzma.compress(open(sys.argv[1],"rb").read()))', rpc],
+        { maxBuffer: 64 << 20, timeout: 120000 }), { mode: 0o600, flag: 'wx' });
     function native(request, mode) {
         const processes = Object.fromEntries(['main', 'bridge'].map(profile => {
             const { child, file } = active.get(key(request.nodeId, profile));
@@ -120,7 +125,8 @@ async function main() {
         return JSON.parse(run('/usr/bin/python3', ['-I', '-B', path.join(__dirname, 'scoped-path-native-fixture.py'), xray, rpc, mode], {
             input: JSON.stringify({ binding: request.binding, pins: request.pins, held: false, processes, apiPort, listeners,
                 ...(mode === 'rpc' && { runtime: request.runtime, contexts: routes.map(row => row.context), tags: named.map(row => row.tag) }),
-            }), stdio: ['pipe', 'pipe', 'inherit'], env: { C3_CUTOVER_PARENT_NETNS: process.env.C3_CUTOVER_PARENT_NETNS },
+            }), stdio: ['pipe', 'pipe', 'inherit'], env: { C3_CUTOVER_PARENT_NETNS: process.env.C3_CUTOVER_PARENT_NETNS,
+                C3_SCOPED_RPC_XZ: rpcXz },
         }));
     }
     const make = plan => createOrdinaryScopedPathObserver({ plan, deadline: performance.now() + 55000,
@@ -133,10 +139,13 @@ async function main() {
     const observe = (observer, phase) => observer.observePath(phase, identity,
         Object.fromEntries([...active.entries()].map(([id, row]) => [id, pin(row.file)])));
     try {
-        const forward = make(evidencePlan), inverse = make(evidencePlan);
+        // Each Apply has its own observer deadline: open forward after inverse.
+        const inverse = make(evidencePlan);
+        let forward;
         await stage('before', evidencePlan.restored);
-        for (const [observer, phase] of [[inverse, 'prepared'], [inverse, 'cutover'], [inverse, 'restored'],
-            [forward, 'prepared'], [forward, 'cutover'], [forward, 'final']]) {
+        for (const [direction, phase] of [['inverse', 'prepared'], ['inverse', 'cutover'], ['inverse', 'restored'],
+            ['forward', 'prepared'], ['forward', 'cutover'], ['forward', 'final']]) {
+            const observer = direction === 'inverse' ? inverse : (forward ??= make(evidencePlan));
             await stage(phaseImage[phase], evidencePlan[phase]);
             if (observer === inverse && phase === 'prepared') {
                 const wrong = planOrdinaryScopedPathObservations(images, { fallbackIP: '198.51.100.8', geoIPs });
