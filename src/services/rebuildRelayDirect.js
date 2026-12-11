@@ -1223,6 +1223,9 @@ const accountProfileReceivers = new Map([
     // 1.6.53 restores the installed stock pinned NET format.
     ['219e70aa4ecf39bb2bea18cce9f4de2d0f4c3f566b238f1ba91398c327bc28dc',
         'a8b2047f71826e93b30136072235824887a76176abe215b7b91c03654c4ee689'],
+    // DIRECT with the scoped MAIN preimage metadata reader.
+    ['f84e41d9a0f8a458a832eca54a7ed6879e273319a804e9fa5bcfcc36bb390b95',
+        '757644a6c3f1c6a4e65ab5047b6740026c82a60631c8c29a5a5cf6795fba0346'],
 ]);
 function supportsAccountProfileApply() {
     try {
