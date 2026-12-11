@@ -280,7 +280,7 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, p
             bridge = await recoveryPhase('prepare:callback', () => prepare({ identity, roster, verify: verifyBridge, state: structuredClone(state) }));
             need(['observe', 'open', 'close'].every(method => typeof bridge?.[method] === 'function'), 'prepare:bridge-contract');
             const scoped = state.version === 4;
-            const { chains, steps, pendingPins } = await recoveryPhase('history:chain', () =>
+            const { chains, steps, pendingPins, legacyPending } = await recoveryPhase('history:chain', () =>
                 (scoped ? scopedHistory : history)(state, artifacts, bridge.stepNodes, roster));
             nodes = [...chains.keys()].sort();
             const images = new Map(), positions = new Map(), work = [], reconciled = [];
@@ -308,7 +308,27 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, p
             };
             const pending = new Map();
             const inverse = row => action('restore', row.stepId, row.nodeId, row.after, row.before,
-                row.pendingForward ? row.before.generation : undefined);
+                row.preimageGeneration ?? (row.pendingForward ? row.before.generation : undefined));
+            if (legacyPending) {
+                const { nodeId, stepId, before, after, pin, bind } = legacyPending;
+                const reason = `pending:${nodeId}:history`;
+                const saved = await recoveryPhase(reason, () => get(`${id}:intent:restore:${stepId}`));
+                let metadata;
+                if (saved !== null) {
+                    // This exact receipt is published only after historical
+                    // proof and native preflight. Resume after the DIRECT
+                    // manifest has already advanced, without reading live mode.
+                    metadata = saved.target?.metadata;
+                    need(Array.isArray(metadata) && metadata.length === 3 &&
+                        equal(saved, receipt('intent', action('restore', stepId, nodeId,
+                            { bytes: after, metadata }, { bytes: before, metadata }))), reason);
+                } else if (images.get(nodeId).bytes.equals(after) && bridge.readHistoricalMain) {
+                    await verify();
+                    metadata = await recoveryPhase(reason, () => bridge.readHistoricalMain(nodeId, pin));
+                    await verify();
+                }
+                if (metadata !== undefined) steps.unshift(bind(metadata));
+            }
             for (const row of steps) {
                 const result = await progress(inverse(row));
                 if (result.closed) {
@@ -322,16 +342,22 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, p
             }
             for (const [nodeId, chain] of chains) {
                 const image = images.get(nodeId);
-                const position = chain.images.findLastIndex((candidate, index) => index <= chain.cap && matchesImage(image, candidate));
-                if (position < 0) mismatch(nodeId);
                 const started = pending.get(nodeId);
+                const pin = pendingPins?.get(nodeId);
+                // A later, unacknowledged forward candidate cannot shadow an
+                // earlier inverse whose intent is already durable.
+                const cap = started && pin?.forwardIndex ? Math.min(chain.cap, started.index) : chain.cap;
+                const position = chain.images.findLastIndex((candidate, index) => index <= cap && matchesImage(image, candidate));
+                if (position < 0) mismatch(nodeId);
                 if (scoped) {
-                    const pin = pendingPins.get(nodeId);
                     const original = !started && chain.cap === chain.images.length - 1;
                     const liveGeneration = image.generation.join(':');
-                    if (image.agent !== 'ready' || (original && pin &&
-                        (digest(image.bytes) !== pin.sha256 || liveGeneration !== pin.generation))) mismatch(nodeId);
-                    if (original && position > 0 && chain.images[position].generation !== liveGeneration) mismatch(nodeId);
+                    if (image.agent !== 'ready') mismatch(nodeId);
+                    if (original && pin) {
+                        if (position === pin.forwardIndex) {
+                            if (equal(image.generation.slice(0, 2), pin.generation.split(':').slice(0, 2))) mismatch(nodeId);
+                        } else if (!image.bytes.equals(pin.bytes) || liveGeneration !== pin.generation) mismatch(nodeId);
+                    } else if (original && position > 0 && chain.images[position].generation !== liveGeneration) mismatch(nodeId);
                 }
                 if (started) {
                     need(position === started.index - 1 && image.agent === 'ready', `pending:${nodeId}:state`);
@@ -411,8 +437,9 @@ function createMainCutoverResolution({ db, locks, journal, artifacts, prepare, p
                 if (!failed) throw error;
             } finally { bridgeLive = false; }
         }
+        const notDispatched = state.version === 4 && !restored && state.confirmed.length === 0;
         const terminal = { _id: id, version: 1, kind: 'terminal', identity, head: state.head,
-            status: state.version === 4 && !restored ? 'not-dispatched' : 'rolled-back', nodes, finishedAt: new Date() };
+            status: notDispatched ? 'not-dispatched' : 'rolled-back', nodes, finishedAt: new Date() };
         // The append-only receipt consumes release authorization. A subsequent
         // request only reads it and the retained row after an ambiguous delete.
         let releaseProofFailure;

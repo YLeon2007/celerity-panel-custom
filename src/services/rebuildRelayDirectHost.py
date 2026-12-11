@@ -5330,13 +5330,57 @@ def reattest_sample(request, backup, *, observe_main_tcp=None):
 SCOPED_AUTHORITY_READ = 'observe-ordinary-scoped-authority'
 
 
+def scoped_preimage_metadata(request, pin):
+    bad = 'ROLLBACK_DRIFT'
+    need(type(pin) is dict and set(pin) == {'sha256', 'generation'} and
+         type(pin['sha256']) is str and re.fullmatch(r'[a-f0-9]{64}', pin['sha256']) and
+         type(pin['generation']) is str and re.fullmatch(r'(?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2}',
+                                                        pin['generation']), 'CANDIDATE_INVALID')
+    generation = [int(leaf) for leaf in pin['generation'].split(':')]
+    expected = manifest_path(request['backupId'])
+
+    def sample():
+        require_machine(request['machineId'])
+        foreign_no_pending()
+        package_no_pending()
+        removal_owned_dirs()
+        with directory(VAULT, private=True) as vault, directory(os.path.dirname(expected), private=True) as owner:
+            dirs = [directory_pin(os.fstat(fd)) for fd in (vault, owner)]
+            stamp = remove_generation(expected)
+            path, manifest, backup, _ = owned_installation(request)
+            need(path == expected and stamp is not None and manifest == entry(encode(backup)), bad)
+            recovery_scan(os.path.dirname(path), lambda name: name != 'manifest.json', private=True)
+            applied = backup['currentApply']
+            need(set(applied) == {'nodeId', 'files', 'bridgeActive', 'bridgeUnit', 'tcp'} and
+                 set(applied['files']) == {'main', 'bridge'} and type(applied['bridgeActive']) is bool and
+                 applied['nodeId'] == request['nodeId'] and 'bridge' not in backup['after'] and
+                 'applyPending' not in backup and 'accountMapPorts' not in backup, bad)
+            record, incoming = applied['files']['main']
+            mode, uid, gid = record['mode'], record.get('uid', 0), record['gid']
+            need(set(record) in ({'data', 'mode', 'gid'}, {'data', 'mode', 'uid', 'gid'}) and
+                 all(type(n) is int and 0 <= n < 2**32 for n in (mode, uid, gid)) and mode <= 0o777 and not mode & 0o022 and
+                 record['data'] == pin['sha256'] and encode(incoming) == encode(generation), bad)
+            need(remove_generation(path) == stamp and read(path, 2 * MAX_FILE) == manifest and
+                 remove_generation(path) == stamp, bad)
+        return dirs, stamp, digest(raw(manifest)), [mode, uid, gid]
+
+    # The receipt may still pin the historical MAIN after the forward publish.
+    # Read its exact predecessor only. The held inverse performs its own CAS.
+    first = sample()
+    need(first == sample() and time.monotonic() < DEADLINE, bad)
+    return {'sha256': pin['sha256'], 'generation': pin['generation'], 'metadata': first[3]}
+
+
 def observe_ordinary_scoped_authority(request):
     bad = 'ROLLBACK_DRIFT'
-    need(set(request) == {'action', 'machineId', 'backupId', 'nodeId', 'network'}
+    fields = {'action', 'machineId', 'backupId', 'nodeId', 'network'}
+    need(set(request) in (fields, fields | {'preimage'})
          and all(type(request[key]) is str and re.fullmatch(pattern, request[key])
                  for key, pattern in (('machineId', r'[a-f0-9]{32}'), ('backupId', r'[a-f0-9]{32}'),
                                       ('nodeId', r'[a-f0-9]{24}'))), 'CANDIDATE_INVALID')
     routing(request['network'])
+    if 'preimage' in request:
+        return scoped_preimage_metadata(request, request['preimage'])
 
     # A held MAIN receiver already owns this directory's exclusive flock.
     # Fence two settled physical samples without taking another flock. The

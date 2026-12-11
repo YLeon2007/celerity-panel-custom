@@ -22,12 +22,12 @@
     },
     {
       "path": "rebuildRelayDirectHost.py",
-      "size": 493159,
-      "sha256": "219e70aa4ecf39bb2bea18cce9f4de2d0f4c3f566b238f1ba91398c327bc28dc"
+      "size": 495966,
+      "sha256": "f84e41d9a0f8a458a832eca54a7ed6879e273319a804e9fa5bcfcc36bb390b95"
     }
   ],
-  "sha256": "a8b2047f71826e93b30136072235824887a76176abe215b7b91c03654c4ee689",
-  "directSize": 121900,
+  "sha256": "757644a6c3f1c6a4e65ab5047b6740026c82a60631c8c29a5a5cf6795fba0346",
+  "directSize": 122284,
   "main": {
     "sources": [
       {
@@ -52,13 +52,13 @@
       },
       {
         "path": "rebuildTransitMainWire.py",
-        "size": 25953,
-        "sha256": "8f6b00dac425d492e5b89cf6f60fca2fe582323ca4355ee63b84be9f7474d257"
+        "size": 25979,
+        "sha256": "62ad12e1afffec368b249120ac6f47f6d5e0b5404b494b570bbb6b98cd030ad4"
       },
       {
         "path": "rebuildTransitDirectReceipt.py",
-        "size": 29042,
-        "sha256": "729723270fb4e43d16bcda4b5523d21f8e0c75c5c273e67c79428f2153f509a5"
+        "size": 29521,
+        "sha256": "76741f8bbc4f8f53b8eca31dd122e78e6c57d2f267c8e269ff62e38d7c386d6f"
       },
       {
         "path": "rebuildTransitMainReceiver.py",
@@ -66,8 +66,8 @@
         "sha256": "f1b8f559d86a599391c53e93bb64219466295f8e9774e947a11e33e60da3524f"
       }
     ],
-    "sha256": "20d673cd7143f53fbb8914b3209a77fd1bbc2047ee251a0f76af439ba6daeaec",
-    "size": 40140
+    "sha256": "501990d44b89eedf89411bb49bf10c72eedfc3181eb777d34f1e83ea9039db17",
+    "size": 40292
   },
   "dictionary": {
     "161": "\n    ",

@@ -26,7 +26,8 @@ async function fixture(t, options = {}) {
     const identity = { scope, operationId: scope, fenceId, planDigest: sha('fixture plan') };
     const rows = options.rows ?? [[nodeA, 'initial-A', 'one-A'], [nodeB, 'initial-B', 'one-B'], [nodeA, 'one-A', 'two-A']];
     const steps = rows.map(([nodeId, before, after], i) => options.scoped
-        ? { id: `step-${i + 1}`, phase: i ? 'retire' : 'cutover', nodeId, beforeSha256: sha(bytes(before)), afterSha256: sha(bytes(after)) }
+        ? { id: `step-${i + 1}`, phase: options.prepareFirst ? (i ? 'cutover' : 'prepare') : (i ? 'retire' : 'cutover'),
+            nodeId, beforeSha256: sha(bytes(before)), afterSha256: sha(bytes(after)) }
         : { id: `prepare-${i + 1}`, phase: 'prepare', window: 'main-agent' });
     const roster = [...new Set([...rows.map(([nodeId]) => nodeId), ...(options.observerPeers ?? [])])].sort();
     const plan = { ...identity, steps }, current = new Map(), byStep = new Map(steps.map((step, i) => [step.id, rows[i]]));
@@ -93,15 +94,25 @@ async function fixture(t, options = {}) {
         observe: () => assert.fail('old executor must stay idle'),
     } });
     const execution = options.scoped ? await reserveOrdinaryCutover(journal, plan, tx => {
-        const step = steps[0];
-        const [nodeId, source, target] = rows[0];
         const seal = (id, side, data) => artifacts.seal({ plan, step: { id } }, side, data);
-        tx.record({ type: 'barrier', phase: 'prepared', proof: seal('barrier-prepared', 'confirmed', bytes('path')) });
-        const start = current.get(nodeId).snapshot;
-        tx.record({ type: 'intent', direction: 'forward', stepId: step.id,
-            before: seal(step.id, 'before', bytes(source)), desired: seal(step.id, 'desired', bytes(target)),
-            generation: seal(step.id, 'confirmed', json({ sha256: step.beforeSha256, generation: start.generation.join(':') })) });
-        if (options.noAck) return;
+        const barrier = phase => tx.record({ type: 'barrier', phase, proof: seal(`barrier-${phase}`, 'confirmed', bytes('path')) });
+        const intent = (step, [nodeId, source, target], direction = 'forward') => {
+            const id = direction === 'forward' ? step.id : `${step.id}-inverse`;
+            const start = current.get(nodeId).snapshot;
+            const pin = { sha256: sha(bytes(source)), generation: start.generation.join(':') };
+            if (options.scopedIntentMetadata) pin.metadata = start.metadata;
+            tx.record({ type: 'intent', direction, stepId: step.id,
+                before: seal(id, 'before', bytes(source)), desired: seal(id, 'desired', bytes(target)),
+                generation: seal(id, 'confirmed', json(pin)) });
+        };
+        if (steps[0].phase === 'cutover') barrier('prepared');
+        const step = steps[0], [nodeId, , target] = rows[0];
+        intent(step, rows[0]);
+        if (options.noAck) {
+            if (options.prepareFirst) tx.record({ type: 'failure', stepId: step.id, direction: 'forward',
+                detail: { code: `STEP:prepare:PATH_UNPROVED:${nodeId}`, nodeId } });
+            return;
+        }
         set(nodeId, bytes(target));
         const { generation, metadata, xray } = current.get(nodeId).snapshot;
         const readback = { sha256: step.afterSha256, generation: generation.join(':') };
@@ -109,9 +120,16 @@ async function fixture(t, options = {}) {
             runtimeProofSha256: sha('runtime fixture') };
         tx.record({ type: 'ack', confirmed: seal(`${step.id}-result`, 'confirmed',
             Buffer.from(`${JSON.stringify(readback)}\n${JSON.stringify(evidence)}\nruntime fixture`)) });
+        if (options.scopedNext || options.scopedApplied) barrier('cutover');
+        if (options.scopedNext) {
+            intent(steps[1], rows[1]);
+            if (options.scopedNext === 'inverse') {
+                tx.record({ type: 'refused', proof: seal('step-2-result', 'confirmed', bytes('no effect')) });
+                intent(step, [nodeId, target, rows[0][1]], 'rollback');
+            }
+        }
         if (options.failure) tx.record({ type: 'failure', detail: { code: `BARRIER:cutover:PATH_EXEC:${nodeId}`, nodeId } });
         if (options.scopedApplied) {
-            tx.record({ type: 'barrier', phase: 'cutover', proof: seal('barrier-cutover', 'confirmed', bytes('path')) });
             const pins = Object.fromEntries(roster.flatMap(peer => [
                 [`${peer}:main`, pinFor(peer, 'main')], [`${peer}:bridge`, pinFor(peer, 'bridge')],
             ]));
@@ -286,9 +304,162 @@ test('scoped v4 after the cutover ACK restores only the sealed preimage and neve
 });
 
 test('scoped v4 proves the opening state before releasing a no-dispatch owner', async t => {
-    const f = await fixture(t, { scoped: true, noAck: true });
-    assert.equal((await f.resolver().resolve(f.scope)).status, 'not-dispatched');
+    for (const scopedIntentMetadata of [false, true]) {
+        await t.test(scopedIntentMetadata ? 'intent with metadata' : 'historical intent', async t => {
+            const f = await fixture(t, { scoped: true, noAck: true, scopedIntentMetadata });
+            assert.equal((await f.resolver().resolve(f.scope)).status, 'not-dispatched');
+            assert.equal(f.retained(), false);
+            assert(!f.events.includes('open'));
+            f.assertUntouchedJournal();
+        });
+    }
+});
+
+test('scoped v4 rolls back a ready pending forward from the sealed desired MAIN without an ACK', async t => {
+    const f = await fixture(t, { scoped: true, noAck: true, scopedIntentMetadata: true, rows: [[nodeA, 'old', 'desired']] });
+    assert.equal(f.original.pending.direction, 'forward');
+    assert.equal(f.original.confirmed.length, 0);
+    f.set(nodeA, bytes('desired'));
+    const resolver = f.resolver({ warn() {} });
+    const result = await resolver.resolve(f.scope);
+    assert.equal(result.status, 'rolled-back');
+    assert.deepEqual(effects(f), ['restore:step-1']);
+    assert.equal(f.current.get(nodeA).snapshot.data, bytes('old').toString('base64'));
     assert.equal(f.retained(), false);
+    assert.deepEqual([...f.receipts.values()].map(row => row.kind), ['intent', 'done', 'terminal']);
+    assert.deepEqual(await resolver.getTerminal(f.scope), result);
+    f.assertUntouchedJournal();
+});
+
+test('legacy pending prepare requires an independent MAIN pin and can resume an already-written inverse', async t => {
+    for (const trial of ['match', 'missing', 'other metadata', 'lost inverse reply']) await t.test(trial, async t => {
+        const f = await fixture(t, { scoped: true, noAck: true, prepareFirst: true,
+            rows: [[nodeA, 'old', 'desired'], [nodeB, 'peer', 'peer-2']] });
+        const old = f.current.get(nodeA).snapshot;
+        f.set(nodeA, bytes('desired'));
+        let reads = 0;
+        const resolver = f.resolver({ warn() {}, async prepare(ctx) {
+            return { ...await f.prepare(ctx), async readHistoricalMain(id, pin) {
+                assert.equal(id, nodeA);
+                assert.deepEqual(pin, { sha256: sha(bytes('old')), generation: old.generation.join(':') });
+                assert.equal(++reads, 1);
+                if (trial === 'missing') return;
+                return trial === 'other metadata' ? [0o644, 0, 0] : old.metadata;
+            } };
+        } });
+        const apply = f.model.apply;
+        f.model.apply = async work => {
+            assert.deepEqual(work.preimageGeneration, old.generation);
+            assert.deepEqual(work.target.metadata, old.metadata);
+            await apply(work);
+            if (trial === 'lost inverse reply') throw Error('modeled lost inverse reply');
+            return true;
+        };
+        const first = await resolver.resolve(f.scope);
+        if (trial === 'missing' || trial === 'other metadata') {
+            assert.equal(first.reason, 'mismatch');
+            assert.equal(f.retained(), true);
+            assert(!f.events.includes('open'));
+            assert.equal(f.receipts.size, 0);
+        } else {
+            assert.equal(first.status, trial === 'match' ? 'rolled-back' : 'unknown');
+            if (trial === 'lost inverse reply') assert.equal((await resolver.resolve(f.scope)).status, 'rolled-back');
+            assert.deepEqual(effects(f), ['restore:step-1']);
+            assert.equal(f.retained(), false);
+        }
+        assert.equal(reads, 1);
+        f.assertUntouchedJournal();
+    });
+});
+
+test('scoped v4 retains a pending forward when the live MAIN cannot prove its outcome', async t => {
+    for (const [name, data, alter, reason = 'mismatch', scopedIntentMetadata = true] of [
+        ['foreign bytes', 'foreign', () => {}],
+        ['desired at incoming generation', 'desired', (value, before) => { value.snapshot.generation = before.generation; }],
+        ['desired on unchanged inode', 'desired', (value, before) => {
+            value.snapshot.generation = [...before.generation.slice(0, 2), '1000'];
+        }],
+        ['before at a changed generation', 'old', () => {}],
+        ['desired with mismatching metadata', 'desired', value => { value.snapshot.metadata[0] ^= 0o040; }],
+        ['before with mismatching metadata', 'old', (value, before) => {
+            value.snapshot.generation = before.generation;
+            value.snapshot.metadata[0] ^= 0o040;
+        }],
+        ['desired with stopped agent', 'desired', value => { value.agent = 'stopped'; }],
+        ['desired with unproved loaded MAIN', 'desired', value => { value.loaded = false; }, `observe:${nodeA}:loaded`],
+        ['historic intent missing independent metadata', 'desired', () => {}, 'mismatch', false],
+    ]) {
+        await t.test(name, async t => {
+            const f = await fixture(t, { scoped: true, noAck: true, scopedIntentMetadata, rows: [[nodeA, 'old', 'desired']] });
+            const before = f.current.get(nodeA).snapshot;
+            f.set(nodeA, bytes(data));
+            alter(f.current.get(nodeA), before);
+            const live = structuredClone(f.current.get(nodeA));
+            const result = await f.resolver({ warn() {} }).resolve(f.scope);
+            assert.equal(result.status, 'unknown');
+            assert.equal(result.reason, reason);
+            if (reason === 'mismatch') assert.deepEqual(result.profiles, [{ nodeId: nodeA, label: 'main' }]);
+            assert.equal(f.retained(), true);
+            assert.equal(f.receipts.size, 0);
+            assert(!f.events.includes('open'));
+            assert.deepEqual(f.current.get(nodeA), live);
+            f.assertUntouchedJournal();
+        });
+    }
+});
+
+test('scoped v4 uses a historical same-node ACK for pending metadata and rolls back in reverse order', async t => {
+    for (const applied of [false, true]) {
+        await t.test(applied ? 'pending physically applied' : 'pending still at its incoming pin', async t => {
+            const f = await fixture(t, { scoped: true, scopedNext: 'forward', rows: [[nodeA, 'old', 'middle'], [nodeA, 'middle', 'desired']] });
+            if (applied) f.set(nodeA, bytes('desired'));
+            const result = await f.resolver({ warn() {} }).resolve(f.scope);
+            assert.equal(result.status, 'rolled-back');
+            assert.deepEqual(effects(f), applied ? ['restore:step-2', 'restore:step-1'] : ['restore:step-1']);
+            assert.equal(f.current.get(nodeA).snapshot.data, bytes('old').toString('base64'));
+            assert.equal(f.retained(), false);
+            f.assertUntouchedJournal();
+        });
+    }
+});
+
+test('scoped v4 reconciles a lost recovery inverse ACK for a pending forward only at the ready preimage', async t => {
+    const f = await fixture(t, { scoped: true, noAck: true, scopedIntentMetadata: true, rows: [[nodeA, 'old', 'desired']] });
+    f.set(nodeA, bytes('desired'));
+    f.model.apply = () => { throw Error('lost inverse ACK'); };
+    const resolver = f.resolver({ warn() {} });
+    assert.equal((await resolver.resolve(f.scope)).status, 'unknown');
+    assert.equal((await resolver.resolve(f.scope)).reason, `pending:${nodeA}:state`);
+    f.set(nodeA, bytes('old'), 'stopped');
+    assert.equal((await resolver.resolve(f.scope)).status, 'unknown');
+    assert.equal(f.retained(), true);
+    assert.deepEqual([...f.receipts.values()].map(row => row.kind), ['intent']);
+    f.current.get(nodeA).agent = 'ready';
+    assert.equal((await resolver.resolve(f.scope)).status, 'rolled-back');
+    assert.deepEqual(effects(f), ['restore:step-1']);
+    assert.equal(f.retained(), false);
+    f.assertUntouchedJournal();
+});
+
+test('scoped v4 does not confuse an interrupted inverse with a pending forward to the same bytes', async t => {
+    const f = await fixture(t, { scoped: true, scopedNext: 'forward', rows: [[nodeA, 'old', 'middle'], [nodeA, 'middle', 'old']] });
+    f.model.apply = () => { f.set(nodeA, bytes('old')); throw Error('lost inverse ACK'); };
+    const resolver = f.resolver({ warn() {} });
+    assert.equal((await resolver.resolve(f.scope)).status, 'unknown');
+    assert.equal((await resolver.resolve(f.scope)).status, 'rolled-back');
+    assert.deepEqual(effects(f), ['restore:step-1']);
+    assert.equal(f.retained(), false);
+    f.assertUntouchedJournal();
+});
+
+test('scoped v4 keeps a historical pending native inverse at its incoming pin', async t => {
+    const f = await fixture(t, { scoped: true, scopedNext: 'inverse', rows: [[nodeA, 'old', 'middle'], [nodeA, 'middle', 'desired']] });
+    assert.equal(f.original.pending.direction, 'rollback');
+    f.set(nodeA, bytes('old'));
+    const result = await f.resolver({ warn() {} }).resolve(f.scope);
+    assert.equal(result.reason, 'mismatch');
+    assert.equal(f.retained(), true);
+    assert.equal(f.receipts.size, 0);
     assert(!f.events.includes('open'));
     f.assertUntouchedJournal();
 });

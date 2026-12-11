@@ -1134,7 +1134,7 @@ async function applyRelayNetwork(run, machineId, state, action, proof, merged = 
     return publishing ? reply : reply.proof;
 }
 
-async function observeOrdinaryScopedAuthority(run, machineId, nodeId, state) {
+async function observeOrdinaryScopedAuthority(run, machineId, nodeId, state, preimage) {
     const invalid = 'ORDINARY_SCOPED_AUTHORITY_UNPROVED';
     const { backupId, rebuildMachineId, rebuildInstallToken, clientCidr, tproxyPort, fwmark, routeTable } = state;
     requireThat(tokenMatches(TOKEN, machineId) && machineId.length === 32 && rebuildMachineId === machineId
@@ -1142,10 +1142,20 @@ async function observeOrdinaryScopedAuthority(run, machineId, nodeId, state) {
         && tokenMatches(/^[a-f0-9]{24}(?![\s\S])/, nodeId)
         && tokenMatches(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/, rebuildInstallToken), invalid);
     const network = removeNetwork({ clientCidr, tproxyPort, fwmark, routeTable }, invalid);
+    requireThat(preimage === undefined || preimage && tokenMatches(PIN, preimage.sha256) &&
+        typeof preimage.generation === 'string' && /^(?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2}(?![\s\S])/.test(preimage.generation), invalid);
     const { command, stdin } = directRequest('-k 4s 125s', JSON.stringify({ action: 'observe-ordinary-scoped-authority',
-        machineId, backupId, nodeId, network }));
+        machineId, backupId, nodeId, network, ...(preimage && { preimage: { sha256: preimage.sha256, generation: preimage.generation } }) }));
     const result = await run(command, { stdin, timeout: TIMEOUT, maxOutputBytes: 256 });
     if (runtimeIdentityFrame(result)) throw identityChanged();
+    if (preimage) {
+        requireThat(result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string' && result.stdout.length <= 256, invalid);
+        const { sha256, generation, metadata } = JSON.parse(result.stdout);
+        requireThat(sha256 === preimage.sha256 && generation === preimage.generation &&
+            Array.isArray(metadata) && metadata.length === 3 && metadata.every(n => Number.isSafeInteger(n) && n >= 0) &&
+            result.stdout === `${JSON.stringify({ sha256, generation, metadata })}\n`, invalid);
+        return { sha256, generation, metadata };
+    }
     const match = result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string'
         && /^\{"authority":"([a-f0-9]{64})","receipt":"([a-f0-9]{64})","generation":"((?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2})"\}\n(?![\s\S])/.exec(result.stdout);
     requireThat(match, invalid);

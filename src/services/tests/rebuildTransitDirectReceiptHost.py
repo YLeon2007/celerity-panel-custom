@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 # The shared DIRECT fixture accepts a source override on its own CLI; don't
 # pass unittest's test selector through to it. It installs a native-I/O veto.
@@ -23,7 +24,7 @@ from rebuildTransitMainWindowHost import System
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from rebuildTransitDirectReceipt import DirectReceipt, direct_main_wire, FINAL, LEGACY_NET, MAIN_DRIFT, UNCONFIRMED, UNPROVED, WRITERS
-from rebuildTransitMainSession import HostMainFlock, HostMainSession, WindowError
+from rebuildTransitMainSession import HostMainFlock, HostMainSession, STOP, WindowError
 import rebuildTransitMainWindow as window
 from rebuildTransitMainWindow import XRAY_PROPS
 
@@ -153,11 +154,18 @@ class ReceiptFixture(unittest.TestCase):
         self.proofs.append('independent')
         return self.permit_final and final.main.data == self.loaded
 
-    def session(self, flock=None, *, rollback=False):
-        return HostMainSession(self.run_model, lambda: True, self.runtime, frozenset({'client'}),
-                               main=self.main, cgroup_root=self.cg, lock_dir=self.lock,
-                               clock=lambda: self.manager.now, sleep=self.manager.sleep, flock=flock,
-                               verify_rollback_scope=(lambda: True) if rollback else None)
+    def session(self, flock=None, *, rollback=False, scoped=False):
+        def run(argv, timeout):
+            if scoped and tuple(argv) == STOP:
+                session._guard_stop_handoff(session._window._old, session._window._xray, None)
+            return self.run_model(argv, timeout)
+        session = HostMainSession(run, lambda: True, self.runtime, frozenset({'client'}),
+                                  main=self.main, cgroup_root=self.cg, lock_dir=self.lock,
+                                  clock=lambda: self.manager.now, sleep=self.manager.sleep, flock=flock,
+                                  verify_rollback_scope=(lambda: True) if rollback else None,
+                                  bridge=self.f.physical(self.h['BRIDGE']) if scoped else None,
+                                  bridge_invocation=(lambda: None) if scoped else None)
+        return session
 
     def capture(self, session, **overrides):
         rollback = overrides.get('rollback')
@@ -213,6 +221,12 @@ class RecoveryReceiptHost(ReceiptFixture):
                     preimageGeneration=list(map(str, publication.before.generation)))
 
     def test_pending_inverse_restores_raw_preimage_with_stock_receipt_cas(self):
+        self.pending_inverse(scoped=False)
+
+    def test_scoped_pending_inverse_with_ready_agent_and_historical_direct_receipt(self):
+        self.pending_inverse(scoped=True)
+
+    def pending_inverse(self, *, scoped):
         prior = self.manifest()
         old_pin = prior['currentApply']['files']['main']
         proof = self.pending_publication()
@@ -222,12 +236,24 @@ class RecoveryReceiptHost(ReceiptFixture):
         self.assertNotEqual(prior['currentApply']['tcp'], self.h['apply_tcp_pin'](self.f.rows, x, b))
         with self.session() as session, self.assertRaises(WindowError):
             self.capture(session)  # The ordinary path still refuses this exact mixed state.
+        if scoped:
+            self.manager.active = True
+            self.manager.events.write_text('populated 1\nfrozen 0\n')
+            self.manager.inv = '1' * 32
+            pin = dict(sha256=proof['targetSha256'], generation=':'.join(proof['preimageGeneration']))
+            self.assertEqual(self.call(self.h['SCOPED_AUTHORITY_READ'], preimage=pin),
+                             {**pin, 'metadata': [old_pin[0]['mode'], old_pin[0].get('uid', 0), old_pin[0]['gid']]})
+            for wrong in (dict(pin, sha256=proof['currentSha256']), dict(pin, generation='1:2:3')):
+                self.assertEqual(self.f.call(self.h['SCOPED_AUTHORITY_READ'], preimage=wrong)[0], 70)
         deadline = time.monotonic() + 10
-        wire = direct_main_wire(lambda _, flock: self.session(flock, rollback=True),
+        scope = str(uuid4())
+        binding = dict(scope=scope, operationId=scope, fenceId=str(uuid4()),
+                       planDigest='c' * 64, nodeId=self.f.node) if scoped else None
+        wire = direct_main_wire(lambda _, flock: self.session(flock, rollback=not scoped, scoped=scoped),
                                 direct=SimpleNamespace(**(self.h | {'DEADLINE': deadline})),
                                 machine_id=self.f.machine, backup_id=self.f.token, node_id=self.f.node,
                                 network=self.f.network, verify_writers=lambda: True,
-                                prove_final=lambda final, _: self.final_proof(final), rollback_steps=[proof])
+                                prove_final=lambda final, _: self.final_proof(final), rollback_steps=[proof], scoped_stop=binding)
         query, tx = os.pipe()
         rx, reply = os.pipe()
         result = []
@@ -252,7 +278,15 @@ class RecoveryReceiptHost(ReceiptFixture):
 
                 request('hold')
                 opening = request('read', stepId=proof['stepId'], direction='rollback')
-                request('stop')
+                stop = {}
+                if scoped:
+                    def parts(fields, item):
+                        return [item[key] for key in fields]
+                    frame = ['rebuild-main-stop-before-v1',
+                             [proof['currentSha256'], *parts(('metadata', 'generation', 'xray'), opening)],
+                             parts(('sha256', 'metadata', 'generation', 'invocationId'), opening['bridge']), opening['agent']]
+                    stop['beforeSha256'] = hashlib.sha256(json.dumps(frame, separators=(',', ':')).encode('ascii')).hexdigest()
+                request('stop', **stop)
                 target = base64.b64encode(self.original).decode('ascii')
                 pair = request('capture', target=target)
                 self.assertEqual(pair['desired'], target)
@@ -272,7 +306,7 @@ class RecoveryReceiptHost(ReceiptFixture):
             thread.join(timeout=11)
         self.assertEqual(result, [0])
         self.assertEqual(self.write_calls, 1)
-        self.assertEqual(self.effects(), ['stop', 'restart', 'restart', 'start'])
+        self.assertEqual(self.effects(), ['stop', 'restart', *(['stop'] if scoped else []), 'restart', 'start'])
         self.assertEqual(self.main.read_bytes(), self.original)
         final_generation = list(map(int, final['generation']))
         self.assertNotEqual(final_generation, old_pin[1])

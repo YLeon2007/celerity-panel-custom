@@ -180,6 +180,24 @@ test('read-only scoped MAIN uses the original socket and requires hold, release 
     });
 });
 
+test('scoped MAIN reports a denied transport binding on the exact unsent frame', async t => {
+    const f = fixture(t);
+    const frame = { action: 'publish', beforeSha256: 'a'.repeat(64), desiredSha256: 'b'.repeat(64) };
+    const encoded = JSON.stringify(frame), checks = [];
+    await f.transport.attest();
+    const held = await f.transport.openOrdinaryScopedMainWindow({ ...f.options, maxFrameBytes: 256, attestExit: true,
+        bootstrap: { ...f.options.bootstrap, scopedStop: {} },
+        verifyBeforeFrame(value) { assert.equal(value, encoded); return true; },
+        noteFrameCheckFailure(value, check) { checks.push([value, check]); },
+    });
+    f.state.binding = false;
+    await fails(held.request(frame), 'SSH_HELD_VERIFY');
+    await held.abortAndDrain();
+    assert.deepEqual(checks, [[encoded, 'transport-binding']]);
+    assert.deepEqual(f.writes, [PREAMBLE]);
+    assert.equal(f.socket.closed, true);
+});
+
 test('rollback uses the original socket and requires its successful SSH exit status', async t => {
     for (const attestExit of [true, false]) await t.test(`exit event=${attestExit}`, async t => {
         const f = fixture(t);

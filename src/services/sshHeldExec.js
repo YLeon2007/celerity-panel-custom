@@ -3,6 +3,7 @@
 const { constants } = require('node:buffer');
 const { performance } = require('node:perf_hooks');
 const { MAX_MAIN_PREAMBLE_BYTES } = require('./rebuildSshLimits');
+const { keepaliveTimeout, isKeepaliveTimeout, markScopedReceiverRefusal } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
 const error = (code, message) => Object.assign(new Error(`SSH held exec ${message}`), { code: `SSH_HELD_${code}` });
 const revoked = () => error('REVOKED', 'was revoked');
@@ -20,16 +21,19 @@ function deferred() {
 }
 
 function heldOptions(command, options) {
-    const { timeout, maxFrameBytes, maxReplyBytes = maxFrameBytes, verifyBeforeFrame, preamble, attestExit = false } = options ?? {};
+    const { timeout, maxFrameBytes, maxReplyBytes = maxFrameBytes, verifyBeforeFrame, preamble,
+        attestExit = false, scopedMainDiagnostics = false } = options ?? {};
     if (typeof command !== 'string' || !command || !Number.isInteger(timeout) || timeout < 1 || timeout > 0x7fffffff
         || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 2 || maxFrameBytes > constants.MAX_LENGTH
         || !Number.isSafeInteger(maxReplyBytes) || maxReplyBytes < 2 || maxReplyBytes > maxFrameBytes
-        || typeof verifyBeforeFrame !== 'function' || typeof attestExit !== 'boolean' || (preamble !== undefined &&
+        || typeof verifyBeforeFrame !== 'function' || typeof attestExit !== 'boolean'
+        || typeof scopedMainDiagnostics !== 'boolean' || (scopedMainDiagnostics && !attestExit) || (preamble !== undefined &&
             (!Buffer.isBuffer(preamble) || preamble.length < 1 || preamble.length > MAX_MAIN_PREAMBLE_BYTES))) {
         throw error('OPTIONS', 'requires a command, finite timeout, frame byte limit and verifier');
     }
     return { timeout, maxFrameBytes, verifyBeforeFrame, ...(preamble !== undefined && { preamble }),
-        ...(attestExit && { attestExit }), ...(maxReplyBytes !== maxFrameBytes && { maxReplyBytes }) };
+        ...(attestExit && { attestExit }), ...(scopedMainDiagnostics && { scopedMainDiagnostics }),
+        ...(maxReplyBytes !== maxFrameBytes && { maxReplyBytes }) };
 }
 
 // The caller owns the pin and gives us the original client/socket pair, not a
@@ -38,7 +42,8 @@ function heldOptions(command, options) {
 // stderr is not a side channel: any bytes there invalidate the exchange.
 // The private strict protocol requires canonical JSON and an actual SSH
 // exit-status event; a close code by itself is not an exit attestation.
-function openHeldExec(command, { timeout, maxFrameBytes, maxReplyBytes = maxFrameBytes, verifyBeforeFrame, preamble, attestExit }, {
+function openHeldExec(command, { timeout, maxFrameBytes, maxReplyBytes = maxFrameBytes, verifyBeforeFrame, preamble, attestExit,
+    scopedMainDiagnostics }, {
     client, socket, assertConnection, signal, onTerminal,
 }) {
     const deadline = performance.now() + timeout;
@@ -91,6 +96,20 @@ function openHeldExec(command, { timeout, maxFrameBytes, maxReplyBytes = maxFram
     }
 
     function abort() { stop(revoked()); }
+
+    function clientError(cause) {
+        const failure = revoked();
+        if (scopedMainDiagnostics && isKeepaliveTimeout(cause)) failure.message = keepaliveTimeout;
+        stop(failure);
+    }
+
+    function terminalProtocol() {
+        const failure = protocol();
+        // EOF/exit may arrive in the same event-loop turn as the complete
+        // refusal frame. Keep its allowlisted fields on the rejected request.
+        if (scopedMainDiagnostics) markScopedReceiverRefusal(failure, pending?.reply);
+        stop(failure);
+    }
 
     // Revocation fences a late affirmative verifier, but does not join it.
     // Handback needs both local joins, never an ACK from the remote helper.
@@ -178,7 +197,7 @@ function openHeldExec(command, { timeout, maxFrameBytes, maxReplyBytes = maxFram
     }
 
     function end(which) {
-        if (phase !== 'finishing') return stop(protocol());
+        if (phase !== 'finishing') return terminalProtocol();
         if (which === 'stdout') stdoutEnded = true;
         else stderrEnded = true;
         maybeFinish();
@@ -246,7 +265,7 @@ function openHeldExec(command, { timeout, maxFrameBytes, maxReplyBytes = maxFram
     try {
         signal.addEventListener('abort', abort, { once: true });
         for (const event of ['end', 'close', 'error']) {
-            listen(client, event, abort);
+            listen(client, event, event === 'error' ? clientError : abort);
             listen(socket, event, abort);
         }
         listen(socket, 'finish', abort);
@@ -262,12 +281,12 @@ function openHeldExec(command, { timeout, maxFrameBytes, maxReplyBytes = maxFram
             listen(stream, 'error', () => stop(io()));
             listen(stream.stderr, 'error', () => stop(io()));
             listen(stream, 'exit', (code, signalName) => {
-                if (phase !== 'finishing' || code !== 0 || signalName) stop(protocol());
+                if (phase !== 'finishing' || code !== 0 || signalName) terminalProtocol();
                 else if (exitObserved && attestExit) stop(protocol());
                 else exitObserved = true;
             });
             listen(stream, 'close', (code, signalName) => {
-                if (phase !== 'finishing' || code !== 0 || signalName || (attestExit && !exitObserved)) return stop(protocol());
+                if (phase !== 'finishing' || code !== 0 || signalName || (attestExit && !exitObserved)) return terminalProtocol();
                 channelClosed = true;
                 maybeFinish();
             });

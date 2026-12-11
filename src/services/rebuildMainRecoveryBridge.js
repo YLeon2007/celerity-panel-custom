@@ -113,6 +113,17 @@ function createMainRecoveryBridge({ stepNodes, touchedNodes, managedByNode, node
         return fence(entry);
     }
 
+    async function readHistoricalMain(nodeId, pin) {
+        if (!scopedIdentity || !directStates.has(nodeId)) return;
+        const entry = getEntry(nodeId);
+        await fence(entry);
+        need(typeof entry.transport.readOrdinaryScopedDirectPreimage === 'function');
+        const saved = await entry.transport.readOrdinaryScopedDirectPreimage(pin);
+        await fence(entry);
+        need(saved?.sha256 === pin.sha256 && saved.generation === pin.generation);
+        return saved.metadata;
+    }
+
     function planWork(steps) {
         need(Array.isArray(steps) && steps.length > 0);
         const perNode = new Map(), used = new Set();
@@ -233,7 +244,7 @@ function createMainRecoveryBridge({ stepNodes, touchedNodes, managedByNode, node
         return run(() => applyStep(step, currentSnapshot, currentAgent));
     }
 
-    return Object.freeze({ stepNodes: roster, observe, verifyFinal,
+    return Object.freeze({ stepNodes: roster, observe, verifyFinal, readHistoricalMain,
         async open(steps, owner) {
             need(state === 'observing' && !close && typeof owner === 'function');
             state = 'opening';

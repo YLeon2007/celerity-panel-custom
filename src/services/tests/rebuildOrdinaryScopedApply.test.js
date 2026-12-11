@@ -2,13 +2,13 @@
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { randomBytes } = require('node:crypto');
+const { randomBytes, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { makeLocks, withNodes } = require('../rebuildLocks');
-const { createFileCutoverJournal } = require('../rebuildTransitCutoverJournal');
+const { createFileCutoverJournal, reserveOrdinaryCutover } = require('../rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
 const { planOrdinaryScopedActivation, activateOrdinaryScoped } = require('../rebuildOrdinaryScopedApply');
 const { markNativeFailure } = require('../rebuildOrdinaryScopedNativeDiagnostics');
@@ -55,7 +55,12 @@ function fixture(t, fault, stock = stockFixture(EAST, THIRD), preceding) {
     const initialIdle = fs.statSync(file(idle, 'main')).ino;
     const read = (node, profile) => {
         const filename = file(node, profile);
-        return { sha256: sha(fs.readFileSync(filename)), generation: String(fs.statSync(filename).ino) };
+        const s = fs.statSync(filename, { bigint: true });
+        return { sha256: sha(fs.readFileSync(filename)), generation: [s.dev, s.ino, s.ctimeNs].join(':') };
+    };
+    const metadata = node => {
+        const s = fs.statSync(file(node, 'main'));
+        return [s.mode & 0o7777, s.uid, s.gid];
     };
     const change = (node, raw) => {
         fs.writeFileSync(file(node, 'main') + '.candidate', raw);
@@ -78,6 +83,9 @@ function fixture(t, fault, stock = stockFixture(EAST, THIRD), preceding) {
         protocol: 'ordinary-scoped-exact-v1',
         async verifyScope(value) { identity = value; return scopeHeld; },
         async readProfile(node, profile) { return read(node, profile); },
+        async readMainPreimage(node) {
+            return { ...read(node, 'main'), metadata: metadata(node) };
+        },
         async readDirect(node) { trace.push(['direct', node]); directReads++;
             return (fault === 'direct-drift' || fault === 'late-direct-drift' && directReads > directNodes.length) && node === idle
             ? sha('foreign') : input.nodes.find(row => row.id === node).direct; },
@@ -101,6 +109,9 @@ function fixture(t, fault, stock = stockFixture(EAST, THIRD), preceding) {
                 assert.equal(saved.head, journalHead);
                 assert.equal(saved.pending.step.id, ctx.stepId);
                 assert.deepEqual(read(ctx.nodeId, 'main'), expected);
+                const id = ctx.direction === 'rollback' ? `${ctx.stepId}-inverse` : ctx.stepId;
+                const sealed = artifacts.read({ plan: saved.plan, step: { id } }, 'confirmed', saved.pending.generation);
+                assert.deepEqual(JSON.parse(sealed), { ...expected, metadata: metadata(ctx.nodeId) });
                 assert.deepEqual(fs.readFileSync(file(ctx.nodeId, 'main')), before);
                 operands.push({ ...ctx, before, desired, expected });
                 trace.push([ctx.direction, ctx.phase, ctx.nodeId]);
@@ -272,6 +283,29 @@ for (const [fault, diagnostic, stepId, direction] of [
     assert.deepEqual(await f.lockStatus(), { locked: true, stale: false,
         cutover: { phase: 'unknown', operationId: saved.plan.operationId, detail } });
     await assert.rejects(() => f.releaseCutover('a'.repeat(64)), { code: 'REBUILD_MAIN_CUTOVER_RELEASE_BLOCKED' });
+});
+
+test('v4 native failure rejects raw values and binds new fields to the pending intent', async t => {
+    const f = fixture(t);
+    const scope = randomUUID();
+    const plan = { scope, operationId: scope, fenceId: randomUUID(), ...f.plan };
+    const { id: stepId, phase, nodeId } = plan.steps[0];
+    const detail = { code: `STEP:${phase}:NATIVE_STEP:${nodeId}`, nodeId, action: 'reconcile',
+        reason: 'REBUILD_AGENT_RECONCILE_UNPROVED', checkId: 'deadline' };
+    const failure = { type: 'failure', stepId, direction: 'forward', detail };
+    const pin = () => ({ id: randomUUID(), sha256: 'a'.repeat(64) });
+    await reserveOrdinaryCutover(f.journal, plan, ({ record }) => {
+        assert.throws(() => record(failure), /JOURNAL_INVALID/);
+        record({ type: 'intent', direction: 'forward', stepId, before: pin(), desired: pin(), generation: pin() });
+        for (const mutation of [
+            { action: 'release' }, { reason: 'REBUILD_MAIN_WIRE_UNLISTED' }, { checkId: 'fixture-private' },
+            { reason: 'REBUILD_MAIN_LOCK_UNPROVED' }, { transportCode: 'Keepalive timeout\n' },
+            { frameCheck: 'fixture-private' }, { stderr: 'fixture-private' },
+        ]) assert.throws(() => record({ ...failure, detail: { ...detail, ...mutation } }), /JOURNAL_INVALID/);
+        record(failure);
+    });
+    assert.deepEqual(createFileCutoverJournal({ directory: f.directory }).read(scope).failure,
+        { detail, stepId, direction: 'forward' });
 });
 
 test('failure append refusal leaves the original diagnostic and the lock in place', async t => {

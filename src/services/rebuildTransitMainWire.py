@@ -188,7 +188,6 @@ class _Channel:
         self.rollover = rollover
         self.scoped_stop = scoped_stop
         self.rollback_only = rollback_only
-        self.stop_possible = False
         self.reader = select.poll()
         self.reader.register(read_fd, select.POLLIN)
         self.writer = select.poll()
@@ -387,7 +386,6 @@ class HostMainWire:
             if not hmac.compare_digest(supplied, before_sha):
                 self._discard(channel, session)
                 return supplied
-            channel.stop_possible = True
             stopped = session.stop_guarded(channel._peer_waiting)
             if stopped is False:
                 self._discard(channel, session)
@@ -543,12 +541,12 @@ class HostMainWire:
                 except _TransportLost:
                     return 1
                 except Exception as error:
-                    if channel.stop_possible:
-                        channel.send({'ok': False, 'reason': UNKNOWN})
-                        return 1
+                    # A terminal diagnostic, including after STOP, cannot
+                    # certify no effect. Only the bound receipt in the held
+                    # exchange can do so; every exception here still exits 1.
                     code = error.code if isinstance(error, WindowError) else None
                     refusal = {'ok': False, 'reason': code if type(code) is str and code in _REASONS else UNKNOWN}
-                    if isinstance(error, ManagerScopeError):
+                    if isinstance(error, ManagerScopeError) and self._scope is None:
                         refusal['checks'] = error.checks  # fixed property identifiers, not systemctl values
                     elif type(error) is WindowError:
                         allowed = {RECONCILE_UNPROVED: RECONCILE_CHECKS,

@@ -1,12 +1,12 @@
 'use strict';
 
 const { markScopeFailure, scopeFailureDetail } = require('./rebuildOrdinaryScopedRefusals');
-const { nativeDetailForError, markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { nativeDetailForError, markNativeFailure, markScopedStepFailure, markScopedReceiverRefusal } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
 const { createHash } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
 const { isDeepStrictEqual: equal } = require('node:util');
-const { observeProfilePins } = require('./rebuildOrdinaryLifecycle');
+const { observeProfilePins, observeMainPreimage } = require('./rebuildOrdinaryLifecycle');
 
 const MAX_MAIN = 8 << 20;
 const MAX_FRAME = 8 * Math.ceil(MAX_MAIN / 3) + 1024;
@@ -124,19 +124,33 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
     };
     async function verifyFrame(host, encoded) {
         const frame = host.frame;
-        if (!frame || frame.encoded !== encoded) return false;
-        await authority(frame.release);
-        await connection(host);
-        live();
-        need(host.frame === frame && (!closing || frame.release));
-        if (frame.intent) {
-            need(active === frame.intent);
-            checkIntent(frame.intent);
+        if (!frame) return false;
+        let failed = 'frame-binding';
+        try {
+            if (frame.encoded !== encoded) { frame.frameCheck ??= failed; return false; }
+            failed = 'authority';
+            await authority(frame.release);
+            failed = 'connection';
+            await connection(host);
+            failed = 'liveness';
+            live();
+            failed = 'frame-state';
+            need(host.frame === frame && (!closing || frame.release));
+            if (frame.intent) {
+                failed = 'active-intent';
+                need(active === frame.intent);
+                failed = 'journal-intent';
+                checkIntent(frame.intent);
+            }
+            failed = 'terminal-journal';
+            if (frame.release) checkTerminal();
+            return true;
+        } catch (error) {
+            frame.frameCheck ??= failed;
+            throw error;
         }
-        if (frame.release) checkTerminal();
-        return true;
     }
-    async function send(host, action, fields, intent, release = false) {
+    async function send(host, action, fields, intent, release = false, progress) {
         live();
         need(host.channel && !host.frame && (!closing || release));
         const request = { action, ...fields };
@@ -147,8 +161,11 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             need(host.frame === frame);
             if (action === 'stop' && exact(reply, ['ok', 'reason', 'bindingSha256']) && reply.ok === false &&
                 reply.reason === 'REBUILD_MAIN_STOP_NO_EFFECT' && digest(reply.bindingSha256)) return reply;
-            need(exact(reply, ['ok', 'value']) && reply.ok === true);
+            if (!(exact(reply, ['ok', 'value']) && reply.ok === true)) throw markScopedReceiverRefusal(failure(), reply);
             return reply.value;
+        } catch (error) {
+            if (progress) progress.frameCheck = frame.frameCheck;
+            throw error;
         } finally { host.frame = undefined; }
     }
     const control = async (host, action, intent, release) => need(await send(host, action, undefined, intent, release) === null);
@@ -167,6 +184,9 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
                     timeout: Math.floor(deadline - performance.now()), maxFrameBytes: MAX_FRAME, attestExit: true,
                     async verifyOwner() { await authority(false); await connection(host); return !closing; },
                     verifyBeforeFrame: encoded => verifyFrame(host, encoded),
+                    noteFrameCheckFailure(encoded, check) {
+                        if (host.frame?.encoded === encoded) host.frame.frameCheck ??= check;
+                    },
                 });
                 reason = 'CHANNEL';
                 need(['request', 'finish', 'abortAndDrain'].every(k => typeof host.channel?.[k] === 'function'));
@@ -178,13 +198,22 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
         }
     }
 
-    async function runStep(ctx, host, { before, desired, expected, expectedBridge, journalHead }) {
+    async function runStep(ctx, host, operands) {
+        const progress = { action: 'read' };
+        try { return await exchangeStep(ctx, host, operands, progress); }
+        catch (error) { throw markScopedStepFailure(failure(), host.id, progress, error); }
+    }
+
+    async function exchangeStep(ctx, host, { before, desired, expected, metadata: expectedMetadata, expectedBridge, journalHead }, progress) {
         need(Buffer.isBuffer(before) && Buffer.isBuffer(desired) && digest(journalHead));
         const step = steps.get(ctx.stepId);
         const [source, target] = ctx.direction === 'forward' ? [step.beforeSha256, step.afterSha256] : [step.afterSha256, step.beforeSha256];
         need(sha(before) === source && expected.sha256 === source && sha(desired) === target);
         const intent = active = { ctx, head: journalHead };
-        const frame = (action, fields) => send(host, action, fields, intent);
+        const frame = (action, fields) => {
+            progress.action = action;
+            return send(host, action, fields, intent, false, progress);
+        };
         const guarded = await frame('read', { stepId: ctx.stepId, direction: ctx.direction });
         need(exact(guarded, ['data', 'metadata', 'generation', 'xray', 'agent', 'bridge']));
         const { agent, bridge, ...main } = guarded;
@@ -194,7 +223,8 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             equal(pin(bridge.sha256, bridge.generation), expectedBridge));
         const snapshot = image(main, true);
         const { xray, ...original } = snapshot;
-        need(original.data === before.toString('base64') && equal(pin(source, original.generation), expected));
+        need(original.data === before.toString('base64') && equal(pin(source, original.generation), expected) &&
+            equal(original.metadata, expectedMetadata));
         const beforeSha256 = sha(json(['rebuild-main-stop-before-v1', [source, original.metadata, original.generation, xray],
             [bridge.sha256, bridge.metadata, bridge.generation, bridge.invocationId], agent]));
         const binding = sha(json(['rebuild-main-stop-no-effect-v1', identity.scope, identity.operationId, identity.fenceId,
@@ -231,7 +261,7 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
         }
         // Native verify/refusal is provisional until that per-step session
         // has disposed and the original receiver re-enters the held idle state.
-        await control(host, 'check', intent);
+        need(await frame('check') === null);
         active = undefined;
         const token = Object.freeze({});
         pendingVerdict = { ctx, token, verdict };
@@ -296,6 +326,13 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             const [[sha256, generation]] = await observeProfilePins(hosts.get(id).transport, profile === 'bridge');
             live();
             return pin(sha256, generation);
+        },
+        async readMainPreimage(id) {
+            live();
+            need(!closing && hosts.get(id)?.channel);
+            const opening = await observeMainPreimage(hosts.get(id).transport);
+            live();
+            return opening;
         },
         async readDirect(id) {
             need(!closing && hosts.get(id)?.direct);

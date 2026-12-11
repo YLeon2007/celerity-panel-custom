@@ -40,7 +40,8 @@ const { markNativeFailure } = require('../rebuildOrdinaryScopedNativeDiagnostics
 const { scopedUnknownRefusalForError, projectOperationTransitRefusal } = require('../rebuildOrdinaryScopedRefusals');
 const read = name => {
     const bytes = fs.readFileSync(name), s = fs.statSync(name, { bigint: true });
-    return { bytes, generation: [s.dev, s.ino, s.ctimeNs].map(String) };
+    return { bytes, generation: [s.dev, s.ino, s.ctimeNs].map(String),
+        metadata: [s.mode & 0o7777n, s.uid, s.gid].map(Number) };
 };
 
 const input = stock.stockFixture(null, stock.EAST);
@@ -58,7 +59,8 @@ const record = row => fs.appendFileSync(trace, JSON.stringify(row) + '\n');
 let expected = 'hold', xray = [20, '1'.repeat(32)], target, original, steps = 0, step;
 function image(runtime, name = file) {
     const bytes = fs.readFileSync(name), s = fs.statSync(name, { bigint: true });
-    return { data: bytes.toString('base64'), metadata: [384, 0, 0], generation: [s.dev, s.ino, s.ctimeNs].map(String), ...(runtime ? { xray } : {}) };
+    return { data: bytes.toString('base64'), metadata: [s.mode & 0o7777n, s.uid, s.gid].map(Number),
+        generation: [s.dev, s.ino, s.ctimeNs].map(String), ...(runtime ? { xray } : {}) };
 }
 const reply = value => process.stdout.write(JSON.stringify({ ok: true, value }) + '\n');
 const agent = [42, 'b'.repeat(32)];
@@ -71,6 +73,14 @@ lines.on('line', line => {
     const req = JSON.parse(line);
     record([req.action, steps]);
     assert(expected === req.action || expected === 'read' && ['check', 'release'].includes(req.action));
+    if (fault === 'receiver-' + req.action) {
+        return process.stdout.write(JSON.stringify({ ok: false, reason: 'REBUILD_MAIN_WIRE_SETTLEMENT' }) + '\n',
+            () => process.exit(1));
+    }
+    if (fault === 'unlisted-check' && req.action === 'reconcile') {
+        return process.stdout.write(JSON.stringify({ ok: false, reason: 'REBUILD_AGENT_RECONCILE_UNPROVED',
+            checkId: 'fixture-private' }) + '\n', () => process.exit(1));
+    }
     switch (req.action) {
         case 'hold': expected = 'read'; return reply(null);
         case 'check': return reply(null);
@@ -154,10 +164,12 @@ function fixture(t, fault) {
     const peers = new Map(ids.map(id => [id, { direct: direct.get(id), transport: {
         async verifyMainConnection() { return children.get(id)?.socket.closed !== true; },
         async observeMain(command) {
-            assert.match(command, /\/usr\/bin\/python3 [\s\S]*\/usr\/local\/etc\/xray-bridge\/config.json$/);
-            const pins = (command.endsWith('/usr/local/etc/xray/config.json /usr/local/etc/xray-bridge/config.json') ? ['main', 'bridge'] : ['bridge']).map(profile => {
-                const { bytes, generation } = read(file(id, profile));
-                return [sha(bytes), generation];
+            const withMetadata = command.endsWith('--metadata /usr/local/etc/xray/config.json');
+            const profiles = withMetadata ? ['main'] : command.endsWith('/usr/local/etc/xray/config.json /usr/local/etc/xray-bridge/config.json')
+                ? ['main', 'bridge'] : ['bridge'];
+            const pins = profiles.map(profile => {
+                const { bytes, generation, metadata } = read(file(id, profile));
+                return [sha(bytes), generation, ...(withMetadata ? [metadata] : [])];
             });
             return { code: 0, stderr: '', stdout: JSON.stringify(pins) + '\n' };
         },
@@ -209,9 +221,10 @@ function fixture(t, fault) {
                 children.set(id, { child, done: closed, socket });
                 done(null, stream);
             } });
-            const limits = heldOptions(command, { ...options, async verifyBeforeFrame(encoded) {
-                if (await options.verifyBeforeFrame(encoded) !== true) return false;
+            const limits = heldOptions(command, { ...options, scopedMainDiagnostics: true, async verifyBeforeFrame(encoded) {
                 const request = JSON.parse(encoded);
+                if (fault === 'frame-binding' && request.action === 'stop') return options.verifyBeforeFrame(encoded + ' ');
+                if (await options.verifyBeforeFrame(encoded) !== true) return false;
                 if (request.action === 'read') {
                     const { pending } = journal.read(row.cutover.scope);
                     assert.deepEqual(request, { action: 'read', stepId: pending.step.id, direction: pending.direction });
@@ -377,12 +390,43 @@ test('unjoined open retains the owner and reports the open stage as unknown', as
 test('the held adapter keeps a typed step diagnostic through its failed dispatch', async t => {
     const f = fixture(t, 'typed-step');
     const { nodeId, phase } = f.plan.steps[0];
-    const detail = { code: `STEP:${phase}:GEO_EXEC:${nodeId}`, nodeId };
+    const detail = { code: `STEP:${phase}:GEO_EXEC:${nodeId}`, nodeId, action: 'reconcile' };
     await assert.rejects(f.run, error => {
         assert.deepEqual(scopedUnknownRefusalForError(error)?.detail, detail);
         return true;
     });
     assert.deepEqual(f.journal.read(f.row.cutover.scope).failure, { detail, direction: 'forward', stepId: 'step-1' });
+});
+
+for (const action of step) test(`held adapter records terminal receiver refusal for ${action}`, async t => {
+    const f = fixture(t, `receiver-${action}`);
+    const { id: stepId, nodeId, phase } = f.plan.steps[0];
+    await assert.rejects(f.run(), { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN', retryAllowed: false });
+    const tail = f.journal.read(f.row.cutover.scope);
+    const { transportCode, ...detail } = tail.failure.detail;
+    assert.ok([undefined, 'SSH_HELD_PROTOCOL'].includes(transportCode));
+    assert.deepEqual([tail.failure.stepId, tail.failure.direction], [stepId, 'forward']);
+    assert.deepEqual(detail, { code: `STEP:${phase}:NATIVE_STEP:${nodeId}`, nodeId, action, reason: 'REBUILD_MAIN_WIRE_SETTLEMENT' });
+    assert.equal(tail.pending.step.id, stepId);
+    assert.deepEqual(f.trace(nodeId), ['hold', ...step.slice(0, step.indexOf(action) + 1)]);
+});
+
+for (const [fault, fields] of [
+    ['frame-binding', { action: 'stop', transportCode: 'SSH_HELD_VERIFY', frameCheck: 'frame-binding' }],
+    ['unlisted-check', { action: 'reconcile', reason: 'REBUILD_AGENT_RECONCILE_UNPROVED' }],
+]) test(`held adapter preserves only permitted fields for ${fault}`, async t => {
+    const f = fixture(t, fault);
+    const { id: stepId, nodeId, phase } = f.plan.steps[0];
+    await assert.rejects(f.run(), { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN' });
+    const { failure } = f.journal.read(f.row.cutover.scope);
+    const { transportCode, ...actual } = failure.detail;
+    const { transportCode: expectedTransport, ...expected } = fields;
+    assert.deepEqual(actual, { code: `STEP:${phase}:NATIVE_STEP:${nodeId}`, nodeId, ...expected });
+    assert.equal(failure.stepId, stepId);
+    if (expectedTransport) {
+        assert.equal(transportCode, expectedTransport);
+        assert.deepEqual(f.trace(nodeId), ['hold', 'read']);
+    }
 });
 
 test('scope projection rejects unbound errors, mismatched dispositions and raw acquire messages', () => {

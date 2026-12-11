@@ -112,7 +112,9 @@ class DirectReceipt:
             require(all(type(v) is str and re.fullmatch('[a-f0-9]{%d}' % n, v)
                         for v, n in ((machine_id, 32), (backup_id, 32), (node_id, 24))), UNPROVED)
             try:
-                require((rollback is None) == (session._verify_rollback_scope is None), UNPROVED)
+                guarded = session._guarded_before
+                require((rollback is None) == (session._verify_rollback_scope is None) or
+                        (rollback is not None and guarded is not None and guarded.main is baseline), UNPROVED)
                 return cls(session, baseline, direct, machine_id, backup_id, node_id, network, verify_writers, rollback)
             except WindowError:
                 raise
@@ -183,9 +185,14 @@ class DirectReceipt:
         # Match every persisted MAIN field to the sealed preimage. The stock
         # publisher retains metadata and replaces the inode. A stale pin at
         # the same exact bytes (including start-only) has no such authority.
+        # Scoped recovery pins the running agent and bridge in its guarded
+        # read. The unscoped wire still requires its original idle agent.
+        guarded = self._session._guarded_before
+        stopped = self._session._rollback_agent
         require(generation is not None and generation[:2] != live[1][:2]
                 and d.encode(predecessor) == d.encode([{**live[0], 'data': self._rollback_target}, generation])
-                and self._session._rollback_agent['ActiveState'] == 'inactive', MAIN_DRIFT)
+                and ((guarded is not None and guarded.main is baseline) or
+                     (stopped is not None and stopped['ActiveState'] == 'inactive')), MAIN_DRIFT)
         self._mixed = True
         # Project only for read-only stock checks of the loaded image. The
         # manifest and its CAS predecessor continue to be the original receipt.

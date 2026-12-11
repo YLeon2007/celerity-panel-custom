@@ -95,9 +95,10 @@ def unique(items):
 
 try:
     check = 'profile-pins-open'
+    with_metadata = sys.argv[1] == '--metadata'
     with ExitStack() as stack:
         rows = []
-        for path in sys.argv[1:]:
+        for path in sys.argv[2 if with_metadata else 1:]:
             check = 'profile-pins-open'
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             stack.callback(os.close, fd)
@@ -111,12 +112,14 @@ try:
             check = 'profile-pins-json'
             assert type(json.loads(raw.decode('utf-8'), object_pairs_hook=unique)) is dict
             check = 'profile-pins-hash'
-            rows.append((path, fd, stamp(s), hashlib.sha256(raw).hexdigest()))
+            metadata = [stat.S_IMODE(s.st_mode), s.st_uid, s.st_gid]
+            rows.append((path, fd, stamp(s), hashlib.sha256(raw).hexdigest(), metadata))
         check = 'profile-pins-generation'
-        for path, fd, generation, _ in rows:
+        for path, fd, generation, _, _ in rows:
             assert stamp(os.fstat(fd)) == stamp(os.stat(path, follow_symlinks=False)) == generation
     check = 'profile-pins-encode'
-    print(json.dumps([[value, generation] for _, _, generation, value in rows]))
+    print(json.dumps([[value, generation] + ([metadata] if with_metadata else [])
+                      for _, _, generation, value, metadata in rows]))
 except Exception:
     print('STEP:' + check)
     sys.exit(70)
@@ -124,19 +127,30 @@ except Exception:
 const quote = str => `'${str.replaceAll("'", "'\\''")}'`;
 const observedPair = `exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(profileProbe)} ${MAIN} ${BRIDGE}`;
 const observedBridge = `exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(profileProbe)} ${BRIDGE}`;
+const observedMainMetadata = `exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(profileProbe)} --metadata ${MAIN}`;
 const generation = value => Array.isArray(value) && value.length === 3 && value.every(leaf =>
     typeof leaf === 'string' && /^(0|[1-9][0-9]{0,24})(?![\s\S])/.test(leaf));
-async function observeProfilePins(transport, bridgeOnly = false) {
+const validMainMetadata = value => Array.isArray(value) && value.length === 3 &&
+    [...value].every(n => Number.isSafeInteger(n) && n >= 0);
+async function readProfilePins(transport, command, count, withMetadata = false) {
     need(await transport.verifyMainConnection() === true);
-    const result = await transport.observeMain(bridgeOnly ? observedBridge : observedPair);
+    const result = await transport.observeMain(command);
     if (result?.code === 70 && result.stderr === '') throw unavailable(profilePinChecks.get(result.stdout));
     need(result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string' && result.stdout.length <= 512);
     let rows;
     try { rows = JSON.parse(result.stdout); } catch { throw unavailable(); }
-    need(Array.isArray(rows) && rows.length === (bridgeOnly ? 1 : 2) && rows.every(row =>
-        Array.isArray(row) && row.length === 2 && sha(row[0]) && generation(row[1])));
+    need(Array.isArray(rows) && rows.length === count && rows.every(row =>
+        Array.isArray(row) && row.length === (withMetadata ? 3 : 2) && sha(row[0]) && generation(row[1]) &&
+        (!withMetadata || validMainMetadata(row[2]))));
     need(await transport.verifyMainConnection() === true);
     return rows;
 }
 
-module.exports = { readAgentRefreshOptions, agentConfigSuccessor, observeProfilePins, digest };
+const observeProfilePins = (transport, bridgeOnly = false) =>
+    readProfilePins(transport, bridgeOnly ? observedBridge : observedPair, bridgeOnly ? 1 : 2);
+async function observeMainPreimage(transport) {
+    const [[sha256, generation, metadata]] = await readProfilePins(transport, observedMainMetadata, 1, true);
+    return { sha256, generation: generation.join(':'), metadata };
+}
+
+module.exports = { readAgentRefreshOptions, agentConfigSuccessor, observeProfilePins, observeMainPreimage, validMainMetadata, digest };

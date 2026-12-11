@@ -7,6 +7,7 @@ const { reserveOrdinaryCutover } = require('./rebuildTransitCutoverJournal');
 const { getOrdinaryScopedStageProof } = require('./rebuildOrdinaryScopedStageImages');
 const { activationNotDispatched, markScopeFailure, scopeFailureDetail, scopedUnknownCode } = require('./rebuildOrdinaryScopedRefusals');
 const { cutoverFailureDetail } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { validMainMetadata } = require('./rebuildOrdinaryLifecycle');
 
 const sha = data => createHash('sha256').update(data).digest('hex');
 const hex = (value, n) => typeof value === 'string' && value.length === n && /^[a-f0-9]+$/.test(value);
@@ -79,12 +80,18 @@ const receiptPin = value => {
     return Object.freeze({ sha256: value.sha256, generation: value.generation });
 };
 
+function preimagePin(value, expected) {
+    const { metadata, ...pin } = value;
+    need(equal(receiptPin(pin), expected) && validMainMetadata(metadata));
+    return { ...expected, metadata: Object.freeze([...metadata]) };
+}
+
 async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verify, retain, settleBusiness, verifyBusiness,
     operationId = randomUUID() }) {
     const admitted = plans.get(plan), owner = cutoverOwner(retain);
     if (!admitted || owner?.nonStale !== true || used.has(plan) || process.env.C3_REBUILD_CHAIN_APPLY !== undefined ||
         adapter?.protocol !== 'ordinary-scoped-exact-v1' ||
-        !['verifyScope', 'readProfile', 'readDirect', 'provePath', 'dispatch', 'verifyNative', 'close'].every(k => typeof adapter[k] === 'function') ||
+        !['verifyScope', 'readProfile', 'readMainPreimage', 'readDirect', 'provePath', 'dispatch', 'verifyNative', 'close'].every(k => typeof adapter[k] === 'function') ||
         typeof verify !== 'function' || typeof settleBusiness !== 'function' || typeof verifyBusiness !== 'function') throw unknown();
     used.add(plan);
     const { roster, before, after, opening, actual } = admitted;
@@ -181,6 +188,11 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                         id => planned ? id === planned.nodeId : nodes.has(id));
                     try { record({ type: 'failure', detail, ...(planned && { stepId: planned.id, direction }) }); }
                     catch { /* A failed append leaves the promoted fence in place. */ }
+                    if (planned && detail.action) {
+                        try { require('../utils/logger').warn(JSON.stringify({ event: 'rebuild.ordinary_scoped.step_failed',
+                            operationId, stepId: planned.id, direction, ...detail })); }
+                        catch { /* Logging cannot change the retained outcome. */ }
+                    }
                     throw error;
                 }
             };
@@ -198,16 +210,16 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                 const direction = inverse ? 'rollback' : 'forward', key = slot(nodeId, 'main');
                 await check();
                 const expected = get(nodeId, 'main');
-                need(equal(await observe(nodeId, 'main'), expected));
+                const opening = preimagePin(await adapter.readMainPreimage(nodeId), expected);
                 const idFor = inverse ? `${id}-inverse` : id;
                 const preimage = inverse ? open(id, 'desired', inverse.desired) : before;
                 const candidate = inverse ? open(id, 'before', inverse.before) : desired;
                 const [sourceSha, targetSha] = inverse ? [planned.afterSha256, planned.beforeSha256] :
                     [planned.beforeSha256, planned.afterSha256];
                 need(sha(preimage) === expected.sha256 && expected.sha256 === sourceSha && sha(candidate) === targetSha);
-                // Bind the exact incoming generation as well as bytes, incl.
-                // the refusal and inverse preconditions, before any handoff.
-                const generation = seal(idFor, 'confirmed', Buffer.from(JSON.stringify(expected)));
+                // Seal metadata from the same descriptor as the incoming hash
+                // and generation, before any step can stop the agent.
+                const generation = seal(idFor, 'confirmed', Buffer.from(JSON.stringify(opening)));
                 const saved = record({ type: 'intent', direction, stepId: id,
                     before: seal(idFor, 'before', preimage), desired: seal(idFor, 'desired', candidate), generation });
                 const ctx = Object.freeze({ identity, phase, nodeId, stepId: id, direction });
@@ -225,8 +237,9 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                         const opened = saved.pending;
                         const original = open(idFor, 'before', opened.before), target = open(idFor, 'desired', opened.desired);
                         need(sha(original) === sourceSha && sha(target) === targetSha);
+                        const incoming = preimagePin(JSON.parse(open(idFor, 'confirmed', opened.generation)), expected);
                         native = await effect(Object.freeze({ before: original, desired: target,
-                            expected: receiptPin(JSON.parse(open(idFor, 'confirmed', opened.generation))),
+                            expected, metadata: incoming.metadata,
                             expectedBridge: get(nodeId, 'bridge'), journalHead: saved.head }));
                         return receipt = Object.freeze({});
                     })();

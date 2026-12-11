@@ -156,7 +156,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         };
         live();
         if(mainWindowUsed)throw fail('REBUILD_MAIN_WINDOW_USED');
-        const {timeout,maxFrameBytes,verifyOwner,verifyBeforeFrame,verifyCommittedRelease,bootstrap}=options??{};
+        const {timeout,maxFrameBytes,verifyOwner,verifyBeforeFrame,verifyCommittedRelease,bootstrap,noteFrameCheckFailure}=options??{};
         if(typeof verifyOwner!=='function'||typeof verifyBeforeFrame!=='function')throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
         const rollback = Object.hasOwn(bootstrap??{},'rollbackOnly');
         if(scoped!==Object.hasOwn(bootstrap??{},'scopedStop')||scoped&&(process.env.NODE_ENV!=='production'||
@@ -176,22 +176,31 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
                 const proof=await verifyCommittedRelease();
                 if(proof!==undefined)return proof===true&&!closed;
             }
-            live();
-            if(scoped&&frame){
-                // The scoped verifier binds the serialized frame and checks
-                // the applicable pre- or post-settlement owner itself.
-                if(await verifyBeforeFrame(json)!==true)return false;
-                if(json==='{"action":"release"}')return !closed;
-            }else{
-                let owned;
-                try{owned=await verifyOwner();}catch{ /* A missing owner proof is a refusal. */ }
-                if(owned!==true)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
-                if(frame&&await verifyBeforeFrame()!==true)return false;
+            let check='transport-live';
+            try{
+                live();
+                if(scoped&&frame){
+                    // The adapter records which of its own frame checks failed.
+                    check=undefined;
+                    if(await verifyBeforeFrame(json)!==true)return false;
+                    check='transport-live';
+                    if(json==='{"action":"release"}')return !closed;
+                }else{
+                    let owned;
+                    try{owned=await verifyOwner();}catch{ /* A missing owner proof is a refusal. */ }
+                    if(owned!==true)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                    if(frame&&await verifyBeforeFrame()!==true)return false;
+                }
+                live();
+                check='transport-binding';
+                await authority.verifyMainBinding();
+                check='transport-live';
+                live();
+                return true;
+            }catch(error){
+                if(scoped&&frame&&check)noteFrameCheckFailure?.(json,check);
+                throw error;
             }
-            live();
-            await authority.verifyMainBinding();
-            live();
-            return true;
         };
         // Opening needs its own owner fence: the phase verifier may only be
         // usable once the caller has installed the returned channel.
@@ -211,7 +220,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             proofs.set(arch,proof);
         }
         const {command,preamble}=require('./rebuildRelayDirect').bundledMainReceiverCommand(bootstrap,proof);
-        const limits=heldOptions(command,{timeout,maxFrameBytes,preamble,attestExit:scoped||rollback,verifyBeforeFrame:json=>verify(true,json)});
+        const limits=heldOptions(command,{timeout,maxFrameBytes,preamble,attestExit:scoped||rollback,
+            scopedMainDiagnostics:scoped,verifyBeforeFrame:json=>verify(true,json)});
         await verify(false);
         live();
         return execPinned.openHeld(command,limits);
@@ -383,6 +393,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         observedDirect=observed;
         return observed.authority;
     }
+    const readOrdinaryScopedDirectPreimage=preimage=>require('./rebuildRelayDirect').observeOrdinaryScopedAuthority(
+        runOrdinaryScopedRead,authority.machineId,String(node._id??''),authority.installation,preimage);
     async function readMainSha256(){
         const command=require('./rebuildRelayDirect').bundledMainFingerprintCommand();
         const result=await run(command,{timeout:7000,maxOutputBytes:65},false,undefined,authority?execPinned:undefined);
@@ -720,6 +732,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             }}),
         }),
         ...(authority?.mainApply&&authority.verifyMainBinding&&{readOrdinaryScopedProfile,
+            ...(authority.installation&&{readOrdinaryScopedDirectPreimage}),
             async observeOrdinaryScopedPath(command, stdin, rpcTimeout){
                 if(stdin===undefined){
                     if(rpcTimeout!==undefined)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');

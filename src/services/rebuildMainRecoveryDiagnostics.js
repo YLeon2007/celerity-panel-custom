@@ -17,7 +17,7 @@ const fixed = new Set([
 const nodeChecks = {
     observe: new Set(['shape', 'agent', 'loaded', 'node', 'snapshot', 'reply', 'exec', 'decode', 'wire-reply',
         'fence', 'proof', 'managed', 'profile', 'health', 'resample', 'drift']),
-    pending: new Set(['duplicate', 'state']),
+    pending: new Set(['duplicate', 'state', 'history']),
     start: new Set(['intent-position', 'unsafe']),
     bridge: new Set(['open-wire', 'preflight', 'before-apply', 'apply', 'after-apply']),
     receipt: new Set(['progress', 'intent', 'done', 'reconcile']),

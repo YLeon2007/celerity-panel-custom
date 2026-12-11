@@ -78,13 +78,14 @@ function advanceOrdinaryScoped(state, event, scope) {
         break;
     case 'failure': {
         const detail = projectCutoverFailureDetail(event.detail);
-        need(detail && exact(event.detail, ['code', 'nodeId']));
+        need(detail && exact(event.detail, Object.keys(detail)));
         const [kind, phase] = detail.code.split(':', 2);
         if (kind === 'STEP') {
             need(exact(event, ['type', 'detail', 'stepId', 'direction']));
             const step = event.direction === 'forward' && !state.refusal ? next
                 : event.direction === 'rollback' && state.refusal ? inverse?.step : undefined;
             need(step && step.id === event.stepId && step.phase === phase && step.nodeId === detail.nodeId &&
+                (!detail.action || state.pending) &&
                 (state.pending ? state.pending.step.id === step.id && state.pending.direction === event.direction
                     : event.direction === 'rollback' || state.barriers.length === phases.indexOf(phase)));
             state.failure = { detail, stepId: event.stepId, direction: event.direction };

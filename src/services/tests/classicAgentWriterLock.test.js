@@ -32,14 +32,15 @@ function load(path, deps, real = [], PromiseImpl = Promise) {
         if (real.includes(name)) return require(name.startsWith('./') ? name.replace('./', '../') : name);
         assert.fail(`Unexpected dependency ${name} from ${path}`);
     };
-    compileFunction(readFileSync(filename, 'utf8'), ['require', 'module', 'Promise'], { filename })(requireDep, mod, PromiseImpl);
+    compileFunction(readFileSync(filename, 'utf8'), ['require', 'module', 'Promise', '__dirname'], { filename })(
+        requireDep, mod, PromiseImpl, require('node:path').dirname(filename));
     return mod.exports;
 }
 
-function fixture(t, { managed = false, loseCutoverDeleteAck = false } = {}) {
+function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime } = {}) {
     t.mock.method(require('../rebuildMode'), 'isRebuildEnabled', () => true);
     const events = [];
-    let row, retained = null, current, uploadGate, socketGate, syncGate, kitFailure, statusAck = true;
+    let row, retained = null, current, applyCard, uploadGate, socketGate, syncGate, kitFailure, statusAck = true;
 
     const blockedRead = Promise.withResolvers();
     const user = { userId: 'disabled', xrayUuid: 'fixture-uuid', enabled: true, subscriptionToken: 'fixture-only' };
@@ -47,6 +48,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false } = {}) {
     const fixtureToken = 'fixture-agent-bearer';
     const node = { _id: id, type: 'xray', active: true, cascadeRole: managed ? 'relay' : 'standalone', ip: '192.0.2.1',
         name: 'fixture', ssh: { password: 'fixture-only' }, xray: { agentToken: fixtureToken, extraInbounds: [] } };
+    if (certMtime !== undefined) Object.assign(node.xray, { security: 'tls', tlsSource: 'panel' });
     current = node;
     const event = label => {
         assert.ok(nodeLockVerifier(id)(), `missing node lock during ${label}`);
@@ -55,6 +57,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false } = {}) {
     const store = {
         async insertOne(value) {
             if (row) throw Object.assign(new Error('fixture busy'), { code: 11000 });
+            if (applyCard) current = applyCard;
             row = { ...value }; events.push('apply acquire'); return { acknowledged: true };
         },
         async findOne(query, options) {
@@ -177,8 +180,10 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false } = {}) {
         './configGenerator': { generateXrayConfigWithApi: () => JSON.stringify(main) },
         '../utils/vlessEncryption': { versionError: () => null }, './vlessServerConfig': { loadVlessServerKeys: v => v },
         './cacheService': {}, '../utils/helpers': { async invalidateNodesCache() {}, async invalidateUserCache() {} }, '../utils/logger': logger,
-        '../../config': {}, './webhookService': { emit() {}, EVENTS: {} }, './nodeSetup': setup, '../utils/agentOnlineState': {}, '../utils/xrayClientConnections': {},
-        './rebuildRelayRoleGuard': guard, './rebuildClientConfigOwnership': { rebuildManagesClientConfig: async n => n.cascadeRole === 'relay' },
+        '../../config': certMtime === undefined ? {} : { PANEL_DOMAIN: 'fixture.invalid' },
+        fs: { statSync: () => ({ mtimeMs: certMtime }) }, path: require('node:path'),
+        './webhookService': { emit() {}, EVENTS: {} }, './nodeSetup': setup, '../utils/agentOnlineState': {}, '../utils/xrayClientConnections': {},
+        './rebuildRelayRoleGuard': guard, './rebuildClientConfigOwnership': { rebuildManagesClientConfig: async n => n.cascadeRole !== 'standalone' },
         axios: async ({ method, url, headers, data }) => {
             const path = new URL(url).pathname;
             assert.ok(headers.Authorization === `Bearer ${fixtureToken}`, 'dispatch must preserve the current bearer');
@@ -196,6 +201,8 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false } = {}) {
     const gate = () => ({ entered: Promise.withResolvers(), release: Promise.withResolvers() });
     return { node, ssh, setup, sync, guard, events, fixtureToken, user, runtime, blockedRead,
         setRetained(value) { retained = value; }, setCurrent(value) { current = value; },
+        setApplyCard(value) { applyCard = value; },
+        setCertMtime(value) { certMtime = value; },
         pauseUpload() { return uploadGate = gate(); }, pauseSocket() { return socketGate = gate(); },
         pauseSync() { return syncGate = gate(); }, unackStatus() { statusAck = false; },
         failKit() { kitFailure = new Error('fixture kit refused'); },
@@ -298,6 +305,103 @@ test('guarded Restart/Enable Sync explicitly joins instead of reacquiring Apply;
         f.setCurrent({ ...f.node, cascadeRole: 'relay' });
     });
     assert.equal(await sync, true);
+    assert.deepEqual(f.events, ['fresh card', 'sync admission', 'user snapshot', 'user snapshot', '/sync', 'health publication']);
+});
+
+for (const [change, update] of [
+    ['inactive', node => ({ ...node, active: false })],
+    ['bridge', node => ({ ...node, cascadeRole: 'bridge' })],
+    ['missing access', node => ({ ...node, ssh: {}, xray: {} })],
+    ['still eligible', node => node],
+]) test(`AutoPush checks ${change} on the current card after cutover handback`, bounded, async t => {
+    const f = fixture(t, { managed: true });
+    const finalCheck = Promise.withResolvers();
+    const entered = Promise.withResolvers();
+    const held = Promise.withResolvers();
+    const queued = Promise.withResolvers();
+    const owner = locks.makeLocks().run((_verify, retain) => withNodes([id, peer], async () => {
+        const reservation = await locks.cutoverOwner(retain).promote({
+            scope: 'fixture', operationId: randomUUID(), fenceId: randomUUID(), planDigest: 'a'.repeat(64),
+        }, [id, peer]);
+        held.resolve();
+        await queued.promise;
+        f.setCurrent(update(f.node));
+        f.user.enabled = false;
+        await reservation.settle(async () => true, () => {
+            entered.resolve();
+            return finalCheck.promise;
+        });
+        return { status: 'applied' };
+    }), { allowStaleUnlock: false });
+    let behindPush;
+    try {
+        await Promise.race([held.promise, owner]);
+        f.sync.schedulePush(id);
+        await tick(); // Real setImmediate push has read the original eligible card.
+        assert.deepEqual(f.events, ['apply acquire']);
+        queued.resolve();
+        await Promise.race([entered.promise, owner]);
+        behindPush = withNodes([id], async () => {});
+        await tick();
+        assert.deepEqual(f.events, ['apply acquire']);
+        assert.ok(f.runtime.has(f.user.userId));
+    } finally {
+        queued.resolve();
+        finalCheck.resolve(true);
+        await Promise.allSettled([owner, behindPush]);
+    }
+    assert.deepEqual(await owner, { status: 'applied' });
+    await behindPush;
+    const synced = change === 'still eligible';
+    assert.deepEqual(f.events, ['apply acquire', 'apply release', 'fresh card',
+        ...(synced ? ['sync admission', 'user snapshot', 'user snapshot', '/sync', 'health publication'] : [])]);
+    assert.equal(f.runtime.has(f.user.userId), !synced);
+});
+
+test('CertWatch drops an obsolete TLS push and can push a later rotation when eligible again', bounded, async t => {
+    const f = fixture(t, { managed: true, certMtime: 1 });
+    const messages = t.mock.method(logger, 'info');
+    await f.sync.checkPanelCertRotation(); // Seed the watcher without a push.
+    f.setCertMtime(2);
+    let watch;
+    await withNodes([id], async () => {
+        watch = f.sync.checkPanelCertRotation();
+        await tick();
+        assert.deepEqual(f.events, []);
+        f.setCurrent({ ...f.node, xray: { ...f.node.xray, tlsSource: 'manual' } });
+    });
+    await watch;
+    assert.deepEqual(f.events, ['fresh card']);
+    assert.equal(messages.mock.calls.some(({ arguments: [line] }) => line.startsWith('[CertWatch] Pushed renewed cert')), false);
+    f.setCurrent(f.node);
+    await f.sync.checkPanelCertRotation();
+    assert.deepEqual(f.events, ['fresh card']);
+    f.setCertMtime(3);
+    await f.sync.checkPanelCertRotation();
+    assert.deepEqual(f.events.slice(1), ['fresh card', 'sync admission', 'user snapshot', 'user snapshot', '/sync', 'health publication']);
+});
+
+test('AutoPush rechecks eligibility again when standalone Sync acquires Apply', bounded, async t => {
+    const f = fixture(t);
+    f.setApplyCard({ ...f.node, cascadeRole: 'bridge' });
+    f.sync.schedulePush(id);
+    await tick();
+    assert.deepEqual(f.events, ['fresh card', 'apply acquire', 'fresh card', 'apply release']);
+});
+
+test('CertWatch retries a retained-writer refusal on a later tick', bounded, async t => {
+    const f = fixture(t, { managed: true, certMtime: 1 });
+    const warnings = t.mock.method(logger, 'warn');
+    await f.sync.checkPanelCertRotation();
+    f.setCertMtime(2);
+    f.setRetained({ cutoverNodes: [id] });
+    await f.sync.checkPanelCertRotation();
+    assert.deepEqual(f.events, []);
+    assert.ok(warnings.mock.calls.some(({ arguments: [line] }) => line.includes('REBUILD_AGENT_WRITER_BLOCKED')));
+    f.setRetained(null);
+    await tick();
+    assert.deepEqual(f.events, []);
+    await f.sync.checkPanelCertRotation();
     assert.deepEqual(f.events, ['fresh card', 'sync admission', 'user snapshot', 'user snapshot', '/sync', 'health publication']);
 });
 

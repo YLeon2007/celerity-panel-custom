@@ -3,6 +3,7 @@
 const { geoReplyChecks } = require('./rebuildOrdinaryScopedGeoReplyChecks');
 const { usersReplyChecks } = require('./rebuildOrdinaryScopedUsersReplyChecks');
 const { bridgeReplyChecks } = require('./rebuildUnreachableBridgeReplyChecks');
+const { reconcileReason, projectReconcileCheck } = require('./rebuildMainReconcileChecks');
 
 // Wire vocabulary. Host output is only matched against exact, source-defined
 // observer labels at the respective reader, never copied into this envelope.
@@ -45,9 +46,72 @@ const pathExecStages = ['arch', 'host', 'rpc'];
 const pathExecReasons = ['timeout', 'output-limit', 'ssh'];
 const exitReasons = new Set(Array.from({ length: 255 }, (_, i) => `exit:${i + 1}`));
 const failures = new WeakMap();
+const nativeStep = 'NATIVE_STEP';
+const stepActions = ['read', 'stop', 'capture', 'publish', 'restart', 'start', 'reconcile', 'verify', 'check'];
+const frameChecks = ['frame-binding', 'authority', 'connection', 'liveness', 'frame-state', 'active-intent', 'journal-intent',
+    'terminal-journal', 'transport-live', 'transport-binding'];
+const keepaliveTimeout = 'Keepalive timeout'; // Exact ssh2 client error message.
+const transportCodes = new Set(['SSH_HELD_TIMEOUT', 'SSH_HELD_PROTOCOL', 'SSH_HELD_IO', 'SSH_HELD_VERIFY', 'SSH_HELD_REVOKED']);
+const directReason = 'REBUILD_DIRECT_RECEIPT_UNPROVED';
+const directChecks = new Set(['install-owner', 'runtime-boot', 'profile-pin', 'ppp-observer', 'runtime-sample', 'runtime-epoch',
+    'unit-dependencies', 'bridge-unit', 'framework-files', 'kernel-policy', 'live-sockets', 'receipt-boundary']);
+// Mirrors _REASONS in rebuildTransitMainWire.py. In particular, the bound
+// STOP_NO_EFFECT receipt is a different protocol result, not a diagnostic.
+const receiverReasons = new Set([
+    'REBUILD_MAIN_WIRE_REQUEST', 'REBUILD_MAIN_WIRE_PHASE', 'REBUILD_MAIN_WIRE_EOF', 'REBUILD_MAIN_WIRE_LIMIT',
+    'REBUILD_MAIN_WIRE_SETTLEMENT', 'REBUILD_MAIN_CAS_UNPROVED', directReason,
+    'REBUILD_DIRECT_RECEIPT_LAYOUT_UNSUPPORTED', 'REBUILD_DIRECT_RECEIPT_REQUIRES_NETWORK', 'REBUILD_DIRECT_RECEIPT_MAIN_DRIFT',
+    'REBUILD_DIRECT_RECEIPT_WRITER_EXCLUSION_UNPROVED', 'REBUILD_DIRECT_RECEIPT_FINAL_UNPROVED', 'REBUILD_DIRECT_RECEIPT_WRITE_UNCONFIRMED',
+    'REBUILD_MAIN_LOCK_UNPROVED', 'REBUILD_MAIN_AUTHORITY_UNPROVED', 'REBUILD_MAIN_RUNTIME_UNPROVED', 'REBUILD_MAIN_SESSION_STATE',
+    'REBUILD_MAIN_PUBLICATION_UNCONFIRMED', 'REBUILD_MAIN_RESTART_UNCONFIRMED', 'REBUILD_AGENT_EXCLUSION_UNPROVED',
+    'REBUILD_AGENT_MANAGED_PROFILE_UNPROVED', 'REBUILD_AGENT_WINDOW_STATE', 'REBUILD_AGENT_STOP_UNCONFIRMED',
+    'REBUILD_AGENT_START_UNCONFIRMED', reconcileReason,
+]);
+const receiverRefusals = new WeakMap();
 
 function own(value, key) {
-    return value && Object.getOwnPropertyDescriptor(value, key)?.value;
+    try { return value && Object.getOwnPropertyDescriptor(value, key)?.value; }
+    catch { return undefined; }
+}
+
+const isKeepaliveTimeout = error => own(error, 'message') === keepaliveTimeout;
+
+function receiverCheck(reason, checkId) {
+    if (reason === reconcileReason) return projectReconcileCheck(checkId);
+    if (reason === directReason && directChecks.has(checkId)) return checkId;
+}
+
+function markScopedReceiverRefusal(error, reply) {
+    if (!reply || Object.getPrototypeOf(reply) !== Object.prototype || own(reply, 'ok') !== false) return error;
+    const keys = Reflect.ownKeys(reply), reason = own(reply, 'reason');
+    if (!receiverReasons.has(reason) || !keys.every(key => ['ok', 'reason', 'checkId'].includes(key))) return error;
+    const checkId = receiverCheck(reason, own(reply, 'checkId'));
+    receiverRefusals.set(error, { reason, ...(checkId && { checkId }) });
+    return error;
+}
+
+function projectStepFields(value) {
+    const action = own(value, 'action'), reason = own(value, 'reason'), checkId = own(value, 'checkId');
+    const transportCode = own(value, 'transportCode'), frameCheck = own(value, 'frameCheck');
+    if (!stepActions.includes(action) || (reason !== undefined && !receiverReasons.has(reason)) ||
+        (checkId !== undefined && receiverCheck(reason, checkId) !== checkId) ||
+        (transportCode !== undefined && transportCode !== keepaliveTimeout && !transportCodes.has(transportCode)) ||
+        (frameCheck !== undefined && !frameChecks.includes(frameCheck))) return;
+    return { action, ...(reason && { reason }), ...(checkId && { checkId }), ...(transportCode && { transportCode }),
+        ...(frameCheck && { frameCheck }) };
+}
+
+function markScopedStepFailure(error, nodeId, { action, frameCheck }, cause) {
+    const refusal = receiverRefusals.get(cause);
+    const rawCode = own(cause, 'code');
+    const transportCode = isKeepaliveTimeout(cause) ? keepaliveTimeout
+        : transportCodes.has(rawCode) ? rawCode : undefined;
+    const previous = nativeDetailForError(cause);
+    const code = previous?.nodeId === nodeId && cutoverChecks.has(previous.code) ? previous.code : nativeStep;
+    const fields = projectStepFields({ action, ...refusal, transportCode,
+        frameCheck: frameChecks.includes(frameCheck) ? frameCheck : undefined });
+    if (fields && typeof nodeId === 'string' && nodePattern.test(nodeId)) failures.set(error, Object.freeze({ code, nodeId, ...fields }));
+    return error;
 }
 
 function projectNativeDetail(value) {
@@ -70,14 +134,21 @@ function projectCutoverFailureDetail(value) {
     const match = cutoverLabel.exec(code);
     if (!match) return;
     const [, kind, phase, check, node] = match;
-    if (nodeId === node && cutoverPhases[kind].includes(phase) && cutoverChecks.has(check)) return { code, nodeId };
+    if (nodeId !== node || !cutoverPhases[kind].includes(phase)) return;
+    if (kind === 'STEP' && (check === nativeStep || (cutoverChecks.has(check) && own(value, 'action') !== undefined))) {
+        const fields = projectStepFields(value);
+        if (fields) return { code, nodeId, ...fields };
+        return;
+    }
+    if (cutoverChecks.has(check)) return { code, nodeId };
 }
 
 function cutoverFailureDetail(kind, phase, error, fallbackNode, acceptNode) {
     const detail = nativeDetailForError(error);
-    const trusted = detail && cutoverChecks.has(detail.code) && acceptNode(detail.nodeId);
+    const trusted = detail && (cutoverChecks.has(detail.code) || (kind === 'STEP' && detail.code === nativeStep)) && acceptNode(detail.nodeId);
     const nodeId = trusted ? detail.nodeId : fallbackNode;
-    return { code: `${kind}:${phase}:${trusted ? detail.code : 'PATH_UNPROVED'}:${nodeId}`, nodeId };
+    return { code: `${kind}:${phase}:${trusted ? detail.code : 'PATH_UNPROVED'}:${nodeId}`, nodeId,
+        ...(kind === 'STEP' && trusted && detail.action && projectStepFields(detail)) };
 }
 
 // Keep each caller's original public Error.code when a nested reader is
@@ -89,4 +160,4 @@ function markNativeFailure(error, code, nodeId, cause, pathExec) {
 }
 
 module.exports = { nativeDetailCodes: codes, pathReplyChecks, projectNativeDetail, nativeDetailForError, markNativeFailure,
-    cutoverFailureDetail, projectCutoverFailureDetail };
+    cutoverFailureDetail, projectCutoverFailureDetail, markScopedStepFailure, markScopedReceiverRefusal, isKeepaliveTimeout, keepaliveTimeout };

@@ -149,6 +149,11 @@ let _lastPanelCertMtime = null;
 const _failedNodeBackoff = new Map(); // nodeId -> { attempts, nextAttemptAt }
 const _MAX_RETRY_ATTEMPTS = 6;
 const _BACKOFF_BASE_MS = 5 * 60 * 1000;
+const backgroundPushSkipped = Symbol('background push skipped');
+const canPushPanelCert = node => node?.type === 'xray' && node.active === true &&
+    node.xray?.security === 'tls' && node.xray?.tlsSource === 'panel';
+const canAutoPush = node => !!node?.active && node.cascadeRole !== 'bridge' &&
+    !!(node.ssh?.password || node.ssh?.privateKey || node.xray?.agentToken);
 
 async function checkPanelCertRotation(syncInstance) {
     const fs = require('fs');
@@ -236,8 +241,9 @@ async function checkPanelCertRotation(syncInstance) {
             const node = targets[idx];
             const id = String(node._id);
             try {
-                await syncInstance.updateXrayNodeConfig(node);
+                const result = await syncInstance.updateXrayNodeConfig(node, { canPush: canPushPanelCert });
                 _failedNodeBackoff.delete(id);
+                if (result === backgroundPushSkipped) continue;
                 logger.info(`[CertWatch] Pushed renewed cert to ${node.name} (${node.ip})`);
             } catch (err) {
                 failures++;
@@ -822,7 +828,7 @@ class SyncService {
      * SSH is only used for the config upload. If agent is not yet installed,
      * falls back to SSH restart.
      */
-    async updateXrayNodeConfig(node, { nodeLock, onStarted } = {}) {
+    async updateXrayNodeConfig(node, { nodeLock, onStarted, canPush } = {}) {
         if (require('./rebuildMode').isRebuildEnabled()) {
             const { withClassicAgentWriter } = require('./rebuildLocks');
             const { withNodeWrite, nodeWriteVerifier, assertRelaySetupAllowed } = require('./rebuildRelayRoleGuard');
@@ -831,6 +837,7 @@ class SyncService {
                 topologyManaged, allowedStatuses: undefined, fenced: true, nodeLock: token, onStarted,
             });
             const syncUnderApply = (current, verify, token) => withClassicAgentWriter(current._id, async lease => {
+                if (canPush && !canPush(current)) return backgroundPushSkipped;
                 if (current.type !== 'xray') return false;
                 const managed = await manages(current);
                 if (!managed) await assertRelaySetupAllowed(current);
@@ -849,6 +856,9 @@ class SyncService {
             // queued standalone snapshot cannot overwrite a newly owned relay.
             const managed = await withClassicAgentWriter(node._id, async token => {
                 const current = await HyNode.findById(node._id).read('primary').readConcern('majority').maxTimeMS(5000);
+                // Background selection predates queue admission. Reapply its
+                // own skip rules to this card and again after taking Apply.
+                if (canPush && !canPush(current)) return { result: backgroundPushSkipped };
                 if (!current || current.type !== 'xray') return { result: false };
                 return await manages(current) ? { result: await sync(current, true, token) } : null;
             });
@@ -1316,14 +1326,8 @@ class SyncService {
         setImmediate(async () => {
             try {
                 const node = await HyNode.findById(nodeId);
-                if (!node || !node.active) return;
-                if (node.cascadeRole === 'bridge') return;
-
-                const hasSsh = !!(node.ssh?.password || node.ssh?.privateKey);
-                const hasAgent = !!(node.xray && node.xray.agentToken);
-                if (!hasSsh && !hasAgent) return;
-
-                await this.updateNodeConfig(node);
+                if (!canAutoPush(node)) return;
+                await this.updateNodeConfig(node, { canPush: canAutoPush });
             } catch (error) {
                 logger.warn(`[AutoPush] node ${nodeId}: ${error.message}`);
             }

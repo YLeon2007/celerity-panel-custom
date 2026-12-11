@@ -25,7 +25,6 @@ IDENTITY = dict(scope='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
                 fenceId='cccccccc-cccc-4ccc-8ccc-cccccccccccc', planDigest='d' * 64, nodeId='e' * 24)
 BRIDGE_UNIT = 'xray-bridge.service'
 NO_EFFECT = 'REBUILD_MAIN_STOP_NO_EFFECT'
-UNKNOWN = 'REBUILD_MAIN_WIRE_UNCONFIRMED'
 ROLLBACK_STEP = 'listeners-1'
 ROLLBACK_TARGET = model.config('b', [{'id': 'initial'}])
 START_USER = {'id': 'initial', 'email': 'initial@example.invalid'}
@@ -83,7 +82,7 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
         assert data == b'' and timeout > 0
         if args == host._ACTIVE_SHOW:
             active = {XRAY: f'{manager.xray_generation + 300:032x}'}
-            if fault != 'inactive-bridge':
+            if fault not in ('inactive-bridge', 'scoped-journal-error'):
                 active[BRIDGE_UNIT] = 'e' * 32 if (root / 'runtime-drift').exists() else bridge_inv
             if manager.active:
                 active[UNIT] = manager.inv
@@ -146,6 +145,8 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
                 raise subprocess.SubprocessError('modeled loss after dispatch')
             if fault == 'startup-rewrite':
                 replace(main)
+        if fault == 'scoped-journal-error' and manager.generation > 1 and args[0] == '/usr/bin/journalctl':
+            raise subprocess.SubprocessError('fixture-private')
         if start_only and args[0] == '/usr/bin/journalctl':
             assert started is not None and end <= started + 30 and clock() < end
         return manager(list(args), timeout).encode()
@@ -403,14 +404,15 @@ class GuardedStop(unittest.TestCase):
                 before, _ = self.read()
                 self.ok('stop', beforeSha256=before)
                 users = [{'id': 'different'}] if fault == 'wrong-target-roster' else [{'id': 'initial'}]
-                self.assertEqual(self.send('capture', target=target(model.config('b', users))), {'ok': False, 'reason': UNKNOWN})
+                self.assertEqual(self.send('capture', target=target(model.config('b', users))),
+                                 {'ok': False, 'reason': 'REBUILD_MAIN_CAS_UNPROVED'})
                 self.assertEqual(self.trace(), ['stop'])
                 self.finish(1)
 
     def test_stop_fault_and_broken_reply_pipe_have_no_certificate(self):
         self.open('stop-child-error')
         before, _ = self.read()
-        self.assertEqual(self.send('stop', beforeSha256=before), {'ok': False, 'reason': UNKNOWN})
+        self.assertEqual(self.send('stop', beforeSha256=before), {'ok': False, 'reason': 'REBUILD_AGENT_STOP_UNCONFIRMED'})
         self.assertEqual(self.trace(), ['stop'])
         self.finish(1)
         self.open('stop-reply-loss')
@@ -421,6 +423,19 @@ class GuardedStop(unittest.TestCase):
         self.output.close()
         (self.root / 'continue').touch()
         self.finish(1, drained=False)
+
+    def test_scoped_reconcile_failure_emits_only_the_allowlisted_reason_and_check(self):
+        self.open('scoped-journal-error')
+        before, _ = self.read()
+        self.ok('stop', beforeSha256=before)
+        capture = self.ok('capture', target=target(model.config('b', [{'id': 'initial'}])))
+        self.ok('publish', **self.publication(capture))
+        self.ok('restart')
+        self.ok('start')
+        self.assertEqual(self.send('reconcile'), {'ok': False, 'reason': 'REBUILD_AGENT_RECONCILE_UNPROVED',
+                                                  'checkId': 'journal-error'})
+        self.finish(1)
+        self.assertEqual(self.trace(), ['stop', 'restart', 'start'])
 
     def test_rollback_receiver_restarts_and_proves_terminal_with_zero_stop(self):
         self.open(rollback=True)

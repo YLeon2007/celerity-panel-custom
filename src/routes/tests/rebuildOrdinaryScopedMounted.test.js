@@ -199,14 +199,15 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
                     return faults.pythonNode === id ? { code: 1, stderr: privateObservation, stdout: '' }
                         : { code: 0, stderr: '', stdout: '' };
                 }
-                const profiles = command.endsWith('/usr/local/etc/xray/config.json /usr/local/etc/xray-bridge/config.json')
+                const withMetadata = command.endsWith('--metadata /usr/local/etc/xray/config.json');
+                const profiles = withMetadata ? ['main'] : command.endsWith('/usr/local/etc/xray/config.json /usr/local/etc/xray-bridge/config.json')
                     ? ['main', 'bridge'] : ['bridge'];
                 if (id === P && (faults.pinRead || faults.heldEstate === 'read')) throw privateObservationError();
                 return { code: 0, stderr: '', stdout: JSON.stringify(profiles.map(p => {
                     const {sha256, native} = row(p);
                     return [sha256, id === P && (faults.heldEstate === 'generation' && p === 'main' ||
                         faults.generation && events.includes(`raw:${P}:main`))
-                        ? [native[0], native[1], '1700000000001'] : native];
+                        ? [native[0], native[1], '1700000000001'] : native, ...(withMetadata ? [[384, 0, 0]] : [])];
                 })) };
             },
             async readOrdinaryScopedProfile(profile, expected) {
@@ -805,7 +806,7 @@ test('mounted forward Preview accepts the prepared receiver and stale Confirm st
 
 // Model host IO while the service owns dispatch, the file journal, encrypted
 // artifacts, Mongo settlement and writer handback.
-function scopedHostModel() {
+function scopedHostModel(stepFault) {
     const addresses = { fallbackIP: '192.0.2.254', geoIPs: { 'geoip:ru': '198.51.100.7' } };
     const runtime = (row, offset = 0) => [Number(row.native[1]) + offset, sha(row.native.join(':') + offset).slice(0, 32)];
     const metadata = [384, 0, 0];
@@ -874,6 +875,8 @@ function scopedHostModel() {
                     assert.ok(action === expected || action === 'release' && expected === 'read');
                     expected = transitions[action];
                     frames.push([id, action]);
+                    const refusal = stepFault?.(action);
+                    if (refusal) return refusal;
                     const main = row('main'), bridge = row('bridge');
                     let value = null;
                     if (action === 'read') {
@@ -979,6 +982,46 @@ test('mounted scoped Apply reports unjoined acquisition without claiming handbac
     assert.equal(store.commits.length, 0);
     assert.deepEqual(readdirSync(PATHS.journal), []);
     assert.deepEqual(snapshot(), before);
+});
+
+test('mounted scoped Apply emits and reads back a redacted native reconcile failure', async t => {
+    const warn = t.mock.method(require('../../utils/logger'), 'warn', () => {});
+    const host = scopedHostModel(action => action === 'reconcile' && {
+        ok: false, reason: 'REBUILD_AGENT_RECONCILE_UNPROVED', checkId: 'journal-timeout',
+    });
+    const { send, app, journal, store, PATHS, service } = await mountStockScoped(t, host.prepareNative,
+        { business: true, hostWindow: host.hostWindow });
+    const preview = await send('/rebuild/preview', { linkId: FIRST });
+    assert.deepEqual([preview.status, preview.body.allowed], [200, true]);
+    const id = randomUUID();
+    const apply = await send(`/links/${FIRST}/deploy`, { expectedPreview: preview.body.previewId }, id);
+    const native = createFileCutoverJournal({ directory: PATHS.journal });
+    const saved = native.read(id);
+    const { id: stepId, nodeId, phase } = saved.plan.steps[0];
+    const detail = { code: `STEP:${phase}:NATIVE_STEP:${nodeId}`, nodeId, action: 'reconcile',
+        reason: 'REBUILD_AGENT_RECONCILE_UNPROVED', checkId: 'journal-timeout' };
+    const transitRefusal = { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN', detail };
+    assert.deepEqual([apply.status, apply.body.applyOutcome, apply.body.transitRefusal], [409, 'unknown', transitRefusal]);
+    assert.deepEqual(saved.failure, { detail, stepId, direction: 'forward' });
+    assert.equal(saved.pending.step.id, stepId);
+    assert.equal(saved.restored.length, 0);
+    assert.equal(store.commits.length, 0);
+    assert.equal(store.owner.allowStaleUnlock, false);
+    assert.deepEqual(journal.rows.get(id).transitRefusal, transitRefusal);
+    assert.deepEqual((await app.poll(id)).body.transitRefusal, transitRefusal);
+    assert.deepEqual((await app.status(id)).body.transitRefusal, transitRefusal);
+    const warnings = warn.mock.calls.map(({ arguments: [message] }) => message).filter(message =>
+        message.includes('rebuild.ordinary_scoped.step_failed')).map(JSON.parse);
+    assert.deepEqual(warnings, [{ event: 'rebuild.ordinary_scoped.step_failed', operationId: id, stepId, direction: 'forward', ...detail }]);
+
+    store.Node.db.db = { collection(name) {
+        assert.equal(name, mainRecoveryRows);
+        return { async findOne() { return null; } };
+    } };
+    const locks = makeLocks(store.Node.db.collection(REBUILD_LOCK_COLLECTION), Date.now, { cutoverJournalDirectory: PATHS.journal });
+    const fresh = await mount(t, { ...service, locks }, persistence().operations);
+    assert.deepEqual((await fresh.status(id)).body.detail, detail);
+    assert.deepEqual((await fresh.poll(id)).body.detail, detail);
 });
 
 test('mounted scoped Apply and its status expose the durable barrier diagnostic', async t => {

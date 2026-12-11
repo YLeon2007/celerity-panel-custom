@@ -9,6 +9,7 @@ const test = require('node:test');
 const { Client, Server, utils } = require('ssh2');
 const NodeSSH = require('../nodeSSH');
 const pool = require('../sshPoolService');
+const { cutoverFailureDetail, markScopedStepFailure } = require('../rebuildOrdinaryScopedNativeDiagnostics');
 
 const COMMAND = '/fixture/held-worker';
 const OPTIONS = { timeout: 1000, maxFrameBytes: 32, verifyBeforeFrame: () => true };
@@ -87,6 +88,48 @@ test('only original DIRECT and MAIN Apply sockets get protocol keepalives; closu
         } finally { ssh.disconnect(); }
     }
     assert.equal(seen.length, 4); // In particular, a failed original socket never redials.
+});
+
+test('scoped held exec distinguishes the exact ssh2 keepalive error from other disconnects', async t => {
+    for (const [message, transportCode] of [
+        ['Keepalive timeout', 'Keepalive timeout'], ['Keepalive timeout fixture-private', 'SSH_HELD_REVOKED'],
+    ]) {
+        const f = await fixture(t);
+        const held = await f.open({ attestExit: true, scopedMainDiagnostics: true });
+        const pending = held.request({ action: 'reconcile' });
+        await turn();
+        assert.equal(f.writes.length, 1);
+        f.client.emit('error', new Error(message));
+        await assert.rejects(pending, cause => {
+            assert.equal(cause.code, 'SSH_HELD_REVOKED');
+            const nodeId = 'a'.repeat(24);
+            const error = markScopedStepFailure(new Error(), nodeId, { action: 'reconcile' }, cause);
+            assert.deepEqual(cutoverFailureDetail('STEP', 'cutover', error, nodeId, id => id === nodeId),
+                { code: `STEP:cutover:NATIVE_STEP:${nodeId}`, nodeId, action: 'reconcile', transportCode });
+            return true;
+        });
+        await held.abortAndDrain();
+        assert.equal(f.socket.closed, true);
+    }
+});
+
+test('scoped held exec retains a terminal refusal when exit and reply arrive in the same turn', async t => {
+    const f = await fixture(t);
+    const held = await f.open({ maxFrameBytes: 128, attestExit: true, scopedMainDiagnostics: true });
+    const nodeId = 'a'.repeat(24);
+    const pending = held.request({ action: 'reconcile' });
+    await turn();
+    f.data('{"ok":false,"reason":"REBUILD_AGENT_RECONCILE_UNPROVED","checkId":"unit-changed"}\n');
+    f.channel.emit('exit', 1);
+    await assert.rejects(pending, cause => {
+        const error = markScopedStepFailure(new Error(), nodeId, { action: 'reconcile' }, cause);
+        assert.deepEqual(cutoverFailureDetail('STEP', 'cutover', error, nodeId, id => id === nodeId),
+            { code: `STEP:cutover:NATIVE_STEP:${nodeId}`, nodeId, action: 'reconcile',
+                reason: 'REBUILD_AGENT_RECONCILE_UNPROVED', checkId: 'unit-changed', transportCode: 'SSH_HELD_PROTOCOL' });
+        return true;
+    });
+    await held.abortAndDrain();
+    assert.equal(f.socket.closed, true);
 });
 
 test('held exec serializes JSON lines, verifies each frame and joins terminal evidence', async t => {
