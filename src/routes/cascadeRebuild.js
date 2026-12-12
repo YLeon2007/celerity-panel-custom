@@ -4,6 +4,7 @@ const {requireScope}=require('../middleware/auth');
 const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./panel/csrf');
 const {createRebuildService}=require('../services/rebuildService');
 const {removalRefusalForError}=require('../services/rebuildRemovalPlan');
+const {deletionApplied}=require('../services/rebuildDeletionReceipt');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
 const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal,
     isOrdinaryScopedPreview,defaultExitRefusedBeforeDispatch}=require('../services/rebuildCoordinator');
@@ -138,17 +139,6 @@ function returnedRemovalRefusal(result,linkId){
     if(ownValue(result,'allowed')!==false||ownValue(result,'removal')!==true||!Array.isArray(nodes)||nodes.length!==0||
         Reflect.ownKeys(result).some(key=>!['allowed','removal','nodes','removalRefusal'].includes(key)))return;
     return projectRemovalRefusal(ownValue(result,'removalRefusal'),linkId);
-}
-function deletionApplied(result,input){
-    if(!result||ownValue(result,'allowed')!==true||ownValue(result,'previewId')!==input.expectedPreview)return false;
-    // A legacy success returns the report alone after settlement. A writer
-    // that explicitly reports an outcome must report a completed deletion.
-    if(Object.hasOwn(result,'status')&&!['applied','succeeded'].includes(ownValue(result,'status')))return false;
-    if(Object.hasOwn(result,'deleteOutcome')&&ownValue(result,'deleteOutcome')!=='applied')return false;
-    if(Object.hasOwn(result,'deleted')&&ownValue(result,'deleted')!==input.linkId)return false;
-    if(Object.hasOwn(result,'executionMode')&&ownValue(result,'executionMode')!=='rebuild')return false;
-    return ownValue(result,'noChanges')!==true&&ownValue(result,'transitBlocked')!==true&&
-        !Object.hasOwn(result,'removalRefusal')&&!Object.hasOwn(result,'error');
 }
 function projectMainRecovery(id, result, journal=false){
     if(!result||ownValue(result,'operationId')!==id||

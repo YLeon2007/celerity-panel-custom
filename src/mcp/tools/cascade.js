@@ -22,6 +22,7 @@ const { INVALID_KCP_LINK_SETTINGS, readKcpFields, assertKcpSecurity, publicCasca
 const { projectLinkHealth, observationSelect } = require('../../services/rebuildReverseLinkHealth');
 const { inputExit, exitDto, exitRefusalForError, PORTAL_EXIT_INVALID } = require('../../services/rebuildExit');
 const { previewForError } = require('../../services/rebuildCoordinator');
+const { deletionApplied } = require('../../services/rebuildDeletionReceipt');
 const { saveRebuildDraft } = require('../../services/rebuildDraftLink');
 const { formatDefaultExitRefusal } = require('../../modules/relay-l2tp/domain/rebuildDefaultExit');
 const { t } = require('../../middleware/i18n');
@@ -173,8 +174,13 @@ async function manageRebuildCascade(args, translate = key => t(key, 'en')) {
         if (action === 'preview_remove') return { preview: await service.execute({ linkId, remove: true, preview: true }) };
         if (!expectedPreview) return { error: 'REBUILD_PREVIEW_REQUIRED', code: 'REBUILD_PREVIEW_REQUIRED', status: 428,
             message: 'Run preview_remove for this link ID, review the report, then pass its previewId as expectedPreview to delete.' };
-        return { success: true, executionMode: 'rebuild', deleted: linkId,
-            ...await service.execute({ linkId, remove: true, expectedPreview }) };
+        const input = { linkId, remove: true, preview: false, expectedPreview };
+        const result = await service.execute(input);
+        if (!deletionApplied(result, input)) {
+            const code = 'REBUILD_DELETE_OUTCOME_UNKNOWN';
+            return { error: code, code, status: 409 };
+        }
+        return { ...result, success: true, executionMode: 'rebuild', deleted: linkId };
     } catch (error) {
         const defaultExitRefusal = formatDefaultExitRefusal(error, translate);
         if (defaultExitRefusal) return { error: defaultExitRefusal, code: defaultExitRefusal.code, status: 409 };

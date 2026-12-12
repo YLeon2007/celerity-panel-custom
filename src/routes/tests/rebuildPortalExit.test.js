@@ -258,6 +258,24 @@ const typedRemoval = (nodeId, nodeName) => ({ status: 409, json: { error: { code
 const portalRemovalRefusal = typedRemoval(ids.portal, 'portal');
 const directRemovalRefusal = typedRemoval(ids.portal, 'Portal Direct');
 const removalJournal = operationId => ({ 'x-rebuild-operation-id': operationId, 'x-rebuild-operation-journal': '1' });
+test('MCP confirms the exact removal plan and never reports an uncertain or mismatched deletion as success', async t => {
+    const { tool } = fixture(t);
+    const linkId = ids.otherExit, expectedPreview = 'a'.repeat(128);
+    const args = { action: 'delete', id: linkId, expectedPreview };
+    const calls = [];
+    let reply;
+    const factory = require('../../services/rebuildService').createRebuildService;
+    factory.mock.mockImplementation(() => ({ execute: async input => { calls.push(input); return reply; } }));
+    const accepted = { allowed: true, previewId: expectedPreview, removal: true, nodes: [] };
+    for (const change of [{ status: 'unknown' }, { allowed: false }, { deleted: ids.exit },
+        { previewId: 'b'.repeat(128) }, { status: 'rolled-back' }, { transitBlocked: true }]) {
+        reply = { ...accepted, ...change };
+        const result = await tool('manage_cascade', args);
+        assert.deepEqual(result, { status: 409, code: 'REBUILD_DELETE_OUTCOME_UNKNOWN', error: 'REBUILD_DELETE_OUTCOME_UNKNOWN' });
+        assert.deepEqual(calls.splice(0), [{ linkId, remove: true, preview: false, expectedPreview }]);
+    }
+});
+
 const deleteReceiptPath = id => `/rebuild/operations/${id}/delete`;
 const conflictKey = 'network.rebuildDefaultExitConflict', blockedKey = 'network.rebuildDefaultExitBlocked';
 const geoRoute = { enabled: true, domains: ['full:geo.example.invalid'] };
