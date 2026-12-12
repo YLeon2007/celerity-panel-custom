@@ -290,7 +290,7 @@ class HostMainSession:
                 os.close(fd)
         except OSError:
             if error is None:
-                failure = WindowError(RUNTIME)
+                failure = WindowError(RUNTIME, check_id='runtime-pid')
                 self._close_lock(failure)
                 raise failure from None
             error.add_note(RUNTIME)
@@ -332,7 +332,7 @@ class HostMainSession:
         if self._xray_pidfd is not None:
             poll = select.poll()
             poll.register(self._xray_pidfd, select.POLLIN)
-            require(not poll.poll(0), RUNTIME)
+            require(not poll.poll(0), RUNTIME, check_id='runtime-pid')
 
     def _check_deadline(self):
         require(self._deadline is None or self._clock() < self._deadline, AUTHORITY)
@@ -371,7 +371,7 @@ class HostMainSession:
                 if self._bridge is None:
                     baseline = self._baseline
                     if baseline is None or self._window._xray is None or _generation(self._window._xray) != baseline.xray:
-                        raise WindowError(RUNTIME)
+                        raise WindowError(RUNTIME, check_id='runtime-xray')
                     image = self._window.read_main()
                     if self._verify_rollback_scope is not None:
                         require(image == baseline.main and self._window._old == self._rollback_agent
@@ -391,9 +391,9 @@ class HostMainSession:
     def _sample(self, *, xray=None, main=None):
         self._check_xray_process()
         row = self._window._main_unit()
-        require(xray is None or row == xray, RUNTIME)
+        require(xray is None or row == xray, RUNTIME, check_id='runtime-xray')
         image = self._window.read_main()
-        require(self._window._main_unit() == row, RUNTIME)
+        require(self._window._main_unit() == row, RUNTIME, check_id='runtime-xray')
         require(main is None or image == main, MAIN_DRIFT)
         self._check_xray_process()
         return MainSnapshot(image, _generation(row), self._check_agent_config())
@@ -478,18 +478,19 @@ class HostMainSession:
     def _check_started(self):
         window = self._window
         require(window._new is not None and window._unit() == window._new and window._cgroup_populated()
-                and window._unit() == window._new, RUNTIME)
+                and window._unit() == window._new, RUNTIME, check_id='runtime-agent')
 
     def _prove_runtime(self, phase, snapshot):
         self._check_authority()
         allowed = self._runtime(phase, snapshot)
         self._check_authority()
-        require(allowed is True, RUNTIME)
+        require(allowed is True, RUNTIME, check_id='runtime-proof-reply')
         if phase == 'reconcile':
             self._check_started()
         elif phase != 'baseline':
             self._window.require_quiet()
-        require(self._sample(xray=self._window._xray, main=snapshot.main) == snapshot, RUNTIME)
+        require(self._sample(xray=self._window._xray, main=snapshot.main) == snapshot,
+                RUNTIME, check_id='runtime-resample')
 
     def _read_baseline(self, *, current_sha256=None, xray=None):
         require(self._agent_path is None or self._agent_before is not None, STATE)
@@ -544,7 +545,7 @@ class HostMainSession:
             if observe is None or self._guarded_before is not None:
                 raise WindowError(STATE)
             agent = self._window._unit()
-            require(agent['ActiveState'] == 'active' and self._window._cgroup_populated(), RUNTIME)
+            require(agent['ActiveState'] == 'active' and self._window._cgroup_populated(), RUNTIME, check_id='runtime-agent')
             bridge_invocation, bridge = observe(), self._bridge_pin()
             baseline = self._read_baseline()
             require(self._window._unit() == agent and observe() == bridge_invocation
@@ -591,7 +592,7 @@ class HostMainSession:
                     and type(target) is bytes and 0 < len(target) <= MAX_MAIN, MAIN_DRIFT)
             self._window.require_quiet()
             fresh = self._sample(xray=self._window._xray)
-            require(fresh.xray == expected.xray, RUNTIME)
+            require(fresh.xray == expected.xray, RUNTIME, check_id='runtime-xray')
             if self._bridge is not None:
                 self._check_bridge()
             if self._bridge is not None or self._verify_rollback_scope is not None:

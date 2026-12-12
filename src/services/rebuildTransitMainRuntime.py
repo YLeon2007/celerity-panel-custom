@@ -11,6 +11,7 @@ Success witnesses the scoped VLESS *named email index* and only the selected
 TestRoute contexts. It says nothing about anonymous accounts, UUID-validator
 state, untested predicates, the dispatcher's default or actual client egress.
 """
+from contextlib import contextmanager
 import ipaddress
 import json
 import math
@@ -67,6 +68,31 @@ class RouteCheck(NamedTuple):
 
 def _need(ok):
     require(ok, RUNTIME)
+
+
+class _CommandDeadline(WindowError):
+    """Local child or held deadline expired. Carries no argv or output."""
+
+
+class _RuntimeCheck(WindowError):
+    """Private marker for a failing observation boundary."""
+
+
+@contextmanager
+def _checking(check):
+    try:
+        yield
+    except _RuntimeCheck:
+        raise
+    except _CommandDeadline:
+        check = 'runtime-deadline'
+    except Exception:
+        pass
+    else:
+        return
+    # Leave the catch before raising so raw child, config and callback
+    # exceptions cannot be retained as the refusal's context.
+    raise _RuntimeCheck(RUNTIME, check_id=check)
 
 
 def _boot_offset_lower():
@@ -155,6 +181,15 @@ def _plan(data, managed, routes):
             users.append(dict(email=email, uuid=uuid, flow=flow or default_flow, level=level))
         named.append(dict(tag=tag, users=users))
 
+    with _checking('runtime-routes'):
+        contexts = _route_contexts(routes, managed, strategy)
+    frame = json.dumps(dict(version=VERSION, namedInbounds=named, routes=contexts),
+                       separators=(',', ':')).encode('ascii')
+    _need(len(frame) <= MAX_INPUT)
+    return frame, tuple(len(row['users']) for row in named)
+
+
+def _route_contexts(routes, managed, strategy):
     # v1 does not offer a users-only receipt. Missing/empty plans never turn
     # into successful skips. The native decoder also validates full syntax,
     # uniqueness (including effective VLESS UUID keys), and canonical IPs.
@@ -181,10 +216,7 @@ def _plan(data, managed, routes):
             _need(str(ip) == route.target_ip and '%' not in route.target_ip
                   and getattr(ip, 'ipv4_mapped', None) is None)
         contexts.append(dict(context=context, outboundTag=route.outbound_tag))
-    frame = json.dumps(dict(version=VERSION, namedInbounds=named, routes=contexts),
-                       separators=(',', ':')).encode('ascii')
-    _need(len(frame) <= MAX_INPUT)
-    return frame, tuple(len(row['users']) for row in named)
+    return contexts
 
 
 def _receipt(raw, counts, routes):
@@ -201,13 +233,10 @@ def _receipt(raw, counts, routes):
               and all(type(v) is int and v == count for v in row.values()))
 
 
-class _CommandDeadline(WindowError):
-    """Local child timed out; preserve type, never attach argv or output."""
-
-
 def _remaining(deadline):
     remaining = deadline - time.monotonic()
-    _need(remaining > 0)
+    if not remaining > 0:
+        raise _CommandDeadline(RUNTIME)
     return remaining
 
 
@@ -405,6 +434,13 @@ def _process(pid, pidfd, argv, xray, main_image, production):
     net = _id(net_path.stat())
     our_net = _OBSERVING_THREAD / 'ns/net'
     _need(_id(our_net.stat()) == net)
+    with _checking('runtime-listener'):
+        inode = _owned_listener(root, net_path, our_net, net)
+    _alive(pidfd)
+    return fields[19], exe, net, inode
+
+
+def _owned_listener(root, net_path, our_net, net):
     inode = _listeners()
     link = 'socket:[' + inode.decode('ascii') + ']'
     with os.scandir(root / 'fd') as fds:
@@ -420,8 +456,7 @@ def _process(pid, pidfd, argv, xray, main_image, production):
             raise WindowError(RUNTIME)
     _need(_listeners() == inode and os.readlink(fd.path) == link and _id(net_path.stat()) == net
           and _id(our_net.stat()) == net)
-    _alive(pidfd)
-    return fields[19], exe, net, inode
+    return inode
 
 
 class MainRuntimeObserver:
@@ -480,46 +515,70 @@ class MainRuntimeObserver:
                 return unit, argv
         raise WindowError(RUNTIME)
 
-    def _sample(self, snapshot, pidfd, unit):
-        image = self._files.read_main()
-        _need(image == snapshot.main and self._unit(snapshot.xray) == unit)
-        return _process(snapshot.xray.pid, pidfd, unit[1], self._xray, image, self._production)
+    def _sample(self, snapshot, pidfd, unit, *, check):
+        with _checking(check):
+            image = self._files.read_main()
+            _need(image == snapshot.main)
+        with _checking('runtime-unit'):
+            _need(self._unit(snapshot.xray) == unit)
+        with _checking('runtime-process'):
+            return _process(snapshot.xray.pid, pidfd, unit[1], self._xray, image, self._production)
+
+    def _run_proof(self, argv, frame, timeout, limit):
+        with _checking('runtime-proof-exec'):
+            return self._native(argv, frame, timeout, limit)
 
     def _observe(self, phase, snapshot):
-        self._budget(PROOF_TIMEOUT)
-        _need(type(phase) is str and phase in ('baseline', 'capture', 'restart', 'reconcile') and type(snapshot) is MainSnapshot
-              and type(snapshot.main) is MainImage and type(snapshot.main.data) is bytes
-              and 0 < len(snapshot.main.data) <= MAX_MAIN and type(snapshot.xray) is XrayGeneration
-              and type(snapshot.xray.pid) is int and 0 < snapshot.xray.pid <= _PID_MAX
-              and type(snapshot.xray.invocation_id) is str and INVOCATION.fullmatch(snapshot.xray.invocation_id))
-        for values in (snapshot.main.metadata, snapshot.main.generation):
-            _need(type(values) is tuple and len(values) == 3 and all(type(v) is int for v in values))
-        routes = self._routes(phase, snapshot)
-        frame, counts = _plan(snapshot.main.data, self._managed, routes)
-        proof = _exec_identity(self._proof, self._production) if self._packaged_proof is None else None
-        unit = self._unit(snapshot.xray)
-        pidfd = os.pidfd_open(snapshot.xray.pid)
+        with _checking('runtime-deadline'):
+            self._budget(PROOF_TIMEOUT)
+        with _checking('runtime-snapshot'):
+            _need(type(phase) is str and phase in ('baseline', 'capture', 'restart', 'reconcile') and type(snapshot) is MainSnapshot
+                  and type(snapshot.main) is MainImage and type(snapshot.main.data) is bytes
+                  and 0 < len(snapshot.main.data) <= MAX_MAIN and type(snapshot.xray) is XrayGeneration
+                  and type(snapshot.xray.pid) is int and 0 < snapshot.xray.pid <= _PID_MAX
+                  and type(snapshot.xray.invocation_id) is str and INVOCATION.fullmatch(snapshot.xray.invocation_id))
+            for values in (snapshot.main.metadata, snapshot.main.generation):
+                _need(type(values) is tuple and len(values) == 3 and all(type(v) is int for v in values))
+        with _checking('runtime-routes'):
+            routes = self._routes(phase, snapshot)
+        with _checking('runtime-plan'):
+            frame, counts = _plan(snapshot.main.data, self._managed, routes)
+        with _checking('runtime-proof-file'):
+            proof = _exec_identity(self._proof, self._production) if self._packaged_proof is None else None
+        with _checking('runtime-unit'):
+            unit = self._unit(snapshot.xray)
+        with _checking('runtime-pid'):
+            pidfd = os.pidfd_open(snapshot.xray.pid)
         try:
-            before = self._sample(snapshot, pidfd, unit)
+            before = self._sample(snapshot, pidfd, unit, check='runtime-snapshot')
             if self._packaged_proof is None:
-                _need(_exec_identity(self._proof, self._production) == proof)
-                reply = self._native((str(self._proof),), frame, PROOF_TIMEOUT, RECEIPT_LIMIT)
+                with _checking('runtime-proof-file'):
+                    _need(_exec_identity(self._proof, self._production) == proof)
+                reply = self._run_proof((str(self._proof),), frame, PROOF_TIMEOUT, RECEIPT_LIMIT)
             else:
-                reply = self._packaged_proof.execute(self._native, frame, self._deadline)
-            _need(self._unit(snapshot.xray) == unit and self._sample(snapshot, pidfd, unit) == before
-                  and (self._packaged_proof is not None or _exec_identity(self._proof, self._production) == proof))
-            _receipt(reply, counts, len(routes))
+                with _checking('runtime-proof-file'):
+                    reply = self._packaged_proof.execute(self._run_proof, frame, self._deadline)
+            with _checking('runtime-unit'):
+                _need(self._unit(snapshot.xray) == unit)
+            with _checking('runtime-resample'):
+                _need(self._sample(snapshot, pidfd, unit, check='runtime-resample') == before)
+            with _checking('runtime-proof-file'):
+                _need(self._packaged_proof is not None or _exec_identity(self._proof, self._production) == proof)
+            with _checking('runtime-proof-reply'):
+                _receipt(reply, counts, len(routes))
         finally:
-            os.close(pidfd)
-        self._budget(PROOF_TIMEOUT)
+            with _checking('runtime-pid'):
+                os.close(pidfd)
+        with _checking('runtime-deadline'):
+            self._budget(PROOF_TIMEOUT)
 
     def __call__(self, phase, snapshot):
         try:
             self._observe(phase, snapshot)
+        except _RuntimeCheck as error:
+            check = error.check_id
         except Exception:
-            # Do not attach raw JSON/config/child/callback exceptions, even
-            # as suppressed __context__ on the public failure.
-            pass
+            check = None
         else:
             return True
-        raise WindowError(RUNTIME)
+        raise WindowError(RUNTIME, check_id=check)
