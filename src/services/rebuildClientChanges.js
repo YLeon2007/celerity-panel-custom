@@ -89,13 +89,27 @@ function singleMembership(before, after, dropped, added, managedTags) {
     return { kind, tag, inbound };
 }
 
-function matchesMembership(before, after, bridge, { kind, tag, inbound }, primaryTag, managedTags) {
+function withoutAddedRelayRule(rules, relayMembership) {
+    if (!relayMembership) return rules;
+    const index = rules?.findIndex(rule => equal(rule, relayMembership.rule)) ?? -1;
+    if (index < 1 || index >= rules.length - 1 || rules.at(-1).ruleTag !== `${policy}default` ||
+        rules.findLastIndex(rule => equal(rule, relayMembership.rule)) !== index) return;
+    return rules.filter((_, i) => i !== index);
+}
+
+function matchesMembership(before, after, bridge, { kind, tag, inbound }, primaryTag, managedTags, relayMembership) {
     const larger = kind === 'added' ? after : before, smaller = kind === 'added' ? before : after;
     const others = larger.inbounds.filter(i => i.tag !== tag);
     if (larger.inbounds.length !== others.length + 1 || !equal(larger.inbounds.find(i => i.tag === tag), inbound) ||
         [...others, ...(bridge?.inbounds ?? [])].some(i => i.tag === tag || i.port === inbound.port)) return false;
     const amended = structuredClone(larger);
     amended.inbounds = retainedInboundsInOrder(others, smaller.inbounds, managedTags);
+    if (relayMembership) {
+        if (kind !== 'added' || relayMembership.tag !== tag) return false;
+        const rules = withoutAddedRelayRule(amended.routing?.rules, relayMembership);
+        if (!rules) return false;
+        amended.routing.rules = rules;
+    }
     // The stock composer inserts the tag into existing shared policies and
     // subscriber ACLs. No rule, selector, exit, or evaluation order may ride
     // along: subtract only one occurrence from existing inboundTag lists.
@@ -109,14 +123,14 @@ function matchesMembership(before, after, bridge, { kind, tag, inbound }, primar
     return equal(amended, smaller);
 }
 
-function proveManagedMembership(card, { kind, tag, inbound }) {
+function proveManagedMembership(card, { kind, tag, inbound }, relayMembership) {
     if (!card || !subscriberTag(tag) || !subscriberTag(card.primaryTag) || !Array.isArray(card.desired) || tag === card.primaryTag) return false;
     const desired = card.desired.filter(row => row?.inboundTag === tag);
     const snapshot = card.applied;
     const prior = Array.isArray(snapshot?.extras) ? snapshot.extras.filter(row => row?.tag === tag) : [];
     if (kind === 'added') return desired.length === 1 && desired[0].port === inbound.port &&
         (desired[0].security ?? 'reality') === inbound.streamSettings.security && desired[0].exitLinkId == null &&
-        desired[0].relayExitNodeId == null && !prior.length;
+        (desired[0].relayExitNodeId == null ? !relayMembership : relayMembership?.tag === tag) && !prior.length;
     if (desired.length || snapshot?.v !== 1 || snapshot.ip !== card.ip) return false;
     const digest = managedInboundSha256(inbound);
     return prior.length === 1 && prior[0].client?.port === inbound.port &&
@@ -135,8 +149,8 @@ function subscriberDenies(card, tags) {
     });
 }
 
-function matchesSubscriberRouting(card, before, after, tag, oldTags, nextTags) {
-    const old = before.routing?.rules, next = after.routing?.rules;
+function matchesSubscriberRouting(card, before, after, tag, oldTags, nextTags, relayMembership) {
+    const old = before.routing?.rules, next = withoutAddedRelayRule(after.routing?.rules, relayMembership);
     if (!Array.isArray(old) || !Array.isArray(next) || old.length !== next.length) return false;
     if (!equal(next[0], { type: 'field', inboundTag: ['API_INBOUND'], outboundTag: 'API' })) return false;
     const expectedDenies = subscriberDenies(card, nextTags);
@@ -184,7 +198,7 @@ function collectProfiles(rows, nodes) {
 // raw link/card observations, composer provenance, raw bytes/generations,
 // existing consent and journal admission, and same-owner rechecks.
 function admitLifecycle({ request, nodes, links, preimages, candidates, card, transit, extraRelayScoped,
-    membershipChanged, ordinaryMain, ordinaryMembership, mayPreserveScopedMembership } = {}) {
+    membershipChanged, ordinaryMain, ordinaryMembership, mayPreserveScopedMembership, relayMembership } = {}) {
     try {
         if (request?.remove !== true && membershipChanged !== true) return;
         if (!Array.isArray(links) || !Array.isArray(nodes) || !Array.isArray(preimages)) return;
@@ -192,8 +206,8 @@ function admitLifecycle({ request, nodes, links, preimages, candidates, card, tr
         const liveScoped = hasObservedScopedTransit(observedMain, links);
         const transitScoped = liveScoped || (membershipChanged === true && (transit?.after?.length > 0 || transit?.blocked));
         const scoped = transitScoped || extraRelayScoped === true;
-        // The complete comparison below permits only one Default tag in
-        // the selected MAIN's subscriber roster and shared rules.
+        // The complete comparison below permits one subscriber tag and,
+        // for a proved shared carrier, its exact stock egress override.
         if (scoped && (ordinaryMembership !== true || mayPreserveScopedMembership !== true || request?.remove || (!liveScoped && !extraRelayScoped))) {
             // For a selector-only scope, keep the coordinator's scoped
             // refusal classification (including MEMBERSHIP).
@@ -220,21 +234,21 @@ function admitLifecycle({ request, nodes, links, preimages, candidates, card, tr
             [...b].filter(tag => !a.has(tag)), managedTags);
         if (!membership) return;
         const { kind, tag } = membership;
-        if (!proveManagedMembership({ primaryTag: primary, ip: card.ip, desired, applied: card[publicationField] }, membership)) return;
+        if (!proveManagedMembership({ primaryTag: primary, ip: card.ip, desired, applied: card[publicationField] }, membership, relayMembership)) return;
         const subscribers = config => config.inbounds.filter(row => subscriberTag(row.tag));
         const oldTags = [primary, ...prior.map(row => row.tag)], nextTags = [primary, ...desired.map(row => row.inboundTag)];
         if (!equal(subscribers(before).map(row => row.tag), oldTags) || !equal(subscribers(after).map(row => row.tag), nextTags) ||
             ![before, after].every(config => config.inbounds.some(row => row.tag === primary && row.protocol === 'vless')) ||
             nextTags.length !== new Set(nextTags).size || prior.some(row => !matchesExtraReceipt(row,
                 before.inbounds.find(inbound => inbound.tag === row.tag))) ||
-            !matchesMembership(before, after, bridge, membership, primary, managedTags) ||
-            !matchesSubscriberRouting(card, before, after, tag, oldTags, nextTags)) return;
+            !matchesMembership(before, after, bridge, membership, primary, managedTags, relayMembership) ||
+            !matchesSubscriberRouting(card, before, after, tag, oldTags, nextTags, relayMembership)) return;
         const change = { nodeId, added: kind === 'added' ? [tag] : [], removed: kind === 'removed' ? [tag] : [], edited: [] };
         const publication = prepareExtraPublication(card, after, change)?.update;
         if (!publication) return;
         const binding = createHash('sha256').update(linkSnapshotBytes({ lifecycle: 'ordinary-main-v1', change, desired,
-            prior: card[publicationField] ?? null, publication })).digest('hex');
-        return { change, binding, ...(scoped && { preservesScoped: true }) };
+            prior: card[publicationField] ?? null, publication, ...(relayMembership && { relayMembership }) })).digest('hex');
+        return { change, binding, ...(relayMembership && { relayMembership }), ...(scoped && { preservesScoped: true }) };
     } catch { return undefined; }
 }
 

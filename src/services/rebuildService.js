@@ -34,7 +34,8 @@ const {resolveRelayBinding,relayInstallEnabled}=require('./rebuildRelayAuthoriza
 const {readRelayAuthority,captureRelayEffect,identityChanged}=require('./rebuildRelayEffectAuthority');
 const {appliedLink}=require('./rebuildAppliedLink');
 const {assertExitsUnused,assertObservedExtraInboundExitsUnused,storedExit,plainName}=require('./rebuildExit');
-const {PIN_FIELD:extraRelayPinField,hasPossiblyAppliedRelayExitPins,matchesConfirmedRelayExitPins}=require('./rebuildExtraInboundExitStore');
+const {PIN_FIELD:extraRelayPinField,hasPossiblyAppliedRelayExitPins,matchesConfirmedRelayExitPins,
+    planSharedRelayMembership}=require('./rebuildExtraInboundExitStore');
 const {isReverse,isKcp,kcpApplyFingerprint,unverified}=require('./rebuildReverseLinkHealth');
 const {transactOnce,AcknowledgedCommitCleanupError}=require('./rebuildRelayInstallTransaction');
 const {randomBytes,hkdfSync,createHash}=require('node:crypto');
@@ -691,7 +692,19 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const query=Link.find({},null,fullLinkRead).read('primary');
         return (session?query.session(session):query.readConcern('majority')).lean();
     };
+    async function checkMembershipLinksSettled(links,session){
+        // fullLinkRead deliberately excludes the edit badge. A combined Add
+        // must not consume an unrelated saved link edit with no profile delta.
+        const ids=new Set(links.map(link=>String(link._id)));
+        const query=Link.find({_id:{$in:[...ids]}}).select('_id status +rebuildDesiredEdited').read('primary').maxTimeMS(5000);
+        const rows=await (session?query.session(session):query.readConcern('majority')).lean();
+        if(rows.length!==ids.size||!rows.every(row=>ids.delete(String(row._id))&&
+            ['deployed','online','offline'].includes(row.status)&&
+            (row.rebuildDesiredEdited===undefined||row.rebuildDesiredEdited===false)))throw fail('REBUILD_LINK_CHANGED');
+    }
     async function settleMembership({links,roles,nodeId,mainSha256,card,update,session}){
+        const pins=update.$set?.[extraRelayPinField];
+        if(pins)await checkMembershipLinksSettled(links,session);
         for(const link of links){
             if(String(link.portalNode)!==nodeId)continue;
             const portalIngress=roles.get(nodeId)==='portal'&&roles.get(String(link.bridgeNode))==='relay';
@@ -705,9 +718,18 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
         }
         const prior=Object.hasOwn(card,publicationField)?{$eq:card[publicationField],$exists:true}:{$exists:false};
+        const pinsCAS=pins&&{[extraRelayPinField]:{$eq:card[extraRelayPinField],$exists:true}};
         const result=await Node.updateOne({_id:card._id,active:true,type:'xray',ip:card.ip,cascadeRole:card.cascadeRole,
-            useCustomConfig:{$ne:true},[publicationField]:prior},update,{session,timestamps:false});
+            useCustomConfig:{$ne:true},[publicationField]:prior,...pinsCAS},update,{session,timestamps:false});
         if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
+        if(pins){
+            // Read our own transaction write before it can finalize the
+            // journal and release the owner. A missed pin aborts all three.
+            const saved=await Node.findOne({_id:card._id}).select(`+${extraRelayPinField} +${publicationField}`)
+                .session(session).maxTimeMS(5000).lean();
+            if(!isDeepStrictEqual(saved?.[extraRelayPinField],pins)||
+                !isDeepStrictEqual(saved?.[publicationField],update.$set[publicationField]))throw fail('REBUILD_LINK_CHANGED');
+        }
     }
     const membershipRecovery=createMembershipRecoveryAdapter({Link,Node,locks,installedStates,openTransports,usingTransports,
         ordinaryRelayPeers,relayBindingIdentity,assertNoRelayAccountIntent,settle:settleMembership,recomposeLegacy,sync,
@@ -1097,10 +1119,17 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 let extraClientRoster, publicationAuthority=clientAuthority;
                 const card=nodeSelected&&nodes.find(n=>String(n._id)===req.nodeId);
-                // An unchanged selector may coexist with membership only if
-                // the stock graph accounts for every applied extra-exit pin.
+                let relayMembership;
+                if(card&&membershipEligible&&scopedMode(env)&&extraRelayDesired){
+                    const appliedTags=new Set(appliedExtraRows(card).map(row=>row.tag));
+                    const additions=(card.xray?.extraInbounds??[]).filter(row=>!appliedTags.has(row.inboundTag));
+                    if(additions.length===1&&additions[0].relayExitNodeId!=null)
+                        relayMembership=planSharedRelayMembership(graph,req.nodeId,additions[0].inboundTag);
+                }
+                // Account for every applied extra-exit pin, permitting only
+                // the selected portal's separately proved draft-to-applied delta.
                 const mayPreserveScopedMembership=membershipEligible&&scopedMode(env)&&(!extraRelayScoped||
-                    nodes.every(node=>matchesConfirmedRelayExitPins(graph,String(node._id),node[extraRelayPinField])));
+                    nodes.every(node=>(node===card&&!!relayMembership)||matchesConfirmedRelayExitPins(graph,String(node._id),node[extraRelayPinField])));
                 if((ordinaryEligible||membershipEligible)&&card?.cascadeRole==='portal'&&!singleton&&ordinaryRelayPeers(req.nodeId,states,bindings,roles)&&
                     !accountExitsByRelay.size&&!kcpLinks.length&&(!transit?.blocked||mayPreserveScopedMembership)&&!withdrawal&&
                     (req.preview===true||ordinaryConfirmed||membershipConfirmed)&&typeof retainApply==='function'&&
@@ -1143,7 +1172,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 return {coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,scopedInputRefusal,survivingExits,
                     accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,
-                    ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true,mayPreserveScopedMembership})}),candidates:candidates.map(p=>{
+                    ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true,mayPreserveScopedMembership,relayMembership})}),candidates:candidates.map(p=>{
                     if(p.profile!=='main')return p;
                     const tags=mismatched.get(p.nodeId).filter(tag=>p.config.inbounds.some(i=>i.tag===tag&&i.protocol==='vless'));
                     return tags.length?{...p,publishedKeyMismatchTags:tags}:p;
@@ -1364,6 +1393,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 if(!ordinaryMainComposition||ordinaryMainAdmission||ordinaryTransports.size||singleton||!anchor||!lifecycle?.change)return;
                 const {composition,card,coreIdentities}=ordinaryMainComposition;
                 const {change,binding:cardBinding}=lifecycle, id=req.nodeId;
+                if(lifecycle.relayMembership&&!req.preview&&!req.membershipRecovery)return;
                 const anchorId=String(anchor._id);
                 const anchorFor=rows=>rows.filter(row=>row.active===true&&!row.rebuildDelete)
                     .map(row=>String(row._id)).sort((a,b)=>a.localeCompare(b))[0];
@@ -1385,6 +1415,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     await verifyApply();
                     if(await checkSnapshot()===false)throw fail('REBUILD_PREVIEW_CHANGED');
                     await checkClientAuthority(true,{membershipWindow:membershipEligible});
+                    if(lifecycle.relayMembership)await checkMembershipLinksSettled(links);
                     await verifyApply();
                     if(!owned())throw fail('REBUILD_LOCK_LOST');
                 };
@@ -1769,9 +1800,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 return makeSerial(provider)(req.linkId,joined);
             },
             checkClientAuthority:()=>checkClientAuthority(),
-            prepareExtraClientPublication(change){
+            prepareExtraClientPublication(change,relayMembership){
                 const publication=prepareExtraPublication(clientPublicationCard,clientPublicationMain,change);
                 if(!publication)throw fail('REBUILD_PREVIEW_CHANGED');
+                if(relayMembership)publication.update.$set[extraRelayPinField]=relayMembership.pins;
                 preparedClientPublication=publication;
             },
             async checkActivation(ids,retirement,{transitBlocked=false,accountExitPreviewOnly=false,clientConsentPreview=false,clientAccepted=false}={}){
