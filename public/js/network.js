@@ -418,6 +418,10 @@
         const onStop = message => { stopped = message; };
         const approved = options.removing ? await preview.confirmRemove?.(options, onStop)
             : typeof preview.confirmDeploy === 'function' ? await preview.confirmDeploy(options, onStop) : await preview.confirmReport(options, onStop);
+        // Dismissing the explicit removal consent closes its dialog silently.
+        if (options.removing && stopped === previewLabels.cancelled && report?.clientChangesConfirmable === true) {
+            throw new RebuildApplyStopped();
+        }
         const { expectedPreview, acceptClientChanges } = typeof approved === 'string' ? { expectedPreview: approved } : approved ?? {};
         if (!expectedPreview || expectedPreview !== previewId ||
             (acceptClientChanges !== undefined && (options.removing && report?.removal !== true ||
@@ -2479,7 +2483,7 @@
             await Promise.all([loadTopology(), dialog.showRefusal(message || previewLabels.unavailable, failure?.title)]);
         } catch (error) {
             if (error instanceof RebuildApplyStopped) return;
-            if (error instanceof RebuildPreviewStopped && [previewLabels?.refused, previewLabels?.cancelled].includes(error.message)) return;
+            if (error instanceof RebuildPreviewStopped && error.message === previewLabels?.refused) return;
             if (error instanceof RebuildPreviewStopped || error instanceof TopologyCsrfRejection) return showToast(error.message, 'info');
             await dialog?.showRefusal(previewLabels?.unavailable);
         } finally {

@@ -88,6 +88,8 @@ async function validateExit({ Link, Node, selector, from, to, ingress, component
 
 const inUseRefusals = new WeakMap();
 const exitRefusalForError = error => inUseRefusals.get(error);
+const exitBlockers = new WeakMap();
+const exitBlockerForError = error => exitBlockers.get(error);
 const extraInboundExitRefusals = new WeakSet();
 const isExtraInboundExitRefusal = error => extraInboundExitRefusals.has(error);
 const primary = query => query.read('primary').readConcern('majority');
@@ -109,6 +111,11 @@ function selectedExtraInbounds(node, linkIds) {
     return Array.isArray(extras) ? extras.filter(extra => linkIds.has(id(extra?.exitLinkId))) : [];
 }
 const extraInboundSelectsLink = (node, linkIds) => selectedExtraInbounds(node, linkIds).length > 0;
+
+function refuseSelectedExtraInboundExit(card, linkIds) {
+    const selected = selectedExtraInbounds(card, linkIds);
+    if (selected.length) refusePortals([[id(card._id), card.name]], selected.map(extra => extra.inboundTag));
+}
 
 async function assertExtraInboundExitsUnused(Node, links, { relayOnly = false } = {}) {
     const outgoing = new Map();
@@ -219,11 +226,14 @@ async function assertPortalSourceExitsUnused({ Link, Node, nodeId }) {
 }
 
 async function refusePinnedPortals(Node, rows, inboundTags) {
-    const portals = new Set(rows.map(row => id(row.portalNode) ?? id(row._id) ?? 'Unknown portal'));
-    if (!portals.size) return;
-    const cards = await Node.find({ _id: { $in: [...portals].filter(id) } }).select('_id name').lean();
+    if (!rows.length) return;
+    const portals = [...new Set(rows.map(row => id(row.portalNode)).filter(Boolean))];
+    const cards = await Node.find({ _id: { $in: portals } }).select('_id name').lean();
     const names = new Map(cards.map(node => [id(node._id), node.name]));
-    refusePortals([...portals].map(portal => [portal, names.get(portal)]), inboundTags);
+    refusePortals(rows.map(row => {
+        const nodeId = id(row.portalNode);
+        return [nodeId, names.get(nodeId), id(row._id) ?? 'Unknown portal'];
+    }), inboundTags);
 }
 
 function refusePortals(portals, inboundTags) {
@@ -232,8 +242,11 @@ function refusePortals(portals, inboundTags) {
     if (inboundTags !== undefined) extraInboundExitRefusals.add(error);
     const extraInboundTags = [...new Set((inboundTags ?? []).filter(tag => typeof tag === 'string'
         && /^[a-zA-Z0-9_.-]{1,64}(?![\s\S])/.test(tag)))].sort().slice(0, 100);
+    const blockers = portals.flatMap(([nodeId, name]) => nodeId ? [{ nodeId, nodeName: plainName(name) }] : []);
+    blockers.sort((a, b) => a.nodeId.localeCompare(b.nodeId));
+    if (blockers.length) exitBlockers.set(error, Object.freeze(blockers[0]));
     inUseRefusals.set(error, { code: error.code,
-        portalNames: [...new Set(portals.map(([portal, name]) => plainName(name) || portal))].sort().slice(0, 100),
+        portalNames: [...new Set(portals.map(([portal, name, fallback]) => plainName(name) || portal || fallback))].sort().slice(0, 100),
         ...(extraInboundTags.length ? { extraInboundTags } : {}) });
     throw error;
 }
@@ -241,4 +254,4 @@ function refusePortals(portals, inboundTags) {
 module.exports = { inputExit, storedExit, sameExit, exitDto, validateExit, assertExitsUnused, exitRefusalForError,
     assertPortalSourceExitsUnused, assertExtraInboundExitsUnused, assertObservedExtraInboundExitsUnused,
     assertPortalPathExitsUnused, extraInboundSelectsLink, isExtraInboundExitRefusal, plainName, id, validReceipt,
-    PORTAL_EXIT_INVALID };
+    exitBlockerForError, refuseSelectedExtraInboundExit, PORTAL_EXIT_INVALID };

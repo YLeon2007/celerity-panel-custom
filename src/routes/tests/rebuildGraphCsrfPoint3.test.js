@@ -15,6 +15,8 @@ const auth = require('../../middleware/auth');
 const { t } = require('../../middleware/i18n');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const { routerForRebuild } = require('../cascadeRebuild');
+const { removalError } = require('../../services/rebuildRemovalPlan');
+const { persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
 const { fixture: retainedCutover } = require('../../services/tests/helpers/rebuildRetainedMainFixture');
 
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
@@ -29,10 +31,16 @@ const previewPath = '/api/cascade/rebuild/preview';
 const deployPath = '/api/cascade/topology/deploy';
 const linkId = 'a'.repeat(24);
 const previewId = 'b'.repeat(64);
+const signedRemovalPreview = 'b'.repeat(128);
+const removalSelection = { linkId, remove: true };
+const removePath = '/api/cascade/links/' + linkId;
+const operationIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const csrf = code => ({ error: 'CSRF validation failed', code });
 
 // Real Express dispatch and auth/CSRF guards, no sockets listening or connecting.
-function makeApp(previewFailure, deployFailure, locks, deployResult = async () => ({})) {
+function makeApp(previewFailure, deployFailure, locks, deployResult = async () => ({}), removalPreview = () => ({
+    allowed: true, previewId: signedRemovalPreview, nodes: [{ nodeId: '1'.repeat(24), profiles: [profile('main', [])] }],
+})) {
     const browser = { authenticated: true, adminUsername: 'fixture' }, other = { ...browser };
     const otherActor = { ...browser, adminUsername: 'different-actor' };
     const stale = issuePanelCsrfToken({ session: browser });
@@ -41,7 +49,7 @@ function makeApp(previewFailure, deployFailure, locks, deployResult = async () =
     const service = { locks, execute: async input => {
         calls.push(input);
         if (input.preview && previewFailure) throw previewFailure;
-        if (input.preview) return { allowed: true, previewId, nodes: [] };
+        if (input.preview) return input.remove ? removalPreview() : { allowed: true, previewId, nodes: [] };
         if (deployFailure) throw deployFailure;
         return deployResult(input);
     } };
@@ -68,7 +76,7 @@ function makeApp(previewFailure, deployFailure, locks, deployResult = async () =
         next();
     });
     app.use('/api/cascade', (req, res, next) => req.apiKey ? next() : auth(req, res, next),
-        routerForRebuild({ service, Link: {}, Node: {} }));
+        routerForRebuild({ service, Link: {}, Node: {}, operations: persistence().operations }));
     const request = (url, { method = 'GET', headers = {}, body } = {}) => new Promise(resolve => {
         const req = new IncomingMessage(new Socket());
         Object.assign(req, { url, method, headers: { host: hostname, 'x-forwarded-proto': 'https',
@@ -128,8 +136,8 @@ function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () =>
     if (waiting) waiting.textContent = html.match(/\bid="rebuildPreviewWaiting"[^>]*>([^<]*)</)[1];
     const dialog = tags.get('rebuildPreview');
     if (dialog && onDialog) {
-        dialog.showModal = () => { dialog.open = true; onDialog(dialog); };
-        dialog.close = () => { dialog.open = false; dialog.onclose?.(); };
+        dialog.showModal = () => { assert.ok(!dialog.open); dialog.open = true; onDialog(dialog); };
+        dialog.close = () => { if (dialog.open) { dialog.open = false; dialog.onclose?.(); } };
     }
     const document = {
         readyState: 'complete', body: element(), createElement: element,
@@ -182,6 +190,7 @@ function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () =>
     if (clock) Object.assign(context, clock);
     const openEdge = () => handlers.tapedge({ target: { data: () => ({ linkId, label: 'Graph fixture' }) } });
     return { context, document, requests, resources, openEdge, confirmations, alerts, html, drawn,
+        get: suffix => document.getElementById('rebuildPreview' + suffix),
         refresh: () => document.getElementById('btnRefresh').listeners.click(),
         toast: () => document.getElementById('toast')?.textContent };
 }
@@ -261,7 +270,8 @@ for (const [lang, surface, outcome, timeoutCopy] of [
         clock.advance(1);
     } else {
         body.resolve(outcome === 'refuse' ? { error: { code: 'REBUILD_BUSY' } }
-            : { allowed: true, previewId, nodes: [{ nodeId, profiles: [profile('main', []), profile('bridge', [])] }] });
+            : { allowed: true, removal: true, previewId: signedRemovalPreview,
+                nodes: [{ nodeId, profiles: [profile('main', []), profile('bridge', [])] }] });
     }
     await openedBy({ ...ui, opened: opened.promise }, action);
     assert.equal(get('Waiting').hidden, true);
@@ -282,7 +292,7 @@ function dispatch(app, call) {
     if (call.pathname === '/api/cascade/links' && !call.method) return response(call.url, { links: [], topologyRevision: 7, deployedRevision: 6 });
     return app.request(call.pathname, { method: call.method, body: call.body,
         headers: { cookie: 'fixture=session', ...Object.fromEntries(new Headers(call.headers)),
-            ...(call.method === 'POST' ? { origin } : {}) } });
+            ...(['POST', 'DELETE'].includes(call.method) ? { origin } : {}) } });
 }
 
 test('rebuild nodes drawer keeps Delete but offers no strict Undeploy action', async () => {
@@ -557,16 +567,35 @@ test('a saved quick-create draft is not lost or saved again after the apply is r
 });
 
 test('delete refusal after preview never resends DELETE or marks it accepted', async () => {
-    const app = makeApp();
-    const ui = mount('network', 'ru', app.stale, true, call => {
-        if (call.method === 'DELETE') app.rotate();
-        return dispatch(app, call);
-    });
-    await ui.context._cascadeDelete(linkId);
-    assert.match(ui.toast(), /Повторите действие вручную.*\(CSRF_TOKEN_INVALID\)/);
-    assert.deepEqual(ui.requests.map(call => call.pathname), [previewPath, '/api/cascade/links/' + linkId, refreshPath]);
+    const app = makeApp(), previewOpened = Promise.withResolvers(), refusedOpened = Promise.withResolvers();
+    let opens = 0;
+    const ui = mount('network', 'ru', app.stale, true, async call => {
+        if (call.method !== 'DELETE') return dispatch(app, call);
+        app.rotate();
+        const res = await dispatch(app, call);
+        assert.equal(res.status, 403);
+        assert.deepEqual(await res.clone().json(), csrf('CSRF_TOKEN_INVALID'));
+        return res;
+    }, { trackApply: true, onDialog: dialog => (++opens === 1 ? previewOpened : refusedOpened).resolve(dialog) });
+    const action = ui.context._cascadeDelete(linkId);
+    await openedBy({ ...ui, opened: previewOpened.promise }, action);
+    assert.equal(ui.get('Apply').hidden, false);
+    assert.deepEqual(ui.requests.map(call => call.pathname), [previewPath]);
+    ui.get('Apply').onclick();
+    await openedBy({ ...ui, opened: refusedOpened.promise }, action);
+    assert.equal(ui.get('Title').textContent, t('network.rebuildPreview.refused', 'ru'));
+    assert.match(ui.get('Warning').textContent, /Повторите действие вручную.*\(CSRF_TOKEN_INVALID\)/);
+    assert.equal(ui.get('Apply').hidden, true);
+    assert.equal(ui.context.C3RebuildPreview.applyPending(), false);
+    ui.get('Apply').onclick();
+    ui.get('Cancel').onclick();
+    await action;
+    assert.deepEqual(ui.requests.filter(call => call.method).map(call => [call.method, call.pathname]),
+        [['POST', previewPath], ['DELETE', removePath], ['GET', refreshPath]]);
+    assertRemovalWrite(ui.requests[1], app.stale, { expectedPreview: signedRemovalPreview });
     assert.deepEqual(app.calls.map(call => [call.preview, call.remove]), [[true, true]]);
-    assert.equal(ui.confirmations.length, 1);
+    assert.equal(ui.confirmations.length, 0);
+    assert.equal(ui.toast(), undefined);
 });
 
 test('bridge placeholder refusal: actual Deploy toast uses localized guidance only for the dedicated code', async () => {
@@ -853,9 +882,168 @@ for (const [view, lang, protocol] of [['nodes', 'ru', 'tcp'], ['network', 'zh-CN
 
 const portalId = 'c'.repeat(24), gatewayId = 'd'.repeat(24), relayId = 'e'.repeat(24), unknownId = 'f'.repeat(24);
 const portalLabel = 'North <b>Harbor</b>\n$& {name}', cleanPortalLabel = 'North <b>Harbor</b> $& {name}';
-const removePath = '/api/cascade/links/' + linkId;
 const profile = (profile, sections, options = {}) => ({ profile, change: sections.length ? 'replace' : 'unchanged',
     sections, protectedChanged: false, ...options });
+
+function assertRemovalWrite(call, csrfToken, body) {
+    assert.equal(call.method, 'DELETE');
+    assert.equal(call.pathname, removePath);
+    const headers = new Headers(call.headers);
+    const operationId = headers.get('x-rebuild-operation-id');
+    assert.match(operationId, operationIdPattern);
+    assert.equal(headers.get('x-rebuild-operation-journal'), '1');
+    assert.equal(headers.get('x-csrf-token'), csrfToken);
+    assert.equal(headers.get('content-type'), 'application/json');
+    assert.deepEqual(JSON.parse(call.body), body);
+    return operationId;
+}
+
+function mountRemoval(app, send = call => dispatch(app, call)) {
+    let opened = Promise.withResolvers();
+    const ui = mount('network', 'en', app.stale, true, send,
+        { trackApply: true, onDialog: dialog => opened.resolve(dialog) });
+    return { ...ui, async waitForDialog(action) {
+        const dialog = await openedBy({ ...ui, opened: opened.promise }, action);
+        opened = Promise.withResolvers();
+        return dialog;
+    } };
+}
+
+test('rendered removal cancels Drop consent and then sends only the fresh plan and approval', async () => {
+    const reports = [], replies = [];
+    const app = makeApp(undefined, undefined, undefined, async ({ expectedPreview }) => ({ allowed: true, previewId: expectedPreview }),
+        () => {
+            const round = String(reports.length + 1);
+            return { allowed: false, previewId: round.repeat(128), acceptClientChanges: round.repeat(64),
+                clientChangesConfirmable: true,
+                nodes: [{ nodeId: portalId, role: 'portal', profiles: [profile('main', ['inbounds', 'routing'], { protectedChanged: true })] }],
+                clientChanges: [{ nodeId: portalId, nodeName: 'North Portal', inbounds: [
+                    { tag: 'retired-in', port: 8443, changes: [{ field: 'removed' }] },
+                ] }],
+                removalFallbacks: [{ nodeId: portalId, nodeName: 'North Portal', tag: 'retained-in', label: 'Retained inbound' }],
+            };
+        });
+    const ui = mountRemoval(app, async call => {
+        const res = await dispatch(app, call);
+        if (call.pathname === previewPath) reports.push(await res.clone().json());
+        if (call.method === 'DELETE') replies.push({ status: res.status, data: await res.clone().json() });
+        return res;
+    });
+    const labels = ui.context._networkRebuildPreviewI18n;
+    for (const expectedPreviews of [1, 2]) {
+        const action = ui.context._cascadeDelete(linkId);
+        const dialog = await ui.waitForDialog(action);
+        assert.equal(ui.get('Apply').textContent, labels.linkRemoval.review);
+        assert.equal(ui.get('Apply').hidden, false);
+        const details = ui.get('Details').textContent;
+        const drop = labels.clientChanges.inboundRemoved.replace('{tag}', 'retired-in').replace('{port}', '8443');
+        for (const text of [drop, labels.linkRemoval.fallbackTitle, 'North Portal · retained-in (Retained inbound)']) {
+            assert.ok(details.includes(text), text);
+        }
+        assert.equal(ui.get('Details').innerHTML, undefined);
+        assert.equal(reports.length, expectedPreviews);
+        assert.equal(reports.at(-1).removal, true);
+        assert.equal(reports.at(-1).allowed, false);
+        ui.get('Apply').onclick({ detail: 1 });
+        await ui.waitForDialog(action);
+        assert.equal(ui.get('Title').textContent, labels.linkRemoval.confirmTitle);
+        assert.equal(ui.get('Apply').textContent, labels.linkRemoval.confirm);
+        ui.get('Apply').onclick({ detail: 2 });
+        assert.equal(dialog.open, true);
+        assert.deepEqual(ui.requests.map(call => [call.method, call.pathname]),
+            Array.from({ length: expectedPreviews }, () => ['POST', previewPath]));
+        assert.equal(app.calls.length, expectedPreviews);
+        if (expectedPreviews === 1) {
+            ui.get('Cancel').onclick();
+            await action;
+            assert.equal(dialog.open, false);
+            assert.equal(ui.toast(), undefined);
+            assert.equal(app.calls.length, 1);
+            continue;
+        }
+        ui.get('Apply').onclick({ detail: 1 });
+        ui.get('Apply').onclick({ detail: 1 });
+        await action;
+    }
+    const [{ previewId: cancelledPreview, acceptClientChanges: cancelledConsent },
+        { previewId: expectedPreview, acceptClientChanges }] = reports;
+    assert.notEqual(expectedPreview, cancelledPreview);
+    assert.notEqual(acceptClientChanges, cancelledConsent);
+    const writes = ui.requests.filter(call => call.method);
+    assert.deepEqual(writes.map(call => [call.method, call.pathname]), [['POST', previewPath], ['POST', previewPath], ['DELETE', removePath]]);
+    assert.deepEqual(writes.slice(0, 2).map(call => JSON.parse(call.body)), [removalSelection, removalSelection]);
+    const approval = { expectedPreview, acceptClientChanges };
+    const operationId = assertRemovalWrite(writes[2], app.stale, approval);
+    assert.deepEqual(app.calls.map(({ progress, ...input }) => input), [
+        ...Array.from({ length: 2 }, () => ({ ...removalSelection, preview: true, expectedPreview: undefined })),
+        { ...removalSelection, preview: false, ...approval },
+    ]);
+    assert.deepEqual(replies, [{ status: 200, data: { allowed: true, previewId: expectedPreview, removal: true,
+        executionMode: 'rebuild', deleted: linkId, operationId, kind: 'delete', deleteOutcome: 'applied' } }]);
+    assert.equal(ui.toast(), 'Deleted');
+    assert.equal(ui.context.C3RebuildPreview.applyPending(), false);
+});
+
+for (const mode of ['preview', 'before dispatch', 'after dispatch']) {
+    test(`rendered removal distinguishes the typed exit refusal ${mode}`, async () => {
+        const code = 'REBUILD_EXIT_IN_USE', nodeName = 'North Portal';
+        const removalRefusal = { code, nodeId: portalId, nodeName };
+        const refused = { removal: true, allowed: false, nodes: [], removalRefusal };
+        const failure = Object.assign(removalError(code, portalId, nodeName), { message: privateText });
+        const app = makeApp(mode === 'preview' ? failure : undefined, mode === 'after dispatch' ? failure : undefined,
+            undefined, async () => refused);
+        const replies = [], lookups = [];
+        const ui = mountRemoval(app, async call => {
+            const res = await dispatch(app, call);
+            if (!res.ok && ['POST', 'DELETE'].includes(call.method)) replies.push({ status: res.status, data: await res.clone().json() });
+            if (call.pathname.startsWith(operationPath)) lookups.push([call.method, call.pathname, res.status]);
+            return res;
+        });
+        const labels = ui.context._networkRebuildPreviewI18n;
+        const localized = labels.linkRemoval.blockedNode.replace('{node}', nodeName)
+            .replace('{reason}', labels.linkRemoval.reasons[code]);
+        const action = ui.context._cascadeDelete(linkId);
+        await ui.waitForDialog(action);
+        assert.deepEqual(ui.requests.map(call => call.pathname), [previewPath]);
+        let operationId;
+        if (mode !== 'preview') {
+            assert.equal(ui.get('Apply').hidden, false);
+            ui.get('Apply').onclick();
+            await ui.waitForDialog(action);
+            operationId = assertRemovalWrite(ui.requests[1], app.stale, { expectedPreview: signedRemovalPreview });
+        }
+        const unknown = mode === 'after dispatch';
+        assert.deepEqual(replies, [{ status: 409, data: { error: { code, removalRefusal }, ...(operationId && {
+            operationId, kind: 'delete', deleteOutcome: unknown ? 'unknown' : 'not-dispatched',
+        }) } }]);
+        assert.equal(ui.get('Title').textContent, unknown ? labels.applyUnknownTitle : labels.refused);
+        assert.equal(ui.get('Warning').textContent, unknown ? labels.deleteUnknownWarning : localized);
+        assert.equal(ui.get('Warning').innerHTML, undefined);
+        assert.equal(ui.get('Apply').hidden, true);
+        assert.equal(ui.context.C3RebuildPreview.applyPending(), unknown);
+        ui.get('Apply').onclick();
+        ui.get('Cancel').onclick();
+        await action;
+        if (unknown) {
+            const reopened = ui.context._cascadeDelete(linkId);
+            await ui.waitForDialog(reopened);
+            assert.equal(ui.get('Title').textContent, labels.applyUnknownTitle);
+            assert.equal(ui.get('Details').textContent, `${labels.operationId}: ${operationId}`);
+            assert.equal(ui.get('Lookup').hidden, false);
+            await ui.get('Lookup').onclick();
+            assert.equal(ui.get('Title').textContent, labels.applyUnknownTitle);
+            assert.equal(ui.get('Apply').hidden, true);
+            assert.equal(ui.context.C3RebuildPreview.applyPending(), true);
+            assert.deepEqual(lookups, [['GET', `${operationPath}${operationId}/delete`, 404]]);
+            ui.get('Cancel').onclick();
+            await reopened;
+        }
+        assert.deepEqual(ui.requests.filter(call => ['POST', 'DELETE'].includes(call.method)).map(call => [call.method, call.pathname]),
+            [['POST', previewPath], ...(operationId ? [['DELETE', removePath]] : [])]);
+        assert.deepEqual(app.calls.map(call => [call.preview, call.remove]), [[true, true], ...(operationId ? [[false, true]] : [])]);
+        assert.equal(ui.toast(), undefined);
+    });
+}
 
 async function mountPreview(view, lang, { exitImpact, protectedChanged = false, allowed = !protectedChanged,
     native = true, approve = true, reportId = previewId, clientChanges, deploy } = {}) {
@@ -868,20 +1056,28 @@ async function mountPreview(view, lang, { exitImpact, protectedChanged = false, 
         { nodeId: relayId, profiles: [profile('main', []), profile('bridge', [])] },
         { nodeId: unknownId, profiles: [profile('main', ['routing', 'reverse', 'dns']), profile('bridge', [])] },
     ];
-    const ui = mount(view, lang, deploy?.stale ?? 'fixture', true, call => {
+    const csrfToken = deploy?.stale ?? 's'.repeat(43);
+    const ui = mount(view, lang, csrfToken, true, call => {
         const { pathname, url, method } = call;
         if (pathname === '/api/cascade/topology') return response(url, { edges: [], nodes: [
             [portalId, portalLabel, 'portal'], [gatewayId, 'West Exit', 'bridge'], [relayId, 'Middle', 'relay'],
         ].map(([id, label, cascadeRole]) => ({ data: { id, label, cascadeRole }, position: { x: 0, y: 0 } })) });
         if (pathname === '/api/cascade/links' && !method) return response(url, { links: [], topologyRevision: 7, deployedRevision: 6 });
-        if (pathname === previewPath) return response(url, { allowed, nodes, previewId: reportId, ...clientChanges });
+        if (pathname === previewPath) {
+            const { remove } = JSON.parse(call.body);
+            return response(url, { allowed, nodes, previewId: reportId, ...clientChanges, ...(remove === true && { removal: true }) });
+        }
         if (pathname === deployPath && deploy) return dispatch(deploy, call);
-        assert.ok(pathname === removePath && method === 'DELETE' || pathname === deployPath && method === 'POST');
-        return response(url, { executionMode: 'rebuild', deleted: linkId, status: 'succeeded', allowed: true, previewId: reportId });
-    }, { onDialog: native ? opened.resolve : undefined, confirm: () => approve });
+        const receipt = { executionMode: 'rebuild', status: 'succeeded', allowed: true, previewId: reportId,
+            operationId: new Headers(call.headers).get('x-rebuild-operation-id') };
+        if (pathname === removePath && method === 'DELETE') return response(url, {
+            ...receipt, removal: true, deleted: linkId, kind: 'delete', deleteOutcome: 'applied',
+        });
+        assert.ok(pathname === deployPath && method === 'POST');
+        return response(url, receipt);
+    }, { onDialog: native ? opened.resolve : undefined, confirm: () => approve, trackApply: true });
     assert.equal(await ui.refresh(), true);
-    const get = suffix => ui.document.getElementById('rebuildPreview' + suffix);
-    return { ...ui, opened: opened.promise, get, writes: () => ui.requests.filter(call => call.method) };
+    return { ...ui, csrfToken, opened: opened.promise, writes: () => ui.requests.filter(call => call.method) };
 }
 
 test('Classic Deploy shows the portal identity instruction and sends no Apply', async () => {
@@ -980,7 +1176,7 @@ for (const view of ['nodes', 'network']) for (const [lang, expected] of Object.e
         assertSummary(ui.get('Details').textContent, expected);
         assert.equal(ui.get('Details').innerHTML, undefined);
         assert.deepEqual(ui.writes().map(call => call.pathname), [previewPath]);
-        assert.equal(JSON.parse(ui.writes()[0].body).remove, true);
+        assert.deepEqual(JSON.parse(ui.writes()[0].body), removalSelection);
         ui.get('Cancel').onclick();
         await action;
         assert.deepEqual(ui.writes().map(call => call.pathname), [previewPath]);
@@ -989,17 +1185,22 @@ for (const view of ['nodes', 'network']) for (const [lang, expected] of Object.e
     });
 
     test(`${view} (${lang}): Remove with a healthy alternative has no warning and sends the exact preview once`, async () => {
-        const ui = await mountPreview(view, lang);
+        // The ordinary no-consent path still accepts the older Preview ID format.
+        const reportId = lang === 'en' ? previewId : signedRemovalPreview;
+        const ui = await mountPreview(view, lang, { reportId });
         const action = ui.context._cascadeDelete(linkId);
         await openedBy(ui, action);
         assert.equal(ui.get('Warning').hidden, true);
         assert.equal(ui.get('Warning').textContent, '');
         assertSummary(ui.get('Details').textContent, expected);
         assert.deepEqual(ui.writes().map(call => call.pathname), [previewPath]);
+        assert.equal(ui.get('Apply').hidden, false);
+        ui.get('Apply').onclick();
         ui.get('Apply').onclick();
         await action;
         assert.deepEqual(ui.writes().map(call => call.pathname), [previewPath, removePath]);
-        assert.deepEqual(JSON.parse(ui.writes()[1].body), { expectedTopologyRevision: 7, expectedPreview: previewId });
+        assertRemovalWrite(ui.writes()[1], ui.csrfToken, { expectedPreview: reportId });
+        assert.equal(ui.context.C3RebuildPreview.applyPending(), false);
     });
 }
 
@@ -1058,7 +1259,8 @@ test('modern nodes share one report dialog and refuse malformed reports without 
     assert.deepEqual(ui.resources.filter(src => src.startsWith('/js/rebuild-preview')), [assetUrl('rebuild-preview.js')]);
     const { confirmReport, showRefusal } = ui.context.C3RebuildPreview;
     const request = { removing: true, lookupNode: () => ({ label: 'Modern Portal', role: 'portal' }) };
-    const good = { allowed: true, previewId, nodes: [{ nodeId: portalId, exitImpact: 'lost', profiles: [profile('main', [])] }] };
+    const good = { allowed: true, removal: true, previewId,
+        nodes: [{ nodeId: portalId, exitImpact: 'lost', profiles: [profile('main', [])] }] };
     for (const report of [null, { ...good, previewId: previewId + '\n' }, { ...good, allowed: 'true' },
         { ...good, nodes: [null] }, { ...good, nodes: [{ nodeId: portalId, profiles: [null] }] },
         { ...good, nodes: [{ nodeId: portalId, profiles: [profile('main', [], { protectedChanged: 'false' })] }] }]) {
@@ -1095,7 +1297,7 @@ test('a concurrent preview cannot replace the warning or send a second write', a
     ui.get('Apply').onclick();
     await removing;
     assert.deepEqual(ui.writes().map(call => call.pathname), [previewPath, previewPath, removePath]);
-    assert.equal(JSON.parse(ui.writes()[2].body).expectedPreview, reportId);
+    assertRemovalWrite(ui.writes()[2], ui.csrfToken, { expectedPreview: reportId });
 });
 
 test('a refused preview without native dialog can be read but never approved', async () => {

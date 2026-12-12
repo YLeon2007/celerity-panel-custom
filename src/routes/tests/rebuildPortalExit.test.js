@@ -10,6 +10,7 @@ const test = require('node:test');
 const express = require('express');
 const { Types: { ObjectId }, mongo: { BSON } } = require('mongoose');
 const { request } = require('../../services/tests/helpers/rebuildPanelRequest');
+const { persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const { routerForRebuild } = require('../cascadeRebuild');
 const Link = require('../../models/cascadeLinkModel');
@@ -70,7 +71,7 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority,
         _id: ids.otherExit, portalNode: ids.relay, bridgeNode: ids.otherBridge, name: 'West', mode: 'forward',
         active: true, priority: 150, tunnelPort: 44002, tunnelSecurity: 'none', tunnelProtocol: 'vless', tunnelEncryption: 'none',
         tunnelUuid: '127631bf-c944-4260-ab85-8ce1440f1094' })];
-    let held = false, failReadback = false;
+    let held = false, retained = false, failReadback = false, loseCommit = false;
     const effects = [];
     const generator = require('../../services/configGenerator');
     t.mock.method(generator, 'buildPanelInlineCertificate', () => null);
@@ -78,12 +79,14 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority,
     const env = { C3_REBUILD_ENABLED: 'true', PANEL_DOMAIN: 'panel.fixture.invalid', ENCRYPTION_KEY: '0'.repeat(64) };
     const service = createRebuildService({
         locks: { async run(fn) {
+            if (retained) throw Object.assign(new Error('retained lock'), { code: 'REBUILD_BUSY' });
             assert.equal(held, false); held = true;
-            try { return await fn(async () => assert.ok(held), () => assert.fail('retained lock')); }
+            try { return await fn(async () => assert.ok(held), () => { retained = true; effects.push('retain'); }); }
             finally { held = false; }
         } },
         env, createRelayDirect, serialMainAuthority,
-        cache: { invalidateAllSubscriptions: async () => { effects.push('cache'); } },
+        cache: { invalidateNodes: async () => { effects.push('node-cache'); },
+            invalidateAllSubscriptions: async () => { effects.push('cache'); } },
         sync: { _getUsersForNode: async () => [] },
         connect(node) {
             assert.ok(held);
@@ -133,30 +136,69 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority,
         assert.deepEqual(filter, { _id: ids.relay });
         return null;
     });
+    const sessionDB = new class FixtureTransaction {}();
+    const inSession = (docs, session) => session?.snapshots?.get(docs) ?? docs;
     for (const [model, docs] of [[Link, rows], [Node, nodes], [require('../../models/settingsModel'), []],
         [require('../../modules/relay-l2tp/models/relayL2tpStateModel'), []],
         [require('../../modules/relay-l2tp/models/cascadeTopologyStateModel'), []],
         [require('../../modules/relay-l2tp/models/l2tpUserModel'), []]]) {
         t.mock.method(model.collection, 'find', (f, o) => ({ toArray: async () => {
             if (model === Link && f['geoRouting.enabled']?.$ne === true) assert.ok(held, 'priority read must hold the draft lock');
-            return read(docs, f, o);
+            return read(inSession(docs, o?.session), f, o);
         } }));
-        t.mock.method(model.collection, 'findOne', async (f, o) => read(docs, f, o)[0] ?? null);
+        t.mock.method(model.collection, 'findOne', async (f, o) => read(inSession(docs, o?.session), f, o)[0] ?? null);
     }
-    const sessionDB = new class FixtureTransaction {}();
     t.mock.method(Link.db, 'transaction', fn => { effects.push('finish'); return fn(sessionDB); });
+    const sessions = new Set();
+    t.mock.method(Link.db, 'startSession', async () => {
+        assert.ok(held);
+        // Mongoose retains the identity of driver sessions when cloning query options.
+        const session = new class FixtureRemovalSession {
+            active = false;
+            inTransaction() { return this.active; }
+            startTransaction(options) {
+                assert.deepEqual(options, { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' }, readPreference: 'primary' });
+                this.active = true;
+                this.snapshots = new Map([[rows, rows.map(bson)], [nodes, nodes.map(bson)]]);
+                effects.push('finish');
+            }
+            async abortTransaction() { assert.ok(this.active); this.active = false; effects.push('abort'); }
+            async endSession() { assert.equal(this.active, false); assert.ok(sessions.delete(this)); }
+            transaction = { transition: state => {
+                assert.equal(state, 'TRANSACTION_COMMITTED');
+                this.active = false;
+            } };
+        }();
+        sessions.add(session);
+        return session;
+    });
+    t.mock.method(Link.db, 'getClient', () => ({ db(name) {
+        assert.equal(name, 'admin');
+        return { async command(command, { session, maxTimeMS, timeoutMS }) {
+            assert.ok(held && sessions.has(session) && session.inTransaction());
+            assert.deepEqual(command, { commitTransaction: 1, writeConcern: { w: 'majority', wtimeout: 5000 }, maxTimeMS: 5000 });
+            assert.equal(maxTimeMS, 5000);
+            assert.equal(timeoutMS, 5000);
+            for (const [docs, snapshot] of session.snapshots) docs.splice(0, docs.length, ...snapshot);
+            effects.push('commit');
+            if (loseCommit) throw new Error('fixture lost the commit acknowledgement');
+            return { ok: 1 };
+        } };
+    } }));
+    t.after(() => assert.equal(sessions.size, 0));
     t.mock.method(Link.collection, 'deleteMany', async (filter, options) => {
-        assert.ok(held); assert.equal(options.session, sessionDB);
-        const deleted = rows.filter(row => matches(row, filter));
-        for (const row of deleted) rows.splice(rows.indexOf(row), 1);
+        assert.ok(held);
+        assert.ok(options.session === sessionDB || sessions.has(options.session) && options.session.inTransaction());
+        const stored = inSession(rows, options.session), deleted = stored.filter(row => matches(row, filter));
+        for (const row of deleted) stored.splice(stored.indexOf(row), 1);
         return { acknowledged: true, deletedCount: deleted.length };
     });
     const insert = t.mock.method(Link.collection, 'insertOne', async row => {
         assert.ok(held); rows.push(bson(row)); return { acknowledged: true, insertedId: row._id };
     });
     const update = t.mock.method(Link.collection, 'updateOne', async (f, u, options) => {
-        if (u.$set?.rebuildApplied) assert.equal(options.session, sessionDB);
-        assert.ok(held); const row = rows.find(r => matches(r, f));
+        if (u.$set?.rebuildApplied) assert.ok(options.session === sessionDB || sessions.has(options.session) && options.session.inTransaction());
+        assert.ok(held); const row = inSession(rows, options?.session).find(r => matches(r, f));
         if (row) {
             // The driver honors toBSON() on Mongoose's SingleNested update
             // values; a lean read cannot return those live documents.
@@ -168,7 +210,7 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority,
     t.mock.method(require('../../services/cascadeService'), '_invalidateTopologyCache', () => {});
     const app = express();
     app.use(i18nMiddleware);
-    app.use('/api/cascade', require('../../middleware/auth'), routerForRebuild({ service, env }));
+    app.use('/api/cascade', require('../../middleware/auth'), routerForRebuild({ service, env, operations: persistence().operations }));
     app.use('/api/cascade', require('../../middleware/auth'), require('../cascade'));
     app.use('/api/mcp', require('../../middleware/auth'), require('../mcp'));
     t.mock.method(require('../../services/rebuildService'), 'createRebuildService', () => service);
@@ -192,11 +234,31 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority,
         return body;
     }
     return { service, env, nodes, rows, profiles, effects, send, tool, insert, update, app, session, headers,
-        mcpSend, failReadback: enabled => { failReadback = enabled; } };
+        mcpSend, failReadback: enabled => { failReadback = enabled; }, loseCommit: () => { loseCommit = true; } };
+}
+
+function unchanged(f, allowedEffects = []) {
+    const rows = f.rows.map(bson), nodes = f.nodes.map(bson), profiles = structuredClone(f.profiles);
+    const writes = f.update.mock.callCount() + f.insert.mock.callCount(), start = f.effects.length;
+    return () => {
+        assert.deepEqual(f.rows, rows);
+        assert.deepEqual(f.nodes, nodes);
+        assert.deepEqual(f.profiles, profiles);
+        assert.equal(f.update.mock.callCount() + f.insert.mock.callCount(), writes);
+        assert.deepEqual([...new Set(f.effects.slice(start))], allowedEffects);
+    };
 }
 
 const defaultRule = profile => profile.routing.rules.find(rule => rule.ruleTag === 'rebuild-policy-default');
 const defaultExitCode = 'REBUILD_DEFAULT_EXIT_AMBIGUOUS';
+const exitInUse = 'REBUILD_EXIT_IN_USE';
+const typedRemoval = (nodeId, nodeName) => ({ status: 409, json: { error: { code: exitInUse,
+    removalRefusal: { code: exitInUse, nodeId, nodeName },
+} } });
+const portalRemovalRefusal = typedRemoval(ids.portal, 'portal');
+const directRemovalRefusal = typedRemoval(ids.portal, 'Portal Direct');
+const removalJournal = operationId => ({ 'x-rebuild-operation-id': operationId, 'x-rebuild-operation-journal': '1' });
+const deleteReceiptPath = id => `/rebuild/operations/${id}/delete`;
 const conflictKey = 'network.rebuildDefaultExitConflict', blockedKey = 'network.rebuildDefaultExitBlocked';
 const geoRoute = { enabled: true, domains: ['full:geo.example.invalid'] };
 const defaultExitError = (lang, priority, linkNames) => ({ code: defaultExitCode,
@@ -315,8 +377,44 @@ for (const mode of ['forward', 'reverse']) test(`a working shared ${mode} tunnel
     assert.equal(update.mock.callCount(), updates);
     const removal = await send('POST', '/rebuild/preview', { ...selector, remove: true });
     assert.equal(removal.json.allowed, true);
-    assert.equal((await send('DELETE', `/links/${ids.exit}`, { expectedPreview: removal.json.previewId })).status, 200);
+    const deleted = await send('DELETE', `/links/${ids.exit}`, { expectedPreview: removal.json.previewId });
+    assert.equal(deleted.status, 200, JSON.stringify(deleted));
+    assert.equal(deleted.json.deleted, ids.exit);
     assert.equal(rows.length, 0);
+    assert.equal(effects.filter(effect => effect === 'commit').length, 1);
+    assert.equal(defaultRule(profiles.get(ids.relay).main).outboundTag, 'block');
+});
+
+test('mounted removal with a lost commit acknowledgement stays unknown and does not replay', async t => {
+    const f = fixture(t, { transport: true });
+    const { send, rows, effects } = f;
+    const selector = { linkId: ids.exit };
+    const path = `/links/${ids.exit}`;
+    const initial = await send('POST', '/rebuild/preview', selector);
+    assert.equal(initial.json.allowed, true);
+    assert.equal((await send('POST', `${path}/deploy`, { expectedPreview: initial.json.previewId })).status, 200);
+    const removal = await send('POST', '/rebuild/preview', { ...selector, remove: true });
+    assert.equal(removal.json.allowed, true, JSON.stringify(removal));
+    effects.length = 0;
+    f.loseCommit();
+    const operationId = randomUUID();
+    const remove = () => send('DELETE', path, { expectedPreview: removal.json.previewId }, removalJournal(operationId));
+    assert.deepEqual(await remove(), { status: 409, json: {
+        error: { code: 'REBUILD_DELETE_OUTCOME_UNKNOWN' }, operationId, kind: 'delete', deleteOutcome: 'unknown',
+    } });
+    assert.ok(!rows.some(row => String(row._id) === ids.exit), 'the modeled commit applied before its acknowledgement was lost');
+    assert.deepEqual(effects.filter(effect => ['finish', 'commit', 'abort', 'retain', 'node-cache', 'cache'].includes(effect)),
+        ['finish', 'commit', 'retain']);
+    const unchangedAfterCommit = unchanged(f);
+    const lookup = await request(f.app, `/api/cascade${deleteReceiptPath(operationId)}`, {
+        method: 'GET', session: f.session, sessionID: 'fixture-session', headers: f.headers,
+    });
+    assert.equal(lookup.status, 404);
+    const repeated = await remove();
+    assert.equal(repeated.status, 409);
+    assert.equal(repeated.json.error.code, 'REBUILD_APPLY_ID_IN_USE');
+    assert.equal(repeated.json.deleteOutcome, undefined);
+    unchangedAfterCommit();
 });
 
 test('mounted Rebuild API rejects malformed exit selectors before draft or transport effects', async t => {
@@ -339,7 +437,8 @@ test('mounted Rebuild API rejects malformed exit selectors before draft or trans
 });
 
 test('mounted Rebuild delete/disable and relay retirement refuse a surviving portal reference', async t => {
-    const { send, tool, rows, update, service, effects } = fixture(t);
+    const f = fixture(t);
+    const { send, tool, rows, update, service, effects } = f;
     const receipt = { listener: new ObjectId(ids.portal), mode: 'reverse', protocol: 'vless', port: 42009, uuid: 'fixture' };
     rows.push({ _id: new ObjectId(ids.portalLink), portalNode: new ObjectId(ids.portal), bridgeNode: new ObjectId(ids.relay),
         active: true, rebuildExit: choose(new ObjectId(ids.otherBridge)), rebuildApplied: receipt, rebuildDesiredEdited: true,
@@ -354,14 +453,16 @@ test('mounted Rebuild delete/disable and relay retirement refuse a surviving por
     assert.deepEqual(listed.link.rebuildExit, choose(ids.otherBridge));
     assert.deepEqual(listed.link.appliedRebuildExit, choose(ids.bridge));
     assert.ok(!Object.hasOwn(listed.link, 'rebuildAppliedExit'));
-    for (const [method, path, payload] of [
-        ['POST', '/rebuild/preview', { linkId: ids.exit, remove: true }],
-        ['DELETE', `/links/${ids.exit}`, { expectedPreview: 'a'.repeat(128) }],
-        ['PUT', `/links/${ids.exit}`, { active: false }],
-    ]) {
-        const result = await send(method, path, payload);
-        assert.deepEqual(result, { status: 409, json: { error: { code: 'REBUILD_EXIT_IN_USE', portalNames: ['portal'] } } });
-    }
+    const preserved = unchanged(f);
+    assert.deepEqual(await send('POST', '/rebuild/preview', { linkId: ids.exit, remove: true }), portalRemovalRefusal);
+    const operationId = randomUUID();
+    const rejected = { ...portalRemovalRefusal.json, operationId, kind: 'delete', deleteOutcome: 'not-dispatched' };
+    assert.deepEqual(await send('DELETE', `/links/${ids.exit}`, { expectedPreview: 'a'.repeat(128) }, removalJournal(operationId)),
+        { status: 409, json: rejected });
+    assert.deepEqual(await send('GET', deleteReceiptPath(operationId)), { status: 200,
+        json: { operationId, kind: 'delete', status: 'not-dispatched' } });
+    assert.deepEqual(await send('PUT', `/links/${ids.exit}`, { active: false }),
+        { status: 409, json: { error: { code: exitInUse, portalNames: ['portal'] } } });
     // Retirement deletes incident rows, but a surviving portal node can still
     // run its old MAIN if the relay is retired without first clearing the pin.
     await assert.rejects(service.locks.run(verify => service.retireGraph({ nodeId: ids.relay, mode: 'abandon', preview: true }, verify)),
@@ -369,8 +470,12 @@ test('mounted Rebuild delete/disable and relay retirement refuse a surviving por
     await assert.rejects(service.previewRetireRelay(ids.relay), { code: 'REBUILD_EXIT_IN_USE' });
     const veto = await tool('manage_cascade', { action: 'delete', id: ids.exit, expectedPreview: 'a'.repeat(128) });
     assert.deepEqual(veto, { error: 'REBUILD_EXIT_IN_USE', code: 'REBUILD_EXIT_IN_USE', status: 409, portalNames: ['portal'] });
+    preserved();
     rows[2].rebuildAppliedExit = null;
+    const desiredPreserved = unchanged(f);
     assert.equal((await tool('manage_cascade', { action: 'preview_remove', id: ids.otherExit })).code, 'REBUILD_EXIT_IN_USE');
+    assert.deepEqual(await send('POST', '/rebuild/preview', { linkId: ids.otherExit, remove: true }), portalRemovalRefusal);
+    desiredPreserved();
     assert.equal(update.mock.callCount(), 0);
     assert.deepEqual(effects, []);
 });
@@ -401,19 +506,19 @@ test('selected direct extra-inbound edge cannot be removed, disabled or retarget
     wrongPortal.name = 'Wrong owner';
     wrongPortal.xray.extraInbounds = [{ exitLinkId: new ObjectId(ids.otherExit) }];
     const path = `/links/${ids.otherExit}`;
-    const preimage = f.rows.map(bson);
+    const preserved = unchanged(f);
     assert.equal((await request(f.app, `/api/cascade${path}`, { method: 'DELETE', session: f.session,
         body: { expectedPreview: 'a'.repeat(128) } })).status, 403);
     await assert.rejects(f.tool('manage_cascade', { action: 'delete', id: ids.otherExit, expectedPreview: 'a'.repeat(128) },
         ['nodes:read']), { code: 403 });
-    assert.deepEqual(await f.send('POST', '/rebuild/preview', { linkId: ids.otherExit, remove: true }), directExitRefusal);
-    assert.deepEqual(await f.send('DELETE', path, { expectedPreview: 'a'.repeat(128) }), directExitRefusal);
+    assert.deepEqual(await f.send('POST', '/rebuild/preview', { linkId: ids.otherExit, remove: true }), directRemovalRefusal);
+    assert.deepEqual(await f.send('DELETE', path, { expectedPreview: 'a'.repeat(128) }), directRemovalRefusal);
     assert.deepEqual(await f.send('PUT', path, { active: false }), directExitRefusal);
     assert.deepEqual(await f.send('PUT', path, { bridgeNodeId: ids.bridge }), directExitRefusal);
     assert.deepEqual(await f.tool('manage_cascade', { action: 'preview_remove', id: ids.otherExit }), {
         error: 'REBUILD_EXIT_IN_USE', status: 409, ...directExitRefusal.json.error,
     });
-    assert.deepEqual(f.rows, preimage);
+    preserved();
     assert.equal(f.update.mock.callCount() + f.insert.mock.callCount(), 0);
     assert.deepEqual(f.effects, []);
 });
@@ -435,9 +540,9 @@ test('inactive unpublished edge still refuses removal while the owning portal se
     f.rows[1].active = false;
     f.rows[1].rebuildApplied = null;
     f.extra.exitLinkId = ids.otherExit;
-    const preimage = f.rows.map(bson);
-    assert.deepEqual(await f.send('DELETE', `/links/${ids.otherExit}`, { expectedPreview: 'a'.repeat(128) }), directExitRefusal);
-    assert.deepEqual(f.rows, preimage);
+    const preserved = unchanged(f);
+    assert.deepEqual(await f.send('DELETE', `/links/${ids.otherExit}`, { expectedPreview: 'a'.repeat(128) }), directRemovalRefusal);
+    preserved();
     assert.equal(f.update.mock.callCount() + f.insert.mock.callCount(), 0);
     assert.deepEqual(f.effects, []);
 });
@@ -477,7 +582,9 @@ for (const [mode, selected] of [['forward', ids.otherExit], ['reverse', ids.exit
         const unselected = await preview(true);
         assert.equal(unselected.json.allowed, true, JSON.stringify(unselected));
         f.extra.exitLinkId = selected;
-        assert.deepEqual(await send('DELETE', path, { expectedPreview: unselected.json.previewId }), directExitRefusal);
+        const preservedSelected = unchanged(f);
+        assert.deepEqual(await send('DELETE', path, { expectedPreview: unselected.json.previewId }), directRemovalRefusal);
+        preservedSelected();
         await deploy();
         assert.deepEqual(route(), { type: 'field', ruleTag: `${EXTRA_INBOUND_RULE_PREFIX}0-default`,
             inboundTag: ['extra-fixture'], outboundTag: egressTag({ id: selected, mode }) });
@@ -488,28 +595,26 @@ for (const [mode, selected] of [['forward', ids.otherExit], ['reverse', ids.exit
         // It is not a remove token; no confirmation is available here.
         const current = await preview();
         assert.equal(current.json.allowed, true, JSON.stringify(current));
-        const before = structuredClone(profiles);
-        const preimage = rows.map(bson);
-        const writes = f.update.mock.callCount();
         effects.length = 0;
-        assert.deepEqual(await preview(true), directExitRefusal);
-        assert.deepEqual(await send('DELETE', path, { expectedPreview: current.json.previewId }), directExitRefusal);
-        assert.deepEqual(profiles, before);
-        assert.deepEqual(rows, preimage);
-        assert.equal(f.update.mock.callCount(), writes);
-        assert.deepEqual([...new Set(effects)], ['connect']);
+        const preservedObserved = unchanged(f, ['connect']);
+        assert.deepEqual(await preview(true), directRemovalRefusal);
+        assert.deepEqual(await send('DELETE', path, { expectedPreview: current.json.previewId }), directRemovalRefusal);
+        preservedObserved();
         await deploy();
         assert.equal(route(), undefined);
         const clear = await preview(true);
         assert.equal(clear.json.allowed, true, JSON.stringify(clear));
         const removed = await send('DELETE', path, { expectedPreview: clear.json.previewId });
         assert.equal(removed.status, 200, JSON.stringify(removed));
+        assert.equal(removed.json.deleted, selected);
         assert.ok(!rows.some(row => String(row._id) === selected));
+        assert.equal(effects.filter(effect => effect === 'commit').length, 1);
     });
 }
 
 test('a duplicate geo edge survives removal, but removing the entire relay/target pair is refused', async t => {
-    const { send, tool, rows, service, profiles, effects } = fixture(t, { transport: true });
+    const f = fixture(t, { transport: true });
+    const { send, tool, rows, service, profiles, effects } = f;
     const { egressTag } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
     const duplicate = '00000000000000000000000d';
     rows[0].priority = 10;
@@ -532,17 +637,24 @@ test('a duplicate geo edge survives removal, but removing the entire relay/targe
     assert.equal(rows[0].active, true);
     const previewRemove = () => send('POST', '/rebuild/preview', { linkId: ids.exit, remove: true });
     const veto = { status: 409, json: { error: { code: 'REBUILD_EXIT_IN_USE', portalNames: ['portal'] } } };
+    const checkPreview = async (expected, caption) => {
+        const preserved = unchanged(f);
+        assert.deepEqual(await previewRemove(), expected, caption);
+        preserved();
+    };
     sibling.rebuildDelete = true;
-    assert.deepEqual(await previewRemove(), veto);
+    await checkPreview({ status: 200, json: { allowed: false, nodes: [], removal: true, removalRefusal: {
+        code: 'REBUILD_CONFLICTING_LINK_LIFECYCLE', nodeId: ids.relay,
+    } } }, 'ordinary removal cannot also delete a sibling tombstone');
     delete sibling.rebuildDelete;
     sibling.active = false;
-    assert.deepEqual(await previewRemove(), veto);
+    await checkPreview(portalRemovalRefusal);
     sibling.active = true;
     sibling.lifecycle = { state: 'deleting' };
-    assert.deepEqual(await previewRemove(), veto);
+    await checkPreview(portalRemovalRefusal);
     delete sibling.lifecycle;
     sibling.portalNode = new ObjectId(ids.portal);
-    assert.deepEqual(await previewRemove(), veto, 'the same target on a different source cannot replace the relay edge');
+    await checkPreview(portalRemovalRefusal, 'the same target on a different source cannot replace the relay edge');
     sibling.portalNode = new ObjectId(ids.relay);
     await assert.rejects(service.previewRetireRelay(ids.relay), { code: 'REBUILD_EXIT_IN_USE' });
     assert.deepEqual(effects, []);
@@ -551,11 +663,15 @@ test('a duplicate geo edge survives removal, but removing the entire relay/targe
     assert.equal(p.json.allowed, true);
     const removed = await send('DELETE', `/links/${ids.exit}`, { expectedPreview: p.json.previewId });
     assert.equal(removed.status, 200, JSON.stringify(removed.json));
+    assert.equal(removed.json.deleted, ids.exit);
     assert.ok(!rows.some(r => String(r._id) === ids.exit));
     assert.equal(selectedChannel(), egressTag({ id: duplicate, mode: 'reverse' }));
     assert.deepEqual((await send('GET', `/links/${linkId}`)).json.appliedRebuildExit, choose(ids.bridge, false));
+    const preservedLastPath = unchanged(f);
+    assert.deepEqual(await send('POST', '/rebuild/preview', { linkId: duplicate, remove: true }), portalRemovalRefusal);
     assert.deepEqual(await send('PUT', `/links/${duplicate}`, { active: false }), veto);
     assert.equal((await tool('manage_cascade', { action: 'update', id: duplicate, data: { active: false } })).code, 'REBUILD_EXIT_IN_USE');
+    preservedLastPath();
 });
 
 test('mounted MCP checks panel CSRF for session Rebuild writes and admits an authenticated API key', async t => {
@@ -643,7 +759,8 @@ test('registered MCP creates and updates Rebuild drafts without Apply or host op
 });
 
 test('mounted REST/MCP resolve a terminal bridge and guard its applied path on removal', async t => {
-    const { send, tool, nodes, rows, insert, effects } = fixture(t);
+    const f = fixture(t);
+    const { send, tool, nodes, rows, insert, effects } = f;
     const tail = new ObjectId('00000000000000000000000a');
     const transit = new ObjectId('00000000000000000000000b');
     nodes.push({ _id: tail, name: 'Tail relay', cascadeRole: 'relay', type: 'xray', active: true });
@@ -664,10 +781,12 @@ test('mounted REST/MCP resolve a terminal bridge and guard its applied path on r
     ingress.rebuildAppliedExit = ingress.rebuildExit;
     ingress.rebuildExit = choose(new ObjectId(ids.otherBridge), false);
     ingress.rebuildApplied = { listener: ingress.portalNode, mode: 'reverse', protocol: 'vless', port: 42009, uuid: 'fixture' };
+    const preserved = unchanged(f);
     for (const linkId of [String(transit), ids.exit]) {
         const result = await send('POST', '/rebuild/preview', { linkId, remove: true });
-        assert.deepEqual(result, { status: 409, json: { error: { code: 'REBUILD_EXIT_IN_USE', portalNames: ['portal'] } } });
+        assert.deepEqual(result, portalRemovalRefusal);
     }
+    preserved();
     assert.deepEqual(effects, []);
 });
 
@@ -1103,7 +1222,8 @@ test('joined core: mounted draft → Preview/Apply → map and MCP readback pres
     assert.ok(rows.some(r => String(r._id) === ids.otherExit));
     const removal = await tool('manage_cascade', { action: 'preview_remove', id: ids.otherExit });
     assert.ok(removal.preview?.allowed);
-    assert.equal((await tool('manage_cascade', { action: 'delete', id: ids.otherExit, expectedPreview: removal.preview.previewId })).success, true);
+    const deleted = await tool('manage_cascade', { action: 'delete', id: ids.otherExit, expectedPreview: removal.preview.previewId });
+    assert.equal(deleted.success, true, JSON.stringify(deleted));
     assert.ok(!rows.some(r => String(r._id) === ids.otherExit));
 });
 

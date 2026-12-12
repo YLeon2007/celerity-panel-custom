@@ -939,8 +939,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     updatedAt:link.updatedAt,rebuildDesiredEdited:true},{$set:{rebuildDesiredEdited:false}},{timestamps:false});
                 if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
             },
-            async assertExitsUnused(ids,retiredNodeId,{ordinaryRemoval=false}={}){
-                if(ordinaryRemoval)return require('./rebuildRemovalPlan').planRemoval({Node,Link,removedIds:ids});
+            async assertExitsUnused(ids,retiredNodeId){
+                // A missing active anchor can still have a saved reference on its card.
+                if(exactRemoval)return require('./rebuildRemovalPlan').planRemoval({Node,Link,removedIds:ids});
                 const rows=await checkExitRemoval(ids,retiredNodeId);
                 for(const row of rows??[]){
                     const source=String(row.portalNode);
