@@ -1981,6 +1981,9 @@
         "review": "继续确认",
         "apply": "应用并更改客户端参数",
         "warning": "应用后订阅将更新。使用旧参数的客户端将无法连接，请刷新它们的订阅。",
+        "namingWarning": "客户端刷新订阅后将看到更新的名称。",
+        "enabled": "已启用",
+        "disabled": "已禁用",
         "inbound": "入站 {tag} · 端口 {port}",
         "inboundAdded": "新增入站：端口 {port} · {tag}",
         "inboundRemoved": "将移除入站：{tag} · 端口 {port}",
@@ -1996,6 +1999,8 @@
         "readbackUnavailable": "无法刷新节点状态。",
         "fields": {
           "tag": "入站标签",
+          "label": "订阅标签",
+          "uniqueName": "仅使用标签作为订阅名称",
           "port": "端口",
           "protocol": "协议",
           "transport": "传输",

@@ -59,6 +59,43 @@ function preview(lang, canRemoveUnreachable, document = {}) {
     return window.C3RebuildPreview;
 }
 
+for (const lang of languages) test(`subscriber naming has two localized confirmation steps (${lang})`, async () => {
+    const labels = copy[lang].network.rebuildPreview.clientChanges;
+    for (const text of [labels.fields.label, labels.fields.uniqueName, labels.namingWarning, labels.enabled, labels.disabled]) {
+        assert.ok(text.trim());
+        assert.deepEqual(params(text), []);
+    }
+    const elements = new Map();
+    const get = (suffix = '') => {
+        if (!elements.has(suffix)) elements.set(suffix, {});
+        return elements.get(suffix);
+    };
+    const prompts = [];
+    get().showModal = () => {
+        get().open = true;
+        assert.equal(get('Apply').hidden, false);
+        assert.ok(get('Details').textContent.includes(`${labels.fields.label}: — → 🚀 Вход`));
+        assert.ok(get('Details').textContent.includes(`${labels.fields.uniqueName}: ${labels.disabled} → ${labels.enabled}`));
+        assert.ok(get('Warning').textContent.includes(labels.namingWarning));
+        prompts.push(get('Apply').textContent);
+        queueMicrotask(() => get('Apply').onclick({ detail: 1 }));
+    };
+    get().close = () => { get().open = false; get().onclose(); };
+    const browser = preview(lang, false, { getElementById: id => get(id.replace(/^rebuildPreview/, '')) });
+    const report = { allowed: false, previewId: 'a'.repeat(128), acceptClientChanges: 'b'.repeat(64),
+        clientChangesConfirmable: true, nodes: [{ nodeId: id, profiles: [
+            { profile: 'main', change: 'unchanged', protectedChanged: false, sections: [] },
+        ] }], clientChanges: [{ nodeId: id,
+            inbounds: [{ tag: 'extra', port: 8443, changes: [
+                { field: 'label', before: '', after: '🚀 Вход' },
+                { field: 'uniqueName', before: false, after: true },
+            ] }],
+        }] };
+    assert.deepEqual({ ...await browser.confirmDeploy({ report, removing: false, lookupNode: () => null }) },
+        { expectedPreview: report.previewId, acceptClientChanges: report.acceptClientChanges });
+    assert.deepEqual(prompts, [labels.review, labels.apply]);
+});
+
 test('local display only: SSH and mKCP use bounded metadata, not response prose', () => {
     for (const lang of languages) {
         const labels = copy[lang].network.rebuildPreview;

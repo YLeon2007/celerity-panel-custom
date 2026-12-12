@@ -103,8 +103,10 @@ function selectedChange(previous, desired, inboundTag) {
     const i = previous.findIndex(row => row.inboundTag === inboundTag);
     need(i >= 0 && desired[i].inboundTag === inboundTag);
     need(equal(previous.filter((_, j) => j !== i), desired.filter((_, j) => j !== i)));
-    const { relayExitNodeId: a, exitLinkId: aDirect, ...old } = previous[i];
-    const { relayExitNodeId: b, exitLinkId: bDirect, ...next } = desired[i];
+    // Names do not affect Xray. The exact old and new subscription
+    // projections are proved separately below and included in the CAS.
+    const { relayExitNodeId: a, exitLinkId: aDirect, label: oldLabel, uniqueName: oldUnique, ...old } = previous[i];
+    const { relayExitNodeId: b, exitLinkId: bDirect, label: newLabel, uniqueName: newUnique, ...next } = desired[i];
     need(equal(old, next) && (a != null || b != null) && aDirect == null && bDirect == null &&
         (a == null ? null : id(a)) !== (b == null ? null : id(b)));
     return i;

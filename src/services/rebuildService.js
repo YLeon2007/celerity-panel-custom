@@ -40,7 +40,8 @@ const {isReverse,isKcp,kcpApplyFingerprint,unverified}=require('./rebuildReverse
 const {transactOnce,AcknowledgedCommitCleanupError}=require('./rebuildRelayInstallTransaction');
 const {randomBytes,hkdfSync,createHash}=require('node:crypto');
 const {publicFromPrivate}=require('./rebuildClientChanges');
-const {publicationField,appliedExtraRows,prepareExtraPublication,managedInboundSha256,extraEndpointForCard}=require('./rebuildExtraInboundPublication');
+const {publicationField,appliedExtraRows,prepareExtraPublication,managedInboundSha256,extraEndpointForCard,
+    extraNaming,describeExtraNaming,matchesExtraReceipt}=require('./rebuildExtraInboundPublication');
 const {PRIVATE_KEY_SELECT}=require('../utils/vlessEncryption');
 const {createMembershipRecoveryAdapter}=require('./rebuildMembershipRecoveryAdapter');
 const {profileEvidence,publicationDescriptor,digest:membershipDigest}=require('./rebuildMembershipResolution');
@@ -69,11 +70,18 @@ function ordinarySelectorPredecessors(composition, preimages, candidates, select
     if(changes.length!==1)return;
     const {card,portalId,extras,index,extra,old}=changes[0];
     if(selectedNode&&selectedNode!==portalId||extra.exitLinkId!=null)return;
+    // For a node-selected exit edit, reconstruct the previous display fields
+    // from the same receipt that the stage planner must prove in full.
+    const published=selectedNode&&appliedExtraRows(card).find(row=>row.tag===extra.inboundTag)?.client;
     const choices=old?composition.nodes.filter(node=>(node.role??node.cascadeRole)==='bridge').map(node=>String(node._id)):[null];
     const prior=[];
     for(const choice of choices){
         if(choice===(extra.relayExitNodeId??null))continue;
         const {relayExitNodeId,...unchanged}=extra;
+        if(published){
+            for(const key of Object.keys(extraNaming(unchanged)))delete unchanged[key];
+            Object.assign(unchanged,extraNaming(published));
+        }
         const previousExtras=extras.map((row,i)=>i===index?{...unchanged,...(choice&&{relayExitNodeId:choice})}:row);
         if(old){
             try{
@@ -777,15 +785,16 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         let scopedInputs, scopedInputRefusal;
         const scopedOutcomes=new WeakSet();
         const modeIssue=scopedModeIssue(env);
+        const scopedNamingConfirmed=!req.preview&&isOrdinaryScopedPreview(req,true);
         const eligibilityRefusal=(()=>{
             if(modeIssue)return scopedReason.MODE;
             if(alreadyHeld!==undefined||retire||req.remove||settledRelay||(!nodeSelected&&!req.linkId)||
-                Object.hasOwn(req,'acceptClientChanges'))return scopedReason.REQUEST;
+                Object.hasOwn(req,'acceptClientChanges')&&!scopedNamingConfirmed)return scopedReason.REQUEST;
             if(!stockSerialAvailable||connectBoundRelay!==createBoundRelayTransport||compose!==composeRebuildProfiles)
                 return scopedReason.STOCK_DEPENDENCIES;
             if(typeof env.ENCRYPTION_KEY!=='string'||env.ENCRYPTION_KEY.trim().length<32)return scopedReason.ENCRYPTION_KEY;
         })();
-        const scopedConfirmed=!eligibilityRefusal&&!req.preview&&isOrdinaryScopedPreview(req);
+        const scopedConfirmed=!eligibilityRefusal&&!req.preview&&(scopedNamingConfirmed||isOrdinaryScopedPreview(req));
         const scopedReadRefusal=eligibilityRefusal??(typeof prepareOrdinaryScopedNative!=='function' ? scopedReason.NATIVE_READER
             : req.preview===true||scopedConfirmed ? undefined : scopedReason.CONFIRMATION_REQUIRED);
         const scopedRead=scopedReadRefusal===undefined;
@@ -804,6 +813,19 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             isOrdinaryMembershipConsent(req);
         const ordinaryTransports=new Map();
         let clientPublicationCard, clientPublicationMain, extraEditPreimage, editedExtraPublication, preparedClientPublication;
+        const settleExtraPublication=async(publication,session)=>{
+            const card=clientPublicationCard;
+            const prior=Object.hasOwn(card,publicationField)
+                ? {$eq:card[publicationField],$exists:true} : {$exists:false};
+            const result=await Node.updateOne({_id:card._id,active:true,type:'xray',ip:card.ip,
+                cascadeRole:card.cascadeRole,useCustomConfig:{$ne:true},[publicationField]:prior},
+            publication.update,{session,timestamps:false});
+            if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
+        };
+        const invalidateExtraPublication=async()=>{
+            await cache.invalidateNodes?.();
+            await cache.invalidateAllSubscriptions();
+        };
         const accountNetworkProofs=new Map();
         const readAccountNetwork=async transport=>{
             const proof=await transport.checkAccountNetwork();
@@ -1121,7 +1143,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         }
                     };
                 }
-                let extraClientRoster, publicationAuthority=clientAuthority;
+                let extraClientRoster, extraNamingChanges, publicationAuthority=clientAuthority;
                 const card=nodeSelected&&nodes.find(n=>String(n._id)===req.nodeId);
                 let relayMembership;
                 if(card&&membershipEligible&&scopedMode(env)&&extraRelayDesired){
@@ -1158,31 +1180,31 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         endpoint:extraEndpointForCard(card),
                         desired:Array.isArray(card.xray?.extraInbounds)?card.xray.extraInbounds:[],
                         applied:extras.length?{v:1,ip:card.ip,extras}:undefined};
-                    // Same-tag client edits use the existing protected patch
-                    // gate. Refresh only already-proven extras whose listener
-                    // actually changes; a saved label/endpoint alone is not it.
+                    extraNamingChanges=describeExtraNaming(extras,extraClientRoster.desired);
                     const changed=changedRows(extras,clientPublicationMain);
-                    if(publicationAuthority!==false&&changed.length){
+                    const edited=changed.map(row=>row.tag);
+                    const named=extraNamingChanges.map(row=>row.tag).filter(tag=>!edited.includes(tag));
+                    if(publicationAuthority!==false&&(edited.length||named.length)){
                         extraEditPreimage=await readProfile(req.nodeId,'main');
-                        const proven=changed.every(row=>{
+                        const proven=extras.filter(row=>edited.includes(row.tag)||named.includes(row.tag)).every(row=>{
                             const old=extraEditPreimage?.inbounds?.filter(i=>i.tag===row.tag&&i.protocol==='vless');
-                            return old?.length===1&&managedInboundSha256(old[0])===row.inboundSha256;
+                            return old?.length===1&&matchesExtraReceipt(row,old[0]);
                         });
                         editedExtraPublication=proven&&prepareExtraPublication(card,clientPublicationMain,
-                            {nodeId:req.nodeId,added:[],removed:[],edited:changed.map(row=>row.tag)});
+                            {nodeId:req.nodeId,added:[],removed:[],edited,named});
                         publicationAuthority=editedExtraPublication
                             ? {clientAuthority,extraEdit:{before:extraClientRoster.applied,after:editedExtraPublication.update}} : false;
                     }
                 }
                 return {coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,scopedInputRefusal,survivingExits,
-                    accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,
+                    accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,extraNamingChanges,
                     ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true,mayPreserveScopedMembership,relayMembership})}),candidates:candidates.map(p=>{
                     if(p.profile!=='main')return p;
                     const tags=mismatched.get(p.nodeId).filter(tag=>p.config.inbounds.some(i=>i.tag===tag&&i.protocol==='vless'));
                     return tags.length?{...p,publishedKeyMismatchTags:tags}:p;
                 })};
             },
-            async inspectOrdinaryScoped({nodes,links,preimages,candidates,anchor,linkVersion,checkSnapshot}){
+            async inspectOrdinaryScoped({nodes,links,preimages,candidates,anchor,linkVersion,checkSnapshot,naming}){
                 if(!scopedInputs)return scopedInputRefusal??scopedReason.INSPECTION;
                 if(!anchor)return scopedReason.ANCHOR;
                 const {composition,coreIdentities}=scopedInputs;
@@ -1225,6 +1247,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     observation=scopedReason.RELAY_PEERS;
                     if(!ordinaryRelayPeers(selection.portalId,states,bindings,roles))return observation;
                     const {portalId,inboundTag,prior}=selection;
+                    if(naming?.length&&(!nodeSelected||naming.length!==1||naming[0].tag!==inboundTag))return scopedReason.PROTECTED_CLIENTS;
                     observation=scopedReason.BUSINESS_READINESS;
                     const {observeProfilePins}=require('./rebuildOrdinaryLifecycle');
                     const {mainCardIdentity,mainCardBinding}=require('./rebuildMainAuthority');
@@ -1810,6 +1833,15 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 if(relayMembership)publication.update.$set[extraRelayPinField]=relayMembership.pins;
                 preparedClientPublication=publication;
             },
+            async publishExtraNaming(verify){
+                if(!editedExtraPublication?.update||Link.db!==Node.db)throw fail('REBUILD_PREVIEW_CHANGED');
+                await Link.db.transaction(async session=>{
+                    await checkClientAuthority(true);
+                    await verify();
+                    await settleExtraPublication(editedExtraPublication,session);
+                },{writeConcern:{w:'majority'}});
+                await invalidateExtraPublication();
+            },
             async checkActivation(ids,retirement,{transitBlocked=false,accountExitPreviewOnly=false,clientConsentPreview=false,clientAccepted=false}={}){
                 if(retire)await checkLinks(retirement);
                 for(const id of ids)await preflight(id,()=>transports.get(id).verifyIdentity?.());
@@ -1888,14 +1920,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(removed.length){const result=await Link.deleteMany({_id:{$in:removed.map(l=>l._id)},...(!retire&&{rebuildDelete:true})},{session});if(result.deletedCount!==removed.length||retire&&result.acknowledged!==true)throw fail('REBUILD_LINK_CHANGED');}
                     if(retire){await req.finish?.(session);await verifyApply();}
                     if(publication?.update){
-                        const card=clientPublicationCard;
                         if(membership)await membership.verify();
-                        const prior=Object.hasOwn(card,publicationField)
-                            ? {$eq:card[publicationField],$exists:true} : {$exists:false};
-                        const result=await Node.updateOne({_id:card._id,active:true,type:'xray',ip:card.ip,
-                            cascadeRole:card.cascadeRole,useCustomConfig:{$ne:true},[publicationField]:prior},
-                        publication.update,{session,timestamps:false});
-                        if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
+                        await settleExtraPublication(publication,session);
                     }
                     if(membership)await membership.verifyOwner();
                 };
@@ -1925,8 +1951,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 else await Link.db.transaction(settle);
                 try{
                     // Grouped subscriptions also use the cached node roster.
-                    if(clientAccepted)await cache.invalidateNodes?.();
-                    await cache.invalidateAllSubscriptions();require('./cascadeService')._invalidateTopologyCache();
+                    if(clientAccepted)await invalidateExtraPublication();
+                    else await cache.invalidateAllSubscriptions();
+                    require('./cascadeService')._invalidateTopologyCache();
                 }
                 catch(error){if(retire)throw fail('REBUILD_GRAPH_COMMITTED_CLEANUP_FAILED');throw error;}
             }
