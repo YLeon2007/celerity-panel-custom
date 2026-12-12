@@ -77,13 +77,13 @@ function query(value) {
 // sync, with no listeners or live SSH/Mongo. File, manager and commit effects
 // are explicit state transitions at the wire and model boundaries.
 function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, productionTopology=false, retainedScoped=false,
-    dedicatedCarrier=retainedScoped, onRelayConnect}={}) {
+    dedicatedCarrier=retainedScoped, onRelayConnect, removal=false}={}) {
     const env={C3_REBUILD_ENABLED:'true',ENCRYPTION_KEY:'fixture-root'.repeat(4)};
     if(flag!==undefined)env.C3_REBUILD_CHAIN_APPLY=flag;
     // Do not load the panel's dotenv or log files from the fixture.
     load(t,'../../../config',{ENCRYPTION_KEY:env.ENCRYPTION_KEY,PANEL_DOMAIN:'offline.invalid',BASE_URL:'https://offline.invalid'});
     t.mock.method(require('../configGenerator'),'buildPanelInlineCertificate',()=>null);
-    const topologyIds=productionTopology?[P,A,B,G,West]:ids;
+    const topologyIds=removal?[P,B]:productionTopology?[P,A,B,G,West]:ids;
     const machineId='f'.repeat(32);
     const realityPrivateKey=Buffer.alloc(32,8).toString('base64url');
     const reality={security:'reality',transport:'tcp',flow:'xtls-rprx-vision',realityPrivateKey,
@@ -98,6 +98,11 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
     const cards=topologyIds.map((_id,i)=>({_id,active:true,type:'xray',cascadeRole:i===1?'bridge':'portal',
         ip:`192.0.2.${i+1}`,port:443,xray:{security:'none',extraInbounds:[],agentToken:token}}));
     const card=cards[0];
+    if(removal){
+        cards[1].cascadeRole='relay';
+        for(const node of cards)node.ssh={port:22,username:'root',hostKeySha256:'e'.repeat(64),machineId};
+        card.xray.extraInbounds=[extra];
+    }
     if(productionTopology){
         for(const row of cards.slice(1))row.cascadeRole=[A,B].includes(row._id)?'relay':'bridge';
         cards.find(row=>row._id===B).ssh={port:22,username:'root'};
@@ -105,7 +110,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
         card[PIN_FIELD]=retainedScoped?[PB,BG]:[PB,BG,`draft:${PB}`,`draft:${BG}`];
         if(retainedScoped)card.xray.extraInbounds=[retainedExtra];
     }
-    const topology=productionTopology?[[PA,P,A,50],[PB,P,B,100],[BG,B,G,50],[AW,A,West,50]]:[[L,P,B],[K,Q,B]];
+    const topology=removal?[[L,P,B]]:productionTopology?[[PA,P,A,50],[PB,P,B,100],[BG,B,G,50],[AW,A,West,50]]:[[L,P,B],[K,Q,B]];
     if(dedicatedCarrier)topology.push([BW,B,West,25]);
     const links=topology.map(([_id,portalNode,bridgeNode,priority],i)=>({_id,portalNode,bridgeNode,
         ...(priority!==undefined&&{priority}),active:true,mode:'reverse',status:'deployed',
@@ -114,7 +119,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
     const sniDrift=fault==='repeat-sni-drift', stockHealth=fault==='post-node-health'||fault==='same-tag-health-drift';
     const trust=[], stageRoster=[];
     let servedLeaf=matchingLeaf;
-    if(sniDrift)Object.assign(links[0],{tunnelSecurity:'tls',rebuildTlsServerName:tunnelName});
+    if(sniDrift||removal)Object.assign(links[0],{tunnelSecurity:'tls',rebuildTlsServerName:tunnelName});
     if(stockHealth)Object.assign(card,{status:'online',onlineUsers:4,healthFailures:2});
     let settings=null;
     if(fault==='post-options'){
@@ -135,6 +140,8 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
         row.rebuildAppliedMainSha256=pin(row.portalNode)[0];
     }
     let config=JSON.stringify(buildAgentConfig(card,token,62080,61000,true),null,2);
+    if(removal)Object.assign(card,prepareExtraPublication(card,JSON.parse(file(P).bytes),
+        {nodeId:P,added:[extra.inboundTag],removed:[],edited:[]}).update.$set);
     if(retainedScoped)Object.assign(card,prepareExtraPublication(card,JSON.parse(file(P).bytes),
         {nodeId:P,added:[retainedExtra.inboundTag],removed:[],edited:[]}).update.$set);
     const initialConfig=config;
@@ -148,21 +155,23 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
     const journalRows=new Map(), lockRows=new Map(), legacyRows=new Map(), legacyOplog=[];
     let pendingCard;
     const carrierPin=['acbd1f83-4512-43c8-a319-587e58866577','1','2','100','20','3'];
-    const owns=()=>{assert.ok(held||durable||recoveringPanel);if(!recoveringPanel)assert.ok(topologyIds.every(n=>nodeLockVerifier(n)()));};
+    const owns=()=>{assert.ok(held||durable||removal&&lockRows.has('apply')||recoveringPanel);if(!recoveringPanel)assert.ok(topologyIds.every(n=>nodeLockVerifier(n)()));};
     const originalPeer=[...files].filter(([name])=>!name.startsWith(`${P}:`)).map(([key,value])=>[key,{...value}]);
     const ports={main:'/usr/local/etc/xray/config.json',bridge:'/usr/local/etc/xray-bridge/config.json'};
     const profile=cmd=>cmd.includes('xray-bridge')?'bridge':'main';
     class FixtureSSH {
-        constructor(node){this.id=String(node._id);}
+        constructor(node,options){this.id=String(node._id);this.options=options;}
         async connect(){owns();}
         async connectDirectOnce(timeout){
             owns();assert.ok(productionTopology&&this.id===B);
             onRelayConnect?.(timeout);
             return Object.assign((cmd,opts)=>this.exec(cmd,opts,true),{verifyConnection:()=>true});
         }
-        async connectApplyOnce(){owns();return Object.assign((cmd,opts)=>this.exec(cmd,opts,true),{
+        async connectApplyOnce(){owns();
+            if(removal)assert.equal(this.options.expectedHostKeySha256,'e'.repeat(64));
+            return Object.assign((cmd,opts)=>this.exec(cmd,opts,true),{
             verifyConnection:()=>!readerLost&&!(fault==='post-reader-lost'&&mainPublished),
-            ...(durable&&{async openHeld(cmd,{verifyBeforeFrame}){
+            ...((durable||removal)&&{async openHeld(cmd,{verifyBeforeFrame}){
                 assert.ok(cmd.includes("'hold'"));assert.equal(carrier,false);carrier=true;
                 return {async request(x){assert.deepEqual(x,['ready']);assert.equal(await verifyBeforeFrame(),true);return carrierPin;},
                     async finish(){carrier=false;},async abortAndDrain(){carrier=false;}};
@@ -185,30 +194,40 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
         async exec(cmd, opts, reader=false, recovering=false){
             owns();const n=this.id;
             assert.ok(!cmd.includes(token));
-            if(durable&&cmd.includes('def proc_birth(pid):')){
+            if((durable||removal)&&cmd.includes('def proc_birth(pid):')){
                 if(cmd.includes("'drained' '")&&reader){await recoveryProbe?.();return carrier?{code:75,stderr:'',stdout:''}:ok('drained\n');}
                 assert.equal(carrier,true);
-                assert.equal(journalRows.get(lockRows.get('apply').membershipOperation)?.status,'unknown',
+                if(durable)assert.equal(journalRows.get(lockRows.get('apply').membershipOperation)?.status,'unknown',
                     'intent precedes each mutation');
+                else assert.equal(lockRows.get('apply').allowStaleUnlock,false);
                 const marker=`'${carrierPin.at(-1)}' '`;
                 cmd=cmd.slice(cmd.indexOf(marker)+marker.length,-1).replaceAll("'\\''", "'");
             }
             if(cmd===READ_CHAIN){
-                assert.ok(sniDrift&&n===P&&active);assert.equal(opts.stdin,undefined);
+                assert.ok((sniDrift||removal&&reader)&&n===P&&active);assert.equal(opts.stdin,undefined);
+                if(fault==='remove-trust')servedLeaf=differentLeaf;
                 trust.push(servedLeaf===matchingLeaf?'listener':'listener-different-san');
                 return ok(servedLeaf);
             }
             if(cmd===VERIFY_CHAIN){
-                assert.ok(sniDrift&&n===B&&active);
+                assert.ok((sniDrift||removal&&reader)&&n===B&&active);
                 assert.equal(opts.stdin,`DNS\n${tunnelName}\n${matchingLeaf}`);
                 trust.push('dialer');return ok();
             }
             if(cmd==='/usr/local/bin/xray version')return ok('Xray 25.12.8 fixture\n');
-            if(productionTopology&&n===B&&cmd.includes('/etc/machine-id'))return ok(`${machineId}\n`);
+            if((productionTopology&&n===B||removal&&reader)&&cmd.includes('/etc/machine-id'))return ok(`${machineId}\n`);
             if(cmd.includes('/usr/local/bin/xray api lsrules'))return ok('{}');
             if(cmd.startsWith('if test -f '))return ok(file(n,profile(cmd)).bytes);
             if(cmd.includes('from contextlib import ExitStack'))return ok(JSON.stringify(cmd.endsWith(` ${ports.main} ${ports.bridge}`)?
                 [pin(n),pin(n,'bridge')]:[pin(n,'bridge')]));
+            if(removal&&cmd.includes('rebuild-removal-listeners')){
+                assert.ok(reader&&n===P&&active);
+                const live=JSON.parse(file(P).bytes);
+                const installed=live.inbounds.some(row=>row.tag===extra.inboundTag&&row.port===8443);
+                assert.ok(live.inbounds.some(row=>row.port===443));
+                assert.ok(cmd.endsWith(` ${xray} 8443 ${Number(installed)} 443`));
+                return ok('verified\n');
+            }
             if(cmd.endsWith(' 62080 agent-config-pin')||cmd.endsWith(' 62080 membership-recovery')){
                 assert.ok(reader&&active);const [main,generation]=pin(n), agentConfig=['1','2',String(configGen)];
                 if(fault==='runtime-proof'&&mainPublished)return ok('{}');
@@ -223,11 +242,11 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
                     'recovery-health-refused'].includes(fault)?'0'.repeat(64):digest(config);
                 return ok(`${sha}  /etc/cc-agent/config.json\n`);
             }
-            assert.ok(!recoveringPanel&&!reader&&(!edited?n===P:true),'only the selected stock writer may write');
+            assert.ok(!recoveringPanel&&!reader&&(removal||edited||n===P),'only the stock writers may write');
             if(cmd.includes(' stop cc-agent.service;')){
                 if(fault==='stop-unconfirmed-before-effect')throw Error('modeled lost unexecuted STOP');
                 events.push('stop');active=false;
-                replace(P,'main',JSON.stringify(JSON.parse(file(P).bytes),null,2));
+                if(!removal)replace(P,'main',JSON.stringify(JSON.parse(file(P).bytes),null,2));
                 if(fault==='owner-loss')lost=true;
                 return ok();
             }
@@ -255,7 +274,8 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
             if(cmd.startsWith('systemctl show -p LoadState'))return ok('loaded\n');
             if(cmd.startsWith('systemctl show -p ExecStart'))return ok(`{ path=/usr/local/bin/xray ; argv[]=/usr/local/bin/xray run -config ${ports[p]} ; }`);
             if(cmd.includes('xray run -test -config')){
-                assert.ok(edited||!active);events.push(`stage-${p}`);
+                assert.ok(edited||!active||removal&&n===B);events.push(`stage-${p}`);
+                if(removal&&n===P&&fault==='remove-stage')return {code:1};
                 stages.set(`${n}:${p}`,String(opts.stdin));
                 if(fault==='same-tag-health-drift'){
                     stageRoster.push(`${n}:${p}`);
@@ -274,7 +294,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
                 return ok();
             }
             if(cmd.startsWith('systemctl enable xray.service')){
-                xray++;mainPublished=true;
+                if(!removal||n===P){xray++;mainPublished=true;}
                 if(fault==='post-options')settings={accessLogs:{enabled:true,ingestUrl:'https://log.offline.invalid/fixture'}};
                 if(fault==='post-snapshot')links[0].tunnelPort++;
                 if(fault==='post-node-edit')card.name='changed non-telemetry field';
@@ -308,7 +328,8 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
         const readRow=filter=>{
             const row=rows.get(filter._id);
             return row&&Object.entries(filter).every(([key,value])=>key==='$expr'
-                ? isDeepStrictEqual(row,value.$eq[1].$literal):isDeepStrictEqual(row[key],value))?row:null;
+                ? isDeepStrictEqual(row,value.$eq[1].$literal):value?.$exists===false
+                    ? !Object.hasOwn(row,key):isDeepStrictEqual(row[key],value))?row:null;
         };
         const stage=(action,options)=>options?.session?writes.push(action):action();
         async function updateOne(filter,update,options){
@@ -357,7 +378,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
     const update=(rows,record)=>(filter, delta, options)=>{
         owns();assert.equal(options.session,session);assert.equal(session.inTransaction(),true);
         const row=rows.find(row=>row._id===filter._id);assert.ok(row);
-        if(record==='stamp-source'){
+        if(record==='stamp-source'&&!removal){
             assert.equal(filter.rebuildApplyEpoch,row.rebuildApplyEpoch);
             assert.equal(filter.rebuildAppliedMainSha256,row.rebuildAppliedMainSha256);
             assert.equal(filter.lifecycle,null);
@@ -371,9 +392,13 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
             if(fault==='pin-write-missed')delete patch[PIN_FIELD];
             pendingCard={...structuredClone(row),...patch};
         }
+        if(removal&&prior){
+            pendingCard={...structuredClone(row),...patch};
+            for(const key of Object.keys(delta.$unset??{}))delete pendingCard[key];
+        }
         events.push(record);
         writes.push(()=>{Object.assign(row,patch);for(const key of Object.keys(delta.$unset??{}))delete row[key];});
-        return {acknowledged:true,matchedCount:1};
+        return {acknowledged:true,matchedCount:1,modifiedCount:1};
     };
     let ownerRow;
     const realLock=sniDrift&&makeLocks({
@@ -397,13 +422,17 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
     }};
     const Node={db,find:()=>query(cards),findOne:({_id})=>{
         const read=query(cards.find(n=>n._id===_id));
-        return {...read,select(fields){if(fields.includes(`+${PIN_FIELD}`))this.readPins=true;return this;},
+        return {...read,select(fields){if(fields.includes(`+${PIN_FIELD}`)||removal&&fields===`+${publicationField}`)this.readPins=true;return this;},
             session(current){assert.equal(current,session);this.inTransaction=true;return this;},
             async lean(){
                 if(this.readPins&&this.inTransaction){
                     assert.equal(pendingCard?._id,_id);
                     events.push('read-pins');
                     return structuredClone(pendingCard);
+                }
+                if(removal&&this.readPins){
+                    events.push('publication-readback');
+                    if(fault==='drop-readback')return null;
                 }
                 return read.lean();
             }};
@@ -450,8 +479,13 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
             return {status:200,data:JSON.stringify({added:0,removed:0,errors:0,total:users.length})};
         }});
     sync._getUsersForNode=async node=>String(node._id)===P?users:[];
-    const newService=()=>require('../rebuildService').createRebuildService({env,locks:durable?makeLocks(lockCollection):lock,Node,sync,
-        Link:{db,find:()=>query(links),updateOne:update(links,'stamp-source')},
+    const newService=()=>require('../rebuildService').createRebuildService({env,locks:durable||removal?makeLocks(lockCollection):lock,Node,sync,
+        Link:{db,find:()=>query(links),updateOne:update(links,'stamp-source'),async deleteMany(filter,options){
+            assert.ok(removal);owns();assert.equal(options.session,session);assert.equal(session.inTransaction(),true);
+            assert.deepEqual(filter,{_id:{$in:[L]}});assert.deepEqual(links.map(row=>row._id),[L]);
+            events.push('delete');writes.push(()=>links.splice(0,1));
+            return {acknowledged:true,deletedCount:1};
+        }},
         State:{db,find:()=>query(productionTopology?[relayState]:[])},L2tpUser:{db},
         assertNoRelayAccountIntent:async()=>{},cache:{async invalidateNodes(){events.push('nodes');},
             async invalidateAllSubscriptions(){events.push('subscriptions');}}});
@@ -464,12 +498,75 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
             if(phase==='prepare'){trust.push('rotate');servedLeaf=differentLeaf;}
         }}})});
     const consent=preview=>({expectedPreview:preview.previewId,acceptClientChanges:preview.acceptClientChanges});
-    if(edited)card.port=444;else card.xray.extraInbounds.push(addedExtra);
+    if(removal)card.xray.extraInbounds=[];
+    else if(edited)card.port=444;else card.xray.extraInbounds.push(addedExtra);
     return {run,consent,card,cards,links,events,acquisitions,originalPeer,oldMain,initialConfig,file,pin,stages,publishedMain,users,warnings,trust,stageRoster,
         context,journalRows,lockRows,legacyRows,legacyOplog,liveService:service,setProbe:fn=>{recoveryProbe=fn;},setFault:value=>{fault=value;},composition,
         restart:()=>{recoveringPanel=true;return newService();},
         peer:()=>[...files].filter(([name])=>!name.startsWith(`${P}:`)),config:()=>config,retained:()=>retained,active:()=>active};
 }
+
+for(const fault of [undefined,'remove-stage','put-lost','lost-commit','drop-readback']){
+    test(`protected P→R removal with stock service: ${fault??'applied'}`,async t=>{
+        const f=fixture(t,{removal:true,fault});
+        const request={linkId:L,remove:true}, execute=input=>f.liveService.execute({...request,...input});
+        const original=structuredClone(f.links);
+        assert.deepEqual(f.card.xray.extraInbounds,[]);
+        assert.ok(JSON.parse(f.file(P).bytes).inbounds.some(row=>row.port===8443));
+        const preview=await execute({preview:true});
+        assert.equal(preview.clientChangesConfirmable,true,JSON.stringify(preview));
+        assert.match(preview.acceptClientChanges,/^[a-f0-9]{64}$/);
+        assert.deepEqual(f.trust,['listener','dialer']);
+        assert.deepEqual(f.events,[]);
+        assert.equal(f.lockRows.size,0);
+        const apply=()=>execute({preview:false,...f.consent(preview)});
+        if(['put-lost','lost-commit','drop-readback'].includes(fault)){
+            await assert.rejects(apply(),{code:'REBUILD_DELETE_OUTCOME_UNKNOWN',retryAllowed:false});
+            assert.equal(f.lockRows.get('apply').allowStaleUnlock,false);
+            await assert.rejects(apply(),{code:'REBUILD_BUSY'});
+        }else{
+            const result=await apply();
+            if(fault==='remove-stage')assert.equal(result.status,'not-dispatched');
+            else assert.equal(result.allowed,true);
+            assert.equal(f.lockRows.size,0);
+        }
+        if(!fault||fault==='lost-commit'||fault==='drop-readback'){
+            assert.deepEqual(f.links,[]);
+            assert.equal(Object.hasOwn(f.card,publicationField),false);
+            assert.deepEqual(JSON.parse(f.config()).inbounds.map(row=>row.tag),['vless-in']);
+            const target=composeRebuildProfiles({...f.composition,links:[]});
+            for(const {nodeId,profile,config} of target)assert.deepEqual(JSON.parse(f.file(nodeId,profile).bytes),config);
+            const transaction=f.events.filter(event=>['save-receipt','read-pins','delete','commit',
+                'publication-readback','nodes','subscriptions','topology'].includes(event));
+            assert.deepEqual(transaction,['save-receipt','read-pins','delete','commit',
+                ...(fault==='lost-commit'?[]:['publication-readback']),...(fault?[]:['nodes','subscriptions','topology'])]);
+        }else{
+            assert.deepEqual(f.links,original);
+            assert.equal(f.card[publicationField].extras[0].client.port,8443);
+            assert.equal(f.file(P).bytes,f.oldMain);
+            assert.deepEqual(f.peer(),f.originalPeer);
+            assert.equal(f.config(),f.initialConfig);
+            assert.equal(f.active(),fault==='remove-stage');
+            assert.equal(f.events.includes('commit'),false);
+        }
+    });
+}
+
+test('protected P→R removal refuses certificate drift before any effects',async t=>{
+    const f=fixture(t,{removal:true});
+    const request={linkId:L,remove:true};
+    const preview=await f.liveService.execute({...request,preview:true});
+    assert.equal(preview.clientChangesConfirmable,true);
+    f.setFault('remove-trust');
+    await assert.rejects(f.liveService.execute({...request,preview:false,...f.consent(preview)}),
+        {code:'REBUILD_CLIENT_CHANGE'});
+    assert.deepEqual(f.trust,['listener','dialer','listener-different-san']);
+    assert.deepEqual(f.events,[]);
+    assert.equal(f.lockRows.size,0);
+    assert.deepEqual(f.links.map(row=>row._id),[L]);
+    assert.equal(f.file(P).bytes,f.oldMain);
+    assert.equal(f.config(),f.initialConfig);
+});
 
 test('production Default Add and Drop with installed relay, draft pin pairs and a TCP REALITY extra', async t => {
     const f=fixture(t,{productionTopology:true});

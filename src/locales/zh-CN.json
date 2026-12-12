@@ -1901,7 +1901,6 @@
         "confirm": "移除链路并更改客户端设置",
         "blockedNode": "{node}：{reason}",
         "reasons": {
-          "REBUILD_DEFAULT_EXIT_AMBIGUOUS": "移除后有多条链路可用作默认路由。请先解决优先级冲突。",
           "REBUILD_EXIT_IN_USE": "仍有路由依赖此链路，Rebuild 无法验证能否安全切换到默认路由。移除前请检查门户中选定和已应用的出口。",
           "REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY": "移除此链路会更改 L2TP 账号的出口。移除前请检查该账号的路由。",
           "REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE": "Rebuild 无法验证移除此链路时能否安全更新经过多个中继的路由。",

@@ -1223,7 +1223,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             ? {clientAuthority,extraEdit:{before:extraClientRoster.applied,after:editedExtraPublication.update}} : false;
                     }
                 }
-                if(exactRemoval)removalComposition={composition,coreIdentities,accountMaps};
+                if(exactRemoval)removalComposition={composition,accountMaps};
                 return {coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,scopedInputRefusal,survivingExits,
                     ...(exactRemoval&&{removal:removalProjection}),
                     accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,extraNamingChanges,
@@ -1234,14 +1234,72 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 })};
             },
             async inspectRemovalMembership(input){
-                if(!exactRemoval||accountExits.size||typeof retainApply!=='function'||input.removed.some(isKcp))return;
-                const {prepareRemovalMembership}=require('./rebuildRemovalMembership');
-                const member=await prepareRemovalMembership({...input,nodes:removalCards,transports,Node,Link,State,
-                    verify:verifyApply,retain:retainApply,env,bindings,states,roles,req,sync,removal:removalProjection,
-                    ...removalComposition,ordinaryRelayPeers,readMembershipAgentOptions,verifyBinding,openTransports,
-                    closeTransports,stockSerialAvailable,checkClientAuthority:session=>checkClientAuthority(true,{membershipWindow:true,session}),
-                    verifyTrust:()=>verifyTunnelTrust(prepared,panelTLS(),transports),assertNoRelayAccountIntent});
-                return member;
+                const {composition,accountMaps}=removalComposition??{};
+                const nodeId=input.memberships[0]?.nodeId;
+                if(!exactRemoval||!composition||!stockSerialAvailable||compose!==composeRebuildProfiles||
+                    connectBoundRelay!==createBoundRelayTransport||accountExits.size||accountMaps.size||
+                    typeof retainApply!=='function'||Link.db!==State.db||input.links.some(isKcp)||
+                    !ordinaryRelayPeers(nodeId,states,bindings,roles))return;
+                const held=input.nodes.map(nodeLockVerifier);
+                const verifyOwner=async()=>{
+                    const owned=()=>held.every(check=>check())&&(req.preview||cutoverOwner(retainApply)?.nonStale===true);
+                    if(!owned())throw fail('REBUILD_LOCK_LOST');
+                    await verifyLock();
+                    if(!owned())throw fail('REBUILD_LOCK_LOST');
+                    return true;
+                };
+                const verify=async()=>{
+                    await verifyOwner();
+                    await verifyApply();
+                    // The coordinator's full snapshot check is joined by
+                    // activate(). Its consent state isn't initialized here.
+                    await removalProjection.recheck();
+                    await checkClientAuthority(true,{membershipWindow:true});
+                    await assertNoRelayAccountIntent();
+                    return verifyOwner();
+                };
+                try {
+                    const {mainCardIdentity,mainCardBinding}=require('./rebuildMainAuthority');
+                    for(const card of removalCards){
+                        if(bindings.has(String(card._id)))continue;
+                        const {machineId,sshHostKeySha256}=mainCardIdentity(card);
+                        if(!machineId||!sshHostKeySha256)return;
+                    }
+                    await verify();
+                    // Independent read-only sessions stay available through peer
+                    // activation and acknowledged transaction readback.
+                    const freshBindings=new Map();
+                    await openTransports(removalCards,states,ordinaryTransports,freshBindings,verifyLock,preflight,true);
+                    if(freshBindings.size!==bindings.size||[...bindings].some(([id,grant])=>!freshBindings.has(id)||
+                        !isDeepStrictEqual(relayBindingIdentity(grant),relayBindingIdentity(freshBindings.get(id)))))return;
+                    const coreInput={ids:input.nodes,links:input.links,roles,preflight};
+                    const {coreIdentities,endpointVersions}=await observeCompositionCores({...coreInput,transports});
+                    const withdrawn=await prepareLinks(keyStore,input.removed,{env,privateInventory:true});
+                    const preparedById=new Map([...prepared,...withdrawn].map(link=>[String(link._id),link]));
+                    const linked=input.links.map(link=>preparedById.get(String(link._id)));
+                    if(linked.some(link=>!link)||linked.length!==preparedById.size)return;
+                    for(const [id,version] of composition.dialerVersions)if(endpointVersions.get(id)!==version)return;
+                    const linkedCandidates=composeRebuildProfiles({...composition,nodes:removalCards,links:linked,
+                        dialerVersions:endpointVersions});
+                    const verifyTrust=async()=>{
+                        const currentTls=panelTLS();
+                        if(!isDeepStrictEqual(currentTls,composition.panelTls))throw fail('REBUILD_PREVIEW_CHANGED');
+                        for(const reader of ordinaryTransports.values())if(await reader.verifyMainConnection()!==true)
+                            throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                        const observed=await observeCompositionCores({...coreInput,transports:ordinaryTransports});
+                        if(!isDeepStrictEqual(coreIdentities,observed.coreIdentities))throw fail('REBUILD_PREVIEW_CHANGED');
+                        await verifyTunnelTrust(linked,currentTls,ordinaryTransports);
+                        await verifyOwner();
+                        return true;
+                    };
+                    const authority=scopedDigest(linkSnapshotBytes({cores:[...coreIdentities],
+                        hosts:input.nodes.map(id=>[id,mainCardBinding(removalCards.find(card=>String(card._id)===id)),
+                            freshBindings.has(id)?relayBindingIdentity(freshBindings.get(id)):null])}));
+                    const {prepareRemovalMembership}=require('./rebuildRemovalMembership');
+                    return await prepareRemovalMembership({...input,nodes:removalCards,linkedCandidates,transports,
+                        readers:ordinaryTransports,Node,Link,verify,retain:retainApply,env,bindings,states,roles,req,sync,
+                        authority,verifyOwner,verifyTrust,readAgentOptions:readMembershipAgentOptions});
+                }catch{return undefined;}
             },
             checkRemoval:()=>removalProjection.recheck(),
             removalPeersAttempted:()=>removalAttempted,

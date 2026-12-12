@@ -2453,7 +2453,7 @@
             const send = async () => {
                 const response = await fetchTopologyWrite('/api/cascade/links/' + linkId, {
                     method: 'DELETE', headers: { 'Content-Type': 'application/json', 'X-Rebuild-Operation-Id': operationId,
-                        ...(progress && { 'X-Rebuild-Operation-Journal': '1' }) },
+                        'X-Rebuild-Operation-Journal': '1' },
                     body: JSON.stringify(approval),
                 }, sessionToken, operationId);
                 return { status: response.status, data: isJson(response) ? await response.json() : null };

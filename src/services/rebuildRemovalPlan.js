@@ -105,6 +105,11 @@ const covers = (rule, tag) => Array.isArray(rule?.inboundTag) && rule.inboundTag
 const plainRule = (rule, tag) => rule?.type === 'field' && covers(rule, tag) && typeof rule.outboundTag === 'string'
     && equal(Object.keys(rule).sort(), ['inboundTag', 'outboundTag', 'ruleTag', 'type']);
 const rulesOf = main => Array.isArray(main?.routing?.rules) ? main.routing.rules : [];
+const sharedRuleTag = `${REBUILD_POLICY_RULE_PREFIX}default`;
+const extraRules = (main, tag) => rulesOf(main).filter(rule => covers(rule, tag)
+    && (rule.outboundTag !== 'block' || rulePrefix(rule)
+        || typeof rule.ruleTag === 'string' && rule.ruleTag.startsWith(REBUILD_POLICY_RULE_PREFIX)));
+const sharedRule = (rule, tag) => rule?.ruleTag === sharedRuleTag && plainRule(rule, tag);
 
 // Follow the observed stock shared policy, checking the physical wire receipt
 // at each source. The current desired priority is not an applied path receipt.
@@ -123,30 +128,31 @@ function observedPath({ card, route, observed, cards, receipts }) {
         if (role(cards.get(nodeId)) !== 'relay') return;
         const inbound = ingressTag(edge);
         const rules = rulesOf(observed.get(nodeId)).filter(rule => covers(rule, inbound));
-        if (rules.length !== 1 || rules[0].ruleTag !== `${REBUILD_POLICY_RULE_PREFIX}default` || !plainRule(rules[0], inbound)) return;
+        if (rules.length !== 1 || !sharedRule(rules[0], inbound)) return;
         outbound = rules[0].outboundTag;
+    }
+}
+
+function extraSlot(card, main, tag) {
+    if (!subscriberTag(tag)) return;
+    const matches = main.inbounds.filter(row => row?.tag === tag);
+    const inbound = matches[0], primary = card.xray?.inboundTag || 'vless-in';
+    const start = main.inbounds[0]?.tag === 'API_INBOUND' ? 1 : 0;
+    const index = main.inbounds.indexOf(inbound) - start - 1;
+    if (matches.length === 1 && index >= 0 && main.inbounds[start]?.tag === primary && inbound.protocol === 'vless') {
+        return { inbound, index };
     }
 }
 
 function exactObservedExtra(card, route, main) {
     const tag = route?.inboundTag?.[0];
-    if (route?.inboundTag?.length !== 1 || !subscriberTag(tag) || !plainRule(route, tag)) return;
-    const matches = main.inbounds.filter(row => row?.tag === tag);
-    const inbound = matches[0], primary = card.xray?.inboundTag || 'vless-in';
-    const start = main.inbounds[0]?.tag === 'API_INBOUND' ? 1 : 0;
-    const index = main.inbounds.indexOf(inbound) - start - 1;
-    if (matches.length !== 1 || index < 0 || main.inbounds[start]?.tag !== primary || inbound.protocol !== 'vless'
-        || route.ruleTag !== `${EXTRA_INBOUND_RULE_PREFIX}${index}-default`) return;
-    const rules = rulesOf(main);
-    const managed = rules.filter(rule => covers(rule, tag)
-        && (rule.outboundTag !== 'block' || typeof rule.ruleTag === 'string' && rule.ruleTag.startsWith(REBUILD_POLICY_RULE_PREFIX)));
-    const shared = managed[1];
-    if (managed.length !== 2 || managed[0] !== route || shared.ruleTag !== `${REBUILD_POLICY_RULE_PREFIX}default`
-        || !plainRule(shared, tag)) return;
-    return inbound;
+    if (route?.inboundTag?.length !== 1 || !plainRule(route, tag)) return;
+    const slot = extraSlot(card, main, tag), managed = extraRules(main, tag);
+    if (slot && route.ruleTag === `${EXTRA_INBOUND_RULE_PREFIX}${slot.index}-default`
+        && managed.length === 2 && managed[0] === route && sharedRule(managed[1], tag)) return slot.inbound;
 }
 
-function buildProjection({ Node, Link, row, linkId, inventory, originals, nodes, check }) {
+function buildProjection({ Node, Link, row, linkId, inventory, originals, nodes, check, readCards }) {
     const cards = new Map(nodes.map(card => [id(card._id), card]));
     if (cards.size !== nodes.length || cards.has(undefined)) refuse(undefined, CHANGED);
     const known = new Set(originals.map(card => id(card._id)));
@@ -228,6 +234,8 @@ function buildProjection({ Node, Link, row, linkId, inventory, originals, nodes,
     }
     for (const nodeId of ancestors) for (const parent of parents.get(nodeId) ?? []) ancestors.add(parent);
     const removals = new Set(['forward', 'reverse'].map(mode => egressTag({ id: linkId, mode })));
+    const removedTags = new Set([...removals, ...['forward', 'reverse'].map(mode => ingressTag({ id: linkId, mode })),
+        `rebuild-rp-conn-${linkId.slice(-8)}`, `rebuild-rp-dial-${linkId.slice(-8)}`]);
     const observed = new Map(), fallbacks = [], updates = new Map(), dropped = new Map();
     const projected = nodes.map(card => {
         const state = impacted.get(id(card._id));
@@ -249,11 +257,40 @@ function buildProjection({ Node, Link, row, linkId, inventory, originals, nodes,
         return candidates.length ? candidates.some(candidate => ancestors.has(ends(candidate)[1])) : ancestors.has(nodeId);
     }
 
+    let after, settledCards;
+    function exactPostDeleteDefault(card, tag, route) {
+        // An uncertain write can leave the link row intact after publishing.
+        // Only an observed successor can substitute for the old override.
+        after ??= compileRebuildGraph({ nodes: projected.map(node => ({ ...node, xray: undefined })),
+            links: beforeRows.filter(candidate => id(candidate._id) !== linkId), refuseAmbiguousDefault: true });
+        let nodeId = id(card._id), inbound = tag;
+        for (;;) {
+            const entry = after.byNodeId.get(nodeId), config = observed.get(nodeId);
+            const edge = entry.defaultLink;
+            if (entry.geoLinks.length || route.outboundTag !== (edge ? egressTag(edge) : 'block')) return false;
+            if (!edge) return config.outbounds?.filter(row => row?.tag === 'block').length === 1
+                && config.outbounds.some(row => row?.tag === 'block' && row.protocol === 'blackhole');
+            const matches = receipts.get(nodeId)?.get(route.outboundTag);
+            if (matches?.length !== 1 || matches[0].id !== edge.id || !usesEgress(config, matches[0], cards)) return false;
+            if (after.byNodeId.get(edge.target).role === 'bridge') return true;
+            nodeId = edge.target;
+            inbound = ingressTag(edge);
+            const rules = rulesOf(observed.get(nodeId)).filter(rule => covers(rule, inbound));
+            if (rules.length !== 1 || !sharedRule(rules[0], inbound)) return false;
+            route = rules[0];
+        }
+    }
+
     function reconcile() {
         updates.clear();
         dropped.clear();
         fallbacks.length = 0;
         const next = new Map(), reports = [], eligibleDrops = new Map();
+        const removedArtifactsAbsent = [...observed.values()].every(main => Array.isArray(main?.inbounds)
+            && Array.isArray(main?.outbounds) && Array.isArray(main?.routing?.rules)
+            && [...main.inbounds, ...main.outbounds].every(row => !removedTags.has(row?.tag))
+            && rulesOf(main).every(rule => !removedTags.has(rule?.outboundTag)
+                && !(Array.isArray(rule?.inboundTag) && rule.inboundTag.some(tag => removedTags.has(tag)))));
         for (const [nodeId, main] of observed) {
             const state = impacted.get(nodeId), card = cards.get(nodeId);
             const overrides = rulesOf(main).filter(rulePrefix);
@@ -300,23 +337,26 @@ function buildProjection({ Node, Link, row, linkId, inventory, originals, nodes,
                     report.set(tag, plainName(draft?.label ?? receipt?.client.label));
                 }
             }
+            const observedRelease = releasing.has(linkId);
             for (const { extra, ids } of choices) {
                 if (!affectedTags.has(extra.inboundTag)) {
                     ids.forEach(pin => retained.add(pin));
                     continue;
                 }
                 let retried = false;
-                if (!paths.has(extra.inboundTag) && pins.has(linkId) && !releasing.has(linkId)) {
-                    // A retry after an acknowledged tombstone may find this
-                    // extra already on the shared route. Require the exact
-                    // surviving subscriber receipt and a stock shared rule.
+                if (!paths.has(extra.inboundTag)) {
                     const tag = extra.inboundTag;
-                    const inbounds = main?.inbounds?.filter(inbound => inbound?.tag === tag);
+                    const inbound = extraSlot(card, main, tag)?.inbound;
                     const receipt = publication.find(row => row.tag === tag);
-                    const shared = rulesOf(main).filter(rule => covers(rule, tag) && rule.ruleTag === `${REBUILD_POLICY_RULE_PREFIX}default`);
-                    if (row.rebuildDelete !== true || !receipt || inbounds?.length !== 1 || !matchesExtraReceipt(receipt, inbounds[0])
-                        || shared.length !== 1 || !plainRule(shared[0], tag) || removals.has(shared[0].outboundTag)) refuse(card);
-                    retried = true;
+                    const managed = extraRules(main, tag);
+                    if (inbound ? managed.length !== 1 || !sharedRule(managed[0], tag)
+                        || receipt && !matchesExtraReceipt(receipt, inbound)
+                        : receipt || managed.length || main.inbounds.some(row => row?.tag === tag)) refuse(card);
+                    if (pins.has(linkId) && !observedRelease) {
+                        if (!receipt || !inbound || !removedArtifactsAbsent
+                            || !exactPostDeleteDefault(card, tag, managed[0])) refuse(card);
+                        retried = true;
+                    }
                 }
                 // A saved draft does not own existing confirmed pins on a
                 // common prefix. Only an observed release (or a proved retry)
@@ -347,7 +387,8 @@ function buildProjection({ Node, Link, row, linkId, inventory, originals, nodes,
                 [nodeId, entry.affected.map(({ extra, ids }) => [extra.id, extra.inboundTag, ids])]) },
         async verifyObserved(nodeId, main) {
             if (!cards.has(nodeId)) refuse(undefined, CHANGED);
-            observed.set(nodeId, main);
+            if (observed.has(nodeId) && !equal(observed.get(nodeId), main)) refuse(cards.get(nodeId), CHANGED);
+            observed.set(nodeId, structuredClone(main));
             if (observed.size === cards.size) reconcile();
             else if (!impacted.has(nodeId) && rulesOf(main).some(rule => rulePrefix(rule) && removals.has(rule.outboundTag))) {
                 refuse(cards.get(nodeId));
@@ -362,28 +403,50 @@ function buildProjection({ Node, Link, row, linkId, inventory, originals, nodes,
         async settle(session) {
             if (observed.size !== cards.size) refuse(impacted.values().next().value?.card);
             reconcile();
-            if (!updates.size) return;
-            if (!session?.inTransaction?.() || Link.db !== Node.db) refuse(undefined, CHANGED);
+            if (updates.size && (!session?.inTransaction?.() || !Node.db || Link.db !== Node.db)) refuse(undefined, CHANGED);
             await check(session);
             for (const { card, $set } of updates.values()) {
                 const preimage = value => value === undefined ? { $exists: false } : { $eq: value, $exists: true };
                 const filter = { _id: card._id, active: true, type: 'xray', cascadeRole: 'portal',
+                    ip: preimage(card.ip), role: preimage(card.role), useCustomConfig: preimage(card.useCustomConfig),
                     [PIN_FIELD]: preimage(card[PIN_FIELD]), [publicationField]: preimage(card[publicationField]) };
                 for (const key of Object.keys($set).filter(key => key.startsWith(`${extraPath}.`))) {
                     const index = Number(key.split('.')[2]), extra = extrasOf(card)[index];
                     filter[key] = preimage(extra.relayExitNodeId);
                     filter[`${extraPath}.${index}.id`] = extra.id;
                     filter[`${extraPath}.${index}.inboundTag`] = extra.inboundTag;
+                    filter[`${extraPath}.${index}.exitLinkId`] = preimage(extra.exitLinkId);
                 }
                 const result = await Node.updateOne(filter, { $set }, { session, timestamps: false });
                 if (result.acknowledged !== true || result.matchedCount !== 1) refuse(card, CHANGED);
+            }
+            settledCards = projected.map(card => {
+                const nodeId = id(card._id), update = updates.get(nodeId);
+                const image = cardImage(update ? { ...card, [PIN_FIELD]: update.$set[PIN_FIELD] } : card);
+                // Protected Drop has its own settlement and readback for this
+                // receipt. It may be updated in the same transaction.
+                if (dropped.has(nodeId)) delete image[publicationField];
+                return image;
+            }).sort(compare);
+        },
+        async verifySettled() {
+            if (!settledCards) refuse(undefined, CHANGED);
+            const fresh = (await readCards()).sort(compare);
+            const images = fresh.map(card => {
+                const image = cardImage(card);
+                if (dropped.has(id(card._id))) delete image[publicationField];
+                return image;
+            });
+            if (!imageEqual(images, settledCards)) {
+                const index = images.findIndex((image, i) => !imageEqual(image, settledCards[i]));
+                refuse(fresh[index] ?? settledCards[index] ?? cards.get(ends(row)[0]), CHANGED);
             }
         },
     };
 }
 
 const emptyProjection = (nodes, check) => ({ nodes: nodes.map(card => ({ ...card })), fallbacks: [], binding: null,
-    async verifyObserved() {}, permitsDropped: () => false, recheck: check, async settle() {} });
+    async verifyObserved() {}, permitsDropped: () => false, recheck: check, async settle() {}, async verifySettled() {} });
 
 async function planRemoval({ Node, Link, removedIds }) {
     if (removedIds.length !== 1) {
@@ -418,17 +481,10 @@ async function planRemoval({ Node, Link, removedIds }) {
     const cardPin = originals.map(cardImage);
     const relevant = all => all.filter(candidate => id(candidate._id) === linkId || ends(candidate).some(endpoint => scope.has(endpoint)))
         .sort(compare);
-    const withoutDeleteMark = candidate => {
-        const image = pick(candidate, linkFields.split(' '));
-        if (id(candidate._id) === linkId) delete image.rebuildDelete;
-        return image;
-    };
-    const linkPin = relevant(inventory).map(withoutDeleteMark);
+    const linkImage = candidate => pick(candidate, linkFields.split(' '));
+    const linkPin = relevant(inventory).map(linkImage);
     const check = async session => {
-        const fresh = await readInventory(session);
-        const selected = fresh.find(candidate => id(candidate._id) === linkId);
-        if (!imageEqual(relevant(fresh).map(withoutDeleteMark), linkPin) ||
-            (!Object.is(row?.rebuildDelete, selected?.rebuildDelete) && !(row?.rebuildDelete !== true && selected?.rebuildDelete === true))) {
+        if (!imageEqual(relevant(await readInventory(session)).map(linkImage), linkPin)) {
             refuse(sourceCard, CHANGED);
         }
         const current = (await readCards(session)).sort(compare).map(cardImage);
@@ -444,7 +500,7 @@ async function planRemoval({ Node, Link, removedIds }) {
             const outside = originals.find(card => hasPin(card, linkId) && !nodes.some(node => id(node._id) === id(card._id)));
             refuse(outside ?? sourceCard, outside ? IN_USE : CHANGED);
         }
-        return buildProjection({ Node, Link, row, linkId, inventory, originals, nodes, check });
+        return buildProjection({ Node, Link, row, linkId, inventory, originals, nodes, check, readCards });
     } };
 }
 

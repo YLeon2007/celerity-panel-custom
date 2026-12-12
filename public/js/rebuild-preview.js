@@ -608,21 +608,38 @@
         return [copy.fallbackTitle, ...lines].join('\n');
     }
 
+    // Keep this enum aligned with the route's public removal projection.
+    const removalRefusalCodes = new Set([
+        'REBUILD_EXIT_IN_USE', 'REBUILD_LINK_CHANGED', 'REBUILD_CONFLICTING_LINK_LIFECYCLE', 'REBUILD_CLIENT_CHANGE',
+        'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY', 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', 'REBUILD_MAIN_ROUTING_SERVICE_REQUIRED',
+    ]);
+    function typedRemovalRefusal(status, report) {
+        if (status === 200 && report?.removal === true && report.allowed === false && !Object.hasOwn(report, 'error')) {
+            return removalRefusalCodes.has(report.removalRefusal?.code) ? report.removalRefusal : undefined;
+        }
+        const refusal = report?.error?.removalRefusal;
+        if (status === 409 && report?.error?.code === refusal?.code && removalRefusalCodes.has(refusal?.code)) return refusal;
+    }
+
     function describeRemovalFailure(status, report, lookupNode = () => null) {
         const labels = window._networkRebuildPreviewI18n;
         const copy = labels?.linkRemoval;
-        const refusal = report?.error?.removalRefusal ?? report?.removalRefusal ?? report?.preview?.removalRefusal;
-        if (refusal == null) {
-            const failure = describeOperationFailure(status, report?.error);
-            if (failure) return failure;
-            const message = status === 409 && fixedLabel(copy?.reasons, report?.error?.code);
-            return message ? { message, title: labels.refused } : null;
+        const refusal = typedRemovalRefusal(status, report);
+        if (!refusal) {
+            if (status === 409 && (report?.error?.code === 'REBUILD_PREVIEW_CHANGED' || report?.error?.code === 'REBUILD_CLIENT_CHANGE')) {
+                const message = report.error.code === 'REBUILD_PREVIEW_CHANGED' ? labels?.clientChanges?.previewChanged
+                    : fixedLabel(copy?.reasons, report.error.code);
+                if (message) return { message, title: labels.refused };
+            }
+            return describeOperationFailure(status, report?.error);
         }
-        const code = refusal.code;
-        const bounded = typeof code === 'string' && /^REBUILD_[A-Z0-9_]{1,80}(?![\s\S])/.test(code);
-        const reason = bounded && (fixedLabel(copy?.reasons, code) || operationErrorText({ code, nodeId: refusal.nodeId }));
+        const reason = fixedLabel(copy?.reasons, refusal.code);
         let message = reason || labels?.unavailable;
-        const node = reason && (oneLine(refusal.nodeName) || (publicId(refusal.nodeId)
+        const name = refusal.nodeName;
+        const safeName = typeof name === 'string' && name.trim() === name && name.length <= 160 &&
+            /^[\p{L}\p{M}\p{N}\p{Extended_Pictographic} ._()#–—-]+(?![\s\S])/u.test(name) &&
+            !/[a-f0-9]{24,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/i.test(name);
+        const node = reason && ((safeName && oneLine(name)) || (publicId(refusal.nodeId)
             ? oneLine(lookupNode(refusal.nodeId)?.label) || `#${refusal.nodeId}` : ''));
         if (node && copy?.blockedNode) {
             const fields = { node, reason };
@@ -653,7 +670,7 @@
             return stop(labels?.unavailable);
         }
         const removalRefused = removing && (Object.hasOwn(report ?? {}, 'error') || Object.hasOwn(report ?? {}, 'removalRefusal'));
-        const refusal = removalRefused && describeRemovalFailure(409, report, lookupNode);
+        const refusal = removalRefused && describeRemovalFailure(200, report, lookupNode);
         if (!validReportShape(report)) {
             if (removalRefused) await showRefusal(refusal?.message || labels.unavailable, refusal?.title);
             return stop(removalRefused ? labels.refused : labels.unavailable);
@@ -682,7 +699,7 @@
         if (report.noChanges === true && !removing) text.details = [labels.scopedNoChanges, text.details].filter(Boolean).join('\n\n');
         const blocked = removalRefused || Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||
             Boolean(report.transitRefusal) || report.nodes.some(node => node.routingServiceRequired === true) || fallbacks === null ||
-            (removing ? report.removal !== undefined && report.removal !== true : report.removal === true);
+            (removing ? report.removal !== true || report.nodes.length === 0 : report.removal === true);
         const hasClientChanges = text.protectedChanged || report.protectedChanged === true ||
             report.nodes.some(node => node.protectedChanged === true) ||
             (Array.isArray(report.clientChanges) && report.clientChanges.length > 0) || report.clientChangesConfirmable === true ||
@@ -784,7 +801,7 @@
             method, mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
             headers: { Accept: 'application/json', ...(body && { 'Content-Type': 'application/json' }), ...(csrf && { 'x-csrf-token': csrf }),
                 ...(operationId && { 'X-Rebuild-Operation-Id': operationId,
-                    ...(window.C3RebuildProgress && { 'X-Rebuild-Operation-Journal': '1' }) }) },
+                    ...((method === 'DELETE' || window.C3RebuildProgress) && { 'X-Rebuild-Operation-Journal': '1' }) }) },
             ...(body && { body: JSON.stringify(body) }),
             signal: timeout === null ? signal
                 : signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
@@ -864,15 +881,17 @@
             : Object.keys(data).length === 2) ? data.status : undefined);
         const detail = await progress?.restore(attempt.id, attempt.kind, stillCurrent, receipt);
         if (!stillCurrent()) return;
-        if (removing) return !receipt && detail?.kind === 'delete' && detail.status === 'succeeded' ? 'succeeded' : receipt;
+        if (removing) return receipt ?? (detail?.operationId === attempt.id && detail.kind === 'delete' &&
+            detail.status === 'succeeded' ? 'succeeded' : undefined);
         return progress?.resolvedApplyStatus?.(detail) ?? receipt;
     }
 
     function showOperationReceipt(attempt, status, labels) {
         if (applyAttempt !== attempt || !['succeeded', 'not-dispatched', 'rolled-back'].includes(status)) return;
         finishApply(attempt.id);
-        if (attempt.readback) void Promise.resolve().then(() => attempt.readback(status)).catch(() => {});
         const removing = attempt.kind === 'delete';
+        if (attempt.readback) void Promise.resolve().then(() => attempt.readback(status)).catch(() => {});
+        else if (removing) void refreshRemovedLink();
         if (status === 'succeeded') return removing ? labels.deleteConfirmed : labels.applyConfirmed;
         if (status === 'rolled-back') return labels.resolveRolledBack;
         return removing ? labels.refused : labels.applyNotDispatched;
@@ -971,8 +990,11 @@
         await showRebuildPreview({ title: labels.applyUnknownTitle,
             warning: (attempt.afterRemoval ? [attempt.detail, safety] : [safety, attempt.detail]).filter(Boolean).join(' '),
             details: `${labels.operationId}: ${attempt.id}`, allowed: false, resolution, lookup: async current => {
-                const status = await readOperationReceipt(attempt, () => current() && applyAttempt === attempt);
-                if (!current()) return;
+                const csrf = window._networkCsrfToken;
+                const stillCurrent = () => current() && applyAttempt === attempt && window._networkCsrfToken === csrf;
+                if (removing && attempt.csrf && attempt.csrf !== csrf) return { message: labels.clientChanges.sessionChanged };
+                const status = await readOperationReceipt(attempt, stillCurrent);
+                if (!stillCurrent()) return;
                 if (!removing && resolution && status === 'manual') {
                     attempt.manualAvailable = true;
                     attempt.resolutionMessage = labels.resolveManualWarning;
@@ -992,22 +1014,17 @@
 
     function deleteReceipt(reply, linkId, expectedPreview, operationId) {
         const { status, data } = reply ?? {};
-        if (status === 200 && data?.executionMode === 'rebuild' && data.allowed === true && data.deleted === linkId &&
-            data.previewId === expectedPreview && !Object.hasOwn(data, 'error') && !Object.hasOwn(data, 'removalRefusal')) {
-            const hasReceipt = ['operationId', 'kind', 'deleteOutcome'].some(key => Object.hasOwn(data, key));
-            if (!hasReceipt || (isOperationId(operationId) && data.operationId === operationId && data.kind === 'delete' &&
-                data.deleteOutcome === 'applied')) return 'succeeded';
-        }
         if (csrfRejected(status, data)) return 'failed';
-        const stale = ordinaryStale(status, data, expectedPreview);
-        if (operationId === undefined) return stale ? 'failed' : undefined;
-        if (!isOperationId(operationId) || data?.operationId !== operationId || data.kind !== 'delete' ||
-            data.deleteOutcome !== 'not-dispatched') return;
+        if (!isOperationId(operationId) || data?.operationId !== operationId || data.kind !== 'delete') return;
+        if (status === 200 && data?.executionMode === 'rebuild' && data.allowed === true && data.deleted === linkId &&
+            data.previewId === expectedPreview && data.deleteOutcome === 'applied' && !Object.hasOwn(data, 'error') &&
+            !Object.hasOwn(data, 'removalRefusal')) return 'succeeded';
+        if (data.deleteOutcome !== 'not-dispatched') return;
         const code = data.error?.code;
-        const removalRefusal = data.error?.removalRefusal ?? data.preview?.removalRefusal;
-        const typedRefusal = status === 409 && code === removalRefusal?.code &&
-            fixedLabel(window._networkRebuildPreviewI18n?.linkRemoval?.reasons, code);
-        if (stale || typedRefusal || status === 409 && ['REBUILD_LINK_CHANGED', 'REBUILD_EXIT_IN_USE'].includes(code) || status === 400 && code === 'REBUILD_INVALID_REQUEST' ||
+        const knownConflict = data.error && !Object.hasOwn(data.error, 'removalRefusal') &&
+            ['REBUILD_PREVIEW_CHANGED', 'REBUILD_LINK_CHANGED', 'REBUILD_EXIT_IN_USE', 'REBUILD_CLIENT_CHANGE',
+                'REBUILD_CONFLICTING_LINK_LIFECYCLE'].includes(code);
+        if (status === 409 && (typedRemovalRefusal(status, data) || knownConflict) || status === 400 && code === 'REBUILD_INVALID_REQUEST' ||
             status === 404 && code === 'REBUILD_LINK_NOT_FOUND' || status === 428 && code === 'REBUILD_PREVIEW_REQUIRED') return 'failed';
     }
 
