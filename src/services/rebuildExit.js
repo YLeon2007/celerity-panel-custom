@@ -240,4 +240,5 @@ function refusePortals(portals, inboundTags) {
 
 module.exports = { inputExit, storedExit, sameExit, exitDto, validateExit, assertExitsUnused, exitRefusalForError,
     assertPortalSourceExitsUnused, assertExtraInboundExitsUnused, assertObservedExtraInboundExitsUnused,
-    extraInboundSelectsLink, isExtraInboundExitRefusal, plainName, id, validReceipt, PORTAL_EXIT_INVALID };
+    assertPortalPathExitsUnused, extraInboundSelectsLink, isExtraInboundExitRefusal, plainName, id, validReceipt,
+    PORTAL_EXIT_INVALID };
