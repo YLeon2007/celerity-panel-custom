@@ -123,7 +123,7 @@ async function verifyListeners(reader, runtime, dropped, retained, before) {
 // and the confirmed lock (allowStaleUnlock:false) through commit readback.
 async function prepareRemovalMembership({ nodes, links, desired, removed, preimages, candidates, memberships, transports,
     Node, Link, verify, retain, env, bindings, states, roles, req, linkedCandidates, readers,
-    verifyOwner, verifyTrust, sync, readAgentOptions } = {}) {
+    authority, verifyOwner, verifyTrust, sync, readAgentOptions } = {}) {
     try {
         need(req?.remove === true && objectId(req.linkId) && env && Node?.db && Node.db === Link?.db &&
             [verify, retain, verifyOwner, verifyTrust, readAgentOptions, sync?._sendAgentRequest,
@@ -193,10 +193,11 @@ async function prepareRemovalMembership({ nodes, links, desired, removed, preima
         need(publication);
 
         const writer = transports.get(nodeId), reader = readers.get(nodeId);
+        const writers = new Set(transports.values());
         need(writerMethods.every(method => typeof writer?.[method] === 'function') &&
             [reader?.openMembershipWriterFence, reader?.read, reader?.checkMainRoutingService].every(fn => typeof fn === 'function') &&
-            ids.every(key => readers.get(key) && readers.get(key) !== transports.get(key)) &&
-            new Set(ids.map(key => readers.get(key))).size === ids.length);
+            readers.size === ids.length && ids.every(key => readers.get(key) && !writers.has(readers.get(key))) &&
+            new Set(readers.values()).size === ids.length);
         const snapshot = async () => need(await verify() !== false);
         const owner = async () => need(await verifyOwner() !== false, 'REBUILD_LOCK_LOST');
         const trust = async () => {
@@ -210,6 +211,7 @@ async function prepareRemovalMembership({ nodes, links, desired, removed, preima
             need(equal(pins, await observeProfilePins(transport)), 'REBUILD_READBACK_MISMATCH');
             return pins;
         };
+        await owner();
         await snapshot();
         await trust();
         const pins = new Map();
@@ -228,8 +230,10 @@ async function prepareRemovalMembership({ nodes, links, desired, removed, preima
         need(equal(successor.map(([name]) => name), nextTags) && validFlows(original.flows, before) && validFlows(successor, after));
         const nextAgentSha = digest(agentConfig.after);
         const binding = digest(linkSnapshotBytes({ version: 'removal-membership-v1', edge: req.linkId, change,
-            publication, pins: [...pins], original, nextAgentSha, after: ids.map(key => profiles.map(p => digest(profileBytes(next.get(key).get(p))))) }));
+            authority, publication, pins: [...pins], original, nextAgentSha,
+            after: ids.map(key => profiles.map(p => digest(profileBytes(next.get(key).get(p))))) }));
         await snapshot();
+        await owner();
 
         const pair = profiles.map(profile => ({ nodeId, profile, config: next.get(nodeId).get(profile) }));
         const target = { nodeId, ip: card.ip, agentTls: card.xray.agentTls !== false, agentPort: card.xray.agentPort ?? 62080 };
@@ -256,7 +260,7 @@ async function prepareRemovalMembership({ nodes, links, desired, removed, preima
         const matchesPublication = actual => actual && (expectedPublication === undefined
             ? !Object.hasOwn(actual, publicationField) : equal(actual[publicationField], expectedPublication));
         const readPublication = () => Node.findOne({ _id: card._id }).select(`+${publicationField}`);
-        let used = false, committing = false, settled = false;
+        let used = false, committing = false, settled = false, readBack = false;
         return Object.freeze({ binding, nodeId, clientPatch: [nodeId, 'removed', tag, inbound.port],
             async activate({ publishPeers, finish, verify: verifyCoordinator } = {}) {
                 need(!used && req.preview !== true && locks.cutoverOwner(retain)?.nonStale === true &&
@@ -305,10 +309,7 @@ async function prepareRemovalMembership({ nodes, links, desired, removed, preima
                         }, async finish({ mainSha256 }) {
                             committing = true;
                             try {
-                                need(await finish({ mainSha256 }) !== false && settled);
-                                await owner();
-                                need(matchesPublication(await readPublication().read('primary').readConcern('majority').lean()),
-                                    'REBUILD_LINK_CHANGED');
+                                need(await finish({ mainSha256 }) !== false && readBack);
                                 await owner();
                             } finally { committing = false; }
                         },
@@ -339,6 +340,14 @@ async function prepareRemovalMembership({ nodes, links, desired, removed, preima
                 need(matchesPublication(await readPublication().session(session).lean()), 'REBUILD_LINK_CHANGED');
                 await owner();
                 settled = true;
+            },
+            async verifySettled() {
+                need(committing && settled && !readBack, 'REBUILD_LINK_CHANGED');
+                await owner();
+                need(matchesPublication(await readPublication().read('primary').readConcern('majority').lean()),
+                    'REBUILD_LINK_CHANGED');
+                await owner();
+                readBack = true;
             },
         });
     } catch { return undefined; }

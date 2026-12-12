@@ -93,8 +93,12 @@ function fixture(t, fault, { keepExtra = true, mode = 'reverse' } = {}) {
         events.push('settle'); published = change.$set?.[publicationField];
         return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
     }, findOne() { return {
-        select() { return this; }, session() { return this; }, read() { return this; }, readConcern() { return this; },
-        lean: async () => published ? { [publicationField]: published } : {},
+        select() { return this; }, session() { this.inSession = true; return this; },
+        read() { return this; }, readConcern() { return this; },
+        async lean() {
+            if (!this.inSession && fault === 'publication-readback') return { [publicationField]: { stale: true } };
+            return published ? { [publicationField]: published } : {};
+        },
     }; } };
     const retain = () => { retained = true; }, verify = async () => true;
     t.after(() => owner.mock.restore());
@@ -125,6 +129,7 @@ function fixture(t, fault, { keepExtra = true, mode = 'reverse' } = {}) {
             assert.equal(mainSha256, pin(P, 'main')[0]);
             await adapter.settle(session);
             if (fault === 'commit-ack') throw Error('lost commit ACK');
+            await adapter.verifySettled();
             finished = true;
         } }),
     };
@@ -157,6 +162,9 @@ test('rejects absent publication, a wrong link, an unproved linked profile and c
         { req: { remove: true, linkId: 'd'.repeat(24) } },
         { linkedCandidates: f.input.candidates },
         { candidates: f.input.linkedCandidates },
+        { readers: new Map([...f.input.readers, ['unexpected', {}]]) },
+        { transports: new Map([...f.input.transports, ['unexpected', f.input.readers.get(R)]]) },
+        { verifyOwner: async () => false },
         { candidates: f.input.candidates.map(row => row.nodeId === P && row.profile === 'main'
             ? { ...row, config: { ...row.config, inbounds: row.config.inbounds.filter(i => i.tag !== PRIMARY) } } : row) },
     ]) assert.equal(await prepareRemovalMembership({ ...f.input, ...change }), undefined);
@@ -185,4 +193,10 @@ test('a visible publication does not settle an unacknowledged transaction', asyn
     await assert.rejects(f.activate(adapter), { code: 'REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN', retryAllowed: false });
     assert.equal(f.retained, true); assert.equal(f.finished, false);
     assert.deepEqual(f.publication.extras.map(row => row.tag), [KEEP]);
+});
+
+test('publication must also match the majority read after acknowledged commit', async t => {
+    const f = fixture(t, 'publication-readback'), adapter = await prepareRemovalMembership(f.input);
+    await assert.rejects(f.activate(adapter), { code: 'REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN', retryAllowed: false });
+    assert.equal(f.retained, true); assert.equal(f.finished, false);
 });
