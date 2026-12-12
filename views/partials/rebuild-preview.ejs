@@ -13,6 +13,7 @@ const previewKeys = [
     'accountExitLayoutLegacy', 'listenerCollision', 'listenerCollisionNamed',
     'applyUnknownTitle', 'applyUnknownWarning', 'lookupOperation', 'operationId', 'applyConfirmed', 'applyNotDispatched', 'applyStatusFull',
     'resolveApply', 'resolveMismatch', 'resolveEvidenceMissing', 'resolveUnconfirmed', 'resolveBusy',
+    'resolveManualWarning', 'resolveManualConfirm', 'resolveManualCleared',
 ];
 const previewLabels = Object.fromEntries(previewKeys.map(key => [key, t('network.rebuildPreview.' + key)]));
 previewLabels.extraInboundExitInherit = t('nodes.xrayExtraInboundExitInherit');
@@ -133,6 +134,7 @@ previewLabels.close = t('common.close');
         <button type="button" class="btn btn-primary" id="rebuildPreviewApply" hidden></button>
         <button type="button" class="btn btn-outline" id="rebuildPreviewLookup" hidden></button>
         <button type="button" class="btn btn-primary" id="rebuildPreviewResolve" hidden></button>
+        <button type="button" class="btn btn-outline" id="rebuildPreviewManual" hidden></button>
         <% if (locals.canRemoveUnreachable === true) { %>
         <button type="button" class="btn btn-primary" id="rebuildPreviewFollowup" hidden></button>
         <% } %>
@@ -142,4 +144,4 @@ previewLabels.close = t('common.close');
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=c8e0071075115187"></script>
+<script src="/js/rebuild-preview.js?v=bcbdf4ad401d7e86"></script>

@@ -2,6 +2,7 @@
 
 const { createProgress, initial, kinds, errors, maxEvents, projectStage, results, statuses, unit } = require('./rebuildOperationProgress');
 const { projectOperationTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
+const { projectObservation } = require('./rebuildOrdinaryApplyObservation');
 
 const history = 50;
 const ttlMs = 30 * 24 * 60 * 60 * 1000;
@@ -38,7 +39,7 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
     }
     return {
         track(id, binding, kind) {
-            let finished = false, heartbeat;
+            let finished = false, heartbeat, ordinaryObservation;
             // Exactly one original insert owns this advisory stream. A missing
             // ACK or duplicate disables this stream, never the business write.
             const opened = Promise.resolve().then(async () => {
@@ -57,7 +58,8 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                 const collection = await opened;
                 if (!collection) return;
                 const inactive = state.status !== 'running';
-                const update = { ...state, expiresAt: expiry(state.updatedAt), ...(inactive && { finishedAt: state.updatedAt }) };
+                const update = { ...state, expiresAt: expiry(state.updatedAt), ...(inactive && { finishedAt: state.updatedAt }),
+                    ...(state.status === 'unknown' && ordinaryObservation && { ordinaryObservation }) };
                 const ack = await collection.updateMany({ _id: id, binding, status: 'running', revision: { $lt: state.revision } },
                     { $set: update }, write);
                 if (inactive && ack?.acknowledged === true && ack.matchedCount === 1) {
@@ -66,11 +68,21 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                 }
             }, now);
             const { heartbeat: _heartbeat, finish, ...observer } = progress;
-            return { ...observer, finish(disposition, transitRefusal) {
+            return { ...observer, finish(disposition, transitRefusal, observation) {
+                if (!finished && kind === 'apply' && disposition === 'unknown') ordinaryObservation = projectObservation(observation);
                 finished = true;
                 clearInterval(heartbeat);
                 return finish(disposition, transitRefusal);
             } };
+        },
+        // Private provenance for a read-only observation. Never project it in the public journal.
+        async getOrdinaryObservation(id, binding) {
+            const { collection } = connect();
+            const row = await collection.findOne({ _id: id, binding }, { ...read, projection: {
+                _id: 0, kind: 1, status: 1, expiresAt: 1, finishedAt: 1, ordinaryObservation: 1,
+            } });
+            if (row?.kind === 'apply' && row.status === 'unknown' && date(row.finishedAt) &&
+                date(row.expiresAt) && +row.expiresAt > +now()) return projectObservation(row.ordinaryObservation);
         },
         async get(id, binding) {
             const { collection } = connect();

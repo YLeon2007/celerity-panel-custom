@@ -691,9 +691,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const query=Link.find({},null,fullLinkRead).read('primary');
         return (session?query.session(session):query.readConcern('majority')).lean();
     };
-    async function checkMembershipLinksSettled(links,session){
-        // fullLinkRead deliberately excludes the edit badge. A combined Add
-        // must not consume an unrelated saved link edit with no profile delta.
+    async function checkLinksSettled(links,session){
+        // fullLinkRead excludes the edit badge. A matching set of profiles
+        // does not prove settlement of a saved link edit with no profile delta.
         const ids=new Set(links.map(link=>String(link._id)));
         const query=Link.find({_id:{$in:[...ids]}}).select('_id status +rebuildDesiredEdited').read('primary').maxTimeMS(5000);
         const rows=await (session?query.session(session):query.readConcern('majority')).lean();
@@ -703,7 +703,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     }
     async function settleMembership({links,roles,nodeId,mainSha256,card,update,session}){
         const pins=update.$set?.[extraRelayPinField];
-        if(pins)await checkMembershipLinksSettled(links,session);
+        if(pins)await checkLinksSettled(links,session);
         for(const link of links){
             if(String(link.portalNode)!==nodeId)continue;
             const portalIngress=roles.get(nodeId)==='portal'&&roles.get(String(link.bridgeNode))==='relay';
@@ -788,7 +788,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const scopedConfirmed=!eligibilityRefusal&&!req.preview&&isOrdinaryScopedPreview(req);
         const scopedReadRefusal=eligibilityRefusal??(typeof prepareOrdinaryScopedNative!=='function' ? scopedReason.NATIVE_READER
             : req.preview===true||scopedConfirmed ? undefined : scopedReason.CONFIRMATION_REQUIRED);
-        const scopedRead=scopedReadRefusal===undefined;
+        const scopedRead=!req.ordinaryObservation&&scopedReadRefusal===undefined;
         const ordinaryEligible=nodeSelected&&!settledRelay&&!req.remove&&alreadyHeld===undefined&&
             env.C3_REBUILD_CHAIN_APPLY==='1'&&stockSerialAvailable&&connectBoundRelay===createBoundRelayTransport&&
             compose===composeRebuildProfiles&&typeof env.ENCRYPTION_KEY==='string'&&env.ENCRYPTION_KEY.trim().length>=32;
@@ -871,12 +871,12 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             return !retire&&!req.preview&&!req.remove
                 ? require('./rebuildLinkHealthPublication').duringHealthApply(()=>fn(verifyApply))
                 : fn(verifyApply);
-        },(membershipConfirmed||scopedConfirmed)?{allowStaleUnlock:false,ordinaryMembership:true}:
+        },req.ordinaryObservation?{reclaimHealthOrphan:false}:(membershipConfirmed||scopedConfirmed)?{allowStaleUnlock:false,ordinaryMembership:true}:
             (serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>
             usingTransports(ordinaryTransports,()=>usingTransports(transports,fn))),
             links:retire?observedLinks:()=>{
-                const query=Link.find(nodeSelected?{}:{$or:[{active:true},{rebuildDelete:true}]},null,fullLinkRead);
-                return (nodeSelected||scopedRead?query.read('primary').readConcern('majority'):query).lean();
+                const query=Link.find(nodeSelected||req.ordinaryObservation?{}:{$or:[{active:true},{rebuildDelete:true}]},null,fullLinkRead);
+                return (nodeSelected||scopedRead||req.ordinaryObservation?query.read('primary').readConcern('majority'):query).lean();
             },
             async clearRevertedDraft(link){
                 // The coordinator proved the whole component matches the live profiles.
@@ -1419,7 +1419,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     await verifyApply();
                     if(await checkSnapshot()===false)throw fail('REBUILD_PREVIEW_CHANGED');
                     await checkClientAuthority(true,{membershipWindow:membershipEligible});
-                    if(lifecycle.relayMembership)await checkMembershipLinksSettled(links);
+                    if(lifecycle.relayMembership)await checkLinksSettled(links);
                     await verifyApply();
                     if(!owned())throw fail('REBUILD_LOCK_LOST');
                 };
@@ -1823,7 +1823,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     // Preserve legacy repair for unrelated eligible link previews.
                     try{await preflight(id,()=>transports.get(id).checkActivation?.({
                         readOnly:!!req.preview||nodeSelected||clientAccepted||!!kcpAdmission,
-                        reattestRuntime:!nodeSelected&&!clientConsentPreview&&!clientAccepted&&!settledRelay&&!kcpAdmission&&!transitBlocked&&!accountExitPreviewOnly,
+                        reattestRuntime:!req.ordinaryObservation&&!nodeSelected&&!clientConsentPreview&&!clientAccepted&&!settledRelay&&!kcpAdmission&&!transitBlocked&&!accountExitPreviewOnly,
                     }));}
                     catch(error){
                         if(req.preview&&(!retire||id!==req.nodeId)&&inventoryNames.has(id)){
@@ -1842,6 +1842,20 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             },
             stagePair:(id,pair)=>{if(retire)req.onEffect?.();return transports.get(id).stagePair(pair);},
             putPair:(id,pair)=>transports.get(id).putPair(pair),
+            async checkOrdinarySettlement({desired,candidates}){
+                if([...states.values()].some(state=>state.routingMode!=='follow-relay'||state.routingVersion!==1))return false;
+                if(!desired.length)return true;
+                await checkLinksSettled(desired);
+                const pins=new Map(candidates.filter(p=>p.profile==='main').map(p=>[p.nodeId,profileSha256(profileBytes(p.config))]));
+                return desired.every(row=>{
+                    const applied=row.rebuildApplied, expected=appliedLink(row);
+                    return row.active===true&&applied&&isDeepStrictEqual({...applied,listener:String(applied.listener)},
+                        {...expected,listener:String(expected.listener)})&&
+                        row.rebuildAppliedMainSha256===pins.get(String(row.portalNode))&&
+                        isDeepStrictEqual(storedExit(row.rebuildExit)??null,storedExit(row.rebuildAppliedExit)??null)&&
+                        (!isKcp(row)||row.rebuildKcpApplied===kcpApplyFingerprint(row,row.rebuildApplyEpoch));
+                });
+            },
             async finish({desired,removed,retirement,candidates,clientAccepted,membership}){
                 const publication=clientAccepted&&(preparedClientPublication??editedExtraPublication);
                 if(membership&&(!publication?.update||retire||removed.length))throw fail('REBUILD_LINK_CHANGED');
@@ -1998,6 +2012,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         return unreachable;
     };
     return {execute,recomposeLegacy,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,reattestRelayMain,...relayRemoval,...relayRetire,
+        observeOrdinaryApply:observation=>runGraph({...observation.selector,preview:true,ordinaryObservation:observation}),
         resolveMainCutover:(id,report)=>mainRecovery(id,false,report),getMainCutover:id=>mainRecovery(id,true),
         resolveMembershipOperation:(id,binding)=>{gate();return membershipRecovery.resolve(id,binding);},
         getMembershipOperation:(id,binding)=>membershipRecovery.get(id,binding),

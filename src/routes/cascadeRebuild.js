@@ -18,6 +18,7 @@ const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessag
 const {detectLanguage,t}=require('../middleware/i18n');
 const {sessionBinding,resolveSteps,unit}=require('../services/rebuildOperationProgress');
 const {createRebuildOperationStore}=require('../services/rebuildOperationStore');
+const {publishObservers}=require('../services/rebuildOrdinaryApplyObservation');
 const {randomUUID}=require('node:crypto');
 const {listenerCollisionCode,listenerCollisionForError}=require('../modules/relay-l2tp/domain/rebuildListenerCollision');
 function formatListenerCollision(req,res,error){
@@ -263,7 +264,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const detail=projectCutoverFailureDetail(transitRefusal.detail);
         if(detail)outcome.applyRow.transitRefusal={code:scopedUnknownCode,detail};
     }
-    if(outcome.progress)void outcome.progress.finish(status,transitRefusal).catch(()=>{});
+    if(outcome.progress)void outcome.progress.finish(status,transitRefusal,outcome.applyRow?.ordinaryObservation).catch(()=>{});
  };
  const wrap=fn=>async(req,res)=>{
     const outcome={};
@@ -339,7 +340,10 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(verify===undefined&&!preview&&!remove&&!consent&&outcome?.operationId&&isOrdinaryScopedPreview(input)){
         input.scopedOperationId=outcome.operationId;
     }
-    if(outcome&&!preview&&!remove)outcome.applyInput=input;
+    if(outcome&&!preview&&!remove){
+        outcome.applyInput=input;
+        if(!consent&&outcome.applyRow)publishObservers.set(input,observation=>{outcome.applyRow.ordinaryObservation=observation;});
+    }
     return verify===undefined?service.execute(input):service.execute(input,verify);
   };
   if(body&&Object.hasOwn(body,'nodeId')){
@@ -422,7 +426,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     try{
         const binding=journalBinding(req);
         if(resolve?.binding===binding&&resolve.expires>Date.now())localResolve=resolve.reply;
-        if(localResolve&&localResolve.status!=='unknown')return res.json(localResolve);
+        if(localResolve&&(localResolve.status!=='unknown'||resolve.ordinary))return res.json(localResolve);
+        if(ownApply&&row.ordinaryObservation)return res.json({operationId:id,status:row.status});
         durable=await service.getMembershipOperation?.(id,binding);
         if(durable&&durable.status!=='unknown')return res.json({operationId:id,status:durable.status});
     }catch{/* the existing local receipt remains independently usable */}
@@ -483,10 +488,14 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         return res.status(400).json({error:{code:'REBUILD_INVALID_REQUEST'}});
     const binding=journalBinding(req);
     pruneStatuses(resolveStatuses);
+    const live=row=>row?.expires>Date.now();
+    const apply=applyStatuses.get(id), deletion=deleteStatuses.get(id);
+    if(live(deletion)||live(apply)&&(apply.sessionId!==req.sessionID||apply.actor!==req.session.adminUsername))return res.sendStatus(404);
+    if(apply?.expires===Infinity)return res.status(409).json({error:{code:'REBUILD_BUSY'}});
     const prior=resolveStatuses.get(id);
     const accepted={operationId:id,status:'running'};
+    if(prior&&prior.binding!==binding)return res.sendStatus(404);
     if(prior?.reply.status==='running'){
-        if(prior.binding!==binding)return res.status(409).json({error:{code:'REBUILD_BUSY'}});
         return res.status(202).json(accepted);
     }
     if(prior?.binding===binding&&prior.reply.status!=='unknown')return res.status(202).json(accepted);
@@ -505,14 +514,34 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     setImmediate(async()=>{
         let result;
         try{
-            const main=await service.resolveMainCutover?.(id,report);
-            if(main!=null){
-                result=projectMainRecovery(id,main);
-                if(!result||result.reason==='resolve:projection')result=recoveryUnknown(id,'resolve:projection',result?.profiles);
+            const observation=live(apply)?apply.ordinaryObservation:
+                await operations.getOrdinaryObservation?.(id,binding).catch(()=>undefined);
+            if(observation){
+                row.ordinary=true;
+                if(live(apply)&&apply.status!=='unknown'){
+                    const status=apply.status;
+                    result={operationId:id,status,applyOutcome:status==='succeeded'?'applied':status};
+                }else{
+                    report('resolve-observe');
+                    let observed=false, reason='ordinary-unconfirmed';
+                    try{observed=await service.observeOrdinaryApply(observation);}
+                    catch(error){
+                        if(['REBUILD_BUSY','REBUILD_LOCK_LOST','REBUILD_LOCK_RELEASE_UNCONFIRMED','REBUILD_AGENT_WRITER_BLOCKED'].includes(errorField(error,'code')))
+                            reason='busy';
+                    }
+                    result=observed===true?{operationId:id,status:'succeeded',applyOutcome:'applied'}
+                        :{operationId:id,status:'unknown',applyOutcome:'unknown',reason};
+                }
             }else{
-                report('resolve-observe');
-                try{result=projectMembershipRecovery(id,await service.resolveMembershipOperation(id,binding));}
-                catch{result=projectMembershipRecovery(id);}
+                const main=await service.resolveMainCutover?.(id,report);
+                if(main!=null){
+                    result=projectMainRecovery(id,main);
+                    if(!result||result.reason==='resolve:projection')result=recoveryUnknown(id,'resolve:projection',result?.profiles);
+                }else{
+                    report('resolve-observe');
+                    try{result=projectMembershipRecovery(id,await service.resolveMembershipOperation(id,binding));}
+                    catch{result=projectMembershipRecovery(id);}
+                }
             }
         }catch{result={operationId:id,status:'unknown',applyOutcome:'unknown',reason:'resolve:entry'};}
         row.reply={...envelope,...result};

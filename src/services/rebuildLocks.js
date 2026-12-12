@@ -384,7 +384,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         }
         if (result === notStarted) throw error('BACKUP_RESTORE_NOT_STARTED');
     }
-    const run=async (fn,{allowStaleUnlock=true,ordinaryMembership=false}={},kind)=>{
+    const run=async (fn,{allowStaleUnlock=true,ordinaryMembership=false,reclaimHealthOrphan=true}={},kind)=>{
         const token=randomUUID(), beat=()=>new Date(clock());
         // Stamp this generation at acquisition, before any Install reservation or dispatch.
         // Marking it only on retain() would leave a crash window after the first write.
@@ -399,7 +399,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             try { await insert(); }
             catch (e) {
                 if (e?.code!==11000)throw e;
-                if (!await releaseOrphanHealth())throw e;
+                if (!reclaimHealthOrphan||!await releaseOrphanHealth())throw e;
                 await insert(); // first insert was a confirmed duplicate; never replay deletion
             }
         } catch(e) { if(health)active.delete(token); if(e?.code===11000)throw error('REBUILD_BUSY'); throw e; }
