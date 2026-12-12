@@ -1632,6 +1632,10 @@
         "unconfirmed": "Не удалось подтвердить результат."
       }
     },
+    "rebuildDefaultExitConflict": "Не-Geo выходы из одного узла имеют одинаковый приоритет {priority}: {links}.",
+    "rebuildDefaultExitBlocked": "Не удалось однозначно определить выход по умолчанию.",
+    "rebuildDefaultExitPriorityAdjusted": "Приоритет изменён на {priority}, чтобы не конфликтовать с {links}.",
+    "rebuildDefaultExitPriorityAdjustedUnnamed": "Приоритет изменён на {priority}, чтобы не конфликтовать с существующими связями.",
     "rebuildKcpVersionTooOld": "Нода {nodeName}: Xray {version}, для mKCP нужен {minimumVersion}+",
     "rebuildKcpVersionUnknown": "Нода {nodeName}: версия Xray неизвестна, для mKCP нужен {minimumVersion}+",
     "rebuildKcpVersionPreviewChanged": "Предпросмотр пересборки с mKCP изменился. Повторите предпросмотр перед применением.",

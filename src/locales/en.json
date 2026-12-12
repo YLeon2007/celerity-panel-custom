@@ -1632,6 +1632,10 @@
         "unconfirmed": "The result could not be confirmed."
       }
     },
+    "rebuildDefaultExitConflict": "Non-Geo exits from the same node share priority {priority}: {links}.",
+    "rebuildDefaultExitBlocked": "The default exit could not be determined unambiguously.",
+    "rebuildDefaultExitPriorityAdjusted": "Priority changed to {priority} to avoid a conflict with {links}.",
+    "rebuildDefaultExitPriorityAdjustedUnnamed": "Priority changed to {priority} to avoid a conflict with existing links.",
     "rebuildKcpVersionTooOld": "Node {nodeName}: Xray {version}; mKCP requires {minimumVersion}+.",
     "rebuildKcpVersionUnknown": "Node {nodeName}: Xray version is unknown; mKCP requires {minimumVersion}+.",
     "rebuildKcpVersionPreviewChanged": "The mKCP Rebuild preview changed. Run Preview again before applying.",

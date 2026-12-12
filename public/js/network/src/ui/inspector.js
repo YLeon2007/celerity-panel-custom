@@ -332,6 +332,7 @@ export function createInspector(el, { store, actions, onGoto, loadForm, isVisibl
         const drawerLink = l.linkId && store.state.applyingLinkId === l.linkId && l.applicationState !== 'deleting'
             ? { ...l, applicationState: 'applying' } : l;
         const state = linkState.describe(drawerLink, linkStateLabels(), s, tn, { now, sshNode });
+        const priorityHint = window.C3RebuildPreview?.defaultExitHint?.(index.links.values(), l);
 
         const sub = [
             l.publishedExit ? h('span.nm-role.cdn', null, t('map.inSubscription', { id: l.routeId })) : null,
@@ -341,6 +342,7 @@ export function createInspector(el, { store, actions, onGoto, loadForm, isVisibl
             head(icon(modeIcon(l.mode)), 'edge', l.label || `${sName} → ${tName}`, sub),
             h('div.nm-insp-body', null,
                 h('div.nm-props', null, prop('activity', t('linkState.label'), state.text, state.hint)),
+                priorityHint ? h('div.nm-alert.warn', { 'data-default-exit-conflict': '' }, priorityHint) : null,
                 exitSection([l]),
                 h('div', null, h('div.nm-sec-title', null, t('routePath')), hops(chain, l.id, now)),
                 h('div.nm-props', null,

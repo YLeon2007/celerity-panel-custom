@@ -53,6 +53,10 @@ function refusalInfo(err, editing = false) {
         return { message: t('map.rebuild.kcpRefused'), notSaved: true };
     }
     if (err instanceof RebuildRequestError && [400, 409].includes(err.status)) {
+        if (code === 'REBUILD_DEFAULT_EXIT_AMBIGUOUS') {
+            const failure = window.C3RebuildPreview?.describeOperationFailure?.(err.status, error);
+            return { ...failure, notSaved: editing };
+        }
         if (code === 'REBUILD_PORTAL_EXIT_INVALID' || code === 'REBUILD_INVALID_EXIT') {
             return { message: t('map.portalExit.badExit'), notSaved: true };
         }
@@ -168,7 +172,7 @@ export function createActions(store) {
         return node ? { label: node.label, role: store.model.roleOf(node) } : null;
     }
 
-    async function previewAndWrite(client, linkId, operation, markWrite, refuse, stillEditable) {
+    async function previewAndWrite(client, linkId, operation, markWrite, refuse, stillEditable, adjustment) {
         const dialog = window.C3RebuildPreview;
         if (typeof dialog?.confirmReport !== 'function') {
             await refuse(t('map.rebuild.previewUnavailable'));
@@ -276,7 +280,7 @@ export function createActions(store) {
             if (!removing) store.setLinkApplying?.(null);
         }
         dialog.finishApply?.(operationId);
-        toast(removing ? t('map.rebuild.removed') : t('map.rebuild.applied'));
+        toast([adjustment, removing ? t('map.rebuild.removed') : t('map.rebuild.applied')].filter(Boolean).join(' '));
         return true;
     }
 
@@ -342,8 +346,9 @@ export function createActions(store) {
             return linkId ? draftResult('saved', linkId) : draftResult(info.notSaved ? 'not_saved' : 'unknown');
         }
         const linkId = expectedId ?? reply.linkId;
-        if (await previewAndWrite(client, linkId, 'deploy', markWrite, refuse, stillEditable)) return draftResult('applied', linkId);
-        toast(t('map.rebuild.draftSaved'), 'warning');
+        const adjustment = !binding && window.C3RebuildPreview?.adjustedPriorityText?.(reply);
+        if (await previewAndWrite(client, linkId, 'deploy', markWrite, refuse, stillEditable, adjustment)) return draftResult('applied', linkId);
+        toast([adjustment, t('map.rebuild.draftSaved')].filter(Boolean).join(' '), 'warning');
         return draftResult('saved', linkId);
     }
 
