@@ -6,6 +6,7 @@ const fields = [
     'PropagatesStopTo', 'PropagatesReloadTo', 'StopPropagatedFrom', 'OnSuccess', 'OnFailure',
     'StopWhenUnneeded', 'RefuseManualStop', 'RefuseManualStart', 'Requires', 'BindsTo',
     'Wants', 'Conflicts', 'ConflictedBy', 'ActiveState', 'PartOf', 'Triggers', 'Upholds', 'Requisite',
+    'UnitFile', 'UnitLayout',
 ];
 const allowed = new Set(['list-jobs', 'active-invocations', 'shutdown.target:ActiveState',
     ...['cc-agent.service', 'xray.service'].flatMap(unit => fields.map(field => `${unit}:${field}`))]);
@@ -24,4 +25,11 @@ function projectManagerChecks(value) {
     return Object.freeze([...checks]);
 }
 
-module.exports = { authorityReason, projectManagerChecks };
+const holdChecks = new Set(['machine-id', 'agent-config', 'agent-runtime', 'authority-pin', 'loaded-agent']);
+function projectHoldDetail(check, values) {
+    if (values === undefined) return holdChecks.has(check) ? { check } : undefined;
+    const checks = projectManagerChecks(values);
+    if (checks && (check === undefined || check === checks[0])) return { check: checks[0], checks };
+}
+
+module.exports = { authorityReason, projectManagerChecks, projectHoldDetail };

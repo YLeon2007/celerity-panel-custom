@@ -4,6 +4,7 @@ const { geoReplyChecks } = require('./rebuildOrdinaryScopedGeoReplyChecks');
 const { usersReplyChecks } = require('./rebuildOrdinaryScopedUsersReplyChecks');
 const { bridgeReplyChecks } = require('./rebuildUnreachableBridgeReplyChecks');
 const { reconcileReason, projectReconcileCheck } = require('./rebuildMainReconcileChecks');
+const { authorityReason, projectHoldDetail } = require('./rebuildMainManagerChecks');
 
 // Wire vocabulary. Host output is only matched against exact, source-defined
 // observer labels at the respective reader, never copied into this envelope.
@@ -78,6 +79,8 @@ const receiverReasons = new Set([
     'REBUILD_AGENT_START_UNCONFIRMED', reconcileReason,
 ]);
 const receiverRefusals = new WeakMap();
+const holdDetails = new WeakMap();
+const holdDetailForError = error => holdDetails.get(error);
 
 function own(value, key) {
     try { return value && Object.getOwnPropertyDescriptor(value, key)?.value; }
@@ -94,7 +97,11 @@ function receiverCheck(reason, checkId) {
 function markScopedReceiverRefusal(error, reply) {
     if (!reply || Object.getPrototypeOf(reply) !== Object.prototype || own(reply, 'ok') !== false) return error;
     const keys = Reflect.ownKeys(reply), reason = own(reply, 'reason');
-    if (!receiverReasons.has(reason) || !keys.every(key => ['ok', 'reason', 'checkId'].includes(key))) return error;
+    if (!receiverReasons.has(reason)) return error;
+    if (reason === authorityReason && keys.length === 3 && (keys.includes('checkId') || keys.includes('checks'))) {
+        const detail = projectHoldDetail(own(reply, 'checkId'), own(reply, 'checks'));
+        if (detail) holdDetails.set(error, Object.freeze(detail));
+    } else if (!keys.every(key => ['ok', 'reason', 'checkId'].includes(key))) return error;
     const checkId = receiverCheck(reason, own(reply, 'checkId'));
     receiverRefusals.set(error, { reason, ...(checkId && { checkId }) });
     return error;
@@ -194,5 +201,5 @@ function markNativeFailure(error, code, nodeId, cause, fields) {
 }
 
 module.exports = { nativeDetailCodes: codes, pathReplyChecks, projectNativeDetail, nativeDetailForError, markNativeFailure,
-    markMainObserveFailure, mainObserveDetailForError,
+    markMainObserveFailure, mainObserveDetailForError, holdDetailForError,
     cutoverFailureDetail, projectCutoverFailureDetail, markScopedStepFailure, markScopedReceiverRefusal, isKeepaliveTimeout, keepaliveTimeout };

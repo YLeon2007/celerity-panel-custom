@@ -180,6 +180,36 @@ test('read-only scoped MAIN uses the original socket and requires hold, release 
     });
 });
 
+test('scoped preview only projects typed hold refusals from the original receiver', async t => {
+    const prior = process.env;
+    process.env = { ...prior, NODE_ENV: 'production' };
+    delete process.env.C3_REBUILD_CHAIN_APPLY;
+    t.after(() => { process.env = prior; });
+    const diagnostics = require('../rebuildOrdinaryScopedNativeDiagnostics');
+    const checks = ['cc-agent.service:UnitFile', 'xray.service:Requires'];
+    for (const [name, extra, expected] of [
+        ['layout', { checks }, { check: checks[0], checks }],
+        ['config', { checkId: 'agent-config' }, { check: 'agent-config' }],
+        ['mixed', { checks: [...checks, 'secret'] }],
+        ['ambiguous', { checks, checkId: 'agent-config' }],
+        ['wrong reason', { reason: 'REBUILD_MAIN_LOCK_UNPROVED', checks }],
+        ['extra', { checks, message: 'secret' }],
+        ['wrong check', { checkId: 'secret' }],
+    ]) await t.test(name, async t => {
+        const f = fixture(t);
+        f.state.scopedReply = JSON.stringify({ ok: false, reason: OWNER, ...extra }) + '\n';
+        await f.transport.attest();
+        const options = { ...f.options, maxFrameBytes: 1024, bootstrap: { ...f.options.bootstrap, scopedStop: {} } };
+        await assert.rejects(f.transport.openOrdinaryScopedReadWindow(options), error => {
+            assert.equal(error.code, OWNER);
+            assert.deepEqual(diagnostics.holdDetailForError(error), expected);
+            return true;
+        });
+        assert.deepEqual(f.writes, [PREAMBLE, '{"action":"hold"}\n']);
+        assert.equal(f.socket.destroyed, true);
+    });
+});
+
 test('scoped MAIN reports a denied transport binding on the exact unsent frame', async t => {
     const f = fixture(t);
     const frame = { action: 'publish', beforeSha256: 'a'.repeat(64), desiredSha256: 'b'.repeat(64) };

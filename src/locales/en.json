@@ -1886,6 +1886,8 @@
       "portalScopedLifecycleUnavailable": "First disable split routing on the portal",
       "portalIdentityRequired": "Open the portal’s node card and click “Pin node identity”. Then open the Rebuild preview again.",
       "peerIdentityRequired": "Check the node cards in the affected chain. Click “Pin node identity” on each unpinned node without a DIRECT grant, then open the Rebuild preview again.",
+      "scopeHoldCheck": "Check while opening the MAIN window on node",
+      "scopeHoldUnitFile": "Compare the systemd unit file with a trusted copy. It must be owned by root and must not be writable by the group or others.",
       "ordinaryScopedRefusals": {
         "REBUILD_ORDINARY_SCOPED_MODE": "Safe cutover mode is currently unavailable for this route.",
         "REBUILD_ORDINARY_SCOPED_REQUEST": "This operation does not support safe cutover of the dedicated route.",

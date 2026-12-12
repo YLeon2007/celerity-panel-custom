@@ -12,7 +12,7 @@ const {heldOptions}=require('./sshHeldExec');
 const {noteDirectCheckRefusal}=require('./rebuildRelayMainReattestDiagnostics');
 const {SS_COMMAND,MAX_SS_BYTES}=require('./rebuildAccountPortPreview');
 const {coreVersionConnectionError}=require('./rebuildOperationErrors');
-const {markMainObserveFailure}=require('./rebuildOrdinaryScopedNativeDiagnostics');
+const {markMainObserveFailure,markScopedReceiverRefusal}=require('./rebuildOrdinaryScopedNativeDiagnostics');
 const {execFailureReason,isExecConnectionFailure}=require('./sshExecFailure');
 const fail=(code,detail)=>Object.assign(new Error(code),{code,...(detail&&{detail})});
 const profileBytes=config=>JSON.stringify(config);
@@ -239,8 +239,10 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             }},true);
         const exchange=async action=>{
             const reply=await channel.request({action});
-            if(reply?.ok!==true||reply.value!==null||Object.keys(reply).length!==2)
-                throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+            if(reply?.ok!==true||reply.value!==null||Object.keys(reply).length!==2){
+                const error=fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                throw action==='hold'?markScopedReceiverRefusal(error,reply):error;
+            }
         };
         try{await exchange('hold');}
         catch(error){await channel.abortAndDrain();throw error;}

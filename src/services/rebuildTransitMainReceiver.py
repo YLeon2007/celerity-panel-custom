@@ -105,20 +105,25 @@ class _Authority:
 
     def check(self):
         self._live()
+        check = 'machine-id'
         try:
             machine = _machine() if self.expected_machine is not None else None
             require(machine == self.expected_machine, AUTHORITY)
+            check = 'agent-config'
             config, config_pin = _trusted_file(_AGENT_CONFIG, 65536)
+            check = 'agent-runtime'
             observed = machine, _boot(), config_pin, _exec_identity(_AGENT, True)
             if self.pin is None:
+                check = 'agent-config'
                 cfg = parse_json(config)
                 require(managed_inbounds(cfg) == self.managed and cfg.get('xray_api', '127.0.0.1:61000') == '127.0.0.1:61000'
                         and all(key.casefold() not in ('xray_api', 'http_mutation_policy') or key == 'xray_api'
                                 for key in cfg), AUTHORITY)
                 self.pin = observed
+            check = 'authority-pin'
             require(observed == self.pin, AUTHORITY)
         except (OSError, ValueError, WindowError):
-            raise WindowError(AUTHORITY) from None
+            raise WindowError(AUTHORITY, check_id=check) from None
         self._live()
         return True
 
@@ -236,7 +241,7 @@ class _Authority:
                     require(all(stopped[k] == row[k] for k in (
                         'ActiveState', 'SubState', 'MainPID', 'InvocationID', 'Job')), AUTHORITY)
         except (OSError, ValueError, WindowError):
-            raise WindowError(AUTHORITY) from None
+            raise WindowError(AUTHORITY, check_id='loaded-agent') from None
         return self.check()
 
 

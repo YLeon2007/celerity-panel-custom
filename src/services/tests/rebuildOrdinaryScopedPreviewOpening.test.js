@@ -3,7 +3,8 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const Module = require('node:module');
-const { scopeFailureDetail } = require('../rebuildOrdinaryScopedRefusals');
+const { scopeFailureDetail, projectTransitRefusal } = require('../rebuildOrdinaryScopedRefusals');
+const { markScopedReceiverRefusal } = require('../rebuildOrdinaryScopedNativeDiagnostics');
 
 const nodeIds = ['1', '2', '3'].map(value => value.repeat(24));
 const [first, second, untouched] = nodeIds;
@@ -29,6 +30,8 @@ function fixture(t, fault) {
                 assert.equal(options.bootstrap.scopedStop.nodeId, nodeId);
                 events.push(['open', nodeId]);
                 if (fault === 'open' && nodeId === second) throw Error('fixture private cause');
+                if (fault === 'manager' && nodeId === second) throw markScopedReceiverRefusal(Error('private'), {
+                    ok: false, reason: 'REBUILD_MAIN_AUTHORITY_UNPROVED', checks: ['cc-agent.service:UnitFile'] });
                 held.push(nodeId);
                 return { async release() {
                     assert.equal(held.pop(), nodeId);
@@ -101,6 +104,8 @@ test('Preview opens only the scheduled MAIN windows and samples DIRECT and estat
 });
 
 for (const [fault, detail, released] of [
+    ['manager', { code: 'SCOPE:ACQUIRE', nodeId: second, reason: 'OPEN', check: 'cc-agent.service:UnitFile',
+        checks: ['cc-agent.service:UnitFile'] }, [first]],
     ['open', { code: 'SCOPE:ACQUIRE', nodeId: second, reason: 'OPEN' }, [first]],
     ['direct', { code: 'SCOPE:DIRECT', nodeId: untouched }, [second, first]],
     ['generation', { code: 'SCOPE:OPENING', nodeId: untouched }, [second, first]],
@@ -110,8 +115,24 @@ for (const [fault, detail, released] of [
     const native = await f.prepare();
     await assert.rejects(native.verifyPreviewOpening(plan), error => {
         assert.deepEqual(scopeFailureDetail(error), detail);
+        const code = 'REBUILD_ORDINARY_SCOPED_WINDOW_READINESS';
+        assert.deepEqual(projectTransitRefusal({ code, detail: scopeFailureDetail(error) }), { code, detail });
         return true;
     });
     assert.deepEqual(f.held, []);
     assert.deepEqual(f.events.filter(([event]) => event === 'release').map(([, nodeId]) => nodeId), released);
+});
+
+test('public scope projection rejects untrusted checks and unrelated phases without invoking getters', () => {
+    const code = 'REBUILD_ORDINARY_SCOPED_WINDOW_READINESS';
+    const detail = { code: 'SCOPE:ACQUIRE', reason: 'OPEN', nodeId: first };
+    let calls = 0;
+    const getter = Object.defineProperty([], '0', { get() { calls++; return 'list-jobs'; } });
+    for (const extra of [{ check: 'private' }, { checks: ['list-jobs', 'private'] }, { checks: getter },
+        { checks: ['list-jobs'], check: 'agent-config' }, { checks: new Array(100000) }]) {
+        assert.deepEqual(projectTransitRefusal({ code, detail: { ...detail, ...extra } }), { code, detail });
+    }
+    assert.equal(calls, 0);
+    const other = { ...detail, reason: 'CHANNEL' };
+    assert.deepEqual(projectTransitRefusal({ code, detail: { ...other, check: 'agent-config' } }), { code, detail: other });
 });

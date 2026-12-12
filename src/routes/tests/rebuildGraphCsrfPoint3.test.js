@@ -1410,6 +1410,34 @@ test('reload retains only the Apply ID and a missing receipt never reopens Rebui
     assert.equal(original.calls.filter(call => !call.preview).length, 1);
 });
 
+test('scoped Preview shows localized, allowlisted hold checks without allowing Apply', async () => {
+    const nodeId = '1'.repeat(24), code = 'REBUILD_ORDINARY_SCOPED_WINDOW_READINESS';
+    const checks = ['cc-agent.service:UnitFile', 'xray.service:Wants'];
+    for (const lang of ['ru', 'en']) for (const [extra, visible] of [
+        [{ check: checks[0], checks }, true], [{ check: 'agent-config' }, true],
+        [{ check: checks[0], checks: [...checks, privateText] }, false],
+        [{ check: privateText }, false], [{ check: 'agent-config', reason: 'CHANNEL' }, false],
+    ]) {
+        const ui = mount('network', lang, '', true, () => assert.fail('unexpected request'), { onDialog() {} });
+        const detail = { code: 'SCOPE:ACQUIRE', reason: 'OPEN', nodeId, ...extra };
+        const report = { allowed: false, previewId, transitBlocked: true, transitRefusal: { code, detail },
+            nodes: [{ nodeId, profiles: [{ change: 'replace', protectedChanged: false, sections: ['routing'] }] }] };
+        const pending = ui.context.C3RebuildPreview.confirmDeploy({ report, removing: false, lookupNode: () => null });
+        const text = ui.document.getElementById('rebuildPreviewWarning').textContent;
+        assert.ok(!text.includes(privateText));
+        assert.equal(text.includes(extra.check), visible);
+        assert.equal(ui.document.getElementById('rebuildPreviewApply').hidden, true);
+        assert.equal(text.includes('systemd'), Boolean(visible && extra.checks));
+        if (visible) {
+            assert.ok(text.includes(nodeId));
+            assert.ok(text.includes(lang === 'ru' ? 'Проверка' : 'Check'));
+            if (extra.checks) assert.ok(text.includes(checks[1]));
+        }
+        ui.document.getElementById('rebuildPreviewCancel').onclick();
+        assert.equal(await pending, null);
+    }
+});
+
 test('client consent shows the full destination and distinguishes duplicate node names', async () => {
     const ui = mount('network', 'en', '', true, () => assert.fail('unexpected request'), { onDialog() {} });
     const [a, b] = ['1', '2'].map(prefix => prefix + '0'.repeat(23));
