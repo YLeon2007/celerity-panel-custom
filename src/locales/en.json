@@ -1767,6 +1767,8 @@
       "readFailed": "Could not read links. Reopen this section to try the read again."
     },
     "rebuildPreview": {
+      "waiting": "Preparing preview…",
+      "timeout": "Preview did not finish within {seconds} seconds",
       "operationErrorTitle": "Rebuild operation",
       "coreSsh": {
         "unnamedNode": "Unnamed server",

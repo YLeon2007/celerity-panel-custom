@@ -370,9 +370,19 @@
         }
         if (report === undefined) {
             if (sshDrawerRefusal && sshDrawerRefusal.linkId === payload.linkId) sshDrawerRefusal = null;
-            const response = await fetchTopologyWrite('/api/cascade/rebuild/preview', { method: 'POST',
-                headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }, sessionToken);
-            report = await response.json().catch(() => null);
+            let response;
+            try {
+                ({ response, data: report } = await preview.withPreviewRequest(async signal => {
+                    const response = await fetchTopologyWrite('/api/cascade/rebuild/preview', { method: 'POST', signal,
+                        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }, sessionToken);
+                    return { response, data: await response.json().catch(() => null) };
+                }));
+            } catch (error) {
+                const timeout = preview.previewTimeoutMessage(error);
+                if (!timeout) throw error;
+                await preview.showRefusal(timeout, previewLabels.operationErrorTitle);
+                throw new RebuildApplyStopped();
+            }
             if (!response.ok) {
                 const nodeId = linkState?.sshRefusalNode(response.status, report?.error);
                 if (payload.linkId && nodeId && sessionToken === csrfToken) {

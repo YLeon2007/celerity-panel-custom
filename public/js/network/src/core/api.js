@@ -103,7 +103,7 @@ export function createRebuildClient() {
         if (window._networkCsrfToken !== token) throw new SessionChanged();
     };
 
-    async function request(path, method, body, operationId) {
+    async function request(path, method, body, operationId, signal) {
         const url = new URL(CASCADE + path, window.location.origin);
         const write = method !== 'GET';
         const preview = window.C3RebuildPreview;
@@ -124,7 +124,7 @@ export function createRebuildClient() {
         // the topology poll's short timeout is not a mutation deadline.
         const res = await fetch(url.href, {
             method, headers, body: json, mode: 'same-origin', credentials: 'same-origin',
-            redirect: 'error', cache: 'no-store',
+            redirect: 'error', cache: 'no-store', ...(signal && { signal }),
         });
         if (res.redirected || res.url !== url.href) throw new Error('Unexpected panel response URL');
         if (!/^application\/json(?:\s*;|$)/i.test(res.headers.get('content-type') || '')) {
@@ -146,7 +146,8 @@ export function createRebuildClient() {
         assertSession,
         preview(linkId, removing) {
             if (!isObjectId(linkId)) throw new Error('Invalid cascade link ID');
-            return request('/rebuild/preview', 'POST', { linkId, ...(removing === true && { remove: true }) });
+            return window.C3RebuildPreview.withPreviewRequest(signal =>
+                request('/rebuild/preview', 'POST', { linkId, ...(removing === true && { remove: true }) }, undefined, signal));
         },
         deploy: (id, expectedPreview, consent, operationId) => apply(`${linkPath(id)}/deploy`, 'POST', expectedPreview, undefined, consent, operationId),
         deployChain(id, expectedPreview, consent, operationId) {

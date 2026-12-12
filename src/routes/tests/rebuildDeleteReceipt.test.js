@@ -133,7 +133,7 @@ async function controller(t, f, deliver, legacy = false) {
     Object.assign(global, { window, document, fetch });
     t.after(() => Object.assign(global, previous));
     runInNewContext(readFileSync(join(__dirname, '../../../public/js/rebuild-preview.js'), 'utf8'),
-        { window, document, URL, AbortSignal, fetch });
+        { window, document, URL, AbortController, AbortSignal, setTimeout, clearTimeout, fetch });
     const loadTopology = async () => { calls.push(['GET', topologyPath, null]); };
     let actions;
     if (legacy) {

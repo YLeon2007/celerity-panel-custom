@@ -193,6 +193,11 @@ export function createActions(store) {
             report = await client.preview(linkId, removing);
             client.assertSession();
         } catch (err) {
+            const timeout = dialog.previewTimeoutMessage?.(err);
+            if (timeout) {
+                await refuse(timeout, window._networkRebuildPreviewI18n?.operationErrorTitle);
+                return false;
+            }
             if (err instanceof RebuildRequestError) {
                 const node = linkState.sshRefusalNode(err.status, err.body?.error);
                 if (node) {

@@ -1892,6 +1892,8 @@
       "readFailed": "无法读取链路。请重新打开此区域以重试读取。"
     },
     "rebuildPreview": {
+      "waiting": "正在准备预览…",
+      "timeout": "预览未能在 {seconds} 秒内完成",
       "operationErrorTitle": "Rebuild 操作",
       "coreSsh": {
         "unnamedNode": "未命名服务器",

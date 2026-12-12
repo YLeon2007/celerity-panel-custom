@@ -96,7 +96,7 @@ function response(url, body, status = 200, options = {}) {
 // Render the complete templates; only the DOM/Cytoscape APIs and Fetch are
 // modelled. Missing rendered IDs are not filled in by the harness.
 function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () => true, useModernMap = false,
-    trackApply = false, sessionStorage = { getItem: () => 'network', removeItem() {} } } = {}) {
+    clock, card, trackApply = false, sessionStorage = { getItem: () => 'network', removeItem() {} } } = {}) {
     let html;
     render({ locals: { t: key => t(key, lang), locales: require(`../../locales/${lang}.json`), lang, csrfToken, c3Rebuild: rebuild },
         render(layout, data) { assert.equal(layout, 'layout'); html = data.content; },
@@ -121,7 +121,11 @@ function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () =>
             remove() { this.removed = true; },
         };
     }
-    for (const [, id] of html.matchAll(/\bid="([\w-]+)"/g)) tags.set(id, element());
+    for (const [, id, rest] of html.matchAll(/\bid="([\w-]+)"([^>]*)/g)) {
+        tags.set(id, Object.assign(element(), { hidden: /(?:^|\s)hidden(?:\s|$)/.test(rest) }));
+    }
+    const waiting = tags.get('rebuildPreviewWaiting');
+    if (waiting) waiting.textContent = html.match(/\bid="rebuildPreviewWaiting"[^>]*>([^<]*)</)[1];
     const dialog = tags.get('rebuildPreview');
     if (dialog && onDialog) {
         dialog.showModal = () => { dialog.open = true; onDialog(dialog); };
@@ -134,6 +138,7 @@ function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () =>
             assert.equal(typeof callback, 'function');
         },
         getElementById: id => tags.get(id) ?? null,
+        querySelectorAll: selector => card && selector === '[data-apply-node-settings]' ? [card] : [],
         querySelector(selector) {
             if (selector === '.network-loading') return document.body.querySelector(selector);
             if (selector === '.info-loading') return tags.get('nodeInfoBody')?.querySelector(selector);
@@ -173,11 +178,104 @@ function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () =>
         if (src) runAsset(src);
         else if (['_networkCsrfToken', '_networkRebuildPreviewI18n', '_rebuildApplyLock'].some(key => code.includes(key))) vm.runInContext(code, context);
     }
+    // Keep the map's startup timers dormant and model time only after mounting.
+    if (clock) Object.assign(context, clock);
     const openEdge = () => handlers.tapedge({ target: { data: () => ({ linkId, label: 'Graph fixture' }) } });
     return { context, document, requests, resources, openEdge, confirmations, alerts, html, drawn,
         refresh: () => document.getElementById('btnRefresh').listeners.click(),
         toast: () => document.getElementById('toast')?.textContent };
 }
+
+function previewClock() {
+    let now = 0, next = 0;
+    const timers = new Map();
+    return {
+        setTimeout(callback, ms) { timers.set(++next, { callback, due: now + ms }); return next; },
+        clearTimeout(id) { timers.delete(id); },
+        advance(ms) {
+            now += ms;
+            for (const [id, timer] of timers) if (timer.due <= now) {
+                timers.delete(id);
+                timer.callback();
+            }
+        },
+        pending: () => timers.size,
+    };
+}
+
+for (const [lang, surface, outcome, timeoutCopy] of [
+    ['ru', 'node', 'timeout', 'Предпросмотр не уложился в 180 с'],
+    ['en', 'legacy delete', 'timeout', 'Preview did not finish within 180 seconds'],
+    ['zh-CN', 'legacy deploy', 'timeout', '预览未能在 180 秒内完成'],
+    ['en', 'modern chain', 'timeout', 'Preview did not finish within 180 seconds'],
+    ['ru', 'modern delete', 'timeout', 'Предпросмотр не уложился в 180 с'],
+    ['en', 'legacy delete', 'cancel'],
+    ['en', 'legacy deploy', 'refuse'],
+]) test(`Preview deadline (${surface}/${lang}): ${outcome}`, async testContext => {
+    const clock = previewClock(), body = Promise.withResolvers(), opened = Promise.withResolvers();
+    const app = makeApp();
+    const nodeId = '1'.repeat(24), status = {};
+    const card = { dataset: { applyNodeSettings: nodeId }, closest: () => ({ querySelector: () => status }),
+        addEventListener(event, handler) { assert.equal(event, 'click'); this.click = handler; } };
+    const modern = surface.startsWith('modern'), removing = surface.endsWith('delete');
+    const ui = mount('nodes', lang, app.stale, true, call => {
+        // Headers arrive immediately. The deadline also covers consuming JSON.
+        call.signal?.addEventListener('abort', () => body.reject(new DOMException('Body aborted', 'AbortError')));
+        const res = response(call.url, {}, outcome === 'refuse' ? 409 : 200);
+        res.json = () => body.promise;
+        return res;
+    }, { clock, card, useModernMap: modern, onDialog: opened.resolve });
+    let action;
+    if (modern) {
+        assert.ok(ui.html.includes(assetUrl('network/dist/index.js')));
+        const { createActions } = await import('../../../public/js/network/src/core/actions.js');
+        const previous = { window: global.window, fetch: global.fetch };
+        Object.assign(global, { window: ui.context, fetch: ui.context.fetch });
+        testContext.after(() => Object.assign(global, previous));
+        const edgeId = `link-${linkId}`;
+        const actions = createActions({ index: { links: new Map([[edgeId, {}]]) },
+            refreshAfterWrite: () => assert.fail('Preview alone did not mutate') });
+        const run = () => removing ? actions.remove(edgeId) : actions.deployChain(edgeId);
+        action = run();
+        assert.equal(await run(), false, 'an overlapping action is fenced');
+    } else {
+        action = surface === 'node' ? card.click()
+            : removing ? ui.context._cascadeDelete(linkId) : ui.context._cascadeDeploy(linkId);
+    }
+    const get = suffix => ui.document.getElementById('rebuildPreview' + suffix);
+    assert.equal(get('Waiting')?.hidden, false, 'rendered wait indicator is visible during Preview');
+    assert.equal(get('Waiting').textContent, t('network.rebuildPreview.waiting', lang));
+    const [call] = ui.requests;
+    assert.equal(call.pathname, previewPath);
+    assert.equal(call.method, 'POST');
+    assert.deepEqual(JSON.parse(call.body), surface === 'node' ? { nodeId }
+        : removing ? { linkId, remove: true } : modern ? { linkId } : { linkId, expectedTopologyRevision: null });
+    assert.equal(clock.pending(), 1);
+    await new Promise(resolve => setImmediate(resolve));
+    clock.advance(135_000);
+    assert.equal(get('Waiting').hidden, false);
+    assert.equal(ui.requests[0].signal.aborted, false);
+    if (outcome === 'timeout') {
+        clock.advance(44_999);
+        assert.equal(ui.requests[0].signal.aborted, false);
+        clock.advance(1);
+    } else {
+        body.resolve(outcome === 'refuse' ? { error: { code: 'REBUILD_BUSY' } }
+            : { allowed: true, previewId, nodes: [{ nodeId, profiles: [profile('main', []), profile('bridge', [])] }] });
+    }
+    await openedBy({ ...ui, opened: opened.promise }, action);
+    assert.equal(get('Waiting').hidden, true);
+    assert.equal(clock.pending(), 0);
+    assert.equal(ui.requests[0].signal.aborted, outcome === 'timeout');
+    if (outcome === 'timeout') assert.equal(get('Warning').textContent, timeoutCopy);
+    if (outcome === 'refuse') assert.equal(get('Warning').textContent, t('network.rebuildPreview.operationErrors.REBUILD_BUSY', lang));
+    assert.equal(get('Apply').hidden, outcome !== 'cancel');
+    get('Cancel').onclick();
+    await action;
+    if (outcome === 'cancel') assert.equal(ui.toast(), t('network.rebuildPreview.cancelled', lang));
+    if (surface === 'node') assert.equal(card.disabled, false);
+    assert.deepEqual(ui.requests.map(call => call.pathname), [previewPath]);
+});
 
 function dispatch(app, call) {
     if (call.pathname === '/api/cascade/topology') return response(call.url, { nodes: [], edges: [] });

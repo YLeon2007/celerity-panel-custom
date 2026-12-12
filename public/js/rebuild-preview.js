@@ -652,6 +652,38 @@
         return `${title}\n${lines.length ? lines.map(line => `• ${line}`).join('\n') : copy.none}`;
     }
 
+    // Allow the observed slow Rebuild probes (up to 135 s), with headroom
+    // beyond the 120 s explicit Apply/DELETE request deadlines.
+    const previewTimeoutMs = 180_000;
+    class PreviewTimeout extends Error {}
+    let waitingPreviews = 0;
+
+    function previewTimeoutMessage(error) {
+        if (!(error instanceof PreviewTimeout)) return;
+        const template = window._networkRebuildPreviewI18n?.timeout || 'Preview did not finish within {seconds} seconds';
+        return template.replace('{seconds}', String(previewTimeoutMs / 1000));
+    }
+
+    async function withPreviewRequest(send) {
+        const controller = new AbortController();
+        const waiting = document.getElementById('rebuildPreviewWaiting');
+        let timer;
+        waitingPreviews++;
+        if (waiting) waiting.hidden = false;
+        try {
+            const deadline = new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                    reject(new PreviewTimeout());
+                    controller.abort();
+                }, previewTimeoutMs);
+            });
+            return await Promise.race([deadline, send(controller.signal)]);
+        } finally {
+            clearTimeout(timer);
+            if (--waitingPreviews === 0 && waiting) waiting.hidden = true;
+        }
+    }
+
     async function panelJson(path, { method = 'GET', csrf, body, timeout = 30000, signal, operationId } = {}) {
         const url = new URL(path, window.location.origin).href;
         const response = await fetch(url, {
@@ -660,7 +692,8 @@
                 ...(operationId && { 'X-Rebuild-Operation-Id': operationId,
                     ...(window.C3RebuildProgress && { 'X-Rebuild-Operation-Journal': '1' }) }) },
             ...(body && { body: JSON.stringify(body) }),
-            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
+            signal: timeout === null ? signal
+                : signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
         });
         if (response.redirected || response.url !== url || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') || '')) {
             throw new Error('Unexpected cascade response');
@@ -668,6 +701,9 @@
         return { status: response.status, data: await response.json() };
     }
     const cascadeJson = (path, options) => panelJson(cascade + path, options);
+    const requestPreview = (body, csrf) => withPreviewRequest(signal => cascadeJson('/rebuild/preview', {
+        method: 'POST', csrf, body, signal, timeout: null,
+    }));
     const pendingApplyKey = 'c3.rebuild.pendingApply';
     const isOperationId = id => typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/.test(id);
     // The tab retains only the non-secret lookup ID, not the selector, consent,
@@ -879,7 +915,7 @@
 
     async function removeOrdinary(linkId, csrf, lookupNode, copy) {
         try {
-            const { status, data: report } = await cascadeJson('/rebuild/preview', { method: 'POST', csrf, body: { linkId, remove: true } });
+            const { status, data: report } = await requestPreview({ linkId, remove: true }, csrf);
             if (status !== 200 || !report || Object.hasOwn(report, 'error')) {
                 const refusal = describeOperationFailure(status, report?.error);
                 await showRefusal(refusal?.message || copy.refused, refusal?.title || copy.title);
@@ -912,8 +948,9 @@
             finishApply(operationId);
             if (exitRefusal) return await showRefusal(exitRefusal.message, exitRefusal.title);
             await showRemovalResult(linkId, key, copy);
-        } catch (_) {
-            await showRefusal(copy.refused);
+        } catch (error) {
+            const timeout = previewTimeoutMessage(error);
+            await showRefusal(timeout || copy.refused, timeout ? window._networkRebuildPreviewI18n?.operationErrorTitle : undefined);
         }
     }
 
@@ -931,7 +968,7 @@
         const hasTarget = report => validReportShape(report) && report.nodes.some(node => node.nodeId === nodeId);
         try {
             if (sessionChanged()) return changed;
-            const { status, data: report } = await cascadeJson('/rebuild/preview', { method: 'POST', csrf, body: { nodeId } });
+            const { status, data: report } = await requestPreview({ nodeId }, csrf);
             if (sessionChanged() || csrfRejected(status, report)) return changed;
             if (status === 409 && report?.error?.code === 'REBUILD_COMPONENT_SSH_UNAVAILABLE' &&
                 report.error.nodeId === skippedNodeId && labels.removeUnreachable?.followupPeerUnavailable) return 'followupPeerUnavailable';
@@ -969,7 +1006,11 @@
                 return { denial: data.error.code === 'REBUILD_APPLY_STATUS_FULL' ? labels.applyStatusFull
                     : describeOperationFailure(result.status, data.error)?.message || labels.applyNotDispatched };
             }
-        } catch (_) { /* An unusable reply cannot authorize another POST. */ }
+        } catch (error) {
+            const timeout = previewTimeoutMessage(error);
+            if (timeout) return { denial: timeout };
+            // An unusable reply cannot authorize another POST.
+        }
         return operationId ? { operationId } : sessionChanged() ? changed : unconfirmed;
     }
 
@@ -1278,7 +1319,7 @@
             setStatus('');
             try {
                 if (!panelToken(csrf)) return setStatus(copy.sessionChanged);
-                const { status, data: report } = await cascadeJson('/rebuild/preview', { method: 'POST', csrf, body: selector });
+                const { status, data: report } = await requestPreview(selector, csrf);
                 if (!sameSession() || csrfRejected(status, report)) return setStatus(copy.sessionChanged);
                 if (status !== 200 || !matchesTarget(report) || !isPreviewId(report.previewId) || (!linkId && report.previewId.length !== 128)) {
                     const failure = describeOperationFailure(status, report?.error);
@@ -1323,9 +1364,13 @@
                 finishApply(operationId);
                 if (!linkId) setStatus(copy.applied);
                 await refresh();
-            } catch (_) {
+            } catch (error) {
                 if (sent) await unknown();
-                else setStatus(unavailable);
+                else {
+                    const timeout = previewTimeoutMessage(error);
+                    if (timeout) await showRefusal(timeout, labels.operationErrorTitle);
+                    else setStatus(unavailable);
+                }
             } finally {
                 busy = false;
                 buttons.forEach(control => { control.disabled = false; });
@@ -1334,6 +1379,7 @@
     }
 
     window.C3RebuildPreview = Object.freeze({ confirmReport, confirmDeploy, showRefusal, describeApplyFailure, describeOperationFailure, operationErrorText,
+        withPreviewRequest, previewTimeoutMessage,
         beginApply, finishApply, applyRefused, applySucceeded, applyReceipt, deleteReceipt, showApplyUnknown, applyPending,
         defaultExitHint, adjustedPriorityText,
         removeUnreachable, onRemoveReadback, isRemovingUnreachable: () => removingUnreachable });

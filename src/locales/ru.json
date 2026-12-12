@@ -1767,6 +1767,8 @@
       "readFailed": "Не удалось прочитать список связей. Откройте раздел заново, чтобы повторить чтение."
     },
     "rebuildPreview": {
+      "waiting": "Подготовка предпросмотра…",
+      "timeout": "Предпросмотр не уложился в {seconds} с",
       "operationErrorTitle": "Операция Rebuild",
       "coreSsh": {
         "unnamedNode": "Сервер без имени",

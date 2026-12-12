@@ -1,6 +1,6 @@
 <%
 const previewKeys = [
-    'deployTitle', 'removeTitle', 'apply', 'remove', 'refused', 'unavailable', 'cancelled', 'unknownNode', 'operationErrorTitle',
+    'deployTitle', 'removeTitle', 'apply', 'remove', 'refused', 'unavailable', 'cancelled', 'unknownNode', 'operationErrorTitle', 'timeout',
     'portal', 'bridge', 'relay', 'standalone', 'changes', 'changesPlural', 'otherChanges', 'unchanged',
     'inbounds', 'outbounds', 'routing', 'reverse', 'log', 'api', 'stats', 'policy', 'dns', 'observatory',
     'migration', 'settingsUnchanged', 'settingsChanged', 'exitLost', 'defaultExitLost', 'exitBlocked',
@@ -86,6 +86,20 @@ previewLabels.cancel = t('common.cancel');
 previewLabels.close = t('common.close');
 %>
 <style>
+    #rebuildPreviewWaiting {
+        position: fixed;
+        z-index: 1100;
+        inset: auto auto 1rem 50%;
+        transform: translateX(-50%);
+        max-width: calc(100% - 2rem);
+        box-sizing: border-box;
+        padding: .75rem 1rem;
+        border: 1px solid #64748b;
+        border-radius: .5rem;
+        background: #111827;
+        color: #f8fafc;
+        pointer-events: none;
+    }
     #rebuildPreview:not([open]), #rebuildPreview [hidden] { display: none; }
     #rebuildPreview {
         position: fixed;
@@ -121,6 +135,7 @@ previewLabels.close = t('common.close');
     .rebuild-preview-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: .5rem; margin-top: 1rem; }
     .rebuild-preview-actions button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 </style>
+<div id="rebuildPreviewWaiting" role="status" hidden><%= t('network.rebuildPreview.waiting') %></div>
 <dialog id="rebuildPreview" aria-labelledby="rebuildPreviewTitle" aria-describedby="rebuildPreviewWarning">
     <h2 id="rebuildPreviewTitle"></h2>
     <div id="rebuildPreviewBody" tabindex="0" role="region" aria-labelledby="rebuildPreviewTitle">
@@ -142,4 +157,4 @@ previewLabels.close = t('common.close');
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=c8e0071075115187"></script>
+<script src="/js/rebuild-preview.js?v=1746a5bc5ac180fd"></script>
