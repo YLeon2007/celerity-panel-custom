@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 import rebuildTransitMainSessionHost as model
-from rebuildTransitMainSession import HostMainFlock, HostMainSession, WindowError
+from rebuildTransitMainSession import HostMainFlock, HostMainSession, RUNTIME, WindowError
 from rebuildTransitMainWire import HostMainWire
 from rebuildTransitMainWindow import MAX_MAIN, managed_inbounds
 
@@ -86,6 +86,11 @@ def fixture(root, fault, seconds, held=False):
             record(command)
         return result
 
+    def runtime(phase, snap):
+        if fault == 'runtime-refusal':
+            raise WindowError(RUNTIME, check_id='runtime-plan')
+        return snap.main.data == main.read_bytes()
+
     def factory(end, flock=None):
         assert end == deadline
         record('factory')
@@ -97,8 +102,7 @@ def fixture(root, fault, seconds, held=False):
             managed = managed_inbounds(json.loads(agent.read_bytes()))
             options = dict(agent_config=agent, agent_tag='extra', next_managed=managed ^ {'extra'},
                            validate_main=lambda _data: fault != 'pair-invalid-main', accept_agent_config=lambda *_: True)
-        return HostMainSession(runner, lambda: time.monotonic() < end,
-                               lambda phase, snap: snap.main.data == main.read_bytes(), managed,
+        return HostMainSession(runner, lambda: time.monotonic() < end, runtime, managed,
                                main=main, cgroup_root=cgroup, lock_dir=lock, flock=flock,
                                clock=lambda: manager.now, sleep=manager.sleep, **options)
 
@@ -439,6 +443,15 @@ class Wire(unittest.TestCase):
         self.open('unsafe-refusal')
         self.refuse('REBUILD_MAIN_WIRE_UNCONFIRMED', self.send('read'))
         self.assertEqual(self.trace(), ['factory'])
+
+    def test_legacy_runtime_refusal_has_no_check(self):
+        for held in (False, True):
+            with self.subTest(held=held):
+                self.open('runtime-refusal', held=held)
+                if held:
+                    self.ok('hold')
+                self.refuse(RUNTIME, self.send('read'))
+                self.assertEqual(self.trace(), ['factory'])
 
     def test_non_capture_frame_limit_and_absolute_deadline(self):
         self.open()

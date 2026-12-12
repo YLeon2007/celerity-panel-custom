@@ -795,6 +795,137 @@ for (const lang of ['en', 'ru', 'zh-CN']) test(`rendered Rebuild (${lang}): unkn
     assert.deepEqual(app.calls.map(call => call.preview), [true, false]);
 });
 
+test('rendered map shows scoped runtime 409 details and keeps a separate fence for unknown Apply', async () => {
+    const lang = 'ru', labels = require('../../locales/ru.json').network.rebuildPreview;
+    const runtime = labels.mainCutover.runtimeRead;
+    const source = '2'.repeat(24), target = '3'.repeat(24), localName = 'Локальный узел';
+    const checkId = 'runtime-unit', reason = 'REBUILD_MAIN_RUNTIME_UNPROVED';
+    const notDispatched = 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', unknownCode = 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN';
+    const diagnostic = id => runtime.diagnostic.replace('{node}', `${localName} (#${source})`)
+        .replace('{checkId}', id).replace('{check}', runtime.checks[id]);
+    // This wire contract is produced in the server branch. Drive the published graph controller unchanged.
+    for (const [name, applyOutcome, code, outcome, handbackConfirmed, bound] of [
+        ['confirmed', 'not-dispatched', notDispatched, 'not-dispatched', true, true],
+        ['unknown', 'unknown', unknownCode, 'unknown', undefined, true],
+        ['unbound', 'unknown', unknownCode, 'unknown', undefined, false],
+        ['contradictory outer receipt', 'not-dispatched', unknownCode, 'unknown', undefined, true],
+        ['contradictory inner receipt', 'unknown', notDispatched, 'not-dispatched', true, true],
+        ['unconfirmed handback', 'not-dispatched', notDispatched, 'not-dispatched', false, true],
+    ]) {
+        const app = makeApp();
+        const confirm = Promise.withResolvers(), verdict = Promise.withResolvers();
+        const journalCheckId = 'runtime-agent';
+        const detail = { code: `STEP:prepare:NATIVE_STEP:${source}`, nodeId: source, action: 'read', reason, checkId: journalCheckId };
+        const pollRows = [
+            { ...detail, code: `STEP:prepare:NATIVE_STEP:${target}` },
+            { ...detail, code: `STEP:other:NATIVE_STEP:${source}` },
+            { ...detail, action: 'apply' }, { ...detail, checkId: privateText }, detail,
+        ];
+        let operationId, opens = 0;
+        const ui = mount('network', lang, app.stale, true, call => {
+            if (call.pathname === '/api/cascade/topology') return response(call.url, {
+                nodes: [{ id: source, label: localName }, { id: target, label: 'Peer' }].map(data => ({ data, position: { x: 0, y: 0 } })),
+                edges: [{ data: { id: 'link-' + linkId, linkId, source, target, mode: 'forward', status: 'offline' } }],
+            });
+            if (call.pathname === deployPath) {
+                operationId = new Headers(call.headers).get('X-Rebuild-Operation-Id');
+                assert.match(operationId, operationIdPattern);
+                return response(call.url, { operationId: bound ? operationId : randomUUID(), applyOutcome,
+                    error: { code, outcome, handbackConfirmed, retryAllowed: false, message: privateText,
+                        failure: { phase: 'read', reason, nodeId: source, checkId, nodeName: privateText } } }, 409);
+            }
+            if (call.pathname === `/api/cascade/rebuild/operations/${operationId}` && name === 'unknown') {
+                assert.equal(call.method, 'GET');
+                return response(call.url, { operationId, status: 'unknown', transitRefusal: { code: unknownCode, detail: pollRows.shift() } });
+            }
+            return dispatch(app, call);
+        }, { trackApply: true, onDialog: dialog => (++opens === 1 ? confirm : verdict).resolve(dialog) });
+        await ui.refresh();
+        assert.ok(ui.resources.includes(assetUrl('rebuild-preview.js')));
+        const action = ui.context._cascadeDeploy(linkId);
+        await openedBy({ ...ui, opened: confirm.promise }, action);
+        ui.get('Apply').onclick();
+        const dialog = await openedBy({ ...ui, opened: verdict.promise }, action);
+        const confirmed = name === 'confirmed', knownUnknown = name === 'unknown';
+        assert.equal(ui.get('Title').textContent, confirmed ? labels.refused : labels.applyUnknownTitle, name);
+        const warning = confirmed ? `${runtime.notDispatched} ${diagnostic(checkId)}` : knownUnknown
+            ? `${labels.applyUnknownWarning} ${labels.mainCutover.unknown} ${diagnostic(checkId)}` : labels.applyUnknownWarning;
+        assert.equal(ui.get('Warning').textContent, warning, name);
+        assert.equal(ui.get('Warning').innerHTML, undefined);
+        assert.equal(ui.get('Apply').hidden, true, name);
+        assert.equal(ui.context.C3RebuildPreview.applyPending(), !confirmed, name);
+        if (knownUnknown) {
+            for (const _ of pollRows.slice(0, -1)) {
+                await ui.get('Lookup').onclick();
+                assert.equal(ui.get('Warning').textContent, warning);
+            }
+            await ui.get('Lookup').onclick();
+            assert.deepEqual(pollRows, []);
+            assert.equal(ui.get('Warning').textContent, `${labels.applyUnknownWarning} ${diagnostic(journalCheckId)}`);
+            assert.equal(ui.get('Title').textContent, labels.applyUnknownTitle);
+            assert.equal(ui.context.C3RebuildPreview.applyPending(), true);
+        }
+        ui.get('Apply').onclick();
+        assert.equal(dialog.open, true);
+        ui.get('Cancel').onclick();
+        await action;
+        if (!confirmed) {
+            const reopened = ui.context._cascadeDeploy(linkId);
+            assert.equal(ui.get('Title').textContent, labels.applyUnknownTitle);
+            if (knownUnknown) assert.equal(ui.get('Warning').textContent, `${labels.applyUnknownWarning} ${diagnostic(journalCheckId)}`);
+            ui.get('Cancel').onclick();
+            await reopened;
+        }
+        assert.deepEqual(ui.requests.filter(call => call.method === 'POST').map(call => call.pathname), [previewPath, deployPath]);
+    }
+});
+
+test('a scoped runtime journal refusal is only shown after a matching terminal Apply receipt', async () => {
+    const lang = 'en', labels = require('../../locales/en.json').network.rebuildPreview;
+    const runtime = labels.mainCutover.runtimeRead, operationId = randomUUID(), nodeId = 'a'.repeat(24);
+    const statusPath = `/api/cascade/rebuild/operations/${operationId}`;
+    const journal = { operationId, kind: 'apply', status: 'failed', error: 'refused',
+        completed: 0, total: 0, percent: 0, current: { step: 'starting' }, events: [],
+        transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail: {
+            code: `STEP:prepare:NATIVE_STEP:${nodeId}`, nodeId, action: 'read',
+            reason: 'REBUILD_MAIN_RUNTIME_UNPROVED', checkId: 'runtime-unit', nodeName: privateText,
+        } } };
+    const storage = new Map([['c3.rebuild.pendingApply', operationId]]);
+    let status = 'unknown';
+    const ui = mount('network', lang, 'fixture', true, call => {
+        assert.equal(call.method, 'GET');
+        if (call.pathname === statusPath) return response(call.url, { operationId, status });
+        assert.equal(call.pathname, `${statusPath}/journal`);
+        return response(call.url, journal);
+    }, { onDialog() {}, sessionStorage: { getItem: key => storage.get(key), removeItem: key => storage.delete(key) } });
+    // Attach the shipped journal reader to the restored shared dialog using its rendered locale data.
+    const progress = ui.document.getElementById('rebuildOperationProgress');
+    const modal = ui.document.getElementById('rebuildOperationJournal');
+    const child = { addEventListener() {}, removeAttribute() {}, replaceChildren() {}, closest: () => ({}) };
+    const [, words] = ui.html.match(/data-words="([^"]+)"/);
+    progress.lang = lang;
+    progress.dataset = { words: words.replace(/&#34;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&') };
+    progress.querySelector = modal.querySelector = () => child;
+    assert.ok(ui.resources.includes(assetUrl('rebuild-operation-progress.js')));
+    vm.runInContext(readFileSync(path.join(root, 'public/js/rebuild-operation-progress.js'), 'utf8'), ui.context);
+    await ui.get('Lookup').onclick();
+    assert.equal(ui.get('Title').textContent, labels.applyUnknownTitle);
+    assert.equal(ui.get('Warning').textContent, labels.applyUnknownWarning);
+    assert.equal(ui.get('Apply').hidden, true);
+    assert.equal(storage.get('c3.rebuild.pendingApply'), operationId);
+    status = 'not-dispatched';
+    await ui.get('Lookup').onclick();
+    const diagnostic = runtime.diagnostic.replace('{node}', `#${nodeId}`).replace('{checkId}', 'runtime-unit')
+        .replace('{check}', runtime.checks['runtime-unit']);
+    assert.equal(ui.get('Title').textContent, labels.applyNotDispatched);
+    assert.equal(ui.get('Warning').textContent, `${runtime.notDispatched} ${diagnostic}`);
+    assert.equal(ui.get('Warning').hidden, false);
+    assert.equal(ui.get('Apply').hidden, true);
+    assert.equal(storage.size, 0);
+    assert.deepEqual(ui.requests.map(call => call.pathname), [statusPath, `${statusPath}/journal`, statusPath, `${statusPath}/journal`]);
+    ui.get('Cancel').onclick();
+});
+
 test('shipped preview does not render unknown enums, arbitrary messages, or old envelope details', () => {
     const ui = mount('nodes', 'en', 'fixture', true, () => assert.fail('presentation must not fetch'));
     const { describeApplyFailure } = ui.context.C3RebuildPreview;

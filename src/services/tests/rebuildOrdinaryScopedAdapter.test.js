@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
-const { createHash, randomBytes } = require('node:crypto');
+const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -26,7 +26,7 @@ try {
     Module._load = load;
 }
 const { planOrdinaryScopedActivation, activateOrdinaryScoped } = require('../rebuildOrdinaryScopedApply');
-const { makeLocks, withNodes } = require('../rebuildLocks');
+const { makeLocks, noDispatchHandedBack, withNodes } = require('../rebuildLocks');
 const { createFileCutoverJournal } = require('../rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
 const { heldOptions, openHeldExec } = require('../sshHeldExec');
@@ -36,7 +36,7 @@ const { deriveOrdinaryScopedStageImages } = require('../rebuildOrdinaryScopedSta
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const json = value => Buffer.from(JSON.stringify(value));
 const { P: portal, R: relay, S: first, IDLE: idle } = stock;
-const { markNativeFailure } = require('../rebuildOrdinaryScopedNativeDiagnostics');
+const { markNativeFailure, markScopedReceiverRefusal, markScopedStepFailure } = require('../rebuildOrdinaryScopedNativeDiagnostics');
 const { scopedUnknownRefusalForError, projectOperationTransitRefusal } = require('../rebuildOrdinaryScopedRefusals');
 const read = name => {
     const bytes = fs.readFileSync(name), s = fs.statSync(name, { bigint: true });
@@ -47,13 +47,14 @@ const read = name => {
 const input = stock.stockFixture(null, stock.EAST);
 const ids = input.nodes.map(({ id }) => id);
 const direct = new Map(input.nodes.map(({ id, direct }) => [id, direct ?? null]));
+const runtimeReason = 'REBUILD_MAIN_RUNTIME_UNPROVED';
 
 // Real original child pipes and process wait, with synthetic host effects.
 // Only this fixture models the guarded STOP producer and service witnesses.
 const receiver = String.raw`
 const assert = require('node:assert/strict'), fs = require('node:fs'), rl = require('node:readline');
 const sha = value => require('node:crypto').createHash('sha256').update(value).digest('hex');
-const [file, bridgeFile, trace, fault, eligible, scoped] = process.argv.slice(1);
+const [file, bridgeFile, trace, fault, eligible, scoped, refuseOn, runtimeReason] = process.argv.slice(1);
 const { scope, operationId, fenceId, planDigest, nodeId } = JSON.parse(scoped);
 const record = row => fs.appendFileSync(trace, JSON.stringify(row) + '\n');
 let expected = 'hold', xray = [20, '1'.repeat(32)], target, original, steps = 0, step;
@@ -81,6 +82,11 @@ lines.on('line', line => {
         return process.stdout.write(JSON.stringify({ ok: false, reason: 'REBUILD_AGENT_RECONCILE_UNPROVED',
             checkId: 'fixture-private' }) + '\n', () => process.exit(1));
     }
+    if (req.action === 'read' && refuseOn === req.stepId + ':' + req.direction) {
+        if (fault === 'runtime-read-lost') return process.exit(1);
+        const fields = fault === 'runtime-read-unlisted' ? { checkId: 'fixture-private' } : {};
+        return process.stdout.write(JSON.stringify({ ok: false, reason: runtimeReason, ...fields }) + '\n', () => process.exit(1));
+    }
     switch (req.action) {
         case 'hold': expected = 'read'; return reply(null);
         case 'check': return reply(null);
@@ -92,7 +98,7 @@ lines.on('line', line => {
                 [sha(Buffer.from(before.data, 'base64')), before.metadata, before.generation, xray],
                 [bridge.sha256, bridge.metadata, bridge.generation, bridge.invocationId], agent])));
             if (eligible === 'true' && fault === 'nonzero') return process.exit(7);
-            if (fault === 'first-refused' || eligible === 'true' && ['refused', 'foreign'].includes(fault)) {
+            if (fault === 'first-refused' || eligible === 'true' && ['refused', 'foreign', 'runtime-read-inverse'].includes(fault)) {
                 expected = 'read';
                 const bindingSha256 = sha(JSON.stringify(['rebuild-main-stop-no-effect-v1', scope, operationId, fenceId,
                     planDigest, nodeId, step.stepId, step.direction, req.beforeSha256]));
@@ -120,9 +126,9 @@ lines.on('line', line => {
 lines.on('close', () => { assert.equal(expected, 'EOF'); record(['EOF', steps]); process.exitCode = fault === 'exit' ? 5 : 0; });
 `;
 
-function fixture(t, fault) {
+function fixture(t, fault, input = stock.stockFixture(null, stock.EAST)) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ordinary-held-'));
-    const traces = new Map(), exits = new Map(), children = new Map(), proved = [], settlements = [];
+    const traces = new Map(), exits = new Map(), children = new Map(), proved = [], settlements = [], drains = [];
     let reconciledProofReturned = false;
     t.after(async () => {
         for (const { child, done } of children.values()) {
@@ -144,19 +150,33 @@ function fixture(t, fault) {
         before: current.map(({ bytes, ...pin }) => pin) }).plannerInput;
     const plan = planOrdinaryScopedActivation(data);
     assert.ok(plan);
+    const windows = [...new Set(plan.steps.map(step => step.nodeId))].sort();
+    const operationId = randomUUID();
+    const journalFile = path.join(root, 'journal', `cutover-${sha(operationId)}.jsonl`);
+    const refuseOn = fault === 'runtime-read-late' ? 'step-2:forward' : fault === 'runtime-read-inverse' ? 'step-2:rollback'
+        : fault?.startsWith('runtime-read') && fault !== 'runtime-read-forged' ? 'step-1:forward' : '';
     const originalBridge = ids.map(id => read(file(id, 'bridge')));
-    let row = null, committed = false;
+    let row = null, committed = false, replaced = false;
     const matches = query => row && Object.entries(query).every(([k, v]) => k === '$expr' ? equal(row, v.$eq[1].$literal) :
         v?.$exists !== undefined ? Object.hasOwn(row, k) === v.$exists : equal(row[k], v));
     const locks = makeLocks({
         async insertOne(value) { assert.equal(row, null); row = structuredClone(value); return { acknowledged: true }; },
-        async findOne(query) { return matches(query) ? structuredClone(row) : null; },
+        async findOne(query) {
+            if (fault === 'runtime-read-owner' && drains.length) return null;
+            if (fault === 'runtime-read-tail' && !replaced && journal.read(operationId)?.status === 'not-dispatched') {
+                fs.copyFileSync(journalFile, journalFile + '.copy');
+                fs.renameSync(journalFile + '.copy', journalFile);
+                replaced = true;
+            }
+            return matches(query) ? structuredClone(row) : null;
+        },
         async updateMany(query, { $set }) {
             const n = matches(query) ? 1 : 0;
             if (n) Object.assign(row, structuredClone($set));
             return { acknowledged: true, matchedCount: n, modifiedCount: n };
         },
         async deleteMany(query) {
+            if (fault?.startsWith('runtime-read')) assert.deepEqual(drains.slice().sort(), windows);
             const n = matches(query) ? 1 : 0;
             if (n) row = null;
             return { acknowledged: true, deletedCount: n };
@@ -207,7 +227,7 @@ function fixture(t, fault) {
             const client = Object.assign(new EventEmitter(), { _sock: socket, exec(actual, done) {
                 assert.equal(actual, command);
                 const child = spawn(process.execPath, ['-e', receiver, file(id, 'main'), file(id, 'bridge'), trace, fault || '',
-                    String(id === portal), JSON.stringify(options.bootstrap.scopedStop)],
+                    String(id === portal), JSON.stringify(options.bootstrap.scopedStop), refuseOn, runtimeReason],
                     { stdio: ['pipe', 'pipe', 'pipe'] });
                 const stream = Object.assign(new EventEmitter(), { stderr: child.stderr,
                     write: child.stdin.write.bind(child.stdin), end: child.stdin.end.bind(child.stdin),
@@ -236,8 +256,21 @@ function fixture(t, fault) {
                 }
                 return true;
             } });
-            return openHeldExec(command, limits, { client, socket,
+            const channel = await openHeldExec(command, limits, { client, socket,
                 signal: new AbortController().signal, assertConnection: () => assert.equal(socket.closed, false), onTerminal() {} });
+            return {
+                ...channel,
+                async request(frame) {
+                    if (fault === 'runtime-read-unverified' && frame.action === 'read') return { ok: false, reason: runtimeReason };
+                    return channel.request(frame);
+                },
+                async abortAndDrain() {
+                    await channel.abortAndDrain();
+                    assert.ok(exits.has(id));
+                    drains.push(id);
+                    if (fault === 'runtime-read-drain' && id !== plan.steps[0].nodeId) throw Error('join lost');
+                },
+            };
         },
         async verifyReconciled(ctx, snapshot, transport) {
             assert.equal(transport, peers.get(ctx.nodeId).transport);
@@ -257,15 +290,20 @@ function fixture(t, fault) {
         },
         async verifyOpening() {
             assert.equal(row.cutover, undefined);
-            assert.deepEqual([...children.keys()].sort(), [first, portal, relay].sort());
+            assert.deepEqual([...children.keys()].sort(), windows);
             if (fault === 'opening-drift') throw markNativeFailure(new Error('fixture-private'), 'PATH_FLOCK', first);
             return true;
         },
     });
-    return { data, plan, journal, exits, proved, settlements, peers, get row() { return row; }, get committed() { return committed; },
+    const injectedAdapter = { ...adapter, dispatch(ctx, submit) {
+        return submit(() => { throw markScopedStepFailure(new Error(), ctx.nodeId, { action: 'read' },
+            markScopedReceiverRefusal(new Error(), { ok: false, reason: runtimeReason })); });
+    } };
+    return { data, plan, journal, exits, proved, settlements, peers, operationId, journalFile, windows, drains,
+        get row() { return row; }, get committed() { return committed; },
         trace(id) { return traces.has(id) ? fs.readFileSync(traces.get(id), 'utf8').trimEnd().split('\n').map(x => JSON.parse(x)[0]) : []; },
         run() { return locks.run((verify, retain) => withNodes(ids, () => activateOrdinaryScoped({
-            plan, journal, artifacts, adapter, verify, retain,
+            plan, journal, artifacts, adapter: fault === 'runtime-read-forged' ? injectedAdapter : adapter, verify, retain, operationId,
             async settleBusiness(terminal, check) { assert.equal(terminal.status, 'applied'); await check(); committed = true; return true; },
             async verifyBusiness(terminal) { return committed === (terminal.status === 'applied'); },
         })), { allowStaleUnlock: false }); },
@@ -328,6 +366,81 @@ test('first-step bound refusal has no applied prefix and still joins terminal re
     assert.equal(f.row, null);
     f.assertEstate('before');
 });
+
+for (const phase of ['prepare', 'cutover']) test(`first ${phase} runtime READ refusal drains the group and hands back`, async t => {
+    const f = fixture(t, 'runtime-read', phase === 'cutover' ? stock.stockFixture(stock.EAST, null) : undefined);
+    const { nodeId, id: stepId } = f.plan.steps[0];
+    assert.equal(f.plan.steps[0].phase, phase);
+    const result = await f.run();
+    assert.equal(result.status, 'not-dispatched');
+    assert.equal(result.retryAllowed, false);
+    assert.equal(noDispatchHandedBack(result), true);
+    const detail = { code: `STEP:${phase}:NATIVE_STEP:${nodeId}`, nodeId, action: 'read', reason: runtimeReason };
+    if (result.transitRefusal) assert.deepEqual(result.transitRefusal, { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail });
+    const tail = createFileCutoverJournal({ directory: path.dirname(f.journalFile) }).read(f.operationId, true);
+    assert.equal(tail.status, 'not-dispatched');
+    assert.equal(tail.pending, null);
+    assert.equal(tail.failure, undefined);
+    assert.deepEqual(tail.confirmed, []);
+    assert.deepEqual(tail.restored, []);
+    const frames = fs.readFileSync(f.journalFile, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+    const intentHead = frames.at(-2).sha256;
+    assert.deepEqual(frames.map(frame => frame.event.type),
+        ['start', ...(phase === 'cutover' ? ['barrier'] : []), 'intent', 'initial-read-refused']);
+    assert.equal(frames.at(-1).prev, intentHead);
+    assert.deepEqual(tail.initialReadRefusal, { stepId, intentHead, detail });
+    assert.deepEqual(f.proved, phase === 'cutover' ? ['prepared'] : []);
+    assert.deepEqual(f.drains.slice().sort(), f.windows);
+    for (const id of f.windows) assert.deepEqual(f.trace(id), id === nodeId ? ['hold', 'read'] : ['hold']);
+    assert.equal(f.committed, false);
+    assert.equal(f.row, null);
+    f.assertEstate('before');
+});
+
+for (const fault of ['lost', 'forged', 'unverified', 'unlisted', 'drain', 'owner', 'tail', 'write', 'fsync', 'late', 'inverse']) {
+    test(`runtime READ ${fault} retains the promoted owner`, async t => {
+        const f = fixture(t, `runtime-read-${fault}`);
+        let failed = false;
+        if (fault === 'write') {
+            const write = fs.writeSync;
+            t.mock.method(fs, 'writeSync', (fd, bytes, ...args) => {
+                if (Buffer.isBuffer(bytes) && bytes.includes('"type":"initial-read-refused"')) {
+                    failed = true;
+                    throw Error('write refused');
+                }
+                return write(fd, bytes, ...args);
+            });
+        } else if (fault === 'fsync') {
+            const sync = fs.fsyncSync;
+            t.mock.method(fs, 'fsyncSync', fd => {
+                sync(fd);
+                if (!failed && fs.readlinkSync(`/proc/self/fd/${fd}`) === f.journalFile &&
+                    fs.readFileSync(f.journalFile, 'utf8').includes('"type":"initial-read-refused"')) {
+                    failed = true;
+                    throw Error('fsync acknowledgement lost');
+                }
+            });
+        }
+        await assert.rejects(f.run(), { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN', retryAllowed: false });
+        if (['write', 'fsync'].includes(fault)) assert.equal(failed, true);
+        assert.equal(f.row.cutover.scope, f.operationId);
+        const tail = f.journal.read(f.operationId);
+        assert.equal(tail.status, ['tail', 'fsync'].includes(fault) ? 'not-dispatched' : 'unknown');
+        if (tail.status === 'unknown') {
+            assert.equal(tail.initialReadRefusal, undefined);
+            assert.equal(tail.pending.step.id, ['late', 'inverse'].includes(fault) ? 'step-2' : 'step-1');
+            assert.equal(tail.pending.direction, fault === 'inverse' ? 'rollback' : 'forward');
+            assert.equal(tail.confirmed.length, fault === 'inverse' ? 2 : fault === 'late' ? 1 : 0);
+            assert.equal(tail.failure.detail.action, 'read');
+        }
+        assert.deepEqual(f.drains.slice().sort(), f.windows);
+        assert.equal(f.committed, false);
+        if (!['inverse', 'late'].includes(fault)) {
+            for (const id of f.windows) assert.ok(!f.trace(id).includes('stop'));
+            f.assertEstate('before');
+        }
+    });
+}
 
 for (const fault of ['nonzero', 'foreign', 'capture', 'runtime', 'path', 'exit', 'missing-exit', 'release']) {
     test(`${fault} retains the fence without an inverse`, async t => {

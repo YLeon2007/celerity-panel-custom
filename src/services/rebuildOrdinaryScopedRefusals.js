@@ -1,6 +1,6 @@
 'use strict';
 
-const { projectNativeDetail, projectCutoverFailureDetail } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { projectNativeDetail, projectCutoverFailureDetail, projectRuntimeReadDetail } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 const { projectHoldDetail } = require('./rebuildMainManagerChecks');
 
 // Public vocabulary only. Never project a host error code, message, or payload.
@@ -60,7 +60,11 @@ function projectTransitRefusal(value) {
         if (projected) return { code: refusal, detail: projected };
         return;
     }
-    if (!activationDetailCodes.includes(code)) return;
+    if (!activationDetailCodes.includes(code)) {
+        const projected = projectRuntimeReadDetail(detail, { beforeDispatch: true });
+        if (projected) return { code: activationRefusalCode, detail: projected };
+        return;
+    }
     if (code !== 'DIRECT' && code !== 'ESTATE') return { code: activationRefusalCode, detail: { code } };
     const nodeId = own(detail, 'nodeId');
     if (typeof nodeId !== 'string' || !nodePattern.test(nodeId)) return;

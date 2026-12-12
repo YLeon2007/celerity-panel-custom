@@ -19,6 +19,9 @@ const params = text => [...new Set(text.match(/\{\w+\}/g))].sort();
 const installCode = 'REBUILD_L2TP_KCP_LISTENER_UNSUPPORTED';
 const id = 'a'.repeat(24);
 const marker = '<private config>\u202e';
+const runtimeChecks = ['runtime-deadline', 'runtime-snapshot', 'runtime-routes', 'runtime-plan', 'runtime-proof-file',
+    'runtime-unit', 'runtime-pid', 'runtime-process', 'runtime-listener', 'runtime-proof-exec', 'runtime-proof-reply',
+    'runtime-resample', 'runtime-xray', 'runtime-agent'];
 
 test('explicit RU/EN/ZH keys and placeholder parity on the rebuild reason surfaces', () => {
     const scope = l => ({
@@ -152,6 +155,53 @@ test('scoped Apply displays the SSH node only after confirmed handback', () => {
         assert.equal(browser.describeApplyFailure(409, refused).message, `${labels.mainCutover.notDispatched} ${localized} #${id}`);
         assert.equal(browser.describeApplyFailure(409, { ...refused, handbackConfirmed: false }).message, labels.mainCutover.unknown);
         assert.equal(browser.describeApplyFailure(409, { ...refused, failure: { sshNodeId: marker } }).message, labels.mainCutover.notDispatched);
+    }
+});
+
+test('scoped runtime diagnostics use exact HTTP enums and local copy in all three languages', () => {
+    for (const lang of languages) {
+        const browser = preview(lang, false);
+        const cutover = copy[lang].network.rebuildPreview.mainCutover;
+        const refused = t('network.rebuildPreview.refused', lang);
+        const runtime = cutover.runtimeRead;
+        assert.ok(runtime.notDispatched.trim());
+        assert.deepEqual(params(runtime.notDispatched), []);
+        assert.deepEqual(params(runtime.diagnostic), ['{check}', '{checkId}', '{node}'].sort());
+        assert.deepEqual(Object.keys(runtime.checks).sort(), [...runtimeChecks].sort());
+        const failure = { phase: 'read', reason: 'REBUILD_MAIN_RUNTIME_UNPROVED', nodeId: id };
+        const denied = { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', outcome: 'not-dispatched',
+            handbackConfirmed: true, retryAllowed: false };
+        const uncertain = { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN', outcome: 'unknown', retryAllowed: false };
+        for (const checkId of runtimeChecks) {
+            assert.ok(runtime.checks[checkId].trim());
+            assert.deepEqual(params(runtime.checks[checkId]), []);
+            const diagnostic = runtime.diagnostic.replace('{node}', `#${id}`).replace('{checkId}', checkId)
+                .replace('{check}', runtime.checks[checkId]);
+            const detail = { ...failure, checkId, nodeName: marker, details: marker };
+            const result = browser.describeApplyFailure(409, { ...denied, failure: detail, message: marker });
+            assert.equal(result.title, refused);
+            assert.equal(result.message, `${runtime.notDispatched} ${diagnostic}`);
+            const unknown = browser.describeOperationFailure(409, { ...uncertain, failure: detail, message: marker });
+            assert.equal(unknown.title, cutover.title);
+            assert.equal(unknown.message, `${cutover.unknown} ${diagnostic}`);
+        }
+        const detail = { ...failure, checkId: 'runtime-proof-reply' };
+        for (const forged of [{ checkId: marker }, { checkId: '__proto__' }, { checkId: 'runtime-unit\n' },
+            { nodeId: id.toUpperCase() }, { nodeId: `${id}\n` }, { nodeId: marker },
+            { phase: 'cutover' }, { reason: 'REBUILD_MAIN_CAS_UNPROVED' }]) {
+            const error = { ...uncertain, failure: { ...detail, ...forged } };
+            assert.equal(browser.describeApplyFailure(409, error).message, cutover.unknown);
+        }
+        for (const forged of [{ outcome: 'not-dispatched' }, { retryAllowed: true }, { handbackConfirmed: true }]) {
+            const error = { ...uncertain, ...forged, failure: detail };
+            assert.equal(browser.describeApplyFailure(409, error).message, cutover.unknown);
+        }
+        for (const forged of [{ handbackConfirmed: false }, { retryAllowed: true }, { outcome: 'unknown' }]) {
+            const error = { ...denied, ...forged, failure: detail };
+            assert.equal(browser.describeApplyFailure(409, error).title, cutover.title);
+            assert.ok(!browser.describeApplyFailure(409, error).message.includes(detail.checkId));
+        }
+        assert.equal(browser.describeApplyFailure(400, { ...denied, failure: detail }), null);
     }
 });
 

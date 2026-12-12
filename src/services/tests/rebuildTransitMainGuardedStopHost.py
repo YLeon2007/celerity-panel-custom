@@ -13,8 +13,10 @@ from unittest.mock import patch
 
 import rebuildTransitMainHost as host
 import rebuildTransitMainReceiver as receiver
-from rebuildTransitMainSession import HostMainFlock, STOP
-from rebuildTransitMainWindow import UNIT, XRAY, read_agent_config
+import rebuildTransitMainRuntime as runtime
+from rebuildTransitMainSession import HostMainFlock, RUNTIME, STOP
+from rebuildTransitMainWindow import UNIT, XRAY, WindowError, read_agent_config
+from rebuildTransitMainRuntimeHost import large_named_profile
 import rebuildTransitMainSessionHost as model
 import rebuildTransitMainWireHost as stock
 from rebuildTransitMainWireHost import compact, digest, target
@@ -175,6 +177,10 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
     bootstrap: dict[str, object] = dict(machineId=None, managed=['vless-in'], direct=None,
                                        routes=[dict(inboundTag='vless-in', network='tcp', targetPort=443,
                                                     outboundTag='selected', targetIP='127.0.0.1')])
+    if fault == 'runtime-plan':
+        bootstrap['managed'] = ['vless-in', 'extra']
+        bootstrap['routes'] = [dict(inboundTag=tag, network='tcp', targetPort=443, outboundTag='blocked',
+                                    targetIP='127.0.0.1') for tag in ('vless-in', 'extra')]
     if start_only:
         agent_config.write_bytes(b'{"inbounds":[{"tag":"vless-in","flow":""}]}')
         users = [{'id': 'other', 'email': START_USER['email']}] if fault == 'wrong-store' else [START_USER]
@@ -226,7 +232,19 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
         stack.enter_context(patch.object(host, 'DIRECT_LOCK', lock))
         stack.enter_context(patch.object(host, 'BRIDGE_CONFIG', bridge, create=True))
         stack.enter_context(patch.object(host, '_exchange', exchange))
-        stack.enter_context(patch.object(host, 'MainRuntimeObserver', lambda *a, **k: lambda *_: True))
+        if fault == 'runtime-plan':
+            # The stock runtime reader rejects the fixture before native I/O.
+            def no_native(*_a, **_kw):
+                raise AssertionError('unexpected native proof launch')
+            stack.enter_context(patch.object(runtime, '_exchange', no_native))
+        else:
+            def observer(*_):
+                if fault == 'runtime-unknown-check':
+                    raise WindowError(RUNTIME, check_id='fixture-private')
+                if fault == 'runtime-wrong-reason':
+                    raise WindowError('REBUILD_AGENT_RECONCILE_UNPROVED', check_id='runtime-plan')
+                return True
+            stack.enter_context(patch.object(host, 'MainRuntimeObserver', lambda *a, **k: observer))
         stack.enter_context(patch.object(host, 'HostMainSession', session))
         stack.enter_context(patch.object(receiver, 'HostMainFlock', lambda: HostMainFlock(lock)))
         stack.enter_context(patch.object(receiver._Authority, 'check', check))
@@ -265,7 +283,8 @@ class GuardedStop(unittest.TestCase):
         self.main, self.bridge, self.lock = (self.root / name for name in ('MAIN', 'BRIDGE', 'lock'))
         self.lock.mkdir()
         (self.root / 'slice').mkdir()
-        self.original = model.config(users=[START_USER if start_only else {'id': 'initial'}]) + b'\n'
+        self.original = (compact(large_named_profile()) if fault == 'runtime-plan'
+                         else model.config(users=[START_USER if start_only else {'id': 'initial'}])) + b'\n'
         self.main.write_bytes(self.original)
         self.main.chmod(0o640)
         self.bridge.write_bytes(b'{"inbounds":[]}\n')
@@ -366,6 +385,23 @@ class GuardedStop(unittest.TestCase):
         self.assertEqual(self.send('stop', beforeSha256=before), receipt(before))
         self.assertEqual(self.trace(), [])
         self.release()
+
+    def test_scoped_read_runtime_refusal_has_only_reason_and_allowed_check(self):
+        for fault, expected in (
+            ('runtime-plan', {'reason': RUNTIME, 'checkId': 'runtime-plan'}),
+            ('runtime-unknown-check', {'reason': RUNTIME}),
+            ('runtime-wrong-reason', {'reason': 'REBUILD_AGENT_RECONCILE_UNPROVED'}),
+        ):
+            with self.subTest(fault=fault):
+                self.open(fault)
+                before = self.main.stat()
+                self.assertEqual(self.send('read', stepId='step-1', direction='forward'), {'ok': False, **expected})
+                self.finish(1)
+                self.assertEqual(self.trace(), [])
+                self.assertEqual(self.main.read_bytes(), self.original)
+                after = self.main.stat()
+                self.assertEqual((after.st_dev, after.st_ino, after.st_ctime_ns),
+                                 (before.st_dev, before.st_ino, before.st_ctime_ns))
 
     def test_unguarded_stop_frame_has_no_certificate(self):
         self.open()

@@ -11,7 +11,7 @@ const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransi
 const {formatDefaultExitRefusal}=require('../modules/relay-l2tp/domain/rebuildDefaultExit');
 const {isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,projectNativeTransitRefusal,projectTransitRefusal,
     projectOperationTransitRefusal,activationRefusalCode,scopedUnknownCode,scopedUnknownRefusalForError}=require('../services/rebuildOrdinaryScopedRefusals');
-const {projectCutoverFailureDetail}=require('../services/rebuildOrdinaryScopedNativeDiagnostics');
+const {projectCutoverFailureDetail,projectRuntimeReadDetail}=require('../services/rebuildOrdinaryScopedNativeDiagnostics');
 const {lifecycleScopedRefusal}=require('../services/rebuildClientChanges');
 const {projectAgentHealthReason}=require('../services/rebuildAgentHealth');
 const {neighborRefusalForError,componentSshUnavailable}=require('../services/rebuildNeighborRefusal');
@@ -212,11 +212,20 @@ function formatAccountPortRefusal(req,res,error){
 function safeFencePredicate(value){
     try{return projectFencePredicate(ownValue(value,'fencePredicate'));}catch{return undefined;}
 }
+function runtimeReadFailure(refusal){
+    const detail=projectRuntimeReadDetail(refusal?.detail);
+    if(detail){
+        const {reason,nodeId,checkId}=detail;
+        return {phase:'read',reason,nodeId,...(checkId&&{checkId})};
+    }
+}
 function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed,activationRefusal}){
     const membership=code==='REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN';
-    if(membership||scopedUnknownRefusalForError(error)){
+    const scopedUnknown=scopedUnknownRefusalForError(error);
+    if(membership||scopedUnknown){
         const reason=membership&&projectAgentHealthReason(ownValue(error,'agentHealthReason'));
-        return {code,outcome:'unknown',retryAllowed:false,...(reason&&{reason}),
+        const failure=runtimeReadFailure(scopedUnknown);
+        return {code,outcome:'unknown',retryAllowed:false,...(reason&&{reason}),...(failure&&{failure}),
             message:t('network.rebuildPreview.mainCutover.unknown',res.locals.lang||detectLanguage(req))};
     }
     if(code==='REBUILD_MAIN_ROUTING_SERVICE_REQUIRED')return {code,outcome:'not-dispatched',retryAllowed:false,
@@ -275,8 +284,9 @@ function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed,activation
     const [outcome,label]=outcomes[code];
     const fencePredicate=outcome!=='rolled-back'&&safeFencePredicate(error);
     const sshNodeId=outcome==='not-dispatched'&&activationRefusal?.detail.code==='SCOPE:SSH'&&activationRefusal.detail.nodeId;
+    const runtimeFailure=outcome==='not-dispatched'&&runtimeReadFailure(activationRefusal);
     return {code,outcome,retryAllowed:false,...(outcome==='not-dispatched'&&{handbackConfirmed:true}),...(fencePredicate&&{fencePredicate}),
-        failure:{phase,reason,...(checks&&{checks}),...(checkId&&{checkId}),...(sshNodeId&&{sshNodeId})},
+        failure:runtimeFailure||{phase,reason,...(checks&&{checks}),...(checkId&&{checkId}),...(sshNodeId&&{sshNodeId})},
         message:[copy(label),outcome==='unknown'&&phase&&copy(`phase.${phase}`),reason&&copy(`reason.${reason}`),
             checks&&`(${checks.join(', ')})`,sshNodeId&&`${copy('scopedSshUnavailable')} #${sshNodeId}`].filter(Boolean).join(' ')};
 }

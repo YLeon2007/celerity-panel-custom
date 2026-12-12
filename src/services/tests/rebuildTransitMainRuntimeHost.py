@@ -39,6 +39,15 @@ def profile():
     }
 
 
+def large_named_profile():
+    cfg = profile()
+    users = [dict(id=f'00000000-0000-4000-8000-{i:012x}', email=f'{i:05d}-' + 'a' * 198)
+             for i in range(4000)]
+    for inlet in cfg['inbounds'][1:]:
+        inlet['settings']['clients'] = users
+    return cfg
+
+
 class RuntimeHost(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=os.environ['TMPDIR'])
@@ -97,12 +106,14 @@ class RuntimeHost(unittest.TestCase):
              patch.object(runtime, '_exchange', side_effect=exchange):
             return self.observer(phase, snapshot)
 
-    def refused(self, call):
+    def refused(self, call, check=None):
         with self.assertRaises(WindowError) as err:
             call()
         self.assertEqual(str(err.exception), runtime.RUNTIME)
         self.assertIsNone(err.exception.__context__)
         self.assertIsNone(err.exception.__cause__)
+        if check is not None:
+            self.assertEqual(err.exception.check_id, check)
 
     def test_callback_projects_only_named_fields_and_trusted_routes(self):
         snapshot = self.snapshot()
@@ -130,7 +141,7 @@ class RuntimeHost(unittest.TestCase):
         self.cfg['routing']['domainStrategy'] = 'IPOnDemand'
         snapshot = self.snapshot()
         self.routes = (ROUTES[0]._replace(target_ip='192.0.2.2'),)
-        self.refused(lambda: self.observe(snapshot))  # IP + domain still causes DNS.
+        self.refused(lambda: self.observe(snapshot), 'runtime-routes')  # IP + domain still causes DNS.
         self.assertEqual(self.unit_reads, 0)
         self.assertEqual(self.calls, [])
         self.routes = (self.routes[0]._replace(target_domain=None),)
@@ -164,14 +175,16 @@ class RuntimeHost(unittest.TestCase):
         with patch.object(runtime.time, 'monotonic', side_effect=lambda: now), \
              patch.object(runtime, '_process', return_value=self.proc), \
              patch.object(runtime, '_exchange', side_effect=proof):
-            self.refused(lambda: observer('baseline', snap))
-            self.refused(lambda: observer('baseline', snap))
+            self.refused(lambda: observer('baseline', snap), 'runtime-deadline')
+            self.refused(lambda: observer('baseline', snap), 'runtime-deadline')
         self.assertEqual(budgets, [('unit', 1), ('unit', 0.75), ('proof', 0.5)])
 
     def test_private_callback_error_is_not_attached_to_public_failure(self):
         snapshot = self.snapshot()
+        with patch.object(self.observer, '_routes', side_effect=WindowError(runtime.RUNTIME, check_id='runtime-agent')):
+            self.refused(lambda: self.observe(snapshot), 'runtime-routes')
         with patch.object(self.observer, '_routes', side_effect=ValueError(SENTINEL)):
-            self.refused(lambda: self.observe(snapshot))
+            self.refused(lambda: self.observe(snapshot), 'runtime-routes')
         self.assertEqual(self.calls, [])
 
     def test_plan_refusals_do_not_launch(self):
@@ -180,7 +193,6 @@ class RuntimeHost(unittest.TestCase):
 
         for change in (
             lambda cfg: cfg['api']['services'].remove('RoutingService'),
-            lambda cfg: cfg['routing'].update(domainStrategy='IPOnDemand'),
             lambda cfg: cfg['routing'].update(DomainStrategy='IPIfNonMatch'),
             lambda cfg: cfg['routing'].update(balancers=[{'tag': 'test'}]),
             lambda cfg: cfg['routing']['rules'][1].update(BalancerTag='test'),
@@ -193,24 +205,73 @@ class RuntimeHost(unittest.TestCase):
             with self.subTest(change=change.__code__.co_firstlineno):
                 self.cfg = profile()
                 change(self.cfg)
-                self.refused(lambda: self.observe(self.snapshot()))
+                self.refused(lambda: self.observe(self.snapshot()), 'runtime-plan')
         self.cfg = profile()
         snap = self.snapshot()
         for routes in ((), ({'context': SENTINEL},), ROUTES * 33, (ROUTES[0]._replace(inbound_tag='API_INBOUND'),)):
             self.routes = routes
-            self.refused(lambda: self.observe(snap))
-        self.refused(lambda: self.observe(snap, phase='arbitrary'))
+            self.refused(lambda: self.observe(snap), 'runtime-routes')
+        self.refused(lambda: self.observe(snap, phase='arbitrary'), 'runtime-snapshot')
         self.assertEqual(self.calls, [])
+
+    def test_extra_inbound_can_cross_the_proof_frame_limit_below_the_roster_limit(self):
+        self.cfg = large_named_profile()
+        snap = self.snapshot()
+        # Model Preview's per-inbound named census as exact on both inlets.
+        # Its aggregate count and each individual proof fit. The combined
+        # held reader must still refuse before the unit/process/proof reads.
+        count = len(self.cfg['inbounds'][1]['settings']['clients'])
+        self.assertLess(2 * count, runtime.MAX_USERS)
+        sizes = []
+        for tag in ('vless-in', 'extra'):
+            frame, counts = runtime._plan(snap.main.data, {tag}, (ROUTES[0]._replace(inbound_tag=tag),))
+            self.assertEqual(counts, (count,))
+            self.assertLess(len(frame), runtime.MAX_INPUT)
+            sizes.append(len(frame))
+        self.assertGreater(sum(sizes) - 1024, runtime.MAX_INPUT)
+        self.refused(lambda: self.observe(snap, phase='baseline'), 'runtime-plan')
+        self.assertEqual((self.unit_reads, self.calls), (0, []))
+
+    def test_pid_process_and_listener_refuse_without_running_proof(self):
+        snap = self.snapshot()
+        with patch.object(os, 'pidfd_open', side_effect=ProcessLookupError(SENTINEL)):
+            self.refused(lambda: self.observe(snap), 'runtime-pid')
+        # Use real self PID, pidfd, proc identity and MAIN file. Only model
+        # argv and the nested listener failure at their narrow seams.
+        self.xray = Path('/proc/self/exe').readlink()
+        observer = runtime.MainRuntimeObserver({'vless-in', 'extra'}, lambda *_: ROUTES,
+            _fixture_paths=(self.proof, self.xray, self.main), _fixture_show=self.manager)
+        bounded = runtime._bounded_read
+        def read(path, limit):
+            if path.name == 'cmdline':
+                return b'\0'.join(os.fsencode(arg) for arg in (self.xray, 'run', '-config', self.main)) + b'\0'
+            return bounded(path, limit)
+        with patch.object(runtime, '_exchange') as exchange:
+            self.refused(lambda: observer('baseline', snap), 'runtime-process')
+            with patch.object(runtime, '_bounded_read', side_effect=read), \
+                 patch.object(runtime, '_listeners', side_effect=OSError(SENTINEL)) as listeners:
+                self.refused(lambda: observer('baseline', snap), 'runtime-listener')
+                listeners.assert_called_once_with()
+            exchange.assert_not_called()
+
+    def test_local_proof_execution_error_is_distinct_from_deadline_and_bad_reply(self):
+        snap = self.snapshot()
+        with patch.object(runtime, '_process', return_value=self.proc), \
+             patch.object(runtime, '_exchange', side_effect=OSError(SENTINEL)):
+            self.refused(lambda: self.observer('baseline', snap), 'runtime-proof-exec')
+        with patch.object(runtime, '_process', return_value=self.proc), \
+             patch.object(runtime, '_exchange', side_effect=runtime._CommandDeadline(runtime.RUNTIME)):
+            self.refused(lambda: self.observer('baseline', snap), 'runtime-deadline')
 
     def test_stale_snapshot_and_wrong_manager_rows_fail_before_launch(self):
         snap = self.snapshot()
         for edits in ({'Job': '42'}, {'MainPID': '1'}, {'InvocationID': 'b' * 32}, {'ExecStart': '/other'},
                       {'Id': 'xray-bridge.service'}, {'NeedDaemonReload': 'yes'}):
             self.unit_edits = edits
-            self.refused(lambda: self.observe(snap))
+            self.refused(lambda: self.observe(snap), 'runtime-unit')
         self.unit_edits = {}
         self.replace_main()
-        self.refused(lambda: self.observe(snap))
+        self.refused(lambda: self.observe(snap), 'runtime-snapshot')
         self.assertEqual(self.calls, [])
 
     def replace_main(self):
@@ -220,11 +281,13 @@ class RuntimeHost(unittest.TestCase):
         other.replace(self.main)
 
     def test_same_byte_replacement_process_and_invocation_drift_after_reply(self):
-        for mutate in (self.replace_main,
-                       lambda: setattr(self, 'proc', ('new-start', 'exe', 'netns', 'socket')),
-                       lambda: setattr(self, 'invocation', 'b' * 32)):
-            with self.subTest(mutate=mutate.__name__):
-                self.refused(lambda: self.observe(self.snapshot(), after=mutate))
+        for check, mutate in (
+            ('runtime-resample', self.replace_main),
+            ('runtime-resample', lambda: setattr(self, 'proc', ('new-start', 'exe', 'netns', 'socket'))),
+            ('runtime-unit', lambda: setattr(self, 'invocation', 'b' * 32)),
+        ):
+            with self.subTest(check=check):
+                self.refused(lambda: self.observe(self.snapshot(), after=mutate), check)
         self.assertEqual(len(self.calls), 3)
 
     def test_exact_receipt_types_shape_and_counts(self):
@@ -242,7 +305,7 @@ class RuntimeHost(unittest.TestCase):
                changed(userScope='all-users'), changed(extra=SENTINEL))
         for i, reply in enumerate(bad):
             with self.subTest(receipt=i):
-                self.refused(lambda: self.observe(snap, reply=reply))
+                self.refused(lambda: self.observe(snap, reply=reply), 'runtime-proof-reply')
         self.assertEqual(len(self.calls), len(bad))
 
     def test_helper_path_is_not_replaced_or_followed(self):
@@ -254,10 +317,10 @@ class RuntimeHost(unittest.TestCase):
             self.proof.write_bytes(saved.read_bytes())
             self.proof.chmod(0o700)
 
-        self.refused(lambda: self.observe(snapshot, after=replace))
+        self.refused(lambda: self.observe(snapshot, after=replace), 'runtime-proof-file')
         self.proof.unlink()
         self.proof.symlink_to(saved)
-        self.refused(lambda: self.observe(snapshot))
+        self.refused(lambda: self.observe(snapshot), 'runtime-proof-file')
         self.assertEqual(len(self.calls), 1)
 
 

@@ -25,6 +25,7 @@ LIMIT = 'REBUILD_MAIN_WIRE_LIMIT'
 SETTLEMENT = 'REBUILD_MAIN_WIRE_SETTLEMENT'
 UNKNOWN = 'REBUILD_MAIN_WIRE_UNCONFIRMED'
 STOP_NO_EFFECT = 'REBUILD_MAIN_STOP_NO_EFFECT'
+_RUNTIME = 'REBUILD_MAIN_RUNTIME_UNPROVED'
 # Exact allowlist: do not let an injected WindowError, manager output, path,
 # request data, or an unexpected exception message escape on a refusal.
 _REASONS = frozenset({
@@ -34,7 +35,7 @@ _REASONS = frozenset({
     'REBUILD_DIRECT_RECEIPT_WRITER_EXCLUSION_UNPROVED', 'REBUILD_DIRECT_RECEIPT_FINAL_UNPROVED',
     'REBUILD_DIRECT_RECEIPT_WRITE_UNCONFIRMED',
     'REBUILD_MAIN_LOCK_UNPROVED', 'REBUILD_MAIN_AUTHORITY_UNPROVED',
-    'REBUILD_MAIN_RUNTIME_UNPROVED', 'REBUILD_MAIN_SESSION_STATE',
+    _RUNTIME, 'REBUILD_MAIN_SESSION_STATE',
     'REBUILD_MAIN_PUBLICATION_UNCONFIRMED', 'REBUILD_MAIN_RESTART_UNCONFIRMED',
     'REBUILD_AGENT_EXCLUSION_UNPROVED', 'REBUILD_AGENT_MANAGED_PROFILE_UNPROVED',
     'REBUILD_AGENT_WINDOW_STATE', 'REBUILD_AGENT_STOP_UNCONFIRMED',
@@ -49,6 +50,11 @@ _FIELDS = {
 _DIRECT_CHECKS = frozenset({
     'install-owner', 'runtime-boot', 'profile-pin', 'ppp-observer', 'runtime-sample', 'runtime-epoch',
     'unit-dependencies', 'bridge-unit', 'framework-files', 'kernel-policy', 'live-sockets', 'receipt-boundary',
+})
+_RUNTIME_CHECKS = frozenset({
+    'runtime-deadline', 'runtime-snapshot', 'runtime-routes', 'runtime-plan', 'runtime-proof-file',
+    'runtime-unit', 'runtime-pid', 'runtime-process', 'runtime-listener', 'runtime-proof-exec',
+    'runtime-proof-reply', 'runtime-resample', 'runtime-xray', 'runtime-agent',
 })
 _SHA256 = re.compile(r'[0-9a-f]{64}')
 _UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
@@ -566,6 +572,7 @@ class HostMainWire:
                     elif type(error) is WindowError:
                         allowed = {RECONCILE_UNPROVED: RECONCILE_CHECKS,
                                    _AUTHORITY: _HOLD_CHECKS if self._scope is not None and self._opening else (),
+                                   _RUNTIME: _RUNTIME_CHECKS if self._scope is not None else (),
                                    'REBUILD_DIRECT_RECEIPT_UNPROVED': _DIRECT_CHECKS}.get(refusal['reason'], ())
                         check = error.check_id
                         if type(check) is str and check in allowed:

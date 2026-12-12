@@ -89,9 +89,9 @@ class ManagerScopeError(WindowError):
         self.checks = sorted(set(checks))
 
 
-def require(ok, code='REBUILD_AGENT_EXCLUSION_UNPROVED'):
+def require(ok, code='REBUILD_AGENT_EXCLUSION_UNPROVED', *, check_id=None):
     if not ok:
-        raise WindowError(code)
+        raise WindowError(code, check_id=check_id)
 
 
 def parse_json(raw):
