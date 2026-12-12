@@ -8,7 +8,7 @@ const {hasReverseObservationEmail}=require('./rebuildReverseIdentity');
 const {refuseStaleKcpPreview}=require('./rebuildKcpAdmission');
 const {hasAccountProfile,planAccountApply}=require('./rebuildAccountApply');
 const {summarize,matchesMembership,proveManagedMembership,admitLifecycle}=require('./rebuildClientChanges');
-const {isExtraInboundExitRefusal}=require('./rebuildExit');
+const {isExtraInboundExitRefusal,plainName}=require('./rebuildExit');
 const {defaultExitError,isDefaultExitRefusal}=require('../modules/relay-l2tp/domain/rebuildDefaultExit');
 const {REBUILD_POLICY_RULE_PREFIX,egressTag}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {ordinaryScopedReasons:scopedReason,isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,
@@ -55,6 +55,9 @@ const previewForError = error => publicPreviews.get(error);
 // Only these coordinator branches can attest the phase for this exact input.
 const deleteRefusals = new WeakMap();
 const deleteRefusedBeforeDispatch = (error, request) => !!request && deleteRefusals.get(error) === request;
+const exactRemovalRequest = req => req.remove === true && typeof req.preview === 'boolean' &&
+    req.nodeId === undefined && req.nodeSelection !== true && typeof req.linkId === 'string' &&
+    /^[a-f0-9]{24}(?![\s\S])/.test(req.linkId);
 const defaultExitRefusals = new WeakMap();
 const defaultExitRefusedBeforeDispatch = (error, request) => !!request && defaultExitRefusals.get(error) === request;
 function sharedDefaultLost(before, after, removedExitTags) {
@@ -193,6 +196,14 @@ const runRebuild = (d, req) => runGraph(d, req);
 const runRetireGraph = (d, req) => runGraph(d, req, true);
 async function runGraph(d, req, retire = false) {
     const progress = !req.preview && !retire ? req.progress : undefined;
+    const exactRemoval = !retire && exactRemovalRequest(req);
+    let removalStarted = false;
+    const removalBlock = (code, nodeId = req.linkId, nodeName = '') => ({code,nodeId,nodeName:plainName(nodeName)});
+    const refuseRemoval = (refusal, nodes = []) => {
+        const preview = {allowed:false,nodes,removal:true,removalRefusal:refusal};
+        if (req.preview) return preview;
+        throw beforeDeleteDispatch(previewRefusal(refusal.code,preview));
+    };
     const beforeDeleteDispatch = error => {
         if (!retire && !req.preview && req.remove === true) deleteRefusals.set(error, req);
         return error;
@@ -215,10 +226,15 @@ async function runGraph(d, req, retire = false) {
     if(nodeSelected&&(!req.nodeId||req.linkId!==undefined||req.remove))throw fail('REBUILD_INVALID_REQUEST');
     if(nodeSelected&&!req.preview&&req.expectedPreview?.length!==128)throw fail('REBUILD_PREVIEW_REQUIRED');
     const accepts=Object.hasOwn(req,'acceptClientChanges');
-    if(accepts&&(retire||req.preview||req.remove||req.expectedPreview?.length!==128||
+    if(!retire&&req.remove===true&&typeof req.preview==='boolean'&&!exactRemoval)throw beforeDeleteDispatch(fail('REBUILD_INVALID_REQUEST'));
+    if(exactRemoval&&!req.preview&&req.expectedPreview===undefined)throw beforeDeleteDispatch(fail('REBUILD_PREVIEW_REQUIRED'));
+    if(exactRemoval&&req.expectedPreview!==undefined&&(typeof req.expectedPreview!=='string'||
+        !/^(?:[a-f0-9]{64}|[a-f0-9]{128})(?![\s\S])/.test(req.expectedPreview)))
+        throw beforeDeleteDispatch(fail('REBUILD_INVALID_REQUEST'));
+    if(accepts&&(retire||req.preview||req.remove&&!exactRemoval||req.expectedPreview?.length!==128||
         (!nodeSelected&&!req.linkId)||typeof req.acceptClientChanges!=='string'||
-        !/^[a-f0-9]{64}(?![\s\S])/.test(req.acceptClientChanges)))throw fail('REBUILD_INVALID_REQUEST');
-    return d.global(async(verify = async()=>{})=>{
+        !/^[a-f0-9]{64}(?![\s\S])/.test(req.acceptClientChanges)))throw beforeDeleteDispatch(fail('REBUILD_INVALID_REQUEST'));
+    try { return await d.global(async(verify = async()=>{})=>{
         const inventory=await d.links(), explicitAnchor=inventory.find(row=>id(row)===req.linkId);
         const confirmedLinks=!req.preview && req.expectedPreview?.length===128;
         if (!explicitAnchor && !req.nodeId) {
@@ -250,7 +266,10 @@ async function runGraph(d, req, retire = false) {
             const anchor=nodeSelected?links.filter(row=>row.active===true&&!row.rebuildDelete)
                 .sort((a,b)=>id(a).localeCompare(id(b)))[0]:explicitAnchor;
             const removed=retirement?.incident ?? links.filter(row=>row.rebuildDelete===true || req.remove && id(row)===req.linkId);
-            if(!nodeSelected&&removed.length)await checkExtraExitBeforeDispatch(()=>d.assertExitsUnused?.(removed.map(id),retire?req.nodeId:undefined));
+            if(exactRemoval&&(removed.length!==1||removed[0]!==explicitAnchor))
+                return refuseRemoval(removalBlock('REBUILD_CONFLICTING_LINK_LIFECYCLE',ends(explicitAnchor)[0]));
+            const removalPlan=!nodeSelected&&removed.length ? await checkExtraExitBeforeDispatch(()=>d.assertExitsUnused?.(
+                removed.map(id),retire?req.nodeId:undefined,exactRemoval?{ordinaryRemoval:true}:undefined)) : undefined;
             const removedSet=new Set(removed);
             const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
             const withdrawal=req.remove&&explicitAnchor;
@@ -271,8 +290,8 @@ async function runGraph(d, req, retire = false) {
             progress?.success();
             progress?.start('servers');
             const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,extraNamingChanges,
-                ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership,lifecycleCard,scopedInputRefusal,survivingExits}=
-                await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor));
+                ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership,lifecycleCard,scopedInputRefusal,survivingExits,removal}=
+                await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor,removalPlan));
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
             const survivor=retire?createHmac('sha256',previewKey):null;
@@ -280,6 +299,7 @@ async function runGraph(d, req, retire = false) {
             if(retire)binding.push('retire',req.nodeId,req.mode);
             if(nodeSelected)binding.push('node',req.nodeId,lockedNodes,singleton);
             fingerprint.update(JSON.stringify(binding));
+            if(exactRemoval)fingerprint.update(linkSnapshotBytes({removal:{binding:removal?.binding,fallbacks:removal?.fallbacks}}));
             survivor?.update(JSON.stringify(['retire-survivors',binding]));
             // Even if the profiles are byte-identical, both REALITY endpoints
             // must still be the builds checked by the confirmed Preview.
@@ -391,13 +411,24 @@ async function runGraph(d, req, retire = false) {
                     }
                 }
             }
-            if(memberships.length&&!clientExtraChange){
-                safeClients=false;
-                if(singleton)singletonCompatible=false;
-            }
             const liveScoped=hasObservedScopedTransit(observedMain,links);
             const desiredScoped=transit?.after?.length>0;
             const scoped=liveScoped||desiredScoped||!!transit?.blocked||extraRelayScoped===true;
+            let removalMembership;
+            if(exactRemoval&&removal&&memberships.length===1&&memberships[0].change?.kind==='removed'&&safeClients&&
+                !scoped&&!accountScope&&!kcpVersions?.length&&clientAuthority!==false&&!clientPatch.length){
+                await verify();
+                removalMembership=await d.inspectRemovalMembership?.({nodes,links,desired,removed,preimages,candidates,memberships,
+                    checkSnapshot:()=>checkSnapshot(true)});
+                if(removalMembership){
+                    fingerprint.update(linkSnapshotBytes({removalMembership:removalMembership.binding}));
+                    clientPatch.push(removalMembership.clientPatch);
+                }
+            }
+            if(memberships.length&&!clientExtraChange&&!removalMembership){
+                safeClients=false;
+                if(singleton)singletonCompatible=false;
+            }
             if(observation){
                 // Compare both profiles on every original node and the original
                 // desired image. A clean Preview of a different draft is not proof.
@@ -413,7 +444,7 @@ async function runGraph(d, req, retire = false) {
             }
             const scopedNamingConfirmation=!req.preview&&isOrdinaryScopedPreview(req,true);
             const scopedConfirmation=!req.preview&&(scopedNamingConfirmation||isOrdinaryScopedPreview(req));
-            const lifecycle=memberships.length&&!retire ? admitLifecycle({request:req,nodes,links,preimages,candidates,
+            const lifecycle=memberships.length&&!retire&&!exactRemoval ? admitLifecycle({request:req,nodes,links,preimages,candidates,
                 card:lifecycleCard,transit,extraRelayScoped,membershipChanged:true,ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership}) : undefined;
             const lifecycleRefusal=lifecycle?.refusal;
             let ordinaryLifecycle;
@@ -520,7 +551,7 @@ async function runGraph(d, req, retire = false) {
             if(clientPatch.length&&clientAuthority!==undefined)fingerprint.update(linkSnapshotBytes({clientAuthority}));
             if(ordinaryLifecycle)report.find(row=>row.nodeId===req.nodeId).mainRestartCount=1;
             // The fixed-roster pair writer is never a fallback for Add/Drop.
-            const admissible=(!memberships.length||!!ordinaryLifecycle)&&protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
+            const admissible=!!removalMembership||(!memberships.length||!!ordinaryLifecycle)&&protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
                 (!naming||namingOnly||profileClientsChanged||nodeRoutingOnly||!!ordinaryScoped)&&
                 (!scoped||!!ordinaryLifecycle?.activateMembership||namingOnly||ordinaryScoped&&!!naming)&&
                 !accountScope&&!routingNodes.size&&singletonCompatible&&(nodeSelected||!!explicitAnchor)&&clientAuthority!==false;
@@ -537,7 +568,18 @@ async function runGraph(d, req, retire = false) {
             }
             const stale=req.expectedPreview!==undefined&&req.expectedPreview!==previewId;
             const clientAccepted=accepts&&!stale&&consent!==undefined&&req.acceptClientChanges===consent;
-            const result={allowed:(!memberships.length||!!ordinaryLifecycle)&&!accountExitPreviewOnly&&!transitBlocked&&singletonCompatible&&(!protectedChanged||clientAccepted)&&!routingNodes.size,nodes:report,previewId};
+            const result={allowed:(!memberships.length||!!ordinaryLifecycle||!!removalMembership)&&!accountExitPreviewOnly&&!transitBlocked&&singletonCompatible&&
+                (!protectedChanged||clientAccepted)&&!routingNodes.size&&(!exactRemoval||safeClients),nodes:report,previewId};
+            if(exactRemoval){
+                result.removal=true;
+                if(removal?.fallbacks?.length)result.removalFallbacks=removal.fallbacks;
+                if(!result.allowed&&!admissible){
+                    const nodeId=memberships[0]?.nodeId??ends(explicitAnchor)[0];
+                    result.removalRefusal=removalBlock(accountExitPreviewOnly?'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY':
+                        transitBlocked?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':
+                        routingNodes.size?'REBUILD_MAIN_ROUTING_SERVICE_REQUIRED':'REBUILD_CLIENT_CHANGE',nodeId,d.nodeName?.(nodeId));
+                }
+            }
             if(extra?.changes.length)result.extraInboundExitChanges=extra.changes;
             if(extraRelayPaths?.length)result.extraInboundRelayPaths=extraRelayPaths;
             if(clientChanges.length)result.clientChanges=clientChanges;
@@ -550,9 +592,9 @@ async function runGraph(d, req, retire = false) {
             if((scopedNoOp&&!accountScope)||accountActivation&&accountPlan.kind==='unchanged')result.noChanges=true;
             if(survivor)result.survivorPreview=linkVersion+survivor.digest('hex');
             if(d.nodeRole&&!scopedNoOp&&(req.preview||!result.allowed||stale))addExitImpacts(report,links,observedMain,candidates,d.nodeRole,d.nodeName,!!req.remove,transit);
-            async function checkSnapshot(scopedRead=false){
-                if(!scopedRead&&!nodeSelected&&!kcpVersions?.length&&!clientAccepted)return;
-                const fresh=await d.links();
+            async function checkSnapshot(scopedRead=false,session){
+                if(!exactRemoval&&!scopedRead&&!nodeSelected&&!kcpVersions?.length&&!clientAccepted)return;
+                const fresh=await d.links(session);
                 checkInactive(fresh);
                 const freshRetirement=retire?retirementScope(fresh,req.nodeId):null;
                 const singletonNow=await singletonFor(fresh);
@@ -586,6 +628,69 @@ async function runGraph(d, req, retire = false) {
             if(stale)throw beforeDeleteDispatch(previewRefusal('REBUILD_PREVIEW_CHANGED',result));
             await verify();
             progress?.success();
+            if(exactRemoval){
+                const memberId=removalMembership&&memberships[0].nodeId;
+                const peers=new Map([...pairs].filter(([nodeId])=>nodeId!==memberId));
+                let publishing=false, published=false, finished=false;
+                const recheck=async()=>{
+                    await verify();
+                    await checkSnapshot();
+                    await d.checkRemoval?.();
+                    await d.checkClientAuthority?.();
+                };
+                await d.checkActivation?.(nodes,undefined,{clientAccepted});
+                await recheck();
+                for(const {nodeId,profile,config} of preimages)
+                    if(!equal(await d.read(nodeId,profile,true),config))throw fail('REBUILD_PREVIEW_CHANGED');
+                await recheck();
+                const publishPeers=async()=>{
+                    if(publishing||finished)throw fail('REBUILD_LINK_CHANGED');
+                    publishing=true;
+                    progress?.start('prepare');
+                    if(d.stagePair)for(const [nodeId,pair] of peers){await verify(); await d.stagePair(nodeId,pair);}
+                    await recheck();
+                    for(const {nodeId,profile,config} of preimages)
+                        if(nodeId!==memberId&&!equal(await d.read(nodeId,profile,true),config))throw fail('REBUILD_PREVIEW_CHANGED');
+                    await d.prepareActivation?.([...peers.keys()]);
+                    await recheck();
+                    let index=0;
+                    for(const [nodeId,pair] of peers){
+                        progress?.start('publish',progressNodeName?.(nodeId),++index,peers.size);
+                        await verify();
+                        await d.putPair(nodeId,pair);
+                        progress?.success();
+                    }
+                    index=0;
+                    for(const [nodeId,pair] of peers){
+                        progress?.start('verify',progressNodeName?.(nodeId),++index,peers.size);
+                        for(const p of pair)if(!equal(await d.read(nodeId,p.profile,false,p.config),p.config)){
+                            progress?.readbackMismatch();
+                            throw fail('REBUILD_READBACK_MISMATCH');
+                        }
+                        progress?.success();
+                    }
+                    published=true;
+                };
+                const finish=async({mainSha256}={})=>{
+                    if(!published||finished||memberId&&!/^[a-f0-9]{64}$/.test(mainSha256??''))throw fail('REBUILD_LINK_CHANGED');
+                    progress?.start('finish');
+                    await recheck();
+                    await d.finish({nodes,desired,removed,candidates,removal,removalMembership,memberId,mainSha256,
+                        checkRemovalSnapshot:session=>checkSnapshot(true,session)});
+                    finished=true;
+                };
+                removalStarted=true;
+                const outcome=await (removalMembership?.activate??d.activateRemoval)({publishPeers,finish,verify:recheck});
+                const status=typeof outcome==='string'?outcome:outcome?.status;
+                if(status==='rolled-back'){
+                    if(d.removalPeersAttempted?.()??publishing)throw fail('REBUILD_DELETE_OUTCOME_UNKNOWN');
+                    return {...result,allowed:false,status};
+                }
+                if(status==='not-dispatched'&&!publishing)return {...result,allowed:false,status};
+                if(status==='unknown')return {...result,allowed:false,status};
+                if(!finished||status!==undefined&&status!=='applied')throw fail('REBUILD_DELETE_OUTCOME_UNKNOWN');
+                return result;
+            }
             if(ordinaryScoped){
                 if(!confirmedLinks||!scopedConfirmation||naming&&!clientAccepted)throw fail('REBUILD_PREVIEW_REQUIRED');
                 progress?.start('prepare');
@@ -711,6 +816,12 @@ async function runGraph(d, req, retire = false) {
             progress?.start('finish');
             await verify(); await d.finish({nodes,desired,removed,retirement,candidates,clientAccepted});return result;
         });
-    });
+    }); } catch (error) {
+        if(!exactRemoval||removalStarted)throw error;
+        const detail=error?.removalRefusal;
+        if(detail?.code===error.code&&typeof detail.nodeId==='string'&&/^[a-f0-9]{24}$/.test(detail.nodeId))
+            return refuseRemoval(removalBlock(detail.code,detail.nodeId,detail.nodeName));
+        throw beforeDeleteDispatch(error);
+    }
 }
-module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,defaultExitRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview};
+module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,defaultExitRefusedBeforeDispatch,exactRemovalRequest,liveScopedTransitionUnavailable,guardedTransitRefusal,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview};
