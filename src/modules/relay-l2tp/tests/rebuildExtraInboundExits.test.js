@@ -108,12 +108,13 @@ test('domain compiler refuses stale, inactive, retiring, wrong-source, relay and
     }
 });
 
-test('selection uses a full link ID and affects neither excluded scope nor inherited fail-closed default', () => {
+test('selection uses a full link ID, respects excluded scope and cannot bypass a tied shared default', () => {
     const input = fixture({ exitLinkId: ALT });
-    input.links[0].priority = input.links[2].priority;
     const config = main(composeRebuildProfiles(input));
     assert.equal(route(config, EXTRA), 'rebuild-rp-egress-00000065');
-    assert.equal(route(config, 'main-1'), 'block');
+    assert.equal(route(config, 'main-1'), 'fwd-00000064');
+    input.links[0].priority = input.links[2].priority;
+    assert.throws(() => composeRebuildProfiles(input), { code: 'REBUILD_DEFAULT_EXIT_AMBIGUOUS' });
     input.nodes[0].xray.extraInbounds[1].exitLinkId = `a${ALT.slice(1)}`;
     assert.throws(() => compileRebuildGraph(input), INVALID);
     input.links = [input.links.at(-1)];

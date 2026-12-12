@@ -15,6 +15,7 @@ const {checkAccountPorts}=require('./rebuildAccountPortPreview');
 const {ACCOUNT_EXIT_LAYOUT_LEGACY}=require('./rebuildRelayDirect');
 const {field:accountMapField,validatedAccountMap,observedAccountMap,singleAccountMapChange,applyAccountMapOnce,publishAccountMap,applyAccountOnce,prepareAccountMapSettlement}=require('./rebuildAccountApply');
 const {compileRebuildGraph}=require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+const {isDefaultExitRefusal}=require('../modules/relay-l2tp/domain/rebuildDefaultExit');
 const {buildTransitChannels}=require('../modules/relay-l2tp/services/rebuildTransitChannels');
 const {planSerialScopedTransition}=require('./rebuildTransitActivationPlan');
 const {createTransport,createBoundRelayTransport,createMainApplyTransport,profileBytes,profileSha256,hasAccountMapReceiver,
@@ -883,6 +884,15 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const state=(await installedStates([id],{})).get(id);
                 return hasDirectLifecycle(state)&&state.routeGroup==null&&state.routingMode==='follow-relay'&&state.routingVersion===1;
             },
+            async checkDefaultExitConflict(ids,links){
+                try {
+                    const nodes=await Node.find({_id:{$in:ids}}).select('_id role cascadeRole active type useCustomConfig').lean();
+                    compileRebuildGraph({nodes,links,affectedNodeIds:ids,refuseAmbiguousDefault:true});
+                } catch(error) {
+                    // Without proof of a current tie retain the stale refusal.
+                    if(isDefaultExitRefusal(error))throw error;
+                }
+            },
             async build(ids,links,retirement,singleton,anchor){
                 const readNodes=(majority,session)=>{
                     const query=Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${extraRelayPinField}${!retire&&!req.remove?` +${publicationField}`:''}`);
@@ -916,9 +926,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 let transit;
                 const extraRelayDesired=nodes.some(node=>node.xray?.extraInbounds?.some(inbound=>inbound?.relayExitNodeId!=null));
                 const extraRelayApplied=nodes.some(node=>hasPossiblyAppliedRelayExitPins(node[extraRelayPinField]));
+                const graph=compileRebuildGraph({nodes,links,affectedNodeIds:ids,refuseAmbiguousDefault:true});
+                const survivingExits=new Set(graph.nodeIds.filter(id=>graph.byNodeId.get(id).hasExit));
                 let extraRelayPaths;
                 if(extraRelayDesired||links.some(link=>link.rebuildExit!=null)){
-                    const graph=compileRebuildGraph({nodes,links,affectedNodeIds:ids});
                     if(extraRelayDesired){
                         extraRelayPaths=[];
                         for(const [nodeId,entry] of graph.byNodeId) for(const [index,{path}] of entry.extraInboundRelayExits??[]){
@@ -1126,7 +1137,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             ? {clientAuthority,extraEdit:{before:extraClientRoster.applied,after:editedExtraPublication.update}} : false;
                     }
                 }
-                return {coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,scopedInputRefusal,
+                return {coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,scopedInputRefusal,survivingExits,
                     accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,
                     ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true})}),candidates:candidates.map(p=>{
                     if(p.profile!=='main')return p;

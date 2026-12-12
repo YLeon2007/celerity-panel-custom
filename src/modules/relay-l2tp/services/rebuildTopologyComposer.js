@@ -218,7 +218,7 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
     requireRebuild(panelTls && typeof panelTls === 'object' && !Array.isArray(panelTls)
         && (panelTls.serverName === undefined || typeof panelTls.serverName === 'string'), 'REBUILD_INVALID_PANEL_TLS');
     const options = { panelTls };
-    const graph = compileRebuildGraph({ nodes, links, affectedNodeIds });
+    const graph = compileRebuildGraph({ nodes, links, affectedNodeIds, refuseAmbiguousDefault: true });
     const { channels, byRelay, byIngress } = planAccountExitChannels(graph, { accountExitsByRelay, chainApply, resolveAccountExit });
     const occupied = collectOccupiedAccountPorts(occupiedPortsByNode);
     const projected = projectLinks(graph, channels, options, dialerVersions);

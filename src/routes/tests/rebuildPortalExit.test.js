@@ -1,10 +1,11 @@
 'use strict';
 
 const { operationErrorMessage: copy } = require('../../services/rebuildOperationErrors');
+const { t: translate, i18nMiddleware } = require('../../middleware/i18n');
 
 process.env.C3_REBUILD_ENABLED = 'true';
 const assert = require('node:assert/strict');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const test = require('node:test');
 const express = require('express');
 const { Types: { ObjectId }, mongo: { BSON } } = require('mongoose');
@@ -67,7 +68,7 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority,
         mode: 'reverse', active: true, tunnelPort: 44001, tunnelSecurity: 'none', tunnelProtocol: 'vless', tunnelEncryption: 'none',
         tunnelUuid: '3558f625-6822-4565-8dfb-d9460b33d312' }), Link.castObject({
         _id: ids.otherExit, portalNode: ids.relay, bridgeNode: ids.otherBridge, name: 'West', mode: 'forward',
-        active: true, tunnelPort: 44002, tunnelSecurity: 'none', tunnelProtocol: 'vless', tunnelEncryption: 'none',
+        active: true, priority: 150, tunnelPort: 44002, tunnelSecurity: 'none', tunnelProtocol: 'vless', tunnelEncryption: 'none',
         tunnelUuid: '127631bf-c944-4260-ab85-8ce1440f1094' })];
     let held = false, failReadback = false;
     const effects = [];
@@ -82,7 +83,7 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority,
             finally { held = false; }
         } },
         env, createRelayDirect, serialMainAuthority,
-        cache: { invalidateAllSubscriptions: async () => {} },
+        cache: { invalidateAllSubscriptions: async () => { effects.push('cache'); } },
         sync: { _getUsersForNode: async () => [] },
         connect(node) {
             assert.ok(held);
@@ -105,7 +106,7 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority,
             const x = k.split('.').reduce((o, key) => o?.[key], row);
             if (k === '$or') return v.some(part => matches(row, part));
             if (v?.$in) return v.$in.some(y => String(y) === String(x));
-            if (v?.$ne !== undefined) return v.$ne !== x;
+            if (v?.$ne !== undefined) return v.$ne instanceof ObjectId ? !v.$ne.equals(x) : v.$ne !== x;
             if (v?.$exists !== undefined) return (x !== undefined) === v.$exists;
             return v === null ? x == null : v instanceof ObjectId ? v.equals(x) : x === v;
         });
@@ -136,7 +137,10 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority,
         [require('../../modules/relay-l2tp/models/relayL2tpStateModel'), []],
         [require('../../modules/relay-l2tp/models/cascadeTopologyStateModel'), []],
         [require('../../modules/relay-l2tp/models/l2tpUserModel'), []]]) {
-        t.mock.method(model.collection, 'find', (f, o) => ({ toArray: async () => read(docs, f, o) }));
+        t.mock.method(model.collection, 'find', (f, o) => ({ toArray: async () => {
+            if (model === Link && f['geoRouting.enabled']?.$ne === true) assert.ok(held, 'priority read must hold the draft lock');
+            return read(docs, f, o);
+        } }));
         t.mock.method(model.collection, 'findOne', async (f, o) => read(docs, f, o)[0] ?? null);
     }
     const sessionDB = new class FixtureTransaction {}();
@@ -163,21 +167,157 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority,
     });
     t.mock.method(require('../../services/cascadeService'), '_invalidateTopologyCache', () => {});
     const app = express();
+    app.use(i18nMiddleware);
     app.use('/api/cascade', require('../../middleware/auth'), routerForRebuild({ service, env }));
     app.use('/api/cascade', require('../../middleware/auth'), require('../cascade'));
     app.use('/api/mcp', require('../../middleware/auth'), require('../mcp'));
     t.mock.method(require('../../services/rebuildService'), 'createRebuildService', () => service);
     const mcp = require('../../services/mcpService');
     const tool = (name, args, scopes = ['nodes:read', 'nodes:write']) => mcp.callTool(name, args, { scopes });
-    const session = { authenticated: true };
+    const session = { authenticated: true, adminUsername: 'fixture' };
     const headers = { 'x-csrf-token': issuePanelCsrfToken({ session }), 'content-type': 'application/json', 'content-length': '1' };
-    async function send(method, path, body) {
-        const result = await request(app, `/api/cascade${path}`, { method, session, headers, body });
+    async function send(method, path, body, extraHeaders = {}) {
+        const result = await request(app, `/api/cascade${path}`, { method, session, sessionID: 'fixture-session',
+            headers: { ...headers, ...extraHeaders }, body });
         return { status: result.status, json: JSON.parse(result.body) };
     }
+    async function mcpSend(args, lang = 'en') {
+        const result = await request(app, '/api/mcp', { session, headers: { ...headers, 'accept-language': lang }, body: {
+            jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'manage_cascade', arguments: args },
+        } });
+        assert.equal(result.status, 200);
+        const frame = JSON.parse(result.body.match(/^data: (.+)$/m)[1]);
+        const body = JSON.parse(frame.result.content[0].text);
+        assert.equal(frame.result.isError, body.error ? true : undefined);
+        return body;
+    }
     return { service, env, nodes, rows, profiles, effects, send, tool, insert, update, app, session, headers,
-        failReadback: enabled => { failReadback = enabled; } };
+        mcpSend, failReadback: enabled => { failReadback = enabled; } };
 }
+
+const defaultRule = profile => profile.routing.rules.find(rule => rule.ruleTag === 'rebuild-policy-default');
+const defaultExitCode = 'REBUILD_DEFAULT_EXIT_AMBIGUOUS';
+const conflictKey = 'network.rebuildDefaultExitConflict', blockedKey = 'network.rebuildDefaultExitBlocked';
+const geoRoute = { enabled: true, domains: ['full:geo.example.invalid'] };
+const defaultExitError = (lang, priority, linkNames) => ({ code: defaultExitCode,
+    ...(priority !== undefined && { priority, linkNames }),
+    message: priority === undefined ? translate(blockedKey, lang) : translate(conflictKey, lang)
+        .replace(/\{(priority|links)\}/g, (_, key) => key === 'priority' ? priority : linkNames.join(', ')),
+});
+
+for (const role of ['portal', 'relay']) {
+    test(`REST and MCP serialize ${role} draft priorities and reject conflicting edits`, async t => {
+        const { rows, send, mcpSend, insert, update, effects } = fixture(t, { transport: true });
+        // Another source shares priority 100. An inactive row and two geo
+        // rows from this source must not influence the allocation.
+        if (role === 'relay') {
+            rows[0].portalNode = new ObjectId(ids.portal);
+            rows[0].bridgeNode = new ObjectId(ids.relay);
+        }
+        rows[1].portalNode = new ObjectId(ids[role]);
+        rows[1].active = false;
+        rows[1].priority = 900;
+        const from = { ...create, portalNodeId: ids[role], bridgeNodeId: role === 'portal' ? ids.relay : ids.bridge };
+        const post = (name, tunnelPort, extra) => send('POST', '/links', { ...from, name, tunnelPort, ...extra });
+        const viaMcp = (action, data, id) => mcpSend({ action, ...(id && { id }), data }, 'zh-CN');
+        const priorityOf = ({ linkId }) => rows.find(row => String(row._id) === linkId)?.priority;
+        const inactive = rows[1];
+        const geo = await post('Geo high', 44100, { geoRouting: geoRoute, priority: 200 });
+        assert.equal(geo.status, 200);
+        assert.equal(priorityOf(geo.json), 200);
+        const first = await post('First', 44101);
+        assert.equal(first.status, 200);
+        assert.equal(priorityOf(first.json), 100);
+        assert.equal(first.json.priorityAdjusted, undefined);
+        const geoEqual = await post('Geo equal', 44102, { geoRouting: geoRoute, priority: 100 });
+        assert.equal(geoEqual.status, 200);
+        assert.equal(priorityOf(geoEqual.json), 100);
+        assert.equal(geoEqual.json.priorityAdjusted, undefined);
+        const second = await viaMcp('create', { ...from, name: 'Second', tunnelPort: 44103 });
+        assert.equal(second.success, true);
+        assert.equal(priorityOf(second), 110);
+        assert.deepEqual({ priorityAdjusted: second.priorityAdjusted, priority: second.priority, priorityConflict: second.priorityConflict },
+            { priorityAdjusted: true, priority: 110, priorityConflict: { priority: 100, linkNames: ['First'] } });
+        const third = await post('Third', 44104, { priority: 100, autoDeploy: true });
+        assert.equal(third.status, 200, JSON.stringify(third.json));
+        assert.equal(third.json.status, 'awaiting_preview');
+        assert.equal(third.json.desiredSaved, true);
+        assert.equal(priorityOf(third.json), 120);
+        assert.deepEqual({ priorityAdjusted: third.json.priorityAdjusted, priority: third.json.priority, priorityConflict: third.json.priorityConflict },
+            { priorityAdjusted: true, priority: 120, priorityConflict: { priority: 100, linkNames: ['First'] } });
+        assert.deepEqual(await send('PUT', `/links/${second.linkId}`, { priority: 100 }, { 'accept-language': 'ru' }),
+            { status: 409, json: { error: defaultExitError('ru', 100, ['First']) } });
+        assert.deepEqual(await viaMcp('update', { priority: 100 }, second.linkId),
+            { status: 409, code: defaultExitCode, error: defaultExitError('zh-CN', 100, ['First']) });
+        assert.equal(priorityOf(second), 110);
+        assert.equal(rows[1], inactive);
+        assert.equal(insert.mock.callCount(), 5);
+        assert.equal(update.mock.callCount(), 0);
+        assert.ok(!effects.some(effect => ['stage', 'activate', 'finish', 'cache'].includes(effect)));
+    });
+}
+
+test('mounted Preview and Apply refuse legacy duplicate default priorities before opening hosts', async t => {
+    const { rows, profiles, effects, send, mcpSend, update } = fixture(t, { transport: true });
+    const selector = { linkId: ids.exit };
+    const before = await send('POST', '/rebuild/preview', selector);
+    assert.equal(before.json.allowed, true);
+    assert.equal((await send('POST', '/topology/deploy', { ...selector, expectedPreview: before.json.previewId })).status, 200);
+    assert.equal(defaultRule(profiles.get(ids.relay).main).outboundTag, egressTag({ id: ids.exit, mode: 'reverse' }));
+    // Old stored data can still contain ties. The previous Preview token
+    // reflects different rows, and the old-format token skips that check.
+    rows[1].priority = 100;
+    const removalAnchor = { ...rows[1], _id: new ObjectId(ids.portalLink), portalNode: new ObjectId(ids.portal),
+        bridgeNode: new ObjectId(ids.relay), tunnelPort: 44107, rebuildApplied: null };
+    rows.push(removalAnchor);
+    effects.length = 0;
+    const snapshot = structuredClone(profiles), updates = update.mock.callCount();
+    for (const lang of ['ru', 'en', 'zh-CN']) {
+        const headers = { 'accept-language': lang };
+        const error = defaultExitError(lang, 100, ['East', 'West']);
+        assert.deepEqual(await send('POST', '/rebuild/preview', selector, headers), { status: 409, json: { error } });
+        const operationId = randomUUID();
+        assert.deepEqual(await send('POST', '/topology/deploy', { ...selector, expectedPreview: before.json.previewId },
+            { ...headers, 'x-rebuild-operation-id': operationId }),
+        { status: 409, json: { error, operationId, applyOutcome: 'not-dispatched' } });
+        assert.deepEqual(await send('POST', `/links/${ids.exit}/deploy`, { expectedPreview: 'a'.repeat(64) }, headers),
+            { status: 409, json: { error } });
+        assert.deepEqual((await mcpSend({ action: 'preview_remove', id: ids.portalLink }, lang)).error, error);
+        assert.deepEqual((await mcpSend({ action: 'delete', id: ids.portalLink, expectedPreview: 'a'.repeat(64) }, lang)).error, error);
+    }
+    assert.deepEqual(effects, []);
+    assert.deepEqual(profiles, snapshot);
+    assert.equal(update.mock.callCount(), updates);
+});
+
+for (const mode of ['forward', 'reverse']) test(`a working shared ${mode} tunnel cannot become block with a surviving geo exit, but the last exit can be removed`, async t => {
+    const { rows, profiles, effects, send, update } = fixture(t, { transport: true });
+    rows.splice(1);
+    rows[0].mode = mode;
+    const selector = { linkId: ids.exit };
+    assert.equal((await send('POST', '/rebuild/preview', selector)).json.allowed, true);
+    // A geo-only graph can start with a blocked default.
+    rows[0].geoRouting = geoRoute;
+    assert.equal((await send('POST', '/rebuild/preview', selector)).json.allowed, true);
+    delete rows[0].geoRouting;
+    const initial = await send('POST', '/rebuild/preview', selector);
+    assert.equal((await send('POST', '/topology/deploy', { ...selector, expectedPreview: initial.json.previewId })).status, 200);
+    assert.equal(defaultRule(profiles.get(ids.relay).main).outboundTag, egressTag({ id: ids.exit, mode }));
+    rows[0].geoRouting = geoRoute;
+    effects.length = 0;
+    const snapshot = structuredClone(profiles), updates = update.mock.callCount();
+    const headers = { 'accept-language': 'en' }, error = defaultExitError('en');
+    assert.deepEqual(await send('POST', '/rebuild/preview', selector, headers), { status: 409, json: { error } });
+    assert.deepEqual(await send('POST', '/topology/deploy', { ...selector, expectedPreview: 'a'.repeat(64) }, headers),
+        { status: 409, json: { error } });
+    assert.ok(!effects.some(effect => ['stage', 'activate', 'finish', 'cache'].includes(effect)));
+    assert.deepEqual(profiles, snapshot);
+    assert.equal(update.mock.callCount(), updates);
+    const removal = await send('POST', '/rebuild/preview', { ...selector, remove: true });
+    assert.equal(removal.json.allowed, true);
+    assert.equal((await send('DELETE', `/links/${ids.exit}`, { expectedPreview: removal.json.previewId })).status, 200);
+    assert.equal(rows.length, 0);
+});
 
 test('mounted Rebuild API rejects malformed exit selectors before draft or transport effects', async t => {
     const { send, insert, update, effects } = fixture(t);
@@ -509,7 +649,9 @@ test('mounted REST/MCP resolve a terminal bridge and guard its applied path on r
     nodes.push({ _id: tail, name: 'Tail relay', cascadeRole: 'relay', type: 'xray', active: true });
     const via = { ...rows[0], _id: transit, bridgeNode: tail, priority: 1 };
     rows[0].portalNode = tail;
-    rows.push(via, { ...via, _id: new ObjectId('00000000000000000000000c') });
+    // Both direct legs qualify for the explicitly selected terminal bridge;
+    // only the unrestricted leg qualifies for the shared default.
+    rows.push(via, { ...rows[0], _id: new ObjectId('00000000000000000000000c'), geoRouting: geoRoute });
     const spec = { ...create, rebuildExit: choose(ids.bridge, false) };
     const code = 'REBUILD_PORTAL_EXIT_AMBIGUOUS';
     assert.deepEqual(await send('POST', '/links', spec), { status: 409, json: { error: { code } } });
@@ -813,7 +955,7 @@ for (const chainApply of [false, true]) {
             const result = await send('POST', `${path}/deploy`, { expectedPreview: report.previewId });
             assert.equal(result.status, 200, JSON.stringify(result.json));
             assert.deepEqual(effects.filter(effect => effect !== 'connect'), [
-                ...Array(4).fill('stage'), ...Array(4).fill('activate'), ...Array(4).fill('readback'), 'finish',
+                ...Array(4).fill('stage'), ...Array(4).fill('activate'), ...Array(4).fill('readback'), 'finish', 'cache',
             ]);
         };
         await apply(await preview());

@@ -8,6 +8,8 @@ const {refuseStaleKcpPreview}=require('./rebuildKcpAdmission');
 const {hasAccountProfile,planAccountApply}=require('./rebuildAccountApply');
 const {summarize,matchesMembership,proveManagedMembership,admitLifecycle}=require('./rebuildClientChanges');
 const {isExtraInboundExitRefusal}=require('./rebuildExit');
+const {defaultExitError,isDefaultExitRefusal}=require('../modules/relay-l2tp/domain/rebuildDefaultExit');
+const {REBUILD_POLICY_RULE_PREFIX,egressTag}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {ordinaryScopedReasons:scopedReason,isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,
     projectNativeTransitRefusal}=require('./rebuildOrdinaryScopedRefusals');
 // The preview fingerprint is opaque and expires when the panel restarts.
@@ -51,6 +53,23 @@ const previewForError = error => publicPreviews.get(error);
 // Only these coordinator branches can attest the phase for this exact input.
 const deleteRefusals = new WeakMap();
 const deleteRefusedBeforeDispatch = (error, request) => !!request && deleteRefusals.get(error) === request;
+const defaultExitRefusals = new WeakMap();
+const defaultExitRefusedBeforeDispatch = (error, request) => !!request && defaultExitRefusals.get(error) === request;
+function sharedDefaultLost(before, after, removedExitTags) {
+    const shared = config => (config?.routing?.rules ?? []).find(rule => rule.ruleTag === `${REBUILD_POLICY_RULE_PREFIX}default`);
+    const previous = shared(before), next = shared(after);
+    if (next?.outboundTag !== 'block' || !previous?.inboundTag?.some(tag => next.inboundTag?.includes(tag))) return false;
+    const tag = previous.outboundTag;
+    // Checked Remove already previews this explicit withdrawal. A remaining
+    // geo-only route is valid once the operator removes the old default.
+    if (removedExitTags?.has(tag)) return false;
+    if (/^fwd-[a-f0-9]{8}$/.test(tag)) {
+        return before.outbounds?.some(out => out.tag === tag && ['vless','vmess'].includes(out.protocol));
+    }
+    const reverse = /^rebuild-rp-egress-([a-f0-9]{8})$/.exec(tag);
+    return reverse && before.inbounds?.some(inbound => inbound.tag === `rebuild-rp-conn-${reverse[1]}` &&
+        inbound.protocol === 'vless' && inbound.settings?.clients?.some(client => client.reverse?.tag === tag));
+}
 const id = obj => String(obj?._id ?? obj);
 const ends = row => [id(row.portalNode), id(row.bridgeNode)];
 const incidentTo = (row, nodeId) => [...ends(row), ...[row.source,row.target,row.rebuildApplied?.listener]
@@ -176,6 +195,14 @@ async function runGraph(d, req, retire = false) {
         if (!retire && !req.preview && req.remove === true) deleteRefusals.set(error, req);
         return error;
     };
+    const refuseDefaultBeforeDispatch = error => {
+        defaultExitRefusals.set(error, req);
+        return beforeDeleteDispatch(error);
+    };
+    const checkDefaultBeforeDispatch = async read => {
+        try { return await read(); }
+        catch (error) { throw isDefaultExitRefusal(error) ? refuseDefaultBeforeDispatch(error) : error; }
+    };
     const checkExtraExitBeforeDispatch = async read => {
         try { return await read(); }
         catch (error) { throw isExtraInboundExitRefusal(error) ? beforeDeleteDispatch(error) : error; }
@@ -220,21 +247,27 @@ async function runGraph(d, req, retire = false) {
                 .sort((a,b)=>id(a).localeCompare(id(b)))[0]:explicitAnchor;
             const removed=retirement?.incident ?? links.filter(row=>row.rebuildDelete===true || req.remove && id(row)===req.linkId);
             if(!nodeSelected&&removed.length)await checkExtraExitBeforeDispatch(()=>d.assertExitsUnused?.(removed.map(id),retire?req.nodeId:undefined));
+            const removedSet=new Set(removed);
+            const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
+            const withdrawal=req.remove&&explicitAnchor;
+            const removedExitTags=withdrawal&&new Set(['forward','reverse'].map(mode=>egressTag({id:id(withdrawal),mode})));
             // Bind both the working rows and the profiles to the opaque token.
             // Separate digests let Apply identify row drift before composing.
             const linkVersion=fingerprintLinks(retirement?links:inputs(inventory));
             if(retirement)retirement.version=linkVersion;
             if(confirmedLinks && !req.expectedPreview.startsWith(linkVersion)) {
+                // A stale confirmation still cannot arm a writer. Surface a
+                // current duplicate when a fresh read proves the conflict.
+                if(!retire&&!req.remove&&d.checkDefaultExitConflict)
+                    await checkDefaultBeforeDispatch(()=>d.checkDefaultExitConflict(nodes,desired));
                 throw beforeDeleteDispatch(fail('REBUILD_LINK_CHANGED'));
             }
             if(links.some(row=>row.lifecycle||nodeSelected&&row.rebuildDelete)) throw fail('REBUILD_CONFLICTING_LINK_LIFECYCLE');
             if(retire)checkRetirementLinks(links);
-            const removedSet=new Set(removed);
-            const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
             progress?.success();
             progress?.start('servers');
-            const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,ordinaryMain,ordinaryMembership,lifecycleCard,scopedInputRefusal}=
-                await d.build(nodes,desired,retirement,singleton,explicitAnchor);
+            const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,ordinaryMain,ordinaryMembership,lifecycleCard,scopedInputRefusal,survivingExits}=
+                await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor));
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
             const survivor=retire?createHmac('sha256',previewKey):null;
@@ -267,6 +300,9 @@ async function runGraph(d, req, retire = false) {
                 const profiles=[], inbounds=[];
                 for(const p of pair){
                     const before=await checkExtraExitBeforeDispatch(()=>d.read(nodeId,p.profile,true));
+                    if(p.profile==='main'&&survivingExits?.has(nodeId)&&sharedDefaultLost(before,p.config,
+                        withdrawal&&ends(withdrawal)[0]===nodeId?removedExitTags:undefined))
+                        throw refuseDefaultBeforeDispatch(defaultExitError());
                     preimages.push({nodeId,profile:p.profile,config:before});
                     if(p.profile==='main')observedMain.set(nodeId,before);
                     exactProfiles&&=equal(before,p.config);
@@ -616,4 +652,4 @@ async function runGraph(d, req, retire = false) {
         });
     });
 }
-module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview};
+module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,defaultExitRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview};

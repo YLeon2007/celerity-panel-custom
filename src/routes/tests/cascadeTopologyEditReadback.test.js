@@ -56,6 +56,7 @@ test('mounted Rebuild edit round-trips explicit tunnel encryption without backfi
         active: true, status: 'pending', mode: 'forward', tunnelPort: 24443, tunnelTransport: 'tcp',
         tunnelProtocol: 'vless', tunnelSecurity: 'none', tunnelUuid: '11111111-2222-4333-8444-555555555555' };
     t.mock.method(Node.collection, 'find', (filter, options) => ({ toArray: async () => read(nodes, filter, options) }));
+    t.mock.method(Link.collection, 'find', (filter, options) => ({ toArray: async () => read([row], filter, options) }));
     t.mock.method(Link.collection, 'findOne', async (filter, options) => read([row], filter, options)[0]);
     const writes = t.mock.method(Link.collection, 'updateOne', async (filter, update) => {
         assert.ok(matches(row, filter));
