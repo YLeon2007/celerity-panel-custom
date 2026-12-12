@@ -7,12 +7,12 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { isDeepStrictEqual: equal } = require('node:util');
-const { makeLocks, withNodes } = require('../rebuildLocks');
+const { makeLocks, withNodes, noDispatchHandedBack } = require('../rebuildLocks');
 const { createFileCutoverJournal, reserveOrdinaryCutover } = require('../rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
 const { planOrdinaryScopedActivation, activateOrdinaryScoped } = require('../rebuildOrdinaryScopedApply');
 const { markNativeFailure } = require('../rebuildOrdinaryScopedNativeDiagnostics');
-const { scopedUnknownRefusalForError, projectOperationTransitRefusal } = require('../rebuildOrdinaryScopedRefusals');
+const { scopedUnknownRefusalForError, projectOperationTransitRefusal, verifyScopedConnection } = require('../rebuildOrdinaryScopedRefusals');
 
 const { deriveOrdinaryScopedStageImages } = require('../rebuildOrdinaryScopedStageImages');
 const { stockFixture, P: portal, R: receiver, S: downstream, IDLE: idle, EAST, THIRD, sha, row } = require('./helpers/stockOrdinaryScoped');
@@ -81,7 +81,17 @@ function fixture(t, fault, stock = stockFixture(EAST, THIRD), preceding) {
     if (fault === 'opening-generation') change(idle, fs.readFileSync(file(idle, 'main')));
     const adapter = {
         protocol: 'ordinary-scoped-exact-v1',
-        async verifyScope(value) { identity = value; return scopeHeld; },
+        async verifyScope(value) {
+            identity = value;
+            if (fault?.startsWith('opening-ssh') && store.row?.cutover &&
+                (fault !== 'opening-ssh-prepared' || journal.read(value.scope).barriers.length)) {
+                await verifyScopedConnection({ async verifyMainConnection(note) {
+                    if (fault !== 'opening-ssh-unbranded') note('connection');
+                    throw Object.assign(Error('fixture-private SSH failure'), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
+                } }, idle);
+            }
+            return scopeHeld;
+        },
         async readProfile(node, profile) { return read(node, profile); },
         async readMainPreimage(node) {
             return { ...read(node, 'main'), metadata: metadata(node) };
@@ -132,7 +142,7 @@ function fixture(t, fault, stock = stockFixture(EAST, THIRD), preceding) {
             if (reply.type === 'refused') return { outcome: 'refused', pin: read(ctx.nodeId, 'main'), evidence: Buffer.from('fixture no-effect certificate') };
             if (reply.type === 'ack') return { outcome: 'applied', pin: reply.pin, evidence: Buffer.from('fixture settled runtime certificate') };
         },
-        async close() { trace.push('close'); return fault !== 'close'; },
+        async close() { trace.push('close'); return !['close', 'opening-ssh-drain'].includes(fault); },
     };
     const run = () => locks.run((verify, retain) => withNodes(input.nodes.map(n => n.id), () => activateOrdinaryScoped({
         plan, journal, artifacts, adapter, verify, retain,
@@ -423,8 +433,68 @@ test('native refusal at first handoff is not the legacy no-dispatch disposition'
     assert.equal(f.store.row, null);
 });
 
-for (const frame of ['intent', 'ack']) test(`lost ${frame} fsync reply blocks the next effect despite a visible frame`, async t => {
-    const f = fixture(t), sync = fs.fsyncSync;
+for (const fault of ['opening-ssh', 'opening-ssh-prepared', 'opening-ssh-unbranded', 'opening-ssh-drain', 'opening-ssh-owner',
+    'opening-ssh-promote-ack', 'opening-ssh-tail-replaced', 'opening-ssh-delete-ack']) {
+    test(`${fault}: promoted handback requires the acknowledged opening, owner, journal and drain`, async t => {
+        const f = fixture(t, fault, fault === 'opening-ssh-prepared' ? stockFixture(EAST, null) : undefined);
+        const released = ['opening-ssh', 'opening-ssh-prepared'].includes(fault);
+        if (fault === 'opening-ssh-promote-ack') {
+            const update = f.store.updateMany;
+            t.mock.method(f.store, 'updateMany', async (...args) => {
+                await update(...args);
+                throw Error('promotion ACK lost');
+            });
+        } else if (fault === 'opening-ssh-owner') {
+            const find = f.store.findOne;
+            t.mock.method(f.store, 'findOne', async q => {
+                if (f.store.row?.cutover && f.trace.includes('close')) return null;
+                return find(q);
+            });
+        } else if (fault === 'opening-ssh-tail-replaced') {
+            const find = f.store.findOne;
+            let replaced = false;
+            t.mock.method(f.store, 'findOne', async q => {
+                const scope = f.store.row?.cutover?.scope;
+                if (!replaced && scope && f.journal.read(scope)?.status === 'not-dispatched') {
+                    const file = path.join(f.directory, fs.readdirSync(f.directory)[0]);
+                    fs.copyFileSync(file, file + '.copy');
+                    fs.renameSync(file + '.copy', file);
+                    replaced = true;
+                }
+                return find(q);
+            });
+        } else if (fault === 'opening-ssh-delete-ack') {
+            t.mock.method(f.store, 'deleteMany', async () => { throw Error('delete ACK lost'); });
+        }
+        if (released) {
+            const result = await f.run();
+            assert.equal(noDispatchHandedBack(result), true);
+            assert.deepEqual(result, { status: 'not-dispatched', retryAllowed: false,
+                transitRefusal: { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail: { code: 'SCOPE:SSH', nodeId: idle } } });
+            assert.deepEqual(f.store.trace, ['promote', 'delete']);
+            assert.equal(f.store.row, null);
+        } else {
+            const code = fault === 'opening-ssh-delete-ack' ? 'REBUILD_LOCK_RELEASE_UNCONFIRMED' : unknownCode;
+            await assert.rejects(f.run, { code });
+            assert.deepEqual(f.store.trace, ['promote']);
+            assert.ok(f.store.row.cutover);
+        }
+        assert.deepEqual(f.dispatches, []);
+        assert.equal(f.trace.filter(x => x === 'close').length, 1);
+        const tail = f.journal.read(f.identity.scope);
+        if (fault === 'opening-ssh-promote-ack') assert.equal(tail, null);
+        else {
+            const terminal = released || ['opening-ssh-tail-replaced', 'opening-ssh-delete-ack'].includes(fault);
+            assert.equal(tail.status === 'not-dispatched', terminal);
+            assert.equal(tail.pending, null);
+            assert.deepEqual(tail.confirmed, []);
+            if (fault === 'opening-ssh-prepared') assert.deepEqual(tail.barriers.map(x => x.phase), ['prepared']);
+        }
+    });
+}
+
+for (const frame of ['intent', 'ack', 'no-dispatch']) test(`lost ${frame} fsync reply blocks the next effect despite a visible frame`, async t => {
+    const f = fixture(t, frame === 'no-dispatch' ? 'opening-ssh' : undefined), sync = fs.fsyncSync;
     let faulted = false;
     t.mock.method(fs, 'fsyncSync', fd => {
         const file = fs.readlinkSync(`/proc/self/fd/${fd}`);
@@ -436,10 +506,11 @@ for (const frame of ['intent', 'ack']) test(`lost ${frame} fsync reply blocks th
     await assert.rejects(f.run, { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN', retryAllowed: false });
     assert.equal(faulted, true);
     const effects = f.trace.filter(item => item[0] === 'forward' || item[0] === 'rollback');
-    assert.deepEqual(effects, frame === 'intent' ? [] : [['forward', 'prepare', downstream]]);
+    assert.deepEqual(effects, frame === 'ack' ? [['forward', 'prepare', downstream]] : []);
     const saved = createFileCutoverJournal({ directory: f.directory }).read(f.store.row.cutover.scope);
-    assert.equal(saved.confirmed.length, frame === 'intent' ? 0 : 1);
+    assert.equal(saved.confirmed.length, frame === 'ack' ? 1 : 0);
     assert.equal(Boolean(saved.pending), frame === 'intent');
+    if (frame === 'no-dispatch') assert.equal(saved.status, 'not-dispatched');
 });
 
 test('retire refusal restores the old receiver before reverting ingress; inverse loss stops immediately', async t => {

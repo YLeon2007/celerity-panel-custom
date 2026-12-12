@@ -187,9 +187,17 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
         assert.equal(peers.has(id), false, 'one original connector per peer per request');
         const row = profile => bySlot.get(`${id}:${profile}`);
         const transport = {
-            async attest() { events.push('attest'); },
+            async attest(options) { events.push('attest'); faults.attestOptions?.push([id, options]); },
             async requireSupportedCore() {},
-            async verifyMainConnection() { return !faults.unverifiedConnection && peers.get(id) === transport && !!(store ? store.owner : owner); },
+            async verifyMainConnection(note) {
+                const tail = store?.owner?.cutover && faults.journal?.read(store.owner.cutover.scope);
+                if (id === faults.offlineNode && (!faults.offlineAfter ||
+                    tail && (faults.offlineAfter === 'promote' || tail.pending))) {
+                    note?.('connection');
+                    throw Object.assign(privateObservationError(), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
+                }
+                return !faults.unverifiedConnection && peers.get(id) === transport && !!(store ? store.owner : owner);
+            },
             async readOrdinaryScopedDirectAuthority() { return 'unverified fixture DIRECT receipt'; },
             mainConnectionIssue() { return peers.get(id) === transport ? undefined : 'closed fixture reader'; },
             async read(profile) { return JSON.parse(row(profile).bytes); },
@@ -1029,6 +1037,60 @@ test('mounted scoped Apply reports unjoined acquisition without claiming handbac
     assert.equal(store.commits.length, 0);
     assert.deepEqual(readdirSync(PATHS.journal), []);
     assert.deepEqual(snapshot(), before);
+});
+
+for (const offlineAfter of ['held', 'promote', 'intent']) test(`mounted scoped Apply loses original SSH at ${offlineAfter}`, async t => {
+    const host = scopedHostModel(), faults = { attestOptions: [] };
+    const mounted = await mountStockScoped(t, async (...args) => {
+        const native = await host.prepareNative(...args);
+        return { ...native, async verifyOpening(...input) {
+            const verified = await native.verifyOpening(...input);
+            faults.offlineNode = R;
+            if (offlineAfter !== 'held') faults.offlineAfter = offlineAfter;
+            return verified;
+        } };
+    }, { business: true, hostWindow: host.hostWindow, faults });
+    const { app, store, PATHS, send, snapshot } = mounted;
+    const before = snapshot();
+    const preview = await send('/rebuild/preview', { linkId: FIRST });
+    assert.deepEqual([preview.status, preview.body.allowed], [200, true]);
+    const roster = faults.attestOptions.splice(0).map(([nodeId, options]) => {
+        assert.equal(options, undefined);
+        return nodeId;
+    });
+    assert.ok(roster.includes(R));
+    const id = randomUUID();
+    if (offlineAfter !== 'held') {
+        faults.journal = { read: scope => createFileCutoverJournal({ directory: PATHS.journal }).read(scope) };
+    }
+    const apply = await send(`/links/${FIRST}/deploy`, { expectedPreview: preview.body.previewId }, id);
+    assert.deepEqual(faults.attestOptions, roster.map(nodeId => [nodeId, { retryInitialConnect: true }]));
+    const polled = await app.poll(id);
+    assert.equal(store.commits.length, 0);
+    assert.deepEqual(snapshot(), before);
+    assert.ok(host.frames.length && host.frames.every(([, action]) => ['hold', 'abort'].includes(action)));
+    assert.doesNotMatch(JSON.stringify([apply.body, polled.body]), /fixture-private|UNLISTED/);
+    if (offlineAfter === 'intent') {
+        assert.deepEqual([apply.status, apply.body.error.code, apply.body.applyOutcome, polled.body.status],
+            [409, 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN', 'unknown', 'unknown']);
+        assert.equal(store.owner.cutover.scope, id);
+        assert.equal(faults.journal.read(id).pending.step.id, 'step-1');
+        const status = await app.status(id);
+        assert.deepEqual([status.body.operationId, status.body.status], [id, 'unknown']);
+        return;
+    }
+    const code = 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED';
+    const refusal = { code, detail: { code: 'SCOPE:SSH', nodeId: R } };
+    assert.deepEqual([apply.status, apply.body.error.code, apply.body.applyOutcome, apply.body.transitRefusal],
+        [409, code, 'not-dispatched', refusal]);
+    assert.equal(apply.body.error.handbackConfirmed, true);
+    assert.match(apply.body.error.message, /SSH/);
+    assert.ok(apply.body.error.message.includes(R));
+    assert.deepEqual([polled.body.status, polled.body.transitRefusal], ['failed', refusal]);
+    assert.deepEqual((await app.status(id)).body, { operationId: id, status: 'not-dispatched' });
+    assert.equal(store.owner, undefined);
+    if (offlineAfter === 'held') assert.deepEqual(readdirSync(PATHS.journal), []);
+    else assert.deepEqual([faults.journal.read(id).status, faults.journal.read(id).pending], ['not-dispatched', null]);
 });
 
 for (const fault of ['receiver', 'observer', 'fence']) test(`mounted scoped Apply emits and reads back a redacted reconcile failure (${fault})`, async t => {

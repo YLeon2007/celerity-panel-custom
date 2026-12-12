@@ -13,8 +13,8 @@ const pin = value => {
 };
 const phases = ['prepare', 'cutover', 'retire'];
 
-// A distinct dialect: a native refusal is not the legacy no-dispatch record.
-// No cold resume, inverse, or release-ticket path consumes these records.
+// A distinct dialect: early handback requires a terminal event before any
+// intent. The legacy release-ticket path does not consume these records.
 function advanceOrdinaryScoped(state, event, scope) {
     if (state === null) {
         need(exact(event, ['type', 'version', 'plan']) && event.type === 'start' && event.version === 4);
@@ -38,6 +38,11 @@ function advanceOrdinaryScoped(state, event, scope) {
     const next = state.plan.steps[state.confirmed.length];
     const inverse = state.confirmed[state.confirmed.length - state.restored.length - 1];
     switch (event.type) {
+    case 'no-dispatch':
+        need(exact(event, ['type']) && state.status === 'interrupted' && !state.pending && !state.refusal &&
+            !state.confirmed.length && !state.restored.length && state.barriers.every(barrier => barrier.phase === 'prepared'));
+        state.status = 'not-dispatched';
+        break;
     case 'barrier':
         need(exact(event, ['type', 'phase', 'proof']) && !state.pending && !state.refusal);
         need(state.barriers.length === 0 ? event.phase === 'prepared' && next?.phase === 'cutover' :
