@@ -84,7 +84,9 @@ lines.on('line', line => {
     }
     if (req.action === 'read' && refuseOn === req.stepId + ':' + req.direction) {
         if (fault === 'runtime-read-lost') return process.exit(1);
-        const fields = fault === 'runtime-read-unlisted' ? { checkId: 'fixture-private' } : {};
+        const fields = fault === 'runtime-read-unlisted' ? { checkId: 'fixture-private' }
+            : ['runtime-read-exit', 'runtime-read-typed', 'runtime-read-partial', 'runtime-read-late'].includes(fault)
+                ? { checkId: 'runtime-proof-exec' } : {};
         return process.stdout.write(JSON.stringify({ ok: false, reason: runtimeReason, ...fields }) + '\n', () => process.exit(1));
     }
     switch (req.action) {
@@ -232,7 +234,12 @@ function fixture(t, fault, input = stock.stockFixture(null, stock.EAST)) {
                 const stream = Object.assign(new EventEmitter(), { stderr: child.stderr,
                     write: child.stdin.write.bind(child.stdin), end: child.stdin.end.bind(child.stdin),
                     close: () => child.kill('SIGKILL') });
-                child.stdout.on('data', chunk => stream.emit('data', chunk));
+                child.stdout.on('data', chunk => {
+                    if (['runtime-read-exit', 'runtime-read-partial'].includes(fault) && chunk.includes(runtimeReason)) {
+                        stream.emit('data', fault.endsWith('partial') ? chunk.subarray(0, -1) : chunk);
+                        stream.emit('exit', 1);
+                    } else stream.emit('data', chunk);
+                });
                 child.stdout.once('end', () => stream.emit('end'));
                 child.stdin.on('error', err => stream.emit('error', err));
                 const closed = new Promise(resolve => child.once('close', (code, signal) => {
@@ -367,8 +374,9 @@ test('first-step bound refusal has no applied prefix and still joins terminal re
     f.assertEstate('before');
 });
 
-for (const phase of ['prepare', 'cutover']) test(`first ${phase} runtime READ refusal drains the group and hands back`, async t => {
-    const f = fixture(t, 'runtime-read', phase === 'cutover' ? stock.stockFixture(stock.EAST, null) : undefined);
+for (const [phase, fault] of [['prepare', 'runtime-read'], ['cutover', 'runtime-read'], ['prepare', 'runtime-read-typed'],
+    ['cutover', 'runtime-read-typed'], ['cutover', 'runtime-read-exit']]) test(`first ${phase} ${fault} refusal drains the group and hands back`, async t => {
+    const f = fixture(t, fault, phase === 'cutover' ? stock.stockFixture(stock.EAST, null) : undefined);
     const { nodeId, id: stepId } = f.plan.steps[0];
     assert.equal(f.plan.steps[0].phase, phase);
     const result = await f.run();
@@ -376,7 +384,8 @@ for (const phase of ['prepare', 'cutover']) test(`first ${phase} runtime READ re
     assert.equal(result.retryAllowed, false);
     assert.equal(noDispatchHandedBack(result), true);
     const detail = { code: `STEP:${phase}:NATIVE_STEP:${nodeId}`, nodeId, action: 'read', reason: runtimeReason };
-    if (result.transitRefusal) assert.deepEqual(result.transitRefusal, { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail });
+    if (fault !== 'runtime-read') detail.checkId = 'runtime-proof-exec';
+    assert.deepEqual(result.transitRefusal, { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail });
     const tail = createFileCutoverJournal({ directory: path.dirname(f.journalFile) }).read(f.operationId, true);
     assert.equal(tail.status, 'not-dispatched');
     assert.equal(tail.pending, null);
@@ -397,7 +406,7 @@ for (const phase of ['prepare', 'cutover']) test(`first ${phase} runtime READ re
     f.assertEstate('before');
 });
 
-for (const fault of ['lost', 'forged', 'unverified', 'unlisted', 'drain', 'owner', 'tail', 'write', 'fsync', 'late', 'inverse']) {
+for (const fault of ['lost', 'partial', 'forged', 'unverified', 'unlisted', 'drain', 'owner', 'tail', 'write', 'fsync', 'late', 'inverse']) {
     test(`runtime READ ${fault} retains the promoted owner`, async t => {
         const f = fixture(t, `runtime-read-${fault}`);
         let failed = false;
@@ -432,6 +441,7 @@ for (const fault of ['lost', 'forged', 'unverified', 'unlisted', 'drain', 'owner
             assert.equal(tail.pending.direction, fault === 'inverse' ? 'rollback' : 'forward');
             assert.equal(tail.confirmed.length, fault === 'inverse' ? 2 : fault === 'late' ? 1 : 0);
             assert.equal(tail.failure.detail.action, 'read');
+            if (fault === 'late') assert.equal(tail.failure.detail.checkId, 'runtime-proof-exec');
         }
         assert.deepEqual(f.drains.slice().sort(), f.windows);
         assert.equal(f.committed, false);

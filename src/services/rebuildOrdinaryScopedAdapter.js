@@ -7,6 +7,7 @@ const { createHash } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { observeProfilePins, observeMainPreimage } = require('./rebuildOrdinaryLifecycle');
+const { takeTerminalRead } = require('./sshHeldExec');
 
 const MAX_MAIN = 8 << 20;
 const MAX_FRAME = 8 * Math.ceil(MAX_MAIN / 3) + 1024;
@@ -165,7 +166,11 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
         const request = { action, ...fields };
         const frame = host.frame = { encoded: JSON.stringify(request), intent, release };
         try {
-            const reply = await host.channel.request(request);
+            let reply;
+            try { reply = await host.channel.request(request); }
+            catch (error) {
+                if (action !== 'read' || !(reply = takeTerminalRead(error, request))) throw error;
+            }
             live();
             need(host.frame === frame);
             if (action === 'stop' && exact(reply, ['ok', 'reason', 'bindingSha256']) && reply.ok === false &&

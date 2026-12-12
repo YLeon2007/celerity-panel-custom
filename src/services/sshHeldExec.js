@@ -13,6 +13,14 @@ const limit = () => error('LIMIT', 'frame exceeds its byte limit');
 const io = () => error('IO', 'channel I/O failed');
 const drainUnconfirmed = () => error('DRAIN_UNCONFIRMED', 'local socket or verifier was not joined');
 const ignoreError = () => {};
+const terminalReads = new WeakMap();
+
+function takeTerminalRead(error, request) {
+    const record = terminalReads.get(error);
+    if (!record || record.request !== request) return;
+    terminalReads.delete(error);
+    return record.reply;
+}
 
 function deferred() {
     const result = {};
@@ -103,11 +111,20 @@ function openHeldExec(command, { timeout, maxFrameBytes, maxReplyBytes = maxFram
         stop(failure);
     }
 
-    function terminalProtocol() {
+    function terminalProtocol(receiverEnd = false) {
         const failure = protocol();
         // EOF/exit may arrive in the same event-loop turn as the complete
         // refusal frame. Keep its allowlisted fields on the rejected request.
-        if (scopedMainDiagnostics) markScopedReceiverRefusal(failure, pending?.reply);
+        if (scopedMainDiagnostics) {
+            markScopedReceiverRefusal(failure, pending?.reply);
+            // Same-turn EOF can overtake the microtask in maybeReply. Keep
+            // the complete canonical negative frame, never a partial read or
+            // a failed write. The channel itself still fails and is drained.
+            if (receiverEnd && phase === 'settling' && pending.written && pending.readRequest &&
+                pending.reply?.ok === false && pending.reply.reason === 'REBUILD_MAIN_RUNTIME_UNPROVED' && quiet()) {
+                terminalReads.set(failure, { request: pending.readRequest, reply: pending.reply });
+            }
+        }
         stop(failure);
     }
 
@@ -197,7 +214,7 @@ function openHeldExec(command, { timeout, maxFrameBytes, maxReplyBytes = maxFram
     }
 
     function end(which) {
-        if (phase !== 'finishing') return terminalProtocol();
+        if (phase !== 'finishing') return terminalProtocol(true);
         if (which === 'stdout') stdoutEnded = true;
         else stderrEnded = true;
         maybeFinish();
@@ -207,6 +224,7 @@ function openHeldExec(command, { timeout, maxFrameBytes, maxReplyBytes = maxFram
         if (!live()) throw terminalError;
         if (phase !== 'idle') throw error('BUSY', 'is busy');
         const operation = pending = deferred();
+        if (scopedMainDiagnostics && frame?.action === 'read') operation.readRequest = frame;
         phase = 'verifying';
         // Publish the join handle before calling the verifier, even if it
         // synchronously revokes the channel before its first await.
@@ -281,7 +299,7 @@ function openHeldExec(command, { timeout, maxFrameBytes, maxReplyBytes = maxFram
             listen(stream, 'error', () => stop(io()));
             listen(stream.stderr, 'error', () => stop(io()));
             listen(stream, 'exit', (code, signalName) => {
-                if (phase !== 'finishing' || code !== 0 || signalName) terminalProtocol();
+                if (phase !== 'finishing' || code !== 0 || signalName) terminalProtocol(code === 1 && !signalName);
                 else if (exitObserved && attestExit) stop(protocol());
                 else exitObserved = true;
             });
@@ -320,4 +338,4 @@ function openHeldExec(command, { timeout, maxFrameBytes, maxReplyBytes = maxFram
     });
 }
 
-module.exports = { heldOptions, openHeldExec };
+module.exports = { heldOptions, openHeldExec, takeTerminalRead };
