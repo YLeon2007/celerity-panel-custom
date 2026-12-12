@@ -385,12 +385,34 @@ test('opt-in only after the existing auth/CSRF and Apply admission: legacy ID lo
 test('delete runs the graph; a failed readback is red/unknown and never an existing Apply receipt', async t => {
     const f = ordinary(), store = persistence(), id = randomUUID();
     const app = await mount(t, f.service, store.operations);
-    const expectedPreview = (await f.service.execute({ linkId, preview: true, remove: true })).previewId;
+    const path = base + `/links/${linkId}`;
+    const preview = await app.send(base + '/rebuild/preview', { method: 'POST', body: { linkId, remove: true } }).result;
+    assert.deepEqual([preview.status, preview.body.allowed, preview.body.removal], [200, true, true]);
+    assert.match(preview.body.previewId, /^[a-f0-9]{128}$/);
+    const deleteLink = router => router.send(path, { method: 'DELETE', id, body: { expectedPreview: preview.body.previewId } }).result;
+
+    let activations = 0;
+    f.d.activateRemoval = async ({ publishPeers, finish }) => {
+        activations++;
+        await publishPeers();
+        await finish();
+        return { status: 'applied' };
+    };
     f.d.nodeName = () => f.fixtureUuid;
-    f.hooks.read = (_id, _profile, before) => before ? undefined : { wrong: true };
-    const reply = await app.send(base + `/links/${linkId}`, { method: 'DELETE', id, body: { expectedPreview } }).result;
+    const read = f.d.read, readbacks = [];
+    f.d.read = async (nodeId, profile, before, expected) => {
+        const observed = await read(nodeId, profile, before);
+        if (before) return observed;
+        readbacks.push([nodeId, profile]);
+        assert.deepEqual(observed, expected);
+        return { ...observed, log: { loglevel: 'warning' } };
+    };
+    const reply = await deleteLink(app);
     assert.equal(reply.status, 409);
     assert.equal(reply.body.error.code, 'REBUILD_READBACK_MISMATCH');
+    assert.deepEqual([reply.body.operationId, reply.body.kind, reply.body.deleteOutcome], [id, 'delete', 'unknown']);
+    assert.equal(reply.body.applyOutcome, undefined);
+    assert.equal(reply.body.deleted, undefined);
     const p = await terminal(app, id);
     assert.equal(p.kind, 'delete');
     assert.equal(p.status, 'unknown');
@@ -400,6 +422,18 @@ test('delete runs the graph; a failed readback is red/unknown and never an exist
     assert(!JSON.stringify([p, ...store.rows.values()]).includes(f.fixtureUuid));
     assert.equal((await app.status(id)).status, 404);
     assert.equal(+store.rows.get(id).expiresAt - +store.rows.get(id).finishedAt, ttlMs);
+
+    const reader = await mount(t, f.service, store.newStore());
+    assert.deepEqual((await reader.poll(id)).body, p);
+    for (const router of [app, reader]) {
+        assert.equal((await router.send(pathFor(id) + '/delete').result).status, 404);
+        const duplicate = await deleteLink(router);
+        assert.deepEqual([duplicate.status, duplicate.body.error.code], [409, 'REBUILD_APPLY_ID_IN_USE']);
+    }
+    assert.equal(activations, 1);
+    assert.deepEqual(readbacks, [[portal, 'main']]);
+    assert.deepEqual(f.calls, [['stage', portal], ['stage', relay], ['prepared'], ['put', portal], ['put', relay]]);
+    assert.deepEqual((await reader.poll(id)).body, p);
 });
 
 test('journal insert and terminal ACK faults cannot change the acknowledged business reply', async t => {

@@ -281,15 +281,27 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
     }
     t.mock.method(require('../../services/configGenerator'), 'buildPanelInlineCertificate', () => null);
     const query = rows => ({ select() { return this; }, read() { return this; }, readConcern() { return this; },
+        maxTimeMS() { return this; },
+        sort(order) { assert.deepEqual(order, { _id: 1 }); this.sortById = true; return this; },
         session(session) { assert.equal(session, store.session); this.transaction = session; return this; },
-        async lean() { return rows(this.transaction); } });
+        async lean() {
+            const result = rows(this.transaction);
+            return this.sortById ? result.sort((a, b) => String(a._id).localeCompare(String(b._id))) : result;
+        } });
     const lean = (name, session) => [...(session?.rows ?? store.current)[name].values()].map(row => BSON.deserialize(raw(row)));
     const db = store ? store.Node.db : {};
     const cards = (session, ids) => (store ? lean('nodes', session) : structuredClone(f.composition.nodes))
         .filter(card => !ids || ids.includes(String(card._id)));
-    const Node = { ...store?.Node, db, find: filter => query(session => cards(session, filter?._id?.$in)),
+    const Node = { ...store?.Node, db, find: filter => query(session => {
+        if (!filter?.$or) return cards(session, filter?._id?.$in);
+        const [{ _id: { $in: scope } }, { [PIN_FIELD]: { $in: pins } }] = filter.$or;
+        return cards(session).filter(card => scope.includes(String(card._id)) || card[PIN_FIELD]?.some(pin => pins.includes(pin)));
+    }),
         findOne: ({_id}) => query(session => cards(session).find(card => String(card._id) === String(_id))), updateOne: noEffect };
-    const Link = { ...store?.Link, db, find: () => query(session => store ? lean('links', session) : structuredClone(f.links)), updateOne: noEffect };
+    const Link = { ...store?.Link, db, find: filter => query(session => {
+        const rows = store ? lean('links', session) : structuredClone(f.links);
+        return filter.active === true ? rows.filter(row => row.active === true) : rows;
+    }), updateOne: noEffect };
     const State = { db: faults.splitDb ? {} : db, find: () => query(() => faults.state ? [relayState(faults.state.node)] : []), updateOne: noEffect };
     const locks = { async run(fn, options) {
         assert.equal(owner, undefined);
@@ -719,7 +731,7 @@ for (const [step, faults, setup, selector, prepare] of [
     ['ACCOUNT_MAPS', { state: { node: R, fields: { [accountMapField]: [] } } }],
     ['ACCOUNT_SCOPE', {}, m => editObserved(m, c => { c.routing.rules.push({ inboundTag: ['relay-l2tp-x-fixture'] }); })],
     ['CLIENT_AUTHORITY', { state: { node: R, fields: { routingMode: 'route-group' } } }],
-    ['REQUEST', {}, undefined, { linkId: GEO_EDGE, remove: true }],
+    ['REQUEST', {}, undefined, {}],
     ['ANCHOR', {}, m => {
         m.f.links.length = 0;
         for (const inbound of m.f.composition.nodes[0].xray.extraInbounds) {
@@ -758,17 +770,44 @@ for (const [step, faults, setup, selector, prepare] of [
         const m = await mountStockScoped(t, prepare ?? nativeReady, { faults });
         setup?.(m);
         const before = m.snapshot();
+        if (step === 'REQUEST') {
+            // The same anchor is eligible when selected explicitly. An unselected
+            // Preview resolves it under the router's existing global lock.
+            const explicit = await m.send('/rebuild/preview', { linkId: FIRST });
+            assert.deepEqual([explicit.status, explicit.body.allowed, explicit.body.transitRefusal], [200, true, undefined]);
+            assert.ok(m.events.includes('native-readiness'));
+        }
+        const eventStart = m.events.length;
         const preview = await m.send('/rebuild/preview', selector ?? { linkId: FIRST });
         const code = `REBUILD_ORDINARY_SCOPED_${step}`;
         const reason = step === 'NATIVE_READINESS' ? { code, detail: { code: 'NATIVE_RESULT', nodeId: P } } : code;
         assert.deepEqual([preview.status, preview.body.allowed, preview.body.transitBlocked, preview.body.transitRefusal],
             [200, false, true, reason], preview.body.error?.code);
+        if (step === 'REQUEST') {
+            assert.equal(preview.body.removal, undefined);
+            assert.ok(!m.events.slice(eventStart).includes('native-readiness'));
+            assert.equal(m.owner, undefined);
+        }
         assert.doesNotMatch(JSON.stringify(preview.body), /fixture-private observation payload|REBUILD_ORDINARY_SCOPED_UNLISTED/);
         assert.ok(!m.events.includes('unexpected-effect') && !m.events.includes('storage'));
         assert.deepEqual(readdirSync(m.privateRoot), []);
         assert.deepEqual(m.snapshot(), before);
     });
 }
+
+test('mounted removal Preview refuses an extra-inbound Geo dependency on the portal', async t => {
+    const m = await mountStockScoped(t, nativeReady);
+    const before = m.snapshot();
+    const preview = await m.send('/rebuild/preview', { linkId: GEO_EDGE, remove: true });
+    const code = 'REBUILD_EXIT_IN_USE';
+    assert.deepEqual([preview.status, preview.body], [409, {
+        error: { code, removalRefusal: { code, nodeId: P, nodeName: 'fixture-0' } },
+    }]);
+    assert.deepEqual(m.events, []);
+    assert.equal(m.owner, undefined);
+    assert.deepEqual(readdirSync(m.privateRoot), []);
+    assert.deepEqual(m.snapshot(), before);
+});
 
 for (const [step, outerCode, loseAuthority] of [
     ['SCOPE_MISSING', 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', m => {
