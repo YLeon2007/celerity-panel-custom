@@ -2118,6 +2118,26 @@
         "rolledBack": "应用未完成。验证已确认恢复了之前的 MAIN 配置。请先检查节点状态，再发起新的应用。",
         "notDispatched": "此次应用未向节点发送任何变更。请检查拒绝原因，然后可以重试。",
         "scopedSshUnavailable": "SSH 连接已中断，节点",
+        "runtimeRead": {
+          "notDispatched": "应用在首次读取时停止。未向节点发送任何更改。",
+          "diagnostic": "无法验证节点 {node} 上正在运行的 MAIN Xray。检查项为{check}（{checkId}）。",
+          "checks": {
+            "runtime-deadline": "验证时限",
+            "runtime-snapshot": "运行配置快照",
+            "runtime-routes": "当前路由规则",
+            "runtime-plan": "运行状态验证计划",
+            "runtime-proof-file": "运行状态验证文件",
+            "runtime-unit": "Xray 服务单元",
+            "runtime-pid": "Xray 进程 ID",
+            "runtime-process": "正在运行的 Xray 进程身份",
+            "runtime-listener": "当前 Xray 监听端口",
+            "runtime-proof-exec": "执行实时探测",
+            "runtime-proof-reply": "实时探测响应",
+            "runtime-resample": "重新采集运行状态",
+            "runtime-xray": "探测前后的 Xray 状态",
+            "runtime-agent": "验证期间的代理状态"
+          }
+        },
         "lock": {
           "inspect": "应用锁",
           "inspecting": "正在检查锁定状态…",

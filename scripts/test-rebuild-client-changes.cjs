@@ -225,6 +225,55 @@ for (const [lang, reason] of Object.entries(previewChangedReason)) {
     });
 }
 
+for (const lang of ['ru', 'en', 'zh-CN']) test(`${lang}: card shows the scoped runtime 409 on the bound attempt`, async () => {
+    const labels = require(`../src/locales/${lang}.json`).network.rebuildPreview;
+    const runtime = labels.mainCutover.runtimeRead;
+    const checkId = 'runtime-listener';
+    const diagnostic = runtime.diagnostic.replace('{node}', `Node 0 (#${ids[0]})`).replace('{checkId}', checkId)
+        .replace('{check}', runtime.checks[checkId]);
+    for (const unknown of [false, true]) {
+        let operationId;
+        const applyOutcome = unknown ? 'unknown' : 'not-dispatched';
+        const error = { code: unknown ? 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN' : 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED',
+            outcome: applyOutcome, retryAllowed: false, ...(!unknown && { handbackConfirmed: true }),
+            failure: { phase: 'read', reason: 'REBUILD_MAIN_RUNTIME_UNPROVED', nodeId: ids[0], checkId, nodeName: secret }, message: secret };
+        const f = await fixture(lang, ([method, path], headers) => {
+            if (path === preview) return { data: report() };
+            if (path === deploy) {
+                operationId = headers['X-Rebuild-Operation-Id'];
+                return { status: 409, data: { operationId, applyOutcome, error } };
+            }
+            if (method === 'GET' && path === lookupPath(operationId)) return { data: { operationId, status: 'unknown' } };
+        }, { trackApply: true });
+        const { pending } = await submitNodeCard(f);
+        assert.deepEqual(f.calls, [previewCall, applyCall]);
+        assert.match(operationId, /^[a-f0-9-]{36}$/);
+        if (!unknown) {
+            await pending;
+            assert.equal(f.dialog.open, false);
+            assert.equal(f.window.C3RebuildPreview.applyPending(), false);
+            assert.equal(f.buttons[0].status.textContent, `${runtime.notDispatched} ${diagnostic}`);
+            continue;
+        }
+        const checkUnknown = () => {
+            assert.equal(f.parts.Title.textContent, labels.applyUnknownTitle);
+            assert.equal(f.parts.Warning.textContent, `${labels.applyUnknownWarning} ${labels.mainCutover.unknown} ${diagnostic}`);
+            assert.equal(f.parts.Apply.hidden, true);
+            assert.equal(f.window.C3RebuildPreview.applyPending(), true);
+        };
+        checkUnknown();
+        assert.equal(f.buttons[0].status.textContent, labels.applyUnknownTitle);
+        f.parts.Cancel.click();
+        await pending;
+        const reopened = f.buttons[0].click();
+        await f.parts.Lookup.click();
+        checkUnknown();
+        f.parts.Cancel.click();
+        await reopened;
+        assert.deepEqual(f.calls, [previewCall, applyCall, ['GET', lookupPath(operationId), undefined]]);
+    }
+});
+
 test('card suppresses unmapped or unbound reasons without changing settlement', async () => {
     for (const [name, code, outcome, status, bound] of [
         ['unmapped code', 'REBUILD_PRIVATE_SENTINEL', 'unknown', 409, true],

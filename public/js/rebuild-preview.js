@@ -304,7 +304,14 @@
                             const result = await lookup(current);
                             if (!result || !current()) return;
                             if (typeof result === 'string') renderReceipt(result);
-                            else renderResolution(result.message, result.manual);
+                            else {
+                                if (result.title) renderReceipt(result.title);
+                                if (result.warning) {
+                                    warningElement.textContent = result.warning;
+                                    warningElement.hidden = false;
+                                }
+                                renderResolution(result.message, result.manual);
+                            }
                         } finally {
                             if (lookupButton.onclick === check) disableChecks(false);
                         }
@@ -483,18 +490,61 @@
         return fixedLabel(labels?.operationErrors, code);
     }
 
-    function describeOperationFailure(status, error) {
-        const typed = describeApplyFailure(status, error);
+    const mainNotDispatchedCode = 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED';
+    const scopedUnknownCode = 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN';
+    const runtimeUnproved = 'REBUILD_MAIN_RUNTIME_UNPROVED';
+    const runtimeNodeId = value => typeof value === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(value);
+    const confirmedMainRefusal = (status, error) => status === 409 && error?.code === mainNotDispatchedCode &&
+        error.outcome === 'not-dispatched' && error.handbackConfirmed === true && error.retryAllowed === false;
+    // The approved Preview supplies the page-local inventory lookup, including on the map.
+    let lookupApprovedNode;
+
+    function runtimeReadText(copy, nodeId, checkId, lookupNode) {
+        const check = fixedLabel(copy?.checks, checkId);
+        if (!copy?.diagnostic || !check || !runtimeNodeId(nodeId)) return '';
+        const name = oneLine(lookupNode?.(nodeId)?.label);
+        const fields = { node: name ? `${name} (#${nodeId})` : `#${nodeId}`, check, checkId };
+        return copy.diagnostic.replace(/\{(node|check|checkId)\}/g, (_, key) => fields[key]);
+    }
+
+    function runtimeJournalText(copy, entry, operationId, refused) {
+        const { status, kind, transitRefusal } = entry ?? {};
+        if (entry?.operationId !== operationId || (kind !== undefined && kind !== 'apply') ||
+            status !== (refused ? 'failed' : 'unknown') ||
+            transitRefusal?.code !== (refused ? mainNotDispatchedCode : scopedUnknownCode)) return '';
+        const { code, action, reason, nodeId, checkId } = transitRefusal.detail ?? {};
+        if (action !== 'read' || reason !== runtimeUnproved || !runtimeNodeId(nodeId) ||
+            !['prepare', 'cutover', 'retire'].some(phase => code === `STEP:${phase}:NATIVE_STEP:${nodeId}`)) return '';
+        return runtimeReadText(copy, nodeId, checkId, lookupApprovedNode);
+    }
+
+    function describeOperationFailure(status, error, lookupNode) {
+        // The map also calls this formatter when the outer Apply receipt is unknown.
+        // While the attempt is pending, an inner non-dispatch claim cannot settle it.
+        if (applyAttempt && error?.code === mainNotDispatchedCode) return null;
+        const typed = describeApplyFailure(status, error, lookupNode);
         if (typed || ![400, 404, 409, 428, 429].includes(status)) return typed;
         const message = operationErrorText(error);
         return message ? { message, title: window._networkRebuildPreviewI18n.operationErrorTitle } : null;
     }
 
     // Use page-local copy and fixed check IDs only, never the HTTP message.
-    function describeApplyFailure(status, error) {
+    function describeApplyFailure(status, error, lookupNode = lookupApprovedNode) {
         const labels = window._networkRebuildPreviewI18n;
         const copy = labels?.mainCutover;
         if (status !== 409 || !labels) return null;
+        const detail = error?.failure;
+        const runtimeRead = detail?.phase === 'read' && detail.reason === runtimeUnproved;
+        if (copy && error?.code === scopedUnknownCode) {
+            const runtime = error.outcome === 'unknown' && error.retryAllowed === false && error.handbackConfirmed !== true &&
+                runtimeRead && runtimeReadText(copy.runtimeRead, detail.nodeId, detail.checkId, lookupNode);
+            return { title: copy.title, message: [copy.unknown, runtime].filter(Boolean).join(' ') };
+        }
+        if (copy && confirmedMainRefusal(status, error) && runtimeRead) {
+            const runtime = runtimeReadText(copy.runtimeRead, detail.nodeId, detail.checkId, lookupNode);
+            return { title: labels.refused, message: [copy.runtimeRead?.notDispatched || labels.applyNotDispatched,
+                runtime || copy.reason?.[runtimeUnproved]].filter(Boolean).join(' ') };
+        }
         if (error?.code === 'REBUILD_EXIT_IN_USE' && Array.isArray(error.extraInboundTags) && labels.extraInboundExitInUse) {
             const tags = [...new Set(error.extraInboundTags.slice(0, 100).filter(tag => typeof tag === 'string'
                 && /^[a-zA-Z0-9_.-]{1,64}(?![\s\S])/.test(tag)))];
@@ -559,9 +609,9 @@
             return { title: labels.refused, message: copy.handbackUnconfirmed };
         }
         const lookup = (map, key) => map && typeof key === 'string' && Object.hasOwn(map, key) ? map[key] : '';
-        const noDispatch = error?.code === 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED';
+        const noDispatch = error?.code === mainNotDispatchedCode;
         const settled = error?.code === 'REBUILD_MAIN_CUTOVER_ROLLED_BACK' && error.outcome === 'rolled-back' ? copy.rolledBack
-            : noDispatch && error.outcome === 'not-dispatched' && error.handbackConfirmed === true ? copy.notDispatched : null;
+            : confirmedMainRefusal(status, error) ? copy.notDispatched : null;
         const sshNodeId = error?.failure?.sshNodeId;
         const ssh = noDispatch && publicId(sshNodeId) && copy.scopedSshUnavailable && `${copy.scopedSshUnavailable} #${sshNodeId}`;
         if (settled && error.retryAllowed === false) return { title: labels.refused,
@@ -569,9 +619,9 @@
         if (error?.code !== 'REBUILD_MAIN_CUTOVER_UNRESOLVED' && !noDispatch) return null;
         // Older servers may send just the error code. That is still unknown,
         // but no phase or reason is attributable without the typed envelope.
-        const detail = error.outcome === 'unknown' && error.retryAllowed === false ? error.failure : null;
-        return { title: copy.title, message: [copy.unknown, lookup(copy.phase, detail?.phase),
-            lookup(copy.reason, detail?.reason), describeManagerChecks(detail)].filter(Boolean).join(' ') };
+        const uncertain = error.outcome === 'unknown' && error.retryAllowed === false ? detail : null;
+        return { title: copy.title, message: [copy.unknown, lookup(copy.phase, uncertain?.phase),
+            lookup(copy.reason, uncertain?.reason), describeManagerChecks(uncertain)].filter(Boolean).join(' ') };
     }
 
     function ordinaryScopedRefusalText(labels, reason, modeIssue) {
@@ -732,6 +782,7 @@
                 ...text, allowed: true, applyLabel: removing ? removalCopy.confirm : copy.apply, explicit: true }, labels);
             if (!confirmed) return stop(labels.cancelled);
         }
+        if (!removing) lookupApprovedNode = lookupNode;
         return { expectedPreview: previewId, ...(optIn && { acceptClientChanges }) };
     }
 
@@ -854,7 +905,9 @@
         catch (_) { /* A stale stored ID cannot authorize any write. */ }
     }
     const applyRefused = (status, data, id) => [400, 404, 409, 428, 429].includes(status)
-        && data?.operationId === id && data.applyOutcome === 'not-dispatched' && typeof data?.error?.code === 'string';
+        && data?.operationId === id && data.applyOutcome === 'not-dispatched' && typeof data?.error?.code === 'string'
+        && data.error.code !== scopedUnknownCode
+        && (data.error.code !== mainNotDispatchedCode || confirmedMainRefusal(status, data.error));
     const applySucceeded = (data, id, expectedPreview) => data?.operationId === id && data.executionMode === 'rebuild'
         && data.status === 'succeeded' && data.allowed === true && data.previewId === expectedPreview && !Object.hasOwn(data, 'error');
     function applyReceipt(reply, id, expectedPreview, matchesTarget = () => true) {
@@ -866,7 +919,7 @@
         data.recovery === 'resolve' && data.status === 'unknown' && data.applyOutcome === 'unknown' &&
         data.reason === 'ordinary-unconfirmed' && Object.keys(data).length === 6;
 
-    async function readOperationReceipt(attempt, stillCurrent) {
+    async function readOperationReceipt(attempt, stillCurrent, observeJournal) {
         const removing = attempt.kind === 'delete';
         let reply;
         try { reply = await cascadeJson(`/rebuild/operations/${attempt.id}${removing ? '/delete' : ''}`, { timeout: 5000 }); }
@@ -881,6 +934,7 @@
             : Object.keys(data).length === 2) ? data.status : undefined);
         const detail = await progress?.restore(attempt.id, attempt.kind, stillCurrent, receipt);
         if (!stillCurrent()) return;
+        if (!removing) observeJournal?.(reply?.status === 200 ? data : undefined, detail);
         if (removing) return receipt ?? (detail?.operationId === attempt.id && detail.kind === 'delete' &&
             detail.status === 'succeeded' ? 'succeeded' : undefined);
         return progress?.resolvedApplyStatus?.(detail) ?? receipt;
@@ -987,14 +1041,29 @@
                 return { message: attempt.resolutionMessage };
             },
         } : undefined;
+        const unknownWarning = () => {
+            const reason = attempt.runtimeJournalDetail || attempt.detail;
+            return (attempt.afterRemoval ? [reason, safety] : [safety, reason]).filter(Boolean).join(' ');
+        };
         await showRebuildPreview({ title: labels.applyUnknownTitle,
-            warning: (attempt.afterRemoval ? [attempt.detail, safety] : [safety, attempt.detail]).filter(Boolean).join(' '),
+            warning: unknownWarning(),
             details: `${labels.operationId}: ${attempt.id}`, allowed: false, resolution, lookup: async current => {
                 const csrf = window._networkCsrfToken;
                 const stillCurrent = () => current() && applyAttempt === attempt && window._networkCsrfToken === csrf;
                 if (removing && attempt.csrf && attempt.csrf !== csrf) return { message: labels.clientChanges.sessionChanged };
-                const status = await readOperationReceipt(attempt, stillCurrent);
+                let diagnostic;
+                const runtimeCopy = labels.mainCutover?.runtimeRead;
+                const status = await readOperationReceipt(attempt, stillCurrent, (receipt, journal) => {
+                    const unknown = runtimeJournalText(runtimeCopy, receipt, attempt.id, false) ||
+                        runtimeJournalText(runtimeCopy, journal, attempt.id, false);
+                    if (unknown) attempt.runtimeJournalDetail = unknown;
+                    diagnostic = runtimeJournalText(runtimeCopy, journal, attempt.id, true);
+                });
                 if (!stillCurrent()) return;
+                if (status === 'not-dispatched' && diagnostic) {
+                    const title = showOperationReceipt(attempt, status, labels);
+                    return { title, warning: `${runtimeCopy.notDispatched} ${diagnostic}` };
+                }
                 if (!removing && resolution && status === 'manual') {
                     attempt.manualAvailable = true;
                     attempt.resolutionMessage = labels.resolveManualWarning;
@@ -1005,7 +1074,8 @@
                     attempt.resolutionMessage = labels.resolveUnconfirmed;
                     return showOperationReceipt(attempt, status, labels) || { message: attempt.resolutionMessage };
                 }
-                return showOperationReceipt(attempt, status, labels);
+                return showOperationReceipt(attempt, status, labels) ||
+                    (attempt.runtimeJournalDetail && { warning: unknownWarning(), message: attempt.resolutionMessage });
             } }, labels);
     }
     const isPreviewId = id => typeof id === 'string' && /^(?:[a-f0-9]{64}|[a-f0-9]{128})(?![\s\S])/.test(id);
@@ -1483,7 +1553,7 @@
                 const { status, data: report } = await requestPreview(selector, csrf);
                 if (!sameSession() || csrfRejected(status, report)) return setStatus(copy.sessionChanged);
                 if (status !== 200 || !matchesTarget(report) || !isPreviewId(report.previewId) || (!linkId && report.previewId.length !== 128)) {
-                    const failure = describeOperationFailure(status, report?.error);
+                    const failure = describeOperationFailure(status, report?.error, lookupNode);
                     await showRefusal(failure?.message || unavailable, failure?.title || (linkId ? undefined : copy.title));
                     return;
                 }

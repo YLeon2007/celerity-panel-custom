@@ -1993,6 +1993,26 @@
         "rolledBack": "Apply did not complete. Verification confirmed that the previous MAIN configuration was restored. Check node status before starting a new Apply.",
         "notDispatched": "Apply sent no changes to the nodes. Check the refusal reason, then you can try Apply again.",
         "scopedSshUnavailable": "The SSH connection was lost on node",
+        "runtimeRead": {
+          "notDispatched": "Apply stopped at the initial read. No changes were sent to the nodes.",
+          "diagnostic": "Could not verify the running MAIN Xray on node {node}. Check: {check} ({checkId}).",
+          "checks": {
+            "runtime-deadline": "verification time limit",
+            "runtime-snapshot": "snapshot of the running configuration",
+            "runtime-routes": "active routing rules",
+            "runtime-plan": "runtime verification plan",
+            "runtime-proof-file": "runtime verification file",
+            "runtime-unit": "Xray service unit",
+            "runtime-pid": "Xray process ID",
+            "runtime-process": "identity of the running Xray process",
+            "runtime-listener": "active Xray listener",
+            "runtime-proof-exec": "execution of the live probe",
+            "runtime-proof-reply": "response from the live probe",
+            "runtime-resample": "repeat observation of the running state",
+            "runtime-xray": "Xray state before and after the probe",
+            "runtime-agent": "agent state during verification"
+          }
+        },
         "lock": {
           "inspect": "Apply lock",
           "inspecting": "Checking the lock…",
