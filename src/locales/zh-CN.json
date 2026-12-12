@@ -2091,6 +2091,7 @@
         "guardedPreflight": "预检已阻止应用：目前无法安全启用多级中继出口。未更改任何节点配置。",
         "rolledBack": "应用未完成。验证已确认恢复了之前的 MAIN 配置。请先检查节点状态，再发起新的应用。",
         "notDispatched": "此次应用未向节点发送任何变更。请检查拒绝原因，然后可以重试。",
+        "scopedSshUnavailable": "SSH 连接已中断，节点",
         "lock": {
           "inspect": "应用锁",
           "inspecting": "正在检查锁定状态…",

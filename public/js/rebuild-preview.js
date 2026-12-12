@@ -535,8 +535,10 @@
         const noDispatch = error?.code === 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED';
         const settled = error?.code === 'REBUILD_MAIN_CUTOVER_ROLLED_BACK' && error.outcome === 'rolled-back' ? copy.rolledBack
             : noDispatch && error.outcome === 'not-dispatched' && error.handbackConfirmed === true ? copy.notDispatched : null;
+        const sshNodeId = error?.failure?.sshNodeId;
+        const ssh = noDispatch && publicId(sshNodeId) && copy.scopedSshUnavailable && `${copy.scopedSshUnavailable} #${sshNodeId}`;
         if (settled && error.retryAllowed === false) return { title: labels.refused,
-            message: [settled, lookup(copy.reason, error.failure?.reason), describeManagerChecks(error.failure)].filter(Boolean).join(' ') };
+            message: [settled, lookup(copy.reason, error.failure?.reason), describeManagerChecks(error.failure), ssh].filter(Boolean).join(' ') };
         if (error?.code !== 'REBUILD_MAIN_CUTOVER_UNRESOLVED' && !noDispatch) return null;
         // Older servers may send just the error code. That is still unknown,
         // but no phase or reason is attributable without the typed envelope.

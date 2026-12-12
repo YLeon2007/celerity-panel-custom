@@ -20,7 +20,7 @@ const allowlist = new Set([...Object.values(ordinaryScopedReasons), portalIdenti
 const isOrdinaryScopedRefusal = reason => allowlist.has(reason);
 const activationRefusalCode = 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED';
 const scopedUnknownCode = 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN';
-const scopeCodes = Object.freeze(['SCOPE:AUTHORITY', 'SCOPE:DIRECT', 'SCOPE:ACQUIRE', 'SCOPE:OPENING', 'SCOPE:BUSINESS_VERIFY']);
+const scopeCodes = Object.freeze(['SCOPE:AUTHORITY', 'SCOPE:DIRECT', 'SCOPE:ACQUIRE', 'SCOPE:OPENING', 'SCOPE:BUSINESS_VERIFY', 'SCOPE:SSH']);
 const acquisitionReasons = Object.freeze(['CONNECTION', 'OPEN', 'CHANNEL', 'HOLD']);
 const activationDetailCodes = Object.freeze(['SCOPE', 'DIRECT', 'ESTATE', 'BUSINESS', 'PATH_PLAN', 'PREVIEW_CHANGED', 'OPERATION_ID', ...scopeCodes]);
 const pinDiffs = Object.freeze(['read', 'digest', 'generation', 'digest-and-generation']);
@@ -76,7 +76,7 @@ function projectScopeDetail(detail) {
     if (code === 'SCOPE:AUTHORITY' || code === 'SCOPE:BUSINESS_VERIFY') return { code };
     if (code === 'SCOPE:OPENING' && nodeId === undefined) return { code };
     if (typeof nodeId !== 'string' || !nodePattern.test(nodeId)) return;
-    if (code === 'SCOPE:DIRECT' || code === 'SCOPE:OPENING') return { code, nodeId };
+    if (code === 'SCOPE:DIRECT' || code === 'SCOPE:OPENING' || code === 'SCOPE:SSH') return { code, nodeId };
     const reason = own(detail, 'reason');
     if (code === 'SCOPE:ACQUIRE' && acquisitionReasons.includes(reason)) {
         const checks = reason === 'OPEN' && projectHoldDetail(own(detail, 'check'), own(detail, 'checks'));
@@ -96,6 +96,16 @@ function markScopeFailure(error, detail) {
 }
 
 const scopeFailureDetail = error => scopeFailures.get(error);
+async function verifyScopedConnection(transport, nodeId) {
+    let issue;
+    try { return await transport.verifyMainConnection(value => { issue = value; }); }
+    catch (error) {
+        // The pinned transport reports this after its binding check. A raw
+        // exception code or failed authority check carries no SSH evidence.
+        if (issue === 'connection') markScopeFailure(error, { code: 'SCOPE:SSH', nodeId });
+        throw error;
+    }
+}
 const scopedUnknownRefusalForError = error => own(error, 'code') === scopedUnknownCode &&
     projectTransitRefusal({ code: scopedUnknownCode, detail: scopeFailureDetail(error) });
 
@@ -107,4 +117,5 @@ function projectOperationTransitRefusal(value, disposition) {
 
 module.exports = { ordinaryScopedReasons, isOrdinaryScopedRefusal, portalIdentityRequired, peerIdentityRequired, pythonStdlibMissing,
     projectNativeTransitRefusal, projectTransitRefusal, projectOperationTransitRefusal, activationRefusalCode, activationDetailCodes, pinDiffs,
-    activationNotDispatched, acquisitionReasons, markScopeFailure, scopeFailureDetail, scopedUnknownCode, scopedUnknownRefusalForError };
+    activationNotDispatched, acquisitionReasons, markScopeFailure, scopeFailureDetail, verifyScopedConnection,
+    scopedUnknownCode, scopedUnknownRefusalForError };

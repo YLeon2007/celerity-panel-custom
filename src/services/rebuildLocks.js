@@ -2,7 +2,7 @@
 const { randomUUID, createHash, createHmac, timingSafeEqual } = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { isDeepStrictEqual } = require('node:util');
-const { createFileCutoverJournal, readMainCutover, readRecoverableCutover, readCutoverStatus, MAIN_CUTOVER_JOURNAL_DIR } = require('./rebuildTransitCutoverJournal');
+const { createFileCutoverJournal, readMainCutover, readScopedNoDispatch, readRecoverableCutover, readCutoverStatus, MAIN_CUTOVER_JOURNAL_DIR } = require('./rebuildTransitCutoverJournal');
 const { projectFencePredicate } = require('./rebuildMainFenceChecks');
 const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 const { legacyOwner, proveLegacyOwner } = require('./rebuildLegacyMembershipJournal');
@@ -564,8 +564,12 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                         }
                     }
                     return Object.freeze({verify:verifyCutover, settle: (prove, recheck) => settle(prove, recheck), blockHandback() { drainFailed=true; lost=true; },
-                        async settleNoDispatch(journal, head, drain) {
+                        async settleNoDispatch(journal, head, drain, assertScopedTail) {
                             const check = () => {
+                                if (assertScopedTail) {
+                                    assertScopedTail();
+                                    return readScopedNoDispatch(journal, cutover) === head;
+                                }
                                 const proof = readMainCutover(journal, cutover, true);
                                 return proof.noDispatch && proof.head === head;
                             };

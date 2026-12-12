@@ -179,11 +179,17 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         promoted = true; // a lost promotion ACK is not ordinary handback
         detail = undefined;
         reservation = await owner.promote(identity, roster.map(({ id }) => id));
-        const { final, assertTail } = await reserveOrdinaryCutover(journal, manifest, async tx => {
+        const { final, assertTail, undispatched } = await reserveOrdinaryCutover(journal, manifest, async tx => {
             const record = event => tx.record(event);
+            let intentStarted = false;
+            const openingSsh = error => {
+                const failure = scopeFailureDetail(error);
+                if (!intentStarted && failure?.code === 'SCOPE:SSH' && nodes.has(failure.nodeId)) return failure;
+            };
             const diagnose = async (kind, phase, run, planned, direction) => {
                 try { return await run(); }
                 catch (error) {
+                    if (openingSsh(error)) throw error;
                     detail = cutoverFailureDetail(kind, phase, error, planned?.nodeId ?? portalId,
                         id => planned ? id === planned.nodeId : nodes.has(id));
                     try { record({ type: 'failure', detail, ...(planned && { stepId: planned.id, direction }) }); }
@@ -220,8 +226,10 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                 // Seal metadata from the same descriptor as the incoming hash
                 // and generation, before any step can stop the agent.
                 const generation = seal(idFor, 'confirmed', Buffer.from(JSON.stringify(opening)));
-                const saved = record({ type: 'intent', direction, stepId: id,
-                    before: seal(idFor, 'before', preimage), desired: seal(idFor, 'desired', candidate), generation });
+                const intent = { type: 'intent', direction, stepId: id,
+                    before: seal(idFor, 'before', preimage), desired: seal(idFor, 'desired', candidate), generation };
+                intentStarted = true; // A failed append can still leave a durable intent.
+                const saved = record(intent);
                 const ctx = Object.freeze({ identity, phase, nodeId, stepId: id, direction });
                 let live = true, duplicate = false, attempt, native, receipt, returned;
                 async function submit(effect) {
@@ -277,20 +285,31 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             const step = (row, inverse) => diagnose('STEP', row.step.phase, () => perform(row, inverse), row.step,
                 inverse ? 'rollback' : 'forward');
             let status = 'applied';
-            for (const row of actual) {
-                if (row.step.phase === 'cutover') await barrier('prepared');
-                if (!await step(row)) {
-                    await checkPins();
-                    await check();
-                    const { confirmed } = tx.state();
-                    for (const ack of confirmed.slice().reverse()) {
-                        const original = actual.find(row => row.step.id === ack.step.id);
-                        await step(original, ack);
+            try {
+                for (const row of actual) {
+                    if (row.step.phase === 'cutover') await barrier('prepared');
+                    if (!await step(row)) {
+                        await checkPins();
+                        await check();
+                        const { confirmed } = tx.state();
+                        for (const ack of confirmed.slice().reverse()) {
+                            const original = actual.find(row => row.step.id === ack.step.id);
+                            await step(original, ack);
+                        }
+                        status = confirmed.length ? 'rolled-back' : 'refused';
+                        break;
                     }
-                    status = confirmed.length ? 'rolled-back' : 'refused';
-                    break;
+                    if (row.step.phase === 'cutover') await barrier('cutover');
                 }
-                if (row.step.phase === 'cutover') await barrier('cutover');
+            } catch (error) {
+                const undispatched = openingSsh(error);
+                if (!undispatched) throw error;
+                detail = undispatched;
+                await verifyLocal();
+                await close(); // All opened hold-only channels must acknowledge drain.
+                await verifyLocal();
+                const final = record({ type: 'no-dispatch' });
+                return { final, assertTail: tx.bindTail(), undispatched };
             }
             const terminalPhase = status === 'applied' ? 'final' : 'restored';
             const final = await diagnose('BARRIER', terminalPhase, async () => {
@@ -306,6 +325,10 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             });
             return { final, assertTail: tx.bindTail() };
         });
+        if (undispatched) {
+            await reservation.settleNoDispatch(journal, final.head, async () => current() && closeAttempted, assertTail);
+            return activationNotDispatched(undispatched);
+        }
         need(final?.version === 4 && final.terminalProof);
         const pins = open('terminal', 'confirmed', final.terminalProof);
         const mainPins = Object.freeze(Object.fromEntries(Object.entries(JSON.parse(pins.subarray(0, pins.indexOf(10))))
@@ -347,7 +370,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             return true;
         });
         result = { status: final.status, retryAllowed: false };
-    } catch {
+    } catch (error) {
         if (terminalStage) {
             try { require('../utils/logger').warn(JSON.stringify({
                 event: 'rebuild.ordinary_scoped.post_finish_refused', operationId, phase: terminalStage,
@@ -357,7 +380,8 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             try {
                 await close();
                 await verifyLocal();
-                return activationNotDispatched(detail);
+                const refusal = scopeFailureDetail(error);
+                return activationNotDispatched(refusal?.code === 'SCOPE:SSH' ? refusal : detail);
             } catch { /* Unacknowledged close/ownership is not clean handback. */ }
         }
         retain();

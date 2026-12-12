@@ -1,6 +1,6 @@
 'use strict';
 
-const { markScopeFailure, scopeFailureDetail } = require('./rebuildOrdinaryScopedRefusals');
+const { markScopeFailure, scopeFailureDetail, verifyScopedConnection } = require('./rebuildOrdinaryScopedRefusals');
 const { nativeDetailForError, markNativeFailure, markScopedStepFailure, markScopedReceiverRefusal } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
 const { createHash } = require('node:crypto');
@@ -87,7 +87,7 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
     let identity, deadline, acquisition, active, pendingVerdict, terminal, releaseHead, closing, poisoned = false;
     const attempted = new Set();
     const live = () => need(!poisoned && ordinary() && performance.now() < deadline);
-    const connection = async host => need(await host.transport.verifyMainConnection() === true);
+    const connection = async host => need(await verifyScopedConnection(host.transport, host.id) === true);
     const readJournal = () => {
         const tail = journal.read(identity.scope);
         need(tail?.version === 4 && digest(tail.head) && Object.keys(identity).every(k => tail.plan[k] === identity[k]));
@@ -192,8 +192,8 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
                 need(['request', 'finish', 'abortAndDrain'].every(k => typeof host.channel?.[k] === 'function'));
                 reason = 'HOLD';
                 await control(host, 'hold');
-            } catch {
-                throw markScopeFailure(failure(), { code: 'SCOPE:ACQUIRE', nodeId: host.id, reason });
+            } catch (error) {
+                throw markScopeFailure(failure(), scopeFailureDetail(error) ?? { code: 'SCOPE:ACQUIRE', nodeId: host.id, reason });
             }
         }
     }
@@ -307,7 +307,7 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             // This authority read precedes the Apply engine's separate DIRECT check.
             for (const host of hosts.values()) {
                 try { await directRead(host); }
-                catch { throw markScopeFailure(failure(), { code: 'SCOPE:DIRECT', nodeId: host.id }); }
+                catch (error) { throw markScopeFailure(failure(), scopeFailureDetail(error) ?? { code: 'SCOPE:DIRECT', nodeId: host.id }); }
             }
             await scopeAuthority();
             acquisition ??= (async () => {
@@ -325,14 +325,18 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
         async readProfile(id, profile) {
             live();
             need(!closing && hosts.has(id) && ['main', 'bridge'].includes(profile));
-            const [[sha256, generation]] = await observeProfilePins(hosts.get(id).transport, profile === 'bridge');
+            const host = hosts.get(id);
+            await connection(host);
+            const [[sha256, generation]] = await observeProfilePins(host.transport, profile === 'bridge');
             live();
             return pin(sha256, generation);
         },
         async readMainPreimage(id) {
             live();
-            need(!closing && hosts.get(id)?.channel);
-            const opening = await observeMainPreimage(hosts.get(id).transport);
+            const host = hosts.get(id);
+            need(!closing && host?.channel);
+            await connection(host);
+            const opening = await observeMainPreimage(host.transport);
             live();
             return opening;
         },

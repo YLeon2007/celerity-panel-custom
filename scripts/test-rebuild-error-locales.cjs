@@ -103,6 +103,21 @@ test('scoped portal lifecycle has its own localized, bounded Apply refusal', () 
     }
 });
 
+test('scoped Apply displays the SSH node only after confirmed handback', () => {
+    for (const lang of languages) {
+        const browser = preview(lang, false);
+        const labels = copy[lang].network.rebuildPreview;
+        const localized = t('network.rebuildPreview.mainCutover.scopedSshUnavailable', lang);
+        assert.equal(localized, labels.mainCutover.scopedSshUnavailable);
+        assert.match(localized, /SSH/);
+        const refused = { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', outcome: 'not-dispatched', retryAllowed: false,
+            handbackConfirmed: true, failure: { sshNodeId: id }, message: marker };
+        assert.equal(browser.describeApplyFailure(409, refused).message, `${labels.mainCutover.notDispatched} ${localized} #${id}`);
+        assert.equal(browser.describeApplyFailure(409, { ...refused, handbackConfirmed: false }).message, labels.mainCutover.unknown);
+        assert.equal(browser.describeApplyFailure(409, { ...refused, failure: { sshNodeId: marker } }).message, labels.mainCutover.notDispatched);
+    }
+});
+
 for (const lang of languages) test(`ordinary scoped Preview and Confirm display each fixed refusal (${lang})`, async () => {
     const labels = copy[lang].network.rebuildPreview;
     const reasons = labels.ordinaryScopedRefusals;

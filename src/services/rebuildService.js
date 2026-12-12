@@ -2,7 +2,7 @@
 const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled,scopedMode,scopedModeIssue}=require('./rebuildMode');
 const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,isOrdinaryMembershipConsent,isOrdinaryScopedPreview}=require('./rebuildCoordinator');
-const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,activationNotDispatched,scopeFailureDetail}=require('./rebuildOrdinaryScopedRefusals');
+const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,activationNotDispatched,scopeFailureDetail,verifyScopedConnection}=require('./rebuildOrdinaryScopedRefusals');
 const {nativeDetailForError,projectNativeDetail}=require('./rebuildOrdinaryScopedNativeDiagnostics');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
@@ -1205,7 +1205,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         const original=bindings.get(id);
                         if(!!current!==!!original||current&&!isDeepStrictEqual(relayBindingIdentity(current),relayBindingIdentity(original)))
                             throw fail('REBUILD_PREVIEW_CHANGED');
-                        if(await transports.get(id).verifyMainConnection()!==true)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                        if(await verifyScopedConnection(transports.get(id),id)!==true)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
                     }
                     await verifyOwner();
                     return true;

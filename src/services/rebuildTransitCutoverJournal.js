@@ -329,7 +329,7 @@ function createFileCutoverJournal({ directory } = {}) {
     return journal;
 }
 
-// Same no-replace/fsync storage, separate reducer and no legacy handback.
+// Same no-replace/fsync storage, separate reducer.
 function reserveOrdinaryCutover(journal, plan, run) {
     const reserve = stores.get(journal);
     if (!reserve) throw invalid();
@@ -661,8 +661,15 @@ function readCutoverStatus(journal, identity, roster) {
         ...(detail && roster.includes(detail.nodeId) && { detail }) };
 }
 
-// Resolve uses its own durable inverse and release receipts. Automatic
-// no-dispatch release still uses the strictly v3 reader above.
+// Only the original reservation can use a scoped no-dispatch record for
+// synchronous handback. Legacy release tickets still use readMainCutover.
+function readScopedNoDispatch(journal, identity) {
+    const state = readRecoverableCutover(journal, identity, true);
+    need(state?.version === 4 && state.status === 'not-dispatched');
+    return state.head;
+}
+
+// Resolve uses its own durable inverse and release receipts.
 function readRecoverableCutover(journal, identity, durable = false) {
     need(stores.has(journal) && identity?.scope === identity.operationId);
     const state = journal.read(identity.scope, durable);
@@ -672,5 +679,5 @@ function readRecoverableCutover(journal, identity, durable = false) {
     return state;
 }
 
-module.exports = { createFileCutoverJournal, createScopedCutoverExecutor, reserveOrdinaryCutover, readMainCutover,
+module.exports = { createFileCutoverJournal, createScopedCutoverExecutor, reserveOrdinaryCutover, readMainCutover, readScopedNoDispatch,
     readRecoverableCutover, readCutoverStatus, MAIN_CUTOVER_JOURNAL_DIR, cutoverPhaseOrder };

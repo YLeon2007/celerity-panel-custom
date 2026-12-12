@@ -128,7 +128,7 @@ function formatAccountPortRefusal(req,res,error){
 function safeFencePredicate(value){
     try{return projectFencePredicate(ownValue(value,'fencePredicate'));}catch{return undefined;}
 }
-function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
+function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed,activationRefusal}){
     const membership=code==='REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN';
     if(membership||scopedUnknownRefusalForError(error)){
         const reason=membership&&projectAgentHealthReason(ownValue(error,'agentHealthReason'));
@@ -190,10 +190,11 @@ function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed}){
     }catch{/* Unreadable metadata still means an unknown outcome. */}
     const [outcome,label]=outcomes[code];
     const fencePredicate=outcome!=='rolled-back'&&safeFencePredicate(error);
+    const sshNodeId=outcome==='not-dispatched'&&activationRefusal?.detail.code==='SCOPE:SSH'&&activationRefusal.detail.nodeId;
     return {code,outcome,retryAllowed:false,...(outcome==='not-dispatched'&&{handbackConfirmed:true}),...(fencePredicate&&{fencePredicate}),
-        failure:{phase,reason,...(checks&&{checks}),...(checkId&&{checkId})},
+        failure:{phase,reason,...(checks&&{checks}),...(checkId&&{checkId}),...(sshNodeId&&{sshNodeId})},
         message:[copy(label),outcome==='unknown'&&phase&&copy(`phase.${phase}`),reason&&copy(`reason.${reason}`),
-            checks&&`(${checks.join(', ')})`].filter(Boolean).join(' ')};
+            checks&&`(${checks.join(', ')})`,sshNodeId&&`${copy('scopedSshUnavailable')} #${sshNodeId}`].filter(Boolean).join(' ')};
 }
 // Do not echo arbitrary fingerprint input or any transport diagnostics. This
 // is the public label vocabulary, not the version-specific acceptance policy.

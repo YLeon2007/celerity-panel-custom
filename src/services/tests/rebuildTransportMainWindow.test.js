@@ -423,6 +423,26 @@ test('a replaced socket cannot launch the MAIN receiver', async t => {
     assert.equal(f.counts().dials, 1);
 });
 
+test('scoped opening classifies a lost pinned SSH connection only after checking binding', async t => {
+    const { scopeFailureDetail, verifyScopedConnection } = require('../rebuildOrdinaryScopedRefusals');
+    const f = fixture(t, { factory: (...args) => createBoundRelayTransport(...args, true) });
+    const nodeId = '1'.repeat(24);
+    await f.transport.attest({ retryInitialConnect: true });
+    assert.equal(await verifyScopedConnection(f.transport, nodeId), true);
+    f.socket.destroy();
+    await assert.rejects(verifyScopedConnection(f.transport, nodeId), error => {
+        assert.deepEqual(scopeFailureDetail(error), { code: 'SCOPE:SSH', nodeId });
+        return true;
+    });
+    f.state.binding = false;
+    await assert.rejects(verifyScopedConnection(f.transport, nodeId), error => {
+        assert.equal(scopeFailureDetail(error), undefined);
+        return true;
+    });
+    assert.deepEqual(f.calls, [ATTEST]);
+    assert.equal(f.counts().dials, 1);
+});
+
 test('ordinary MAIN holds the original Apply client with no mandatory pin or machine-ID', async t => {
     for (const [machineId, changed] of [[null, false], [MACHINE, false], [MACHINE, true]])
         await t.test(JSON.stringify([!!machineId, changed]), async t => {
