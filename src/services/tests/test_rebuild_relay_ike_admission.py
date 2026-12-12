@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import runpy
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -70,6 +71,24 @@ class IkeAdmission(unittest.TestCase):
             calls.append(args)
             return replies[args] if args in replies else unexpected(*args, **kwargs)
 
+        # Model a fresh host with no networkd drop-ins, independent of the test host.
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        h['NETWORKD_DIRS'] = tuple(root + path for path in h['NETWORKD_DIRS'])
+        h['NETWORKD_PATH'] = h['NETWORKD_DIRS'][0] + '/' + h['NETWORKD_NAME']
+
+        def directory(path):
+            if path in h['NETWORKD_DIRS']:
+                os.stat(path)  # The empty root must raise FileNotFoundError.
+                return unexpected(path)
+            return contextlib.nullcontext(17)
+
+        def remove_generation(path):
+            if path in (*h['NETWORKD_DIRS'], h['NETWORKD_PATH']):
+                self.assertFalse(os.path.lexists(path))
+            elif path != h['BRIDGE']:
+                return unexpected(path)
+            return None
+
         self.addCleanup(self.assertEqual, forbidden, [])
         h.update(command=command, sc=unexpected, install=unexpected, write=unexpected, mkdir=unexpected,
                  rmdir=unexpected, enroll_boot=unexpected, no_jobs=lambda _: None,
@@ -82,14 +101,14 @@ class IkeAdmission(unittest.TestCase):
                                     path=SimpleNamespace(lexists=lambda _: False, split=os.path.split,
                                                          basename=os.path.basename, dirname=os.path.dirname),
                                     scandir=lambda _: contextlib.nullcontext(iter(()))),
-                 directory=lambda _: contextlib.nullcontext(17), fcntl=SimpleNamespace(flock=lambda *_: None,
+                 directory=directory, fcntl=SimpleNamespace(flock=lambda *_: None,
                             LOCK_EX=1, LOCK_SH=1, LOCK_NB=2), directory_absent=lambda _: True, read=lambda p, *_, **__: files.get(p),
                  preflight=lambda machine, *, fresh=False: dict(machineId=machine, ppp=True, unitsLoaded=True, masked=False),
                  observe_ppp_preparation=lambda **_: dict(missing=[], persist=False, builtin=[], policy='fixture'),
                  require_network_observers=lambda: None,
                  ike_include_matches=lambda *_: True, xray_users=lambda *_: [['tcp', '127.0.0.1', 8080]],
                  swan_inputs=lambda *_: 'fixture-tree', nft_tables=lambda: [], ppp_empty=lambda: True,
-                 remove_generation=lambda path: None if path == h['BRIDGE'] else unexpected(path),
+                 remove_generation=remove_generation,
                  in_cgroup=lambda pid, _: pid == '13', boot=lambda: 'fixture-boot',
                  sock_rows=lambda: [('udp', '0.0.0.0', p, ['99' if bad_sockets else '13']) for p in (500, 4500)] if active else [])
         return h, calls
