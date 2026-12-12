@@ -17,6 +17,17 @@ const previewKeys = [
 ];
 const previewLabels = Object.fromEntries(previewKeys.map(key => [key, t('network.rebuildPreview.' + key)]));
 previewLabels.extraInboundExitInherit = t('nodes.xrayExtraInboundExitInherit');
+const linkRemovalKey = 'network.rebuildPreview.linkRemoval.';
+previewLabels.linkRemoval = Object.fromEntries([
+    'fallbackTitle', 'fallbackRow', 'fallbackNamedRow', 'review', 'confirmTitle', 'confirm', 'blockedNode',
+].map(key => [key, t(linkRemovalKey + key)]));
+previewLabels.linkRemoval.reasons = Object.fromEntries([
+    'REBUILD_DEFAULT_EXIT_AMBIGUOUS', 'REBUILD_EXIT_IN_USE', 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY',
+    'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', 'REBUILD_MAIN_ROUTING_SERVICE_REQUIRED', 'REBUILD_CLIENT_CHANGE',
+].map(code => [code, t(linkRemovalKey + 'reasons.' + code)]));
+for (const code of ['REBUILD_LINK_CHANGED', 'REBUILD_CONFLICTING_LINK_LIFECYCLE']) {
+    previewLabels.linkRemoval.reasons[code] = t('network.rebuildPreview.operationErrors.' + code);
+}
 const clientKey = 'network.rebuildPreview.clientChanges.';
 previewLabels.clientChanges = Object.fromEntries([
     'title', 'review', 'apply', 'warning', 'inbound', 'inboundAdded', 'inboundRemoved', 'changed', 'keyChanged',
@@ -159,4 +170,4 @@ previewLabels.close = t('common.close');
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=507cbc6d873fd209"></script>
+<script src="/js/rebuild-preview.js?v=25073f97b1859731"></script>

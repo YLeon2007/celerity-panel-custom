@@ -174,7 +174,8 @@ export function createActions(store) {
 
     async function previewAndWrite(client, linkId, operation, markWrite, refuse, stillEditable, adjustment) {
         const dialog = window.C3RebuildPreview;
-        if (typeof dialog?.confirmReport !== 'function') {
+        const removing = operation === 'remove';
+        if (typeof (removing ? dialog?.confirmRemove : dialog?.confirmReport) !== 'function') {
             await refuse(t('map.rebuild.previewUnavailable'));
             return false;
         }
@@ -182,8 +183,7 @@ export function createActions(store) {
             await refuse(t('map.edit.unavailable'));
             return false;
         }
-        const removing = operation === 'remove';
-        if ((!removing || window.C3RebuildProgress) && dialog.applyPending?.()) {
+        if (dialog.applyPending?.()) {
             await dialog.showApplyUnknown();
             return false;
         }
@@ -204,35 +204,39 @@ export function createActions(store) {
                     try { client.assertSession(); store.setLinkSshRefusal?.(linkId, node); } catch { /* Session changed. */ }
                 }
             }
-            const info = refusalInfo(err);
+            const info = removing && err instanceof RebuildRequestError && dialog.describeRemovalFailure?.(err.status, err.body, lookupNode)
+                || refusalInfo(err);
             await refuse(info.message || t('map.rebuild.previewUnavailable'), info.title);
             return false;
         }
         if (!validReport(report)) {
-            await refuse(t('map.rebuild.previewUnavailable'));
+            const info = removing && dialog.describeRemovalFailure?.(200, report, lookupNode);
+            await refuse(info?.message || t('map.rebuild.previewUnavailable'), info?.title);
             return false;
         }
         // Use only the token from this report. Client changes need their own
         // explicit, server-authorized consent in addition to the stock token.
         const token = report.previewId;
         const allowed = allowsApply(report);
-        const optIn = !removing && report.clientChangesConfirmable === true && typeof dialog.confirmDeploy === 'function';
+        const optIn = report.clientChangesConfirmable === true && (removing ? report.removal === true : typeof dialog.confirmDeploy === 'function');
         const consentToken = report.acceptClientChanges;
         let approved, consent;
         try {
-            if (optIn) {
-                const result = await dialog.confirmDeploy({ report, removing, lookupNode });
+            const shownReport = allowed || optIn ? report : { ...report, allowed: false };
+            if (removing || optIn) {
+                const result = removing ? await dialog.confirmRemove({ report: shownReport, lookupNode })
+                    : await dialog.confirmDeploy({ report: shownReport, removing, lookupNode });
                 approved = result?.expectedPreview ?? null;
                 consent = result?.acceptClientChanges;
             } else {
-                approved = await dialog.confirmReport({ report: allowed ? report : { ...report, allowed: false }, removing, lookupNode });
+                approved = await dialog.confirmReport({ report: shownReport, removing, lookupNode });
             }
         } catch (_) {
             await refuse(t('map.rebuild.previewUnavailable'));
             return false;
         }
         if ((!allowed && !optIn) || approved === null) return false;
-        if (approved !== token || optIn && (consent !== consentToken || typeof consent !== 'string')) {
+        if (approved !== token || (optIn ? consent !== consentToken || typeof consent !== 'string' : consent !== undefined)) {
             await refuse(t('map.rebuild.previewUnavailable'));
             return false;
         }
@@ -240,9 +244,13 @@ export function createActions(store) {
             await refuse(t('map.edit.unavailable'));
             return false;
         }
-        const operationId = removing && !window.C3RebuildProgress ? undefined : dialog.beginApply?.(removing ? 'delete' : 'apply');
+        const operationId = dialog.beginApply?.(removing ? 'delete' : 'apply');
         if (operationId === null) {
             await dialog.showApplyUnknown();
+            return false;
+        }
+        if (removing && !operationId) {
+            await refuse(t('map.rebuild.previewUnavailable'));
             return false;
         }
         const deleteRefused = err => err instanceof RebuildRequestError &&
@@ -252,23 +260,24 @@ export function createActions(store) {
             markWrite();
             if (!removing) store.setLinkApplying?.(linkId);
             const send = () => client[operation](linkId, token, consent, operationId);
-            const matches = reply => reply?.executionMode === 'rebuild' && reply.allowed === true && reply.previewId === token
-                && !Object.hasOwn(reply, 'error') && (removing ? reply.deleted === linkId : reply.status === 'succeeded')
-                && (!operationId || removing || dialog.applySucceeded(reply, operationId, token));
+            const matches = reply => removing ? dialog.deleteReceipt({ status: 200, data: reply }, linkId, token, operationId) === 'succeeded'
+                : reply?.executionMode === 'rebuild' && reply.allowed === true && reply.previewId === token
+                    && !Object.hasOwn(reply, 'error') && reply.status === 'succeeded'
+                    && (!operationId || dialog.applySucceeded(reply, operationId, token));
             const tracked = operationId && await window.C3RebuildProgress?.track(operationId, removing ? 'delete' : 'apply', send,
                 ({ value, error }) => matches(value) ? 'succeeded' : error instanceof SessionChanged || error?.csrfRejected ||
                     (removing ? deleteRefused(error) : error && dialog.applyRefused(error.status, error.body, operationId)) ? 'failed' : undefined);
             if (!tracked?.recovered && tracked?.error) throw tracked.error;
             if (!tracked?.recovered && !matches(tracked ? tracked.value : await send())) throw new Error('Unconfirmed Rebuild write');
         } catch (err) {
-            const info = refusalInfo(err);
             const confirmedDeleteRefusal = removing && operationId && deleteRefused(err);
+            const info = confirmedDeleteRefusal && dialog.describeRemovalFailure?.(err.status, err.body, lookupNode) || refusalInfo(err);
             if (operationId && !(err instanceof SessionChanged) && !err.csrfRejected
                 && !(removing ? confirmedDeleteRefusal : dialog.applyRefused(err.status, err.body, operationId))) {
                 const related = err.status === 409 && err.body?.operationId === operationId && err.body.applyOutcome === 'unknown';
                 const detail = related && dialog.describeOperationFailure?.(err.status, err.body.error)?.message;
                 // A stale code without a receipt must not suggest starting a new Preview.
-                await refuse(detail || (removing && !stale.has(err.body?.error?.code) ? info.message : undefined), undefined, operationId);
+                await refuse(removing ? undefined : detail, undefined, operationId);
                 return false;
             }
             dialog.finishApply?.(operationId);
