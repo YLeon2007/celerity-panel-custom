@@ -11,14 +11,18 @@ const { randomUUID } = require('node:crypto');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { appliedLink } = require('../rebuildAppliedLink');
 const { buildAgentConfig } = require('../buildAgentConfig');
-const { publicationField } = require('../rebuildExtraInboundPublication');
+const { publicationField, prepareExtraPublication } = require('../rebuildExtraInboundPublication');
 const { digest } = require('../rebuildOrdinaryLifecycle');
 const { nodeLockVerifier, makeLocks, noDispatchHandedBack } = require('../rebuildLocks');
 const { isOrdinaryMembershipConsent } = require('../rebuildCoordinator');
 const { activateOrdinaryMembership } = require('../rebuildOrdinaryMembershipApply');
 const { READ_CHAIN, VERIFY_CHAIN } = require('../rebuildTunnelTls');
+const { PIN_FIELD, hasPossiblyAppliedRelayExitPins } = require('../rebuildExtraInboundExitStore');
+const { publicFromPrivate } = require('../rebuildClientChanges');
 
 const [P,B,Q,L,K] = ['1','2','3','4','5'].map(c => c.repeat(24));
+const [A,G,West,PA,PB,BG,AW] = ['6','7','8','9','a','b','c'].map(c => c.repeat(24));
+const BW = 'd'.repeat(24);
 const ids = [P,B,Q], token = 'synthetic-test-only-agent';
 const extra = { inboundTag:'fixture-extra', port:8443, security:'none' };
 const client = { userId:'fixture-user', xrayUuid:'00000000-0000-4000-8000-000000000010' };
@@ -72,15 +76,39 @@ function query(value) {
 // Run the actual service/coordinator, stock transport and stock authenticated
 // sync, with no listeners or live SSH/Mongo. File, manager and commit effects
 // are explicit state transitions at the wire and model boundaries.
-function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) {
+function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, productionTopology=false, retainedScoped=false,
+    dedicatedCarrier=retainedScoped}={}) {
     const env={C3_REBUILD_ENABLED:'true',ENCRYPTION_KEY:'fixture-root'.repeat(4)};
     if(flag!==undefined)env.C3_REBUILD_CHAIN_APPLY=flag;
     // Do not load the panel's dotenv or log files from the fixture.
     load(t,'../../../config',{ENCRYPTION_KEY:env.ENCRYPTION_KEY,PANEL_DOMAIN:'offline.invalid',BASE_URL:'https://offline.invalid'});
     t.mock.method(require('../configGenerator'),'buildPanelInlineCertificate',()=>null);
-    const cards=ids.map((_id,i)=>({_id,active:true,type:'xray',cascadeRole:i===1?'bridge':'portal',
+    const topologyIds=productionTopology?[P,A,B,G,West]:ids;
+    const machineId='f'.repeat(32);
+    const realityPrivateKey=Buffer.alloc(32,8).toString('base64url');
+    const reality={security:'reality',transport:'tcp',flow:'xtls-rprx-vision',realityPrivateKey,
+        realityPublicKey:publicFromPrivate(realityPrivateKey),realityDest:'sni.fixture.invalid:443',
+        realityServerNames:['sni.fixture.invalid'],realityShortIds:['0123456789abcdef']};
+    const addedExtra=productionTopology?{...reality,id:'row-1',inboundTag:'vless-extra-1',port:8443}:extra;
+    const retainedExtra={...addedExtra,id:'retained-row',inboundTag:'retained-extra',port:9443,relayExitNodeId:G};
+    const relayState={node:B,status:'installed',desiredState:'installed',routingMode:'follow-relay',routingVersion:1,
+        rebuildMachineId:machineId,secretRevision:1,tproxyPort:12345,fwmark:1,routeTable:99};
+    if(productionTopology)Object.assign(env,{NODE_ENV:'production',C3_REBUILD_L2TP_INSTALL_ENABLED:'true',
+        C3_REBUILD_L2TP_RELAY_ID:B,C3_REBUILD_L2TP_RELAY_MACHINE_ID:machineId,C3_REBUILD_L2TP_SSH_SHA256:'e'.repeat(64)});
+    const cards=topologyIds.map((_id,i)=>({_id,active:true,type:'xray',cascadeRole:i===1?'bridge':'portal',
         ip:`192.0.2.${i+1}`,port:443,xray:{security:'none',extraInbounds:[],agentToken:token}}));
-    const card=cards[0], links=[P,Q].map((portalNode,i)=>({_id:i===0?L:K,portalNode,bridgeNode:B,active:true,mode:'reverse',status:'deployed',
+    const card=cards[0];
+    if(productionTopology){
+        for(const row of cards.slice(1))row.cascadeRole=[A,B].includes(row._id)?'relay':'bridge';
+        cards.find(row=>row._id===B).ssh={port:22,username:'root'};
+        Object.assign(card.xray,reality);
+        card[PIN_FIELD]=retainedScoped?[PB,BG]:[PB,BG,`draft:${PB}`,`draft:${BG}`];
+        if(retainedScoped)card.xray.extraInbounds=[retainedExtra];
+    }
+    const topology=productionTopology?[[PA,P,A,50],[PB,P,B,100],[BG,B,G,50],[AW,A,West,50]]:[[L,P,B],[K,Q,B]];
+    if(dedicatedCarrier)topology.push([BW,B,West,25]);
+    const links=topology.map(([_id,portalNode,bridgeNode,priority],i)=>({_id,portalNode,bridgeNode,
+        ...(priority!==undefined&&{priority}),active:true,mode:'reverse',status:'deployed',
         tunnelProtocol:'vless',tunnelTransport:'tcp',tunnelEncryption:'none',tunnelSecurity:'none',tunnelPort:44000+i,
         tunnelUuid:`00000000-0000-4000-8000-00000000000${i+1}`}));
     const sniDrift=fault==='repeat-sni-drift', stockHealth=fault==='post-node-health'||fault==='same-tag-health-drift';
@@ -94,9 +122,10 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) 
         card.xray.accessLogs={ingestTokenHash:digest(ingest),ingestTokenEncrypted:require('../cryptoService').encrypt(ingest)};
     }
     const users=[client];
-    const compose=()=>composeRebuildProfiles({nodes:cards,links,controlPlaneAddresses:cards.map(n=>n.ip),
-        usersByNode:new Map([[P,users]])});
-    const files=new Map(compose().map(({nodeId,profile,config})=>[`${nodeId}:${profile}`,{
+    const composition={nodes:cards,links,controlPlaneAddresses:cards.map(n=>n.ip),
+        followRelayStates:productionTopology?[relayState]:[],
+        usersByNode:new Map([[P,users]])};
+    const files=new Map(composeRebuildProfiles(composition).map(({nodeId,profile,config})=>[`${nodeId}:${profile}`,{
         bytes:JSON.stringify(config,null,nodeId===Q?2:undefined),generation:1}]));
     const file=(n,p='main')=>files.get(`${n}:${p}`);
     const pin=(n,p='main')=>[digest(file(n,p).bytes),['1','2',String(file(n,p).generation)]];
@@ -106,6 +135,8 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) 
         row.rebuildAppliedMainSha256=pin(row.portalNode)[0];
     }
     let config=JSON.stringify(buildAgentConfig(card,token,62080,61000,true),null,2);
+    if(retainedScoped)Object.assign(card,prepareExtraPublication(card,JSON.parse(file(P).bytes),
+        {nodeId:P,added:[retainedExtra.inboundTag],removed:[],edited:[]}).update.$set);
     const initialConfig=config;
     const oldMain=file(P).bytes, events=[], acquisitions=[], stages=new Map();
     let active=true, agent=13, xray=14, configGen=3, held=false, lost=false, retained=false, session, writes, mainPublished=false, readerLost=false;
@@ -116,13 +147,17 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) 
     let recoveringPanel=false, carrier=false, recoveryProbe;
     const journalRows=new Map(), lockRows=new Map(), legacyRows=new Map(), legacyOplog=[];
     const carrierPin=['acbd1f83-4512-43c8-a319-587e58866577','1','2','100','20','3'];
-    const owns=()=>{assert.ok(held||durable||recoveringPanel);if(!recoveringPanel)assert.ok(ids.every(n=>nodeLockVerifier(n)()));};
+    const owns=()=>{assert.ok(held||durable||recoveringPanel);if(!recoveringPanel)assert.ok(topologyIds.every(n=>nodeLockVerifier(n)()));};
     const originalPeer=[...files].filter(([name])=>!name.startsWith(`${P}:`)).map(([key,value])=>[key,{...value}]);
     const ports={main:'/usr/local/etc/xray/config.json',bridge:'/usr/local/etc/xray-bridge/config.json'};
     const profile=cmd=>cmd.includes('xray-bridge')?'bridge':'main';
     class FixtureSSH {
         constructor(node){this.id=String(node._id);}
         async connect(){owns();}
+        async connectDirectOnce(){
+            owns();assert.ok(productionTopology&&this.id===B);
+            return Object.assign((cmd,opts)=>this.exec(cmd,opts,true),{verifyConnection:()=>true});
+        }
         async connectApplyOnce(){owns();return Object.assign((cmd,opts)=>this.exec(cmd,opts,true),{
             verifyConnection:()=>!readerLost&&!(fault==='post-reader-lost'&&mainPublished),
             ...(durable&&{async openHeld(cmd,{verifyBeforeFrame}){
@@ -167,6 +202,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) 
                 trust.push('dialer');return ok();
             }
             if(cmd==='/usr/local/bin/xray version')return ok('Xray 25.12.8 fixture\n');
+            if(productionTopology&&n===B&&cmd.includes('/etc/machine-id'))return ok(`${machineId}\n`);
             if(cmd.includes('/usr/local/bin/xray api lsrules'))return ok('{}');
             if(cmd.startsWith('if test -f '))return ok(file(n,profile(cmd)).bytes);
             if(cmd.includes('from contextlib import ExitStack'))return ok(JSON.stringify(cmd.endsWith(` ${ports.main} ${ports.bridge}`)?
@@ -249,6 +285,12 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) 
         disconnect(){}
     }
     load(t,'../nodeSSH',FixtureSSH);
+    if(productionTopology){
+        const direct=require('../rebuildRelayDirect');
+        load(t,'../rebuildRelayDirect',{...direct,async applyRelayNetwork(_run,id,state,action){
+            owns();assert.equal(id,machineId);assert.deepEqual(state,relayState);assert.equal(action,'check-apply-network');return true;
+        }});
+    }
     const storage=require('../rebuildMainStorage'), directory=mkdtempSync(join(tmpdir(),'ordinary-membership-'));
     t.after(()=>rmSync(directory,{recursive:true,force:true}));
     storage.initializeRebuildMainStorage(directory);
@@ -372,7 +414,8 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) 
                 return {status:fault==='recovery-health-refused'?401:fault==='health'?204:200};
             }
             assert.equal(options.url,`https://${card.ip}:62080/sync`);assert.equal(options.method,'POST');
-            assert.deepEqual(options.data.users,users.map(u=>({id:u.xrayUuid,email:u.userId,flow:''})));events.push('sync');
+            assert.deepEqual(options.data.users,users.map(u=>({id:u.xrayUuid,email:u.userId,
+                flow:productionTopology?'xtls-rprx-vision':''})));events.push('sync');
             if(fault==='sync-lost')throw Error('lost synthetic sync reply');
             const main=JSON.parse(file(P).bytes);
             if(fault==='readback')main.inbounds.find(row=>row.tag==='vless-in').settings.clients=[];
@@ -381,7 +424,8 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) 
         }});
     sync._getUsersForNode=async node=>String(node._id)===P?users:[];
     const newService=()=>require('../rebuildService').createRebuildService({env,locks:durable?makeLocks(lockCollection):lock,Node,sync,
-        Link:{db,find:()=>query(links),updateOne:update(links,'stamp-source')},State:{db,find:()=>query([])},L2tpUser:{db},
+        Link:{db,find:()=>query(links),updateOne:update(links,'stamp-source')},
+        State:{db,find:()=>query(productionTopology?[relayState]:[])},L2tpUser:{db},
         assertNoRelayAccountIntent:async()=>{},cache:{async invalidateNodes(){events.push('nodes');},
             async invalidateAllSubscriptions(){events.push('subscriptions');}}});
     const service=newService(), context={id:randomUUID(),binding:'fixture-session-binding'};
@@ -393,11 +437,115 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false}={}) 
             if(phase==='prepare'){trust.push('rotate');servedLeaf=differentLeaf;}
         }}})});
     const consent=preview=>({expectedPreview:preview.previewId,acceptClientChanges:preview.acceptClientChanges});
-    if(edited)card.port=444;else card.xray.extraInbounds=[extra];
+    if(edited)card.port=444;else card.xray.extraInbounds.push(addedExtra);
     return {run,consent,card,cards,links,events,acquisitions,originalPeer,oldMain,initialConfig,file,pin,stages,users,warnings,trust,stageRoster,
-        context,journalRows,lockRows,legacyRows,legacyOplog,liveService:service,setProbe:fn=>{recoveryProbe=fn;},setFault:value=>{fault=value;},
+        context,journalRows,lockRows,legacyRows,legacyOplog,liveService:service,setProbe:fn=>{recoveryProbe=fn;},setFault:value=>{fault=value;},composition,
         restart:()=>{recoveringPanel=true;return newService();},
         peer:()=>[...files].filter(([name])=>!name.startsWith(`${P}:`)),config:()=>config,retained:()=>retained,active:()=>active};
+}
+
+test('production Default Add and Drop with installed relay, draft pin pairs and a TCP REALITY extra', async t => {
+    const f=fixture(t,{productionTopology:true});
+    assert.equal(hasPossiblyAppliedRelayExitPins(f.card[PIN_FIELD]),false);
+    assert.equal(JSON.parse(f.oldMain).routing.rules.at(-1).outboundTag,`rebuild-rp-egress-${PA.slice(-8)}`);
+    const preview=await f.run(true);
+    assert.equal(preview.transitBlocked,undefined);
+    assert.equal(preview.clientChangesConfirmable,true);
+    assert.equal(isOrdinaryMembershipConsent({nodeId:P,...f.consent(preview)}),true);
+    assert.deepEqual(f.events,[]);
+    assert.equal((await f.run(false,f.consent(preview))).allowed,true);
+    assert.deepEqual(JSON.parse(f.config()).inbounds,[{tag:'vless-in',flow:'xtls-rprx-vision'},
+        {tag:'vless-extra-1',flow:'xtls-rprx-vision'}]);
+    assert.deepEqual(f.card[publicationField].extras.map(row=>row.tag),['vless-extra-1']);
+    assert.deepEqual(f.peer(),f.originalPeer);
+    // The next Save reuses the installed tag and the membership writer's
+    // actual publication and source SHA. Qualify the scoped plan without
+    // executing any of its native windows in this fixture.
+    const previousExtras=f.card.xray.extraInbounds;
+    f.card.xray.extraInbounds=previousExtras.map(row=>({...row,relayExitNodeId:G}));
+    const composition={...f.composition,links:f.links.map(({rebuildApplied,rebuildAppliedExit,...row})=>row)};
+    const current=f.cards.flatMap(({_id:nodeId})=>['main','bridge'].map(profile=>{
+        const [sha256,generation]=f.pin(nodeId,profile);
+        return {nodeId,profile,sha256,generation:generation.join(':'),bytes:Buffer.from(f.file(nodeId,profile).bytes)};
+    }));
+    const target=composeRebuildProfiles(composition).map(({config,...slot})=>({...slot,bytes:Buffer.from(JSON.stringify(config))}));
+    const { deriveOrdinaryScopedStageImages }=require('../rebuildOrdinaryScopedStageImages');
+    const images=deriveOrdinaryScopedStageImages({portalId:P,inboundTag:'vless-extra-1',admissionSha256:'a'.repeat(64),
+        previousExtras,links:f.links,composition,current,before:current.map(({bytes,...pin})=>pin),target,
+        nodes:f.cards.map(({_id:id,cascadeRole:role})=>({id,role,...(id===B&&{direct:'b'.repeat(64)})}))});
+    assert.ok(images,'qualify the actual Add readback as the scoped predecessor');
+    const plan=require('../rebuildOrdinaryScopedApply').planOrdinaryScopedActivation(images.plannerInput);
+    assert.deepEqual(plan?.steps.map(({nodeId,phase})=>({nodeId,phase})),[{nodeId:P,phase:'cutover'}]);
+    assert.equal(images.cutover.after.outboundTag,`rebuild-rp-egress-${PB.slice(-8)}`);
+    f.card.xray.extraInbounds=[];
+    const drop=await f.run(true);
+    assert.equal(drop.clientChangesConfirmable,true);
+    assert.equal((await f.run(false,f.consent(drop))).allowed,true);
+    assert.equal(Object.hasOwn(f.card,publicationField),false);
+    assert.deepEqual(JSON.parse(f.file(P).bytes),JSON.parse(f.oldMain));
+    assert.deepEqual(f.peer(),f.originalPeer);
+});
+
+for(const dedicatedCarrier of [false,true]){
+    test(`production Default Add and Drop preserve the installed ${dedicatedCarrier?'dedicated':'shared'} relay route`, async t => {
+        const f=fixture(t,{productionTopology:true,retainedScoped:true,dedicatedCarrier,durable:true});
+        const relayMain=JSON.parse(f.file(B).bytes);
+        assert.equal(relayMain.routing.rules.some(row=>row.ruleTag?.startsWith('rebuild-policy-transit-')),dedicatedCarrier);
+        const priorReceipt=structuredClone(f.card[publicationField]);
+        const add=await f.run(true);
+        assert.equal(add.transitBlocked,undefined);
+        assert.equal(add.clientChangesConfirmable,true);
+        assert.deepEqual(f.events,[]);
+        assert.equal((await f.run(false,f.consent(add))).allowed,true);
+        assert.deepEqual(f.peer(),f.originalPeer);
+        assert.deepEqual(f.card[publicationField].extras[0],priorReceipt.extras[0]);
+        f.card.xray.extraInbounds.pop();
+        f.context.id=randomUUID();
+        const drop=await f.run(true);
+        assert.equal(drop.clientChangesConfirmable,true);
+        assert.equal((await f.run(false,f.consent(drop))).allowed,true);
+        assert.deepEqual(JSON.parse(f.file(P).bytes),JSON.parse(f.oldMain));
+        assert.deepEqual(f.peer(),f.originalPeer);
+        assert.deepEqual(f.card[publicationField],priorReceipt);
+        assert.deepEqual(f.card[PIN_FIELD],[PB,BG]);
+        assert.deepEqual([...f.journalRows.values()].map(row=>row.status),['succeeded','succeeded']);
+    });
+}
+
+for(const scenario of ['Add with gateway', 'Drop of gateway', 'orphan draft marker', 'peer MAIN drift', 'selected BRIDGE drift',
+    'primary inbound edit', 'orphan live carrier', 'stale relay source receipt']){
+    test(`production membership refuses ${scenario} with no dispatch`, async t => {
+        const retainedScoped=['Drop of gateway','peer MAIN drift','selected BRIDGE drift'].includes(scenario);
+        const f=fixture(t,{productionTopology:true,retainedScoped});
+        if(scenario==='Add with gateway')f.card.xray.extraInbounds[0].relayExitNodeId=G;
+        if(scenario==='Drop of gateway')f.card.xray.extraInbounds=[];
+        if(scenario==='orphan draft marker')f.card[PIN_FIELD]=[`draft:${PB}`];
+        if(scenario==='primary inbound edit')f.card.port=444;
+        if(scenario==='stale relay source receipt')f.links.find(row=>row._id===BG).rebuildAppliedMainSha256='0'.repeat(64);
+        const changedSlot=scenario==='peer MAIN drift'?f.file(B):scenario==='selected BRIDGE drift'?f.file(P,'bridge'):
+            scenario==='orphan live carrier'?f.file(P):null;
+        if(changedSlot){
+            const current=JSON.parse(changedSlot.bytes);
+            if(scenario==='orphan live carrier')current.routing.rules.push({type:'field',ruleTag:'rebuild-policy-transit-01234567-default',
+                inboundTag:['orphan'],outboundTag:'block'});
+            else current.log={loglevel:'warning'};
+            changedSlot.bytes=JSON.stringify(current);
+        }
+        const preview=await f.run(true);
+        assert.equal(preview.allowed,false);
+        assert.equal(preview.clientChangesConfirmable,undefined);
+        assert.equal(preview.acceptClientChanges,undefined);
+        const selectors=scenario==='Add with gateway'?[{nodeId:undefined,nodeSelection:false,linkId:PB}]:[];
+        for(const selector of selectors){
+            const linkPreview=await f.run(true,selector);
+            assert.equal(linkPreview.transitBlocked,true);
+            assert.equal(linkPreview.clientChangesConfirmable,undefined);
+        }
+        await assert.rejects(f.run(false,{expectedPreview:preview.previewId,acceptClientChanges:'0'.repeat(64)}),
+            {code:preview.transitBlocked?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':'REBUILD_CLIENT_CHANGE'});
+        assert.deepEqual(f.events,[]);
+        assert.equal(f.stages.size,0);
+    });
 }
 
 test('legacy recovery independently composes the exact stock Add and Drop targets', async t => {

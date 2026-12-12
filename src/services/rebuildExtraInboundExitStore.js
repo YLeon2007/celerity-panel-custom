@@ -115,6 +115,19 @@ function hasPossiblyAppliedRelayExitPins(pins) {
     return pins.some(entry => !draft.has(entry));
 }
 
+// Used only with a fresh stock composition and its exact observed preimages.
+// Paired drafts are not applied proof, and an unpaired marker is not a link.
+function matchesConfirmedRelayExitPins(graph, portalId, pins) {
+    const node = graph.byNodeId.get(portalId)?.node;
+    if (!isPortalCard(node)) return pins == null || Array.isArray(pins) && pins.length === 0;
+    const expected = confirmedRelayExitPins(graph, portalId);
+    if (pins == null) return expected.length === 0;
+    if (!Array.isArray(pins) || new Set(pins).size !== pins.length) return false;
+    const draft = draftPinEntries(pins);
+    const confirmed = pins.filter(pin => !draft.has(pin));
+    return confirmed.length === expected.length && expected.every(pin => confirmed.includes(pin));
+}
+
 function updatePanelRelayExitPins(pins, extras, added) {
     if (pins != null && !Array.isArray(pins)) {
         if (added.length) throw invalid();
@@ -305,4 +318,4 @@ function withoutExtraInboundExits(xray) {
 module.exports = { FORM_FIELD, PIN_FIELD, IN_USE, invalid, parseChoice, projectExtraInboundExitOptions, readRelayExitOptions,
     carryExtraInboundExits, hasStoredExtraInboundExit, applyPanelExtraInboundExits, rejectForeignExtraInboundExit,
     assertExtraInboundEndpointsUnused, assertRelayExitDraftAllowed, confirmedRelayExitPins, withoutExtraInboundExits,
-    hasPossiblyAppliedRelayExitPins, updatePanelRelayExitPins };
+    hasPossiblyAppliedRelayExitPins, matchesConfirmedRelayExitPins, updatePanelRelayExitPins };
