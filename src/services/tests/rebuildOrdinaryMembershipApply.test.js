@@ -538,23 +538,60 @@ for(const dedicatedCarrier of [false,true]){
     });
 }
 
+// Feed the complete HTTP report to the shipped EJS labels and controller.
+// Only the browser dialog and its two explicit button clicks are modeled.
+async function reviewRelayAdd(report,lang) {
+    const root=join(__dirname,'../../..');
+    const locales=require(`../../locales/${lang}.json`);
+    const html=await require('ejs').renderFile(join(root,'views/partials/rebuild-preview.ejs'),{
+        lang,locales,t:key=>key.split('.').reduce((row,k)=>row?.[k],locales)??key,
+    });
+    const elements=new Map([...html.matchAll(/\bid="(rebuildPreview\w*)"/g)].map(([,id])=>[id,{}]));
+    const dialog=elements.get('rebuildPreview'), apply=elements.get('rebuildPreviewApply');
+    const labels=JSON.parse(html.match(/window\._networkRebuildPreviewI18n = ([^\n]+);/)[1]);
+    const window={_networkRebuildPreviewI18n:labels};
+    const prompts=[];
+    dialog.showModal=()=>{
+        dialog.open=true;
+        assert.equal(apply.hidden,false);
+        const details=elements.get('rebuildPreviewDetails').textContent;
+        assert.match(details,/vless-extra-1/);
+        assert.match(details,/8443/);
+        assert.match(details,/ → /);
+        prompts.push(apply.textContent);
+        queueMicrotask(()=>apply.onclick({detail:1}));
+    };
+    dialog.close=()=>{dialog.open=false;dialog.onclose();};
+    require('node:vm').runInNewContext(readFileSync(join(root,'public/js/rebuild-preview.js'),'utf8'),{
+        window,document:{getElementById:id=>elements.get(id)},
+    });
+    const consent=await window.C3RebuildPreview.confirmDeploy({report,removing:false,lookupNode:()=>null});
+    assert.deepEqual(prompts,[labels.clientChanges.review,labels.clientChanges.apply]);
+    return {...consent};
+}
+
 test('production Add with gateway publishes 8443 directly over the applied shared carrier', async t => {
     const f=fixture(t,{productionTopology:true,durable:true});
     f.card.xray.extraInbounds[0].relayExitNodeId=G;
     const linkPreview=await f.run(true,{nodeId:undefined,nodeSelection:false,linkId:PB});
     assert.equal(linkPreview.transitBlocked,true);
     assert.equal(linkPreview.clientChangesConfirmable,undefined);
-    const preview=await f.run(true);
+    const {base,mount,persistence}=require('./helpers/rebuildOperationFixture');
+    const app=await mount(t,f.liveService,persistence().operations);
+    const response=await app.send(base+'/rebuild/preview',{method:'POST',body:{nodeId:P}}).result;
+    assert.equal(response.status,200);
+    const preview=response.body;
     assert.equal(preview.clientChangesConfirmable,true);
     assert.equal(isOrdinaryMembershipConsent({nodeId:P,...f.consent(preview)}),true);
     assert.deepEqual(preview.extraInboundRelayPaths,[{nodeId:P,inboundTag:'vless-extra-1',
         path:[{nodeId:B,name:''},{nodeId:G,name:''}]}]);
     await assert.rejects(f.run(false,{expectedPreview:preview.previewId}),{code:'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE'});
     assert.deepEqual(f.events,[]);
-    const {base,mount,persistence}=require('./helpers/rebuildOperationFixture');
-    const app=await mount(t,f.liveService,persistence().operations);
+    const consent=await reviewRelayAdd(preview,'ru');
+    assert.deepEqual(consent,f.consent(preview));
+    assert.deepEqual(await reviewRelayAdd(preview,'en'),consent);
     const reply=await app.send(base+'/topology/deploy',{
-        method:'POST',id:f.context.id,body:{nodeId:P,...f.consent(preview)},
+        method:'POST',id:f.context.id,body:{nodeId:P,...consent},
     }).result;
     assert.equal(reply.status,200);
     assert.equal(reply.body.allowed,true);
