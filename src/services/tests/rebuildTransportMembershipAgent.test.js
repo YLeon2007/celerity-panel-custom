@@ -207,7 +207,11 @@ function recoveryChannel({direct=false}={}){
     const lookup=deferred(), invoked=deferred(), verifying=deferred(), verified=deferred();
     let lookups=0, sends=0, checks=0, destroyed=0, eof=0, clock=0, reply;
     const chunks=[];
-    const pool={hostKeyOptions(){},getConnection(){lookups++;return lookup.promise;},exec(){assert.fail('no fallback');}};
+    const pool={
+        ...require('./helpers/sshPoolIdentityEpochs')(),
+        hostKeyOptions:(_,options)=>options,
+        getConnection(){lookups++;return lookup.promise;},exec(){assert.fail('no fallback');},
+    };
     const mod={exports:{}};
     compileFunction(readFileSync(file,'utf8'),['require','module','exports'],{filename:file})(
         id=>id==='./sshPoolService'?pool:id==='node:perf_hooks'?{performance:{now:()=>clock}}:localRequire(id),mod,mod.exports);

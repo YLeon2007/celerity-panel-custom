@@ -16,7 +16,11 @@ function fixtureModule(specifier, exports) {
     require.cache[id] = { id, filename: id, loaded: true, exports };
 }
 fixtureModule('../../utils/logger', { warn() {} });
-fixtureModule('../sshPoolService', { hostKeyOptions: () => ({}) });
+const pool = {
+    ...require('./helpers/sshPoolIdentityEpochs')(),
+    hostKeyOptions: (_, options) => options,
+};
+fixtureModule('../sshPoolService', pool);
 fixtureModule('../cryptoService', {});
 fixtureModule('../cascadeService', { _invalidateTopologyCache() {} });
 const generator = require('../configGenerator');
@@ -40,6 +44,22 @@ const phases = ['check-apply-network', 'prepare-apply-network', 'verify-apply-ne
     'restart-apply-network', 'finalize-apply-profiles'];
 const token = '12345678-1234-4234-8234-123456789abc';
 const id = n => n.toString(16).padStart(24, '0');
+test('the fixture invalidates a pinned SSH handle only for the rotated card and key', async () => {
+    const card = { _id: id(101) };
+    const pin = { expectedHostKeySha256: 'a'.repeat(64) };
+    const replacement = { expectedHostKeySha256: 'b'.repeat(64) };
+    const ssh = new NodeSSH(card, pin);
+    const initial = pool.identityEpoch(card._id, pin);
+    const other = pool.identityEpoch(id(102), pin);
+    const fresh = pool.identityEpoch(card._id, replacement);
+    assert.equal(pool.identityEpoch(card._id, { ...pin }), initial);
+    NodeSSH.invalidateIdentityConnections(card._id, pin.expectedHostKeySha256);
+    assert.notEqual(pool.identityEpoch(card._id, pin), initial);
+    assert.equal(pool.identityEpoch(id(102), pin), other);
+    assert.equal(pool.identityEpoch(card._id, replacement), fresh);
+    await assert.rejects(ssh.connect(), { code: 'SSH_IDENTITY_INVALIDATED' });
+});
+
 const query = rows => ({ select() { return this; }, read() { return this; }, readConcern() { return this; },
     session() { return this; }, async lean() { return structuredClone(rows); } });
 
