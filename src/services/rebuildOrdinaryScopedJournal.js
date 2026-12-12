@@ -13,8 +13,16 @@ const pin = value => {
 };
 const phases = ['prepare', 'cutover', 'retire'];
 
-// A distinct dialect: early handback requires a terminal event before any
-// intent. The legacy release-ticket path does not consume these records.
+function projectInitialReadRefusal(value, step) {
+    const detail = projectCutoverFailureDetail(value);
+    if (detail && ['prepare', 'cutover'].includes(step?.phase) &&
+        detail.code === `STEP:${step.phase}:NATIVE_STEP:${step.nodeId}` && detail.nodeId === step.nodeId &&
+        detail.action === 'read' && detail.reason === 'REBUILD_MAIN_RUNTIME_UNPROVED' &&
+        exact(value, ['code', 'nodeId', 'action', 'reason', ...(detail.checkId ? ['checkId'] : [])])) return detail;
+}
+
+// Opening no-dispatch still requires zero intents. A refused initial read
+// has a dedicated terminal event, bound to its original durable intent.
 function advanceOrdinaryScoped(state, event, scope) {
     if (state === null) {
         need(exact(event, ['type', 'version', 'plan']) && event.type === 'start' && event.version === 4);
@@ -43,6 +51,19 @@ function advanceOrdinaryScoped(state, event, scope) {
             !state.confirmed.length && !state.restored.length && state.barriers.every(barrier => barrier.phase === 'prepared'));
         state.status = 'not-dispatched';
         break;
+    case 'initial-read-refused': {
+        const { pending, barriers, confirmed, restored, refusal } = state;
+        need(exact(event, ['type', 'stepId', 'intentHead', 'detail']) && state.status === 'unknown' &&
+            !confirmed.length && !restored.length && !refusal && pending?.direction === 'forward' &&
+            pending.step === next && next.id === 'step-1' && event.stepId === next.id &&
+            sha(event.intentHead) && pending.intentHead === event.intentHead && barriers.length === phases.indexOf(next.phase));
+        const detail = projectInitialReadRefusal(event.detail, next);
+        need(detail);
+        state.initialReadRefusal = { stepId: event.stepId, intentHead: event.intentHead, detail };
+        state.pending = null;
+        state.status = 'not-dispatched';
+        break;
+    }
     case 'barrier':
         need(exact(event, ['type', 'phase', 'proof']) && !state.pending && !state.refusal);
         need(state.barriers.length === 0 ? event.phase === 'prepared' && next?.phase === 'cutover' :
@@ -121,4 +142,4 @@ function advanceOrdinaryScoped(state, event, scope) {
     return state;
 }
 
-module.exports = { advanceOrdinaryScoped };
+module.exports = { advanceOrdinaryScoped, projectInitialReadRefusal };

@@ -318,6 +318,49 @@ test('v4 native failure rejects raw values and binds new fields to the pending i
         { detail, stepId, direction: 'forward' });
 });
 
+test('v4 initial read refusal requires the exact first forward intent and cannot follow a failure', async t => {
+    const f = fixture(t);
+    for (const mode of ['clean', 'prior-failure', 'prior-ack', 'rollback']) {
+        const scope = randomUUID(), plan = { scope, operationId: scope, fenceId: randomUUID(), ...f.plan };
+        const pin = () => ({ id: randomUUID(), sha256: 'a'.repeat(64) });
+        const intent = (step, direction = 'forward') => ({ type: 'intent', direction, stepId: step.id,
+            before: pin(), desired: pin(), generation: pin() });
+        await reserveOrdinaryCutover(f.journal, plan, ({ record }) => {
+            const [first, second] = plan.steps;
+            const detailFor = step => ({ code: `STEP:${step.phase}:NATIVE_STEP:${step.nodeId}`, nodeId: step.nodeId,
+                action: 'read', reason: 'REBUILD_MAIN_RUNTIME_UNPROVED' });
+            const eventFor = (step, intentHead) => ({ type: 'initial-read-refused', stepId: step.id, intentHead,
+                detail: detailFor(step) });
+            assert.throws(() => record(eventFor(first, 'a'.repeat(64))), /JOURNAL_INVALID/);
+            const firstHead = record(intent(first)).head;
+            const event = eventFor(first, firstHead);
+            assert.throws(() => record({ type: 'no-dispatch' }), /JOURNAL_INVALID/);
+            if (mode === 'prior-failure') {
+                record({ type: 'failure', direction: 'forward', stepId: first.id, detail: event.detail });
+                assert.throws(() => record(event), /JOURNAL_INVALID/);
+            } else if (mode === 'prior-ack' || mode === 'rollback') {
+                record({ type: 'ack', confirmed: pin() });
+                const next = record(intent(second));
+                if (mode === 'rollback') {
+                    record({ type: 'refused', proof: pin() });
+                    assert.throws(() => record(eventFor(first, record(intent(first, 'rollback')).head)), /JOURNAL_INVALID/);
+                } else assert.throws(() => record(eventFor(second, next.head)), /JOURNAL_INVALID/);
+            } else {
+                for (const wrong of [{ intentHead: 'b'.repeat(64) }, { stepId: second.id }, { detail: detailFor(second) },
+                    { detail: { ...event.detail, action: 'stop' } }, { detail: { ...event.detail, checkId: 'fixture-private' } },
+                    { detail: { ...event.detail, transportCode: 'SSH_HELD_PROTOCOL' } }]) {
+                    assert.throws(() => record({ ...event, ...wrong }), /JOURNAL_INVALID/);
+                }
+                assert.equal(record(event).status, 'not-dispatched');
+                assert.throws(() => record(intent(first)), /JOURNAL_INVALID/);
+            }
+        });
+        const tail = createFileCutoverJournal({ directory: f.directory }).read(scope, true);
+        assert.equal(tail.status, mode === 'clean' ? 'not-dispatched' : 'unknown');
+        assert.equal(Boolean(tail.pending), mode !== 'clean');
+    }
+});
+
 test('v4 binds panel observation timing and fence fields to the reconcile check', async t => {
     const f = fixture(t);
     for (const [check, fields] of [['MAIN_OBSERVE_EXEC', { observeCause: 'exec-timeout', elapsedMs: 0 }],

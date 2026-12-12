@@ -7,6 +7,8 @@ const { reserveOrdinaryCutover } = require('./rebuildTransitCutoverJournal');
 const { getOrdinaryScopedStageProof } = require('./rebuildOrdinaryScopedStageImages');
 const { activationNotDispatched, markScopeFailure, scopeFailureDetail, scopedUnknownCode } = require('./rebuildOrdinaryScopedRefusals');
 const { cutoverFailureDetail } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { takeInitialReadRefusal } = require('./rebuildOrdinaryScopedAdapter');
+const { projectInitialReadRefusal } = require('./rebuildOrdinaryScopedJournal');
 const { validMainMetadata } = require('./rebuildOrdinaryLifecycle');
 
 const sha = data => createHash('sha256').update(data).digest('hex');
@@ -101,7 +103,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
 
     const identity = Object.freeze({ scope: operationId, operationId, fenceId: randomUUID(), planDigest: plan.planDigest });
     const manifest = Object.freeze({ ...identity, steps: plan.steps });
-    let reservation, closeAttempted = false, promoted = false, scopeLost = false;
+    let reservation, closeAttempted = false, closed = false, promoted = false, scopeLost = false;
     let detail;
     let terminalStage;
     const current = () => process.env.C3_REBUILD_CHAIN_APPLY === undefined && owns.every(check => check());
@@ -125,6 +127,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         need(!closeAttempted);
         closeAttempted = true;
         need(await adapter.close() === true);
+        closed = true;
     };
     const latest = new Map();
     const observe = async (nodeId, profile) => receiptPin(await adapter.readProfile(nodeId, profile));
@@ -181,10 +184,14 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         reservation = await owner.promote(identity, roster.map(({ id }) => id));
         const { final, assertTail, undispatched } = await reserveOrdinaryCutover(journal, manifest, async tx => {
             const record = event => tx.record(event);
-            let intentStarted = false;
+            let intentStarted = false, initialReadRefusal;
             const openingSsh = error => {
                 const failure = scopeFailureDetail(error);
                 if (!intentStarted && failure?.code === 'SCOPE:SSH' && nodes.has(failure.nodeId)) return failure;
+            };
+            const recordFailure = event => {
+                try { record(event); }
+                catch { /* A failed append leaves the promoted fence in place. */ }
             };
             const diagnose = async (kind, phase, run, planned, direction) => {
                 try { return await run(); }
@@ -192,8 +199,10 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                     if (openingSsh(error)) throw error;
                     detail = cutoverFailureDetail(kind, phase, error, planned?.nodeId ?? portalId,
                         id => planned ? id === planned.nodeId : nodes.has(id));
-                    try { record({ type: 'failure', detail, ...(planned && { stepId: planned.id, direction }) }); }
-                    catch { /* A failed append leaves the promoted fence in place. */ }
+                    const failure = { type: 'failure', detail, ...(planned && { stepId: planned.id, direction }) };
+                    if (initialReadRefusal?.error === error && projectInitialReadRefusal(detail, planned)) {
+                        initialReadRefusal.failure = failure;
+                    } else recordFailure(failure);
                     if (planned && detail.action) {
                         try { require('../utils/logger').warn(JSON.stringify({ event: 'rebuild.ordinary_scoped.step_failed',
                             operationId, stepId: planned.id, direction, ...detail })); }
@@ -260,8 +269,16 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                     await checkDirect();
                     await check();
                 }
-                try { returned = await adapter.dispatch(ctx, handoff); }
-                finally { live = false; if (attempt) await attempt.catch(() => {}); }
+                try {
+                    try { returned = await adapter.dispatch(ctx, handoff); }
+                    finally { live = false; if (attempt) await attempt.catch(() => {}); }
+                } catch (error) {
+                    if (!inverse && id === 'step-1' && !scopeLost && !duplicate && attempt && !receipt &&
+                        takeInitialReadRefusal(adapter, ctx, error, saved.head)) {
+                        initialReadRefusal = { error, intentHead: saved.head };
+                    }
+                    throw error;
+                }
                 need(!duplicate && receipt && returned === receipt);
                 await check();
                 const verdict = await adapter.verifyNative(ctx, native);
@@ -302,14 +319,21 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                     if (row.step.phase === 'cutover') await barrier('cutover');
                 }
             } catch (error) {
-                const undispatched = openingSsh(error);
+                const readFailure = initialReadRefusal?.error === error && initialReadRefusal?.failure;
+                const undispatched = readFailure ? readFailure.detail : openingSsh(error);
                 if (!undispatched) throw error;
                 detail = undispatched;
-                await verifyLocal();
-                await close(); // All opened hold-only channels must acknowledge drain.
-                await verifyLocal();
-                const final = record({ type: 'no-dispatch' });
-                return { final, assertTail: tx.bindTail(), undispatched };
+                try {
+                    await verifyLocal();
+                    await close(); // All opened hold-only channels must acknowledge drain.
+                    await verifyLocal();
+                    const final = record(readFailure ? { type: 'initial-read-refused', stepId: readFailure.stepId,
+                        intentHead: initialReadRefusal.intentHead, detail: undispatched } : { type: 'no-dispatch' });
+                    return { final, assertTail: tx.bindTail(), undispatched };
+                } catch (error) {
+                    if (readFailure) recordFailure(readFailure);
+                    throw error;
+                }
             }
             const terminalPhase = status === 'applied' ? 'final' : 'restored';
             const final = await diagnose('BARRIER', terminalPhase, async () => {
@@ -326,7 +350,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             return { final, assertTail: tx.bindTail() };
         });
         if (undispatched) {
-            await reservation.settleNoDispatch(journal, final.head, async () => current() && closeAttempted, assertTail);
+            await reservation.settleNoDispatch(journal, final.head, async () => current() && closed, assertTail);
             return activationNotDispatched(undispatched);
         }
         need(final?.version === 4 && final.terminalProof);

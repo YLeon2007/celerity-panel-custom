@@ -21,6 +21,14 @@ const exact = (value, keys) => value && Object.getPrototypeOf(value) === Object.
     Reflect.ownKeys(value).length === keys.length && keys.every(k => Object.hasOwn(Object.getOwnPropertyDescriptor(value, k) ?? {}, 'value'));
 const failure = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_ADAPTER_UNPROVED'), { code: 'REBUILD_ORDINARY_SCOPED_ADAPTER_UNPROVED' });
 const need = ok => { if (!ok) throw failure(); };
+const initialReadRefusals = new WeakMap();
+
+function takeInitialReadRefusal(adapter, ctx, error, head) {
+    const proof = initialReadRefusals.get(ctx);
+    if (!proof || proof.adapter !== adapter || proof.error !== error || proof.head !== head) return false;
+    initialReadRefusals.delete(ctx);
+    return true;
+}
 
 function image(value, runtime) {
     need(exact(value, ['data', 'metadata', 'generation', ...(runtime ? ['xray'] : [])]));
@@ -144,6 +152,7 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             }
             failed = 'terminal-journal';
             if (frame.release) checkTerminal();
+            frame.verified = true;
             return true;
         } catch (error) {
             frame.frameCheck ??= failed;
@@ -161,7 +170,17 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             need(host.frame === frame);
             if (action === 'stop' && exact(reply, ['ok', 'reason', 'bindingSha256']) && reply.ok === false &&
                 reply.reason === 'REBUILD_MAIN_STOP_NO_EFFECT' && digest(reply.bindingSha256)) return reply;
-            if (!(exact(reply, ['ok', 'value']) && reply.ok === true)) throw markScopedReceiverRefusal(failure(), reply);
+            if (!(exact(reply, ['ok', 'value']) && reply.ok === true)) {
+                const error = markScopedReceiverRefusal(failure(), reply);
+                // A transport rejection may carry diagnostics, but only a
+                // complete reply to this verified frame carries proof.
+                if (action === 'read' && progress && frame.verified && !frame.frameCheck &&
+                    (exact(reply, ['ok', 'reason']) || exact(reply, ['ok', 'reason', 'checkId']) && typeof reply.checkId === 'string') &&
+                    reply.ok === false && reply.reason === 'REBUILD_MAIN_RUNTIME_UNPROVED') {
+                    progress.readRefusal = { error, checkId: reply.checkId };
+                }
+                throw error;
+            }
             return reply.value;
         } catch (error) {
             if (progress) progress.frameCheck = frame.frameCheck;
@@ -198,10 +217,13 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
         }
     }
 
-    async function runStep(ctx, host, operands) {
-        const progress = { action: 'read' };
+    async function runStep(ctx, host, operands, progress) {
         try { return await exchangeStep(ctx, host, operands, progress); }
-        catch (error) { throw markScopedStepFailure(failure(), host.id, progress, error); }
+        catch (error) {
+            const wrapped = markScopedStepFailure(failure(), host.id, progress, error);
+            if (progress.readRefusal?.error === error) progress.readRefusal.error = wrapped;
+            throw wrapped;
+        }
     }
 
     async function exchangeStep(ctx, host, { before, desired, expected, metadata: expectedMetadata, expectedBridge, journalHead }, progress) {
@@ -297,7 +319,7 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
         return clean;
     }
 
-    return Object.freeze({
+    const adapter = Object.freeze({
         protocol: 'ordinary-scoped-exact-v1',
         async verifyScope(candidate) {
             need(!closing && candidate?.planDigest === plan.planDigest);
@@ -350,16 +372,25 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             need(!closing && !active && !pendingVerdict && !terminal && !attempted.has(key) && ctx.identity === identity &&
                 step?.phase === ctx.phase && step.nodeId === ctx.nodeId && ['forward', 'rollback'].includes(ctx.direction));
             attempted.add(key);
-            let ready = true;
+            let ready = true, progress;
             try {
                 return await submit(async operands => {
                     need(ready && !closing);
                     ready = false;
-                    return runStep(ctx, hosts.get(ctx.nodeId), operands);
+                    progress = { action: 'read' };
+                    return runStep(ctx, hosts.get(ctx.nodeId), operands, progress);
                 });
             } catch (error) {
                 poisoned = true;
-                throw markNativeFailure(failure(), undefined, undefined, error);
+                const wrapped = markNativeFailure(failure(), undefined, undefined, error);
+                const refusal = progress?.readRefusal;
+                if (refusal && refusal.error === error &&
+                    (refusal.checkId === undefined || nativeDetailForError(wrapped)?.checkId === refusal.checkId) &&
+                    ctx.direction === 'forward' && ctx.stepId === 'step-1' && active?.ctx === ctx && !closing &&
+                    attempted.size === 1 && !windows.some(host => host.stopAttempted)) {
+                    initialReadRefusals.set(ctx, { adapter, error: wrapped, head: active.head });
+                }
+                throw wrapped;
             } finally { ready = false; }
         },
         async verifyNative(ctx, token) {
@@ -386,6 +417,7 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             return closing;
         },
     });
+    return adapter;
 }
 
-module.exports = { createOrdinaryScopedAdapter };
+module.exports = { createOrdinaryScopedAdapter, takeInitialReadRefusal };
