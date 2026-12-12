@@ -4,12 +4,13 @@ const assert = require('node:assert/strict');
 const { createRebuildService } = require('../rebuildService');
 const { createTransport } = require('../rebuildTransport');
 const { assertRealityFingerprint } = require('../rebuildRealityFingerprint');
+const { keyEnvelopeField } = require('../rebuildLinkSnapshot');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const generator = require('../configGenerator');
 test.after(() => require.cache[require.resolve('../sshPoolService')]?.exports.closeAll());
 
 const nodes = ['portal', 'relay', 'bridge', 'bridge'].map((cascadeRole, i) => ({
-    _id: `node-${i}`, active: true, cascadeRole, type: 'xray', ip: `192.0.2.${i + 1}`, port: 23000 + i,
+    _id: 'abcd'[i].repeat(24), active: true, cascadeRole, type: 'xray', ip: `192.0.2.${i + 1}`, port: 23000 + i,
     xray: { security: 'none', inboundTag: `client-${i}`, apiPort: 24000 + i },
     // Stored version must not stand in for the checked binary, on any endpoint.
     xrayVersion: '26.3.27',
@@ -52,38 +53,81 @@ test('either endpoint at 26.11+ triggers strict REALITY admission, with safe rol
     }
 });
 
+function matches(row, filter) {
+    return Object.entries(filter).every(([field, condition]) => {
+        if (field === '$or') return condition.some(branch => matches(row, branch));
+        const value = row[field];
+        if (condition && typeof condition === 'object') {
+            if (Object.hasOwn(condition, '$in')) return [value].flat().some(entry => condition.$in.includes(entry));
+            if (Object.hasOwn(condition, '$ne')) return condition.$ne === null ? value != null : value !== condition.$ne;
+            if (Object.hasOwn(condition, '$exists')) return Object.hasOwn(row, field) === condition.$exists;
+            assert.fail(`Unsupported fixture filter for ${field}`);
+        }
+        return value === condition;
+    });
+}
+
 function fixture(t, reverseFingerprint = 'firefox') {
     t.mock.method(generator, 'buildPanelInlineCertificate', () => null);
-    const links = structuredClone([forward, { ...reverse, realityFingerprint: reverseFingerprint }, encrypted, removeTarget]);
+    let links = structuredClone([forward, { ...reverse, realityFingerprint: reverseFingerprint }, encrypted, removeTarget]);
     const banners = new Map([[portal, banner('26.3.27')], [relay, banner('26.11.9')],
         [bridge, banner('26.11.9')], [backup, banner('26.3.27')]]);
     const files = new Map(composeRebuildProfiles({ nodes, links: [] }).map(p => [`${p.nodeId}:${p.profile}`, p.config]));
     const probes = [], writes = [], candidates = [];
-    const query = rows => ({ select() { return this; }, read() { return this; }, readConcern() { return this; }, session() { return this; },
-        lean: async () => structuredClone(rows) });
+    const query = read => {
+        let session;
+        return {
+            select() { return this; }, read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; },
+            session(value) { session = value; return this; },
+            async lean() { return structuredClone(read(session)); },
+        };
+    };
+    const db = {
+        async startSession() {
+            let active = false;
+            return {
+                startTransaction() { this.draft = structuredClone(links); active = true; writes.push('begin'); },
+                inTransaction() { return active; },
+                async abortTransaction() { active = false; writes.push('abort'); },
+                async endSession() { assert.equal(active, false); },
+                transaction: { transition(state) { assert.equal(state, 'TRANSACTION_COMMITTED'); active = false; } },
+            };
+        },
+        getClient: () => ({ db: name => ({ async command(command, { session }) {
+            assert.equal(name, 'admin');
+            assert.equal(command.commitTransaction, 1);
+            assert.equal(command.writeConcern.w, 'majority');
+            assert.ok(session.inTransaction());
+            links = session.draft;
+            writes.push('commit');
+            return { ok: 1 };
+        } }) }),
+    };
     const service = createRebuildService({
-        Node: { find: filter => query(nodes.filter(n => filter._id.$in.includes(n._id))) },
-        State: { find: () => query([]) }, sync: { _getUsersForNode: async () => [] },
+        Node: { db, find: filter => query(() => nodes.filter(node => matches(node, filter))) },
+        State: { db, find: () => query(() => []) }, sync: { _getUsersForNode: async () => [] },
         Link: {
-            find: filter => query(filter._id ? links.filter(l => filter._id.$in.includes(l._id)) : links),
-            db: { transaction: async fn => { writes.push('transaction'); await fn({}); } },
-            async updateOne(filter, { $set }) {
-                writes.push($set.rebuildDelete ? 'tombstone' : $set.status ? 'publish' : 'persist-keys');
-                Object.assign(links.find(l => l._id === filter._id), $set);
+            db, find: filter => query(session => (session ? session.draft : links).filter(link => matches(link, filter))),
+            async updateOne(filter, { $set }, { session }) {
+                assert.ok(session.inTransaction());
+                assert.ok(!Object.hasOwn($set, 'rebuildDelete'));
+                const row = session.draft.find(link => matches(link, filter));
+                assert.ok(row);
+                writes.push(Object.hasOwn($set, keyEnvelopeField) ? 'persist-keys' : 'publish');
+                Object.assign(row, $set);
                 return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
             },
-            async deleteMany(filter) {
+            async deleteMany(filter, { session }) {
+                assert.ok(session.inTransaction());
+                assert.deepEqual(Object.keys(filter), ['_id']);
                 writes.push('delete');
-                let deletedCount = 0;
-                for (const id of filter._id.$in) {
-                    const index = links.findIndex(l => l._id === id && l.rebuildDelete);
-                    if (index !== -1) { links.splice(index, 1); deletedCount++; }
-                }
-                return { deletedCount };
+                const before = session.draft.length;
+                session.draft = session.draft.filter(link => !matches(link, filter));
+                return { acknowledged: true, deletedCount: before - session.draft.length };
             },
         },
         env: { C3_REBUILD_ENABLED: 'true', ENCRYPTION_KEY: process.env.ENCRYPTION_KEY },
-        locks: { run: fn => fn(async () => {}) }, assertNoRelayAccountIntent: async () => {},
+        locks: { run: fn => fn(async () => {}, () => writes.push('retain')) }, assertNoRelayAccountIntent: async () => {},
         cache: { invalidateAllSubscriptions: async () => { writes.push('invalidate'); } },
         compose(input) { const profiles = composeRebuildProfiles(input); candidates.push(profiles); return profiles; },
         connect: node => ({ ...createTransport(node, class {
@@ -105,22 +149,23 @@ function fixture(t, reverseFingerprint = 'firefox') {
             for (const p of pair) files.set(`${p.nodeId}:${p.profile}`, structuredClone(p.config));
         } }),
     });
-    return { service, banners, links, files, probes, writes, candidates };
+    return { service, banners, get links() { return links; }, files, probes, writes, candidates };
 }
 
 test('Preview and Apply bind REALITY dialer AND listener identities, including same-triplet listener build drift', async t => {
     const f = fixture(t);
-    // Removing a fourth edge exercises the tombstone gate while both REALITY dialers remain desired.
+    // Remove the fourth edge through the exact-removal path while both REALITY dialers remain desired.
     const req = { linkId: removeTarget._id, remove: true };
-    const { previewId, allowed } = await f.service.execute({ ...req, preview: true });
+    const { previewId, allowed, removal } = await f.service.execute({ ...req, preview: true });
     assert.equal(allowed, true);
+    assert.equal(removal, true);
     const [first] = f.candidates;
     assert.equal(outboundFingerprint(first, portal, 'fwd-00000001'), 'safari');
     assert.equal(outboundFingerprint(first, relay, 'rebuild-rp-dial-00000002'), 'firefox');
     for (const [endpoint, changed] of [[bridge, banner('26.11.9', 'ffffffa')], [bridge, banner('27.0.0')], [relay, banner('26.11.10')], [portal, banner('26.3.28')]]) {
         const original = f.banners.get(endpoint);
         f.banners.set(endpoint, changed);
-        await assert.rejects(f.service.execute({ ...req, expectedPreview: previewId }), { code: 'REBUILD_PREVIEW_CHANGED' });
+        await assert.rejects(f.service.execute({ ...req, preview: false, expectedPreview: previewId }), { code: 'REBUILD_PREVIEW_CHANGED' });
         f.banners.set(endpoint, original);
         assert.deepEqual(f.candidates.at(-1), first);
         assert.deepEqual(f.writes, []);
@@ -149,15 +194,22 @@ test('incompatible or unknown desired sibling endpoint refuses before compositio
 test('an incompatible removed link does not block Preview or removal of that link', async t => {
     const f = fixture(t, 'random');
     const req = { linkId: reverse._id, remove: true };
-    const { allowed, previewId } = await f.service.execute({ ...req, preview: true });
+    const { allowed, previewId, removal } = await f.service.execute({ ...req, preview: true });
     assert.equal(allowed, true);
+    assert.equal(removal, true);
     assert.deepEqual(f.writes, []);
     // Relay is no longer a REALITY participant: a compatible core change there
     // must not stale the confirmation for the remaining REALITY endpoints.
     f.banners.set(relay, banner('26.11.10'));
-    await f.service.execute({ ...req, expectedPreview: previewId });
-    assert.ok(!f.links.some(l => l._id === reverse._id));
-    for (const effect of ['stage', 'prepare-activation', 'persist-keys', 'tombstone', 'put', 'delete']) assert.ok(f.writes.includes(effect));
+    const applied = await f.service.execute({ ...req, preview: false, expectedPreview: previewId });
+    assert.equal(applied.allowed, true);
+    assert.equal(applied.removal, true);
+    assert.deepEqual(f.links.map(link => link._id), [forward._id, encrypted._id, removeTarget._id]);
+    assert.ok(f.links.find(link => link._id === encrypted._id)[keyEnvelopeField]);
+    assert.deepEqual(f.writes, [
+        ...nodes.map(() => 'stage'), ...nodes.map(() => 'prepare-activation'), ...nodes.map(() => 'put'),
+        'begin', 'persist-keys', 'publish', 'publish', 'publish', 'delete', 'commit', 'invalidate',
+    ]);
     assert.equal(outboundFingerprint(f.candidates.at(-1), portal, 'fwd-00000001'), 'safari');
     assert.equal(outboundFingerprint(f.candidates.at(-1), relay, 'rebuild-rp-dial-00000002'), undefined);
 });
