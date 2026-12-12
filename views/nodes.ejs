@@ -8,7 +8,7 @@ const canApplySettings = node => canRebuildLinks && node._id && node.type === 'x
     !node.useCustomConfig && ['relay', 'portal', 'bridge'].includes(node.cascadeRole);
 const canRemoveUnreachable = canRebuildLinks && locals.c3RemoveUnreachable === true;
 const canManageLinks = modernMap && canRebuildLinks;
-const mapAssetRevision = 'f4459d6e24f8578a0';
+const mapAssetRevision = 'f4459d6e24f8578a';
 const nodeMetaLabels = {
     transportTitle: t('nodes.nodeMetaTransport'),
     securityTitle: t('nodes.nodeMetaSecurity'),
@@ -1422,7 +1422,7 @@ function loadNetworkScripts() {
         'https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js',
         'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js',
         '/js/network-link-state.js?v=48376065e49aca64',
-        window._c3Rebuild ? '/js/network.js?v=7964568a8537c3c6' : '/js/network.min.js?v=7b078b504bd9d8bc'
+        window._c3Rebuild ? '/js/network.js?v=7964568a8537c3c6' : '/js/network.min.js?v=6c884281f57bbcce'
     ];
 
     let idx = 0;
