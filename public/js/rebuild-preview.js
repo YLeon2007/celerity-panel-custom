@@ -230,6 +230,7 @@
         const get = suffix => document.getElementById('rebuildPreview' + suffix);
         const warningElement = get('Warning'), apply = get('Apply'), cancel = get('Cancel'), followup = get('Followup');
         const lookupButton = get('Lookup'), resolveButton = get('Resolve'), resolutionStatus = get('Resolution');
+        const manualButton = get('Manual');
         if (lookupButton) {
             lookupButton.textContent = labels.lookupOperation;
             lookupButton.hidden = !lookup;
@@ -240,10 +241,14 @@
             resolveButton.hidden = !resolution;
             resolveButton.disabled = false;
         }
-        const renderResolution = message => {
+        const renderResolution = (message, manual = false) => {
             if (resolutionStatus) resolutionStatus.textContent = message || '';
+            if (manualButton) {
+                manualButton.textContent = labels.resolveManualConfirm;
+                manualButton.hidden = !manual;
+            }
         };
-        renderResolution(resolution?.message);
+        renderResolution(resolution?.message, resolution?.manualAvailable && !resolution?.pending);
         const renderReceipt = title => {
             get('Title').textContent = title;
             warningElement.hidden = true;
@@ -254,7 +259,12 @@
         const disableChecks = disabled => {
             if (lookupButton) lookupButton.disabled = disabled;
             if (resolveButton) resolveButton.disabled = disabled;
+            if (manualButton) manualButton.disabled = disabled;
         };
+        if (manualButton) {
+            manualButton.disabled = false;
+            manualButton.onclick = null;
+        }
         get('Title').textContent = title;
         get('Details').textContent = details;
         warningElement.textContent = warning;
@@ -290,7 +300,8 @@
                             const current = () => dialog.open && lookupButton.onclick === check;
                             const result = await lookup(current);
                             if (!result || !current()) return;
-                            renderReceipt(result);
+                            if (typeof result === 'string') renderReceipt(result);
+                            else renderResolution(result.message, result.manual);
                         } finally {
                             if (lookupButton.onclick === check) disableChecks(false);
                         }
@@ -306,7 +317,7 @@
                             const result = await pending;
                             if (!dialog.open || resolveButton.onclick !== check) return;
                             if (result?.title) renderReceipt(result.title);
-                            else renderResolution(result?.message);
+                            else renderResolution(result?.message, result?.manual);
                         } finally {
                             if (resolveButton.onclick === check) disableChecks(false);
                         }
@@ -317,6 +328,19 @@
                     };
                     resolveButton.onclick = check;
                     if (resolution.pending) void observe(resolution.pending);
+                    if (manualButton) manualButton.onclick = async event => {
+                        if (!dialog.open || manualButton.hidden || manualButton.disabled || event?.detail > 1) return;
+                        disableChecks(true);
+                        try {
+                            const current = () => dialog.open && resolveButton.onclick === check;
+                            const result = await resolution.dismiss(current);
+                            if (!current()) return;
+                            if (result?.title) renderReceipt(result.title);
+                            else renderResolution(result?.message, result?.manual);
+                        } finally {
+                            if (resolveButton.onclick === check) disableChecks(false);
+                        }
+                    };
                 }
                 dialog.showModal();
                 if (explicit) cancel.focus?.();
@@ -751,6 +775,10 @@
         if (status === 200 && applySucceeded(data, id, expectedPreview) && matchesTarget(data)) return 'succeeded';
         if (applyRefused(status, data, id) || csrfRejected(status, data)) return 'failed';
     }
+    const manualObservation = (data, id) => data?.operationId === id && data.kind === 'apply' &&
+        data.recovery === 'resolve' && data.status === 'unknown' && data.applyOutcome === 'unknown' &&
+        data.reason === 'ordinary-unconfirmed' && Object.keys(data).length === 6;
+
     async function readOperationReceipt(attempt, stillCurrent) {
         const removing = attempt.kind === 'delete';
         let reply;
@@ -758,6 +786,7 @@
         catch (_) { /* Only exact matching receipts can resolve the attempt. */ }
         if (!stillCurrent()) return;
         const data = reply?.data;
+        if (!removing && reply?.status === 200 && manualObservation(data, attempt.id)) return 'manual';
         const progress = window.C3RebuildProgress;
         const resolved = !removing && reply?.status === 200 && data?.operationId === attempt.id ? progress?.resolutionStatus(data) : undefined;
         const receipt = resolved ?? (reply?.status === 200 && data?.operationId === attempt.id && (removing
@@ -780,6 +809,7 @@
     }
 
     async function resolveApply(attempt, labels) {
+        attempt.manualAvailable = false;
         const csrf = window._networkCsrfToken;
         const stillCurrent = () => applyAttempt === attempt && window._networkCsrfToken === csrf;
         if (!stillCurrent() || !panelToken(csrf) || (attempt.csrf && attempt.csrf !== csrf)) {
@@ -818,6 +848,11 @@
         if (!stillCurrent()) return { message: labels.clientChanges.sessionChanged };
         const title = showOperationReceipt(attempt, status, labels);
         if (title) return { title };
+        if ((bound && manualObservation(data, attempt.id)) || status === 'manual') {
+            attempt.manualAvailable = true;
+            attempt.resolutionMessage = labels.resolveManualWarning;
+            return { message: attempt.resolutionMessage, manual: true };
+        }
         const reason = bound && data.status === 'unknown' && data.applyOutcome === 'unknown' ? data.reason : undefined;
         const message = (reason === 'mismatch' ? `${labels.resolveMismatch}${comparison ? ` (${profiles.map(name => profileNames[name]).join(', ')})` : ''}`
             : reason === 'evidence-missing' ? labels.resolveEvidenceMissing
@@ -836,17 +871,49 @@
         const resolution = !removing && window.C3RebuildProgress && isOperationId(attempt.id) && labels.resolveApply ? {
             message: attempt.resolutionMessage,
             pending: attempt.resolving,
+            manualAvailable: attempt.manualAvailable,
             subscribe: render => {
                 attempt.renderResolutionProgress = render;
                 return () => { if (attempt.renderResolutionProgress === render) delete attempt.renderResolutionProgress; };
             },
             start: () => attempt.resolving ??= resolveApply(attempt, labels).finally(() => { attempt.resolving = undefined; }),
+            dismiss: async current => {
+                const csrf = window._networkCsrfToken;
+                const stillCurrent = () => current() && applyAttempt === attempt && window._networkCsrfToken === csrf &&
+                    (!attempt.csrf || attempt.csrf === csrf);
+                if (!stillCurrent() || !attempt.manualAvailable) return;
+                const status = await readOperationReceipt(attempt, stillCurrent);
+                if (!stillCurrent()) return;
+                const title = showOperationReceipt(attempt, status, labels);
+                if (title) return { title };
+                const stored = storedApplyId('apply');
+                if (status === 'manual' && (!stored || stored === attempt.id)) {
+                    finishApply(attempt.id);
+                    const remaining = storedApplyId('delete');
+                    if (remaining) applyAttempt = { id: remaining, kind: 'delete', unknown: true };
+                    return { title: labels.resolveManualCleared };
+                }
+                attempt.manualAvailable = false;
+                attempt.resolutionMessage = labels.resolveUnconfirmed;
+                return { message: attempt.resolutionMessage };
+            },
         } : undefined;
         await showRebuildPreview({ title: labels.applyUnknownTitle,
             warning: (attempt.afterRemoval ? [attempt.detail, safety] : [safety, attempt.detail]).filter(Boolean).join(' '),
             details: `${labels.operationId}: ${attempt.id}`, allowed: false, resolution, lookup: async current => {
                 const status = await readOperationReceipt(attempt, () => current() && applyAttempt === attempt);
-                if (current()) return showOperationReceipt(attempt, status, labels);
+                if (!current()) return;
+                if (!removing && resolution && status === 'manual') {
+                    attempt.manualAvailable = true;
+                    attempt.resolutionMessage = labels.resolveManualWarning;
+                    return { message: attempt.resolutionMessage, manual: true };
+                }
+                if (attempt.manualAvailable) {
+                    attempt.manualAvailable = false;
+                    attempt.resolutionMessage = labels.resolveUnconfirmed;
+                    return showOperationReceipt(attempt, status, labels) || { message: attempt.resolutionMessage };
+                }
+                return showOperationReceipt(attempt, status, labels);
             } }, labels);
     }
     const isPreviewId = id => typeof id === 'string' && /^(?:[a-f0-9]{64}|[a-f0-9]{128})(?![\s\S])/.test(id);

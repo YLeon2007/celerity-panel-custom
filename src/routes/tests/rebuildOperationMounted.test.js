@@ -280,6 +280,67 @@ test('mounted lost reply: real runGraph continues, poll sees distinct node phase
     assert.equal(store.commands.length, 1);
 });
 
+for (const selector of [{ linkId }, { nodeId: portal, nodeSelection: true }]) {
+    test(`ordinary publish unknown observes the original ${selector.nodeId ? 'node' : 'link'} scope`, { timeout: 10000 }, async t => {
+        const f = ordinary(), store = persistence(), id = randomUUID();
+        const app = await mount(t, f.service, store.operations, {}, { C3_REBUILD_REMOVE_UNREACHABLE: '1' });
+        const preview = await f.service.execute({ ...selector, preview: true });
+        const body = { ...(selector.nodeId ? { nodeId: portal } : { linkId }), expectedPreview: preview.previewId };
+        const entered = deferred(), failPublish = deferred();
+        t.after(() => failPublish.resolve());
+        f.hooks.put = async () => { entered.resolve(); await failPublish.promise; throw Error('lost publish ACK'); };
+
+        const write = post(app, id, { body });
+        const path = `${base}/rebuild/operations/${id}/resolve`;
+        const resolve = (router, options) => router.send(path, { method: 'POST', body: {}, ...options }).result;
+        try {
+            await Promise.race([entered.promise, write.result.then(reply => assert.fail(`Apply returned before publish: ${reply.status}`))]);
+            assert.equal((await resolve(app)).status, 409);
+            const { body: { csrfToken } } = await app.send(base + '/rebuild/csrf-token', { session: 'other' }).result;
+            assert.equal((await resolve(app, { session: 'other', csrf: csrfToken })).status, 404);
+        } finally {
+            failPublish.resolve();
+        }
+        assert.equal((await write.result).body.applyOutcome, 'unknown');
+        const publicJournal = await terminal(app, id);
+        assert(!JSON.stringify(publicJournal).includes(linkId));
+        const originalWrites = [...f.calls], observations = [];
+        const wrongResolver = name => async () => { observations.push(name); };
+        const reader = await mount(t, { ...f.service,
+            resolveMainCutover: wrongResolver('cutover'), resolveMembershipOperation: wrongResolver('membership'),
+            async observeOrdinaryApply(evidence) {
+                observations.push(evidence.selector);
+                assert.deepEqual(evidence.nodes, [portal, relay]);
+                return runRebuild(f.d, { ...evidence.selector, preview: true, ordinaryObservation: evidence });
+            },
+        }, store.newStore());
+        assert.equal((await resolve(reader, { csrf: 'bad' })).status, 403);
+        assert.equal((await resolve(reader, { body: { linkId } })).status, 400);
+        const inconclusive = { ...resolution, operationId: id, status: 'unknown', applyOutcome: 'unknown', reason: 'ordinary-unconfirmed' };
+        assert.deepEqual((await resolve(reader)).body, accepted(id));
+        assert.deepEqual(await resolveStatus(reader, id), inconclusive);
+        f.d.checkOrdinarySettlement = async () => true;
+        f.hooks.read = (node, profile) => node === relay && profile === 'bridge' ? { inbounds: [], outbounds: [] } : undefined;
+        assert.deepEqual((await resolve(reader)).body, accepted(id));
+        assert.deepEqual(await resolveStatus(reader, id), inconclusive);
+        const originalBuild = f.d.build;
+        const replacement = { inbounds: [], outbounds: [{ tag: 'replaced-draft' }] };
+        f.d.build = async ids => ({ candidates: (await originalBuild(ids)).candidates.map(row => ({ ...row, config: replacement })) });
+        f.hooks.read = () => replacement;
+        assert.deepEqual((await resolve(reader)).body, accepted(id));
+        assert.deepEqual(await resolveStatus(reader, id), inconclusive);
+        f.d.build = originalBuild;
+        f.hooks.read = undefined;
+        assert.deepEqual((await resolve(reader)).body, accepted(id));
+        assert.deepEqual(await resolveStatus(reader, id), { ...resolution, operationId: id,
+            status: 'succeeded', applyOutcome: 'applied' });
+        const expected = selector.nodeId ? { nodeId: portal, nodeSelection: true } : { linkId };
+        assert.deepEqual(observations, [expected, expected, expected, expected]);
+        assert.deepEqual(f.calls, originalWrites);
+        assert.equal((await post(app, id, { body }).result).body.error.code, 'REBUILD_APPLY_ID_IN_USE');
+    });
+}
+
 test('opt-in only after the existing auth/CSRF and Apply admission: legacy ID lookup unchanged', async t => {
     const store = persistence(), calls = [];
     const app = await mount(t, { execute: async input => {

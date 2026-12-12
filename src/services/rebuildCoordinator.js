@@ -2,6 +2,7 @@
 const { isDeepStrictEqual: equal } = require('node:util');
 const {createHmac,randomBytes,timingSafeEqual}=require('node:crypto');
 const {linkSnapshotBytes}=require('./rebuildLinkSnapshot');
+const {publishObservers,projectObservation,targetDigest}=require('./rebuildOrdinaryApplyObservation');
 const {addExitImpacts,hasObservedScopedTransit,extraInboundExitDiff}=require('./rebuildPreviewExitImpact');
 const {hasReverseObservationEmail}=require('./rebuildReverseIdentity');
 const {refuseStaleKcpPreview}=require('./rebuildKcpAdmission');
@@ -231,13 +232,15 @@ async function runGraph(d, req, retire = false) {
         const scopeFor=(rows,one)=>one?[req.nodeId]:componentFor(rows,seeds);
         const lockedNodes=retirement?.nodes ?? scopeFor(inventory,singleton);
         const nodes=retire&&req.mode==='abandon'?lockedNodes.filter(n=>n!==req.nodeId):lockedNodes;
+        const observation=req.ordinaryObservation;
+        if(observation&&!equal(nodes,observation.nodes))return false;
         return d.withNodes(lockedNodes,async()=>{
             const scope=new Set(nodes), scopedRows=rows=>rows.filter(row=>ends(row).every(n=>scope.has(n))&&
                 (!nodeSelected||row.active!==false||row.rebuildDelete));
             const inputs=rows=>singleton?rows.filter(row=>incidentTo(row,req.nodeId)):scopedRows(rows);
             const links=retirement?.links ?? (singleton?[]:scopedRows(inventory));
             const checkInactive=rows=>{
-                if(nodeSelected&&!singleton&&rows.some(row=>row.active===false&&!unappliedDraft(row)&&
+                if((observation||nodeSelected&&!singleton)&&rows.some(row=>row.active===false&&!unappliedDraft(row)&&
                     nodes.some(node=>incidentTo(row,node))))throw fail('REBUILD_CONFLICTING_LINK_LIFECYCLE');
             };
             checkInactive(inventory);
@@ -379,6 +382,19 @@ async function runGraph(d, req, retire = false) {
             const liveScoped=hasObservedScopedTransit(observedMain,links);
             const desiredScoped=transit?.after?.length>0;
             const scoped=liveScoped||desiredScoped||!!transit?.blocked||extraRelayScoped===true;
+            if(observation){
+                // Compare both profiles on every original node and the original
+                // desired image. A clean Preview of a different draft is not proof.
+                if(!exactProfiles||scoped||accountScope||memberships.length||removed.length||
+                    protectedChanged||!safeClients||!singletonCompatible||clientChanges.length||
+                    targetDigest(desired,candidates)!==observation.target)return false;
+                await verify();
+                await d.checkActivation?.(nodes,undefined);
+                await checkSnapshot(true);
+                if(await d.checkOrdinarySettlement?.({desired,candidates})!==true)return false;
+                await verify();
+                return true;
+            }
             const scopedConfirmation=!req.preview&&isOrdinaryScopedPreview(req);
             const lifecycle=memberships.length&&!retire ? admitLifecycle({request:req,nodes,links,preimages,candidates,
                 card:lifecycleCard,transit,extraRelayScoped,membershipChanged:true,ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership}) : undefined;
@@ -635,10 +651,19 @@ async function runGraph(d, req, retire = false) {
             progress?.success();
             // A connection loss is reported as failure even if only a restart
             // was missed. Never skip an unchanged profile pair on a retry.
+            const observePublish=!retire&&!req.remove&&!accepts&&!scoped&&!accountScope&&!removed.length&&publishObservers.get(req);
             index=0;
             for(const [nodeId,pair] of pairs) {
                 progress?.start('publish',progressNodeName?.(nodeId),++index,pairs.size);
-                await verify(); await d.putPair(nodeId,pair);
+                await verify();
+                if(index===1&&observePublish&&nodes.length<=128){
+                    // Optional recovery provenance must not veto the admitted writer.
+                    try{
+                        const evidence=projectObservation({selector:req,nodes,target:targetDigest(desired,candidates)});
+                        if(evidence)observePublish(evidence);
+                    }catch{/* The original Apply proceeds without observation provenance. */}
+                }
+                await d.putPair(nodeId,pair);
                 progress?.success();
             }
             index=0;
