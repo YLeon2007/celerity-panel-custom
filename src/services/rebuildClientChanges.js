@@ -183,14 +183,21 @@ function collectProfiles(rows, nodes) {
 // result is not a writer capability or a ticket. The caller owns complete
 // raw link/card observations, composer provenance, raw bytes/generations,
 // existing consent and journal admission, and same-owner rechecks.
-function admitLifecycle({ request, nodes, links, preimages, candidates, card, transit, membershipChanged, ordinaryMain, ordinaryMembership } = {}) {
+function admitLifecycle({ request, nodes, links, preimages, candidates, card, transit, extraRelayScoped,
+    membershipChanged, ordinaryMain, ordinaryMembership, mayPreserveScopedMembership } = {}) {
     try {
         if (request?.remove !== true && membershipChanged !== true) return;
         if (!Array.isArray(links) || !Array.isArray(nodes) || !Array.isArray(preimages)) return;
         const observedMain = new Map(preimages.filter(row => row.profile === 'main').map(row => [row.nodeId, row.config]));
         const liveScoped = hasObservedScopedTransit(observedMain, links);
-        if (liveScoped || (membershipChanged === true && (transit?.after?.length > 0 || transit?.blocked))) {
-            return { refusal: lifecycleScopedRefusal };
+        const transitScoped = liveScoped || (membershipChanged === true && (transit?.after?.length > 0 || transit?.blocked));
+        const scoped = transitScoped || extraRelayScoped === true;
+        // The complete comparison below permits only one Default tag in
+        // the selected MAIN's subscriber roster and shared rules.
+        if (scoped && (ordinaryMembership !== true || mayPreserveScopedMembership !== true || request?.remove || (!liveScoped && !extraRelayScoped))) {
+            // For a selector-only scope, keep the coordinator's scoped
+            // refusal classification (including MEMBERSHIP).
+            return transitScoped ? { refusal: lifecycleScopedRefusal } : undefined;
         }
         const nodeId = request?.nodeId;
         if (request?.remove || request?.nodeSelection !== true || request.linkId !== undefined || ordinaryMain !== true ||
@@ -227,7 +234,7 @@ function admitLifecycle({ request, nodes, links, preimages, candidates, card, tr
         if (!publication) return;
         const binding = createHash('sha256').update(linkSnapshotBytes({ lifecycle: 'ordinary-main-v1', change, desired,
             prior: card[publicationField] ?? null, publication })).digest('hex');
-        return { change, binding };
+        return { change, binding, ...(scoped && { preservesScoped: true }) };
     } catch { return undefined; }
 }
 

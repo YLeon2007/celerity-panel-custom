@@ -34,7 +34,7 @@ const {resolveRelayBinding,relayInstallEnabled}=require('./rebuildRelayAuthoriza
 const {readRelayAuthority,captureRelayEffect,identityChanged}=require('./rebuildRelayEffectAuthority');
 const {appliedLink}=require('./rebuildAppliedLink');
 const {assertExitsUnused,assertObservedExtraInboundExitsUnused,storedExit,plainName}=require('./rebuildExit');
-const {PIN_FIELD:extraRelayPinField,hasPossiblyAppliedRelayExitPins}=require('./rebuildExtraInboundExitStore');
+const {PIN_FIELD:extraRelayPinField,hasPossiblyAppliedRelayExitPins,matchesConfirmedRelayExitPins}=require('./rebuildExtraInboundExitStore');
 const {isReverse,isKcp,kcpApplyFingerprint,unverified}=require('./rebuildReverseLinkHealth');
 const {transactOnce,AcknowledgedCommitCleanupError}=require('./rebuildRelayInstallTransaction');
 const {randomBytes,hkdfSync,createHash}=require('node:crypto');
@@ -930,6 +930,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const survivingExits=new Set(graph.nodeIds.filter(id=>graph.byNodeId.get(id).hasExit));
                 let extraRelayPaths;
                 if(extraRelayDesired||links.some(link=>link.rebuildExit!=null)){
+
                     if(extraRelayDesired){
                         extraRelayPaths=[];
                         for(const [nodeId,entry] of graph.byNodeId) for(const [index,{path}] of entry.extraInboundRelayExits??[]){
@@ -1097,8 +1098,12 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 let extraClientRoster, publicationAuthority=clientAuthority;
                 const card=nodeSelected&&nodes.find(n=>String(n._id)===req.nodeId);
+                // An unchanged selector may coexist with membership only if
+                // the stock graph accounts for every applied extra-exit pin.
+                const mayPreserveScopedMembership=membershipEligible&&scopedMode(env)&&(!extraRelayScoped||
+                    nodes.every(node=>matchesConfirmedRelayExitPins(graph,String(node._id),node[extraRelayPinField])));
                 if((ordinaryEligible||membershipEligible)&&card?.cascadeRole==='portal'&&!singleton&&ordinaryRelayPeers(req.nodeId,states,bindings,roles)&&
-                    !accountExitsByRelay.size&&!kcpLinks.length&&!transit?.blocked&&!withdrawal&&
+                    !accountExitsByRelay.size&&!kcpLinks.length&&(!transit?.blocked||mayPreserveScopedMembership)&&!withdrawal&&
                     (req.preview===true||ordinaryConfirmed||membershipConfirmed)&&typeof retainApply==='function'&&
                     Link.db&&Link.db===Node.db&&Link.db===State.db&&
                     prepared.every((link,i)=>!Object.hasOwn(link,'_rebuildVless')||Object.hasOwn(links[i],keyEnvelopeField))){
@@ -1139,7 +1144,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 return {coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,scopedInputRefusal,survivingExits,
                     accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,
-                    ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true})}),candidates:candidates.map(p=>{
+                    ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true,mayPreserveScopedMembership})}),candidates:candidates.map(p=>{
                     if(p.profile!=='main')return p;
                     const tags=mismatched.get(p.nodeId).filter(tag=>p.config.inbounds.some(i=>i.tag===tag&&i.protocol==='vless'));
                     return tags.length?{...p,publishedKeyMismatchTags:tags}:p;
@@ -1369,6 +1374,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     links.some(row=>row.active!==true||row.rebuildDelete||row.lifecycle||isKcp(row)))return;
                 const held=nodes.map(nodeLockVerifier), root=env.ENCRYPTION_KEY;
                 const owned=()=>env.C3_REBUILD_CHAIN_APPLY===(membershipEligible?undefined:'1')&&
+                    (!lifecycle.preservesScoped||scopedMode(env))&&
                     env.ENCRYPTION_KEY===root&&held.every(check=>check());
                 const verifyOwner=async()=>{
                     if(!owned())throw fail('REBUILD_LOCK_LOST');
@@ -1395,8 +1401,12 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         after=candidates.find(row=>row.nodeId===id&&row.profile==='main')?.config;
                     if(!before||!after||!transport)return;
                     const writer=membershipEligible&&transports.get(id);
-                    if(membershipEligible&&(!['stopMembershipAgent','stagePair','putPair','putMembershipAgentConfig','startMembershipAgent','restoreMembershipAgent']
-                        .every(method=>typeof writer?.[method]==='function')||typeof sync._sendAgentRequest!=='function'||
+                    // A scoped Preview may have acquired a pinned MAIN reader.
+                    // Only an Apply carrying membership consent selects the
+                    // ordinary writer, never the scoped window on that reader.
+                    const scopedPreviewReader=req.preview===true&&lifecycle.preservesScoped&&scopedInputs;
+                    if(membershipEligible&&((!scopedPreviewReader&&['stopMembershipAgent','stagePair','putPair','putMembershipAgentConfig','startMembershipAgent','restoreMembershipAgent']
+                        .some(method=>typeof writer?.[method]!=='function'))||typeof sync._sendAgentRequest!=='function'||
                         typeof sync.syncRebuildNodeUsersAfterResume!=='function'))return;
                     const verifyTrust=async()=>{
                         await verifyTunnelTrust(composition.links,composition.panelTls,ordinaryTransports);

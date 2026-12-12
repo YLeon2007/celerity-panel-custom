@@ -266,7 +266,8 @@ async function runGraph(d, req, retire = false) {
             if(retire)checkRetirementLinks(links);
             progress?.success();
             progress?.start('servers');
-            const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,ordinaryMain,ordinaryMembership,lifecycleCard,scopedInputRefusal,survivingExits}=
+            const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,
+                ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,lifecycleCard,scopedInputRefusal,survivingExits}=
                 await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor));
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
@@ -377,13 +378,15 @@ async function runGraph(d, req, retire = false) {
             const liveScoped=hasObservedScopedTransit(observedMain,links);
             const desiredScoped=transit?.after?.length>0;
             const scoped=liveScoped||desiredScoped||!!transit?.blocked||extraRelayScoped===true;
+            const scopedConfirmation=!req.preview&&isOrdinaryScopedPreview(req);
             const lifecycle=memberships.length&&!retire ? admitLifecycle({request:req,nodes,links,preimages,candidates,
-                card:lifecycleCard,transit,membershipChanged:true,ordinaryMain,ordinaryMembership}) : undefined;
+                card:lifecycleCard,transit,extraRelayScoped,membershipChanged:true,ordinaryMain,ordinaryMembership,mayPreserveScopedMembership}) : undefined;
             const lifecycleRefusal=lifecycle?.refusal;
             let ordinaryLifecycle;
             if(lifecycle?.change&&equal(lifecycle.change,clientExtraChange)&&protectedChanged&&safeClients&&anchor&&!singleton&&
-                !scoped&&!accountScope&&!removed.length&&!kcpVersions?.length&&!req.remove&&clientAuthority!==false&&d.activateSerial){
+                (!scoped||lifecycle.preservesScoped)&&!scopedConfirmation&&!accountScope&&!removed.length&&!kcpVersions?.length&&!req.remove&&clientAuthority!==false&&d.activateSerial){
                 ordinaryLifecycle=await d.inspectOrdinaryLifecycle?.({nodes,links,preimages,candidates,lifecycle,anchor,singleton,checkSnapshot});
+                if(scoped&&!ordinaryLifecycle?.activateMembership)ordinaryLifecycle=undefined;
                 if(ordinaryLifecycle)fingerprint.update(JSON.stringify(['ordinary-main-lifecycle-v1',lifecycle.binding,ordinaryLifecycle.binding]));
             }
             // An account transition cannot borrow scoped activation, removal
@@ -408,9 +411,8 @@ async function runGraph(d, req, retire = false) {
                 }
             }
             const accountExitPreviewOnly=accountScope&&!accountActivation;
-            const scopedConfirmation=!req.preview&&isOrdinaryScopedPreview(req);
             let ordinaryScoped, scopedRefusal;
-            if((extraRelayScoped||scopedConfirmation)&&!lifecycleRefusal){
+            if((extraRelayScoped||scopedConfirmation)&&!lifecycleRefusal&&!ordinaryLifecycle){
                 if(!extraRelayScoped)scopedRefusal=scopedReason.SCOPE_MISSING;
                 else if(retire||req.remove||accepts)scopedRefusal=scopedReason.REQUEST;
                 else if(!req.preview&&!scopedConfirmation)scopedRefusal=scopedReason.CONFIRMATION_REQUIRED;
@@ -466,7 +468,7 @@ async function runGraph(d, req, retire = false) {
                 ? await d.checkSerialRouting(transitPreimages,candidates,mainSteps) : [];
             const routingNodes=new Set(routingRequired);
             for(const entry of report)if(routingNodes.has(entry.nodeId))entry.routingServiceRequired=true;
-            const transitBlocked=!!lifecycleRefusal||(scoped||scopedConfirmation)&&!ordinaryScoped&&!serial&&!scopedNoOp;
+            const transitBlocked=!!lifecycleRefusal||(scoped||scopedConfirmation)&&!ordinaryLifecycle&&!ordinaryScoped&&!serial&&!scopedNoOp;
             if(serial)fingerprint.update(JSON.stringify(['scoped-main-v1',mainSteps.map(({nodeId,phase,kind})=>[nodeId,phase,kind])]));
             if(scopedNoOp)fingerprint.update('scoped-no-op-v1');
             const extra=d.nodeRole&&extraInboundExitDiff(links,observedMain,candidates,d.nodeRole,d.nodeName);
@@ -483,7 +485,7 @@ async function runGraph(d, req, retire = false) {
             if(ordinaryLifecycle)report.find(row=>row.nodeId===req.nodeId).mainRestartCount=1;
             // The fixed-roster pair writer is never a fallback for Add/Drop.
             const admissible=(!memberships.length||!!ordinaryLifecycle)&&protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
-                !scoped&&!accountScope&&!routingNodes.size&&singletonCompatible&&(nodeSelected||!!explicitAnchor)&&clientAuthority!==false;
+                (!scoped||!!ordinaryLifecycle?.activateMembership)&&!accountScope&&!routingNodes.size&&singletonCompatible&&(nodeSelected||!!explicitAnchor)&&clientAuthority!==false;
             // Bind exactly the safe detail shown to the operator, including
             // node names, alongside the private patch (which binds previewId).
             if(admissible)fingerprint.update(JSON.stringify(['rebuild-client-changes-v1',clientChanges]));
