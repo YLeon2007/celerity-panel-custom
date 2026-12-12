@@ -4,7 +4,8 @@ const { isDeepStrictEqual: equal } = require('node:util');
 const { compileRebuildGraph, resolveExtraInboundRelayExit } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const { EXTRA_INBOUND_RULE_PREFIX, REBUILD_POLICY_RULE_PREFIX, ingressTag, egressTag } =
     require('../modules/relay-l2tp/services/rebuildTopologyComposer');
-const { assertExitsUnused, assertPortalPathExitsUnused, exitRefusalForError, id, plainName, validReceipt } = require('./rebuildExit');
+const { assertExitsUnused, assertPortalPathExitsUnused, refuseSelectedExtraInboundExit,
+    exitBlockerForError, id, plainName, validReceipt } = require('./rebuildExit');
 const { PIN_FIELD, hasPossiblyAppliedRelayExitPins } = require('./rebuildExtraInboundExitStore');
 const { publicationField, exactExtraRows, matchesExtraReceipt, subscriberTag } = require('./rebuildExtraInboundPublication');
 const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
@@ -39,7 +40,6 @@ const cardImage = card => ({ ...pick(card, cardPaths), ...has(card.xray, 'inboun
     ...has(card.xray, 'extraInbounds') && { extras: Array.isArray(card.xray.extraInbounds)
         ? card.xray.extraInbounds.map(extra => record(extra) ? pick(extra, extraFields) : extra) : card.xray.extraInbounds } });
 const imageEqual = (a, b) => linkSnapshotBytes({ image: a }).equals(linkSnapshotBytes({ image: b }));
-const sourceRef = (row, linkId) => row._id && extrasOf(row).some(extra => id(extra?.exitLinkId) === linkId);
 const hasPin = (card, linkId) => Array.isArray(card[PIN_FIELD])
     ? card[PIN_FIELD].some(pin => pin === marker(linkId) || id(pin) === linkId)
     : id(card[PIN_FIELD]) === linkId || card[PIN_FIELD] === marker(linkId);
@@ -472,17 +472,15 @@ async function planRemoval({ Node, Link, removedIds }) {
         .select(`${cardFields} xray.inboundTag ${extraFields.map(field => `${extraPath}.${field}`).join(' ')} +${PIN_FIELD} +${publicationField}`), session);
     const originals = (await readCards()).sort(compare);
     const source = row && ends(row)[0], sourceCard = originals.find(card => id(card._id) === source);
-    if (sourceCard && sourceRef(sourceCard, linkId)) refuse(sourceCard);
-    for (const card of originals) if (hasPin(card, linkId) && (!scope.has(id(card._id)) || !stockPortal(card))) refuse(card);
-    if (row) {
-        try { await assertPortalPathExitsUnused(Node, inventory, new Set([linkId])); }
-        catch (error) {
-            if (exitRefusalForError(error)) {
-                refusals.set(error, Object.freeze({ code: error.code, nodeId: undefined,
-                    nodeName: plainName(exitRefusalForError(error).portalNames[0]) }));
-            }
-            throw error;
-        }
+    const removing = new Set([linkId]);
+    try {
+        if (sourceCard) refuseSelectedExtraInboundExit(sourceCard, removing);
+        for (const card of originals) if (hasPin(card, linkId) && (!scope.has(id(card._id)) || !stockPortal(card))) refuse(card);
+        if (row) await assertPortalPathExitsUnused(Node, inventory, removing);
+    } catch (error) {
+        const blocker = exitBlockerForError(error);
+        if (blocker) refusals.set(error, Object.freeze({ code: error.code, ...blocker }));
+        throw error;
     }
     const cardPin = originals.map(cardImage);
     const relevant = all => all.filter(candidate => id(candidate._id) === linkId || ends(candidate).some(endpoint => scope.has(endpoint)))
