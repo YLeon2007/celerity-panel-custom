@@ -1916,8 +1916,15 @@
       "peerIdentityRequired": "Проверьте карточки узлов в цепочке. Для каждого узла без закреплённой идентичности и DIRECT-допуска нажмите «Закрепить идентичность узла». Затем снова откройте предпросмотр Rebuild.",
       "scopeHoldCheck": "Проверка при открытии окна MAIN на узле",
       "scopeHoldUnitFile": "Сверьте содержимое файла службы systemd с доверенной копией. Владельцем должен быть root, без права записи для группы и остальных.",
+      "scopedModeIssues": {
+        "test": "Панель запущена не в production-режиме: NODE_ENV=test. Для переключения требуется NODE_ENV=production.",
+        "development": "Панель запущена не в production-режиме: NODE_ENV=development. Для переключения требуется NODE_ENV=production.",
+        "empty": "Панель запущена не в production-режиме: NODE_ENV=\"\" (пустая строка). Задайте NODE_ENV=production.",
+        "other": "Панель запущена не в production-режиме: NODE_ENV=неизвестное значение. Задайте NODE_ENV=production.",
+        "chain": "Безопасное переключение недоступно: задана переменная C3_REBUILD_CHAIN_APPLY. Она должна отсутствовать, даже значение 0 блокирует переключение."
+      },
       "ordinaryScopedRefusals": {
-        "REBUILD_ORDINARY_SCOPED_MODE": "Режим безопасного переключения для этого маршрута сейчас недоступен.",
+        "REBUILD_ORDINARY_SCOPED_MODE": "Для безопасного переключения проверьте режим панели: NODE_ENV=production, переменная C3_REBUILD_CHAIN_APPLY не задана.",
         "REBUILD_ORDINARY_SCOPED_REQUEST": "Эта операция не поддерживает безопасное переключение выделенного маршрута.",
         "REBUILD_ORDINARY_SCOPED_STOCK_DEPENDENCIES": "Панель не может использовать штатные средства безопасного переключения.",
         "REBUILD_ORDINARY_SCOPED_ENCRYPTION_KEY": "В панели не настроен ключ шифрования, необходимый для безопасного переключения.",

@@ -14,6 +14,19 @@ function isRebuildEnabled(env = process.env) {
     return env.C3_REBUILD_ENABLED === 'true';
 }
 
+// Only an absent NODE_ENV defaults to production for scoped cutovers. Keep
+// rechecking both sources; never cache permission or publish raw env values.
+function scopedModeIssue(env = process.env) {
+    for (const mode of [process.env.NODE_ENV, env.NODE_ENV]) {
+        if (mode === undefined || mode === 'production') continue;
+        if (mode === 'test' || mode === 'development') return mode;
+        return mode === '' ? 'empty' : 'other';
+    }
+    if (process.env.C3_REBUILD_CHAIN_APPLY !== undefined || env.C3_REBUILD_CHAIN_APPLY !== undefined) return 'chain';
+}
+
+const scopedMode = env => scopedModeIssue(env) === undefined;
+
 function validateRebuildMode(env = process.env) {
     const value = env.C3_REBUILD_ENABLED;
     if (value !== undefined && value !== 'false' && value !== 'true') {
@@ -35,4 +48,4 @@ function rejectRebuildRoute(_req, res) {
     return res.status(409).json({ error: { code, message } });
 }
 
-module.exports = { isRebuildEnabled, validateRebuildMode, rebuildStrictDisabled, rejectRebuildRoute };
+module.exports = { isRebuildEnabled, scopedMode, scopedModeIssue, validateRebuildMode, rebuildStrictDisabled, rejectRebuildRoute };

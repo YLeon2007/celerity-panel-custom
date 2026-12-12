@@ -339,7 +339,20 @@ test('Firefox: native per-inbound selector Save and stock dialog with mounted re
         })()`);
         await select(first, 'Home', '');
         await select(second, 'End', via);
+        // As for Save, collapse setup disclosures before measuring the native pointer target.
+        await browser.evaluate(`(() => {
+            document.querySelectorAll('#extraInboundsContainer > details[open]').forEach(e => { e.open = false; });
+            const button = ${query('#addExtraInboundBtn')};
+            window.addClicks = [];
+            document.addEventListener('click', e => {
+                window.addClicks.push([e.isTrusted, button.contains(e.target), e.target.tagName]);
+            }, { capture: true, once: true });
+            return true;
+        })()`);
         await browser.click('#addExtraInboundBtn');
+        const addClicks = await browser.evaluate('window.addClicks');
+        assert.deepEqual(addClicks.map(([trusted, hit]) => [trusted, hit]), [[true, true]],
+            `native Add events: ${JSON.stringify(addClicks)}`);
         const thirdTags = await browser.evaluate(`Array.from(document.querySelectorAll('#extraInboundsContainer > details'),
             e => e.dataset.inboundTag).filter(tag => !${JSON.stringify(tags)}.includes(tag))`);
         assert.equal(thirdTags.length, 1);
@@ -468,7 +481,8 @@ test('Firefox: native per-inbound selector Save and stock dialog with mounted re
                 const el = ${query('#rebuildPreviewWarning')};
                 return [el.checkVisibility({visibilityProperty: true}), el.textContent];
             })()`);
-            const scopedMode = t('network.rebuildPreview.ordinaryScopedRefusals.REBUILD_ORDINARY_SCOPED_MODE', language);
+            const scopedMode = t('network.rebuildPreview.scopedModeIssues.development', language);
+            assert.match(scopedMode, /NODE_ENV=development/);
             assert.deepEqual(warned, [true, scopedMode]);
             assert.equal(await browser.evaluate(`${query('#rebuildPreviewApply')}.hidden`), true);
             await browser.click('#rebuildPreviewCancel');

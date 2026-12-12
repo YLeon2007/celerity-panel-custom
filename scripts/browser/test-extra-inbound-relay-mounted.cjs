@@ -45,7 +45,8 @@ test('mounted relay Preview supplies the full report; separate Apply is refused 
     const effects = [], reads = [];
     const noEffect = name => () => { effects.push(name); assert.fail(`Unexpected effect: ${name}`); };
     let held = false, acquisitions = 0;
-    const env = { C3_REBUILD_ENABLED: 'true' }; // deliberately no CHAIN_APPLY key
+    // Explicit non-production service config exercises the refusal even with a production process.
+    const env = { C3_REBUILD_ENABLED: 'true', NODE_ENV: 'development' };
     const service = createRebuildService({ env,
         locks: { async run(fn) {
             assert.equal(held, false);
@@ -111,6 +112,7 @@ test('mounted relay Preview supplies the full report; separate Apply is refused 
         assert.equal(report.allowed, false);
         assert.equal(report.transitBlocked, true);
         assert.equal(report.transitRefusal, 'REBUILD_ORDINARY_SCOPED_MODE');
+        assert.equal(report.scopedModeIssue, 'development');
         assert.equal(Object.hasOwn(report, 'acceptClientChanges'), false);
         assert.match(report.previewId, /^[a-f0-9]{128}$/);
         assert.deepEqual(report.extraInboundRelayPaths, [{ nodeId: source, inboundTag: relayTag,
@@ -132,7 +134,8 @@ test('mounted relay Preview supplies the full report; separate Apply is refused 
             code: 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', outcome: 'not-dispatched', retryAllowed: false,
             reason, message: translate(`network.rebuildPreview.ordinaryScopedRefusals.${reason}`, 'en'),
         });
-        assert.deepEqual(confirmation.json.preview, { ...report, transitRefusal: reason });
+        const { scopedModeIssue, ...baseReport } = report;
+        assert.deepEqual(confirmation.json.preview, { ...baseReport, transitRefusal: reason });
         const poll = await send('GET', `/api/cascade/rebuild/operations/${operationId}`);
         assert.equal(poll.status, 200);
         assert.deepEqual(poll.json, { operationId, status: 'not-dispatched' });

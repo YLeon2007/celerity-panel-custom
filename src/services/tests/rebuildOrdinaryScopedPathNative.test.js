@@ -45,6 +45,7 @@ test('rpc sends xz with a 30-second budget and the host seals only the exact dec
     mkdirSync(services, { recursive: true });
     mkdirSync(join(directory, 'libexec'));
     for (const file of ['rebuildOrdinaryScopedPathNative.js', 'rebuildOrdinaryScopedPathNative.py',
+        'rebuildMode.js', 'rebuildMainManagerChecks.js',
         'rebuildOrdinaryScopedNativeDiagnostics.js', 'rebuildOrdinaryScopedGeoReplyChecks.js', 'rebuildOrdinaryScopedUsersReplyChecks.js',
         'rebuildUnreachableBridgeReplyChecks.js', 'rebuildMainReconcileChecks.js', 'rebuildSshLimits.js', 'sshExecFailure.js']) {
         cpSync(join(__dirname, '..', file), join(services, file));

@@ -65,6 +65,7 @@ services:
     env_file:
       - .env
     environment:
+      NODE_ENV: ${NODE_ENV-production}
       MONGO_URI: mongodb://${MONGO_USER:-hysteria}:${MONGO_PASSWORD}@mongo:27017/hysteria?authSource=admin
       REDIS_URL: redis://redis:6379
       # In-cluster URL of the updater sidecar. UPDATER_SECRET comes from .env.

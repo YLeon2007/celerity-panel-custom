@@ -19,7 +19,7 @@ const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4})
 const decimal = value => typeof value === 'string' && /^[1-9][0-9]{0,24}(?![\s\S])/.test(value);
 const exact = (value, keys) => !!value && Object.getPrototypeOf(value) === Object.prototype &&
     Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.hasOwn(Object.getOwnPropertyDescriptor(value, key) ?? {}, 'value'));
-const ordinary = () => process.env.NODE_ENV === 'production' && process.env.C3_REBUILD_CHAIN_APPLY === undefined;
+const { scopedMode: ordinary } = require('./rebuildMode');
 const failure = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_PATH_UNPROVED'), { code: 'REBUILD_ORDINARY_SCOPED_PATH_UNPROVED' });
 const need = condition => { if (!condition) throw failure(); };
 const one = rows => { need(rows.length === 1); return rows[0]; };

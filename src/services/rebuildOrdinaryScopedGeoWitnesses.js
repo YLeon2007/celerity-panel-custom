@@ -10,7 +10,7 @@ const { planOrdinaryScopedPathObservations } = require('./rebuildOrdinaryScopedP
 const { markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 const { geoReplyChecks } = require('./rebuildOrdinaryScopedGeoReplyChecks');
 
-const ordinary = () => process.env.NODE_ENV === 'production' && process.env.C3_REBUILD_CHAIN_APPLY === undefined;
+const { scopedMode: ordinary } = require('./rebuildMode');
 const failure = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_GEO_UNPROVED'), { code: 'REBUILD_ORDINARY_SCOPED_GEO_UNPROVED' });
 const need = condition => { if (!condition) throw failure(); };
 const sha = data => createHash('sha256').update(data).digest('hex');

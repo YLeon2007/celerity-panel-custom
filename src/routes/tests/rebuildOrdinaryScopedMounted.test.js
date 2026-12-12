@@ -548,14 +548,36 @@ test('mounted stock service passes exact MAIN and BRIDGE bytes and native genera
         assert.equal(disabled.status, 200);
         assert.equal(disabled.body.allowed, false);
         assert.equal(disabled.body.transitRefusal, 'REBUILD_ORDINARY_SCOPED_MODE');
+        assert.equal(disabled.body.scopedModeIssue, 'chain');
     }
     delete env.C3_REBUILD_CHAIN_APPLY;
-    process.env.NODE_ENV = 'test';
-    const development = await send('/rebuild/preview', { linkId: FIRST });
-    assert.equal(development.status, 200);
-    assert.equal(development.body.allowed, false);
-    assert.equal(development.body.transitRefusal, 'REBUILD_ORDINARY_SCOPED_MODE');
+    for (const target of [env, process.env]) {
+        for (const [mode, issue] of [['test', 'test'], ['development', 'development'], ['', 'empty'], ['private-fixture-value', 'other']]) {
+            target.NODE_ENV = mode;
+            const disabled = await send('/rebuild/preview', { linkId: FIRST });
+            assert.equal(disabled.status, 200);
+            assert.equal(disabled.body.allowed, false);
+            assert.equal(disabled.body.transitRefusal, ordinaryScopedReasons.MODE);
+            assert.equal(disabled.body.scopedModeIssue, issue);
+            assert.ok(!JSON.stringify(disabled.body).includes('private-fixture-value'));
+        }
+        target.NODE_ENV = 'production';
+    }
     assert.equal(events.filter(value => value === 'native-readiness').length, 1);
+});
+
+test('mounted stock Preview without NODE_ENV reaches the same native gate without mutating process mode', async t => {
+    const { env, events, send } = await mountStockScoped(t, () => { throw new Error('stop before native proof'); });
+    delete process.env.NODE_ENV;
+    delete env.NODE_ENV;
+    const { status, body } = await send('/rebuild/preview', { nodeId: P });
+    assert.equal(status, 200);
+    assert.equal(body.allowed, false);
+    assert.equal(body.transitRefusal, ordinaryScopedReasons.NATIVE_READINESS);
+    assert.equal(Object.hasOwn(body, 'scopedModeIssue'), false);
+    assert.equal(events.at(-1), 'native-readiness');
+    assert.ok(!events.includes('unexpected-effect'));
+    assert.equal(Object.hasOwn(process.env, 'NODE_ENV'), false);
 });
 
 test('mounted Preview and Apply agree on fixed native refusal steps and journal only the safe projection', async t => {
@@ -1132,9 +1154,14 @@ test('mounted scoped Apply and its status expose the durable barrier diagnostic'
     assert.equal((await fresh.status(id)).status, 404);
 });
 
-test('mounted scoped forward and inverse Confirm settle across reverse observations and restore the exact profile bytes', { timeout: 30000 }, async t => {
+for (const unsetMode of [false, true]) test('mounted scoped forward and inverse Confirm settle across reverse observations and restore the exact profile bytes' +
+    (unsetMode ? ' (NODE_ENV absent)' : ''), { timeout: 30000 }, async t => {
     const host = scopedHostModel();
     const mounted = await mountStockScoped(t, host.prepareNative, { business: true, hostWindow: host.hostWindow });
+    if (unsetMode) {
+        delete process.env.NODE_ENV;
+        delete mounted.env.NODE_ENV;
+    }
     const { send, app, store, events, bySlot, PATHS } = mounted;
     const estate = () => new Map([...bySlot].map(([key, row]) => [key, { bytes: Buffer.from(row.bytes), native: [...row.native] }]));
     const opening = estate();

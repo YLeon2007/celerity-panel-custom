@@ -1,5 +1,6 @@
 'use strict';
 const { createHash, randomUUID } = require('node:crypto');
+const { scopedMode } = require('./rebuildMode');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { performance } = require('node:perf_hooks');
@@ -188,8 +189,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         const {timeout,maxFrameBytes,verifyOwner,verifyBeforeFrame,verifyCommittedRelease,bootstrap,noteFrameCheckFailure}=options??{};
         if(typeof verifyOwner!=='function'||typeof verifyBeforeFrame!=='function')throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
         const rollback = Object.hasOwn(bootstrap??{},'rollbackOnly');
-        if(scoped!==Object.hasOwn(bootstrap??{},'scopedStop')||scoped&&(process.env.NODE_ENV!=='production'||
-            process.env.C3_REBUILD_CHAIN_APPLY!==undefined||options.attestExit!==true||verifyCommittedRelease!==undefined)){
+        if(scoped!==Object.hasOwn(bootstrap??{},'scopedStop')||scoped&&(!scopedMode()||
+            options.attestExit!==true||verifyCommittedRelease!==undefined)){
             throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
         }
         if(rollback!==Object.hasOwn(bootstrap??{},'rollbackSteps')||rollback&&(bootstrap.rollbackOnly!==true||

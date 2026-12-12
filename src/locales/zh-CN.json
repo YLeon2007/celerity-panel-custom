@@ -2041,8 +2041,15 @@
       "peerIdentityRequired": "请检查受影响链路中的节点卡片。对每个尚未绑定身份且没有 DIRECT 授权的节点点击“绑定节点身份”，然后重新打开 Rebuild 预览。",
       "scopeHoldCheck": "打开 MAIN 窗口时检查失败，节点",
       "scopeHoldUnitFile": "请将 systemd 服务单元文件与可信副本进行比对。文件所有者必须为 root，且组和其他用户不得有写入权限。",
+      "scopedModeIssues": {
+        "test": "面板未在生产模式下运行：NODE_ENV=test。要安全切换，请设置 NODE_ENV=production。",
+        "development": "面板未在生产模式下运行：NODE_ENV=development。要安全切换，请设置 NODE_ENV=production。",
+        "empty": "面板未在生产模式下运行：NODE_ENV=\"\"（空字符串）。请设置 NODE_ENV=production。",
+        "other": "面板未在生产模式下运行：NODE_ENV=未知值。请设置 NODE_ENV=production。",
+        "chain": "已设置 C3_REBUILD_CHAIN_APPLY，无法安全切换。该变量必须不存在，即使设为 0 也会阻止切换。"
+      },
       "ordinaryScopedRefusals": {
-        "REBUILD_ORDINARY_SCOPED_MODE": "此路由目前无法使用安全切换模式。",
+        "REBUILD_ORDINARY_SCOPED_MODE": "请检查面板的安全切换模式：设置 NODE_ENV=production，且不要设置 C3_REBUILD_CHAIN_APPLY。",
         "REBUILD_ORDINARY_SCOPED_REQUEST": "此操作不支持专用路由的安全切换。",
         "REBUILD_ORDINARY_SCOPED_STOCK_DEPENDENCIES": "面板无法使用标准的安全切换组件。",
         "REBUILD_ORDINARY_SCOPED_ENCRYPTION_KEY": "面板未配置安全切换所需的加密密钥。",

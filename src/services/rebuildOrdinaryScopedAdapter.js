@@ -16,7 +16,7 @@ const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const json = value => Buffer.from(JSON.stringify(value));
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(value);
 const nodeId = value => typeof value === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(value);
-const ordinary = () => process.env.NODE_ENV === 'production' && process.env.C3_REBUILD_CHAIN_APPLY === undefined;
+const { scopedMode: ordinary } = require('./rebuildMode');
 const exact = (value, keys) => value && Object.getPrototypeOf(value) === Object.prototype &&
     Reflect.ownKeys(value).length === keys.length && keys.every(k => Object.hasOwn(Object.getOwnPropertyDescriptor(value, k) ?? {}, 'value'));
 const failure = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_ADAPTER_UNPROVED'), { code: 'REBUILD_ORDINARY_SCOPED_ADAPTER_UNPROVED' });

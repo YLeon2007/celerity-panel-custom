@@ -1,6 +1,6 @@
 'use strict';
 const {isDeepStrictEqual}=require('node:util');
-const {isRebuildEnabled}=require('./rebuildMode');
+const {isRebuildEnabled,scopedMode,scopedModeIssue}=require('./rebuildMode');
 const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,isOrdinaryMembershipConsent,isOrdinaryScopedPreview}=require('./rebuildCoordinator');
 const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,activationNotDispatched,scopeFailureDetail}=require('./rebuildOrdinaryScopedRefusals');
 const {nativeDetailForError,projectNativeDetail}=require('./rebuildOrdinaryScopedNativeDiagnostics');
@@ -46,8 +46,7 @@ const {createMembershipRecoveryAdapter}=require('./rebuildMembershipRecoveryAdap
 const {profileEvidence,publicationDescriptor,digest:membershipDigest}=require('./rebuildMembershipResolution');
 const {membershipWriterDrained}=require('./rebuildMembershipWriterFence');
 const scopedDigest=bytes=>createHash('sha256').update(bytes).digest('hex');
-const scopedMode=env=>env.NODE_ENV==='production'&&env.C3_REBUILD_CHAIN_APPLY===undefined&&
-    process.env.NODE_ENV==='production'&&process.env.C3_REBUILD_CHAIN_APPLY===undefined;
+
 const pythonStdlibProbe="exec /usr/bin/timeout -k 1s 5s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -IB -c 'import lzma,hashlib,json,select'";
 
 // The publication intentionally has no selector. Infer a predecessor from
@@ -777,8 +776,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         let stockInputs, accountPorts, accountExits, checkClientAuthority, selectedMainComposition, ordinaryMainComposition, ordinaryMainAdmission;
         let scopedInputs, scopedInputRefusal;
         const scopedOutcomes=new WeakSet();
+        const modeIssue=scopedModeIssue(env);
         const eligibilityRefusal=(()=>{
-            if(!scopedMode(env))return scopedReason.MODE;
+            if(modeIssue)return scopedReason.MODE;
             if(alreadyHeld!==undefined||retire||req.remove||settledRelay||(!nodeSelected&&!req.linkId)||
                 Object.hasOwn(req,'acceptClientChanges'))return scopedReason.REQUEST;
             if(!stockSerialAvailable||connectBoundRelay!==createBoundRelayTransport||compose!==composeRebuildProfiles)
@@ -1934,6 +1934,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         // The existing route has no projection for a native STOP refusal.
         // A STOP was submitted, so it cannot carry the no-dispatch brand.
         if(scopedOutcomes.has(result)&&result.status==='refused')throw fail('REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE');
+        if(req.preview&&modeIssue&&result.transitRefusal===scopedReason.MODE)result.scopedModeIssue=modeIssue;
         if(retire&&req.preview&&req.mode==='online')targetBridges.set(result,baseline.get(req.nodeId).bridge??emptyBridge);
         return result;
     }

@@ -22,7 +22,7 @@ except ImportError:
     print('path-proof-xz')
     raise SystemExit(70)
 print(os.uname().machine)`)}`;
-const ordinary = () => process.env.NODE_ENV === 'production' && process.env.C3_REBUILD_CHAIN_APPLY === undefined;
+const { scopedMode: ordinary } = require('./rebuildMode');
 const failure = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_PATH_UNPROVED'), { code: 'REBUILD_ORDINARY_SCOPED_PATH_UNPROVED' });
 const refuse = (code, nodeId, cause) => markNativeFailure(failure(), code, nodeId, cause);
 const need = (condition, code, nodeId) => { if (!condition) throw refuse(code, nodeId); };

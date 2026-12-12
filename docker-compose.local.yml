@@ -63,6 +63,7 @@ services:
       - ./data:/app/data
     environment:
       MONGO_URI: mongodb://${MONGO_USER:-hysteria}:${MONGO_PASSWORD:-localdevpassword}@mongo:27017/hysteria?authSource=admin
+      NODE_ENV: ${NODE_ENV-production}
       REDIS_URL: redis://redis:6379
       PORT: 3000
       # Serve plain HTTP on PORT instead of Greenlock HTTPS (no domain needed).

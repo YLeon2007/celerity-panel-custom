@@ -29,6 +29,7 @@ previewLabels.clientChanges.status = Object.fromEntries(['online', 'offline', 'e
     .map(key => [key, t('nodes.status' + key[0].toUpperCase() + key.slice(1))]));
 previewLabels.mainCutover = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.mainCutover : undefined;
 previewLabels.ordinaryScopedRefusals = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.ordinaryScopedRefusals : undefined;
+previewLabels.scopedModeIssues = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.scopedModeIssues : undefined;
 previewLabels.operationErrors = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.operationErrors : undefined;
 previewLabels.coreSsh = Object.fromEntries(['unreachable', 'unreachableRemove', 'unnamedNode'].map(key => [key, t('network.rebuildPreview.coreSsh.' + key)]));
 previewLabels.kcpErrors = Object.fromEntries(['rebuildKcpVersionTooOld', 'rebuildKcpVersionUnknown', 'rebuildKcpL2tpListenerUnsupported', 'rebuildKcpUdpPortConflict']
@@ -141,4 +142,4 @@ previewLabels.close = t('common.close');
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=3f97e397e4b4e1ad"></script>
+<script src="/js/rebuild-preview.js?v=c8e0071075115187"></script>

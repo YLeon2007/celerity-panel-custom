@@ -9,7 +9,7 @@ const { stockSyncIsNoop } = require('./rebuildTransitMainApply');
 const { markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 const { usersReplyChecks } = require('./rebuildOrdinaryScopedUsersReplyChecks');
 
-const ordinary = () => process.env.NODE_ENV === 'production' && process.env.C3_REBUILD_CHAIN_APPLY === undefined;
+const { scopedMode: ordinary } = require('./rebuildMode');
 const failure = () => Object.assign(new Error('REBUILD_MAIN_AUTHORITY_UNPROVED'), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
 const need = ok => { if (!ok) throw failure(); };
 const refuse = (code, nodeId, cause, fields) => markNativeFailure(failure(), code, nodeId, cause, fields);

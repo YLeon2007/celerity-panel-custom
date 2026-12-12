@@ -1410,6 +1410,27 @@ test('reload retains only the Apply ID and a missing receipt never reopens Rebui
     assert.equal(original.calls.filter(call => !call.preview).length, 1);
 });
 
+test('scoped Preview distinguishes non-production mode from a chain flag without reflecting arbitrary values', async () => {
+    for (const lang of ['ru', 'en']) for (const scopedModeIssue of ['test', 'development', 'empty', 'other', 'chain', privateText]) {
+        const ui = mount('network', lang, '', true, () => assert.fail('unexpected request'), { onDialog() {} });
+        const report = { allowed: false, previewId, transitBlocked: true, transitRefusal: 'REBUILD_ORDINARY_SCOPED_MODE',
+            scopedModeIssue, nodes: [] };
+        const pending = ui.context.C3RebuildPreview.confirmDeploy({ report, removing: false, lookupNode: () => null });
+        const text = ui.document.getElementById('rebuildPreviewWarning').textContent;
+        assert.ok(!text.includes(privateText));
+        if (scopedModeIssue === 'chain') {
+            assert.match(text, /C3_REBUILD_CHAIN_APPLY/);
+            assert.doesNotMatch(text, /NODE_ENV/);
+        } else if (scopedModeIssue !== privateText) {
+            assert.match(text, lang === 'ru' ? /Панель запущена не в production-режиме: NODE_ENV=/ : /not running in production mode: NODE_ENV=/);
+            if (['test', 'development'].includes(scopedModeIssue)) assert.ok(text.includes(`NODE_ENV=${scopedModeIssue}`));
+        }
+        assert.equal(ui.document.getElementById('rebuildPreviewApply').hidden, true);
+        ui.document.getElementById('rebuildPreviewCancel').onclick();
+        assert.equal(await pending, null);
+    }
+});
+
 test('scoped Preview shows localized, allowlisted hold checks without allowing Apply', async () => {
     const nodeId = '1'.repeat(24), code = 'REBUILD_ORDINARY_SCOPED_WINDOW_READINESS';
     const checks = ['cc-agent.service:UnitFile', 'xray.service:Wants'];

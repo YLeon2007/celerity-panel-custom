@@ -545,7 +545,9 @@
             lookup(copy.reason, detail?.reason), describeManagerChecks(detail)].filter(Boolean).join(' ') };
     }
 
-    function ordinaryScopedRefusalText(labels, reason) {
+    function ordinaryScopedRefusalText(labels, reason, modeIssue) {
+        if (reason === 'REBUILD_ORDINARY_SCOPED_MODE' && typeof modeIssue === 'string' &&
+            Object.hasOwn(labels.scopedModeIssues ?? {}, modeIssue)) return labels.scopedModeIssues[modeIssue];
         if (reason === 'REBUILD_PORTAL_IDENTITY_REQUIRED') return labels.portalIdentityRequired;
         if (reason === 'REBUILD_SCOPED_PEER_IDENTITY_REQUIRED') return labels.peerIdentityRequired;
         const map = labels.ordinaryScopedRefusals;
@@ -587,7 +589,7 @@
         }
         if (report.transitBlocked === true) {
             const code = typeof report.transitRefusal === 'object' ? report.transitRefusal?.code : report.transitRefusal;
-            const reason = ordinaryScopedRefusalText(labels, code)
+            const reason = ordinaryScopedRefusalText(labels, code, report.scopedModeIssue)
                 || (report.transitRefusal === 'portal-scoped-lifecycle-unavailable' ? labels.portalScopedLifecycleUnavailable
                     : report.transitRefusal === 'live-scoped-transition-unavailable' ? labels.liveScopedTransitionUnavailable : labels.transitBlocked);
             const nodeId = report.transitRefusal?.detail?.nodeId;

@@ -1916,8 +1916,15 @@
       "peerIdentityRequired": "Check the node cards in the affected chain. Click “Pin node identity” on each unpinned node without a DIRECT grant, then open the Rebuild preview again.",
       "scopeHoldCheck": "Check while opening the MAIN window on node",
       "scopeHoldUnitFile": "Compare the systemd unit file with a trusted copy. It must be owned by root and must not be writable by the group or others.",
+      "scopedModeIssues": {
+        "test": "The panel is not running in production mode: NODE_ENV=test. Use NODE_ENV=production for safe cutover.",
+        "development": "The panel is not running in production mode: NODE_ENV=development. Use NODE_ENV=production for safe cutover.",
+        "empty": "The panel is not running in production mode: NODE_ENV=\"\" (empty string). Set NODE_ENV=production.",
+        "other": "The panel is not running in production mode: NODE_ENV=unrecognized value. Set NODE_ENV=production.",
+        "chain": "Safe cutover is unavailable because C3_REBUILD_CHAIN_APPLY is set. It must be absent. Even 0 blocks cutover."
+      },
       "ordinaryScopedRefusals": {
-        "REBUILD_ORDINARY_SCOPED_MODE": "Safe cutover mode is currently unavailable for this route.",
+        "REBUILD_ORDINARY_SCOPED_MODE": "Check the panel mode for safe cutover: use NODE_ENV=production and leave C3_REBUILD_CHAIN_APPLY unset.",
         "REBUILD_ORDINARY_SCOPED_REQUEST": "This operation does not support safe cutover of the dedicated route.",
         "REBUILD_ORDINARY_SCOPED_STOCK_DEPENDENCIES": "The panel cannot use its standard safe cutover components.",
         "REBUILD_ORDINARY_SCOPED_ENCRYPTION_KEY": "The panel lacks the encryption key required for safe cutover.",

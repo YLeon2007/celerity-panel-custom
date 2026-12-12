@@ -28,7 +28,7 @@ const majority = { readPreference: 'primary', readConcern: { level: 'majority' }
 const typed = { promoteValues: false, bsonRegExp: true };
 const id = value => typeof value === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(value);
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(value);
-const ordinary = () => process.env.NODE_ENV === 'production' && process.env.C3_REBUILD_CHAIN_APPLY === undefined;
+const { scopedMode: ordinary } = require('./rebuildMode');
 const failed = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_BUSINESS_UNPROVED'), {
     code: 'REBUILD_ORDINARY_SCOPED_BUSINESS_UNPROVED', retryAllowed: false,
 });
