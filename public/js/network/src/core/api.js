@@ -154,7 +154,7 @@ export function createRebuildClient() {
             if (!isObjectId(id)) throw new Error('Invalid cascade link ID');
             return apply('/chain/deploy', 'POST', expectedPreview, { linkId: id }, consent, operationId);
         },
-        remove: (id, expectedPreview, _consent, operationId) => apply(linkPath(id), 'DELETE', expectedPreview, undefined, undefined, operationId),
+        remove: (id, expectedPreview, consent, operationId) => apply(linkPath(id), 'DELETE', expectedPreview, undefined, consent, operationId),
         checkHealth: id => request(`${linkPath(id)}/health`, 'GET'),
         async getEditLink(id) {
             editBaseline = null;

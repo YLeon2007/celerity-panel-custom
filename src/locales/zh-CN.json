@@ -1892,6 +1892,23 @@
       "readFailed": "无法读取链路。请重新打开此区域以重试读取。"
     },
     "rebuildPreview": {
+      "linkRemoval": {
+        "fallbackTitle": "以下额外入站将切换到默认路由",
+        "fallbackRow": "{node} · {tag}",
+        "fallbackNamedRow": "{node} · {tag}（{label}）",
+        "review": "查看客户端设置变更",
+        "confirmTitle": "移除链路并更改客户端设置？",
+        "confirm": "移除链路并更改客户端设置",
+        "blockedNode": "{node}：{reason}",
+        "reasons": {
+          "REBUILD_DEFAULT_EXIT_AMBIGUOUS": "移除后有多条链路可用作默认路由。请先解决优先级冲突。",
+          "REBUILD_EXIT_IN_USE": "仍有路由依赖此链路，Rebuild 无法验证能否安全切换到默认路由。移除前请检查门户中选定和已应用的出口。",
+          "REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY": "移除此链路会更改 L2TP 账号的出口。移除前请检查该账号的路由。",
+          "REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE": "Rebuild 无法验证移除此链路时能否安全更新经过多个中继的路由。",
+          "REBUILD_MAIN_ROUTING_SERVICE_REQUIRED": "此节点需要 MAIN 路由服务才能检查路由。移除此链路前请启用该服务。",
+          "REBUILD_CLIENT_CHANGE": "移除此链路会影响受保护的客户端设置。Rebuild 无法验证能否安全应用这些变更。"
+        }
+      },
       "waiting": "正在准备预览…",
       "timeout": "预览未能在 {seconds} 秒内完成",
       "operationErrorTitle": "Rebuild 操作",

@@ -590,29 +590,83 @@
             details: '', allowed: false, applyLabel: labels.apply }, labels);
     }
 
+    function removalFallbackText(rows, copy, lookupNode) {
+        if (rows === undefined) return '';
+        if (!Array.isArray(rows) || rows.length > 128) return null;
+        if (!rows.length) return '';
+        if (!copy?.fallbackTitle || !copy.fallbackRow || !copy.fallbackNamedRow) return null;
+        const lines = [];
+        for (const row of rows) {
+            const tag = oneLine(row?.tag);
+            if (!publicId(row?.nodeId) || !tag) return null;
+            const node = oneLine(row.nodeName) || oneLine(lookupNode(row.nodeId)?.label) || `#${row.nodeId}`;
+            const label = oneLine(row.label);
+            const fields = { node, tag, label };
+            const template = label ? copy.fallbackNamedRow : copy.fallbackRow;
+            lines.push('• ' + template.replace(/\{(node|tag|label)\}/g, (_, key) => fields[key]));
+        }
+        return [copy.fallbackTitle, ...lines].join('\n');
+    }
+
+    function describeRemovalFailure(status, report, lookupNode = () => null) {
+        const labels = window._networkRebuildPreviewI18n;
+        const copy = labels?.linkRemoval;
+        const refusal = report?.error?.removalRefusal ?? report?.removalRefusal ?? report?.preview?.removalRefusal;
+        if (refusal == null) {
+            const failure = describeOperationFailure(status, report?.error);
+            if (failure) return failure;
+            const message = status === 409 && fixedLabel(copy?.reasons, report?.error?.code);
+            return message ? { message, title: labels.refused } : null;
+        }
+        const code = refusal.code;
+        const bounded = typeof code === 'string' && /^REBUILD_[A-Z0-9_]{1,80}(?![\s\S])/.test(code);
+        const reason = bounded && (fixedLabel(copy?.reasons, code) || operationErrorText({ code, nodeId: refusal.nodeId }));
+        let message = reason || labels?.unavailable;
+        const node = reason && (oneLine(refusal.nodeName) || (publicId(refusal.nodeId)
+            ? oneLine(lookupNode(refusal.nodeId)?.label) || `#${refusal.nodeId}` : ''));
+        if (node && copy?.blockedNode) {
+            const fields = { node, reason };
+            message = copy.blockedNode.replace(/\{(node|reason)\}/g, (_, key) => fields[key]);
+        }
+        return { message, title: labels?.refused };
+    }
+
     // onStop lets callers distinguish a dismissal from a refused report
     // without changing the stock null-or-confirmed-ID result.
     async function confirmReport(options, onStop = undefined) {
-        return (await confirmPreview(options, onStop, false))?.expectedPreview ?? null;
+        return (await confirmPreview(options, onStop))?.expectedPreview ?? null;
     }
 
-    // Only Deploy callers that understand the opt-in payload can offer it.
     function confirmDeploy(options, onStop = undefined) {
-        return confirmPreview(options, onStop, true);
+        return confirmPreview(options, onStop, 'deploy');
     }
 
-    async function confirmPreview(options, onStop, deploy) {
+    function confirmRemove(options, onStop = undefined) {
+        return confirmPreview({ ...options, removing: true }, onStop, 'delete');
+    }
+
+    async function confirmPreview(options, onStop, consentKind) {
         const labels = window._networkRebuildPreviewI18n;
         const { report, removing, lookupNode } = options ?? {};
         const stop = message => { onStop?.(message); return null; };
-        if (!labels || typeof removing !== 'boolean' || typeof lookupNode !== 'function' || !validReportShape(report)) {
+        if (!labels || typeof removing !== 'boolean' || typeof lookupNode !== 'function') {
             return stop(labels?.unavailable);
+        }
+        const removalRefused = removing && (Object.hasOwn(report ?? {}, 'error') || Object.hasOwn(report ?? {}, 'removalRefusal'));
+        const refusal = removalRefused && describeRemovalFailure(409, report, lookupNode);
+        if (!validReportShape(report)) {
+            if (removalRefused) await showRefusal(refusal?.message || labels.unavailable, refusal?.title);
+            return stop(removalRefused ? labels.refused : labels.unavailable);
         }
         const { previewId, acceptClientChanges } = report;
         const copy = labels.clientChanges;
+        const removalCopy = labels.linkRemoval;
         const clientLines = clientChangeLines(report, copy);
         const text = rebuildPreviewText(report.nodes, removing, lookupNode, labels, report.transitBlocked === true,
             clientLines, extraInboundExitLines(report, labels));
+        const fallbacks = removing ? removalFallbackText(report.removalFallbacks, removalCopy, lookupNode) : '';
+        if (fallbacks) text.details = [fallbacks, text.details].filter(Boolean).join('\n\n');
+        if (fallbacks === null) text.warning = [labels.unavailable, text.warning].filter(Boolean).join('\n\n');
         if (report.accountExitPreviewOnly === true && labels.accountExitPreviewOnly) {
             text.warning = [labels.accountExitPreviewOnly, text.warning].filter(Boolean).join('\n');
         }
@@ -626,12 +680,17 @@
             text.warning = [text.warning, reason && `${reason}${node}`, describeHold(labels, report.transitRefusal)].filter(Boolean).join('\n\n');
         }
         if (report.noChanges === true && !removing) text.details = [labels.scopedNoChanges, text.details].filter(Boolean).join('\n\n');
-        const blocked = Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||
-            Boolean(report.transitRefusal) || report.nodes.some(node => node.routingServiceRequired === true);
+        const blocked = removalRefused || Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||
+            Boolean(report.transitRefusal) || report.nodes.some(node => node.routingServiceRequired === true) || fallbacks === null ||
+            (removing ? report.removal !== undefined && report.removal !== true : report.removal === true);
         const hasClientChanges = text.protectedChanged || report.protectedChanged === true ||
             report.nodes.some(node => node.protectedChanged === true) ||
-            (Array.isArray(report.clientChanges) && report.clientChanges.length > 0) || report.clientChangesConfirmable === true;
-        const optIn = deploy && !removing && !blocked && !!clientLines && report.clientChangesConfirmable === true &&
+            (Array.isArray(report.clientChanges) && report.clientChanges.length > 0) || report.clientChangesConfirmable === true ||
+            (removing && (Object.hasOwn(report, 'acceptClientChanges') ||
+                Object.hasOwn(report, 'clientChanges') && !Array.isArray(report.clientChanges)));
+        const consentAllowed = removing ? consentKind === 'delete' && report.removal === true && previewId?.length === 128 &&
+            removalCopy?.review && removalCopy?.confirmTitle && removalCopy?.confirm : consentKind === 'deploy';
+        const optIn = !!consentAllowed && !blocked && !!clientLines && report.clientChangesConfirmable === true &&
             typeof acceptClientChanges === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(acceptClientChanges);
         const allowed = !blocked && (optIn || report.allowed && !hasClientChanges);
         if (allowed && !isPreviewId(previewId)) {
@@ -647,11 +706,13 @@
                 inbound.changes.every(change => namingFields.includes(change.field))));
             text.warning = [namingOnly ? copy.namingWarning : copy.warning, text.warning].filter(Boolean).join('\n\n');
         }
-        const applyLabel = optIn ? copy.review : removing ? labels.remove : labels.apply;
+        if (removalRefused) text.warning = [refusal?.message || labels.unavailable, text.warning].filter(Boolean).join('\n\n');
+        const applyLabel = optIn ? (removing ? removalCopy.review : copy.review) : removing ? labels.remove : labels.apply;
         const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel, explicit: optIn }, labels);
         if (!allowed || accepted !== true) return stop(allowed ? labels.cancelled : title);
         if (optIn) {
-            const confirmed = await showRebuildPreview({ title: copy.title, ...text, allowed: true, applyLabel: copy.apply, explicit: true }, labels);
+            const confirmed = await showRebuildPreview({ title: removing ? removalCopy.confirmTitle : copy.title,
+                ...text, allowed: true, applyLabel: removing ? removalCopy.confirm : copy.apply, explicit: true }, labels);
             if (!confirmed) return stop(labels.cancelled);
         }
         return { expectedPreview: previewId, ...(optIn && { acceptClientChanges }) };
@@ -799,7 +860,7 @@
         const progress = window.C3RebuildProgress;
         const resolved = !removing && reply?.status === 200 && data?.operationId === attempt.id ? progress?.resolutionStatus(data) : undefined;
         const receipt = resolved ?? (reply?.status === 200 && data?.operationId === attempt.id && (removing
-            ? data.kind === 'delete' && data.status === 'not-dispatched' && Object.keys(data).length === 3
+            ? data.kind === 'delete' && ['succeeded', 'not-dispatched'].includes(data.status) && Object.keys(data).length === 3
             : Object.keys(data).length === 2) ? data.status : undefined);
         const detail = await progress?.restore(attempt.id, attempt.kind, stillCurrent, receipt);
         if (!stillCurrent()) return;
@@ -932,14 +993,21 @@
     function deleteReceipt(reply, linkId, expectedPreview, operationId) {
         const { status, data } = reply ?? {};
         if (status === 200 && data?.executionMode === 'rebuild' && data.allowed === true && data.deleted === linkId &&
-            data.previewId === expectedPreview && !Object.hasOwn(data, 'error')) return 'succeeded';
+            data.previewId === expectedPreview && !Object.hasOwn(data, 'error') && !Object.hasOwn(data, 'removalRefusal')) {
+            const hasReceipt = ['operationId', 'kind', 'deleteOutcome'].some(key => Object.hasOwn(data, key));
+            if (!hasReceipt || (isOperationId(operationId) && data.operationId === operationId && data.kind === 'delete' &&
+                data.deleteOutcome === 'applied')) return 'succeeded';
+        }
         if (csrfRejected(status, data)) return 'failed';
         const stale = ordinaryStale(status, data, expectedPreview);
         if (operationId === undefined) return stale ? 'failed' : undefined;
         if (!isOperationId(operationId) || data?.operationId !== operationId || data.kind !== 'delete' ||
             data.deleteOutcome !== 'not-dispatched') return;
         const code = data.error?.code;
-        if (stale || status === 409 && ['REBUILD_LINK_CHANGED', 'REBUILD_EXIT_IN_USE'].includes(code) || status === 400 && code === 'REBUILD_INVALID_REQUEST' ||
+        const removalRefusal = data.error?.removalRefusal ?? data.preview?.removalRefusal;
+        const typedRefusal = status === 409 && code === removalRefusal?.code &&
+            fixedLabel(window._networkRebuildPreviewI18n?.linkRemoval?.reasons, code);
+        if (stale || typedRefusal || status === 409 && ['REBUILD_LINK_CHANGED', 'REBUILD_EXIT_IN_USE'].includes(code) || status === 400 && code === 'REBUILD_INVALID_REQUEST' ||
             status === 404 && code === 'REBUILD_LINK_NOT_FOUND' || status === 428 && code === 'REBUILD_PREVIEW_REQUIRED') return 'failed';
     }
 
@@ -993,36 +1061,36 @@
         try {
             const { status, data: report } = await requestPreview({ linkId, remove: true }, csrf);
             if (status !== 200 || !report || Object.hasOwn(report, 'error')) {
-                const refusal = describeOperationFailure(status, report?.error);
+                const refusal = describeRemovalFailure(status, report, lookupNode);
                 await showRefusal(refusal?.message || copy.refused, refusal?.title || copy.title);
                 return;
             }
-            const expectedPreview = await confirmReport({ report, removing: true, lookupNode });
-            if (!expectedPreview) return;
+            const approval = await confirmRemove({ report, lookupNode });
+            if (!approval) return;
+            const { expectedPreview } = approval;
             if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged);
             let key = 'confirmUnknown';
-            const operationId = window.C3RebuildProgress ? beginApply('delete') : undefined;
+            const operationId = beginApply('delete');
             if (operationId === null) return await showApplyUnknown();
-            let exitRefusal;
-            const send = () => cascadeJson(`/links/${linkId}`, { method: 'DELETE', csrf, body: { expectedPreview }, timeout: 120000, operationId });
+            if (!operationId) return await showRefusal(copy.refused, copy.title);
+            let refusal;
+            const send = () => cascadeJson(`/links/${linkId}`, { method: 'DELETE', csrf, body: approval, timeout: 120000, operationId });
             const classify = ({ value }) => deleteReceipt(value, linkId, expectedPreview, operationId);
             try {
-                const tracked = operationId && await window.C3RebuildProgress.track(operationId, 'delete', send, classify);
-                const value = operationId ? tracked.value : await send();
-                if (tracked?.recovered || classify({ value }) === 'succeeded') key = 'ordinaryDeleted';
+                const progress = window.C3RebuildProgress;
+                const { value, recovered } = progress ? await progress.track(operationId, 'delete', send, classify) : { value: await send() };
+                if (recovered || classify({ value }) === 'succeeded') key = 'ordinaryDeleted';
                 else if (classify({ value }) === 'failed') {
                     key = ordinaryStale(value?.status, value?.data, expectedPreview) ? 'ordinaryStale' : 'confirmRefused';
-                    if (value?.data?.error?.code === 'REBUILD_EXIT_IN_USE') {
-                        exitRefusal = describeOperationFailure(value.status, value.data.error);
-                    }
+                    if (key === 'confirmRefused') refusal = describeRemovalFailure(value.status, value.data, lookupNode);
                 }
             } catch (_) { /* A lost reply does not prove that Remove was not dispatched. */ }
-            if (operationId && key === 'confirmUnknown') {
+            if (key === 'confirmUnknown') {
                 const readback = () => refreshRemovedLink(linkId);
                 return await Promise.all([readback(), showApplyUnknown(operationId, copy.confirmUnknown, readback)]);
             }
             finishApply(operationId);
-            if (exitRefusal) return await showRefusal(exitRefusal.message, exitRefusal.title);
+            if (refusal) return await Promise.all([refreshRemovedLink(linkId), showRefusal(refusal.message, refusal.title)]);
             await showRemovalResult(linkId, key, copy);
         } catch (error) {
             const timeout = previewTimeoutMessage(error);
@@ -1454,7 +1522,7 @@
         });
     }
 
-    window.C3RebuildPreview = Object.freeze({ confirmReport, confirmDeploy, showRefusal, describeApplyFailure, describeOperationFailure, operationErrorText,
+    window.C3RebuildPreview = Object.freeze({ confirmReport, confirmDeploy, confirmRemove, showRefusal, describeRemovalFailure, describeApplyFailure, describeOperationFailure, operationErrorText,
         withPreviewRequest, previewTimeoutMessage,
         beginApply, finishApply, applyRefused, applySucceeded, applyReceipt, deleteReceipt, showApplyUnknown, applyPending,
         defaultExitHint, adjustedPriorityText,

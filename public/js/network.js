@@ -389,7 +389,9 @@
                     sshDrawerRefusal = { linkId: payload.linkId, nodeId, sessionToken, until: Date.now() + 90_000 };
                     if (cy) expireReverseDisplay();
                 }
-                const failure = preview.describeApplyFailure?.(response.status, report?.error);
+                const failure = payload.remove === true
+                    ? preview.describeRemovalFailure?.(response.status, report, id => _allNodes.get(id))
+                    : preview.describeApplyFailure?.(response.status, report?.error);
                 if (failure) {
                     await preview.showRefusal(failure.message, failure.title);
                     throw new RebuildApplyStopped();
@@ -405,7 +407,8 @@
                     throw new RebuildFingerprintRefusal(refusal);
                 }
                 const generic = preview.describeOperationFailure?.(response.status, report?.error);
-                await preview.showRefusal(generic?.message || describeTopologyError(report, unavailable), generic?.title || previewLabels.operationErrorTitle);
+                await preview.showRefusal(generic?.message || (payload.remove === true ? unavailable : describeTopologyError(report, unavailable)),
+                    generic?.title || previewLabels.operationErrorTitle);
                 throw new RebuildApplyStopped();
             }
         }
@@ -413,12 +416,12 @@
         const previewId = report?.previewId, consent = report?.acceptClientChanges;
         const options = { report, removing: payload.remove === true, lookupNode: id => _allNodes.get(id) };
         const onStop = message => { stopped = message; };
-        const approved = !options.removing && typeof preview.confirmDeploy === 'function'
-            ? await preview.confirmDeploy(options, onStop)
-            : await preview.confirmReport(options, onStop);
+        const approved = options.removing ? await preview.confirmRemove?.(options, onStop)
+            : typeof preview.confirmDeploy === 'function' ? await preview.confirmDeploy(options, onStop) : await preview.confirmReport(options, onStop);
         const { expectedPreview, acceptClientChanges } = typeof approved === 'string' ? { expectedPreview: approved } : approved ?? {};
         if (!expectedPreview || expectedPreview !== previewId ||
-            (acceptClientChanges !== undefined && (options.removing || report?.clientChangesConfirmable !== true || consent !== acceptClientChanges))) {
+            (acceptClientChanges !== undefined && (options.removing && report?.removal !== true ||
+                report?.clientChangesConfirmable !== true || consent !== acceptClientChanges))) {
             throw new RebuildPreviewStopped(stopped || unavailable);
         }
         return { expectedPreview, ...(acceptClientChanges !== undefined && { acceptClientChanges }) };
@@ -2428,21 +2431,71 @@
         } finally { resetActionLoading(); }
     };
 
+    let deletingRebuildLink = false;
     window._cascadeDelete = async function (linkId) {
-        if (!window.C3RebuildPreview?.isRemovingUnreachable?.()) return deleteCascadeLink(linkId);
+        const dialog = window.C3RebuildPreview;
+        if (dialog?.isRemovingUnreachable?.() || deletingRebuildLink) return;
+        if (!rebuild) return deleteCascadeLink(linkId);
+        if (!/^[a-f0-9]{24}(?![\s\S])/i.test(linkId || '')) return;
+        if (previewLabels?.removeUnreachable && dialog?.removeUnreachable) {
+            return dialog.removeUnreachable({ linkId, lookupNode: id => _allNodes.get(id), ordinaryOnly: true });
+        }
+        deletingRebuildLink = true;
+        setActionLoading(i18n.deleting || 'Deleting...');
+        try {
+            const sessionToken = csrfToken;
+            const approval = await rebuildPreview({ linkId, remove: true }, undefined, sessionToken);
+            if (window._networkCsrfToken !== sessionToken) return await dialog.showRefusal(previewLabels.clientChanges.sessionChanged);
+            const operationId = dialog.beginApply('delete');
+            if (operationId === null) return await dialog.showApplyUnknown();
+            if (!operationId) return await dialog.showRefusal(previewLabels.unavailable);
+            const progress = window.C3RebuildProgress;
+            const send = async () => {
+                const response = await fetchTopologyWrite('/api/cascade/links/' + linkId, {
+                    method: 'DELETE', headers: { 'Content-Type': 'application/json', 'X-Rebuild-Operation-Id': operationId,
+                        ...(progress && { 'X-Rebuild-Operation-Journal': '1' }) },
+                    body: JSON.stringify(approval),
+                }, sessionToken, operationId);
+                return { status: response.status, data: isJson(response) ? await response.json() : null };
+            };
+            const classify = ({ value, error }) => error instanceof TopologyCsrfRejection ? 'failed'
+                : dialog.deleteReceipt(value, linkId, approval.expectedPreview, operationId);
+            let receipt;
+            try {
+                receipt = progress ? await progress.track(operationId, 'delete', send, classify) : { value: await send() };
+            } catch (error) { receipt = { error }; }
+            const outcome = receipt.recovered ? 'succeeded' : classify(receipt);
+            if (!outcome) return await Promise.all([loadTopology(), dialog.showApplyUnknown(operationId, undefined, loadTopology)]);
+            dialog.finishApply(operationId);
+            if (outcome === 'succeeded') {
+                showToast(i18n.deleteSuccess || 'Deleted');
+                await loadTopology();
+                if (cy) closeInfoModal();
+                return;
+            }
+            const { status, data } = receipt.value ?? {};
+            const failure = dialog.describeRemovalFailure(status, data, id => _allNodes.get(id));
+            const message = receipt.error instanceof TopologyCsrfRejection ? receipt.error.message : failure?.message;
+            await Promise.all([loadTopology(), dialog.showRefusal(message || previewLabels.unavailable, failure?.title)]);
+        } catch (error) {
+            if (error instanceof RebuildApplyStopped) return;
+            if (error instanceof RebuildPreviewStopped && [previewLabels?.refused, previewLabels?.cancelled].includes(error.message)) return;
+            if (error instanceof RebuildPreviewStopped || error instanceof TopologyCsrfRejection) return showToast(error.message, 'info');
+            await dialog?.showRefusal(previewLabels?.unavailable);
+        } finally {
+            deletingRebuildLink = false;
+            resetActionLoading();
+        }
     };
 
     async function deleteCascadeLink(linkId) {
-        if (rebuild && window._networkRebuildPreviewI18n?.removeUnreachable && window.C3RebuildPreview?.removeUnreachable) {
-            return window.C3RebuildPreview.removeUnreachable({ linkId, lookupNode: id => _allNodes.get(id), ordinaryOnly: true });
-        }
         const pending = deleteTombstones.get(linkId);
         if (pending?.jobId) {
             showToast((pending.reconcile ? (i18n.reconcileRequired || 'Ожидает сверки')
                 : (i18n.linkDeleting || 'Удаляется')) + ' · ' + pending.jobId, pending.reconcile ? 'error' : undefined);
             return;
         }
-        if (!rebuild && !confirm(i18n.confirmDeleteLink
+        if (!confirm(i18n.confirmDeleteLink
             || 'Удалить каскадную связь? Удаление может прервать маршруты и трафик пользователей. Без другого разрешённого выхода маршрут останется без выхода.')) return;
         setActionLoading(i18n.deleting || 'Deleting...');
 
@@ -2450,43 +2503,14 @@
         let response;
         try {
             const scope = 'delete:' + linkId;
-            const sessionToken = csrfToken;
-            const { expectedPreview } = rebuild ? await rebuildPreview({linkId,remove:true}, undefined, sessionToken) : {};
-            const dialog = rebuild ? window.C3RebuildPreview : null;
-            const operationId = window.C3RebuildProgress && dialog ? dialog.beginApply('delete') : undefined;
-            if (operationId === null) return await dialog.showApplyUnknown();
-            const send = () => fetchTopologyWrite('/api/cascade/links/' + linkId, {
+            response = await fetchTopologyWrite('/api/cascade/links/' + linkId, {
                 method: 'DELETE',
-                headers: { ...createRequestHeaders({ autoDeploy: true, linkId }, scope), ...(operationId && {
-                    'X-Rebuild-Operation-Id': operationId, 'X-Rebuild-Operation-Journal': '1',
-                }) },
-                body: JSON.stringify({ expectedTopologyRevision: topologyRevision, expectedPreview }),
-            }, sessionToken, operationId);
-            if (operationId) {
-                const tracked = await window.C3RebuildProgress.track(operationId, 'delete', async () => {
-                    const reply = await send();
-                    return { response: reply, status: reply.status, data: isJson(reply) ? await reply.json() : null };
-                }, ({ value, error }) => error instanceof TopologyCsrfRejection ? 'failed' : dialog.deleteReceipt(value, linkId, expectedPreview, operationId));
-                if (tracked.recovered || tracked.acknowledged === 'succeeded') {
-                    dialog.finishApply(operationId);
-                    showToast(i18n.deleteSuccess || 'Deleted');
-                    await loadTopology(); closeInfoModal(); return;
-                }
-                if (tracked.acknowledged === 'failed') {
-                    dialog.finishApply(operationId);
-                    if (tracked.error) throw tracked.error;
-                    await stopOnApplyFailure(tracked.value.response, tracked.value.data);
-                    throw new Error(describeTopologyError(tracked.value.data));
-                }
-                const { status, data } = tracked.value ?? {};
-                const detail = data?.error?.code === 'REBUILD_EXIT_IN_USE' ? undefined
-                    : dialog.describeApplyFailure(status, data?.error)?.message || topologyCauseText(data?.error?.code);
-                return await Promise.all([loadTopology(), dialog.showApplyUnknown(operationId, detail, loadTopology)]);
-            }
-            response = await send();
+                headers: createRequestHeaders({ autoDeploy: true, linkId }, scope),
+                body: JSON.stringify({ expectedTopologyRevision: topologyRevision }),
+            });
             const result = await handleDraftMutationResponse(response, 'link.delete', linkId);
             if (!result) return;
-            if(rebuild && result.executionMode==='rebuild' && result.deleted===linkId){showToast('Связь удалена, обе части пересобраны');await loadTopology();closeInfoModal();return;}
+
             const job = responseJob(result, 'link.delete', linkId);
             if (job) {
                 retainDeletion(link, job.jobId);
@@ -2506,9 +2530,6 @@
             await loadTopology();
             closeInfoModal();
         } catch (err) {
-            if (err instanceof RebuildApplyStopped) return;
-            if (err instanceof RebuildPreviewStopped) return showToast(err.message, 'info');
-            if (err instanceof RebuildFingerprintRefusal) return showToast(err.message, 'error');
             if (!(err instanceof TopologyCsrfRejection) && (!response || response.ok || response.status >= 500)) {
                 // A lost/malformed acceptance is not proof of no accepted job.
                 // Retain the segment, but do not invent a server job or marker.
