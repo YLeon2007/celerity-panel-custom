@@ -57,6 +57,92 @@ const applySession=req=>!req.apiKey&&req.session?.authenticated===true&&typeof r
     &&typeof req.session.adminUsername==='string'&&!!req.session.adminUsername&&originMatchesHost(req)&&[undefined,'same-origin'].includes(req.get('Sec-Fetch-Site'));
 const applyStatusLimit=512, applyStatusTtl=15*60*1000;
 const objectId=id=>typeof id==='string'&&/^[a-f\d]{24}(?![\s\S])/i.test(id);
+const signedPreview=value=>typeof value==='string'&&/^[a-f0-9]{128}(?![\s\S])/.test(value);
+const legacyPreview=value=>typeof value==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(value);
+const deleteUnknownCode='REBUILD_DELETE_OUTCOME_UNKNOWN';
+const removalPreviewFields=new Set(['linkId','remove']);
+const deleteFields=new Set(['linkId','domainLinkId','expectedPreview','acceptClientChanges','expectedTopologyRevision']);
+const removalRefusalCodes=new Set([
+    'REBUILD_EXIT_IN_USE','REBUILD_LINK_CHANGED','REBUILD_CONFLICTING_LINK_LIFECYCLE','REBUILD_CLIENT_CHANGE',
+    'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY','REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE','REBUILD_MAIN_ROUTING_SERVICE_REQUIRED',
+]);
+function removalInput(req,preview,operation){
+    const body=req.body;
+    const linkId=preview?body?.linkId:req.params.id;
+    const keys=preview?removalPreviewFields:deleteFields;
+    if(!objectId(linkId)||body!==undefined&&(!body||Object.getPrototypeOf(body)!==Object.prototype||
+        Reflect.ownKeys(body).some(key=>!keys.has(key))))throw fail('REBUILD_INVALID_REQUEST');
+    if(!req.is('application/json')&&(req.get('Content-Type')!==undefined||body&&Object.keys(body).length))
+        throw fail('REBUILD_INVALID_REQUEST');
+    const input={linkId:linkId.toLowerCase(),preview,remove:true,expectedPreview:body?.expectedPreview};
+    if(preview)return input;
+
+    for(const key of ['linkId','domainLinkId']){
+        if(body&&Object.hasOwn(body,key)&&(!objectId(body[key])||body[key].toLowerCase()!==input.linkId))
+            throw fail('REBUILD_INVALID_REQUEST');
+    }
+    // The older map includes the Classic revision. The Rebuild Preview is still required.
+    const revision=body?.expectedTopologyRevision;
+    if(revision!==undefined&&revision!==null&&(!Number.isSafeInteger(revision)||revision<0))throw fail('REBUILD_INVALID_REQUEST');
+    if(body&&Object.hasOwn(body,'acceptClientChanges')){
+        if(!operation||!signedPreview(input.expectedPreview)||!legacyPreview(body.acceptClientChanges))throw fail('REBUILD_INVALID_REQUEST');
+        input.acceptClientChanges=body.acceptClientChanges;
+    }else{
+        if(input.expectedPreview===undefined)throw fail('REBUILD_PREVIEW_REQUIRED');
+        if(!signedPreview(input.expectedPreview)&&!legacyPreview(input.expectedPreview))throw fail('REBUILD_INVALID_REQUEST');
+    }
+    return input;
+}
+function publicRemovalLabel(value){
+    return typeof value==='string'&&value.length<=160&&value.trim()===value&&
+        /^[\p{L}\p{M}\p{N}\p{Extended_Pictographic} ._()#–—-]+(?![\s\S])/u.test(value)&&
+        !/[a-f0-9]{24,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/i.test(value)?value:undefined;
+}
+function projectRemovalRefusal(value,linkId){
+    const code=ownValue(value,'code');
+    if(!removalRefusalCodes.has(code))return;
+    const rawNodeId=ownValue(value,'nodeId');
+    const nodeId=objectId(rawNodeId)&&rawNodeId.toLowerCase()!==linkId?.toLowerCase()?rawNodeId:undefined;
+    const nodeName=publicRemovalLabel(ownValue(value,'nodeName'));
+    return {code,...(nodeId&&{nodeId}),...(nodeName&&{nodeName})};
+}
+function removalErrorRefusal(error,linkId){
+    // The planner can land independently of the router.
+    let helper;
+    try{helper=require('../services/rebuildRemovalPlan');}
+    catch(error){
+        if(error.code==='MODULE_NOT_FOUND'&&error.message.startsWith("Cannot find module '../services/rebuildRemovalPlan'\n"))return;
+        throw error;
+    }
+    return projectRemovalRefusal(helper.removalRefusalForError(error),linkId);
+}
+function removalReport(result,linkId){
+    const {removalFallbacks,removalRefusal,...report}=result;
+    report.removal=true;
+    if(Array.isArray(removalFallbacks)&&removalFallbacks.length<=128){
+        const rows=removalFallbacks.flatMap(row=>{
+            const nodeId=ownValue(row,'nodeId'), tag=ownValue(row,'tag');
+            if(!objectId(nodeId)||typeof tag!=='string'||!/^[a-zA-Z0-9_.-]{1,64}(?![\s\S])/.test(tag)||!publicRemovalLabel(tag))return [];
+            const nodeName=publicRemovalLabel(ownValue(row,'nodeName')), label=publicRemovalLabel(ownValue(row,'label'));
+            return [{nodeId,nodeName:nodeName??'',tag,label:label??''}];
+        });
+        if(rows.length)report.removalFallbacks=rows;
+    }
+    const refusal=projectRemovalRefusal(removalRefusal,linkId);
+    if(refusal)report.removalRefusal=refusal;
+    return report;
+}
+function deletionApplied(result,input){
+    if(!result||ownValue(result,'allowed')!==true||ownValue(result,'previewId')!==input.expectedPreview)return false;
+    // A legacy success returns the report alone after settlement. A writer
+    // that explicitly reports an outcome must report a completed deletion.
+    if(Object.hasOwn(result,'status')&&!['applied','succeeded'].includes(ownValue(result,'status')))return false;
+    if(Object.hasOwn(result,'deleteOutcome')&&ownValue(result,'deleteOutcome')!=='applied')return false;
+    if(Object.hasOwn(result,'deleted')&&ownValue(result,'deleted')!==input.linkId)return false;
+    if(Object.hasOwn(result,'executionMode')&&ownValue(result,'executionMode')!=='rebuild')return false;
+    return ownValue(result,'noChanges')!==true&&ownValue(result,'transitBlocked')!==true&&
+        !Object.hasOwn(result,'removalRefusal')&&!Object.hasOwn(result,'error');
+}
 function projectMainRecovery(id, result, journal=false){
     if(!result||ownValue(result,'operationId')!==id||
         (journal&&(ownValue(result,'kind')!=='apply'||ownValue(result,'recovery')!=='main-cutover')))return;
@@ -279,7 +365,9 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             ??formatAccountPortRefusal(req,res,e)??formatTransitRefusal(req,res,e,code,outcome)
             ??exitRefusalForError(e)??formatOperationRefusal(req,res,e)??neighborRefusalForError(e)
             ??formatDefaultExitRefusal(e,key=>t(key,res.locals.lang||detectLanguage(req)));
-        const preview=previewForError(e);
+        const sourcePreview=previewForError(e);
+        const preview=outcome.removal&&sourcePreview?removalReport(sourcePreview,outcome.removalLinkId):sourcePreview;
+        const removalRefusal=outcome.removal&&(outcome.removalRefusal??removalErrorRefusal(e,outcome.removalLinkId)??preview?.removalRefusal);
         const fingerprintIssue=fingerprintIssueForError(e,code);
         let error=refusal;
         if(!error){
@@ -292,11 +380,13 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
                 const sshFailure=observed&&{nodeId:observed.nodeId,...(observed.nodeName&&{nodeName:observed.nodeName}),...(removeHint&&{removeHint:true})};
                 // This projection is display/API vocabulary only; settlement
                 // and HTTP status below use the original operation code.
-                const publicCode=code===componentSshUnavailable?'REBUILD_FAILED':publicOperationErrorCode(code);
+                const publicCode=code===componentSshUnavailable?'REBUILD_FAILED':
+                    outcome.removal&&code===deleteUnknownCode?code:publicOperationErrorCode(code);
                 const message=operationErrorMessage(publicCode,res.locals.lang||detectLanguage(req),sshFailure);
                 error={code:publicCode,...(sshFailure&&{sshFailure}),...(message&&{message})};
             }
         }
+        if(removalRefusal)error={...(error.code===removalRefusal.code?error:{code:removalRefusal.code}),removalRefusal};
         // Track local validation separately from errors thrown by the writer.
         // Node-selected and consented Apply can recheck mKCP after staging or
         // preparation; the diagnostic's type alone does not prove its phase.
@@ -318,7 +408,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             (['REBUILD_INVALID_REQUEST',PORTAL_EXIT_INVALID,INVALID_KCP_LINK_SETTINGS].includes(code))?400:409;
         res.status(status).json({error,...(outcome.operationId&&{operationId:outcome.operationId,
             applyOutcome:outcome.applyRow?.status??outcome.applyOutcome??'unknown'}),
-            ...(deleteRefused&&{operationId:deleteOperation.id,kind:'delete',deleteOutcome:'not-dispatched'}),
+            ...(deleteOperation&&{operationId:deleteOperation.id,kind:'delete',deleteOutcome:deleteOperation.row.status}),
             ...(outcome.linkId?{desiredSaved:true,linkId:outcome.linkId,...outcome.priorityAdjustment}:{}),...(preview?{preview}:{}),
             ...(transitRefusal?{transitRefusal}:{}),...(fingerprintIssue?{fingerprintIssue}:{})});
     }finally{
@@ -368,7 +458,6 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
   if(linkId){
     startingApply(consent);
     const input={linkId:linkId.toLowerCase(),preview,remove,expectedPreview,...confirmation,...observed};
-    if(outcome?.deleteOperation)outcome.deleteInput=input;
     return executeSelected(input);
   }
   // Unscoped Apply is only unambiguous if the DB contains one component.
@@ -453,7 +542,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(!applySession(req))return res.sendStatus(403);
     const id=req.params.id;
     const row=applyId(id)?deleteStatuses.get(id):null;
-    if(row?.status!=='not-dispatched'||row.expires<=Date.now()||row.sessionId!==req.sessionID||row.actor!==req.session.adminUsername)
+    if(!['succeeded','not-dispatched'].includes(row?.status)||row.expires<=Date.now()||row.sessionId!==req.sessionID||row.actor!==req.session.adminUsername)
         return res.sendStatus(404);
     return res.json({operationId:id,kind:'delete',status:row.status});
  });
@@ -552,7 +641,16 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  });
  router.post('/rebuild/preview',...write,wrap(async(req,outcome)=>{
     watch(req,outcome,'preview',req.get('X-Rebuild-Operation-Id'));
-    const result=await run(req,true,req.body?.remove===true,true);
+    const remove=req.body?.remove;
+    outcome.removal=remove===true;
+    if(req.get('Content-Type')&&!req.is('application/json'))throw fail('REBUILD_INVALID_REQUEST');
+    if(remove!==undefined&&typeof remove!=='boolean')throw fail('REBUILD_INVALID_REQUEST');
+    let result;
+    if(outcome.removal){
+        const input=removalInput(req,true);
+        outcome.removalLinkId=input.linkId;
+        result=removalReport(await service.execute(input),input.linkId);
+    }else result=await run(req,true,false,true);
     record(outcome,result.allowed===true?'succeeded':'refused',result.transitRefusal);
     return result;
  }));
@@ -599,19 +697,40 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     return reply;
  }));
  router.delete('/links/:id',...write,wrap(async(req,outcome)=>{
+    outcome.removal=true;
     const id=req.get?.('X-Rebuild-Operation-Id');
-    if(req.get?.('X-Rebuild-Operation-Journal')==='1'&&applyId(id)&&applySession(req)){
+    const journal=req.get?.('X-Rebuild-Operation-Journal');
+    if(id!==undefined||journal!==undefined){
+        if(journal!=='1'||!applyId(id)||!applySession(req))throw fail('REBUILD_INVALID_REQUEST');
         pruneStatuses(deleteStatuses);
         if(deleteStatuses.has(id))throw fail('REBUILD_APPLY_ID_IN_USE');
         if(deleteStatuses.size>=applyStatusLimit)throw fail('REBUILD_APPLY_STATUS_FULL');
         const row={sessionId:req.sessionID,actor:req.session.adminUsername,status:'unknown',expires:Infinity};
         deleteStatuses.set(id,row);
         outcome.deleteOperation={id,row};
+        // Reserve locally before consulting the session-bound journal.
+        if(await operations.get(id,journalBinding(req)))throw fail('REBUILD_APPLY_ID_IN_USE');
     }
     watch(req,outcome,'delete',id);
-    const reply={executionMode:'rebuild',deleted:req.params.id,...(await run(req,false,true,false,false,outcome))};
-    record(outcome,reply.executionMode==='rebuild'&&reply.deleted===req.params.id&&reply.allowed===true&&
-        typeof reply.previewId==='string'&&reply.previewId===req.body?.expectedPreview&&!Object.hasOwn(reply,'error')?'succeeded':'unknown');
+    const input=removalInput(req,false,outcome.deleteOperation);
+    outcome.removalLinkId=input.linkId;
+    if(outcome.progress){
+        const {finish,...progress}=outcome.progress;
+        input.progress=progress;
+    }
+    outcome.deleteInput=input;
+    outcome.applyStarted=true;
+    const result=await service.execute(input);
+    if(!deletionApplied(result,input)){
+        outcome.removalRefusal=projectRemovalRefusal(ownValue(result,'removalRefusal'),input.linkId);
+        throw fail(deleteUnknownCode);
+    }
+    const reply={...removalReport(result,input.linkId),executionMode:'rebuild',deleted:req.params.id};
+    if(outcome.deleteOperation){
+        outcome.deleteOperation.row.status='succeeded';
+        Object.assign(reply,{operationId:id,kind:'delete',deleteOutcome:'applied'});
+    }
+    record(outcome,'succeeded');
     return reply;
  }));
  const save=editing=>(req,outcome)=>saveRebuildDraft({service,Link,Node,

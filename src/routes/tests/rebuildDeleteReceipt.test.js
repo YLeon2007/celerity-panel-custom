@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { randomUUID, webcrypto } = require('node:crypto');
 const { readFileSync } = require('node:fs');
+const Module = require('node:module');
 const { join } = require('node:path');
 const { setImmediate: tick } = require('node:timers/promises');
 const test = require('node:test');
@@ -19,6 +20,176 @@ const topologyPath = `${base}/topology`;
 const edgeId = 'link-' + linkId;
 const changed = 'REBUILD_LINK_CHANGED', stale = 'REBUILD_PREVIEW_CHANGED';
 const origin = 'http://fixture.invalid';
+const signed = 'a'.repeat(128), consent = 'b'.repeat(64);
+const consentBody = { expectedPreview: signed, acceptClientChanges: consent };
+
+test('ordinary DELETE wire: exact JSON consent reaches only the explicit removal writer', async t => {
+    const inputs = [];
+    const app = await mount(t, { async execute({ progress, ...input }) {
+        inputs.push(input);
+        return { allowed: true, previewId: input.expectedPreview };
+    } }, persistence().operations);
+    const remove = (body, options) => app.send(linkPath, { method: 'DELETE', id: randomUUID(), body, ...options }).result;
+    for (const body of [
+        { ...consentBody, expectedPreview: signed.slice(64) }, { ...consentBody, expectedPreview: `${signed}\n` },
+        { ...consentBody, acceptClientChanges: consent.toUpperCase() }, { ...consentBody, acceptClientChanges: null },
+        { ...consentBody, nodeId: portal }, { ...consentBody, linkId: relay }, { ...consentBody, domainLinkId: relay },
+        { ...consentBody, linkId: null }, { ...consentBody, remove: true }, { ...consentBody, unknown: true },
+        new URLSearchParams(consentBody),
+    ]) {
+        const reply = await remove(body);
+        assert.equal(reply.status, 400, JSON.stringify(body));
+        assert.equal(reply.body.deleteOutcome, 'not-dispatched');
+    }
+    assert.equal((await remove(consentBody, { csrf: 'invalid' })).status, 403);
+    assert.equal((await remove(consentBody, { session: 'anonymous' })).status, 401);
+    assert.equal((await remove(consentBody, { session: 'api-read' })).status, 403);
+    assert.equal((await remove(consentBody, { session: 'api' })).status, 400);
+    assert.equal((await remove(consentBody, { id: undefined })).status, 400);
+    for (const [path, body] of [[previewPath, { linkId, ...consentBody }],
+        [previewPath, { linkId, remove: true, ...consentBody }],
+        [previewPath, { linkId, domainLinkId: relay, remove: true }],
+        [previewPath, new URLSearchParams({ linkId, remove: 'true' })],
+        [`${base}/rebuild/links/${linkId}/remove-unreachable/preview`, { acceptClientChanges: consent }],
+        [`${base}/rebuild/links/${linkId}/remove-unreachable/confirm`, { token: consent, acceptClientChanges: consent }]]) {
+        assert.equal((await app.send(path, { method: 'POST', body }).result).status, 400);
+    }
+    assert.deepEqual(inputs, []);
+    const id = randomUUID();
+    const receipt = await remove({ ...consentBody, linkId, expectedTopologyRevision: 7 }, { id });
+    assert.equal(receipt.status, 200);
+    assert.equal(receipt.body.operationId, id);
+    assert.equal(receipt.body.deleted, linkId);
+    assert.deepEqual(inputs, [{ linkId, preview: false, remove: true, ...consentBody }]);
+    const legacy = await remove({ expectedPreview: signed, expectedTopologyRevision: null });
+    assert.equal(legacy.status, 200);
+    assert.deepEqual(inputs[1], { linkId, preview: false, remove: true, expectedPreview: signed });
+    assert.equal((await remove({ expectedTopologyRevision: 7 })).status, 428);
+});
+
+test('ordinary DELETE wire: removal Preview preserves safe public report fields', async t => {
+    const safe = { nodeId: portal, nodeName: 'Portal fixture', tag: 'fixture-extra', label: '🚀 Резервный вход' };
+    const report = { allowed: false, nodes: [], previewId: signed, removalFallbacks: [safe] };
+    const app = await mount(t, { async execute(input) {
+        assert.deepEqual(input, { linkId, remove: true, preview: true, expectedPreview: undefined });
+        return { ...report, removalFallbacks: [{ ...safe, password: 'fixture-private-value' }] };
+    } }, persistence().operations);
+    const reply = await app.send(previewPath, { method: 'POST', body: { linkId, remove: true } }).result;
+    assert.deepEqual([reply.status, reply.body], [200, { ...report, removal: true }]);
+});
+
+test('ordinary DELETE wire: blocked reports and branded errors expose only bounded removal details', async t => {
+    const code = 'REBUILD_EXIT_IN_USE';
+    const hidden = 'fixture-private-value';
+    const safe = { code, nodeId: relay, nodeName: 'Relay fixture' };
+    const branded = new WeakMap();
+    const load = Module._load;
+    t.mock.method(Module, '_load', function (request, parent, ...rest) {
+        if (request === '../services/rebuildRemovalPlan' && parent.filename.endsWith('/routes/cascadeRebuild.js')) {
+            return { removalRefusalForError: error => branded.get(error) };
+        }
+        return load.call(this, request, parent, ...rest);
+    });
+    let mode = 'report';
+    const app = await mount(t, { async execute() {
+        if (mode === 'report') return { allowed: false, previewId: signed, nodes: [], removalRefusal: { ...safe, raw: hidden } };
+        if (mode === 'wrong code') return { allowed: false, nodes: [], removalRefusal: { ...safe, code: 'REBUILD_PRIVATE_VALUE' } };
+        if (mode === 'link is not a node') return { allowed: false, nodes: [], removalRefusal: { code, nodeId: linkId } };
+        const error = Object.assign(Error(hidden), { code, nodeId: portal, nodeName: hidden, removalRefusal: safe });
+        if (mode === 'branded') branded.set(error, { ...safe, private: hidden });
+        if (mode === 'unsafe name') branded.set(error, { ...safe, nodeName: `https://user:${hidden}@fixture.invalid` });
+        throw error;
+    } }, persistence().operations);
+    const preview = body => app.send(previewPath, { method: 'POST', body, lang: 'en' }).result;
+
+    const selection = { linkId, remove: true };
+    assert.deepEqual((await preview(selection)).body,
+        { allowed: false, previewId: signed, nodes: [], removal: true, removalRefusal: safe });
+    mode = 'wrong code';
+    assert.equal((await preview(selection)).body.removalRefusal, undefined);
+    mode = 'link is not a node';
+    assert.deepEqual((await preview(selection)).body.removalRefusal, { code });
+    mode = 'branded';
+    const thrown = await preview(selection);
+    assert.deepEqual([thrown.status, thrown.body], [409, { error: { code, removalRefusal: safe } }]);
+    assert.deepEqual((await preview({ linkId })).body, { error: { code } });
+    const id = randomUUID();
+    const confirmation = await app.send(linkPath, { method: 'DELETE', id, body: consentBody }).result;
+    assert.deepEqual([confirmation.status, confirmation.body], [409, {
+        error: { code, removalRefusal: safe }, operationId: id, kind: 'delete', deleteOutcome: 'unknown',
+    }]);
+    assert.equal((await app.send(lookupPath(id)).result).status, 404);
+    mode = 'unsafe name';
+    assert.deepEqual((await preview(selection)).body, { error: { code, removalRefusal: { code, nodeId: relay } } });
+    mode = 'unbranded';
+    assert.deepEqual((await preview(selection)).body, { error: { code } });
+});
+
+test('ordinary DELETE wire: losing the HTTP reply preserves a session-bound success without redispatch', async t => {
+    const store = persistence(), id = randomUUID();
+    const entered = Promise.withResolvers(), settle = Promise.withResolvers();
+    let executions = 0;
+    const service = { async execute(input) {
+        executions++;
+        entered.resolve();
+        await settle.promise;
+        return { allowed: true, previewId: input.expectedPreview };
+    } };
+    const app = await mount(t, service, store.operations);
+    const original = app.send(linkPath, { method: 'DELETE', id, body: consentBody });
+    const originalResult = original.result.then(reply => ({ reply }), error => ({ error }));
+    try {
+        assert.equal(await Promise.race([entered.promise, originalResult]), undefined, 'writer did not enter');
+        original.req.destroy();
+        assert((await originalResult).error);
+        assert.equal((await app.send(lookupPath(id)).result).status, 404);
+        const duplicate = await app.send(linkPath, { method: 'DELETE', id, body: consentBody }).result;
+        assert.equal(duplicate.status, 409);
+        assert.equal(duplicate.body.deleteOutcome, undefined);
+    } finally { settle.resolve(); }
+    const replacement = await mount(t, service, store.newStore());
+    let proof;
+    for (let i = 0; i < 20 && proof?.body?.status !== 'succeeded'; i++) proof = await replacement.poll(id);
+    assert.equal(proof?.body?.operationId, id);
+    assert.equal(proof.body.kind, 'delete');
+    assert.equal(proof.body.status, 'succeeded');
+    const local = await app.send(lookupPath(id)).result;
+    assert.deepEqual(local.body, { operationId: id, kind: 'delete', status: 'succeeded' });
+    assert.equal((await app.send(lookupPath(id), { session: 'other' }).result).status, 404);
+    assert.equal((await replacement.poll(id, 'other')).status, 404);
+    assert.equal((await replacement.poll(id, 'actor')).status, 404);
+    assert.equal((await replacement.poll(id, 'api')).status, 403);
+    assert.equal((await replacement.poll(id, undefined, 'http://other.invalid')).status, 403);
+    assert.equal((await replacement.send(linkPath, { method: 'DELETE', id, body: consentBody }).result).status, 409);
+    assert.equal(executions, 1);
+});
+
+test('ordinary DELETE wire: non-applied service results stay unknown and cannot be replayed', async t => {
+    const store = persistence();
+    const badResults = [{ status: 'unknown' }, { status: 'not-dispatched' }, { status: 'rolled-back' }, { noChanges: true },
+        { deleteOutcome: 'unknown' },
+        { deleted: portal }, { previewId: 'c'.repeat(128) }, { allowed: false }, { error: 'fixture-private-value' }];
+    let result, executions = 0;
+    const app = await mount(t, { async execute(input) {
+        executions++;
+        return { allowed: true, previewId: input.expectedPreview, ...result };
+    } }, store.operations);
+    for (result of badResults) {
+        const id = randomUUID();
+        const remove = () => app.send(linkPath, { method: 'DELETE', id, body: consentBody }).result;
+        const reply = await remove();
+        assert.equal(reply.status, 409);
+        assert.equal(reply.body.deleted, undefined);
+        assert.equal(reply.body.deleteOutcome, 'unknown');
+        assert.equal(reply.body.operationId, id);
+        assert(!JSON.stringify(reply.body).includes('fixture-private-value'));
+        assert.equal((await app.send(lookupPath(id)).result).status, 404);
+        assert.equal((await app.poll(id)).body.status, 'unknown');
+        assert.equal((await remove()).status, 409);
+        assert.equal((await app.send(linkPath, { method: 'DELETE', id, body: consentBody, journal: false }).result).status, 400);
+    }
+    assert.equal(executions, badResults.length);
+});
 
 async function fixture(t) {
     const link = { _id: linkId, portalNode: portal, bridgeNode: relay, active: true };
@@ -94,6 +265,8 @@ for (const late of [changed, 'REBUILD_EXIT_IN_USE']) test(`ordinary DELETE recei
     assert(f.writes.includes('mark') && f.writes.includes('put'));
     assert.notEqual(result.body.deleteOutcome, 'not-dispatched');
     assert.equal((await f.lookup(id)).status, 404);
+    assert.equal((await f.remove(id, { expectedPreview })).status, 409);
+    assert.equal(f.entered.filter(kind => kind === 'delete').length, 1);
 });
 
 async function controller(t, f, deliver, legacy = false) {
