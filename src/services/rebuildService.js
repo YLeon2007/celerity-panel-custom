@@ -298,7 +298,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         return legacyMembershipTarget({card,change,candidates,users:composition.usersByNode.get(nodeId),
             accessLogs,transports,links:desired,coreIdentities,verify:requireFence});
     }
-    async function openTransports(nodes,states,transports,bindings,verifyLock,preflight=(_,fn)=>fn(),mainApply=false){
+    async function openTransports(nodes,states,transports,bindings,verifyLock,preflight=(_,fn)=>fn(),mainApply=false,admission){
         await verifyLock();
         const cards=mainApply?require('./rebuildMainAuthority'):undefined;
         const readMainCard=id=>Node.findOne({_id:id,active:true,type:'xray'}).select(cards.MAIN_CARD_SELECT)
@@ -354,7 +354,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 return verifyBinding(id,binding);
             },mainApply);
             transports.set(id,transport);
-            await preflight(id,()=>transport.attest());
+            await preflight(id,()=>transport.attest(admission));
         }
         for(const node of nodes){
             const id=String(node._id);
@@ -362,7 +362,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             if(!mainApply){transports.set(id,await preflight(id,()=>connect(node)));continue;}
             const transport=createMainApplyTransport(node,cards.mainCardIdentity(node),cardCheck(node));
             transports.set(id,transport);
-            await preflight(id,()=>transport.attest());
+            await preflight(id,()=>transport.attest(admission));
         }
         return verifyBinding;
     }
@@ -764,6 +764,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     async function runGraph(req,alreadyHeld,retire=false,settledRelay){
         gate();const transports=new Map(), bindings=new Map(), roles=new Map();let prepared,states,verifyLock,verifyBinding,settlementSession,retainApply;
         const nodeSelected=!retire&&req.nodeSelection===true;
+        // Both graph and membership inspection precede the first stage/intent.
+        // Recovery and nested operations can already own effects; keep them one-shot.
+        const admission=!req.preview&&!retire&&!req.remove&&!settledRelay&&alreadyHeld===undefined&&req.expectedPreview?.length===128
+            ? {retryInitialConnect:true} : undefined;
         const removedBySource=new Map();
         const checkObservedExitRemoval=(id,p,config)=>removedBySource.has(id)&&p==='main'
             ? assertObservedExtraInboundExitsUnused(Node,removedBySource.get(id),config) : undefined;
@@ -1000,7 +1004,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         await readKcpAdmission(Node,kcpLinks,nodes,await installedStates(ids)));
                 }
                 if(retire&&!req.preview&&states.has(req.nodeId))throw fail('REBUILD_L2TP_STATE_TRANSITION');
-                verifyBinding=await openTransports(nodes,states,transports,bindings,verifyLock,preflight,stockMain||scopedMain);
+                verifyBinding=await openTransports(nodes,states,transports,bindings,verifyLock,preflight,stockMain||scopedMain,admission);
                 const accountExitsByRelay=await readRelayAccountExits(L2tpUser,{states,bindings,verifyLock});
                 accountExits=accountExitsByRelay;
                 if(accountExitsByRelay.size)await verifyApply();
@@ -1424,7 +1428,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const {agentConfigSuccessor,observeProfilePins,digest}=require('./rebuildOrdinaryLifecycle');
                     await verify();
                     const freshBindings=new Map();
-                    await openTransports(composition.nodes,states,ordinaryTransports,freshBindings,verifyLock,preflight,true);
+                    await openTransports(composition.nodes,states,ordinaryTransports,freshBindings,verifyLock,preflight,true,admission);
                     if(!ordinaryRelayPeers(id,states,freshBindings,roles)||[...bindings].some(([peer,grant])=>
                         !isDeepStrictEqual(relayBindingIdentity(grant),relayBindingIdentity(freshBindings.get(peer)))))return;
                     const transport=ordinaryTransports.get(id), before=preimages.find(row=>row.nodeId===id&&row.profile==='main')?.config,

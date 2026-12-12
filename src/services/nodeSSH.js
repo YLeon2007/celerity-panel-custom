@@ -549,7 +549,7 @@ class NodeSSH {
                     if (!captureBridgeSocket) discardPendingClient(client);
                     reject(rejectedKey ? Object.assign(new Error('SSH host key changed'), { code: 'SSH_HOST_KEY_MISMATCH' }) : error);
                 };
-                const onClosed = () => onError(new Error('SSH closed before ready'));
+                const onClosed = () => onError(Object.assign(new Error('SSH closed before ready'), { code: 'SSH_CLOSED_BEFORE_READY' }));
                 const onAbort = () => onError(signal.reason);
                 client.on('ready', onReady).on('end', onClosed).on('close', onClosed).on('error', onError);
                 signal.addEventListener('abort', onAbort, { once: true });

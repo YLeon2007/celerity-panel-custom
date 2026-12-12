@@ -487,3 +487,38 @@ test('ordinary MAIN connect sends hostVerifier only for the selected DB pin', as
     }
     assert.deepEqual(calls, [false, true, true]);
 });
+
+test('fresh Apply retries a pre-ready close with a new pinned socket, ignoring late readiness', async t => {
+    const { Client } = require('ssh2');
+    const key = Buffer.from('synthetic host key');
+    const pin = createHash('sha256').update(key).digest('hex');
+    const clients = [], slots = [], verified = [];
+    const before = NodeSSH._activeDirect;
+    t.mock.method(Client.prototype, 'end', function () { this.emit('end'); });
+    t.mock.method(Client.prototype, 'connect', function (config) {
+        this._sock = { destroy() { this.destroyed = true; } };
+        clients.push(this);
+        verified.push(config.hostVerifier(key));
+        slots.push(NodeSSH._activeDirect);
+        if (clients.length === 1) this.emit('close');
+        else {
+            clients[0].emit('ready');
+            this.emit('ready');
+        }
+        return this;
+    });
+    const transport = createMainApplyTransport({ ip: '192.0.2.21', ssh: { password: 'synthetic-ssh' } },
+        { machineId: null, sshHostKeySha256: pin }, async () => {});
+    t.after(() => transport.close());
+    await transport.attest({retryInitialConnect: true});
+    assert.deepEqual(verified, [true, true]);
+    assert.deepEqual(slots, [before + 1, before + 1]);
+    assert.equal(NodeSSH._activeDirect, before);
+    assert.notEqual(clients[0], clients[1]);
+    assert.equal(clients[0]._sock.destroyed, true);
+    clients[0].emit('error', new Error('late error'));
+    assert.equal(await transport.verifyMainConnection(), true);
+    clients[1].emit('close');
+    await assert.rejects(transport.verifyMainConnection(), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
+    assert.equal(clients.length, 2);
+});

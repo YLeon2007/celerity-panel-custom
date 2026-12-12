@@ -19,6 +19,13 @@ const profileBytes=config=>JSON.stringify(config);
 const profileSha256=bytes=>createHash('sha256').update(bytes).digest('hex');
 const paths={main:MAIN,bridge:BRIDGE},services={main:'xray',bridge:'xray-bridge'};
 const readMachineId='/usr/bin/head -c 34 /etc/machine-id';
+const connectBackoff=[250,750];
+const transientDialCodes=new Set(['ECONNRESET','ECONNREFUSED','ECONNABORTED','EHOSTUNREACH','ENETUNREACH',
+    'ETIMEDOUT','EAI_AGAIN','SSH_ADMISSION_TIMEOUT','SSH_CLOSED_BEFORE_READY']);
+function transientDial(error){
+    if(error?.level==='client-timeout')return error.code==null||error.code==='ETIMEDOUT';
+    return (error?.level==null||error.level==='client-socket'||error.level==='client-dns')&&transientDialCodes.has(error?.code);
+}
 const scopedSha256=/^[a-f0-9]{64}(?![\s\S])/;
 const scopedProfileLimit=8<<20, scopedProfileWireLimit=Math.ceil(scopedProfileLimit/3)*4+1;
 const scopedProfileChecks=new Map(['scoped-profile-open','scoped-profile-metadata','scoped-profile-read',
@@ -115,17 +122,36 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             throw authority.merged?identityChanged():fail('REBUILD_L2TP_MACHINE_ID_MISMATCH');
         }
     }
-    async function attest(){
+    async function attest({retryInitialConnect=false}={}){
         if(closed||attestationStarted)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
         attestationStarted=true;
         await authority.verify();
-        if(closed)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
-        try{
-            if(authority.mainApply&&!authority.relay&&!authority.unreachable)execPinned=await ssh.connectApplyOnce(CONNECT_TIMEOUT_MS);
-            else execPinned=await ssh.connectDirectOnce(CONNECT_TIMEOUT_MS);
-        }catch(error){
-            if(authority.merged && error?.code==='SSH_HOST_KEY_MISMATCH')throw identityChanged();
-            throw fail('REBUILD_L2TP_SSH_CONNECT_FAILED');
+        // Only a fresh Apply opening may retry. Each one-shot attempt owns its
+        // socket and slot; no command, including machine-ID, is in this loop.
+        const retry=retryInitialConnect===true&&!authority.unreachable;
+        const deadline=performance.now()+CONNECT_TIMEOUT_MS;
+        for(let attempt=0;;attempt++){
+            if(closed)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
+            const remaining=deadline-performance.now();
+            const reserve=connectBackoff.slice(attempt).reduce((sum,ms)=>sum+ms,0);
+            const timeout=retry?Math.floor((remaining-reserve)/(connectBackoff.length+1-attempt)):CONNECT_TIMEOUT_MS;
+            if(timeout<1)throw fail('REBUILD_L2TP_SSH_CONNECT_FAILED');
+            try{
+                if(authority.mainApply&&!authority.relay&&!authority.unreachable)execPinned=await ssh.connectApplyOnce(timeout);
+                else execPinned=await ssh.connectDirectOnce(timeout);
+            }catch(error){
+                if(authority.merged&&error?.code==='SSH_HOST_KEY_MISMATCH')throw identityChanged();
+                const delay=connectBackoff[attempt];
+                if(!retry||delay===undefined||!transientDial(error)||closed||performance.now()+delay>=deadline)
+                    throw fail('REBUILD_L2TP_SSH_CONNECT_FAILED');
+                await new Promise(resolve=>setTimeout(resolve,delay));
+                if(closed)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
+                if(performance.now()>=deadline)throw fail('REBUILD_L2TP_SSH_CONNECT_FAILED');
+                if(await authority.verify()===false)throw fail('REBUILD_LOCK_LOST');
+                continue;
+            }
+            if(retry&&performance.now()>=deadline)throw fail('REBUILD_L2TP_SSH_CONNECT_FAILED');
+            break;
         }
         if(closed)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
         connected=true;

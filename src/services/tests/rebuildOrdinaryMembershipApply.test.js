@@ -77,7 +77,7 @@ function query(value) {
 // sync, with no listeners or live SSH/Mongo. File, manager and commit effects
 // are explicit state transitions at the wire and model boundaries.
 function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, productionTopology=false, retainedScoped=false,
-    dedicatedCarrier=retainedScoped}={}) {
+    dedicatedCarrier=retainedScoped, onRelayConnect}={}) {
     const env={C3_REBUILD_ENABLED:'true',ENCRYPTION_KEY:'fixture-root'.repeat(4)};
     if(flag!==undefined)env.C3_REBUILD_CHAIN_APPLY=flag;
     // Do not load the panel's dotenv or log files from the fixture.
@@ -155,8 +155,9 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
     class FixtureSSH {
         constructor(node){this.id=String(node._id);}
         async connect(){owns();}
-        async connectDirectOnce(){
+        async connectDirectOnce(timeout){
             owns();assert.ok(productionTopology&&this.id===B);
+            onRelayConnect?.(timeout);
             return Object.assign((cmd,opts)=>this.exec(cmd,opts,true),{verifyConnection:()=>true});
         }
         async connectApplyOnce(){owns();return Object.assign((cmd,opts)=>this.exec(cmd,opts,true),{
@@ -609,6 +610,26 @@ test('production Add with gateway publishes 8443 directly over the applied share
     assert.deepEqual(f.card[publicationField].extras.map(row=>row.tag),[extraTag]);
     assert.deepEqual(f.card[PIN_FIELD],[PB,BG]);
     assert.equal(f.events.filter(event=>event==='read-pins').length,1);
+    assert.deepEqual([...f.journalRows.values()].map(row=>row.status),['succeeded']);
+});
+
+test('production Add retries only the initial relay dial and publishes once', async t => {
+    let armed=false, attempts=0;
+    const f=fixture(t,{productionTopology:true,durable:true,onRelayConnect(timeout){
+        if(!armed)return;
+        assert.equal(f.journalRows.size,0);
+        assert.deepEqual(f.events,[]);
+        assert.ok(timeout>0&&timeout<=30000);
+        if(++attempts<3)throw Object.assign(new Error('dial'),{code:'ECONNRESET'});
+        armed=false;
+    }});
+    f.card.xray.extraInbounds[0].relayExitNodeId=G;
+    const preview=await f.run(true);
+    armed=true;
+    assert.equal((await f.run(false,f.consent(preview))).allowed,true);
+    assert.equal(attempts,3);
+    assert.equal(f.events.filter(event=>event==='put').length,1);
+    assert.deepEqual(f.card[PIN_FIELD],[PB,BG]);
     assert.deepEqual([...f.journalRows.values()].map(row=>row.status),['succeeded']);
 });
 
