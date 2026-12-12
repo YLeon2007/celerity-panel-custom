@@ -1,5 +1,5 @@
 import { isObjectId } from '../core/api.js';
-import { DEFAULT_PORT, TRANSPORTS, KCP_HEADERS, KCP_NUMBERS, allowsReality, allowsVmess, allowsTunnelEncryption, inRange,
+import { DEFAULT_PORT, DEFAULT_PRIORITY, TRANSPORTS, KCP_HEADERS, KCP_NUMBERS, allowsReality, allowsVmess, allowsTunnelEncryption, inRange,
     tlsNameOK, editValues, editPatch, InvalidEditFields } from '../core/edit-fields.js';
 import { t } from '../core/i18n.js';
 import portalExit from '../core/portal-exit.js';
@@ -38,7 +38,7 @@ function eligible(node, roles) {
 const option = (value, text) => h('option', { value }, text);
 const select = (name, options) => h('select.nm-input', { name, required: true }, options);
 const field = (key, control, hint) => h('div.nm-field', null,
-    h('label', null, h('span', null, label(key)), control), hint);
+    h('label', null, h('span', null, key === 'priority' ? t('priority') : label(key)), control), hint);
 
 function numberInput(name, min, max, value) {
     return h('input.nm-input.mono', { name, type: 'number', min, max, value, step: 1, required: true, inputmode: 'numeric' });
@@ -73,6 +73,8 @@ export function renderCreateForm(container, { store, actions, source, target, ed
 
     const name = h('input.nm-input', { name: 'name', type: 'text', maxlength: 100, required: true, autocomplete: 'off' });
     const port = numberInput('tunnelPort', 1, 65535, DEFAULT_PORT);
+    const priority = h('input.nm-input.mono', { name: 'priority', type: 'number', value: DEFAULT_PRIORITY, step: 1, required: true });
+    const priorityHint = h('div.nm-alert.warn', { role: 'status', 'data-default-exit-conflict': '', hidden: true });
     const vmess = option('vmess', 'VMess');
     const protocol = select('tunnelProtocol', [option('vless', 'VLESS'), vmess]);
     const transport = select('tunnelTransport', TRANSPORTS.map(([value, text]) => option(value, text)));
@@ -102,14 +104,14 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         Object.entries(kcpInputs).map(([key, input]) => field(key, input)));
     const advanced = h('details.nm-adv', { open: editing },
         h('summary', null, label('more')),
-        field('name', name), field('port', port, portHint), field('protocol', protocol),
+        field('name', name), field('port', port, portHint), field('priority', priority), field('protocol', protocol),
         field('transport', transport), field('security', security, [wsHint, kcpRealityHint]), encryptionField, tlsField, kcpFields);
     const fields = h('fieldset.nm-insp-body', { style: { border: '0', margin: '0', minWidth: '0' } },
         field('from', from), field('to', to), editing
             ? h('div.hint', { id: 'nm-edit-endpoints-hint' }, editLabel('endpointsHint')) : availability,
         h('div.nm-field', null, h('div', null, label('how')),
             h('div.nm-seg', { role: 'group', 'aria-label': label('how') }, modeButtons), mode, modeHint),
-        exitField, advanced);
+        exitField, advanced, priorityHint);
     const submit = h('button.nm-btn.primary.block', { type: 'submit' });
     const close = h('button.nm-btn.ghost.icon.sm', { type: 'button', 'aria-label': t('map.close') }, icon('x'));
     const cancel = h('button.nm-btn.ghost', { type: 'button' }, label('cancel'));
@@ -128,6 +130,15 @@ export function renderCreateForm(container, { store, actions, source, target, ed
     let canChoose = false;
     const attached = () => !closed && form.parentNode === container && form.isConnected;
     const nodeLabel = node => node?.label || node?.ip || '';
+
+    function updatePriorityHint() {
+        const message = window.C3RebuildPreview?.defaultExitHint?.(store.index.links.values(), {
+            source: editing ? edit.portalNode : from.value, linkId: edit?._id, label: name.value,
+            priority: priority.valueAsNumber, geoRouting: { enabled: edit?.geoRoutingEnabled },
+        }) || '';
+        priorityHint.textContent = message;
+        priorityHint.hidden = !message;
+    }
 
     function syncExit(sourceId, targetId) {
         const index = store.index;
@@ -162,6 +173,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
             canChoose = isObjectId(edit._id) && store.index.links.get(edgeId)?.canEdit === true;
             syncExit(edit.portalNode, edit.bridgeNode);
             updateDirection();
+            updatePriorityHint();
             updateControls();
             return;
         }
@@ -187,6 +199,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         if (!nameTouched) name.value = sourceValue && targetValue
             ? `${nodeLabel(store.index.nodes.get(sourceValue))} → ${nodeLabel(store.index.nodes.get(targetValue))}`.slice(0, 100) : '';
         updateDirection();
+        updatePriorityHint();
         updateControls();
     }
 
@@ -230,7 +243,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         status.hidden = !key;
     }
 
-    const editControls = { name, mode, tunnelPort: port, tunnelProtocol: protocol, tunnelTransport: transport,
+    const editControls = { name, mode, tunnelPort: port, priority, tunnelProtocol: protocol, tunnelTransport: transport,
         tunnelSecurity: security, tlsServerName: tls, kcpHeader: header, ...kcpInputs };
 
     function collectEdit() {
@@ -262,6 +275,11 @@ export function renderCreateForm(container, { store, actions, source, target, ed
             tunnelTransport: transport.value, tunnelSecurity: security.value,
         };
         const { portalNodeId, bridgeNodeId, tunnelTransport, tunnelSecurity, tunnelProtocol } = body;
+        if (!Number.isSafeInteger(priority.valueAsNumber)) {
+            advanced.open = true;
+            return showStatus('badSettings');
+        }
+        if (priority.valueAsNumber !== DEFAULT_PRIORITY) body.priority = priority.valueAsNumber;
         if (portalNodeId === bridgeNodeId || !eligible(store.index.nodes.get(portalNodeId), FROM_ROLES)
             || !eligible(store.index.nodes.get(bridgeNodeId), TO_ROLES)) return showStatus('badPair');
         if (!['reverse', 'forward'].includes(body.mode)) return showStatus('badSettings');
@@ -358,6 +376,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
     form.addEventListener('input', event => {
         if (pending || finished) return;
         if (event.target === name) nameTouched = true;
+        if (event.target === name || event.target === priority) updatePriorityHint();
         showStatus();
     }, eventOptions);
     form.addEventListener('change', event => {

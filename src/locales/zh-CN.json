@@ -2160,6 +2160,10 @@
       "noPortalExit": "无出口",
       "unknownPortalExit": "出口未知"
     },
+    "rebuildDefaultExitConflict": "同一节点的非 Geo 出口使用了相同的优先级 {priority}：{links}。",
+    "rebuildDefaultExitBlocked": "无法唯一确定默认出口。",
+    "rebuildDefaultExitPriorityAdjusted": "为避免与 {links} 冲突，优先级已调整为 {priority}。",
+    "rebuildDefaultExitPriorityAdjustedUnnamed": "为避免与现有链路冲突，优先级已调整为 {priority}。",
     "rebuildKcpVersionTooOld": "节点 {nodeName}：Xray {version}，mKCP 需要 Xray {minimumVersion} 或更高版本。",
     "rebuildKcpVersionUnknown": "节点 {nodeName}：Xray 版本未知，mKCP 需要 Xray {minimumVersion} 或更高版本。",
     "rebuildKcpVersionPreviewChanged": "包含 mKCP 的重建预览已变化。应用前请重新预览。",

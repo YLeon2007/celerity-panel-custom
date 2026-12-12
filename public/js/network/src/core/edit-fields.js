@@ -3,6 +3,7 @@
 import model from './model.js';
 
 export const DEFAULT_PORT = 10086;
+export const DEFAULT_PRIORITY = 100;
 export const TRANSPORTS = [['tcp', 'TCP'], ['ws', 'WebSocket'], ['grpc', 'gRPC'], ['xhttp', 'XHTTP / SplitHTTP'], ['kcp', 'mKCP (UDP)']];
 export const KCP_HEADERS = ['none', 'wechat', 'dtls', 'srtp', 'wireguard'];
 // Match cascadeTransport.js, including its sparse-on-disk mKCP defaults.
@@ -32,6 +33,7 @@ const validators = {
     name: value => text(value) && value.trim().length > 0 && value.length <= 100,
     mode: value => ['reverse', 'forward'].includes(value),
     tunnelPort: value => inRange(value, 1, 65535),
+    priority: Number.isSafeInteger,
     tunnelProtocol: value => ['vless', 'vmess'].includes(value),
     tunnelTransport: transportOK,
     tunnelSecurity: value => ['none', 'tls', 'reality'].includes(value),
@@ -64,6 +66,7 @@ export function projectEditFields(row) {
         fields[key] = value;
     }
     if (!fields.name?.trim()) throw new InvalidEditFields();
+    fields.geoRoutingEnabled = row.geoRouting?.enabled === true;
     if (Object.hasOwn(row, 'rebuildExit')) {
         const exit = model.readPortalExit(row.rebuildExit);
         if (exit === undefined) throw new InvalidEditFields('badExit');
@@ -77,6 +80,7 @@ export function editValues(edit) {
         name: edit.name,
         mode: edit.mode ?? 'reverse',
         tunnelPort: edit.tunnelPort ?? DEFAULT_PORT,
+        priority: edit.priority ?? DEFAULT_PRIORITY,
         tunnelProtocol: edit.tunnelProtocol ?? 'vless',
         tunnelTransport: edit.tunnelTransport === 'splithttp' ? 'xhttp' : edit.tunnelTransport ?? 'tcp',
         tunnelSecurity: edit.tunnelSecurity ?? 'none',

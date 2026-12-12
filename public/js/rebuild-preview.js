@@ -363,10 +363,46 @@
         return checks.every(check => managerChecks.has(check)) ? `(${checks.join(', ')})` : '';
     }
 
+    function priorityText(template, priority, links) {
+        return template?.replace(/\{(priority|links)\}/g, (_, key) => key === 'priority' ? String(priority) : links) || '';
+    }
+
+    function publicLinkNames(names) {
+        if (!Array.isArray(names)) return '';
+        return names.slice(0, 20).filter(name => typeof name === 'string' && name.trim()
+            && name.length <= 160 && !/[<>\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(name)).map(name => name.trim()).join(', ');
+    }
+
+    function defaultExitConflictText(priority, names) {
+        const copy = window._networkRebuildPreviewI18n?.defaultExit;
+        const links = publicLinkNames(names);
+        return Number.isSafeInteger(priority) && links ? priorityText(copy?.Conflict, priority, links) : copy?.Blocked || '';
+    }
+
+    function adjustedPriorityText(reply) {
+        if (reply?.priorityAdjusted !== true || !Number.isSafeInteger(reply.priority)) return '';
+        const copy = window._networkRebuildPreviewI18n?.defaultExit;
+        const links = publicLinkNames(reply.priorityConflict?.linkNames);
+        return priorityText(links ? copy?.PriorityAdjusted : copy?.PriorityAdjustedUnnamed, reply.priority, links);
+    }
+
+    // Advisory only. Read the desired graph and let the server validate the current inventory.
+    function defaultExitHint(edges, candidate) {
+        const { source, linkId, priority, label } = candidate;
+        const eligible = edge => edge.active !== false && edge.canEdit !== false && edge.applicationState !== 'deleting'
+            && !edge.lifecycle && !edge.rebuildDelete && edge.geoRouting?.enabled !== true
+            && !edge.isCdnEdge && !edge.isInternetEdge;
+        if (!source || !Number.isSafeInteger(priority) || !eligible(candidate)) return '';
+        const peers = Array.from(edges).filter(row => publicId(row.linkId) && row.linkId !== linkId
+            && row.source === source && row.priority === priority && eligible(row));
+        return peers.length ? defaultExitConflictText(priority, [label, ...peers.map(row => row.label)]) : '';
+    }
+
     function operationErrorText(error) {
         const labels = window._networkRebuildPreviewI18n;
         const code = error?.code;
         if (typeof code !== 'string') return '';
+        if (code === 'REBUILD_DEFAULT_EXIT_AMBIGUOUS') return defaultExitConflictText(error.priority, error.linkNames);
         if (code === 'REBUILD_L2TP_APPLY_BRIDGE_PLACEHOLDER_UNPROVED') return labels?.bridgePlaceholderUnproved || '';
         const ssh = error?.sshFailure;
         const safeName = value => typeof value === 'string' && value.length <= 160 && value.trim() === value
@@ -1280,6 +1316,7 @@
 
     window.C3RebuildPreview = Object.freeze({ confirmReport, confirmDeploy, showRefusal, describeApplyFailure, describeOperationFailure, operationErrorText,
         beginApply, finishApply, applyRefused, applySucceeded, applyReceipt, deleteReceipt, showApplyUnknown, applyPending,
+        defaultExitHint, adjustedPriorityText,
         removeUnreachable, onRemoveReadback, isRemovingUnreachable: () => removingUnreachable });
     if (typeof document.querySelectorAll === 'function') {
         const copy = window._networkRebuildPreviewI18n?.clientChanges;

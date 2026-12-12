@@ -31,6 +31,8 @@ function browserHarness({ persistedAutoDeploy = true, operation = null, job = nu
     function collection(items) {
         return { length: items.length, toArray: () => items,
             filter: predicate => collection(items.filter(predicate)),
+            map: callback => items.map(callback),
+            [Symbol.iterator]: () => items.values(),
             data: (...args) => items[0]?.data(...args) };
     }
     const graph = { edges: () => collection(edges), getElementById: () => ({ length: 0 }),

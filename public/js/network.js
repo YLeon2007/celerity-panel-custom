@@ -572,6 +572,15 @@
 
     async function handleDraftMutationResponse(response, expectedKind, expectedLinkId, onKcpRefusal) {
         const payload = await response.json().catch(() => ({}));
+        if (rebuild && !response.ok && payload.error?.code === 'REBUILD_DEFAULT_EXIT_AMBIGUOUS') {
+            const preview = window.C3RebuildPreview;
+            const failure = preview?.describeOperationFailure?.(response.status, payload.error);
+            if (failure) {
+                const saved = payload.desiredSaved === true && i18n.savedApplyUnconfirmed;
+                await Promise.all([loadTopology(), preview.showRefusal([saved, failure.message].filter(Boolean).join(' '), failure.title)]);
+                return null;
+            }
+        }
         // A collision from the embedded Preview does not undo a saved draft.
         const savedCollision = payload.desiredSaved === true && payload.error?.code === 'REBUILD_LISTENER_COLLISION'
             && window.C3RebuildPreview?.describeApplyFailure(response.status, payload.error)?.message;
@@ -635,6 +644,11 @@
         document.getElementById('modalClose').addEventListener('click', closeModal);
         document.getElementById('modalCancel').addEventListener('click', closeModal);
         document.getElementById('addLinkForm').addEventListener('submit', onAddLinkSubmit);
+        if (rebuild) {
+            for (const event of ['change', 'input']) {
+                document.getElementById('addLinkForm').addEventListener(event, updatePriorityHint);
+            }
+        }
         document.getElementById('addLinkForm').addEventListener('input', () => setKcpFormStatus(''));
         document.getElementById('addLinkForm').addEventListener('invalid', event => {
             if (event.target.closest('#kcpSection')) setKcpFormStatus(i18n.kcpInvalidLink);
@@ -1336,6 +1350,7 @@
         if (d.tunnelSecurity === 'reality') extras.push('REALITY');
 
         const summary = buildRouteSummary(d);
+        const priorityHint = rebuild && !d.isCdnEdge ? graphPriorityHint(d) : '';
 
         const html =
             '<div class="info-grid">' +
@@ -1349,6 +1364,7 @@
             field('ti-shield-lock', i18n.routeEncryption || 'Tunnel encryption', escHtml(summary.encryption)) +
             '</div>' +
             linkStateFields(d) +
+            (priorityHint ? '<p class="form-warning" data-default-exit-conflict>' + escHtml(priorityHint) + '</p>' : '') +
             field(i18n.linkMode || 'Mode', modeLabel) +
             field('ti-plug',           i18n.drawerTunnelPort        || 'Tunnel Port',         d.tunnelPort || '—') +
             field('ti-arrows-exchange',i18n.drawerProtocolTransport || 'Protocol / Transport',
@@ -1561,6 +1577,21 @@
     }
 
     let oldMapEditSecurityOption;
+    function graphPriorityHint(candidate) {
+        return window.C3RebuildPreview?.defaultExitHint?.(cy?.edges?.()?.map(edge => edge.data()) || [], candidate) || '';
+    }
+
+    function updatePriorityHint() {
+        const hint = document.getElementById('defaultExitPriorityHint');
+        if (!hint) return;
+        const form = document.getElementById('addLinkForm');
+        const message = graphPriorityHint({ source: form.portalNodeId?.value, linkId: form.linkId?.value,
+            priority: form.priority?.valueAsNumber, label: form.name?.value,
+            geoRouting: { enabled: document.getElementById('geoRoutingEnabled')?.checked } });
+        hint.textContent = message;
+        hint.hidden = !message;
+    }
+
     async function openAddLinkModal({ editing = false } = {}) {
         const generation = ++linkModalGeneration;
         setKcpFormStatus('');
@@ -1844,24 +1875,29 @@
         return message + ' ' + job.jobId;
     }
 
-    async function handleLinkAutoDeploy(snapshot, optedIn, sessionToken) {
+    async function handleLinkAutoDeploy(snapshot, optedIn, sessionToken, creating = false) {
         if (rebuild && snapshot?.executionMode === 'rebuild') {
+            const adjustment = creating && snapshot.desiredSaved === true
+                && !Object.hasOwn(snapshot, 'error') && /^[a-f0-9]{24}$/i.test(snapshot.linkId || '')
+                && ['saved', 'awaiting_preview', 'succeeded'].includes(snapshot.status)
+                && window.C3RebuildPreview?.adjustedPriorityText?.(snapshot);
+            const notify = (message, type) => showToast([adjustment, message].filter(Boolean).join(' '), type);
             if (snapshot.status==='awaiting_preview') {
                 try {
                     await deployTopology(snapshot.linkId, undefined, snapshot.preview, sessionToken);
                 } catch (error) {
-                    if (error instanceof RebuildApplyStopped) return;
+                    if (error instanceof RebuildApplyStopped) { if (adjustment) notify(); return; }
                     if (error instanceof RebuildFingerprintRefusal) {
-                        showToast((fingerprintLabels?.savedNotApplied || i18n.csrfSavedDraft || 'The link was saved.') + ' ' + error.message, 'error');
+                        notify((fingerprintLabels?.savedNotApplied || i18n.csrfSavedDraft || 'The link was saved.') + ' ' + error.message, 'error');
                         return;
                     }
                     if (!(error instanceof TopologyCsrfRejection || error instanceof RebuildPreviewStopped)) throw error;
-                    showToast((i18n.csrfSavedDraft || 'The link was saved. Use Deploy on that link instead of saving it again.') + ' ' + error.message, 'error');
+                    notify((i18n.csrfSavedDraft || 'The link was saved. Use Deploy on that link instead of saving it again.') + ' ' + error.message, 'error');
                     return;
                 }
-                await loadTopology(); showToast('Схема пересобрана, файлы сверены');return;
+                await loadTopology(); notify('Схема пересобрана, файлы сверены');return;
             }
-            showToast(snapshot.status==='succeeded'?'Схема пересобрана, файлы сверены':'Сохранено без применения'); return;
+            notify(snapshot.status==='succeeded'?'Схема пересобрана, файлы сверены':i18n.savedWithoutDeploy || 'Saved without applying'); return;
         }
         if (!optedIn) {
             showToast(i18n.savedWithoutDeploy || 'Изменения сохранены. Деплой не запускался.');
@@ -2037,7 +2073,7 @@
             closeModal();
             if (savedSnapshot.fingerprintApplyRefused === true) return;
             await loadTopology();
-            await handleLinkAutoDeploy(savedSnapshot, data.autoDeploy === true, sessionToken);
+            await handleLinkAutoDeploy(savedSnapshot, data.autoDeploy === true, sessionToken, !linkId);
         } catch (err) {
             if (err instanceof RebuildApplyStopped) return;
             showToast((i18n.networkError || 'Error') + ': ' + err.message, 'error');
@@ -2153,6 +2189,11 @@
                 dialog.finishApply(operationId);
                 if (data.error.code === 'REBUILD_APPLY_STATUS_FULL') {
                     await dialog.showRefusal(previewLabels.applyStatusFull);
+                    throw new RebuildApplyStopped();
+                }
+                if (data.error.code === 'REBUILD_DEFAULT_EXIT_AMBIGUOUS') {
+                    const failure = dialog.describeOperationFailure?.(res.status, data.error);
+                    await Promise.all([loadTopology(), dialog.showRefusal(failure?.message, failure?.title)]);
                     throw new RebuildApplyStopped();
                 }
             } else {
@@ -2585,6 +2626,7 @@
 
         schedulePortWarning('main');
         renderFingerprintHint('main');
+        if (rebuild) updatePriorityHint();
     }
 
     function renderFingerprintHint(kind) {
@@ -2892,7 +2934,7 @@
             closeQuickModal();
             if (createdSnapshot.fingerprintApplyRefused === true) return;
             await loadTopology();
-            await handleLinkAutoDeploy(createdSnapshot, data.autoDeploy === true, sessionToken);
+            await handleLinkAutoDeploy(createdSnapshot, data.autoDeploy === true, sessionToken, true);
         } catch (err) {
             if (err instanceof RebuildApplyStopped) return;
             showToast((i18n.networkError || 'Error') + ': ' + err.message, 'error');
