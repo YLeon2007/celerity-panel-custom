@@ -270,7 +270,7 @@ async function callTool(name, args, apiKey, emit, translate) {
             return await groupsTools.manageGroup(args);
 
         case 'manage_cascade':
-            return await cascadeTools.manageCascade(args, emit);
+            return await cascadeTools.manageCascade(args, emit, translate);
 
         case 'execute_ssh':
             return await nodesTools.executeSsh(args, emit);

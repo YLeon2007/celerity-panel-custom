@@ -214,7 +214,8 @@ test('requires a routed portal edge: ranked defaults and live geo are valid, sha
     const simultaneousGeo = edge(31, 1, 7, geo(['full:portal-only.invalid']));
     const base = [...links.filter(l => l !== a), preferred, simultaneousGeo];
     const opted = { ...a, ...pick(7) };
-    for (const priority of [11, 10]) assert.throws(() => compose([...base, { ...opted, priority }]), UNSUPPORTED);
+    assert.throws(() => compose([...base, { ...opted, priority: 11 }]), UNSUPPORTED);
+    assert.throws(() => compose([...base, { ...opted, priority: 10 }]), { code: 'REBUILD_DEFAULT_EXIT_AMBIGUOUS' });
     assert.throws(() => compose([...base, { ...opted, ...geo(['full:portal-only.invalid'], [], 110) }]), UNSUPPORTED);
     for (const routed of [{ ...opted, priority: 9 }, { ...opted, ...geo(['full:relay-only.invalid']) }]) {
         const profiles = compose([...base, routed]);
@@ -452,16 +453,21 @@ test('scoped TCP channels share only identical suffixes; PPP keeps the base chan
     }
 });
 
-test('a portal Geo pin works even if the shared terminal defaults tie', () => {
+test('a portal Geo pin resolves an explicit exit but cannot bypass tied shared terminal defaults', () => {
     const { middle, west, east, nodes } = chainFixture();
     const ingress = { ...a, ...geo(['full:choose.invalid']), ...pick(10, false) };
     const fixture = { ...input, nodes, links: [ingress, middle, west, { ...east, priority: west.priority }] };
     for (const links of [fixture.links, [...fixture.links, edge(37, 1, 5)]]) {
+        assert.equal(compileRebuildGraph({ ...fixture, links }).byLinkId.get(a._id).portalExit.path.at(-1).target, id(10));
+        assert.throws(() => composeRebuildProfiles({ ...fixture, links }), { code: 'REBUILD_DEFAULT_EXIT_AMBIGUOUS' });
+    }
+    const ranked = [ingress, middle, west, { ...east, priority: west.priority + 10 }];
+    for (const links of [ranked, [...ranked, edge(37, 1, 5)]]) {
         const profiles = composeRebuildProfiles({ ...fixture, links });
         assert.equal(route(config(profiles, 1), 'client-1', 'full:choose.invalid'), egressTag({ id: a._id, mode: a.mode }));
-        assert.equal(route(config(profiles, 9), ingressTag({ id: middle._id, mode: middle.mode })), 'block');
+        assert.equal(route(config(profiles, 9), ingressTag({ id: middle._id, mode: middle.mode })), egressTag({ id: west._id, mode: 'reverse' }));
     }
-    const profiles = composeRebuildProfiles({ ...fixture, links: [{ ...a, ...pick(10, false) }, ...fixture.links.slice(1)] });
+    const profiles = composeRebuildProfiles({ ...fixture, links: [{ ...a, ...pick(10, false) }, ...ranked.slice(1)] });
     assert.equal(route(config(profiles, 1), 'client-1'), egressTag({ id: a._id, mode: a.mode }));
 });
 

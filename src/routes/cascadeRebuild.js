@@ -5,7 +5,8 @@ const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./pane
 const {createRebuildService}=require('../services/rebuildService');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
 const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal,
-    isOrdinaryScopedPreview}=require('../services/rebuildCoordinator');
+    isOrdinaryScopedPreview,defaultExitRefusedBeforeDispatch}=require('../services/rebuildCoordinator');
+const {formatDefaultExitRefusal}=require('../modules/relay-l2tp/domain/rebuildDefaultExit');
 const {isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,projectNativeTransitRefusal,projectTransitRefusal,
     projectOperationTransitRefusal,activationRefusalCode,scopedUnknownCode,scopedUnknownRefusalForError}=require('../services/rebuildOrdinaryScopedRefusals');
 const {projectCutoverFailureDetail}=require('../services/rebuildOrdinaryScopedNativeDiagnostics');
@@ -274,7 +275,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             message:t('network.rebuildPreview.accountExitLayoutLegacy',res.locals.lang||detectLanguage(req))}:undefined)
             ??(accountKey?{code,message:t(`network.rebuildPreview.${accountKey}`,res.locals.lang||detectLanguage(req))}:undefined)
             ??formatAccountPortRefusal(req,res,e)??formatTransitRefusal(req,res,e,code,outcome)
-            ??exitRefusalForError(e)??formatOperationRefusal(req,res,e)??neighborRefusalForError(e);
+            ??exitRefusalForError(e)??formatOperationRefusal(req,res,e)??neighborRefusalForError(e)
+            ??formatDefaultExitRefusal(e,key=>t(key,res.locals.lang||detectLanguage(req)));
         const preview=previewForError(e);
         const fingerprintIssue=fingerprintIssueForError(e,code);
         let error=refusal;
@@ -298,6 +300,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         // preparation; the diagnostic's type alone does not prove its phase.
         if(outcome.applyRow&&(!outcome.applyStarted||refusal?.outcome==='not-dispatched'||preview||listenerCollisionForError(e)||fingerprintIssue
             ||code==='REBUILD_PREVIEW_REQUIRED'||code==='REBUILD_NODE_SELECTION_DISABLED'
+            ||defaultExitRefusedBeforeDispatch(e,outcome.applyInput)
             ||(!outcome.lateKcpCheck&&operationRefusalForError(e)))){
             outcome.applyRow.status='not-dispatched';
         }
@@ -314,7 +317,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         res.status(status).json({error,...(outcome.operationId&&{operationId:outcome.operationId,
             applyOutcome:outcome.applyRow?.status??outcome.applyOutcome??'unknown'}),
             ...(deleteRefused&&{operationId:deleteOperation.id,kind:'delete',deleteOutcome:'not-dispatched'}),
-            ...(outcome.linkId?{desiredSaved:true,linkId:outcome.linkId}:{}),...(preview?{preview}:{}),
+            ...(outcome.linkId?{desiredSaved:true,linkId:outcome.linkId,...outcome.priorityAdjustment}:{}),...(preview?{preview}:{}),
             ...(transitRefusal?{transitRefusal}:{}),...(fingerprintIssue?{fingerprintIssue}:{})});
     }finally{
         if(outcome.applyRow)outcome.applyRow.expires=Date.now()+applyStatusTtl;
@@ -332,11 +335,12 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
       typeof body.acceptClientChanges!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(body.acceptClientChanges)))throw fail('REBUILD_INVALID_REQUEST');
   const confirmation=consent?{acceptClientChanges:body.acceptClientChanges}:{};
   const observed=outcome?.progress?{progress:outcome.progress}:{};
-  const executeSelected=input=>{
-    if(!preview&&!remove&&!consent&&outcome?.operationId&&isOrdinaryScopedPreview(input)){
+  const executeSelected=(input,verify)=>{
+    if(verify===undefined&&!preview&&!remove&&!consent&&outcome?.operationId&&isOrdinaryScopedPreview(input)){
         input.scopedOperationId=outcome.operationId;
     }
-    return service.execute(input);
+    if(outcome&&!preview&&!remove)outcome.applyInput=input;
+    return verify===undefined?service.execute(input):service.execute(input,verify);
   };
   if(body&&Object.hasOwn(body,'nodeId')){
     if(!allowNode||!req.is('application/json')||Object.getPrototypeOf(body)!==Object.prototype||!objectId(body.nodeId)||
@@ -365,7 +369,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
   // Unscoped Apply is only unambiguous if the DB contains one component.
   if(remove)throw fail('REBUILD_INVALID_REQUEST');
   startingApply(false);
-  return service.locks.run(async verify=>{const all=await Link.find({active:true}).select('_id portalNode bridgeNode').sort({_id:1}).lean();if(!all.length)throw fail('REBUILD_LINK_NOT_FOUND');const seen=new Set(componentFor(all,[String(all[0].portalNode)]));if(all.some(l=>!seen.has(String(l.portalNode))))throw fail('REBUILD_SELECT_COMPONENT');return service.execute({linkId:String(all[0]._id),preview,remove,expectedPreview,...observed},verify);});};
+  return service.locks.run(async verify=>{const all=await Link.find({active:true}).select('_id portalNode bridgeNode').sort({_id:1}).lean();if(!all.length)throw fail('REBUILD_LINK_NOT_FOUND');const seen=new Set(componentFor(all,[String(all[0].portalNode)]));if(all.some(l=>!seen.has(String(l.portalNode))))throw fail('REBUILD_SELECT_COMPONENT');return executeSelected({linkId:String(all[0]._id),preview,remove,expectedPreview,...observed},verify);});};
  // The transfer-drafts token route is disabled in rebuild. Reread the same
  // panel-session token used by the page and write guard, never an API-key token.
  router.get('/rebuild/csrf-token',read,(req,res)=>{

@@ -23,6 +23,8 @@ const { projectLinkHealth, observationSelect } = require('../../services/rebuild
 const { inputExit, exitDto, exitRefusalForError, PORTAL_EXIT_INVALID } = require('../../services/rebuildExit');
 const { previewForError } = require('../../services/rebuildCoordinator');
 const { saveRebuildDraft } = require('../../services/rebuildDraftLink');
+const { formatDefaultExitRefusal } = require('../../modules/relay-l2tp/domain/rebuildDefaultExit');
+const { t } = require('../../middleware/i18n');
 const readSelect = rebuild => rebuild ? `${observationSelect} +rebuildAppliedExit` : '+rebuildKcpApplied';
 
 function projectPublicLink(row, rebuild) {
@@ -153,7 +155,7 @@ function getClassicTopologyCoordinator() {
     return classicTopologyCoordinator;
 }
 
-async function manageRebuildCascade(args) {
+async function manageRebuildCascade(args, translate = key => t(key, 'en')) {
     if (!['create', 'update', 'delete', 'preview_remove'].includes(args?.action)
         || (args.action !== 'create' && !args.id)) throw rebuildStrictDisabled();
     const outcome = {};
@@ -174,6 +176,8 @@ async function manageRebuildCascade(args) {
         return { success: true, executionMode: 'rebuild', deleted: linkId,
             ...await service.execute({ linkId, remove: true, expectedPreview }) };
     } catch (error) {
+        const defaultExitRefusal = formatDefaultExitRefusal(error, translate);
+        if (defaultExitRefusal) return { error: defaultExitRefusal, code: defaultExitRefusal.code, status: 409 };
         const code = error?.name === 'ZodError' ? 'REBUILD_INVALID_REQUEST'
             : typeof error?.code === 'string' && /^(?:REBUILD_[A-Z0-9_]+|INVALID_KCP_LINK_SETTINGS)(?![\s\S])/.test(error.code)
                 ? error.code : 'REBUILD_FAILED';
@@ -184,8 +188,8 @@ async function manageRebuildCascade(args) {
     }
 }
 
-async function manageCascade(args, emit) {
-    if (isRebuildEnabled()) return manageRebuildCascade(args);
+async function manageCascade(args, emit, translate) {
+    if (isRebuildEnabled()) return manageRebuildCascade(args, translate);
     const parsed = manageCascadeSchema.parse(args);
     const { action, id, data = {}, expectedTopologyRevision } = parsed;
     if (action === 'create' || action === 'update') assertClassicTunnelTransport(data);

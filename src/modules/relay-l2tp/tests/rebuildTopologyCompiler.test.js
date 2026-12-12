@@ -39,17 +39,16 @@ test('rebuild graph walks a reverse diamond bottom-up, independently of input or
     }
 });
 
-test('geo-only policy has no generic exit; equal defaults are ambiguous, not random', () => {
+test('geo-only policy has no generic exit; equal defaults refuse compilation', () => {
     const links = [edge('geo', 'y-relay', 'a-exit', { geoRouting: geo }), edge('p-y', 'z-portal', 'y-relay')];
-    let result = compileRebuildGraph({ nodes, links });
+    const result = compileRebuildGraph({ nodes, links, refuseAmbiguousDefault: true });
     assert.equal(result.byNodeId.get('z-portal').defaultLink.id, 'p-y');
     assert.equal(result.byNodeId.get('y-relay').defaultLink, null);
     assert.equal(result.byNodeId.get('y-relay').hasExit, true);
     assert.equal(result.byNodeId.get('a-exit').isExit, true);
     assert.equal(result.byNodeId.get('b-exit').isExit, false);
-    result = compileRebuildGraph({ nodes, links: [...links, edge('p-b', 'z-portal', 'b-exit')] });
-    assert.equal(result.byNodeId.get('z-portal').defaultLink, null);
-    assert.equal(result.byNodeId.get('z-portal').hasExit, false);
+    assert.throws(() => compileRebuildGraph({ nodes, links: [...links, edge('p-b', 'z-portal', 'b-exit')], refuseAmbiguousDefault: true }),
+        { code: 'REBUILD_DEFAULT_EXIT_AMBIGUOUS' });
 });
 
 test('invalid graph and incomplete scope are refused without serializing source descriptors', () => {

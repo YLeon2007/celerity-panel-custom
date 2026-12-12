@@ -3,9 +3,9 @@
 const { isIP } = require('node:net');
 const { selectActivePath } = require('./routePolicy');
 const { normalizeRebuildExit, normalizeRebuildExitNodeId, PORTAL_EXIT_INVALID } = require('./rebuildPortalExit');
+const { DEFAULT_PRIORITY, defaultExitError, priorityConflict } = require('./rebuildDefaultExit');
 const { resolveExtraInboundExit } = require('../../../services/rebuildExtraInboundExits');
 
-const DEFAULT_PRIORITY = 100; // CascadeLink.priority, including old lean documents
 const ID = /^[A-Za-z0-9_-]+$/;
 const ROLES = new Set(['portal', 'relay', 'bridge', 'standalone']);
 const PORTAL_EXIT_UNSUPPORTED = 'REBUILD_PORTAL_EXIT_UNSUPPORTED';
@@ -73,10 +73,15 @@ function unshadowedGeoLinks(entry) {
     return routed;
 }
 
-function selectDefaultLink(links) {
+function selectDefaultLink(links, refuseDuplicate = false) {
     const selection = selectActivePath(links.map(link => ({
         key: link.id, priority: link.priority, enabled: true, complete: true,
     })), Object.fromEntries(links.map(link => [link.id, true])));
+    if (refuseDuplicate && selection.error?.code === 'DUPLICATE_PRIORITY') {
+        const { priority, pathKeys } = selection.error;
+        const keys = new Set(pathKeys);
+        throw defaultExitError(priorityConflict(priority, links.filter(link => keys.has(link.id)).map(link => link.link)));
+    }
     return links.find(link => link.id === selection.pathKey) ?? null;
 }
 
@@ -196,8 +201,9 @@ function resolvePortalExits(portal, picks, byNodeId, resolvePath) {
     }
 }
 
-// Separate from strict topology validation and the persisted route-group compiler.
-function compileRebuildGraph({ nodes, links, affectedNodeIds }) {
+// Read-only selector inventories still resolve explicit paths independently
+// of the shared default. Profile composition always opts into strict defaults.
+function compileRebuildGraph({ nodes, links, affectedNodeIds, refuseAmbiguousDefault = false }) {
     requireRebuild(Array.isArray(nodes) && Array.isArray(links)
         && (affectedNodeIds === undefined || Array.isArray(affectedNodeIds)), 'REBUILD_INVALID_INPUT');
     const scope = affectedNodeIds === undefined ? null : new Set(affectedNodeIds.map(rebuildId));
@@ -281,7 +287,7 @@ function compileRebuildGraph({ nodes, links, affectedNodeIds }) {
         entry.geoLinks = entry.outgoing.filter(link => link.domains)
             .sort((a, b) => a.priority - b.priority || byId(a, b));
         entry.defaultLink = selectDefaultLink(entry.outgoing.filter(link => !link.domains
-            && (portalPicks.has(link) || byNodeId.get(link.target).hasExit)));
+            && (portalPicks.has(link) || byNodeId.get(link.target).hasExit)), refuseAmbiguousDefault);
         if (entry.role === 'portal' && portalPicks.size) {
             const picks = entry.outgoing.filter(link => portalPicks.has(link)).map(link => [link, portalPicks.get(link)]);
             if (picks.length) resolvePortalExits(entry, picks, byNodeId, resolvePath);

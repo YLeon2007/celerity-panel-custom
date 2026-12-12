@@ -88,6 +88,9 @@ function fixture(t, mode = 'forward', unlink = false, useDraftModel = false) {
         updateOne: async () => assert.fail('unexpected link write'),
         deleteMany: async () => assert.fail('unexpected link deletion'),
     };
+    t.mock.method(Link.collection, 'find', filter => ({ toArray: async () => rows.filter(row =>
+        row.portalNode === String(filter.portalNode) && row._id !== String(filter._id?.$ne)
+        && row.active === true && row.rebuildDelete !== true && row.lifecycle == null && row.geoRouting?.enabled !== true) }));
     const service = createRebuildService({
         Node, Link: linkStore,
         State: { find: filter => query(() => states.filter(row => filter.node.$in.includes(row.node))) },

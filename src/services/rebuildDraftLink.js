@@ -6,6 +6,7 @@ const {readKcpFields,assertKcpSecurity}=require('./cascadeDraftTransport');
 const {inputExit,storedExit,sameExit,validateExit,assertExitsUnused,assertExtraInboundExitsUnused,id:objectId}=require('./rebuildExit');
 const {assertRelayExitDraftAllowed}=require('./rebuildExtraInboundExitStore');
 const {componentFor}=require('./rebuildCoordinator');
+const {DEFAULT_PRIORITY,defaultExitError,priorityConflict}=require('../modules/relay-l2tp/domain/rebuildDefaultExit');
 const fail=code=>Object.assign(new Error(code),{code});
 const fields=('name mode tunnelPort tunnelProtocol tunnelSecurity tunnelEncryption tunnelTransport tunnelDomain tcpFastOpen tcpKeepAlive tcpNoDelay wsPath wsHost grpcServiceName xhttpPath xhttpHost xhttpMode muxEnabled muxConcurrency geoRouting priority autoDeploy realityDest realitySni realityShortIds').split(' ');
 
@@ -82,6 +83,22 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     }
     if(Object.hasOwn(b,'tunnelUuid'))link.tunnelUuid=b.tunnelUuid;
     link.portalNode=source;link.bridgeNode=target;
+    if(!Number.isSafeInteger(link.priority))throw fail('REBUILD_INVALID_REQUEST');
+    let priorityAdjustment;
+    if(link.active===true&&link.geoRouting?.enabled!==true){
+        const siblings=await Link.find({portalNode:source,active:true,rebuildDelete:{$ne:true},lifecycle:null,
+            'geoRouting.enabled':{$ne:true},...(editing&&{_id:{$ne:link._id}})}).select('_id name priority').sort({_id:1}).lean();
+        const priorityOf=row=>row.priority===undefined?DEFAULT_PRIORITY:row.priority;
+        const competing=siblings.filter(row=>priorityOf(row)===link.priority);
+        if(competing.length){
+            const conflict=priorityConflict(link.priority,competing);
+            if(editing)throw defaultExitError(conflict);
+            const priority=siblings.reduce((max,row)=>Number.isFinite(priorityOf(row))?Math.max(max,priorityOf(row)):max,link.priority)+10;
+            if(!Number.isSafeInteger(priority))throw defaultExitError(conflict);
+            link.priority=priority;
+            priorityAdjustment={priorityAdjusted:true,priority,priorityConflict:conflict};
+        }
+    }
     const changedPaths=link.modifiedPaths().map(field=>field.split('.')[0]);
     const explicitRealityEdit=['realityFingerprint','realityPrivateKey','realityPublicKey'].some(field=>Object.hasOwn(b,field));
     if(!editing||changedPaths.some(field=>!['name','autoDeploy'].includes(field))||explicitRealityEdit){
@@ -102,7 +119,7 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
         const {realityFingerprint: _classicFingerprint,...settings}=require('../routes/cascadeLinks').resolveRealitySettings({...link.toObject(),realityPrivateKey:b.realityPrivateKey||link.realityPrivateKey,realityPublicKey:b.realityPublicKey||link.realityPublicKey},listener);
         Object.assign(link,settings);
     }else if(Object.hasOwn(b,'realityFingerprint'))link.realityFingerprint=b.realityFingerprint;
-    if(!Number.isInteger(link.tunnelPort)||link.tunnelPort<1||link.tunnelPort>65535||!Number.isSafeInteger(link.priority)||typeof link.name!=='string'||!link.name.trim())throw fail('REBUILD_INVALID_REQUEST');
+    if(!Number.isInteger(link.tunnelPort)||link.tunnelPort<1||link.tunnelPort>65535||typeof link.name!=='string'||!link.name.trim())throw fail('REBUILD_INVALID_REQUEST');
     if(selector)await validateExit({Link,Node,selector,from,to,ingress:link.toObject(),componentFor});
     if(tunnelEdited&&link.tunnelTransport==='kcp')await service.verifyDraftKcp(link.toObject(),inventory,verify);
     if(tunnelEdited&&link.tunnelSecurity==='tls')await service.verifyDraftTls(link.toObject(),verify);
@@ -129,7 +146,8 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     }
     const savedId=String(link._id);
     outcome.linkId=savedId;
-    const result={executionMode:'rebuild',desiredSaved:true,linkId:savedId,status:'saved'};
+    outcome.priorityAdjustment=priorityAdjustment;
+    const result={executionMode:'rebuild',desiredSaved:true,linkId:savedId,status:'saved',...priorityAdjustment};
     if(!preview || b.autoDeploy!==true)return result;
     return {...result,status:'awaiting_preview',preview:await service.execute({linkId:savedId,preview:true},verify)};
  });
