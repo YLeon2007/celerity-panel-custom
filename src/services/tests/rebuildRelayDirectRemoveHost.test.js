@@ -91,6 +91,9 @@ h['signal'] = types.SimpleNamespace(pidfd_send_signal=forbidden_signal, SIGTERM=
 for k in ('MAIN', 'BRIDGE', 'XRAY', 'SYSTEM', 'NET', 'DROP_DIR', 'DROP', 'NFT_DIR', 'NFT_FILE', 'VAULT', 'SWAN_DIR', 'SWAN_CONF', 'SWAN_PROFILE', 'LEGACY_MODULES', 'LEGACY_NFT'):
     h[k] = str(root) + h[k]
 h['NAMES'] = {k: str(root) + v for k, v in h['NAMES'].items()}
+if 'NETWORKD_DIRS' in h:
+    h['NETWORKD_DIRS'] = tuple(str(root) + p for p in h['NETWORKD_DIRS'])
+    h['NETWORKD_PATH'] = str(root) + h['NETWORKD_PATH']
 P, R, Refusal = h['NAMES'], h['read'], h['Refusal']
 X, B, XL, IKE, NET = [h[k] for k in ('X', 'B', 'XL', 'IKE', 'NET_UNIT')]
 for k, p in P.items():
@@ -518,6 +521,16 @@ assert not Path(h['NET']).exists() and not any(policy.values()) and not changes
 assert h['dispatch'](dict(req, action='install', files=payload, baseline=baseline))['ok']
 assert Path(h['NET']).read_bytes() == h['network_unit'](network, False, backup_id=token, nft_sha256=h['digest'](nft.encode()))
 manifest = Path(h['manifest_path'](token))
+if scenario == 'epoch-remove-reboot-historical-pinned':
+    from_fixture = runpy.run_path(str(Path(source).parent / 'tests/helpers/rebuildRelayHistoricalPinnedNet.py'))
+    old_net, old_nft = from_fixture['historical_pinned_net']('native', nft_file=h['NFT_FILE'], network_run=h['NETWORK_RUN'])
+    net = Path(h['NET'])
+    assert old_nft == nft.encode() and old_net != net.read_bytes()
+    net.write_bytes(old_net)
+    sc('daemon-reload')
+    receipt = json.loads(manifest.read_bytes())
+    receipt['after']['net'], receipt['runtime']['files']['net'] = h['file_pin'](*h['apply_profile_read'](str(net)))
+    manifest.write_bytes(h['encode'](receipt))
 if xray_account:
     receipt = json.loads(manifest.read_bytes())
     assert {k: receipt['before']['units'][X][k] for k in ('User', 'Group')} == dict(User='xray', Group='xray')
@@ -1542,6 +1555,8 @@ else:
         assert R(P['chap'])['mode'] == 0o600
         assert not any(policy.values()) and intent.is_file() and wire('prepare-remove')[0] != 0
         assert not Path(h['DROP_DIR']).exists() and not Path(h['NFT_DIR']).exists()
+        if 'NETWORKD_PATH' in h:
+            assert not Path(h['NETWORKD_PATH']).exists()
         assert not list((root / 'run').glob('celerity-rebuild-l2tp-network-*'))
         assert all(B not in cmd for cmd in changes) and ('restart',X) in changes
         if scenario == 'xtls-apply-remove':
@@ -1590,7 +1605,7 @@ for (const scenario of ['normal', 'legacy-account-drift-during-remove', 'xtls-ap
     });
 }
 
-for (const epoch of ['reboot', 'reboot-legacy', 'xl2tpd-restart']) {
+for (const epoch of ['reboot', 'reboot-historical-pinned', 'reboot-legacy', 'xl2tpd-restart']) {
     test(`DIRECT census auto-reattest and Remove: ${epoch}`, async () => {
         const env = { C3_REBUILD_ENABLED: 'true', C3_REBUILD_L2TP_INSTALL_ENABLED: 'true', C3_REBUILD_L2TP_RELAY_ID: nodeId,
             C3_REBUILD_L2TP_RELAY_MACHINE_ID: machineId, C3_REBUILD_L2TP_SSH_SHA256: 'd'.repeat(64) };

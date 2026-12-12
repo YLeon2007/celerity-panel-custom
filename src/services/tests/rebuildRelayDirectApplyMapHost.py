@@ -98,6 +98,9 @@ class ApplyMap(unittest.TestCase):
             h[k] = str(self.root / p)
             Path(h[k]).mkdir(parents=True, mode=0o700)
         (self.root / 'etc').chmod(0o755)
+        if 'NETWORKD_DIRS' in h:
+            h['NETWORKD_DIRS'] = tuple(str(self.root) + p for p in h['NETWORKD_DIRS'])
+            h['NETWORKD_PATH'] = h['NETWORKD_DIRS'][0] + '/' + h['NETWORKD_NAME']
         h['MAIN'], h['BRIDGE'] = str(self.root / 'main.json'), str(self.root / 'idle-bridge/bridge.json')
         h['NET'], h['NFT_FILE'] = h['SYSTEM'] + '/' + h['NET_UNIT'], h['NFT_DIR'] + '/ingress.nft'
         self.manifest = Path(h['manifest_path'](TOKEN))

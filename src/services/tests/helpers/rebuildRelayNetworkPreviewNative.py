@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+from pathlib import Path
+import runpy
 import select
 import shlex
 import socket
@@ -84,6 +86,17 @@ assert pre[-1][-3:] == [{'tproxy': {'family': 'ip', 'port': int(port)}},
 # Restart must be read-only on precisely the same native map, rules and RPDB.
 unit['main']()
 assert rows == json.loads(run('nft', '-j', '-s', '-a', 'list', 'table', 'inet', table))['nftables']
+
+if not account_rows:
+    observer = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'rebuildRelayDirectHost.py'))['rule_repair_policy']
+    observer.__globals__['network_witness_absent'] = absent
+    full, protected = observer(network, backup)
+    assert full == dict(nft=unit['firewall'](run=unit['run'], d=network, token=backup, name=table), rule=True, route=True)
+    selectors = ('priority', priority, 'from', cidr, 'fwmark', mark, 'table', route_table)
+    run('ip', '-4', 'rule', 'del', *selectors)
+    assert observer(network, backup) == ({**full, 'rule': False}, protected)
+    run('ip', '-4', 'rule', 'add', *selectors)
+    assert observer(network, backup) == (full, protected)
 
 if payload['packetProbe']:
     # Both ends stay inside this fixture. Packet sockets put synthetic PPP
