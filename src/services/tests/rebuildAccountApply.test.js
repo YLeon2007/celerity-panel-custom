@@ -104,9 +104,9 @@ test('lost write ACK retains the fence; neither a visible preimage nor after-ima
 const hex = n => n.toString(16).padStart(24, '0');
 const node = (n,cascadeRole) => ({ _id: hex(n), cascadeRole, active: true, type: 'xray', ip: `192.0.2.${n}`,
     port: 23000 + n, xray: {security: 'none', transport: 'tcp', inboundTag: `client-${n}`} });
-const link = (n,from,to) => ({ _id: hex(n), portalNode: hex(from), bridgeNode: hex(to), active: true, mode: 'forward',
+const link = (n,from,to,priority) => ({ _id: hex(n), portalNode: hex(from), bridgeNode: hex(to), priority, active: true, mode: 'forward',
     tunnelPort: 12000 + n, tunnelUuid: `00000000-0000-4000-8000-${String(n).padStart(12,'0')}`, tunnelEncryption: 'none' });
-const source = { nodes: [node(1,'relay'),node(2,'bridge'),node(3,'bridge')], links: [link(20,1,2),link(21,1,3)],
+const source = { nodes: [node(1,'relay'),node(2,'bridge'),node(3,'bridge')], links: [link(20,1,2,100),link(21,1,3,110)],
     followRelayStates: [{ node: hex(1), desiredState: 'installed', status: 'installed', routingMode: 'follow-relay',
         routingVersion: 1, secretRevision: 1, tproxyPort: 12345 }], controlPlaneAddresses: ['192.0.2.100'] };
 const compose = (...exits) => composeRebuildProfilesWithAccountExits({ ...source, resolveAccountExit,
@@ -114,6 +114,13 @@ const compose = (...exits) => composeRebuildProfilesWithAccountExits({ ...source
         exit: exit ? { nodeId: hex(exit), relayGeo: false } : null })) } });
 const ordered = image => image.accountPortMapByRelay.get(hex(1)) ?? [];
 const actualPlan = (before,after) => planAccountApply(before.profiles,after.profiles,new Map([[hex(1),{before:ordered(before),after:ordered(after)}]]));
+
+test('account overrides cannot hide two implicit default priorities on the same relay', () => {
+    const links = source.links.map(({ priority, ...row }) => row);
+    assert.throws(() => composeRebuildProfilesWithAccountExits({ ...source, links, resolveAccountExit,
+        accountExitsByRelay: { [hex(1)]: [{ ipAddress: '10.255.16.2', exit: { nodeId: hex(3), relayGeo: false } }] } }),
+    { code: 'REBUILD_DEFAULT_EXIT_AMBIGUOUS' });
+});
 
 test('real composer: prepare two direct bridges, move a third account, return to inherited, remove both', () => {
     const stock = compose(0,0,0), aOnly = compose(2,0,2), both = compose(2,3,2),
