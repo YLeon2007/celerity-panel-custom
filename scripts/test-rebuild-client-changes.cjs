@@ -78,7 +78,7 @@ async function fixture(lang, respond, { view = 'nodes', trackApply = false } = {
     const calls = [], window = { location: { origin }, _networkCsrfToken: csrf };
     if (trackApply) window.crypto = webcrypto;
     const context = {
-        window, URL, AbortSignal,
+        window, URL, AbortSignal, AbortController, setTimeout, clearTimeout,
         document: {
             getElementById: id => id === 'rebuildPreview' ? dialog : parts[id.replace('rebuildPreview', '')],
             querySelectorAll: selector => selector === '[data-apply-node-settings]' ? buttons
