@@ -36,7 +36,17 @@ const write = { writeConcern: { w: 'majority' } };
 const machineCommand = '/usr/bin/head -c 34 /etc/machine-id';
 
 function hostKey(machineId) {
-    const privateKey = utils.generateKeyPairSync('ed25519').private;
+    // ssh2 1.17 can truncate Ed25519 public keys with a leading zero.
+    const dir = mkdtempSync(join(tmpdir(), 'hostkey-'));
+    const path = join(dir, 'key');
+    let privateKey;
+    try {
+        execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', '', '-f', path],
+            { timeout: 5000, stdio: 'ignore' });
+        privateKey = readFileSync(path, 'utf8');
+    } finally {
+        rmSync(dir, { recursive: true });
+    }
     const parsed = utils.parseKey(privateKey);
     assert.ok(!(parsed instanceof Error));
     const digest = createHash('sha256').update(parsed.getPublicSSH()).digest();
