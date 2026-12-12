@@ -353,6 +353,7 @@
         'PropagatesStopTo', 'PropagatesReloadTo', 'StopPropagatedFrom', 'OnSuccess', 'OnFailure',
         'StopWhenUnneeded', 'RefuseManualStop', 'RefuseManualStart', 'Requires', 'BindsTo',
         'Wants', 'Conflicts', 'ConflictedBy', 'ActiveState', 'PartOf', 'Triggers', 'Upholds', 'Requisite',
+        'UnitFile', 'UnitLayout',
     ]);
     const managerChecks = new Set(['list-jobs', 'active-invocations', 'shutdown.target:ActiveState',
         ...['cc-agent.service', 'xray.service'].flatMap(unit => [...managerProperties].map(key => `${unit}:${key}`))]);
@@ -361,6 +362,22 @@
             !detail.checks.length || detail.checks.length > managerChecks.size) return '';
         const checks = [...new Set(detail.checks)];
         return checks.every(check => managerChecks.has(check)) ? `(${checks.join(', ')})` : '';
+    }
+
+    const holdChecks = new Set(['machine-id', 'agent-config', 'agent-runtime', 'authority-pin', 'loaded-agent']);
+    function describeHold(labels, refusal) {
+        const detail = refusal?.detail;
+        if (refusal?.code !== 'REBUILD_ORDINARY_SCOPED_WINDOW_READINESS' || detail?.code !== 'SCOPE:ACQUIRE' ||
+            detail.reason !== 'OPEN' || !publicId(detail.nodeId) || !labels.scopeHoldCheck) return '';
+        const { check, checks, nodeId } = detail;
+        let text;
+        if (checks !== undefined) {
+            text = describeManagerChecks({ reason: 'REBUILD_MAIN_AUTHORITY_UNPROVED', checks });
+            if (!text || check !== checks[0]) return '';
+        } else if (holdChecks.has(check)) text = check;
+        else return '';
+        const hint = check.endsWith(':UnitFile') ? labels.scopeHoldUnitFile : '';
+        return [`${labels.scopeHoldCheck} #${nodeId}: ${text}`, hint].filter(Boolean).join('\n');
     }
 
     function priorityText(template, priority, links) {
@@ -575,7 +592,7 @@
                     : report.transitRefusal === 'live-scoped-transition-unavailable' ? labels.liveScopedTransitionUnavailable : labels.transitBlocked);
             const nodeId = report.transitRefusal?.detail?.nodeId;
             const node = code === 'REBUILD_NODE_PYTHON_STDLIB_MISSING' && publicId(nodeId) ? ` (#${nodeId})` : '';
-            text.warning = [text.warning, reason && `${reason}${node}`].filter(Boolean).join('\n\n');
+            text.warning = [text.warning, reason && `${reason}${node}`, describeHold(labels, report.transitRefusal)].filter(Boolean).join('\n\n');
         }
         if (report.noChanges === true && !removing) text.details = [labels.scopedNoChanges, text.details].filter(Boolean).join('\n\n');
         const blocked = Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||

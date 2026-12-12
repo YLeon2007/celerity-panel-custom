@@ -128,6 +128,34 @@ function matchesConfirmedRelayExitPins(graph, portalId, pins) {
     return confirmed.length === expected.length && expected.every(pin => confirmed.includes(pin));
 }
 
+// This is only the stock route and pin plan. Admission must still prove the
+// full observed profiles, link receipts and writer authority.
+function planSharedRelayMembership(graph, portalId, tag) {
+    const portal = graph.byNodeId.get(portalId), node = portal?.node;
+    if (!isPortalCard(node)) return;
+    const extras = extrasOf(node.xray);
+    const index = extras.findIndex(row => row?.inboundTag === tag);
+    if (index < 0 || extras.findLastIndex(row => row?.inboundTag === tag) !== index) return;
+    const choice = portal.extraInboundRelayExits?.get(index);
+    // The stock composer evaluates shared Geo before the extra override.
+    // Admit a single gateway only when neither policy has a Geo branch.
+    if (!choice || portal.geoLinks.length || choice.geoLinks.length) return;
+    const { buildTransitChannels } = require('../modules/relay-l2tp/services/rebuildTransitChannels');
+    const { EXTRA_INBOUND_RULE_PREFIX, egressTag } = require('../modules/relay-l2tp/services/rebuildTopologyComposer');
+    const carrier = buildTransitChannels(graph).extraInbounds.get(portalId)?.get(index)?.edge;
+    if (!carrier || carrier !== graph.byLinkId.get(choice.path[0].id)) return;
+    const retained = new Set([...portal.extraInboundRelayExits].flatMap(([i, row]) => i === index ? [] :
+        [...row.path, ...row.geoLinks].map(edge => edge.id)));
+    const pins = confirmedRelayExitPins(graph, portalId);
+    const expected = new Set([...pins, ...pins.filter(id => !retained.has(id)).map(draftMarker)]);
+    const stored = node[PIN_FIELD];
+    if (!Array.isArray(stored) || stored.length !== expected.size || new Set(stored).size !== expected.size ||
+        !stored.every(id => expected.has(id))) return;
+    return { tag, path: choice.path.map(edge => edge.id), pins, rule: {
+        type: 'field', ruleTag: `${EXTRA_INBOUND_RULE_PREFIX}${index}-default`, inboundTag: [tag], outboundTag: egressTag(carrier),
+    } };
+}
+
 function updatePanelRelayExitPins(pins, extras, added) {
     if (pins != null && !Array.isArray(pins)) {
         if (added.length) throw invalid();
@@ -318,4 +346,4 @@ function withoutExtraInboundExits(xray) {
 module.exports = { FORM_FIELD, PIN_FIELD, IN_USE, invalid, parseChoice, projectExtraInboundExitOptions, readRelayExitOptions,
     carryExtraInboundExits, hasStoredExtraInboundExit, applyPanelExtraInboundExits, rejectForeignExtraInboundExit,
     assertExtraInboundEndpointsUnused, assertRelayExitDraftAllowed, confirmedRelayExitPins, withoutExtraInboundExits,
-    hasPossiblyAppliedRelayExitPins, matchesConfirmedRelayExitPins, updatePanelRelayExitPins };
+    hasPossiblyAppliedRelayExitPins, matchesConfirmedRelayExitPins, planSharedRelayMembership, updatePanelRelayExitPins };

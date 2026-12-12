@@ -7,7 +7,7 @@ const { prepareOrdinaryScopedNativeAdmission } = require('./rebuildOrdinaryScope
 const { prepareOrdinaryScopedGeoWitnesses } = require('./rebuildOrdinaryScopedGeoWitnesses');
 const { createOrdinaryScopedPathNative } = require('./rebuildOrdinaryScopedPathNative');
 const { planOrdinaryScopedPathObservations, createOrdinaryScopedPathObserver } = require('./rebuildOrdinaryScopedPathProof');
-const { markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { markNativeFailure, holdDetailForError } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 const { markScopeFailure } = require('./rebuildOrdinaryScopedRefusals');
 const { observeProfilePins } = require('./rebuildOrdinaryLifecycle');
 
@@ -86,11 +86,12 @@ async function prepareOrdinaryScopedNative(input) {
                 try {
                     const window = await transport.openOrdinaryScopedReadWindow({
                         bootstrap: { ...bootstrap, scopedStop: { ...identity, nodeId } },
-                        timeout: Math.floor(deadline - performance.now()), maxFrameBytes: 1024, verifyOwner: verifyWindowOwner,
+                        // The full closed manager-check list fits in 2 KiB. Requests remain exact hold/release frames.
+                        timeout: Math.floor(deadline - performance.now()), maxFrameBytes: 2048, verifyOwner: verifyWindowOwner,
                     });
                     windows.push({ nodeId, window });
                 } catch (error) {
-                    throw markScopeFailure(error, { code: 'SCOPE:ACQUIRE', nodeId, reason: 'OPEN' });
+                    throw markScopeFailure(error, { code: 'SCOPE:ACQUIRE', nodeId, reason: 'OPEN', ...holdDetailForError(error) });
                 }
             }
             await verifyOpening(businessPath, identity);

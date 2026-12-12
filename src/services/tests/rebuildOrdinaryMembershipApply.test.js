@@ -138,7 +138,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
     if(retainedScoped)Object.assign(card,prepareExtraPublication(card,JSON.parse(file(P).bytes),
         {nodeId:P,added:[retainedExtra.inboundTag],removed:[],edited:[]}).update.$set);
     const initialConfig=config;
-    const oldMain=file(P).bytes, events=[], acquisitions=[], stages=new Map();
+    const oldMain=file(P).bytes, events=[], acquisitions=[], stages=new Map(), publishedMain=[];
     let active=true, agent=13, xray=14, configGen=3, held=false, lost=false, retained=false, session, writes, mainPublished=false, readerLost=false;
     const warnings=[];
     load(t,'../../utils/logger',{debug(){},info(){},error(){},warn(message){
@@ -146,6 +146,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
     }});
     let recoveringPanel=false, carrier=false, recoveryProbe;
     const journalRows=new Map(), lockRows=new Map(), legacyRows=new Map(), legacyOplog=[];
+    let pendingCard;
     const carrierPin=['acbd1f83-4512-43c8-a319-587e58866577','1','2','100','20','3'];
     const owns=()=>{assert.ok(held||durable||recoveringPanel);if(!recoveringPanel)assert.ok(topologyIds.every(n=>nodeLockVerifier(n)()));};
     const originalPeer=[...files].filter(([name])=>!name.startsWith(`${P}:`)).map(([key,value])=>[key,{...value}]);
@@ -266,7 +267,11 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
             if(cmd.startsWith('systemctl stop xray-bridge')){
                 events.push('put');if(fault==='put-lost')throw Error('synthetic lost first live reply');return ok();
             }
-            if(cmd.includes('mv -fT')){replace(n,p,stages.get(`${n}:${p}`));return ok();}
+            if(cmd.includes('mv -fT')){
+                replace(n,p,stages.get(`${n}:${p}`));
+                if(n===P&&p==='main')publishedMain.push(JSON.parse(file(n,p).bytes));
+                return ok();
+            }
             if(cmd.startsWith('systemctl enable xray.service')){
                 xray++;mainPublished=true;
                 if(fault==='post-options')settings={accessLogs:{enabled:true,ingestUrl:'https://log.offline.invalid/fixture'}};
@@ -336,7 +341,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
             };}};
         }}},
         async startSession(){
-            writes=[];let inTransaction=false;
+            writes=[];pendingCard=undefined;let inTransaction=false;
             return session={startTransaction(){inTransaction=true;},inTransaction:()=>inTransaction,
                 transaction:{transition(){inTransaction=false;}},async abortTransaction(){inTransaction=false;},async endSession(){}};
         },
@@ -358,8 +363,15 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
         }
         const prior=filter[publicationField];
         if(prior){assert.equal(Object.hasOwn(row,publicationField),prior.$exists);assert.deepEqual(row[publicationField],prior.$eq);}
+        const patch=structuredClone(delta.$set??{});
+        if(delta.$set?.[PIN_FIELD]){
+            assert.equal(record,'save-receipt');
+            assert.deepEqual(filter[PIN_FIELD],{$eq:row[PIN_FIELD],$exists:true});
+            if(fault==='pin-write-missed')delete patch[PIN_FIELD];
+            pendingCard={...structuredClone(row),...patch};
+        }
         events.push(record);
-        writes.push(()=>{Object.assign(row,structuredClone(delta.$set??{}));for(const key of Object.keys(delta.$unset??{}))delete row[key];});
+        writes.push(()=>{Object.assign(row,patch);for(const key of Object.keys(delta.$unset??{}))delete row[key];});
         return {acknowledged:true,matchedCount:1};
     };
     let ownerRow;
@@ -382,7 +394,19 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
         try{return realLock?await realLock.run(invoke,options):await invoke(()=>{assert.ok(held);return !lost;});}
         finally{held=false;}
     }};
-    const Node={db,find:()=>query(cards),findOne:({_id})=>query(cards.find(n=>n._id===_id)),
+    const Node={db,find:()=>query(cards),findOne:({_id})=>{
+        const read=query(cards.find(n=>n._id===_id));
+        return {...read,select(fields){if(fields.includes(`+${PIN_FIELD}`))this.readPins=true;return this;},
+            session(current){assert.equal(current,session);this.inTransaction=true;return this;},
+            async lean(){
+                if(this.readPins&&this.inTransaction){
+                    assert.equal(pendingCard?._id,_id);
+                    events.push('read-pins');
+                    return structuredClone(pendingCard);
+                }
+                return read.lean();
+            }};
+    },
         findById:id=>query(cards.find(n=>n._id===id)),updateOne:update(cards,'save-receipt'),
         async findOneAndUpdate(filter,delta){
             owns();assert.ok(stockHealth);assert.equal(active,fault==='same-tag-health-drift');assert.equal(filter._id,P);
@@ -419,7 +443,9 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
             if(fault==='sync-lost')throw Error('lost synthetic sync reply');
             const main=JSON.parse(file(P).bytes);
             if(fault==='readback')main.inbounds.find(row=>row.tag==='vless-in').settings.clients=[];
-            replace(P,'main',JSON.stringify(main,null,2)); // independent post-sync byte pin, not compact candidate
+            // The resolver requires the exact original target bytes. The
+            // dedicated pin-write fault leaves a byte-stable no-op sync.
+            if(fault!=='pin-write-missed')replace(P,'main',JSON.stringify(main,null,2));
             return {status:200,data:JSON.stringify({added:0,removed:0,errors:0,total:users.length})};
         }});
     sync._getUsersForNode=async node=>String(node._id)===P?users:[];
@@ -438,7 +464,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
         }}})});
     const consent=preview=>({expectedPreview:preview.previewId,acceptClientChanges:preview.acceptClientChanges});
     if(edited)card.port=444;else card.xray.extraInbounds.push(addedExtra);
-    return {run,consent,card,cards,links,events,acquisitions,originalPeer,oldMain,initialConfig,file,pin,stages,users,warnings,trust,stageRoster,
+    return {run,consent,card,cards,links,events,acquisitions,originalPeer,oldMain,initialConfig,file,pin,stages,publishedMain,users,warnings,trust,stageRoster,
         context,journalRows,lockRows,legacyRows,legacyOplog,liveService:service,setProbe:fn=>{recoveryProbe=fn;},setFault:value=>{fault=value;},composition,
         restart:()=>{recoveringPanel=true;return newService();},
         peer:()=>[...files].filter(([name])=>!name.startsWith(`${P}:`)),config:()=>config,retained:()=>retained,active:()=>active};
@@ -512,12 +538,165 @@ for(const dedicatedCarrier of [false,true]){
     });
 }
 
-for(const scenario of ['Add with gateway', 'Drop of gateway', 'orphan draft marker', 'peer MAIN drift', 'selected BRIDGE drift',
+// Feed the complete HTTP report to the shipped EJS labels and controller.
+// Only the browser dialog and its two explicit button clicks are modeled.
+async function reviewRelayAdd(report,lang) {
+    const root=join(__dirname,'../../..');
+    const locales=require(`../../locales/${lang}.json`);
+    const html=await require('ejs').renderFile(join(root,'views/partials/rebuild-preview.ejs'),{
+        lang,locales,t:key=>key.split('.').reduce((row,k)=>row?.[k],locales)??key,
+    });
+    const elements=new Map([...html.matchAll(/\bid="(rebuildPreview\w*)"/g)].map(([,id])=>[id,{}]));
+    const dialog=elements.get('rebuildPreview'), apply=elements.get('rebuildPreviewApply');
+    const labels=JSON.parse(html.match(/window\._networkRebuildPreviewI18n = ([^\n]+);/)[1]);
+    const window={_networkRebuildPreviewI18n:labels};
+    const prompts=[];
+    dialog.showModal=()=>{
+        dialog.open=true;
+        assert.equal(apply.hidden,false);
+        const details=elements.get('rebuildPreviewDetails').textContent;
+        assert.match(details,/vless-extra-1/);
+        assert.match(details,/8443/);
+        assert.match(details,/ → /);
+        prompts.push(apply.textContent);
+        queueMicrotask(()=>apply.onclick({detail:1}));
+    };
+    dialog.close=()=>{dialog.open=false;dialog.onclose();};
+    require('node:vm').runInNewContext(readFileSync(join(root,'public/js/rebuild-preview.js'),'utf8'),{
+        window,document:{getElementById:id=>elements.get(id)},
+    });
+    const consent=await window.C3RebuildPreview.confirmDeploy({report,removing:false,lookupNode:()=>null});
+    assert.deepEqual(prompts,[labels.clientChanges.review,labels.clientChanges.apply]);
+    return {...consent};
+}
+
+test('production Add with gateway publishes 8443 directly over the applied shared carrier', async t => {
+    const f=fixture(t,{productionTopology:true,durable:true});
+    f.card.xray.extraInbounds[0].relayExitNodeId=G;
+    const linkPreview=await f.run(true,{nodeId:undefined,nodeSelection:false,linkId:PB});
+    assert.equal(linkPreview.transitBlocked,true);
+    assert.equal(linkPreview.clientChangesConfirmable,undefined);
+    const {base,mount,persistence}=require('./helpers/rebuildOperationFixture');
+    const app=await mount(t,f.liveService,persistence().operations);
+    const response=await app.send(base+'/rebuild/preview',{method:'POST',body:{nodeId:P}}).result;
+    assert.equal(response.status,200);
+    const preview=response.body;
+    assert.equal(preview.clientChangesConfirmable,true);
+    assert.equal(isOrdinaryMembershipConsent({nodeId:P,...f.consent(preview)}),true);
+    assert.deepEqual(preview.extraInboundRelayPaths,[{nodeId:P,inboundTag:'vless-extra-1',
+        path:[{nodeId:B,name:''},{nodeId:G,name:''}]}]);
+    await assert.rejects(f.run(false,{expectedPreview:preview.previewId}),{code:'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE'});
+    assert.deepEqual(f.events,[]);
+    const consent=await reviewRelayAdd(preview,'ru');
+    assert.deepEqual(consent,f.consent(preview));
+    assert.deepEqual(await reviewRelayAdd(preview,'en'),consent);
+    const reply=await app.send(base+'/topology/deploy',{
+        method:'POST',id:f.context.id,body:{nodeId:P,...consent},
+    }).result;
+    assert.equal(reply.status,200);
+    assert.equal(reply.body.allowed,true);
+    const before=JSON.parse(f.oldMain), after=JSON.parse(f.file(P).bytes);
+    const extraTag='vless-extra-1';
+    assert.deepEqual(after.inbounds.find(row=>row.tag==='vless-in'),before.inbounds.find(row=>row.tag==='vless-in'));
+    assert.equal(after.inbounds.find(row=>row.tag===extraTag).port,8443);
+    assert.deepEqual(after.routing.rules.findLast(row=>row.inboundTag?.includes('vless-in')).outboundTag,
+        `rebuild-rp-egress-${PA.slice(-8)}`);
+    assert.equal(after.routing.rules.find(row=>row.ruleTag&&row.inboundTag?.includes(extraTag)).outboundTag,
+        `rebuild-rp-egress-${PB.slice(-8)}`);
+    assert.deepEqual(f.publishedMain,[after]); // no intermediate MAIN with 8443 on Default
+    assert.deepEqual(f.peer(),f.originalPeer);
+    assert.equal(f.events.filter(event=>event==='put').length,1);
+    assert.deepEqual(f.card[publicationField].extras.map(row=>row.tag),[extraTag]);
+    assert.deepEqual(f.card[PIN_FIELD],[PB,BG]);
+    assert.equal(f.events.filter(event=>event==='read-pins').length,1);
+    assert.deepEqual([...f.journalRows.values()].map(row=>row.status),['succeeded']);
+});
+
+for(const fault of ['sync-lost','pin-write-missed']){
+    test(`production Add with gateway resolves ${fault} with atomic applied pins`, async t => {
+        const f=fixture(t,{productionTopology:true,durable:true,fault});
+        f.card.xray.extraInbounds[0].relayExitNodeId=G;
+        const draft=structuredClone(f.card[PIN_FIELD]);
+        const preview=await f.run(true);
+        await assert.rejects(f.run(false,f.consent(preview)),unconfirmed);
+        assert.equal(f.journalRows.get(f.context.id).status,'unknown');
+        assert.equal(f.lockRows.get('apply').membershipOperation,f.context.id);
+        assert.deepEqual(f.card[PIN_FIELD],draft);
+        assert.equal(Object.hasOwn(f.card,publicationField),false);
+        const resolution=f.restart();
+        const resolve=()=>resolution.resolveMembershipOperation(f.context.id,f.context.binding);
+        if(fault==='pin-write-missed'){
+            // Even a positive write ACK does not establish a committed pin.
+            // Reproduce the failure during Resolve before permitting recovery.
+            const unresolved=await resolve();
+            assert.equal(unresolved.status,'unknown');
+            assert.equal(unresolved.reason,'unconfirmed');
+            assert.deepEqual(f.card[PIN_FIELD],draft);
+            assert.ok(f.lockRows.has('apply'));
+            f.setFault(undefined);
+        }
+        assert.equal((await resolve()).status,'succeeded');
+        assert.deepEqual(f.card[PIN_FIELD],[PB,BG]);
+        assert.deepEqual(f.card[publicationField].extras.map(row=>row.tag),['vless-extra-1']);
+        assert.equal(f.events.filter(event=>event==='read-pins').length,fault==='pin-write-missed'?3:1);
+        assert.equal(f.events.filter(event=>event==='put').length,1);
+        assert.equal(f.lockRows.size,0);
+        assert.deepEqual(f.peer(),f.originalPeer);
+    });
+}
+
+test('production Add can reuse the confirmed pins of an existing extra', async t => {
+    const f=fixture(t,{productionTopology:true,retainedScoped:true,dedicatedCarrier:false,durable:true});
+    const retained=structuredClone(f.card[publicationField].extras[0]);
+    f.card.xray.extraInbounds.at(-1).relayExitNodeId=G;
+    const preview=await f.run(true);
+    assert.equal(preview.clientChangesConfirmable,true);
+    assert.equal((await f.run(false,f.consent(preview))).allowed,true);
+    assert.deepEqual(f.card[publicationField].extras[0],retained);
+    assert.deepEqual(f.card[PIN_FIELD],[PB,BG]);
+    assert.deepEqual(f.peer(),f.originalPeer);
+});
+
+for(const scenario of ['peer MAIN drift','selected BRIDGE drift','portal route drift','edited link','pending link',
+    'stale relay source receipt','missing draft pin','wrong draft pin','unapplied link','no journal']){
+    test(`production Add with gateway refuses ${scenario} before dispatch`, async t => {
+        const f=fixture(t,{productionTopology:true,durable:scenario!=='no journal'});
+        f.card.xray.extraInbounds[0].relayExitNodeId=G;
+        const bg=f.links.find(row=>row._id===BG), pa=f.links.find(row=>row._id===PA);
+        if(scenario==='stale relay source receipt')bg.rebuildAppliedMainSha256='0'.repeat(64);
+        if(scenario==='pending link')bg.status='pending';
+        if(scenario==='edited link')pa.rebuildDesiredEdited=true;
+        if(scenario==='missing draft pin')f.card[PIN_FIELD].pop();
+        if(scenario==='wrong draft pin')f.card[PIN_FIELD].push(PA,`draft:${PA}`);
+        const slot=scenario==='peer MAIN drift'?f.file(B):scenario==='selected BRIDGE drift'?f.file(P,'bridge'):
+            scenario==='portal route drift'?f.file(P):null;
+        if(slot){
+            const config=JSON.parse(slot.bytes);
+            if(scenario==='portal route drift')config.routing.rules.at(-1).outboundTag=`rebuild-rp-egress-${PB.slice(-8)}`;
+            else config.log={loglevel:'warning'};
+            slot.bytes=JSON.stringify(config);
+        }
+        if(scenario==='unapplied link'){
+            bg.rebuildApplied=null;
+            await assert.rejects(f.run(true),{code:'REBUILD_EXTRA_INBOUND_RELAY_EXIT_UNREACHABLE'});
+        }else{
+            const preview=await f.run(true);
+            assert.equal(preview.clientChangesConfirmable,scenario==='no journal'?true:undefined);
+            await assert.rejects(f.run(false,{expectedPreview:preview.previewId,acceptClientChanges:preview.acceptClientChanges??'0'.repeat(64)}),
+                {code:'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE'});
+        }
+        assert.deepEqual(f.events,[]);
+        assert.equal(f.journalRows.size,0);
+        assert.equal(f.stages.size,0);
+    });
+}
+
+for(const scenario of ['Add requiring a new carrier', 'Drop of gateway', 'orphan draft marker', 'peer MAIN drift', 'selected BRIDGE drift',
     'primary inbound edit', 'orphan live carrier', 'stale relay source receipt']){
     test(`production membership refuses ${scenario} with no dispatch`, async t => {
         const retainedScoped=['Drop of gateway','peer MAIN drift','selected BRIDGE drift'].includes(scenario);
-        const f=fixture(t,{productionTopology:true,retainedScoped});
-        if(scenario==='Add with gateway')f.card.xray.extraInbounds[0].relayExitNodeId=G;
+        const f=fixture(t,{productionTopology:true,retainedScoped,dedicatedCarrier:retainedScoped||scenario==='Add requiring a new carrier'});
+        if(scenario==='Add requiring a new carrier')f.card.xray.extraInbounds[0].relayExitNodeId=G;
         if(scenario==='Drop of gateway')f.card.xray.extraInbounds=[];
         if(scenario==='orphan draft marker')f.card[PIN_FIELD]=[`draft:${PB}`];
         if(scenario==='primary inbound edit')f.card.port=444;
@@ -535,12 +714,7 @@ for(const scenario of ['Add with gateway', 'Drop of gateway', 'orphan draft mark
         assert.equal(preview.allowed,false);
         assert.equal(preview.clientChangesConfirmable,undefined);
         assert.equal(preview.acceptClientChanges,undefined);
-        const selectors=scenario==='Add with gateway'?[{nodeId:undefined,nodeSelection:false,linkId:PB}]:[];
-        for(const selector of selectors){
-            const linkPreview=await f.run(true,selector);
-            assert.equal(linkPreview.transitBlocked,true);
-            assert.equal(linkPreview.clientChangesConfirmable,undefined);
-        }
+
         await assert.rejects(f.run(false,{expectedPreview:preview.previewId,acceptClientChanges:'0'.repeat(64)}),
             {code:preview.transitBlocked?'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE':'REBUILD_CLIENT_CHANGE'});
         assert.deepEqual(f.events,[]);

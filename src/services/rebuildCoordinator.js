@@ -267,7 +267,7 @@ async function runGraph(d, req, retire = false) {
             progress?.success();
             progress?.start('servers');
             const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,
-                ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,lifecycleCard,scopedInputRefusal,survivingExits}=
+                ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership,lifecycleCard,scopedInputRefusal,survivingExits}=
                 await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor));
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
@@ -364,7 +364,8 @@ async function runGraph(d, req, retire = false) {
                     const exact={kind,tag,inbound};
                     const managedTags=ordinaryMembership===true ? new Set([extraClientRoster.primaryTag,
                         ...(extraClientRoster.applied?.extras??[]).map(row=>row.tag)]) : undefined;
-                    if(matchesMembership(before,after,bridge,exact,extraClientRoster.primaryTag,managedTags)&&proveManagedMembership(extraClientRoster,exact)){
+                    if(matchesMembership(before,after,bridge,exact,extraClientRoster.primaryTag,managedTags,relayMembership)&&
+                        proveManagedMembership(extraClientRoster,exact,relayMembership)){
                         fingerprint.update(linkSnapshotBytes({clientMembership:extraClientRoster}));
                         clientPatch.push([nodeId,kind,tag,inbound]);
                         clientExtraChange={nodeId,added:kind==='added'?[tag]:[],removed:kind==='removed'?[tag]:[],edited:[]};
@@ -380,7 +381,7 @@ async function runGraph(d, req, retire = false) {
             const scoped=liveScoped||desiredScoped||!!transit?.blocked||extraRelayScoped===true;
             const scopedConfirmation=!req.preview&&isOrdinaryScopedPreview(req);
             const lifecycle=memberships.length&&!retire ? admitLifecycle({request:req,nodes,links,preimages,candidates,
-                card:lifecycleCard,transit,extraRelayScoped,membershipChanged:true,ordinaryMain,ordinaryMembership,mayPreserveScopedMembership}) : undefined;
+                card:lifecycleCard,transit,extraRelayScoped,membershipChanged:true,ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership}) : undefined;
             const lifecycleRefusal=lifecycle?.refusal;
             let ordinaryLifecycle;
             if(lifecycle?.change&&equal(lifecycle.change,clientExtraChange)&&protectedChanged&&safeClients&&anchor&&!singleton&&
@@ -582,7 +583,7 @@ async function runGraph(d, req, retire = false) {
             if(ordinaryLifecycle?.activateMembership){
                 if(!confirmedLinks||!clientAccepted)throw fail('REBUILD_PREVIEW_REQUIRED');
                 progress?.start('prepare');
-                d.prepareExtraClientPublication(lifecycle.change);
+                d.prepareExtraClientPublication(lifecycle.change,lifecycle.relayMembership);
                 const status=await ordinaryLifecycle.activateMembership({desired,removed,retirement,candidates,clientAccepted},d.finish);
                 // The owning Apply callback must return normally and dispose
                 // its transports before the lock can attest handback.

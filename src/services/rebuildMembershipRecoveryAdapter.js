@@ -6,7 +6,8 @@ const { observeProfilePins } = require('./rebuildOrdinaryLifecycle');
 const { linkSnapshotBytes, fullLinkRead } = require('./rebuildLinkSnapshot');
 const { publicationField, prepareExtraPublication } = require('./rebuildExtraInboundPublication');
 const { PRIVATE_KEY_SELECT } = require('../utils/vlessEncryption');
-const { PIN_FIELD } = require('./rebuildExtraInboundExitStore');
+const { PIN_FIELD, planSharedRelayMembership } = require('./rebuildExtraInboundExitStore');
+const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const { createMembershipResolution, publicationPreimage, digest } = require('./rebuildMembershipResolution');
 const { membershipWriterDrained } = require('./rebuildMembershipWriterFence');
 const { realityEndpoints } = require('./rebuildRealityFingerprint');
@@ -152,6 +153,12 @@ function createMembershipRecoveryAdapter({ Link, Node, locks, installedStates, o
                     const {kind,tag} = e.publication;
                     update = prepareExtraPublication(card,config,{nodeId:e.nodeId,edited:[],
                         added:kind === 'add' ? [tag] : [], removed:kind === 'drop' ? [tag] : []})?.update;
+                    if (update && kind === 'add' && card.xray?.extraInbounds?.some(row => row.inboundTag === tag && row.relayExitNodeId != null)) {
+                        const graph = compileRebuildGraph({ nodes:cards, links:activeLinks, affectedNodeIds:ids, refuseAmbiguousDefault:true });
+                        const relayMembership = planSharedRelayMembership(graph,e.nodeId,tag);
+                        if (!relayMembership || !config.routing?.rules?.some(rule => equal(rule,relayMembership.rule))) return { reason:'mismatch' };
+                        update.$set[PIN_FIELD] = relayMembership.pins;
+                    }
                     if (!update || digest(update) !== e.publication.sha256) return { reason:'mismatch' };
                 }
                 const second = await sample();

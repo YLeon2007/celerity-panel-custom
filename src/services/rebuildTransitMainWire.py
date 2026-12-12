@@ -55,6 +55,15 @@ _UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 _NODE_ID = re.compile(r'[0-9a-f]{24}')
 _STEP = re.compile(r'step-([1-9][0-9]{0,2})')
 _CUTOVER_STEP = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}')
+_AUTHORITY = 'REBUILD_MAIN_AUTHORITY_UNPROVED'
+_HOLD_CHECKS = frozenset(('machine-id', 'agent-config', 'agent-runtime', 'authority-pin', 'loaded-agent'))
+_MANAGER_CHECKS = frozenset({
+    'list-jobs', 'active-invocations', 'shutdown.target:ActiveState',
+    *(f'{unit}:{field}' for unit in ('cc-agent.service', 'xray.service') for field in (
+        'RequiredBy RequisiteOf BoundBy UpheldBy ConsistsOf TriggeredBy PropagatesStopTo PropagatesReloadTo '
+        'StopPropagatedFrom OnSuccess OnFailure StopWhenUnneeded RefuseManualStop RefuseManualStart Requires '
+        'BindsTo Wants Conflicts ConflictedBy ActiveState PartOf Triggers Upholds Requisite UnitFile UnitLayout').split()),
+})
 _SCOPE_FIELDS = ('scope', 'operationId', 'fenceId', 'planDigest', 'nodeId')
 _SMALL_FRAME = 1024  # including LF
 _B64_MAX = 4 * ((MAX_MAIN + 2) // 3)
@@ -332,6 +341,7 @@ class HostMainWire:
         self._rollover = rollover
         require(scoped_stop is None or not rollover, REQUEST)
         self._scope = None if scoped_stop is None else _scope_binding(scoped_stop)
+        self._opening = False
         require(rollback_steps is None or not rollover, REQUEST)
         self._rollback = None if rollback_steps is None else _rollback_pins(rollback_steps)
         require(self._scope is None or self._rollback is None or all(not pin[2] for _, pin in self._rollback), REQUEST)
@@ -457,7 +467,9 @@ class HostMainWire:
                 flock.check()
                 channel.remaining()
 
+            self._opening = True
             confirm()
+            self._opening = False
             channel.ok()
             steps = 0
             bound_steps = set()
@@ -546,10 +558,14 @@ class HostMainWire:
                     # exchange can do so; every exception here still exits 1.
                     code = error.code if isinstance(error, WindowError) else None
                     refusal = {'ok': False, 'reason': code if type(code) is str and code in _REASONS else UNKNOWN}
-                    if isinstance(error, ManagerScopeError) and self._scope is None:
-                        refusal['checks'] = error.checks  # fixed property identifiers, not systemctl values
+                    if isinstance(error, ManagerScopeError) and (self._scope is None or self._opening):
+                        checks = error.checks
+                        if (refusal['reason'] == _AUTHORITY and type(checks) is list and 0 < len(checks) <= len(_MANAGER_CHECKS)
+                                and all(type(item) is str and item in _MANAGER_CHECKS for item in checks)):
+                            refusal['checks'] = checks
                     elif type(error) is WindowError:
                         allowed = {RECONCILE_UNPROVED: RECONCILE_CHECKS,
+                                   _AUTHORITY: _HOLD_CHECKS if self._scope is not None and self._opening else (),
                                    'REBUILD_DIRECT_RECEIPT_UNPROVED': _DIRECT_CHECKS}.get(refusal['reason'], ())
                         check = error.check_id
                         if type(check) is str and check in allowed:

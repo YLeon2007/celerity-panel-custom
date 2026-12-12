@@ -132,6 +132,22 @@ test('scoped held exec retains a terminal refusal when exit and reply arrive in 
     assert.equal(f.socket.closed, true);
 });
 
+test('scoped hold diagnostics survive a terminal exit in the same turn', async t => {
+    const f = await fixture(t);
+    const held = await f.open({ maxFrameBytes: 1024, attestExit: true, scopedMainDiagnostics: true });
+    const pending = held.request({ action: 'hold' });
+    await turn();
+    const checks = ['cc-agent.service:UnitFile'];
+    f.data(JSON.stringify({ ok: false, reason: 'REBUILD_MAIN_AUTHORITY_UNPROVED', checks }) + '\n');
+    f.channel.emit('exit', 1);
+    await assert.rejects(pending, cause => {
+        assert.deepEqual(require('../rebuildOrdinaryScopedNativeDiagnostics').holdDetailForError(cause), { check: checks[0], checks });
+        return true;
+    });
+    await held.abortAndDrain();
+    assert.equal(f.socket.closed, true);
+});
+
 test('held exec serializes JSON lines, verifies each frame and joins terminal evidence', async t => {
     const f = await fixture(t);
     const gates = [Promise.withResolvers(), Promise.withResolvers()];

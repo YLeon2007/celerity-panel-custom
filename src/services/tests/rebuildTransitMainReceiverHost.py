@@ -35,6 +35,70 @@ def scope_row(name, props, **values):
 
 
 class PackagedReceiver(unittest.TestCase):
+    def test_unit_file_mode_controls_trust_for_both_services(self):
+        # Model root ownership and trusted parents only. Both modes, reads,
+        # link count and file generation come from the same real inode.
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            fstat, lstat = os.fstat, Path.lstat
+
+            def owned(info):
+                return SimpleNamespace(st_uid=0, **{k: getattr(info, k) for k in (
+                    'st_gid', 'st_mode', 'st_size', 'st_nlink', 'st_dev', 'st_ino', 'st_ctime_ns')})
+
+            def named(path):
+                if path == directory or path in directory.parents:
+                    return SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+                return owned(lstat(path))
+
+            for name in (UNIT, XRAY):
+                fragment = directory / name
+                fragment.write_bytes(b'[Service]\n')
+                fragment.chmod(0o666)
+                with self.subTest(name=name), patch.object(host, '_UNIT_DIR', directory), \
+                        patch.object(os, 'fstat', lambda fd: owned(fstat(fd))), patch.object(Path, 'lstat', named):
+                    with self.assertRaises(ManagerScopeError) as error:
+                        host._layout(name, {'FragmentPath': str(fragment)})
+                    self.assertEqual(error.exception.checks, [name + ':UnitFile'])
+                    fragment.chmod(0o644)
+                    self.assertEqual(host._trusted_file(fragment, 16384)[0], b'[Service]\n')
+
+    def test_scoped_hold_refuses_untrusted_unit_and_only_sends_known_checks(self):
+        from rebuildTransitMainWire import HostMainWire, _MANAGER_CHECKS
+        from rebuildTransitMainSession import HostMainFlock
+        from socket import socketpair
+        scope = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+        binding = dict(scope=scope, operationId=scope, fenceId=scope, planDigest='a'*64, nodeId='b'*24)
+        base = {'ok': False, 'reason': AUTHORITY}
+        for fault, expected in [
+            ('mode', {'checks': ['cc-agent.service:UnitFile']}),
+            ('manager', {'checks': ['list-jobs', 'xray.service:Wants']}),
+            ('full', {'checks': sorted(_MANAGER_CHECKS)}),
+            ('config', {'checkId': 'agent-config'}), ('unknown', {}), ('mixed', {}),
+        ]:
+            a, b = socketpair()
+            with self.subTest(fault=fault), a, b, tempfile.TemporaryDirectory() as root:
+                def hold(end):
+                    if fault == 'mode':
+                        row = {'FragmentPath': '/etc/systemd/system/cc-agent.service'}
+                        with patch.object(host, '_trusted_file', side_effect=WindowError(AUTHORITY)):
+                            host._layout(UNIT, row)
+                    if fault == 'manager':
+                        raise ManagerScopeError(['list-jobs', 'xray.service:Wants'])
+                    if fault == 'mixed':
+                        raise ManagerScopeError(['list-jobs', 'xray.service:Wants=private'])
+                    if fault == 'full':
+                        raise ManagerScopeError(_MANAGER_CHECKS)
+                    raise WindowError(AUTHORITY, check_id='agent-config' if fault == 'config' else '/private')
+                wire = HostMainWire(lambda *_: self.fail('no writer'), scoped_stop=binding)
+                a.settimeout(2)
+                a.sendall(b'{"action":"hold"}\n')
+                self.assertEqual(wire.serve_held(b.fileno(), b.fileno(), deadline=time.monotonic()+2,
+                                 lock_factory=lambda: HostMainFlock(root), verify_hold=hold), 1)
+                data = a.recv(2048)
+                self.assertTrue(data.endswith(b'\n'))
+                self.assertEqual(json.loads(data), dict(base, **expected))
+
     def test_config_advance_needs_the_exact_staged_generation_without_repinning_boot(self):
         cfg = lambda tags: json.dumps({'inbound_tag': 'vless-in', 'inbounds': [{'tag': t, 'flow': ''} for t in tags]}).encode()
         metadata = (0o600, 0, 0)

@@ -116,7 +116,10 @@ def _trusted_file(path, limit):
 def _layout(name, row):
     fragment = _UNIT_DIR / name
     require(row['FragmentPath'] == str(fragment), AUTHORITY)
-    _trusted_file(fragment, 16384)
+    try:
+        _trusted_file(fragment, 16384)
+    except (OSError, WindowError):
+        raise ManagerScopeError((f'{name}:UnitFile',)) from None
     if name == UNIT:
         require(not row['DropInPaths'] and EXPECTED_EXEC.fullmatch(row['ExecStart'])
                 and not any(row[k] for k in AGENT_EMPTY if k in row), AUTHORITY)
@@ -202,7 +205,12 @@ def verify_manager_scope(deadline):
         if issues:
             raise ManagerScopeError(issues)
         for name, row in rows.items():
-            _layout(name, row)
+            try:
+                _layout(name, row)
+            except ManagerScopeError:
+                raise
+            except (OSError, UnicodeError, WindowError):
+                raise ManagerScopeError((f'{name}:UnitLayout',)) from None
             require(row['Type'] == 'simple' and row['KillMode'] == 'control-group' and row['ControlPID'] == '0'
                     and row['PrivateNetwork'] == 'no' and row['WorkingDirectory'] in ('', '/')
                     and not any(row[k] for k in _SCOPE_EMPTY)

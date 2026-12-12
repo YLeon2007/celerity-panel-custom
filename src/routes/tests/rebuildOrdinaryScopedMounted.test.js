@@ -28,7 +28,7 @@ const { createCutoverArtifactStore } = require('../../services/rebuildTransitCut
 const { prepareExtraPublication, publicationField } = require('../../services/rebuildExtraInboundPublication');
 const { PIN_FIELD } = require('../../services/rebuildExtraInboundExitStore');
 const { field: accountMapField } = require('../../services/rebuildAccountApply');
-const { ordinaryScopedReasons } = require('../../services/rebuildOrdinaryScopedRefusals');
+const { ordinaryScopedReasons, markScopeFailure } = require('../../services/rebuildOrdinaryScopedRefusals');
 const { markNativeFailure } = require('../../services/rebuildOrdinaryScopedNativeDiagnostics');
 
 const privateObservation = 'fixture-private observation payload';
@@ -621,6 +621,31 @@ const addresses = { fallbackIP: '192.0.2.254', geoIPs: { 'geoip:ru': '198.51.100
 const nativeReady = ({ plan }, noEffect) => ({ binding: plan.planDigest, addresses,
     bootstraps: new Map(plan.steps.map(({ nodeId }) => [nodeId, {}])),
     readHost: noEffect, testMain: noEffect, verifyReconciled: noEffect, verifyOpening: noEffect, async verifyPreviewOpening() {} });
+
+test('mounted node Preview retains only closed opening checks and does not dispatch', async t => {
+    const code = ordinaryScopedReasons.WINDOW_READINESS;
+    const detail = { code: 'SCOPE:ACQUIRE', reason: 'OPEN', nodeId: P };
+    const check = 'cc-agent.service:UnitFile';
+    let extra;
+    const m = await mountStockScoped(t, (...args) => ({ ...nativeReady(...args), async verifyPreviewOpening() {
+        throw markScopeFailure(privateObservationError(), { ...detail, ...extra, raw: privateObservation });
+    } }));
+    const before = m.snapshot();
+    for (const [fields, expected] of [
+        [{ check, checks: [check] }, { check, checks: [check] }],
+        [{ check: 'agent-config' }, { check: 'agent-config' }],
+        [{ check, checks: [check, privateObservation] }, {}],
+    ]) {
+        extra = fields;
+        const preview = await m.send('/rebuild/preview', { nodeId: P });
+        assert.deepEqual([preview.status, preview.body.allowed, preview.body.transitBlocked], [200, false, true]);
+        assert.deepEqual(preview.body.transitRefusal, { code, detail: { ...detail, ...expected } });
+        assert.ok(!JSON.stringify(preview.body).includes(privateObservation));
+    }
+    assert.deepEqual(m.snapshot(), before);
+    assert.ok(!m.events.includes('unexpected-effect') && !m.events.includes('storage'));
+    assert.deepEqual(readdirSync(m.privateRoot), []);
+});
 
 test('mounted Preview and Apply identify missing Python stdlib on a chain peer before opening any window', async t => {
     const faults = {};
