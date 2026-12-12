@@ -29,14 +29,15 @@ function isOrdinaryMembershipConsent({nodeId,expectedPreview,acceptClientChanges
 }
 // The authenticated part of the existing Preview ID selects acquisition.
 // Confirmation still recomputes the entire token under the original owner.
-const ordinaryScopedTag=(selector,linkVersion,tail)=>createHmac('sha256',previewKey)
-    .update(JSON.stringify(['ordinary-scoped-lock-v1',selector,linkVersion,tail])).digest('hex').slice(0,32);
+const ordinaryScopedTag=(selector,linkVersion,tail,naming)=>createHmac('sha256',previewKey)
+    .update(JSON.stringify([naming?'ordinary-scoped-naming-lock-v1':'ordinary-scoped-lock-v1',selector,linkVersion,tail])).digest('hex').slice(0,32);
 const ordinaryScopedSelector=req=>req.nodeSelection===true?['node',req.nodeId]:['link',req.linkId];
-function isOrdinaryScopedPreview(req) {
+function isOrdinaryScopedPreview(req,naming=false) {
     const selector=ordinaryScopedSelector(req), token=req.expectedPreview;
     if(!/^[a-f0-9]{24}(?![\s\S])/.test(selector[1]??'')||typeof token!=='string'||
         !/^[a-f0-9]{128}(?![\s\S])/.test(token))return false;
-    const tag=ordinaryScopedTag(selector,token.slice(0,64),token.slice(96));
+    if(naming&&selector[0]!=='node')return false;
+    const tag=ordinaryScopedTag(selector,token.slice(0,64),token.slice(96),naming);
     return timingSafeEqual(Buffer.from(tag,'hex'),Buffer.from(token.slice(64,96),'hex'));
 }
 const fail = code => Object.assign(new Error(code), {code});
@@ -269,7 +270,7 @@ async function runGraph(d, req, retire = false) {
             if(retire)checkRetirementLinks(links);
             progress?.success();
             progress?.start('servers');
-            const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,
+            const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,extraNamingChanges,
                 ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership,lifecycleCard,scopedInputRefusal,survivingExits}=
                 await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor));
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
@@ -353,7 +354,22 @@ async function runGraph(d, req, retire = false) {
                 report.push(entry);
             }
 
-            const protectedChanged=report.some(n=>n.profiles.some(p=>p.protectedChanged));
+            const profileClientsChanged=report.some(n=>n.profiles.some(p=>p.protectedChanged));
+            const naming=extraNamingChanges?.length ? extraNamingChanges : undefined;
+            if(naming){
+                let row=clientChanges.find(change=>change.nodeId===req.nodeId);
+                if(!row){
+                    row={nodeId:req.nodeId,nodeName:d.nodeName?.(req.nodeId)??'',inbounds:[]};
+                    clientChanges.push(row);
+                }
+                for(const {tag,port,changes,patch} of naming){
+                    const inbound=row.inbounds.find(value=>value.tag===tag);
+                    if(inbound)inbound.changes.push(...changes);
+                    else row.inbounds.push({tag,port,changes});
+                    clientPatch.push([req.nodeId,'extra-naming',patch]);
+                }
+            }
+            const protectedChanged=profileClientsChanged||!!naming;
             let clientExtraChange;
             if(nodeSelected&&memberships.length===1&&memberships[0].nodeId===req.nodeId&&
                 extraClientRoster?.nodeId===req.nodeId&&typeof d.prepareExtraClientPublication==='function'&&
@@ -395,12 +411,13 @@ async function runGraph(d, req, retire = false) {
                 await verify();
                 return true;
             }
-            const scopedConfirmation=!req.preview&&isOrdinaryScopedPreview(req);
+            const scopedNamingConfirmation=!req.preview&&isOrdinaryScopedPreview(req,true);
+            const scopedConfirmation=!req.preview&&(scopedNamingConfirmation||isOrdinaryScopedPreview(req));
             const lifecycle=memberships.length&&!retire ? admitLifecycle({request:req,nodes,links,preimages,candidates,
                 card:lifecycleCard,transit,extraRelayScoped,membershipChanged:true,ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership}) : undefined;
             const lifecycleRefusal=lifecycle?.refusal;
             let ordinaryLifecycle;
-            if(lifecycle?.change&&equal(lifecycle.change,clientExtraChange)&&protectedChanged&&safeClients&&anchor&&!singleton&&
+            if(lifecycle?.change&&!naming&&equal(lifecycle.change,clientExtraChange)&&protectedChanged&&safeClients&&anchor&&!singleton&&
                 (!scoped||lifecycle.preservesScoped)&&!scopedConfirmation&&!accountScope&&!removed.length&&!kcpVersions?.length&&!req.remove&&clientAuthority!==false&&d.activateSerial){
                 ordinaryLifecycle=await d.inspectOrdinaryLifecycle?.({nodes,links,preimages,candidates,lifecycle,anchor,singleton,checkSnapshot});
                 if(scoped&&!ordinaryLifecycle?.activateMembership)ordinaryLifecycle=undefined;
@@ -428,16 +445,18 @@ async function runGraph(d, req, retire = false) {
                 }
             }
             const accountExitPreviewOnly=accountScope&&!accountActivation;
+            const namingOnly=!!naming&&exactProfiles&&!profileClientsChanged&&!retire&&!req.remove&&!removed.length&&
+                !accountScope&&!kcpVersions?.length&&!scopedConfirmation&&typeof d.publishExtraNaming==='function';
             let ordinaryScoped, scopedRefusal;
-            if((extraRelayScoped||scopedConfirmation)&&!lifecycleRefusal&&!ordinaryLifecycle){
+            if((extraRelayScoped||scopedConfirmation)&&!lifecycleRefusal&&!ordinaryLifecycle&&!namingOnly){
                 if(!extraRelayScoped)scopedRefusal=scopedReason.SCOPE_MISSING;
-                else if(retire||req.remove||accepts)scopedRefusal=scopedReason.REQUEST;
+                else if(retire||req.remove||accepts&&!scopedNamingConfirmation)scopedRefusal=scopedReason.REQUEST;
                 else if(!req.preview&&!scopedConfirmation)scopedRefusal=scopedReason.CONFIRMATION_REQUIRED;
                 else if(!anchor)scopedRefusal=scopedReason.ANCHOR;
                 else if(singleton)scopedRefusal=scopedReason.COMPONENT_SCOPE;
                 else if(removed.length)scopedRefusal=scopedReason.REMOVED_LINKS;
                 else if(memberships.length)scopedRefusal=scopedReason.MEMBERSHIP;
-                else if(protectedChanged)scopedRefusal=scopedReason.PROTECTED_CLIENTS;
+                else if(profileClientsChanged)scopedRefusal=scopedReason.PROTECTED_CLIENTS;
                 else if(!safeClients)scopedRefusal=scopedReason.CLIENT_SAFETY;
                 else if(accountScope){
                     scopedRefusal=scopedInputRefusal===scopedReason.ACCOUNT_EXITS ? scopedReason.ACCOUNT_EXITS
@@ -447,7 +466,7 @@ async function runGraph(d, req, retire = false) {
                 else if(typeof d.inspectOrdinaryScoped!=='function')scopedRefusal=scopedReason.INSPECTION;
                 else {
                     const inspection=await d.inspectOrdinaryScoped({nodes,links,preimages,candidates,
-                        anchor,linkVersion,checkSnapshot:()=>checkSnapshot(true)});
+                        anchor,linkVersion,naming,checkSnapshot:()=>checkSnapshot(true)});
                     const nativeRefusal=projectNativeTransitRefusal(inspection);
                     if(isOrdinaryScopedRefusal(inspection))scopedRefusal=inspection;
                     else if(nativeRefusal)scopedRefusal=nativeRefusal;
@@ -485,14 +504,14 @@ async function runGraph(d, req, retire = false) {
                 ? await d.checkSerialRouting(transitPreimages,candidates,mainSteps) : [];
             const routingNodes=new Set(routingRequired);
             for(const entry of report)if(routingNodes.has(entry.nodeId))entry.routingServiceRequired=true;
-            const transitBlocked=!!lifecycleRefusal||(scoped||scopedConfirmation)&&!ordinaryLifecycle&&!ordinaryScoped&&!serial&&!scopedNoOp;
+            const transitBlocked=!!lifecycleRefusal||(scoped||scopedConfirmation)&&!ordinaryLifecycle&&!ordinaryScoped&&!serial&&!scopedNoOp&&!namingOnly;
             if(serial)fingerprint.update(JSON.stringify(['scoped-main-v1',mainSteps.map(({nodeId,phase,kind})=>[nodeId,phase,kind])]));
             if(scopedNoOp)fingerprint.update('scoped-no-op-v1');
             const extra=d.nodeRole&&extraInboundExitDiff(links,observedMain,candidates,d.nodeRole,d.nodeName);
             // Admit only the selected connected portal's composed override
             // delta. Both BRIDGEs and every peer profile must still match.
             const nodeRoutingOnly=req.clientConfirmationOnly&&nodeSelected&&!singleton&&anchor&&!removed.length&&
-                !scoped&&!accountScope&&!protectedChanged&&extra?.routingOnlyNodes.has(req.nodeId)&&
+                !scoped&&!accountScope&&!profileClientsChanged&&extra?.routingOnlyNodes.has(req.nodeId)&&
                 preimages.every(({nodeId,profile,config})=>nodeId===req.nodeId&&profile==='main'||
                     equal(config,pairs.get(nodeId).find(p=>p.profile===profile).config));
             const nodeSelectionDisabled=req.clientConfirmationOnly&&!protectedChanged&&!scoped&&!scopedConfirmation&&!accountScope&&!nodeRoutingOnly;
@@ -502,12 +521,14 @@ async function runGraph(d, req, retire = false) {
             if(ordinaryLifecycle)report.find(row=>row.nodeId===req.nodeId).mainRestartCount=1;
             // The fixed-roster pair writer is never a fallback for Add/Drop.
             const admissible=(!memberships.length||!!ordinaryLifecycle)&&protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
-                (!scoped||!!ordinaryLifecycle?.activateMembership)&&!accountScope&&!routingNodes.size&&singletonCompatible&&(nodeSelected||!!explicitAnchor)&&clientAuthority!==false;
+                (!naming||namingOnly||profileClientsChanged||nodeRoutingOnly||!!ordinaryScoped)&&
+                (!scoped||!!ordinaryLifecycle?.activateMembership||namingOnly||ordinaryScoped&&!!naming)&&
+                !accountScope&&!routingNodes.size&&singletonCompatible&&(nodeSelected||!!explicitAnchor)&&clientAuthority!==false;
             // Bind exactly the safe detail shown to the operator, including
             // node names, alongside the private patch (which binds previewId).
             if(admissible)fingerprint.update(JSON.stringify(['rebuild-client-changes-v1',clientChanges]));
             const detail=fingerprint.digest('hex');
-            const previewId=linkVersion+(ordinaryScoped?ordinaryScopedTag(ordinaryScopedSelector(req),linkVersion,detail.slice(32))+detail.slice(32):detail);
+            const previewId=linkVersion+(ordinaryScoped?ordinaryScopedTag(ordinaryScopedSelector(req),linkVersion,detail.slice(32),!!naming)+detail.slice(32):detail);
             let consent=admissible?createHmac('sha256',previewKey).update('rebuild-client-patch-v1\0')
                 .update(previewId).update(linkSnapshotBytes({clientPatch})).digest('hex'):undefined;
             if(consent&&ordinaryLifecycle?.activateMembership){
@@ -543,7 +564,7 @@ async function runGraph(d, req, retire = false) {
             if(req.preview){
                 if(nodeSelectionDisabled)throw fail('REBUILD_NODE_SELECTION_DISABLED');
                 await checkSnapshot();
-                if(d.checkActivation&&!accountActivation&&!ordinaryScoped&&!(transitBlocked&&scopedRefusal)){await verify(); await d.checkActivation(nodes,retirement,{transitBlocked:scoped,
+                if(d.checkActivation&&!accountActivation&&!ordinaryScoped&&!namingOnly&&!(transitBlocked&&scopedRefusal)){await verify(); await d.checkActivation(nodes,retirement,{transitBlocked:scoped,
                     ...(admissible&&{clientConsentPreview:true}),
                     ...(accountExitPreviewOnly&&{accountExitPreviewOnly:true})});}
                 await checkSnapshot();
@@ -566,11 +587,23 @@ async function runGraph(d, req, retire = false) {
             await verify();
             progress?.success();
             if(ordinaryScoped){
-                if(!confirmedLinks||!scopedConfirmation)throw fail('REBUILD_PREVIEW_REQUIRED');
+                if(!confirmedLinks||!scopedConfirmation||naming&&!clientAccepted)throw fail('REBUILD_PREVIEW_REQUIRED');
                 progress?.start('prepare');
                 const outcome=await ordinaryScoped.activate({desired,removed,retirement,candidates},verify);
                 // Preserve an outcome object whose identity the lock may attest.
                 return outcome.status==='applied'?result:outcome;
+            }
+            if(namingOnly){
+                if(!confirmedLinks||!clientAccepted)throw fail('REBUILD_PREVIEW_REQUIRED');
+                progress?.start('finish');
+                await d.publishExtraNaming(async()=>{
+                    await verify();
+                    await checkSnapshot();
+                    for(const {nodeId,profile,config} of preimages){
+                        if(!equal(await d.read(nodeId,profile,true),config))throw fail('REBUILD_PREVIEW_CHANGED');
+                    }
+                });
+                return result;
             }
             if(accountActivation){
                 if(!confirmedLinks)throw fail('REBUILD_PREVIEW_REQUIRED');

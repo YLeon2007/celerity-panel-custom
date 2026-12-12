@@ -299,3 +299,50 @@ test('same-tag portal extra readback mismatch leaves the original publication an
     assert.ok(!f.trace.some(event=>['extra:settle','commit','nodes:invalidate','sub:invalidate'].includes(event)));
     assert.equal(await subscribeRaw(f),baseline);
 });
+
+const oldLabel='Старый вход';
+for (const [label, uniqueName] of [['🚀 Новый вход', true], ['🚀 Новый вход', false], [oldLabel, true]]) {
+    test(`subscriber naming draft needs exact consent (${label}, ${uniqueName})`, async t=>{
+        t.mock.method(require('../../services/rebuildMode'),'isRebuildEnabled',()=>true);
+        const f=mount(t,{subscription:true,extraInstalled:true,extraNaming:{label:oldLabel,uniqueName:false}});
+        const node=f.cards[0], selector={nodeId:P};
+        const original=structuredClone(f.profiles), links=structuredClone(f.rows);
+        const publication=structuredClone(node[publicationField]);
+        const name=body=>decodeURIComponent(new URL(body.split('\n').find(row=>row.includes(`:${extra.port}?`))).hash.slice(1));
+        const baseline=await subscribeRaw(f);
+        assert.match(name(baseline), /Portal \(Старый вход\)$/);
+        Object.assign(node.xray.extraInbounds[0],{label,uniqueName});
+        // A subscriber-only setting absent from Xray must not ride along.
+        node.xray.extraInbounds[0].fingerprint='chrome';
+        const {status,body:report}=await f.preview(selector);
+        assert.equal(status,200,JSON.stringify(report));
+        assert.equal(report.allowed,false);
+        assert.equal(report.clientChangesConfirmable,true);
+        assert.deepEqual(report.clientChanges[0].inbounds,[{tag:extra.inboundTag,port:extra.port,changes:[
+            ...(label!==oldLabel?[{field:'label',before:oldLabel,after:label}]:[]),
+            ...(uniqueName?[{field:'uniqueName',before:false,after:true}]:[]),
+        ]}]);
+        assert.equal((await f.confirm({...report,acceptClientChanges:null},selector)).status,409);
+        assert.equal((await f.confirm({...report,acceptClientChanges:'f'.repeat(64)},selector)).status,409);
+        node.xray.extraInbounds[0].label='🧭 Другое имя';
+        assert.equal((await f.confirm(report,selector)).body.error.code,'REBUILD_PREVIEW_CHANGED');
+        assert.deepEqual(node[publicationField],publication);
+        assert.deepEqual(f.trace,[]);
+        assert.equal(await subscribeRaw(f),baseline);
+        node.xray.extraInbounds[0].label=label;
+        f.hooks.refusePublication=true;
+        assert.equal((await f.confirm(report,selector)).body.error.code,'REBUILD_LINK_CHANGED');
+        assert.deepEqual(node[publicationField],publication);
+        assert.deepEqual(f.trace,[]);
+        assert.equal(await subscribeRaw(f),baseline);
+        delete f.hooks.refusePublication;
+        const result=await f.confirm(report,selector);
+        assert.equal(result.status,200,JSON.stringify(result.body));
+        assert.deepEqual(f.profiles,original);
+        assert.deepEqual(f.rows,links);
+        assert.deepEqual(f.trace,['extra:settle','commit','nodes:invalidate','sub:invalidate']);
+        assert.deepEqual(node[publicationField].extras[0].client,{...publication.extras[0].client,label,uniqueName});
+        const expected=uniqueName?label:`${node.name} (${label})`;
+        assert.equal(name(await subscribeRaw(f)),`${node.flag || ''} ${expected}`.trim());
+    });
+}

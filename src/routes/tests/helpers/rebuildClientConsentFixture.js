@@ -30,7 +30,7 @@ const query = get => ({ select() { return this; }, read() { return this; }, read
     lean: async () => structuredClone(get()) });
 
 function mount(t, { installed = false, draft = false, empty = false, subscription = false, extraInstalled = false,
-    observe = (_req,res,next) => next(), operations, scopedMembership = false, selectedMainReader } = {}) {
+    extraNaming = {}, observe = (_req,res,next) => next(), operations, scopedMembership = false, selectedMainReader } = {}) {
     t.mock.method(generator, 'buildPanelInlineCertificate', () => null);
     const key = generateX25519KeysLocal();
     const cards = [P,R,B].map((_id, i) => ({ _id, name: ['Portal','Relay','Bridge'][i], active: true, type:'xray',
@@ -40,7 +40,7 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
             realityDest:'old-target.fixture.invalid:443', realityShortIds:['0123456789abcdef'],
             realityPrivateKey:key.privateKey, realityPublicKey:key.publicKey,
         } }));
-    if(extraInstalled)cards[0].xray.extraInbounds=[{...extra}];
+    if(extraInstalled)cards[0].xray.extraInbounds=[{...extra,...extraNaming}];
     if(scopedMembership)cards[0].xray={inboundTag:'vless-in',apiPort:61000,security:'tls',tlsSource:'self-signed',
         transport:'tcp',extraInbounds:extraInstalled?[{...extra}]:[]};
     const downstream='7'.repeat(24);
@@ -99,8 +99,12 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
                 [P,card.active,card.type,card.ip,card.cascadeRole]);
             assert.deepEqual(filter[publicationField],Object.hasOwn(card,publicationField)
                 ? {$eq:card[publicationField],$exists:true} : {$exists:false});
-            assert.ok(trace.includes(`readback:${P}:main`));
             assert.deepEqual(Object.keys(update.$set ?? update.$unset),[publicationField]);
+            if (update.$set?.[publicationField]?.extras.some(row =>
+                !card[publicationField]?.extras.some(old => old.tag === row.tag && old.inboundSha256 === row.inboundSha256))) {
+                assert.ok(trace.includes(`readback:${P}:main`));
+            }
+            if (hooks.refusePublication) return {acknowledged:true,matchedCount:0};
             if(update.$set)card[publicationField]=structuredClone(update.$set[publicationField]);
             else delete card[publicationField];
             trace.push('extra:settle');
@@ -115,6 +119,7 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
         }},
         async updateOne({_id},update){held();Object.assign(rows.find(row=>row._id===_id),update.$set);trace.push(`link:${_id}`);
             return {acknowledged:true,matchedCount:1};}, deleteMany:()=>assert.fail('unexpected deletion')};
+    model.db=Link.db;
     const State={find:({node})=>query(()=>states.filter(s=>node.$in.includes(s.node))),
         async updateOne(){held();trace.push('state');return {matchedCount:1};}};
     const readArgs={find:()=>query(()=>[])};

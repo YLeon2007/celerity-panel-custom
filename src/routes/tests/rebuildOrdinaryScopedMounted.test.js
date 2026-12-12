@@ -1230,24 +1230,41 @@ for (const unsetMode of [false, true]) test('mounted scoped forward and inverse 
     const readCard = () => BSON.deserialize(raw(store.current.nodes.get(P)));
     const openingPublication = readCard()[publicationField];
     const pathPins = [FIRST, MIDDLE, EAST_EDGE, GEO_EDGE].sort();
-    const saveDraft = await store.Node.collection.updateMany({ _id: readCard()._id },
-        { $set: { [PIN_FIELD]: [...pathPins, ...pathPins.map(id => `draft:${id}`)] } });
+    const draft = readCard();
+    if (!unsetMode) Object.assign(draft.xray.extraInbounds.find(row => row.inboundTag === tag), { label: '🚀 Восток', uniqueName: true });
+    const saveDraft = await store.Node.collection.updateMany({ _id: draft._id },
+        { $set: { xray: draft.xray, [PIN_FIELD]: [...pathPins, ...pathPins.map(id => `draft:${id}`)] } });
     assert.equal(saveDraft.modifiedCount, 1);
     const diagnostic = response => JSON.stringify({ code: response.body.error?.code, outcome: response.body.applyOutcome,
         commits: store.commits.length, storageCalls: events.filter(event => event === 'storage').length,
         frameActions: host.frames.map(([, action]) => action), phases: host.phases });
     let lastPreview;
     async function apply(leg) {
-        const frameOffset = host.frames.length, phaseOffset = host.phases.length;
+        const frameOffset = host.frames.length;
         const traceOffset = store.trace.length;
         const oldScopes = new Set(host.scopes), before = estate(), card = readCard();
         const preview = await send('/rebuild/preview', { nodeId: P });
         assert.equal(preview.status, 200);
-        assert.equal(preview.body.allowed, true, diagnostic(preview));
+        assert.equal(preview.body.allowed, unsetMode, diagnostic(preview));
+        if (!unsetMode) {
+            assert.equal(preview.body.clientChangesConfirmable, true, JSON.stringify(preview.body.clientChanges));
+            assert.deepEqual(preview.body.clientChanges[0].inbounds[0].changes.map(change => change.field), ['label', 'uniqueName']);
+            assert.equal((await send('/topology/deploy', { nodeId: P, expectedPreview: preview.body.previewId }, randomUUID())).status, 409);
+            const consent = { nodeId: P, expectedPreview: preview.body.previewId, acceptClientChanges: preview.body.acceptClientChanges };
+            assert.equal((await send('/topology/deploy', { ...consent,
+                acceptClientChanges: 'f'.repeat(64) }, randomUUID())).status, 409);
+            const changedDraft = readCard();
+            changedDraft.xray.extraInbounds.find(row => row.inboundTag === tag).label = '🧭 Другое имя';
+            await store.Node.collection.updateMany({ _id: card._id }, { $set: { xray: changedDraft.xray } });
+            assert.equal((await send('/topology/deploy', consent, randomUUID())).body.error.code, 'REBUILD_PREVIEW_CHANGED');
+            await store.Node.collection.updateMany({ _id: card._id }, { $set: { xray: card.xray } });
+            assert.deepEqual(readCard()[publicationField], card[publicationField]);
+        }
         assert.match(preview.body.previewId, /^[a-f0-9]{128}$/);
         assert.equal(preview.body.previewId !== lastPreview, true);
         lastPreview = preview.body.previewId;
         assert.equal(host.frames.length, frameOffset);
+        const phaseOffset = host.phases.length;
         assert.equal(store.commits.length, leg - 1);
         assert.equal(events.filter(event => event === 'storage').length, leg - 1);
         // The sweep publishes liveness while the operator holds the Preview.
@@ -1257,7 +1274,8 @@ for (const unsetMode of [false, true]) test('mounted scoped forward and inverse 
         const links = new Map([...store.current.links].map(([id, row]) => [id, raw(row)]));
         const expected = mounted.candidate.images.plannerInput.after;
         const id = randomUUID();
-        const ack = await send('/topology/deploy', { nodeId: P, expectedPreview: preview.body.previewId }, id);
+        const ack = await send('/topology/deploy', { nodeId: P, expectedPreview: preview.body.previewId,
+            ...(!unsetMode && { acceptClientChanges: preview.body.acceptClientChanges }) }, id);
         assert.equal(ack.status, 200, diagnostic(ack));
         assert.equal(ack.body.executionMode, 'rebuild');
         assert.equal(ack.body.allowed, true);
@@ -1273,7 +1291,7 @@ for (const unsetMode of [false, true]) test('mounted scoped forward and inverse 
         assert.deepEqual([lock.status, lock.body], [200, { locked: false }]);
         assert.equal(store.commits.length, leg);
         assert.equal(mounted.owner, undefined);
-        assert.deepEqual(host.phases.slice(phaseOffset), ['restored', 'restored', 'restored', 'prepared', 'cutover', 'final']);
+        assert.deepEqual(host.phases.slice(phaseOffset), ['restored', 'restored', 'prepared', 'cutover', 'final']);
         const trace = store.trace.slice(traceOffset);
         for (const name of ['invalidate-nodes', 'invalidate-subscriptions', 'invalidate-topology']) {
             assert.equal(trace.filter(event => event === name).length, 1);
@@ -1317,6 +1335,10 @@ for (const unsetMode of [false, true]) test('mounted scoped forward and inverse 
     }
     await apply(1);
     assert.equal(readCard().xray.extraInbounds.find(row => row.inboundTag === tag).relayExitNodeId, EAST);
+    if (!unsetMode) {
+        assert.equal(readCard()[publicationField].extras.find(row => row.tag === tag).client.label, '🚀 Восток');
+        assert.equal(readCard()[publicationField].extras.find(row => row.tag === tag).client.uniqueName, true);
+    }
     assert.deepEqual(readCard()[PIN_FIELD], pathPins);
     const applied = estate();
 
@@ -1324,6 +1346,11 @@ for (const unsetMode of [false, true]) test('mounted scoped forward and inverse 
     // publication receipt, guards, links and host estate as inverse inputs.
     const card = readCard(), extra = card.xray.extraInbounds.find(row => row.inboundTag === tag);
     extra.relayExitNodeId = null;
+    if (!unsetMode) for (const field of ['label', 'uniqueName']) {
+        const client = openingPublication.extras.find(row => row.tag === tag).client;
+        if (Object.hasOwn(client, field)) extra[field] = client[field];
+        else delete extra[field];
+    }
     const saved = await store.Node.collection.updateMany({ _id: card._id }, { $set: { xray: card.xray } });
     assert.equal(saved.modifiedCount, 1);
     await apply(2);

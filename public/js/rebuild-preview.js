@@ -12,10 +12,13 @@
     const channelRef = value => typeof value === 'string' && /^[a-f0-9]{8}(?![\s\S])/.test(value);
     const oneLine = value => typeof value === 'string' ? value.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, ' ').trim().slice(0, 120) : '';
     const validPort = value => Number.isInteger(value) && value > 0 && value <= 65535;
-    const clientFields = ['tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'privateKey', 'publicKey', 'shortIds', 'flow'];
+    const namingFields = ['label', 'uniqueName'];
+    const clientFields = ['tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'privateKey', 'publicKey', 'shortIds', 'flow', ...namingFields];
     const hiddenClientFields = new Set(['keys', 'privateKey', 'publicKey', 'shortIds']);
 
-    function clientValue(field, value) {
+    function clientValue(field, value, copy) {
+        if (field === 'uniqueName') return typeof value === 'boolean' ? (value ? copy.enabled : copy.disabled) : null;
+        if (field === 'label') return typeof value === 'string' ? oneLine(value) || '—' : null;
         if (value == null || value === '') return '—';
         if (field === 'port') return validPort(value) ? String(value) : null;
         if (field === 'tag') return oneLine(value) || null;
@@ -59,8 +62,8 @@
                     const field = change?.field;
                     if (!clientFields.includes(field)) return null;
                     const hidden = hiddenClientFields.has(field);
-                    const before = hidden ? null : clientValue(field, change.before);
-                    const after = hidden ? null : clientValue(field, change.after);
+                    const before = hidden ? null : clientValue(field, change.before, copy);
+                    const after = hidden ? null : clientValue(field, change.after, copy);
                     const label = copy.fields[field] || copy.fields.keys;
                     fields.push(`  • ${label}: ${hidden ? (field === 'keys' ? copy.keyChanged : copy.changed)
                         : before === null || after === null || before === after ? copy.changed : `${before} → ${after}`}`);
@@ -639,7 +642,11 @@
             return stop(labels.applyUnknownTitle);
         }
         const title = allowed ? (removing ? labels.removeTitle : labels.deployTitle) : labels.refused;
-        if (clientLines) text.warning = [copy.warning, text.warning].filter(Boolean).join('\n\n');
+        if (clientLines) {
+            const namingOnly = report.clientChanges.every(row => row.inbounds.every(inbound =>
+                inbound.changes.every(change => namingFields.includes(change.field))));
+            text.warning = [namingOnly ? copy.namingWarning : copy.warning, text.warning].filter(Boolean).join('\n\n');
+        }
         const applyLabel = optIn ? copy.review : removing ? labels.remove : labels.apply;
         const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel, explicit: optIn }, labels);
         if (!allowed || accepted !== true) return stop(allowed ? labels.cancelled : title);

@@ -60,25 +60,59 @@ const matchesExtraReceipt = (row, inbound) => inbound?.tag === row.tag && inboun
     inbound.port === row.client.port && inbound.streamSettings?.security === row.client.security &&
     managedInboundSha256(inbound) === row.inboundSha256;
 
+const namingFields = ['label', 'uniqueName'];
+const extraNaming = row => Object.fromEntries(namingFields.filter(field => row[field] !== undefined)
+    .map(field => [field, row[field]]));
+const validNaming = row => (row.label == null || typeof row.label === 'string') &&
+    (row.uniqueName == null || typeof row.uniqueName === 'boolean');
+const displayLabel = value => typeof value === 'string'
+    ? [...value.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, ' ').trim()].slice(0, 64).join('') : null;
+const displayUniqueName = value => typeof value === 'boolean' ? value : null;
+
+function describeExtraNaming(prior, desired) {
+    const rows = [];
+    for (const {tag, client} of prior) {
+        const drafts = desired.filter(row => row?.inboundTag === tag);
+        if (drafts.length !== 1) continue;
+        const before = extraNaming(client), after = extraNaming(drafts[0]);
+        const changes = [];
+        if ((before.label ?? '') !== (after.label ?? '')) changes.push({field:'label',
+            before:displayLabel(before.label ?? ''), after:displayLabel(after.label ?? '')});
+        if ((before.uniqueName ?? false) !== (after.uniqueName ?? false)) changes.push({field:'uniqueName',
+            before:displayUniqueName(before.uniqueName ?? false), after:displayUniqueName(after.uniqueName ?? false)});
+        if (changes.length) rows.push({tag, port:client.port, changes, patch:[tag,before,after]});
+    }
+    return rows;
+}
+
 function prepareExtraPublication(card, main, change) {
     if (!ownsExtras(card) || change?.nodeId !== String(card._id) || !Array.isArray(main?.inbounds) ||
         ![change.added, change.edited, change.removed].every(Array.isArray)) return;
     const prior = exactExtraRows(card);
     if (!prior) return;
-    const changed = [...change.added, ...change.edited, ...change.removed];
+    const named = change.named ?? [];
+    if (!Array.isArray(named)) return;
+    const changed = [...change.added, ...change.edited, ...change.removed, ...named];
     const priorTags = new Set(prior.map(row => row.tag));
     if (new Set(changed).size !== changed.length || changed.some(tag => !subscriberTag(tag) || tag === primaryTag(card)) ||
-        change.added.some(tag => priorTags.has(tag)) || [...change.edited, ...change.removed].some(tag => !priorTags.has(tag)) ||
+        change.added.some(tag => priorTags.has(tag)) || [...change.edited, ...change.removed, ...named].some(tag => !priorTags.has(tag)) ||
         change.removed.some(tag => main.inbounds.some(row => row?.tag === tag))) return;
     const desired = Array.isArray(card.xray?.extraInbounds) ? card.xray.extraInbounds : [];
     const tags = new Set([...change.added, ...change.edited]);
     const removed = new Set(change.removed);
     const byTag = new Map(prior.filter(row => !removed.has(row.tag)).map(row => [row.tag, row]));
+    for (const tag of named) {
+        const source = desired.filter(row => row?.inboundTag === tag);
+        if (source.length !== 1 || !validNaming(source[0]) || !validNaming(byTag.get(tag).client)) return;
+        const row = byTag.get(tag), client = {...row.client};
+        for (const field of namingFields) delete client[field];
+        byTag.set(tag, {...row, client:{...client,...extraNaming(source[0])}});
+    }
     const endpoint = extraEndpointForCard(card);
     for (const tag of tags) {
         const source = desired.filter(row => row?.inboundTag === tag);
         const inbound = main.inbounds.filter(row => row?.tag === tag);
-        if (source.length !== 1 || inbound.length !== 1 || inbound[0].protocol !== 'vless' ||
+        if (source.length !== 1 || !validNaming(source[0]) || inbound.length !== 1 || inbound[0].protocol !== 'vless' ||
             !portOk(source[0].port) || inbound[0].port !== source[0].port) return;
         const client = projectSubscriptionExtra(source[0]);
         client.security ??= inbound[0].streamSettings?.security;
@@ -104,4 +138,5 @@ const extraPublicationUnset = (node, updates) => revokesExtraPublication(node, u
     ? {$unset: {[publicationField]: ''}} : {};
 
 module.exports = {publicationField, appliedExtraRows, prepareExtraPublication, managedInboundSha256,
-    exactExtraRows, matchesExtraReceipt, subscriberTag, extraEndpointForCard, revokesExtraPublication, extraPublicationUnset};
+    exactExtraRows, matchesExtraReceipt, subscriberTag, extraEndpointForCard, extraNaming, describeExtraNaming,
+    revokesExtraPublication, extraPublicationUnset};

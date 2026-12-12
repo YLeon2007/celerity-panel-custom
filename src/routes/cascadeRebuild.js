@@ -338,7 +338,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
   const confirmation=consent?{acceptClientChanges:body.acceptClientChanges}:{};
   const observed=outcome?.progress?{progress:outcome.progress}:{};
   const executeSelected=(input,verify)=>{
-    if(verify===undefined&&!preview&&!remove&&!consent&&outcome?.operationId&&isOrdinaryScopedPreview(input)){
+    if(verify===undefined&&!preview&&!remove&&outcome?.operationId&&isOrdinaryScopedPreview(input,!!consent)){
         input.scopedOperationId=outcome.operationId;
     }
     if(outcome&&!preview&&!remove){
