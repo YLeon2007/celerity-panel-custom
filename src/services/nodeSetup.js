@@ -15,6 +15,7 @@ const xraySetupRuntime = require('./xraySetupRuntime');
 const offlineAgentKit = require('./offlineAgentKit');
 const { buildAgentConfig } = require('./buildAgentConfig');
 const { writeExecStdin, discardLateExecStream } = require('./sshExecStdin');
+const { writeSftpFile, grantConfigAccess } = require('./sftpWrite');
 
 /**
  * Check if a node is on the same VPS as the panel
@@ -580,11 +581,7 @@ function uploadFile(conn, content, remotePath) {
         conn.sftp((err, sftp) => {
             if (err) return reject(err);
             
-            const writeStream = sftp.createWriteStream(remotePath);
-            writeStream.on('close', () => resolve());
-            writeStream.on('error', (err) => reject(err));
-            writeStream.write(content);
-            writeStream.end();
+            writeSftpFile(sftp, remotePath, content).then(resolve, reject);
         });
     });
 }
@@ -773,6 +770,7 @@ echo "Note: Make sure DNS for ${node.domain} points to this server's IP!"
         log('Uploading config...');
         const hysteriaConfig = configGenerator.generateNodeConfig(node, authUrl, { authInsecure, useTlsFiles });
         await uploadFile(conn, hysteriaConfig, '/etc/hysteria/config.yaml');
+        await grantConfigAccess('/etc/hysteria/config.yaml', command => execSSH(conn, command, { timeoutMs: 10000 }));
         log('Config uploaded to /etc/hysteria/config.yaml');
         logs.push('--- Config content ---');
         logs.push(hysteriaConfig);

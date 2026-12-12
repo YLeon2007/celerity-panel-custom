@@ -189,10 +189,22 @@ done`, { mode: 0o755 });
         connect() { this.agentPhase = ++connections === 2 && options.withAgent; queueMicrotask(() => this.emit('ready')); }
         end() {}
         sftp(callback) {
-            if (this.agentPhase) return callback(null, { createWriteStream: () => new (require('node:stream').Writable)({
-                write: (_chunk, _enc, done) => done(),
-            }) });
-            callback(null, { createWriteStream: target => fs.createWriteStream(translate(target)) });
+            if (this.agentPhase) {
+                const expected = target => target === '/etc/cc-agent/config.json' ? 0o600 : 0o644;
+                return callback(null, {
+                    lstat(_path, done) { done(null, {isFile: () => true, mode: 0o666}); },
+                    chmod(target, mode, done) { assert.equal(mode, expected(target)); done(); },
+                    createWriteStream(target, {mode}) {
+                        assert.equal(mode, expected(target));
+                        return new (require('node:stream').Writable)({ write: (_chunk, _enc, done) => done() });
+                    },
+                });
+            }
+            callback(null, {
+                lstat(target, done) { fs.lstat(translate(target), (err, st) => done(err?.code === 'ENOENT' ? {code: 2} : err, st)); },
+                createWriteStream: (target, options) => fs.createWriteStream(translate(target), options),
+                chmod(target, mode, done) { fs.chmod(translate(target), mode, done); },
+            });
         }
         exec(command, callback) {
             execCount++;

@@ -11,6 +11,7 @@
  */
 
 const { Client } = require('ssh2');
+const { writeSftpFile } = require('./sftpWrite');
 const { createHash, timingSafeEqual } = require('node:crypto');
 
 function pinError() {
@@ -466,38 +467,9 @@ class SSHPool {
                     return;
                 }
                 
-                const writeStream = sftp.createWriteStream(remotePath);
-                let writeComplete = false;
-                let closed = false;
-                let settled = false;
-                const complete = (error) => {
-                    if (settled) return;
-                    if (error) {
-                        settled = true;
-                        reject(error);
-                    } else if (writeComplete && closed) {
-                        settled = true;
-                        logger.debug(`[SSHPool] Written: ${remotePath}`);
-                        resolve();
-                    }
-                };
-
-                writeStream
-                    .on('close', () => {
-                        closed = true;
-                        complete();
-                    })
-                    .on('error', complete);
-
-                // ssh2 can suppress a failed WRITE's error event while closing
-                // successfully. Require the WRITE callback as well as CLOSE.
-                writeStream.write(content, (error) => {
-                    if (!error) writeComplete = true;
-                    complete(error);
-                });
-                writeStream.end();
+                writeSftpFile(sftp, remotePath, content, node).then(resolve, reject);
             });
-        });
+        }).then(() => { logger.debug(`[SSHPool] Written: ${remotePath}`); });
     }
     
     /**

@@ -40,6 +40,7 @@ const {
 } = require('./sshExecStdin');
 const { markExecFailure, execFailureReason, markExecConnectionFailure, isExecConnectionFailure } = require('./sshExecFailure');
 const { heldOptions, openHeldExec } = require('./sshHeldExec');
+const { writeSftpFile, grantConfigAccess } = require('./sftpWrite');
 
 // Hard cap to keep CPU usage bounded on weak hardware (1 vCPU).
 // Each SSH handshake involves DH key-exchange which is CPU-heavy on Node.js.
@@ -888,54 +889,16 @@ class NodeSSH {
     async writeFile(remotePath, content) {
         this.#assertPinnedEndpoint();
         if (this.usePool) {
-            return managementPool().writeFile(this.node, remotePath, content, this.#hostKeyOptions);
-        }
-        
-        // Legacy direct write
-        return new Promise((resolve, reject) => {
-            if (!this.directClient) {
-                reject(new Error('SSH not connected'));
-                return;
-            }
-            
-            this.directClient.sftp((err, sftp) => {
-                if (err) {
-                    reject(err);
-                    return;
-                }
-                
-                const writeStream = sftp.createWriteStream(remotePath);
-                let writeComplete = false;
-                let closed = false;
-                let settled = false;
-                const complete = (error) => {
-                    if (settled) return;
-                    if (error) {
-                        settled = true;
-                        reject(error);
-                    } else if (writeComplete && closed) {
-                        settled = true;
-                        logger.info(`[SSH] Written file ${remotePath} to ${this.node.name}`);
-                        resolve();
-                    }
-                };
-
-                writeStream
-                    .on('close', () => {
-                        closed = true;
-                        complete();
-                    })
-                    .on('error', complete);
-
-                // ssh2 can suppress a failed WRITE's error event while closing
-                // successfully. Require the WRITE callback as well as CLOSE.
-                writeStream.write(content, (error) => {
-                    if (!error) writeComplete = true;
-                    complete(error);
-                });
-                writeStream.end();
+            await managementPool().writeFile(this.node, remotePath, content, this.#hostKeyOptions);
+        } else {
+            if (!this.directClient) throw new Error('SSH not connected');
+            const sftp = await new Promise((resolve, reject) => {
+                this.directClient.sftp((err, channel) => err ? reject(err) : resolve(channel));
             });
-        });
+            await writeSftpFile(sftp, remotePath, content, this.node);
+            logger.info(`[SSH] Written file ${remotePath} to ${this.node.name}`);
+        }
+        await grantConfigAccess(remotePath, command => this.exec(command));
     }
 
     /**

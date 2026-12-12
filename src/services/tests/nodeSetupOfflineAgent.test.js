@@ -69,7 +69,18 @@ function fixture(t, arch, fault) {
             child.on('close', code => ch.emit('close', fault === 'lost-ack' && command.includes('mktemp') ? null : code));
             callback(null, ch);
         },
-        sftp(cb) { late.push('sftp'); cb(null, { createWriteStream: () => new Writable({ write(_b, _enc, done) { done(); } }) }); },
+        sftp(cb) {
+            late.push('sftp');
+            const expected = target => target === '/etc/cc-agent/config.json' ? 0o600 : 0o644;
+            cb(null, {
+                lstat(_target, done) { done({code: 2}); },
+                chmod(target, mode, done) { assert.equal(mode, expected(target)); done(); },
+                createWriteStream(target, { mode }) {
+                    assert.equal(mode, expected(target));
+                    return new Writable({ write(_b, _enc, done) { done(); } });
+                },
+            });
+        },
     };
     const populate = () => {
         for (const name of ['SHA256SUMS', 'cc-agent-linux-amd64', 'cc-agent-linux-arm64']) fs.copyFileSync(path.join(kitSource, name), path.join(kit, name));

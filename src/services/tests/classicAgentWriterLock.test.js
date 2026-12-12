@@ -138,7 +138,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
             else queueMicrotask(() => socket.emit('connect'));
             return socket;
         } },
-    }, ['fs', 'path', './sshExecStdin', './buildAgentConfig', './rebuildLocks']);
+    }, ['fs', 'path', './sshExecStdin', './sftpWrite', './buildAgentConfig', './rebuildLocks']);
     const inert = names => Object.fromEntries(names.map(name => [name, {}]));
     const guard = load('../rebuildRelayRoleGuard', { ...inert(['./rebuildRelayCounts', './rebuildAccountExitGuard',
         './rebuildRelayBackendStore', './rebuildExtraInboundExitStore']), '../middleware/i18n': { t: key => key }, '../models/hyNodeModel': Node,

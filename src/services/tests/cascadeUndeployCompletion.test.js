@@ -244,10 +244,12 @@ for (const failure of ['missing-exit', 'missing-receipt']) {
 // Only the SFTP request/response boundary is local; neither writeFile is mocked.
 function sftpTransport(evidence, { writeReply = callback => callback(null), closeReply = callback => callback(null) } = {}) {
     return (node, calls) => ({
-        createWriteStream(remotePath) {
+        lstat(_path, callback) { setImmediate(callback, { code: 2 }); },
+        chmod(_path, mode, callback) { assert.equal(mode, 0o644); setImmediate(callback, null); },
+        createWriteStream(remotePath, options) {
             this.path = remotePath;
             calls.uploads.push([node._id, remotePath]);
-            const stream = SFTP.prototype.createWriteStream.call(this, remotePath);
+            const stream = SFTP.prototype.createWriteStream.call(this, remotePath, options);
             stream.on('error', error => evidence.errors.push(error));
             stream.on('close', () => evidence.closes++);
             return stream;
