@@ -28,7 +28,7 @@ const { createCutoverArtifactStore } = require('../../services/rebuildTransitCut
 const { prepareExtraPublication, publicationField } = require('../../services/rebuildExtraInboundPublication');
 const { PIN_FIELD } = require('../../services/rebuildExtraInboundExitStore');
 const { field: accountMapField } = require('../../services/rebuildAccountApply');
-const { ordinaryScopedReasons, markScopeFailure } = require('../../services/rebuildOrdinaryScopedRefusals');
+const { ordinaryScopedReasons, activationNotDispatched, markScopeFailure } = require('../../services/rebuildOrdinaryScopedRefusals');
 const { markNativeFailure } = require('../../services/rebuildOrdinaryScopedNativeDiagnostics');
 
 const privateObservation = 'fixture-private observation payload';
@@ -1130,6 +1130,68 @@ for (const offlineAfter of ['held', 'promote', 'intent']) test(`mounted scoped A
     assert.equal(store.owner, undefined);
     if (offlineAfter === 'held') assert.deepEqual(readdirSync(PATHS.journal), []);
     else assert.deepEqual([faults.journal.read(id).status, faults.journal.read(id).pending], ['not-dispatched', null]);
+});
+
+test('mounted scoped Apply projects runtime reads through the HTTP and operation journal dispositions', async t => {
+    const journal = persistence();
+    const { locks, trace } = dbModel([], []);
+    const activationCode = 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED';
+    const unknownCode = 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN';
+    const reason = 'REBUILD_MAIN_RUNTIME_UNPROVED';
+    const detail = { code: `STEP:prepare:NATIVE_STEP:${R}`, nodeId: R, action: 'read', reason, checkId: 'runtime-plan' };
+    const { checkId, ...legacy } = detail;
+    const before = 'b'.repeat(64);
+    const rawFailure = { phase: 'read', reason, nodeId: R, checkId, privateObservation };
+    let execute;
+    const app = await mount(t, { execute: input => {
+        assert.equal(input.expectedPreview, before);
+        assert.equal(input.preview, false);
+        return execute();
+    } }, journal.operations);
+    const post = id => app.send(`${base}/links/${FIRST}/deploy`, { method: 'POST', id, body: { expectedPreview: before } }).result;
+    for (const native of [detail, legacy]) {
+        const failure = { phase: 'read', reason, nodeId: R, ...(native.checkId && { checkId: native.checkId }) };
+        for (const handedBack of [true, false]) {
+            // Use the original lock path to brand a completed callback result.
+            // The fixture supplies the Apply result at the service boundary.
+            execute = handedBack ? () => locks.run(() => activationNotDispatched(native), { allowStaleUnlock: false, ordinaryMembership: true })
+                : () => { throw markScopeFailure(Object.assign(new Error(privateObservation), { code: unknownCode }), { ...native, privateObservation }); };
+            const id = randomUUID();
+            const transitRefusal = { code: handedBack ? activationCode : unknownCode, detail: native };
+            const outcome = handedBack ? 'not-dispatched' : 'unknown';
+            const apply = await post(id);
+            assert.deepEqual([apply.status, apply.body.operationId, apply.body.applyOutcome, apply.body.transitRefusal],
+                [409, id, outcome, transitRefusal]);
+            const { error } = apply.body;
+            assert.deepEqual([error.code, error.outcome, error.retryAllowed, error.handbackConfirmed, error.failure],
+                [transitRefusal.code, outcome, false, handedBack ? true : undefined, failure]);
+            const polled = await app.poll(id);
+            assert.deepEqual([polled.status, polled.body.status, polled.body.error, polled.body.transitRefusal],
+                [200, handedBack ? 'failed' : 'unknown', handedBack ? 'refused' : 'unconfirmed', transitRefusal]);
+            assert.deepEqual(journal.rows.get(id).transitRefusal, transitRefusal);
+            assert.deepEqual((await app.status(id)).body, { operationId: id, status: outcome, ...(!handedBack && { transitRefusal }) });
+            assert.equal((await app.poll(id, 'other')).status, 404);
+            assert.doesNotMatch(JSON.stringify([apply.body, polled.body, journal.rows.get(id).transitRefusal]), /fixture-private/);
+        }
+    }
+    assert.equal(trace.filter(event => event === 'release-owner').length, 2);
+    for (const suspect of [
+        () => ({ ...activationNotDispatched(detail), handbackConfirmed: true, failure: rawFailure }),
+        () => { throw Object.assign(new Error(privateObservation), { code: activationCode, handbackConfirmed: true, failure: rawFailure }); },
+        () => { throw Object.assign(new Error(privateObservation), { code: unknownCode, detail, failure: rawFailure }); },
+        () => { throw markScopeFailure(Object.assign(new Error(privateObservation), { code: unknownCode }), { ...detail, action: 'stop', checkId: undefined }); },
+    ]) {
+        execute = suspect;
+        const id = randomUUID();
+        const apply = await post(id);
+        assert.deepEqual([apply.status, apply.body.applyOutcome, apply.body.error.handbackConfirmed], [409, 'unknown', undefined]);
+        assert.notEqual(apply.body.error.failure?.phase, 'read');
+        assert.equal(apply.body.error.failure?.nodeId, undefined);
+        assert.equal(apply.body.error.failure?.checkId, undefined);
+        assert.equal(journal.rows.get(id).status, 'unknown');
+        assert.notEqual(journal.rows.get(id).transitRefusal?.code, activationCode);
+        assert.doesNotMatch(JSON.stringify(apply.body), /fixture-private/);
+    }
 });
 
 for (const fault of ['receiver', 'observer', 'fence']) test(`mounted scoped Apply emits and reads back a redacted reconcile failure (${fault})`, async t => {

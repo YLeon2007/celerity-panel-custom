@@ -58,6 +58,13 @@ const exitReasons = new Set(Array.from({ length: 255 }, (_, i) => `exit:${i + 1}
 const failures = new WeakMap();
 const mainObserveFailures = new WeakMap();
 const nativeStep = 'NATIVE_STEP';
+const runtimeReason = 'REBUILD_MAIN_RUNTIME_UNPROVED';
+const runtimeChecks = new Set([
+    'runtime-deadline', 'runtime-snapshot', 'runtime-routes', 'runtime-plan', 'runtime-proof-file', 'runtime-unit',
+    'runtime-pid', 'runtime-process', 'runtime-listener', 'runtime-proof-exec', 'runtime-proof-reply', 'runtime-resample',
+    'runtime-xray', 'runtime-agent',
+]);
+const isNativeRead = (check, action) => check === nativeStep && action === 'read';
 const stepActions = ['read', 'stop', 'capture', 'publish', 'restart', 'start', 'reconcile', 'verify-reconciled', 'verify', 'check'];
 const frameChecks = ['frame-binding', 'authority', 'connection', 'liveness', 'frame-state', 'active-intent', 'journal-intent',
     'terminal-journal', 'transport-live', 'transport-binding'];
@@ -73,7 +80,7 @@ const receiverReasons = new Set([
     'REBUILD_MAIN_WIRE_SETTLEMENT', 'REBUILD_MAIN_CAS_UNPROVED', directReason,
     'REBUILD_DIRECT_RECEIPT_LAYOUT_UNSUPPORTED', 'REBUILD_DIRECT_RECEIPT_REQUIRES_NETWORK', 'REBUILD_DIRECT_RECEIPT_MAIN_DRIFT',
     'REBUILD_DIRECT_RECEIPT_WRITER_EXCLUSION_UNPROVED', 'REBUILD_DIRECT_RECEIPT_FINAL_UNPROVED', 'REBUILD_DIRECT_RECEIPT_WRITE_UNCONFIRMED',
-    'REBUILD_MAIN_LOCK_UNPROVED', 'REBUILD_MAIN_AUTHORITY_UNPROVED', 'REBUILD_MAIN_RUNTIME_UNPROVED', 'REBUILD_MAIN_SESSION_STATE',
+    'REBUILD_MAIN_LOCK_UNPROVED', 'REBUILD_MAIN_AUTHORITY_UNPROVED', runtimeReason, 'REBUILD_MAIN_SESSION_STATE',
     'REBUILD_MAIN_PUBLICATION_UNCONFIRMED', 'REBUILD_MAIN_RESTART_UNCONFIRMED', 'REBUILD_AGENT_EXCLUSION_UNPROVED',
     'REBUILD_AGENT_MANAGED_PROFILE_UNPROVED', 'REBUILD_AGENT_WINDOW_STATE', 'REBUILD_AGENT_STOP_UNCONFIRMED',
     'REBUILD_AGENT_START_UNCONFIRMED', reconcileReason,
@@ -92,6 +99,7 @@ const isKeepaliveTimeout = error => own(error, 'message') === keepaliveTimeout;
 function receiverCheck(reason, checkId) {
     if (reason === reconcileReason) return projectReconcileCheck(checkId);
     if (reason === directReason && directChecks.has(checkId)) return checkId;
+    if (reason === runtimeReason && runtimeChecks.has(checkId)) return checkId;
 }
 
 function markScopedReceiverRefusal(error, reply) {
@@ -132,8 +140,9 @@ function stepCheck(check, action) {
 function projectStepFields(value, check) {
     const action = own(value, 'action'), reason = own(value, 'reason'), checkId = own(value, 'checkId');
     const transportCode = own(value, 'transportCode'), frameCheck = own(value, 'frameCheck');
+    const allowsCheck = reason !== runtimeReason || isNativeRead(check, action);
     if (!stepActions.includes(action) || (reason !== undefined && !receiverReasons.has(reason)) ||
-        (checkId !== undefined && receiverCheck(reason, checkId) !== checkId) ||
+        (checkId !== undefined && (!allowsCheck || receiverCheck(reason, checkId) !== checkId)) ||
         (transportCode !== undefined && transportCode !== keepaliveTimeout && !transportCodes.has(transportCode)) ||
         (frameCheck !== undefined && !frameChecks.includes(frameCheck))) return;
     return { action, ...(reason && { reason }), ...(checkId && { checkId }), ...(transportCode && { transportCode }),
@@ -147,7 +156,8 @@ function markScopedStepFailure(error, nodeId, { action, frameCheck }, cause) {
         : transportCodes.has(rawCode) ? rawCode : undefined;
     const previous = nativeDetailForError(cause);
     const code = previous?.nodeId === nodeId && stepCheck(previous.code, action) ? previous.code : nativeStep;
-    const fields = projectStepFields({ ...(code !== nativeStep && previous), action, ...refusal, transportCode,
+    const stepRefusal = refusal?.reason === runtimeReason && !isNativeRead(code, action) ? { reason: runtimeReason } : refusal;
+    const fields = projectStepFields({ ...(code !== nativeStep && previous), action, ...stepRefusal, transportCode,
         frameCheck: frameChecks.includes(frameCheck) ? frameCheck : undefined }, code);
     if (fields && typeof nodeId === 'string' && nodePattern.test(nodeId)) failures.set(error, Object.freeze({ code, nodeId, ...fields }));
     return error;
@@ -183,6 +193,22 @@ function projectCutoverFailureDetail(value) {
     if (cutoverChecks.has(check)) return { code, nodeId };
 }
 
+function projectRuntimeReadDetail(value, { beforeDispatch = false } = {}) {
+    const detail = projectCutoverFailureDetail(value);
+    if (detail?.action !== 'read' || detail.reason !== runtimeReason) return;
+    const phases = beforeDispatch ? ['prepare', 'cutover'] : cutoverPhases.STEP;
+    if (!phases.some(phase => detail.code === `STEP:${phase}:${nativeStep}:${detail.nodeId}`)) return;
+    if (beforeDispatch) {
+        // Require exactly the projected own fields, with checkId absent for legacy readers.
+        if (detail.transportCode || detail.frameCheck) return;
+        try {
+            const keys = Object.keys(detail), supplied = Reflect.ownKeys(value);
+            if (supplied.length !== keys.length || !keys.every(key => supplied.includes(key))) return;
+        } catch { return; }
+    }
+    return detail;
+}
+
 function cutoverFailureDetail(kind, phase, error, fallbackNode, acceptNode) {
     const detail = nativeDetailForError(error);
     const trusted = detail && (cutoverChecks.has(detail.code) ||
@@ -202,4 +228,5 @@ function markNativeFailure(error, code, nodeId, cause, fields) {
 
 module.exports = { nativeDetailCodes: codes, pathReplyChecks, projectNativeDetail, nativeDetailForError, markNativeFailure,
     markMainObserveFailure, mainObserveDetailForError, holdDetailForError,
-    cutoverFailureDetail, projectCutoverFailureDetail, markScopedStepFailure, markScopedReceiverRefusal, isKeepaliveTimeout, keepaliveTimeout };
+    cutoverFailureDetail, projectCutoverFailureDetail, projectRuntimeReadDetail,
+    markScopedStepFailure, markScopedReceiverRefusal, isKeepaliveTimeout, keepaliveTimeout };
