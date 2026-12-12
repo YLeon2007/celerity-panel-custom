@@ -3,14 +3,14 @@
 const assert = require('node:assert/strict');
 const { randomUUID, webcrypto } = require('node:crypto');
 const { readFileSync } = require('node:fs');
-const Module = require('node:module');
 const { join } = require('node:path');
 const { setImmediate: tick } = require('node:timers/promises');
 const test = require('node:test');
 const { runInNewContext } = require('node:vm');
-const { network, common } = require('../../locales/en.json');
+const { t: translate } = require('../../middleware/i18n');
 const { runRebuild } = require('../../services/rebuildCoordinator');
 const { assertExtraInboundExitsUnused } = require('../../services/rebuildExit');
+const { planRemoval, removalError } = require('../../services/rebuildRemovalPlan');
 const { base, mount, pathFor, persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
 
 const [linkId, portal, relay] = ['a', '1', '2'].map(ch => ch.repeat(24));
@@ -82,31 +82,30 @@ test('ordinary DELETE wire: blocked reports and branded errors expose only bound
     const code = 'REBUILD_EXIT_IN_USE';
     const hidden = 'fixture-private-value';
     const safe = { code, nodeId: relay, nodeName: 'Relay fixture' };
-    const branded = new WeakMap();
-    const load = Module._load;
-    t.mock.method(Module, '_load', function (request, parent, ...rest) {
-        if (request === '../services/rebuildRemovalPlan' && parent.filename.endsWith('/routes/cascadeRebuild.js')) {
-            return { removalRefusalForError: error => branded.get(error) };
-        }
-        return load.call(this, request, parent, ...rest);
-    });
     let mode = 'report';
     const app = await mount(t, { async execute() {
-        if (mode === 'report') return { allowed: false, previewId: signed, nodes: [], removalRefusal: { ...safe, raw: hidden } };
-        if (mode === 'wrong code') return { allowed: false, nodes: [], removalRefusal: { ...safe, code: 'REBUILD_PRIVATE_VALUE' } };
-        if (mode === 'link is not a node') return { allowed: false, nodes: [], removalRefusal: { code, nodeId: linkId } };
-        const error = Object.assign(Error(hidden), { code, nodeId: portal, nodeName: hidden, removalRefusal: safe });
-        if (mode === 'branded') branded.set(error, { ...safe, private: hidden });
-        if (mode === 'unsafe name') branded.set(error, { ...safe, nodeName: `https://user:${hidden}@fixture.invalid` });
-        throw error;
+        if (mode === 'report') return { allowed: false, removal: true, nodes: [], removalRefusal: { ...safe, raw: hidden } };
+        if (mode === 'wrong code') return { allowed: true, removal: true, nodes: [], previewId: signed,
+            clientChangesConfirmable: true, acceptClientChanges: consent, removalRefusal: { ...safe, code: 'REBUILD_PRIVATE_VALUE' } };
+        if (mode === 'link is not a node') return { allowed: false, removal: true, nodes: [], removalRefusal: { code, nodeId: linkId } };
+        if (mode === 'branded') throw Object.assign(removalError(code, relay, safe.nodeName), { message: hidden });
+        if (mode === 'unsafe name') throw removalError(code, relay, 'https://user:***@fixture.invalid');
+        throw Object.assign(Error(hidden), { code, nodeId: portal, nodeName: hidden, removalRefusal: safe });
     } }, persistence().operations);
     const preview = body => app.send(previewPath, { method: 'POST', body, lang: 'en' }).result;
 
     const selection = { linkId, remove: true };
     assert.deepEqual((await preview(selection)).body,
-        { allowed: false, previewId: signed, nodes: [], removal: true, removalRefusal: safe });
+        { allowed: false, nodes: [], removal: true, removalRefusal: safe });
+    const blockedId = randomUUID();
+    const blocked = await app.send(linkPath, { method: 'DELETE', id: blockedId, body: consentBody }).result;
+    assert.deepEqual([blocked.status, blocked.body], [409, {
+        error: { code, removalRefusal: safe }, operationId: blockedId, kind: 'delete', deleteOutcome: 'not-dispatched',
+    }]);
+    assert.deepEqual((await app.send(lookupPath(blockedId)).result).body,
+        { operationId: blockedId, kind: 'delete', status: 'not-dispatched' });
     mode = 'wrong code';
-    assert.equal((await preview(selection)).body.removalRefusal, undefined);
+    assert.deepEqual((await preview(selection)).body, { allowed: false, nodes: [], removal: true });
     mode = 'link is not a node';
     assert.deepEqual((await preview(selection)).body.removalRefusal, { code });
     mode = 'branded';
@@ -168,7 +167,8 @@ test('ordinary DELETE wire: non-applied service results stay unknown and cannot 
     const store = persistence();
     const badResults = [{ status: 'unknown' }, { status: 'not-dispatched' }, { status: 'rolled-back' }, { noChanges: true },
         { deleteOutcome: 'unknown' },
-        { deleted: portal }, { previewId: 'c'.repeat(128) }, { allowed: false }, { error: 'fixture-private-value' }];
+        { deleted: portal }, { previewId: 'c'.repeat(128) }, { allowed: false }, { error: 'fixture-private-value' },
+        { allowed: false, removal: true, nodes: [], status: 'unknown', removalRefusal: { code: 'REBUILD_EXIT_IN_USE' } }];
     let result, executions = 0;
     const app = await mount(t, { async execute(input) {
         executions++;
@@ -191,23 +191,53 @@ test('ordinary DELETE wire: non-applied service results stay unknown and cannot 
     assert.equal(executions, badResults.length);
 });
 
-async function fixture(t) {
+async function fixture(t, { protectedDrop = false } = {}) {
     const link = { _id: linkId, portalNode: portal, bridgeNode: relay, active: true };
     const config = { inbounds: [], outbounds: [] };
+    const extra = { tag: 'fixture-extra', port: 8443, protocol: 'vless', settings: { clients: [] }, streamSettings: { security: 'none' } };
+    const live = new Map(protectedDrop ? [[`${portal}:main`, { ...config, inbounds: [extra] }]] : []);
     const writes = [], entered = [];
-    const state = { drift: false, lateCode: null, extraExit: false };
+    const state = { drift: false, lateCode: null, extraExit: false, label: 'Portal fixture', typedExit: false };
     const assertExit = () => assertExtraInboundExitsUnused({ find() {
         const query = { read: () => query, readConcern: () => query, select: () => query,
             lean: async () => [{ _id: portal, name: 'Portal fixture',
                 xray: { extraInbounds: [{ inboundTag: 'fixture-extra', exitLinkId: linkId }] } }] };
         return query;
     } }, [link]);
+    const queryModel = rows => ({ find() {
+        const query = { select: () => query, read: () => query, readConcern: () => query, maxTimeMS: () => query,
+            lean: async () => rows };
+        return query;
+    } });
     const d = { global: fn => fn(async () => {}), withNodes: (_, fn) => fn(), links: async () => [link],
-        assertExitsUnused: async () => { if (state.extraExit) await assertExit(); },
-        build: async ids => ({ candidates: ids.flatMap(nodeId => ['main', 'bridge'].map(profile => ({ nodeId, profile, config }))) }),
-        read: async () => state.drift ? { ...config, log: { loglevel: 'warning' } } : config,
+        assertExitsUnused: async (_ids, _retire, selection) => {
+            assert.equal(selection?.ordinaryRemoval, true);
+            if (state.typedExit) return planRemoval({ Link: queryModel([link]), removedIds: [linkId],
+                Node: queryModel([{ _id: portal, name: state.label, xray: { extraInbounds: [{ exitLinkId: linkId }] } }]) });
+            if (state.extraExit) await assertExit();
+        },
+        build: async ids => ({ candidates: ids.flatMap(nodeId => ['main', 'bridge'].map(profile => ({ nodeId, profile, config }))),
+            ...(protectedDrop && { removal: { binding: ['fixture-removal'] } }) }),
+        nodeName: () => state.label,
+        read: async (nodeId, profile) => {
+            const profileConfig = live.get(`${nodeId}:${profile}`) ?? config;
+            return state.drift ? { ...profileConfig, log: { loglevel: 'warning' } } : profileConfig;
+        },
+        inspectRemovalMembership: async ({ memberships }) => {
+            assert(protectedDrop);
+            assert.equal(memberships[0].change.tag, extra.tag);
+            return { binding: ['fixture-publication'], clientPatch: [portal, 'removed', extra.tag, extra],
+                async activate({ publishPeers, finish }) {
+                    writes.push('portal');
+                    live.set(`${portal}:main`, config);
+                    await publishPeers();
+                    await finish({ mainSha256: 'f'.repeat(64) });
+                    return { status: 'applied' };
+                } };
+        },
         stagePair: async () => { writes.push('stage'); }, prepareActivation: async () => { writes.push('prepare'); },
-        persistKeys: async () => { writes.push('keys'); }, markDelete: async () => { writes.push('mark'); },
+        activateRemoval: async ({ publishPeers, finish }) => { await publishPeers(); await finish(); },
+        markDelete: () => assert.fail('exact DELETE must not write a legacy tombstone'),
         putPair: async () => { writes.push('put'); if (state.lateCode === 'REBUILD_EXIT_IN_USE') await assertExit();
             if (state.lateCode) throw Object.assign(Error(), { code: state.lateCode }); },
         finish: async () => { writes.push('finish'); },
@@ -262,14 +292,14 @@ for (const late of [changed, 'REBUILD_EXIT_IN_USE']) test(`ordinary DELETE recei
     const result = await f.remove(id, { expectedPreview });
     assert.equal(result.status, 409);
     assert.equal(result.body.error.code, late);
-    assert(f.writes.includes('mark') && f.writes.includes('put'));
+    assert(f.writes.includes('put') && !f.writes.includes('finish'));
     assert.notEqual(result.body.deleteOutcome, 'not-dispatched');
     assert.equal((await f.lookup(id)).status, 404);
     assert.equal((await f.remove(id, { expectedPreview })).status, 409);
     assert.equal(f.entered.filter(kind => kind === 'delete').length, 1);
 });
 
-async function controller(t, f, deliver, legacy = false) {
+async function controller(t, f, deliver, legacy = false, { lang = 'en', progress = true, session = () => undefined } = {}) {
     const { createActions } = await import('../../../public/js/network/src/core/actions.js');
     const elements = new Map();
     const get = (suffix = '') => {
@@ -280,33 +310,42 @@ async function controller(t, f, deliver, legacy = false) {
     dialog.showModal = () => { assert(!dialog.open); dialog.open = true; };
     dialog.close = () => { dialog.open = false; dialog.onclose(); };
     const document = { getElementById: id => get(id.slice('rebuildPreview'.length)) };
-    const labels = { ...network.rebuildPreview, cancel: common.cancel, close: common.close, ...network.rebuildProgress };
+    const ejs = readFileSync(join(__dirname, '../../../views/partials/rebuild-preview.ejs'), 'utf8');
+    const labels = runInNewContext(ejs.match(/^<%([\s\S]*?)%>/)[1] + '\npreviewLabels', {
+        t: key => translate(key, lang), lang, locales: require(`../../locales/${lang}.json`),
+        locals: { canUseRebuildLinkActions: true, canRemoveUnreachable: false },
+    });
     const pending = new Map(), calls = [], acknowledgements = [];
     const window = { location: { origin }, _networkCsrfToken: 'f'.repeat(43), _networkRebuildPreviewI18n: labels,
         crypto: webcrypto, sessionStorage: { getItem: key => pending.get(key), setItem: (key, id) => pending.set(key, id),
             removeItem: key => pending.delete(key) },
         // Inject only progress rendering/polling. The actual shared lookup and dialog are below.
-        C3RebuildProgress: { async track(_, kind, send, classify) {
+        ...(progress && { C3RebuildProgress: { async track(_, kind, send, classify) {
             assert.equal(kind, 'delete');
             const result = await send().then(value => ({ value }), error => ({ error }));
             const acknowledged = classify(result);
             acknowledgements.push(acknowledged);
             return { ...result, acknowledged };
-        }, async restore() {} },
+        }, async restore() {} } }),
     };
     const fetch = async (url, init) => {
         const path = new URL(url).pathname;
-        const id = new Headers(init.headers).get('x-rebuild-operation-id');
+        const headersIn = new Headers(init.headers);
+        const id = headersIn.get('x-rebuild-operation-id');
         calls.push([init.method, path, id]);
-        const reply = await f.send(path, { method: init.method, id: id ?? undefined, body: init.body && JSON.parse(init.body) }).result;
-        const { status, body, headers } = deliver(init.method, path, reply);
+        const csrf = headersIn.get('x-csrf-token') === 'f'.repeat(43) || init.method === 'GET' ? undefined : 'invalid';
+        const payload = init.body && JSON.parse(init.body);
+        const reply = await f.send(path, { method: init.method, id: id ?? undefined, lang, csrf, session: session(),
+            journal: headersIn.get('x-rebuild-operation-journal') === '1', body: payload }).result;
+        const { status, body, headers } = deliver(init.method, path, reply, payload);
         return { url, status, ok: status === 200, headers: new Headers(headers), json: async () => body };
     };
     const previous = { window: global.window, document: global.document, fetch: global.fetch };
     Object.assign(global, { window, document, fetch });
     t.after(() => Object.assign(global, previous));
-    runInNewContext(readFileSync(join(__dirname, '../../../public/js/rebuild-preview.js'), 'utf8'),
+    const reload = () => runInNewContext(readFileSync(join(__dirname, '../../../public/js/rebuild-preview.js'), 'utf8'),
         { window, document, URL, AbortController, AbortSignal, setTimeout, clearTimeout, fetch });
+    reload();
     const loadTopology = async () => { calls.push(['GET', topologyPath, null]); };
     let actions;
     if (legacy) {
@@ -314,14 +353,14 @@ async function controller(t, f, deliver, legacy = false) {
         delete labels.removeUnreachable;
         const source = readFileSync(join(__dirname, '../../../public/js/network.js'), 'utf8');
         const extract = name => source.match(new RegExp(`    async function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?\\n    \\}`))[0];
-        const remove = runInNewContext(['rebuildPreview', 'stopOnApplyFailure', 'deleteCascadeLink'].map(extract)
-            .join('\n') + '\ndeleteCascadeLink', {
+        const remove = runInNewContext(extract('rebuildPreview') + '\nlet deletingRebuildLink = false;\n' +
+            source.match(/    window\._cascadeDelete = async function \(linkId\) \{[\s\S]*?\n    \};/)[0] + '\nwindow._cascadeDelete', {
             window, previewLabels: labels, rebuild: true, csrfToken: window._networkCsrfToken,
             topologyRevision: undefined, _allLinks: [{ _id: linkId }], _allNodes: new Map(),
             deleteTombstones: new Map(), sshDrawerRefusal: null,
-            i18n: {}, setActionLoading() {}, resetActionLoading() {}, loadTopology,
+            i18n: {}, setActionLoading() {}, resetActionLoading() {}, showToast() {}, loadTopology, cy: null,
             createRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
-            fetchTopologyWrite: (path, init) => fetch(origin + path, init),
+            fetchTopologyWrite: (path, init, csrf) => fetch(origin + path, { ...init, headers: { ...init.headers, 'x-csrf-token': csrf } }),
             isJson: response => response.headers.get('content-type')?.startsWith('application/json'),
             RebuildApplyStopped: class extends Error {}, RebuildPreviewStopped: class extends Error {},
             RebuildFingerprintRefusal: class extends Error {}, TopologyCsrfRejection: class extends Error {},
@@ -344,8 +383,118 @@ async function controller(t, f, deliver, legacy = false) {
         await wait(() => dialog.open);
         return { result };
     };
-    return { actions, start, wait, dialog, get, labels, pending, calls, acknowledgements };
+    return { actions, start, wait, dialog, get, labels, pending, calls, acknowledgements, reload, window };
 }
+
+for (const lang of ['ru', 'en']) test(`${lang}: mounted coordinator removal consent reaches the shared dialog and exact DELETE`, async t => {
+    const f = await fixture(t, { protectedDrop: true });
+    const previewReplies = [], terminalReads = [];
+    let deleteReply, deleteBody, who;
+    const ui = await controller(t, f, (method, path, reply, body) => {
+        if (method === 'POST') previewReplies.push(reply.body);
+        if (method === 'DELETE') {
+            deleteBody = body;
+            deleteReply = reply;
+            if (lang === 'ru') throw Error('fixture lost the HTTP acknowledgement');
+        }
+        if (path.endsWith('/delete')) terminalReads.push(reply.status);
+        return reply;
+    }, lang === 'en', { lang, progress: false, session: () => who });
+
+    const reviewRemoval = async () => {
+        // Wrap the promise because the action settles only after the dialog closes.
+        const result = ui.actions.remove(edgeId);
+        await ui.wait(() => ui.dialog.open);
+        assert.equal(ui.get('Apply').textContent, ui.labels.linkRemoval.review);
+        const removedCopy = ui.labels.clientChanges.inboundRemoved.replace('{tag}', 'fixture-extra').replace('{port}', '8443');
+        assert.ok(ui.get('Details').textContent.includes(removedCopy));
+        assert.deepEqual(f.writes, []);
+        ui.get('Apply').onclick({ detail: 1 });
+        await ui.wait(() => ui.dialog.open);
+        assert.equal(ui.get('Title').textContent, ui.labels.linkRemoval.confirmTitle);
+        assert.equal(ui.get('Apply').hidden, false);
+        return { result };
+    };
+    const first = await reviewRemoval();
+    ui.dialog.close();
+    await first.result;
+    assert.equal(ui.calls.filter(([method]) => method === 'DELETE').length, 0);
+
+    f.state.label = 'Fresh portal label';
+    const fresh = await reviewRemoval();
+    assert.notEqual(previewReplies[0].previewId, previewReplies[1].previewId);
+    assert.notEqual(previewReplies[0].acceptClientChanges, previewReplies[1].acceptClientChanges);
+    assert.deepEqual(previewReplies[1].clientChanges[0].inbounds,
+        [{ tag: 'fixture-extra', port: 8443, changes: [{ field: 'removed' }] }]);
+    ui.get('Apply').onclick({ detail: 1 });
+    const key = 'c3.rebuild.pendingDelete';
+    if (lang === 'ru') {
+        await ui.wait(() => ui.dialog.open);
+        assert.equal(ui.get('Title').textContent, ui.labels.applyUnknownTitle);
+        assert.deepEqual([...ui.pending], [[key, deleteReply.body.operationId]]);
+        ui.dialog.close();
+        assert.equal(await fresh.result, false);
+        ui.reload();
+        let refreshes = 0;
+        ui.window.C3RebuildPreview.onRemoveReadback(() => { refreshes++; });
+        const reopened = ui.actions.remove(edgeId);
+        await ui.wait(() => ui.dialog.open);
+        who = 'other';
+        await ui.get('Lookup').onclick();
+        assert.equal(ui.get('Title').textContent, ui.labels.applyUnknownTitle);
+        assert.equal(ui.pending.get(key), deleteReply.body.operationId);
+        assert.equal(refreshes, 0);
+        who = undefined;
+        await ui.get('Lookup').onclick();
+        assert.equal(ui.get('Title').textContent, ui.labels.deleteConfirmed);
+        assert.deepEqual(terminalReads, [404, 200]);
+        await ui.wait(() => refreshes === 1);
+        ui.dialog.close();
+        assert.equal(await reopened, false);
+    } else await fresh.result;
+    assert.equal(ui.pending.has(key), false);
+    assert.equal(deleteReply.status, 200);
+    assert.equal(deleteReply.body.deleteOutcome, 'applied');
+    const { previewId: expectedPreview, acceptClientChanges } = previewReplies[1];
+    assert.deepEqual(deleteBody, { expectedPreview, acceptClientChanges });
+    assert.deepEqual(f.writes, ['portal', 'stage', 'prepare', 'put', 'finish']);
+    assert.deepEqual(f.entered, ['preview', 'preview', 'delete']);
+});
+
+for (const lang of ['ru', 'en']) test(`${lang}: mounted planner refusal displays localized text before and after confirmation`, async t => {
+    const f = await fixture(t);
+    f.state.typedExit = true;
+    f.state.label = lang === 'ru' ? 'Портал' : 'https://fixture.invalid';
+    let rejection;
+    const ui = await controller(t, f, (method, _path, reply) => {
+        if (reply.status === 200) return reply;
+        assert.deepEqual([reply.status, reply.body.error], [409, { code: 'REBUILD_EXIT_IN_USE', removalRefusal: {
+            code: 'REBUILD_EXIT_IN_USE', nodeId: portal, ...(lang === 'ru' && { nodeName: 'Портал' }),
+        } }]);
+        if (method === 'DELETE') rejection = reply.body;
+        return reply;
+    }, false, { lang });
+    const result = ui.actions.remove(edgeId);
+    await ui.wait(() => ui.dialog.open);
+    assert.equal(ui.get('Title').textContent, ui.labels.refused);
+    assert.equal(ui.get('Warning').textContent, ui.labels.linkRemoval.blockedNode
+        .replace('{node}', lang === 'ru' ? 'Портал' : `#${portal}`).replace('{reason}', ui.labels.linkRemoval.reasons.REBUILD_EXIT_IN_USE));
+    assert.equal(ui.get('Apply').hidden, true);
+    ui.dialog.close();
+    assert.equal(await result, false);
+    assert.deepEqual(f.entered, ['preview']);
+    f.state.typedExit = false;
+    const { result: blocked } = await ui.start(() => { f.state.typedExit = true; });
+    assert.equal(ui.get('Title').textContent, ui.labels.refused);
+    assert.equal(ui.get('Apply').hidden, true);
+    assert.equal(rejection.deleteOutcome, 'not-dispatched');
+    assert.equal(rejection.operationId, ui.calls.find(([method]) => method === 'DELETE')[2]);
+    assert.deepEqual(ui.acknowledgements, ['failed']);
+    ui.dialog.close();
+    assert.equal(await blocked, false);
+    assert.deepEqual(f.entered, ['preview', 'preview', 'delete']);
+    assert.deepEqual(f.writes, []);
+});
 
 test('ordinary DELETE UI shows the selected input only on a bound pre-dispatch refusal', async t => {
     const f = await fixture(t);

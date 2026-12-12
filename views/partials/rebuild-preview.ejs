@@ -22,7 +22,7 @@ previewLabels.linkRemoval = Object.fromEntries([
     'fallbackTitle', 'fallbackRow', 'fallbackNamedRow', 'review', 'confirmTitle', 'confirm', 'blockedNode',
 ].map(key => [key, t(linkRemovalKey + key)]));
 previewLabels.linkRemoval.reasons = Object.fromEntries([
-    'REBUILD_DEFAULT_EXIT_AMBIGUOUS', 'REBUILD_EXIT_IN_USE', 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY',
+    'REBUILD_EXIT_IN_USE', 'REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY',
     'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', 'REBUILD_MAIN_ROUTING_SERVICE_REQUIRED', 'REBUILD_CLIENT_CHANGE',
 ].map(code => [code, t(linkRemovalKey + 'reasons.' + code)]));
 for (const code of ['REBUILD_LINK_CHANGED', 'REBUILD_CONFLICTING_LINK_LIFECYCLE']) {
@@ -170,4 +170,4 @@ previewLabels.close = t('common.close');
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=25073f97b1859731"></script>
+<script src="/js/rebuild-preview.js?v=b139b6e4156896b3"></script>

@@ -3,6 +3,7 @@ const express=require('express');
 const {requireScope}=require('../middleware/auth');
 const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./panel/csrf');
 const {createRebuildService}=require('../services/rebuildService');
+const {removalRefusalForError}=require('../services/rebuildRemovalPlan');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
 const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal,
     isOrdinaryScopedPreview,defaultExitRefusedBeforeDispatch}=require('../services/rebuildCoordinator');
@@ -70,7 +71,7 @@ function removalInput(req,preview,operation){
     const body=req.body;
     const linkId=preview?body?.linkId:req.params.id;
     const keys=preview?removalPreviewFields:deleteFields;
-    if(!objectId(linkId)||body!==undefined&&(!body||Object.getPrototypeOf(body)!==Object.prototype||
+    if((preview&&ownValue(body,'remove')!==true)||!objectId(linkId)||body!==undefined&&(!body||Object.getPrototypeOf(body)!==Object.prototype||
         Reflect.ownKeys(body).some(key=>!keys.has(key))))throw fail('REBUILD_INVALID_REQUEST');
     if(!req.is('application/json')&&(req.get('Content-Type')!==undefined||body&&Object.keys(body).length))
         throw fail('REBUILD_INVALID_REQUEST');
@@ -106,19 +107,19 @@ function projectRemovalRefusal(value,linkId){
     const nodeName=publicRemovalLabel(ownValue(value,'nodeName'));
     return {code,...(nodeId&&{nodeId}),...(nodeName&&{nodeName})};
 }
-function removalErrorRefusal(error,linkId){
-    // The planner can land independently of the router.
-    let helper;
-    try{helper=require('../services/rebuildRemovalPlan');}
-    catch(error){
-        if(error.code==='MODULE_NOT_FOUND'&&error.message.startsWith("Cannot find module '../services/rebuildRemovalPlan'\n"))return;
-        throw error;
-    }
-    return projectRemovalRefusal(helper.removalRefusalForError(error),linkId);
-}
 function removalReport(result,linkId){
     const {removalFallbacks,removalRefusal,...report}=result;
     report.removal=true;
+    if(Object.hasOwn(result,'removalRefusal')){
+        const refusal=projectRemovalRefusal(removalRefusal,linkId);
+        // An unrecognized or contradictory refusal cannot become approval.
+        if(!refusal)return {allowed:false,nodes:[],removal:true};
+        report.allowed=false;
+        delete report.previewId;
+        delete report.clientChangesConfirmable;
+        delete report.acceptClientChanges;
+        report.removalRefusal=refusal;
+    }
     if(Array.isArray(removalFallbacks)&&removalFallbacks.length<=128){
         const rows=removalFallbacks.flatMap(row=>{
             const nodeId=ownValue(row,'nodeId'), tag=ownValue(row,'tag');
@@ -128,9 +129,15 @@ function removalReport(result,linkId){
         });
         if(rows.length)report.removalFallbacks=rows;
     }
-    const refusal=projectRemovalRefusal(removalRefusal,linkId);
-    if(refusal)report.removalRefusal=refusal;
     return report;
+}
+function returnedRemovalRefusal(result,linkId){
+    // The service's explicit, effect-free refusal result is distinct from a
+    // writer outcome. In particular an unknown/rollback must never be cleared.
+    const nodes=ownValue(result,'nodes');
+    if(ownValue(result,'allowed')!==false||ownValue(result,'removal')!==true||!Array.isArray(nodes)||nodes.length!==0||
+        Reflect.ownKeys(result).some(key=>!['allowed','removal','nodes','removalRefusal'].includes(key)))return;
+    return projectRemovalRefusal(ownValue(result,'removalRefusal'),linkId);
 }
 function deletionApplied(result,input){
     if(!result||ownValue(result,'allowed')!==true||ownValue(result,'previewId')!==input.expectedPreview)return false;
@@ -367,7 +374,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             ??formatDefaultExitRefusal(e,key=>t(key,res.locals.lang||detectLanguage(req)));
         const sourcePreview=previewForError(e);
         const preview=outcome.removal&&sourcePreview?removalReport(sourcePreview,outcome.removalLinkId):sourcePreview;
-        const removalRefusal=outcome.removal&&(outcome.removalRefusal??removalErrorRefusal(e,outcome.removalLinkId)??preview?.removalRefusal);
+        const detail=outcome.removal&&(outcome.removalRefusal??projectRemovalRefusal(removalRefusalForError(e),outcome.removalLinkId)??preview?.removalRefusal);
+        const removalRefusal=detail?.code===code?detail:undefined;
         const fingerprintIssue=fingerprintIssueForError(e,code);
         let error=refusal;
         if(!error){
@@ -386,7 +394,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
                 error={code:publicCode,...(sshFailure&&{sshFailure}),...(message&&{message})};
             }
         }
-        if(removalRefusal)error={...(error.code===removalRefusal.code?error:{code:removalRefusal.code}),removalRefusal};
+        if(removalRefusal)error={code,removalRefusal};
         // Track local validation separately from errors thrown by the writer.
         // Node-selected and consented Apply can recheck mKCP after staging or
         // preparation; the diagnostic's type alone does not prove its phase.
@@ -397,7 +405,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             outcome.applyRow.status='not-dispatched';
         }
         const deleteOperation=outcome.deleteOperation;
-        const deleteRefused=deleteOperation&&(outcome.applyStarted ? deleteRefusedBeforeDispatch(e,outcome.deleteInput)
+        const deleteRefused=deleteOperation&&(outcome.applyStarted ? outcome.removalRefusal||deleteRefusedBeforeDispatch(e,outcome.deleteInput)
             : code==='REBUILD_INVALID_REQUEST'||code==='REBUILD_PREVIEW_REQUIRED');
         if(deleteRefused)deleteOperation.row.status='not-dispatched';
         const disposition=outcome.rolledBack?'rolled-back':outcome.applyRow?.status==='not-dispatched'||outcome.noDispatchConfirmed===true||deleteRefused?'refused':'unknown';
@@ -722,8 +730,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     outcome.applyStarted=true;
     const result=await service.execute(input);
     if(!deletionApplied(result,input)){
-        outcome.removalRefusal=projectRemovalRefusal(ownValue(result,'removalRefusal'),input.linkId);
-        throw fail(deleteUnknownCode);
+        outcome.removalRefusal=returnedRemovalRefusal(result,input.linkId);
+        throw fail(outcome.removalRefusal?.code??deleteUnknownCode);
     }
     const reply={...removalReport(result,input.linkId),executionMode:'rebuild',deleted:req.params.id};
     if(outcome.deleteOperation){

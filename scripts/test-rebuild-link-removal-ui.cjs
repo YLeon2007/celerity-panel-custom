@@ -82,7 +82,10 @@ async function fixture(t, lang, path, respond, { canRemoveUnreachable = false, r
             assert.equal(headers.get('x-csrf-token'), sessionToken);
             assert.equal(headers.get('content-type'), 'application/json');
             const call = { method, path: url.pathname, body: JSON.parse(init.body) };
-            if (method === 'DELETE') call.operationId = headers.get('X-Rebuild-Operation-Id');
+            if (method === 'DELETE') {
+                call.operationId = headers.get('X-Rebuild-Operation-Id');
+                assert.equal(headers.get('X-Rebuild-Operation-Journal'), '1');
+            }
             calls.push(call);
             const { status = 200, data } = await respond(call);
             return { status, ok: status === 200, url: url.href, headers: new Headers({ 'content-type': 'application/json' }),
@@ -121,6 +124,40 @@ test('the templates reference the exact shared and original script bytes', () =>
     for (const view of ['views/nodes.ejs', 'views/network.ejs']) {
         assert.ok(source(view).includes(`/js/network.js?v=${hash(original)}`));
     }
+});
+
+test('the route, shared dialog and localized removal refusal lists match', async t => {
+    const enums = text => [...text.match(/\bremovalRefusalCodes\s*=\s*new Set\(\[([\s\S]*?)\]/)[1]
+        .matchAll(/'(REBUILD_[A-Z0-9_]+)'/g)].map(match => match[1]).sort();
+    const expected = enums(source('src/routes/cascadeRebuild.js'));
+    assert.equal(expected.length, 7);
+    assert.deepEqual(enums(shared), expected);
+    for (const lang of ['ru', 'en', 'zh-CN']) {
+        const ui = await fixture(t, lang, 'ordinaryOnly', () => assert.fail('refusal formatting dispatches no requests'));
+        assert.deepEqual(Object.keys(ui.labels.linkRemoval.reasons).sort(), expected);
+        for (const code of expected) {
+            const reason = ui.labels.linkRemoval.reasons[code];
+            assert.ok(typeof reason === 'string' && reason.trim() && !reason.startsWith('network.'));
+            const refusal = ui.window.C3RebuildPreview.describeRemovalFailure(409, { error: { code, removalRefusal: { code } } });
+            assert.equal(refusal?.message, reason);
+        }
+    }
+});
+
+for (const path of ['original', 'modern', 'ordinaryOnly']) test(`${path}: a session change invalidates consent before DELETE`, async t => {
+    const ui = await fixture(t, 'en', path, ({ method }) => {
+        assert.equal(method, 'POST');
+        return { data: deletionReport() };
+    });
+    const pending = ui.remove(); await flush();
+    ui.part('Apply').click(); await flush();
+    assert.equal(ui.part('Apply').textContent, ui.labels.linkRemoval.confirm);
+    ui.window._networkCsrfToken = 't'.repeat(43);
+    ui.part('Apply').click(); await flush();
+    assert.equal(ui.part('Apply').hidden, true);
+    assert.equal(ui.window.C3RebuildPreview.applyPending(), false);
+    ui.part('Cancel').click(); await pending;
+    assert.deepEqual(ui.calls, [previewCall]);
 });
 
 for (const lang of ['ru', 'en']) for (const path of ['original', 'modern', 'ordinaryOnly']) {
@@ -179,9 +216,9 @@ for (const path of ['original', 'modern', 'ordinaryOnly']) test(`${path}: ordina
     const base = deletionReport();
     const { nodes, removalFallbacks, previewId } = base;
     nodes[0].profiles[0].protectedChanged = false;
-    const ui = await fixture(t, 'en', path, ({ method }) => method === 'POST'
+    const ui = await fixture(t, 'en', path, ({ method, operationId }) => method === 'POST'
         ? { data: { removal: true, allowed: true, nodes, previewId, removalFallbacks } }
-        : { data: { executionMode: 'rebuild', allowed: true, deleted: linkId, previewId } });
+        : { data: { executionMode: 'rebuild', allowed: true, deleted: linkId, previewId, operationId, kind: 'delete', deleteOutcome: 'applied' } });
     const pending = ui.remove(); await flush();
     assert.equal(ui.part('Apply').textContent, ui.labels.remove);
     assert.ok(ui.part('Details').textContent.includes('extra-two'));
@@ -198,6 +235,7 @@ for (const path of ['original', 'modern', 'ordinaryOnly']) test(`${path}: unknow
         if (path === 'modern') return { data: { executionMode: 'rebuild', allowed: true, deleted: linkId,
             previewId: '1'.repeat(128), kind: 'delete', deleteOutcome: 'applied',
             operationId: (operationId[0] === 'a' ? 'b' : 'a') + operationId.slice(1) } };
+        if (path === 'original') return { data: { executionMode: 'rebuild', allowed: true, deleted: linkId, previewId: '1'.repeat(128) } };
         throw new Error(privateText);
     });
     const first = ui.remove(); await flush();
@@ -242,13 +280,13 @@ for (const [lang, path] of [['ru', 'original'], ['en', 'modern'], ['ru', 'ordina
         const ui = await fixture(t, lang, path, ({ method, operationId }) => {
             if (method === 'POST') return { data: deletionReport() };
             return { status: 409, data: { operationId, kind: 'delete', deleteOutcome: 'not-dispatched',
-                error: { code, message: privateText, removalRefusal: { code, nodeId, nodeName: 'Portal <north>' } } } };
+                error: { code, message: privateText, removalRefusal: { code, nodeId, nodeName: 'Portal north' } } } };
         });
         const pending = ui.remove(); await flush();
         ui.part('Apply').click(); await flush(); ui.part('Apply').click(); await flush();
         assert.equal(ui.part('Apply').hidden, true);
         assert.equal(ui.part('Title').textContent, ui.labels.refused);
-        assert.match(ui.part('Warning').textContent, /Portal <north>/);
+        assert.match(ui.part('Warning').textContent, /Portal north/);
         assert.ok(ui.part('Warning').textContent.includes(ui.labels.operationErrors[code]));
         assert.ok(!ui.part('Warning').textContent.includes(privateText));
         assert.equal(ui.window.C3RebuildPreview.applyPending(), false);
@@ -258,9 +296,12 @@ for (const [lang, path] of [['ru', 'original'], ['en', 'modern'], ['ru', 'ordina
 }
 
 for (const [lang, path] of [['ru', 'ordinaryOnly'], ['en', 'original'], ['en', 'modern']]) test(`${lang} ${path}: legacy contradictions and typed refusals block DELETE`, async t => {
-    const refusal = { code: 'REBUILD_EXIT_IN_USE', nodeId, nodeName: 'Portal <north>' };
+    const refusal = { code: 'REBUILD_EXIT_IN_USE', nodeId, nodeName: 'Portal north' };
+    const { acceptClientChanges, clientChanges, clientChangesConfirmable, ...withoutConsent } = deletionReport();
+    withoutConsent.nodes[0].profiles[0].protectedChanged = false;
     const scenarios = [
         { data: { ...deletionReport(), allowed: true, removal: undefined } },
+        { data: { ...withoutConsent, allowed: true, removal: undefined } },
         { data: { ...deletionReport(), transitBlocked: true } },
         { data: { ...deletionReport(), accountExitPreviewOnly: true } },
         { data: { ...deletionReport(), acceptClientChanges: '2'.repeat(64) + '\n' } },
@@ -268,7 +309,7 @@ for (const [lang, path] of [['ru', 'ordinaryOnly'], ['en', 'original'], ['en', '
         { data: { ...deletionReport(), previewId: '1'.repeat(64) } },
         { data: { ...deletionReport(), removalFallbacks: [{ nodeId }] } },
         { data: { removal: true, allowed: false, nodes: [], removalRefusal: refusal } },
-        { status: 409, data: { error: { message: privateText, removalRefusal: refusal } } },
+        { status: 409, data: { error: { code: refusal.code, message: privateText, removalRefusal: refusal } } },
     ];
     const ui = await fixture(t, lang, path, () => scenarios.shift());
     while (scenarios.length) {
@@ -277,7 +318,7 @@ for (const [lang, path] of [['ru', 'ordinaryOnly'], ['en', 'original'], ['en', '
         assert.equal(ui.part('Apply').hidden, true);
         ui.part('Apply').click();
         if (scenarios.length < 2) {
-            assert.match(ui.part('Warning').textContent, /Portal <north>/);
+            assert.match(ui.part('Warning').textContent, /Portal north/);
             assert.match(ui.part('Warning').textContent, lang === 'ru' ? /маршрут по умолчанию/ : /default route/);
             assert.ok(!ui.part('Warning').textContent.includes(privateText));
         }

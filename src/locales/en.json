@@ -1776,7 +1776,6 @@
         "confirm": "Remove and change client settings",
         "blockedNode": "{node}: {reason}",
         "reasons": {
-          "REBUILD_DEFAULT_EXIT_AMBIGUOUS": "More than one link qualifies for the default route after removal. Resolve the priority conflict before removing this link.",
           "REBUILD_EXIT_IN_USE": "A route still depends on this link and Rebuild could not verify a safe switch to the default route. Review the portal’s configured and applied exits before removing this link.",
           "REBUILD_L2TP_ACCOUNT_EXIT_PREVIEW_ONLY": "Removing this link would change an L2TP account’s exit. Review the account’s route before removing the link.",
           "REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE": "Rebuild could not verify that removing this link can safely update the multi-relay route.",

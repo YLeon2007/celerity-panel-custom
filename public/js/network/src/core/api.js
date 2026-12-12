@@ -116,7 +116,7 @@ export function createRebuildClient() {
         if (write) Object.assign(headers, { 'Content-Type': 'application/json', 'x-csrf-token': token });
         if (operationId) {
             headers['X-Rebuild-Operation-Id'] = operationId;
-            if (window.C3RebuildProgress) headers['X-Rebuild-Operation-Journal'] = '1';
+            if (method === 'DELETE' || window.C3RebuildProgress) headers['X-Rebuild-Operation-Journal'] = '1';
         }
         const json = write ? JSON.stringify(body) : undefined;
         assertSession();
