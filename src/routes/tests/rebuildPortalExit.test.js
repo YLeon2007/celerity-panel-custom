@@ -246,9 +246,9 @@ for (const role of ['portal', 'relay']) {
         assert.deepEqual({ priorityAdjusted: third.json.priorityAdjusted, priority: third.json.priority, priorityConflict: third.json.priorityConflict },
             { priorityAdjusted: true, priority: 120, priorityConflict: { priority: 100, linkNames: ['First'] } });
         assert.deepEqual(await send('PUT', `/links/${second.linkId}`, { priority: 100 }, { 'accept-language': 'ru' }),
-            { status: 409, json: { error: defaultExitError('ru', 100, ['First']) } });
+            { status: 409, json: { error: defaultExitError('ru', 100, ['Second', 'First']) } });
         assert.deepEqual(await viaMcp('update', { priority: 100 }, second.linkId),
-            { status: 409, code: defaultExitCode, error: defaultExitError('zh-CN', 100, ['First']) });
+            { status: 409, code: defaultExitCode, error: defaultExitError('zh-CN', 100, ['Second', 'First']) });
         assert.equal(priorityOf(second), 110);
         assert.equal(rows[1], inactive);
         assert.equal(insert.mock.callCount(), 5);

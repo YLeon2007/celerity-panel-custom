@@ -2050,7 +2050,7 @@
         "REBUILD_ORDINARY_SCOPED_ANCHOR": "无法确定安全切换所需的基准链路。",
         "REBUILD_ORDINARY_SCOPED_COMPONENT_SCOPE": "此级联组件的规模或组成不符合安全切换条件。",
         "REBUILD_ORDINARY_SCOPED_REMOVED_LINKS": "此级联组件有待删除的链路，无法安全切换路由。",
-        "REBUILD_ORDINARY_SCOPED_MEMBERSHIP": "添加或删除客户端入站不能与专用路由切换一起执行。",
+        "REBUILD_ORDINARY_SCOPED_MEMBERSHIP": "请先在入口节点上为新入站选择“默认”出口，应用并确认客户端变更。然后单独应用经中继的出口。删除入站前，请先将出口改回“默认”并应用变更。",
         "REBUILD_ORDINARY_SCOPED_PROTECTED_CLIENTS": "受保护客户端入站的变更阻止了专用路由切换。",
         "REBUILD_ORDINARY_SCOPED_CLIENT_SAFETY": "无法确认客户端配置会保持完好。",
         "REBUILD_ORDINARY_SCOPED_ACCOUNT_EXITS": "此级联组件配置了 L2TP 账户出口，无法切换专用路由。",

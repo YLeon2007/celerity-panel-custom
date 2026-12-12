@@ -128,14 +128,16 @@ test('a legacy carrier shared with the new selector is reused and not retired on
     }
 });
 
-test('withdrawal proves an inherited fail-closed default without inventing a receiver', () => {
+test('withdrawal refuses tied defaults before staging and otherwise inherits the preferred receiver', () => {
     const edit = ({ links }) => { links.find(row => row._id === id(108)).priority = links[0].priority; };
-    const { plannerInput: stages, cutover } = deriveInput(fixture(EAST, null, { edit }));
-    assert.deepEqual(cutover.after, { receiverId: null, outboundTag: 'block' });
-    assert.equal(stages.receiverId, null);
+    assert.throws(() => fixture(EAST, null, { edit }), { code: 'REBUILD_DEFAULT_EXIT_AMBIGUOUS' });
+    const { plannerInput: stages, cutover } = deriveInput(fixture(EAST, null));
+    assert.deepEqual(cutover.after, { receiverId: R, outboundTag: 'fwd-00000065' });
+    assert.equal(stages.receiverId, R);
     assert.deepEqual(stages.prepareOrder, []);
     assert.deepEqual(stages.retireOrder, [P, R, S]);
-    assert.equal(route(conf(stages.switched, P), tag), 'block');
+    assert.equal(route(conf(stages.switched, P), tag), cutover.after.outboundTag);
+    assert.equal(route(conf(stages.switched, P), tag, { domain: 'full:blocked.invalid' }), 'block');
     assert.equal(route(conf(stages.switched, P), tag, { domain: 'full:portal.invalid' }), 'fwd-0000006d');
     assert.ok(planOrdinaryScopedActivation(stages));
 });

@@ -62,17 +62,22 @@ test('prepared forward route verifies the receiver before installing the portal 
         row.tag === hop.listenerTag && row.port === hop.port && row.present));
 });
 
-test('withdrawal samples the fail-closed fallback and the retained Geo branch', () => {
-    const images = deriveOrdinaryScopedStageImages(stockFixture(EAST, null, { edit({ links }) {
+test('withdrawal refuses an ambiguous fallback and samples the ranked fallback and retained Geo branch', () => {
+    assert.throws(() => stockFixture(EAST, null, { edit({ links }) {
         links.find(row => row._id === id(108)).priority = links[0].priority;
+        links[8].geoRouting.geoip = ['ru'];
+    } }), { code: 'REBUILD_DEFAULT_EXIT_AMBIGUOUS' });
+    const images = deriveOrdinaryScopedStageImages(stockFixture(EAST, null, { edit({ links }) {
         links[8].geoRouting.geoip = ['ru'];
     } })).plannerInput;
     const plan = planOrdinaryScopedPathObservations(images, options);
-    assert.equal(plan.prepared.preparedExit, null);
-    assert.equal(plan.cutover.activeExit, null);
+    assert.equal(plan.prepared.preparedExit, WEST);
+    assert.equal(plan.cutover.activeExit, WEST);
     assert.equal(plan.cutover.portalGeoExit, LOCAL);
     assert(view(plan, 'cutover', P).routes.some(rx => rx.context.inboundTag === tag &&
-        rx.context.targetIP === options.fallbackIP && rx.outboundTag === 'block'));
+        rx.context.targetIP === options.fallbackIP && rx.outboundTag === 'fwd-00000065'));
+    assert(view(plan, 'cutover', P).routes.some(rx => rx.context.inboundTag === tag &&
+        rx.context.targetIP === '127.0.0.1' && rx.outboundTag === 'block'));
 });
 
 function fixture() {
