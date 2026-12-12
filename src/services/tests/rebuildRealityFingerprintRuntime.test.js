@@ -172,7 +172,7 @@ test('draft HTTP probes a pinned relay in either role under lock, reports the re
         ip: `192.0.2.${i + 1}`, xrayVersion: '26.3.27', ssh: { port: 22, username: 'root', password: 'offline-fixture-auth' } }));
     const probes = [], saved = [];
     let held = false;
-    const query = rows => ({ select() { return this; }, read() { return this; }, readConcern() { return this; },
+    const query = rows => ({ select() { return this; }, sort() { return this; }, read() { return this; }, readConcern() { return this; },
         maxTimeMS() { return this; }, limit() { return this; }, lean: async () => structuredClone(rows) });
     const Node = { find(filter) {
         assert.ok(held);
@@ -181,6 +181,12 @@ test('draft HTTP probes a pinned relay in either role under lock, reports the re
         return query(relayNodes.filter(n => n.xray?.extraInbounds?.some(extra => extra.relayExitNodeId != null)));
     } };
     const State = { find: () => query([]) };
+    const siblings = t.mock.method(Link, 'find', filter => {
+        assert.ok(held, 'priority read must hold the draft lock');
+        assert.deepEqual(filter, { portalNode: source, active: true, rebuildDelete: { $ne: true },
+            lifecycle: null, 'geoRouting.enabled': { $ne: true } });
+        return query([]);
+    });
     t.mock.method(Link.prototype, 'save', async function () { saved.push(this.realityFingerprint); });
     const service = createRebuildService({ Node, State, Link, assertNoRelayAccountIntent: async () => {},
         env: { C3_REBUILD_ENABLED: 'true', C3_REBUILD_L2TP_INSTALL_ENABLED: 'true', C3_REBUILD_L2TP_RELAY_ID: target,
@@ -228,6 +234,7 @@ test('draft HTTP probes a pinned relay in either role under lock, reports the re
     const { status, body } = await post('firefox', 'forward');
     assert.equal(status, 200, JSON.stringify(body));
     assert.equal(body.desiredSaved, true);
+    assert.equal(siblings.mock.callCount(), 4);
     assert.deepEqual(saved, ['firefox']);
     assert.deepEqual(probes, [source, target, target, source, source, target, source, target]);
 });
