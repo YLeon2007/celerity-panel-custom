@@ -82,6 +82,31 @@ test('ordinary deletion shows fallbacks and hashes the exact plan before atomic 
     assert.deepEqual(effects,[P,R,G,'finish']);
 });
 
+test('ordinary deletion binds fallback details discovered only after MAIN observation', async () => {
+    const {d,req,effects} = fixture();
+    const build = d.build, read = d.read;
+    let rows, label = 'First';
+    d.build = async (...args) => {
+        const built = await build(...args);
+        rows = built.removal.fallbacks = [];
+        return built;
+    };
+    d.read = async (nodeId, profile, before) => {
+        if (before && nodeId === P && profile === 'main') rows.push({...fallback,label});
+        return read(nodeId,profile);
+    };
+    const preview = await runRebuild(d,{...req,preview:true});
+    assert.equal(preview.removalFallbacks[0].label,'First');
+    label = 'Second';
+    const next = await runRebuild(d,{...req,preview:true});
+    assert.equal(next.removalFallbacks[0].label,'Second');
+    assert.notEqual(next.previewId,preview.previewId);
+    const stale = {...req,preview:false,expectedPreview:preview.previewId};
+    await assert.rejects(runRebuild(d,stale),error =>
+        error.code==='REBUILD_PREVIEW_CHANGED' && deleteRefusedBeforeDispatch(error,stale));
+    assert.deepEqual(effects,[]);
+});
+
 test('ordinary deletion of a published inlet binds consent and delegates only its portal to the membership writer', async () => {
     const {d,req,effects} = fixture({drop:true});
     const preview = await runRebuild(d,{...req,preview:true});

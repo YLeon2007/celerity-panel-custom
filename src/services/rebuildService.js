@@ -2031,7 +2031,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         settlementSession=session;
                         try{await prepareLinks(keyStore,prepared,{env,persist:true,verify:verifyApply});}
                         finally{settlementSession=undefined;}
-                        await removal.settle(session);
+                        await removal.settle(session,removalMembership);
                         await removalMembership?.settle(session);
                     }else if(membership)await membership.verify();
                     else if(bindings.size)await verifyApply();

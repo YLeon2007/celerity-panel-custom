@@ -7,6 +7,8 @@ const {createRequire} = require('node:module');
 const {compileFunction} = require('node:vm');
 const {composeRebuildProfiles} = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {appliedLink} = require('../rebuildAppliedLink');
+const {PIN_FIELD} = require('../rebuildExtraInboundExitStore');
+const {prepareExtraPublication,publicationField} = require('../rebuildExtraInboundPublication');
 
 const [P, R, G, PR, RG] = ['1', '2', '3', '4', '5'].map(hex => hex.repeat(24));
 const link = (_id,portalNode,bridgeNode,i) => ({_id,portalNode,bridgeNode,active:true,mode:'reverse',
@@ -25,7 +27,7 @@ function loadService(deps) {
     return mod.exports.createRebuildService;
 }
 
-function fixture({loseCommit = false} = {}) {
+function fixture({loseCommit = false, stockPlan = false, stalePin = false} = {}) {
     const projected = structuredClone(cards);
     projected[0].xray.extraInbounds = [extra];
     const original = structuredClone(projected);
@@ -34,6 +36,13 @@ function fixture({loseCommit = false} = {}) {
     let business = {links:inventory,nodes:original};
     const compose = nodes => composeRebuildProfiles({nodes,links:inventory,controlPlaneAddresses:nodes.map(n=>n.ip)});
     const live = new Map(compose(original).map(row=>[`${row.nodeId}:${row.profile}`,row.config]));
+    if(stockPlan){
+        for(const row of inventory)row.rebuildApplied=appliedLink(row);
+        inventory[0].rebuildAppliedExit=null;
+        original[0][PIN_FIELD]=[PR,RG,...(stalePin?['8'.repeat(24)]:[])];
+        Object.assign(original[0],prepareExtraPublication(original[0],live.get(`${P}:main`),
+            {nodeId:P,added:[extra.inboundTag],removed:[],edited:[]}).update.$set);
+    }
     const trace = [];
     let held = false, retained = false;
     const db = {
@@ -52,7 +61,7 @@ function fixture({loseCommit = false} = {}) {
         }})}),
     };
     const data = session => session ? session.draft : business;
-    const query = read => ({s:undefined,select(){return this;},read(){return this;},readConcern(){return this;},session(s){this.s=s;return this;},
+    const query = read => ({s:undefined,select(){return this;},maxTimeMS(){return this;},limit(){return this;},read(){return this;},readConcern(){return this;},session(s){this.s=s;return this;},
         async lean(){ return structuredClone(read(data(this.s))); }});
     const byId = (rows,id) => id ? rows.filter(row => (id.$in??[id]).includes(row._id)) : rows;
     const Link = {db,find:({ _id }={}) => query(rows=>byId(rows.links,_id)),
@@ -73,7 +82,17 @@ function fixture({loseCommit = false} = {}) {
             return {acknowledged:true,deletedCount:1};
         },
     };
-    const Node = {db,find:({_id}={})=>query(rows=>byId(rows.nodes,_id))};
+    const Node = {db,find:({_id}={})=>query(rows=>byId(rows.nodes,_id)),
+        async updateOne(filter,{$set},{session}){
+            assert.ok(session.inTransaction());
+            assert.equal(filter._id,P);
+            assert.deepEqual($set,{[PIN_FIELD]:[],'xray.extraInbounds.0.relayExitNodeId':null});
+            const card=data(session).nodes[0];
+            card[PIN_FIELD]=$set[PIN_FIELD];
+            card.xray.extraInbounds[0].relayExitNodeId=null;
+            trace.push('fallback');
+            return {acknowledged:true,matchedCount:1,modifiedCount:1};
+        }};
     const State = {db,find:()=>query(()=>[])};
     const locks = {async run(fn,options){
         if(retained)throw Object.assign(new Error('locked'),{code:'REBUILD_BUSY'});
@@ -84,7 +103,7 @@ function fixture({loseCommit = false} = {}) {
     const createService=loadService({
         './configGenerator':{buildPanelInlineCertificate:()=>null},
         './cascadeService':{_invalidateTopologyCache:()=>{}},
-        './rebuildRemovalPlan':{async planRemoval({removedIds}){
+        './rebuildRemovalPlan':stockPlan?require('../rebuildRemovalPlan'):{async planRemoval({removedIds}){
             assert.ok(held);assert.deepEqual(removedIds,[RG]);
             return {rows:[inventory[1]],async project(nodes,desired){
                 assert.deepEqual(nodes[0].xray.extraInbounds[0].relayExitNodeId,G);
@@ -112,6 +131,25 @@ function fixture({loseCommit = false} = {}) {
     });
     return {service,trace,business:()=>business};
 }
+
+test('stock plan removes a proven shared exit while preserving publication and refusing unrelated pins', async () => {
+    for(const stalePin of [false,true]){
+        const f=fixture({stockPlan:true,stalePin}), request={linkId:RG,remove:true};
+        const publication=structuredClone(f.business().nodes[0][publicationField]);
+        const preview=await f.service.execute({...request,preview:true});
+        assert.deepEqual(f.trace,[]);
+        assert.equal(preview.allowed,!stalePin,preview.removalRefusal?.code);
+        if(stalePin)continue;
+        assert.deepEqual(preview.removalFallbacks,fallbacks);
+        await f.service.execute({...request,preview:false,expectedPreview:preview.previewId});
+        const portal=f.business().nodes[0];
+        assert.equal(portal.xray.extraInbounds[0].relayExitNodeId,null);
+        assert.deepEqual(portal[PIN_FIELD],[]);
+        assert.deepEqual(portal[publicationField],publication);
+        assert.deepEqual(f.business().links.map(row=>row._id),[PR]);
+        assert.deepEqual(f.trace.slice(-5),['begin','fallback','receipt','delete','commit']);
+    }
+});
 
 test('service settles fallback, receipts and link deletion together after profile readback', async () => {
     const f=fixture(), request={linkId:RG,remove:true};

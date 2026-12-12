@@ -289,7 +289,7 @@ async function runGraph(d, req, retire = false) {
             if(retire)checkRetirementLinks(links);
             progress?.success();
             progress?.start('servers');
-            const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,extraNamingChanges,
+            const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped:relayGuard,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,extraNamingChanges,
                 ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership,lifecycleCard,scopedInputRefusal,survivingExits,removal}=
                 await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor,removalPlan));
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
@@ -299,7 +299,7 @@ async function runGraph(d, req, retire = false) {
             if(retire)binding.push('retire',req.nodeId,req.mode);
             if(nodeSelected)binding.push('node',req.nodeId,lockedNodes,singleton);
             fingerprint.update(JSON.stringify(binding));
-            if(exactRemoval)fingerprint.update(linkSnapshotBytes({removal:{binding:removal?.binding,fallbacks:removal?.fallbacks}}));
+
             survivor?.update(JSON.stringify(['retire-survivors',binding]));
             // Even if the profiles are byte-identical, both REALITY endpoints
             // must still be the builds checked by the confirmed Preview.
@@ -374,6 +374,8 @@ async function runGraph(d, req, retire = false) {
                 report.push(entry);
             }
 
+            // The last MAIN observation completes the public fallback roster.
+            if(exactRemoval)fingerprint.update(linkSnapshotBytes({removal:{binding:removal?.binding,fallbacks:removal?.fallbacks}}));
             const profileClientsChanged=report.some(n=>n.profiles.some(p=>p.protectedChanged));
             const naming=extraNamingChanges?.length ? extraNamingChanges : undefined;
             if(naming){
@@ -413,6 +415,7 @@ async function runGraph(d, req, retire = false) {
             }
             const liveScoped=hasObservedScopedTransit(observedMain,links);
             const desiredScoped=transit?.after?.length>0;
+            const extraRelayScoped=relayGuard&&!(exactRemoval&&!extraRelayPaths?.length&&removal?.releasesAllAppliedPins?.()===true);
             const scoped=liveScoped||desiredScoped||!!transit?.blocked||extraRelayScoped===true;
             let removalMembership;
             if(exactRemoval&&removal&&memberships.length===1&&memberships[0].change?.kind==='removed'&&safeClients&&

@@ -5,7 +5,7 @@ const { compileRebuildGraph, resolveExtraInboundRelayExit } = require('../module
 const { EXTRA_INBOUND_RULE_PREFIX, REBUILD_POLICY_RULE_PREFIX, ingressTag, egressTag } =
     require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { assertExitsUnused, assertPortalPathExitsUnused, exitRefusalForError, id, plainName, validReceipt } = require('./rebuildExit');
-const { PIN_FIELD } = require('./rebuildExtraInboundExitStore');
+const { PIN_FIELD, hasPossiblyAppliedRelayExitPins } = require('./rebuildExtraInboundExitStore');
 const { publicationField, exactExtraRows, matchesExtraReceipt, subscriberTag } = require('./rebuildExtraInboundPublication');
 const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 
@@ -395,12 +395,20 @@ function buildProjection({ Node, Link, row, linkId, inventory, originals, nodes,
             }
         },
         permitsDropped: (nodeId, tag) => dropped.get(nodeId)?.has(tag) === true,
+        releasesAllAppliedPins() {
+            // Only the reconciled postimage can retire the old shared-path guard.
+            return observed.size === cards.size && updates.size > 0 && projected.every(card => {
+                const pending = updates.get(id(card._id));
+                return !hasPossiblyAppliedRelayExitPins((pending ? pending.$set : card)[PIN_FIELD])
+                    && !extrasOf(card).some(extra => extra?.relayExitNodeId != null);
+            });
+        },
         async recheck(session) {
             if (observed.size !== cards.size) refuse(impacted.values().next().value?.card);
             reconcile();
             await check(session);
         },
-        async settle(session) {
+        async settle(session, membership) {
             if (observed.size !== cards.size) refuse(impacted.values().next().value?.card);
             reconcile();
             if (updates.size && (!session?.inTransaction?.() || !Node.db || Link.db !== Node.db)) refuse(undefined, CHANGED);
@@ -423,20 +431,18 @@ function buildProjection({ Node, Link, row, linkId, inventory, originals, nodes,
             settledCards = projected.map(card => {
                 const nodeId = id(card._id), update = updates.get(nodeId);
                 const image = cardImage(update ? { ...card, [PIN_FIELD]: update.$set[PIN_FIELD] } : card);
-                // Protected Drop has its own settlement and readback for this
-                // receipt. It may be updated in the same transaction.
-                if (dropped.has(nodeId)) delete image[publicationField];
+                // Drop changes the publication even for an inlet without an override.
+                if (membership?.nodeId === nodeId) {
+                    if (membership.expectedPublication === undefined) delete image[publicationField];
+                    else image[publicationField] = membership.expectedPublication;
+                }
                 return image;
             }).sort(compare);
         },
         async verifySettled() {
             if (!settledCards) refuse(undefined, CHANGED);
             const fresh = (await readCards()).sort(compare);
-            const images = fresh.map(card => {
-                const image = cardImage(card);
-                if (dropped.has(id(card._id))) delete image[publicationField];
-                return image;
-            });
+            const images = fresh.map(cardImage);
             if (!imageEqual(images, settledCards)) {
                 const index = images.findIndex((image, i) => !imageEqual(image, settledCards[i]));
                 refuse(fresh[index] ?? settledCards[index] ?? cards.get(ends(row)[0]), CHANGED);

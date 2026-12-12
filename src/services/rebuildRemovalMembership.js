@@ -261,7 +261,7 @@ async function prepareRemovalMembership({ nodes, links, desired, removed, preima
             ? !Object.hasOwn(actual, publicationField) : equal(actual[publicationField], expectedPublication));
         const readPublication = () => Node.findOne({ _id: card._id }).select(`+${publicationField}`);
         let used = false, committing = false, settled = false, readBack = false;
-        return Object.freeze({ binding, nodeId, clientPatch: [nodeId, 'removed', tag, inbound.port],
+        return Object.freeze({ binding, nodeId, expectedPublication, clientPatch: [nodeId, 'removed', tag, inbound.port],
             async activate({ publishPeers, finish, verify: verifyCoordinator } = {}) {
                 need(!used && req.preview !== true && locks.cutoverOwner(retain)?.nonStale === true &&
                     [publishPeers, finish, verifyCoordinator].every(fn => typeof fn === 'function'), 'REBUILD_LOCK_LOST');
