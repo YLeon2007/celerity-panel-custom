@@ -91,7 +91,7 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
         const priorityOf=row=>row.priority===undefined?DEFAULT_PRIORITY:row.priority;
         const competing=siblings.filter(row=>priorityOf(row)===link.priority);
         if(competing.length){
-            const conflict=priorityConflict(link.priority,competing);
+            const conflict=priorityConflict(link.priority,editing?[link,...competing]:competing);
             if(editing)throw defaultExitError(conflict);
             const priority=siblings.reduce((max,row)=>Number.isFinite(priorityOf(row))?Math.max(max,priorityOf(row)):max,link.priority)+10;
             if(!Number.isSafeInteger(priority))throw defaultExitError(conflict);

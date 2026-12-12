@@ -930,7 +930,6 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const survivingExits=new Set(graph.nodeIds.filter(id=>graph.byNodeId.get(id).hasExit));
                 let extraRelayPaths;
                 if(extraRelayDesired||links.some(link=>link.rebuildExit!=null)){
-
                     if(extraRelayDesired){
                         extraRelayPaths=[];
                         for(const [nodeId,entry] of graph.byNodeId) for(const [index,{path}] of entry.extraInboundRelayExits??[]){

@@ -1897,7 +1897,7 @@
         "REBUILD_ORDINARY_SCOPED_ANCHOR": "No anchor link could be established for safe cutover.",
         "REBUILD_ORDINARY_SCOPED_COMPONENT_SCOPE": "The size or composition of this cascade component is ineligible for safe cutover.",
         "REBUILD_ORDINARY_SCOPED_REMOVED_LINKS": "This cascade component has links pending removal. Safe route cutover is unavailable.",
-        "REBUILD_ORDINARY_SCOPED_MEMBERSHIP": "Adding or removing a client inbound cannot be combined with dedicated route cutover.",
+        "REBUILD_ORDINARY_SCOPED_MEMBERSHIP": "First apply the inbound with the Default exit on the portal and confirm the client change. Then apply the relay exit separately. Before removing the inbound, switch it back to Default and apply that change.",
         "REBUILD_ORDINARY_SCOPED_PROTECTED_CLIENTS": "Changes to protected client inbounds block dedicated route cutover.",
         "REBUILD_ORDINARY_SCOPED_CLIENT_SAFETY": "Preservation of the client configuration could not be verified.",
         "REBUILD_ORDINARY_SCOPED_ACCOUNT_EXITS": "This cascade component has L2TP account exits. Dedicated route cutover is unavailable.",
