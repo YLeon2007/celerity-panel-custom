@@ -2135,7 +2135,12 @@
             "runtime-proof-reply": "实时探测响应",
             "runtime-resample": "重新采集运行状态",
             "runtime-xray": "探测前后的 Xray 状态",
-            "runtime-agent": "验证期间的代理状态"
+            "runtime-agent": "验证期间的代理状态",
+            "runtime-plan-size": "入站和路由验证数据总量超过 2 MiB 的限制",
+            "runtime-proof-input": "Xray 验证程序拒绝了输入数据",
+            "runtime-proof-api": "本地 Xray API 请求失败",
+            "runtime-proof-route": "运行中的 Xray 路由与预期不符",
+            "runtime-proof-users": "运行中的 Xray 用户列表或数量与配置不符"
           }
         },
         "lock": {

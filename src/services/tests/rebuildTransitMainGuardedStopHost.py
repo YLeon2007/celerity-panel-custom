@@ -52,6 +52,9 @@ def replace(path, data=None):
 
 
 def fixture(root, fault, rollback=False, rollback_bootstrap=None):
+    preview = fault.startswith('preview:')
+    if preview:
+        fault = fault.removeprefix('preview:')
     main, bridge, cgroup, lock = (root / name for name in ('MAIN', 'BRIDGE', 'slice', 'lock'))
     manager = model.System(cgroup)
     start_only = rollback_bootstrap == 'start-only'
@@ -206,6 +209,8 @@ def fixture(root, fault, rollback=False, rollback_bootstrap=None):
                          targetSha256=digest(ROLLBACK_TARGET))])
     else:
         bootstrap['scopedStop'] = IDENTITY
+    if preview:
+        bootstrap['previewOnly'] = True
     with contextlib.ExitStack() as stack:
         def check(authority):
             authority.flock.check()
@@ -283,7 +288,7 @@ class GuardedStop(unittest.TestCase):
         self.main, self.bridge, self.lock = (self.root / name for name in ('MAIN', 'BRIDGE', 'lock'))
         self.lock.mkdir()
         (self.root / 'slice').mkdir()
-        self.original = (compact(large_named_profile()) if fault == 'runtime-plan'
+        self.original = (compact(large_named_profile()) if fault in ('runtime-plan', 'preview:runtime-plan')
                          else model.config(users=[START_USER if start_only else {'id': 'initial'}])) + b'\n'
         self.main.write_bytes(self.original)
         self.main.chmod(0o640)
@@ -386,9 +391,25 @@ class GuardedStop(unittest.TestCase):
         self.assertEqual(self.trace(), [])
         self.release()
 
+    def test_preview_checks_guarded_baseline_without_allowing_a_writer(self):
+        self.open('preview:runtime-plan', expect_hold=False)
+        self.assertEqual(self.send('hold'), {'ok': False, 'reason': RUNTIME, 'checkId': 'runtime-plan-size'})
+        self.finish(1)
+        self.assertEqual(self.trace(), [])
+        self.assertEqual(self.main.read_bytes(), self.original)
+        self.open('preview:inactive-bridge')
+        self.release()
+        self.assertEqual(self.trace(), [])
+        for action, fields in [('read', dict(stepId='step-1', direction='forward')), ('stop', dict(beforeSha256='1' * 64))]:
+            self.open('preview:inactive-bridge')
+            self.assertIs(self.send(action, **fields)['ok'], False)
+            self.finish(1)
+            self.assertEqual(self.trace(), [])
+            self.assertEqual(self.main.read_bytes(), self.original)
+
     def test_scoped_read_runtime_refusal_has_only_reason_and_allowed_check(self):
         for fault, expected in (
-            ('runtime-plan', {'reason': RUNTIME, 'checkId': 'runtime-plan'}),
+            ('runtime-plan', {'reason': RUNTIME, 'checkId': 'runtime-plan-size'}),
             ('runtime-unknown-check', {'reason': RUNTIME}),
             ('runtime-wrong-reason', {'reason': 'REBUILD_AGENT_RECONCILE_UNPROVED'}),
         ):

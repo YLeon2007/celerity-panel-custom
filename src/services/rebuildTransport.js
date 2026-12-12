@@ -257,10 +257,11 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         return execPinned.openHeld(command,limits);
     }
     async function openOrdinaryScopedReadWindow({bootstrap,timeout,maxFrameBytes,verifyOwner}){
-        // Use the identical receiver and flock. The caller only receives a
-        // release capability, while the SSH frame gate excludes step actions.
+        // Both ends restrict Preview to hold (including guarded baseline) and release.
+        if(Object.hasOwn(bootstrap??{},'previewOnly')||Object.hasOwn(bootstrap??{},'rollbackOnly')||
+            Object.hasOwn(bootstrap??{},'agentConfig'))throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
         let frame='hold';
-        const channel=await openMainWindow({bootstrap,timeout,maxFrameBytes,verifyOwner,attestExit:true,
+        const channel=await openMainWindow({bootstrap:{...bootstrap,previewOnly:true},timeout,maxFrameBytes,verifyOwner,attestExit:true,
             async verifyBeforeFrame(encoded){
                 return encoded===JSON.stringify({action:frame})&&await verifyOwner()===true;
             }},true);

@@ -30,6 +30,8 @@ function fixture(t, fault) {
                 assert.equal(options.bootstrap.scopedStop.nodeId, nodeId);
                 events.push(['open', nodeId]);
                 if (fault === 'open' && nodeId === second) throw Error('fixture private cause');
+                if (fault === 'runtime' && nodeId === second) throw markScopedReceiverRefusal(Error('private'), {
+                    ok: false, reason: 'REBUILD_MAIN_RUNTIME_UNPROVED', checkId: 'runtime-proof-route' });
                 if (fault === 'manager' && nodeId === second) throw markScopedReceiverRefusal(Error('private'), {
                     ok: false, reason: 'REBUILD_MAIN_AUTHORITY_UNPROVED', checks: ['cc-agent.service:UnitFile'] });
                 held.push(nodeId);
@@ -104,6 +106,7 @@ test('Preview opens only the scheduled MAIN windows and samples DIRECT and estat
 });
 
 for (const [fault, detail, released] of [
+    ['runtime', { code: 'SCOPE:ACQUIRE', nodeId: second, reason: 'OPEN', checkId: 'runtime-proof-route' }, [first]],
     ['manager', { code: 'SCOPE:ACQUIRE', nodeId: second, reason: 'OPEN', check: 'cc-agent.service:UnitFile',
         checks: ['cc-agent.service:UnitFile'] }, [first]],
     ['open', { code: 'SCOPE:ACQUIRE', nodeId: second, reason: 'OPEN' }, [first]],

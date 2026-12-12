@@ -63,6 +63,7 @@ const runtimeChecks = new Set([
     'runtime-deadline', 'runtime-snapshot', 'runtime-routes', 'runtime-plan', 'runtime-proof-file', 'runtime-unit',
     'runtime-pid', 'runtime-process', 'runtime-listener', 'runtime-proof-exec', 'runtime-proof-reply', 'runtime-resample',
     'runtime-xray', 'runtime-agent',
+    'runtime-plan-size', 'runtime-proof-input', 'runtime-proof-api', 'runtime-proof-route', 'runtime-proof-users',
 ]);
 const isNativeRead = (check, action) => check === nativeStep && action === 'read';
 const stepActions = ['read', 'stop', 'capture', 'publish', 'restart', 'start', 'reconcile', 'verify-reconciled', 'verify', 'check'];
@@ -102,6 +103,10 @@ function receiverCheck(reason, checkId) {
     if (reason === runtimeReason && runtimeChecks.has(checkId)) return checkId;
 }
 
+function projectRuntimeHold(checkId) {
+    if (runtimeChecks.has(checkId)) return { checkId };
+}
+
 function markScopedReceiverRefusal(error, reply) {
     if (!reply || Object.getPrototypeOf(reply) !== Object.prototype || own(reply, 'ok') !== false) return error;
     const keys = Reflect.ownKeys(reply), reason = own(reply, 'reason');
@@ -111,6 +116,7 @@ function markScopedReceiverRefusal(error, reply) {
         if (detail) holdDetails.set(error, Object.freeze(detail));
     } else if (!keys.every(key => ['ok', 'reason', 'checkId'].includes(key))) return error;
     const checkId = receiverCheck(reason, own(reply, 'checkId'));
+    if (reason === runtimeReason && checkId) holdDetails.set(error, Object.freeze({ checkId }));
     receiverRefusals.set(error, { reason, ...(checkId && { checkId }) });
     return error;
 }
@@ -227,6 +233,6 @@ function markNativeFailure(error, code, nodeId, cause, fields) {
 }
 
 module.exports = { nativeDetailCodes: codes, pathReplyChecks, projectNativeDetail, nativeDetailForError, markNativeFailure,
-    markMainObserveFailure, mainObserveDetailForError, holdDetailForError,
+    markMainObserveFailure, mainObserveDetailForError, holdDetailForError, projectRuntimeHold,
     cutoverFailureDetail, projectCutoverFailureDetail, projectRuntimeReadDetail,
     markScopedStepFailure, markScopedReceiverRefusal, isKeepaliveTimeout, keepaliveTimeout };

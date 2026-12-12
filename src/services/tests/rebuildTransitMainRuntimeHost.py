@@ -93,7 +93,8 @@ class RuntimeHost(unittest.TestCase):
                                   {'handlerCount': 1, 'enumeratedNamed': 1}], 'routesVerified': 1}
 
     def observe(self, snapshot, reply=None, after=None, phase='capture'):
-        def exchange(argv, data, *, timeout, limit):
+        def exchange(argv, data, *, timeout, limit, proof):
+            self.assertIs(proof, True)
             self.assertEqual(tuple(argv), (str(self.proof),))
             self.assertEqual(timeout, runtime.PROOF_TIMEOUT)
             self.assertEqual(limit, runtime.RECEIPT_LIMIT)
@@ -161,7 +162,8 @@ class RuntimeHost(unittest.TestCase):
             now += 0.25
             return self.manager(argv, runtime.SHOW_TIMEOUT)
 
-        def proof(argv, data, *, timeout, limit, end):
+        def proof(argv, data, *, timeout, limit, end, proof):
+            self.assertIs(proof, True)
             nonlocal now
             self.assertEqual((argv, limit), ((str(self.proof),), runtime.RECEIPT_LIMIT))
             self.assertEqual(end, deadline)
@@ -229,7 +231,7 @@ class RuntimeHost(unittest.TestCase):
             self.assertLess(len(frame), runtime.MAX_INPUT)
             sizes.append(len(frame))
         self.assertGreater(sum(sizes) - 1024, runtime.MAX_INPUT)
-        self.refused(lambda: self.observe(snap, phase='baseline'), 'runtime-plan')
+        self.refused(lambda: self.observe(snap, phase='baseline'), 'runtime-plan-size')
         self.assertEqual((self.unit_reads, self.calls), (0, []))
 
     def test_pid_process_and_listener_refuse_without_running_proof(self):
@@ -346,6 +348,25 @@ class ChildPipes(unittest.TestCase):
                 p.wait(timeout=2)
                 self.fail('original child not reaped by observer')
             self.assertTrue(all(pipe.closed for pipe in (p.stdin, p.stdout, p.stderr)))
+
+    def test_only_closed_helper_errors_on_empty_stdout_and_matching_exit_are_classified(self):
+        for raw, code, out, expected in [
+            (b'TEST_ROUTE_MISMATCH 1\n', 1, b'', 'runtime-proof-route'),
+            (b'NAMED_USERS_MISMATCH 0\n', 1, b'', 'runtime-proof-users'),
+            (b'USER_COUNT_MISMATCH 0\n', 1, b'', 'runtime-proof-users'),
+            (b'TEST_ROUTE_UNAVAILABLE 2\n', 1, b'', 'runtime-proof-api'),
+            (b'INVALID_PLAN\n', 2, b'', 'runtime-proof-input'),
+            (b'TEST_ROUTE_MISMATCH 32\n', 1, b'', None),
+            (b'TEST_ROUTE_MISMATCH 0\nprivate', 1, b'', None),
+            (b'TEST_ROUTE_MISMATCH 0\n', 1, b'bad', None),
+            (b'INVALID_PLAN\n', 1, b'', None), (b'INVALID_PLAN\n', 0, b'', None),
+            (b'x' * 66, 1, b'', None),
+        ]:
+            with self.subTest(expected=expected, code=code), self.assertRaises(WindowError) as error:
+                body = f'import os,sys; sys.stdin.buffer.read(); os.write(1,{out!r}); os.write(2,{raw!r}); sys.exit({code})'
+                runtime._exchange(['/usr/bin/python3', '-IB', '-c', body], b'input', timeout=2, limit=64, proof=True)
+            self.assertEqual(error.exception.check_id, expected)
+            self.assertNotIn('private', str(error.exception))
 
     def test_eof_exact_stdin_and_isolated_environment(self):
         payload = b'x' * 200000

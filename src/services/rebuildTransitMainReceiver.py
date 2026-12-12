@@ -39,7 +39,9 @@ def _bootstrap(bootstrap, direct):
     keys = {'machineId', 'managed', 'direct', 'routes'}
     require(type(bootstrap) is dict and bootstrap.keys() in (
         keys, keys | {'agentConfig'}, keys | {'scopedStop'}, keys | {'rollbackOnly', 'rollbackSteps'},
-        keys | {'scopedStop', 'rollbackOnly', 'rollbackSteps'}), AUTHORITY)
+        keys | {'scopedStop', 'rollbackOnly', 'rollbackSteps'}, keys | {'scopedStop', 'previewOnly'}), AUTHORITY)
+    if 'previewOnly' in bootstrap:
+        require(bootstrap['previewOnly'] is True, AUTHORITY)
     machine = bootstrap['machineId']
     tags = bootstrap['managed']
     grant = bootstrap['direct']
@@ -269,6 +271,7 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
         rollback_only = 'rollbackOnly' in bootstrap
         rollback_steps = bootstrap.get('rollbackSteps')
         scoped_stop = bootstrap.get('scopedStop')
+        preview_only = 'previewOnly' in bootstrap
         if 'scopedStop' in bootstrap:
             require(type(scoped_stop) is dict and (grant is None or scoped_stop.get('nodeId') == grant['node_id']), AUTHORITY)
         if rollover:
@@ -318,7 +321,8 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
 
         if grant is None:
             wire = HostMainWire(factory, on_verify=verify_rollback_final if rollback_only else lambda _, end: verify_hold(end),
-                                rollover=rollover, scoped_stop=scoped_stop, rollback_steps=rollback_steps)
+                                rollover=rollover, scoped_stop=scoped_stop, rollback_steps=rollback_steps,
+                                preview_only=preview_only)
             return wire.serve_held(0, 1, deadline=deadline, lock_factory=lambda: flock, verify_hold=verify_hold)
 
         final_observer = MainRuntimeObserver(managed, routes_for, deadline=deadline, packaged_proof=proof)
@@ -331,7 +335,7 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
 
         wire = direct_main_wire(factory, direct=direct, machine_id=machine, **grant,
                                 verify_writers=authority.check, prove_final=prove_final, scoped_stop=scoped_stop,
-                                rollback_steps=rollback_steps)
+                                rollback_steps=rollback_steps, preview_only=preview_only)
         original_deadline = direct.DEADLINE
         try:
             direct.DEADLINE = deadline  # The loaded DIRECT observers use this same absolute end.

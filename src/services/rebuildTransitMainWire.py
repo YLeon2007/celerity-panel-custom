@@ -55,6 +55,7 @@ _RUNTIME_CHECKS = frozenset({
     'runtime-deadline', 'runtime-snapshot', 'runtime-routes', 'runtime-plan', 'runtime-proof-file',
     'runtime-unit', 'runtime-pid', 'runtime-process', 'runtime-listener', 'runtime-proof-exec',
     'runtime-proof-reply', 'runtime-resample', 'runtime-xray', 'runtime-agent',
+    'runtime-plan-size', 'runtime-proof-input', 'runtime-proof-api', 'runtime-proof-route', 'runtime-proof-users',
 })
 _SHA256 = re.compile(r'[0-9a-f]{64}')
 _UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
@@ -337,7 +338,7 @@ class HostMainWire:
     """
 
     def __init__(self, session_factory, *, on_read=None, on_capture=None, on_reconcile=None, on_verify=None, on_discard=None,
-                 rollover=False, scoped_stop=None, rollback_steps=None):
+                 rollover=False, scoped_stop=None, rollback_steps=None, preview_only=False):
         self._factory = session_factory
         self._on_read = on_read
         self._on_capture = on_capture
@@ -347,6 +348,8 @@ class HostMainWire:
         self._rollover = rollover
         require(scoped_stop is None or not rollover, REQUEST)
         self._scope = None if scoped_stop is None else _scope_binding(scoped_stop)
+        require(type(preview_only) is bool and (not preview_only or self._scope is not None and rollback_steps is None), REQUEST)
+        self._preview_only = preview_only
         self._opening = False
         require(rollback_steps is None or not rollover, REQUEST)
         self._rollback = None if rollback_steps is None else _rollback_pins(rollback_steps)
@@ -475,12 +478,21 @@ class HostMainWire:
 
             self._opening = True
             confirm()
+            if self._preview_only:
+                # Prove the current baseline under this flock. Discard any
+                # DIRECT capture in memory, never export a writable snapshot.
+                with self._factory(channel.deadline, flock) as session:
+                    baseline = session.read_guarded().main
+                    if self._on_read is not None:
+                        require(self._on_read(session, baseline, channel.deadline) is True, SETTLEMENT)
+                    self._discard(channel, session)
+                confirm()
             self._opening = False
             channel.ok()
             steps = 0
             bound_steps = set()
             while True:
-                request = channel.request('read', 'check', 'release')
+                request = channel.request('release') if self._preview_only else channel.request('read', 'check', 'release')
                 action = request['action']
                 confirm()
                 if action == 'read':

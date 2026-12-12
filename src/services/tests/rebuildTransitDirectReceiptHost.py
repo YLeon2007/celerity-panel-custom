@@ -405,6 +405,47 @@ class RecoveryReceiptHost(ReceiptFixture):
 
 
 class ReceiptHost(ReceiptFixture):
+    def test_scoped_preview_discards_direct_capture_without_advancing_the_manifest(self):
+        deadline = time.monotonic() + 10
+        scope = str(uuid4())
+        binding = dict(scope=scope, operationId=scope, fenceId=str(uuid4()), planDigest='c' * 64, nodeId=self.f.node)
+        namespace = SimpleNamespace(**(self.h | {'DEADLINE': deadline}))
+        path = namespace.manifest_path(self.f.token)
+        before = self.manifest(), namespace.remove_generation(path)
+        wire = direct_main_wire(lambda _, flock: self.session(flock, scoped=True), direct=namespace,
+                                machine_id=self.f.machine, backup_id=self.f.token, node_id=self.f.node,
+                                network=self.f.network, verify_writers=lambda: True, prove_final=lambda *_: False,
+                                scoped_stop=binding, preview_only=True)
+        query, tx = os.pipe()
+        rx, reply = os.pipe()
+        result = []
+
+        def server():
+            try:
+                result.append(wire.serve_held(query, reply, deadline=deadline,
+                                              lock_factory=lambda: HostMainFlock(self.lock), verify_hold=lambda _: True))
+            finally:
+                os.close(query)
+                os.close(reply)
+
+        thread = threading.Thread(target=server, daemon=True)
+        thread.start()
+        try:
+            with os.fdopen(tx, 'wb', buffering=0) as send, os.fdopen(rx, 'rb') as recv:
+                for action in ('hold', 'release'):
+                    send.write(json.dumps(dict(action=action)).encode('ascii') + b'\n')
+                    self.assertEqual(json.loads(recv.readline()), {'ok': True, 'value': None})
+                    with open_lock(self.lock) as contender, self.assertRaises(BlockingIOError):
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            thread.join(timeout=12)
+        self.assertEqual(result, [0])
+        self.assertEqual(self.proofs, ['baseline'])
+        self.assertEqual((self.manifest(), namespace.remove_generation(path)), before)
+        self.assertEqual(self.write_calls, 0)
+        self.assertEqual(self.effects(), [])
+        self.assertEqual(self.main.read_bytes(), self.original)
+
     def test_one_wire_discards_read_then_advances_forward_and_inverse_under_original_flock(self):
         deadline = time.monotonic() + 10
         namespace = SimpleNamespace(**(self.h | {'DEADLINE': deadline}))

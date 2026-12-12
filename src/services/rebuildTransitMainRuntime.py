@@ -185,7 +185,8 @@ def _plan(data, managed, routes):
         contexts = _route_contexts(routes, managed, strategy)
     frame = json.dumps(dict(version=VERSION, namedInbounds=named, routes=contexts),
                        separators=(',', ':')).encode('ascii')
-    _need(len(frame) <= MAX_INPUT)
+    if len(frame) > MAX_INPUT:
+        raise _RuntimeCheck(RUNTIME, check_id='runtime-plan-size')
     return frame, tuple(len(row['users']) for row in named)
 
 
@@ -240,7 +241,33 @@ def _remaining(deadline):
     return remaining
 
 
-def _exchange(argv, data, *, timeout, limit, end=None):
+def _proof_failure(status, diagnostic):
+    # Only classify the helper's fixed errors. Neither bytes nor indexes
+    # leave this boundary, and no diagnostic can turn a refusal into success.
+    if status == 2 and diagnostic == b'INVALID_PLAN\n':
+        return 'runtime-proof-input'
+    if status == 124 and not diagnostic:
+        return 'runtime-deadline'
+    if status != 1:
+        return None
+    if diagnostic == b'PROOF_DEADLINE\n':
+        return 'runtime-deadline'
+    if diagnostic in (b'API_UNAVAILABLE\n', b'DIAL_REFUSED\n', b'API_CLOSE_FAILED\n'):
+        return 'runtime-proof-api'
+    match = re.fullmatch(rb'([A-Z_]+) (0|[1-9][0-9]?)\n', diagnostic)
+    if match:
+        kind, index = match[1], int(match[2])
+        if index < MAX_ROUTES and kind in (b'TEST_ROUTE_MISMATCH', b'TEST_ROUTE_UNAVAILABLE'):
+            return 'runtime-proof-route' if kind == b'TEST_ROUTE_MISMATCH' else 'runtime-proof-api'
+        if index < MAX_INBOUNDS:
+            if kind in (b'NAMED_USERS_MISMATCH', b'USER_COUNT_MISMATCH'):
+                return 'runtime-proof-users'
+            if kind in (b'USERS_UNAVAILABLE', b'USER_COUNT_UNAVAILABLE'):
+                return 'runtime-proof-api'
+    return None
+
+
+def _exchange(argv, data, *, timeout, limit, end=None, proof=False):
     """One child, exact stdin + EOF, bounded pipes; no shell or inherited env."""
     # A caller reaping this child elsewhere (including ignored SIGCHLD) can
     # make Popen report 0 on ECHILD rather than the original exit status.
@@ -273,7 +300,8 @@ def _exchange(argv, data, *, timeout, limit, end=None):
                 writer.close()
             streams.register(reader, selectors.EVENT_READ, reader)
             streams.register(errors, selectors.EVENT_READ, errors)
-            output = bytearray()
+            output, diagnostic = bytearray(), bytearray()
+            error_limit = 64 if proof else 0
             while streams.get_map():
                 events = streams.select(remaining())
                 for event, _ in events:
@@ -288,20 +316,27 @@ def _exchange(argv, data, *, timeout, limit, end=None):
                                 streams.unregister(writer)
                                 writer.close()
                             continue
-                        block = os.read(pipe.fileno(), 1 if pipe is errors else limit + 1 - len(output))
+                        bound = error_limit - len(diagnostic) if pipe is errors else limit - len(output)
+                        block = os.read(pipe.fileno(), bound + 1)
                     except BlockingIOError:
                         continue
                     if not block:
                         streams.unregister(pipe)
                         pipe.close()
                     else:
-                        _need(pipe is reader and len(output) + len(block) <= limit)
-                        output.extend(block)
+                        _need(len(block) <= bound)
+                        (diagnostic if pipe is errors else output).extend(block)
             try:
-                _need(not pending and child.wait(timeout=remaining()) == 0)
+                _need(not pending)
+                status = child.wait(timeout=remaining())
             except subprocess.TimeoutExpired:
                 raise _CommandDeadline(RUNTIME) from None
         remaining()
+        if proof and status != 0 and not output:
+            check = _proof_failure(status, bytes(diagnostic))
+            if check:
+                raise _RuntimeCheck(RUNTIME, check_id=check)
+        _need(status == 0 and not diagnostic)
         return bytes(output)
     finally:
         if child.poll() is None:
@@ -493,9 +528,9 @@ class MainRuntimeObserver:
     def _budget(self, limit):
         return limit if self._deadline is None else min(limit, _remaining(self._deadline))
 
-    def _native(self, argv, data, timeout, limit):
+    def _native(self, argv, data, timeout, limit, *, proof=False):
         end = {} if self._deadline is None else {'end': self._deadline}
-        return _exchange(argv, data, timeout=self._budget(timeout), limit=limit, **end)
+        return _exchange(argv, data, timeout=self._budget(timeout), limit=limit, proof=proof, **end)
 
     def _unit(self, target):
         command = ['/usr/bin/systemctl', 'show', '--all', *('--property=' + k for k in XRAY_PROPS), '--', XRAY]
@@ -526,7 +561,7 @@ class MainRuntimeObserver:
 
     def _run_proof(self, argv, frame, timeout, limit):
         with _checking('runtime-proof-exec'):
-            return self._native(argv, frame, timeout, limit)
+            return self._native(argv, frame, timeout, limit, proof=True)
 
     def _observe(self, phase, snapshot):
         with _checking('runtime-deadline'):

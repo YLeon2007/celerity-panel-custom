@@ -399,11 +399,13 @@
     }
 
     const holdChecks = new Set(['machine-id', 'agent-config', 'agent-runtime', 'authority-pin', 'loaded-agent']);
-    function describeHold(labels, refusal) {
+    function describeHold(labels, refusal, lookupNode) {
         const detail = refusal?.detail;
         if (refusal?.code !== 'REBUILD_ORDINARY_SCOPED_WINDOW_READINESS' || detail?.code !== 'SCOPE:ACQUIRE' ||
             detail.reason !== 'OPEN' || !publicId(detail.nodeId) || !labels.scopeHoldCheck) return '';
-        const { check, checks, nodeId } = detail;
+        const { check, checks, nodeId, checkId } = detail;
+        if (checkId !== undefined) return check === undefined && checks === undefined
+            ? runtimeReadText(labels.mainCutover?.runtimeRead, nodeId, checkId, lookupNode) : '';
         let text;
         if (checks !== undefined) {
             text = describeManagerChecks({ reason: 'REBUILD_MAIN_AUTHORITY_UNPROVED', checks });
@@ -744,7 +746,7 @@
                     : report.transitRefusal === 'live-scoped-transition-unavailable' ? labels.liveScopedTransitionUnavailable : labels.transitBlocked);
             const nodeId = report.transitRefusal?.detail?.nodeId;
             const node = code === 'REBUILD_NODE_PYTHON_STDLIB_MISSING' && publicId(nodeId) ? ` (#${nodeId})` : '';
-            text.warning = [text.warning, reason && `${reason}${node}`, describeHold(labels, report.transitRefusal)].filter(Boolean).join('\n\n');
+            text.warning = [text.warning, reason && `${reason}${node}`, describeHold(labels, report.transitRefusal, lookupNode)].filter(Boolean).join('\n\n');
         }
         if (report.noChanges === true && !removing) text.details = [labels.scopedNoChanges, text.details].filter(Boolean).join('\n\n');
         const blocked = removalRefused || Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||

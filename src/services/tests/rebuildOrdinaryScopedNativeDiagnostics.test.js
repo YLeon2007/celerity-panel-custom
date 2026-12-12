@@ -10,7 +10,8 @@ const nodeId = 'a'.repeat(24), otherNode = 'b'.repeat(24);
 const reason = 'REBUILD_MAIN_RUNTIME_UNPROVED';
 const checks = ['runtime-deadline', 'runtime-snapshot', 'runtime-routes', 'runtime-plan', 'runtime-proof-file', 'runtime-unit',
     'runtime-pid', 'runtime-process', 'runtime-listener', 'runtime-proof-exec', 'runtime-proof-reply', 'runtime-resample',
-    'runtime-xray', 'runtime-agent'];
+    'runtime-xray', 'runtime-agent', 'runtime-plan-size', 'runtime-proof-input', 'runtime-proof-api',
+    'runtime-proof-route', 'runtime-proof-users'];
 const detailFor = (phase = 'prepare', checkId = 'runtime-plan') => ({
     code: `STEP:${phase}:NATIVE_STEP:${nodeId}`, nodeId, action: 'read', reason, checkId,
 });

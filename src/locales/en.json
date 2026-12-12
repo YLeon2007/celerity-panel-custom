@@ -2010,7 +2010,12 @@
             "runtime-proof-reply": "response from the live probe",
             "runtime-resample": "repeat observation of the running state",
             "runtime-xray": "Xray state before and after the probe",
-            "runtime-agent": "agent state during verification"
+            "runtime-agent": "agent state during verification",
+            "runtime-plan-size": "combined inbound and route data exceeds the 2 MiB verification limit",
+            "runtime-proof-input": "the Xray verifier rejected its input",
+            "runtime-proof-api": "local Xray API request failed",
+            "runtime-proof-route": "the live Xray route differs from the expected route",
+            "runtime-proof-users": "the live Xray user list or count differs from the configuration"
           }
         },
         "lock": {

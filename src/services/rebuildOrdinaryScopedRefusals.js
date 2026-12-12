@@ -1,6 +1,6 @@
 'use strict';
 
-const { projectNativeDetail, projectCutoverFailureDetail, projectRuntimeReadDetail } = require('./rebuildOrdinaryScopedNativeDiagnostics');
+const { projectNativeDetail, projectCutoverFailureDetail, projectRuntimeReadDetail, projectRuntimeHold } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 const { projectHoldDetail } = require('./rebuildMainManagerChecks');
 
 // Public vocabulary only. Never project a host error code, message, or payload.
@@ -83,7 +83,9 @@ function projectScopeDetail(detail) {
     if (code === 'SCOPE:DIRECT' || code === 'SCOPE:OPENING' || code === 'SCOPE:SSH') return { code, nodeId };
     const reason = own(detail, 'reason');
     if (code === 'SCOPE:ACQUIRE' && acquisitionReasons.includes(reason)) {
-        const checks = reason === 'OPEN' && projectHoldDetail(own(detail, 'check'), own(detail, 'checks'));
+        const checks = reason === 'OPEN' && (Object.hasOwn(detail, 'checkId')
+            ? !Object.hasOwn(detail, 'check') && !Object.hasOwn(detail, 'checks') && projectRuntimeHold(own(detail, 'checkId'))
+            : projectHoldDetail(own(detail, 'check'), own(detail, 'checks')));
         return { code, nodeId, reason, ...checks };
     }
 }

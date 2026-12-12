@@ -676,6 +676,9 @@ test('mounted node Preview retains only closed opening checks and does not dispa
     for (const [fields, expected] of [
         [{ check, checks: [check] }, { check, checks: [check] }],
         [{ check: 'agent-config' }, { check: 'agent-config' }],
+        [{ checkId: 'runtime-proof-users' }, { checkId: 'runtime-proof-users' }],
+        [{ checkId: privateObservation }, {}],
+        [{ checkId: 'runtime-proof-route', check: 'agent-config' }, {}],
         [{ check, checks: [check, privateObservation] }, {}],
     ]) {
         extra = fields;

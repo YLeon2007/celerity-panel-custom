@@ -31,9 +31,11 @@ const PREAMBLE = 'fixture binary preamble';
 const bootstrap = machineId => ({ machineId, managed: ['fixture-tag'], direct: null, routes: [] });
 const rollbackSteps = [{ stepId: 'step-1', currentSha256: 'a'.repeat(64), targetSha256: 'b'.repeat(64) }];
 const directModule = require.resolve('../rebuildRelayDirect');
+let lastBootstrap;
 require.cache[directModule] = { exports: { bundledMainReceiverCommand(options, proof) {
+    lastBootstrap = options;
     assert.deepEqual(options, { ...bootstrap(options.machineId), ...(options.rollbackOnly && { rollbackOnly: true, rollbackSteps }),
-        ...(options.scopedStop && { scopedStop: options.scopedStop }) });
+        ...(options.scopedStop && { scopedStop: options.scopedStop }), ...(options.previewOnly && { previewOnly: true }) });
     assert.equal(proof, proofBytes);
     return { command: MAIN, preamble: Buffer.from(PREAMBLE) };
 }, bundledMainFingerprintCommand: () => 'fixture fingerprint' } };
@@ -170,6 +172,8 @@ test('read-only scoped MAIN uses the original socket and requires hold, release 
             return;
         }
         const window = await opening;
+        assert.deepEqual(lastBootstrap, { ...options.bootstrap, previewOnly: true });
+        assert.equal(Object.hasOwn(options.bootstrap, 'previewOnly'), false);
         assert.deepEqual(Object.keys(window), ['release']);
         assert.deepEqual(f.writes, [PREAMBLE, '{"action":"hold"}\n']);
         if (mode === 'success') await window.release();
@@ -190,6 +194,10 @@ test('scoped preview only projects typed hold refusals from the original receive
     for (const [name, extra, expected] of [
         ['layout', { checks }, { check: checks[0], checks }],
         ['config', { checkId: 'agent-config' }, { check: 'agent-config' }],
+        ['baseline', { reason: 'REBUILD_MAIN_RUNTIME_UNPROVED', checkId: 'runtime-proof-route' },
+            { checkId: 'runtime-proof-route' }],
+        ['baseline unlisted', { reason: 'REBUILD_MAIN_RUNTIME_UNPROVED', checkId: 'private' }],
+        ['baseline extra', { reason: 'REBUILD_MAIN_RUNTIME_UNPROVED', checkId: 'runtime-proof-route', raw: 'private' }],
         ['mixed', { checks: [...checks, 'secret'] }],
         ['ambiguous', { checks, checkId: 'agent-config' }],
         ['wrong reason', { reason: 'REBUILD_MAIN_LOCK_UNPROVED', checks }],

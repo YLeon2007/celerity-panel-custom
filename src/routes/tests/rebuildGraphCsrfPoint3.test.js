@@ -1867,6 +1867,8 @@ test('scoped Preview shows localized, allowlisted hold checks without allowing A
     const checks = ['cc-agent.service:UnitFile', 'xray.service:Wants'];
     for (const lang of ['ru', 'en']) for (const [extra, visible] of [
         [{ check: checks[0], checks }, true], [{ check: 'agent-config' }, true],
+        [{ checkId: 'runtime-proof-route' }, true], [{ checkId: privateText }, false],
+        [{ checkId: 'runtime-proof-users', reason: 'CHANNEL' }, false],
         [{ check: checks[0], checks: [...checks, privateText] }, false],
         [{ check: privateText }, false], [{ check: 'agent-config', reason: 'CHANNEL' }, false],
     ]) {
@@ -1877,7 +1879,7 @@ test('scoped Preview shows localized, allowlisted hold checks without allowing A
         const pending = ui.context.C3RebuildPreview.confirmDeploy({ report, removing: false, lookupNode: () => null });
         const text = ui.document.getElementById('rebuildPreviewWarning').textContent;
         assert.ok(!text.includes(privateText));
-        assert.equal(text.includes(extra.check), visible);
+        assert.equal(text.includes(extra.check ?? extra.checkId), visible);
         assert.equal(ui.document.getElementById('rebuildPreviewApply').hidden, true);
         assert.equal(text.includes('systemd'), Boolean(visible && extra.checks));
         if (visible) {

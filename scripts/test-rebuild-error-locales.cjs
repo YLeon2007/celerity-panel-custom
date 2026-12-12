@@ -21,7 +21,8 @@ const id = 'a'.repeat(24);
 const marker = '<private config>\u202e';
 const runtimeChecks = ['runtime-deadline', 'runtime-snapshot', 'runtime-routes', 'runtime-plan', 'runtime-proof-file',
     'runtime-unit', 'runtime-pid', 'runtime-process', 'runtime-listener', 'runtime-proof-exec', 'runtime-proof-reply',
-    'runtime-resample', 'runtime-xray', 'runtime-agent'];
+    'runtime-resample', 'runtime-xray', 'runtime-agent', 'runtime-plan-size', 'runtime-proof-input', 'runtime-proof-api',
+    'runtime-proof-route', 'runtime-proof-users'];
 
 test('explicit RU/EN/ZH keys and placeholder parity on the rebuild reason surfaces', () => {
     const scope = l => ({
