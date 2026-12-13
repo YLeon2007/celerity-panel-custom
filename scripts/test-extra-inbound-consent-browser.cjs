@@ -62,7 +62,7 @@ test('shipped node Preview in offline Firefox', { timeout: 75_000 }, async conte
     const browser = new Firefox();
     const assets = new Map([
         '/css/style.min.css', '/css/rebuild-progress.css', '/js/app.js', '/js/rebuild-preview.js',
-        '/js/rebuild-operation-progress.js', '/img/xray.svg', '/img/hysteria.svg',
+        '/js/rebuild-operation-progress.js', '/js/portal-publication.js', '/img/xray.svg', '/img/hysteria.svg',
     ].map(path => [path, readFileSync(join(root, 'public', path))]));
     const revision = createHash('sha256').update(assets.get('/js/rebuild-preview.js')).digest('hex').slice(0, 16);
     const scriptUrl = `/js/rebuild-preview.js?v=${revision}`;
@@ -87,6 +87,10 @@ test('shipped node Preview in offline Firefox', { timeout: 75_000 }, async conte
             }
             if (req.method === 'GET' && assets.has(path)) {
                 if (path === '/js/rebuild-preview.js') assert.equal(req.url, scriptUrl);
+                if (path === '/js/portal-publication.js') {
+                    const hash = createHash('sha256').update(assets.get(path)).digest('hex').slice(0, 16);
+                    assert.equal(req.url, `${path}?v=${hash}`);
+                }
                 const type = path.endsWith('.js') ? 'text/javascript' : path.endsWith('.css') ? 'text/css' : 'image/svg+xml';
                 return send(assets.get(path), 200, type);
             }

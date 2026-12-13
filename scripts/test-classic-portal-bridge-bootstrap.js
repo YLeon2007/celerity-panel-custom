@@ -69,6 +69,11 @@ test('fresh absent standalone bridge is bootstrapped idle before ordinary apply;
     const config = JSON.parse(f.files.get(`${BRIDGE}:${TRANSIT}`));
     assert.ok(config.routing.rules.some(row => row.ip?.includes('geoip:private')), 'fresh ordinary bridge keeps canonical private-address block');
     assert.ok(config.routing.rules.some(row => row.ip?.includes('::/0')), 'fresh ordinary bridge keeps canonical IPv6 block');
+    const deny = config.routing.rules.findIndex(row => row.ip?.includes('geoip:private') && row.outboundTag === 'blackhole');
+    const release = config.routing.rules.findIndex(row => row.outboundTag === 'freedom');
+    assert.ok(deny >= 0 && deny < release, 'private block must precede delivery on older cores');
+    assert.deepEqual(config.outbounds.find(row => row.tag === 'freedom').settings.finalRules,
+        [{ action: 'block', ip: ['geoip:private'] }, { action: 'allow' }]);
     const applied = new Map(f.files), calls = phases.length;
     assert.equal((await f.cascade.deployScopedClassicLink(input)).success, true);
     assert.deepEqual(f.files, applied);

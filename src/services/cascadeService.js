@@ -668,17 +668,32 @@ class CascadeService {
                 if (portalDelta.routing.domainStrategy) main.routing.domainStrategy = portalDelta.routing.domainStrategy;
                 combined.reverse = combined.reverse || {};
                 combined.reverse.bridges = [...(combined.reverse.bridges || []), ...bridgeDelta.reverse.bridges];
+                // The absent bridge starts with an inert, geo-data-free bootstrap profile.
+                // Only this new instance may replace its placeholder egress with the
+                // generator's complete policy. Existing profiles still require exact matches.
+                if (bootstrap) {
+                    const egress = bridgeDelta.outbounds.find(row => row.tag === 'freedom');
+                    if (!egress) throw scopedFailure('CLASSIC_SCOPED_BRIDGE_OUTBOUND_CONFLICT');
+                    combined.outbounds = combined.outbounds.map(row => row.tag === 'freedom' ? egress : row);
+                }
                 for (const outbound of bridgeDelta.outbounds) {
                     const old = combined.outbounds.find(row => row.tag === outbound.tag);
                     if (old && scopedCanonical(old) !== scopedCanonical(outbound)) throw scopedFailure('CLASSIC_SCOPED_BRIDGE_OUTBOUND_CONFLICT');
                     if (!old) combined.outbounds.push(outbound);
                 }
-                // An empty newly constructed service has no historical global
-                // policy to preserve. Seed the ordinary generator's safety tail
-                // before the usual insertion point, so the first apply is already
-                // replay-stable. Never rewrite established sibling defaults.
-                if (bootstrap) combined.routing.rules.push(...bridgeDelta.routing.rules.filter(row => !row.domain && !row.inboundTag));
-                insertRules(combined, bridgeDelta.routing.rules.filter(row => row.domain || row.inboundTag));
+                // The tunnel domain must match before the IP guards. Client delivery
+                // must follow the guards even on cores without freedom.finalRules.
+                if (bootstrap) {
+                    combined.routing.rules = bridgeDelta.routing.rules;
+                } else {
+                    const tunnelRules = bridgeDelta.routing.rules.filter(row => row.domain);
+                    const delivery = bridgeDelta.routing.rules.filter(row => row.inboundTag && !row.domain);
+                    const guards = combined.routing.rules;
+                    const firstGuard = guards.findIndex(row => !row.inboundTag && row.outboundTag === 'blackhole'
+                        && (row.ip?.includes('geoip:private') || row.ip?.includes('::/0')));
+                    guards.splice(firstGuard < 0 ? guards.length : firstGuard, 0, ...tunnelRules);
+                    guards.push(...delivery);
+                }
             }
             const plans = [
                 { node: source, file: SCOPED_MAIN, service: 'xray', before: mainBefore, config: main },
