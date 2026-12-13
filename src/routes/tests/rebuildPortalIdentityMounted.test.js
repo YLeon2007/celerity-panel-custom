@@ -269,10 +269,18 @@ test('competing writer prevents even discovery and leaves the original owner in 
     });
 }));
 
-test('partial and legacy pin fragments require review and are never overwritten', t => fixture(t, async f => {
+test('full, partial and legacy pins are never overwritten', t => fixture(t, async f => {
     f.row.machineId = machineId;
     error(await f.confirm(), 409, 'PORTAL_IDENTITY_ALREADY_SET');
+    assert.deepEqual(f.events, []);
+    f.row.sshHostKeySha256 = hexPin;
+    error(await f.confirm(fingerprint(changedKey)), 409, 'PORTAL_IDENTITY_ALREADY_SET');
+    assert.deepEqual(f.events.map(([event]) => event), ['connect', 'close', 'key']);
+    assert.equal(f.row.machineId, machineId);
+    assert.equal(f.row.sshHostKeySha256, hexPin);
+    f.events.length = 0;
     delete f.row.machineId;
+    delete f.row.sshHostKeySha256;
     f.row.ssh.hostKeySha256 = hexPin;
     error(await f.confirm(), 409, 'PORTAL_IDENTITY_ALREADY_SET');
     assert.deepEqual(f.events, []);

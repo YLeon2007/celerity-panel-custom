@@ -50,7 +50,9 @@ function fixture(t, links, observed = compose(links), inventory = nodes, serialE
             try { return await fn(async () => assert.equal(held, true), noEffect('retain')); }
             finally { held = false; }
         } },
-        Node: { find: filter => query(inventory.filter(n => filter._id.$in.includes(n._id))) },
+        Node: { find: filter => query(inventory.filter(n => (filter.$or ?? [filter]).some(branch =>
+            Object.entries(branch).every(([key, { $in }]) => key === '_id' ? $in.includes(n._id) :
+                n[key]?.some(value => $in.includes(value)))))) },
         Link: { find: filter => query(filter._id ? links.filter(l => filter._id.$in.includes(l._id)) : links),
             updateOne: updateLink ? (...args) => { assert.equal(held, true); return updateLink(...args); } : noEffect('link-update'),
             deleteMany: noEffect('link-delete'), db: { transaction: noEffect('settlement') } },
@@ -73,13 +75,15 @@ function fixture(t, links, observed = compose(links), inventory = nodes, serialE
     app.use('/api/cascade', routerForRebuild({ service }));
     const session = { authenticated: true };
     const headers = { 'x-csrf-token': issuePanelCsrfToken({ session }) };
+    const json = body => ({ session, body, headers: { ...headers, 'content-type': 'application/json',
+        'content-length': String(Buffer.byteLength(JSON.stringify(body))) } });
     const preview = async (row, remove = true) => {
-        const response = await request(app, '/api/cascade/rebuild/preview', { session, headers, body: { linkId: row._id, remove } });
-        assert.equal(response.status, 200);
+        const response = await request(app, '/api/cascade/rebuild/preview', json({ linkId: row._id, remove }));
+        assert.equal(response.status, 200, JSON.parse(response.body).error?.code);
         return JSON.parse(response.body);
     };
-    preview.confirmRemove = (row, expectedPreview) => request(app, `/api/cascade/links/${row._id}`, { method: 'DELETE', session, headers,
-        body: { expectedPreview } });
+    preview.confirmRemove = (row, expectedPreview) => request(app, `/api/cascade/links/${row._id}`,
+        { method: 'DELETE', ...json({ expectedPreview }) });
     preview.confirm = (row, expectedPreview) => request(app, `/api/cascade/links/${row._id}/deploy`, { session, headers,
         body: { expectedPreview } });
     preview.effects = effects;
@@ -97,7 +101,8 @@ test('Remove warns at the indirectly disconnected portal, not the relay or bridg
     assert.equal(result.allowed, true);
     assert.deepEqual(impact(result), { [portal]: 'lost' });
     assert.deepEqual(result.nodes.map(n => [n.nodeId, n.role]), [[portal, 'portal'], [relay, 'relay'], [exit, 'bridge']]);
-    assert.deepEqual(Object.keys(result).sort(), ['allowed', 'nodes', 'previewId']);
+    assert.deepEqual(Object.keys(result).sort(), ['allowed', 'nodes', 'previewId', 'removal']);
+    assert.equal(result.removal, true);
     for (const n of result.nodes) {
         assert.deepEqual(Object.keys(n).sort(), n.nodeId === portal ? ['exitImpact', 'nodeId', 'profiles', 'role'] : ['nodeId', 'profiles', 'role']);
         assert.equal(n.profiles.length, 2);
@@ -187,19 +192,27 @@ test('A confirmed Remove with a no-exit warning still applies the composed profi
         build: (ids, links) => ({ candidates: compose(links).filter(p => ids.includes(p.nodeId)) }),
         nodeRole: id => nodes.find(n => n._id === id)?.cascadeRole,
         read: (id, p) => profiles.get(`${id}:${p}`),
-        stagePair: id => writes.push(`stage:${id}`), markDelete: id => writes.push(`mark:${id}`),
+        stagePair: id => writes.push(`stage:${id}`), markDelete: () => assert.fail('no early deletion marker'),
+        async activateRemoval({ publishPeers, finish }) {
+            await publishPeers();
+            await finish();
+            return { status: 'applied' };
+        },
         putPair(id, pair) {
             writes.push(`put:${id}`);
             for (const p of pair) profiles.set(`${id}:${p.profile}`, p.config);
         },
-        finish: () => writes.push('finish'),
+        finish: ({ removed }) => {
+            assert.deepEqual(removed.map(row => row._id), [direct._id]);
+            writes.push('finish');
+        },
     };
     const req = { linkId: direct._id, remove: true };
     const preview = await runRebuild(deps, { ...req, preview: true });
     assert.deepEqual(writes, []);
     assert.deepEqual(impact(preview), { [portal]: 'lost' });
-    const result = await runRebuild(deps, { ...req, expectedPreview: preview.previewId });
-    assert.deepEqual(writes, [`stage:${portal}`, `stage:${exit}`, `mark:${direct._id}`, `put:${portal}`, `put:${exit}`, 'finish']);
+    const result = await runRebuild(deps, { ...req, preview: false, expectedPreview: preview.previewId });
+    assert.deepEqual(writes, [`stage:${portal}`, `stage:${exit}`, `put:${portal}`, `put:${exit}`, 'finish']);
     assert.equal(result.previewId, preview.previewId);
     assert.deepEqual(impact(result), {});
     assert.deepEqual(profiles.get(`${portal}:main`), compose([]).find(p => p.nodeId === portal && p.profile === 'main').config);

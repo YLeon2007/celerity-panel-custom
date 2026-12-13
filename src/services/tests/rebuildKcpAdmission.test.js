@@ -138,7 +138,8 @@ function fixture(t, mode = 'forward', unlink = false, useDraftModel = false) {
     return { inventory, hyCard, rows, states, reads, operations, connections, service, request, onRead(fn) { onProfileRead = fn; },
         useProbeTransport(nodeId, SSH) { probeTransport = { nodeId, SSH }; },
         env, profiles, users, userReads, extraPortal, onActivation(fn) { onActivation = fn; }, get owner() { return owner; },
-        preview: (linkId = anchor, lang, remove) => request('/rebuild/preview', { linkId, remove, xrayVersion: '99.9.9' }, lang),
+        preview: (linkId = anchor, lang, remove) => request('/rebuild/preview',
+            remove ? { linkId, remove } : { linkId, remove, xrayVersion: '99.9.9' }, lang),
         apply: (expectedPreview, lang) => request('/topology/deploy', { linkId: anchor, expectedPreview }, lang) };
 }
 test('mounted follow-up Preview identifies a still-connected peer it cannot reach by SSH, without business writes', async t => {
@@ -362,6 +363,9 @@ test('in-flight health drift is reread before staging, and removing an unsupport
     expectDenied(await f.apply(initial.body.previewId), 'REBUILD_KCP_XRAY_VERSION_UNSUPPORTED');
     assert.deepEqual(f.operations, []);
     f.onRead(undefined);
+    const invalid = await f.request('/rebuild/preview', { linkId: anchor, remove: true, xrayVersion: '99.9.9' });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.body.error.code, 'REBUILD_INVALID_REQUEST');
     const remove = await f.preview(anchor, 'en', true);
     assert.equal(remove.status, 200);
     assert.equal(remove.body.allowed, true);

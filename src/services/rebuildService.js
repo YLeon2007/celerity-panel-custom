@@ -2122,7 +2122,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         // The existing route has no projection for a native STOP refusal.
         // A STOP was submitted, so it cannot carry the no-dispatch brand.
         if(scopedOutcomes.has(result)&&result.status==='refused')throw fail('REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE');
-        if(req.preview&&modeIssue&&result.transitRefusal===scopedReason.MODE)result.scopedModeIssue=modeIssue;
+        if(req.preview&&modeIssue&&result?.transitRefusal===scopedReason.MODE)result.scopedModeIssue=modeIssue;
         if(retire&&req.preview&&req.mode==='online')targetBridges.set(result,baseline.get(req.nodeId).bridge??emptyBridge);
         return result;
     }

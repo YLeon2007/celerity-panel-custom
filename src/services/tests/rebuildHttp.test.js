@@ -39,7 +39,7 @@ test('public rebuild actions use the DB component; read-only preview, user guard
         cache:{async invalidateAllSubscriptions(){}},connect});
     const csrf=randomUUID(),app=express();app.use(express.json());app.use((req,_res,next)=>{req.session={authenticated:true,panelCsrfToken:csrf};next()});app.use('/api/cascade',routerForRebuild({service,Link,Node}));
     const server=await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s));});t.after(()=>new Promise(resolve=>server.close(resolve)));
-    const request=async(method,path,body,token=csrf)=>{const result=await fetch(`http://127.0.0.1:${server.address().port}/api/cascade${path}`,{method,headers:{'content-type':'application/json','x-csrf-token':token},...(body?{body:JSON.stringify(body)}:{})});return {status:result.status,body:await result.json()};};
+    const request=async(method,path,body,token=csrf)=>{const result=await fetch(`http://127.0.0.1:${server.address().port}/api/cascade${path}`,{method,headers:{...(body&&{'content-type':'application/json'}),'x-csrf-token':token},...(body?{body:JSON.stringify(body)}:{})});return {status:result.status,body:await result.json()};};
     const ok=async(...args)=>{const r=await request(...args);assert.equal(r.status,200,r.body.error?.code);return r.body;};
     const edge=(a,b,n,other={})=>({portalNodeId:id(a),bridgeNodeId:id(b),tunnelPort:41000+n,name:`link-${n}`,priority:10*n,...other});
     const applied=async linkId=>(await Link.findById(linkId).select('+rebuildApplied').lean()).rebuildApplied;
