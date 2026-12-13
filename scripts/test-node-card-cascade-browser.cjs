@@ -34,6 +34,7 @@ test('Firefox: node-card cascade actions are bound to the stock Rebuild Preview'
     assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
     const scratch = mkdtempSync(join(process.env.TMPDIR, 'node-card-cascade-'));
     const browser = new Firefox();
+    const deletionIds = new Set();
     let scenario, present, ledger, errors, pageReads = 0;
     const server = createServer(async (req, res) => {
         const path = new URL(req.url, 'http://fixture.invalid').pathname;
@@ -85,10 +86,20 @@ test('Firefox: node-card cascade actions are bound to the stock Rebuild Preview'
                     nodeId: peer, nodeName: bridge.name, removeHint: true,
                 } } }, 409);
             }
-            if (path === previewPath) return send(report);
+            if (path === previewPath) return send(body.remove === true ? { ...report, removal: true } : report);
             if (path === deployPath) return send({ ...report, executionMode: 'rebuild', status: 'succeeded',
                 operationId: req.headers['x-rebuild-operation-id'] });
             if (path === linkPath && req.method === 'DELETE') {
+                if (scenario !== 'classic') {
+                    const operationId = req.headers['x-rebuild-operation-id'];
+                    assert.match(operationId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+                    assert.equal(deletionIds.has(operationId), false);
+                    deletionIds.add(operationId);
+                    assert.equal(body.expectedPreview, expectedPreview);
+                    present = false;
+                    return send({ ...report, removal: true, deleted: linkId, executionMode: 'rebuild',
+                        operationId, kind: 'delete', deleteOutcome: 'applied' });
+                }
                 present = false;
                 return send({ ...report, deleted: linkId, executionMode: 'rebuild' });
             }
@@ -162,8 +173,10 @@ test('Firefox: node-card cascade actions are bound to the stock Rebuild Preview'
             if (name === 'offline-remove') assert.equal(await browser.evaluate("!document.querySelector('#rebuildPreviewFollowup').hidden"), true);
             await activate(close);
             await browser.wait("!document.querySelector('#rebuildPreview').open && !C3RebuildPreview.isRemovingUnreachable()");
+            assert.equal(await browser.evaluate("sessionStorage.getItem('c3.rebuild.pendingDelete') === null"), true);
             expect([...previews, write, readback]);
         }
+        assert.equal(deletionIds.size, 2);
 
         await open('classic');
         assert.equal(await browser.evaluate('typeof window.C3RebuildPreview'), 'undefined');

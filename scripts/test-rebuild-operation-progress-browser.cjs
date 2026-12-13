@@ -167,7 +167,7 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
             if (path === preview) {
                 assert.deepEqual(body, state.kind === 'delete' ? { linkId, remove: true } : state.route ? { linkId } : { nodeId });
                 assert.equal(req.headers['x-rebuild-operation-journal'], undefined);
-                return send(report);
+                return send(state.kind === 'delete' ? { ...report, removal: true } : report);
             }
             assert.equal(path, state.route ?? (state.kind === 'apply' ? deploy : deletePath));
             assert.equal(req.method, state.kind === 'apply' ? 'POST' : 'DELETE');
