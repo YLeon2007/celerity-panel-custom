@@ -242,7 +242,8 @@ func (c *XrayClient) reverseScope(ctx context.Context, rpc *reverseRPC, s revers
 				stream.GetProtocolName() != "tcp" || stream.GetSecurityType() != "xray.transport.internet.reality.Config" {
 				return false, nil
 			}
-			for _, u := range listener.GetClients() {
+			// Field 1 was named clients on older cores and is wire-compatible.
+			for _, u := range listener.GetUsers() {
 				if strings.EqualFold(u.GetEmail(), s.email()) {
 					if found || !s.matchesUser(u) {
 						return false, nil
