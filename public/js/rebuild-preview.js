@@ -733,6 +733,18 @@
         const clientLines = clientChangeLines(report, copy);
         const text = rebuildPreviewText(report.nodes, removing, lookupNode, labels, report.transitBlocked === true,
             clientLines, extraInboundExitLines(report, labels));
+        const ipv6Blocked = Object.hasOwn(report, 'ipv6Refusal');
+        if (ipv6Blocked) {
+            const reason = ['REBUILD_IPV6_ADDRESS_REQUIRED', 'REBUILD_IPV6_TRANSPORT_UNSUPPORTED',
+                'REBUILD_IPV6_TCP_UNAVAILABLE', 'REBUILD_IPV6_PROBE_UNAVAILABLE'].includes(report.ipv6Refusal)
+                && fixedLabel(labels.operationErrors, report.ipv6Refusal);
+            const failed = Array.isArray(report.ipv6Checks) && report.ipv6Checks.find(check =>
+                check?.ok === false && check.code === report.ipv6Refusal && publicId(check.dialerId) &&
+                publicId(check.listenerId) && Number.isInteger(check.port) && check.port > 0 && check.port <= 65535);
+            const name = id => oneLine(lookupNode(id)?.label) || `#${id}`;
+            const path = failed && `TCP/IPv6 ${name(failed.dialerId)} → ${name(failed.listenerId)} · ${failed.port}`;
+            text.warning = [reason || labels.unavailable, path, text.warning].filter(Boolean).join('\n');
+        }
         const fallbacks = removing ? removalFallbackText(report.removalFallbacks, removalCopy, lookupNode) : '';
         if (fallbacks) text.details = [fallbacks, text.details].filter(Boolean).join('\n\n');
         if (fallbacks === null) text.warning = [labels.unavailable, text.warning].filter(Boolean).join('\n\n');
@@ -749,7 +761,7 @@
             text.warning = [text.warning, reason && `${reason}${node}`, describeHold(labels, report.transitRefusal, lookupNode)].filter(Boolean).join('\n\n');
         }
         if (report.noChanges === true && !removing) text.details = [labels.scopedNoChanges, text.details].filter(Boolean).join('\n\n');
-        const blocked = removalRefused || Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||
+        const blocked = ipv6Blocked || removalRefused || Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||
             Boolean(report.transitRefusal) || report.nodes.some(node => node.routingServiceRequired === true) || fallbacks === null ||
             (removing ? report.removal !== true || report.nodes.length === 0 : report.removal === true);
         const hasClientChanges = text.protectedChanged || report.protectedChanged === true ||

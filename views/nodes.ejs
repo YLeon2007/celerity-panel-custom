@@ -8,7 +8,7 @@ const canApplySettings = node => canRebuildLinks && node._id && node.type === 'x
     !node.useCustomConfig && ['relay', 'portal', 'bridge'].includes(node.cascadeRole);
 const canRemoveUnreachable = canRebuildLinks && locals.c3RemoveUnreachable === true;
 const canManageLinks = modernMap && canRebuildLinks;
-const mapAssetRevision = 'c1ff17db9f813666';
+const mapAssetRevision = '28938ea8aa92a7b3';
 const nodeMetaLabels = {
     transportTitle: t('nodes.nodeMetaTransport'),
     securityTitle: t('nodes.nodeMetaSecurity'),
@@ -559,6 +559,7 @@ function nodeMetaFor(node) {
                 </div>
 
                 <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
+                <%- include('partials/network-link-ip-version') %>
                 <div class="form-group" id="tunnelEncryptionGroup" hidden>
                     <label class="checkbox-label">
                         <input type="checkbox" name="tunnelEncryption" aria-describedby="tunnelEncryptionHint" checked>
@@ -1422,7 +1423,7 @@ function loadNetworkScripts() {
         'https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js',
         'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js',
         '/js/network-link-state.js?v=48376065e49aca64',
-        window._c3Rebuild ? '/js/network.js?v=884a0dd646ea528b' : '/js/network.min.js?v=6c884281f57bbcce'
+        window._c3Rebuild ? '/js/network.js?v=70019a3427f92c72' : '/js/network.min.js?v=6c884281f57bbcce'
     ];
 
     let idx = 0;
