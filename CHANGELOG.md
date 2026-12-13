@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.6.57.2 — Флаг дополнительного входа / Extra inbound flag
+
+### RU
+
+- Флаг дополнительного входа в подписке берётся автоматически из карточки шлюза, через который этот вход выходит в интернет. Учитывается только применённый выход: через релей (подтверждённый путь до шлюза) или прямая связь портала. Если выход по умолчанию, выбор ещё не применён или у шлюза нет флага, остаётся флаг узла. После смены выхода и применения флаг меняется сам.
+- В карточке дополнительного входа появилось необязательное поле «Флаг». Если оно заполнено, используется этот флаг вместо флага шлюза. Изменение флага показывается в предпросмотре как изменение для клиентов и публикуется после подтверждения.
+
+### EN
+
+- An extra inbound's subscription flag is taken automatically from the gateway its traffic exits through. Only an applied exit counts: a relay exit with a confirmed path to the gateway, or a direct portal link. With the default exit, an unapplied choice or a gateway without a flag, the node flag stays. After switching and applying the exit the flag follows.
+- Extra inbounds get an optional "Flag" field that overrides the gateway flag. Changing it is shown in Preview as a client change and is published after confirmation.
+
 ## v1.6.57.1 — Проверка маршрута только на затронутых узлах / Route check only on affected nodes
 
 ### RU

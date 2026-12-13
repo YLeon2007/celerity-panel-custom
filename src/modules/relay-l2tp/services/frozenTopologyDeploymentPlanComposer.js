@@ -37,6 +37,7 @@ const EXTRA_INBOUND_FIELDS = Object.freeze([
     'id',
     'label',
     'uniqueName',
+    'flag',
     'port',
     'inboundTag',
     'transport',

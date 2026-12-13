@@ -12,7 +12,7 @@
     const channelRef = value => typeof value === 'string' && /^[a-f0-9]{8}(?![\s\S])/.test(value);
     const oneLine = value => typeof value === 'string' ? value.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, ' ').trim().slice(0, 120) : '';
     const validPort = value => Number.isInteger(value) && value > 0 && value <= 65535;
-    const namingFields = ['label', 'uniqueName'];
+    const namingFields = ['label', 'uniqueName', 'flag'];
     const clientFields = ['tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'privateKey', 'publicKey', 'shortIds', 'flow', 'cascadePublication', ...namingFields];
     const hiddenClientFields = new Set(['keys', 'privateKey', 'publicKey', 'shortIds']);
     const publicationCodes = new Set(['REBUILD_PUBLICATION_INVALID', 'REBUILD_PUBLICATION_UNSUPPORTED', 'REBUILD_PUBLICATION_STALE']);
@@ -31,7 +31,7 @@
 
     function clientValue(field, value, copy) {
         if (field === 'uniqueName') return typeof value === 'boolean' ? (value ? copy.enabled : copy.disabled) : null;
-        if (field === 'label') return typeof value === 'string' ? oneLine(value) || '—' : null;
+        if (field === 'label' || field === 'flag') return typeof value === 'string' ? oneLine(value) || '—' : null;
         if (value == null || value === '') return '—';
         if (field === 'port') return validPort(value) ? String(value) : null;
         if (field === 'tag') return oneLine(value) || null;

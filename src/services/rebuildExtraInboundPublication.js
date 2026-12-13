@@ -60,11 +60,11 @@ const matchesExtraReceipt = (row, inbound) => inbound?.tag === row.tag && inboun
     inbound.port === row.client.port && inbound.streamSettings?.security === row.client.security &&
     managedInboundSha256(inbound) === row.inboundSha256;
 
-const namingFields = ['label', 'uniqueName'];
+const namingFields = ['label', 'uniqueName', 'flag'];
 const extraNaming = row => Object.fromEntries(namingFields.filter(field => row[field] !== undefined)
     .map(field => [field, row[field]]));
 const validNaming = row => (row.label == null || typeof row.label === 'string') &&
-    (row.uniqueName == null || typeof row.uniqueName === 'boolean');
+    (row.uniqueName == null || typeof row.uniqueName === 'boolean') && (row.flag == null || typeof row.flag === 'string');
 const displayLabel = value => typeof value === 'string'
     ? [...value.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, ' ').trim()].slice(0, 64).join('') : null;
 const displayUniqueName = value => typeof value === 'boolean' ? value : null;
@@ -80,6 +80,8 @@ function describeExtraNaming(prior, desired) {
             before:displayLabel(before.label ?? ''), after:displayLabel(after.label ?? '')});
         if ((before.uniqueName ?? false) !== (after.uniqueName ?? false)) changes.push({field:'uniqueName',
             before:displayUniqueName(before.uniqueName ?? false), after:displayUniqueName(after.uniqueName ?? false)});
+        if ((before.flag ?? '') !== (after.flag ?? '')) changes.push({field:'flag',
+            before:displayLabel(before.flag ?? ''), after:displayLabel(after.flag ?? '')});
         if (changes.length) rows.push({tag, port:client.port, changes, patch:[tag,before,after]});
     }
     return rows;

@@ -982,6 +982,8 @@ function addExtraInbound() {
     root.querySelector('input[name="xray_extra_id"]').value = id;
     root.querySelector('input[name="xray_extra_port"]').value = port;
     root.querySelector('input[name="xray_extra_inboundTag"]').value = tag;
+    const flagInput = root.querySelector('input[name="xray_extra_flag"]');
+    if (flagInput) flagInput.value = '';
     // Keep unique-name checkbox value in sync with the row id (the parser
     // identifies checked rows by id, since unchecked checkboxes are not sent).
     const uniqueNameCb = root.querySelector('input[name="xray_extra_uniqueName"]');

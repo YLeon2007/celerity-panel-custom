@@ -77,7 +77,7 @@ const nodeImage = section('$$ROOT', [
     xray: path => section(path, [...inboundFields, 'tlsSource', 'acmeEmail', 'manualCert', 'manualKey',
         'apiPort', 'agentPort', 'agentToken', 'agentTls'], {
         ...inboundLists,
-        extraInbounds: path => list(path, entry => section(entry, [...inboundFields, 'id', 'label', 'uniqueName', 'port'], inboundLists)),
+        extraInbounds: path => list(path, entry => section(entry, [...inboundFields, 'id', 'label', 'uniqueName', 'flag', 'port'], inboundLists)),
         accessLogs: path => section(path, ['enabled', 'ingestTokenEncrypted', 'ingestTokenHash', 'appliedFingerprint']),
     }),
 });

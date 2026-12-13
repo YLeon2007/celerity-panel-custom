@@ -105,8 +105,8 @@ function selectedChange(previous, desired, inboundTag) {
     need(equal(previous.filter((_, j) => j !== i), desired.filter((_, j) => j !== i)));
     // Names do not affect Xray. The exact old and new subscription
     // projections are proved separately below and included in the CAS.
-    const { relayExitNodeId: a, exitLinkId: aDirect, label: oldLabel, uniqueName: oldUnique, ...old } = previous[i];
-    const { relayExitNodeId: b, exitLinkId: bDirect, label: newLabel, uniqueName: newUnique, ...next } = desired[i];
+    const { relayExitNodeId: a, exitLinkId: aDirect, label: oldLabel, uniqueName: oldUnique, flag: oldFlag, ...old } = previous[i];
+    const { relayExitNodeId: b, exitLinkId: bDirect, label: newLabel, uniqueName: newUnique, flag: newFlag, ...next } = desired[i];
     need(equal(old, next) && (a != null || b != null) && aDirect == null && bDirect == null &&
         (a == null ? null : id(a)) !== (b == null ? null : id(b)));
     return i;

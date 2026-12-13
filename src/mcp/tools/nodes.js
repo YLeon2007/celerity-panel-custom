@@ -88,6 +88,7 @@ const xrayExtraInboundZ = z.object({
     id: z.string().describe('Stable client-generated uuid tracking the inbound across edits'),
     label: z.string().optional(),
     uniqueName: z.boolean().optional(),
+    flag: z.string().max(16).optional().describe('Flag emoji for this inbound in subscriptions; empty uses the node flag'),
     port: z.number(),
     inboundTag: z.string(),
 });
