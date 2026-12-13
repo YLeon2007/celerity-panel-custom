@@ -370,6 +370,31 @@ function remove(f, args = {}) {
     return f.cascade.removeScopedClassicLink({ linkId: TARGET, expectedTopologyRevision: 17, baselineLinkIds: [BASE], ...args });
 }
 
+test('an installed stock idle bridge accepts its first guarded peer and an exact replay', async t => {
+    const f = fixture(t), key = `${BRIDGE}:${TRANSIT}`;
+    f.links.splice(f.links.indexOf(f.baseline), 1);
+    f.files.set(key, require('../classicPortalBridgeBootstrap').IDLE_BYTES);
+    assert.equal((await f.run({ baselineLinkIds: [] })).success, true);
+    const bytes = f.files.get(key), applied = JSON.parse(bytes);
+    assert.deepEqual(applied.outbounds.find(row => row.tag === 'freedom').settings.finalRules,
+        [{ action: 'block', ip: ['geoip:private'] }, { action: 'allow' }]);
+    const guard = applied.routing.rules.findIndex(row => row.ip?.includes('geoip:private') && row.outboundTag === 'blackhole');
+    const delivery = applied.routing.rules.findIndex(row => row.outboundTag === 'freedom');
+    assert.ok(guard >= 0 && guard < delivery);
+    assert.equal((await f.run({ baselineLinkIds: [] })).success, true);
+    assert.equal(f.files.get(key), bytes);
+});
+
+test('a modified idle profile cannot be upgraded as the stock placeholder', async t => {
+    const f = fixture(t), key = `${BRIDGE}:${TRANSIT}`;
+    f.links.splice(f.links.indexOf(f.baseline), 1);
+    const idle = JSON.parse(require('../classicPortalBridgeBootstrap').IDLE_BYTES);
+    idle.routing.rules.push({ type: 'field', inboundTag: ['foreign'], outboundTag: 'freedom' });
+    f.files.set(key, JSON.stringify(idle));
+    await assert.rejects(f.run({ baselineLinkIds: [] }), { code: 'CLASSIC_SCOPED_SHARED_BRIDGE_BASELINE_MISMATCH' });
+    assert.equal(f.writes.length, 0);
+});
+
 test('checked removal of last target validates idle bridge and permits explicit recreate', async t => {
     const f = fixture(t);
     f.links.splice(f.links.indexOf(f.baseline), 1);

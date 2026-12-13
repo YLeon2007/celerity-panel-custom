@@ -538,7 +538,10 @@ class CascadeService {
             // Only the exact pre-1.6.58 global egress qualifies. Leave it in place
             // for its current peers. Give new links a guarded, link-owned outlet.
             const shared = combined.outbounds.filter(row => row.tag === 'freedom');
-            const legacy = !bootstrap && shared.length === 1 && scopedContains(shared,
+            // A previously installed, still-idle unit must pass all normal live
+            // profile checks. Only its exact inert bytes permit first activation.
+            const firstActivation = bootstrap || (!remove && bridgeBefore.bytes === bootstrapper.IDLE_BYTES);
+            const legacy = !firstActivation && shared.length === 1 && scopedContains(shared,
                 { tag: 'freedom', protocol: 'freedom', settings: { domainStrategy: 'UseIPv4' } });
             const scopedEgress = (fragment, suffix, planned) => {
                 if (!legacy) return fragment;
@@ -689,10 +692,8 @@ class CascadeService {
                 if (portalDelta.routing.domainStrategy) main.routing.domainStrategy = portalDelta.routing.domainStrategy;
                 combined.reverse = combined.reverse || {};
                 combined.reverse.bridges = [...(combined.reverse.bridges || []), ...bridgeDelta.reverse.bridges];
-                // The absent bridge starts with an inert, geo-data-free bootstrap profile.
-                // Only this new instance may replace its placeholder egress with the
-                // generator's complete policy. Existing profiles still require exact matches.
-                if (bootstrap) {
+                // Replace only the stock inert placeholder, never a peer's active egress.
+                if (firstActivation) {
                     const egress = bridgeDelta.outbounds.find(row => row.tag === 'freedom');
                     if (!egress) throw scopedFailure('CLASSIC_SCOPED_BRIDGE_OUTBOUND_CONFLICT');
                     combined.outbounds = combined.outbounds.map(row => row.tag === 'freedom' ? egress : row);
@@ -704,7 +705,7 @@ class CascadeService {
                 }
                 // The tunnel domain must match before the IP guards. Client delivery
                 // must follow the guards even on cores without freedom.finalRules.
-                if (bootstrap) {
+                if (firstActivation) {
                     combined.routing.rules = bridgeDelta.routing.rules;
                 } else {
                     const tunnelRules = bridgeDelta.routing.rules.filter(row => row.domain);
