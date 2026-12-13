@@ -281,7 +281,7 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
             successor = _tags(selection['managed'])
             require(type(tag) is str and TAG.fullmatch(tag) and managed ^ successor == {tag}, AUTHORITY)
             route_sets = {managed: routes, successor: _routes(selection['routes'], successor)}
-        proof = _PackagedProof(proof_bytes)
+        proof = _PackagedProof(proof_bytes, scoped=scoped_stop is not None)
         flock = HostMainFlock()
         authority = _Authority(flock, deadline, machine, managed)
         stopped = AgentWindow(lambda argv, timeout: _run(deadline, argv, timeout))._stopped if rollback_only else None

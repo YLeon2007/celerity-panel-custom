@@ -12,6 +12,7 @@ TestRoute contexts. It says nothing about anonymous accounts, UUID-validator
 state, untested predicates, the dispatcher's default or actual client egress.
 """
 from contextlib import contextmanager
+import fcntl
 import ipaddress
 import json
 import math
@@ -267,7 +268,7 @@ def _proof_failure(status, diagnostic):
     return None
 
 
-def _exchange(argv, data, *, timeout, limit, end=None, proof=False):
+def _exchange(argv, data, *, timeout, limit, end=None, proof=False, proof_fd=None):
     """One child, exact stdin + EOF, bounded pipes; no shell or inherited env."""
     # A caller reaping this child elsewhere (including ignored SIGCHLD) can
     # make Popen report 0 on ECHILD rather than the original exit status.
@@ -284,9 +285,12 @@ def _exchange(argv, data, *, timeout, limit, end=None, proof=False):
             raise _CommandDeadline(RUNTIME)
         return left
 
+    if proof_fd is not None:
+        _need(proof and type(proof_fd) is int and proof_fd > 2 and argv == (f'/proc/self/fd/{proof_fd}',))
     remaining()  # Never start after the original deadline.
     child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             close_fds=True, env={'LC_ALL': 'C'}, cwd='/', bufsize=0)
+                             close_fds=True, pass_fds=() if proof_fd is None else (proof_fd,),
+                             env={'LC_ALL': 'C'}, cwd='/', bufsize=0)
     try:
         writer, reader, errors = child.stdin, child.stdout, child.stderr
         assert writer is not None and reader is not None and errors is not None  # PIPE above
@@ -408,14 +412,39 @@ def _run_identity(path, *, private=False):
 class _PackagedProof:
     """Only the same-exec authenticated ELF, never a caller-selected path."""
 
-    def __init__(self, data):
+    def __init__(self, data, *, scoped=False):
         # The SSH bootstrap validates the exact hash and static ELF. This is
         # not a second executable admission path or an ELF parser.
         _need(type(data) is bytes and 4 < len(data) <= MAX_PROOF and data.startswith(b'\x7fELF'))
         self._data = data
+        self._scoped = scoped
+
+    def _scoped_execute(self, native, frame, deadline):
+        # Match the scoped path observer: /run is not an executable directory
+        # on every node. Never retry a failed child via a different mechanism.
+        fd = os.memfd_create('celerity-scoped-main', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        try:
+            _need(os.write(fd, self._data) == len(self._data))
+            os.fchmod(fd, 0o500)
+            seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+            fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
+            info = os.fstat(fd)
+            _need(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o500
+                  and info.st_uid == os.geteuid() and info.st_nlink == 0 and info.st_size == len(self._data)
+                  and fcntl.fcntl(fd, fcntl.F_GET_SEALS) & seals == seals)
+            for pos in range(0, len(self._data), 65536):
+                _need(os.pread(fd, 65536, pos) == self._data[pos:pos + 65536])
+            _remaining(deadline)
+            return native((f'/proc/self/fd/{fd}',), frame, PROOF_TIMEOUT, RECEIPT_LIMIT, proof_fd=fd)
+        finally:
+            os.close(fd)
 
     def execute(self, native, frame, deadline):
         _remaining(deadline)
+        if self._scoped:
+            reply = self._scoped_execute(native, frame, deadline)
+            _remaining(deadline)
+            return reply
         root = _run_identity(Path('/'))
         run = _run_identity(_RUN)
         with tempfile.TemporaryDirectory(prefix='celerity-main-', dir=_RUN) as scratch:
@@ -528,9 +557,11 @@ class MainRuntimeObserver:
     def _budget(self, limit):
         return limit if self._deadline is None else min(limit, _remaining(self._deadline))
 
-    def _native(self, argv, data, timeout, limit, *, proof=False):
-        end = {} if self._deadline is None else {'end': self._deadline}
-        return _exchange(argv, data, timeout=self._budget(timeout), limit=limit, proof=proof, **end)
+    def _native(self, argv, data, timeout, limit, *, proof=False, proof_fd=None):
+        options = {} if self._deadline is None else {'end': self._deadline}
+        if proof_fd is not None:
+            options['proof_fd'] = proof_fd
+        return _exchange(argv, data, timeout=self._budget(timeout), limit=limit, proof=proof, **options)
 
     def _unit(self, target):
         command = ['/usr/bin/systemctl', 'show', '--all', *('--property=' + k for k in XRAY_PROPS), '--', XRAY]
@@ -559,9 +590,9 @@ class MainRuntimeObserver:
         with _checking('runtime-process'):
             return _process(snapshot.xray.pid, pidfd, unit[1], self._xray, image, self._production)
 
-    def _run_proof(self, argv, frame, timeout, limit):
+    def _run_proof(self, argv, frame, timeout, limit, *, proof_fd=None):
         with _checking('runtime-proof-exec'):
-            return self._native(argv, frame, timeout, limit, proof=True)
+            return self._native(argv, frame, timeout, limit, proof=True, proof_fd=proof_fd)
 
     def _observe(self, phase, snapshot):
         with _checking('runtime-deadline'):

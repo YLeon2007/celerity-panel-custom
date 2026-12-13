@@ -284,6 +284,54 @@ class PackagedReceiver(unittest.TestCase):
         with self.assertRaises(WindowError):
             runtime._plan(data, {'vless-in'}, (route._replace(target_domain='fixture.invalid'),))
 
+    def test_only_scoped_bootstrap_selects_scoped_proof_in_preview_apply_and_inverse(self):
+        ordinary = dict(machineId=None, managed=['vless-in'], direct=None, routes=[ROUTE])
+        binding = dict(scope='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', operationId='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+                       fenceId='cccccccc-cccc-4ccc-8ccc-cccccccccccc', planDigest='d' * 64, nodeId='e' * 24)
+        inverse = dict(rollbackOnly=True, rollbackSteps=[dict(stepId='step-1', currentSha256='1' * 64, targetSha256='2' * 64)])
+        for extra in ({}, inverse, dict(scopedStop=binding), dict(scopedStop=binding, previewOnly=True),
+                      dict(scopedStop=binding, **inverse)):
+            with self.subTest(keys=sorted(extra)), patch.object(receiver.HostMainWire, 'serve_held', return_value=17), \
+                    patch.object(receiver, '_PackagedProof', wraps=runtime._PackagedProof) as proof:
+                self.assertEqual(receiver.serve({**ordinary, **extra}, ELF, None), 17)
+                proof.assert_called_once_with(ELF, scoped='scopedStop' in extra)
+
+    def test_scoped_proof_is_immutable_and_independent_of_run_mount(self):
+        import fcntl
+        descriptors = []
+        def native(argv, frame, timeout, limit, *, proof_fd):
+            descriptors.append(proof_fd)
+            self.assertEqual(argv, (f'/proc/self/fd/{proof_fd}',))
+            self.assertFalse(os.get_inheritable(proof_fd))
+            self.assertEqual((os.pread(proof_fd, len(ELF) + 1, 0), frame, timeout, limit),
+                             (ELF, b'frame', runtime.PROOF_TIMEOUT, runtime.RECEIPT_LIMIT))
+            self.assertEqual(stat.S_IMODE(os.fstat(proof_fd).st_mode), 0o500)
+            seals = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
+            self.assertEqual(fcntl.fcntl(proof_fd, fcntl.F_GET_SEALS) & seals, seals)
+            with self.assertRaises(PermissionError):
+                os.pwrite(proof_fd, b'x', 0)
+            if fails:
+                raise WindowError('fixture')
+            return b'answer'
+
+        with patch.object(runtime, '_run_identity', side_effect=AssertionError('unexpected staging')):
+            proof = runtime._PackagedProof(ELF, scoped=True)
+            for fails in (False, True):
+                if fails:
+                    with self.assertRaisesRegex(WindowError, 'fixture'):
+                        proof.execute(native, b'frame', time.monotonic() + 5)
+                else:
+                    self.assertEqual(proof.execute(native, b'frame', time.monotonic() + 5), b'answer')
+                with self.assertRaises(OSError):
+                    os.fstat(descriptors[-1])
+            with patch.object(os, 'memfd_create', side_effect=PermissionError()):
+                with self.assertRaises(PermissionError):
+                    proof.execute(native, b'frame', time.monotonic() + 5)
+            with patch.object(os, 'pread', return_value=b'wrong'):
+                with self.assertRaises(WindowError):
+                    proof.execute(native, b'frame', time.monotonic() + 5)
+            self.assertEqual(len(descriptors), 2)
+
     def test_private_proof_cleanup_on_success_and_failed_child(self):
         # Model ownership only. Staging/cleanup and mode checks are real; the
         # child seam never executes the synthetic ELF or opens a socket.
