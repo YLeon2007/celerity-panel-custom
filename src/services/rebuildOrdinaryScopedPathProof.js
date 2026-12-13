@@ -7,6 +7,7 @@ const { BlockList, isIPv4 } = require('node:net');
 const { performance } = require('node:perf_hooks');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { xrayListenerProtocols } = require('../utils/cascadeTransport');
+const { isGlobalIpv6, canonicalIpv6 } = require('../utils/netAddress');
 const { getOrdinaryScopedStageProof } = require('./rebuildOrdinaryScopedStageImages');
 const { planOrdinaryScopedActivation } = require('./rebuildOrdinaryScopedApply');
 
@@ -83,7 +84,9 @@ function carrier(estate, sender, outboundTag, stagedPortal) {
     const { port, protocol, listen, streamSettings } = listener.item;
     need(slot(source.nodeId, source.profile) === sender && source.nodeId !== receiver.nodeId &&
         ['vless', 'vmess'].includes(protocol) && protocol === dialer.item.protocol && uuid(user.id) && user.id === client.id &&
-        listen === '0.0.0.0' && port === endpoint.port && streamSettings.network === dialer.item.streamSettings.network &&
+        (isGlobalIpv6(endpoint.address) ? listen === endpoint.address && listen === canonicalIpv6(listen)
+            : listen === '0.0.0.0') &&
+        port === endpoint.port && streamSettings.network === dialer.item.streamSettings.network &&
         (streamSettings.security ?? 'none') === (dialer.item.streamSettings.security ?? 'none') &&
         (!reverse || protocol === 'vless' && client.reverse?.tag === outboundTag && user.reverse?.tag === inboundTag));
     return {

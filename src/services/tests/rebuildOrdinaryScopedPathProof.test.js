@@ -80,8 +80,8 @@ test('withdrawal refuses an ambiguous fallback and samples the ranked fallback a
         rx.context.targetIP === '127.0.0.1' && rx.outboundTag === 'block'));
 });
 
-function fixture() {
-    const images = inputs(), plan = planOrdinaryScopedPathObservations(images, options);
+function fixture(images = inputs()) {
+    const plan = planOrdinaryScopedPathObservations(images, options);
     const { planDigest } = plan;
     const identity = Object.freeze({ scope: '00800000-8000-4000-8000-000000000001', operationId: '00800000-8000-4000-8000-000000000001',
         fenceId: '00800000-8000-4000-8000-000000000002', planDigest });
@@ -186,6 +186,34 @@ test('route RPC is limited to hosts whose expected view changes or carries route
     const reads = f.calls.filter(([kind]) => kind === 'read').map(([, request]) => request.nodeId);
     for (const { nodeId } of f.plan.prepared.hosts) assert(reads.includes(nodeId), `host ${nodeId} lost its bookend reads`);
     console.log('# fixture static hosts', fixed.size, 'of', f.plan.prepared.hosts.length);
+});
+
+test('mixed family routes keep the two host reads and only dispatch required RPCs per phase', async () => {
+    const { unaffectedHosts } = require('../rebuildOrdinaryScopedPathProof');
+    const { plannerInput } = deriveOrdinaryScopedStageImages(stockFixture(EAST, THIRD, {
+        first: 'reverse', middle: 'forward', edit({ nodes, links }) {
+            links[8].geoRouting.geoip = ['ru'];
+            for (const index of [3, 4]) {
+                const edge = links[index];
+                edge.ipVersion = 6;
+                const owner = edge.mode === 'reverse' ? edge.portalNode : edge.bridgeNode;
+                nodes.find(n => n._id === owner).ipv6 = `2001:db8:58::${index}`;
+            }
+        },
+    }));
+    const f = fixture(plannerInput);
+    assert(f.plan.prepared.activeCarrier.some(h => h.mode === 'reverse' && h.listenerAddress === '2001:db8:58::3'));
+    assert(f.plan.final.activeCarrier.some(h => h.mode === 'forward' && h.listenerAddress === '2001:db8:58::4'));
+    const fixed = unaffectedHosts(f.plan);
+    assert(fixed.size > 0 && fixed.size < f.plan.prepared.hosts.length);
+    for (const phase of ['prepared', 'cutover', 'final']) {
+        f.calls.length = 0;
+        await f.observer.observePath(phase, f.identity, f.pins(phase));
+        for (const { nodeId } of f.plan[phase].hosts) {
+            assert.deepEqual(f.calls.filter(([, req]) => req.nodeId === nodeId).map(([kind]) => kind),
+                fixed.has(nodeId) ? ['read', 'read'] : ['read', 'rpc', 'read'], `${phase} ${nodeId}`);
+        }
+    }
 });
 
 test('a host is static only when every phase view is identical', () => {
