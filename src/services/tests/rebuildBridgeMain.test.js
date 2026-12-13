@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const generator = require('../configGenerator');
+const { publicFromPrivate } = require('../rebuildClientChanges');
 const { createRebuildService } = require('../rebuildService');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 
@@ -14,6 +15,7 @@ function fixture(t, tag = 'vless-in') {
         xray: { inboundTag: tag, apiPort: 23001, security: 'reality', transport: 'tcp',
             realityDest: 'cover.invalid:443', realitySni: ['cover.invalid'],
             realityPrivateKey: Buffer.alloc(32, 1).toString('base64url'), realityShortIds: ['aabb'] } };
+    node.xray.realityPublicKey = publicFromPrivate(node.xray.realityPrivateKey);
     const original = JSON.parse(generator.generateXrayConfigWithApi(node, []));
     const model = rows => ({ find: () => ({
         select() { return this; },
@@ -21,7 +23,7 @@ function fixture(t, tag = 'vless-in') {
         readConcern(level) { assert.equal(level, 'majority'); return this; },
         lean: async () => structuredClone(rows),
     }) });
-    const f = { original, writes: 0 };
+    const f = { node, original, writes: 0 };
     const write = () => { f.writes++; assert.fail('unexpected dispatch'); };
     const service = createRebuildService({ Node: model([node]), Link: model([]), State: model([]),
         locks: { run: fn => fn(async () => {}) }, assertNoRelayAccountIntent: async () => {},
@@ -42,12 +44,23 @@ for (const tag of ['vless-in', 'subscriber-custom']) {
         const f = fixture(t, tag);
         const result = await f.execute(true);
         const main = result.nodes[0].profiles.find(p => p.profile === 'main');
+        assert.deepEqual(f.candidate.inbounds, f.original.inbounds);
         assert.equal(main.protectedChanged, false, `managed ${tag} must not be removed from MAIN`);
         assert.equal(result.allowed, true);
-        assert.deepEqual(f.candidate.inbounds, f.original.inbounds);
         assert.equal(f.writes, 0);
     });
 }
+
+test('a mismatched published bridge key vetoes dispatch even when MAIN inbounds match', async t => {
+    const f = fixture(t);
+    f.node.xray.realityPublicKey = publicFromPrivate(Buffer.alloc(32, 3).toString('base64url'));
+    const result = await f.execute(true);
+    assert.deepEqual(f.candidate.inbounds, f.original.inbounds);
+    assert.equal(result.allowed, false);
+    assert.equal(result.nodes[0].profiles.find(p => p.profile === 'main').protectedChanged, true);
+    await assert.rejects(f.execute(false), { code: 'REBUILD_CLIENT_CHANGE' });
+    assert.equal(f.writes, 0);
+});
 
 test('bridge with only local API does not acquire a port even with complete REALITY settings', async t => {
     const f = fixture(t);
