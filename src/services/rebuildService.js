@@ -1,7 +1,10 @@
 'use strict';
 const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled,scopedMode,scopedModeIssue}=require('./rebuildMode');
-const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,isOrdinaryMembershipConsent,isOrdinaryScopedPreview,exactRemovalRequest}=require('./rebuildCoordinator');
+const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,
+    isOrdinaryMembershipConsent,isOrdinaryScopedPreview,isCascadePublicationPreview,exactRemovalRequest}=require('./rebuildCoordinator');
+const {cascadePublicationField,configuredForPublication,captureCascadePublication,preflightCascadePublication,
+    settleCascadePublication,verifyCascadePublication}=require('./rebuildCascadePublicationSettlement');
 const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,activationNotDispatched,scopeFailureDetail,verifyScopedConnection}=require('./rebuildOrdinaryScopedRefusals');
 const {nativeDetailForError,projectNativeDetail}=require('./rebuildOrdinaryScopedNativeDiagnostics');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
@@ -774,6 +777,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         gate();const transports=new Map(), bindings=new Map(), roles=new Map();let prepared,states,verifyLock,verifyBinding,settlementSession,retainApply;
         const nodeSelected=!retire&&req.nodeSelection===true;
         const exactRemoval=!retire&&exactRemovalRequest(req);
+        const publicationConfirmed=!retire&&!req.preview&&isCascadePublicationPreview(req);
+        let cascadePlan, publicationEffects=false, publicationCommitted=false;
         if(exactRemoval&&(alreadyHeld!==undefined||settledRelay))throw fail('REBUILD_INVALID_REQUEST');
         let removalProjection, removalCards, removalComposition, removalAttempted=false;
         const removalUnknown=()=>Object.assign(fail('REBUILD_DELETE_OUTCOME_UNKNOWN'),{remoteOutcomeUncertain:true,retryAllowed:false});
@@ -850,11 +855,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         let kcpAdmission;
         const keyRoot=retire||exactRemoval?env.ENCRYPTION_KEY:undefined;
         // Keep the existing preparation/validation and envelope format. Join
-        // missing-envelope writes to the final retirement or delete settlement
+        // missing-envelope writes to the final retirement, delete, or publication settlement
         // instead of opening a second transaction. A missing seed is already
         // deterministically bound to the unchanged root and link ID.
-        const keyStore=retire||exactRemoval?{
-            find:(...args)=>Link.find(...args), updateOne:(...args)=>Link.updateOne(...args),
+        const keyStore=retire||exactRemoval||publicationConfirmed?{
+            find:(...args)=>{
+                const query=Link.find(...args);
+                return publicationConfirmed&&settlementSession?query.session(settlementSession):query;
+            }, updateOne:(...args)=>Link.updateOne(...args),
             db:{transaction:async work=>{
                 if(!settlementSession?.inTransaction())throw fail('REBUILD_LINK_KEY_STORE_FAILED');
                 return work(settlementSession);
@@ -911,16 +919,24 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     throw removalUnknown();
                 }
             }
-            return !retire&&!req.preview&&!req.remove
-                ? require('./rebuildLinkHealthPublication').duringHealthApply(()=>fn(verifyApply))
-                : fn(verifyApply);
-        },req.ordinaryObservation?{reclaimHealthOrphan:false}:(membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true}:
+            try {
+                return !retire&&!req.preview&&!req.remove
+                    ? await require('./rebuildLinkHealthPublication').duringHealthApply(()=>fn(verifyApply))
+                    : await fn(verifyApply);
+            } catch(error) {
+                if(!publicationEffects)throw error;
+                retain();
+                const outcome=publicationCommitted?fail('REBUILD_GRAPH_COMMITTED_CLEANUP_FAILED'):
+                    error?.code==='REBUILD_PUBLICATION_STALE'?fail('REBUILD_READBACK_MISMATCH'):error;
+                throw Object.assign(outcome,{remoteOutcomeUncertain:!publicationCommitted,retryAllowed:false});
+            }
+        },req.ordinaryObservation?{reclaimHealthOrphan:false}:(publicationConfirmed||membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true}:
             (serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>
             usingTransports(ordinaryTransports,()=>usingTransports(transports,fn))),
             links:retire?observedLinks:(session,ipv6)=>{
                 const query=Link.find(nodeSelected||req.ordinaryObservation?{}:{$or:[{active:true},{rebuildDelete:true}]},null,fullLinkRead);
                 return (session?query.read('primary').session(session):
-                    nodeSelected||scopedRead||req.ordinaryObservation||exactRemoval||ipv6?query.read('primary').readConcern('majority'):query).lean();
+                    nodeSelected||scopedRead||req.ordinaryObservation||exactRemoval||publicationConfirmed||ipv6?query.read('primary').readConcern('majority'):query).lean();
             },
             async clearRevertedDraft(link){
                 // The coordinator proved the whole component matches the live profiles.
@@ -965,14 +981,41 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(isDefaultExitRefusal(error))throw error;
                 }
             },
-            async build(ids,links,retirement,singleton,anchor,removalPlan){
+            async build(ids,links,retirement,singleton,anchor,removalPlan,removed){
                 const needsIpv6=links.some(isIpv6Link);
                 const readNodes=(majority,session)=>{
-                    const query=Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${extraRelayPinField}${exactRemoval||!retire&&!req.remove?` +${publicationField}`:''}`);
+                    const query=Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${extraRelayPinField} +${cascadePublicationField}${exactRemoval||!retire&&!req.remove?` +${publicationField}`:''}`);
                     return (session?query.session(session):majority?query.read('primary').readConcern('majority'):query).lean();
                 };
-                const nodes=ids.length?await readNodes(scopedRead||exactRemoval||needsIpv6):[];
+                const nodes=ids.length?await readNodes(scopedRead||exactRemoval||publicationConfirmed||needsIpv6):[];
                 if(nodes.length!==ids.length||nodes.some(n=>n.type!=='xray'||!n.active||n.useCustomConfig))throw fail('REBUILD_NODE_UNSUPPORTED');
+                let plan;
+                try { plan=captureCascadePublication(nodes,links,{removing:retire||req.remove||removed.length>0}); }
+                catch(error){
+                    if(publicationConfirmed&&error?.code==='REBUILD_PUBLICATION_INVALID')throw fail('REBUILD_PUBLICATION_STALE');
+                    throw error;
+                }
+                if(plan){
+                    const enabled=alreadyHeld===undefined&&!settledRelay&&compose===composeRebuildProfiles&&
+                        Link.db&&Link.db===Node.db&&typeof Link.db.startSession==='function'&&
+                        Node.schema?.path(cascadePublicationField)&&typeof Node.collection?.updateOne==='function';
+                    cascadePlan={...plan,enabled:!!enabled,
+                        async recheck(session,freshLinks){
+                            const fresh=await readNodes(true,session);
+                            let current;
+                            try { current=captureCascadePublication(fresh,freshLinks); }
+                            catch(error){
+                                if(!['REBUILD_PUBLICATION_INVALID','REBUILD_PUBLICATION_UNSUPPORTED'].includes(error?.code))throw error;
+                            }
+                            if(!isDeepStrictEqual(plan.binding,current?.binding))throw fail('REBUILD_PUBLICATION_STALE');
+                        },
+                        async preflight(inspect){
+                            if(!enabled||!publicationConfirmed||cutoverOwner(retainApply)?.nonStale!==true||
+                                states.size&&Link.db!==State.db)throw fail('REBUILD_PUBLICATION_UNSUPPORTED');
+                            await preflightCascadePublication(Link.db,inspect);
+                        },
+                    };
+                }
                 for(const node of nodes)inventoryNames.set(String(node._id),node.name);
                 if(retire){
                     // Abandon only reads the target card identity/role. No
@@ -1081,7 +1124,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     chainApply:env.C3_REBUILD_CHAIN_APPLY==='1'};
                 const ipv6Pairs=needsIpv6?planIpv6Pairs(composition,accountOptions):[];
                 const addressRefusal=ipv6AddressRefusal(ipv6Pairs);
-                if(addressRefusal&&!req.ordinaryObservation)return {ipv6Refusal:addressRefusal};
+                if(addressRefusal&&!req.ordinaryObservation)return {ipv6Refusal:addressRefusal,cascadePublication:cascadePlan};
                 // This constructor seam supplies an independent read census only.
                 // Never borrow the already-held Full Sync path or a custom composer.
                 if(typeof selectedMainReader?.observeProfiles==='function'&&compose===composeRebuildProfiles&&
@@ -1255,6 +1298,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 if(exactRemoval)removalComposition={composition,accountMaps};
                 return {coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,scopedInputRefusal,survivingExits,ipv6Admission,
+                    cascadePublication:cascadePlan,
                     ...(exactRemoval&&{removal:removalProjection}),
                     accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,extraNamingChanges,
                     ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true,mayPreserveScopedMembership,relayMembership})}),candidates:candidates.map(p=>{
@@ -2010,12 +2054,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 for(const id of ids){
                     const transport=transports.get(id);
                     if(exactRemoval&&typeof transport.prepareActivation==='function')removalAttempted=true;
+                    if(publicationConfirmed&&typeof transport.prepareActivation==='function')publicationEffects=true;
                     await transport.prepareActivation?.();
                 }
             },
             stagePair:(id,pair)=>{if(retire)req.onEffect?.();return transports.get(id).stagePair(pair);},
             putPair:(id,pair)=>{
                 if(exactRemoval)removalAttempted=true;
+                if(publicationConfirmed)publicationEffects=true;
                 return transports.get(id).putPair(pair);
             },
             async checkOrdinarySettlement({desired,candidates}){
@@ -2033,7 +2079,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 });
             },
             async finish({desired,removed,retirement,candidates,clientAccepted,membership,removal,removalMembership,
-                memberId,mainSha256,checkRemovalSnapshot}){
+                memberId,mainSha256,checkRemovalSnapshot,publicationAccepted,checkPublicationSnapshot}){
                 const publication=clientAccepted&&(preparedClientPublication??editedExtraPublication);
                 if(membership&&(!publication?.update||retire||removed.length))throw fail('REBUILD_LINK_CHANGED');
                 // Membership sync may reformat MAIN; its independent final
@@ -2063,6 +2109,12 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         finally{settlementSession=undefined;}
                         await removal.settle(session,removalMembership);
                         await removalMembership?.settle(session);
+                    }else if(publicationAccepted){
+                        await verifyApply();
+                        await checkPublicationSnapshot(session);
+                        settlementSession=session;
+                        try{await prepareLinks(keyStore,prepared,{env,persist:true,verify:verifyApply});}
+                        finally{settlementSession=undefined;}
                     }else if(membership)await membership.verify();
                     else if(bindings.size)await verifyApply();
                     for(const state of membership?[]:states.values()){
@@ -2098,6 +2150,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(publication?.update){
                         if(membership)await membership.verify();
                         await settleExtraPublication(publication,session);
+                    }
+                    if(publicationAccepted){
+                        await settleCascadePublication(Node,cascadePlan.changes,session);
+                        await verifyApply();
                     }
                     if(membership)await membership.verifyOwner();
                 };
@@ -2137,6 +2193,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(!readback||(next===undefined?Object.hasOwn(readback,publicationField):
                         !isDeepStrictEqual(readback[publicationField],next)))throw fail('REBUILD_LINK_CHANGED');
                     await membership.verifyOwner();
+                }else if(publicationAccepted){
+                    await transactOnce(Link,Node,settle,undefined,()=>{publicationCommitted=true;});
+                    await verifyApply();
+                    await verifyCascadePublication(Node,cascadePlan.changes);
+                    await verifyApply();
                 }else if(publication?.update)await Link.db.transaction(settle,{writeConcern:{w:'majority'}});
                 else await Link.db.transaction(settle);
                 try{
@@ -2201,9 +2262,18 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             const {probeUnreachableEndpoint}=require('./rebuildUnreachableProbe');
             const {createUnreachableDependencies}=require('./rebuildUnreachableDependencies');
             const {createUnreachableSettlement}=require('./rebuildUnreachableSettlement');
+            const capture=createUnreachableSnapshot({Link,Node});
             unreachable=createUnreachableFlow({locks:guardedLocks,
                 gate:()=>{gate();if(env.C3_REBUILD_REMOVE_UNREACHABLE!=='1')throw fail('REBUILD_UNREACHABLE_DISABLED');},
-                snapshot:createUnreachableSnapshot({Link,Node}),probe:probeUnreachableEndpoint,
+                async snapshot(linkId,{session}={}){
+                    const view=await capture(linkId,{session});
+                    const query=Node.find({_id:{$in:view.nodeIds}}).select(`_id cascadePortal +${cascadePublicationField}`)
+                        .read('primary').maxTimeMS(5000);
+                    const cards=await (session?query.session(session):query.readConcern('majority')).lean();
+                    if(cards.length!==view.nodeIds.length||cards.some(configuredForPublication))
+                        throw fail('REBUILD_UNREACHABLE_SCOPE_UNPROVED');
+                    return view;
+                },probe:probeUnreachableEndpoint,
                 getDependencies:createUnreachableDependencies({Link,Node,State,L2tpUser,env}).inspectLinkRemoval,
                 // No host adapter: Confirm settles panel rows only. Any stock
                 // Preview/Apply on a reachable node is a separate action.

@@ -41,6 +41,15 @@ function isOrdinaryScopedPreview(req,naming=false) {
     const tag=ordinaryScopedTag(selector,token.slice(0,64),token.slice(96),naming);
     return timingSafeEqual(Buffer.from(tag,'hex'),Buffer.from(token.slice(64,96),'hex'));
 }
+const publicationTag=(linkId,linkVersion,tail)=>createHmac('sha256',previewKey)
+    .update(JSON.stringify(['cascade-publication-lock-v1',linkId,linkVersion,tail])).digest('hex').slice(0,32);
+// This only selects the non-stale owner. Apply must still rederive both tokens.
+function isCascadePublicationPreview({linkId,expectedPreview:token,nodeId,nodeSelection,remove}) {
+    if(nodeId!==undefined||nodeSelection===true||remove||typeof linkId!=='string'||
+        !/^[a-f0-9]{24}(?![\s\S])/.test(linkId)||typeof token!=='string'||!/^[a-f0-9]{128}(?![\s\S])/.test(token))return false;
+    const tag=publicationTag(linkId,token.slice(0,64),token.slice(96));
+    return timingSafeEqual(Buffer.from(tag,'hex'),Buffer.from(token.slice(64,96),'hex'));
+}
 const fail = code => Object.assign(new Error(code), {code});
 const liveScopedTransitionUnavailable = 'live-scoped-transition-unavailable';
 const guardedTransitRefusal = 'guarded-preflight';
@@ -197,6 +206,7 @@ const runRetireGraph = (d, req) => runGraph(d, req, true);
 async function runGraph(d, req, retire = false) {
     const progress = !req.preview && !retire ? req.progress : undefined;
     const exactRemoval = !retire && exactRemovalRequest(req);
+    const publicationPreview=!retire&&!req.preview&&isCascadePublicationPreview(req);
     let removalStarted = false;
     const removalBlock = (code, nodeId = req.linkId, nodeName = '') => ({code,nodeId,nodeName:plainName(nodeName)});
     const refuseRemoval = (refusal, nodes = []) => {
@@ -239,7 +249,7 @@ async function runGraph(d, req, retire = false) {
         const confirmedLinks=!req.preview && req.expectedPreview?.length===128;
         if (!explicitAnchor && !req.nodeId) {
             if(req.remove&&req.linkId)await checkExtraExitBeforeDispatch(()=>d.assertExitsUnused?.([req.linkId]));
-            throw beforeDeleteDispatch(fail(confirmedLinks?'REBUILD_LINK_CHANGED':'REBUILD_LINK_NOT_FOUND'));
+            throw beforeDeleteDispatch(fail(publicationPreview?'REBUILD_PUBLICATION_STALE':confirmedLinks?'REBUILD_LINK_CHANGED':'REBUILD_LINK_NOT_FOUND'));
         }
         const retirement=retire?retirementScope(inventory,req.nodeId):null;
         const seeds=explicitAnchor?ends(explicitAnchor):[req.nodeId];
@@ -280,6 +290,7 @@ async function runGraph(d, req, retire = false) {
             const linkVersion=fingerprintLinks(retirement?links:inputs(inventory));
             if(retirement)retirement.version=linkVersion;
             if(confirmedLinks && !req.expectedPreview.startsWith(linkVersion)) {
+                if(publicationPreview)throw fail('REBUILD_PUBLICATION_STALE');
                 // A stale confirmation still cannot arm a writer. Surface a
                 // current duplicate when a fresh read proves the conflict.
                 if(!retire&&!req.remove&&d.checkDefaultExitConflict)
@@ -293,8 +304,11 @@ async function runGraph(d, req, retire = false) {
             progress?.start('servers');
             const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped:relayGuard,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,extraNamingChanges,
                 ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership,lifecycleCard,scopedInputRefusal,survivingExits,removal,
-                ipv6Admission,ipv6Refusal}=
-                await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor,removalPlan));
+                ipv6Admission,ipv6Refusal,cascadePublication}=
+                await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor,removalPlan,removed));
+            const publicationChanges=cascadePublication?.changes??[];
+            const publicationChanged=publicationChanges.length>0;
+            if(publicationPreview&&!publicationChanged&&!ipv6Refusal)throw fail('REBUILD_PUBLICATION_STALE');
             function refuseIpv6({code,checks},nodes=[]){
                 const result={allowed:false,nodes,ipv6Refusal:code,ipv6Checks:checks,...(exactRemoval&&{removal:true})};
                 if(req.preview&&!retire)return result;
@@ -309,6 +323,7 @@ async function runGraph(d, req, retire = false) {
             if(retire)binding.push('retire',req.nodeId,req.mode);
             if(nodeSelected)binding.push('node',req.nodeId,lockedNodes,singleton);
             fingerprint.update(JSON.stringify(binding));
+            if(cascadePublication)fingerprint.update(linkSnapshotBytes({cascadePublication:cascadePublication.binding}));
 
             survivor?.update(JSON.stringify(['retire-survivors',binding]));
             // Even if the profiles are byte-identical, both REALITY endpoints
@@ -372,6 +387,19 @@ async function runGraph(d, req, retire = false) {
                             protectedInterfaces(before),protectedInterfaces(p.config),diff.protectedChanged]));
                     }
                 }
+                const publication=publicationChanges.find(change=>change.nodeId===nodeId);
+                if(publication){
+                    const primary=pair.find(p=>p.profile==='main').config.inbounds.filter(inbound=>
+                        inbound.tag===publication.tag&&inbound.protocol==='vless');
+                    safeClients&&=primary.length===1;
+                    if(primary.length===1){
+                        let row=inbounds.find(inbound=>inbound.tag===publication.tag);
+                        if(!row){row={tag:publication.tag,port:primary[0].port,changes:[]};inbounds.push(row);}
+                        const {before,after}=publication;
+                        row.changes.push({field:'cascadePublication',before:JSON.stringify(before),after:JSON.stringify(after)});
+                        clientPatch.push([nodeId,'cascade-publication-v1',before,after]);
+                    }
+                }
                 if(inbounds.length)clientChanges.push({nodeId,nodeName:d.nodeName?.(nodeId)??'',inbounds});
                 const entry={nodeId,profiles};
                 const network=accountNetwork?.get(nodeId);
@@ -416,7 +444,7 @@ async function runGraph(d, req, retire = false) {
                     clientPatch.push([req.nodeId,'extra-naming',patch]);
                 }
             }
-            const protectedChanged=profileClientsChanged||!!naming;
+            const protectedChanged=profileClientsChanged||!!naming||publicationChanged;
             let clientExtraChange;
             if(nodeSelected&&memberships.length===1&&memberships[0].nodeId===req.nodeId&&
                 extraClientRoster?.nodeId===req.nodeId&&typeof d.prepareExtraClientPublication==='function'&&
@@ -579,15 +607,19 @@ async function runGraph(d, req, retire = false) {
             if(clientPatch.length&&clientAuthority!==undefined)fingerprint.update(linkSnapshotBytes({clientAuthority}));
             if(ordinaryLifecycle)report.find(row=>row.nodeId===req.nodeId).mainRestartCount=1;
             // The fixed-roster pair writer is never a fallback for Add/Drop.
-            const admissible=!!removalMembership||(!memberships.length||!!ordinaryLifecycle)&&protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
+            const publicationSupported=!publicationChanged||cascadePublication.enabled&&!!explicitAnchor&&!nodeSelected&&
+                !retire&&!req.remove&&!removed.length&&!scoped&&!scopedConfirmation&&!accountScope&&!memberships.length;
+            const admissible=publicationSupported&&(!!removalMembership||(!memberships.length||!!ordinaryLifecycle)&&protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
                 (!naming||namingOnly||profileClientsChanged||nodeRoutingOnly||!!ordinaryScoped)&&
                 (!scoped||!!ordinaryLifecycle?.activateMembership||namingOnly||ordinaryScoped&&!!naming)&&
-                !accountScope&&!routingNodes.size&&singletonCompatible&&(nodeSelected||!!explicitAnchor)&&clientAuthority!==false;
+                !accountScope&&!routingNodes.size&&singletonCompatible&&(nodeSelected||!!explicitAnchor)&&clientAuthority!==false);
             // Bind exactly the safe detail shown to the operator, including
             // node names, alongside the private patch (which binds previewId).
             if(admissible)fingerprint.update(JSON.stringify(['rebuild-client-changes-v1',clientChanges]));
             const detail=fingerprint.digest('hex');
-            const previewId=linkVersion+(ordinaryScoped?ordinaryScopedTag(ordinaryScopedSelector(req),linkVersion,detail.slice(32),!!naming)+detail.slice(32):detail);
+            const previewId=linkVersion+(publicationChanged&&explicitAnchor&&!nodeSelected
+                ? publicationTag(req.linkId,linkVersion,detail.slice(32))+detail.slice(32)
+                : ordinaryScoped?ordinaryScopedTag(ordinaryScopedSelector(req),linkVersion,detail.slice(32),!!naming)+detail.slice(32):detail);
             let consent=admissible?createHmac('sha256',previewKey).update('rebuild-client-patch-v1\0')
                 .update(previewId).update(linkSnapshotBytes({clientPatch})).digest('hex'):undefined;
             if(consent&&ordinaryLifecycle?.activateMembership){
@@ -612,6 +644,10 @@ async function runGraph(d, req, retire = false) {
             if(extra?.changes.length)result.extraInboundExitChanges=extra.changes;
             if(extraRelayPaths?.length)result.extraInboundRelayPaths=extraRelayPaths;
             if(clientChanges.length)result.clientChanges=clientChanges;
+            if(publicationChanged){
+                result.cascadePublications=publicationChanges.map(({nodeId,before,after})=>({nodeId,before,after}));
+                if(!publicationSupported)result.cascadePublicationRefusal='REBUILD_PUBLICATION_UNSUPPORTED';
+            }
             if(admissible&&!clientAccepted)Object.assign(result,{clientChangesConfirmable:true,acceptClientChanges:consent});
             if(accountExitPreviewOnly)result.accountExitPreviewOnly=true;
             if(transitBlocked){
@@ -629,7 +665,9 @@ async function runGraph(d, req, retire = false) {
                 const singletonNow=await singletonFor(fresh);
                 const scopeNow=freshRetirement?.nodes??scopeFor(fresh,singletonNow);
                 const rows=freshRetirement?.links??inputs(fresh);
-                if(singletonNow!==singleton||!equal(scopeNow,lockedNodes)||fingerprintLinks(rows)!==linkVersion)throw fail('REBUILD_LINK_CHANGED');
+                if(singletonNow!==singleton||!equal(scopeNow,lockedNodes)||fingerprintLinks(rows)!==linkVersion)
+                    throw fail(publicationChanged?'REBUILD_PUBLICATION_STALE':'REBUILD_LINK_CHANGED');
+                if(publicationChanged)await cascadePublication.recheck(session,rows.filter(row=>row.active!==false&&!row.rebuildDelete));
                 if(kcpVersions?.length)await d.checkKcpAdmission();
             }
             async function checkIpv6Fresh(){
@@ -645,16 +683,19 @@ async function runGraph(d, req, retire = false) {
             }
             if(req.preview){
                 if(nodeSelectionDisabled)throw fail('REBUILD_NODE_SELECTION_DISABLED');
-                await checkSnapshot();
+                await checkSnapshot(publicationChanged);
                 if(d.checkActivation&&!accountActivation&&!ordinaryScoped&&!namingOnly&&!(transitBlocked&&scopedRefusal)){await verify(); await d.checkActivation(nodes,retirement,{transitBlocked:scoped,
-                    ...(admissible&&{clientConsentPreview:true}),
+                    ...((admissible||publicationChanged)&&{clientConsentPreview:true}),
                     ...(accountExitPreviewOnly&&{accountExitPreviewOnly:true})});}
-                await checkSnapshot();
+                await checkSnapshot(publicationChanged);
                 await checkIpv6Fresh();
                 if(scopedNoOp)await verify();
                 return result;
             }
             if(nodeSelectionDisabled&&!accepts)throw fail('REBUILD_NODE_SELECTION_DISABLED');
+            if((publicationPreview&&stale)||(publicationChanged&&accepts&&!clientAccepted&&publicationSupported))
+                throw previewRefusal('REBUILD_PUBLICATION_STALE',{...result,allowed:false});
+            if(!publicationSupported)throw beforeDeleteDispatch(previewRefusal('REBUILD_PUBLICATION_UNSUPPORTED',result));
             if(needsIpv6&&stale){
                 if(kcpVersions?.length)refuseStaleKcpPreview();
                 throw beforeDeleteDispatch(previewRefusal('REBUILD_PREVIEW_CHANGED',{
@@ -826,13 +867,19 @@ async function runGraph(d, req, retire = false) {
                 await verify();
                 await d.checkClientAuthority?.();
                 for(const {nodeId,profile,config} of preimages){
-                    if(!equal(await d.read(nodeId,profile,true),config))throw fail('REBUILD_PREVIEW_CHANGED');
+                    if(!equal(await d.read(nodeId,profile,true),config))
+                        throw fail(publicationChanged?'REBUILD_PUBLICATION_STALE':'REBUILD_PREVIEW_CHANGED');
                 }
             };
             // Re-read after potentially slow host checks, before stage writes.
             await checkSnapshot();
+            if(publicationChanged)await cascadePublication.preflight(session=>checkSnapshot(true,session));
             await checkConfirmedPreimages();
             await checkIpv6Fresh();
+            if(publicationChanged){
+                await checkSnapshot();
+                await verify();
+            }
             progress?.success();
             let index=0;
             if(d.stagePair) for(const [nodeId,pair] of pairs) {
@@ -851,7 +898,7 @@ async function runGraph(d, req, retire = false) {
             progress?.success();
             progress?.start('keys');
             await verify();
-            await d.persistKeys?.(verify);
+            if(!publicationChanged)await d.persistKeys?.(verify);
             if(req.remove && !explicitAnchor?.rebuildDelete) await d.markDelete?.(req.linkId);
             progress?.success();
             // A connection loss is reported as failure even if only a restart
@@ -881,7 +928,8 @@ async function runGraph(d, req, retire = false) {
                 progress?.success();
             }
             progress?.start('finish');
-            await verify(); await d.finish({nodes,desired,removed,retirement,candidates,clientAccepted});return result;
+            await verify(); await d.finish({nodes,desired,removed,retirement,candidates,clientAccepted,
+                ...(publicationChanged&&{publicationAccepted:true,checkPublicationSnapshot:session=>checkSnapshot(true,session)})});return result;
         });
     }); } catch (error) {
         if(!exactRemoval||removalStarted)throw error;
@@ -891,4 +939,4 @@ async function runGraph(d, req, retire = false) {
         throw beforeDeleteDispatch(error);
     }
 }
-module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,defaultExitRefusedBeforeDispatch,exactRemovalRequest,liveScopedTransitionUnavailable,guardedTransitRefusal,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview};
+module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,defaultExitRefusedBeforeDispatch,exactRemovalRequest,liveScopedTransitionUnavailable,guardedTransitRefusal,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview,isCascadePublicationPreview};
