@@ -5,6 +5,8 @@
 const mongoose = require('mongoose');
 const { MODES } = require('./realityGuardPolicy');
 const { normalizeIpv6Input, isGlobalIpv6 } = require('../utils/netAddress');
+const { CASCADE_PUBLISH_MODES, CASCADE_BALANCER_STRATEGIES, CASCADE_FALLBACKS, PORTAL_DEFAULTS,
+    DURATION_RE, isValidProbeUrl } = require('../utils/cascadePublish');
 const vlessEncryption = require('../utils/vlessEncryption');
 const { normalizeExtraInboundExitLinkId } = require('../services/rebuildExtraInboundExits');
 
@@ -337,10 +339,19 @@ const virtualConfigSchema = new mongoose.Schema({
     },
 }, { _id: false });
 
+const cascadePortalSchema = new mongoose.Schema({
+    publishMode: { type: String, enum: CASCADE_PUBLISH_MODES, default: PORTAL_DEFAULTS.publishMode, required: true },
+    balancerStrategy: { type: String, enum: CASCADE_BALANCER_STRATEGIES, default: PORTAL_DEFAULTS.balancerStrategy, required: true },
+    fallback: { type: String, enum: CASCADE_FALLBACKS, default: PORTAL_DEFAULTS.fallback, required: true },
+    probeUrl: { type: String, validate: isValidProbeUrl, default: PORTAL_DEFAULTS.probeUrl, required: true },
+    probeInterval: { type: String, match: DURATION_RE, default: PORTAL_DEFAULTS.probeInterval, required: true },
+}, { _id: false, strict: 'throw' });
+
 // The dedicated status endpoint only reports whether the pair is set.
 // Rebuild uses the raw/lean row. Ordinary forms and management responses
 // serialize hydrated documents and do not need these physical identifiers.
 function hidePhysicalIdentity(_doc, plain) {
+    delete plain.rebuildAppliedCascadePortal;
     delete plain.machineId;
     delete plain.sshHostKeySha256;
     if (plain.ssh) {
@@ -400,6 +411,7 @@ const hyNodeSchema = new mongoose.Schema({
     // Private Rebuild settlement metadata, separate from replaceable Xray drafts.
     // No default: never infer applied listeners from a legacy document.
     rebuildAppliedExtraInbounds: { type: mongoose.Schema.Types.Mixed, select: false },
+    rebuildAppliedCascadePortal: { type: mongoose.Schema.Types.Mixed, select: false },
     // Private guard only, not an applied-state or subscription receipt.
     rebuildExtraInboundRelayExitPins: { type: [String], default: undefined, select: false },
 
@@ -468,6 +480,8 @@ const hyNodeSchema = new mongoose.Schema({
         enum: ['standalone', 'portal', 'relay', 'bridge'],
         default: 'standalone',
     },
+    // An absent draft preserves legacy Rebuild routing and publication.
+    cascadePortal: { type: cascadePortalSchema, default: undefined },
     mapPosition: {
         x: { type: Number, default: null },
         y: { type: Number, default: null },

@@ -39,6 +39,10 @@ function formatListenerCollision(req,res,error){
 }
 const {INVALID_KCP_LINK_SETTINGS}=require('../services/cascadeDraftTransport');
 const {saveRebuildDraft}=require('../services/rebuildDraftLink');
+const {readPublicationDraft,savePublicationDraft,INVALID:publicationInvalid,
+    UNSUPPORTED:publicationUnsupported,STALE:publicationStale}=require('../services/rebuildPublicationDraft');
+const {isRebuildEnabled}=require('../services/rebuildMode');
+const publicationCodes=new Set([publicationInvalid,publicationUnsupported,publicationStale]);
 const {exitRefusalForError,PORTAL_EXIT_INVALID}=require('../services/rebuildExit');
 const {authorityReason,projectManagerChecks}=require('../services/rebuildMainManagerChecks');
 const {reconcileReason,projectReconcileCheck}=require('../services/rebuildMainReconcileChecks');
@@ -388,8 +392,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
                 const sshFailure=observed&&{nodeId:observed.nodeId,...(observed.nodeName&&{nodeName:observed.nodeName}),...(removeHint&&{removeHint:true})};
                 // This projection is display/API vocabulary only; settlement
                 // and HTTP status below use the original operation code.
-                const publicCode=code===componentSshUnavailable?'REBUILD_FAILED':
-                    outcome.removal&&code===deleteUnknownCode?code:publicOperationErrorCode(code);
+                const directCode=(outcome.removal&&code===deleteUnknownCode)||publicationCodes.has(code);
+                const publicCode=code===componentSshUnavailable?'REBUILD_FAILED':directCode?code:publicOperationErrorCode(code);
                 const message=operationErrorMessage(publicCode,res.locals.lang||detectLanguage(req),sshFailure);
                 error={code:publicCode,...(sshFailure&&{sshFailure}),...(message&&{message})};
             }
@@ -413,7 +417,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             ??projectOperationTransitRefusal(scopedUnknownRefusalForError(e),disposition);
         record(outcome,disposition,transitRefusal);
         const status=code==='REBUILD_APPLY_STATUS_FULL'?429:code==='REBUILD_PREVIEW_REQUIRED'?428:code==='REBUILD_LINK_NOT_FOUND'?404:
-            (['REBUILD_INVALID_REQUEST',PORTAL_EXIT_INVALID,INVALID_KCP_LINK_SETTINGS].includes(code))?400:409;
+            (['REBUILD_INVALID_REQUEST',PORTAL_EXIT_INVALID,INVALID_KCP_LINK_SETTINGS,publicationInvalid].includes(code))?400:409;
         res.status(status).json({error,...(outcome.operationId&&{operationId:outcome.operationId,
             applyOutcome:outcome.applyRow?.status??outcome.applyOutcome??'unknown'}),
             ...(deleteOperation&&{operationId:deleteOperation.id,kind:'delete',deleteOutcome:deleteOperation.row.status}),
@@ -483,6 +487,23 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     return res.json({csrfRequired:true,csrfToken:issuePanelCsrfToken(req)});
  });
  const lockNoStore=(req,res,next)=>{res.set('Cache-Control','no-store');res.removeHeader('Access-Control-Allow-Origin');next();};
+ if(isRebuildEnabled(env)){
+    const path='/rebuild/portals/:id/publication';
+    const publicationModels=req=>{
+        if(!objectId(req.params.id))throw fail(publicationInvalid);
+        return {Node,Link,portalId:req.params.id.toLowerCase()};
+    };
+    const publicationOrigin=(req,res,next)=>{
+        if(!req.apiKey&&(!originMatchesHost(req)||![undefined,'same-origin'].includes(req.get('Sec-Fetch-Site'))))
+            return res.sendStatus(403);
+        next();
+    };
+    router.get(path,lockNoStore,read,publicationOrigin,wrap(req=>readPublicationDraft(publicationModels(req))));
+    router.put(path,lockNoStore,...write,publicationOrigin,wrap(req=>{
+        if(!req.is('application/json'))throw fail(publicationInvalid);
+        return savePublicationDraft({service,...publicationModels(req)},req.body);
+    }));
+ }
  router.get('/rebuild/lock',lockNoStore,requireScope('nodes:write'),wrap(req=>
     service.locks.status({inspectCutover:!req.apiKey&&req.session?.authenticated===true&&originMatchesHost(req)
         && [undefined,'same-origin'].includes(req.get('Sec-Fetch-Site'))})));

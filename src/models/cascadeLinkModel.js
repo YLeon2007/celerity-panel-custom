@@ -9,6 +9,7 @@ const mongoose = require('mongoose');
 const { CASCADE_TRANSPORTS, KCP_HEADERS, KCP_NUMERIC_FIELDS, isKcpSecurity, sanitizeKcpInput,
     IP_VERSIONS, sanitizeIpVersionInput } = require('../utils/cascadeTransport');
 const { normalizeRebuildExitNodeId } = require('../modules/relay-l2tp/domain/rebuildPortalExit');
+const { isValidRouteId, SUBSCRIPTION_LABEL_MAX } = require('../utils/cascadePublish');
 
 const lifecycleSchema = new mongoose.Schema({
     state: { type: String, enum: ['deleting'], required: true },
@@ -119,6 +120,14 @@ const cascadeLinkSchema = new mongoose.Schema({
     rebuildTlsServerName: { type: String, default: undefined },
     // Rebuild selects a node; the scoped graph resolves the current tunnel.
     rebuildExit: { type: rebuildExitSchema, default: undefined, validate: value => value === null || value.nodeId !== undefined },
+    // Publication Save allocates this ID. Unconfigured links have no ID.
+    routeId: { type: Number, validate: value => value === null || isValidRouteId(value), cast(value) {
+        if (!isValidRouteId(value)) throw new mongoose.Error.CastError('Number', value, 'routeId');
+        return value;
+    } },
+    publishInSubscription: { type: Boolean, default: true },
+    subscriptionLabel: { type: String, default: '', maxlength: SUBSCRIPTION_LABEL_MAX },
+    includeInBalancer: { type: Boolean, default: true },
     tunnelTransport: {
         type: String, enum: CASCADE_TRANSPORTS, default: 'tcp',
         validate: {
@@ -219,6 +228,9 @@ const cascadeLinkSchema = new mongoose.Schema({
 cascadeLinkSchema.index({ portalNode: 1 });
 cascadeLinkSchema.index({ bridgeNode: 1 });
 cascadeLinkSchema.index({ active: 1, status: 1 });
+cascadeLinkSchema.index({ portalNode: 1, routeId: 1 }, {
+    unique: true, partialFilterExpression: { routeId: { $type: 'number' } },
+});
 
 const CascadeLink = mongoose.model('CascadeLink', cascadeLinkSchema);
 
