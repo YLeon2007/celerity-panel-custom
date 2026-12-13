@@ -535,8 +535,29 @@ class CascadeService {
             }
             const portalDelta = { inbounds: [], outbounds: [], routing: { rules: [] } };
             configGenerator.applyReversePortal(portalDelta, [target], clientTags);
-            const bridgeDelta = JSON.parse(configGenerator.generateCombinedBridgeConfig([target]));
-            let priorPortalDelta = portalDelta, priorBridgeDelta = bridgeDelta;
+            // Only the exact pre-1.6.58 global egress qualifies. Leave it in place
+            // for its current peers. Give new links a guarded, link-owned outlet.
+            const shared = combined.outbounds.filter(row => row.tag === 'freedom');
+            const legacy = !bootstrap && shared.length === 1 && scopedContains(shared,
+                { tag: 'freedom', protocol: 'freedom', settings: { domainStrategy: 'UseIPv4' } });
+            const scopedEgress = (fragment, suffix, planned) => {
+                if (!legacy) return fragment;
+                const tag = `freedom-${suffix}`;
+                const egress = fragment.outbounds.find(row => row.tag === 'freedom');
+                if (!egress) throw scopedFailure('CLASSIC_SCOPED_BRIDGE_OUTBOUND_CONFLICT');
+                if (planned || combined.outbounds.some(row => row.tag === tag)) {
+                    for (const row of fragment.routing.rules) {
+                        if (row.outboundTag === 'freedom' && row.inboundTag) row.outboundTag = tag;
+                    }
+                    fragment.outbounds.push({ ...egress, tag });
+                }
+                fragment.outbounds[fragment.outbounds.indexOf(egress)] = shared[0];
+                return fragment;
+            };
+            const bridgeFragment = (link, planned = false) => scopedEgress(
+                JSON.parse(configGenerator.generateCombinedBridgeConfig([link])), targetSuffix, planned);
+            const bridgeDelta = bridgeFragment(target, true);
+            let priorPortalDelta = portalDelta, priorBridgeDelta = legacy ? bridgeFragment(target) : bridgeDelta;
             const oldListeners = main.inbounds.filter(row => row.tag === `bridge-conn-${targetSuffix}`);
             if (!remove && target.tunnelSecurity === 'reality' && oldListeners.length) {
                 const stream = oldListeners[0].streamSettings, reality = stream?.realitySettings;
@@ -557,7 +578,7 @@ class CascadeService {
                 const priorTarget = { ...target, realityDest: reality.dest, realitySni: reality.serverNames };
                 priorPortalDelta = { inbounds: [], outbounds: [], routing: { rules: [] } };
                 configGenerator.applyReversePortal(priorPortalDelta, [priorTarget], clientTags);
-                priorBridgeDelta = JSON.parse(configGenerator.generateCombinedBridgeConfig([priorTarget]));
+                priorBridgeDelta = bridgeFragment(priorTarget);
             }
             // On replay remove only a COMPLETE exact generated target fragment.
             // A partial/duplicate/foreign collision must never be treated as ours.
@@ -607,7 +628,7 @@ class CascadeService {
                 const candidates = [configGenerator.generateCombinedBridgeConfig([link])];
                 if (bridgeBaseline.length === 1) candidates.push(configGenerator.generateBridgeConfig(link, link.portalNode));
                 if (!candidates.some(text => {
-                    const expected = JSON.parse(text);
+                    const expected = scopedEgress(JSON.parse(text), scopedId(link).slice(-8), false);
                     // Attribute the existing link's tunnel and bridge routes,
                     // not newer generator-wide defaults (e.g. IPv6 blackhole).
                     // Existing global rules remain byte-for-byte preserved.
@@ -689,6 +710,9 @@ class CascadeService {
                     const tunnelRules = bridgeDelta.routing.rules.filter(row => row.domain);
                     const delivery = bridgeDelta.routing.rules.filter(row => row.inboundTag && !row.domain);
                     const guards = combined.routing.rules;
+                    if (legacy && !scopedContains(guards, { type: 'field', ip: ['geoip:private'], outboundTag: 'blackhole' })) {
+                        throw scopedFailure('CLASSIC_SCOPED_SHARED_BRIDGE_BASELINE_MISMATCH');
+                    }
                     const firstGuard = guards.findIndex(row => !row.inboundTag && row.outboundTag === 'blackhole'
                         && (row.ip?.includes('geoip:private') || row.ip?.includes('::/0')));
                     guards.splice(firstGuard < 0 ? guards.length : firstGuard, 0, ...tunnelRules);

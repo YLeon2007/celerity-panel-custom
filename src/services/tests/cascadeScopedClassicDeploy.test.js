@@ -519,6 +519,68 @@ test('migration validates prior plaintext ownership when saved reverse requests 
     assert.equal(portal.inbounds.find(row => row.tag === `bridge-conn-${TARGET.slice(-8)}`).streamSettings.security, 'reality');
 });
 
+// The old composer put the shared freedom outlet before the final private block.
+function stockLegacyBridge(f, single) {
+    const key = `${BRIDGE}:${TRANSIT}`;
+    const data = JSON.parse(single ? generator.generateBridgeConfig(f.baseline, f.baseline.portalNode) : f.files.get(key));
+    const output = data.outbounds.find(row => row.tag === 'freedom');
+    assert.ok(output.settings.finalRules);
+    delete output.settings.finalRules;
+    const rules = data.routing.rules;
+    const delivery = rules.splice(rules.findIndex(row => row.outboundTag === 'freedom'), 1)[0];
+    rules.splice(rules.findIndex(row => row.ip?.includes(single ? 'geoip:private' : '::/0')), 0, delivery);
+    f.files.set(key, JSON.stringify(data));
+    return data;
+}
+
+for (const single of [false, true]) {
+    test(`pre-1.6.58 ${single ? 'single' : 'combined'} retains the shared egress when adding and removing a peer`, async t => {
+        const f = fixture(t), key = `${BRIDGE}:${TRANSIT}`;
+        const before = stockLegacyBridge(f, single);
+        assert.equal((await f.run()).success, true);
+        const applied = f.files.get(key), after = JSON.parse(applied);
+        assert.deepEqual(after.outbounds.find(row => row.tag === 'freedom'), before.outbounds.find(row => row.tag === 'freedom'));
+        const delivery = after.routing.rules.find(row => row.inboundTag?.includes(`bridge-${TARGET.slice(-8)}`));
+        const egress = after.outbounds.find(row => row.tag === delivery.outboundTag);
+        assert.equal(egress.protocol, 'freedom');
+        assert.deepEqual(egress.settings.finalRules, [{ action: 'block', ip: ['geoip:private'] }, { action: 'allow' }]);
+        const guard = after.routing.rules.findIndex(row => row.ip?.includes('geoip:private') && row.outboundTag === 'blackhole');
+        assert.ok(guard >= 0 && guard < after.routing.rules.indexOf(delivery));
+        assert.equal((await f.run()).success, true);
+        assert.equal(f.files.get(key), applied);
+        await remove(f);
+        assert.deepEqual(JSON.parse(f.files.get(key)), before);
+    });
+}
+
+test('a modified legacy freedom outlet is never accepted as the stock profile', async t => {
+    const f = fixture(t), before = stockLegacyBridge(f, false);
+    before.outbounds.find(row => row.tag === 'freedom').settings.redirect = '192.0.2.3:443';
+    f.files.set(`${BRIDGE}:${TRANSIT}`, JSON.stringify(before));
+    await assert.rejects(f.run(), { code: 'CLASSIC_SCOPED_SHARED_BRIDGE_BASELINE_MISMATCH' });
+    assert.equal(f.writes.length, 0);
+});
+
+test('a legacy peer without the private-address guard refuses Apply before any mutation', async t => {
+    const f = fixture(t), before = stockLegacyBridge(f, false);
+    before.routing.rules = before.routing.rules.filter(row => !row.ip?.includes('geoip:private'));
+    f.files.set(`${BRIDGE}:${TRANSIT}`, JSON.stringify(before));
+    await assert.rejects(f.run(), { code: 'CLASSIC_SCOPED_SHARED_BRIDGE_BASELINE_MISMATCH' });
+    assert.equal(f.writes.length, 0);
+});
+
+test('a changed peer-specific outlet cannot be adopted on replay', async t => {
+    const f = fixture(t), key = `${BRIDGE}:${TRANSIT}`;
+    stockLegacyBridge(f, false);
+    await f.run();
+    const data = JSON.parse(f.files.get(key));
+    const writes = f.writes.length;
+    data.outbounds.find(row => row.tag === `freedom-${TARGET.slice(-8)}`).settings.finalRules.shift();
+    f.files.set(key, JSON.stringify(data));
+    await assert.rejects(f.run(), { code: 'CLASSIC_SCOPED_LISTENER_OR_TAG_CONFLICT' });
+    assert.equal(f.writes.length, writes);
+});
+
 for (const legacySingle of [false, true]) {
     test(`existing ${legacySingle ? 'single' : 'combined'} bridge without a newer global IPv6 default is preserved`, async t => {
         const f = fixture(t); physicalForward(f);
