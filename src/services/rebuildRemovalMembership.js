@@ -123,7 +123,7 @@ async function verifyListeners(reader, runtime, dropped, retained, before) {
 // and the confirmed lock (allowStaleUnlock:false) through commit readback.
 async function prepareRemovalMembership({ nodes, links, desired, removed, preimages, candidates, memberships, transports,
     Node, Link, verify, retain, env, bindings, states, roles, req, linkedCandidates, readers,
-    authority, verifyOwner, verifyTrust, sync, readAgentOptions } = {}) {
+    authority, verifyOwner, verifyTrust, sync, readAgentOptions, removal } = {}) {
     try {
         need(req?.remove === true && objectId(req.linkId) && env && Node?.db && Node.db === Link?.db &&
             [verify, retain, verifyOwner, verifyTrust, readAgentOptions, sync?._sendAgentRequest,
@@ -133,9 +133,10 @@ async function prepareRemovalMembership({ nodes, links, desired, removed, preima
         const ids = nodes.map(card => id(card._id)).sort();
         need(new Set(ids).size === ids.length && ids.every(objectId));
         const [edge] = removed;
-        const nodeId = id(edge.portalNode), peer = id(edge.bridgeNode);
-        need(id(edge._id) === req.linkId && roles.get(nodeId) === 'portal' && roles.get(peer) === 'relay' &&
-            nodeId !== peer && ids.includes(peer) && !states.has(nodeId) && !bindings.has(nodeId));
+        const nodeId = memberships[0].nodeId, source = id(edge.portalNode), peer = id(edge.bridgeNode);
+        const firstHop = source === nodeId && roles.get(peer) === 'relay';
+        need(id(edge._id) === req.linkId && roles.get(nodeId) === 'portal' && ids.includes(nodeId) &&
+            source !== peer && ids.includes(source) && ids.includes(peer) && !states.has(nodeId) && !bindings.has(nodeId));
         need(new Set(links.map(row => id(row._id))).size === links.length &&
             equal(links.find(row => id(row._id) === req.linkId), edge) &&
             equal(desired, links.filter(row => id(row._id) !== req.linkId)) &&
@@ -165,12 +166,23 @@ async function prepareRemovalMembership({ nodes, links, desired, removed, preima
         // The coordinator reports a normalized display projection. Authenticate
         // the full, unprojected listener using the installed publication below.
         const reported = membership.change.inbound;
+        // The installed listener may own one dedicated egress rule. Subtract
+        // only the rule authenticated by this removal's observed path. Every
+        // other byte must still match the composition with the link intact.
+        let membershipBefore = before;
+        if (removal?.permitsDropped(nodeId, tag)) {
+            need(removal.binding?.removed === req.linkId && removal.releasesAllAppliedPins() === true);
+            const rule = removal.droppedRule(nodeId, tag, before);
+            need(rule && before.routing.rules.includes(rule));
+            membershipBefore = { ...before, routing: { ...before.routing,
+                rules: before.routing.rules.filter(row => row !== rule) } };
+        } else need(firstHop);
         need(equal(before, membership.before) && equal(after, membership.after) && reported?.tag === inbound?.tag &&
             reported?.port === inbound?.port && reported?.streamSettings?.security === inbound?.streamSettings?.security &&
             prior.every(row => matchesExtraReceipt(row, before.inbounds.find(item => item.tag === row.tag))) &&
             proveManagedMembership({ primaryTag: primary, ip: card.ip, desired: draft, applied: card[publicationField] },
                 { kind: 'removed', tag, inbound }) &&
-            matchesMembership(before, linkedMain, oldBridge, { kind: 'removed', tag, inbound }, primary, new Set(beforeTags)) &&
+            matchesMembership(membershipBefore, linkedMain, oldBridge, { kind: 'removed', tag, inbound }, primary, new Set(beforeTags)) &&
             equal(managedInbounds(before).map(row => row.tag), beforeTags) && equal(managedInbounds(after).map(row => row.tag), nextTags) &&
             equal(oldBridge, next.get(nodeId).get('bridge')));
         // The post-delete composition can change routing and physical link

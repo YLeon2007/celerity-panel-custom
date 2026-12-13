@@ -1297,7 +1297,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         hosts:input.nodes.map(id=>[id,mainCardBinding(removalCards.find(card=>String(card._id)===id)),
                             freshBindings.has(id)?relayBindingIdentity(freshBindings.get(id)):null])}));
                     const {prepareRemovalMembership}=require('./rebuildRemovalMembership');
-                    return await prepareRemovalMembership({...input,nodes:removalCards,linkedCandidates,transports,
+                    return await prepareRemovalMembership({...input,removal:removalProjection,nodes:removalCards,linkedCandidates,transports,
                         readers:ordinaryTransports,Node,Link,verify,retain:retainApply,env,bindings,states,roles,req,sync,
                         authority,verifyOwner,verifyTrust,readAgentOptions:readMembershipAgentOptions});
                 }catch{return undefined;}

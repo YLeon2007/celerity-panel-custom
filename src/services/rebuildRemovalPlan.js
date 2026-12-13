@@ -395,6 +395,13 @@ function buildProjection({ Node, Link, row, linkId, inventory, originals, nodes,
             }
         },
         permitsDropped: (nodeId, tag) => dropped.get(nodeId)?.has(tag) === true,
+        // A listener can be withdrawn with either hop only after reconciling
+        // the entire installed path, including its publication and every pin.
+        droppedRule(nodeId, tag, before) {
+            if (!dropped.get(nodeId)?.has(tag) || !equal(observed.get(nodeId), before)) return;
+            const rule = rulesOf(before).find(row => rulePrefix(row) && covers(row, tag));
+            if (rule && exactObservedExtra(cards.get(nodeId), rule, before)) return rule;
+        },
         releasesAllAppliedPins() {
             // Only the reconciled postimage can retire the old shared-path guard.
             return observed.size === cards.size && updates.size > 0 && projected.every(card => {
