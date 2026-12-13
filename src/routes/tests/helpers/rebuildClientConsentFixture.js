@@ -30,7 +30,7 @@ const query = get => ({ select() { return this; }, read() { return this; }, read
     lean: async () => structuredClone(get()) });
 
 function mount(t, { installed = false, draft = false, empty = false, subscription = false, extraInstalled = false,
-    extraNaming = {}, observe = (_req,res,next) => next(), operations, scopedMembership = false, selectedMainReader } = {}) {
+    extraNaming = {}, observe = (_req,res,next) => next(), operations, scopedMembership = false, selectedMainReader, publicationModels } = {}) {
     t.mock.method(generator, 'buildPanelInlineCertificate', () => null);
     const key = generateX25519KeysLocal();
     const cards = [P,R,B].map((_id, i) => ({ _id, name: ['Portal','Relay','Bridge'][i], active: true, type:'xray',
@@ -53,6 +53,12 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
         _id,portalNode,bridgeNode,active:true,mode:'reverse',tunnelProtocol:'vless',tunnelTransport:'tcp',
         tunnelPort:41001+i,tunnelSecurity:'none',tunnelEncryption:'none',tunnelUuid:uuid(95+i),rebuildApplied:null,
     }));
+    if(publicationModels){
+        cards[1].cascadeRole='bridge';
+        rows[1].portalNode=P;
+        rows[0].priority=100;
+        rows[1].priority=200;
+    }
     if(scopedMembership){
         rows[0].rebuildExit=rows[0].rebuildAppliedExit={nodeId:B,relayGeo:false};
         rows.push({...rows[1],_id:'8'.repeat(24),portalNode:downstream,tunnelPort:41003,tunnelUuid:uuid(97),priority:100},
@@ -84,7 +90,12 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
     const trace=[], connections=[], hostEffects=[], hooks={};
     let owner;
     const held=()=>assert.ok(owner);
-    const locks=makeLocks({async insertOne(row){assert.equal(owner,undefined);owner=row;},
+    const storage=publicationModels?.Node.db.collection('c3_rebuild_locks');
+    const locks=makeLocks(storage?{
+        async insertOne(row,options){const ack=await storage.insertOne(row,options);owner=row;return ack;},
+        findOne:(...args)=>storage.findOne(...args),updateMany:(...args)=>storage.updateMany(...args),
+        async deleteMany(...args){const ack=await storage.deleteMany(...args);if(ack.deletedCount===1)owner=undefined;return ack;},
+    }:{async insertOne(row){assert.equal(owner,undefined);owner=row;},
         async findOne({token}){return owner?.token===token?owner:null;},async deleteMany({_id,token}){
             assert.equal(owner?._id,_id);assert.equal(owner?.token,token);owner=undefined;return {acknowledged:true,deletedCount:1};
         }});
@@ -200,17 +211,18 @@ h['transit_inbounds'](h['unique_profile'](record), h['apply_transit'](record))
             async unlink(...keys){trace.push('sub:invalidate');for(const key of keys)redisEntries.delete(key);},
             async scan(_cursor,_match,pattern){return ['0',[...redisEntries.keys()].filter(k=>k.startsWith(pattern.slice(0,-1)))];}};
         t.after(()=>{cache.redis=previous;});
-        t.mock.method(require('../../../models/hyNodeModel'),'find',()=>query(()=>cards));
+        if(!publicationModels)t.mock.method(require('../../../models/hyNodeModel'),'find',()=>query(()=>cards));
         t.mock.method(require('../../../models/settingsModel'),'get',async()=>({subscription:{}}));
         const viewer={...users.get(P)[0],username:'fixture',subscriptionToken:'fixture-token',enabled:true,hwidMode:'off',
             groups:[{_id:'group',name:'Fixture'}],traffic:{tx:0,rx:0},expireAt:new Date('2099-01-01T00:00:00Z')};
         t.mock.method(require('../../../models/hyUserModel'),'findOne',()=>({populate(){return this;},then(fn){return fn(viewer);}}));
         t.mock.method(require('../../../services/uaStatsService'),'track',()=>{});
     }
-    const service=createRebuildService({env,Node:model,Link,State,L2tpUser:readArgs,locks,selectedMainReader,
-        assertNoRelayAccountIntent:async()=>held(),sync:{_getUsersForNode:async node=>structuredClone(users.get(node._id))},
+    const models=publicationModels??{Node:model,Link};
+    const service=createRebuildService({env,...models,State,L2tpUser:readArgs,locks,selectedMainReader,
+        assertNoRelayAccountIntent:async()=>held(),sync:{_getUsersForNode:async node=>structuredClone(users.get(String(node._id)))},
         cache:subscription?cache:{async invalidateAllSubscriptions(){held();trace.push('invalidate');}},
-        connect:node=>createTransport(node,ssh(node._id,false)),
+        connect:node=>createTransport(node,ssh(String(node._id),false)),
         connectBoundRelay:(node,fence,verify,installation,verifyBinding)=>{
             const transport=createTransport(node,ssh(node._id,true),{
                 machineId:fence.binding.machineId,verify:async()=>{await verify();await verifyBinding();},installation,relay:true,
@@ -225,7 +237,7 @@ h['transit_inbounds'](h['unique_profile'](record), h['apply_transit'](record))
         if(req.headers['x-csrf-token']!=='anonymous')Object.assign(req,{session,sessionID:'fixture-session'});
         next();
     });
-    app.use(PUBLIC,observe,auth,routerForRebuild({env,Link,Node:model,service,operations}));
+    app.use(PUBLIC,observe,auth,routerForRebuild({env,...models,service,operations}));
     if(subscription)app.use('/api',require('../../subscription'));
     function send(url,body,{token=csrf,method=body?'POST':'GET',operationId}={}){
         return new Promise((resolve,reject)=>{

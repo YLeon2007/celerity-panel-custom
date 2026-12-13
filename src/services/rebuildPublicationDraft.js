@@ -91,7 +91,10 @@ async function readPublicationDraft(models) {
 
 async function savePublicationDraft({ service, ...models }, body) {
     const { Node, Link, portalId } = models;
-    const { settings, entries } = parseDraft(body);
+    // A reset is a draft too. Keep the applied snapshot and route IDs until
+    // the operator confirms the inverse and its profiles pass readback.
+    const reset = exact(body, ['reset']) && body.reset === true;
+    const { settings, entries } = reset ? {} : parseDraft(body);
     if (!Node.db || Node.db !== Link.db) throw fail(UNSUPPORTED);
     return service.locks.run(async verify => {
         let expected;
@@ -99,6 +102,15 @@ async function savePublicationDraft({ service, ...models }, body) {
             expected = await Node.db.transaction(async session => {
                 if (await verify() === false) throw fail('REBUILD_LOCK_LOST');
                 const current = await inventory(models, session);
+                if (reset) {
+                    if (!current.portal.cascadePortal) throw fail(STALE);
+                    const result = await Node.updateOne({ _id: portalId, active: true, cascadeRole: 'portal',
+                        cascadePortal: { $exists: true } }, { $unset: { cascadePortal: '' } }, { session, timestamps: false });
+                    if (result?.acknowledged !== true || result.matchedCount !== 1 || result.modifiedCount !== 1) throw fail(STALE);
+                    delete current.portal.cascadePortal;
+                    if (await verify() === false) throw fail('REBUILD_LOCK_LOST');
+                    return response(portalId, current);
+                }
                 if (current.eligible.length !== entries.size || current.eligible.some(row => !entries.has(id(row._id)))) throw fail(STALE);
                 if (!current.eligible.length) throw fail(UNSUPPORTED);
                 const { owners, ids } = reservedRoutes(current.portal, current.all);

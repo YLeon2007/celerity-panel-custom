@@ -8,7 +8,7 @@
     const copy = JSON.parse(publicationCopy);
     if (!copy.title) return;
     const find = key => card.querySelector(`[data-publication-${key}]`);
-    const editor = find('editor'), links = find('links'), save = find('save'), reload = find('reload');
+    const editor = find('editor'), links = find('links'), save = find('save'), reload = find('reload'), reset = find('reset');
     const status = find('status'), direct = find('direct'), entries = find('entries');
     const keys = ['publishMode', 'balancerStrategy', 'fallback', 'probeUrl', 'probeInterval'];
     const fields = Object.fromEntries(keys.map(key => [key, card.querySelector(`[data-setting="${key}"]`)]));
@@ -96,6 +96,7 @@
     function update() {
         editor.disabled = busy || refreshRequired || !rows.length;
         reload.disabled = busy;
+        reset.disabled = busy || refreshRequired || !draft?.configured;
         save.disabled = busy || refreshRequired || !draft || !rows.length || (draft.configured && JSON.stringify(payload()) === baseline);
         if (!draft) return;
         const { publishMode, fallback } = payload().settings;
@@ -132,8 +133,8 @@
                 status.textContent = csrf ? copy.sessionChanged : typed || (body ? copy.saveUnknown : copy.loadFailed);
                 return;
             }
-            const submitted = body && new Set(body.links.map(link => link.linkId));
-            if (!validDraft(data) || body && (!data.configured || data.links.length !== submitted.size ||
+            const submitted = body?.links && new Set(body.links.map(link => link.linkId));
+            if (!validDraft(data) || body?.reset && data.configured || submitted && (!data.configured || data.links.length !== submitted.size ||
                 data.links.some(link => !submitted.has(link.linkId) || link.routeId === null))) throw new Error('Invalid draft receipt');
             render(data);
             refreshRequired = false;
@@ -150,6 +151,7 @@
     card.addEventListener('toggle', () => card.open && !attempted ? request() : undefined);
     card.addEventListener('input', update);
     reload.addEventListener('click', () => request());
+    reset.addEventListener('click', () => reset.disabled ? undefined : request({ reset: true }));
     save.addEventListener('click', () => {
         if (save.disabled) return;
         const body = payload();

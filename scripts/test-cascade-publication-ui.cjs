@@ -132,7 +132,7 @@ test('portal card opens read-only and writes one exact CSRF-protected draft', as
     const label = key => t(`network.cascadePublication.${key}`, lang);
     const values = { ...settings };
     const fields = Object.fromEntries(Object.keys(values).map(key => [`[data-setting="${key}"]`, new Element()]));
-    const selectors = Object.fromEntries(['editor', 'links', 'save', 'reload', 'status', 'direct', 'entries'].map(key => [`[data-publication-${key}]`, new Element()]));
+    const selectors = Object.fromEntries(['editor', 'links', 'save', 'reset', 'reload', 'status', 'direct', 'entries'].map(key => [`[data-publication-${key}]`, new Element()]));
     const card = new Element('details', { ...fields, ...selectors });
     card.dataset = { portalPublication: portalId, portalLabel: '🌐 Portal <name>', publicationCopy: JSON.stringify(getLocale(lang).network.cascadePublication) };
     const elements = key => selectors[`[data-publication-${key}]`];
@@ -163,6 +163,7 @@ test('portal card opens read-only and writes one exact CSRF-protected draft', as
         const status = method === 'PUT' ? outcome : 200;
         return { status, url, headers: { get: () => 'application/json' }, json: async () => status !== 200
             ? { error: { code: 'REBUILD_PUBLICATION_STALE', message: 'private' } }
+            : payload?.reset ? { portalId, configured: false, settings, links: [row] }
             : { portalId, configured: method === 'PUT', settings: payload?.settings ?? settings, links: [method === 'PUT'
                 ? { ...row, ...payload.links[0], routeId: 7 } : row] } };
     } });
@@ -179,7 +180,7 @@ test('portal card opens read-only and writes one exact CSRF-protected draft', as
     mode.value = 'both'; fallback.value = 'direct';
     card.fire('input');
     assert.equal(elements('direct').hidden, false);
-    assert.deepEqual(elements('entries').children.map(entry => entry.textContent), ['🌐 Portal <name>', '🌐 Portal <name> (West <exit>)']);
+    assert.deepEqual(elements('entries').children.map(entry => entry.textContent), ['🌐 Portal <name>', '🌐 Portal <name> → West <exit>']);
     assert.equal(elements('links').children.length, 1);
     const [, labelCell, publishCell, balancerCell, routeCell] = elements('links').children[0].children;
     assert.equal(routeCell.textContent, label('routePending'));
@@ -190,7 +191,7 @@ test('portal card opens read-only and writes one exact CSRF-protected draft', as
     balancerCell.children[0].checked = false;
     labelCell.children[0].value = 'Custom <route>';
     card.fire('input');
-    assert.equal(elements('entries').children[1].textContent, '🌐 Portal <name> (Custom <route>)');
+    assert.equal(elements('entries').children[1].textContent, '🌐 Portal <name> → Custom <route>');
     assert.equal(calls.length, 1);
     const saving = elements('save').fire('click');
     await elements('save').fire('click');
@@ -203,14 +204,19 @@ test('portal card opens read-only and writes one exact CSRF-protected draft', as
     assert.equal(elements('status').textContent, label('saved'));
     assert.equal(elements('links').children[0].children[4].textContent, '#7');
     assert.equal(elements('save').disabled, true);
+    assert.equal(elements('reset').disabled, false);
+    await elements('reset').fire('click');
+    assert.deepEqual(calls.at(-1), { method: 'PUT', payload: { reset: true } });
+    assert.equal(elements('reset').disabled, true);
+    assert.equal(elements('status').textContent, label('saved'));
     outcome = 409;
     mode.value = 'perExit'; card.fire('input');
     await elements('save').fire('click');
     assert.equal(elements('status').textContent, operationErrorMessage('REBUILD_PUBLICATION_STALE', lang));
     await elements('save').fire('click');
-    assert.deepEqual(calls.map(call => call.method), ['GET', 'PUT', 'PUT']);
+    assert.deepEqual(calls.map(call => call.method), ['GET', 'PUT', 'PUT', 'PUT']);
     await elements('reload').fire('click');
-    assert.deepEqual(calls.map(call => call.method), ['GET', 'PUT', 'PUT', 'GET']);
+    assert.deepEqual(calls.map(call => call.method), ['GET', 'PUT', 'PUT', 'PUT', 'GET']);
 });
 
 test('the existing link button deploys publication only on two explicit confirmations', async () => {
