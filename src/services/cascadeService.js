@@ -22,7 +22,9 @@ const cache = require('./cacheService');
 const logger = require('../utils/logger');
 const webhook = require('./webhookService');
 const { isRebuildEnabled } = require('./rebuildMode');
-const { CLASSIC_KCP_REBUILD_ONLY, CLASSIC_KCP_MESSAGE, assertClassicTunnelTransport } = require('../utils/cascadeTransport');
+const { CLASSIC_KCP_REBUILD_ONLY, CLASSIC_KCP_MESSAGE, assertClassicTunnelTransport, isIpv6Link,
+    cascadeDialAddress } = require('../utils/cascadeTransport');
+const { isGlobalIpv6 } = require('../utils/netAddress');
 const { clearOldReverseHealth, hasKcpStatus, projectLinkHealth, createReverseObserver, reverseDrawerEvidence, reverseSample } = require('./rebuildReverseLinkHealth');
 const { serializeLinkHealth, publishLinkHealth, publicationFailed, checkedHealthWrite, pausedLinkHealth } = require('./rebuildLinkHealthPublication');
 const { trackLegacyCascadeUndeploy } = require('../modules/relay-l2tp/services/legacyCascadeUndeploy');
@@ -39,7 +41,7 @@ const TOPOLOGY_LINK_SELECT = 'name portalNode bridgeNode status mode tunnelPort 
 const TOPOLOGY_REBUILD_LINK_SELECT = 'active rebuildDelete lifecycle updatedAt tunnelUuid tunnelEncryption '
     + 'rebuildTlsServerName kcpHeader kcpMtu kcpTti kcpUplinkCapacity kcpDownlinkCapacity '
     + 'rebuildApplied rebuildApplyEpoch rebuildReverseObservation rebuildDesiredEdited rebuildExit rebuildAppliedExit '
-    + 'priority geoRouting.enabled';
+    + 'priority geoRouting.enabled ipVersion';
 
 const MAP_ERROR_MESSAGES = new Set([
     'Xray health unknown: no agent token configured',
@@ -83,27 +85,36 @@ const reverseObserver = createReverseObserver({ Link: CascadeLink, Node: HyNode,
     readLatency: require('./rebuildReverseTcpRtt').readReverseTcpRttSample,
     request: (...args) => require('./syncService').readRebuildReverseObservation(...args) });
 
-function forwardSample(row) {
-    const { status, rebuildApplied: receipt, rebuildApplyEpoch: epoch, tunnelPort, tunnelUuid } = row;
-    const at = +row.lastHealthCheck, revision = +row.updatedAt;
+function forwardApplied(row) {
+    const { rebuildApplied: receipt, rebuildApplyEpoch: epoch, tunnelPort, tunnelUuid } = row;
     const idOf = value => String(value?._id ?? value);
     const [id, source, target] = [row._id, row.portalNode, row.bridgeNode].map(idOf);
-    if (row.mode !== 'forward' || !['online', 'offline'].includes(status) || row.active !== true || row.rebuildDelete
+    if (row.mode !== 'forward' || row.active !== true || row.rebuildDelete
         || row.lifecycle || hasKcpStatus(row) || row.rebuildDesiredEdited === true
         || ![id, source, target].every(value => /^[a-f0-9]{24}$/.test(value)) || source === target
         || !receipt || Object.keys(receipt.toObject?.() ?? receipt).length !== 5
         || receipt.mode !== 'forward' || receipt.protocol !== (row.tunnelProtocol ?? 'vless')
         || idOf(receipt.listener) !== target || receipt.uuid !== tunnelUuid || typeof tunnelUuid !== 'string'
         || receipt.port !== tunnelPort || !Number.isInteger(tunnelPort) || tunnelPort < 1 || tunnelPort > 65535
-        || (epoch !== undefined && (typeof epoch !== 'string' || !/^[a-f0-9]{32}$/.test(epoch)))
+        || (epoch !== undefined && (typeof epoch !== 'string' || !/^[a-f0-9]{32}$/.test(epoch)))) return;
+    return { id, source, target };
+}
+
+function forwardSample(row) {
+    const { status, rebuildApplied: receipt, rebuildApplyEpoch: epoch, tunnelPort, tunnelUuid } = row;
+    const at = +row.lastHealthCheck, revision = +row.updatedAt;
+    const applied = forwardApplied(row);
+    if (!applied || !['online', 'offline'].includes(status)
         || !(row.lastHealthCheck instanceof Date) || !Number.isFinite(at) || at <= 0
         || !(row.updatedAt instanceof Date) || !Number.isFinite(revision)) return;
+    const { id, source, target } = applied;
     const latencyMs = status === 'online' && Number.isFinite(row.latencyMs) && row.latencyMs >= 0 ? row.latencyMs : null;
     // The publisher reads hydrated rows; the topology reader uses lean rows.
     // Normalize absent legacy fields to the same schema defaults on both paths.
     const { tunnelTransport = 'tcp', tunnelSecurity = 'none' } = row;
     const key = createHash('sha256').update(JSON.stringify([id, source, target, revision, epoch, tunnelPort,
-        tunnelUuid, receipt.protocol, tunnelTransport, tunnelSecurity, at, status, latencyMs])).digest('hex');
+        tunnelUuid, receipt.protocol, tunnelTransport, tunnelSecurity, at, status, latencyMs,
+        ...(row.ipVersion === 6 ? [6] : [])])).digest('hex');
     return { id, key, at, expires: at + 120_000, status, latencyMs };
 }
 
@@ -837,6 +848,8 @@ class CascadeService {
      */
     async deployLink(link) {
         if (hasKcpStatus(link)) return { success: false, code: CLASSIC_KCP_REBUILD_ONLY, error: CLASSIC_KCP_MESSAGE };
+        try { assertClassicTunnelTransport(link); }
+        catch ({ code, message }) { return { success: false, code, error: message }; }
         const linkId = link._id;
         logger.info(`[Cascade] Deploying ${link.mode || 'reverse'} link ${link.name} (${linkId})`);
 
@@ -1012,6 +1025,8 @@ class CascadeService {
         if (orderedLinks.some(hasKcpStatus)) {
             return { success: false, code: CLASSIC_KCP_REBUILD_ONLY, deployed: 0, errors: [CLASSIC_KCP_MESSAGE] };
         }
+        try { assertClassicTunnelTransport(...orderedLinks); }
+        catch ({ code, message }) { return { success: false, code, deployed: 0, errors: [message] }; }
 
         logger.info(`[Cascade] Chain has ${orderedNodes.length} nodes, ${orderedLinks.length} links`);
 
@@ -1381,18 +1396,27 @@ class CascadeService {
         if (hasKcpStatus(link)) return false;
         const isForward = link.mode === 'forward';
         const rebuild = isRebuildEnabled();
+        let ipv6;
+        try { ipv6 = isIpv6Link(link); } catch { return false; }
+        if (ipv6 && !rebuild) return false;
         if (rebuild && !isForward) {
             await clearOldReverseHealth(CascadeLink, link._id);
             return reverseObserver.manual(link._id);
         }
         // Do not publish an in-flight TCP sample after a switch to mKCP, even
         // in Classic. Rebuild also fences concurrent draft/retirement edits.
-        const filter = { _id: link._id, tunnelTransport: { $ne: 'kcp' }, rebuildKcpApplied: { $exists: false } };
+        const filter = { _id: link._id, tunnelTransport: { $ne: 'kcp' }, rebuildKcpApplied: { $exists: false },
+            ipVersion: link.ipVersion === undefined ? { $exists: false } : link.ipVersion };
         if (rebuild) {
             if (!link.active || link.rebuildDelete || link.lifecycle
                 || !['deployed', 'online', 'offline'].includes(link.status)) return false;
             Object.assign(filter, { mode: 'forward', active: true, rebuildDelete: { $ne: true },
                 lifecycle: null, status: link.status, updatedAt: link.updatedAt ?? null });
+        }
+        if (ipv6) {
+            if (!forwardApplied(link) || !link.rebuildApplyEpoch) return false;
+            Object.assign(filter, { rebuildApplyEpoch: link.rebuildApplyEpoch, rebuildDesiredEdited: { $ne: true },
+                portalNode: link.portalNode, bridgeNode: link.bridgeNode, tunnelPort: link.tunnelPort, tunnelUuid: link.tunnelUuid });
         }
         const checkNodeId = isForward ? link.bridgeNode : link.portalNode;
         const checkNode = await HyNode.findById(checkNodeId);
@@ -1400,7 +1424,20 @@ class CascadeService {
 
         const tunnelPort = link.tunnelPort || 10086;
 
-        const sample = () => Promise.all([
+        const sample = ipv6 ? async () => {
+            let address;
+            try { address = cascadeDialAddress(link, checkNode); } catch { return [false, null]; }
+            const dialer = await HyNode.findById(link.portalNode);
+            const reachable = await this._checkForwardIpv6(dialer, address, tunnelPort);
+            if (reachable) {
+                // A different saved destination invalidates the in-flight TCP result.
+                try {
+                    const current = await HyNode.findById(checkNodeId);
+                    if (cascadeDialAddress(link, current) !== address) return [false, null];
+                } catch { return [false, null]; }
+            }
+            return [reachable, null];
+        } : () => Promise.all([
             isForward
                 ? this._measureTcpLatency(checkNode.ip, tunnelPort).then(ms => ms !== null)
                 : this._checkTunnel(checkNode, tunnelPort),
@@ -1443,7 +1480,7 @@ class CascadeService {
             const [healthy, latencyMs] = await sample();
 
             const update = fields(healthy, latencyMs, new Date());
-            const result = await CascadeLink.updateOne(filter, { $set: update });
+            const result = await CascadeLink.updateOne(filter, { $set: update }, ...(ipv6 ? [{ timestamps: false }] : []));
             if (result.matchedCount !== 1) return false;
             notify(healthy, latencyMs, update.status);
 
@@ -1451,7 +1488,7 @@ class CascadeService {
         } catch (error) {
             await CascadeLink.updateOne(filter, {
                 $set: { status: 'error', lastError: error.message, lastHealthCheck: new Date() },
-            });
+            }, ...(ipv6 ? [{ timestamps: false }] : []));
             return false;
         }
     }
@@ -1470,7 +1507,7 @@ class CascadeService {
             ...(rebuild ? { mode: 'forward' } : {}),
         });
 
-        const links = await (serializeLinkHealth() ? query.select('+rebuildApplied +rebuildApplyEpoch +rebuildDesiredEdited') : query);
+        const links = await (rebuild ? query.select('+rebuildApplied +rebuildApplyEpoch +rebuildDesiredEdited') : query);
         if (links.length === 0) return;
 
         const CONCURRENCY = 5;
@@ -2035,6 +2072,17 @@ class CascadeService {
 
     async _invalidateTopologyCache() {
         if (!isRebuildEnabled()) await cacheDel(TOPOLOGY_CACHE_KEY);
+    }
+
+    async _checkForwardIpv6(dialer, address, port) {
+        if (dialer?.active !== true || dialer.type !== 'xray' || (!dialer.ssh?.password && !dialer.ssh?.privateKey)
+            || !isGlobalIpv6(address) || !Number.isInteger(port) || port < 1 || port > 65535) return false;
+        try {
+            // Both interpolations are validated literals. The one-shot observer requires a pinned SSH identity.
+            const result = await new NodeSSH(dialer).execObserverOnce(`timeout 3s bash -c ': </dev/tcp/${address}/${port}'`,
+                { timeout: 5000, maxOutputBytes: 1024 });
+            return result.code === 0 && result.stdout === '' && result.stderr === '';
+        } catch { return false; }
     }
 
     /**

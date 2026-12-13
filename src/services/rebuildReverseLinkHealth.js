@@ -6,6 +6,7 @@ const { isDeepStrictEqual } = require('node:util');
 const { serializeLinkHealth, publishLinkHealth, publicationFailed, checkedHealthWrite } = require('./rebuildLinkHealthPublication');
 const { MAIN_CARD_SELECT, mainCardBinding } = require('./rebuildMainAuthority');
 const { validDialerAddress } = require('./rebuildReverseTcpRtt');
+const { cascadeDialAddress, sanitizeIpVersionInput } = require('../utils/cascadeTransport');
 
 const appliedStatuses = ['deployed', 'online', 'offline'];
 const isReverse = link => (link.mode ?? 'reverse') === 'reverse';
@@ -80,8 +81,10 @@ const tupleFilter = {
 
 function subject(link) {
     const { rebuildApplied: receipt, rebuildApplyEpoch: epoch, updatedAt, tunnelUuid, tunnelPort } = link;
+    const family = link.ipVersion === undefined ? 4 : sanitizeIpVersionInput({ ipVersion: link.ipVersion }).fields.ipVersion;
     const linkId = id(link._id), listener = id(link.portalNode), dialer = id(link.bridgeNode);
-    if (!receipt || Object.keys(receipt).length !== 5 || hasKcpStatus(link) || link.active !== true || link.rebuildDelete || link.lifecycle
+    if (!family || !receipt || Object.keys(receipt).length !== 5 || hasKcpStatus(link) || link.active !== true || link.rebuildDelete || link.lifecycle
+        || (family === 6 && epoch === undefined)
         || !appliedStatuses.includes(link.status) || link.mode !== 'reverse'
         || link.tunnelSecurity !== 'reality' || link.tunnelProtocol !== 'vless' || link.tunnelTransport !== 'tcp'
         // The rebuild composer only enables VLESS decryption for security=none.
@@ -94,9 +97,10 @@ function subject(link) {
         || (epoch !== undefined && (typeof epoch !== 'string' || !/^[a-f0-9]{32}$/.test(epoch)))) return null;
     // Older rebuild receipts are usable; legacy rows without a receipt are not.
     // New Apply always rotates the epoch, even if the desired tuple is identical.
-    return { linkId, listener, dialer, port: receipt.port, identity: sha256(tunnelUuid.toLowerCase()),
+    // Preserve the stock proof digest for IPv4, including explicit ipVersion=4.
+    return { linkId, listener, dialer, family, port: receipt.port, identity: sha256(tunnelUuid.toLowerCase()),
         generation: sha256(JSON.stringify([linkId, listener, dialer, tunnelPort, tunnelUuid, link.tunnelEncryption,
-            updatedAt.getTime(), epoch])) };
+            updatedAt.getTime(), epoch, ...(family === 6 ? [6] : [])])) };
 }
 
 const dateMs = date => date instanceof Date ? date.getTime() : NaN;
@@ -120,11 +124,16 @@ function rememberedLatency(row, target) {
 }
 
 const bindingHash = fields => createHmac('sha256', latencyBindingKey).update(JSON.stringify(fields)).digest('hex');
-function latencyCard(node) {
+function selectedIpv6(node) {
+    try { return cascadeDialAddress({ ipVersion: 6 }, node); }
+    catch { return null; }
+}
+function latencyCard(node, family) {
     if (!node?.xray?.agentToken || (!node.ssh?.password && !node.ssh?.privateKey)) return null;
     try {
         return bindingHash([mainCardBinding(node), node.xray.agentPort, node.xray.agentTls,
-            node.ssh.port, node.ssh.username, node.ssh.password, node.ssh.privateKey]);
+            node.ssh.port, node.ssh.username, node.ssh.password, node.ssh.privateKey,
+            ...(family === 6 ? [selectedIpv6(node)] : [])]);
     } catch { return null; } // Invalid stored identity is a confirmed refusal for RTT only.
 }
 
@@ -160,7 +169,14 @@ function resolveLatency(row, target, previous, probe, checkedCard, established) 
 // Read-time expiry also covers a stopped cron, and raw legacy status is never proof.
 function projectReverseHealth(row, now = Date.now()) {
     const { rebuildApplied, rebuildReverseObservation: proof, rebuildApplyEpoch, observationExpiresAt, ...link } = row;
-    if (!isReverse(link)) return link;
+    if (!isReverse(link)) {
+        // Forward settlement changes the status to deployed without clearing
+        // the old TCP sample. Family-aware rows need a fresh post-Apply read.
+        if (link.ipVersion !== undefined && !['online', 'offline'].includes(link.status)) {
+            return { ...link, ...noObservation };
+        }
+        return link;
+    }
     if (!appliedStatuses.includes(link.status)) return { ...link, ...noObservation };
     const observedAt = proof?.observedAt instanceof Date ? proof.observedAt.getTime() : NaN;
     const expiresAt = observedAt + maxAgeMs;
@@ -230,24 +246,28 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
     const inFlight = new Map(), background = new Map();
     let sweeping = false, manualBusy = false, cursor;
     const receiver = (listener, options = primary) => Node.findOne({ _id: listener, active: true, type: 'xray', useCustomConfig: { $ne: true },
-        cascadeRole: { $in: ['portal', 'relay'] } }, undefined, options).select(`${MAIN_CARD_SELECT} ssh.password ssh.privateKey`)
+        cascadeRole: { $in: ['portal', 'relay'] } }, undefined, options).select(`${MAIN_CARD_SELECT} ipv6 ssh.password ssh.privateKey`)
         .maxTimeMS(timeoutMs).lean();
-    async function peerIp(dialer) {
+    async function peerIp({ dialer, family }) {
         try {
-            const ip = (await Node.findOne({ _id: dialer, active: true }, 'ip', rttRead).lean())?.ip;
+            const node = await Node.findOne({ _id: dialer, active: true }, family === 6 ? 'ipv6' : 'ip', rttRead).lean();
+            if (family === 6) return selectedIpv6(node);
+            const ip = node?.ip;
             return validDialerAddress(ip) ? ip : null;
         } catch { return undefined; } // Unverified, unlike an acknowledged missing/invalid peer.
     }
     async function probeLatency(node, target, measure) {
-        const card = latencyCard(node);
-        const ip = card ? await peerIp(target.dialer) : undefined;
+        const card = latencyCard(node, target.family);
+        const local = target.family === 6 ? selectedIpv6(node) : undefined;
+        const ip = card && local !== null ? await peerIp(target) : undefined;
         const boundAt = Date.now();
         if (!ip) return { card, peer: ip, boundAt };
         let sample;
         if (measure && readLatency) {
-            try { sample = await readLatency(node, target.port, ip); } catch { /* Advisory only. */ }
+            try { sample = await readLatency(node, target.port, ip, ...(local === undefined ? [] : [local])); }
+            catch { /* Advisory only. */ }
         }
-        const checked = await peerIp(target.dialer);
+        const checked = await peerIp(target);
         return { card, peer: bindingHash(ip), checkedPeer: checked ? bindingHash(checked) : checked, sample, boundAt };
     }
 
@@ -260,7 +280,7 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
             const probe = await probeLatency(node, target, proof.established);
             if (latencies.get(linkId) !== pending) return;
             let checkedCard;
-            try { checkedCard = latencyCard(await receiver(listener, rttRead)); } catch { /* Unverified. */ }
+            try { checkedCard = latencyCard(await receiver(listener, rttRead), target.family); } catch { /* Unverified. */ }
             const state = resolveLatency(row, target, previous, probe, checkedCard, proof.established);
             // Read the current applied subject as well as the exact proof:
             // Apply and a stock observer need not touch this process's state.
@@ -276,7 +296,8 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
     async function observe(row, target, periodic, flight) {
         const observedAt = new Date(Date.now());
         const node = await receiver(target.listener);
-        let observation = node?.xray?.agentToken ? await getObservation(request, node, target) : null;
+        const local = target.family === 6 ? selectedIpv6(node) : undefined;
+        let observation = local !== null && node?.xray?.agentToken ? await getObservation(request, node, target) : null;
         const prior = row.rebuildReverseObservation;
         const previous = latencyState(row, target);
         const wantsLatency = (observation === true && readLatency) || previous;
@@ -287,7 +308,8 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
         if (observation !== null) {
             current = await receiver(target.listener) ?? null;
             if (!current || current.ip !== node.ip || current.xray?.agentToken !== node.xray.agentToken
-                || current.xray?.agentPort !== node.xray?.agentPort || current.xray?.agentTls !== node.xray.agentTls) observation = null;
+                || current.xray?.agentPort !== node.xray?.agentPort || current.xray?.agentTls !== node.xray.agentTls
+                || (target.family === 6 && selectedIpv6(current) !== local)) observation = null;
         } else if (probe?.card) {
             try { current = await receiver(target.listener, rttRead) ?? null; } catch { /* Unverified. */ }
         }
@@ -303,7 +325,7 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
         if (now < +observedAt || now >= +observedAt + maxAgeMs) observation = null;
         const established = observation === true;
         const state = probe && resolveLatency(row, target, previous, probe,
-            current === undefined ? undefined : latencyCard(current), established);
+            current === undefined ? undefined : latencyCard(current, target.family), established);
         const exact = key => Object.hasOwn(row, key) ? row[key] : { $exists: false };
         // Preserve both the legacy BSON order and the meaning of its RTT:
         // OLD cannot tell a cached/retained sample from a new measurement.
@@ -318,6 +340,7 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
                 _id: row._id, portalNode: row.portalNode, bridgeNode: row.bridgeNode,
                 updatedAt: row.updatedAt, rebuildApplyEpoch: exact('rebuildApplyEpoch'),
                 tunnelPort: row.tunnelPort, tunnelUuid: row.tunnelUuid, tunnelEncryption: exact('tunnelEncryption'),
+                ipVersion: exact('ipVersion'),
                 rebuildReverseObservation: prior === null ? { $type: 'null' }
                     : Object.hasOwn(persisted, 'rebuildReverseObservation') ? persisted.rebuildReverseObservation : { $exists: false },
                 rebuildApplied: persisted.rebuildApplied,
@@ -332,7 +355,8 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
         // Bind the carried RTT to the newly acknowledged proof without
         // blanking it while SSH is pending. No timing or identity is renewed.
         const pending = periodic && ((established && readLatency) || previous)
-            ? { ...previous, proof, verified: Boolean(established && previous?.verified && previous.card === latencyCard(listener)) }
+            ? { ...previous, proof, verified: Boolean(established && previous?.verified
+                && previous.card === latencyCard(listener, target.family)) }
             : undefined;
         rememberLatency(target.linkId, pending ?? (state && { ...state, proof }));
         if (pending) flight.rtt = collectAfterProof(row, target, proof, listener, previous, pending);

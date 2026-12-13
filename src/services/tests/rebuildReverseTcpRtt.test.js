@@ -79,13 +79,15 @@ function fixture(readLatency, role = 'relay') {
                 state.writes.push(update.$set.rebuildReverseObservation);
                 if (filter.rebuildApplyEpoch?.$exists === false ? row.rebuildApplyEpoch !== undefined
                     : filter.rebuildApplyEpoch !== row.rebuildApplyEpoch) return { acknowledged: true, matchedCount: 0 };
+                if (filter.ipVersion?.$exists === false ? row.ipVersion !== undefined
+                    : filter.ipVersion !== row.ipVersion) return { acknowledged: true, matchedCount: 0 };
                 row = { ...row, ...update.$set };
                 return { acknowledged: true, matchedCount: 1 };
             },
         },
     };
     const Node = { findOne(filter) {
-        if (filter._id === dialer) return query(() => ({ ip: state.peerIp }));
+        if (filter._id === dialer) return query(() => ({ ip: state.peerIp, ipv6: state.peerIpv6 }));
         assert.equal(filter._id, listener);
         assert.deepEqual(filter.cascadeRole.$in, ['portal', 'relay']);
         return query(() => state.node);
@@ -130,6 +132,41 @@ for (const role of ['portal', 'relay']) test(`periodic ${role} observation publi
         assert.equal(expired.status, 'deployed');
     }
     assert.equal(projectLinkHealth({ ...f.row, rebuildApplyEpoch: 'a'.repeat(32) }, true).latencyMs, null);
+});
+
+test('reverse IPv6 proof and RTT are scoped to the selected address family', async () => {
+    const reads = [];
+    const f = fixture((node, tunnelPort, peer, local) => { reads.push([node.ip, tunnelPort, peer, local]); return 7; });
+    assert.equal(await f.observer.manual(linkId), true);
+    const v4 = f.row;
+    reads.length = 0;
+    f.row = { ...f.row, ipVersion: 6 };
+    assert.equal(projectLinkHealth(f.row, true).status, 'deployed', 'old positive proof is stale');
+    assert.equal(await f.observer.manual(linkId), false, 'IPv6 requires a versioned Apply');
+    f.row.rebuildApplyEpoch = 'a'.repeat(32);
+    assert.equal(await f.observer.manual(linkId), false, 'the receiver must have a selected IPv6');
+    assert.deepEqual(reads, []);
+    f.node.ipv6 = '2001:db8::1';
+    f.peerIpv6 = '2001:db8::2';
+    assert.equal(await f.observer.manual(linkId), true);
+    assert.deepEqual(reads, [[f.node.ip, port, f.peerIpv6, f.node.ipv6]]);
+    assert.equal(projectLinkHealth({ ...f.row, ipVersion: 4 }, true).status, 'deployed');
+    assert.equal(projectLinkHealth({ ...v4, ipVersion: 4 }, true).status, 'online', 'explicit IPv4 preserves legacy proof identity');
+    const applied = f.row;
+    f.request = path => {
+        f.row = { ...f.row, ipVersion: 4 };
+        return positive(path);
+    };
+    assert.equal(await f.observer.manual(linkId), false, 'CAS must reject a family change during the agent sample');
+    assert.equal(f.row.rebuildReverseObservation, applied.rebuildReverseObservation);
+});
+
+test('IPv6 SRTT requires both socket addresses, even with the same port and peer', () => {
+    const expected = '2001:db8::1', peer = '2001:db8::2';
+    const other = `0 0 [2001:db8::9]:${port} [${peer}]:51113 cubic rtt:0.1/0.02\n`;
+    const right = other.replace('::9', '::1').replace('0.1/', '10.5/');
+    assert.equal(minimumSrtt(other, port, peer, expected), null);
+    assert.equal(minimumSrtt(other + right, port, peer, expected), 10.5);
 });
 
 test('per-socket parser takes the smallest srtt, not rttvar or minrtt', () => {
@@ -866,6 +903,58 @@ test('native SSH gives readiness and unacknowledged exec independent five-second
     assert.deepEqual(peer.dials[0].commands, [command]);
     assert.equal(projectLinkHealth(f.row, true).status, 'online');
     assert.equal(projectLinkHealth(f.row, true).latencyMs, null);
+});
+
+test('forward IPv6 health probes the exact receiver from the pinned dialer', async t => {
+    const cascade = require('../cascadeService');
+    const Link = require('../../models/cascadeLinkModel');
+    const Node = require('../../models/hyNodeModel');
+    const f = fixture();
+    const forward = { ...f.row, mode: 'forward', ipVersion: 6, rebuildApplyEpoch: 'a'.repeat(32),
+        rebuildApplied: { ...f.row.rebuildApplied, mode: 'forward', listener: dialer } };
+    const receiver = { _id: dialer, active: true, type: 'xray', ip: '192.0.2.2', ipv6: '2001:db8::2' };
+    t.mock.method(Node, 'findById', async id => id === dialer ? receiver : f.node);
+    const panelProbe = t.mock.method(cascade, '_measureTcpLatency', async () => 999);
+    const remote = t.mock.method(NodeSSH.prototype, 'execObserverOnce', async function (command, limits) {
+        assert.equal(this.node._id, listener);
+        assert.match(command, /\/dev\/tcp\/2001:db8::2\/43119/);
+        assert.ok(limits.timeout <= 5000);
+        return { code: 0, stdout: '', stderr: '' };
+    });
+    const update = t.mock.method(Link, 'updateOne', async () => ({ acknowledged: true, matchedCount: 1 }));
+    t.mock.method(require('../webhookService'), 'emit', () => {});
+    assert.equal(await cascade.healthCheckLink(forward), true);
+    assert.equal(panelProbe.mock.callCount(), 0);
+    assert.equal(remote.mock.callCount(), 1);
+    const [filter, { $set }] = update.mock.calls[0].arguments;
+    assert.equal(filter.ipVersion, 6);
+    assert.equal(filter.rebuildApplyEpoch, forward.rebuildApplyEpoch);
+    assert.equal($set.status, 'online');
+    assert.equal($set.latencyMs, null, 'SSH overhead is not the tunnel RTT');
+    for (const ipVersion of [4, 6]) {
+        const previous = { ...forward, status: 'deployed', ipVersion, lastHealthCheck: new Date(999), latencyMs: 32 };
+        const view = projectLinkHealth(previous, true);
+        assert.equal(view.lastHealthCheck, null);
+        assert.equal(view.latencyMs, null);
+    }
+    assert.equal(await cascade.healthCheckLink({ ...forward, rebuildDesiredEdited: true }), false);
+    assert.equal(remote.mock.callCount(), 1);
+    delete receiver.ipv6;
+    assert.equal(await cascade.healthCheckLink(forward), false);
+    assert.equal(remote.mock.callCount(), 1);
+    assert.equal(panelProbe.mock.callCount(), 0);
+});
+
+test('Classic refuses IPv6 at single and chain entry points before writes', async t => {
+    const cascade = require('../cascadeService');
+    const link = { ipVersion: 6, mode: 'forward' };
+    t.mock.method(cascade, '_buildChainOrder', async () => ({ orderedLinks: [link] }));
+    const update = t.mock.method(require('../../models/cascadeLinkModel'), 'updateOne', async () => {
+        assert.fail('Classic must not write for an IPv6 link');
+    });
+    assert.equal((await cascade.deployLink(link)).code, 'CLASSIC_IPV6_REBUILD_ONLY');
+    assert.equal((await cascade.deployChain('synthetic')).code, 'CLASSIC_IPV6_REBUILD_ONLY');
+    assert.equal(update.mock.callCount(), 0);
 });
 
 test('forward health continues to use TCP handshake latency to the bridge', async t => {

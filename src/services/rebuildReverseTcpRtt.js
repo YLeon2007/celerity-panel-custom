@@ -5,6 +5,7 @@ const { Resolver } = require('node:dns/promises');
 const { isIP } = require('node:net');
 const { performance } = require('node:perf_hooks');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
+const { isGlobalIpv6 } = require('../utils/netAddress');
 
 const snapshotTtl = 60_000;
 const warningTtl = 600_000;
@@ -82,24 +83,29 @@ function socketEndpoint(endpoint) {
 
 function parseSnapshot(stdout) {
     const ports = new Map();
-    let local, peer;
+    let listeners, peer;
     for (const line of stdout.split('\n')) {
         // With a single state filter, ss can omit the State column. Reset
         // attribution on each row; the peer port is not the listener port.
         const row = /^\s*(?:([A-Z][A-Z0-9-]*)\s+)?\d+\s+\d+\s+(\S+)\s+(\S+)(?=\s|$)/.exec(line);
         if (row) {
-            local = !row[1] || row[1] === 'ESTAB' ? socketEndpoint(row[2])?.port : undefined;
+            const local = !row[1] || row[1] === 'ESTAB' ? socketEndpoint(row[2]) : null;
             const host = local ? socketEndpoint(row[3])?.host : undefined;
             peer = host ? fingerprint(host) : null;
+            listeners = [];
             if (local) {
-                let peers = ports.get(local);
-                if (!peers) ports.set(local, peers = new Map());
-                // Count peers even without usable SRTT. An unrecognized peer
-                // on this port cannot prove uniqueness.
-                if (!peers.has(peer)) peers.set(peer, null);
+                const keys = [local.port];
+                if (isGlobalIpv6(local.host?.slice(1, -1))) keys.push(socketKey(local.port, local.host));
+                for (const key of keys) {
+                    let peers = ports.get(key);
+                    if (!peers) ports.set(key, peers = new Map());
+                    // An unrecognized peer cannot prove uniqueness.
+                    if (!peers.has(peer)) peers.set(peer, null);
+                    listeners.push(peers);
+                }
             }
         } else if (!/^\s+\S/.test(line)) {
-            local = peer = undefined;
+            peer = undefined;
         }
         if (!peer) continue;
         const details = row ? line.slice(row[0].length) : line;
@@ -107,22 +113,25 @@ function parseSnapshot(stdout) {
         if (rtt) {
             const srtt = Number(rtt[1]);
             if (srtt > 0 && Number.isFinite(srtt) && Number.isFinite(Number(rtt[2]))) {
-                const peers = ports.get(local);
-                // Preserve dialer attribution without retaining socket addresses,
-                // peer ports, raw output or unrelated TCP_INFO fields.
-                if (srtt < (peers.get(peer) ?? Infinity)) peers.set(peer, srtt);
+                for (const peers of listeners) {
+                    if (srtt < (peers.get(peer) ?? Infinity)) peers.set(peer, srtt);
+                }
             }
         }
         // ss -i emits one tcp_info line (or appends it inline).
-        if (!row || details.trim()) local = peer = undefined;
+        if (!row || details.trim()) peer = undefined;
     }
     return ports;
 }
 
-function minimumSrtt(stdout, port, dialerIp) {
+const socketKey = (port, host) => `${port}:${fingerprint(host)}`;
+
+function minimumSrtt(stdout, port, dialerIp, listenerIp) {
     const dialer = canonicalAddress(dialerIp);
     if (typeof stdout !== 'string' || !validPort(port) || !dialer) return null;
-    return parseSnapshot(stdout).get(port)?.get(fingerprint(dialer)) ?? null;
+    if (listenerIp !== undefined && (!isGlobalIpv6(listenerIp) || !isGlobalIpv6(dialerIp))) return null;
+    const key = listenerIp === undefined ? port : socketKey(port, canonicalAddress(listenerIp));
+    return parseSnapshot(stdout).get(key)?.get(fingerprint(dialer)) ?? null;
 }
 
 function captureCard(node) {
@@ -222,24 +231,27 @@ function result(snapshot, port, dialer) {
     return Number.isFinite(latencyMs) ? { latencyMs, latencyObservedAt: new Date(snapshot.capturedAt) } : null;
 }
 
-async function readReverseTcpRttSample(node, port, dialerIp) {
+async function readReverseTcpRttSample(node, port, dialerIp, listenerIp) {
     const literal = canonicalAddress(dialerIp), name = literal ? null : dialerHostname(dialerIp);
     if (!validPort(port) || (!literal && !name) || (!node?.ssh?.password && !node?.ssh?.privateKey)) return null;
+    const exact = listenerIp !== undefined;
+    if (exact && (!isGlobalIpv6(listenerIp) || !isGlobalIpv6(dialerIp))) return null;
+    const keyOfSocket = exact ? socketKey(port, canonicalAddress(listenerIp)) : port;
     const id = String(node._id ?? node.id ?? '');
     if (!id) return null;
     try {
         const { key, card } = captureCard(node);
-        const dialer = literal ? { peers: [fingerprint(literal)], fallback: natLiteral(literal) } : await resolveDialer(name);
+        const dialer = literal ? { peers: [fingerprint(literal)], fallback: !exact && natLiteral(literal) } : await resolveDialer(name);
         if (!dialer || (!literal && captureCard(node).key !== key)) return null;
         const cached = snapshots.get(id);
         if (cached) {
-            if (cached.key === key && performance.now() < cached.expires) return result(cached, port, dialer);
+            if (cached.key === key && performance.now() < cached.expires) return result(cached, keyOfSocket, dialer);
             forget(snapshots, id);
         }
         const pending = active.get(id) ?? queued.get(id) ?? admitSnapshot(id, key, card);
         if (!pending || pending.key !== key) return null;
         const snapshot = await pending.work;
-        if (snapshot && captureCard(node).key === key) return result(snapshot, port, dialer);
+        if (snapshot && captureCard(node).key === key) return result(snapshot, keyOfSocket, dialer);
         return null;
     } catch {
         warnUnavailable(id);

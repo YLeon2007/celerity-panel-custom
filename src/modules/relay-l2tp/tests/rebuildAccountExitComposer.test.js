@@ -61,6 +61,21 @@ const digest = profiles => createHash('sha256').update(JSON.stringify(profiles))
 // witness. Assert exact array/config bytes, not just the transparent suffix.
 const v1647Digest = '388a175bf6d20d31b8271183ca63e344f9b8346be53157a246bbffe151648447';
 
+test('account exit retains its IPv4 transparent socket and uses the IPv6 literal on the selected forward hop', () => {
+    const rows = [row(30, pick(6, false))];
+    const baseline = make(rows);
+    const links = source.links.map(link => link._id === id(14) ? { ...link, ipVersion: 6 } : link);
+    const nodes = source.nodes.map(node => node._id === id(6) ? { ...node, ipv6: '2001:db8::6' } : node);
+    const result = make(rows, { links, nodes });
+    const relay = cfg(result.profiles, 3);
+    const bridge = cfg(result.profiles, 6, 'bridge');
+    assert.deepEqual(accountInbounds(relay), accountInbounds(cfg(baseline.profiles, 3)));
+    assert.deepEqual(result.accountPortMapByRelay, baseline.accountPortMapByRelay);
+    assert.equal(route(relay, tag(6)), 'fwd-0000000e');
+    assert.equal(relay.outbounds.find(row => row.tag === 'fwd-0000000e').settings.vnext[0].address, '2001:db8::6');
+    assert.equal(bridge.inbounds.find(row => row.tag === 'fwd-hop-0000000e').listen, '2001:db8::6');
+});
+
 test('B: even an injected resolver cannot allow chained Geo through an existing portal channel', () => {
     assert.throws(() => make([row(20, pick(8))], { chainApply: true }),
         { code: 'REBUILD_ACCOUNT_EXIT_GEO_CHAIN_UNSUPPORTED' });

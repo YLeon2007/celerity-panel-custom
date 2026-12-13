@@ -5,7 +5,8 @@ const { tunnelSettings } = require('../../../services/rebuildLinkKeys');
 const { tunnelName } = require('../../../services/rebuildTunnelTls');
 const { assertRealityFingerprint } = require('../../../services/rebuildRealityFingerprint');
 const { reverseObservationEmail } = require('../../../services/rebuildReverseIdentity');
-const { CASCADE_TRANSPORTS, isKcpTransport, isKcpSecurity, xrayListenerProtocols } = require('../../../utils/cascadeTransport');
+const { CASCADE_TRANSPORTS, isKcpTransport, isKcpSecurity, xrayListenerProtocols, isIpv6Link,
+    cascadeDialAddress } = require('../../../utils/cascadeTransport');
 const { compileRebuildGraph, rebuildId, requireRebuild } = require('../domain/rebuildTopologyCompiler');
 const { listenerCollisionError } = require('../domain/rebuildListenerCollision');
 const { planAccountExitChannels, collectOccupiedAccountPorts, attachAccountExits } = require('./rebuildAccountExitComposition');
@@ -16,7 +17,6 @@ const short = entry => entry.id.slice(-8);
 const ingressTag = entry => `${entry.mode === 'reverse' ? 'rebuild-rp-ingress' : 'fwd-hop'}-${short(entry)}`;
 const egressTag = entry => `${entry.mode === 'reverse' ? 'rebuild-rp-egress' : 'fwd'}-${short(entry)}`;
 const validPort = port => Number.isSafeInteger(port) && port > 0 && port <= 65535;
-const address = node => typeof node.ip === 'string' && /^\S+$/.test(node.ip);
 const encrypted = key => typeof key === 'string' && key.length > 0 && key !== 'none' && !/\s/.test(key);
 
 function projectLinks(graph, channels, options, dialerVersions) {
@@ -33,7 +33,9 @@ function projectLinks(graph, channels, options, dialerVersions) {
         const port = link.tunnelPort;
         const id = link.tunnelUuid;
         let wire = security === 'tls' ? { ...link, tlsServerName: tunnelName(link) } : link;
-        requireRebuild(address(server), 'REBUILD_INVALID_NODE_ADDRESS');
+        const ipv6 = isIpv6Link(link);
+        const address = cascadeDialAddress(link, server);
+        requireRebuild(typeof address === 'string' && /^\S+$/.test(address), 'REBUILD_INVALID_NODE_ADDRESS');
         requireRebuild(validPort(port) && typeof id === 'string' && /^\S+$/.test(id)
             && ['none', 'tls', 'reality'].includes(security)
             && ['vless-enc', 'none'].includes(tunnelEncryption)
@@ -65,7 +67,7 @@ function projectLinks(graph, channels, options, dialerVersions) {
             const email = reverseObservationEmail(entry.id, id);
             if (email) client.email = email;
         }
-        const endpoint = { address: server.ip, port };
+        const endpoint = { address, port };
         const dialUser = protocol === 'vmess' ? { id, alterId: 0, security: 'auto' } : { id, encryption };
         const dialSettings = reverse
             ? { ...endpoint, ...dialUser, reverse: { tag: ingressTag(entry) } }
@@ -73,7 +75,7 @@ function projectLinks(graph, channels, options, dialerVersions) {
         result.set(entry.id, {
             listener: {
                 tag: reverse ? `rebuild-rp-conn-${short(entry)}` : ingressTag(entry),
-                listen: '0.0.0.0', port, protocol,
+                listen: ipv6 ? address : '0.0.0.0', port, protocol,
                 settings: { clients: [client], ...(protocol === 'vless' ? { decryption } : {}) },
                 streamSettings: generator.buildCascadeTunnelStreamSettings(wire, { ...options, server: true }),
                 ...(!reverse ? { sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: true } } : {}),
@@ -174,8 +176,8 @@ function addPolicy(config, tags, { geoLinks, defaultLink }, graph, prefix, { res
 
 function assertProfileOwnership(main, bridge, node) {
     const sockets = new Map();
-    // Generated listeners are wildcard or loopback, so the wildcard owns the
-    // corresponding loopback socket even across MAIN and BRIDGE processes.
+    // Retain the port reservation across addresses, including MAIN/BRIDGE:
+    // wildcard listeners may cover concrete binds in either family.
     for (const inbound of [...main.inbounds, ...bridge.inbounds]) {
         const protocols = xrayListenerProtocols(inbound);
         requireRebuild(validPort(inbound.port) && protocols.length, 'REBUILD_INVALID_LISTENER');

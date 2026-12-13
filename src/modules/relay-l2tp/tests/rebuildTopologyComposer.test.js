@@ -23,6 +23,33 @@ const route = (config, inbound, dest = '') => config.routing.rules.find(rule => 
 ))?.outboundTag ?? config.outbounds[0].tag;
 const byNode = (profiles, nodeId, profile = 'main') => profiles.find(p => p.nodeId === nodeId && p.profile === profile).config;
 
+test('legacy tunnel generator refuses IPv6 outside Rebuild', () => {
+    const { generateBridgeConfig } = require('../../../services/configGenerator');
+    const portal = { ...node('p', 'portal', 1), ipv6: '2001:db8::1' };
+    const link = edge('link', 'p', 'b', 1, { mode: 'reverse', ipVersion: 6 });
+    assert.throws(() => generateBridgeConfig(link, portal), { code: 'CLASSIC_IPV6_REBUILD_ONLY' });
+});
+
+test('IPv6 tunnel requires the listening peer IPv6 and a TCP-based transport', () => {
+    for (const mode of ['forward', 'reverse']) {
+        const nodes = [node('p', 'portal', 1), node('b', 'bridge', 2)];
+        const [listener, dialer] = mode === 'reverse' ? nodes : [...nodes].reverse();
+        dialer.ipv6 = '2001:db8::2';
+        const link = edge('link', 'p', 'b', 1, { mode, ipVersion: 6 });
+        const compose = () => composeRebuildProfiles({ nodes, links: [link] });
+        for (const value of [undefined, '[2001:db8::1]', '::', 'fe80::1', 'example.invalid']) {
+            listener.ipv6 = value;
+            assert.throws(compose, { code: 'REBUILD_IPV6_ADDRESS_REQUIRED' });
+        }
+        listener.ipv6 = '2001:db8::1';
+        link.tunnelTransport = 'kcp';
+        assert.throws(compose, { code: 'REBUILD_IPV6_TRANSPORT_UNSUPPORTED' });
+        link.tunnelTransport = 'tcp';
+        link.ipVersion = 5;
+        assert.throws(compose, { code: 'REBUILD_INVALID_REQUEST' });
+    }
+});
+
 test('scopes reverse observation metadata to the native TCP REALITY listener, not its peers or clients', () => {
     const { profilePreview } = require('../../../services/rebuildCoordinator');
     const nodes = [node('p', 'portal', 1), node('b', 'bridge', 2)];

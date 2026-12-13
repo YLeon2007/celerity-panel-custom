@@ -47,6 +47,40 @@ const route = (config, tag, { domain, ip } = {}) => config.routing.rules.find(ru
     && (!rule.domain || rule.domain.includes(domain)) && (!rule.ip || rule.ip.includes(ip)))?.outboundTag ?? config.outbounds[0].tag;
 const sniffing = (conf, tag) => conf.inbounds.find(row => row.tag === tag).sniffing.routeOnly;
 
+test('mixed IPv6 physical, retained and extra relay hops bind the same literal their dialers use', () => {
+    const input = fixture('forward', 'reverse');
+    enable(input);
+    input.nodes[2].ipv6 = '2001:0DB8:1::3';
+    input.nodes[3].ipv6 = '2001:db8:1::4';
+    const baseline = bytes(composeRebuildProfiles(input));
+    const [first, middle] = input.links;
+    first.ipVersion = 6;
+    middle.ipVersion = 6;
+    const graph = compileRebuildGraph(input);
+    const channels = buildTransitChannels(graph);
+    const profiles = composeRebuildProfiles(input);
+    for (const wire of [...graph.byLinkId.values(), ...channels.artifacts]) {
+        const reverse = wire.mode === 'reverse';
+        const listenerId = reverse ? wire.source : wire.target;
+        const dialerId = reverse ? wire.target : wire.source;
+        const listenerTag = reverse ? `rebuild-rp-conn-${wire.id.slice(-8)}` : ingressTag(wire);
+        const dialerTag = reverse ? `rebuild-rp-dial-${wire.id.slice(-8)}` : egressTag(wire);
+        const profile = nodeId => config(profiles, nodeId, [WEST, EAST, RU, LOCAL].includes(nodeId) ? 'bridge' : 'main');
+        const listener = profile(listenerId).inbounds.find(row => row.tag === listenerTag);
+        const settings = profile(dialerId).outbounds.find(row => row.tag === dialerTag).settings;
+        const endpoint = reverse ? settings : settings.vnext[0];
+        const ipv6 = [FIRST, MIDDLE].includes(wire.physicalId ?? wire.id);
+        assert.equal(listener.listen, ipv6 ? '2001:db8:1::3' : '0.0.0.0', listenerTag);
+        assert.equal(endpoint.address, ipv6 ? '2001:db8:1::3' : graph.byNodeId.get(listenerId).node.ip, dialerTag);
+        assert.equal(endpoint.port, listener.port);
+    }
+    assert.equal(channels.artifacts.filter(wire => wire.physicalId === MIDDLE).length, 2);
+    assert.equal(route(config(profiles, P), exact), egressTag(channels.artifacts.find(wire => wire.physicalId === FIRST)));
+    first.ipVersion = 4;
+    middle.ipVersion = 4;
+    assert.equal(bytes(composeRebuildProfiles(input)), baseline, 'reroute restores every IPv4 byte and channel ID');
+});
+
 for (const [first, middle] of [['forward', 'reverse'], ['reverse', 'forward'], ['forward', 'forward'], ['reverse', 'reverse']]) {
     test(`${first}/${middle}: exact subscriber tag, terminal relay Geo before default, deduplicate channels`, () => {
         const input = fixture(first, middle);
