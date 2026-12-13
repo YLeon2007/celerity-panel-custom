@@ -207,7 +207,9 @@ for (const [mode, transport, initial] of [
         const session = { authenticated: true };
         const headers = { 'x-csrf-token': issuePanelCsrfToken({ session }) };
         const send = async (method, path, body) => {
-            const result = await request(app, `/api/cascade${path}`, { method, session, headers, body });
+            const framed = body === undefined ? headers : { ...headers, 'content-type': 'application/json',
+                'content-length': String(Buffer.byteLength(JSON.stringify(body))) };
+            const result = await request(app, `/api/cascade${path}`, { method, session, headers: framed, body });
             const json = JSON.parse(result.body);
             assert.equal(result.status, 200, `${method} ${path}: ${json.error?.code ?? ''}`);
             if (method === 'GET') assert.equal(result.headers['cache-control'], 'no-store');
@@ -343,6 +345,12 @@ for (const [mode, transport, initial] of [
         assert.equal(applied.lastHealthCheck, null, 'settlement is not runtime health');
         await send('PUT', linkPath, { name: 'Edited before teardown' });
         assert.equal(row[marker], true);
+        const unframed = await request(app, '/api/cascade/rebuild/preview', {
+            method: 'POST', session, headers, body: { linkId, remove: true },
+        });
+        assert.equal(unframed.status, 400);
+        assert.equal(JSON.parse(unframed.body).error.code, 'REBUILD_INVALID_REQUEST');
+        assert.equal(removals.mock.callCount(), 0);
         const plan = async () => send('POST', '/rebuild/preview', { linkId, remove: true });
         const withMarker = await plan();
         delete row[marker];
