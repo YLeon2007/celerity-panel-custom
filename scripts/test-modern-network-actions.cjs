@@ -55,6 +55,8 @@ async function mount(t, attrs = 'data-link-actions="true"') {
     return { inspector, requests, click,
         clickEdge: id => click('.nmc-pill', el => el.dataset.link === id),
         actionButtons: () => [...inspector.querySelectorAll('.nm-link-actions button')],
+        linkState: () => [...inspector.querySelectorAll('.nm-prop')]
+            .find(row => row.querySelector('.k').textContent === network.linkState.label)?.querySelector('.v').textContent,
     };
 }
 
@@ -66,9 +68,9 @@ test('actual modern entry and Chains render localized editor actions for the sel
     const labels = network.map.linkActions;
     assert.deepEqual(ui.actionButtons().map(button => button.textContent), [labels.deploy, labels.deployChain, labels.checkHealth, labels.remove]);
     assert.ok(ui.inspector.textContent.includes(labels.reconnectHint));
-    assert.ok(ui.inspector.querySelector('.nm-st.pending'));
+    assert.equal(ui.linkState(), network.linkState.draft);
     ui.clickEdge(otherId);
-    assert.ok(ui.inspector.querySelector('.nm-st.deployed'));
+    assert.equal(ui.linkState(), network.linkState.unknown);
     assert.deepEqual(ui.requests, initialRead);
 });
 
