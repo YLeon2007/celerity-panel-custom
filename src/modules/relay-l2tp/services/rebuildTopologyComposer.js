@@ -5,6 +5,7 @@ const { tunnelSettings } = require('../../../services/rebuildLinkKeys');
 const { tunnelName } = require('../../../services/rebuildTunnelTls');
 const { assertRealityFingerprint } = require('../../../services/rebuildRealityFingerprint');
 const { reverseObservationEmail } = require('../../../services/rebuildReverseIdentity');
+const { planCascadePublication } = require('../../../services/rebuildCascadePublication');
 const { CASCADE_TRANSPORTS, isKcpTransport, isKcpSecurity, xrayListenerProtocols, isIpv6Link,
     cascadeDialAddress } = require('../../../utils/cascadeTransport');
 const { compileRebuildGraph, rebuildId, requireRebuild } = require('../domain/rebuildTopologyCompiler');
@@ -13,6 +14,7 @@ const { planAccountExitChannels, collectOccupiedAccountPorts, attachAccountExits
 
 const REBUILD_POLICY_RULE_PREFIX = 'rebuild-policy-';
 const EXTRA_INBOUND_RULE_PREFIX = 'rebuild-extra-inbound-';
+const PUBLICATION_RULE_PREFIX = 'rebuild-cascade-publication-';
 const short = entry => entry.id.slice(-8);
 const ingressTag = entry => `${entry.mode === 'reverse' ? 'rebuild-rp-ingress' : 'fwd-hop'}-${short(entry)}`;
 const egressTag = entry => `${entry.mode === 'reverse' ? 'rebuild-rp-egress' : 'fwd'}-${short(entry)}`;
@@ -174,6 +176,51 @@ function addPolicy(config, tags, { geoLinks, defaultLink }, graph, prefix, { res
     return rules;
 }
 
+function addPublicationRoutes(config, primaryTag, snapshot, physical) {
+    const { settings, exits } = snapshot;
+    const { publishMode, balancerStrategy, fallback, probeUrl, probeInterval } = settings;
+    const field = (suffix, target) => ({ type: 'field', ruleTag: `${PUBLICATION_RULE_PREFIX}${suffix}`,
+        inboundTag: [primaryTag], ...target });
+    const byId = new Map(physical.outgoing.map(edge => [edge.id, edge]));
+    if (publishMode !== 'single') {
+        for (const exit of exits) {
+            if (!exit.publishInSubscription) continue;
+            config.routing.rules.push(field(`exit-${exit.routeId}`, {
+                vlessRoute: String(exit.routeId), outboundTag: egressTag(byId.get(exit.linkId)),
+            }));
+        }
+    }
+
+    // A preferred forward/relay path still owns the ordinary entry. A
+    // Geo-only or detached portal also keeps its closed shared default.
+    if (!exits.some(exit => exit.linkId === physical.defaultLink?.id)) return;
+    const selector = exits.filter(exit => exit.includeInBalancer && !byId.get(exit.linkId).domains)
+        .map(exit => egressTag(byId.get(exit.linkId)));
+    if (selector.length === 1) return field('default', { outboundTag: selector[0] });
+
+    if (fallback === 'direct' && (selector.length === 0 || balancerStrategy !== 'random')) {
+        // Append so unclassified ingress still falls back to blackhole.
+        config.outbounds.push({ tag: 'direct', protocol: 'freedom', settings: {
+            finalRules: [{ action: 'block', ip: ['geoip:private'] }, { action: 'allow' }],
+        } });
+    }
+    if (selector.length === 0) return field('default', { outboundTag: fallback });
+
+    const tag = 'cascade-balancer';
+    // Native reverse registers these outbounds dynamically, under the tags
+    // assigned to the reverse connector accounts. Random has no observer
+    // and Xray requires one whenever fallbackTag is set for that strategy.
+    config.routing.balancers = [{ tag, selector, strategy: { type: balancerStrategy },
+        ...(balancerStrategy === 'random' ? {} : { fallbackTag: fallback }) }];
+    if (balancerStrategy === 'leastPing') {
+        config.observatory = { subjectSelector: selector, probeUrl, probeInterval, enableConcurrency: true };
+    } else if (balancerStrategy === 'leastLoad') {
+        config.burstObservatory = { subjectSelector: selector,
+            pingConfig: { destination: probeUrl, interval: probeInterval, sampling: 3, timeout: '5s' } };
+    }
+    return field('default', { balancerTag: tag });
+}
+
 function assertProfileOwnership(main, bridge, node) {
     const sockets = new Map();
     // Retain the port reservation across addresses, including MAIN/BRIDGE:
@@ -228,6 +275,7 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
     const profiles = [];
     const accountPortMapByRelay = new Map();
     for (const [nodeId, physical] of graph.byNodeId) {
+        const publication = planCascadePublication(physical.node, nodes, physical.outgoing.map(edge => edge.link));
         const entry = { ...physical, incoming: [...physical.incoming, ...(channels.incoming.get(nodeId) ?? [])],
             outgoing: [...physical.outgoing, ...(channels.outgoing.get(nodeId) ?? [])] };
         const { config: main, tags, subscriberDenies } = mainProfile(entry, users.has(nodeId) ? users.get(nodeId) : [], options, bridgesWithClientInbound.has(nodeId));
@@ -273,12 +321,17 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
                 const kind = edge.physicalId ? 'transit' : 'portal';
                 addPolicy(main, [ingressTag(edge)], policy, graph, `${REBUILD_POLICY_RULE_PREFIX}${kind}-${short(edge)}-`);
             }
+            // Route bytes take precedence over Geo, after the subscriber ACLs.
+            const publicationDefault = publication?.exits.length && tags.length
+                ? addPublicationRoutes(main, tags[0], publication, physical) : undefined;
             // Keep the shared rules (including their transit tags) unchanged.
             // In an entirely closed component omit geo DNS; otherwise a dead
             // geo edge blocks its matches. PPP joins only these rule objects.
             if (tags.length || transit.length) sharedPolicy = addPolicy(main, [...tags, ...transit], {
                 geoLinks: entry.hasExit ? entry.geoLinks : [], defaultLink: entry.defaultLink,
             }, graph, REBUILD_POLICY_RULE_PREFIX);
+            // Only the primary entrance sees the publication default, after Geo.
+            if (publicationDefault) main.routing.rules.splice(-1, 0, publicationDefault);
             // Reuse the shared Geo rules in place. Insert only the overrides
             // between Geo and the shared default, without changing any other
             // rule, the shared domain strategy, or the physical link artifacts.
