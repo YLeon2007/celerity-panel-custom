@@ -1,10 +1,15 @@
 # Changelog
 
-## v1.6.57 — Идентичность SSH-хоста и выход дополнительного входа
+## v1.6.57 — Выходы дополнительных входов и ключи SSH / Extra inbound routes and SSH host keys
+
+### RU
+
+- При удалении связи Rebuild перечисляет дополнительные входы, которые вернутся на маршрут по умолчанию. Если вход уже убрали из карточки, но он ещё опубликован, панель может отключить его вместе с удалением связи. Изменения клиентских параметров нужно подтвердить в том же окне. Если безопасный переход не подтверждён, панель указывает узел и причину отказа.
+- Удаление через панель и MCP использует один план. Если план изменился, нужен новый предпросмотр. Если панель не смогла подтвердить результат удаления, проверьте журнал и состояние сети, не повторяя удаление.
 
 - На карточке узла и обеих картах сети предпросмотр ждёт ответ до 180 секунд. Во время проверки виден индикатор, а при превышении времени панель сообщает, сколько секунд ждала.
 - При неизвестном результате публикации обычного Apply кнопка «Проверить и завершить» сверяет все профили исходного плана без повторной отправки изменений. Если результат не подтверждён, оператор может после ручной проверки снять напоминание в этой вкладке. Это не означает успех и не снимает серверные блокировки.
-- При подтверждённом обрыве SSH до первой записи о намерении изменить узел панель показывает узел и причину отказа. Для возврата блокировки требуются подтверждённое закрытие каналов и проверка владельца. Если исход неоднозначен, блокировка сохраняется.
+- При подтверждённом обрыве SSH до первой записи о намерении изменить узел панель показывает узел и причину отказа. Она снимает блокировку только после проверки владельца и подтверждения закрытия каналов. Если исход неоднозначен, блокировка сохраняется.
 - Переключение выхода дополнительного входа через релей теперь работает и при `noexec` на `/run`. Менять параметры монтирования не нужно. Предпросмотр проверяет работающий MAIN Xray и при отказе показывает узел и код проверки (`checkId`).
 - Если при первом чтении MAIN панель получила отказ и подтвердила, что не отправляла изменений, она освобождает блокировку. После устранения причины можно заново открыть предпросмотр без «Проверить и завершить». При неопределённом результате блокировка сохраняется.
 - Изменения подписи и флажка «Уникальное имя» у дополнительного входа видны в предпросмотре и попадают в подписку после подтверждения. Если меняется только имя, перезапуск Xray не требуется.
@@ -18,6 +23,28 @@
 - Если нажать «Закрепить идентичность узла» с пустым полем, панель **доверяет первому подключению**. Она проверяет ключ при чтении идентификатора машины и сохраняет оба значения. Для независимой проверки можно вручную ввести отпечаток, сверенный в консоли сервера.
 - После физической замены сервера сохраните новый адрес и реквизиты SSH в карточке. В окне «Заменить сохранённый ключ SSH-сервера?» панель покажет прежний и полученный отпечатки на отдельных строках. «Да» повторно проверяет новый ключ и закрепляет новую идентичность. «Нет» сохраняет прежнюю. Если карточка за это время изменилась, операцию нужно начать заново.
 - Незавершённая операция Rebuild, отложенные учётные записи L2TP и действующие привязки блокируют замену. Карточка показывает причину отказа. После успешной замены панель сбрасывает устаревшие SSH-соединения этого узла.
+- Обновлены тесты REALITY и современной карты сети: они проверяют удаление в транзакции и отображаемое состояние связи.
+
+### EN
+
+- When you remove a link, Rebuild lists the extra inbounds that will return to the default route. If an inbound was removed from the node card but is still published, Rebuild can withdraw it as part of the same operation. Confirm client setting changes in the removal dialog. If Rebuild cannot verify a safe transition, it shows the node and the reason.
+- The panel and MCP use the same removal plan. A changed plan requires a new preview. If removal is unconfirmed, check the journal and network state before taking further action. Do not repeat the removal.
+- Previews on the node card and both network maps now wait up to 180 seconds. A progress indicator shows that the check is running, and a timeout message reports how long it waited.
+- When an ordinary Apply has an unknown publication outcome, the resolution action checks all profiles in the original plan without resending changes. Dismissing the reminder in the current tab after manual review does not indicate success or release server locks.
+- If SSH disconnects before the first recorded intent to change a node, the panel identifies the node and the reason. It releases the lock only after verifying ownership and channel closure. An ambiguous outcome keeps the lock.
+- Switching an extra inbound to a relay exit works with `/run` mounted `noexec`. No mount changes are required. Preview checks the running MAIN Xray instance and reports the node and check ID (`checkId`) on refusal.
+- If the first MAIN read is refused and the panel verifies that no changes were dispatched, it releases the lock. After correcting the cause, open a fresh preview without running resolution. An uncertain outcome keeps the lock.
+- Extra inbound label and Unique name changes appear in Preview and reach subscriptions after confirmation. Renaming alone does not restart Xray.
+- Extra inbound exit changes now work when `NODE_ENV` is unset. Docker and Compose default to `production`. Preview explains when an explicit mode or `C3_REBUILD_CHAIN_APPLY` prevents a switch.
+- On transient network failures, Apply makes up to three initial SSH connection attempts per relay or MAIN node within a shared 30-second connection budget. Authentication failure or host key mismatch stops the connection immediately. A remote command is never retried once started.
+- SFTP uploads set `0644` for service files and `0600` for private keys and cc-agent and Hysteria configurations, including overwrites. Xray profiles retain stricter installation permissions. A permission error stops the upload.
+- Rebuild can add an extra inbound with a relay exit in one Apply when the shared route is already applied and unchanged. The inbound is not published on the default exit first. New routes still require a separate Apply.
+- If a node cannot open the MAIN verification window, Preview identifies the failed check and suggests what to inspect for service files. Apply requirements are unchanged.
+- On managed Xray nodes, the fingerprint action reads the public SSH key at the saved address and fills in its fingerprint without saving it.
+- Pinning a node identity with an empty field **trusts the first connection**. The panel checks the key while reading the machine ID and saves both. You can instead enter a fingerprint verified independently at the server console.
+- After replacing a server, save its new address and SSH credentials. The replacement dialog shows the stored and observed fingerprints separately. Accepting rechecks the key and pins the new identity. Declining preserves the old identity. If the card changes during review, start again.
+- Unfinished Rebuild operations, pending L2TP accounts and active bindings block replacement. The node card explains why. Successful replacement invalidates stale SSH connections for that node.
+- Updated REALITY and modern network map tests cover transactional removal and the displayed link state.
 
 ## v1.6.56 — Основной выход и дополнительные входы
 
