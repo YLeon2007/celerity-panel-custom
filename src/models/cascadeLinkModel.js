@@ -6,7 +6,8 @@
  */
 
 const mongoose = require('mongoose');
-const { CASCADE_TRANSPORTS, KCP_HEADERS, KCP_NUMERIC_FIELDS, isKcpSecurity, sanitizeKcpInput } = require('../utils/cascadeTransport');
+const { CASCADE_TRANSPORTS, KCP_HEADERS, KCP_NUMERIC_FIELDS, isKcpSecurity, sanitizeKcpInput,
+    IP_VERSIONS, sanitizeIpVersionInput } = require('../utils/cascadeTransport');
 const { normalizeRebuildExitNodeId } = require('../modules/relay-l2tp/domain/rebuildPortalExit');
 
 const lifecycleSchema = new mongoose.Schema({
@@ -85,6 +86,17 @@ const cascadeLinkSchema = new mongoose.Schema({
 
     portalNode: { type: mongoose.Schema.Types.ObjectId, ref: 'HyNode', required: true },
     bridgeNode: { type: mongoose.Schema.Types.ObjectId, ref: 'HyNode', required: true },
+
+    // Omission retains the original IPv4 behavior and the original snapshot.
+    ipVersion: {
+        type: Number, default: undefined, enum: IP_VERSIONS,
+        cast(raw) {
+            const {fields, error} = sanitizeIpVersionInput({ipVersion: raw});
+            if (error) throw new mongoose.Error.CastError('Number', raw, 'ipVersion');
+            return fields.ipVersion;
+        },
+        validate: value => IP_VERSIONS.includes(value),
+    },
 
     tunnelUuid: { type: String, required: true },
     // Only the guarded rebuild key initializer writes this versioned AEAD

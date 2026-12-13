@@ -4,6 +4,7 @@
 
 const mongoose = require('mongoose');
 const { MODES } = require('./realityGuardPolicy');
+const { normalizeIpv6Input, isGlobalIpv6 } = require('../utils/netAddress');
 const vlessEncryption = require('../utils/vlessEncryption');
 const { normalizeExtraInboundExitLinkId } = require('../services/rebuildExtraInboundExits');
 
@@ -360,6 +361,16 @@ const hyNodeSchema = new mongoose.Schema({
     comment: { type: String, default: '', trim: true, maxlength: 500 },
     // Required for hysteria/xray; null for virtual (no transport).
     ip: { type: String, default: null },
+    // Optional Rebuild listener address. Management stays on ip.
+    ipv6: {
+        type: String, default: undefined,
+        cast(raw) {
+            const {value, error} = normalizeIpv6Input(raw);
+            if (error) throw new mongoose.Error.CastError('String', raw, 'ipv6');
+            return value;
+        },
+        validate: value => value === '' || isGlobalIpv6(value),
+    },
     domain: { type: String, default: '' },
     sni: { type: String, default: '' },
     port: { type: Number, default: 443 },

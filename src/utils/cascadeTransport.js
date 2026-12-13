@@ -1,5 +1,35 @@
 'use strict';
 
+const {normalizeIpv6Input} = require('./netAddress');
+const IP_VERSIONS = Object.freeze([4, 6]);
+function sanitizeIpVersionInput(input = {}) {
+    if (!Object.hasOwn(input, 'ipVersion')) return {fields: {}, error: null};
+    const raw = input.ipVersion;
+    const value = raw === '6' || raw === '4' ? Number(raw) : raw;
+    return IP_VERSIONS.includes(value) ? {fields: {ipVersion: value}, error: null}
+        : {fields: {}, error: 'REBUILD_INVALID_REQUEST'};
+}
+const familyError = code => Object.assign(new Error(code), {code});
+function isIpv6Link(link) {
+    if (link?.ipVersion === undefined) return false;
+    const {fields, error} = sanitizeIpVersionInput({ipVersion: link.ipVersion});
+    if (error) throw familyError(error);
+    return fields.ipVersion === 6;
+}
+const cascadeListenRole = mode => mode === 'forward' ? 'bridge' : 'portal';
+function cascadeDialAddress(link, node, v4Address = node?.ip) {
+    if (!isIpv6Link(link)) return v4Address || '';
+    if (isKcpTransport(link.tunnelTransport)) throw familyError('REBUILD_IPV6_TRANSPORT_UNSUPPORTED');
+    const {value, error} = normalizeIpv6Input(node?.ipv6);
+    if (!value || error) throw familyError('REBUILD_IPV6_ADDRESS_REQUIRED');
+    return value;
+}
+function ipv6ListenerLinkFilter(nodeId) {
+    return {active: true, ipVersion: 6, $or: [
+        {mode: {$ne: 'forward'}, portalNode: nodeId}, {mode: 'forward', bridgeNode: nodeId},
+    ]};
+}
+
 const CASCADE_TRANSPORTS = Object.freeze(['tcp', 'ws', 'grpc', 'xhttp', 'splithttp', 'kcp']);
 const CASCADE_SECURITIES = Object.freeze(['none', 'tls', 'reality']);
 const KCP_HEADERS = Object.freeze(['none', 'wechat', 'dtls', 'srtp', 'wireguard']);
@@ -23,6 +53,7 @@ const isKcpTransport = transport => transport === 'kcp';
 const CLASSIC_KCP_REBUILD_ONLY = 'CLASSIC_KCP_REBUILD_ONLY';
 const CLASSIC_KCP_MESSAGE = 'mKCP (UDP) is supported only in Rebuild. Use Rebuild Preview and Apply.';
 function assertClassicTunnelTransport(...links) {
+    if (links.some(isIpv6Link)) throw familyError('CLASSIC_IPV6_REBUILD_ONLY');
     if (links.some(link => isKcpTransport(link?.tunnelTransport))) {
         throw Object.assign(new Error(CLASSIC_KCP_MESSAGE), { code: CLASSIC_KCP_REBUILD_ONLY });
     }
@@ -110,6 +141,7 @@ function redactKcpConfigValue(key, value) {
 }
 
 module.exports = {
+    IP_VERSIONS, sanitizeIpVersionInput, isIpv6Link, cascadeListenRole, cascadeDialAddress, ipv6ListenerLinkFilter,
     CASCADE_TRANSPORTS, CASCADE_SECURITIES, KCP_HEADERS, KCP_LIMITS, KCP_DEFAULTS, KCP_NUMERIC_FIELDS, KCP_INPUT_FIELDS,
     MIN_KCP_XRAY_VERSION,
     CLASSIC_KCP_REBUILD_ONLY, CLASSIC_KCP_MESSAGE, assertClassicTunnelTransport,
