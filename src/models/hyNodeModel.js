@@ -156,6 +156,8 @@ const xrayExtraInboundSchema = new mongoose.Schema({
     // When true, the subscription server name is just the label (issue #74)
     // instead of "<node name> (<label>)".
     uniqueName: { type: Boolean, default: false },
+    // Optional flag emoji for this inbound's subscription name. Empty uses the node flag.
+    flag: { type: String, default: '' },
     port: { type: Number, required: true },
     inboundTag: { type: String, required: true },
 

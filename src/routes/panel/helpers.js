@@ -271,6 +271,7 @@ function parseExtraInbounds(body) {
     };
     const ports = arr('xray_extra_port');
     const labels = arr('xray_extra_label');
+    const flags = arr('xray_extra_flag');
     // Unchecked checkboxes are not submitted, so we identify "uniqueName" rows
     // by the inbound id used as the checkbox value (kept stable on the form).
     const uniqueNameIds = new Set(arr('xray_extra_uniqueName').map(v => String(v || '')));
@@ -319,6 +320,7 @@ function parseExtraInbounds(body) {
             id,
             label: String(labels[i] || '').trim().slice(0, 64),
             uniqueName: uniqueNameIds.has(id),
+            flag: String(flags[i] || '').trim().slice(0, 16),
             port,
             inboundTag: String(tags[i] || '').trim() || `vless-extra-${i + 1}`,
             transport,

@@ -10,7 +10,7 @@ const INBOUND_FIELDS = [
     'vlessEncryption', 'vlessEncryptionAuth', 'vlessEncryptionMode', 'vlessEncryptionPublicKey',
 ];
 const MAIN_FIELDS = [...INBOUND_FIELDS, 'tlsSource'];
-const EXTRA_FIELDS = [...INBOUND_FIELDS, 'port', 'label', 'uniqueName'];
+const EXTRA_FIELDS = [...INBOUND_FIELDS, 'port', 'label', 'uniqueName', 'flag'];
 
 function pick(source, fields) {
     return Object.fromEntries(fields.filter(field => source[field] !== undefined).map(field => [field, source[field]]));

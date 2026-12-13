@@ -30,6 +30,65 @@ const { isRebuildEnabled } = require('../services/rebuildMode');
 
 const rebuildExtras = Symbol('rebuild applied extras');
 const extraEndpoint = Symbol('applied extra endpoint');
+// Request-local map inboundTag -> flag of the exit gateway an extra inbound is
+// actually applied through. Never cached with the node (Symbols do not survive JSON).
+const extraExitFlags = Symbol('extra inbound exit flags');
+const objectIdText = value => typeof value === 'string' && /^[a-f0-9]{24}$/i.test(value);
+
+// An extra inbound without its own flag shows the flag of the gateway its
+// traffic exits through. Only APPLIED selections count: a relay exit needs its
+// confirmed (non-draft) relay pins to contain a link ending at that gateway, a
+// direct exit needs an applied link from this portal. Otherwise (default exit,
+// unsaved/unapplied draft, missing gateway flag) the node flag stays.
+async function applyExtraExitFlags(nodes) {
+    const portals = nodes.filter(n => n.type === 'xray' && n.cascadeRole === 'portal');
+    if (!portals.length) return nodes;
+    const CascadeLink = require('../models/cascadeLinkModel');
+    const { PIN_FIELD } = require('../services/rebuildExtraInboundExitStore');
+    const cards = await HyNode.find({_id: {$in: portals.map(n => n._id)}, active: true, type: 'xray', cascadeRole: 'portal'})
+        .select(`_id xray.extraInbounds.inboundTag xray.extraInbounds.relayExitNodeId xray.extraInbounds.exitLinkId +${PIN_FIELD}`)
+        .maxTimeMS(5000).lean();
+    const wanted = cards.filter(card => (card.xray?.extraInbounds || []).some(e => e && (e.relayExitNodeId || e.exitLinkId)));
+    if (!wanted.length) return nodes;
+    const linkIds = new Set();
+    for (const card of wanted) {
+        const pins = Array.isArray(card[PIN_FIELD]) ? card[PIN_FIELD] : [];
+        const drafts = new Set(pins.filter(pin => typeof pin === 'string' && pin.startsWith('draft:')).map(pin => pin.slice(6)));
+        card.confirmedPins = pins.filter(pin => objectIdText(pin) && !drafts.has(pin));
+        card.confirmedPins.forEach(id => linkIds.add(id));
+        for (const e of card.xray.extraInbounds) if (e && objectIdText(String(e.exitLinkId || ''))) linkIds.add(String(e.exitLinkId));
+    }
+    const links = linkIds.size ? await CascadeLink.find({_id: {$in: [...linkIds]}, active: true})
+        .select('_id portalNode bridgeNode rebuildApplied').maxTimeMS(5000).lean() : [];
+    const byLink = new Map(links.map(link => [String(link._id), link]));
+    const gateways = new Set();
+    const choice = new Map();
+    for (const card of wanted) {
+        const tags = new Map();
+        for (const e of card.xray.extraInbounds) {
+            if (!e?.inboundTag) continue;
+            let exit = null;
+            if (e.relayExitNodeId && objectIdText(String(e.relayExitNodeId))) {
+                const target = String(e.relayExitNodeId);
+                if (card.confirmedPins.some(id => String(byLink.get(id)?.bridgeNode) === target)) exit = target;
+            } else if (e.exitLinkId && objectIdText(String(e.exitLinkId))) {
+                const link = byLink.get(String(e.exitLinkId));
+                if (link && link.rebuildApplied != null && String(link.portalNode) === String(card._id)) exit = String(link.bridgeNode);
+            }
+            if (exit) { tags.set(e.inboundTag, exit); gateways.add(exit); }
+        }
+        if (tags.size) choice.set(String(card._id), tags);
+    }
+    if (!gateways.size) return nodes;
+    const flags = new Map((await HyNode.find({_id: {$in: [...gateways]}, cascadeRole: 'bridge'}).select('_id flag').maxTimeMS(5000).lean())
+        .filter(gw => typeof gw.flag === 'string' && gw.flag.trim()).map(gw => [String(gw._id), gw.flag.trim()]));
+    return nodes.map(node => {
+        const tags = choice.get(String(node._id));
+        if (!tags) return node;
+        const resolved = new Map([...tags].filter(([, gw]) => flags.has(gw)).map(([tag, gw]) => [tag, flags.get(gw)]));
+        return resolved.size ? {...(typeof node.toObject === 'function' ? node.toObject() : node), [extraExitFlags]: resolved} : node;
+    });
+}
 const extraRows = node => node[rebuildExtras] ?? (Array.isArray(node.xray?.extraInbounds)
     ? node.xray.extraInbounds.map(client => ({client})) : []);
 const xrayEndpoint = (node, inbound) => {
@@ -278,6 +337,8 @@ async function getActiveNodes(user, withPublicationVersion = false) {
             ...(health.has(nodeId) ? { status: health.get(nodeId) === true ? 'online' : 'offline' } : {}) };
     });
     if (isRebuildEnabled()) nodes = await applyRebuildExtraPublication(nodes, applied);
+    try { nodes = await applyExtraExitFlags(nodes); }
+    catch (err) { logger.warn(`[Sub] Extra inbound exit flags unavailable: ${err.message}`); }
 
     // Filter offline/error nodes flagged by the health checker.
     // Virtual nodes are never pinged (default status='offline') so they bypass.
@@ -515,7 +576,7 @@ function getXrayPublishedInbounds(node, { mainOnly = false } = {}) {
 
     const published = encryptionRequested(xray) && !mainEncryption ? [] : [main];
     if (mainOnly) return published;
-    for (const {client: i, endpoint} of extraRows(node)) {
+    for (const {client: i, endpoint, tag: appliedTag} of extraRows(node)) {
         if (!i?.port) continue;
         const encryption = buildClientEncryption(i);
         if (encryptionRequested(i) && !encryption) continue;
@@ -532,6 +593,8 @@ function getXrayPublishedInbounds(node, { mainOnly = false } = {}) {
             // When uniqueName is set the label fully replaces the node name
             // in the published server name (issue #74).
             uniqueName: !!i.uniqueName,
+            // Own flag, else the applied exit gateway's flag, else (empty) the node flag.
+            flag: (typeof i.flag === 'string' && i.flag.trim()) || node[extraExitFlags]?.get(appliedTag ?? i.inboundTag) || '',
             transport: i.transport,
             security: i.security,
             flow: i.flow,
@@ -558,7 +621,7 @@ function getXrayPublishedInbounds(node, { mainOnly = false } = {}) {
  * is marked as `uniqueName`, in which case the label replaces the node name.
  */
 function _xrayInboundName(node, inbound) {
-    const flag = node.flag || '';
+    const flag = inbound.flag || node.flag || '';
     if (inbound.uniqueName && inbound.nameSuffix) {
         return `${flag} ${inbound.nameSuffix}`.trim();
     }
@@ -1971,7 +2034,7 @@ async function generateHTML(user, nodes, token, baseUrl, settings, lang = 'ru', 
                     }
                     allConfigs.push({
                         location,
-                        flag: node.flag || '🌐',
+                        flag: inbound.flag || node.flag || '🌐',
                         name: 'VLESS',
                         uri,
                     });
@@ -3054,7 +3117,9 @@ async function serveSubscription(req, res, ctx) {
     // A late render can refill an evicted cache entry. Bind Rebuild bodies to
     // the effective applied image, including the fail-closed empty roster.
     const rebuildState = nodes.filter(n => n[rebuildExtras] !== undefined).map(n => [String(n._id), n[rebuildExtras]]);
-    const rebuildCache = rebuildState.length ? `+rebuild-extra:${createHash('sha256').update(JSON.stringify(rebuildState)).digest('hex')}` : '';
+    const exitFlagState = nodes.filter(n => n[extraExitFlags]).map(n => [String(n._id), [...n[extraExitFlags]]]);
+    const rebuildCache = rebuildState.length || exitFlagState.length
+        ? `+rebuild-extra:${createHash('sha256').update(JSON.stringify([rebuildState, exitFlagState])).digest('hex')}` : '';
     const scopedFormat = `${cacheFormat}+vless-v1${clientCompatibility}${encryptionState}${rebuildCache}`;
     const publicationCacheFormat = publicationVersion
         ? `${scopedFormat}+applied:${publicationVersion}:${nodes.map(n => String(n._id)).join(',')}` : scopedFormat;
@@ -3326,4 +3391,7 @@ module.exports._test = {
     generateSingboxJSON,
     generateClashYAML,
     getDohBootstrapIp,
+    applyExtraExitFlags,
+    getXrayPublishedInbounds,
+    xrayInboundName: _xrayInboundName,
 };

@@ -346,3 +346,29 @@ for (const [label, uniqueName] of [['🚀 Новый вход', true], ['🚀 Н
         assert.equal(name(await subscribeRaw(f)),`${node.flag || ''} ${expected}`.trim());
     });
 }
+
+test('an extra inbound flag is a subscriber naming change that publishes with consent and falls back to the node flag', async t=>{
+    t.mock.method(require('../../services/rebuildMode'),'isRebuildEnabled',()=>true);
+    const f=mount(t,{subscription:true,extraInstalled:true,extraNaming:{label:oldLabel,uniqueName:true}});
+    const node=f.cards[0], selector={nodeId:P};
+    node.flag='🇺🇸';
+    const original=structuredClone(f.profiles), links=structuredClone(f.rows);
+    const publication=structuredClone(node[publicationField]);
+    const name=body=>decodeURIComponent(new URL(body.split('\n').find(row=>row.includes(`:${extra.port}?`))).hash.slice(1));
+    assert.equal(name(await subscribeRaw(f)),`🇺🇸 ${oldLabel}`);
+    node.xray.extraInbounds[0].flag='🇱🇻';
+    const {status,body:report}=await f.preview(selector);
+    assert.equal(status,200,JSON.stringify(report));
+    assert.equal(report.allowed,false);
+    assert.equal(report.clientChangesConfirmable,true);
+    assert.deepEqual(report.clientChanges[0].inbounds,[{tag:extra.inboundTag,port:extra.port,
+        changes:[{field:'flag',before:'',after:'🇱🇻'}]}]);
+    assert.deepEqual(node[publicationField],publication);
+    const result=await f.confirm(report,selector);
+    assert.equal(result.status,200,JSON.stringify(result.body));
+    assert.deepEqual(f.profiles,original);
+    assert.deepEqual(f.rows,links);
+    assert.deepEqual(f.trace,['extra:settle','commit','nodes:invalidate','sub:invalidate']);
+    assert.equal(node[publicationField].extras[0].client.flag,'🇱🇻');
+    assert.equal(name(await subscribeRaw(f)),`🇱🇻 ${oldLabel}`);
+});

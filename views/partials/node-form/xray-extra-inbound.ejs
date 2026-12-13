@@ -45,6 +45,12 @@
                 </label>
                 <small class="hint" style="font-size:11px;"><%= t('nodes.xrayInboundUniqueNameHint') %></small>
             </div>
+            <div class="form-group" style="max-width:140px;">
+                <label><%= t('nodes.xrayInboundFlag') %></label>
+                <input type="text" name="xray_extra_flag" value="<%= e.flag || '' %>" maxlength="16"
+                       placeholder="<%= t('nodes.flagPlaceholder') %>">
+                <small class="hint" style="font-size:11px;"><%= t('nodes.xrayInboundFlagHint') %></small>
+            </div>
             <div class="form-group">
                 <label><%= t('nodes.xrayInboundTag') %></label>
                 <input type="text" name="xray_extra_inboundTag" value="<%= e.inboundTag || '' %>"
