@@ -224,6 +224,29 @@ test('missing history collection is missing, not an empty history or an implicit
     assert.equal((await db.listCollections({ name: 'remoteadmissions' }).toArray()).length, 0);
 });
 
+test('cascade routeId requires the exact unique numeric partial index without self-repair', async () => {
+    const pins = await reset();
+    const links = db.collection('cascadelinks');
+    const key = { portalNode: 1, routeId: 1 };
+    assert.equal((await inspect(pins)).indexes.cascadelinks, 'exact-ready');
+    await links.dropIndex('portalNode_1_routeId_1');
+    const absent = await inspect(pins);
+    assert.equal(absent.indexes.cascadelinks, 'missing');
+    assert.ok(absent.blockers.includes('INDEX_MISSING:cascadelinks'));
+    for (const options of [
+        { unique: true, partialFilterExpression: { routeId: { $type: 'string' } } },
+        { unique: false, partialFilterExpression: { routeId: { $type: 'number' } } },
+    ]) {
+        const name = await links.createIndex(key, options);
+        const before = await links.listIndexes().toArray();
+        const result = await inspect(pins);
+        assert.equal(result.indexes.cascadelinks, 'conflict');
+        assert.ok(result.blockers.includes('INDEX_CONFLICT:cascadelinks'));
+        assert.deepEqual(await links.listIndexes().toArray(), before);
+        await links.dropIndex(name);
+    }
+});
+
 test('exact source-schema indexes are diagnostic only and never created, dropped or reconciled', async t => {
     for (const [label, mutate, expected] of [
         ['all exact', async () => {}, 'exact-ready'],

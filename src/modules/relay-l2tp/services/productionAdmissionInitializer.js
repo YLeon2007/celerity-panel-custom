@@ -8,7 +8,8 @@ const HISTORY = ['topologyoperations', 'topologycreateintents', 'topologyintentq
     'l2tpoperations', 'nodeoperationlocks', 'remoteadmissions', 'topologyexecutionbindings',
     'topologyexecutionenrollments', 'cascaderoutegroups'];
 const INDEXES = {
-    cascadelinks: [[{ portalNode: 1 }], [{ bridgeNode: 1 }], [{ active: 1, status: 1 }]],
+    cascadelinks: [[{ portalNode: 1 }], [{ bridgeNode: 1 }], [{ active: 1, status: 1 }],
+        [{ portalNode: 1, routeId: 1 }, { unique: true, partialFilterExpression: { routeId: { $type: 'number' } } }]],
     cascadetopologystates: [],
     topologyoperations: [[{ status: 1, clientReadiness: 1, clientProofRetryAfter: 1, clientProofLeaseUntil: 1 },
         { partialFilterExpression: { status: 'succeeded', clientReadiness: 'unverified', clientProofAttempts: { $lt: 3 } } }]],

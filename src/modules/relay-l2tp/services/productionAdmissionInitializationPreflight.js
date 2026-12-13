@@ -15,7 +15,8 @@ const READ_OPTIONS = Object.freeze({ readPreference: 'primary', readConcern: { l
 // Reviewed against source schemas, not dynamically loaded models: importing an
 // application model on an open default connection could auto-create indexes.
 const EXPECTED_INDEXES = {
-    cascadelinks: [[{ portalNode: 1 }], [{ bridgeNode: 1 }], [{ active: 1, status: 1 }]],
+    cascadelinks: [[{ portalNode: 1 }], [{ bridgeNode: 1 }], [{ active: 1, status: 1 }],
+        [{ portalNode: 1, routeId: 1 }, { unique: true, partialFilterExpression: { routeId: { $type: 'number' } } }]],
     cascadetopologystates: [],
     topologyoperations: [[{ status: 1, clientReadiness: 1, clientProofRetryAfter: 1, clientProofLeaseUntil: 1 },
         { partialFilterExpression: { status: 'succeeded', clientReadiness: 'unverified', clientProofAttempts: { $lt: 3 } } }]],
