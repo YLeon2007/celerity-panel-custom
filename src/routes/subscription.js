@@ -27,6 +27,10 @@ const { buildClientEncryption } = require('../utils/vlessEncryption');
 const { projectSubscriptionXray } = require('../utils/subscriptionNodeProjection');
 const { publicationField, appliedExtraRows } = require('../services/rebuildExtraInboundPublication');
 const { isRebuildEnabled } = require('../services/rebuildMode');
+const {
+    publicationField: cascadePublicationField,
+    appliedCascadePublication, cascadeExitNames, readCascadePublication, uuidForInbound,
+} = require('../services/rebuildCascadePublicationReader');
 
 const rebuildExtras = Symbol('rebuild applied extras');
 const extraEndpoint = Symbol('applied extra endpoint');
@@ -38,20 +42,24 @@ const xrayEndpoint = (node, inbound) => {
         xray: {...node.xray, tlsSource: applied.tlsSource}} : node;
 };
 
-async function applyRebuildExtraPublication(nodes, otherApplied) {
+async function applyRebuildPublication(nodes, otherApplied, user, directlyLinked) {
     const ids = nodes.filter(n => n.type === 'xray' && !otherApplied.has(String(n._id))).map(n => n._id);
     if (!ids.length) return nodes;
     // Not from the active-node cache or hydrated populate: either can contain
     // desired or stale rows. Read only the private receipt and ownership scope.
     const rows = await HyNode.find({_id: {$in: ids}, active: true, type: 'xray'})
-        .select(`_id ip active type cascadeRole useCustomConfig +${publicationField}`)
+        .select(`_id ip active type cascadeRole useCustomConfig groups +${publicationField} +${cascadePublicationField}`)
         .read('primary').readConcern('majority').maxTimeMS(5000).lean();
     const cards = new Map(rows.map(card => [String(card._id), card]));
+    const userGroups = new Set((user.groups || []).map(ref => String(ref._id || ref)));
     const { rebuildManagesClientConfig } = require('../services/rebuildClientConfigOwnership');
-    return Promise.all(nodes.map(async node => {
+    const views = await Promise.all(nodes.map(async node => {
         if (node.type !== 'xray' || otherApplied.has(String(node._id))) return node;
         const card = cards.get(String(node._id));
         const sameOwner = card?.active === true && card.type === 'xray' && card.ip === node.ip && card.cascadeRole === node.cascadeRole;
+        const cascade = sameOwner ? readCascadePublication(card) : null;
+        // The active-node cache may still contain a portal's old group grants.
+        if (cascade && !directlyLinked && !(card.groups || []).some(ref => userGroups.has(String(ref._id || ref)))) return null;
         const managed = sameOwner && await rebuildManagesClientConfig(card);
         if (sameOwner && !managed && !Object.hasOwn(card, publicationField)) return node;
         // Old receipts cannot outvote the current full-config writer, and a
@@ -60,8 +68,10 @@ async function applyRebuildExtraPublication(nodes, otherApplied) {
         // Strip desired extras in a request-local view; keep stock main fields.
         const projected = projectSubscriptionXray(node.xray || {});
         delete projected.extraInbounds;
-        return {...(typeof node.toObject === 'function' ? node.toObject() : node), xray: projected, [rebuildExtras]: rows};
+        return {...(typeof node.toObject === 'function' ? node.toObject() : node), xray: projected, [rebuildExtras]: rows,
+            ...(cascade && {[appliedCascadePublication]: cascade})};
     }));
+    return views.filter(Boolean);
 }
 
 // ==================== HELPERS ====================
@@ -170,6 +180,11 @@ async function getUserByToken(token) {
     return user;
 }
 
+async function readProbeSubscriptionRoster(token) {
+    const user = await getUserByToken(token);
+    return { user, nodes: validateUser(user).valid ? await getActiveNodes(user) : [] };
+}
+
 /**
  * Get subscription title for a user.
  * Takes subscriptionTitle from the first group, or the group name.
@@ -210,9 +225,10 @@ async function getActiveNodesWithCache() {
 async function getActiveNodes(user, withPublicationVersion = false) {
     let nodes = [];
     let settings;
+    const directlyLinked = Boolean(user.nodes?.length);
     
     // Check if user has linked nodes
-    if (user.nodes && user.nodes.length > 0) {
+    if (directlyLinked) {
         // User has linked nodes - only need settings
         nodes = user.nodes.filter(n => n && n.active);
         settings = await getSettings();
@@ -277,7 +293,7 @@ async function getActiveNodes(user, withPublicationVersion = false) {
         return { ...(typeof node.toObject === 'function' ? node.toObject() : node), ...fields,
             ...(health.has(nodeId) ? { status: health.get(nodeId) === true ? 'online' : 'offline' } : {}) };
     });
-    if (isRebuildEnabled()) nodes = await applyRebuildExtraPublication(nodes, applied);
+    if (isRebuildEnabled()) nodes = await applyRebuildPublication(nodes, applied, user, directlyLinked);
 
     // Filter offline/error nodes flagged by the health checker.
     // Virtual nodes are never pinged (default status='offline') so they bypass.
@@ -321,6 +337,7 @@ async function getActiveNodes(user, withPublicationVersion = false) {
     }
 
     resolveVirtualSources(nodes, user);
+    disambiguateCascadeExitNames(nodes);
 
     return withPublicationVersion ? { nodes, publicationVersion: publication.version } : nodes;
 }
@@ -480,10 +497,9 @@ const encryptionRequested = inbound => inbound?.vlessEncryption != null && inbou
 
 /**
  * Build the list of inbound descriptors to advertise in the subscription.
- * The first entry is the main inbound (port = node.port, name = node label),
- * followed by every entry of `node.xray.extraInbounds` that has a port. Each
- * descriptor carries enough state to build a single VLESS URI / Clash proxy
- * / sing-box outbound / v2ray vnext.
+ * The main inbound can be offered as the general entry, explicit routes, or
+ * both according to the applied receipt. The separately published extras
+ * follow. All subscription formats consume these descriptors.
  *
  * @param {Object} node - Node document with xray sub-object
  * @returns {Array<Object>} Inbound descriptors with `{port, nameSuffix, ...inboundFields}`
@@ -513,14 +529,25 @@ function getXrayPublishedInbounds(node, { mainOnly = false } = {}) {
         xhttpMode: xray.xhttpMode,
     };
 
-    const published = encryptionRequested(xray) && !mainEncryption ? [] : [main];
+    const published = [];
+    if (!encryptionRequested(xray) || mainEncryption) {
+        const cascade = node[appliedCascadePublication];
+        if (cascade?.publishMode !== 'perExit') published.push({ ...main, inboundId: 'main' });
+        if (cascade && cascade.publishMode !== 'single') {
+            for (const exit of cascade.exits) {
+                if (exit.publishInSubscription) published.push({ ...main, exit, inboundId: `main@${exit.linkId}` });
+            }
+        }
+    }
     if (mainOnly) return published;
-    for (const {client: i, endpoint} of extraRows(node)) {
+    for (const {client: i, endpoint, tag} of extraRows(node)) {
         if (!i?.port) continue;
         const encryption = buildClientEncryption(i);
         if (encryptionRequested(i) && !encryption) continue;
         published.push({
             ...(endpoint && {[extraEndpoint]: endpoint}),
+            inboundId: `extra:${tag || i.id || i.port}`,
+            inboundTag: tag,
             vlessEncryption: encryption,
             port: i.port,
             // Use a stable, human-readable suffix to disambiguate names inside
@@ -559,11 +586,41 @@ function getXrayPublishedInbounds(node, { mainOnly = false } = {}) {
  */
 function _xrayInboundName(node, inbound) {
     const flag = node.flag || '';
+    if (inbound.exit) return node[cascadeExitNames]?.get(inbound.exit.linkId) || `${flag} ${node.name} → ${inbound.exit.label}`.trim();
     if (inbound.uniqueName && inbound.nameSuffix) {
         return `${flag} ${inbound.nameSuffix}`.trim();
     }
     const base = `${flag} ${node.name}`.trim();
     return inbound.nameSuffix ? `${base} (${inbound.nameSuffix})` : base;
+}
+
+// Keep legacy names and reserve built-in tags. Resolve collisions identically
+// for renderers and the manifest.
+function disambiguateCascadeExitNames(nodes) {
+    if (!nodes.some(node => {
+        const cascade = node[appliedCascadePublication];
+        return cascade && cascade.publishMode !== 'single' && cascade.exits.some(exit => exit.publishInSubscription);
+    })) return;
+    const used = new Set(['direct', 'block', 'dns-out', 'proxy', 'auto', 'Proxy', 'DIRECT', 'REJECT']);
+    const routed = [];
+    for (const node of nodes) {
+        if (node.type === 'xray') {
+            for (const inbound of getXrayPublishedInbounds(node)) {
+                if (inbound.exit) routed.push({ node, inbound });
+                else used.add(_xrayInboundName(node, inbound));
+            }
+        } else if (node.type === 'virtual') {
+            used.add(`${node.flag || ''} ${node.name}`.trim());
+        } else {
+            for (const config of getNodeConfigs(node)) used.add(`${node.flag || ''} ${node.name} ${config.name}`.trim());
+        }
+    }
+    for (const { node, inbound } of routed) {
+        let name = _xrayInboundName(node, inbound);
+        while (used.has(name)) name += ` [${inbound.exit.linkId}]`;
+        used.add(name);
+        (node[cascadeExitNames] ??= new Map()).set(inbound.exit.linkId, name);
+    }
 }
 
 /**
@@ -605,7 +662,7 @@ function _resolveXrayTlsClientHints(node) {
  */
 function generateVlessURIForInbound(user, node, inbound) {
     node = xrayEndpoint(node, inbound);
-    const uuid = user.xrayUuid;
+    const uuid = uuidForInbound(user, inbound);
     if (!uuid) return null;
 
     const host = node.domain || node.ip;
@@ -684,7 +741,7 @@ function generateVlessURIs(user, node) {
  * helpers) keep working unchanged. New callers should use generateVlessURIs.
  */
 function generateVlessURI(user, node) {
-    const [main] = getXrayPublishedInbounds(node, { mainOnly: true });
+    const main = getXrayPublishedInbounds(node, { mainOnly: true }).find(inbound => uuidForInbound(user, inbound));
     return main ? generateVlessURIForInbound(user, node, main) : null;
 }
 
@@ -1103,6 +1160,8 @@ function supportsClashVlessEncryption(userAgent) {
 }
 
 function _buildClashVlessProxyForInbound(user, node, inbound) {
+    const uuid = uuidForInbound(user, inbound);
+    if (!uuid) return { proxy: null };
     node = xrayEndpoint(node, inbound);
     const host = node.domain || node.ip;
     const transport = inbound.transport || 'tcp';
@@ -1110,11 +1169,11 @@ function _buildClashVlessProxyForInbound(user, node, inbound) {
     const fingerprint = inbound.fingerprint || 'chrome';
     const name = _xrayInboundName(node, inbound);
 
-    let proxy = `  - name: "${name}"
+    let proxy = `  - name: ${JSON.stringify(name)}
     type: vless
     server: ${host}
     port: ${inbound.port || node.port || 443}
-    uuid: "${user.xrayUuid}"
+    uuid: "${uuid}"
     udp: true`;
     if (inbound.vlessEncryption) proxy += `\n    encryption: "${inbound.vlessEncryption}"`;
 
@@ -1246,13 +1305,13 @@ function generateClashYAML(user, nodes, routing, allowEncrypted = false) {
         const intervalSec = parseDurationSeconds(obs.interval || '1m') || 60;
         const groupType = vnode.virtual?.strategy === 'random' ? 'load-balance' : 'url-test';
         virtualGroups.push(
-            `  - name: "${groupName}"\n    type: ${groupType}\n    url: ${url}\n    interval: ${intervalSec}\n    proxies:\n${sourceNames.map(n => `      - "${n}"`).join('\n')}`
+            `  - name: "${groupName}"\n    type: ${groupType}\n    url: ${url}\n    interval: ${intervalSec}\n    proxies:\n${sourceNames.map(n => `      - ${JSON.stringify(n)}`).join('\n')}`
         );
         // Surface the balancer at the top of the user-facing select group too.
         proxyNames.unshift(groupName);
     });
 
-    let yaml = `proxies:\n${proxies.join('\n')}\n\nproxy-groups:\n  - name: "Proxy"\n    type: select\n    proxies:\n${proxyNames.map(n => `      - "${n}"`).join('\n')}\n`;
+    let yaml = `proxies:\n${proxies.join('\n')}\n\nproxy-groups:\n  - name: "Proxy"\n    type: select\n    proxies:\n${proxyNames.map(n => `      - ${JSON.stringify(n)}`).join('\n')}\n`;
     if (virtualGroups.length > 0) {
         yaml += virtualGroups.join('\n') + '\n';
     }
@@ -1284,6 +1343,8 @@ function generateClashYAML(user, nodes, routing, allowEncrypted = false) {
 }
 
 function _buildSingboxVlessOutboundForInbound(user, node, inbound) {
+    const uuid = uuidForInbound(user, inbound);
+    if (!uuid) return { outbound: null };
     node = xrayEndpoint(node, inbound);
     const host = node.domain || node.ip;
     const transport = inbound.transport || 'tcp';
@@ -1296,7 +1357,7 @@ function _buildSingboxVlessOutboundForInbound(user, node, inbound) {
         tag,
         server: host,
         server_port: inbound.port || node.port || 443,
-        uuid: user.xrayUuid,
+        uuid,
     };
     if (inbound.vlessEncryption) outbound.encryption = inbound.vlessEncryption;
 
@@ -1388,7 +1449,9 @@ function _buildV2rayOutboundsForNode(user, node, tagOverride) {
 
     if (node.type === 'xray') {
         if (!user.xrayUuid) return [];
-        getXrayPublishedInbounds(node).forEach((inbound, idx) => {
+        getXrayPublishedInbounds(node).forEach(inbound => {
+            const uuid = uuidForInbound(user, inbound);
+            if (!uuid) return;
             const endpoint = xrayEndpoint(node, inbound);
             const host = endpoint.domain || endpoint.ip;
             const transport = inbound.transport || 'tcp';
@@ -1438,7 +1501,7 @@ function _buildV2rayOutboundsForNode(user, node, tagOverride) {
                 };
             }
 
-            const vnextUser = { id: user.xrayUuid, encryption: inbound.vlessEncryption || 'none' };
+            const vnextUser = { id: uuid, encryption: inbound.vlessEncryption || 'none' };
             if (transport === 'tcp' && (security === 'reality' || security === 'tls') && inbound.flow) {
                 vnextUser.flow = inbound.flow;
             }
@@ -1962,7 +2025,10 @@ async function generateHTML(user, nodes, token, baseUrl, settings, lang = 'ru', 
                 const uri = generateVlessURIForInbound(user, node, inbound);
                 if (uri) {
                     let location;
-                    if (inbound.uniqueName && inbound.nameSuffix) {
+                    if (inbound.exit) {
+                        const name = _xrayInboundName(node, inbound);
+                        location = node.flag ? name.slice(node.flag.length).trimStart() : name;
+                    } else if (inbound.uniqueName && inbound.nameSuffix) {
                         location = inbound.nameSuffix;
                     } else if (inbound.nameSuffix) {
                         location = `${node.name} (${inbound.nameSuffix})`;
@@ -2542,7 +2608,7 @@ async function generateHTML(user, nodes, token, baseUrl, settings, lang = 'ru', 
             <div class="location">
                 <div class="location-header" onclick="this.parentElement.classList.toggle('open')">
                     <span class="location-flag">${loc.flag}</span>
-                    <span class="location-name">${name}</span>
+                    <span class="location-name">${name.replace(/[&<>]/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[char])}</span>
                     <span class="location-count">${loc.configs.length}</span>
                     <span class="location-arrow"><i class="ti ti-chevron-down"></i></span>
                 </div>
@@ -2960,10 +3026,27 @@ function hasCompatibleEndpoint(user, nodes, allowEncrypted) {
     return nodes.some(node => {
         if (node.type === 'virtual') return false;
         if (node.type === 'xray') {
-            return user.xrayUuid && getXrayPublishedInbounds(node).some(inbound => allowEncrypted || !inbound.vlessEncryption);
+            return getXrayPublishedInbounds(node).some(inbound =>
+                (allowEncrypted || !inbound.vlessEncryption) && uuidForInbound(user, inbound));
         }
         return getNodeConfigs(node).length > 0;
     });
+}
+
+const hasCascadePublication = nodes => nodes.some(node => node[appliedCascadePublication]);
+
+function rebuildRosterCacheSuffix(user, nodes) {
+    if (!isRebuildEnabled()) return '';
+    // A delayed response may refill Redis after invalidation. Key it by the
+    // visible roster and the effective publication resolved by this request.
+    const roster = nodes.map(node => {
+        const cascade = node[appliedCascadePublication];
+        return [String(node._id), node._resolvedSources?.map(source => String(source._id)), cascade && [
+            cascade, user.xrayUuid, node.name, node.flag, node.domain, node.ip, node.sni, node.port,
+            node.xray, [...(node[cascadeExitNames] || [])],
+        ]];
+    });
+    return `+rebuild-roster:${createHash('sha256').update(JSON.stringify(roster)).digest('hex')}`;
 }
 
 /**
@@ -2999,7 +3082,7 @@ async function serveSubscription(req, res, ctx) {
         if (nodes.length === 0) {
             return res.status(503).type('text/plain').send('# No servers available');
         }
-        if (encryptionCacheSuffix(nodes) && !hasCompatibleEndpoint(user, nodes, true)) {
+        if ((hasCascadePublication(nodes) || encryptionCacheSuffix(nodes)) && !hasCompatibleEndpoint(user, nodes, true)) {
             return res.status(503).type('text/plain').send('# No compatible servers available');
         }
         const html = await generateHTML(user, nodes, cacheToken, baseUrl, settings, res.locals.lang);
@@ -3046,7 +3129,7 @@ async function serveSubscription(req, res, ctx) {
     const allowEncrypted = isSingbox ? settings?.subscription?.singboxVlessEncryption === true
         : !isClash || supportsClashVlessEncryption(userAgent);
     const encryptionState = encryptionCacheSuffix(nodes);
-    if (encryptionState && !hasCompatibleEndpoint(user, nodes, allowEncrypted)) {
+    if ((hasCascadePublication(nodes) || encryptionState) && !hasCompatibleEndpoint(user, nodes, allowEncrypted)) {
         return res.status(503).type('text/plain').send('# No compatible servers available');
     }
     // Do not reuse bodies generated before this publication policy existed.
@@ -3055,7 +3138,7 @@ async function serveSubscription(req, res, ctx) {
     // the effective applied image, including the fail-closed empty roster.
     const rebuildState = nodes.filter(n => n[rebuildExtras] !== undefined).map(n => [String(n._id), n[rebuildExtras]]);
     const rebuildCache = rebuildState.length ? `+rebuild-extra:${createHash('sha256').update(JSON.stringify(rebuildState)).digest('hex')}` : '';
-    const scopedFormat = `${cacheFormat}+vless-v1${clientCompatibility}${encryptionState}${rebuildCache}`;
+    const scopedFormat = `${cacheFormat}+vless-v1${clientCompatibility}${encryptionState}${rebuildCache}${rebuildRosterCacheSuffix(user, nodes)}`;
     const publicationCacheFormat = publicationVersion
         ? `${scopedFormat}+applied:${publicationVersion}:${nodes.map(n => String(n._id)).join(',')}` : scopedFormat;
     const cached = await cache.getSubscription(cacheToken, publicationCacheFormat);
@@ -3317,6 +3400,12 @@ module.exports.serveSubscription = serveSubscription;
 module.exports.serveInfo = serveInfo;
 module.exports.validateUser = validateUser;
 module.exports.rejectOrSoftBlock = rejectOrSoftBlock;
+module.exports.readProbeSubscriptionRoster = readProbeSubscriptionRoster;
+module.exports.getNodeConfigs = getNodeConfigs;
+module.exports.getXrayPublishedInbounds = getXrayPublishedInbounds;
+module.exports.xrayInboundName = _xrayInboundName;
+module.exports.xrayEndpoint = xrayEndpoint;
+module.exports.uuidForInbound = uuidForInbound;
 module.exports._test = {
     buildHappRoutingProfile,
     buildXrayDns,
