@@ -15,6 +15,8 @@ const {SS_COMMAND,MAX_SS_BYTES}=require('./rebuildAccountPortPreview');
 const {coreVersionConnectionError}=require('./rebuildOperationErrors');
 const {markMainObserveFailure,markScopedReceiverRefusal}=require('./rebuildOrdinaryScopedNativeDiagnostics');
 const {execFailureReason,isExecConnectionFailure}=require('./sshExecFailure');
+const {createIpv6PairProof}=require('./rebuildIpv6Wire');
+const ipv6Readers=new WeakMap(), proveIpv6Pair=createIpv6PairProof(ipv6Readers);
 const fail=(code,detail)=>Object.assign(new Error(code),{code,...(detail&&{detail})});
 const profileBytes=config=>JSON.stringify(config);
 const profileSha256=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -299,6 +301,58 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         onExec?.(fenced);
         noteStage?.('exec');
         return execute ? execute(command,options) : authority?.mainApply ? execPinned(command,options) : ssh.exec(command,options);
+    }
+    // Kept private to the wire helper. No caller-facing arbitrary command or
+    // second exec API is added to a Rebuild transport.
+    async function openIpv6Wire(locked, use){
+        const unavailable=()=>fail('REBUILD_IPV6_PROBE_UNAVAILABLE');
+        const live=()=>{
+            if(closed||runtimeUnsafe||authority&&(!attested||!connected))
+                throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
+        };
+        live();
+        await locked();
+        if(!authority){
+            // Preview can start with a pooled read transport. Open a bounded
+            // one-shot reader for this proof, without replacing that pool client.
+            const {machineId,sshHostKeySha256}=require('./rebuildMainAuthority').mainCardIdentity(node);
+            if(!sshHostKeySha256)throw unavailable();
+            const ip=node.ip, port=node.ssh?.port||22, username=node.ssh?.username||'root';
+            const target={...node,ip,ssh:{...node.ssh,port,username}};
+            const reader=createTransport(target,SSH,{mainApply:true,machineId,verify:locked,
+                sshOptions:{expectedHostKeySha256:sshHostKeySha256,expectedEndpoint:{ip,port,username}}});
+            try{
+                await reader.attest();
+                return await ipv6Readers.get(reader)(locked,use);
+            }finally{await reader.close();}
+        }
+        if(!authority.sshOptions?.expectedHostKeySha256||typeof execPinned?.verifyConnection!=='function')
+            throw unavailable();
+        return use(async(command,options)=>{
+            const verify=async()=>{
+                live();
+                await locked();
+                if(await (authority.verifyMainBinding??authority.verify)()===false)throw fail('REBUILD_LOCK_LOST');
+                live();
+                if(execPinned.verifyConnection()!==true)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
+            };
+            await verify();
+            let veto, stage;
+            try{
+                return await run(command,options,false,undefined,(command,options)=>execPinned(command,options,async()=>{
+                    try{await verify();return true;}
+                    catch(error){veto={error};throw error;}
+                }),value=>{stage=value;});
+            }catch(error){
+                if(veto)throw veto.error;
+                if(stage!=='exec'||isExecConnectionFailure(error)||transientDial(error)||
+                    isIdentityChanged(error)||isGrantAuthorityError(error))throw error;
+                // A guarded stdin refusal may sanitize the original contact
+                // failure. Check that same session before classifying it.
+                await verify();
+                throw unavailable();
+            }
+        });
     }
     async function observeMain(command){
         const started=performance.now();
@@ -729,7 +783,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         try{if(!accountProfileUsed)await clearStages();}
         finally{closed=true;if(connected||attestationStarted)ssh.disconnect();}
     }
-    return {read,readMainSha256,requireSupportedCore,requireSupportedCoreIdentity,stagePair:pair=>stagePair(pair),putPair(_pair,onMainPublication){
+    const transport={read,readMainSha256,requireSupportedCore,requireSupportedCoreIdentity,stagePair:pair=>stagePair(pair),putPair(_pair,onMainPublication){
         if(onMainPublication===undefined)return putPair();
         if(!ordinaryPortal||typeof onMainPublication!=='function')return Promise.reject(fail('REBUILD_MEMBERSHIP_AGENT_SEQUENCE'));
         // Synchronous phase notification, not an asynchronous authorization hook.
@@ -809,6 +863,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         }}),
         ...(authority?.installation&&{checkActivation:options=>relayNetwork('check',undefined,options),prepareActivation}),
         readTunnelCertificate:()=>check(READ_CHAIN),verifyTunnelCertificate:input=>check(VERIFY_CHAIN,input)};
+    ipv6Readers.set(transport,openIpv6Wire);
+    return transport;
 }
 
 function createBoundRelayTransport(node,fence,verifyLock,installation,verifyBinding=()=>fence.check(),mainApply=false){
@@ -876,4 +932,4 @@ async function prepareOrdinaryScopedNative(input){
     return require('./rebuildOrdinaryScopedNative').prepareOrdinaryScopedNative(input);
 }
 module.exports={createTransport,createBoundRelayTransport,createMainApplyTransport,createBridgeBindingTransport,createUnreachableTransport,
-    profileBytes,profileSha256,hasAccountMapReceiver,prepareOrdinaryScopedNative};
+    profileBytes,profileSha256,hasAccountMapReceiver,prepareOrdinaryScopedNative,proveIpv6Pair};

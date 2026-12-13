@@ -1,0 +1,204 @@
+# Executed from a fixed, time-bounded SSH command. Only stdin carries data.
+import ipaddress
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+
+class AddressRequired(Exception):
+    pass
+
+
+class TcpUnavailable(Exception):
+    pass
+
+
+def observe(argv):
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as child:
+        assert child.stdout is not None
+        result = child.stdout.read(65537)
+        if len(result) > 65536:
+            child.kill()
+            raise ValueError()
+        if child.wait() != 0:
+            raise ValueError()
+        return result.decode("ascii")
+
+
+def require_address(address):
+    rows = json.loads(observe(["/usr/sbin/ip", "-j", "-6", "address", "show", "scope", "global"]))
+    if not any(row.get("family") == "inet6" and row.get("scope") == "global"
+               and row.get("local") == address and row.get("preferred_life_time", 0) > 0
+               and not any(row.get(flag) for flag in ("temporary", "deprecated", "tentative", "dadfailed"))
+               for link in rows for row in link["addr_info"]):
+        raise AddressRequired()
+
+
+def ipv6(value):
+    result = ipaddress.IPv6Address(value)
+    if result.ipv4_mapped or result.scope_id or result.is_unspecified or str(result) != value:
+        raise ValueError()
+    return result
+
+
+def port(value):
+    if type(value) is not int or not 0 < value < 65536:
+        raise ValueError()
+    return value
+
+
+def signal_ready(line):
+    print(line, file=sys.stderr, flush=True)
+
+
+def read_frame(sock, size):
+    result = bytearray()
+    while len(result) <= size:
+        data = sock.recv(size + 1 - len(result))
+        if not data:
+            break
+        result.extend(data)
+    return result
+
+
+def exchange(mode, target, challenge, answer):
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        sock.settimeout(2.0)
+        if mode == "listen":
+            require_address(target[0])
+            sock.settimeout(4.5)
+            sock.bind(target)
+            sock.listen(1)
+            signal_ready("LISTENING")
+            peer, remote = sock.accept()
+            with peer:
+                peer.settimeout(1.5)
+                if peer.getsockname()[:2] != target or ipaddress.IPv6Address(remote[0]).ipv4_mapped:
+                    raise TcpUnavailable()
+                if read_frame(peer, len(challenge)) != challenge:
+                    raise TcpUnavailable()
+                peer.sendall(answer)
+        else:
+            sock.connect(target)
+            if sock.getpeername()[:2] != target:
+                raise TcpUnavailable()
+            if mode == "connect":
+                source, source_port, _, scope = sock.getsockname()
+                if scope:
+                    raise TcpUnavailable()
+                ipv6(source)
+                signal_ready("CONNECTED %s %d" % (source, source_port))
+                # Leave the empty stream open through the listener-side ownership check.
+                time.sleep(2.5)
+            else:
+                sock.sendall(challenge)
+                sock.shutdown(socket.SHUT_WR)
+                if read_frame(sock, len(answer)) != answer:
+                    raise TcpUnavailable()
+
+
+def owner(fields):
+    # Require one Xray PID with an FD for this exact socket inode. A name in
+    # ss alone is insufficient, as is an Xray process on a different socket.
+    process = re.search(r'users:\(\("[^"\n]+",pid=(\d+),fd=(\d+)\)\)(?=\s|$)', fields)
+    inode = re.search(r'(?:^|\s)ino:([1-9]\d*)(?=\s|$)', fields)
+    if not process or not inode:
+        return None
+    pid, fd = process.groups()
+    path = "/proc/" + pid
+    try:
+        if not os.path.samefile(path + "/exe", "/usr/local/bin/xray"):
+            return None
+        with open(path + "/stat", encoding="ascii") as file:
+            start = file.read(4096).rsplit(")", 1)[1].split()[19]
+        if os.readlink(path + "/fd/" + fd) != "socket:[" + inode[1] + "]":
+            return None
+    except (OSError, IndexError):
+        return None
+    return pid, start, inode[1]
+
+
+def xray_socket(target, peer=None):
+    mode = "-l" if peer is None else "state"
+    selector = [mode] if peer is None else [mode, "established"]
+    filters = "sport = :%d" % target[1]
+    if peer is not None:
+        filters += " and dport = :%d" % peer[1]
+    rows = observe(["/usr/bin/ss", "-H6tnpe", *selector, "( " + filters + " )"]).splitlines()
+    local = "[%s]:%d" % target
+    remote = None if peer is None else "[%s]:%d" % peer
+    matches = []
+    for line in rows:
+        if line.startswith(("LISTEN ", "ESTAB ")):
+            line = line.split(None, 1)[1]
+        fields = line.split(None, 4)
+        if len(fields) == 5 and fields[2] == local and (remote is None or fields[3] == remote):
+            matches.append(owner(fields[4]))
+    return matches[0] if len(matches) == 1 else None
+
+
+def main():
+    data = json.loads(sys.stdin.buffer.read(513))
+    mode, address, number, *args = data
+    if ipv6(address) not in ipaddress.IPv6Network("2000::/3"):
+        raise AddressRequired()
+    target = (address, port(number))
+    if mode in ("listen", "dial", "connect"):
+        if mode == "connect":
+            if args:
+                raise ValueError()
+            challenge, answer = None, None
+        else:
+            if len(args) != 2 or not all(re.fullmatch(r"[a-f0-9]{64}", part) for part in args):
+                raise ValueError()
+            challenge, answer = [bytes.fromhex(part) for part in args]
+        try:
+            exchange(mode, target, challenge, answer)
+        except OSError as error:
+            # Socket failures are distinct from failure to run address/ss tools.
+            if isinstance(error, FileNotFoundError):
+                raise ValueError() from None
+            raise TcpUnavailable() from None
+    elif mode == "inspect" and not args:
+        require_address(address)
+        attribution = xray_socket(target)
+        if attribution is None:
+            raise TcpUnavailable()
+        print("XRAY", *attribution)
+        return
+    elif mode == "attribute" and len(args) == 5:
+        source, source_port, *expected = args
+        ipv6(source)
+        if not all(re.fullmatch(r"[1-9]\d{0,19}", value) for value in expected):
+            raise ValueError()
+        peer = (source, port(source_port))
+        require_address(address)
+        until = time.monotonic() + 0.75
+        while True:
+            accepted = xray_socket(target, peer)
+            if accepted is not None and accepted[:2] == tuple(expected[:2]):
+                if xray_socket(target) == tuple(expected):
+                    break
+                raise TcpUnavailable()
+            if time.monotonic() >= until:
+                raise TcpUnavailable()
+            time.sleep(0.04)
+    else:
+        raise ValueError()
+    print("OK")
+
+
+try:
+    main()
+except AddressRequired:
+    sys.exit(71)
+except TcpUnavailable:
+    sys.exit(72)
+except Exception:
+    sys.exit(70)
