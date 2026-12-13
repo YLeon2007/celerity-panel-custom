@@ -267,6 +267,17 @@ function runtime(value) {
         !/^0+$/.test(value.invocation) && decimal(value.startTicks) && hex(value.executable, 64) && decimal(value.netns);
 }
 
+// Gaps only annotate what a phase cannot observe (for example which reverse
+// carrier transits the BRIDGE router). They are sealed into the evidence but
+// never sent to or checked by the route RPC, so they do not make a host's
+// RPC assertions differ between phases.
+const rpcView = ({ gaps: _gaps, ...host }) => host;
+function unaffectedHosts(plan) {
+    const views = ['restored', 'prepared', 'cutover', 'final'].map(phase => new Map(plan[phase].hosts.map(host => [host.nodeId, host])));
+    return new Set([...views[0]].filter(([nodeId, host]) => host.routes.length === 0 && host.named.length === 0 &&
+        views.every(view => view.has(nodeId) && equal(rpcView(view.get(nodeId)), rpcView(host)))).map(([nodeId]) => nodeId));
+}
+
 // The callbacks must observe the original authenticated host, with writer
 // exclusion and PID/FD bookends around every RPC. Whole-estate bookends below
 // also fence cross-host generation changes. No callback may dial a data target.
@@ -276,6 +287,11 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
         [verify, readHost, testMain].every(fn => typeof fn === 'function'))) throw refuse('PATH_INPUT', portalId);
     let previous, operation, occupied = false, poisoned = false;
     const phases = { start: ['prepared', 'restored'], prepared: ['cutover', 'restored'], cutover: ['final', 'restored'] };
+    // A host whose complete expected view is identical in every phase and
+    // carries no route or named-outbound assertion is not affected by this
+    // operation. Its RPC would only replay the pinned static rules, so it is
+    // observed by the host bookends alone (pins, runtime, listeners, flock).
+    const staticHosts = unaffectedHosts(plan);
     const live = () => need(ordinary() && !poisoned && performance.now() < deadline);
     const authority = async () => { live(); need(await verify(operation) === true); live(); };
     return Object.freeze({ async observePath(phase, identity, pins) {
@@ -339,6 +355,7 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
                     const a = prior[profile], b = before[i][profile];
                     need(sameImage ? equal(a, b) : profile === 'main' && a.invocation !== b.invocation && a.netns === b.netns && a.executable === b.executable);
                 }
+                if (staticHosts.has(request.nodeId)) continue;
                 step = 'PATH_AUTHORITY';
                 await authority();
                 step = 'PATH_ROUTE_PROOF';
@@ -372,4 +389,4 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
     } });
 }
 
-module.exports = { planOrdinaryScopedPathObservations, createOrdinaryScopedPathObserver };
+module.exports = { planOrdinaryScopedPathObservations, createOrdinaryScopedPathObserver, unaffectedHosts };
