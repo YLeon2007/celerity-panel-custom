@@ -75,32 +75,55 @@ function isDomainUsable(domain, issuer) {
  * @param {string} ip
  * @param {number} [port=443]
  * @param {number} [timeoutMs=5000]
+ * @param {AbortSignal} [signal]
  * @returns {Promise<{ip, domain, issuer, ping}|null>}
  */
-function probeHost(ip, port = 443, timeoutMs = 5000) {
+function probeHost(ip, port = 443, timeoutMs = 5000, signal) {
     return new Promise(resolve => {
+        if (signal?.aborted) return resolve(null);
         const start = Date.now();
+        let socket;
+        let settled = false;
+        const finish = result => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(deadline);
+            signal?.removeEventListener('abort', abort);
+            socket?.destroy();
+            resolve(result);
+        };
+        const abort = () => finish(null);
+        // An inactivity timeout alone does not bound connection setup.
+        const deadline = setTimeout(abort, timeoutMs);
+        signal?.addEventListener('abort', abort, { once: true });
 
-        const socket = tls.connect({
-            host: ip,
-            port,
-            rejectUnauthorized: false,
-            ALPNProtocols: ['h2', 'http/1.1'],
-            minVersion: 'TLSv1.3',
-            maxVersion: 'TLSv1.3',
-            timeout: timeoutMs,
-        });
+        try {
+            socket = tls.connect({
+                host: ip,
+                port,
+                rejectUnauthorized: false,
+                ALPNProtocols: ['h2', 'http/1.1'],
+                minVersion: 'TLSv1.3',
+                maxVersion: 'TLSv1.3',
+                timeout: timeoutMs,
+            });
+            socket.on('error', abort);
+            socket.once('timeout', abort);
+            socket.once('end', abort);
+            socket.once('close', abort);
+            if (settled) return socket.destroy();
+            socket.setTimeout(timeoutMs);
+        } catch (_) {
+            return abort();
+        }
 
-        socket.setTimeout(timeoutMs);
-
-        socket.on('secureConnect', () => {
+        socket.once('secureConnect', () => {
+            if (settled) return;
             const ping   = Date.now() - start;
             const proto  = socket.getProtocol();
             const alpn   = socket.alpnProtocol;
             const cert   = socket.getPeerCertificate();
-            socket.destroy();
-
-            if (proto !== 'TLSv1.3' || alpn !== 'h2') return resolve(null);
+            if (proto !== 'TLSv1.3' || alpn !== 'h2') return abort();
 
             let domain = null;
 
@@ -121,13 +144,10 @@ function probeHost(ip, port = 443, timeoutMs = 5000) {
 
             const issuer = cert?.issuer?.O || cert?.issuer?.CN || 'unknown';
 
-            if (!isDomainUsable(domain, issuer)) return resolve(null);
+            if (!isDomainUsable(domain, issuer)) return abort();
 
-            resolve({ ip, domain, issuer, ping });
+            finish({ ip, domain, issuer, ping });
         });
-
-        socket.on('error',   () => { socket.destroy(); resolve(null); });
-        socket.on('timeout', () => { socket.destroy(); resolve(null); });
     });
 }
 
@@ -157,19 +177,31 @@ async function runPool(tasks, concurrency, signal) {
  * @param {{ip, domain, issuer, ping}} candidate - Result from probeHost
  * @param {number} port
  * @param {number} timeoutMs
+ * @param {AbortSignal} [signal]
  * @returns {Promise<object|null>}
  */
-async function verifyDomain(candidate, port, timeoutMs) {
+async function verifyDomain(candidate, port, timeoutMs, signal) {
     // The /24 prefix of the originally scanned IP
     const subnetPrefix = candidate.ip.split('.').slice(0, 3).join('.');
 
-    let resolvedIp;
-    try {
-        const { address } = await dns.lookup(candidate.domain, { family: 4 });
-        resolvedIp = address;
-    } catch {
-        return null;
-    }
+    const resolved = await new Promise(resolve => {
+        if (signal?.aborted) return resolve(null);
+        let settled = false;
+        const finish = value => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(deadline);
+            signal?.removeEventListener('abort', abort);
+            resolve(value);
+        };
+        const abort = () => finish(null);
+        const deadline = setTimeout(abort, timeoutMs);
+        signal?.addEventListener('abort', abort, { once: true });
+        Promise.resolve().then(() => signal?.aborted ? null : dns.lookup(candidate.domain, { family: 4 }))
+            .then(finish, abort);
+    });
+    if (!resolved || signal?.aborted) return null;
+    const resolvedIp = resolved.address;
 
     // Resolved IP must stay within the same /24 subnet we scanned.
     // Domains that resolve to a completely different network (CDN certs,
@@ -183,7 +215,7 @@ async function verifyDomain(candidate, port, timeoutMs) {
     }
 
     // DNS points to a different host within the same /24 — probe it too
-    const realResult = await probeHost(resolvedIp, port, timeoutMs);
+    const realResult = await probeHost(resolvedIp, port, timeoutMs, signal);
     if (!realResult || realResult.domain !== candidate.domain) return null;
 
     return { ...realResult, dnsMatch: true };
@@ -216,16 +248,16 @@ async function scanRange({ ip, port = 443, threads = 50, timeout = 5, onResult, 
     const tasks = hosts.map(host => async () => {
         if (signal?.aborted) return;
 
-        const candidate = await probeHost(host, port, timeout * 1000);
+        const candidate = await probeHost(host, port, timeout * 1000, signal);
         done++;
         if (onProgress) onProgress(done, total);
 
-        if (!candidate) return;
+        if (!candidate || signal?.aborted) return;
 
         // Verify domain resolves and is reachable at its real DNS address
         if (onVerifying) onVerifying();
-        const verified = await verifyDomain(candidate, port, timeout * 1000);
-        if (!verified) return;
+        const verified = await verifyDomain(candidate, port, timeout * 1000, signal);
+        if (!verified || signal?.aborted) return;
 
         results.push(verified);
         if (onResult) onResult(verified);

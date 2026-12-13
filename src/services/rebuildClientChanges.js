@@ -2,6 +2,7 @@
 
 const { isDeepStrictEqual: equal } = require('node:util');
 const { createHash, createPrivateKey, createPublicKey } = require('node:crypto');
+const { parseXrayAclPorts } = require('./configGenerator');
 const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 const { exactExtraRows, managedInboundSha256, matchesExtraReceipt, prepareExtraPublication, subscriberTag, publicationField }
     = require('./rebuildExtraInboundPublication');
@@ -144,6 +145,8 @@ function subscriberDenies(card, tags) {
     return (card.aclRules ?? []).filter(rule => typeof rule === 'string' && /^reject\(.+\)$/.test(rule)).map(rule => {
         const target = rule.slice(7, -1);
         return { type: 'field', outboundTag: 'block', inboundTag: tags, ...(target === 'all' ? { ruleTag: 'acl-catch-all' }
+            : target === 'protocol:bittorrent' ? { protocol: ['bittorrent'] }
+            : target.startsWith('port:') ? { port: parseXrayAclPorts(target.slice(5)) }
             : target.startsWith('geoip:') ? { ip: [target] }
             : { domain: [target.startsWith('geosite:') ? target : `full:${target}`] }) };
     });

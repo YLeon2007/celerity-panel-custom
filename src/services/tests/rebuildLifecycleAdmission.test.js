@@ -12,14 +12,14 @@ const extras = [extra('retained', 8443), extra('changed', 8444)];
 const main = (rows, nodeId = P) => rows.find(row => row.nodeId === nodeId && row.profile === 'main').config;
 const evaluate = input => admitLifecycle(structuredClone(input));
 
-function fixture(drop = false, { retained = true, direction = 'reverse' } = {}) {
+function fixture(drop = false, { retained = true, direction = 'reverse', aclRules } = {}) {
     const links = [{ _id: L, active: true, portalNode: P, bridgeNode: B, mode: direction,
         tunnelProtocol: 'vless', tunnelTransport: 'tcp', tunnelSecurity: 'none', tunnelEncryption: 'none', tunnelPort: 44000,
         tunnelUuid: '00000000-0000-4000-8000-000000000001' }];
     const cards = [P, B].map((_id, i) => ({ _id, type: 'xray', active: true, cascadeRole: i ? 'bridge' : 'portal',
         ip: `192.0.2.${i + 11}`, port: 443, xray: { inboundTag: 'clients', security: 'none', extraInbounds: [] } }));
     const card = cards[0];
-    card.aclRules = ['reject(geoip:private)', 'reject(geosite:example)', 'direct(all)', 'reject(example.invalid)'];
+    card.aclRules = aclRules ? [...aclRules] : ['reject(geoip:private)', 'reject(geosite:example)', 'direct(all)', 'reject(example.invalid)'];
     card.xray.extraInbounds = structuredClone(extras.filter(row => row.inboundTag === 'changed' ? drop : retained));
     const compose = () => composeRebuildProfiles({ nodes: cards, links });
     const preimages = compose();
@@ -40,6 +40,32 @@ for (const [name, drop] of [['add', false], ['drop', true]]) test(`${name}: real
     assert.deepEqual(evaluate({ ...input, request: { ...input.request, preview: false } }), evidence);
     input.card.xray.extraInbounds[0].label = 'changed display';
     assert.notEqual(evaluate(input).binding, evidence.binding);
+});
+
+test('add/drop admits exact port and BitTorrent denies with subscriber-only scope', () => {
+    const aclRules = ['reject(port:25,6000-6010)', 'direct(all)', 'reject(protocol:bittorrent)'];
+    for (const drop of [false, true]) {
+        const input = fixture(drop, { aclRules });
+        for (const preview of [true, false]) {
+            input.request.preview = preview;
+            assert.ok(evaluate(input)?.change);
+        }
+        for (const [rows, hasExtra] of [[input.preimages, drop], [input.candidates, !drop]]) {
+            const inboundTag = hasExtra ? ['clients', 'retained', 'changed'] : ['clients', 'retained'];
+            assert.deepEqual(main(rows).routing.rules.slice(0, 3), [
+                { type: 'field', inboundTag: ['API_INBOUND'], outboundTag: 'API' },
+                { type: 'field', inboundTag, outboundTag: 'block', port: '25,6000-6010' },
+                { type: 'field', inboundTag, outboundTag: 'block', protocol: ['bittorrent'] },
+            ]);
+        }
+        for (const rule of [main(input.preimages).routing.rules[1], main(input.candidates).routing.rules[1]]) {
+            rule.port = '26,6000-6010';
+        }
+        assert.equal(evaluate(input), undefined);
+        input.card.aclRules[0] = 'reject(port:0)';
+        for (const rows of [input.preimages, input.candidates]) main(rows).routing.rules[1].port = '0';
+        assert.equal(evaluate(input), undefined, 'a matching malformed selector is not a generated ACL');
+    }
 });
 
 test('first Add and last Drop; retained and changed receipt digests exclude only agent clients', () => {

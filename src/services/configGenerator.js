@@ -749,6 +749,15 @@ function buildVlessInbound(inbound, users, node, options) {
     };
 }
 
+function parseXrayAclPorts(ports) {
+    if (!ports.split(',').every(part => {
+        if (!/^[1-9]\d{0,4}(?:-[1-9]\d{0,4})?$/.test(part)) return false;
+        const [low, high = low] = part.split('-').map(Number);
+        return low <= high && high <= 65535;
+    })) throw new Error('Invalid ACL port');
+    return ports;
+}
+
 /**
  * Generate Xray JSON config for a node with all its users
  * @param {Object} node - Node document (with xray sub-object)
@@ -899,13 +908,7 @@ function generateXrayConfig(node, users, options = {}) {
                 routingRule.protocol = ['bittorrent'];
                 routingRule.inboundTag = vlessInboundTags;
             } else if (target.startsWith('port:')) {
-                const ports = target.slice(5);
-                if (!ports.split(',').every(part => {
-                    if (!/^[1-9]\d{0,4}(?:-[1-9]\d{0,4})?$/.test(part)) return false;
-                    const [low, high = low] = part.split('-').map(Number);
-                    return low <= high && high <= 65535;
-                })) throw new Error('Invalid ACL port');
-                routingRule.port = ports;
+                routingRule.port = parseXrayAclPorts(target.slice(5));
                 routingRule.inboundTag = vlessInboundTags;
             } else if (target.startsWith('geoip:')) {
                 routingRule.ip = [target];
@@ -2189,6 +2192,7 @@ module.exports = {
     generateNodeConfigACME,
     generateSystemdService,
     applyOutboundsAndAcl,
+    parseXrayAclPorts,
     generateXrayConfig,
     applyXrayApi,
     hasXrayMainClientRole,
