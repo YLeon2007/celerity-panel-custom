@@ -63,7 +63,8 @@ async function mount(t, { lang = 'en', saveResult, previewResult, saveGate, depl
     const locals = { t: key => i18n.t(key, lang), lang, locales, c3Rebuild: true, csrfToken: token, canManageLinks: true, panelToken: token };
     const errors = [], virtualConsole = new VirtualConsole();
     virtualConsole.on('jsdomError', err => errors.push(err));
-    const html = `${render(mapTemplate, locals)}${render(previewTemplate, locals)}<div id="toast" class="toast"></div>`;
+    const preview = render(previewTemplate, locals, { filename: path.join(root, 'views/partials/rebuild-preview.ejs') });
+    const html = `${render(mapTemplate, locals)}${preview}<div id="toast" class="toast"></div>`;
     const { window: w } = new JSDOM(`<!doctype html><html lang="${lang}"><body>${html}</body></html>`, {
         url: `${origin}/panel/nodes?map=modern`, runScripts: 'outside-only', virtualConsole,
     });

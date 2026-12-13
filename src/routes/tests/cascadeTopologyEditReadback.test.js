@@ -137,7 +137,19 @@ for (const [mode, transport, initial] of [
             rows.push(clone(row));
             return { acknowledged: true, insertedId: row._id };
         });
-        const dbSession = new class FixtureTransaction {}();
+        let active = false, commits = 0, closed = 0;
+        const dbSession = new class FixtureTransaction {
+            transaction = { transition(state) { assert.equal(state, 'TRANSACTION_COMMITTED'); active = false; } };
+            startTransaction(options) {
+                assert.equal(active, false);
+                assert.equal(options.readConcern.level, 'snapshot');
+                assert.equal(options.writeConcern.w, 'majority');
+                active = true;
+            }
+            inTransaction() { return active; }
+            async abortTransaction() { active = false; }
+            async endSession() { assert.equal(active, false); closed++; }
+        }();
         const writes = t.mock.method(Link.collection, 'updateOne', async (filter, update, options) => {
             if (Object.hasOwn(update.$set ?? {}, 'rebuildApplied')) assert.equal(options.session, dbSession);
             const row = rows.find(doc => matches(doc, filter));
@@ -152,7 +164,12 @@ for (const [mode, transport, initial] of [
         const transaction = t.mock.method(Link.db, 'transaction', fn => fn(dbSession));
         let lock;
         const locks = makeLocks({
-            async insertOne(row) { assert.equal(lock, undefined); lock = clone(row); },
+            async insertOne(row, options) {
+                assert.equal(lock, undefined);
+                if (!row.allowStaleUnlock) assert.equal(options.writeConcern.w, 'majority');
+                lock = clone(row);
+                return { acknowledged: true };
+            },
             async findOne(filter) { return lock && matches(lock, filter) ? clone(lock) : null; },
             async deleteMany(filter) {
                 assert.ok(lock && matches(lock, filter));
@@ -167,6 +184,8 @@ for (const [mode, transport, initial] of [
         t.mock.method(require('../../services/configGenerator'), 'buildPanelInlineCertificate', () => null);
         const removals = t.mock.method(Link.collection, 'deleteMany', async (filter, options) => {
             assert.equal(options.session, dbSession);
+            assert.ok(active && lock?.allowStaleUnlock === false);
+            assert.deepEqual(Object.keys(filter), ['_id']);
             assert.ok(matches(rows[0], filter));
             rows.pop();
             return { acknowledged: true, deletedCount: 1 };
@@ -357,7 +376,23 @@ for (const [mode, transport, initial] of [
         assert.deepEqual(await plan(), withMarker, 'teardown plan cannot depend on pending badge');
         row[marker] = true;
         assert.equal(withMarker.allowed, true);
+        const starts = t.mock.method(Link.db, 'startSession', async () => dbSession);
+        t.mock.method(Link.db, 'getClient', () => ({ db(name) {
+            assert.equal(name, 'admin');
+            return { async command(cmd, { session }) {
+                assert.equal(session, dbSession);
+                assert.equal(cmd.commitTransaction, 1);
+                assert.equal(cmd.writeConcern.w, 'majority');
+                assert.ok(active && lock?.allowStaleUnlock === false);
+                assert.equal(removals.mock.callCount(), 1);
+                commits++;
+                return { ok: 1 };
+            } };
+        } }));
         await send('DELETE', linkPath, { expectedPreview: withMarker.previewId });
+        assert.deepEqual([starts.mock.callCount(), commits, closed], [1, 1, 1]);
+        assert.equal(lock, undefined);
+        assert.equal(transaction.mock.callCount(), previousSettlements + 1);
         assert.equal(removals.mock.callCount(), 1);
         assert.equal(rows.length, 0);
         assert.ok(!JSON.stringify([...profiles]).includes(marker));

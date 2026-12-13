@@ -73,6 +73,11 @@ function fixture(t, mode = 'forward', unlink = false, useDraftModel = false) {
     const profiles = new Map(composeRebuildProfiles({ nodes: nodeRows, links: unlink ? rows : [], usersByNode })
         .map(p => [`${p.nodeId}:${p.profile}`, p.config]));
     const Node = { find: filter => query(() => inventory.filter(row => {
+        if (filter.$or) return filter.$or.some(branch => {
+            if (branch._id) return branch._id.$in.includes(row._id);
+            assert.deepEqual(Object.keys(branch), [PIN_FIELD]);
+            return row[PIN_FIELD]?.some(pin => branch[PIN_FIELD].$in.includes(pin));
+        });
         if (filter['xray.extraInbounds.relayExitNodeId']) {
             assert.deepEqual(filter, { 'xray.extraInbounds.relayExitNodeId': { $ne: null } });
             return row.xray?.extraInbounds?.some(extra => extra.relayExitNodeId != null);

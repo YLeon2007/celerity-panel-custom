@@ -15,7 +15,12 @@ function fixture(t, tag = 'vless-in') {
             realityDest: 'cover.invalid:443', realitySni: ['cover.invalid'],
             realityPrivateKey: Buffer.alloc(32, 1).toString('base64url'), realityShortIds: ['aabb'] } };
     const original = JSON.parse(generator.generateXrayConfigWithApi(node, []));
-    const model = rows => ({ find: () => ({ select() { return this; }, lean: async () => structuredClone(rows) }) });
+    const model = rows => ({ find: () => ({
+        select() { return this; },
+        read(mode) { assert.equal(mode, 'primary'); return this; },
+        readConcern(level) { assert.equal(level, 'majority'); return this; },
+        lean: async () => structuredClone(rows),
+    }) });
     const f = { original, writes: 0 };
     const write = () => { f.writes++; assert.fail('unexpected dispatch'); };
     const service = createRebuildService({ Node: model([node]), Link: model([]), State: model([]),

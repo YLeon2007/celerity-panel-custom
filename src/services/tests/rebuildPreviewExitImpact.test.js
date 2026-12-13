@@ -104,7 +104,9 @@ test('Remove warns at the indirectly disconnected portal, not the relay or bridg
     assert.deepEqual(Object.keys(result).sort(), ['allowed', 'nodes', 'previewId', 'removal']);
     assert.equal(result.removal, true);
     for (const n of result.nodes) {
-        assert.deepEqual(Object.keys(n).sort(), n.nodeId === portal ? ['exitImpact', 'nodeId', 'profiles', 'role'] : ['nodeId', 'profiles', 'role']);
+        assert.deepEqual(Object.keys(n).sort(), n.nodeId === portal
+            ? ['exitImpact', 'nodeId', 'portalExitChange', 'profiles', 'role'] : ['nodeId', 'profiles', 'role']);
+        if (n.nodeId === portal) assert.deepEqual(n.portalExitChange, { before: { nodeId: exit, name: exit }, after: null });
         assert.equal(n.profiles.length, 2);
         for (const p of n.profiles) {
             assert.deepEqual(Object.keys(p).sort(), ['change', 'profile', 'protectedChanged', 'sections']);
