@@ -162,3 +162,47 @@ test('rejects generation drift and premature retirement checks', async () => {
     await assert.rejects(h.observer.observePath('prepared', { ...h.identity, planDigest: sha('another plan') }, h.pins('prepared')), /PATH_UNPROVED/);
     assert.deepEqual(h.calls, []);
 });
+
+test('route RPC is limited to hosts whose expected view changes or carries route assertions', async () => {
+    const { unaffectedHosts } = require('../rebuildOrdinaryScopedPathProof');
+    const f = fixture();
+    const fixed = unaffectedHosts(f.plan);
+    for (const nodeId of fixed) {
+        const host = view(f.plan, 'restored', nodeId);
+        assert.equal(host.routes.length, 0);
+        assert.equal(host.named.length, 0);
+        for (const phase of ['prepared', 'cutover', 'final']) {
+            const { gaps: _a, ...other } = view(f.plan, phase, nodeId), { gaps: _b, ...base } = host;
+            assert.deepEqual(other, base);
+        }
+    }
+    for (const phase of ['prepared', 'cutover', 'final']) {
+        const result = await f.observer.observePath(phase, f.identity, f.pins(phase));
+        assert.equal(result.hosts.length, f.plan[phase].hosts.length);
+    }
+    const rpcHosts = new Set(f.calls.filter(([kind]) => kind === 'rpc').map(([, request]) => request.nodeId));
+    for (const nodeId of fixed) assert(!rpcHosts.has(nodeId), `static host ${nodeId} received a route RPC`);
+    for (const { nodeId } of f.plan.prepared.hosts) if (!fixed.has(nodeId)) assert(rpcHosts.has(nodeId), `changed host ${nodeId} skipped`);
+    const reads = f.calls.filter(([kind]) => kind === 'read').map(([, request]) => request.nodeId);
+    for (const { nodeId } of f.plan.prepared.hosts) assert(reads.includes(nodeId), `host ${nodeId} lost its bookend reads`);
+    console.log('# fixture static hosts', fixed.size, 'of', f.plan.prepared.hosts.length);
+});
+
+test('a host is static only when every phase view is identical', () => {
+    const { unaffectedHosts } = require('../rebuildOrdinaryScopedPathProof');
+    const host = (nodeId, extra = {}) => ({ nodeId, pins: { main: 'a', bridge: 'b' }, listeners: [], routes: [], named: [],
+        orderedRules: [['', 'API']], configuredOutbounds: ['block'], gaps: [], apiPort: 61000, bridgeActive: false, direct: null, ...extra });
+    const plan = phase => ({ hosts: [host('x'), host('y', phase === 'cutover' ? { pins: { main: 'c', bridge: 'b' } } : {}),
+        host('z', { routes: [{ context: {}, outboundTag: 'out' }] })] });
+    const fixed = unaffectedHosts({ restored: plan('restored'), prepared: plan('prepared'), cutover: plan('cutover'), final: plan('final') });
+    assert.deepEqual([...fixed], ['x']);
+    // A phase-only observation gap (e.g. a carrier now transiting the bridge router) does not create an RPC assertion.
+    const gapped = phase => ({ hosts: [host('x', phase === 'cutover' ? { gaps: [{ profile: 'bridge', inboundTag: 't', observation: 'bridge-router-no-api' }] } : {})] });
+    assert.deepEqual([...unaffectedHosts({ restored: gapped('restored'), prepared: gapped('prepared'), cutover: gapped('cutover'), final: gapped('final') })], ['x']);
+    // Any listener, pin, rule or outbound change keeps the RPC.
+    for (const change of [{ listeners: [{ profile: 'main', tag: 't', port: 1, network: 'tcp', present: true }] }, { orderedRules: [['', 'API'], ['r', 'o']] },
+        { configuredOutbounds: ['block', 'new'] }, { apiPort: 61001 }, { bridgeActive: true }]) {
+        const changed = phase => ({ hosts: [host('x', phase === 'final' ? change : {})] });
+        assert.deepEqual([...unaffectedHosts({ restored: changed('restored'), prepared: changed('prepared'), cutover: changed('cutover'), final: changed('final') })], []);
+    }
+});

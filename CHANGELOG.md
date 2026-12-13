@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.6.57.1 — Проверка маршрута только на затронутых узлах / Route check only on affected nodes
+
+### RU
+
+- Выбор выхода дополнительного входа через релей больше не упирается в узлы, которые эта операция не меняет. Раньше Preview запускал проверку маршрутов Xray на каждом узле всей связанной сети портала, включая выход по умолчанию через другой релей. На медленном узле передача проверочной программы (4,5 МБ) не укладывалась в 30 секунд, и Preview отказывал с `PATH_EXEC timeout` на узле вне нового пути.
+- Теперь проверка маршрутов запускается только на узлах, у которых ожидаемое состояние меняется между фазами или есть проверяемые маршруты. Остальные узлы по-прежнему проходят полные проверки целостности до и после: хеши и поколения конфигураций, процессы Xray, слушатели и блокировка.
+- Пример: «Портал США → rl02 → Шлюз Латвия старая» больше не проверяет маршруты на «США 62yun.ru» и на самом шлюзе.
+
+### EN
+
+- Choosing a relay exit for an extra inbound is no longer blocked by nodes the operation does not change. Preview used to run the Xray route proof on every node of the portal's connected network, including the default exit through another relay. On a slow node the 4.5 MB proof upload did not fit into 30 seconds and Preview refused with `PATH_EXEC timeout` on a node outside the new path.
+- The route proof now runs only on nodes whose expected state changes between phases or that carry route assertions. All other nodes keep the full before/after integrity checks: config hashes and generations, Xray processes, listeners and the lock.
+
 ## v1.6.57 — Выходы дополнительных входов и ключи SSH / Extra inbound routes and SSH host keys
 
 ### RU
