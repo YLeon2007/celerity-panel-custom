@@ -1135,6 +1135,40 @@ for (const offlineAfter of ['held', 'promote', 'intent']) test(`mounted scoped A
     else assert.deepEqual([faults.journal.read(id).status, faults.journal.read(id).pending], ['not-dispatched', null]);
 });
 
+test('mounted first native read refusal hands back the real scoped owner and admits a fresh Preview without Resolve', async t => {
+    const reason = 'REBUILD_MAIN_RUNTIME_UNPROVED', checkId = 'runtime-proof-route';
+    const host = scopedHostModel(action => action === 'read' && { ok: false, reason, checkId });
+    const { send, app, journal, store, PATHS, snapshot } = await mountStockScoped(t, host.prepareNative,
+        { business: true, hostWindow: host.hostWindow });
+    const before = snapshot();
+    const preview = await send('/rebuild/preview', { linkId: FIRST });
+    assert.deepEqual([preview.status, preview.body.allowed], [200, true]);
+    const id = randomUUID();
+    const apply = await send(`/links/${FIRST}/deploy`, { expectedPreview: preview.body.previewId }, id);
+    const saved = createFileCutoverJournal({ directory: PATHS.journal }).read(id);
+    const { nodeId, phase } = saved.plan.steps[0];
+    const detail = { code: `STEP:${phase}:NATIVE_STEP:${nodeId}`, nodeId, action: 'read', reason, checkId };
+    const refusal = { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', detail };
+    assert.deepEqual([apply.status, apply.body.applyOutcome, apply.body.transitRefusal], [409, 'not-dispatched', refusal]);
+    assert.deepEqual([apply.body.error.handbackConfirmed, apply.body.error.retryAllowed, apply.body.error.failure],
+        [true, false, { phase: 'read', reason, nodeId, checkId }]);
+    assert.deepEqual([saved.status, saved.pending, saved.initialReadRefusal?.detail], ['not-dispatched', null, detail]);
+    assert.equal(saved.initialReadRefusal.stepId, 'step-1');
+    assert.match(saved.initialReadRefusal.intentHead, /^[a-f0-9]{64}$/);
+    assert.equal(store.owner, undefined);
+    assert.equal(store.commits.length, 0);
+    assert.deepEqual(snapshot(), before);
+    assert.deepEqual(host.frames.filter(([, action]) => !['hold', 'abort'].includes(action)), [[nodeId, 'read']]);
+    const polled = await app.poll(id);
+    assert.deepEqual([polled.body.status, polled.body.error, polled.body.transitRefusal], ['failed', 'refused', refusal]);
+    assert.deepEqual(journal.rows.get(id).transitRefusal, refusal);
+    assert.deepEqual((await app.status(id)).body, { operationId: id, status: 'not-dispatched' });
+    const again = await send('/rebuild/preview', { linkId: FIRST });
+    assert.deepEqual([again.status, again.body.allowed], [200, true]);
+    assert.equal(store.owner, undefined);
+    assert.deepEqual(snapshot(), before);
+});
+
 test('mounted scoped Apply projects runtime reads through the HTTP and operation journal dispositions', async t => {
     const journal = persistence();
     const { locks, trace } = dbModel([], []);
