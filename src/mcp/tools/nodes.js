@@ -16,6 +16,7 @@ const cryptoService = require('../../services/cryptoService');
 const logger = require('../../utils/logger');
 const { isXrayBridge, setupXrayForRole } = require('../../services/xrayNodeAutoSetup');
 const { withNodeWrite, deleteStockNode, assertNodeEditAllowed, describeRoleError } = require('../../services/rebuildRelayRoleGuard');
+const nodeIpv6 = require('../../services/rebuildNodeIpv6');
 const { extraPublicationUnset } = require('../../services/rebuildExtraInboundPublication');
 const { rejectForeignExtraInboundExit, carryExtraInboundExits } = require('../../services/rebuildExtraInboundExitStore');
 const { EXTRA_INBOUND_EXIT_INVALID } = require('../../services/rebuildExtraInboundExits');
@@ -109,11 +110,13 @@ const xrayConfigZ = z.object({
 });
 
 const manageNodeSchema = z.object({
-    action: z.enum(['create', 'update', 'delete', 'sync', 'setup', 'reset_status', 'update_config', 'setup_port_hopping', 'generate_xray_keys']),
+    action: z.enum(['create', 'update', 'delete', 'sync', 'setup', 'reset_status', 'update_config', 'setup_port_hopping', 'generate_xray_keys', 'detect_ipv6']),
     id: z.string().optional().describe('Node MongoDB _id (required for all except create)'),
     data: z.object({
         name: z.string().optional(),
         ip: z.string().optional().describe('IPv4/IPv6 of the host (required for hysteria/xray; ignored for virtual)'),
+        ipv6: z.string().max(64).optional().describe('Rebuild only. Edit the listening IPv6 of a saved Xray node with an IPv6-only update; empty string clears it.'),
+        expectedIpv6: z.string().max(64).optional().describe('Optional previous IPv6 for an IPv6-only update; empty string means absent.'),
         domain: z.string().optional(),
         sni: z.string().optional(),
         port: z.number().optional(),
@@ -329,7 +332,8 @@ async function manageNode(args, emit, translate) {
         if (error?.code === EXTRA_INBOUND_EXIT_INVALID) return { code: 400, error: 'Extra inbound exits can only be edited on the Rebuild portal card.' };
         if (error instanceof RealityGuardConflictError) return { error: error.message, code: 409 };
         if (error instanceof RealityGuardInputError) return { error: error.message, code: 400 };
-        const conflict = describeRoleError(error, [PROTECTED, UNAVAILABLE].includes(error?.code) ? translate : undefined);
+        const conflict = nodeIpv6.describeNodeIpv6Error(error, translate)
+            ?? describeRoleError(error, [PROTECTED, UNAVAILABLE].includes(error?.code) ? translate : undefined);
         if (!conflict) throw error;
         const { status, message, code, ...details } = conflict;
         return { error: message, code: status, reason: code, ...details };
@@ -478,6 +482,7 @@ async function manageNodeAction(args, emit, translate) {
 
         case 'update': {
             if (!id) throw new Error('id is required for update');
+            if (nodeIpv6.hasIpv6Edit(data)) return { success: true, node: await nodeIpv6.saveNodeIpv6(id, data) };
             const allowed = [
                 'name', 'domain', 'sni', 'port', 'portRange', 'statsPort', 'groups', 'ssh', 'paths',
                 'settings', 'active', 'rankingCoefficient', 'country', 'comment', 'cascadeRole', 'type',
@@ -607,6 +612,9 @@ async function manageNodeAction(args, emit, translate) {
             logger.info(`[MCP] Updated node ${node.name}`);
             return { success: true, node: redactNode(node) };
         }
+
+        case 'detect_ipv6':
+            return { success: true, ...await nodeIpv6.detectNodeIpv6(id, data) };
 
         case 'delete': {
             if (!id) throw new Error('id is required for delete');

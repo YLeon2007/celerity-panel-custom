@@ -22,6 +22,10 @@
                 </div>
             </div>
 
+            <% if (locals.c3Rebuild === true && node?._id && node.type === 'xray' && locals.csrfToken) { %>
+                <%- include('rebuild-ipv6') %>
+            <% } %>
+
             <div class="form-group">
                 <label for="comment"><%= t('nodes.comment') %></label>
                 <input type="text" id="comment" name="comment"

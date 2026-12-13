@@ -1,0 +1,103 @@
+<div class="form-group" id="nodeIpv6" data-node-id="<%= node._id %>" data-csrf="<%= csrfToken %>"
+     data-checking="<%= t('nodes.rebuildIpv6Checking') %>" data-choose="<%= t('nodes.rebuildIpv6Choose') %>"
+     data-none="<%= t('nodes.rebuildIpv6None') %>" data-no-tool="<%= t('nodes.rebuildIpv6NoTool') %>"
+     data-saving="<%= t('nodes.rebuildIpv6Saving') %>" data-saved="<%= t('nodes.rebuildIpv6Saved') %>"
+     data-detect-failed="<%= t('nodes.rebuildIpv6DetectFailed') %>" data-save-unknown="<%= t('nodes.rebuildIpv6SaveUnknown') %>">
+    <label for="nodeIpv6Address"><%= t('nodes.rebuildIpv6Address') %></label>
+    <%# The main card form must never submit this value as a side effect. %>
+    <div class="input-with-button">
+        <input type="text" id="nodeIpv6Address" value="<%= node.ipv6 || '' %>" maxlength="64"
+               autocomplete="off" spellcheck="false" dir="ltr">
+        <button type="button" class="btn btn-sm" data-detect><%= t('nodes.rebuildIpv6Detect') %></button>
+        <button type="button" class="btn btn-sm btn-primary" data-save disabled><%= t('nodes.rebuildIpv6Save') %></button>
+    </div>
+    <small><%= t('nodes.rebuildIpv6Hint') %></small>
+    <div role="status" aria-live="polite"></div>
+    <div data-choices style="display:flex;flex-wrap:wrap;gap:6px"></div>
+</div>
+<script>
+(() => {
+    const editor = document.getElementById('nodeIpv6');
+    const input = editor.querySelector('input');
+    const detect = editor.querySelector('[data-detect]');
+    const save = editor.querySelector('[data-save]');
+    const status = editor.querySelector('[role=status]');
+    const choices = editor.querySelector('[data-choices]');
+    const labels = editor.dataset;
+    let saved = input.value;
+    let busy = false;
+    let refreshRequired = false;
+    const updateButtons = () => {
+        detect.disabled = busy;
+        save.disabled = busy || refreshRequired || input.value.trim() === saved;
+    };
+    input.addEventListener('input', updateButtons);
+    input.addEventListener('keydown', event => {
+        if (event.key !== 'Enter') return;
+        event.preventDefault();
+        if (!save.disabled) save.click();
+    });
+
+    async function post(action, body, fallback) {
+        status.textContent = action === 'ipv6' ? labels.saving : labels.checking;
+        choices.replaceChildren();
+        busy = true;
+        input.readOnly = action === 'ipv6';
+        updateButtons();
+        try {
+            const response = await fetch(`/panel/nodes/${encodeURIComponent(labels.nodeId)}/${action}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': labels.csrf },
+                body: JSON.stringify(body),
+                signal: AbortSignal.timeout(30000),
+            });
+            const data = await response.json();
+            if (!response.ok || data.success !== true) {
+                const refused = response.status >= 400 && response.status < 500;
+                if (action === 'ipv6' && (!refused || data.code === 'REBUILD_NODE_IPV6_STALE')) refreshRequired = true;
+                status.textContent = refused && typeof data.error === 'string' ? data.error : fallback;
+                return null;
+            }
+            return data;
+        } catch (_) {
+            if (action === 'ipv6') refreshRequired = true;
+            status.textContent = fallback;
+            return null;
+        } finally {
+            busy = false;
+            input.readOnly = false;
+            updateButtons();
+        }
+    }
+
+    detect.addEventListener('click', async () => {
+        if (busy) return;
+        const result = await post('detect-ipv6', {}, labels.detectFailed);
+        if (!result) return;
+        if (result.toolMissing || !result.addresses.length) {
+            status.textContent = result.toolMissing ? labels.noTool : labels.none;
+            return;
+        }
+        status.textContent = labels.choose;
+        for (const address of result.addresses) {
+            const choice = document.createElement('button');
+            choice.type = 'button';
+            choice.className = 'btn btn-sm';
+            choice.textContent = address;
+            choice.addEventListener('click', () => {
+                input.value = address;
+                updateButtons();
+            });
+            choices.appendChild(choice);
+        }
+    });
+    save.addEventListener('click', async () => {
+        if (save.disabled) return;
+        const result = await post('ipv6', { ipv6: input.value, expectedIpv6: saved }, labels.saveUnknown);
+        if (!result) return;
+        saved = input.value = result.ipv6;
+        status.textContent = labels.saved;
+        updateButtons();
+    });
+})();
+</script>

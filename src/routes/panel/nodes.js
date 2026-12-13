@@ -42,6 +42,7 @@ const { rebuildL2tpScriptVersion } = require('./rebuildL2tpObservation');
 const { ACCOUNT_EXIT_ASSIGNED, ACCOUNT_EXIT_ASSIGNED_KEY } = require('../../services/rebuildAccountExitGuard');
 const { identityChanged } = require('./rebuildRelayAdmission');
 const portalIdentity = require('../../services/rebuildPortalIdentity');
+const nodeIpv6 = require('../../services/rebuildNodeIpv6');
 
 const {
     render,
@@ -822,6 +823,24 @@ router.post(portalIdentityProbePath, portalIdentityCsrf, portalIdentityHandler((
 }));
 router.all(portalIdentityPath, (_req, res) => portalIdentityError(res.set('Allow', 'GET, HEAD, POST'), 405, 'METHOD_NOT_ALLOWED'));
 router.all(portalIdentityProbePath, (_req, res) => portalIdentityError(res.set('Allow', 'POST'), 405, 'METHOD_NOT_ALLOWED'));
+
+function nodeIpv6Handler(action) {
+    return async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        try {
+            res.json({ success: true, ...await action(req.params.id, req.body) });
+        } catch (error) {
+            const refusal = nodeIpv6.describeNodeIpv6Error(error, res.locals.t) ?? describeRoleError(error, res.locals.t);
+            if (refusal) return res.status(refusal.status).json({ code: refusal.code, error: refusal.message });
+            res.status(500).json({ error: 'IPv6 request failed' });
+        }
+    };
+}
+router.post('/nodes/:id/detect-ipv6', requirePanelCsrf, nodeIpv6Handler(nodeIpv6.detectNodeIpv6));
+router.post('/nodes/:id/ipv6', requirePanelCsrf, nodeIpv6Handler(async (id, body) => {
+    const node = await nodeIpv6.saveNodeIpv6(id, body, { requireExpected: true });
+    return { ipv6: node.ipv6 ?? '' };
+}));
 
 router.post('/nodes/:id/reality-guard', requirePanelCsrf, async (req, res) => {
     const path = `/panel/nodes/${req.params.id}`;

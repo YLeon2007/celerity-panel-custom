@@ -29,13 +29,14 @@ const { requirePanelCsrf } = require('./panel/csrf');
 const { rejectForeignExtraInboundExit, carryExtraInboundExits, hasStoredExtraInboundExit } = require('../services/rebuildExtraInboundExitStore');
 const { extraPublicationUnset } = require('../services/rebuildExtraInboundPublication');
 const { EXTRA_INBOUND_EXIT_INVALID } = require('../services/rebuildExtraInboundExits');
+const nodeIpv6 = require('../services/rebuildNodeIpv6');
 
 function sendNodeWriteConflict(res, error) {
     if (error?.code === EXTRA_INBOUND_EXIT_INVALID) {
         res.status(400).json({ code: error.code, error: 'Extra inbound exits can only be edited on the Rebuild portal card.' });
         return true;
     }
-    const conflict = describeRoleError(error, res.locals.t);
+    const conflict = nodeIpv6.describeNodeIpv6Error(error, res.locals.t) ?? describeRoleError(error, res.locals.t);
     if (!conflict) return false;
     const { status, message, ...details } = conflict;
     res.status(status).json({ error: message, ...details });
@@ -416,8 +417,12 @@ router.post('/', requireScope('nodes:write'), async (req, res) => {
 /**
  * PUT /nodes/:id - Обновить ноду
  */
-router.put('/:id', requireScope('nodes:write'), async (req, res) => {
+router.put('/:id', requireScope('nodes:write'), (req, res, next) => {
+    if (nodeIpv6.hasIpv6Edit(req.body) && req.session?.authenticated) return requirePanelCsrf(req, res, next);
+    next();
+}, async (req, res) => {
     try {
+        if (nodeIpv6.hasIpv6Edit(req.body)) return res.json(await nodeIpv6.saveNodeIpv6(req.params.id, req.body));
         rejectForeignExtraInboundExit(req.body);
         rejectDottedGuard(req.body, 'xray.realityGuard');
         const allowedUpdates = [
@@ -599,6 +604,18 @@ router.put('/:id', requireScope('nodes:write'), async (req, res) => {
         if (error instanceof RealityGuardInputError) return res.status(400).json({ error: error.message });
         logger.error('[Nodes API] Update node failed');
         res.status(500).json({ error: 'Failed to update node' });
+    }
+});
+
+router.post('/:id/detect-ipv6', requireScope('nodes:write'), (req, res, next) => {
+    if (req.session?.authenticated) return requirePanelCsrf(req, res, next);
+    next();
+}, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        res.json({ success: true, ...await nodeIpv6.detectNodeIpv6(req.params.id, req.body) });
+    } catch (error) {
+        if (!sendNodeWriteConflict(res, error)) res.status(502).json({ error: 'IPv6 detection failed' });
     }
 });
 
