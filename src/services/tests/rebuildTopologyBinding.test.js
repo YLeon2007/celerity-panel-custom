@@ -36,6 +36,7 @@ const wireKey = n => Buffer.from(`synthetic-public-key-blob-${n}`);
 const digest = key => createHash('sha256').update(key).digest('hex');
 const blank = () => ({ inbounds: [], outbounds: [], routing: { rules: [] } });
 const query = fn => ({ select() { return this; }, sort() { return this; }, read() { return this; },
+    maxTimeMS(ms) { assert.equal(ms, 5000); return this; },
     readConcern() { return this; }, session() { return this; }, async lean() { return structuredClone(fn()); } });
 const accountNetworkOk = backupId => [0, `${JSON.stringify({ ok: true, backupId, proof: 'a'.repeat(64) })}\n`, ''];
 const profileRead = path => `if test -f ${path}; then cat ${path}; elif test ! -e ${path}; then printf 'C3_CLASSIC_PROFILE_ABSENT'; else exit 1; fi`;
@@ -597,6 +598,8 @@ for (const [label, mutate, code] of [
     test(`Apply refuses ${label} with no writes anywhere (held reentry and injected connector)`, async t => {
         const f = fixture(t, { injected: true });
         const preview = await f.service.execute({ ...f.request, preview: true, remove: true });
+        assert.equal(preview.allowed, true);
+        assert.equal(preview.removal, true);
         f.effects.length = f.sessions.length = f.commands.length = f.probes.length = 0;
         mutate(f);
         const before = structuredClone(f.hosts.map(h => h.files));

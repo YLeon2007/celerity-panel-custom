@@ -189,9 +189,8 @@ function profilePreview(before, after, profile, protectBridge = false) {
         && !equal(protectedInterfaces(before ?? { inbounds: [] }), protectedInterfaces(after));
     return {profile, change:!before?'create':sections.length?'replace':'unchanged', ...(legacy&&native&&!after.reverse?{tunnelMigration:'legacy-to-vless-reverse'}:{}),sections:sections.filter(k=>['inbounds','outbounds','routing','reverse','log','api','stats','policy','dns','observatory'].includes(k)).sort(),protectedChanged};
 }
-// DELETE retains the old endpoint row (a rebuild-only desired tombstone) until
-// readback succeeds for the whole original component. A fresh Apply uses the
-// same inventory after a crash. No operation replay or startup worker.
+// Exact DELETE keeps the original link until verified settlement. Legacy
+// tombstones are still included when reconciling the original component.
 const runRebuild = (d, req) => runGraph(d, req);
 const runRetireGraph = (d, req) => runGraph(d, req, true);
 async function runGraph(d, req, retire = false) {
@@ -822,7 +821,7 @@ async function runGraph(d, req, retire = false) {
     }); } catch (error) {
         if(!exactRemoval||removalStarted)throw error;
         const detail=error?.removalRefusal;
-        if(detail?.code===error.code&&typeof detail.nodeId==='string'&&/^[a-f0-9]{24}$/.test(detail.nodeId))
+        if(typeof detail?.code==='string'&&detail.code===error.code&&typeof detail.nodeId==='string'&&/^[a-f0-9]{24}$/.test(detail.nodeId))
             return refuseRemoval(removalBlock(detail.code,detail.nodeId,detail.nodeName));
         throw beforeDeleteDispatch(error);
     }

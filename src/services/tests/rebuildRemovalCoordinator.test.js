@@ -66,6 +66,17 @@ function fixture({drop = false, outcome = 'applied'} = {}) {
     return {d, req, effects, links, live, drift:() => version++};
 }
 
+test('untyped read failures preserve their identity before removal dispatch', async () => {
+    const {d,req,effects} = fixture();
+    const preview = await runRebuild(d,{...req,preview:true});
+    const cause = new Error('inventory read failed');
+    d.links = async () => { throw cause; };
+    await assert.rejects(runRebuild(d,{...req,preview:true}), error => error === cause);
+    const confirm = {...req,preview:false,expectedPreview:preview.previewId};
+    await assert.rejects(runRebuild(d,confirm), error => error === cause && deleteRefusedBeforeDispatch(error,confirm));
+    assert.deepEqual(effects,[]);
+});
+
 test('ordinary deletion shows fallbacks and hashes the exact plan before atomic settlement', async () => {
     const {d,req,effects,drift} = fixture();
     const preview = await runRebuild(d,{...req,preview:true});

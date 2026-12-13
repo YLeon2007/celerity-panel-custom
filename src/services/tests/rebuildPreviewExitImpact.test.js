@@ -1,6 +1,5 @@
 'use strict';
 
-const { operationErrorMessage: copy } = require('../../services/rebuildOperationErrors');
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
@@ -19,7 +18,7 @@ const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/re
 const { request } = require('./helpers/rebuildPanelRequest');
 
 const nodes = ['portal', 'relay', 'bridge', 'bridge', 'portal'].map((cascadeRole, i) => ({
-    _id: `node-${i}`, type: 'xray', cascadeRole, active: true, ip: `192.0.2.${i + 1}`, port: 23000 + i,
+    _id: String(i + 1).repeat(24), type: 'xray', cascadeRole, active: true, ip: `192.0.2.${i + 1}`, port: 23000 + i,
     xray: { security: 'none', transport: 'tcp', inboundTag: `clients-${i}`, apiPort: 24000 + i },
 }));
 const [portal, relay, exit, alternative, otherPortal] = nodes.map(n => n._id);
@@ -38,6 +37,7 @@ const compose = links => composeRebuildProfiles({ nodes, links, usersByNode: { [
 function fixture(t, links, observed = compose(links), inventory = nodes, serialEnabled = false, updateLink) {
     t.mock.method(generator, 'buildPanelInlineCertificate', () => null);
     const query = rows => ({ select() { return this; }, read() { return this; }, readConcern() { return this; },
+        maxTimeMS(ms) { assert.equal(ms, 5000); return this; },
         lean: async () => structuredClone(rows) });
     const effects = [], checks = [];
     const noEffect = name => () => { effects.push(name); assert.fail(`Unexpected effect: ${name}`); };
@@ -173,14 +173,20 @@ test('Remove warns only the affected portal when removing its direct exit to a s
 test('Remove keeps the no-exit warning and the existing protected-client refusal', async t => {
     const direct = link(4, portal, exit);
     const observed = compose([direct]);
-    observed.find(p => p.nodeId === portal && p.profile === 'main').config.inbounds.find(i => i.tag === 'clients-0').port++;
     const preview = fixture(t, [direct], observed);
+    const fresh = await preview(direct);
+    assert.equal(fresh.allowed, true);
+    assert.ok(fresh.previewId);
+    observed.find(p => p.nodeId === portal && p.profile === 'main').config.inbounds.find(i => i.tag === 'clients-0').port++;
     const result = await preview(direct);
     assert.equal(result.allowed, false);
     assert.deepEqual(impact(result), { [portal]: 'lost' });
-    const response = await preview.confirmRemove(direct, result.previewId);
+    assert.equal(result.removalRefusal.code, 'REBUILD_CLIENT_CHANGE');
+    assert.equal(Object.hasOwn(result, 'previewId'), false);
+    const response = await preview.confirmRemove(direct, fresh.previewId);
     assert.equal(response.status, 409);
-    assert.deepEqual(JSON.parse(response.body), { error: { code: 'REBUILD_CLIENT_CHANGE', message: copy('REBUILD_CLIENT_CHANGE') }, preview: result });
+    assert.deepEqual(JSON.parse(response.body), { error: { code: 'REBUILD_CLIENT_CHANGE', removalRefusal: result.removalRefusal }, preview: result });
+    assert.deepEqual(preview.effects, []);
 });
 
 test('A confirmed Remove with a no-exit warning still applies the composed profiles', async () => {

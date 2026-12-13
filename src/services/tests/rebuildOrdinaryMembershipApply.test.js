@@ -809,6 +809,24 @@ for(const scenario of ['peer MAIN drift','selected BRIDGE drift','portal route d
     });
 }
 
+// The new node-selected approval does not authorize the older link selector.
+test('production membership refuses Add with gateway with no dispatch', async t => {
+    const f=fixture(t,{productionTopology:true});
+    f.card.xray.extraInbounds[0].relayExitNodeId=G;
+    const selector={nodeId:undefined,nodeSelection:false,linkId:PB};
+    const preview=await f.run(true,selector);
+    assert.equal(preview.allowed,false);
+    assert.equal(preview.transitBlocked,true);
+    assert.equal(preview.clientChangesConfirmable,undefined);
+    assert.equal(preview.acceptClientChanges,undefined);
+    const nodePreview=await f.run(true);
+    assert.equal(nodePreview.clientChangesConfirmable,true);
+    await assert.rejects(f.run(false,f.consent(nodePreview)),{code:'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE'});
+    assert.deepEqual(f.events,[]);
+    assert.equal(f.journalRows.size,0);
+    assert.equal(f.stages.size,0);
+});
+
 for(const scenario of ['Add requiring a new carrier', 'Drop of gateway', 'orphan draft marker', 'peer MAIN drift', 'selected BRIDGE drift',
     'primary inbound edit', 'orphan live carrier', 'stale relay source receipt']){
     test(`production membership refuses ${scenario} with no dispatch`, async t => {

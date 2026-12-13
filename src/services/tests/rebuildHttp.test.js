@@ -112,7 +112,29 @@ test('public rebuild actions use the DB component; read-only preview, user guard
     assert.equal((await request('DELETE',deletedPath,await ticket(b.linkId))).body.error.code,'REBUILD_PREVIEW_CHANGED');
     await ok('DELETE',deletedPath,await ticket(b.linkId,true));assert.equal(socks().port,port);assert.ok(!files.get(id(exit)).bridge.reverse);
     const prior=await ticket(pr.linkId);files.get(id(portal)).main.inbounds.find(i=>i.tag==='client').port++;const stageCount=stages.length;const refusal=await request('POST',deploy,{linkId:pr.linkId,...prior});assert.equal(refusal.body.error.code,'REBUILD_CLIENT_CHANGE');assert.equal(stages.length,stageCount);files.get(id(portal)).main.inbounds.find(i=>i.tag==='client').port--;
-    interrupt=id(relay);assert.equal((await request('DELETE',`/links/${pr.linkId}`,await ticket(pr.linkId,true))).status,409);assert.equal((await Link.findById(pr.linkId)).rebuildDelete,true);interrupt=null;
+    // A saved pre-upgrade tombstone remains eligible for explicit reconciliation.
+    const marked=await Link.collection.updateOne({_id:new mongoose.Types.ObjectId(pr.linkId)},{$set:{rebuildDelete:true}});
+    assert.equal(marked.modifiedCount,1);
+    assert.equal((await Link.findById(pr.linkId)).rebuildDelete,true);
     const retried=await ok('POST',deploy,{linkId:pr.linkId,...await ticket(pr.linkId)});assert.deepEqual(retried.nodes.map(n=>n.nodeId).sort(),[portal,relay,replacement,geo].map(id).sort());assert.ok(!files.get(id(portal)).main.reverse);assert.equal(files.get(id(portal)).main.outbounds[0].protocol,'blackhole');
     assert.equal(await Link.exists({_id:pr.linkId}),null);assert.ok(await Link.exists({_id:neighbor.linkId}));assert.ok(await Link.exists({_id:g.linkId}));assert.ok(!writes.includes(id(x))&&!writes.includes(id(y)));assert.deepEqual(await groups.findOne({_id:retainedGroup}),oldGroup);
+    // An interrupted exact DELETE retains the owner, not a retryable tombstone.
+    const path=`/links/${g.linkId}`, confirmation=await ticket(g.linkId,true);
+    assert.ok(confirmation.expectedPreview);
+    const saved=await Link.findById(g.linkId).lean();
+    interrupt=id(relay);
+    const lost=await request('DELETE',path,confirmation);
+    assert.equal(lost.status,409);
+    assert.equal(lost.body.error.code,'REBUILD_DELETE_OUTCOME_UNKNOWN');
+    assert.deepEqual(await Link.findById(g.linkId).lean(),saved);
+    const locks=mongoose.connection.collection('c3_rebuild_locks');
+    const owner=await locks.findOne({_id:'apply'});
+    assert.equal(owner.allowStaleUnlock,false);
+    const after=[writes.length,stages.length];
+    const retry=await request('DELETE',path,confirmation);
+    assert.equal(retry.status,409);
+    assert.equal(retry.body.error.code,'REBUILD_BUSY');
+    assert.deepEqual([writes.length,stages.length],after);
+    assert.ok((await locks.findOne({_id:'apply'})).token===owner.token);
+    assert.deepEqual(await Link.findById(g.linkId).lean(),saved);
 });

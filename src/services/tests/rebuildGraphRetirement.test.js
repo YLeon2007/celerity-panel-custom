@@ -76,6 +76,7 @@ function fixture(t, { isolated = false, offline = true, onlineL2tp = false } = {
     let held = false, failReadback = false, failNode, activationError, readError, protectedDrift = false;
     let pendingLinks, commitError, beforeTransaction;
     const query = (resolve, options) => ({ select() { return this; }, read() { return this; }, readConcern() { return this; },
+        maxTimeMS(ms) { assert.equal(ms, 5000); return this; },
         session(value) { assert.equal(value, session); options.session = value; return this; },
         lean: async () => structuredClone(resolve(options?.session)) });
     const session = {

@@ -593,11 +593,14 @@ test('actual management backoff remains independent while a separate advisory be
     const connecting = management.connect();
     (await managementAuth.promise)();
     await retrying.promise;
-    assert.equal(pool.connections.has(node._id), false);
+    const backoff = pool.connections.get(node._id);
+    assert.equal(backoff.connecting, true);
+    assert.ok(backoff.promise);
     const advisory = readReverseTcpRtt(node, port, peerIp);
     const completeExec = await advisoryExec.promise;
     const ready = await retryAuth.promise;
     const pending = pool.connections.get(node._id);
+    assert.notEqual(pending, backoff);
     assert.ok(pending.connecting);
     completeExec();
     assert.equal(await advisory, 25.123);
