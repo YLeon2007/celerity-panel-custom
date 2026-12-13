@@ -64,11 +64,12 @@ function createIpv6PairProof(transports) {
     };
 }
 
-async function provePair(transports, { listener, dialer, address, port, verify, existing }) {
+async function provePair(transports, { listener, dialer, address, port, verify, existing, previousIpv4Profile }) {
     if (!isGlobalIpv6(address) || canonicalIpv6(address) !== address) throw fail(addressRequired);
     const openListener = transports.get(listener), openDialer = transports.get(dialer);
     if (!portValid(port) || listener === dialer || !openListener || !openDialer ||
-        typeof verify !== 'function' || typeof existing !== 'boolean') throw fail(probeUnavailable);
+        typeof verify !== 'function' || typeof existing !== 'boolean' ||
+        (previousIpv4Profile !== undefined && (existing || !['main', 'bridge'].includes(previousIpv4Profile)))) throw fail(probeUnavailable);
     const locked = async () => {
         if (await verify() === false) throw fail('REBUILD_LOCK_LOST');
     };
@@ -78,15 +79,19 @@ async function provePair(transports, { listener, dialer, address, port, verify, 
         // exists. Reuse enrolled sessions where the caller already has them.
         await openListener(locked, listen => openDialer(locked, async dial => {
             const target = [address, port];
-            if (existing) {
-                const inspected = await execute(listen, ['inspect', ...target]);
+            const legacy = previousIpv4Profile ? [previousIpv4Profile] : [];
+            const inspected = existing || legacy.length ? await execute(listen, ['inspect', ...target, ...legacy]) : null;
+            // A genuine IPv4-only socket leaves the IPv6 port free. The fresh
+            // challenge must then bind the exact address and port successfully.
+            const fresh = legacy.length && inspected?.code === 0 && inspected.stdout === 'FRESH\n' && inspected.stderr === '';
+            if (existing || legacy.length && !fresh) {
                 const owner = xrayReceipt.exec(inspected?.stdout)?.slice(1);
                 result(inspected, owner && inspected.stdout);
                 if (!owner) throw fail(probeUnavailable);
                 await rendezvous(dial, ['connect', ...target], dialReady, locked, async ([, source, digits]) => {
                     const sourcePort = Number(digits);
                     if (canonicalIpv6(source) !== source || !portValid(sourcePort)) throw fail(probeUnavailable);
-                    result(await execute(listen, ['attribute', ...target, source, sourcePort, ...owner]));
+                    result(await execute(listen, ['attribute', ...target, source, sourcePort, ...owner, ...legacy]));
                 });
             } else {
                 const proof = [randomBytes(32).toString('hex'), randomBytes(32).toString('hex')];

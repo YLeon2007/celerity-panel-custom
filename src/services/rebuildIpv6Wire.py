@@ -103,7 +103,7 @@ def exchange(mode, target, challenge, answer):
                     raise TcpUnavailable()
 
 
-def owner(fields):
+def owner(fields, profile=None):
     # Require one Xray PID with an FD for this exact socket inode. A name in
     # ss alone is insufficient, as is an Xray process on a different socket.
     process = re.search(r'users:\(\("[^"\n]+",pid=(\d+),fd=(\d+)\)\)(?=\s|$)', fields)
@@ -115,6 +115,11 @@ def owner(fields):
     try:
         if not os.path.samefile(path + "/exe", "/usr/local/bin/xray"):
             return None
+        if profile:
+            config = {"main": b"/usr/local/etc/xray/config.json", "bridge": b"/usr/local/etc/xray-bridge/config.json"}[profile]
+            with open(path + "/cmdline", "rb") as cmd:
+                if cmd.read(65536).split(b"\0")[-4:] != [b"run", b"-config", config, b""]:
+                    return None
         with open(path + "/stat", encoding="ascii") as file:
             start = file.read(4096).rsplit(")", 1)[1].split()[19]
         if os.readlink(path + "/fd/" + fd) != "socket:[" + inode[1] + "]":
@@ -124,7 +129,7 @@ def owner(fields):
     return pid, start, inode[1]
 
 
-def xray_socket(target, peer=None):
+def xray_socket(target, peer=None, profile=None):
     mode = "-l" if peer is None else "state"
     selector = [mode] if peer is None else [mode, "established"]
     filters = "sport = :%d" % target[1]
@@ -132,6 +137,12 @@ def xray_socket(target, peer=None):
         filters += " and dport = :%d" % peer[1]
     rows = observe(["/usr/bin/ss", "-H6tnpe", *selector, "( " + filters + " )"]).splitlines()
     local = "[%s]:%d" % target
+    if profile and peer is None:
+        if not rows:
+            return "fresh"
+        local = "*:%d" % target[1]
+        if len(rows) != 1 or "v6only:0" not in rows[0].split():
+            return None
     remote = None if peer is None else "[%s]:%d" % peer
     matches = []
     for line in rows:
@@ -139,7 +150,7 @@ def xray_socket(target, peer=None):
             line = line.split(None, 1)[1]
         fields = line.split(None, 4)
         if len(fields) == 5 and fields[2] == local and (remote is None or fields[3] == remote):
-            matches.append(owner(fields[4]))
+            matches.append(owner(fields[4], profile))
     return matches[0] if len(matches) == 1 else None
 
 
@@ -165,15 +176,21 @@ def main():
             if isinstance(error, FileNotFoundError):
                 raise ValueError() from None
             raise TcpUnavailable() from None
-    elif mode == "inspect" and not args:
+    elif mode == "inspect" and (not args or args in (["main"], ["bridge"])):
         require_address(address)
-        attribution = xray_socket(target)
+        attribution = xray_socket(target, profile=args[0] if args else None)
+        if attribution == "fresh":
+            print("FRESH")
+            return
         if attribution is None:
             raise TcpUnavailable()
         print("XRAY", *attribution)
         return
-    elif mode == "attribute" and len(args) == 5:
-        source, source_port, *expected = args
+    elif mode == "attribute" and len(args) in (5, 6):
+        profile = args[5] if len(args) == 6 else None
+        if profile not in (None, "main", "bridge"):
+            raise ValueError()
+        source, source_port, *expected = args[:5]
         ipv6(source)
         if not all(re.fullmatch(r"[1-9]\d{0,19}", value) for value in expected):
             raise ValueError()
@@ -181,9 +198,9 @@ def main():
         require_address(address)
         until = time.monotonic() + 0.75
         while True:
-            accepted = xray_socket(target, peer)
+            accepted = xray_socket(target, peer, profile)
             if accepted is not None and accepted[:2] == tuple(expected[:2]):
-                if xray_socket(target) == tuple(expected):
+                if xray_socket(target, profile=profile) == tuple(expected):
                     break
                 raise TcpUnavailable()
             if time.monotonic() >= until:

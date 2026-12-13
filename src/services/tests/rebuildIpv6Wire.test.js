@@ -116,7 +116,7 @@ with socket.socket(int(sys.argv[1]), socket.SOCK_STREAM) as s:
     with c:
         c.settimeout(5)
         print(c.recv(64).hex() or "EMPTY", flush=True)
-`, String(family), host, String(port)]);
+`, String(family), host, String(port), 'run', '-config', '/usr/local/etc/xray/config.json']);
     const closed = once(child, 'close');
     try {
         const ready = await Promise.race([once(child.stdout, 'data'), closed]);
@@ -140,7 +140,7 @@ if (process.env.C3_IPV6_NETNS_PARENT === undefined) {
         child.stderr.on('data', chunk => { transcript += chunk; });
         const [code] = await once(child, 'close');
         assert.equal(code, 0, transcript);
-        assert.match(transcript, /# pass 10\b/);
+        assert.match(transcript, /# pass 11\b/);
         assert.match(transcript, /# skipped 0\b/);
     });
 } else {
@@ -213,6 +213,22 @@ if (process.env.C3_IPV6_NETNS_PARENT === undefined) {
             const empty = once(child.stdout, 'data');
             assert.equal(await proveIpv6Pair(input), true);
             assert.equal(String((await empty)[0]), 'EMPTY\n');
+        });
+    });
+
+    test('IPv4 migration proves an owned dual-stack socket over IPv6, with the correct profile only', async () => {
+        const listener = await endpoint('listener', (command, opts) => wire(command, opts, { xrayFixture: true }));
+        const dialer = await endpoint('dialer', wire);
+        const input = options(listener, dialer, { port: port + 5, previousIpv4Profile: 'main' });
+        await withListener(10, '::', input.port, async child => {
+            await assert.rejects(proveIpv6Pair({ ...input, previousIpv4Profile: 'bridge' }), tcpError);
+            await assert.rejects(proveIpv6Pair({ ...input, previousIpv4Profile: undefined }), tcpError);
+            const empty = once(child.stdout, 'data');
+            assert.equal(await proveIpv6Pair(input), true);
+            assert.equal(String((await empty)[0]), 'EMPTY\n');
+        });
+        await withListener(2, '0.0.0.0', input.port + 1, async () => {
+            assert.equal(await proveIpv6Pair({ ...input, port: input.port + 1 }), true);
         });
     });
 

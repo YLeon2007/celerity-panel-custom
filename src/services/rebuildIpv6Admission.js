@@ -50,7 +50,7 @@ const ownsTuple = (inbound, {protocol, address, check: {port}}) => inbound?.prot
     inbound.listen === address && inbound.port === port && xrayListenerProtocols(inbound).includes('tcp');
 const clients = inbound => Array.isArray(inbound?.settings?.clients)
     ? inbound.settings.clients.map(client => [client?.id, client?.reverse?.tag]) : undefined;
-const defaultProof = input => require('./rebuildIpv6Wire').proveIpv6Pair(input);
+const defaultProof = input => require('./rebuildTransport').proveIpv6Pair(input);
 
 function inspectIpv6Admission({pairs, candidates, preimages, transports, prove = defaultProof}) {
     const observed = pairs.map(pair => {
@@ -71,18 +71,26 @@ function inspectIpv6Admission({pairs, candidates, preimages, transports, prove =
         const existing = !problem && ownsTuple(previous, pair) && equal(clients(previous), expectedClients) &&
             preimages.filter(row => row.nodeId === listenerId).flatMap(row => row.config?.inbounds ?? [])
                 .filter(row => row.listen === address && row.port === port && xrayListenerProtocols(row).includes('tcp')).length === 1;
-        return {pair, listener, dialer, existing, problem};
+        // A legacy 0.0.0.0 listener can be a dual-stack socket on Linux. Only
+        // consider the same owned tunnel, never an arbitrary wildcard listener.
+        const previousIpv4Profile = !problem && previous?.listen === '0.0.0.0' &&
+            previous.port === port && previous.protocol === protocol && equal(clients(previous), expectedClients) &&
+            xrayListenerProtocols(previous).includes('tcp') &&
+            preimages.filter(row => row.nodeId === listenerId).flatMap(row => row.config?.inbounds ?? [])
+                .filter(row => row.port === port && xrayListenerProtocols(row).includes('tcp')).length === 1
+            ? listenerProfile : undefined;
+        return {pair, listener, dialer, existing, previousIpv4Profile, problem};
     });
     return {
-        ownership: observed.map(({pair, existing}) => ({...pair, family: 6, existing})),
+        ownership: observed.map(({pair, existing, previousIpv4Profile}) => ({...pair, family: 6, existing, previousIpv4Profile})),
         async probe(verify) {
             const checks = [];
-            for (const {pair: {check, address}, listener, dialer, existing, problem} of observed) {
+            for (const {pair: {check, address}, listener, dialer, existing, previousIpv4Profile, problem} of observed) {
                 let code = problem;
                 await verify();
                 if (!code) {
                     try {
-                        if (await prove({listener, dialer, address, port: check.port, verify, existing}) !== true) code = PROBE_UNAVAILABLE;
+                        if (await prove({listener, dialer, address, port: check.port, verify, existing, previousIpv4Profile}) !== true) code = PROBE_UNAVAILABLE;
                     } catch (error) {
                         if (!probeCodes.has(error?.code)) throw error;
                         code = error.code;

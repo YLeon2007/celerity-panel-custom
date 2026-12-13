@@ -5,10 +5,7 @@ const assert = require('node:assert/strict');
 const { createRebuildService } = require('../rebuildService');
 const { runRebuild, previewForError } = require('../rebuildCoordinator');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
-const { compileRebuildGraph } = require('../../modules/relay-l2tp/domain/rebuildTopologyCompiler');
-const { buildTransitChannels } = require('../../modules/relay-l2tp/services/rebuildTransitChannels');
 const { planIpv6Pairs, inspectIpv6Admission } = require('../rebuildIpv6Admission');
-const { normalizeIpv6Input } = require('../../utils/netAddress');
 
 const id = n => n.toString(16).padStart(24, '0');
 const failure = (code, message = code) => Object.assign(new Error(message), { code });
@@ -24,30 +21,7 @@ const edge = (mode, ipVersion) => ({
     tunnelUuid: '00000000-0000-4000-8000-000000000010',
 });
 
-// Use the stock composer for the whole topology, with a synthetic v6 wire
-// projection so these tests can run independently of the composer patch.
-function compose(options) {
-    const profiles = composeRebuildProfiles({ ...options,
-        links: options.links.map(link => ({ ...link, ipVersion: 4 })) });
-    const graph = compileRebuildGraph(options);
-    for (const entry of [...graph.byLinkId.values(), ...buildTransitChannels(graph).artifacts]) {
-        const { mode, source, target, link } = entry;
-        if (link.ipVersion !== 6) continue;
-        const [listenerId, dialerId] = mode === 'reverse' ? [source, target] : [target, source];
-        const {value: address} = normalizeIpv6Input(options.nodes.find(node => node._id === listenerId).ipv6);
-        for (const p of profiles) {
-            if (p.nodeId === listenerId) for (const inbound of p.config.inbounds) {
-                if (inbound.port === link.tunnelPort && /^(rebuild-rp-conn|fwd-hop)-/.test(inbound.tag)) inbound.listen = address;
-            }
-            if (p.nodeId === dialerId) for (const outbound of p.config.outbounds) {
-                if (!/^(rebuild-rp-dial|fwd)-/.test(outbound.tag)) continue;
-                const endpoint = outbound.settings.vnext?.[0] ?? outbound.settings;
-                if (endpoint.port === link.tunnelPort) endpoint.address = address;
-            }
-        }
-    }
-    return profiles;
-}
+const compose = composeRebuildProfiles;
 
 function fixture(mode = 'forward', ipVersion = 6) {
     const nodes = nodesFor(), link = edge(mode, ipVersion), calls = [], effects = [];
