@@ -102,14 +102,14 @@ def receive(sock, size):
     return buf
 
 
-def transfer(mode, entry, data, running):
+def transfer(mode, entry, data, running, route=None):
     origin_ip = '192.0.2.58'
     with socket.socket() as server:
         server.bind((origin_ip, 0))
         server.listen(1)
         server.settimeout(5)
         port = server.getsockname()[1]
-        user = {'id': data['uuid'], 'encryption': 'none'}
+        user = {'id': data['routed'][route] if route else data['uuid'], 'encryption': 'none'}
         client = {'inbounds': [{'listen': '127.0.0.1', 'port': 26010, 'protocol': 'dokodemo-door',
                                 'settings': {'address': origin_ip, 'port': port, 'network': 'tcp'}}],
                   'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [
@@ -125,23 +125,63 @@ def transfer(mode, entry, data, running):
                 with peer:
                     peer.settimeout(4)
                     assert receive(peer, len(request)) == request
-                    assert connected(running['portal'], addresses['relay']['v4'], ports['v4'], 4), 'portal IPv4 hop'
-                    source, target = ('relay', 'bridge') if mode == 'forward' else ('bridge', 'relay')
-                    assert connected(running[source], addresses[target]['v6'], ports['v6'], 6), 'IPv6 hop'
-                    assert connected(running['bridge'], origin_ip, port, 4), 'wrong exit'
+                    if mode.startswith('publication-'):
+                        if entry == 'extra':
+                            route = 'b'
+                        owners = [key for key in ('relay', 'bridge') if connected(running[key], origin_ip, port, 4)]
+                        assert len(owners) == 1, 'origin must receive from exactly one gateway'
+                        selected = 'a' if owners[0] == 'relay' else 'b'
+                        assert not route or route == selected, ('wrong exit', route, selected)
+                        suffix = selected * 8
+                    else:
+                        assert connected(running['portal'], addresses['relay']['v4'], ports['v4'], 4), 'portal IPv4 hop'
+                        source, target = ('relay', 'bridge') if mode == 'forward' else ('bridge', 'relay')
+                        assert connected(running[source], addresses[target]['v6'], ports['v6'], 6), 'IPv6 hop'
+                        assert connected(running['bridge'], origin_ip, port, 4), 'wrong exit'
                     peer.sendall(response)
                     assert receive(conn, len(response)) == response
         expected = [(data['inbounds']['primary' if entry == 'portal' else 'extra'], 'fwd-aaaaaaaa'),
                     ('fwd-hop-aaaaaaaa', 'fwd-bbbbbbbb' if mode == 'forward' else 'rebuild-rp-egress-bbbbbbbb'),
                     ('fwd-hop-bbbbbbbb' if mode == 'forward' else 'rebuild-rp-ingress-bbbbbbbb', 'freedom')]
 
+        if mode.startswith('publication-'):
+            expected = [(data['inbounds']['primary' if entry == 'portal' else 'extra'], 'rebuild-rp-egress-' + suffix),
+                        ('rebuild-rp-ingress-' + suffix, 'freedom')]
+
         def attributed():
             lines = log.read_bytes()[offset:].decode().splitlines()
             return all(any('%s:%d' % (origin_ip, port) in line and re.search(r'\[%s (?:->|>>) %s\]' % pair, line)
                            for line in lines) for pair in expected)
         wait_until(attributed, 'route tags')
+    if mode.startswith('publication-'):
+        print('PASS', mode, entry, route or 'balanced', '4096 bytes via', selected)
+        return
     print('PASS', mode, 'primary' if entry == 'portal' else entry, 'portal → relay IPv4', source, '→', target, 'IPv6', '4096 bytes via bridge')
 
+
+if sys.argv[2] == 'publication':
+    versions.update(portal='26.11.9', relay='26.3.27', bridge='26.11.9')
+    cores.update(portal='/tools/xray-new', relay='/tools/xray-old', bridge='/tools/xray-new')
+    for strategy in ('leastPing', 'leastLoad', 'random'):
+        mode = 'publication-' + strategy
+        data = compose(mode)
+        with contextlib.ExitStack() as stack:
+            running = {}
+            for role in ('portal', 'relay', 'bridge'):
+                cfg = data['configs'][role]
+                running[role] = proc = stack.enter_context(daemon(role, cfg))
+                for inbound in cfg['inbounds']:
+                    wait_until(lambda: listening(proc, inbound['port']), role + ' startup')
+            for role, tunnel in [('relay', 'v4'), ('bridge', 'v6')]:
+                wait_until(lambda: connected(running[role], addresses['portal']['v4'], ports[tunnel], 4), 'reverse registration')
+            time.sleep(2)
+            for route in ('a', 'b'):
+                transfer(mode, 'portal', data, running, route)
+            if strategy == 'random':
+                transfer(mode, 'portal', data, running)
+                transfer(mode, 'extra', data, running)
+        assert not command('ss', '-Hltpn'), 'leftover listener'
+    sys.exit(0)
 
 for mode in ('forward', 'reverse'):
     data = compose(mode)

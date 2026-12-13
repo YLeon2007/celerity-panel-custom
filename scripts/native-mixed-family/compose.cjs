@@ -31,13 +31,27 @@ function link(hex, source, target, mode, ipVersion, tunnelPort) {
     return row;
 }
 const uuid = randomUUID();
-const profiles = composeRebuildProfiles({ nodes, links: [
+const publication = mode.startsWith('publication-');
+const routed = {};
+if (publication) {
+    const { PORTAL_DEFAULTS, uuidWithRoute } = require('./src/utils/cascadePublish');
+    nodes[0].cascadePortal = { ...PORTAL_DEFAULTS, publishMode: 'both', balancerStrategy: mode.slice(12) };
+    nodes[0].xray.extraInbounds[0].exitLinkId = 'b'.repeat(24);
+    // Reuse the middle host's slot as a second independent gateway.
+    nodes[1].cascadeRole = 'bridge';
+    routed.a = uuidWithRoute(uuid, 7);
+    routed.b = uuidWithRoute(uuid, 301);
+}
+const profiles = composeRebuildProfiles({ nodes, links: publication ? [
+    Object.assign(link('a', 'portal', 'relay', 'reverse', 4, ports.v4), { routeId: 7 }),
+    Object.assign(link('b', 'portal', 'bridge', 'reverse', 4, ports.v6), { routeId: 301, priority: 200 }),
+] : [
     link('a', 'portal', 'relay', 'forward', 4, ports.v4),
     link('b', 'relay', 'bridge', mode, 6, ports.v6),
 ], usersByNode: { [ids.portal]: [{ userId: 'fixture-subscriber', xrayUuid: uuid }] },
     dialerVersions: new Map(Object.entries(ids).map(([role, id]) => [id, versions[role]])),
 });
-process.stdout.write(JSON.stringify({ inbounds, uuid,
+process.stdout.write(JSON.stringify({ inbounds, uuid, routed,
     configs: Object.fromEntries(Object.entries(ids).map(([role, id]) => [role,
-        profiles.find(p => p.nodeId === id && p.profile === (role === 'bridge' ? 'bridge' : 'main')).config])),
+        profiles.find(p => p.nodeId === id && p.profile === (role === 'bridge' || (publication && role === 'relay') ? 'bridge' : 'main')).config])),
 }));

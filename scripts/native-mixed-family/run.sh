@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-if [[ $# != 4 ]]; then
-    printf 'Usage: bash %s XRAY_26.3.27 XRAY_26.11.9 NODE NODE_MODULES\n' "$0" >&2
+if [[ $# != 4 && !( $# == 5 && $5 == publication ) ]]; then
+    printf 'Usage: bash %s XRAY_26.3.27 XRAY_26.11.9 NODE NODE_MODULES [publication]\n' "$0" >&2
     exit 2
 fi
 for tool in unshare timeout bwrap ip ss openssl python3; do
@@ -46,5 +46,5 @@ exec /usr/bin/env -i PATH=/usr/bin:/usr/sbin LC_ALL=C \
         --ro-bind "$(realpath -e "$(command -v ip)")" /tools/ip \
         --ro-bind "$(realpath -e "$(command -v ss)")" /tools/ss \
         --ro-bind "$(realpath -e "$(command -v openssl)")" /tools/openssl \
-        -- /tools/python -IBSu /app/verify.py "$parent"
-' mixed-family "$parent" "$root" "$here" "$old" "$new" "$node" "$deps"
+        -- /tools/python -IBSu /app/verify.py "$parent" "$8"
+' mixed-family "$parent" "$root" "$here" "$old" "$new" "$node" "$deps" "${5:-mixed}"
