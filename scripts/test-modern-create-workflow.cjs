@@ -146,12 +146,14 @@ async function mount(t, { lang = 'en', saveResult, previewResult, saveGate, depl
                 return respond(report);
             }
             assert.equal(url.pathname, deploy);
+            const operationId = headers.get('x-rebuild-operation-id');
+            assert.match(operationId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
             assert.equal(report.allowed, true);
             assert.equal(report.previewId, previewId);
             assert.deepEqual(body, { expectedPreview: previewId });
             await deployGate?.promise;
             drafts[0].status = 'deployed';
-            return respond({ executionMode: 'rebuild', status: 'succeeded', ...report });
+            return respond({ executionMode: 'rebuild', status: 'succeeded', operationId, ...report });
         } catch (err) {
             errors.push(err); // action controller catches fetch exceptions; assertions must still fail the test
             throw err;
