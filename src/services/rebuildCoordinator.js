@@ -2,6 +2,7 @@
 const { isDeepStrictEqual: equal } = require('node:util');
 const {createHmac,randomBytes,timingSafeEqual}=require('node:crypto');
 const {linkSnapshotBytes}=require('./rebuildLinkSnapshot');
+const {isIpv6Link}=require('../utils/cascadeTransport');
 const {publishObservers,projectObservation,targetDigest}=require('./rebuildOrdinaryApplyObservation');
 const {addExitImpacts,hasObservedScopedTransit,extraInboundExitDiff}=require('./rebuildPreviewExitImpact');
 const {hasReverseObservationEmail}=require('./rebuildReverseIdentity');
@@ -271,6 +272,7 @@ async function runGraph(d, req, retire = false) {
                 removed.map(id),retire?req.nodeId:undefined,exactRemoval?{ordinaryRemoval:true}:undefined)) : undefined;
             const removedSet=new Set(removed);
             const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
+            const needsIpv6=!observation&&desired.some(isIpv6Link);
             const withdrawal=req.remove&&explicitAnchor;
             const removedExitTags=withdrawal&&new Set(['forward','reverse'].map(mode=>egressTag({id:id(withdrawal),mode})));
             // Bind both the working rows and the profiles to the opaque token.
@@ -286,11 +288,20 @@ async function runGraph(d, req, retire = false) {
             }
             if(links.some(row=>row.lifecycle||nodeSelected&&row.rebuildDelete)) throw fail('REBUILD_CONFLICTING_LINK_LIFECYCLE');
             if(retire)checkRetirementLinks(links);
+            if(needsIpv6&&!req.preview&&!confirmedLinks)throw beforeDeleteDispatch(fail('REBUILD_PREVIEW_REQUIRED'));
             progress?.success();
             progress?.start('servers');
             const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped:relayGuard,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,extraNamingChanges,
-                ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership,lifecycleCard,scopedInputRefusal,survivingExits,removal}=
+                ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership,lifecycleCard,scopedInputRefusal,survivingExits,removal,
+                ipv6Admission,ipv6Refusal}=
                 await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor,removalPlan));
+            function refuseIpv6({code,checks},nodes=[]){
+                const result={allowed:false,nodes,ipv6Refusal:code,ipv6Checks:checks,...(exactRemoval&&{removal:true})};
+                if(req.preview&&!retire)return result;
+                throw beforeDeleteDispatch(previewRefusal(code,result));
+            }
+            if(needsIpv6&&ipv6Refusal)return refuseIpv6(ipv6Refusal);
+            if(needsIpv6&&!ipv6Admission)throw fail('REBUILD_IPV6_PROBE_UNAVAILABLE');
             if(candidates.length!==2*nodes.length) throw fail('REBUILD_INCOMPLETE_PROFILES');
             const pairs=new Map(), report=[], observedMain=new Map(), fingerprint=createHmac('sha256',previewKey);
             const survivor=retire?createHmac('sha256',previewKey):null;
@@ -371,6 +382,21 @@ async function runGraph(d, req, retire = false) {
                     entry.accountExitChange='xray-restart';
                 }
                 report.push(entry);
+            }
+
+            // Separate the tuple binding from the live probe so a stale Apply
+            // cannot dial a different endpoint or bind a newly selected port.
+            const ipv6=needsIpv6?ipv6Admission.inspect(preimages):undefined;
+            let ipv6Checks;
+            if(ipv6){
+                fingerprint.update(linkSnapshotBytes({ipv6:[ipv6Admission.binding,ipv6.ownership]}));
+                survivor?.update(linkSnapshotBytes({ipv6:[ipv6Admission.survivorBinding,ipv6.ownership]}));
+                if(req.preview){
+                    await checkIpv6Fresh();
+                    const proof=await ipv6.probe(verify);
+                    if(proof.code)return refuseIpv6(proof,report);
+                    ipv6Checks=proof.checks;
+                }
             }
 
             // The last MAIN observation completes the public fallback roster.
@@ -572,6 +598,7 @@ async function runGraph(d, req, retire = false) {
             const clientAccepted=accepts&&!stale&&consent!==undefined&&req.acceptClientChanges===consent;
             const result={allowed:(!memberships.length||!!ordinaryLifecycle||!!removalMembership)&&!accountExitPreviewOnly&&!transitBlocked&&singletonCompatible&&
                 (!protectedChanged||clientAccepted)&&!routingNodes.size&&(!exactRemoval||safeClients),nodes:report,previewId};
+            if(ipv6Checks)result.ipv6Checks=ipv6Checks;
             if(exactRemoval){
                 result.removal=true;
                 if(removal?.fallbacks?.length)result.removalFallbacks=removal.fallbacks;
@@ -596,7 +623,7 @@ async function runGraph(d, req, retire = false) {
             if(d.nodeRole&&!scopedNoOp&&(req.preview||!result.allowed||stale))addExitImpacts(report,links,observedMain,candidates,d.nodeRole,d.nodeName,!!req.remove,transit);
             async function checkSnapshot(scopedRead=false,session){
                 if(!exactRemoval&&!scopedRead&&!nodeSelected&&!kcpVersions?.length&&!clientAccepted)return;
-                const fresh=await d.links(session);
+                const fresh=await d.links(session,needsIpv6);
                 checkInactive(fresh);
                 const freshRetirement=retire?retirementScope(fresh,req.nodeId):null;
                 const singletonNow=await singletonFor(fresh);
@@ -605,6 +632,17 @@ async function runGraph(d, req, retire = false) {
                 if(singletonNow!==singleton||!equal(scopeNow,lockedNodes)||fingerprintLinks(rows)!==linkVersion)throw fail('REBUILD_LINK_CHANGED');
                 if(kcpVersions?.length)await d.checkKcpAdmission();
             }
+            async function checkIpv6Fresh(){
+                if(!needsIpv6)return;
+                await verify();
+                await checkSnapshot(true);
+                for(const {nodeId,profile,config} of preimages){
+                    if(!equal(await d.read(nodeId,profile,true),config))throw fail('REBUILD_PREVIEW_CHANGED');
+                }
+                await ipv6Admission.recheck();
+                await checkSnapshot(true);
+                await verify();
+            }
             if(req.preview){
                 if(nodeSelectionDisabled)throw fail('REBUILD_NODE_SELECTION_DISABLED');
                 await checkSnapshot();
@@ -612,10 +650,17 @@ async function runGraph(d, req, retire = false) {
                     ...(admissible&&{clientConsentPreview:true}),
                     ...(accountExitPreviewOnly&&{accountExitPreviewOnly:true})});}
                 await checkSnapshot();
+                await checkIpv6Fresh();
                 if(scopedNoOp)await verify();
                 return result;
             }
             if(nodeSelectionDisabled&&!accepts)throw fail('REBUILD_NODE_SELECTION_DISABLED');
+            if(needsIpv6&&stale){
+                if(kcpVersions?.length)refuseStaleKcpPreview();
+                throw beforeDeleteDispatch(previewRefusal('REBUILD_PREVIEW_CHANGED',{
+                    allowed:false,nodes:report,...(exactRemoval&&{removal:true}),
+                }));
+            }
             if(admissible&&accepts&&stale){
                 if(kcpVersions?.length)refuseStaleKcpPreview();
                 throw previewRefusal('REBUILD_PREVIEW_CHANGED',result);
@@ -628,8 +673,15 @@ async function runGraph(d, req, retire = false) {
             if(accepts&&!clientAccepted)throw previewRefusal('REBUILD_PREVIEW_CHANGED',{...result,allowed:false});
             if(stale&&kcpVersions?.length)refuseStaleKcpPreview();
             if(stale)throw beforeDeleteDispatch(previewRefusal('REBUILD_PREVIEW_CHANGED',result));
+            if(ipv6){
+                await checkIpv6Fresh();
+                const proof=await ipv6.probe(verify);
+                if(proof.code)return refuseIpv6(proof,report);
+                result.ipv6Checks=proof.checks;
+            }
             await verify();
             progress?.success();
+            if(exactRemoval||ordinaryScoped||namingOnly||accountActivation||scopedNoOp||ordinaryLifecycle||serial)await checkIpv6Fresh();
             if(exactRemoval){
                 const memberId=removalMembership&&memberships[0].nodeId;
                 const peers=new Map([...pairs].filter(([nodeId])=>nodeId!==memberId));
@@ -637,16 +689,26 @@ async function runGraph(d, req, retire = false) {
                 const recheck=async()=>{
                     await verify();
                     await checkSnapshot();
+                    if(needsIpv6)await ipv6Admission.recheck();
                     await d.checkRemoval?.();
                     await d.checkClientAuthority?.();
                 };
                 await d.checkActivation?.(nodes,undefined,{clientAccepted});
                 await recheck();
+                await checkIpv6Fresh();
                 for(const {nodeId,profile,config} of preimages)
                     if(!equal(await d.read(nodeId,profile,true),config))throw fail('REBUILD_PREVIEW_CHANGED');
                 await recheck();
                 const publishPeers=async()=>{
                     if(publishing||finished)throw fail('REBUILD_LINK_CHANGED');
+                    // The selected MAIN may already have changed through the
+                    // membership writer. Its peers must still be the preimage.
+                    if(needsIpv6){
+                        await recheck();
+                        for(const {nodeId,profile,config} of preimages){
+                            if(nodeId!==memberId&&!equal(await d.read(nodeId,profile,true),config))throw fail('REBUILD_PREVIEW_CHANGED');
+                        }
+                    }
                     publishing=true;
                     progress?.start('prepare');
                     if(d.stagePair)for(const [nodeId,pair] of peers){await verify(); await d.stagePair(nodeId,pair);}
@@ -770,6 +832,7 @@ async function runGraph(d, req, retire = false) {
             // Re-read after potentially slow host checks, before stage writes.
             await checkSnapshot();
             await checkConfirmedPreimages();
+            await checkIpv6Fresh();
             progress?.success();
             let index=0;
             if(d.stagePair) for(const [nodeId,pair] of pairs) {
@@ -780,9 +843,11 @@ async function runGraph(d, req, retire = false) {
             progress?.start('prepare');
             if(nodeSelected||clientAccepted)await checkSnapshot();
             await checkConfirmedPreimages();
+            await checkIpv6Fresh();
             await d.prepareActivation?.(nodes);
             if(nodeSelected||clientAccepted)await checkSnapshot();
             await checkConfirmedPreimages();
+            await checkIpv6Fresh();
             progress?.success();
             progress?.start('keys');
             await verify();

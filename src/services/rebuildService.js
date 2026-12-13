@@ -25,6 +25,8 @@ const {assertRealityFingerprint,realityEndpoints}=require('./rebuildRealityFinge
 const {readKcpAdmission,kcpListenerId,hasDirectLifecycle,assertKcpVersionsUnchanged}=require('./rebuildKcpAdmission');
 const {prepareLinks}=require('./rebuildLinkKeys');
 const {fullLinkRead,keyEnvelopeField,linkSnapshotBytes}=require('./rebuildLinkSnapshot');
+const {isIpv6Link}=require('../utils/cascadeTransport');
+const {planIpv6Pairs,ipv6AddressRefusal,inspectIpv6Admission}=require('./rebuildIpv6Admission');
 const {createRebuildRelayBackend}=require('./rebuildRelayBackend');
 const {createRebuildRelayRemove}=require('./rebuildRelayRemove');
 const {createRebuildRelayRetire}=require('./rebuildRelayRetire');
@@ -135,7 +137,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     L2tpUser=require('../modules/relay-l2tp/models/l2tpUserModel'),
     createRelayDirect=options=>require('./rebuildRelayDirect').createRelayDirect(options),
     assertNoRelayAccountIntent=()=>assertNoPendingRelayAccounts(L2tpUser.db),
-    serialMainAuthority,selectedMainReader,
+    serialMainAuthority,selectedMainReader,proveIpv6Pair,
     grantDb=env===process.env?L2tpUser.db:undefined,
     relayGrantStore=grantDb&&{snapshot:()=>require('./rebuildRelayGrantStore').createRelayGrantStore({db:grantDb,env}).snapshot()}}={}){
     const gate=()=>{if(!isRebuildEnabled(env))throw fail('REBUILD_DISABLED');};
@@ -789,6 +791,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         // The separate ordinary lifecycle hook gets only a proved anchor.
         const serialEligible=env.C3_REBUILD_CHAIN_APPLY==='1'&&(!!serial||stockSerialAvailable)&&!retire&&!nodeSelected&&!req.remove&&(req.preview===true||req.expectedPreview?.length===128);
         let stockInputs, accountPorts, accountExits, checkClientAuthority, selectedMainComposition, ordinaryMainComposition, ordinaryMainAdmission;
+        let ipv6Admission;
         let scopedInputs, scopedInputRefusal;
         const scopedOutcomes=new WeakSet();
         const modeIssue=scopedModeIssue(env);
@@ -914,10 +917,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         },req.ordinaryObservation?{reclaimHealthOrphan:false}:(membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true}:
             (serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>
             usingTransports(ordinaryTransports,()=>usingTransports(transports,fn))),
-            links:retire?observedLinks:session=>{
+            links:retire?observedLinks:(session,ipv6)=>{
                 const query=Link.find(nodeSelected||req.ordinaryObservation?{}:{$or:[{active:true},{rebuildDelete:true}]},null,fullLinkRead);
                 return (session?query.read('primary').session(session):
-                    nodeSelected||scopedRead||req.ordinaryObservation||exactRemoval?query.read('primary').readConcern('majority'):query).lean();
+                    nodeSelected||scopedRead||req.ordinaryObservation||exactRemoval||ipv6?query.read('primary').readConcern('majority'):query).lean();
             },
             async clearRevertedDraft(link){
                 // The coordinator proved the whole component matches the live profiles.
@@ -963,11 +966,12 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
             },
             async build(ids,links,retirement,singleton,anchor,removalPlan){
+                const needsIpv6=links.some(isIpv6Link);
                 const readNodes=(majority,session)=>{
                     const query=Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${extraRelayPinField}${exactRemoval||!retire&&!req.remove?` +${publicationField}`:''}`);
                     return (session?query.session(session):majority?query.read('primary').readConcern('majority'):query).lean();
                 };
-                const nodes=ids.length?await readNodes(scopedRead||exactRemoval):[];
+                const nodes=ids.length?await readNodes(scopedRead||exactRemoval||needsIpv6):[];
                 if(nodes.length!==ids.length||nodes.some(n=>n.type!=='xray'||!n.active||n.useCustomConfig))throw fail('REBUILD_NODE_UNSUPPORTED');
                 for(const node of nodes)inventoryNames.set(String(node._id),node.name);
                 if(retire){
@@ -1072,6 +1076,12 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     readBridgeMain:id=>retire?baseline.get(id).main:transports.get(id).read('main')});
                 const {links:preparedLinks,panelTls,usersByNode}=composition;
                 prepared=preparedLinks;
+                const hasAccountExits=[...accountExitsByRelay.values()].some(rows=>rows.some(row=>row.exit!==null));
+                const accountOptions={accountExitsByRelay:hasAccountExits?accountExitsByRelay:{},resolveAccountExit,
+                    chainApply:env.C3_REBUILD_CHAIN_APPLY==='1'};
+                const ipv6Pairs=needsIpv6?planIpv6Pairs(composition,accountOptions):[];
+                const addressRefusal=ipv6AddressRefusal(ipv6Pairs);
+                if(addressRefusal&&!req.ordinaryObservation)return {ipv6Refusal:addressRefusal};
                 // This constructor seam supplies an independent read census only.
                 // Never borrow the already-held Full Sync path or a custom composer.
                 if(typeof selectedMainReader?.observeProfiles==='function'&&compose===composeRebuildProfiles&&
@@ -1080,9 +1090,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 if(stockMain&&!req.preview)stockInputs={env,transports,bindings,composition,admittedNodes:nodes,admittedStates:states,verifyApply};
                 let candidates,accountNetwork;
                 accountPorts=new Map();
-                if([...accountExitsByRelay.values()].some(rows=>rows.some(row=>row.exit!==null))){
-                    const result=composeRebuildProfilesWithAccountExits({...composition,accountExitsByRelay,resolveAccountExit,
-                        chainApply:env.C3_REBUILD_CHAIN_APPLY==='1'});
+                if(hasAccountExits){
+                    const result=composeRebuildProfilesWithAccountExits({...composition,...accountOptions});
                     candidates=result.profiles;
                     accountPorts=result.accountPortMapByRelay;
                     accountNetwork=new Map();
@@ -1120,6 +1129,26 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     throw fail('REBUILD_CLIENT_CHANGE');
                 }
                 await verifyTunnelTrust(prepared,panelTls,transports);
+                if(ipv6Pairs.length&&!req.ordinaryObservation){
+                    const {withoutNodeTelemetry}=require('./rebuildMainPublicationEvidence');
+                    const pins=rows=>linkSnapshotBytes({cards:rows.map(withoutNodeTelemetry)
+                        .sort((a,b)=>String(a._id).localeCompare(String(b._id)))});
+                    const cardPins=pins(nodes);
+                    const statePins=roster=>linkSnapshotBytes({states:roster.map(id=>states.get(id)??null),
+                        bindings:roster.map(id=>bindings.has(id)?relayBindingIdentity(bindings.get(id)):null),
+                        accountExits:roster.map(id=>accountExitsByRelay.get(id)??null)});
+                    ipv6Admission={binding:[cardPins,statePins(ids)],
+                        ...(retire&&{survivorBinding:[pins(nodes.filter(node=>String(node._id)!==req.nodeId)),
+                            statePins(ids.filter(id=>id!==req.nodeId))]}),
+                        inspect:preimages=>inspectIpv6Admission({pairs:ipv6Pairs,candidates,preimages,transports,prove:proveIpv6Pair}),
+                        async recheck(){
+                            const fresh=await readNodes(true);
+                            if(!pins(fresh).equals(cardPins))throw fail('REBUILD_PREVIEW_CHANGED');
+                            const current=await installedStates(ids,{});
+                            if(!isDeepStrictEqual(current,states)||!isDeepStrictEqual(await readRelayAccountExits(L2tpUser,
+                                {states:current,bindings,verifyLock}),accountExitsByRelay))throw fail('REBUILD_L2TP_STATE_TRANSITION');
+                        }};
+                }
                 const mismatched=new Map(nodes.map(n=>[String(n._id),inconsistentKeyTags(n)]));
                 // Health and stats jobs update observation timestamps and node
                 // counters independently of client configuration. Compare every
@@ -1225,7 +1254,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     }
                 }
                 if(exactRemoval)removalComposition={composition,accountMaps};
-                return {coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,scopedInputRefusal,survivingExits,
+                return {coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,scopedInputRefusal,survivingExits,ipv6Admission,
                     ...(exactRemoval&&{removal:removalProjection}),
                     accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,extraNamingChanges,
                     ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true,mayPreserveScopedMembership,relayMembership})}),candidates:candidates.map(p=>{
@@ -1962,8 +1991,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     // Node and consent previews have no repair authority.
                     // Preserve legacy repair for unrelated eligible link previews.
                     try{await preflight(id,()=>transports.get(id).checkActivation?.({
-                        readOnly:!!req.preview||exactRemoval||nodeSelected||clientAccepted||!!kcpAdmission,
-                        reattestRuntime:!req.ordinaryObservation&&!exactRemoval&&!nodeSelected&&!clientConsentPreview&&!clientAccepted&&!settledRelay&&!kcpAdmission&&!transitBlocked&&!accountExitPreviewOnly,
+                        readOnly:!!req.preview||exactRemoval||nodeSelected||clientAccepted||!!kcpAdmission||!!ipv6Admission,
+                        reattestRuntime:!req.ordinaryObservation&&!exactRemoval&&!nodeSelected&&!clientConsentPreview&&!clientAccepted&&!settledRelay&&!kcpAdmission&&!ipv6Admission&&!transitBlocked&&!accountExitPreviewOnly,
                     }));}
                     catch(error){
                         if(req.preview&&(!retire||id!==req.nodeId)&&inventoryNames.has(id)){
