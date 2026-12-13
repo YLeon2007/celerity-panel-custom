@@ -53,6 +53,9 @@ function refusalInfo(err, editing = false) {
         return { message: t('map.rebuild.kcpRefused'), notSaved: true };
     }
     if (err instanceof RebuildRequestError && [400, 409].includes(err.status)) {
+        if (code === 'REBUILD_IPV6_ADDRESS_REQUIRED' || code === 'REBUILD_IPV6_TRANSPORT_UNSUPPORTED') {
+            return { message: t(`rebuildPreview.operationErrors.${code}`), notSaved: true };
+        }
         if (code === 'REBUILD_DEFAULT_EXIT_AMBIGUOUS') {
             const failure = window.C3RebuildPreview?.describeOperationFailure?.(err.status, error);
             return { ...failure, notSaved: editing };

@@ -1,0 +1,15 @@
+<div class="form-group">
+    <label for="linkIpVersionInput"><%= t('network.ipVersion') %></label>
+    <select id="linkIpVersionInput" name="ipVersion" class="form-input" aria-describedby="linkIpVersionHint linkIpVersionWarning"
+        data-v4-hint="<%= t('network.ipVersion4Hint') %>"
+        data-reverse-hint="<%= t('network.ipVersion6ReverseHint') %>"
+        data-forward-hint="<%= t('network.ipVersion6ForwardHint') %>"
+        data-no-portal="<%= t('network.ipVersionNoPortalIpv6') %>"
+        data-no-bridge="<%= t('network.ipVersionNoBridgeIpv6') %>"
+        data-kcp="<%= t('network.ipVersionKcpOnlyV4') %>">
+        <option value="4">IPv4</option>
+        <option value="6">IPv6</option>
+    </select>
+    <div id="linkIpVersionHint" class="form-hint" role="status"><%= t('network.ipVersion4Hint') %></div>
+    <p id="linkIpVersionWarning" class="form-warning" role="alert" hidden></p>
+</div>

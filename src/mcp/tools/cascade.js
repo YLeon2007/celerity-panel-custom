@@ -33,6 +33,7 @@ function projectPublicLink(row, rebuild) {
     const link = projectLinkHealth(row, true);
     return { _id: link._id, name: link.name, portalNode: link.portalNode, bridgeNode: link.bridgeNode,
         active: link.active, status: link.status, mode: link.mode, tunnelPort: link.tunnelPort,
+        ipVersion: link.ipVersion === undefined ? 4 : link.ipVersion,
         tunnelProtocol: link.tunnelProtocol, tunnelTransport: link.tunnelTransport, tunnelSecurity: link.tunnelSecurity,
         tunnelState: link.tunnelState, tunnelVerification: link.tunnelVerification, observationExpiresAt: link.observationExpiresAt,
         ...exitDto(row, true) };
@@ -74,6 +75,8 @@ const manageCascadeSchema = z.object({
         kcpDownlinkCapacity: z.number().int().min(KCP_LIMITS.capacity.min).max(KCP_LIMITS.capacity.max).optional().describe('mKCP downlink capacity, MB/s'),
         kcpHeader: z.enum(KCP_HEADERS).optional(),
         mode: z.enum(['reverse', 'forward']).optional(),
+        ipVersion: z.union([z.literal(4), z.literal(6)]).optional()
+            .describe('Node-to-node address family. Default for new links: IPv4. IPv6 is Rebuild-only, needs IPv6 on the listener (portal in reverse, bridge in forward), and cannot use mKCP.'),
         priority: z.number().int().optional(),
     }).optional(),
 });
@@ -102,8 +105,8 @@ async function queryCascade(args) {
         query.select(readSelect(rebuild));
         if (rebuild) query.lean();
         const link = await query
-            .populate('portalNode', 'name ip status')
-            .populate('bridgeNode', 'name ip status');
+            .populate('portalNode', 'name ip ipv6 status')
+            .populate('bridgeNode', 'name ip ipv6 status');
         if (!link) return { error: `Cascade link '${parsed.id}' not found`, code: 404 };
         return { link: projectPublicLink(link, rebuild) };
     }
@@ -119,8 +122,8 @@ async function queryCascade(args) {
     query.select(readSelect(rebuild));
     if (rebuild) query.lean();
     const links = await query
-        .populate('portalNode', 'name ip status')
-        .populate('bridgeNode', 'name ip status')
+        .populate('portalNode', 'name ip ipv6 status')
+        .populate('bridgeNode', 'name ip ipv6 status')
         .sort({ createdAt: -1 });
 
     return { links: links.map(link => projectPublicLink(link, rebuild))
@@ -274,8 +277,8 @@ async function manageCascade(args, emit, translate) {
             logger.info(`[MCP] Created cascade link ${data.name}: ${portalNode.name} -> ${bridgeNode.name}`);
 
             const populated = await CascadeLink.findById(link._id)
-                .populate('portalNode', 'name ip status')
-                .populate('bridgeNode', 'name ip status');
+                .populate('portalNode', 'name ip ipv6 status')
+                .populate('bridgeNode', 'name ip ipv6 status');
 
             return { success: true, link: publicCascadeLink(populated), topologyRevision: revisions.revision, deployedRevision: revisions.deployedRevision };
         }
@@ -295,8 +298,8 @@ async function manageCascade(args, emit, translate) {
                 return { error: error.message, code: 400 };
             }
             const link = await CascadeLink.findById(id)
-                .populate('portalNode', 'name ip status')
-                .populate('bridgeNode', 'name ip status');
+                .populate('portalNode', 'name ip ipv6 status')
+                .populate('bridgeNode', 'name ip ipv6 status');
             await invalidateCascadeCache();
             return { success: true, link: publicCascadeLink(link), topologyRevision: revisions.revision, deployedRevision: revisions.deployedRevision };
         }
@@ -387,10 +390,10 @@ async function getTopology() {
     query.select(readSelect(rebuild));
     const [state, nodes, links] = await Promise.all([
         CascadeTopologyState.findById('singleton').select('revision deployedRevision').lean(),
-        HyNode.find({ active: true }).select('name ip status cascadeRole country type').lean(),
+        HyNode.find({ active: true }).select('name ip ipv6 status cascadeRole country type').lean(),
         query
-            .populate('portalNode', 'name ip status')
-            .populate('bridgeNode', 'name ip status')
+            .populate('portalNode', 'name ip ipv6 status')
+            .populate('bridgeNode', 'name ip ipv6 status')
             .lean(),
     ]);
 
@@ -408,6 +411,7 @@ async function getTopology() {
                 ...(l.tunnelVerification ? { tunnelState: l.tunnelState, tunnelVerification: l.tunnelVerification } : {}),
                 ...(rebuild && l.observationExpiresAt ? { observationExpiresAt: l.observationExpiresAt } : {}),
                 mode: l.mode,
+                ipVersion: l.ipVersion === undefined ? 4 : l.ipVersion,
                 tunnelPort: l.tunnelPort,
                 portal: l.portalNode ? { _id: l.portalNode._id, name: l.portalNode.name } : null,
                 bridge: l.bridgeNode ? { _id: l.bridgeNode._id, name: l.bridgeNode.name } : null,

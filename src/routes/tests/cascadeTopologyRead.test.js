@@ -41,7 +41,7 @@ function fixture(t, rebuild) {
     const clock = t.mock.method(Date, 'now', () => expiresAt - 1);
     const nodes = [
         { _id: portal, name: 'Portal', type: 'xray', active: true, status: 'unknown', cascadeRole: 'portal',
-            ip: '192.0.2.1', domain: 'portal.fixture.invalid', country: 'DE', flag: '🇩🇪', onlineUsers: 4, port: 443,
+            ip: '192.0.2.1', ipv6: '2001:db8::1', domain: 'portal.fixture.invalid', country: 'DE', flag: '🇩🇪', onlineUsers: 4, port: 443,
             mapPosition: { x: 0, y: -12.3, ignored: sentinel }, lastSync: historical,
             lastError: 'Xray runtime API unavailable', ssh: { password: sentinel, username: sentinel },
             xray: { agentToken: sentinel }, statsSecret: sentinel, customConfig: sentinel },
@@ -132,7 +132,7 @@ function fixture(t, rebuild) {
         assert.equal(response.body.includes(sentinel), false, 'no private marker in the response');
         assert.ok(json.edges.every(({ data }) => !Object.hasOwn(data, 'rebuildApplied')
             || typeof data.rebuildApplied === 'boolean'));
-        for (const field of ['tunnelUuid', 'ssh', 'profile', 'rebuildAppliedMainSha256', 'rebuildReverseObservation',
+        for (const field of ['ipv6', 'tunnelUuid', 'ssh', 'profile', 'rebuildAppliedMainSha256', 'rebuildReverseObservation',
             'rebuildKcpApplied', 'rebuildApplyEpoch', 'lifecycle', 'mapPosition']) {
             assert.equal(response.body.includes(`"${field}":`), false, field);
         }
@@ -154,7 +154,9 @@ function assertProjection(calls, rebuild) {
         tunnelSecurity lastError lastHealthCheck rebuildKcpApplied ${rebuild ? `active rebuildDelete rebuildDesiredEdited lifecycle updatedAt
         tunnelUuid tunnelEncryption rebuildTlsServerName kcpHeader kcpMtu kcpTti kcpUplinkCapacity kcpDownlinkCapacity
         rebuildApplied rebuildApplyEpoch rebuildReverseObservation rebuildExit rebuildAppliedExit priority geoRouting.enabled` : ''}`);
-    for (const { projection } of calls.filter(call => call.filter._id?.$in)) assert.deepEqual(projection, { _id: 1 });
+    for (const { projection, filter } of calls.filter(call => call.filter._id?.$in)) {
+        assert.deepEqual(projection, rebuild && filter.active === true ? { _id: 1, ipv6: 1 } : { _id: 1 });
+    }
     expected('settings', query => query._id === 'settings', 'networkMap.internetPosition.x networkMap.internetPosition.y');
 }
 
@@ -166,6 +168,8 @@ test('mounted Rebuild topology exposes safe inspector fields and conservative KP
     const index = mapModel.buildIndex(graph);
     const portalInput = index.nodes.get(String(portal));
     const bridgeInput = index.nodes.get(String(bridge));
+    assert.equal(portalInput.hasIpv6, true);
+    assert.equal(bridgeInput.hasIpv6, false);
     assert.deepEqual([portalInput.country, portalInput.flag, portalInput.position, portalInput.lastSync,
         portalInput.lastError, portalInput.sshConfigured],
     ['DE', '🇩🇪', { x: 0, y: -12.3 }, historical.toISOString(), 'Xray runtime API unavailable', true]);

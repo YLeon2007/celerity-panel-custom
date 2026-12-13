@@ -32,6 +32,7 @@ const text = value => typeof value === 'string' && !/[\p{Cc}\p{Bidi_Control}]/u.
 const validators = {
     name: value => text(value) && value.trim().length > 0 && value.length <= 100,
     mode: value => ['reverse', 'forward'].includes(value),
+    ipVersion: value => value === 4 || value === 6,
     tunnelPort: value => inRange(value, 1, 65535),
     priority: Number.isSafeInteger,
     tunnelProtocol: value => ['vless', 'vmess'].includes(value),
@@ -79,6 +80,7 @@ export function editValues(edit) {
     return {
         name: edit.name,
         mode: edit.mode ?? 'reverse',
+        ipVersion: edit.ipVersion ?? 4,
         tunnelPort: edit.tunnelPort ?? DEFAULT_PORT,
         priority: edit.priority ?? DEFAULT_PRIORITY,
         tunnelProtocol: edit.tunnelProtocol ?? 'vless',
@@ -131,6 +133,10 @@ export function editPatch(edit, proposed) {
     if (!Object.keys(patch).length && exitPatch === undefined) return patch;
     const result = writableEditFields(patch);
     if (exitPatch !== undefined) result.rebuildExit = exitPatch;
+    const familyEdited = ['ipVersion', 'mode', 'tunnelTransport'].some(key => Object.hasOwn(result, key));
+    if (familyEdited && submitted('ipVersion') === 6 && transport === 'kcp') {
+        throw new InvalidEditFields('ipVersionKcpOnlyV4');
+    }
     if ((security === 'reality' && !allowsReality(transport))
         || (protocol === 'vmess' && !allowsVmess(submitted('mode'), security))) throw new InvalidEditFields();
     if (security === 'tls' && !tlsNameOK(result.tlsServerName ?? before.tlsServerName)) {

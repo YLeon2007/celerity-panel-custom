@@ -78,6 +78,9 @@ export function renderCreateForm(container, { store, actions, source, target, ed
     const vmess = option('vmess', 'VMess');
     const protocol = select('tunnelProtocol', [option('vless', 'VLESS'), vmess]);
     const transport = select('tunnelTransport', TRANSPORTS.map(([value, text]) => option(value, text)));
+    const family = select('ipVersion', [option('4', 'IPv4'), option('6', 'IPv6')]);
+    const familyHint = h('div.hint', { role: 'status' });
+    const familyWarning = h('div.nm-alert.warn', { role: 'status', hidden: true });
     const reality = option('reality', 'REALITY');
     const security = select('tunnelSecurity', [reality, option('tls', 'TLS'), option('none', label('securityNone'))]);
     const wsHint = h('div.hint', { hidden: true }, label('wsHint'));
@@ -111,6 +114,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
             ? h('div.hint', { id: 'nm-edit-endpoints-hint' }, editLabel('endpointsHint')) : availability,
         h('div.nm-field', null, h('div', null, label('how')),
             h('div.nm-seg', { role: 'group', 'aria-label': label('how') }, modeButtons), mode, modeHint),
+        h('div.nm-field', null, h('label', null, h('span', null, t('ipVersion')), family), familyHint, familyWarning),
         exitField, advanced, priorityHint);
     const submit = h('button.nm-btn.primary.block', { type: 'submit' });
     const close = h('button.nm-btn.ghost.icon.sm', { type: 'button', 'aria-label': t('map.close') }, icon('x'));
@@ -215,6 +219,25 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         const direction = t(forward ? 'map.modeForwardDesc' : 'map.modeReverseDesc', { a, b });
         portHint.textContent = t('map.listensOn', { name: forward ? b : a });
         modeHint.textContent = `${direction}. ${portHint.textContent}. ${label('trafficDirection')}`;
+        updateFamily();
+    }
+
+    function familyBlocker() {
+        if (family.value !== '6') return '';
+        if (transport.value === 'kcp') return 'ipVersionKcpOnlyV4';
+        const forward = mode.value === 'forward';
+        const listenerId = forward ? (editing ? edit.bridgeNode : to.value) : (editing ? edit.portalNode : from.value);
+        const listener = store.index.nodes.get(listenerId);
+        if (listener && listener.hasIpv6 !== true) return forward ? 'ipVersionNoBridgeIpv6' : 'ipVersionNoPortalIpv6';
+        return '';
+    }
+
+    function updateFamily() {
+        familyHint.textContent = t(family.value !== '6' ? 'ipVersion4Hint'
+            : mode.value === 'forward' ? 'ipVersion6ForwardHint' : 'ipVersion6ReverseHint');
+        const blocker = familyBlocker();
+        familyWarning.hidden = !blocker;
+        familyWarning.textContent = blocker ? t(blocker) : '';
     }
 
     function updateTransport() {
@@ -227,6 +250,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         tlsField.hidden = tls.disabled = security.value !== 'tls';
         kcpFields.hidden = kcpFields.disabled = transport.value !== 'kcp';
         kcpRealityHint.hidden = kcpFields.hidden;
+        updateFamily();
     }
 
     function updateControls() {
@@ -239,11 +263,11 @@ export function renderCreateForm(container, { store, actions, source, target, ed
 
     function showStatus(key) {
         const localize = key === 'badExit' ? exitLabel : editing && (key === 'noChanges' || key === 'unknown') ? editLabel : label;
-        status.textContent = key ? localize(key) : '';
+        status.textContent = key ? key.startsWith('ipVersion') ? t(key) : localize(key) : '';
         status.hidden = !key;
     }
 
-    const editControls = { name, mode, tunnelPort: port, priority, tunnelProtocol: protocol, tunnelTransport: transport,
+    const editControls = { name, mode, ipVersion: family, tunnelPort: port, priority, tunnelProtocol: protocol, tunnelTransport: transport,
         tunnelSecurity: security, tlsServerName: tls, kcpHeader: header, ...kcpInputs };
 
     function collectEdit() {
@@ -251,7 +275,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         for (const [key, control] of Object.entries(editControls)) {
             if (control === tls && tls.disabled) continue;
             if ((control === header || Object.hasOwn(kcpInputs, key)) && kcpFields.disabled) continue;
-            values[key] = control.type === 'number' ? control.valueAsNumber : control.value;
+            values[key] = control === family ? Number(control.value) : control.type === 'number' ? control.valueAsNumber : control.value;
         }
         if (!encryption.disabled) values.tunnelEncryption = encryption.checked ? 'vless-enc' : 'none';
         if (exitPair) {
@@ -261,7 +285,12 @@ export function renderCreateForm(container, { store, actions, source, target, ed
                 values.rebuildExit = { nodeId: chosenExit || null, relayGeo: chosenExit ? relayGeo : true };
             }
         }
-        try { return editPatch(edit, values); } catch (err) {
+        try {
+            const patch = editPatch(edit, values);
+            const blocker = ['ipVersion', 'mode', 'tunnelTransport'].some(key => Object.hasOwn(patch, key)) && familyBlocker();
+            if (blocker) return showStatus(blocker);
+            return patch;
+        } catch (err) {
             advanced.open = true;
             showStatus(err instanceof InvalidEditFields ? err.key : 'badSettings');
             if (err.key === 'badTlsName') tls.focus();
@@ -283,6 +312,9 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         if (portalNodeId === bridgeNodeId || !eligible(store.index.nodes.get(portalNodeId), FROM_ROLES)
             || !eligible(store.index.nodes.get(bridgeNodeId), TO_ROLES)) return showStatus('badPair');
         if (!['reverse', 'forward'].includes(body.mode)) return showStatus('badSettings');
+        const blocker = familyBlocker();
+        if (blocker) return showStatus(blocker);
+        if (family.value === '6') body.ipVersion = 6;
         if (!body.name || body.name.length > 100 || !inRange(body.tunnelPort, 1, 65535)
             || !TRANSPORTS.some(([value]) => value === tunnelTransport)
             || !['none', 'tls', 'reality'].includes(tunnelSecurity)
@@ -390,6 +422,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         }
         if (event.target === geo && !geo.disabled) relayGeo = geo.checked;
         if (event.target === transport || event.target === security || event.target === protocol) updateTransport();
+        if (event.target === family) updateFamily();
         showStatus();
     }, eventOptions);
     form.addEventListener('invalid', event => {

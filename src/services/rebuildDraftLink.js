@@ -2,7 +2,7 @@
 
 const crypto=require('node:crypto');
 const {CASCADE_TRANSPORTS}=require('../utils/cascadeTransport');
-const {readKcpFields,assertKcpSecurity}=require('./cascadeDraftTransport');
+const {readKcpFields,assertKcpSecurity,readIpVersionFields,assertDraftIpVersion}=require('./cascadeDraftTransport');
 const {inputExit,storedExit,sameExit,validateExit,assertExitsUnused,assertExtraInboundExitsUnused,id:objectId}=require('./rebuildExit');
 const {assertRelayExitDraftAllowed}=require('./rebuildExtraInboundExitStore');
 const {componentFor}=require('./rebuildCoordinator');
@@ -43,7 +43,7 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
         await assertExtraInboundExitsUnused(Node,[link]);
         throw fail('REBUILD_REPLACE_WITH_DELETE_CREATE');
     }
-    const inventory=await Node.find({_id:{$in:[source,target]},active:true,type:'xray'}).select('_id role cascadeRole type active useCustomConfig xray.realitySni xray.realityDest ip').lean();
+    const inventory=await Node.find({_id:{$in:[source,target]},active:true,type:'xray'}).select('_id role cascadeRole type active useCustomConfig xray.realitySni xray.realityDest ip ipv6').lean();
     const from=inventory.find(n=>String(n._id)===source),to=inventory.find(n=>String(n._id)===target);
     if(!from||!to||!['portal','relay'].includes(from.cascadeRole)||!['relay','bridge'].includes(to.cascadeRole))throw fail('REBUILD_INVALID_EDGE_ROLE');
     const oldExit=link.get('rebuildExit');
@@ -55,6 +55,7 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     if(Object.hasOwn(b,'tunnelEncryption')&&!['vless-enc','none'].includes(b.tunnelEncryption))throw fail('REBUILD_INVALID_REQUEST');
     if(!editing&&!Object.hasOwn(b,'tunnelSecurity'))link.tunnelSecurity=b.tunnelTransport==='kcp'?'none':'reality';
     const kcpFields=readKcpFields(b);
+    const ipVersionFields=readIpVersionFields(b);
     if(Object.hasOwn(b,'tunnelTransport')&&!CASCADE_TRANSPORTS.includes(b.tunnelTransport))throw fail('REBUILD_INVALID_REQUEST');
     for(const field of fields){
         if(!Object.hasOwn(b,field))continue;
@@ -69,6 +70,10 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
             continue;
         }
         link.set(field,value);
+    }
+    if(Object.hasOwn(ipVersionFields,'ipVersion'))link.ipVersion=ipVersionFields.ipVersion;
+    if(!editing||['ipVersion','mode','tunnelTransport'].some(key=>Object.hasOwn(b,key))){
+        assertDraftIpVersion(link,from,to);
     }
     assertKcpSecurity(link.tunnelTransport,link.tunnelSecurity);
     for(const [key,value] of Object.entries(kcpFields))link.set(key,value);

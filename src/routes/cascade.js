@@ -18,6 +18,7 @@ const { requirePanelCsrf } = require('./panel/csrf');
 const { parsePositionsBody } = require('../utils/cascadeTopology');
 const { isRebuildEnabled, rejectRebuildRoute } = require('../services/rebuildMode');
 const { isReverse, hasKcpStatus, projectLinkHealth, observationSelect } = require('../services/rebuildReverseLinkHealth');
+const { isGlobalIpv6 } = require('../utils/netAddress');
 
 async function invalidateCascadeCache() {
     await cache.invalidateAllSubscriptions();
@@ -152,8 +153,21 @@ router.get('/links/:id/health', requireScope('nodes:read'), async (req, res) => 
  */
 router.get('/topology', requireScope('nodes:read'), async (req, res) => {
     try {
-        if (isRebuildEnabled()) res.set('Cache-Control', 'no-store');
+        const rebuild = isRebuildEnabled();
+        if (rebuild) res.set('Cache-Control', 'no-store');
         const topology = await cascadeService.getTopology();
+        if (rebuild) {
+            const nodes = topology.nodes.filter(({ data }) => data.type === 'xray' && isValidObjectId(data.id));
+            if (nodes.length) {
+                const rows = await HyNode.find({ _id: { $in: nodes.map(({ data }) => data.id) }, active: true })
+                    .select('_id ipv6').lean();
+                const ipv6 = new Set(rows.filter(node => isGlobalIpv6(node.ipv6)).map(node => String(node._id)));
+                // Keep the node address out of the graph and the fresh availability out of the graph cache.
+                const eligible = new Set(nodes.map(({ data }) => data.id));
+                return res.json({ ...topology, nodes: topology.nodes.map(node => eligible.has(node.data.id)
+                    ? { ...node, data: { ...node.data, hasIpv6: ipv6.has(node.data.id) } } : node) });
+            }
+        }
         res.json(topology);
     } catch {
         logger.error('[Cascade API] Topology read failed');

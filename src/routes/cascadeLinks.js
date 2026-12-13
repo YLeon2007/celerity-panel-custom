@@ -32,19 +32,27 @@ const { requirePanelCsrf } = require('./panel/csrf');
 const { issueClassicLifecycleGrant } = require('../services/classicLifecycleAuthorization');
 const { linkDesiredVersion } = require('../modules/relay-l2tp/services/topologyIntentService');
 
-const { CASCADE_TRANSPORTS, CLASSIC_KCP_REBUILD_ONLY, CLASSIC_KCP_MESSAGE, assertClassicTunnelTransport } = require('../utils/cascadeTransport');
+const { CASCADE_TRANSPORTS, CLASSIC_KCP_REBUILD_ONLY, CLASSIC_KCP_MESSAGE, assertClassicTunnelTransport,
+    sanitizeIpVersionInput } = require('../utils/cascadeTransport');
 const { detectLanguage, t } = require('../middleware/i18n');
 const { INVALID_KCP_LINK_SETTINGS, readKcpFields, assertKcpSecurity, publicCascadeLink } = require('../services/cascadeDraftTransport');
 
 const { exitDto } = require('../services/rebuildExit');
-const LINK_POPULATE_SELECT = 'name ip flag status';
+const LINK_POPULATE_SELECT = 'name ip ipv6 flag status';
 const TOPOLOGY_STATE_SELECT = 'revision deployedRevision';
 const REALITY_KEY_RE = /^[A-Za-z0-9_\-+/]{43,44}=?$/;
 const REALITY_SHORT_ID_RE = /^[0-9a-fA-F]{0,16}$/;
 const TUNNEL_PROTOCOLS = new Set(['vless', 'vmess']);
-function sendClassicKcpRefusal(req, res) {
-    return res.status(409).json({ error: { code: CLASSIC_KCP_REBUILD_ONLY,
-        message: t('network.classicKcpRebuildOnly', res.locals.lang || detectLanguage(req)) } });
+const classicIpv6Code = 'CLASSIC_IPV6_REBUILD_ONLY';
+function sendClassicTransportRefusal(req, res, code) {
+    const key = code === classicIpv6Code ? 'network.classicIpv6RebuildOnly' : 'network.classicKcpRebuildOnly';
+    return res.status(409).json({ error: { code, message: t(key, res.locals.lang || detectLanguage(req)) } });
+}
+
+function assertClassicIpVersion(body) {
+    const { fields, error } = sanitizeIpVersionInput(body ?? {});
+    if (error) throw new RequestValidationError('ipVersion must be 4 or 6');
+    assertClassicTunnelTransport(fields);
 }
 const ERROR_STATUS_BY_CODE = new Map([
     ['INVALID_TOPOLOGY_REVISION', 400],
@@ -823,7 +831,7 @@ function createCascadeLinksRouter({
             await preflightTunnelPort({ node, port, target, tunnelTransport }, { NodeSSH: portCheckSSH });
             return res.json({ available: true, port, code: null });
         } catch (error) {
-            if (error?.code === CLASSIC_KCP_REBUILD_ONLY) return sendClassicKcpRefusal(req, res);
+            if ([CLASSIC_KCP_REBUILD_ONLY, classicIpv6Code].includes(error?.code)) return sendClassicTransportRefusal(req, res, error.code);
             if (error?.code === 'TUNNEL_PORT_IN_USE') return res.json({ available: false, port, code: 'TUNNEL_PORT_IN_USE' });
             // Unknown is not free, and transport/config text is never public.
             return res.status(503).json({ error: { code: 'TUNNEL_PORT_CHECK_UNAVAILABLE', message: 'Tunnel port inspection could not be completed' } });
@@ -868,6 +876,7 @@ function createCascadeLinksRouter({
 
     router.post('/', requireScope('nodes:write'), async (req, res) => {
         try {
+            assertClassicIpVersion(req.body);
             const expectedTopologyRevision = normalizeExpectedTopologyRevision(req.body);
             const {
                 name,
@@ -1111,7 +1120,7 @@ function createCascadeLinksRouter({
             logger.info(`[Cascade Links API] Created ${linkMode} link ${name}: ${portalNode.name} -> ${bridgeNode.name}`);
             return res.status(201).json({ ...snapshot, createdLinkId: String(link._id), desiredSaved: true });
         } catch (error) {
-            if (error?.code === CLASSIC_KCP_REBUILD_ONLY) return sendClassicKcpRefusal(req, res);
+            if ([CLASSIC_KCP_REBUILD_ONLY, classicIpv6Code].includes(error?.code)) return sendClassicTransportRefusal(req, res, error.code);
             return sendError(res, error, 'Create', {
                 revision: req.body?.expectedTopologyRevision });
         }
@@ -1119,6 +1128,7 @@ function createCascadeLinksRouter({
 
     router.put('/:id', requireScope('nodes:write'), async (req, res) => {
         try {
+            assertClassicIpVersion(req.body);
             if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
                 throw new RequestValidationError(
                     'Invalid link ID',
@@ -1417,7 +1427,7 @@ function createCascadeLinksRouter({
             }
             return res.json(body);
         } catch (error) {
-            if (error?.code === CLASSIC_KCP_REBUILD_ONLY) return sendClassicKcpRefusal(req, res);
+            if ([CLASSIC_KCP_REBUILD_ONLY, classicIpv6Code].includes(error?.code)) return sendClassicTransportRefusal(req, res, error.code);
             return sendError(res, error, 'Update', {
                 revision: req.body?.expectedTopologyRevision, linkId: req.params.id });
         }
@@ -1480,7 +1490,7 @@ function createCascadeLinksRouter({
                 revisions: finalRevisions,
             }));
         } catch (error) {
-            if (error?.code === CLASSIC_KCP_REBUILD_ONLY) return sendClassicKcpRefusal(req, res);
+            if ([CLASSIC_KCP_REBUILD_ONLY, classicIpv6Code].includes(error?.code)) return sendClassicTransportRefusal(req, res, error.code);
             return sendError(res, error, 'Delete', {
                 revision: req.body?.expectedTopologyRevision, linkId: req.params.id });
         }

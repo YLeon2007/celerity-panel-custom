@@ -115,6 +115,7 @@
                     </div>
                 </div>
                 <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
+                    <%- include('partials/network-link-ip-version') %>
                     <%- include('partials/network-kcp') %>
                 <% } else { %>
                     <p class="form-hint"><%= t('network.classicKcpRebuildOnly') %></p>
@@ -149,6 +150,7 @@ window._networkI18n = {
     kcpInvalidLink: <%- JSON.stringify(t('network.kcpInvalidLink')) %>,
     rebuildKcpL2tpListenerUnsupported: <%- JSON.stringify(t('network.rebuildKcpL2tpListenerUnsupported')) %>,
     classicKcpRebuildOnly: <%- JSON.stringify(t('network.classicKcpRebuildOnly')) %>,
+    classicIpv6RebuildOnly: <%- JSON.stringify(t('network.classicIpv6RebuildOnly')) %>,
     portCheckChecking: <%- JSON.stringify(t('network.portCheckChecking')) %>,
     portCheckOccupied: <%- JSON.stringify(t('network.portCheckOccupied')) %>,
     portCheckUnknown: <%- JSON.stringify(t('network.portCheckUnknown')) %>,
@@ -179,5 +181,5 @@ window._networkI18n = {
 </script>
 <script src="/js/network-link-state.js?v=48376065e49aca64"></script>
 <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
-<script src="/js/network.js?v=884a0dd646ea528b"></script>
+<script src="/js/network.js?v=70019a3427f92c72"></script>
 <% } else { %><script src="/js/network.min.js?v=6c884281f57bbcce"></script><% } %>

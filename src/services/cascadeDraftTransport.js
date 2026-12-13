@@ -1,6 +1,7 @@
 'use strict';
 
-const { KCP_INPUT_FIELDS, sanitizeKcpInput } = require('../utils/cascadeTransport');
+const { KCP_INPUT_FIELDS, sanitizeKcpInput, sanitizeIpVersionInput,
+    cascadeDialAddress, cascadeListenRole, isIpv6Link } = require('../utils/cascadeTransport');
 
 const INVALID_KCP_LINK_SETTINGS = 'INVALID_KCP_LINK_SETTINGS';
 const invalidKcp = message => Object.assign(new Error(message), { code: INVALID_KCP_LINK_SETTINGS });
@@ -27,11 +28,22 @@ function assertKcpSecurity(transport, security) {
     }
 }
 
+function readIpVersionFields(input) {
+    const { fields, error } = sanitizeIpVersionInput(input);
+    if (error) throw Object.assign(new Error(error), { code: error });
+    return fields;
+}
+
+function assertDraftIpVersion(link, portal, bridge) {
+    if (isIpv6Link(link)) cascadeDialAddress(link, cascadeListenRole(link.mode) === 'bridge' ? bridge : portal);
+}
+
 function publicCascadeLink(link) {
     if (!link) return link;
     // Exit selectors are projected explicitly by Rebuild-aware callers.
     const { kcpPassword: _serverOwned, rebuildExit: _desiredExit, rebuildAppliedExit: _appliedExit, ...fields } = typeof link.toJSON === 'function' ? link.toJSON() : link;
-    return fields;
+    return { ...fields, ipVersion: fields.ipVersion === undefined ? 4 : fields.ipVersion };
 }
 
-module.exports = { INVALID_KCP_LINK_SETTINGS, readKcpFields, assertKcpSecurity, publicCascadeLink };
+module.exports = { INVALID_KCP_LINK_SETTINGS, readKcpFields, assertKcpSecurity, readIpVersionFields,
+    assertDraftIpVersion, publicCascadeLink };

@@ -100,6 +100,7 @@
         const labels = typeof window !== 'undefined' && window._networkI18n;
         return causeCode === 'CLASSIC_KCP_REBUILD_ONLY'
             ? labels?.classicKcpRebuildOnly || 'mKCP (UDP) is supported only in Rebuild. Use Rebuild Preview and Apply.'
+            : causeCode === 'CLASSIC_IPV6_REBUILD_ONLY' ? labels?.classicIpv6RebuildOnly || 'IPv6 tunnels are available only in Rebuild mode.'
             : causeCode === 'INVALID_KCP_LINK_SETTINGS' ? labels?.kcpInvalidLink
             : causeCode === 'REBUILD_XRAY_VERSION_TOO_OLD' ? labels?.rebuildCoreTooOld
             : causeCode === 'REBUILD_XRAY_VERSION_UNKNOWN' ? labels?.rebuildCoreVersionUnknown : '';
@@ -482,6 +483,7 @@
     let cy = null;
     let linkModalMode = 'create';
     let linkModalSavedFingerprint = null;
+    let linkModalFamily;
     let linkModalGeneration = 0;
     let injectedFingerprintOption;
     const pendingCreateRequests = { main: null, quick: null };
@@ -661,6 +663,11 @@
         document.getElementById('modalClose').addEventListener('click', closeModal);
         document.getElementById('modalCancel').addEventListener('click', closeModal);
         document.getElementById('addLinkForm').addEventListener('submit', onAddLinkSubmit);
+        if (rebuild) {
+            for (const id of ['linkIpVersionInput', 'selectPortal', 'selectBridge']) {
+                document.getElementById(id)?.addEventListener('change', updateLinkIpVersionWarning);
+            }
+        }
         if (rebuild) {
             for (const event of ['change', 'input']) {
                 document.getElementById('addLinkForm').addEventListener(event, updatePriorityHint);
@@ -1627,6 +1634,8 @@
         if (linkIdInput) linkIdInput.value = '';
         const form = document.getElementById('addLinkForm');
         form.autoDeploy.checked = true;
+        linkModalFamily = undefined;
+        if (rebuild && form.ipVersion) form.ipVersion.value = '4';
         if (rebuild && !editing) {
             form.tunnelTransport.value = 'tcp';
             form.tunnelSecurity.value = 'reality';
@@ -1669,14 +1678,15 @@
 
     function fillLinkNodeOptions(select, placeholder, nodes) {
         select.textContent = '';
-        const append = (value, label) => {
+        const append = (value, label, hasIpv6 = false) => {
             const option = document.createElement('option');
             option.value = value;
             option.textContent = label;
+            if (rebuild && hasIpv6) option.setAttribute('data-has-ipv6', 'true');
             select.appendChild(option);
         };
         append('', placeholder);
-        for (const node of nodes) append(node._id, `${node.flag || ''} ${node.name} (${node.ip})`);
+        for (const node of nodes) append(node._id, `${node.flag || ''} ${node.name} (${node.ip})`, !!node.ipv6);
     }
 
     async function openEditLinkModal(linkId) {
@@ -1741,6 +1751,8 @@
         // Preserve the saved fingerprint exactly; inject an option if the saved
         // value is outside the builtin list so re-saving never rewrites it.
         linkModalSavedFingerprint = link.realityFingerprint;
+        linkModalFamily = link.ipVersion === undefined ? 4 : link.ipVersion;
+        if (rebuild && form.ipVersion) form.ipVersion.value = String(linkModalFamily);
         ensureFingerprintOption(
             form.realityFingerprint,
             resolveRealityFingerprint(linkModalSavedFingerprint, 'edit'),
@@ -2008,6 +2020,12 @@
             ...(form.priority ? { priority: Number(form.priority.value || 100) } : {}),
         };
         if (canSetTunnelEncryption(form)) data.tunnelEncryption = form.tunnelEncryption.checked ? 'vless-enc' : 'none';
+        if (rebuild && form.ipVersion) {
+            const family = Number(form.ipVersion.value);
+            if (family !== 4 && family !== 6) return;
+            if (family === 6 && updateLinkIpVersionWarning()) return;
+            if (linkId ? family !== linkModalFamily : family === 6) data.ipVersion = family;
+        }
 
         // Tunnel domain (reverse only)
         if (form.tunnelDomain?.value) {
@@ -2630,9 +2648,30 @@
             && (form.mode?.value !== 'forward' || form.tunnelProtocol.value === 'vless');
     }
 
+    function updateLinkIpVersionWarning() {
+        const form = document.getElementById('addLinkForm');
+        if (!rebuild || !form?.ipVersion) return '';
+        const family = form.ipVersion;
+        const v6 = family.value === '6';
+        const forward = form.mode?.value === 'forward';
+        const listener = forward ? form.bridgeNodeId : form.portalNodeId;
+        const hint = document.getElementById('linkIpVersionHint');
+        const warning = document.getElementById('linkIpVersionWarning');
+        const copy = family.dataset;
+        if (hint) hint.textContent = !v6 ? copy.v4Hint : forward ? copy.forwardHint : copy.reverseHint;
+        const blocker = !v6 ? '' : form.tunnelTransport.value === 'kcp' ? copy.kcp
+            : listener?.value && listener.selectedOptions[0]?.dataset.hasIpv6 !== 'true' ? (forward ? copy.noBridge : copy.noPortal) : '';
+        if (warning) {
+            warning.textContent = blocker;
+            warning.hidden = !blocker;
+        }
+        return blocker;
+    }
+
     function updateLinkFormWarnings() {
         var form = document.getElementById('addLinkForm');
         if (!form) return;
+        updateLinkIpVersionWarning();
         const encryptionGroup = document.getElementById('tunnelEncryptionGroup');
         if (encryptionGroup) encryptionGroup.hidden = !canSetTunnelEncryption(form);
         var mode = (document.getElementById('linkModeInput') || {}).value || 'reverse';

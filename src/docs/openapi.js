@@ -1,4 +1,8 @@
-const { KCP_DEFAULTS, KCP_HEADERS, KCP_LIMITS } = require('../utils/cascadeTransport');
+const { IP_VERSIONS, KCP_DEFAULTS, KCP_HEADERS, KCP_LIMITS } = require('../utils/cascadeTransport');
+
+const CASCADE_IP_VERSION = { type: 'integer', enum: IP_VERSIONS,
+    description: 'Node-to-node tunnel address family. Omitted on create means IPv4. Omitted on update preserves the saved family. IPv6 requires Rebuild and a global IPv6 address on the listener (portal in reverse, bridge in forward). mKCP only supports IPv4.' };
+const CASCADE_IP_VERSION_CONFLICT = { description: 'IPv6 draft refused: REBUILD_IPV6_ADDRESS_REQUIRED, REBUILD_IPV6_TRANSPORT_UNSUPPORTED, or CLASSIC_IPV6_REBUILD_ONLY.' };
 
 const kcpNumber = ({ min, max }, defaultValue, description) => ({ type: 'integer', minimum: min, maximum: max, default: defaultValue, description });
 const CASCADE_KCP_PROPERTIES = {
@@ -197,6 +201,7 @@ the API will clear \`ip\` automatically. When the resulting \`type\` is not virt
                 portalNodeId: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e1' },
                 bridgeNodeId: { type: 'string', example: '64a1b2c3d4e5f6a7b8c9d0e2' },
                 mode: { type: 'string', enum: ['reverse', 'forward'], default: 'reverse' },
+                ipVersion: { ...CASCADE_IP_VERSION, default: 4 },
                 tunnelPort: { type: 'integer', example: 10086 },
                 tunnelProtocol: { type: 'string', enum: ['vless', 'vmess'], default: 'vless' },
                 tunnelSecurity: { type: 'string', enum: ['none', 'tls', 'reality'], default: 'none' },
@@ -210,6 +215,7 @@ the API will clear \`ip\` automatically. When the resulting \`type\` is not virt
             properties: {
                 name: { type: 'string' },
                 mode: { type: 'string', enum: ['reverse', 'forward'] },
+                ipVersion: CASCADE_IP_VERSION,
                 tunnelPort: { type: 'integer' },
                 tunnelDomain: { type: 'string' },
                 tunnelProtocol: { type: 'string', enum: ['vless', 'vmess'] },
@@ -1145,6 +1151,7 @@ These endpoints are not under \`/api\` and are not part of this specification:
                     _id:  { type: 'string' },
                     name: { type: 'string', example: 'Germany' },
                     ip:   { type: 'string', example: '1.2.3.4' },
+                    ipv6: { type: 'string', format: 'ipv6', description: 'Configured node-to-node IPv6 address, if present on a populated cascade endpoint.' },
                 },
             },
             Stats: {
@@ -1254,6 +1261,7 @@ These endpoints are not under \`/api\` and are not part of this specification:
                     _id: { type: 'string' },
                     name: { type: 'string', example: 'Portal to Bridge' },
                     mode: { type: 'string', enum: ['reverse', 'forward'], example: 'reverse' },
+                    ipVersion: { ...CASCADE_IP_VERSION, default: 4 },
                     portalNode: { oneOf: [{ type: 'string' }, { $ref: '#/components/schemas/NodeRef' }] },
                     bridgeNode: { oneOf: [{ type: 'string' }, { $ref: '#/components/schemas/NodeRef' }] },
                     tunnelUuid: { type: 'string', format: 'uuid' },
@@ -2480,6 +2488,7 @@ See the request body examples panel for both flavours.`,
                                     portalNodeId: { type: 'string' },
                                     bridgeNodeId: { type: 'string' },
                                     mode: { type: 'string', enum: ['reverse', 'forward'], default: 'reverse' },
+                                    ipVersion: { ...CASCADE_IP_VERSION, default: 4 },
                                     tunnelPort: { type: 'integer', default: 10086 },
                                     tunnelProtocol: { type: 'string', enum: ['vless', 'vmess'], default: 'vless' },
                                     tunnelSecurity: { type: 'string', enum: ['none', 'tls', 'reality'], default: 'none' },
@@ -2492,6 +2501,8 @@ See the request body examples panel for both flavours.`,
                 },
                 responses: {
                     201: { description: 'Created link', content: { 'application/json': { schema: { $ref: '#/components/schemas/CascadeLink' } } } },
+                    200: { description: 'Rebuild draft saved. Apply is a separate, confirmed operation.' },
+                    409: CASCADE_IP_VERSION_CONFLICT,
                     400: { description: 'Invalid topology or tunnel settings' },
                     401: { $ref: '#/components/responses/Unauthorized' },
                     403: { $ref: '#/components/responses/Forbidden' },
@@ -2518,7 +2529,8 @@ See the request body examples panel for both flavours.`,
                 summary: 'Update cascade link',
                 requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/CascadeLinkUpdate' } } } },
                 responses: {
-                    200: { description: 'Updated link', content: { 'application/json': { schema: { $ref: '#/components/schemas/CascadeLink' } } } },
+                    200: { description: 'Updated Classic link or saved Rebuild draft. Rebuild Apply is a separate, confirmed operation.' },
+                    409: CASCADE_IP_VERSION_CONFLICT,
                     400: { description: 'Invalid link settings' },
                     401: { $ref: '#/components/responses/Unauthorized' },
                     403: { $ref: '#/components/responses/Forbidden' },
