@@ -119,8 +119,12 @@ async function spoolSize() {
 }
 
 async function removeSpoolFile(filePath) {
+    // Only acknowledged batches enter this path. Concurrent removers can
+    // safely replace each other's disposable name in the same directory.
+    const discarded = path.join(path.dirname(filePath), '.discarded');
     try {
-        await fsp.unlink(filePath);
+        await fsp.rename(filePath, discarded);
+        await fsp.unlink(discarded);
     } catch (e) {
         if (e.code !== 'ENOENT') logger.warn(`[AccessLogs] removeSpoolFile: ${e.message}`);
     }

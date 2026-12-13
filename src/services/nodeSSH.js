@@ -564,20 +564,23 @@ class NodeSSH {
             }
 
             let settled = false;
-            client
-                .on('ready', () => {
-                    if (settled) return;
-                    settled = true;
-                    logger.info(`[SSH] Connected (direct) to ${this.node.name} (${this.node.ip})`);
-                    resolve(client);
-                })
-                .on('error', (err) => {
-                    if (settled) return;
-                    settled = true;
-                    try { client.end(); } catch (_) {}
-                    reject(err);
-                })
-                .connect(config);
+            const fail = error => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(deadline);
+                discardPendingClient(client);
+                reject(error);
+            };
+            const closed = () => fail(new Error('SSH closed before ready'));
+            const deadline = setTimeout(() => fail(new Error('SSH handshake timed out')), config.readyTimeout);
+            client.on('ready', () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(deadline);
+                logger.info(`[SSH] Connected (direct) to ${this.node.name} (${this.node.ip})`);
+                resolve(client);
+            }).on('error', fail).once('end', closed).once('close', closed);
+            try { client.connect(config); } catch (error) { fail(error); }
         });
     }
 

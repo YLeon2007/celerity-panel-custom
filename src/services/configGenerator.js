@@ -895,7 +895,19 @@ function generateXrayConfig(node, users, options = {}) {
 
         const routingRule = { type: 'field', outboundTag };
         if (target !== 'all') {
-            if (target.startsWith('geoip:')) {
+            if (target === 'protocol:bittorrent') {
+                routingRule.protocol = ['bittorrent'];
+                routingRule.inboundTag = vlessInboundTags;
+            } else if (target.startsWith('port:')) {
+                const ports = target.slice(5);
+                if (!ports.split(',').every(part => {
+                    if (!/^[1-9]\d{0,4}(?:-[1-9]\d{0,4})?$/.test(part)) return false;
+                    const [low, high = low] = part.split('-').map(Number);
+                    return low <= high && high <= 65535;
+                })) throw new Error('Invalid ACL port');
+                routingRule.port = ports;
+                routingRule.inboundTag = vlessInboundTags;
+            } else if (target.startsWith('geoip:')) {
                 routingRule.ip = [target];
             } else if (target.startsWith('geosite:')) {
                 routingRule.domain = [target];
@@ -1230,6 +1242,14 @@ function normalizeInboundTags(input) {
     return out;
 }
 
+function bridgeFreedomSettings() {
+    // Newer cores require explicit authorization for reverse egress. Keep
+    // the routing guard too, for cores that ignore finalRules.
+    return { domainStrategy: 'UseIPv4', finalRules: [
+        { action: 'block', ip: ['geoip:private'] }, { action: 'allow' },
+    ] };
+}
+
 /**
  * Generate a standalone Xray JSON config for a Bridge (exit) node.
  * The Bridge initiates a reverse tunnel to the Portal node and releases traffic
@@ -1275,7 +1295,7 @@ function generateBridgeConfig(link, portalNode) {
             {
                 tag: 'freedom',
                 protocol: 'freedom',
-                settings: { domainStrategy: 'UseIPv4' },
+                settings: bridgeFreedomSettings(),
             },
             {
                 tag: 'blackhole',
@@ -1300,13 +1320,13 @@ function generateBridgeConfig(link, portalNode) {
                 },
                 {
                     type: 'field',
-                    inboundTag: ['bridge'],
-                    outboundTag: 'freedom',
+                    ip: ['geoip:private'],
+                    outboundTag: 'blackhole',
                 },
                 {
                     type: 'field',
-                    ip: ['geoip:private'],
-                    outboundTag: 'blackhole',
+                    inboundTag: ['bridge'],
+                    outboundTag: 'freedom',
                 },
             ],
         },
@@ -1338,7 +1358,7 @@ function generateCombinedBridgeConfig(links, options = {}) {
             {
                 tag: 'freedom',
                 protocol: 'freedom',
-                settings: { domainStrategy: 'UseIPv4' },
+                settings: bridgeFreedomSettings(),
             },
             {
                 tag: 'blackhole',
@@ -1382,18 +1402,11 @@ function generateCombinedBridgeConfig(links, options = {}) {
         config.reverse.bridges.push({ tag: bridgeTag, domain: tunnelDomain });
         config.outbounds.unshift(tunnelOutbound);
 
-        config.routing.rules.push(
-            {
-                type: 'field',
-                domain: [`full:${tunnelDomain}`],
-                outboundTag: tunnelTag,
-            },
-            {
-                type: 'field',
-                inboundTag: [bridgeTag],
-                outboundTag: 'freedom',
-            }
-        );
+        config.routing.rules.push({
+            type: 'field',
+            domain: [`full:${tunnelDomain}`],
+            outboundTag: tunnelTag,
+        });
     }
 
     // No working IPv6 egress on bridge hosts: reject IPv6 targets instantly
@@ -1410,6 +1423,9 @@ function generateCombinedBridgeConfig(links, options = {}) {
         ip: ['geoip:private'],
         outboundTag: 'blackhole',
     });
+    for (const { tag } of config.reverse.bridges) {
+        config.routing.rules.push({ type: 'field', inboundTag: [tag], outboundTag: 'freedom' });
+    }
 
     return JSON.stringify(config, null, 2);
 }
@@ -2043,10 +2059,10 @@ function generateForwardHopConfig(linkOrLinks) {
         routing: {
             domainStrategy: 'IPIfNonMatch',
             rules: [
+                { type: 'field', ip: ['geoip:private'], outboundTag: 'blackhole' },
                 ...inbounds.map(ib => ({
                     type: 'field', inboundTag: [ib.tag], outboundTag: 'freedom',
                 })),
-                { type: 'field', ip: ['geoip:private'], outboundTag: 'blackhole' },
             ],
         },
     };
