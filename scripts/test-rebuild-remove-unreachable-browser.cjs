@@ -182,16 +182,17 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                     operationId: req.headers['x-rebuild-operation-id'],
                     nodes: ordinaryReport(ordinaryToken).nodes.filter(n => n.nodeId === body.nodeId) });
             }
-            if (route === normalPreview) return send({ allowed: true, previewId: ordinaryToken,
+            if (route === normalPreview) return send({ allowed: true, removal: body.remove === true, previewId: ordinaryToken,
                 nodes: [source, target].map(nodeId => ({ nodeId, profiles: ['main', 'bridge'].map(profile => ({
                     profile, change: 'replace', protectedChanged: false, sections: ['routing'],
                 })) })) });
             if (route === normalDelete && req.method === 'DELETE') {
+                const operationId = req.headers['x-rebuild-operation-id'];
+                assert.match(operationId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+                assert.equal(req.headers['x-rebuild-operation-journal'], '1');
+                assert.deepEqual(body, { expectedPreview: ordinaryToken });
                 if (reply?.ordinaryError) {
                     if (!reply.preDispatch) return send(reply.ordinaryError, 409);
-                    const operationId = req.headers['x-rebuild-operation-id'];
-                    assert.match(operationId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
-                    assert.equal(req.headers['x-rebuild-operation-journal'], '1');
                     return send({ ...reply.ordinaryError, operationId, kind: 'delete', deleteOutcome: 'not-dispatched' }, 409);
                 }
                 if (reply?.ordinaryHang) {
@@ -199,7 +200,8 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                     return res.write('{');
                 }
                 present = false;
-                return send({ executionMode: 'rebuild', allowed: true, previewId: ordinaryToken, deleted: linkId });
+                return send({ executionMode: 'rebuild', allowed: true, previewId: ordinaryToken, deleted: linkId,
+                    operationId, kind: 'delete', deleteOutcome: 'applied' });
             }
             throw Error(`unexpected route: ${req.method} ${route}`);
         } catch (err) { errors.push(err.message); send({}, 500); }
