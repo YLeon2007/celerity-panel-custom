@@ -35,7 +35,7 @@ previewLabels.clientChanges = Object.fromEntries([
     'sessionChanged', 'previewChanged', 'previewChangedReason', 'observed', 'readbackUnavailable',
 ].map(key => [key, t(clientKey + key)]));
 previewLabels.clientChanges.fields = Object.fromEntries([
-    'tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'privateKey', 'publicKey', 'shortIds', 'flow', 'label', 'uniqueName',
+    'tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'privateKey', 'publicKey', 'shortIds', 'flow', 'label', 'uniqueName', 'cascadePublication',
 ].map(key => [key, t(clientKey + 'fields.' + key)]));
 previewLabels.clientChanges.status = Object.fromEntries(['online', 'offline', 'error', 'unknown']
     .map(key => [key, t('nodes.status' + key[0].toUpperCase() + key.slice(1))]));
@@ -43,6 +43,7 @@ previewLabels.mainCutover = typeof locales !== 'undefined' ? locales?.network?.r
 previewLabels.ordinaryScopedRefusals = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.ordinaryScopedRefusals : undefined;
 previewLabels.scopedModeIssues = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.scopedModeIssues : undefined;
 previewLabels.operationErrors = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.operationErrors : undefined;
+previewLabels.cascadePublication = typeof locales !== 'undefined' ? locales?.network?.cascadePublication : undefined;
 previewLabels.coreSsh = Object.fromEntries(['unreachable', 'unreachableRemove', 'unnamedNode'].map(key => [key, t('network.rebuildPreview.coreSsh.' + key)]));
 previewLabels.kcpErrors = Object.fromEntries(['rebuildKcpVersionTooOld', 'rebuildKcpVersionUnknown', 'rebuildKcpL2tpListenerUnsupported', 'rebuildKcpUdpPortConflict']
     .map(key => [key, t('network.' + key)]));
@@ -170,4 +171,4 @@ previewLabels.close = t('common.close');
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=3a50634ffd0c83c1"></script>
+<script src="/js/rebuild-preview.js?v=faef204960bc5bc1"></script>

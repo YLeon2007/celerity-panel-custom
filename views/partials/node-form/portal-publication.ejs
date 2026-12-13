@@ -1,0 +1,57 @@
+<% const publicationKey = 'network.cascadePublication.';
+   const publicationCopy = typeof locales !== 'undefined' ? locales?.network?.cascadePublication : undefined; %>
+<details class="card mt-3" data-portal-publication="<%= node._id %>"
+         data-portal-label="<%= `${node.flag || ''} ${node.name}`.trim() %>"
+         data-publication-copy="<%= JSON.stringify(publicationCopy || {}) %>">
+    <summary class="card-header" style="display:list-item;cursor:pointer"><%= t(publicationKey + 'title') %></summary>
+    <div class="card-body">
+        <p class="hint"><%= t(publicationKey + 'hint') %></p>
+        <fieldset data-publication-editor hidden disabled>
+            <div class="form-row">
+                <% for (const [field, label, group, values] of [
+                    ['publishMode', 'mode', 'modes', ['single', 'perExit', 'both']],
+                    ['balancerStrategy', 'strategy', 'strategies', ['random', 'leastPing', 'leastLoad']],
+                    ['fallback', 'fallback', 'fallbacks', ['block', 'direct']],
+                ]) { %>
+                    <label class="form-group">
+                        <%= t(publicationKey + label) %>
+                        <select class="form-control" data-setting="<%= field %>">
+                            <% for (const value of values) { %>
+                                <option value="<%= value %>"><%= t(publicationKey + group + '.' + value) %></option>
+                            <% } %>
+                        </select>
+                    </label>
+                <% } %>
+            </div>
+            <div class="form-row">
+                <label class="form-group">
+                    <%= t(publicationKey + 'probeUrl') %>
+                    <input class="form-control" type="url" dir="ltr" maxlength="255" data-setting="probeUrl">
+                </label>
+                <label class="form-group">
+                    <%= t(publicationKey + 'probeInterval') %>
+                    <input class="form-control" type="text" dir="ltr" maxlength="7" data-setting="probeInterval">
+                </label>
+            </div>
+            <p class="alert alert-warning" data-publication-direct hidden><%= t(publicationKey + 'directWarning') %></p>
+            <div class="table-responsive">
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <% for (const key of ['exit', 'subscriptionLabel', 'publish', 'balancer', 'routeId']) { %>
+                                <th scope="col"><%= t(publicationKey + key) %></th>
+                            <% } %>
+                        </tr>
+                    </thead>
+                    <tbody data-publication-links></tbody>
+                </table>
+            </div>
+            <h3><%= t(publicationKey + 'userSees') %></h3>
+            <p class="hint"><%= t(publicationKey + 'userSeesHint') %></p>
+            <ul data-publication-entries></ul>
+            <button class="btn btn-primary" type="button" data-publication-save disabled><%= t(publicationKey + 'save') %></button>
+        </fieldset>
+        <button class="btn" type="button" data-publication-reload><%= t(publicationKey + 'reload') %></button>
+        <p role="status" data-publication-status></p>
+    </div>
+</details>

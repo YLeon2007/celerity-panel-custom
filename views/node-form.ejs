@@ -236,12 +236,19 @@ Object.assign(locals, {
 <% const canUseRebuildNodeActions = node?._id && node.type === 'xray' && locals.c3Rebuild === true && locals.csrfToken;
    const canApplyNodeSettings = canUseRebuildNodeActions && node.active === true && !node.useCustomConfig &&
        ['relay', 'portal', 'bridge'].includes(node.cascadeRole);
+   const canEditPublication = canApplyNodeSettings && node.cascadeRole === 'portal';
    const canUseRebuildLinkActions = canUseRebuildNodeActions && Boolean(locals.cascadeLinks?.length); %>
+<% if (canEditPublication) { %>
+<%- include('partials/node-form/portal-publication') %>
+<% } %>
 <%- include('partials/node-form/management', { canApplyNodeSettings, canUseRebuildLinkActions }) %>
 
 <% if (canUseRebuildNodeActions && (canApplyNodeSettings || canUseRebuildLinkActions || locals.c3RemoveUnreachable === true)) { %>
 <script>window._networkCsrfToken = <%- JSON.stringify(csrfToken).replace(/</g, '\\u003c') %>;</script>
 <%- include('partials/rebuild-preview', { canRemoveUnreachable: locals.c3RemoveUnreachable === true, canUseRebuildLinkActions }) %>
+<% } %>
+<% if (canEditPublication) { %>
+<script src="/js/portal-publication.js?v=e92ed3a5471d0a6e" defer></script>
 <% } %>
 
 <%- include('partials/node-form/scripts', { extraInboundExitOptions }) %>

@@ -13,8 +13,21 @@
     const oneLine = value => typeof value === 'string' ? value.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, ' ').trim().slice(0, 120) : '';
     const validPort = value => Number.isInteger(value) && value > 0 && value <= 65535;
     const namingFields = ['label', 'uniqueName'];
-    const clientFields = ['tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'privateKey', 'publicKey', 'shortIds', 'flow', ...namingFields];
+    const clientFields = ['tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'privateKey', 'publicKey', 'shortIds', 'flow', 'cascadePublication', ...namingFields];
     const hiddenClientFields = new Set(['keys', 'privateKey', 'publicKey', 'shortIds']);
+    const publicationCodes = new Set(['REBUILD_PUBLICATION_INVALID', 'REBUILD_PUBLICATION_UNSUPPORTED', 'REBUILD_PUBLICATION_STALE']);
+    const publicationRouteId = value => Number.isInteger(value) && value >= 1 && value <= 4095;
+    const publicProbeUrl = value => {
+        if (typeof value !== 'string' || value.length > 255 || !/^https:\/\/[^\s\p{Cc}\p{Bidi_Control}"'<>\\]+(?![\s\S])/iu.test(value)) return false;
+        try {
+            const { hostname, username, password } = new URL(value);
+            return Boolean(hostname && !username && !password);
+        } catch (_) { return false; }
+    };
+    const publicationSettings = (settings, copy) => Boolean(fixedLabel(copy.modes, settings?.publishMode) &&
+        fixedLabel(copy.strategies, settings.balancerStrategy) && fixedLabel(copy.fallbacks, settings.fallback) &&
+        publicProbeUrl(settings.probeUrl) &&
+        typeof settings.probeInterval === 'string' && /^\d{1,5}(?:ms|s|m|h)(?![\s\S])/.test(settings.probeInterval));
 
     function clientValue(field, value, copy) {
         if (field === 'uniqueName') return typeof value === 'boolean' ? (value ? copy.enabled : copy.disabled) : null;
@@ -61,6 +74,11 @@
                 for (const change of inbound.changes) {
                     const field = change?.field;
                     if (!clientFields.includes(field)) return null;
+                    if (field === 'cascadePublication') {
+                        if (!copy.fields.cascadePublication || typeof change.before !== 'string' || typeof change.after !== 'string') return null;
+                        fields.push(`  • ${copy.fields.cascadePublication}: ${copy.changed}`);
+                        continue;
+                    }
                     const hidden = hiddenClientFields.has(field);
                     const before = hidden ? null : clientValue(field, change.before, copy);
                     const after = hidden ? null : clientValue(field, change.after, copy);
@@ -73,6 +91,63 @@
             lines.set(row.nodeId, { name: oneLine(row.nodeName), inbounds });
         }
         return lines;
+    }
+
+    function publicationPreview(report, copy) {
+        // The sidecar supplies public display values. Each row must match a single protected MAIN change.
+        const changes = new Map();
+        if (Array.isArray(report.clientChanges)) {
+            for (const row of report.clientChanges) {
+                if (!Array.isArray(row?.inbounds)) continue;
+                for (const inbound of row.inbounds) {
+                    if (!Array.isArray(inbound?.changes)) continue;
+                    for (const change of inbound.changes) if (change?.field === 'cascadePublication') {
+                        changes.set(row.nodeId, (changes.get(row.nodeId) || 0) + 1);
+                    }
+                }
+            }
+        }
+        const rows = report.cascadePublications;
+        const lines = new Map();
+        if (!changes.size && (rows === undefined || Array.isArray(rows) && rows.length === 0)) return { lines, direct: false };
+        if (!copy || !Array.isArray(rows) || rows.length !== changes.size) return null;
+
+        const known = new Set(report.nodes.map(node => node.nodeId));
+        let direct = false;
+        for (const row of rows) {
+            if (!publicId(row?.nodeId) || !known.has(row.nodeId) || changes.get(row.nodeId) !== 1 || lines.has(row.nodeId) ||
+                row.before === null && row.after === null) return null;
+            const before = publicationSnapshotLines(row.before, copy), after = publicationSnapshotLines(row.after, copy);
+            if (!before || !after) return null;
+            const probeChanged = row.before && row.after && row.before.settings.probeUrl !== row.after.settings.probeUrl;
+            lines.set(row.nodeId, [`  ${copy.before}: ${before.join('\n    ')}`, `  ${copy.after}: ${after.join('\n    ')}`,
+                ...(probeChanged ? [`  ${copy.probeChanged}`] : [])]);
+            direct ||= row.after?.settings.fallback === 'direct';
+        }
+        return { lines, direct };
+    }
+
+    function publicationSnapshotLines(snapshot, copy) {
+        if (snapshot === null) return [copy.legacy];
+        if (snapshot?.schema !== 1 || !publicationSettings(snapshot.settings, copy) ||
+            !Array.isArray(snapshot.exits) || snapshot.exits.length > 4095) return null;
+        const { publishMode, balancerStrategy, fallback, probeInterval } = snapshot.settings;
+        const result = [copy.modes[publishMode], `${copy.strategy}: ${copy.strategies[balancerStrategy]}`,
+            `${copy.fallback}: ${copy.fallbacks[fallback]}`, `${copy.probeInterval}: ${probeInterval}`];
+        const routeIds = new Set(), linkIds = new Set();
+        for (const exit of snapshot.exits) {
+            if (!publicId(exit?.linkId) || !publicId(exit.bridgeId) || !publicationRouteId(exit.routeId) ||
+                routeIds.has(exit.routeId) || linkIds.has(exit.linkId) || typeof exit.label !== 'string' ||
+                exit.label.length > 64 || !oneLine(exit.label) || typeof exit.publishInSubscription !== 'boolean' ||
+                typeof exit.includeInBalancer !== 'boolean') return null;
+            routeIds.add(exit.routeId);
+            linkIds.add(exit.linkId);
+            const state = [exit.publishInSubscription ? copy.exitPublished : copy.exitHidden,
+                exit.includeInBalancer ? copy.exitInBalancer : copy.exitOutsideBalancer];
+            result.push(`#${exit.routeId} · ${oneLine(exit.label)} (${state.join(', ')})`);
+        }
+        if (!routeIds.size) result.push(copy.noLinks);
+        return result;
     }
 
     function exitName(exit, lookupNode, labels) {
@@ -731,8 +806,19 @@
         const copy = labels.clientChanges;
         const removalCopy = labels.linkRemoval;
         const clientLines = clientChangeLines(report, copy);
+        const publication = publicationPreview(report, labels.cascadePublication);
+        const extraLines = extraInboundExitLines(report, labels);
+        for (const [nodeId, lines] of publication?.lines ?? []) {
+            extraLines.set(nodeId, [...(extraLines.get(nodeId) ?? []), ...lines]);
+        }
         const text = rebuildPreviewText(report.nodes, removing, lookupNode, labels, report.transitBlocked === true,
-            clientLines, extraInboundExitLines(report, labels));
+            clientLines, extraLines);
+        const publicationCode = report.error?.code ?? report.transitRefusal?.code ?? report.transitRefusal;
+        const publicationRefused = publicationCodes.has(publicationCode);
+        if (publicationRefused || !publication || publication.direct) {
+            text.warning = [publicationRefused && operationErrorText({ code: publicationCode }), !publication && labels.unavailable,
+                publication?.direct && labels.cascadePublication.directWarning, text.warning].filter(Boolean).join('\n\n');
+        }
         const ipv6Blocked = Object.hasOwn(report, 'ipv6Refusal');
         if (ipv6Blocked) {
             const reason = ['REBUILD_IPV6_ADDRESS_REQUIRED', 'REBUILD_IPV6_TRANSPORT_UNSUPPORTED',
@@ -753,7 +839,7 @@
         }
         if (report.transitBlocked === true) {
             const code = typeof report.transitRefusal === 'object' ? report.transitRefusal?.code : report.transitRefusal;
-            const reason = ordinaryScopedRefusalText(labels, code, report.scopedModeIssue)
+            const reason = publicationRefused ? '' : ordinaryScopedRefusalText(labels, code, report.scopedModeIssue)
                 || (report.transitRefusal === 'portal-scoped-lifecycle-unavailable' ? labels.portalScopedLifecycleUnavailable
                     : report.transitRefusal === 'live-scoped-transition-unavailable' ? labels.liveScopedTransitionUnavailable : labels.transitBlocked);
             const nodeId = report.transitRefusal?.detail?.nodeId;
@@ -761,7 +847,7 @@
             text.warning = [text.warning, reason && `${reason}${node}`, describeHold(labels, report.transitRefusal, lookupNode)].filter(Boolean).join('\n\n');
         }
         if (report.noChanges === true && !removing) text.details = [labels.scopedNoChanges, text.details].filter(Boolean).join('\n\n');
-        const blocked = ipv6Blocked || removalRefused || Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||
+        const blocked = !publication || publicationRefused || ipv6Blocked || removalRefused || Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||
             Boolean(report.transitRefusal) || report.nodes.some(node => node.routingServiceRequired === true) || fallbacks === null ||
             (removing ? report.removal !== true || report.nodes.length === 0 : report.removal === true);
         const hasClientChanges = text.protectedChanged || report.protectedChanged === true ||
@@ -877,6 +963,10 @@
         return { status: response.status, data: await response.json() };
     }
     const cascadeJson = (path, options) => panelJson(cascade + path, options);
+    function publicationDraft(portalId, csrf, body) {
+        if (!publicId(portalId) || !panelToken(csrf) || csrf !== window._networkCsrfToken) throw new Error('Invalid publication request');
+        return cascadeJson(`/rebuild/portals/${portalId}/publication`, { method: body ? 'PUT' : 'GET', csrf, body });
+    }
     const requestPreview = (body, csrf) => withPreviewRequest(signal => cascadeJson('/rebuild/preview', {
         method: 'POST', csrf, body, signal, timeout: null,
     }));
@@ -1568,7 +1658,8 @@
                 if (!sameSession() || csrfRejected(status, report)) return setStatus(copy.sessionChanged);
                 if (status !== 200 || !matchesTarget(report) || !isPreviewId(report.previewId) || (!linkId && report.previewId.length !== 128)) {
                     const failure = describeOperationFailure(status, report?.error, lookupNode);
-                    await showRefusal(failure?.message || unavailable, failure?.title || (linkId ? undefined : copy.title));
+                    const publicationError = publicationCodes.has(report?.error?.code) && operationErrorText(report.error);
+                    await showRefusal(failure?.message || publicationError || unavailable, failure?.title || (linkId ? undefined : copy.title));
                     return;
                 }
                 const approval = await confirmDeploy({ report, removing: false, lookupNode });
@@ -1624,6 +1715,7 @@
     }
 
     window.C3RebuildPreview = Object.freeze({ confirmReport, confirmDeploy, confirmRemove, showRefusal, describeRemovalFailure, describeApplyFailure, describeOperationFailure, operationErrorText,
+        publicationDraft, publicationSettings, publicationRouteId,
         withPreviewRequest, previewTimeoutMessage,
         beginApply, finishApply, applyRefused, applySucceeded, applyReceipt, deleteReceipt, showApplyUnknown, applyPending,
         defaultExitHint, adjustedPriorityText,
