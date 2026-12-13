@@ -3,18 +3,20 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const express = require('express');
+const { once } = require('node:events');
+const { mkdtempSync, rmSync } = require('node:fs');
+const { request: httpRequest } = require('node:http');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
 const { request } = require('../../services/tests/helpers/rebuildPanelRequest');
 const { issuePanelCsrfToken } = require('../panel/csrf');
+const { i18nMiddleware } = require('../../middleware/i18n');
 const Link = require('../../models/cascadeLinkModel');
 const Node = require('../../models/hyNodeModel');
 
-// The integration branch installs the locale handoff. Seed the English schema
-// keys in this isolated process because the stock REST vocabulary is catalogue-backed.
-const operationErrors = require('../../locales/en.json').network.rebuildPreview.operationErrors;
 const addressCode = 'REBUILD_IPV6_ADDRESS_REQUIRED';
 const transportCode = 'REBUILD_IPV6_TRANSPORT_UNSUPPORTED';
 const classicCode = 'CLASSIC_IPV6_REBUILD_ONLY';
-for (const code of [addressCode, transportCode]) operationErrors[code] ??= code;
 
 const { routerForRebuild } = require('../cascadeRebuild');
 const { createCascadeLinksRouter } = require('../cascadeLinks');
@@ -117,6 +119,67 @@ test('REST refuses a v4-only listener and v6/mKCP using the effective edit value
     assert.deepEqual(f.effects, ['save']);
     assert.equal((await f.send('PUT', { ipVersion: 4, mode: 'forward' })).status, 200);
     assert.equal(f.row().ipVersion, 4);
+});
+
+test('mounted Rebuild HTTP publishes the four localized IPv6 codes', async t => {
+    const codes = [addressCode, transportCode, 'REBUILD_IPV6_TCP_UNAVAILABLE', 'REBUILD_IPV6_PROBE_UNAVAILABLE'];
+    const session = { authenticated: true, adminUsername: 'fixture' };
+    const csrf = issuePanelCsrfToken({ session });
+    const app = express();
+    app.use(express.json(), (req, _res, next) => { req.session = session; next(); }, i18nMiddleware);
+    const previewPath = '/api/cascade/rebuild/preview';
+    const deletePath = `/api/cascade/links/${id}`;
+    let code, expectedPreview;
+    const service = { execute(input) {
+        assert.equal(input.linkId, id);
+        assert.equal(input.remove, true);
+        assert.equal(input.preview, expectedPreview === undefined);
+        assert.equal(input.expectedPreview, expectedPreview);
+        throw Object.assign(new Error('private IPv6 diagnostic 2001:db8::5'), { code });
+    } };
+    app.use('/api/cascade', routerForRebuild({ env: { C3_REBUILD_ENABLED: 'true' }, service, Link, Node }));
+    const dir = mkdtempSync(join(tmpdir(), 'iv6-http-'));
+    const socketPath = join(dir, 'http');
+    const server = app.listen(socketPath);
+    await once(server, 'listening');
+    t.after(async () => {
+        await new Promise(resolve => server.close(resolve));
+        rmSync(dir, { recursive: true, force: true });
+    });
+    const send = (lang, method, path, body) => new Promise((resolve, reject) => {
+        const data = JSON.stringify(body);
+        const req = httpRequest({ socketPath, agent: false, path, method, headers: {
+            host: 'fixture.invalid', origin: 'http://fixture.invalid', 'accept-language': lang,
+            'x-csrf-token': csrf, 'content-type': 'application/json', 'content-length': Buffer.byteLength(data),
+        } }, res => {
+            let raw = '';
+            res.setEncoding('utf8');
+            res.on('data', chunk => { raw += chunk; });
+            res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(raw) }));
+        });
+        req.on('error', reject).end(data);
+    });
+    const messages = new Map(codes.map(code => [code, new Set()]));
+    for (const lang of ['en', 'ru', 'zh-CN']) {
+        const copy = require(`../../locales/${lang}.json`).network.rebuildPreview.operationErrors;
+        for (code of codes) {
+            expectedPreview = undefined;
+            assert.deepEqual(await send(lang, 'POST', previewPath, { linkId: id, remove: true }), {
+                status: 409, body: { error: { code, message: copy[code] } },
+            });
+            expectedPreview = 'a'.repeat(128);
+            assert.deepEqual(await send(lang, 'DELETE', deletePath, { expectedPreview }), {
+                status: 409, body: { error: { code, message: copy[code] } },
+            });
+            assert.ok(copy[code]?.includes('IPv6'));
+            messages.get(code).add(copy[code]);
+        }
+        code = 'REBUILD_IPV6_PRIVATE_FIXTURE';
+        assert.deepEqual(await send(lang, 'DELETE', deletePath, { expectedPreview }), {
+            status: 409, body: { error: { code: 'REBUILD_FAILED', message: copy.REBUILD_FAILED } },
+        });
+    }
+    for (const [code, values] of messages) assert.equal(values.size, 3, code);
 });
 
 test('MCP uses the same draft validation and leaves omitted IPv4 sparse', async t => {
