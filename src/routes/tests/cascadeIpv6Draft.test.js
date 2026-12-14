@@ -19,6 +19,7 @@ const transportCode = 'REBUILD_IPV6_TRANSPORT_UNSUPPORTED';
 const classicCode = 'CLASSIC_IPV6_REBUILD_ONLY';
 
 const { routerForRebuild } = require('../cascadeRebuild');
+const { PIN_FIELD } = require('../../services/rebuildExtraInboundExitStore');
 const { createCascadeLinksRouter } = require('../cascadeLinks');
 const { manageCascade, queryCascade } = require('../../mcp/tools/cascade');
 const rebuildService = require('../../services/rebuildService');
@@ -30,7 +31,7 @@ const bridge = '2'.repeat(24);
 const id = '3'.repeat(24);
 const base = { name: 'Draft', portalNodeId: portal, bridgeNodeId: bridge, tunnelSecurity: 'none' };
 
-function fixture(t, listener) {
+function fixture(t, listener, { pinned = false } = {}) {
     const env = { C3_REBUILD_ENABLED: 'true' };
     const previous = process.env.C3_REBUILD_ENABLED;
     process.env.C3_REBUILD_ENABLED = 'true';
@@ -47,6 +48,10 @@ function fixture(t, listener) {
         lean() { return this; }, then(resolve, reject) { return Promise.resolve(val).then(resolve, reject); } });
     t.mock.method(Node, 'find', filter => {
         assert.ok(held);
+        // A portal extra inbound pinned to this link through a relay exit.
+        if (pinned && filter?.[PIN_FIELD]?.$in) {
+            return chain([{ _id: '4'.repeat(24), name: 'Pinned portal', [PIN_FIELD]: [...filter[PIN_FIELD].$in] }]);
+        }
         if (!filter?._id?.$in) return chain([]);
         const query = chain(nodes);
         query.select = fields => {
@@ -99,6 +104,25 @@ for (const [mode, listener] of [['reverse', portal], ['forward', bridge]]) {
         assert.equal(query.link.ipVersion, 6);
     });
 }
+
+test('a relay-pinned link may switch only its address family; other tunnel edits stay refused', async t => {
+    const f = fixture(t, portal, { pinned: true });
+    assert.equal((await f.send('POST', { ...base, mode: 'reverse' })).status, 200);
+    assert.equal(f.row().ipVersion, undefined);
+    for (const body of [{ tunnelPort: 20000 }, { ipVersion: 6, tunnelPort: 20000 }, { ipVersion: 6, realityFingerprint: 'chrome' }]) {
+        const refused = await f.send('PUT', body);
+        assert.equal(refused.status, 409, JSON.stringify(refused));
+        assert.equal(refused.body.error.code, 'REBUILD_EXIT_IN_USE');
+    }
+    assert.equal(f.row().ipVersion, undefined);
+    const switched = await f.send('PUT', { ipVersion: 6, name: 'Renamed' });
+    assert.equal(switched.status, 200, JSON.stringify(switched));
+    assert.equal(f.row().ipVersion, 6);
+    assert.equal(f.row().status, 'pending');
+    assert.equal((await f.send('PUT', { ipVersion: 4 })).status, 200);
+    assert.equal(f.row().ipVersion, 4);
+    assert.deepEqual(f.effects, ['save', 'save', 'save']);
+});
 
 test('REST refuses a v4-only listener and v6/mKCP using the effective edit values', async t => {
     const f = fixture(t, portal);

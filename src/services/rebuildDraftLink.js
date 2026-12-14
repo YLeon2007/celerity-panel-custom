@@ -106,7 +106,11 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     }
     const changedPaths=link.modifiedPaths().map(field=>field.split('.')[0]);
     const explicitRealityEdit=['realityFingerprint','realityPrivateKey','realityPublicKey'].some(field=>Object.hasOwn(b,field));
-    if(!editing||changedPaths.some(field=>!['name','autoDeploy'].includes(field))||explicitRealityEdit){
+    // Switching only the address family keeps every edge, endpoint and egress
+    // tag of a pinned extra-inbound path; Preview still proves TCP reachability.
+    const familyOnly=editing&&!explicitRealityEdit&&changedPaths.includes('ipVersion')
+        &&changedPaths.every(field=>['ipVersion','name','autoDeploy'].includes(field));
+    if(!familyOnly&&(!editing||changedPaths.some(field=>!['name','autoDeploy'].includes(field))||explicitRealityEdit)){
         await assertRelayExitDraftAllowed({Link,Node,link:link.toObject(),editing,
             repartitions:!editing||changedPaths.some(field=>['mode','priority','geoRouting','rebuildExit','active','tunnelTransport','tunnelProtocol'].includes(field))});
     }
