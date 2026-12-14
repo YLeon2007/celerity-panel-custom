@@ -214,6 +214,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
                 '../services/rebuildClientConfigOwnership', './panel/helpers', '../services/xrayNodeAutoSetup',
                 '../services/rebuildNodeDeleteGuard', '../services/rebuildExtraInboundExitStore',
                 '../services/rebuildExtraInboundPublication', '../services/rebuildExtraInboundExits']),
+                '../services/rebuildNodeIpv6': { hasIpv6Edit: () => false, describeNodeIpv6Error: () => null },
                 express, '../models/hyNodeModel': Node, '../utils/logger': logger, '../middleware/auth': auth,
                 '../services/nodeSetup': setup, '../services/syncService': sync, '../services/rebuildRelayRoleGuard': guard,
                 '../services/rebuildMode': require('../rebuildMode'), './panel/csrf': { requirePanelCsrf: unused },

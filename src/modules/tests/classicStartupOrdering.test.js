@@ -36,7 +36,10 @@ test('classic startup compiles all 25 schemas before opening Mongo and before ro
                 const names = Object.keys(value.models).sort();
                 const indexes = Object.values(value.models).reduce((n, m) => n + m.schema.indexes().length, 0);
                 const routesLoaded = Object.keys(require.cache).some(p => p === path.join(path.dirname(entry), 'src/routes/users.js'));
-                console.log('STARTUP_ORDER:' + JSON.stringify({ names, indexes, options, routesLoaded }));
+                const routeIndexes = value.models.CascadeLink.schema.indexes()
+                    .filter(([key]) => key.portalNode === 1 && key.routeId === 1)
+                    .map(([key, { unique, partialFilterExpression }]) => ({ key, unique, partialFilterExpression }));
+                console.log('STARTUP_ORDER:' + JSON.stringify({ names, indexes, options, routesLoaded, routeIndexes }));
                 process.exit(0);
             };
             return value;
@@ -53,7 +56,9 @@ test('classic startup compiles all 25 schemas before opening Mongo and before ro
         'RelayL2tpState', 'RelayL2tpTopologyTransferDraft', 'RemoteAdmission', 'ServerGroup', 'Settings',
         'StatsSnapshot', 'TopologyConfigOwner', 'TopologyCreateIntent', 'TopologyExecutionBinding',
         'TopologyExecutionEnrollment', 'TopologyIntentQueueState', 'TopologyOperation', 'UaSnapshot', 'UserDevice']);
-    assert.equal(row.indexes, 55);
+    assert.equal(row.indexes, 56);
+    assert.deepEqual(row.routeIndexes, [{ key: { portalNode: 1, routeId: 1 }, unique: true,
+        partialFilterExpression: { routeId: { $type: 'number' } } }]);
     assert.equal(row.routesLoaded, false, 'automatic DDL can start before expensive route/service compilation');
     assert.equal(row.options.maxPoolSize, 10);
     assert.equal(row.options.autoIndex, undefined, 'automatic index initialization remains authoritative');

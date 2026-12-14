@@ -405,6 +405,40 @@ test('adopted bridge is protected with execution flags off', async () => {
     assert.equal(f.locks.size, 0);
 });
 
+test('stock pre-1.6.58 combined bridge keeps both tunnels across a guarded log rewrite', async () => {
+    const f = fixture({ nativeProfile: false }), key = `${BRIDGE}:${CONFIG}`;
+    const expected = JSON.parse(f.generator.generateCombinedBridgeConfig(f.links));
+    const legacy = clone(expected);
+    delete legacy.outbounds.find(row => row.tag === 'freedom').settings.finalRules;
+    const [one, two, ipv6, privateRule, deliveryOne, deliveryTwo] = legacy.routing.rules;
+    legacy.routing.rules = [one, deliveryOne, two, deliveryTwo, ipv6, privateRule];
+    f.files.set(key, JSON.stringify(legacy));
+    await withEnv(ENV, async () => {
+        assert.equal((await f.provision.reconcileNode(clone(f.nodes.get(BRIDGE)), f.settings)).status, 'active');
+        const result = JSON.parse(f.files.get(key));
+        assert.deepEqual(result.reverse, expected.reverse);
+        assert.deepEqual(result.outbounds, expected.outbounds);
+        assert.deepEqual(result.routing, expected.routing);
+        assert.equal(f.locks.size, 0);
+    });
+});
+
+test('a foreign delivery on a legacy combined bridge prevents the log rewrite', async () => {
+    const f = fixture({ nativeProfile: false }), key = `${BRIDGE}:${CONFIG}`;
+    const legacy = JSON.parse(f.files.get(key));
+    delete legacy.outbounds.find(row => row.tag === 'freedom').settings.finalRules;
+    const [one, two, ipv6, privateRule, deliveryOne, deliveryTwo] = legacy.routing.rules;
+    legacy.routing.rules = [one, { ...deliveryOne, outboundTag: 'unknown' }, two, deliveryTwo, ipv6, privateRule];
+    const original = JSON.stringify(legacy);
+    f.files.set(key, original);
+    await withEnv(ENV, async () => {
+        assert.equal((await f.provision.reconcileNode(clone(f.nodes.get(BRIDGE)), f.settings)).status, 'error');
+        assert.equal(f.files.get(key), original);
+        assert.equal(f.events.some(row => row.type === 'upload' || row.type === 'agent'), false);
+        assert.equal(f.locks.get(BRIDGE)?.remoteUncertain, true);
+    });
+});
+
 test('classic online shared peers retain routing and tunnel identities; repeated reconciliation is a no-op', async () => {
     const f = fixture({ nativeProfile: false });
     const expected = JSON.parse(f.generator.generateCombinedBridgeConfig(f.links));

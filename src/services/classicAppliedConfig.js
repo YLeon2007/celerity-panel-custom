@@ -149,10 +149,22 @@ function composeProfile(current, before, after, base = empty()) {
     }
     for (const [key, value] of Object.entries(base)) if (!['inbounds', 'outbounds', 'routing', 'reverse'].includes(key)) result[key] = clone(value);
     const newRules = after.routing.rules.filter(ruleOwned);
-    result.routing.rules.splice(first < 0 ? result.routing.rules.length : first, 0, ...clone(newRules));
+    // Bridge handshakes precede the IP blocks. Put only generated delivery
+    // rules after the final private block, even during a log-only rewrite.
+    const bridgeTags = new Set((after.reverse?.bridges || []).map(row => row.tag));
+    const delivery = newRules.filter(rule => rule.outboundTag === 'freedom'
+        && rule.inboundTag?.length === 1 && bridgeTags.has(rule.inboundTag[0]));
+    result.routing.rules.splice(first < 0 ? result.routing.rules.length : first, 0,
+        ...clone(newRules.filter(rule => !delivery.includes(rule))));
     for (const rule of base.routing?.rules || []) if (!result.routing.rules.some(row => equal(row, rule))) result.routing.rules.push(clone(rule));
     if (after.routing.domainStrategy) result.routing.domainStrategy = after.routing.domainStrategy;
     require('./classicL2tpConfigComposition').finishClassicConfigRouting(result);
+    if (delivery.length) {
+        const guard = result.routing.rules.findIndex(rule => !rule.inboundTag && rule.ip?.includes('geoip:private')
+            && ['blackhole', 'block'].includes(rule.outboundTag));
+        if (guard < 0) throw fail('CLASSIC_APPLIED_ROUTING_MISMATCH');
+        result.routing.rules.splice(guard + 1, 0, ...clone(delivery));
+    }
     return result;
 }
 
@@ -189,7 +201,26 @@ function selectClassicBridge({ current, links, downstreamLinks = [], selectedLin
             });
             if (matches.length !== 1) throw fail('CLASSIC_APPLIED_ARTIFACT_MISMATCH');
             beforeLinks = matches; before = JSON.parse(generator.generateBridgeConfig(matches[0], matches[0].portalNode));
-        } else verifyArtifacts(current, before);
+        } else {
+            let observed = before;
+            // Until 1.6.58 the stock combined profile interleaved each handshake
+            // with delivery. Admit only that complete order and the stock outlet.
+            if (!relay && beforeLinks.length > 1) {
+                const rules = before.routing.rules;
+                const tunnels = rules.filter(row => row.domain);
+                const deliveries = rules.filter(row => row.outboundTag === 'freedom');
+                const outlets = current.outbounds.filter(row => row.tag === 'freedom');
+                if (tunnels.length === beforeLinks.length && deliveries.length === tunnels.length
+                    && equal(outlets, [{ tag: 'freedom', protocol: 'freedom', settings: { domainStrategy: 'UseIPv4' } }])) {
+                    const legacy = [...tunnels.flatMap((row, index) => [row, deliveries[index]]),
+                        ...rules.filter(row => !ruleOwned(row))];
+                    if (equal(current.routing.rules, legacy)) {
+                        observed = { ...before, routing: { ...before.routing, rules: legacy } };
+                    }
+                }
+            }
+            verifyArtifacts(current, observed);
+        }
     }
     const afterLinks = beforeLinks.filter(row => !excluded.has(id(row)));
     for (const row of links) if (selected.has(id(row)) && !excluded.has(id(row)) && !afterLinks.some(value => id(value) === id(row))) afterLinks.push(row);

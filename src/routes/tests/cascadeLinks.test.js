@@ -145,7 +145,8 @@ test('GET returns the versioned link snapshot used by network clients', async ()
     assert.equal(response.status, 200);
     assert.equal(response.body.topologyRevision, 21);
     assert.equal(response.body.deployedRevision, 18);
-    assert.deepEqual(response.body.links.map(({ applicationState, routeState, tunnelState, desiredVersion, ...link }) => link), links);
+    assert.deepEqual(response.body.links.map(({ applicationState, routeState, tunnelState, desiredVersion, ...link }) => link),
+        links.map(link => ({ ...link, ipVersion: 4 })));
     assert.equal(response.body.links[0].applicationState, 'not_applied');
     assert.equal(response.body.links[0].routeState, 'unknown');
     assert.equal(response.body.links[0].tunnelState, 'unknown');
@@ -275,7 +276,7 @@ test('GET by id preserves the populated cascade link contract', async () => {
 
     assert.equal(response.status, 200);
     const { applicationState, routeState, tunnelState, desiredVersion, ...legacy } = response.body;
-    assert.deepEqual(legacy, link);
+    assert.deepEqual(legacy, { ...link, ipVersion: 4 });
     assert.equal(applicationState, 'not_applied');
     assert.equal(routeState, 'unknown');
     assert.equal(tunnelState, 'unknown');
