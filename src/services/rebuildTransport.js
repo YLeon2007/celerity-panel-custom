@@ -36,6 +36,8 @@ const scopedProfileLimit=8<<20, scopedProfileWireLimit=Math.ceil(scopedProfileLi
 const scopedProfileChecks=new Map(['scoped-profile-open','scoped-profile-metadata','scoped-profile-read',
     'scoped-profile-generation','scoped-profile-encode'].map(check=>[`STEP:${check}\n`,`STEP:${check}`]));
 const familyGeneration=/^(?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2}(?![\s\S])/;
+const familyPathId=/^[a-f0-9]{24}(?![\s\S])/;
+const pathProfileDelta=readFileSync(join(__dirname,'rebuildPathProfileDelta.py'),'utf8');
 const familyRefusals=new Set(['input','machine','host-lock','main-writer','unit','preimage','family-delta','stage','xray-test','publish']);
 const familyPublishedFailures=new Set(['readback','restart','activation']);
 const familyReply=(steps,result)=>{
@@ -166,6 +168,8 @@ def family_delta(profile, before, after):
     right[field] = a
     assert old == new
 
+${pathProfileDelta}
+
 def manager(args):
     return [str(CTL), '--no-pager', '--no-ask-password', *args]
 
@@ -179,6 +183,12 @@ def show(name, keys):
     row = unique([line.split('=', 1) for line in lines])
     assert set(row) <= keys and keys - row.keys() <= OMIT and row['Id'] == name and row['Job'] in ('', '0')
     return row
+
+def agent_pins(system_fd):
+    _, fragment = snapshot(system_fd, 'cc-agent.service', 16384)
+    exe = (ROOT / 'usr/local/bin/cc-agent').lstat()
+    assert stat.S_ISREG(exe.st_mode) and exe.st_uid == OWNER and not exe.st_mode & 0o7022 and exe.st_mode & 0o100
+    return generation(fragment), generation(exe)
 
 def relay_writer(system_fd):
     name = 'cc-agent.service'
@@ -202,10 +212,7 @@ def relay_writer(system_fd):
     pattern = f'{{ path={agent_exe} ; argv[]={agent_exe} ; ignore_errors=no ; '
     assert re.fullmatch(re.escape(pattern) + r'[^{}]*}', row['ExecStart'])
     assert re.fullmatch('[0-9a-f]{32}', row['InvocationID']) and int(row['InvocationID'], 16)
-    _, fragment = snapshot(system_fd, name, 16384)
-    exe = agent_exe.lstat()
-    assert stat.S_ISREG(exe.st_mode) and exe.st_uid == OWNER and not exe.st_mode & 0o7022 and exe.st_mode & 0o100
-    return row['InvocationID'], generation(fragment), generation(exe)
+    return (row['InvocationID'], *agent_pins(system_fd))
 
 def agent_control(action):
     subprocess.run(manager([action, '--job-mode=fail', '--', 'cc-agent.service']), stdout=subprocess.DEVNULL,
@@ -286,9 +293,12 @@ def check_machine(expected):
 
 def replace():
     global step, published
-    profile, machine, expected, before_sha, after_sha, length = sys.argv[1:]
+    profile, machine, expected, before_sha, after_sha, *scope, length = sys.argv[1:]
+    assert not scope or len(scope) == 1 and re.fullmatch(WIRE_ID, scope[0])
+    path_link_id = scope[0] if scope else None
     path, unit = PROFILES[profile]
     inspect = length == 'inspect'
+    assert not inspect or path_link_id is None
     assert os.geteuid() == OWNER
     if not inspect:
         length = int(length)
@@ -339,10 +349,14 @@ def replace():
             assert host[0][0]['ActiveState'] == 'active'
             return
         step = 'family-delta'
-        family_delta(profile, before, raw)
+        if path_link_id is None:
+            family_delta(profile, before, raw)
+        else:
+            path_delta(profile, before, raw, path_link_id, parse)
         name = '.rebuild-family-' + uuid.uuid4().hex + '.json'
         stage = path.parent / name
         own = None
+        activated_pin = None
         try:
             step = 'stage'
             with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent), 'wb') as f:
@@ -365,7 +379,7 @@ def replace():
             # Last preimage check, under both flocks, before the atomic rename.
             preimage()
             if host[2] is not None:
-                # Only a verified relay MAIN can own this writer. A final flush
+                # Only a verified managed MAIN can own this writer. A final flush
                 # must never be overwritten, even when it wrote identical bytes.
                 writer = host[2]
                 def resume():
@@ -373,10 +387,15 @@ def replace():
                     prior = step
                     step = 'writer-unknown'
                     assert relay_writer(system_fd) is None
+                    if path_link_id is not None:
+                        assert agent_pins(system_fd) == writer[1:]
                     agent_control('start')
                     active = relay_writer(system_fd)
                     assert active and active[0] != writer[0] and active[1:] == writer[1:]
                     step = prior
+                    if path_link_id is not None and activated_pin is not None:
+                        assert readback() == activated_pin
+                        step = prior
                 step = 'writer-unknown'
                 agent_control('stop')
                 stack.callback(resume)
@@ -420,6 +439,7 @@ def replace():
             step = 'activation'
             assert current == (activated, host[1], None)
             assert readback() == pin
+            activated_pin = pin
         finally:
             if own is not None:
                 old_step = step
@@ -443,8 +463,9 @@ except Exception:
     sys.exit(71 if published else 70)
 print('FAMILY:ok')`;
 const familyQuote=value=>`'${value.replaceAll("'", "'\\''")}'`;
-function familyCommand(profile,machineId,generation,before,after){
-    const argv=[familyReceiver,profile,machineId,generation,profileSha256(before),after?profileSha256(after):'-',after?String(after.length):'inspect'];
+function familyCommand(profile,machineId,generation,before,after,pathLinkId){
+    const argv=[familyReceiver,profile,machineId,generation,profileSha256(before),after?profileSha256(after):'-',
+        ...(pathLinkId===undefined?[]:[pathLinkId]),after?String(after.length):'inspect'];
     return `exec /usr/bin/timeout -k 1s 55s /usr/bin/env -i LC_ALL=C PATH=/usr/bin:/bin /usr/bin/python3 -I -B -c ${argv.map(familyQuote).join(' ')}`;
 }
 // ASCII framing preserves bytes even when SSH chunks split a UTF-8 character.
@@ -617,12 +638,13 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     }
     let familyBusy=false, familyUncertain=false;
     async function replaceFamilyProfile(input){
-        const {profile,before,after,generation,verify,onDispatch}=input??{};
+        const {profile,before,after,generation,verify,onDispatch,pathLinkId}=input??{};
         const invalid=()=>fail('REBUILD_FAMILY_PROFILE_INVALID');
         if((profile!=='main'&&profile!=='bridge')||!Buffer.isBuffer(before)||before.length===0||before.length>scopedProfileLimit||
             !Buffer.isBuffer(after)||after.length===0||after.length>scopedProfileLimit||
             typeof generation!=='string'||!familyGeneration.test(generation)||typeof verify!=='function'||
-            typeof onDispatch!=='function')throw invalid();
+            typeof onDispatch!=='function'||pathLinkId!==undefined&&
+            (typeof pathLinkId!=='string'||!familyPathId.test(pathLinkId)))throw invalid();
         const unknown=()=>{
             familyUncertain=true;
             return Object.assign(fail('REBUILD_FAMILY_PROFILE_OUTCOME_UNKNOWN'),{remoteOutcomeUncertain:true});
@@ -638,7 +660,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             if(await verify()===false||await authority.verifyMainBinding()===false)throw fail('REBUILD_LOCK_LOST');
             live();
         };
-        const bytes=Buffer.from(after), command=familyCommand(profile,authority.machineId,generation,before,bytes);
+        const bytes=Buffer.from(after), command=familyCommand(profile,authority.machineId,generation,before,bytes,pathLinkId);
         familyBusy=true;
         try{
             await guard();
@@ -678,6 +700,33 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             }
             throw unknown();
         }finally{active=false;familyBusy=false;}
+    }
+    function pathController({verify,onDispatch}={}){
+        if(verify!==undefined&&typeof verify!=='function'||onDispatch!==undefined&&typeof onDispatch!=='function')
+            throw fail('REBUILD_PATH_CONTROLLER_UNAVAILABLE');
+        const live=()=>{
+            if(mainConnectionIssue())throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        };
+        const guard=async()=>{
+            await verifyOrdinaryScopedRead();
+            const extra=await verify?.();
+            if(extra!==undefined&&extra!==true)throw fail('REBUILD_LOCK_LOST');
+            live();
+            await attestMachine(true);
+            await verifyOrdinaryScopedRead();
+            return true;
+        };
+        return require('./rebuildPathController').createPathController({machineId:authority.machineId,verify:guard,
+            execPinned(command,options,handoff){
+                live();
+                return execPinned(command,options,handoff??guard);
+            },
+            onDispatch(){
+                const result=onDispatch?.();
+                live();
+                return result;
+            },
+        });
     }
     async function openMainWindow(options, scoped=false){
         const live=()=>{
@@ -1320,7 +1369,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         }}),
         ...(authority?.verifyMainBinding&&{openMainWindow:options=>openMainWindow(options),
             openOrdinaryScopedMainWindow:options=>openMainWindow(options,true),openOrdinaryScopedReadWindow}),
-        ...(familyAuthority&&{replaceFamilyProfile:input=>measure('profile-activation-rpc',node,()=>replaceFamilyProfile(input),{incomplete:true}),
+        ...(familyAuthority&&{pathController,replaceFamilyProfile:input=>measure('profile-activation-rpc',node,()=>replaceFamilyProfile(input),{incomplete:true}),
             async inspectFamilyProfile({profile,before,generation}){
                 if(!['main','bridge'].includes(profile)||!Buffer.isBuffer(before)||!familyGeneration.test(generation))return false;
                 const reply=await runOrdinaryScopedRead(familyCommand(profile,authority.machineId,generation,before),

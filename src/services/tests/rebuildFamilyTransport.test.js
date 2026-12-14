@@ -8,6 +8,8 @@ const { dirname, join } = require('node:path');
 const { test } = require('node:test');
 const { createTransport } = require('../rebuildTransport');
 const { generateBridgeSystemdService, generateXraySystemdService } = require('../configGenerator');
+const { composeRebuildProfiles } = require('../../modules/relay-l2tp/tests/helpers/rebuildComposerFixture');
+const { planPathController } = require('../rebuildPathController');
 
 const machineId = 'a'.repeat(32);
 const endpoint = { ip: '192.0.2.10', port: 22, username: 'root' };
@@ -68,7 +70,10 @@ if args[0] in ('stop', 'start'):
     else:
         if mode == 'managed-lost': sys.exit(1)
         marker.unlink()
-        (root / 'resumed').touch()
+        resumed = root / 'resumed'
+        resumed.write_text(str(1 + (int(resumed.read_text()) if resumed.exists() else 0)))
+        if mode == 'managed-resume-drift':
+            recreate()
     sys.exit(0)
 if args[0] == 'restart':
     assert args == ['restart', '--job-mode=fail', '--', unit]
@@ -105,8 +110,9 @@ if name in profiles:
 if name == 'cc-agent.service':
     if mode.startswith('managed'):
         agent = root / 'usr/local/bin/cc-agent'
+        resumed = root / 'resumed'
         props.update(ExecStart=f'{{ path={agent} ; argv[]={agent} ; ignore_errors=no ; pid=1 ; }}', User='',
-                     InvocationID=('2' if (root / 'resumed').exists() else '1') * 32)
+                     InvocationID=str(1 + (int(resumed.read_text()) if resumed.exists() else 0)).zfill(32))
     if marker.exists() or (mode != 'agent-active' and not mode.startswith('managed')):
         props.update(ActiveState='inactive', SubState='dead', MainPID='0')
 if name == 'shutdown.target':
@@ -160,7 +166,8 @@ async function fixture(t, profile = 'main', authorityChanges = {}, attest = true
     const flags = { alive: true };
     const reply = (code, stdout, stderr) => ({ code, stdout, stderr });
     const exec = Object.assign(async (command, options, guard) => {
-        if (command === '/usr/bin/head -c 34 /etc/machine-id') return reply(0, `${machineId}\n`, '');
+        if (command === '/usr/bin/head -c 34 /etc/machine-id') return reply(0, `${flags.machine ?? machineId}\n`, '');
+        if (flags.controller) return flags.controller(command, options, guard, reply);
         events.push('exec-open');
         if (command.endsWith("'inspect'")) {
             assert.equal(guard, undefined);
@@ -198,8 +205,7 @@ async function fixture(t, profile = 'main', authorityChanges = {}, attest = true
     const transport = createTransport({ ip: endpoint.ip, ssh: endpoint }, SSH, authority);
     if (attest) await transport.attest();
     t.after(() => transport.close());
-    const generation = stamp(path);
-    const replace = opts => transport.replaceFamilyProfile({ profile, before, after, generation, async verify() {
+    const replace = opts => transport.replaceFamilyProfile({ profile, before, after, generation: stamp(path), async verify() {
         events.push('verify');
         return events.filter(step => step === 'verify').length !== flags.vetoAt;
     }, onDispatch() { events.push('dispatch'); }, ...opts });
@@ -261,6 +267,7 @@ test('requires attested, live pinned ordinary authority and a verifier through t
         { unreachable: true }, { sshOptions: undefined }, { machineId: null }]) {
         const f = await fixture(t, 'main', authority, false);
         assert.equal(f.transport.replaceFamilyProfile, undefined);
+        assert.equal(f.transport.pathController, undefined);
     }
     const unattested = await fixture(t, 'main', {}, false);
     await assert.rejects(unattested.replace(), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
@@ -374,4 +381,143 @@ test('distinguishes verified remote failure after publication from loss/malforme
         await assert.rejects(f.replace({ before: f.after, after: f.before, generation: stamp(f.path) }), unknown);
         assert.equal(f.calls().filter(line => line.startsWith('restart')).length, 1);
     }
+});
+
+const id = n => n.toString(16).padStart(24, '0');
+function composeToggle(pathLinkId, mode, ipVersion, pinned = false) {
+    const [portal, relay, gateway, other] = ['portal', 'relay', 'bridge', 'bridge'].map((cascadeRole, i) => ({
+        _id: id(i + 1), cascadeRole, type: 'xray', active: true, ip: `192.0.2.${i + 1}`,
+        ipv6: `2001:db8::${i + 1}`, port: 18001 + i,
+        xray: { inboundTag: `client-${i + 1}`, apiPort: 19001 + i, security: 'none' },
+    }));
+    portal.aclRules = ['reject(blocked.invalid)'];
+    const link = (n, source, target, mode, extras = {}) => ({
+        _id: id(n), portalNode: source._id, bridgeNode: target._id, mode, priority: n,
+        active: true, tunnelPort: 17000 + n, tunnelUuid: `129a0000-0000-4000-8000-${id(n).slice(-12)}`,
+        tunnelTransport: 'tcp', tunnelEncryption: 'none', ...extras,
+    });
+    const usersByNode = { [portal._id]: [{ xrayUuid: '129a0000-0000-4000-8000-000000000001', userId: 'synthetic' }] };
+    if (pinned) portal.xray.extraInbounds = [{ port: 18100, inboundTag: 'pinned', security: 'none', relayExitNodeId: gateway._id }];
+    const nodes = [portal, relay, gateway, other];
+    const links = [link(101, portal, pinned ? relay : gateway, mode, { ipVersion }),
+        link(102, relay, gateway, 'reverse', { priority: 2, dualStack: true }),
+        link(103, relay, other, 'forward', { priority: 1 }),
+        ...(pinned ? [link(104, portal, other, 'forward', { dualStack: true, priority: 104 })] : [])];
+    const configs = dualStack => composeRebuildProfiles({ nodes, usersByNode, links: links.map(row => row._id === pathLinkId
+        ? { ...row, dualStack } : row) });
+    const old = configs(false), next = configs(true);
+    return old.map(({ nodeId, profile, config }, i) => ({ nodeId, profile,
+        before: Buffer.from(JSON.stringify(config) + '\n'), after: Buffer.from(JSON.stringify(next[i].config) + '\n') }))
+        .filter(({ before, after }) => !before.equals(after));
+}
+
+test('composed forward and reverse dual profile deltas activate and revert with the stock writer drained', async t => {
+    const pathLinkId = id(101);
+    for (const [mode, family, pinned] of [['reverse', 4, false], ['forward', 6, false],
+        ['reverse', 6, true], ['forward', 4, true]]) {
+        const changes = composeToggle(pathLinkId, mode, family, pinned);
+        assert.equal(changes.length, 2);
+        if (pinned) assert.equal(JSON.parse(changes[0].after).routing.balancers.some(row =>
+            row.tag.startsWith(`rebuild-path-group-${pathLinkId}-`)), true);
+        for (const { profile, nodeId, before, after } of changes) {
+            const f = await fixture(t, profile);
+            fs.writeFileSync(f.path, before);
+            const isPortal = nodeId === id(1);
+            if (isPortal) f.mode('managed');
+            assert.equal(await f.transport.inspectFamilyProfile({ profile, before, generation: stamp(f.path) }), true);
+            assert.equal(await f.replace({ pathLinkId, before, after }), true);
+            assert.deepEqual(fs.readFileSync(f.path), after);
+            assert.equal(await f.replace({ pathLinkId, before: after, after: before }), true);
+            assert.deepEqual(fs.readFileSync(f.path), before);
+            if (isPortal) assert.deepEqual(f.calls().map(line => line.split(' ')[0]),
+                ['validate', 'stop', 'restart', 'start', 'validate', 'stop', 'restart', 'start']);
+            assert.deepEqual(fs.readdirSync(dirname(f.path)), ['config.json']);
+        }
+    }
+});
+
+test('path delta refuses an unscoped family edit and changes to peers, subscribers, or routing', async t => {
+    const pathLinkId = id(101);
+    const [{ before, after }] = composeToggle(pathLinkId, 'forward', 4, true);
+    const f = await fixture(t);
+    fs.writeFileSync(f.path, before);
+    for (const invalid of [null, 101, pathLinkId + '\n', pathLinkId.slice(1)])
+        await assert.rejects(f.replace({ pathLinkId: invalid, before, after }), { code: 'REBUILD_FAMILY_PROFILE_INVALID' });
+    for (const scope of [undefined, id(104), id(999)])
+        await assert.rejects(f.replace({ pathLinkId: scope, before, after }), refused('family-delta'));
+    for (const mutate of [
+        cfg => cfg.inbounds.find(row => row.tag === 'client-1').settings.clients.pop(),
+        cfg => cfg.inbounds.find(row => row.tag.startsWith('rebuild-path-probe-')).listen = '0.0.0.0',
+        cfg => cfg.outbounds.find(row => row.tag === 'v6-fwd-00000065').settings.vnext[0].users[0].id = '129a0000-0000-4000-8000-000000000003',
+        cfg => cfg.outbounds.find(row => row.tag === 'fwd-00000065').settings.vnext[0].port++,
+        cfg => cfg.routing.rules.find(row => row.ruleTag === 'rebuild-policy-default').domain = ['full:other.invalid'],
+        cfg => cfg.routing.balancers.find(row => row.tag === `rebuild-path-group-${id(104)}`).fallbackTag = 'block',
+        cfg => cfg.observatory.subjectSelector.reverse(),
+    ]) {
+        const candidate = JSON.parse(after);
+        mutate(candidate);
+        await assert.rejects(f.replace({ pathLinkId, before, after: Buffer.from(JSON.stringify(candidate)) }), refused('family-delta'));
+    }
+    assert.deepEqual(f.calls(), []);
+    assert.deepEqual(fs.readFileSync(f.path), before);
+});
+
+test('dual MAIN distinguishes a final writer flush from a resume-time publication drift', async t => {
+    const pathLinkId = id(101);
+    const [{ before, after }] = composeToggle(pathLinkId, 'reverse', 4);
+    for (const mode of ['managed-drift', 'managed-resume-drift']) {
+        const f = await fixture(t);
+        fs.writeFileSync(f.path, before);
+        f.mode(mode);
+        const published = mode === 'managed-resume-drift';
+        await assert.rejects(f.replace({ pathLinkId, before, after }), published
+            ? { code: 'REBUILD_FAMILY_PROFILE_APPLIED_UNVERIFIED', detail: 'STEP:readback', remoteProfilePublished: true }
+            : refused('preimage'));
+        assert.equal(fs.existsSync(join(f.root, 'resumed')), true);
+        assert.deepEqual(fs.readFileSync(f.path), published ? after : before);
+    }
+});
+
+test('pathController brackets status and guards change handoff on the same attested connection', async t => {
+    let owner = true, verifyCalls = 0, dispatches = 0, frames = 0;
+    const f = await fixture(t, 'main', { verifyMainBinding: () => owner }, false);
+    const idString = id(101), bootId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+    const status = { activeFamily: null, lastSwitchAt: null, observedAt: null,
+        paths: [{ family: 6, ok: null }, { family: 4, ok: null }], controller: 'stopped' };
+    const controller = f.transport.pathController({ verify() { verifyCalls++; }, onDispatch() { dispatches++; } });
+    let veto;
+    f.flags.controller = async (command, { stdin, maxOutputBytes }, guard, reply) => {
+        assert.match(command, /python3 -I -B -S -c /);
+        assert.equal(maxOutputBytes, 65536);
+        const frame = JSON.parse(stdin);
+        assert.equal(frame.machineId, machineId);
+        veto?.();
+        if (guard) assert.equal(await guard(), true);
+        frames++;
+        if (frame.op === 'change') return reply(0, `${JSON.stringify({ ...frame.target, bootId })}\n`, '');
+        assert.equal(frame.groupId, idString);
+        return reply(0, `${JSON.stringify(status)}\n`, '');
+    };
+    await assert.rejects(controller.status(idString), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
+    await f.transport.attest();
+    assert.deepEqual(await f.transport.pathController().status(idString), status);
+    assert.deepEqual(await controller.status(idString), status);
+    assert.ok(verifyCalls >= 2);
+    f.flags.machine = 'b'.repeat(32);
+    await assert.rejects(controller.status(idString), { code: 'REBUILD_L2TP_MACHINE_ID_MISMATCH' });
+    delete f.flags.machine;
+    const plan = planPathController({ bootId, generation: null, config: null, running: false, enabled: false },
+        { version: 1, apiPort: 19001, groups: [{ groupId: idString, balancerTag: 'test-balancer', returnDelaySec: 10,
+            paths: [6, 4].map((family, priority) => ({ pathId: `v${family}`, family, tag: `tag-${family}`, priority, probePort: 20001 + priority })) }] });
+    veto = () => { owner = false; };
+    await assert.rejects(controller.apply(plan), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
+    assert.equal(dispatches, 0);
+    assert.equal(frames, 2);
+    owner = true;
+    veto = undefined;
+    assert.equal((await controller.apply(plan)).action, 'install');
+    assert.equal(dispatches, 1);
+    await f.transport.close();
+    await assert.rejects(controller.status(idString), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
+    assert.equal(f.connects(), 1);
 });
