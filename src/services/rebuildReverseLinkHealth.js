@@ -12,9 +12,11 @@ const appliedStatuses = ['deployed', 'online', 'offline'];
 const isReverse = link => (link.mode ?? 'reverse') === 'reverse';
 const isKcp = link => link.tunnelTransport === 'kcp';
 const hasKcpStatus = link => isKcp(link) || link.rebuildKcpApplied !== undefined;
+const hasPathGroupStatus = link => link.dualStack === true || link.rebuildAppliedPathGroup !== undefined;
+const singleFamilyFilter = { dualStack: { $ne: true }, rebuildAppliedPathGroup: { $exists: false } };
 const noObservation = { lastHealthCheck: null, latencyMs: null };
 const unverified = Object.freeze({ status: 'deployed', ...noObservation, lastError: '' });
-const observationSelect = '+rebuildApplied +rebuildApplyEpoch +rebuildReverseObservation +rebuildKcpApplied';
+const observationSelect = '+rebuildApplied +rebuildApplyEpoch +rebuildReverseObservation +rebuildKcpApplied +rebuildAppliedPathGroup';
 const maxAgeMs = 90_000;
 const maxLatencyAgeMs = 180_000;
 // 1.6.52 casts and compares the whole ordered proof, and its lean public
@@ -60,6 +62,17 @@ function hasCurrentKcpApply(link) {
 }
 
 function projectLinkHealth(row, rebuild) {
+    if (rebuild && hasPathGroupStatus(row)) {
+        // A TCP or reverse-receiver sample covers only one family. Live health
+        // for a path group comes from the attested source controller.
+        const { rebuildAppliedPathGroup, rebuildApplied, rebuildApplyEpoch, rebuildReverseObservation,
+            rebuildKcpApplied, observationExpiresAt, tunnelVerification, ...link } =
+            typeof row.toObject === 'function' ? row.toObject() : row;
+        const status = appliedStatuses.includes(link.status)
+            ? row.rebuildApplied === null ? 'pending' : 'deployed' : link.status;
+        return { ...link, ...noObservation, status, tunnelState: 'unknown',
+            ...(['pending', 'deployed'].includes(status) && { lastError: '' }) };
+    }
     if (!hasKcpStatus(row)) return rebuild ? projectReverseHealth(row) : row;
     const { rebuildKcpApplied, rebuildApplied, rebuildApplyEpoch, rebuildReverseObservation,
         observationExpiresAt, tunnelVerification, applicationState, routeState, clientReadiness,
@@ -74,6 +87,7 @@ function projectLinkHealth(row, rebuild) {
 }
 
 const tupleFilter = {
+    ...singleFamilyFilter,
     active: true, mode: 'reverse', lifecycle: null, rebuildDelete: { $ne: true },
     status: { $in: appliedStatuses }, tunnelProtocol: 'vless', tunnelTransport: 'tcp', tunnelSecurity: 'reality',
     'rebuildApplied.mode': 'reverse', 'rebuildApplied.protocol': 'vless', rebuildKcpApplied: { $exists: false },
@@ -83,7 +97,8 @@ function subject(link) {
     const { rebuildApplied: receipt, rebuildApplyEpoch: epoch, updatedAt, tunnelUuid, tunnelPort } = link;
     const family = link.ipVersion === undefined ? 4 : sanitizeIpVersionInput({ ipVersion: link.ipVersion }).fields.ipVersion;
     const linkId = id(link._id), listener = id(link.portalNode), dialer = id(link.bridgeNode);
-    if (!family || !receipt || Object.keys(receipt).length !== 5 || hasKcpStatus(link) || link.active !== true || link.rebuildDelete || link.lifecycle
+    if (!family || !receipt || Object.keys(receipt).length !== 5 || hasKcpStatus(link) || hasPathGroupStatus(link)
+        || link.active !== true || link.rebuildDelete || link.lifecycle
         || (family === 6 && epoch === undefined)
         || !appliedStatuses.includes(link.status) || link.mode !== 'reverse'
         || link.tunnelSecurity !== 'reality' || link.tunnelProtocol !== 'vless' || link.tunnelTransport !== 'tcp'
@@ -416,6 +431,7 @@ async function clearOldReverseHealth(Link, id) {
     // Check the CURRENT document atomically, not the snapshot used by the
     // explicit health route. Do not touch pending, retiring or error states.
     const filter = {
+        ...singleFamilyFilter,
         ...(id === undefined ? {} : { _id: id }),
         mode: { $in: ['reverse', null] }, // includes old rows without a mode
         tunnelTransport: { $ne: 'kcp' }, rebuildKcpApplied: { $exists: false },
@@ -441,5 +457,5 @@ async function clearOldReverseHealth(Link, id) {
     return serialized ? (await publishLinkHealth(write)) ?? 0 : write();
 }
 
-module.exports = { isReverse, isKcp, hasKcpStatus, kcpApplyFingerprint, projectLinkHealth, clearOldReverseHealth, reverseDrawerEvidence, reverseSample,
+module.exports = { isReverse, isKcp, hasKcpStatus, hasPathGroupStatus, kcpApplyFingerprint, projectLinkHealth, clearOldReverseHealth, reverseDrawerEvidence, reverseSample,
     unverified, observationSelect, createReverseObserver };

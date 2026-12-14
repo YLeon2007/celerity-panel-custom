@@ -160,6 +160,17 @@ function assertProjection(calls, rebuild) {
     expected('settings', query => query._id === 'settings', 'networkMap.internetPosition.x networkMap.internetPosition.y');
 }
 
+test('Rebuild map does not treat a legacy single-family failure as dual-stack health', async t => {
+    const { get, add } = fixture(t, true);
+    add('dual with old forward failure', { mode: 'forward', dualStack: true, returnDelaySec: 10,
+        status: 'offline', latencyMs: 7, lastHealthCheck: historical, lastError: 'Bridge unreachable on tunnel port' });
+    const graph = await get();
+    const dual = edge(graph, 'dual with old forward failure');
+    assert.deepEqual([dual.dualStack, dual.returnDelaySec, dual.status, dual.latencyMs, dual.lastHealthCheck, dual.lastError],
+        [true, 10, 'deployed', null, null, '']);
+    assert.equal(mapModel.attention('link', dual), 'unverified');
+});
+
 test('mounted Rebuild topology exposes safe inspector fields and conservative KPI inputs', async t => {
     const { app, get, calls, cacheCalls, clock } = fixture(t, true);
     assert.equal((await request(app, path, { method: 'GET' })).status, 401);

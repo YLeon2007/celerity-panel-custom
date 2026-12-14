@@ -19,7 +19,8 @@ const {
 const { maintainAutoL2tpPaths } = require('../modules/relay-l2tp/services/autoL2tpPathMaintenance');
 const { l2tpActiveHostProvider } = require('../modules/l2tpActiveHostProvider');
 const { isRebuildEnabled, rejectRebuildRoute } = require('../services/rebuildMode');
-const { isReverse, hasKcpStatus, projectLinkHealth, observationSelect } = require('../services/rebuildReverseLinkHealth');
+const { isReverse, hasKcpStatus, hasPathGroupStatus, projectLinkHealth, observationSelect } = require('../services/rebuildReverseLinkHealth');
+const { isLinkId, readPathStatus } = require('../services/rebuildPathStatus');
 const logger = require('../utils/logger');
 const { logTopologyTestFailure } = require('./topologyTestDiagnostics');
 const {
@@ -353,7 +354,7 @@ async function listLinks(Link, filter = {}, rebuild = false) {
 function projectLinkLifecycle(link, rebuild = false) {
     const exit = exitDto(link, rebuild);
     const hasApplyReceipt = !!link.rebuildApplied;
-    const kcp = hasKcpStatus(link);
+    const kcp = hasKcpStatus(link) && !(rebuild && hasPathGroupStatus(link));
     link = projectLinkHealth(link, rebuild);
     const { applicationState, routeState, tunnelState, clientReadiness, pppReadiness, xrayReadiness, ...publicLink } = publicCascadeLink(link);
     const deleting = link.lifecycle?.state === 'deleting' || (rebuild && link.rebuildDelete === true);
@@ -394,7 +395,8 @@ async function readLinkSnapshot({ Link, TopologyState, ClientProofOperation,
         deployedRevision = state?.deployedRevision ?? 0;
     }
     const rows = (await linksPromise) || [];
-    const noRuntimeOverlay = new Set(rows.filter(link => hasKcpStatus(link) || (rebuild && isReverse(link))).map(link => String(link._id)));
+    const noRuntimeOverlay = new Set(rows.filter(link => hasKcpStatus(link)
+        || (rebuild && (isReverse(link) || hasPathGroupStatus(link)))).map(link => String(link._id)));
     let links = rows.map(link => projectLinkLifecycle(link, rebuild));
     if (displayStatus !== undefined) links = links.filter(link => link.status === displayStatus);
     if (includeClientReadiness && typeof readLinkApplicationState !== 'function') {
@@ -840,6 +842,24 @@ function createCascadeLinksRouter({
             return res.status(503).json({ error: { code: 'TUNNEL_PORT_CHECK_UNAVAILABLE', message: 'Tunnel port inspection could not be completed' } });
         }
     });
+
+    if (isRebuildEnabled(deploymentEnv)) {
+        router.get('/:id/path-status', requireScope('nodes:read'), async (req, res) => {
+            res.set('Cache-Control', 'no-store');
+            const linkId = req.params.id;
+            if (!isLinkId(linkId)) {
+                return res.status(400).json({ error: { code: 'INVALID_LINK_ID', message: 'Invalid link ID' } });
+            }
+            try {
+                const status = await readPathStatus({ Link, Node, linkId });
+                if (!status) return res.status(404).json({ error: { code: 'CASCADE_LINK_NOT_FOUND', message: 'The cascade link was not found' } });
+                return res.json(status);
+            } catch {
+                logger.error('[Cascade Links API] Path status: INTERNAL_ERROR');
+                return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Internal server error' } });
+            }
+        });
+    }
 
     router.get('/:id', requireScope('nodes:read'), async (req, res) => {
         try {

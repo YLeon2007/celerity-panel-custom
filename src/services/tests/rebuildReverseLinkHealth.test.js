@@ -23,6 +23,39 @@ test.after(() => sshPool.closeAll());
 const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server)));
 const close = server => new Promise(resolve => server.close(resolve));
 
+test('dual links project neither legacy single-family TCP failure nor a matching reverse observation', () => {
+    const { projectLinkHealth, reverseSample } = require('../rebuildReverseLinkHealth');
+    const { pathGroupFor } = require('../rebuildPathGroup');
+    const [portalNode, bridgeNode, _id] = [new ObjectId(), new ObjectId(), new ObjectId()];
+    const now = Date.now();
+    const updatedAt = new Date(now - 2000), observedAt = new Date(now - 1000);
+    const row = { _id, portalNode, bridgeNode, active: true, mode: 'reverse', status: 'offline',
+        tunnelProtocol: 'vless', tunnelTransport: 'tcp', tunnelSecurity: 'reality', tunnelPort: 10086,
+        tunnelUuid: randomUUID(), updatedAt, lastHealthCheck: observedAt, latencyMs: 7,
+        lastError: 'Bridge unreachable on tunnel port', rebuildApplyEpoch: 'f'.repeat(32) };
+    row.rebuildApplied = { listener: portalNode, mode: 'reverse', protocol: 'vless', port: row.tunnelPort, uuid: row.tunnelUuid };
+    const generation = createHash('sha256').update(JSON.stringify([String(_id), String(portalNode), String(bridgeNode),
+        row.tunnelPort, row.tunnelUuid, row.tunnelEncryption, +updatedAt, row.rebuildApplyEpoch])).digest('hex');
+    row.rebuildReverseObservation = { version: 1, generation, observedAt, established: true, latencyMs: null };
+    assert.equal(projectLinkHealth(row, true).status, 'online', 'fixture has a fresh legacy proof');
+    const applied = { ...pathGroupFor({ ...row, dualStack: true }), returnDelaySec: 10 };
+    const dualReverse = { ...row, rebuildAppliedPathGroup: applied };
+    const dualForward = { ...row, mode: 'forward', dualStack: true };
+    for (const dual of [dualReverse, dualForward]) {
+        assert.deepEqual(reverseSample(dual), undefined);
+        const projected = projectLinkHealth(dual, true);
+        assert.deepEqual([projected.status, projected.tunnelState, projected.lastHealthCheck, projected.latencyMs, projected.lastError],
+            ['deployed', 'unknown', null, null, '']);
+        for (const privateField of ['rebuildAppliedPathGroup', 'rebuildApplyEpoch', 'rebuildReverseObservation', 'observationExpiresAt']) {
+            assert.equal(Object.hasOwn(projected, privateField), false, privateField);
+        }
+    }
+    const draft = projectLinkHealth({ ...dualForward, rebuildApplied: null }, true);
+    assert.equal(draft.status, 'pending');
+    assert.equal(projectLinkHealth({ ...dualReverse, status: 'pending' }, true).status, 'pending');
+    assert.equal(projectLinkHealth({ ...dualForward, dualStack: false }, true).status, 'offline');
+});
+
 test('authenticated receiver observations alone drive fresh rebuild status, without lifecycle writes', async t => {
     const db = fixture(); t.after(() => db.stop()); await db.start();
     const { CascadeLink: Link, HyNode: Node } = db.models;
