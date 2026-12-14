@@ -1,0 +1,272 @@
+import asyncio
+from contextlib import redirect_stdout
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import rebuildPathControllerRuntime as runtime
+import rebuildPathControllerHost as host
+
+MACHINE = 'a' * 32
+BOOT = '12345678-1234-4321-abcd-123456789abc'
+GROUP_ID = 'b' * 24
+INVOCATION = 'c' * 32
+CONFIG = {'version': 1, 'apiPort': 9010, 'groups': [{
+    'groupId': GROUP_ID, 'balancerTag': 'route-balancer', 'returnDelaySec': 3,
+    'paths': [{'pathId': 'v6', 'family': 6, 'tag': 'v6-original', 'priority': 0, 'probePort': 30006},
+              {'pathId': 'v4', 'family': 4, 'tag': 'original', 'priority': 1, 'probePort': 30004}],
+}]}
+GROUP = CONFIG['groups'][0]
+
+
+class FakeApi:
+    target = None
+    unavailable = False
+
+    async def info(self, _group):
+        if self.unavailable:
+            raise runtime.Unavailable()
+        return self.target
+
+    async def change(self, _group, target):
+        self.target = target
+
+
+class SelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failover_return_delay_restart_and_outage(self):
+        api = FakeApi()
+        selector = runtime.Selection(GROUP)
+
+        async def sample(t, v6, v4):
+            async def check(port):
+                return {30006: v6, 30004: v4}[port]
+            return await runtime.observe(selector, api, check, lambda: t, lambda: f'at-{t}')
+
+        with redirect_stdout(io.StringIO()) as journal:
+            self.assertEqual((await sample(0, True, True))['activeFamily'], 6)
+            self.assertEqual((await sample(1, False, True))['activeFamily'], 6)
+            self.assertEqual((await sample(2, False, True))['activeFamily'], 4)
+            self.assertEqual((await sample(3, True, True))['activeFamily'], 4)
+            self.assertEqual((await sample(4, False, True))['activeFamily'], 4)
+            self.assertEqual((await sample(5, True, True))['activeFamily'], 4)
+            api.target = None  # An independent Xray restart clears overrides.
+            self.assertEqual((await sample(6, True, True))['activeFamily'], 4)
+            self.assertEqual(api.target, 'original')
+            self.assertEqual((await sample(8, True, True))['activeFamily'], 6)
+            self.assertEqual((await sample(9, False, False))['activeFamily'], 6)
+            lost = await sample(10, False, False)
+        self.assertIsNone(lost['activeFamily'])
+        self.assertEqual(lost['paths'], [{'family': 6, 'ok': False}, {'family': 4, 'ok': False}])
+        self.assertIsNone(api.target)
+        rows = [runtime.decode(line) for line in journal.getvalue().splitlines()]
+        self.assertEqual([(r['at'], r['pathId']) for r in rows],
+                         [('at-0', 'v6'), ('at-2', 'v4'), ('at-8', 'v6'), ('at-10', None)])
+
+    async def test_start_on_reserve_and_api_gap_breaks_hysteresis(self):
+        api = FakeApi()
+        selector = runtime.Selection(GROUP)
+        can_v6 = False
+
+        async def check(port):
+            return port == 30004 or can_v6
+
+        async def sample(t):
+            return (await runtime.observe(selector, api, check, lambda: t))['activeFamily']
+
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(await sample(0), 4)
+            can_v6 = True
+            self.assertEqual(await sample(1), 4)
+            api.unavailable = True
+            self.assertIsNone(await sample(2))
+            api.unavailable = False
+            self.assertEqual(await sample(5), 4)
+            self.assertEqual(await sample(8), 6)
+
+    async def test_stock_readback_and_post_stop_reset(self):
+        blank = b'  - Selecting Override:\n    1                 \n  - Selects:\n'
+        chosen = b'  - Selecting Override:\n    1   original      \n  - Selects:\n    1   v6-original   \n'
+        self.assertEqual(runtime.parse_override(chosen, GROUP), 'original')
+        self.assertIsNone(runtime.parse_override(blank, GROUP))
+        with self.assertRaises(runtime.Unavailable):
+            runtime.parse_override(chosen.replace(b'original      ', b'foreign       '), GROUP)
+        api = runtime.RoutingApi(9010)
+        api.call = AsyncMock(side_effect=[chosen, b'', blank])
+        self.assertTrue(await runtime.reset_group(api, GROUP))
+        self.assertEqual([entry.args for entry in api.call.await_args_list],
+                         [('bi', 'route-balancer'), ('bo', '-r', '-b', 'route-balancer'), ('bi', 'route-balancer')])
+        api.call = AsyncMock(side_effect=[b'', chosen])
+        with self.assertRaisesRegex(runtime.Unavailable, 'unverified'):
+            await api.change(GROUP, 'v6-original')
+
+    async def test_http_403_is_required(self):
+        writer = AsyncMock()
+        writer.write = io.BytesIO().write
+        writer.close = lambda: None
+        cases = [(b'HTTP/1.1 403 Forbidden\r\n', True), (b'HTTP/1.1 200 OK\r\n', False), (b'', False)]
+        for response, expected in cases:
+            reader = AsyncMock()
+            reader.readline.return_value = response
+            with patch.object(runtime.asyncio, 'open_connection', AsyncMock(return_value=(reader, writer))) as connect:
+                self.assertIs(await runtime.probe(30006), expected)
+                connect.assert_awaited_once_with('127.0.0.1', 30006, limit=1024)
+        async def forever():
+            await asyncio.Event().wait()
+        reader.readline.side_effect = forever
+        with patch.object(runtime.asyncio, 'open_connection', AsyncMock(return_value=(reader, writer))), \
+                patch.object(runtime, 'PROBE_TIMEOUT', 0.01):
+            self.assertIs(await runtime.probe(30006), False)
+
+
+class HostTests(unittest.TestCase):
+    def setUp(self):
+        previous_umask = os.umask(0o022)
+        self.addCleanup(os.umask, previous_umask)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        etc = root / 'etc'
+        self.system = etc / 'systemd' / 'system'
+        self.system.mkdir(parents=True)
+        self.vendor = root / 'vendor-units'
+        self.vendor.mkdir()
+        self.package = etc / 'c3-path-controller'
+        self.unit = self.system / 'c3-path-controller.service'
+        self.wants = self.system / 'multi-user.target.wants'
+        self.want = self.wants / self.unit.name
+        self.machine = etc / 'machine-id'
+        self.boot = root / 'boot-id'
+        self.runtime = root / 'run' / 'c3-path-controller'
+        self.runtime.parent.mkdir()
+        self.machine.write_text(MACHINE + '\n')
+        self.boot.write_text(BOOT + '\n')
+        self.active = False
+        self.calls = []
+        self.start_error = False
+        self.recovery_error = False
+        self.job = ''
+        self.src = Path(runtime.__file__).resolve().parent
+        edits = dict(SYSTEMD=self.system, UNIT=self.unit, WANTS=self.wants, WANT=self.want,
+                     DIRECTORY=self.package, MANIFEST=self.package / 'owner.json', INTENT=self.package / 'intent.json',
+                     CONFIG=self.package / 'config.json', PROGRAM=self.package / 'controller.py',
+                     MACHINE_ID=self.machine, BOOT_ID=self.boot, RUNTIME=self.runtime, runtime_uid=lambda pid: 0,
+                     manager=self.manager, write_manager=self.write_manager,
+                     unit_paths=lambda: {self.system, self.vendor}, guard_binary=lambda: None,
+                     SHIPPED_RUNTIME=(self.src / 'rebuildPathControllerRuntime.py').read_bytes(),
+                     SHIPPED_UNIT=(self.src / self.unit.name).read_bytes())
+        patcher = patch.multiple(host, create=True, **edits)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def manager(self):
+        loaded = self.unit.is_file()
+        return dict(LoadState='loaded' if loaded else 'not-found', ActiveState='active' if self.active else 'inactive',
+                    SubState='running' if self.active else 'dead', FragmentPath=str(self.unit) if loaded else '',
+                    DropInPaths='', NeedDaemonReload='no', UnitFileState=('enabled' if self.want.is_symlink() else 'disabled') if loaded else 'not-found',
+                    ControlPID='0', Job=self.job,
+                    InvocationID=INVOCATION if self.active else '', MainPID='123' if self.active else '0')
+
+    def write_manager(self, verb, *_args):
+        self.calls.append(verb)
+        if verb == 'start':
+            if self.start_error:
+                self.start_error = False
+                raise host.Refused('service')
+            self.runtime.mkdir()
+            self.active = True
+        if verb == 'stop':
+            (self.runtime / 'status.json').unlink(missing_ok=True)
+            self.runtime.rmdir()
+            self.active = False
+        if verb == 'daemon-reload' and self.recovery_error and self.calls.count('daemon-reload') > 1:
+            raise subprocess.TimeoutExpired('fixture', 1)
+
+    def request(self, op='inspect', **fields):
+        return host.request(dict(op=op, machineId=MACHINE, **fields))
+
+    def change(self, before, revision, config, enabled=True, running=True):
+        return self.request('change', expected=before,
+                            target=dict(generation=revision * 32, config=config, enabled=enabled, running=running))
+
+    def test_install_reboot_remove_and_inverse(self):
+        before = self.request()
+        self.assertEqual(before, host.empty_state(BOOT))
+        self.assertFalse(self.package.exists())
+        installed = self.change(before, '1', CONFIG)
+        self.assertTrue(installed['running'] and self.want.is_symlink())
+        self.assertEqual(host.CONFIG.read_bytes(), runtime.encode(CONFIG))
+        self.assertEqual(self.request('status', groupId=GROUP_ID), runtime.status_for(GROUP, 'running'))
+        sampled = runtime.status_for(GROUP, 'running', runtime.stamp(), runtime.stamp(), GROUP['paths'][0], {'v6': True, 'v4': False})
+        status_path = self.runtime / 'status.json'
+        state = dict(version=1, invocation=INVOCATION, configSha256=runtime.sha256(runtime.encode(CONFIG)).hexdigest(),
+                     groups={GROUP_ID: sampled})
+        runtime.atomic_write(status_path, runtime.encode(state), 0o600)
+        self.assertEqual(self.request('status', groupId=GROUP_ID), sampled)
+        runtime.atomic_write(status_path, runtime.encode(dict(state, invocation='d' * 32)), 0o600)
+        self.assertEqual(self.request('status', groupId=GROUP_ID), runtime.status_for(GROUP, 'running'))
+        self.boot.write_text('b' * 8 + BOOT[8:] + '\n')
+        newer = self.request()
+        self.assertEqual(installed['generation'], newer['generation'])
+        with self.assertRaisesRegex(host.Refused, 'stale'):
+            self.change(installed, '2', None, False, False)
+        removed = self.change(newer, '2', None, False, False)
+        self.assertFalse(self.unit.exists() or self.want.is_symlink() or host.PROGRAM.exists())
+        self.assertEqual(self.request(), removed)
+        self.assertEqual(self.request('status', groupId=GROUP_ID), runtime.status_for(None, 'unknown'))
+        restored = self.change(removed, '3', CONFIG)
+        self.assertEqual(restored, self.request())
+        self.assertEqual(restored['config'], installed['config'])
+        with self.assertRaisesRegex(host.Refused, 'stale'):
+            self.change(removed, '4', CONFIG)
+
+    def test_foreign_file_symlink_and_machine_mismatch_never_dispatch(self):
+        before = self.request()
+        self.job = '7'
+        with self.assertRaisesRegex(host.Refused, 'busy'):
+            self.change(before, '1', CONFIG)
+        self.job = ''
+        self.runtime.mkdir()
+        with self.assertRaisesRegex(host.Refused, 'foreign'):
+            self.change(before, '1', CONFIG)
+        self.runtime.rmdir()
+        self.unit.symlink_to('/dev/null')
+        with self.assertRaisesRegex(host.Refused, 'foreign'):
+            self.change(before, '1', CONFIG)
+        self.unit.unlink()
+        self.package.mkdir()
+        host.MANIFEST.write_bytes(b'other owner\n')
+        with self.assertRaisesRegex(host.Refused, 'foreign'):
+            self.change(before, '1', CONFIG)
+        self.machine.write_text('f' * 32 + '\n')
+        with self.assertRaisesRegex(host.Refused, 'identity'):
+            self.change(before, '1', CONFIG)
+        self.assertEqual(host.MANIFEST.read_bytes(), b'other owner\n')
+        self.assertEqual(self.calls, [])
+
+    def test_failed_start_restores_fresh_absence(self):
+        before = self.request()
+        self.start_error = True
+        with self.assertRaisesRegex(host.Refused, 'restored'):
+            self.change(before, '1', CONFIG)
+        self.assertEqual(self.request(), before)
+        self.assertFalse(self.package.exists() or self.unit.exists() or self.want.is_symlink())
+
+    def test_failed_restore_blocks_subsequent_requests_on_durable_intent(self):
+        before = self.request()
+        self.start_error = True
+        self.recovery_error = True
+        with self.assertRaises(host.Unknown):
+            self.change(before, '1', CONFIG)
+        self.assertTrue(host.INTENT.is_file())
+        with self.assertRaisesRegex(host.Refused, 'unsettled'):
+            self.request()
+
+
+if __name__ == '__main__':
+    unittest.main()

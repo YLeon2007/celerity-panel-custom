@@ -1,0 +1,232 @@
+'use strict';
+
+const { randomBytes } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { isDeepStrictEqual: same } = require('node:util');
+
+const asset = name => readFileSync(join(__dirname, name));
+const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+const runtime = asset('rebuildPathControllerRuntime.py').toString('base64');
+const unit = asset('c3-path-controller.service').toString('base64');
+const host = asset('rebuildPathControllerHost.py').toString('utf8');
+const program = `import base64, sys, types
+SHIPPED_RUNTIME = base64.b64decode('${runtime}')
+SHIPPED_UNIT = base64.b64decode('${unit}')
+module = types.ModuleType('rebuildPathControllerRuntime')
+sys.modules[module.__name__] = module
+exec(compile(SHIPPED_RUNTIME, '<controller>', 'exec'), module.__dict__)
+${host}
+raise SystemExit(host_main())`;
+const command = seconds => `exec /usr/bin/timeout -k 2s ${seconds}s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -S -c ${quote(program)}`;
+const readCommand = command(18);
+const writeCommand = command(115);
+if (Buffer.byteLength(writeCommand) >= 65536) throw new Error('Path controller receiver exceeds SSH command limit');
+
+const unavailable = 'REBUILD_PATH_CONTROLLER_UNAVAILABLE';
+const failed = 'REBUILD_PATH_CONTROLLER_FAILED';
+const invalid = 'REBUILD_PATH_GROUP_INVALID';
+const refusals = new Set(['busy', 'foreign', 'identity', 'invalid', 'prerequisite', 'restored', 'service', 'stale', 'unsettled']);
+const error = (code, fields) => Object.assign(new Error(code), { code }, fields);
+const exact = (value, ...keys) => value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const groupIdValid = value => typeof value === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(value);
+const generationValid = value => typeof value === 'string' && /^[a-f0-9]{32}(?![\s\S])/.test(value);
+const bootIdValid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/.test(value);
+const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}(?![\s\S])/.test(value);
+const bounded = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
+const port = value => bounded(value, 1, 65535);
+const unique = (set, value) => !set.has(value) && !!set.add(value);
+
+function normalize(config) {
+    if (config === null) return null;
+    if (!exact(config, 'version', 'apiPort', 'groups') || config.version !== 1 || !port(config.apiPort) ||
+        !Array.isArray(config.groups) || !bounded(config.groups.length, 1, 32)) throw error(invalid);
+    const ids = new Set(), balancers = new Set(), tags = new Set(), ports = new Set([config.apiPort]);
+    const groups = Array.from(config.groups, group => {
+        if (!exact(group, 'groupId', 'balancerTag', 'returnDelaySec', 'paths') || !groupIdValid(group.groupId) ||
+            !unique(ids, group.groupId) || !identifier(group.balancerTag) || !unique(balancers, group.balancerTag) ||
+            !bounded(group.returnDelaySec, 3, 300) || !Array.isArray(group.paths) || !bounded(group.paths.length, 2, 8)) throw error(invalid);
+        const pathIds = new Set(), priorities = new Set();
+        const paths = Array.from(group.paths, path => {
+            if (!exact(path, 'pathId', 'family', 'tag', 'priority', 'probePort') || !identifier(path.pathId) ||
+                !unique(pathIds, path.pathId) || ![4, 6].includes(path.family) || !identifier(path.tag) || !unique(tags, path.tag) ||
+                !bounded(path.priority, 0, 255) || !unique(priorities, path.priority) || !port(path.probePort) ||
+                !unique(ports, path.probePort)) throw error(invalid);
+            return { ...path };
+        }).sort((a, b) => a.priority - b.priority);
+        return { ...group, paths };
+    }).sort((a, b) => a.groupId.localeCompare(b.groupId));
+    if (tags.size > 64 || [...tags].some(tag => balancers.has(tag))) throw error(invalid);
+    return { version: 1, apiPort: config.apiPort, groups };
+}
+
+function snapshot(value) {
+    if (!exact(value, 'bootId', 'generation', 'config', 'running', 'enabled') || !bootIdValid(value.bootId) ||
+        !(generationValid(value.generation) || value.generation === null && value.config === null) ||
+        typeof value.running !== 'boolean' || typeof value.enabled !== 'boolean' ||
+        value.config === null && (value.running || value.enabled)) throw error(invalid);
+    return { ...value, config: normalize(value.config) };
+}
+
+function planPathController(before, config) {
+    const observed = snapshot(before);
+    const desired = normalize(config);
+    let action = 'keep';
+    if (observed.config === null && desired !== null) action = 'install';
+    else if (observed.config !== null && desired === null) action = 'remove';
+    else if (desired !== null && (!same(observed.config, desired) || !observed.running || !observed.enabled)) action = 'update';
+    return { action, before: observed, config: desired };
+}
+
+function decode(reply) {
+    if (reply?.code !== 0 || reply.stderr !== '' || typeof reply.stdout !== 'string' ||
+        !reply.stdout.endsWith('\n') || reply.stdout.indexOf('\n') !== reply.stdout.length - 1) throw error(unavailable);
+    return JSON.parse(reply.stdout);
+}
+
+function refusal(reply) {
+    if (reply?.code !== 70 || reply.stderr !== '' || typeof reply.stdout !== 'string') return;
+    const detail = /^REFUSED:([a-z]+)\n(?![\s\S])/.exec(reply.stdout)?.[1];
+    return refusals.has(detail) ? detail : undefined;
+}
+
+const timestamp = value => value === null || typeof value === 'string' &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z(?![\s\S])/.test(value) &&
+    Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+
+function publicStatus(data) {
+    if (!exact(data, 'activeFamily', 'lastSwitchAt', 'observedAt', 'paths', 'controller') ||
+        ![null, 4, 6].includes(data.activeFamily) || !timestamp(data.lastSwitchAt) || !timestamp(data.observedAt) ||
+        !['running', 'stopped', 'unknown'].includes(data.controller) || !Array.isArray(data.paths) ||
+        !bounded(data.paths.length, 2, 8) || data.paths.some(p => !exact(p, 'family', 'ok') ||
+            ![4, 6].includes(p.family) || ![null, true, false].includes(p.ok))) throw error(unavailable);
+    if ((data.controller !== 'running' || data.observedAt === null) && (data.activeFamily !== null ||
+        data.lastSwitchAt !== null || data.observedAt !== null || data.paths.some(path => path.ok !== null))) throw error(unavailable);
+    if (data.activeFamily !== null && !data.paths.some(path => path.family === data.activeFamily)) throw error(unavailable);
+    return data;
+}
+
+/**
+ * One node bound to the Rebuild owner and original attested SSH connection.
+ * execPinned must run its third argument before submitting mutation stdin. The
+ * parent binds verify to the current owner, MAIN binding and pinned socket.
+ * onDispatch is optional and synchronous for the parent's effect accounting.
+ *
+ * Preview reads inspect() and calls planPathController(snapshot, desired).
+ * Supply the entire node config (null means no groups). Project only `action`
+ * publicly. Re-inspect under the Apply lock and compare the accepted plan.
+ * Apply a matching plan after verifying the desired Xray profiles. apply()
+ * returns null for keep or { action, before, after } after verified publication.
+ * Retain each non-null receipt before checking path readiness with status(id).
+ * Roll back profiles and controller receipts in the same guarded operation.
+ * Restore old Xray profiles before restarting a controller with old config.
+ * A transport error after permit handoff can set remoteOutcomeUncertain.
+ * Keep the owner fence on that path. An exact 'restored' refusal is verified
+ * compensation on the host, and has no additional controller inverse.
+ * Boot and generation mismatches require a fresh inspection and reconciliation.
+ */
+function createPathController({ execPinned, machineId, verify, onDispatch } = {}) {
+    if (typeof execPinned !== 'function' || !generationValid(machineId) || machineId === '0'.repeat(32) ||
+        typeof verify !== 'function' || (onDispatch !== undefined && typeof onDispatch !== 'function')) throw error(unavailable);
+    let busy = false, uncertain = false;
+    const guard = async () => {
+        if (await verify() !== true) throw error('REBUILD_LOCK_LOST');
+    };
+    const unknown = () => {
+        uncertain = true;
+        return error(failed, { remoteOutcomeUncertain: true });
+    };
+    function options(frame, timeout) {
+        return { stdin: JSON.stringify({ ...frame, machineId }) + '\n', timeout, maxOutputBytes: 65536 };
+    }
+    async function read(frame, validate) {
+        await guard();
+        let data;
+        try {
+            const reply = await execPinned(readCommand, options(frame, 21000));
+            const detail = refusal(reply);
+            if (detail) throw error(unavailable, { detail });
+            data = validate(decode(reply));
+        } catch (cause) {
+            if (cause?.code === unavailable && cause.detail) throw error(unavailable, { detail: cause.detail });
+            throw error(unavailable);
+        }
+        await guard();
+        return data;
+    }
+    const inspect = () => read({ op: 'inspect' }, snapshot);
+    async function change(expected, preimage) {
+        if (uncertain) throw unknown();
+        if (busy) throw error(failed, { detail: 'busy' });
+        busy = true;
+        try {
+            await guard();
+            const { config, running, enabled } = preimage;
+            const target = { generation: randomBytes(16).toString('hex'), config, running, enabled };
+            let reply, dispatched = false, refusalBeforeStdin;
+            try {
+                reply = await execPinned(writeCommand, options({ op: 'change', expected, target }, 119000), async () => {
+                    if (dispatched) throw unknown();
+                    try {
+                        await guard();
+                        const result = onDispatch?.();
+                        if (result && typeof result.then === 'function') {
+                            void Promise.resolve(result).catch(() => {});
+                            throw error(failed, { detail: 'invalid' });
+                        }
+                    } catch (cause) {
+                        refusalBeforeStdin = cause;
+                        throw cause;
+                    }
+                    dispatched = true;
+                    return true;
+                });
+            } catch {
+                if (!dispatched && refusalBeforeStdin) throw refusalBeforeStdin;
+                throw unknown();
+            }
+            if (!dispatched) throw unknown();
+            const detail = refusal(reply);
+            if (detail) throw error(failed, { detail });
+            let after;
+            try {
+                after = snapshot(decode(reply));
+                if (!same(after, { ...target, bootId: expected.bootId })) throw unknown();
+            } catch {
+                throw unknown();
+            }
+            // A matching authenticated readback yields an inverse even if the
+            // parent observes loss of the owner immediately after this reply.
+            return after;
+        } finally {
+            busy = false;
+        }
+    }
+    async function apply(plan) {
+        const checked = planPathController(plan?.before, plan?.config);
+        if (plan.action !== checked.action) throw error(invalid);
+        if (checked.action === 'keep') {
+            if (!same(await inspect(), checked.before)) throw error(failed, { detail: 'stale' });
+            return null;
+        }
+        const enabled = checked.config !== null;
+        const after = await change(checked.before, { config: checked.config, enabled, running: enabled });
+        return { action: checked.action, before: checked.before, after };
+    }
+    async function rollback(receipt) {
+        if (!receipt || !['install', 'update', 'remove'].includes(receipt.action)) throw error(invalid);
+        const before = snapshot(receipt.before), after = snapshot(receipt.after);
+        if (before.bootId !== after.bootId || before.generation === after.generation ||
+            !generationValid(after.generation) || planPathController(before, after.config).action !== receipt.action ||
+            after.running !== (after.config !== null) || after.enabled !== after.running) throw error(invalid);
+        return change(after, before);
+    }
+    async function status(groupId) {
+        if (!groupIdValid(groupId)) throw error(invalid);
+        return read({ op: 'status', groupId }, publicStatus);
+    }
+    return { inspect, apply, rollback, status };
+}
+
+module.exports = { createPathController, planPathController };
