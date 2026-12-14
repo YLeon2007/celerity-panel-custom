@@ -2041,7 +2041,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const rows=clientPublicationCard.xray?.extraInbounds??[];
                 return change.added.every(tag=>{
                     const row=rows.find(inbound=>inbound.inboundTag===tag);
-                    return row?.security!=='reality'||fingerprintAllowed(fingerprintValues(row),subscriberFingerprints?.version);
+                    return !!row&&((row.security??'reality')!=='reality'||fingerprintAllowed(fingerprintValues(row),observedSubscriberVersion));
                 });
             },
             async prepareExtraClientPublication(change,relayMembership){

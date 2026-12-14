@@ -448,6 +448,26 @@ test('mounted Preview withholds consent for a mixed pool on observed 26.11.9', a
     assert.deepEqual(f.trace, []);
 });
 
+test('mounted Preview checks an added extra with implicit REALITY against the observed core', async t => {
+    const f = mount(t), portal = f.cards[0], selector = { nodeId: P };
+    const keys = generateX25519KeysLocal();
+    portal.xray.extraInbounds = [{ ...extra, security: undefined, fingerprint: 'random',
+        realityPrivateKey: keys.privateKey, realityPublicKey: keys.publicKey }];
+    const current = await f.preview(selector);
+    assert.equal(current.status, 200);
+    assert.equal(current.body.subscriberFingerprints.version, '26.11.9');
+    assert.equal(current.body.subscriberFingerprints.blocked, true);
+    assert.deepEqual(current.body.subscriberFingerprints.warnings, [{ tag: extra.inboundTag, port: extra.port }]);
+    assert.equal(current.body.acceptClientChanges, undefined);
+    f.hooks.coreVersion = '26.3.27';
+    const legacy = await f.preview(selector);
+    assert.equal(legacy.status, 200);
+    assert.equal(legacy.body.subscriberFingerprints.version, '26.3.27');
+    assert.equal(legacy.body.subscriberFingerprints.blocked, false);
+    assert.deepEqual(legacy.body.subscriberFingerprints.warnings, current.body.subscriberFingerprints.warnings);
+    assert.deepEqual(f.trace, []);
+});
+
 test('the shipped Preview renders mounted fingerprint changes and cancellation leaves both versions pending', async t => {
     const { readFileSync } = require('node:fs');
     const { join } = require('node:path');

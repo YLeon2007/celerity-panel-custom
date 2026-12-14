@@ -322,3 +322,43 @@ test('unknown versions keep a newly requested legacy choice in draft with a safe
     assert.equal(old.fingerprint, 'random');
     assert.equal(old.extraInbounds[0].fingerprint, 'android');
 });
+
+test('portal card fingerprint overlay leaves TLS extras on the ordinary form path', () => {
+    const { subscriberFingerprintFormView } = require('../rebuildSubscriberFingerprint');
+    const ip = '192.0.2.4';
+    const card = { type: 'xray', cascadeRole: 'portal', ip, active: true,
+        xray: { extraInbounds: [
+            { id: 'tls', inboundTag: 'tls-extra', security: 'tls', port: 4431, fingerprint: 'firefox' },
+            { id: 'reality', inboundTag: 'reality-extra', security: 'reality', port: 4432, fingerprint: 'firefox' },
+        ] },
+        rebuildAppliedExtraInbounds: { v: 1, ip, extras: [
+            { tag: 'tls-extra', client: { security: 'tls', port: 4431, fingerprint: 'chrome' },
+                endpoint: { ip }, inboundSha256: 'a'.repeat(64) },
+            { tag: 'reality-extra', client: { security: 'reality', port: 4432, fingerprint: 'random' },
+                endpoint: { ip }, inboundSha256: 'b'.repeat(64) },
+        ] },
+    };
+    const view = subscriberFingerprintFormView(card);
+    assert.equal(view.extras[0], undefined, 'form reads the TLS fingerprint directly from the card');
+    assert.equal(view.extras[1].fingerprint, 'random');
+    assert.equal(view.extras[1].warnsRandom, true);
+});
+
+test('Preview warns about a random fingerprint on a new REALITY extra without starting a separate consent', () => {
+    const { planSubscriberFingerprints } = require('../rebuildSubscriberFingerprint');
+    const tag = 'extra', port = 8443;
+    const inbound = { id: 'new', inboundTag: tag, port, fingerprint: 'random' };
+    const card = { type: 'xray', cascadeRole: 'portal', active: true, xray: { extraInbounds: [inbound] } };
+    const observed = { inbounds: [] };
+    const candidate = { inbounds: [{ tag, protocol: 'vless', port, streamSettings: { security: 'reality' } }] };
+    const legacy = planSubscriberFingerprints(card, observed, candidate, '26.3.27');
+    assert.equal(legacy.version, '26.3.27');
+    assert.deepEqual(legacy.warnings, [{ tag, port }]);
+    assert.deepEqual(legacy.changes, []);
+    inbound.fingerprintPool = ['chrome', 'firefox', 'safari'];
+    assert.deepEqual(planSubscriberFingerprints(card, observed, candidate, '26.11.9').warnings, []);
+    card.rebuildSubscriberFingerprintDraft = [{ id: 'new', tag, choice: { fingerprint: 'random', fingerprintPool: [] } }];
+    const pending = planSubscriberFingerprints(card, observed, candidate, '26.11.9');
+    assert.deepEqual(pending.warnings, [{ tag, port }]);
+    assert.deepEqual(pending.applied, []);
+});
