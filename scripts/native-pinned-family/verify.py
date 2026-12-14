@@ -60,15 +60,35 @@ def tagged(rows, tag):
     return row
 
 
+def check_reverse(plan, images, link, port, address, listener, dialer):
+    suffix = link['_id'][:8]
+    keys = plan['stages'][0]['preparedKeysByLink'][link['_id']]
+    conn = tagged(images[listener]['inbounds'], f'rebuild-rp-conn-{suffix}')
+    dial = tagged(images[dialer]['outbounds'], f'rebuild-rp-dial-{suffix}')
+    require(link['mode'] == 'reverse' and link['tunnelEncryption'] == 'vless-enc'
+            and conn['protocol'] == dial['protocol'] == 'vless', 'expected encrypted VLESS reverse')
+    require(conn['listen'] == '0.0.0.0' and conn['port'] == port and conn['settings'] == {
+        'decryption': keys['decryption'],
+        'clients': [{'id': link['tunnelUuid'], 'reverse': {'tag': f'rebuild-rp-egress-{suffix}'}}],
+    } and dial['settings'] == {
+        'address': address, 'port': port, 'id': link['tunnelUuid'], 'encryption': keys['encryption'],
+        'reverse': {'tag': f'rebuild-rp-ingress-{suffix}'},
+    }, 'wrong reverse endpoint or wire settings')
+    return conn, dial
+
+
 def validate_composition(plan):
     opening, changed, returned = plan['stages']
     require([s['family'] for s in plan['stages']] == [4, 6, 4], 'wrong stage roster')
     require(opening['images'] == returned['images'] and opening['input'] == returned['input'], 'inexact inverse')
     require(all(s['preparedKeysByLink'] == opening['preparedKeysByLink'] for s in plan['stages']), 'link key drift')
     only_family = deepcopy(opening['input'])
+    ids = plan['ids']
+    (gateway,) = [link for link in opening['input']['links'] if link['tunnelPort'] == GATEWAY]
     (link,) = [link for link in only_family['links'] if link['_id'] == plan['changingId']]
-    require(link['mode'] == 'reverse' and link['portalNode'] == plan['ids']['relay']
-            and link['bridgeNode'] == plan['ids']['pinned'], 'unexpected reverse link')
+    require((gateway['portalNode'], gateway['bridgeNode'], gateway['ipVersion']) == (ids['portal'], ids['relay'], 4)
+            and (link['portalNode'], link['bridgeNode'], link['ipVersion']) == (ids['relay'], ids['pinned'], 4),
+            'unexpected pinned path')
     link['ipVersion'] = 6
     require(only_family == changed['input'], 'graph, pins or accounts changed')
     require(opening['images'].keys() == changed['images'].keys(), 'profile roster changed')
@@ -76,10 +96,8 @@ def validate_composition(plan):
             'unexpected changed profiles')
     old = {name: json.loads(raw) for name, raw in opening['images'].items()}
     new = {name: json.loads(raw) for name, raw in changed['images'].items()}
-    conn = tagged(old['relay-main']['inbounds'], 'rebuild-rp-conn-cccccccc')
-    dial = tagged(old['pinned-bridge']['outbounds'], 'rebuild-rp-dial-cccccccc')
-    require(conn['listen'] == '0.0.0.0' and conn['port'] == REVERSE and dial['settings']['address'] == RELAY_V4
-            and dial['settings']['port'] == REVERSE, 'wrong opening listen/dial tuple')
+    check_reverse(plan, old, gateway, GATEWAY, LOOPBACK, 'portal-main', 'relay-main')
+    conn, dial = check_reverse(plan, old, link, REVERSE, RELAY_V4, 'relay-main', 'pinned-bridge')
     conn['listen'] = RELAY_V6
     dial['settings']['address'] = RELAY_V6
     require(old == new, 'profile drift beyond reverse listen/dial addresses')
@@ -89,14 +107,15 @@ def validate_composition(plan):
             and all([c['id'] for c in row['settings']['clients']] == [plan['uuid']] for row in subscriber),
             'subscriber ports or accounts')
     # Check the omission control with the actual composer. It must inherit the
-    # first path, while the explicit selector uses the IPv4 gateway to relay.
+    # first path, while the explicit selector uses the IPv4 reverse gateway.
     def selected(config, tag):
         return next(rule['outboundTag'] for rule in config['routing']['rules']
                     if tag in rule.get('inboundTag', []) and rule['ruleTag'].endswith('-default'))
 
     inherited = json.loads(plan['withoutPin']['images']['portal-main'])
     require(selected(portal, plan['primary']) == selected(inherited, plan['extra']) == 'fwd-aaaaaaaa'
-            and selected(portal, plan['extra']) == 'fwd-bbbbbbbb', 'explicit pin and inherited control coincide')
+            and selected(portal, plan['extra']) == 'rebuild-rp-egress-bbbbbbbb',
+            'wrong explicit pin or inherited control')
     require(plan['stages'][0]['input']['nodes'][0]['xray']['extraInbounds'][0]['relayExitNodeId']
             == plan['ids']['pinned'], 'wrong persisted extra selection input')
     return {tag: cfg['port'] for tag, cfg in zip(('primary', 'extra'), subscriber)}
@@ -122,17 +141,31 @@ def listener(core, port):
     return {'local': rows[0].split()[3], 'cookie': cookie[1]}
 
 
+def registered_reverse(core, tag):
+    api = tagged(json.loads(core.image.read_bytes())['inbounds'], 'API_INBOUND')
+    port = api['port']
+    require(api['listen'] == LOOPBACK and listener(core, port), f'{core.name}: API ownership')
+    raw = command(core.binary, 'api', 'lso', f'--server={LOOPBACK}:{port}', '-t=1')
+    tags = [row['tag'] for row in json.loads(raw)['outbounds']]
+    require(tags.count(tag) <= 1, f'{core.name}: duplicate reverse handler')
+    return tag in tags
+
+
 class Core:
     def __init__(self, name, binary, image):
         self.name, self.binary = name, binary
         self.image = Path(f'{name}.json')
         data = image.encode()
-        self.image.write_bytes(data)
+        candidate = self.image.with_suffix('.next.json')
+        candidate.write_bytes(data)
         self.sha = digest(data)
         Path('/tmp/debug').mkdir(exist_ok=True)
         self.debug = Path('/tmp/debug') / (name + '.log')
         with self.debug.open('ab') as log:
-            sp.run([binary, 'run', '-test', '-c', self.image], stdout=log, stderr=sp.STDOUT, check=True, timeout=4)
+            sp.run([binary, 'run', '-test', '-c', candidate],
+                   stdout=log, stderr=sp.STDOUT, check=True, timeout=4)
+            candidate.replace(self.image)
+            self.inode = self.image.stat().st_ino
             self.child = sp.Popen([binary, 'run', '-c', self.image], stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT)
 
     def generation(self):
@@ -143,12 +176,11 @@ class Core:
         if not os.path.samefile(f'/proc/{pid}/exe', self.binary):
             return None
         start = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
-        require(digest(self.image.read_bytes()) == self.sha, f'{self.name} boot image drift')
-        return {'pid': pid, 'startTick': int(start), 'inode': self.image.stat().st_ino, 'sha256': self.sha}
+        require(self.image.stat().st_ino == self.inode and digest(self.image.read_bytes()) == self.sha,
+                f'{self.name} boot image drift')
+        return {'pid': pid, 'startTick': int(start), 'inode': self.inode, 'sha256': self.sha}
 
     def stop(self):
-        if self.child.returncode is not None:
-            return self.child.returncode
         if self.child.poll() is None:
             self.child.terminate()
         try:
@@ -288,9 +320,10 @@ def transfer(label, running, family, plan):
         expected = {(plan['primary'], 'fwd-aaaaaaaa'), ('fwd-hop-aaaaaaaa', 'freedom')}
     else:
         exit_core = pinned
-        hops = {'portal-relay': (GATEWAY, 4, RELAY_V4, portal, relay),
+        hops = {'relay-dials-portal': (GATEWAY, 4, LOOPBACK, relay, portal),
                 'pinned-dials-relay': (REVERSE, family, reverse_address, pinned, relay)}
-        expected = {(plan['extra'], 'fwd-bbbbbbbb'), ('fwd-hop-bbbbbbbb', 'rebuild-rp-egress-cccccccc'),
+        expected = {(plan['extra'], 'rebuild-rp-egress-bbbbbbbb'),
+                    ('rebuild-rp-ingress-bbbbbbbb', 'rebuild-rp-egress-cccccccc'),
                     ('rebuild-rp-ingress-cccccccc', 'freedom')}
     offset = ACCESS.stat().st_size if ACCESS.exists() else 0
     with flow(label) as (consumer, peer, remote, port):
@@ -331,29 +364,51 @@ def write_geoip():
 
 
 def scenario(plan, ports, cores):
-    waits, settled, heartbeat, first_misses = [], [], [], []
+    waits, settled, heartbeat, attempts, first_misses = [], [], [], [], []
     running = {}
 
     def activate(stack, stage, name):
         running[name] = start(stack, name, cores[name.rsplit('-', 1)[0]], stage['images'][name])
 
     with ExitStack() as stack:
-        for name in ('first-main', 'first-bridge', 'relay-main', 'pinned-main', 'pinned-bridge', 'portal-main'):
+        for name in ('first-main', 'first-bridge', 'portal-main', 'relay-main', 'pinned-main', 'pinned-bridge'):
             activate(stack, plan['stages'][0], name)
         client = start(stack, 'subscriber', cores['portal'], client_config(ports, plan['uuid']))
         portal = running['portal-main']
         stable = {name: running[name].generation() for name in STABLE}
-        ingress = {tag: listener(portal, port) for tag, port in ports.items()}
+        portal_ports = {**ports, 'relay-reverse': GATEWAY}
+        ingress = {tag: listener(portal, port) for tag, port in portal_ports.items()}
         require(all(ingress.values()), 'initial portal listener pins')
+        client_generation = client.generation()
 
         def portal_online(label, persistent):
-            require({name: running[name].generation() for name in STABLE} == stable and client.generation(),
+            require({name: running[name].generation() for name in STABLE} == stable
+                    and client.generation() == client_generation,
                     'a retained core changed generation')
-            require({tag: listener(portal, port) for tag, port in ports.items()} == ingress, 'portal listener changed')
+            require({tag: listener(portal, port) for tag, port in portal_ports.items()} == ingress,
+                    'portal listener changed')
             exchange(*persistent[:2], 256)
             heartbeat.append(label)
             save(EVIDENCE / 'primary-heartbeats.json', {'heartbeats': heartbeat, 'listeners': ingress,
                                                         'portal': stable['portal-main']})
+
+        def replace(stage, name, persistent):
+            label = stage['name']
+            previous = running[name]
+            old_generation = previous.generation()
+            wait = {'stage': label, 'profile': name, 'previous': old_generation, 'exit': previous.stop()}
+            waits.append(wait)
+            save(EVIDENCE / 'restart-waits.json', waits)
+            portal_online(f'{label}:stopped-{name}', persistent)
+            if name == 'relay-main':
+                require(not command('ss', '-Hltn', f'sport = :{REVERSE}'), 'old reverse listener remains')
+            activate(stack, stage, name)
+            new_generation = running[name].generation()
+            require(new_generation['pid'] != old_generation['pid']
+                    and new_generation['inode'] != old_generation['inode'], 'stale process or file generation')
+            wait['successor'] = new_generation
+            save(EVIDENCE / 'restart-waits.json', waits)
+            portal_online(f'{label}:started-{name}', persistent)
 
         with flow('primary') as persistent:
             for index, stage in enumerate(plan['stages']):
@@ -361,16 +416,13 @@ def scenario(plan, ports, cores):
                 address = RELAY_V6 if family == 6 else RELAY_V4
                 portal_online(f'{label}:enter', persistent)
                 if index:
-                    before = {name: running[name].generation() for name in CHANGED}
-                    for name in ('pinned-bridge', 'relay-main'):
-                        waits.append({'profile': name, 'pid': running[name].child.pid, 'exit': running[name].stop()})
-                        save(EVIDENCE / 'restart-waits.json', waits)
-                        portal_online(f'{label}:stopped-{name}', persistent)
-                    require(not command('ss', '-Hltn', f'sport = :{REVERSE}'), 'old reverse listener remains')
-                    for name in ('relay-main', 'pinned-bridge'):
-                        activate(stack, stage, name)
-                        require(running[name].generation()['pid'] != before[name]['pid'], 'stale process generation')
-                        portal_online(f'{label}:started-{name}', persistent)
+                    old_pinned = running['pinned-bridge'].generation()
+                    replace(stage, 'relay-main', persistent)
+                    require(running['pinned-bridge'].generation() == old_pinned,
+                            'pinned bridge changed before relay restart finished')
+                    waits[-1]['retainedPinnedBridge'] = old_pinned
+                    save(EVIDENCE / 'restart-waits.json', waits)
+                    replace(stage, 'pinned-bridge', persistent)
                 dialer, receiver = running['pinned-bridge'], running['relay-main']
                 pinned_listener = listener(receiver, REVERSE)
                 wrong_family = 10 - family
@@ -380,52 +432,85 @@ def scenario(plan, ports, cores):
                             and not command('ss', '-H4ltnp', f'sport = :{REVERSE}'), 'wrong IPv6 listener binding')
                 else:
                     require(pinned_listener['local'] in (f'*:{REVERSE}', f'0.0.0.0:{REVERSE}'), 'expected wildcard bind')
-                registration = eventually(lambda: socket_pairs(REVERSE, family, address, dialer, receiver),
-                                          'reverse TCP registration')
-                # Carrier connect precedes worker registration in stock Xray.
-                time.sleep(1)
+                handlers = {'portal-main': 'rebuild-rp-egress-bbbbbbbb', 'relay-main': 'rebuild-rp-egress-cccccccc'}
+
+                def ready_reverse_pairs():
+                    # A TCP connection can precede handler registration, and
+                    # a registered handler can outlive its dialer. Require both
+                    # reads and attribute payload separately to the live pair.
+                    if not all(registered_reverse(running[owner], tag) for owner, tag in handlers.items()):
+                        return None
+                    pairs = carrier_snapshot({'relay-dials-portal': (GATEWAY, 4, LOOPBACK, receiver, portal),
+                                              'pinned-dials-relay': (REVERSE, family, address, dialer, receiver)})
+                    return {hop: list(rows.values()) for hop, rows in pairs.items()} if all(pairs.values()) else None
+
+                registration = eventually(ready_reverse_pairs, 'missing reverse handler or owned TCP pair')
                 require(not tcp_rows(REVERSE, wrong_family), 'wrong-family reverse sockets survived')
                 generations = {name: core.generation() for name, core in running.items()}
                 state = {'stage': label, 'family': family, 'reverseListener': pinned_listener,
-                         'generations': generations, 'reverseRegistration': list(registration.values())}
+                         'generations': generations, 'reverseTcpPairs': registration, 'registeredTags': handlers}
                 save(EVIDENCE / f'{label}-ready.json', state)
-                primary = transfer('primary', running, family, plan)
-                save(EVIDENCE / f'{label}-primary.json', primary)
+                # First extra request after the transition, with no warm-up or retry.
+                attempt = {'stage': label, 'entry': 'extra', 'attempt': 1, 'outcome': 'started'}
+                attempts.append(attempt)
+                save(EVIDENCE / 'first-extra-attempts.json', attempts)
+                extra = None
                 try:
                     extra = transfer('extra', running, family, plan)
                 except OriginTimeout as exc:
-                    if not index:
-                        raise
-                    # A retained 0-RTT dialer may first present the old relay's
-                    # ticket. Preserve the actual missed request and allow one
-                    # fresh connection to measure settled data-plane behavior.
-                    first_misses.append({'stage': label, 'entry': 'extra', 'originPort': exc.port,
-                                         'outcome': 'origin-accept-timeout'})
+                    attempt.update(outcome='origin-accept-timeout', originPort=exc.port)
+                    first_misses.append(attempt.copy())
                     save(EVIDENCE / 'first-misses.json', first_misses)
-                    print(f'MISS {label} {exc}; one fresh extra probe follows', flush=True)
-                    portal_online(f'{label}:after-extra-miss', persistent)
-                    extra = transfer('extra', running, family, plan)
-                portal_online(f'{label}:settled', persistent)
+                    print(f'MISS {label} {exc}', flush=True)
+                except Exception as exc:
+                    attempt.update(outcome='failed', error=type(exc).__name__)
+                    raise
+                else:
+                    attempt['outcome'] = 'PASS'
+                    save(EVIDENCE / f'{label}-extra.json', extra)
+                finally:
+                    save(EVIDENCE / 'first-extra-attempts.json', attempts)
+                primary = transfer('primary', running, family, plan)
+                save(EVIDENCE / f'{label}-primary.json', primary)
+                portal_online(f'{label}:sampled', persistent)
                 require({name: core.generation() for name, core in running.items()} == generations,
                         'core generation changed during stage sampling')
-                settled.append({**state, 'flows': [primary, extra]})
-                save(EVIDENCE / f'{label}.json', settled[-1])
-                print(f'PASS {label} primary via first bridge, extra via relay and IPv{family} reverse hop', flush=True)
+                receipt = {**state, 'firstExtra': attempt, 'flows': [primary] if extra is None else [primary, extra]}
+                save(EVIDENCE / f'{label}.json', receipt)
+                if extra is not None:
+                    settled.append(receipt)
+                    print(f'PASS {label} primary via first bridge, extra via two reverse hops with IPv{family} suffix',
+                          flush=True)
     require(not command('ss', '-Hltnp'), 'leftover TCP listener')
     require(all(core.child.returncode == 0 for core in [*running.values(), client]), 'missing clean final waits')
     return {'settled': settled, 'restartWaits': waits, 'portalListeners': ingress, 'primaryContinuity': heartbeat,
-            'firstExtraMisses': first_misses}
+            'firstExtraAttempts': attempts, 'firstExtraMisses': first_misses}
 
 
 def main():
-    require(__debug__ and os.readlink('/proc/self/ns/net') != sys.argv[1], 'expected private namespace')
-    require([link['ifname'] for link in json.loads(command('ip', '-j', 'link'))] == ['lo'], 'expected only lo')
-    require(all(not command('ip', family, 'route', 'show', 'default') for family in ('-4', '-6')), 'default route')
+    netns = os.readlink('/proc/self/ns/net')
+    require(__debug__ and netns != sys.argv[1], 'expected private namespace')
+    links = json.loads(command('ip', '-j', 'link'))
+    require([link['ifname'] for link in links] == ['lo'] and 'UP' in links[0]['flags'], 'expected only lo up')
+    defaults = {family: command('ip', family, 'route', 'show', 'default') for family in ('-4', '-6')}
+    require(not any(defaults.values()), 'default route')
+    cgroup = Path('/sys/fs/cgroup')
+    require(os.statvfs(cgroup).f_flag & os.ST_RDONLY, 'expected read-only scope mount')
+    limits = {name: (cgroup / name).read_text().strip()
+              for name in ('memory.max', 'memory.high', 'memory.swap.max', 'cpu.max')}
+    require(all(value.split()[0].isdigit() for value in limits.values()), 'expected finite CPU and memory limits')
+    save(EVIDENCE / 'isolation.json', {'parentNetns': sys.argv[1], 'netns': netns,
+                                       'interfaces': ['lo'], 'defaultRoutes': defaults, 'limits': limits})
     write_geoip()
     adapter = '/app/scripts/native-pinned-family/compose.cjs'
     plan = json.loads(command('node', adapter))
     ports = validate_composition(plan)
-    save(EVIDENCE / 'composition.json', plan)
+    save(EVIDENCE / 'composition.json', {'source': 'stock composer with synthetic inputs',
+         'stages': [{'name': stage['name'], 'links': [{field: link[field] for field in (
+             '_id', 'portalNode', 'bridgeNode', 'mode', 'ipVersion', 'tunnelPort', 'tunnelEncryption',
+         )} for link in stage['input']['links']],
+             'profileSha256': {name: digest(raw.encode()) for name, raw in stage['images'].items()}}
+             for stage in plan['stages']], 'ids': plan['ids'], 'versions': plan['versions']})
     cores = {role: '/tools/xray-' + ('old' if ver == '26.3.27' else 'new') for role, ver in plan['versions'].items()}
     for role, binary in cores.items():
         require(command(binary, 'version').split()[1] == plan['versions'][role], f'{role} binary version')
@@ -436,8 +521,10 @@ def main():
             (EVIDENCE / 'access.log').write_bytes(ACCESS.read_bytes())
         for log in Path('/tmp/debug').glob('*.log'):
             (EVIDENCE / (log.stem + '.xray.log')).write_bytes(log.read_bytes())
-    save(EVIDENCE / 'native-result.json', {'status': 'PASS', **result})
+    status = 'HOLD' if result['firstExtraMisses'] else 'PASS'
+    save(EVIDENCE / 'native-result.json', {'status': status, **result})
+    return 0 if status == 'PASS' else 1
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
