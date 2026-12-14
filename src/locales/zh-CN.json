@@ -2307,7 +2307,7 @@
           "REBUILD_DIRECT_RECEIPT_WRITE_UNCONFIRMED": "未确认 DIRECT 凭据已更新。"
         }
       },
-      "pinnedBridgeRestart": "切换 IPv4 ↔ IPv6 将重启网关 BRIDGE。网关 MAIN 继续运行，BRIDGE 上的连接可能中断。",
+      "pinnedBridgeRestart": "中继的 MAIN 将重启。若中继上的 cc-agent 正在运行，将短暂停止。网关的 BRIDGE 将重启，网关 MAIN 继续运行。这些隧道的连接可能中断。",
       "mainRestartCount": "计划重启 MAIN 次数：{count}",
       "accountExitRestart": "L2TP 出口：Xray 配置有变更，需要重启。",
       "accountExitXrayUnchanged": "L2TP 出口：Xray 配置一致。仅修改映射无需重启 Xray，但尚未核对已安装的 nft 映射。",

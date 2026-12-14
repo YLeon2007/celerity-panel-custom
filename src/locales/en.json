@@ -2182,7 +2182,7 @@
           "REBUILD_DIRECT_RECEIPT_WRITE_UNCONFIRMED": "The DIRECT receipt update could not be confirmed."
         }
       },
-      "pinnedBridgeRestart": "The IPv4 ↔ IPv6 change restarts BRIDGE on the gateway. Gateway MAIN keeps running. BRIDGE connections may be interrupted.",
+      "pinnedBridgeRestart": "Relay MAIN restarts. If cc-agent is running on the relay, it stops briefly. Gateway BRIDGE restarts while gateway MAIN keeps running. Connections using these tunnels may drop.",
       "mainRestartCount": "MAIN restarts in plan: {count}",
       "accountExitRestart": "L2TP exits: the Xray configuration changes and requires a restart.",
       "accountExitXrayUnchanged": "L2TP exits: Xray profiles match. A map-only change needs no Xray restart, but the installed nft map has not been verified.",

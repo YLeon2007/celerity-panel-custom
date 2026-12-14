@@ -2182,7 +2182,7 @@
           "REBUILD_DIRECT_RECEIPT_WRITE_UNCONFIRMED": "Обновление квитанции DIRECT не подтверждено."
         }
       },
-      "pinnedBridgeRestart": "При смене IPv4 ↔ IPv6 перезапустится BRIDGE шлюза. MAIN шлюза продолжит работу. Соединения через BRIDGE могут прерваться.",
+      "pinnedBridgeRestart": "На реле перезапустится MAIN. Если запущен cc-agent, он ненадолго остановится. На шлюзе перезапустится BRIDGE, а MAIN продолжит работу. Соединения через эти туннели могут прерваться.",
       "mainRestartCount": "Перезапусков MAIN по плану: {count}",
       "accountExitRestart": "Выходы L2TP: меняется конфигурация Xray — потребуется перезапуск.",
       "accountExitXrayUnchanged": "Выходы L2TP: профили Xray совпадают. Смена только карты не требует перезапуска Xray, но установленная карта nft не сверялась.",
