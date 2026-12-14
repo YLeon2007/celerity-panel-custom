@@ -246,6 +246,9 @@ test('mounted Apply persists handshake attempts, retry and attestation against t
     const { EventEmitter } = require('node:events');
     const NodeSSH = require('../../services/nodeSSH');
     const { createTransport } = require('../../services/rebuildTransport');
+    // NodeSSH loads the real management pool; its cleanup interval keeps the
+    // test process alive unless the pool is closed.
+    t.after(() => require('../../services/sshPoolService').closeAll());
     const machineId = '8'.repeat(32), expectedPreview = '4'.repeat(128);
     const inventory = { _id: portal, ip: '192.0.2.166', ssh: { password: 'fixture-private-ssh' } };
     const counts = { attempts: 0, ready: 0, exec: 0 };
