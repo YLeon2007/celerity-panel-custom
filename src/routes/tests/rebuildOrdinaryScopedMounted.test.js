@@ -946,8 +946,7 @@ test('mounted forward Preview accepts the prepared receiver and stale Confirm st
 
 // Model host IO while the service owns dispatch, the file journal, encrypted
 // artifacts, Mongo settlement and writer handback.
-function scopedHostModel(stepFault) {
-    const addresses = { fallbackIP: '192.0.2.254', geoIPs: { 'geoip:ru': '198.51.100.7' } };
+function scopedHostModel(stepFault, prepareNative, getAddresses = () => addresses) {
     const runtime = (row, offset = 0) => [Number(row.native[1]) + offset, sha(row.native.join(':') + offset).slice(0, 32)];
     const metadata = [384, 0, 0];
     const image = row => ({ data: row.bytes.toString('base64'), metadata, generation: [...row.native] });
@@ -959,7 +958,9 @@ function scopedHostModel(stepFault) {
     const phases = [], frames = [], scopes = new Set();
     return {
         phases, frames, scopes,
-        async prepareNative({ plan, images, verify }, _noEffect, bySlot) {
+        async prepareNative(input, _noEffect, bySlot) {
+            const { plan, images, verify } = input;
+            const addresses = getAddresses();
             const openingPins = Object.fromEntries([...bySlot].map(([key, row]) => [key, { sha256: row.sha256, generation: row.native.join(':') }]));
             const path = planOrdinaryScopedPathObservations(images.plannerInput, addresses);
             const readHost = async ({ nodeId, phase, binding, pins, checks }) => {
@@ -979,25 +980,28 @@ function scopedHostModel(stepFault) {
                 const { routes, named, orderedRules, configuredOutbounds } = path[phase].hosts.find(host => host.nodeId === nodeId);
                 return { binding, routes, named, orderedRules, configuredOutbounds };
             };
+            const verifyReconciled = async ({ nodeId, stepId }, snapshot) => {
+                const row = bySlot.get(`${nodeId}:main`);
+                assert.equal(snapshot.data === row.bytes.toString('base64'), true);
+                assert.deepEqual(snapshot.generation, row.native);
+                assert.deepEqual(snapshot.xray, runtime(row));
+                assert.equal(row.sha256 === plan.steps.find(step => step.id === stepId).afterSha256, true);
+                return Buffer.from(JSON.stringify({ generation: row.native, xray: runtime(row) }));
+            };
+            const bootstraps = new Map(plan.steps.map(({ nodeId }) => [nodeId, {}]));
+            if (prepareNative) return prepareNative(input, { readHost, testMain, bootstraps, verifyReconciled });
             const observeOpening = (plan, identity) => createOrdinaryScopedPathObserver({ plan,
                 deadline: performance.now() + 30000, verify, readHost, testMain }).observePath('restored', identity, openingPins);
             const scope = randomUUID();
             const opening = await observeOpening(path, { scope, operationId: scope, fenceId: randomUUID(), planDigest: plan.planDigest });
             return { addresses, binding: sha(opening.hosts.map(row => JSON.stringify([row.nodeId, row.main, row.bridge])).join('\n')),
-                bootstraps: new Map(plan.steps.map(({ nodeId }) => [nodeId, {}])), readHost, testMain,
+                bootstraps, readHost, testMain,
                 async verifyPreviewOpening() {},
                 async verifyOpening(path, identity) {
                     const held = await observeOpening(path, identity);
                     return held.hosts.every((row, i) => row.main.invocation === opening.hosts[i].main.invocation);
                 },
-                async verifyReconciled({ nodeId, stepId }, snapshot) {
-                    const row = bySlot.get(`${nodeId}:main`);
-                    assert.equal(snapshot.data === row.bytes.toString('base64'), true);
-                    assert.deepEqual(snapshot.generation, row.native);
-                    assert.deepEqual(snapshot.xray, runtime(row));
-                    assert.equal(row.sha256 === plan.steps.find(step => step.id === stepId).afterSha256, true);
-                    return Buffer.from(JSON.stringify({ generation: row.native, xray: runtime(row) }));
-                } };
+                verifyReconciled };
         },
         async hostWindow({ id, row, opts, store }) {
             assert.equal(await opts.verifyOwner(), true);
@@ -1049,6 +1053,168 @@ function scopedHostModel(stepFault) {
         },
     };
 }
+
+// Run the real native orchestration and path observer with modeled host I/O.
+function scopedOpeningModel(t) {
+    const file = require.resolve('../../services/rebuildOrdinaryScopedNative');
+    const load = Module._load;
+    const calls = [], readWindows = [], faults = {};
+    const hosts = new WeakMap();
+    const getAddresses = () => ({ ...addresses, fallbackIP: faults.geo ?? addresses.fallbackIP });
+    const mocks = {
+        './rebuildOrdinaryScopedNativeAdmission': { async prepareOrdinaryScopedNativeAdmission({ transports }) {
+            const { bootstraps, verifyReconciled } = hosts.get(transports);
+            return { bootstraps, verifyReconciled, binding: sha(faults.admission ?? 'pinned admission') };
+        } },
+        './rebuildOrdinaryScopedGeoWitnesses': { async prepareOrdinaryScopedGeoWitnesses() {
+            return getAddresses();
+        } },
+        './rebuildOrdinaryScopedPathNative': { createOrdinaryScopedPathNative({ transports, touched }) {
+            const { readHost, testMain } = hosts.get(transports);
+            const label = phase => touched.size ? phase === 'restored' ? 'held' : phase : 'admission';
+            return {
+                async readHost(request) {
+                    calls.push(['host', label(request.phase), request.nodeId]);
+                    const result = await readHost(request);
+                    if (request.nodeId === P && faults.runtime) result.main.invocation = sha(faults.runtime).slice(0, 32);
+                    if (request.nodeId === P && !touched.size && faults.closing &&
+                        calls.filter(([kind, phase, nodeId]) => kind === 'host' && phase === 'admission' && nodeId === P).length === 2)
+                        result.main.invocation = sha('closing drift').slice(0, 32);
+                    return result;
+                },
+                async testMain(request) {
+                    const phase = label(request.phase);
+                    calls.push(['route', phase, request.nodeId]);
+                    const result = await testMain(faults.runtime && request.nodeId === P ? { ...request,
+                        runtime: (await readHost(request)).main } : request);
+                    if (phase === faults.badRoute && request.nodeId === P) result.orderedRules = [];
+                    return result;
+                },
+            };
+        } },
+    };
+    const override = t.mock.method(Module, '_load', function (name, parent, isMain) {
+        if (parent?.filename === file && Object.hasOwn(mocks, name)) return mocks[name];
+        return load.call(this, name, parent, isMain);
+    });
+    const cached = require.cache[file];
+    delete require.cache[file];
+    let prepare;
+    try { ({ prepareOrdinaryScopedNative: prepare } = require(file)); }
+    finally {
+        override.mock.restore();
+        if (cached) require.cache[file] = cached;
+        else delete require.cache[file];
+    }
+    const host = scopedHostModel(undefined, (input, io) => {
+        hosts.set(input.transports, io);
+        for (const [nodeId, transport] of input.transports) transport.openOrdinaryScopedReadWindow = async options => {
+            assert.equal(await options.verifyOwner(), true);
+            readWindows.push(['open', nodeId]);
+            return { async release() {
+                readWindows.push(['release', nodeId]);
+                if (faults.release && nodeId === P) throw privateObservationError();
+            } };
+        };
+        return prepare(input);
+    }, getAddresses);
+    return { ...host, calls, readWindows, faults };
+}
+
+test('mounted scoped route cache reuses only the successful unchanged Preview admission', async t => {
+    const host = scopedOpeningModel(t);
+    const { send, store, PATHS } = await mountStockScoped(t, host.prepareNative, { business: true, hostWindow: host.hostWindow });
+    const phases = kind => host.calls.filter(([event, , node]) => event === kind && node === P).map(([, phase]) => phase);
+    const preview = await send('/rebuild/preview', { linkId: FIRST });
+    assert.deepEqual([preview.status, preview.body.allowed], [200, true]);
+    assert.deepEqual(phases('route'), ['admission', 'held']);
+    assert.deepEqual(host.readWindows.filter(([action]) => action === 'release').map(([, id]) => id),
+        host.readWindows.filter(([action]) => action === 'open').map(([, id]) => id).reverse());
+    host.calls.length = 0;
+    const id = randomUUID();
+    const apply = await send(`/links/${FIRST}/deploy`, { expectedPreview: preview.body.previewId }, id);
+    assert.deepEqual([apply.status, apply.body.previewId, store.commits.length], [200, preview.body.previewId, 1]);
+    assert.deepEqual(phases('route'), ['held', 'prepared', 'cutover', 'final']);
+    assert.deepEqual(phases('host'), ['admission', 'admission', 'held', 'held', 'prepared', 'prepared', 'cutover', 'cutover', 'final', 'final']);
+    assert.deepEqual(createFileCutoverJournal({ directory: PATHS.journal }).read(id).barriers.map(row => row.phase), ['prepared', 'cutover']);
+});
+
+for (const drift of ['profile', 'runtime', 'geo', 'admission', 'topology', 'closing', 'live routes']) {
+    test(`mounted scoped route cache reproves or refuses ${drift} drift`, async t => {
+        const host = scopedOpeningModel(t);
+        const { send, bySlot, store } = await mountStockScoped(t, host.prepareNative, { business: true, hostWindow: host.hostWindow });
+        const preview = await send('/rebuild/preview', { linkId: FIRST });
+        assert.deepEqual([preview.status, preview.body.allowed], [200, true]);
+        if (drift === 'profile') bySlot.get(`${P}:main`).native[2] = '1700000000001';
+        else if (drift === 'geo') host.faults.geo = '192.0.2.253';
+        else if (drift === 'topology') {
+            assert.equal((await store.Link.collection.updateMany({ _id: new ObjectId(EAST_EDGE) },
+                { $set: { priority: 9876 } })).modifiedCount, 1);
+        }
+        else if (drift === 'live routes') host.faults.badRoute = 'held';
+        else host.faults[drift] = 'changed';
+        host.calls.length = 0;
+        const apply = await send(`/links/${FIRST}/deploy`, { expectedPreview: preview.body.previewId }, randomUUID());
+        assert.equal(apply.status, 409);
+        assert.equal(store.commits.length, 0);
+        assert.ok(host.frames.every(([, action]) => ['hold', 'abort'].includes(action)));
+        const routes = host.calls.filter(([kind, , nodeId]) => kind === 'route' && nodeId === P).map(([, phase]) => phase);
+        const expected = {
+            topology: ['REBUILD_LINK_CHANGED', []],
+            closing: ['REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE', []],
+            'live routes': ['REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', ['held']],
+        };
+        assert.deepEqual([apply.body.error.code, routes], expected[drift] ?? ['REBUILD_PREVIEW_CHANGED', ['admission']]);
+    });
+}
+
+test('mounted scoped route cache is single-use and a failed Preview cannot refill it', async t => {
+    const host = scopedOpeningModel(t);
+    const { send, store } = await mountStockScoped(t, host.prepareNative, { business: true, hostWindow: host.hostWindow });
+    const preview = () => send('/rebuild/preview', { linkId: FIRST });
+    const approved = await preview();
+    assert.deepEqual([approved.status, approved.body.allowed], [200, true]);
+    async function refuseApply(expectedRoutes) {
+        host.calls.length = 0;
+        host.faults.badRoute = 'held';
+        const applied = await send(`/links/${FIRST}/deploy`, { expectedPreview: approved.body.previewId }, randomUUID());
+        assert.deepEqual([applied.status, applied.body.error.code, store.commits.length],
+            [409, 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', 0]);
+        assert.deepEqual(host.calls.filter(([kind, , id]) => kind === 'route' && id === P).map(([, phase]) => phase), expectedRoutes);
+        delete host.faults.badRoute;
+    }
+    await refuseApply(['held']);
+    host.faults.release = true;
+    const incomplete = await preview();
+    assert.deepEqual([incomplete.status, incomplete.body.allowed, incomplete.body.transitRefusal?.detail?.code],
+        [200, false, 'SCOPE:OPENING']);
+    delete host.faults.release;
+    await refuseApply(['admission', 'held']);
+    assert.ok(host.frames.every(([, action]) => ['hold', 'abort'].includes(action)));
+});
+
+test('mounted scoped route cache retains at most 64 completed Preview IDs', { timeout: 30000 }, async t => {
+    const host = scopedOpeningModel(t);
+    const { send, store } = await mountStockScoped(t, host.prepareNative, { business: true, hostWindow: host.hostWindow });
+    const previewIds = [];
+    for (let i = 0; i <= 64; i++) {
+        host.calls.length = 0;
+        host.faults.admission = `generation-${i}`;
+        const preview = await send('/rebuild/preview', { linkId: FIRST });
+        assert.deepEqual([preview.status, preview.body.allowed], [200, true]);
+        previewIds.push(preview.body.previewId);
+    }
+    assert.equal(new Set(previewIds).size, 65);
+    host.faults.badRoute = 'held';
+    for (const [i, expectedRoutes] of [[0, ['admission', 'held']], [64, ['held']]]) {
+        host.calls.length = 0;
+        host.faults.admission = `generation-${i}`;
+        const applied = await send(`/links/${FIRST}/deploy`, { expectedPreview: previewIds[i] }, randomUUID());
+        assert.deepEqual([applied.status, applied.body.error.code, store.commits.length],
+            [409, 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', 0]);
+        assert.deepEqual(host.calls.filter(([kind, , id]) => kind === 'route' && id === P).map(([, phase]) => phase), expectedRoutes);
+    }
+});
 
 for (const fault of ['degraded', 'both', 'stale', 'rollback', 'lost', 'roundtrip6', 'replacement', 'shared']) {
     test(`mounted dual controller ${fault}`, async t => {

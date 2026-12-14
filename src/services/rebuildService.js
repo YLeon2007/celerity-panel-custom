@@ -56,6 +56,7 @@ const {profileEvidence,publicationDescriptor,digest:membershipDigest}=require('.
 const {membershipWriterDrained}=require('./rebuildMembershipWriterFence');
 const {measure}=require('./rebuildOperationTiming');
 const scopedDigest=bytes=>createHash('sha256').update(bytes).digest('hex');
+const scopedPreviewRouteLimit=64;
 
 const pythonStdlibProbe="exec /usr/bin/timeout -k 1s 5s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -IB -c 'import lzma,hashlib,json,select'";
 
@@ -148,6 +149,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     grantDb=env===process.env?L2tpUser.db:undefined,
     relayGrantStore=grantDb&&{snapshot:()=>require('./rebuildRelayGrantStore').createRelayGrantStore({db:grantDb,env}).snapshot()}}={}){
     const gate=()=>{if(!isRebuildEnabled(env))throw fail('REBUILD_DISABLED');};
+    const scopedPreviewRoutes=new Map();
     const checked = async (verify, fn) => {
         if (typeof verify !== 'function' || await verify() === false) throw fail('REBUILD_LOCK_LOST');
         await assertNoRelayAccountIntent();
@@ -806,6 +808,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         let stockInputs, accountPorts, accountExits, checkClientAuthority, selectedMainComposition, ordinaryMainComposition, ordinaryMainAdmission;
         let ipv6Admission;
         let scopedInputs, scopedInputRefusal;
+        let completedPreviewRoute;
         const scopedOutcomes=new WeakSet();
         const modeIssue=scopedModeIssue(env);
         const scopedNamingConfirmed=!req.preview&&isOrdinaryScopedPreview(req,true);
@@ -1570,8 +1573,13 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const [{stageInput,images,plan}]=qualified;
                     const timeout=30*60*1000;
                     observation=scopedReason.NATIVE_READINESS;
+                    // The HMAC authenticates this selector's Preview ID. The
+                    // coordinator still compares the complete freshly derived ID
+                    // and any client consent before entering activate().
+                    const previewAdmissionRouteSha256=scopedConfirmed?scopedPreviewRoutes.get(req.expectedPreview):undefined;
+                    if(previewAdmissionRouteSha256!==undefined)scopedPreviewRoutes.delete(req.expectedPreview);
                     const native=await measure('native-readiness',portalId,()=>prepareOrdinaryScopedNative({images,plan,composition,links,portalId,inboundTag,peers,transports,
-                        states,bindings,sync,verify,verifyOwner,timeout,readDirectAuthority,readNodes}),{success:Boolean});
+                        states,bindings,sync,verify,verifyOwner,timeout,readDirectAuthority,readNodes,previewAdmissionRouteSha256}),{success:Boolean});
                     if(!native||typeof native.binding!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(native.binding)||
                         !(native.bootstraps instanceof Map)||
                         !['readHost','testMain','verifyReconciled','verifyOpening','verifyPreviewOpening'].every(method=>typeof native[method]==='function'))
@@ -1592,6 +1600,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             throw fail('REBUILD_PREVIEW_CHANGED');
                         return path;
                     };
+                    let previewRouteSha256;
                     if(req.preview===true){
                         observation=scopedReason.BUSINESS_READINESS;
                         require('./rebuildMainStorage').inspectRebuildMainStorage();
@@ -1599,11 +1608,13 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         observation=scopedReason.PATH_READINESS;
                         const businessPath=verifyBusinessPath(business);
                         observation=scopedReason.NATIVE_READINESS;
-                        await measure('native-readiness',portalId,()=>native.verifyPreviewOpening(businessPath));
+                        previewRouteSha256=await measure('native-readiness',portalId,()=>native.verifyPreviewOpening(businessPath));
                     }
                     observation=scopedReason.AUTHORITY_OBSERVATION;
                     await verify();
                     const binding=scopedDigest(JSON.stringify(['ordinary-scoped-mounted-v1',previewPath,native.binding]));
+                    if(typeof previewRouteSha256==='string'&&/^[a-f0-9]{64}(?![\s\S])$/.test(previewRouteSha256))
+                        completedPreviewRoute={sha256:previewRouteSha256,naming:!!naming};
                     return {binding,steps:plan.steps,async activate(input,owner){
                         if(owner!==verifyApply||!scopedConfirmed||cutoverOwner(retainApply)?.nonStale!==true||input.removed.length||input.retirement)
                             throw fail('REBUILD_LOCK_LOST');
@@ -2309,6 +2320,13 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 catch(error){if(retire)throw fail('REBUILD_GRAPH_COMMITTED_CLEANUP_FAILED');throw error;}
             }
         },req);
+        if(completedPreviewRoute&&result.transitBlocked!==true&&(result.allowed===true||result.clientChangesConfirmable===true)&&
+            isOrdinaryScopedPreview({...req,expectedPreview:result.previewId},completedPreviewRoute.naming)){
+            const {previewId}=result;
+            scopedPreviewRoutes.delete(previewId);
+            scopedPreviewRoutes.set(previewId,completedPreviewRoute.sha256);
+            if(scopedPreviewRoutes.size>scopedPreviewRouteLimit)scopedPreviewRoutes.delete(scopedPreviewRoutes.keys().next().value);
+        }
         // The existing route has no projection for a native STOP refusal.
         // A STOP was submitted, so it cannot carry the no-dispatch brand.
         if(scopedOutcomes.has(result)&&result.status==='refused')throw fail('REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE');

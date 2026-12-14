@@ -15,6 +15,7 @@ const unproved = () => Object.assign(new Error('REBUILD_ORDINARY_SCOPED_PATH_UNP
     code: 'REBUILD_ORDINARY_SCOPED_PATH_UNPROVED',
 });
 const runtimeOf = ({ nodeId, main, bridge, listeners }) => [nodeId, main, bridge, listeners];
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 async function prepareOrdinaryScopedNative(input) {
     const { images, plan, transports, verify, timeout, portalId } = input;
@@ -34,14 +35,16 @@ async function prepareOrdinaryScopedNative(input) {
         [`${nodeId}:${profile}`, { sha256, generation }]));
     // At admission there are no operation-held windows. Observe the before
     // image under the panel owner, with the same runtime checks as restoration.
-    const before = await observer.observePath('restored', {
-        scope, operationId: scope, fenceId: randomUUID(), planDigest: plan.planDigest,
-    }, pins);
+    const identity = { scope, operationId: scope, fenceId: randomUUID(), planDigest: plan.planDigest };
+    const admissionRouteDigest = hosts => hash(['ordinary-scoped-unheld-admission-v1',
+        admission.binding, addresses, path, pins, hosts.map(runtimeOf)]);
+    const before = input.previewAdmissionRouteSha256 === undefined
+        ? await observer.observePath('restored', identity, pins)
+        : await observer.observeAdmission(identity, pins, hosts =>
+            admissionRouteDigest(hosts) === input.previewAdmissionRouteSha256);
     const generations = before.hosts.map(runtimeOf);
     const openingByNode = new Map(before.hosts.map(host => [host.nodeId, host]));
-    const binding = createHash('sha256').update(JSON.stringify([
-        'ordinary-scoped-native-v1', admission.binding, addresses, generations,
-    ])).digest('hex');
+    const binding = hash(['ordinary-scoped-native-v1', admission.binding, addresses, generations]);
     const touched = new Set(admission.bootstraps.keys());
     const operation = createOrdinaryScopedPathNative({ transports, touched, verify, portalId });
     async function readHost(request) {
@@ -53,6 +56,8 @@ async function prepareOrdinaryScopedNative(input) {
     }
     const testMain = operation.testMain;
     async function verifyOpening(path, identity) {
+        // The serving Xray API can change its live handler/routing state with
+        // the same process, files and sockets. Always reprove here under flock.
         const heldObserver = createOrdinaryScopedPathObserver({ plan: path, deadline, verify, portalId, readHost, testMain });
         const confirmed = await heldObserver.observePath('restored', identity, pins);
         if (!equal(confirmed.hosts.map(runtimeOf), generations)) {
@@ -110,6 +115,7 @@ async function prepareOrdinaryScopedNative(input) {
         }
         if (failure) throw failure;
         if (!await verifyOwner()) throw markScopeFailure(unproved(), { code: 'SCOPE:AUTHORITY' });
+        if (!before.reused) return admissionRouteDigest(before.hosts);
     }
     return Object.freeze({ ...admission, binding, addresses, readHost, testMain, verifyOpening, verifyPreviewOpening });
 }

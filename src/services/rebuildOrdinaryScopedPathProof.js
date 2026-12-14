@@ -299,12 +299,13 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
     const staticHosts = unaffectedHosts(plan);
     const live = () => need(ordinary() && !poisoned && performance.now() < deadline);
     const authority = async () => { live(); need(await verify(operation) === true); live(); };
-    const observe = async (phase, identity, pins) => {
+    const observe = async (phase, identity, pins, matchesPreviewAdmission) => {
         if (occupied) { poisoned = true; throw refuse('PATH_REQUEST', portalId); }
         occupied = true;
         let step = 'PATH_REQUEST', subject = portalId;
         try {
             live();
+            need(!matchesPreviewAdmission || (!previous && phase === 'restored'));
             need(phases[previous?.phase ?? 'start']?.includes(phase) &&
                 exact(identity, ['scope', 'operationId', 'fenceId', 'planDigest']) && uuid(identity.scope) &&
                 identity.operationId === identity.scope && uuid(identity.fenceId) && identity.fenceId !== identity.scope &&
@@ -351,6 +352,8 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
             };
             const before = [];
             for (const request of requests) before.push(await read(request, 'opening'));
+            const admissionHosts = () => freeze(before.map((entry, i) => ({ ...entry, nodeId: requests[i].nodeId })));
+            const reused = matchesPreviewAdmission?.(admissionHosts()) === true;
             for (const [i, request] of requests.entries()) {
                 subject = request.nodeId;
                 step = 'PATH_BOOKEND';
@@ -360,7 +363,7 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
                     const a = prior[profile], b = before[i][profile];
                     need(sameImage ? equal(a, b) : profile === 'main' && a.invocation !== b.invocation && a.netns === b.netns && a.executable === b.executable);
                 }
-                if (staticHosts.has(request.nodeId)) continue;
+                if (reused || staticHosts.has(request.nodeId)) continue;
                 step = 'PATH_AUTHORITY';
                 await authority();
                 step = 'PATH_ROUTE_PROOF';
@@ -381,6 +384,9 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
             step = 'PATH_AUTHORITY';
             await authority();
             previous = freeze({ phase, hosts: before });
+            // Admission can use historical RPC evidence with fresh host bookends.
+            // This result cannot stand in for any operation-held route receipt.
+            if (matchesPreviewAdmission) return freeze({ hosts: admissionHosts(), reused });
             return freeze({ evidenceKind: 'serving-router-observations', phase, binding,
                 activeExit: expected.activeExit, preparedExit: expected.preparedExit,
                 activeCarrierSha256: hash(expected.activeCarrier), preparedCarrierSha256: hash(expected.preparedCarrier),
@@ -392,7 +398,11 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
         } catch (error) { poisoned = true; throw refuse(step, subject, error); }
         finally { occupied = false; }
     };
-    return Object.freeze({ observePath: (phase, identity, pins) => measure('route-proof', undefined, () => observe(phase, identity, pins)) });
+    return Object.freeze({
+        observePath: (phase, identity, pins) => measure('route-proof', undefined, () => observe(phase, identity, pins)),
+        observeAdmission: (identity, pins, matchesPreviewAdmission) => measure('route-proof', undefined,
+            () => observe('restored', identity, pins, matchesPreviewAdmission)),
+    });
 }
 
 module.exports = { planOrdinaryScopedPathObservations, createOrdinaryScopedPathObserver, unaffectedHosts };
