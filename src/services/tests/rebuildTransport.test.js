@@ -50,6 +50,77 @@ test('listenerless native bridge is enabled; parser failure cannot stop or resta
     }
 });
 
+test('machine-id read failures and an observed mismatch stay distinct without any retry', async t => {
+    const {markExecFailure, markExecConnectionFailure}=require('../sshExecFailure');
+    const {publicOperationErrorCode,operationErrorMessage}=require('../rebuildOperationErrors');
+    const nodeId='1'.repeat(24), machineId='a'.repeat(32), other='b'.repeat(32);
+    const unavailable='REBUILD_APPLY_MACHINE_ID_UNAVAILABLE', mismatch='REBUILD_L2TP_MACHINE_ID_MISMATCH';
+    const warnings=[];
+    t.mock.method(require('../../utils/logger'),'warn',message=>warnings.push(JSON.parse(message)));
+    const reply=(stdout,code=0,stderr='')=>({stdout,code,stderr});
+    for(const [reason, read, code] of [
+        ['timeout',()=>{throw markExecFailure(new Error('private diagnostic'),'timeout');},unavailable],
+        ['connection',()=>{throw markExecConnectionFailure(new Error('private diagnostic'));},unavailable],
+        ['exec',()=>{throw new Error('private diagnostic');},unavailable],
+        ['exit',()=>reply(other,1,'private diagnostic'),unavailable],
+        ['stderr',()=>reply(machineId,0,'private diagnostic'),unavailable],
+        ['invalid',()=>reply(''),unavailable],
+        ['invalid',()=>reply(machineId+'\n\n'),unavailable],
+        ['mismatch',()=>reply(other+'\n'),mismatch],
+    ]) {
+        let attempts=0, reads=0;
+        const exec=async()=>{reads++;return read();};
+        class SSH {
+            async connectApplyOnce(){attempts++;return exec;}
+            async connectDirectOnce(){attempts++;}
+            exec=exec;
+            disconnect(){}
+        }
+        const transport=createTransport({_id:nodeId, name:'private diagnostic'},SSH,
+            {machineId,mainApply:reason!=='exec',verify:async()=>{}});
+        try {
+            await assert.rejects(transport.attest({retryInitialConnect:true}),{code});
+            await assert.rejects(transport.attest(),{code:'REBUILD_L2TP_TRANSPORT_NOT_ATTESTED'});
+            assert.equal(reads,1);assert.equal(attempts,1);
+            assert.deepEqual(warnings.splice(0),[{event:'rebuild.machine_id.failure',nodeId,phase:'attest',reason,code}]);
+        } finally {await transport.close();}
+    }
+    for (const lang of ['ru','en','zh-CN']) {
+        for(const code of [unavailable,mismatch]) {
+            assert.equal(publicOperationErrorCode(code),code);
+            assert.match(operationErrorMessage(code,lang),/machine-id/);
+        }
+        assert.notEqual(operationErrorMessage(unavailable,lang),operationErrorMessage(mismatch,lang));
+    }
+});
+
+test('a guarded write reports an unreadable machine-id separately from a mismatch', async t => {
+    const warnings=[];
+    t.mock.method(require('../../utils/logger'),'warn',message=>warnings.push(JSON.parse(message)));
+    const nodeId='2'.repeat(24),machineId='a'.repeat(32);
+    for(const [reply,code,reason] of [['UNAVAILABLE','REBUILD_APPLY_MACHINE_ID_UNAVAILABLE','unavailable'],
+        ['MISMATCH','REBUILD_L2TP_MACHINE_ID_MISMATCH','mismatch']]) {
+        class SSH {
+            async connectDirectOnce(){}
+            async exec(frame){
+                if(frame.includes('head -c 34'))return {code:0,stdout:machineId,stderr:''};
+                if(frame.includes('LoadState'))return {code:0,stdout:'not-found'};
+                const {preamble,command}=rebuildApplyMachineGuard(frame);
+                assert.ok(preamble);
+                if(command.startsWith('rm -f -- '))return {code:0,stdout:'',stderr:''};
+                return {code:70,stdout:'',stderr:`REBUILD_APPLY_MACHINE_ID_${reply}\n`};
+            }
+            disconnect(){}
+        }
+        const transport=createTransport({_id:nodeId},SSH,{machineId,verify:async()=>{}});
+        try {
+            await transport.attest();
+            await assert.rejects(transport.stagePair([{profile:'bridge',config:{inbounds:[],outbounds:[]}}]),{code});
+            assert.deepEqual(warnings.splice(0),[{event:'rebuild.machine_id.failure',nodeId,phase:'guard',reason,code}]);
+        } finally {await transport.close();}
+    }
+});
+
 test('bound shell commands check exact machine ID bytes before their effect and preserve stdin',async t=>{
     const machineId='0123456789abcdef'.repeat(2), payload='fixture payload\n';
     const dir=mkdtempSync(join(tmpdir(),'apply-machine-'));

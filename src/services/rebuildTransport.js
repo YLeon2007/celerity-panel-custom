@@ -531,16 +531,31 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     // one direct client from machine-ID attestation through cleanup, with no replay.
     if(authority)ssh.usePool=false;
     const temp=profile=>`${paths[profile]}.rebuild-${token}.json`;
+    function machineFailure(phase,reason){
+        // Keep merged relay grant errors intact. Only log fixed reason codes
+        // and the panel node ID, never the observed IDs or SSH output.
+        const mismatch=reason==='mismatch';
+        const error=authority.merged
+            ? (mismatch?identityChanged():fail('REBUILD_L2TP_SSH_CONNECT_FAILED'))
+            : fail(mismatch?'REBUILD_L2TP_MACHINE_ID_MISMATCH':machineUnavailable);
+        try {
+            const id=String(node._id??'');
+            const nodeId=/^[a-f0-9]{24}(?![\s\S])/i.test(id)?id:'unknown';
+            require('../utils/logger').warn(JSON.stringify({event:'rebuild.machine_id.failure',nodeId,phase,reason,code:error.code}));
+        } catch { /* Logging cannot change the refusal. */ }
+        return error;
+    }
     async function attestMachine(pinned=authority.mainApply){
         let result;
         try{result=await (pinned?execPinned(readMachineId,{timeout:10000,maxOutputBytes:34}):ssh.exec(readMachineId,{timeout:10000}));}
-        catch{throw fail(authority.merged?'REBUILD_L2TP_SSH_CONNECT_FAILED':'REBUILD_L2TP_MACHINE_ID_MISMATCH');}
-        if(result?.code!==0 || result.stderr!==''){
-            throw fail(authority.merged?'REBUILD_L2TP_SSH_CONNECT_FAILED':'REBUILD_L2TP_MACHINE_ID_MISMATCH');
+        catch(error){
+            throw machineFailure('attest',execFailureReason(error)??(isExecConnectionFailure(error)?'connection':'exec'));
         }
-        if(![authority.machineId,`${authority.machineId}\n`].includes(result.stdout)){
-            throw authority.merged?identityChanged():fail('REBUILD_L2TP_MACHINE_ID_MISMATCH');
-        }
+        if(result?.code!==0)throw machineFailure('attest','exit');
+        if(result.stderr!=='')throw machineFailure('attest','stderr');
+        if(typeof result.stdout!=='string'||!/^[a-f0-9]{32}\n?(?![\s\S])/.test(result.stdout))
+            throw machineFailure('attest','invalid');
+        if(![authority.machineId,`${authority.machineId}\n`].includes(result.stdout))throw machineFailure('attest','mismatch');
     }
     async function attest({retryInitialConnect=false}={}){
         if(closed||attestationStarted)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
@@ -861,8 +876,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         }));
         // This refusal only describes this command, not earlier Apply effects.
         if(guarded&&result?.code===guardExit&&result.stdout===''){
-            if(result.stderr===`${machineMismatch}\n`)throw authority.merged?identityChanged():fail('REBUILD_L2TP_MACHINE_ID_MISMATCH');
-            if(result.stderr===`${machineUnavailable}\n`)throw fail(authority.merged?'REBUILD_L2TP_SSH_CONNECT_FAILED':'REBUILD_L2TP_MACHINE_ID_MISMATCH');
+            if(result.stderr===`${machineMismatch}\n`)throw machineFailure('guard','mismatch');
+            if(result.stderr===`${machineUnavailable}\n`)throw machineFailure('guard','unavailable');
         }
         if(result?.code!==0)throw fail('REBUILD_NODE_COMMAND_FAILED',writerFenceDetail(fenced,result));return result.stdout;
     }

@@ -164,6 +164,23 @@ test('post-restart readback mismatch prevents settlement and cache invalidation'
     assert.ok(!f.trace.includes('commit')&&!f.trace.includes('invalidate'));
 });
 
+test('node-selected Apply localizes a failed machine-id command after Preview without writing',async t=>{
+    const f=mount(t,{installed:true}), selector={nodeId:R};
+    f.edit(R);
+    const {status,body:report}=await f.preview(selector);
+    assert.equal(status,200);
+    assert.ok(report.acceptClientChanges);
+    const before=structuredClone(f.profiles), reads=[];
+    f.hooks.machineRead=node=>{reads.push(node);throw new Error('private SSH diagnostic');};
+    const result=await f.confirm(report,selector);
+    const code='REBUILD_APPLY_MACHINE_ID_UNAVAILABLE';
+    assert.deepEqual(result.body.error,{code,message:require('../../services/rebuildOperationErrors').operationErrorMessage(code,'ru')});
+    assert.deepEqual(reads,[R]);
+    assert.deepEqual(f.trace,[]);
+    assert.deepEqual(f.profiles,before);
+    assert.equal(f.owner,undefined);
+});
+
 test('DIRECT singleton refuses orphaned profile or changed draft scope before writing',async t=>{
     const f=mount(t,{installed:true,draft:true}), selector={nodeId:R}; f.edit(R);
     const report=(await f.preview(selector)).body;

@@ -7,12 +7,14 @@
 - Для новых основных и дополнительных входов REALITY на портале по умолчанию доступен пул `chrome`, `firefox`, `safari`. Можно выбрать один отпечаток. У существующих входов выбор сохраняется. Для изменения проверьте список входов в Preview, подтвердите клиентские изменения в Apply и попросите затронутых пользователей обновить подписку.
 - Карточка и Preview предупреждают о несовместимости `random` с Xray 26.11 и новее. Перед публикацией панель проверяет все элементы активного пула. Межузловые отпечатки остаются прежними.
 - Для последней обратной TCP-связи от реле к шлюзу можно сменить IPv4 ↔ IPv6 без снятия привязки дополнительного входа. Сохраните только семейство и подтвердите Preview/Apply. При переходе на IPv6 панель проверяет TCP от шлюза к реле. Перезапускаются MAIN реле и BRIDGE шлюза. Действующий `cc-agent` реле кратковременно останавливается. Во время переключения соединения могут прерваться. Маршрут и настройки подписки сохраняются.
+- Если панель не смогла прочитать `machine-id` по SSH, она сообщает об ошибке чтения. Для несовпадения идентификаторов есть отдельное сообщение. Журнал содержит ID узла, этап проверки и причину отказа.
 
 ### EN
 
 - New primary and extra portal REALITY inbounds default to `chrome`, `firefox`, `safari`. A single fingerprint remains available. Existing choices are preserved until confirmed. Review the affected inbounds in Preview, confirm client changes in Apply and ask affected users to refresh their subscription.
 - The form and Preview warn about `random` on Xray 26.11 and later. The panel checks every active pool entry before publication. Inter-node choices are preserved.
 - Change the IP family of the final reverse TCP link from a relay to a gateway while keeping an extra inbound pinned. Save the family change alone and use Preview/Apply. IPv6 admission tests gateway-to-relay TCP. Relay MAIN and gateway BRIDGE restart. An active relay `cc-agent` stops briefly. Connections may drop during the switch. The route and subscriber settings are preserved.
+- The panel distinguishes a failed `machine-id` read over SSH from an identity mismatch. The log records the node ID, check stage and failure reason.
 
 ## v1.6.58 — Выходы Rebuild в подписках и IPv6 / Rebuild subscription exits and IPv6
 

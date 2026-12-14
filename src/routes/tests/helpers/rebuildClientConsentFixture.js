@@ -161,7 +161,10 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
             async exec(cmd,opts={},verify){
                 held();await verify?.();
                 const {stdin}=opts;
-                if(cmd==='/usr/bin/head -c 34 /etc/machine-id')return ok(`${machineId}\n`);
+                if(cmd==='/usr/bin/head -c 34 /etc/machine-id'){
+                    hooks.machineRead?.(node);
+                    return ok(`${machineId}\n`);
+                }
                 if(cmd==='/usr/local/bin/xray version')return ok(`Xray ${hooks.coreVersion ?? '26.11.9'} (fixture)\n`);
                 if(cmd.startsWith('if test -f ')){
                     const p=cmd.includes(BRIDGE)?'bridge':'main';
