@@ -41,7 +41,7 @@ const TOPOLOGY_LINK_SELECT = 'name portalNode bridgeNode status mode tunnelPort 
 const TOPOLOGY_REBUILD_LINK_SELECT = 'active rebuildDelete lifecycle updatedAt tunnelUuid tunnelEncryption '
     + 'rebuildTlsServerName kcpHeader kcpMtu kcpTti kcpUplinkCapacity kcpDownlinkCapacity '
     + 'rebuildApplied rebuildApplyEpoch rebuildReverseObservation rebuildDesiredEdited rebuildExit rebuildAppliedExit '
-    + 'priority geoRouting.enabled ipVersion dualStack returnDelaySec';
+    + 'priority geoRouting.enabled ipVersion dualStack returnDelaySec rebuildAppliedPathGroup';
 
 const MAP_ERROR_MESSAGES = new Set([
     'Xray health unknown: no agent token configured',
@@ -1433,7 +1433,7 @@ class CascadeService {
      * Forward: verify TCP connectivity to Bridge's tunnel port.
      */
     async healthCheckLink(link) {
-        if (hasKcpStatus(link)) return false;
+        if (link.dualStack === true || link.rebuildAppliedPathGroup !== undefined || hasKcpStatus(link)) return false;
         const isForward = link.mode === 'forward';
         const rebuild = isRebuildEnabled();
         let ipv6;
@@ -1544,7 +1544,7 @@ class CascadeService {
             active: true,
             status: { $in: ['deployed', 'online', 'offline'] },
             tunnelTransport: { $ne: 'kcp' }, rebuildKcpApplied: { $exists: false },
-            ...(rebuild ? { mode: 'forward' } : {}),
+            ...(rebuild ? { mode: 'forward', dualStack: { $ne: true }, rebuildAppliedPathGroup: { $exists: false } } : {}),
         });
 
         const links = await (rebuild ? query.select('+rebuildApplied +rebuildApplyEpoch +rebuildDesiredEdited') : query);
@@ -1622,7 +1622,7 @@ class CascadeService {
             const l = projectLinkHealth(row, rebuild);
             const now = Date.now();
             const reverse = rebuild && reverseSample(row);
-            const healthPause = rebuild && canEdit && !hasUnappliedChanges
+            const healthPause = rebuild && canEdit && !hasUnappliedChanges && !row.dualStack && !row.rebuildAppliedPathGroup
                 ? pausedLinkHealth(row.mode === 'forward' ? forwardSample(row) : reverse, now) : undefined;
             return {
                 data: {

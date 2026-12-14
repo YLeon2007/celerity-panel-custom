@@ -229,6 +229,7 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
             async checkActivation(options) { assert.equal(options.readOnly, true); assert.equal(options.reattestRuntime, false); },
             stagePair: noEffect, putPair: noEffect,
             ...(fixture && {
+                pathController: options => fixture.controller(id, options),
                 async inspectFamilyProfile({profile,before,generation}) {
                     assert.equal(generation,row(profile).native.join(':'));
                     assert.ok(before.equals(row(profile).bytes));
@@ -1035,6 +1036,108 @@ function scopedHostModel(stepFault) {
             };
         },
     };
+}
+
+for (const fault of ['degraded', 'both', 'stale', 'rollback', 'lost', 'roundtrip6']) {
+    test(`mounted dual controller ${fault}`, async t => {
+        const { pathGroupFor } = require('../../services/rebuildPathGroup');
+        const replay = process.env.REBUILD_FAMILY_FIXTURE;
+        const projection = replay ? JSON.parse(readFileSync(replay, 'utf8')) : undefined;
+        const {fixture,relay,desired} = require('../../services/tests/helpers/stockOrdinaryFamily')
+            .stockFamilyFixture(projection, fault === 'roundtrip6' ? 6 : 4);
+        const linkId = String(desired._id), nodeId = String(relay._id);
+        const gateway = fixture.composition.nodes.find(row => String(row._id) === String(desired.bridgeNode));
+        gateway.ipv6 ??= '2001:4860::202';
+        Object.assign(desired, {ipVersion:fault === 'roundtrip6' ? 6 : 4, dualStack:true, returnDelaySec:10});
+        desired.pathGroup = pathGroupFor(desired);
+        const initial = {bootId:'00000000-0000-4000-8000-000000000001',generation:null,config:null,enabled:false,running:false};
+        let host = initial;
+        const effects = [], checks = [];
+        fixture.proveIpv6Pair = async ({verify,family,port}) => {
+            await verify();
+            checks.push([port, family]);
+            if (fault === 'both' || fault === 'degraded' && family === 6)
+                throw Object.assign(Error(),{code:`REBUILD_IPV${family}_TCP_UNAVAILABLE`});
+            return true;
+        };
+        fixture.controller = (id,{verify}) => {
+            assert.equal(id,nodeId);
+            return {
+                async preflight(){return host;}, async inspect(){return host;},
+                async apply(plan){
+                    await verify();
+                    assert.deepEqual(plan.before,host);
+                    effects.push(plan.action);
+                    const before=host;
+                    host={...host, generation:String(effects.length).padStart(32,'0'), config:plan.config,
+                        enabled:!!plan.config, running:!!plan.config};
+                    if (fault === 'lost') throw Object.assign(Error(),{remoteOutcomeUncertain:true});
+                    return {action:plan.action,before,after:host};
+                },
+                async rollback(receipt){
+                    await verify();
+                    assert.equal(receipt.after,host);
+                    effects.push('rollback');
+                    host={...receipt.before,generation:'c'.repeat(32)};
+                    return host;
+                },
+                async status(group){
+                    assert.ok(host.config.groups.some(item=>item.groupId===group));
+                    if (fault === 'rollback') throw Object.assign(Error(),{code:'REBUILD_PATH_CONTROLLER_UNAVAILABLE'});
+                    return {controller:'running',activeFamily:fault === 'degraded'?4:6,observedAt:new Date().toISOString(),
+                        paths:[{family:6,ok:fault !== 'degraded'},{family:4,ok:true}]};
+                },
+            };
+        };
+        const mounted = await mountStockScoped(t, () => assert.fail('selector writer'), {business:true, fixture});
+        const hashes = () => [...mounted.bySlot.values()].map(row=>row.sha256);
+        const before = hashes();
+        const transition = async action => {
+            const {status,body}=await mounted.send('/rebuild/preview',{linkId});
+            assert.equal(status,200,body.error?.code);
+            if (fault === 'both') {
+                assert.equal(body.allowed,false);
+                assert.equal(body.ipv6Refusal,'REBUILD_PATHS_UNAVAILABLE');
+                return;
+            }
+            assert.equal(body.allowed,true,body.transitRefusal??body.ipv6Refusal);
+            assert.deepEqual(body.pathControllers,[{nodeId,action}]);
+            assert.ok(!body.clientChanges?.length);
+            if (action === 'install') assert.deepEqual(body.ipv6Checks.map(row=>[row.family,row.ok]),[[6,fault!=='degraded'],[4,true]]);
+            if (fault === 'stale') host={...host,generation:'b'.repeat(32)};
+            const reply=await mounted.send(`/links/${linkId}/deploy`,{expectedPreview:body.previewId});
+            if (['lost','stale','rollback'].includes(fault)) assert.ok(reply.status>=400||reply.body.status==='unknown');
+            else assert.equal(reply.status,200,reply.body.error?.code);
+        };
+        await transition('install');
+        assert.equal(!!mounted.owner,fault==='lost');
+        if (['stale','both','rollback'].includes(fault)) {
+            assert.deepEqual(hashes(),before);
+            assert.equal(host.config,null);
+            assert.deepEqual(effects,fault==='rollback'?['install','rollback']:[]);
+        } else if (fault==='lost') assert.deepEqual(effects,['install']);
+        else {
+            assert.equal(host.config.groups[0].returnDelaySec,10);
+            assert.equal(mounted.store.current.links.get(linkId).rebuildAppliedPathGroup.groupId,linkId);
+            assert.ok(checks.length>=4 && checks.every(([port])=>port===desired.tunnelPort));
+            if (replay) assert.equal(desired.tunnelPort,10086);
+            const draft=mounted.store.current.links.get(linkId);
+            draft.returnDelaySec=new BSON.Int32(17);
+            draft.rebuildDesiredEdited=true;
+            draft.status='pending';
+            await transition('update');
+            assert.equal(host.config.groups[0].returnDelaySec,17);
+            const updated=mounted.store.current.links.get(linkId);
+            for (const field of ['dualStack','pathGroup','returnDelaySec']) delete updated[field];
+            updated.status='pending';updated.rebuildDesiredEdited=true;
+            await transition('remove');
+            assert.equal(host.config,null);
+            assert.deepEqual(effects,['install','update','remove']);
+            assert.equal(mounted.store.current.links.get(linkId).rebuildAppliedPathGroup,undefined);
+            assert.equal(mounted.owner,undefined);
+            assert.deepEqual(hashes(),before);
+        }
+    });
 }
 
 for (const initialFamily of [4, 6]) {

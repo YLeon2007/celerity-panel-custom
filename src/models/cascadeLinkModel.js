@@ -7,6 +7,8 @@
 
 const mongoose = require('mongoose');
 const pathGroupSchema = require('./rebuildPathGroupModel');
+const appliedPathSchema = pathGroupSchema.clone();
+appliedPathSchema.add({returnDelaySec: {type: Number, min: 3, max: 300, required: true, validate: Number.isInteger}});
 const { validReturnDelay, matchesPathGroup } = require('../services/rebuildPathGroup');
 const { CASCADE_TRANSPORTS, KCP_HEADERS, KCP_NUMERIC_FIELDS, isKcpSecurity, sanitizeKcpInput,
     IP_VERSIONS, sanitizeIpVersionInput } = require('../utils/cascadeTransport');
@@ -59,6 +61,7 @@ function hideRebuildSecrets(_doc, row) {
     delete row.rebuildVlessKeyEnvelope;
     delete row._rebuildVless;
     delete row.rebuildApplied;
+    delete row.rebuildAppliedPathGroup;
     delete row.rebuildDesiredEdited;
     delete row.rebuildApplyEpoch;
     delete row.rebuildAppliedMainSha256;
@@ -219,6 +222,7 @@ const cascadeLinkSchema = new mongoose.Schema({
     // never-applied draft. Only successful Apply readback writes a descriptor.
     rebuildAppliedExit: { type: rebuildExitSchema, select: false, default: undefined,
         validate: value => value === null || value?.nodeId != null },
+    rebuildAppliedPathGroup: { type: appliedPathSchema, select: false, default: undefined },
     rebuildApplied: { type: appliedLinkSchema, select: false, default: undefined },
     // Display-only: a saved Rebuild edit not yet settled by Apply.
     rebuildDesiredEdited: { type: Boolean, select: false },

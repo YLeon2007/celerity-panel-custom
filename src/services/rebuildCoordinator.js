@@ -174,11 +174,13 @@ function protectedInterfaces(config) {
     const projected = config.inbounds.filter(i => {
         if (!i || typeof i !== 'object') throw fail('REBUILD_BASELINE_INVALID');
         if (['dokodemo-door','socks'].includes(i.protocol) && (i.tag==='API_INBOUND'|| /^(?:cascade-|relay-l2tp-|rebuild-relay-ingress$)/.test(i.tag))) return false;
-        const native=/^rebuild-rp-conn-([a-f0-9]{8})$/.exec(i.tag);
+        if (/^rebuild-path-probe-[a-f0-9]{24}-v[46]$/.test(i.tag) && i.listen==='127.0.0.1' &&
+            i.protocol==='dokodemo-door' && equal(i.settings,{address:'192.0.2.60',port:25400,network:'tcp'})) return false;
+        const native=/^(v6-)?rebuild-rp-conn-([a-f0-9]{8})$/.exec(i.tag);
         const account = i.settings?.clients?.length === 1 ? i.settings.clients[0] : null;
-        if (native && i.protocol === 'vless' && account?.reverse?.tag === `rebuild-rp-egress-${native[1]}`
-            && (!account.email || hasReverseObservationEmail(i, native[1], account))) return false;
-        return !(/^(?:bridge-conn-|conn-down-|fwd-hop-|cascade-in-)[\w-]+$/.test(i.tag) && ['vless','vmess'].includes(i.protocol) && Array.isArray(i.settings?.clients) && i.settings.clients.every(c=>!c.email));
+        if (native && i.protocol === 'vless' && account?.reverse?.tag === `${native[1]??''}rebuild-rp-egress-${native[2]}`
+            && (!account.email || hasReverseObservationEmail(i, native[2], account))) return false;
+        return !(/^(?:bridge-conn-|conn-down-|(?:v6-)?fwd-hop-|cascade-in-)[\w-]+$/.test(i.tag) && ['vless','vmess'].includes(i.protocol) && Array.isArray(i.settings?.clients) && i.settings.clients.every(c=>!c.email));
     }).map(i=>{
         const {sniffing, ...copy}=structuredClone(i); // changes how to route, not how to connect
         if (Array.isArray(copy.settings?.clients)) copy.settings.clients.sort((a,b)=>String(a.id).localeCompare(String(b.id))||String(a.email).localeCompare(String(b.email)));
@@ -282,7 +284,7 @@ async function runGraph(d, req, retire = false) {
                 removed.map(id),retire?req.nodeId:undefined,exactRemoval?{ordinaryRemoval:true}:undefined)) : undefined;
             const removedSet=new Set(removed);
             const desired=links.filter(row=>!removedSet.has(row)&&row.active!==false&&(!retire||row.rebuildDelete!==true));
-            const needsIpv6=!observation&&desired.some(isIpv6Link);
+            const needsIpv6=!observation&&desired.some(row=>row.dualStack===true||isIpv6Link(row));
             const withdrawal=req.remove&&explicitAnchor;
             const removedExitTags=withdrawal&&new Set(['forward','reverse'].map(mode=>egressTag({id:id(withdrawal),mode})));
             // Bind both the working rows and the profiles to the opaque token.
@@ -489,7 +491,8 @@ async function runGraph(d, req, retire = false) {
             }
             const liveScoped=hasObservedScopedTransit(observedMain,links);
             const desiredScoped=transit?.after?.length>0;
-            const extraRelayScoped=relayGuard&&!(exactRemoval&&!extraRelayPaths?.length&&removal?.releasesAllAppliedPins?.()===true);
+            const pathScope=links.some(row=>row.dualStack===true||row.rebuildAppliedPathGroup!==undefined);
+            const extraRelayScoped=pathScope||relayGuard&&!(exactRemoval&&!extraRelayPaths?.length&&removal?.releasesAllAppliedPins?.()===true);
             const scoped=liveScoped||desiredScoped||!!transit?.blocked||extraRelayScoped===true;
             let removalMembership;
             if(exactRemoval&&removal&&memberships.length===1&&memberships[0].change?.kind==='removed'&&safeClients&&
@@ -570,7 +573,7 @@ async function runGraph(d, req, retire = false) {
                     scopedRefusal=scopedInputRefusal===scopedReason.ACCOUNT_EXITS ? scopedReason.ACCOUNT_EXITS
                         : accountMaps?.size ? scopedReason.ACCOUNT_MAPS : scopedReason.ACCOUNT_SCOPE;
                 }else if(clientAuthority===false)scopedRefusal=scopedReason.CLIENT_AUTHORITY;
-                else if(exactProfiles)scopedRefusal=scopedReason.EXACT_PROFILES;
+                else if(exactProfiles&&!pathScope)scopedRefusal=scopedReason.EXACT_PROFILES;
                 else if(typeof d.inspectOrdinaryScoped!=='function')scopedRefusal=scopedReason.INSPECTION;
                 else {
                     const inspection=await d.inspectOrdinaryScoped({nodes,links,preimages,candidates,
@@ -657,6 +660,7 @@ async function runGraph(d, req, retire = false) {
                 for(const step of ordinaryScoped.familyRestarts)if(step.profile==='bridge')
                     report.find(node=>node.nodeId===step.nodeId).bridgeRestartCount=1;
             }
+            if(ordinaryScoped?.pathControllers)result.pathControllers=ordinaryScoped.pathControllers;
             if(ipv6Checks)result.ipv6Checks=ipv6Checks;
             if(exactRemoval){
                 result.removal=true;

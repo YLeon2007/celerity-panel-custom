@@ -93,7 +93,8 @@ async function inspectPinnedFamily(input) {
         coreIdentities, linkVersion, preview, recheckCores} = input;
     let refusal = reason.PREDECESSOR;
     try {
-        const {familyRestarts,checks,to,from,listener,linkId} = predecessor(input);
+        const {familyRestarts,checks,to,from,listener,linkId,path} = input.pathMode
+            ? require('./rebuildPathCutover').pathPredecessor(input) : predecessor(input);
         refusal = reason.RELAY_PEERS;
         need(preview || cutoverOwner(retain)?.nonStale === true);
         for (const card of composition.nodes) {
@@ -107,7 +108,7 @@ async function inspectPinnedFamily(input) {
             const rows = await (session ? query.session(session) : query.readConcern('majority')).lean();
             const expected = new Set(links.map(id));
             need(rows.length === expected.size && rows.every(row=>expected.delete(id(row)) && (id(row) === linkId
-                ? row.rebuildDesiredEdited === true : !row.rebuildDesiredEdited && ['online','offline','deployed'].includes(row.status))));
+                ? (row.rebuildDesiredEdited === true || !!path && equal(path.receipt,path.applied) && ['online','offline','deployed'].includes(row.status)) : !row.rebuildDesiredEdited && ['online','offline','deployed'].includes(row.status))));
         };
         await verify();
         await badges();
@@ -145,6 +146,7 @@ async function inspectPinnedFamily(input) {
         };
         const ready = async previous => {
             for (const check of checks) {
+                if (previous ? check.beforeDual : check.afterDual) continue;
                 const transport = transports.get(check.nodeId);
                 need(await measure('native-readiness',check.nodeId,
                     ()=>transport.checkFamilyReadiness({...check, address:previous && check.previousAddress || check.address}),
@@ -161,12 +163,14 @@ async function inspectPinnedFamily(input) {
                 before:images.get(key).before,generation:expected.get(key)[1]});
             need(inspection === true);
         }
+        const controllers=path && await require('./rebuildPathCutover').prepareControllers(path,transports,verifyOwner);
         refusal = reason.PATH_READINESS;
         await ready(true);
-        const binding = digest(linkSnapshotBytes({kind:'reverse-family-v1', linkId, linkVersion, familyRestarts,
+        const binding = digest(linkSnapshotBytes({kind:path?'path-group-v1':'reverse-family-v1', linkId, linkVersion, familyRestarts,
+            ...(controllers&&{controllers:controllers.binding}),
             roster:composition.nodes.map(card=>[id(card),mainCardBinding(card)]).sort(), cores:[...coreIdentities].sort(),
             pins:[...expected].sort(),targets:[...images].map(([key,image])=>[key,digest(image.after)]).sort()}));
-        return {binding, familyRestarts, steps:familyRestarts.filter(step=>step.profile === 'main'), async activate() {
+        return {binding, familyRestarts, ...(controllers&&{pathControllers:controllers.summary}), steps:familyRestarts.filter(step=>step.profile === 'main'), async activate() {
             need(!preview && cutoverOwner(retain)?.nonStale === true,'REBUILD_LOCK_LOST');
             const done = [];
             let uncertain = false, committing = false;
@@ -178,7 +182,7 @@ async function inspectPinnedFamily(input) {
                 const generation = expected.get(key)[1];
                 let dispatched = false, failure;
                 try {
-                    need(await transport.replaceFamilyProfile({profile:step.profile,before,after,generation,verify:verifyOwner,
+                    need(await transport.replaceFamilyProfile({profile:step.profile,before,after,generation,verify:verifyOwner,...(path&&{pathLinkId:linkId}),
                         onDispatch(){ dispatched=true; }}) === true && dispatched);
                 } catch (e) {
                     if (e.remoteOutcomeUncertain || dispatched && !e.remoteProfilePublished && e.code !== 'REBUILD_FAMILY_PROFILE_REFUSED') uncertain = true;
@@ -191,14 +195,19 @@ async function inspectPinnedFamily(input) {
                 if (!inverse) done.push(step);
                 if (failure) throw failure;
             };
-            const affected = links.filter(row=>String(row.portalNode) === listener);
+            const changedSources=new Set([listener,...familyRestarts.filter(step=>step.profile==='main').map(step=>step.nodeId)]);
+            const affected = links.filter(row=>changedSources.has(String(row.portalNode)));
             const epoch = randomBytes(16).toString('hex');
-            const mainSha = digest(images.get(`${listener}:main`).after);
+            const mainDigest=link=>expected.get(`${link.portalNode}:main`)[0];
             try {
                 await estate();
                 await recheckCores();
                 await badges();
+                await controllers?.inspect();
                 for (const step of familyRestarts) await replace(step);
+                await estate();
+                await controllers?.apply();
+                await controllers?.ready();
                 await ready(false);
                 await estate();
                 await transactOnce(Link,Node,async session=>{
@@ -206,8 +215,11 @@ async function inspectPinnedFamily(input) {
                     await verify({session});
                     await badges(session);
                     for (const link of affected) {
+                        const mainSha=mainDigest(link);
                         const update = id(link) === linkId ? {$set:{...unverified,rebuildApplyEpoch:epoch,
-                            rebuildAppliedMainSha256:mainSha},$unset:{rebuildDesiredEdited:'',rebuildReverseObservation:''}}
+                            ...(path?.receipt && {rebuildAppliedPathGroup:path.receipt}),
+                            rebuildAppliedMainSha256:mainSha},$unset:{rebuildDesiredEdited:'',rebuildReverseObservation:'',
+                                ...(path&&!path.receipt&&{rebuildAppliedPathGroup:''})}}
                             : {$set:{rebuildAppliedMainSha256:mainSha}};
                         const result = await Link.collection.updateOne({_id:link._id,active:true,rebuildApplyEpoch:link.rebuildApplyEpoch,
                             rebuildAppliedMainSha256:link.rebuildAppliedMainSha256},update,{session});
@@ -217,15 +229,20 @@ async function inspectPinnedFamily(input) {
                 },()=>{committing=true;});
                 await verifyOwner();
                 const saved = await Link.find({_id:{$in:affected.map(row=>row._id)}})
-                    .select('+rebuildAppliedMainSha256 +rebuildApplyEpoch +rebuildDesiredEdited').read('primary').readConcern('majority').lean();
-                need(saved.length === affected.length && saved.every(row=>row.rebuildAppliedMainSha256 === mainSha) &&
-                    saved.some(row=>id(row) === linkId && row.rebuildApplyEpoch === epoch && !row.rebuildDesiredEdited));
+                    .select('+rebuildAppliedMainSha256 +rebuildApplyEpoch +rebuildDesiredEdited +rebuildAppliedPathGroup').read('primary').readConcern('majority').lean();
+                need(saved.length === affected.length && saved.every(row=>row.rebuildAppliedMainSha256 === mainDigest(row)) &&
+                    saved.some(row=>id(row) === linkId && row.rebuildApplyEpoch === epoch && !row.rebuildDesiredEdited &&
+                        (!path||equal(row.rebuildAppliedPathGroup,path.receipt))));
                 await invalidate();
                 return {status:'applied'};
             } catch (cause) {
-                if (!uncertain && !committing && done.length) {
+                uncertain ||= cause?.remoteOutcomeUncertain===true;
+                const changed=done.length>0||controllers?.changed;
+                if (!uncertain && !committing && changed) {
                     try {
                         for (const step of done.reverse()) await replace(step,true);
+                        await controllers?.rollback();
+                        await controllers?.ready();
                         await ready(true);
                         await estate();
                     } catch { uncertain=true; }
@@ -234,7 +251,7 @@ async function inspectPinnedFamily(input) {
                     retain();
                     throw Object.assign(error('REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN'),{remoteOutcomeUncertain:true,retryAllowed:false});
                 }
-                if (done.length) return {status:'rolled-back',allowed:false,retryAllowed:false};
+                if (changed) return {status:'rolled-back',allowed:false,retryAllowed:false};
                 throw cause;
             }
         }};

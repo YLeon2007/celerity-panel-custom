@@ -997,7 +997,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
             },
             async build(ids,links,retirement,singleton,anchor,removalPlan,removed){
-                const needsIpv6=links.some(isIpv6Link);
+                const needsIpv6=links.some(row=>row.dualStack===true||isIpv6Link(row));
                 const readNodes=(majority,session)=>{
                     const query=Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${extraRelayPinField} +${cascadePublicationField}${exactRemoval||!retire&&!req.remove?` +${publicationField}`:''}${nodeSelected&&!retire&&!req.remove?` +${subscriberFingerprintDraft}`:''}`);
                     return (session?query.session(session):majority?query.read('primary').readConcern('majority'):query).lean();
@@ -1101,9 +1101,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 if(!req.preview&&!serialEligible&&transit?.blocked&&req.expectedPreview?.length!==128)
                     throw fail('REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE');
                 const stockMain=(transit?.blocked||withdrawal)&&serialEligible&&!serial;
-                const extraRelayScoped=extraRelayDesired||extraRelayApplied;
+                const pathScope=links.some(row=>row.dualStack===true||row.rebuildAppliedPathGroup!==undefined);
+                const extraRelayScoped=extraRelayDesired||extraRelayApplied||pathScope;
                 const scopedMainRefusal=scopedReadRefusal??(!extraRelayScoped ? scopedReason.SCOPE_MISSING
-                    : singleton||ids.length<3||ids.length>128||!links.length||links.length>128 ? scopedReason.COMPONENT_SCOPE : undefined);
+                    : singleton||ids.length<(pathScope?2:3)||ids.length>128||!links.length||links.length>128 ? scopedReason.COMPONENT_SCOPE : undefined);
                 const scopedMain=scopedMainRefusal===undefined;
                 states=await installedStates(ids,{});
 
@@ -1449,11 +1450,12 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 };
                 let observation=scopedReason.PREDECESSOR;
                 try {
-                    const selection=ordinarySelectorPredecessors(composition,preimages,candidates,nodeSelected?req.nodeId:undefined);
+                    const pathMode=links.some(row=>row.dualStack===true||row.rebuildAppliedPathGroup!==undefined);
+                    const selection=!pathMode&&ordinarySelectorPredecessors(composition,preimages,candidates,nodeSelected?req.nodeId:undefined);
                     if(!selection){
                         if(nodeSelected||naming||states.size||bindings.size||!req.linkId||String(anchor._id)!==req.linkId)return observation;
                         return await require('./rebuildPinnedFamily').inspectPinnedFamily({
-                            composition,anchor,links,candidates,preimages,Node,Link,transports,linkVersion,coreIdentities,
+                            composition,anchor,links,candidates,preimages,Node,Link,transports,linkVersion,coreIdentities,pathMode,
                             verify,verifyOwner,checkSnapshot,retain:retainApply,preview:req.preview===true,
                             async recheckCores(){
                                 const fresh=await observeCompositionCores({ids:nodes,links,roles,transports,anchor});

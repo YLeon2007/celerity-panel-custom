@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.6.60 — Резервирование пути и измерения Rebuild / Dual paths and Rebuild timings
+
+### RU
+
+- В Rebuild у связи можно включить два TCP-туннеля. Приоритет у IPv6, резервный IPv4 остаётся подключённым. Локальная служба на узле-источнике выбирает путь через API Xray. Для возврата нужно непрерывное восстановление IPv6 в течение 10 секунд, задержка настраивается от 3 до 300 секунд. При обрыве установленные соединения могут потребовать переподключения.
+- Preview проверяет оба направления набора по семействам IP и показывает действие со службой. При недоступности одного семейства остаётся предупреждение. Если недоступны оба, Apply заблокирован. Отключение двойного режима с Apply убирает службу с узла после удаления его последней группы. В карточке доступны результаты проб и время переключения.
+- В журнале операций появились длительности этапов Preview и Apply и счётчики SSH по узлам. Существующие односемейные связи сохраняют свои настройки. Изменения Xray и cc-agent не требуются.
+
+### EN
+
+- Rebuild can keep an IPv4 tunnel ready alongside the preferred IPv6 tunnel. A local controller selects the active path through the stock Xray API. IPv6 must stay healthy for 10 seconds before failback, configurable from 3 to 300 seconds. Established connections may need to reconnect after an outage.
+- Preview checks both TCP families and lists controller changes. One unreachable family produces a warning. Both unreachable families block Apply. Applying single-family mode removes the service after the last group on the source is removed. Link details include path health and switch time.
+- Preview and Apply record step timings and per-node SSH counters in the operation journal. Existing single-family links keep their settings. No changes to Xray or cc-agent are required.
+
 ## v1.6.59 — Подписки REALITY и смена семейства IP / REALITY subscriptions and IP family changes
 
 ### RU
