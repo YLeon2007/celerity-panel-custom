@@ -243,6 +243,7 @@
                 mainRestart = true;
                 lines.push(labels.mainRestartCount.replace('{count}', node.mainRestartCount));
             }
+            if (node.bridgeRestartCount === 1 && labels.pinnedBridgeRestart) lines.push(labels.pinnedBridgeRestart);
             if (node.profiles.some(profile => profile.tunnelMigration === 'legacy-to-vless-reverse')) lines.push(labels.migration);
             if (transit) {
                 const changes = { create: labels.transitCreate, replace: labels.transitReplace, unchanged: labels.unchanged };

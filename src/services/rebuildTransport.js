@@ -261,10 +261,13 @@ def replace():
     global step, published
     profile, machine, expected, before_sha, after_sha, length = sys.argv[1:]
     path, unit = PROFILES[profile]
-    length = int(length)
-    assert os.geteuid() == OWNER and 0 < length <= LIMIT
-    raw = sys.stdin.buffer.read(length + 1)
-    assert len(raw) == length and digest(raw) == after_sha
+    inspect = length == 'inspect'
+    assert os.geteuid() == OWNER
+    if not inspect:
+        length = int(length)
+        assert 0 < length <= LIMIT
+        raw = sys.stdin.buffer.read(length + 1)
+        assert len(raw) == length and digest(raw) == after_sha
     step = 'machine'
     check_machine(machine.encode('ascii'))
     with ExitStack() as stack:
@@ -303,6 +306,10 @@ def replace():
 
         host = check_host()
         before, (uid, gid, mode) = preimage()
+        if inspect:
+            step = 'unit'
+            assert host[0][0]['ActiveState'] == 'active'
+            return
         step = 'family-delta'
         family_delta(profile, before, raw)
         name = '.rebuild-family-' + uuid.uuid4().hex + '.json'
@@ -389,7 +396,7 @@ except Exception:
 print('FAMILY:ok')`;
 const familyQuote=value=>`'${value.replaceAll("'", "'\\''")}'`;
 function familyCommand(profile,machineId,generation,before,after){
-    const argv=[familyReceiver,profile,machineId,generation,profileSha256(before),profileSha256(after),String(after.length)];
+    const argv=[familyReceiver,profile,machineId,generation,profileSha256(before),after?profileSha256(after):'-',after?String(after.length):'inspect'];
     return `exec /usr/bin/timeout -k 1s 55s /usr/bin/env -i LC_ALL=C PATH=/usr/bin:/bin /usr/bin/python3 -I -B -c ${argv.map(familyQuote).join(' ')}`;
 }
 // ASCII framing preserves bytes even when SSH chunks split a UTF-8 character.
@@ -1244,7 +1251,20 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         }}),
         ...(authority?.verifyMainBinding&&{openMainWindow:options=>openMainWindow(options),
             openOrdinaryScopedMainWindow:options=>openMainWindow(options,true),openOrdinaryScopedReadWindow}),
-        ...(familyAuthority&&{replaceFamilyProfile}),
+        ...(familyAuthority&&{replaceFamilyProfile,
+            async inspectFamilyProfile({profile,before,generation}){
+                if(!['main','bridge'].includes(profile)||!Buffer.isBuffer(before)||!familyGeneration.test(generation))return false;
+                const reply=await runOrdinaryScopedRead(familyCommand(profile,authority.machineId,generation,before),
+                    {timeout:15000,maxOutputBytes:256});
+                if(reply?.code===70&&familyReply(familyRefusals,reply)==='STEP:main-writer')return 'main-writer';
+                return reply?.code===0&&reply.stdout==='FAMILY:ok\n'&&reply.stderr==='';
+            },
+            async checkFamilyReadiness(input){
+                const reply=await runOrdinaryScopedRead(require('./rebuildPinnedFamilyProbe').command(input),
+                    {timeout:13000,maxOutputBytes:256});
+                return reply?.code===0&&reply.stdout==='READY\n'&&reply.stderr==='';
+            },
+        }),
         ...(authority?.mainApply&&{mainConnectionIssue,async verifyMainConnection(note){
             const refuse=issue=>{note?.(issue);throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');};
             const initial=mainStateIssue();

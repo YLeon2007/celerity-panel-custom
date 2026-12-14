@@ -574,7 +574,7 @@ async function runGraph(d, req, retire = false) {
                 else if(typeof d.inspectOrdinaryScoped!=='function')scopedRefusal=scopedReason.INSPECTION;
                 else {
                     const inspection=await d.inspectOrdinaryScoped({nodes,links,preimages,candidates,
-                        anchor,linkVersion,naming,checkSnapshot:()=>checkSnapshot(true)});
+                        anchor,linkVersion,naming,checkSnapshot:session=>checkSnapshot(true,session)});
                     const nativeRefusal=projectNativeTransitRefusal(inspection);
                     if(isOrdinaryScopedRefusal(inspection))scopedRefusal=inspection;
                     else if(nativeRefusal)scopedRefusal=nativeRefusal;
@@ -652,6 +652,11 @@ async function runGraph(d, req, retire = false) {
             const clientAccepted=accepts&&!stale&&consent!==undefined&&req.acceptClientChanges===consent;
             const result={allowed:!fingerprintBlocked&&(!memberships.length||!!ordinaryLifecycle||!!removalMembership)&&!accountExitPreviewOnly&&!transitBlocked&&singletonCompatible&&
                 (!protectedChanged||clientAccepted)&&!routingNodes.size&&(!exactRemoval||safeClients),nodes:report,previewId};
+            if(ordinaryScoped?.familyRestarts){
+                result.familyRestarts=ordinaryScoped.familyRestarts;
+                for(const step of ordinaryScoped.familyRestarts)if(step.profile==='bridge')
+                    report.find(node=>node.nodeId===step.nodeId).bridgeRestartCount=1;
+            }
             if(ipv6Checks)result.ipv6Checks=ipv6Checks;
             if(exactRemoval){
                 result.removal=true;

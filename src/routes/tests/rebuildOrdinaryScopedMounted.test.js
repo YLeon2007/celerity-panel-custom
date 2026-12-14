@@ -228,6 +228,33 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
             },
             async checkActivation(options) { assert.equal(options.readOnly, true); assert.equal(options.reattestRuntime, false); },
             stagePair: noEffect, putPair: noEffect,
+            ...(fixture && {
+                async inspectFamilyProfile({profile,before,generation}) {
+                    assert.equal(generation,row(profile).native.join(':'));
+                    assert.ok(before.equals(row(profile).bytes));
+                    return fixture.busy && profile === 'main' ? 'main-writer' : true;
+                },
+                async replaceFamilyProfile({profile,before,after,generation,verify,onDispatch}) {
+                    await verify();
+                    const prior = row(profile);
+                    assert.ok(prior.bytes.equals(before));
+                    assert.equal(generation, prior.native.join(':'));
+                    onDispatch();
+                    events.push(`family:${id}:${profile}`);
+                    if (profile === 'bridge' && fixture.rejectBridge) {
+                        const unknown = fixture.rejectBridge === 'lost';
+                        throw Object.assign(Error('bridge'), { code: unknown ? 'REBUILD_FAMILY_PROFILE_OUTCOME_UNKNOWN' :
+                            'REBUILD_FAMILY_PROFILE_REFUSED', remoteOutcomeUncertain: unknown });
+                    }
+                    Object.assign(prior, {bytes: Buffer.from(after), sha256: sha(after),
+                        native: ['1', prior.native[1], String(Number(prior.native[2])+1)]});
+                    return true;
+                },
+                async checkFamilyReadiness(input) {
+                    events.push(`ready:${id}:${input.profile}`);
+                    return !fixture.failReady || !events.some(event => event.endsWith(':bridge') && event.startsWith('family:'));
+                },
+            }),
             openOrdinaryScopedMainWindow: hostWindow ? opts => hostWindow({ id, row, opts, store }) : noEffect,
             async close() { assert.ok(store ? store.owner : owner); peers.delete(id); },
         };
@@ -301,6 +328,7 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
         findOne: ({_id}) => query(session => cards(session).find(card => String(card._id) === String(_id))), updateOne: noEffect };
     const Link = { ...store?.Link, db, find: filter => query(session => {
         const rows = store ? lean('links', session) : structuredClone(f.links);
+        if (fixture && filter._id?.$in) return rows.filter(row=>filter._id.$in.map(String).includes(String(row._id)));
         return filter.active === true ? rows.filter(row => row.active === true) : rows;
     }), updateOne: noEffect };
     const State = { db: faults.splitDb ? {} : db, find: () => query(() => faults.state ? [relayState(faults.state.node)] : []), updateOne: noEffect };
@@ -1026,9 +1054,13 @@ for (const initialFamily of [4, 6]) {
         const before = [...mounted.bySlot.values()].map(row => [row.sha256, ...row.native]);
         const { status, body } = await mounted.send('/rebuild/preview', { linkId });
         assert.equal(status, 200, body.error?.code);
-        assert.equal(body.allowed, false);
-        assert.equal(body.transitBlocked, true);
-        assert.equal(body.transitRefusal, 'REBUILD_ORDINARY_SCOPED_PREDECESSOR');
+        assert.equal(body.allowed, true, body.transitRefusal);
+        assert.ok(!body.transitBlocked && !body.transitRefusal);
+        assert.deepEqual(body.familyRestarts, [{nodeId: String(relay._id), profile: 'main'},
+            {nodeId: String(desired.bridgeNode), profile: 'bridge'}]);
+        assert.equal(body.nodes.find(node => node.nodeId === String(relay._id)).mainRestartCount, 1);
+        assert.equal(body.nodes.find(node => node.nodeId === String(desired.bridgeNode)).mainRestartCount, undefined);
+        assert.equal(body.nodes.find(node => node.nodeId === String(desired.bridgeNode)).bridgeRestartCount, 1);
         assert.equal(Boolean(body.clientChanges?.length), false);
         if (targetFamily === 6) {
             assert.equal(checks.length, 1);
@@ -1048,20 +1080,63 @@ for (const initialFamily of [4, 6]) {
             assert.equal(checks.length, 0);
             assert.equal(body.ipv6Checks, undefined);
         }
-        const rejected = await mounted.send(`/links/${linkId}/deploy`, { expectedPreview: body.previewId });
-        assert.equal(rejected.status, 409);
-        assert.equal(rejected.body.error.code, 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE');
         const draft = mounted.store.current.links.get(linkId);
         draft.ipVersion = new BSON.Int32(initialFamily);
         const stale = await mounted.send(`/links/${linkId}/deploy`, { expectedPreview: body.previewId });
         assert.equal(stale.status, 409);
         assert.equal(stale.body.error.code, 'REBUILD_LINK_CHANGED');
-        assert.equal(mounted.events.some(event => ['native-readiness', 'storage', 'unexpected-effect'].includes(event)), false);
-        assert.equal(mounted.store.trace.some(event => event === 'commit' || event === 'promote' || event.startsWith('write:')), false);
+        draft.ipVersion = new BSON.Int32(targetFamily);
         assert.deepEqual([...mounted.bySlot.values()].map(row => [row.sha256, ...row.native]), before);
+        const cards = [...mounted.store.current.nodes.values()].map(raw);
+        const confirmed = await mounted.send(`/links/${linkId}/deploy`, { expectedPreview: body.previewId });
+        assert.equal(confirmed.status, 200, confirmed.body.error?.code);
+        assert.deepEqual(mounted.events.filter(event=>event.startsWith('family:')),
+            [`family:${relay._id}:main`, `family:${desired.bridgeNode}:bridge`]);
+        assert.equal(mounted.events.includes('unexpected-effect'), false);
+        const current = mounted.store.current.links.get(linkId);
+        assert.equal(current.status, 'deployed');
+        assert.equal(current.rebuildDesiredEdited, undefined);
+        assert.equal(current.rebuildAppliedMainSha256, mounted.bySlot.get(`${relay._id}:main`).sha256);
+        assert.ok([...mounted.store.current.nodes.values()].every((node,i)=>raw(node).equals(cards[i])));
+        assert.equal(mounted.store.commits.length, 1);
         assert.equal(mounted.owner, undefined);
-        t.diagnostic('Preview 200, allowed=false, transitBlocked=true, transitRefusal=REBUILD_ORDINARY_SCOPED_PREDECESSOR');
-        t.diagnostic('Apply 409, REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE, no host writes');
+        assert.equal([...mounted.bySlot.entries()].every(([key, row], i) =>
+            exactOwners.has(key) === (row.sha256 !== before[i][0])), true);
+        if (targetFamily === 6) assert.ok(checks.length >= 3);
+        t.diagnostic(`IPv${initialFamily} → IPv${targetFamily}, Preview + Apply, MAIN then BRIDGE, same cards and pins`);
+    });
+}
+
+for (const fault of ['bridge', 'lost', 'other edit', 'lost pin', 'profile drift', 'readiness', 'probe', 'active agent']) {
+    test(`mounted pinned reverse family protects against ${fault}`, async t => {
+        const {fixture,relay,desired} = require('../../services/tests/helpers/stockOrdinaryFamily').stockFamilyFixture();
+        if (fault === 'active agent') fixture.busy = true;
+        if (fault === 'other edit') desired.tunnelPort++;
+        if (fault === 'lost pin') delete fixture.composition.nodes[0][PIN_FIELD];
+        const mounted = await mountStockScoped(t, () => assert.fail('selector writer'), {business: true, fixture});
+        const linkId = String(desired._id);
+        const before = [...mounted.bySlot.values()].map(row=>row.sha256);
+        const { body } = await mounted.send('/rebuild/preview', { linkId });
+        if (fault === 'other edit' || fault === 'lost pin' || fault === 'active agent') {
+            assert.equal(body.allowed, false);
+        } else {
+            assert.equal(body.allowed, true, body.transitRefusal);
+            if (fault === 'profile drift') mounted.bySlot.get(`${relay._id}:main`).native[2] = '99999';
+            if (fault === 'probe') fixture.probeAllowed = false;
+            if (fault === 'readiness') fixture.failReady = true;
+            if (fault === 'bridge' || fault === 'lost') fixture.rejectBridge = fault;
+            const result = await mounted.send(`/links/${linkId}/deploy`, {expectedPreview: body.previewId});
+            assert.ok(result.status >= 400 || result.body.status === 'unknown');
+        }
+        const effects = mounted.events.filter(event=>event.startsWith('family:'));
+        if (fault === 'bridge') assert.deepEqual(effects,[`family:${relay._id}:main`, `family:${desired.bridgeNode}:bridge`, `family:${relay._id}:main`]);
+        else if (fault === 'readiness') assert.equal(effects.length,4);
+        else if (fault === 'lost') assert.equal(effects.length,2);
+        else assert.deepEqual(effects, []);
+        if (fault !== 'lost') assert.deepEqual([...mounted.bySlot.values()].map(row=>row.sha256), before);
+        assert.equal(!!mounted.owner, fault === 'lost' || fault === 'readiness');
+        assert.equal(mounted.store.commits.length,0);
+        assert.equal(mounted.store.current.links.get(linkId).status,'pending');
     });
 }
 

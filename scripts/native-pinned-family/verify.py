@@ -13,6 +13,7 @@ import struct
 import subprocess as sp
 import sys
 import time
+from typing import Any
 
 EVIDENCE = Path('/evidence')
 ACCESS = Path('/var/log/xray/access.log')
@@ -410,19 +411,84 @@ def scenario(plan, ports, cores):
             save(EVIDENCE / 'restart-waits.json', waits)
             portal_online(f'{label}:started-{name}', persistent)
 
+        worker = stack.enter_context(sp.Popen(['node','/app/scripts/native-pinned-family/controller.cjs'],
+                                               stdin=sp.PIPE, stdout=sp.PIPE, text=True))
+        stack.callback(lambda: worker.kill() if worker.poll() is None else None)
+
+        def send(row):
+            assert worker.stdin is not None
+            print(json.dumps(row,separators=(',',':')),file=worker.stdin,flush=True)
+
+        def receive():
+            assert worker.stdout is not None
+            raw = worker.stdout.readline()
+            require(raw and len(raw) < 50000, 'missing controller reply')
+            return json.loads(raw)
+
+        send(plan)
+        observer = receive()
+        require(observer['action']=='probe','missing runtime observer')
+        # The namespace owns its children directly. Supply their binary/PID
+        # in place of the production systemd query. Run the actual probe body.
+        api: dict[str, Any] = {'__name__':'fixture'}
+        exec(compile(observer['probe'],'family-readiness','exec'),api)
+        receipts = []
+
+        def apply(stage, persistent):
+            send({'name':stage['name']})
+            changed, probes, ready = [], [], []
+            while True:
+                event = receive()
+                if event['action']=='applied':
+                    require(event['name']==stage['name'] and event['preview'] and event['apply'] and
+                            event['locks']==0 and not event['clientChanges'], 'coordinator outcome')
+                    require(changed==['relay-main','pinned-bridge'], 'profile writer scope')
+                    require(len(probes)==(2 if stage['family']==6 else 0), 'IPv6 admission count')
+                    require(set(ready)=={'relay-main','portal-main'}, 'readiness roster')
+                    receipts.append(dict(event,changed=changed,tcp6=probes,ready=ready))
+                    save(EVIDENCE / 'coordinator.json',receipts)
+                    return
+                if event['action']=='ipv6':
+                    require((event['address'],event['port'],event['previousIpv4Profile']) ==
+                            (RELAY_V6,REVERSE,'main'),'unexpected IPv6 tuple')
+                    with socket.socket(socket.AF_INET6,socket.SOCK_STREAM) as sock:
+                        sock.settimeout(2)
+                        sock.connect((RELAY_V6,REVERSE))
+                        probes.append(sock.getpeername()[:2])
+                elif event['action']=='replace':
+                    key = event['key']
+                    require(key == ('relay-main','pinned-bridge')[len(changed)] and
+                            running[key].sha == event['before'] and
+                            digest(stage['images'][key].encode()) == event['after'], 'coordinator image mismatch')
+                    old_pinned = running['pinned-bridge'].generation()
+                    replace(stage,key,persistent)
+                    if key=='relay-main':
+                        require(running['pinned-bridge'].generation()==old_pinned,'premature BRIDGE restart')
+                        waits[-1]['retainedPinnedBridge']=old_pinned
+                    changed.append(key)
+                elif event['action']=='ready':
+                    key, check = event['key'], event['check']
+                    core = running[key]
+                    api['CORE'] = core.binary
+                    api['current_pid'] = lambda: core.generation()['pid']
+                    saved = sys.argv
+                    try:
+                        sys.argv = ['probe',check['address'],str(check['port']),str(check['apiPort']),check['tag']]
+                        require(api['ready'](), 'reverse probe failed: '+key)
+                    finally:
+                        sys.argv = saved
+                    ready.append(key)
+                else:
+                    raise AssertionError('unknown controller event')
+                send({'ok':True})
+
         with flow('primary') as persistent:
             for index, stage in enumerate(plan['stages']):
                 label, family = stage['name'], stage['family']
                 address = RELAY_V6 if family == 6 else RELAY_V4
                 portal_online(f'{label}:enter', persistent)
                 if index:
-                    old_pinned = running['pinned-bridge'].generation()
-                    replace(stage, 'relay-main', persistent)
-                    require(running['pinned-bridge'].generation() == old_pinned,
-                            'pinned bridge changed before relay restart finished')
-                    waits[-1]['retainedPinnedBridge'] = old_pinned
-                    save(EVIDENCE / 'restart-waits.json', waits)
-                    replace(stage, 'pinned-bridge', persistent)
+                    apply(stage,persistent)
                 dialer, receiver = running['pinned-bridge'], running['relay-main']
                 pinned_listener = listener(receiver, REVERSE)
                 wrong_family = 10 - family
@@ -481,6 +547,7 @@ def scenario(plan, ports, cores):
                     settled.append(receipt)
                     print(f'PASS {label} primary via first bridge, extra via two reverse hops with IPv{family} suffix',
                           flush=True)
+        require(worker.wait(timeout=3)==0 and len(receipts)==2, 'controller exit')
     require(not command('ss', '-Hltnp'), 'leftover TCP listener')
     require(all(core.child.returncode == 0 for core in [*running.values(), client]), 'missing clean final waits')
     return {'settled': settled, 'restartWaits': waits, 'portalListeners': ingress, 'primaryContinuity': heartbeat,

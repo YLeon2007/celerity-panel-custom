@@ -1,0 +1,240 @@
+'use strict';
+
+const {createHash, randomBytes} = require('node:crypto');
+const {isDeepStrictEqual: equal} = require('node:util');
+const {isIP} = require('node:net');
+const {composeRebuildProfiles} = require('../modules/relay-l2tp/services/rebuildTopologyComposer');
+const {compileRebuildGraph} = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+const {PIN_FIELD, matchesConfirmedRelayExitPins} = require('./rebuildExtraInboundExitStore');
+const {appliedLink} = require('./rebuildAppliedLink');
+const {unverified} = require('./rebuildReverseLinkHealth');
+const {observeProfilePins} = require('./rebuildOrdinaryLifecycle');
+const {linkSnapshotBytes} = require('./rebuildLinkSnapshot');
+const {transactOnce} = require('./rebuildRelayInstallTransaction');
+const {cutoverOwner} = require('./rebuildLocks');
+const {mainCardIdentity, mainCardBinding} = require('./rebuildMainAuthority');
+const {ordinaryScopedReasons: reason} = require('./rebuildOrdinaryScopedRefusals');
+
+const digest = value => createHash('sha256').update(value).digest('hex');
+const error = code => Object.assign(new Error(code), {code});
+const need = (condition, code='REBUILD_PREVIEW_CHANGED') => { if (!condition) throw error(code); };
+const slot = row => `${row.nodeId}:${row.profile}`;
+const id = row => String(row._id);
+const unique = (rows, tag) => {
+    const matches = rows.filter(row => row.tag === tag);
+    need(matches.length === 1);
+    return matches[0];
+};
+
+// The receipt has no address family. Rebuild the only possible predecessor
+// with the same prepared keys and validate ALL observed images against it.
+function predecessor({composition, anchor, preimages, candidates, links}) {
+    const linkId = id(anchor), listener = String(anchor.portalNode), dialer = String(anchor.bridgeNode);
+    const family = anchor.ipVersion;
+    need([4,6].includes(family) && anchor.mode === 'reverse' && (anchor.tunnelTransport ?? 'tcp') === 'tcp');
+    const graph = compileRebuildGraph({...composition, refuseAmbiguousDefault:true});
+    const relay = graph.byNodeId.get(listener).node;
+    need(relay.cascadeRole === 'relay' && graph.byNodeId.get(dialer).node.cascadeRole === 'bridge');
+    need(isIP(relay.ip) === 4 && isIP(relay.ipv6) === 6);
+    const paths = [];
+    for (const [nodeId, entry] of graph.byNodeId) {
+        need(matchesConfirmedRelayExitPins(graph,nodeId,entry.node[PIN_FIELD]));
+        for (const [, {path}] of entry.extraInboundRelayExits ?? []) {
+            if (path.some(edge=>edge.id === linkId)) paths.push(path);
+        }
+    }
+    need(paths.length > 0 && paths.every(path=>path.at(-1).id === linkId));
+    for (const link of links) {
+        const receipt = link.rebuildApplied;
+        need(link.active === true && !link.rebuildDelete && !link.lifecycle && link.tunnelTransport !== 'kcp' &&
+            receipt && equal({...receipt,listener:String(receipt.listener)},
+                {...appliedLink(link),listener:String(appliedLink(link).listener)}) &&
+            equal(link.rebuildAppliedExit ?? null,link.rebuildExit ?? null) &&
+            /^[0-9a-f]{32}$/.test(link.rebuildApplyEpoch));
+    }
+    const previous = family === 4 ? 6 : 4;
+    const prior = composition.links.map(link => {
+        if (id(link) !== linkId) return link;
+        const copy = {...link, ipVersion:previous};
+        if (Object.hasOwn(link,'_rebuildVless')) Object.defineProperty(copy,'_rebuildVless',{value:link._rebuildVless});
+        return copy;
+    });
+    const old = composeRebuildProfiles({...composition, links:prior});
+    const from = new Map(preimages.map(row=>[slot(row),row.config]));
+    need(old.length === from.size && candidates.length === old.length && old.every(row=>equal(row.config,from.get(slot(row)))));
+    const familyRestarts = [{nodeId:listener, profile:'main'}, {nodeId:dialer,profile:'bridge'}];
+    const to = new Map(candidates.map(row=>[slot(row),row.config]));
+    const suffix = linkId.slice(-8);
+    const incoming = unique(old.find(row=>slot(row) === `${listener}:main`).config.inbounds,`rebuild-rp-conn-${suffix}`);
+    const outgoing = unique(old.find(row=>slot(row) === `${dialer}:bridge`).config.outbounds,`rebuild-rp-dial-${suffix}`).settings;
+    need(incoming.listen === (previous === 6 ? relay.ipv6 : '0.0.0.0') && incoming.port === anchor.tunnelPort &&
+        outgoing.address === (previous === 6 ? relay.ipv6 : relay.ip) && outgoing.port === anchor.tunnelPort);
+    incoming.listen = family === 6 ? relay.ipv6 : '0.0.0.0';
+    outgoing.address = family === 6 ? relay.ipv6 : relay.ip;
+    need(old.every(row=>equal(row.config,to.get(slot(row)))));
+    const checks = new Map();
+    for (const edge of paths.flat()) {
+        if (edge.mode !== 'reverse') continue;
+        const api = unique(to.get(`${edge.source}:main`).inbounds,'API_INBOUND');
+        need(api.listen === '127.0.0.1' && Number.isInteger(api.port) && api.port > 0 && api.port <= 65535);
+        const node = graph.byNodeId.get(edge.source).node, {link} = graph.byLinkId.get(edge.id);
+        checks.set(edge.id,{nodeId:edge.source, profile:'main', port:link.tunnelPort, apiPort:api.port,
+            tag:`rebuild-rp-egress-${edge.id.slice(-8)}`, address:link.ipVersion === 6 ? node.ipv6 : node.ip,
+            previousAddress:edge.id === linkId ? (previous === 6 ? relay.ipv6 : relay.ip) : undefined});
+    }
+    need(checks.has(linkId));
+    return {familyRestarts,checks:[...checks.values()],to,from,listener,linkId};
+}
+
+async function inspectPinnedFamily(input) {
+    const {composition, links, Node, Link, verify, verifyOwner, transports, retain, checkSnapshot, invalidate,
+        coreIdentities, linkVersion, preview, recheckCores} = input;
+    let refusal = reason.PREDECESSOR;
+    try {
+        const {familyRestarts,checks,to,from,listener,linkId} = predecessor(input);
+        refusal = reason.RELAY_PEERS;
+        need(preview || cutoverOwner(retain)?.nonStale === true);
+        for (const card of composition.nodes) {
+            const identity = mainCardIdentity(card);
+            need(identity.machineId && identity.sshHostKeySha256);
+        }
+        for (const {nodeId} of familyRestarts) need(typeof transports.get(nodeId).replaceFamilyProfile === 'function');
+        refusal = reason.BUSINESS_READINESS;
+        const badges = async session => {
+            const query = Link.find({_id:{$in:links.map(row=>row._id)}}).select('_id status +rebuildDesiredEdited').read('primary');
+            const rows = await (session ? query.session(session) : query.readConcern('majority')).lean();
+            const expected = new Set(links.map(id));
+            need(rows.length === expected.size && rows.every(row=>expected.delete(id(row)) && (id(row) === linkId
+                ? row.rebuildDesiredEdited === true : !row.rebuildDesiredEdited && ['online','offline','deployed'].includes(row.status))));
+        };
+        await verify();
+        await badges();
+        const expected = new Map();
+        const images = new Map();
+        refusal = reason.PROFILE_PREIMAGE;
+        for (const card of composition.nodes) {
+            const nodeId = id(card), transport = transports.get(nodeId);
+            const pins = await observeProfilePins(transport);
+            for (const [index,profile] of ['main','bridge'].entries()) {
+                const key = `${nodeId}:${profile}`, [sha,gen] = pins[index];
+                const bytes = await transport.readOrdinaryScopedProfile(profile,sha);
+                need(Buffer.isBuffer(bytes) && digest(bytes) === sha && equal(JSON.parse(bytes),from.get(key)));
+                if (profile === 'main' && nodeId === listener) need(links.filter(row=>String(row.portalNode) === nodeId)
+                    .every(row=>row.rebuildAppliedMainSha256 === sha));
+                expected.set(key,[sha,gen.join(':')]);
+                if (familyRestarts.some(step=>slot(step) === key)) images.set(key,{before:bytes,after:Buffer.from(JSON.stringify(to.get(key)))});
+            }
+        }
+        const observe = async (nodeId,changed) => {
+            const pins = await observeProfilePins(transports.get(nodeId));
+            for (const [index,profile] of ['main','bridge'].entries()) {
+                const key = `${nodeId}:${profile}`, [sha,generation] = pins[index];
+                const pair = [sha,generation.join(':')];
+                if (key === changed?.key) {
+                    need(sha === changed.sha && pair[1] !== expected.get(key)[1]);
+                    expected.set(key,pair);
+                } else need(equal(pair,expected.get(key)));
+            }
+        };
+        const estate = async () => {
+            await verify();
+            for (const nodeId of transports.keys()) await observe(nodeId);
+            await verifyOwner();
+        };
+        const ready = async previous => {
+            for (const check of checks) {
+                const transport = transports.get(check.nodeId);
+                need(await transport.checkFamilyReadiness({...check, address:previous && check.previousAddress || check.address}) === true,
+                    'REBUILD_READBACK_MISMATCH');
+            }
+        };
+        refusal = reason.PROFILE_GENERATION;
+        await estate();
+        refusal = reason.WINDOW_READINESS;
+        for (const step of familyRestarts) {
+            const key = slot(step);
+            const inspection = await transports.get(step.nodeId).inspectFamilyProfile({profile:step.profile,
+                before:images.get(key).before,generation:expected.get(key)[1]});
+            need(inspection === true);
+        }
+        refusal = reason.PATH_READINESS;
+        await ready(true);
+        const binding = digest(linkSnapshotBytes({kind:'reverse-family-v1', linkId, linkVersion, familyRestarts,
+            roster:composition.nodes.map(card=>[id(card),mainCardBinding(card)]).sort(), cores:[...coreIdentities].sort(),
+            pins:[...expected].sort(),targets:[...images].map(([key,image])=>[key,digest(image.after)]).sort()}));
+        return {binding, familyRestarts, steps:familyRestarts.filter(step=>step.profile === 'main'), async activate() {
+            need(!preview && cutoverOwner(retain)?.nonStale === true,'REBUILD_LOCK_LOST');
+            const done = [];
+            let uncertain = false, committing = false;
+            const replace = async (step, inverse=false) => {
+                const key = slot(step), transport = transports.get(step.nodeId);
+                const image = images.get(key), [before,after] = inverse ? [image.after,image.before] : [image.before,image.after];
+                await verify();
+                await observe(step.nodeId);
+                const generation = expected.get(key)[1];
+                let dispatched = false, failure;
+                try {
+                    need(await transport.replaceFamilyProfile({profile:step.profile,before,after,generation,verify:verifyOwner,
+                        onDispatch(){ dispatched=true; }}) === true && dispatched);
+                } catch (e) {
+                    if (e.remoteOutcomeUncertain || dispatched && !e.remoteProfilePublished && e.code !== 'REBUILD_FAMILY_PROFILE_REFUSED') uncertain = true;
+                    if (!e.remoteProfilePublished || uncertain) throw e;
+                    failure = e;
+                }
+                uncertain = true;
+                await observe(step.nodeId,{key,sha:digest(after)});
+                uncertain = false;
+                if (!inverse) done.push(step);
+                if (failure) throw failure;
+            };
+            const affected = links.filter(row=>String(row.portalNode) === listener);
+            const epoch = randomBytes(16).toString('hex');
+            const mainSha = digest(images.get(`${listener}:main`).after);
+            try {
+                await estate();
+                await recheckCores();
+                await badges();
+                for (const step of familyRestarts) await replace(step);
+                await ready(false);
+                await estate();
+                await transactOnce(Link,Node,async session=>{
+                    await checkSnapshot(session);
+                    await verify({session});
+                    await badges(session);
+                    for (const link of affected) {
+                        const update = id(link) === linkId ? {$set:{...unverified,rebuildApplyEpoch:epoch,
+                            rebuildAppliedMainSha256:mainSha},$unset:{rebuildDesiredEdited:'',rebuildReverseObservation:''}}
+                            : {$set:{rebuildAppliedMainSha256:mainSha}};
+                        const result = await Link.collection.updateOne({_id:link._id,active:true,rebuildApplyEpoch:link.rebuildApplyEpoch,
+                            rebuildAppliedMainSha256:link.rebuildAppliedMainSha256},update,{session});
+                        need(result.acknowledged === true && result.matchedCount === 1,'REBUILD_LINK_CHANGED');
+                    }
+                    await verifyOwner();
+                },()=>{committing=true;});
+                await verifyOwner();
+                const saved = await Link.find({_id:{$in:affected.map(row=>row._id)}})
+                    .select('+rebuildAppliedMainSha256 +rebuildApplyEpoch +rebuildDesiredEdited').read('primary').readConcern('majority').lean();
+                need(saved.length === affected.length && saved.every(row=>row.rebuildAppliedMainSha256 === mainSha) &&
+                    saved.some(row=>id(row) === linkId && row.rebuildApplyEpoch === epoch && !row.rebuildDesiredEdited));
+                await invalidate();
+                return {status:'applied'};
+            } catch (cause) {
+                if (!uncertain && !committing && done.length) {
+                    try {
+                        for (const step of done.reverse()) await replace(step,true);
+                        await ready(true);
+                        await estate();
+                    } catch { uncertain=true; }
+                }
+                if (uncertain || committing) {
+                    retain();
+                    throw Object.assign(error('REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN'),{remoteOutcomeUncertain:true,retryAllowed:false});
+                }
+                if (done.length) return {status:'rolled-back',allowed:false,retryAllowed:false};
+                throw cause;
+            }
+        }};
+    } catch { return refusal; }
+}
+
+module.exports = {inspectPinnedFamily};

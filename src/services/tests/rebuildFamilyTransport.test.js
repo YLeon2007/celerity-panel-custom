@@ -143,9 +143,14 @@ async function fixture(t, profile = 'main', authorityChanges = {}, attest = true
     const exec = Object.assign(async (command, options, guard) => {
         if (command === '/usr/bin/head -c 34 /etc/machine-id') return reply(0, `${machineId}\n`, '');
         events.push('exec-open');
-        assert.equal(!!guard, true);
-        await guard();
-        assert.equal(events.at(-1), 'dispatch');
+        if (command.endsWith("'inspect'")) {
+            assert.equal(guard, undefined);
+            assert.equal(options.stdin, undefined);
+        } else {
+            assert.equal(!!guard, true);
+            await guard();
+            assert.equal(events.at(-1), 'dispatch');
+        }
         assert.match(command, /^exec \/usr\/bin\/timeout /);
         assert.match(command, /^ROOT = "\/"$/m);
         assert.match(command, /^OWNER = 0$/m);
@@ -182,6 +187,19 @@ async function fixture(t, profile = 'main', authorityChanges = {}, attest = true
     return { root, transport, profile, path, before, after, neighbor, events, flags, replace, mode,
         connects: () => connects, calls: () => fs.readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').filter(Boolean) };
 }
+
+test('family preflight checks the running unit and agent without staging or restarting', async t => {
+    const f = await fixture(t, 'main');
+    const generation = stamp(f.path);
+    const check = () => f.transport.inspectFamilyProfile({profile:'main',before:f.before,generation});
+    assert.equal(await check(),true);
+    f.mode('agent-active');
+    assert.equal(await check(),'main-writer');
+    f.mode('failed');
+    assert.equal(await check(),false);
+    assert.equal(stamp(f.path),generation);
+    assert.deepEqual(f.calls(),[]);
+});
 
 for (const profile of ['main', 'bridge']) {
     test(`replaces just ${profile}, preserves file metadata and rolls it back on the same pinned connection`, async t => {

@@ -1449,7 +1449,23 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 let observation=scopedReason.PREDECESSOR;
                 try {
                     const selection=ordinarySelectorPredecessors(composition,preimages,candidates,nodeSelected?req.nodeId:undefined);
-                    if(!selection)return observation;
+                    if(!selection){
+                        if(nodeSelected||naming||states.size||bindings.size||!req.linkId||String(anchor._id)!==req.linkId)return observation;
+                        return await require('./rebuildPinnedFamily').inspectPinnedFamily({
+                            composition,anchor,links,candidates,preimages,Node,Link,transports,linkVersion,coreIdentities,
+                            verify,verifyOwner,checkSnapshot,retain:retainApply,preview:req.preview===true,
+                            async recheckCores(){
+                                const fresh=await observeCompositionCores({ids:nodes,links,roles,transports,anchor});
+                                if(!isDeepStrictEqual(coreIdentities,fresh.coreIdentities)||!isDeepStrictEqual(panelTLS(),composition.panelTls))
+                                    throw fail('REBUILD_PREVIEW_CHANGED');
+                                await verifyTunnelTrust(composition.links,composition.panelTls,transports);
+                            },
+                            async invalidate(){
+                                await cache.invalidateAllSubscriptions();
+                                require('./cascadeService')._invalidateTopologyCache();
+                            },
+                        });
+                    }
                     observation=scopedReason.RELAY_PEERS;
                     if(!ordinaryRelayPeers(selection.portalId,states,bindings,roles))return observation;
                     const {portalId,inboundTag,prior}=selection;

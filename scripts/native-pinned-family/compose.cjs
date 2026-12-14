@@ -49,12 +49,13 @@ function stage(name, family, withoutPin = false) {
     const prepared = input.links.map(preparedLink);
     const profiles = composeRebuildProfiles({ ...input, links: prepared, dialerVersions: new Map(Object.entries(dialerVersions)) });
     const images = Object.fromEntries(profiles.map(({ nodeId, profile, config }) => [
-        `${Object.keys(ids).find(role => ids[role] === nodeId)}-${profile}`, JSON.stringify(config, null, 2),
+        `${Object.keys(ids).find(role => ids[role] === nodeId)}-${profile}`, JSON.stringify(config),
     ]));
     return { name, family, input, preparedKeysByLink: Object.fromEntries(prepared.map(link => [link._id, link._rebuildVless])), images };
 }
 
-process.stdout.write(JSON.stringify({ ids, versions, changingId, primary, extra, uuid,
+module.exports = {preparedLink};
+if (require.main === module) process.stdout.write(JSON.stringify({ ids, versions, changingId, primary, extra, uuid,
     stages: [stage('opening-v4', 4), stage('changed-v6', 6), stage('returned-v4', 4)],
     withoutPin: stage('without-pin', 4, true),
 }));
