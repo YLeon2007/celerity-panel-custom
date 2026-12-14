@@ -41,4 +41,4 @@ function assertRealityFingerprint(link, versions, roles) {
     return fingerprint;
 }
 
-module.exports = { assertRealityFingerprint, realityEndpoints };
+module.exports = { assertRealityFingerprint, realityEndpoints, isRestrictedVersion };

@@ -31,12 +31,17 @@ for (const code of ['REBUILD_LINK_CHANGED', 'REBUILD_CONFLICTING_LINK_LIFECYCLE'
 const clientKey = 'network.rebuildPreview.clientChanges.';
 previewLabels.clientChanges = Object.fromEntries([
     'title', 'review', 'apply', 'warning', 'inbound', 'inboundAdded', 'inboundRemoved', 'changed', 'keyChanged',
-    'applied', 'unconfirmed', 'unavailable', 'namingWarning', 'enabled', 'disabled',
+    'applied', 'unconfirmed', 'unavailable', 'namingWarning', 'fingerprintWarning', 'enabled', 'disabled',
     'sessionChanged', 'previewChanged', 'previewChangedReason', 'observed', 'readbackUnavailable',
 ].map(key => [key, t(clientKey + key)]));
 previewLabels.clientChanges.fields = Object.fromEntries([
-    'tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'privateKey', 'publicKey', 'shortIds', 'flow', 'label', 'uniqueName', 'flag', 'cascadePublication',
+    'tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'privateKey', 'publicKey', 'shortIds', 'flow', 'label', 'uniqueName', 'flag', 'cascadePublication', 'fingerprint',
 ].map(key => [key, t(clientKey + 'fields.' + key)]));
+for (const [key, nodeKey] of Object.entries({
+    fingerprintPool: 'xrayFingerprintModePool', fingerprintVersion: 'xrayFingerprintVersion',
+    fingerprintVersionUnknown: 'xrayFingerprintVersionUnknown', fingerprintRandomWarning: 'xrayFingerprintRandomWarning',
+    fingerprintBlocked: 'xrayFingerprintBlocked',
+})) previewLabels.clientChanges[key] = t('nodes.' + nodeKey);
 previewLabels.clientChanges.status = Object.fromEntries(['online', 'offline', 'error', 'unknown']
     .map(key => [key, t('nodes.status' + key[0].toUpperCase() + key.slice(1))]));
 previewLabels.mainCutover = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.mainCutover : undefined;
@@ -171,4 +176,4 @@ previewLabels.close = t('common.close');
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=fca641fed68aa836"></script>
+<script src="/js/rebuild-preview.js?v=002dce4691eb9c70"></script>

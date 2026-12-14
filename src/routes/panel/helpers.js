@@ -131,6 +131,29 @@ function _parseFingerprintPool(raw) {
     return out;
 }
 
+// Modern forms identify the rows whose fingerprint controls were edited.
+// Accept older forms too, and keep every submitted token for validation.
+function subscriberFingerprintFormPatch(body, parsed) {
+    const explicit = body.xrayFingerprintForm === '1';
+    const list = value => value === undefined ? [] : Array.isArray(value) ? value : [value];
+    const choice = (single, pool) => ({
+        ...(single !== undefined && {fingerprint: single}),
+        ...(pool !== undefined && {fingerprintPool: list(pool).flatMap(part => String(part).split(','))
+            .map(value => value.trim()).filter(Boolean)}),
+    });
+    const edited = new Set(list(body.xray_extra_fingerprintEdited));
+    const ids = list(body.xray_extra_id);
+    const singles = list(body.xray_extra_fingerprint);
+    const pools = list(body.xray_extra_fingerprintPool);
+    return {
+        ...((!explicit || body.xrayFingerprintEdited === '1') && choice(body['xray.fingerprint'], body['xray.fingerprintPool'])),
+        extraInbounds: parsed.extraInbounds.flatMap(row => {
+            const index = ids.indexOf(row.id);
+            return index >= 0 && (!explicit || edited.has(row.id)) ? [{id: row.id, ...choice(singles[index], pools[index])}] : [];
+        }),
+    };
+}
+
 const VLESS_DEFAULTS = {
     vlessEncryption: false,
     vlessEncryptionAuth: 'x25519',
@@ -1349,6 +1372,7 @@ module.exports = {
     connectNodeSSH,
     parseXrayFormFields,
     parseExtraInbounds,
+    subscriberFingerprintFormPatch,
     hasEncryptionState,
     checkVlessEncryption,
     vlessEditCAS,

@@ -93,7 +93,8 @@ function prepareExtraPublication(card, main, change) {
     const prior = exactExtraRows(card);
     if (!prior) return;
     const named = change.named ?? [];
-    if (!Array.isArray(named)) return;
+    const fingerprints = change.fingerprints ?? [];
+    if (!Array.isArray(named) || !Array.isArray(fingerprints) || fingerprints.some(edit => !prior.some(row => row.tag === edit.tag))) return;
     const changed = [...change.added, ...change.edited, ...change.removed, ...named];
     const priorTags = new Set(prior.map(row => row.tag));
     if (new Set(changed).size !== changed.length || changed.some(tag => !subscriberTag(tag) || tag === primaryTag(card)) ||
@@ -119,6 +120,21 @@ function prepareExtraPublication(card, main, change) {
         const client = projectSubscriptionExtra(source[0]);
         client.security ??= inbound[0].streamSettings?.security;
         byTag.set(tag, {tag, client, endpoint, inboundSha256: managedInboundSha256(inbound[0])});
+    }
+    // The membership and naming writers never supply these choices. Keep the
+    // existing fingerprint on settled rows unless the Preview includes it.
+    for (const tag of change.edited) {
+        const row = byTag.get(tag), old = prior.find(item => item.tag === tag).client;
+        if (card.cascadeRole !== 'portal' || row.client.security !== 'reality') continue;
+        for (const field of ['fingerprint', 'fingerprintPool']) {
+            if (Object.hasOwn(old, field)) row.client[field] = old[field];
+            else delete row.client[field];
+        }
+    }
+    for (const {tag, choice} of fingerprints) {
+        const row = byTag.get(tag);
+        if (!row) return;
+        byTag.set(tag, {...row, client: {...row.client, ...choice}});
     }
     // Render in the actual installed inbound order, not reordered draft rows.
     const extras = main.inbounds.flatMap(row => byTag.has(row.tag) ? [byTag.get(row.tag)] : []);

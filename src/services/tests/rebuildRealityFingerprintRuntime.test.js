@@ -1,6 +1,19 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+
+test('subscriber fingerprint checks the effective pool against the portal version', () => {
+    const { fingerprintAllowed, fingerprintValues } = require('../rebuildSubscriberFingerprint');
+    const effective = fingerprintValues({ fingerprint: 'random', fingerprintPool: ['chrome', 'firefox', 'safari'] });
+    assert.deepEqual(effective, ['chrome', 'firefox', 'safari']);
+    for (const version of [undefined, '26.11.9', '26.3.27']) assert.equal(fingerprintAllowed(effective, version), true);
+    for (const version of [undefined, '26.11.9']) {
+        assert.equal(fingerprintAllowed(['chrome', 'random'], version), false);
+        assert.equal(fingerprintAllowed(['random'], version), false);
+    }
+    assert.equal(fingerprintAllowed(['chrome', 'random'], '26.3.27'), true);
+    assert.deepEqual(fingerprintValues({ fingerprint: 'random', fingerprintPool: [] }), ['random']);
+});
 const { createRebuildService } = require('../rebuildService');
 const { createTransport } = require('../rebuildTransport');
 const { assertRealityFingerprint } = require('../rebuildRealityFingerprint');
@@ -289,4 +302,23 @@ test('draft HTTP probes a pinned relay in either role under lock, reports the re
     assert.equal(siblings.mock.callCount(), 4);
     assert.deepEqual(saved, ['firefox']);
     assert.deepEqual(probes, [source, target, target, source, source, target, source, target]);
+});
+
+test('unknown versions keep a newly requested legacy choice in draft with a safe initial publication', () => {
+    const { fingerprintValues, stageSubscriberFingerprints } = require('../rebuildSubscriberFingerprint');
+    const portal = { type: 'xray', cascadeRole: 'portal', ip: '192.0.2.4' };
+    const proposal = { security: 'reality', fingerprint: 'random', extraInbounds: [
+        { id: 'extra', inboundTag: 'extra-tag', security: 'reality', fingerprint: 'android' },
+        { id: 'tls', inboundTag: 'tls-tag', security: 'tls' },
+    ] };
+    const next = structuredClone(proposal);
+    const pending = stageSubscriberFingerprints({ profile: portal, next, patch: proposal });
+    assert.deepEqual(fingerprintValues(next), ['chrome', 'firefox', 'safari']);
+    assert.deepEqual(fingerprintValues(next.extraInbounds[0]), ['chrome', 'firefox', 'safari']);
+    assert.deepEqual(pending.map(row => row.choice.fingerprint), ['random', 'android']);
+    assert.equal(next.extraInbounds[1].fingerprintPool, undefined);
+    const old = structuredClone(proposal);
+    assert.equal(stageSubscriberFingerprints({ profile: portal, next: old, patch: proposal, version: '26.3.27' }), undefined);
+    assert.equal(old.fingerprint, 'random');
+    assert.equal(old.extraInbounds[0].fingerprint, 'android');
 });

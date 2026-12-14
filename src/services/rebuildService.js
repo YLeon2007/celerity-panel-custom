@@ -47,6 +47,8 @@ const {randomBytes,hkdfSync,createHash}=require('node:crypto');
 const {publicFromPrivate}=require('./rebuildClientChanges');
 const {publicationField,appliedExtraRows,prepareExtraPublication,managedInboundSha256,extraEndpointForCard,
     extraNaming,describeExtraNaming,matchesExtraReceipt}=require('./rebuildExtraInboundPublication');
+const {draftField:subscriberFingerprintDraft, isPortal:subscriberPortal, fingerprintAllowed, fingerprintValues,
+    planSubscriberFingerprints, subscriberFingerprintUpdate}=require('./rebuildSubscriberFingerprint');
 const {PRIVATE_KEY_SELECT}=require('../utils/vlessEncryption');
 const {createMembershipRecoveryAdapter}=require('./rebuildMembershipRecoveryAdapter');
 const {profileEvidence,publicationDescriptor,digest:membershipDigest}=require('./rebuildMembershipResolution');
@@ -210,17 +212,21 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     async function observeCompositionCores({ids,links,roles,transports,preflight=(_,fn)=>fn(),anchor}){
         const realityLinks=links.filter(link=>link.tunnelSecurity==='reality');
         const realityIds=new Set(realityLinks.flatMap(link=>Object.values(realityEndpoints(link))));
-        const coreIdentities=new Map(), endpointVersions=new Map();
+        const coreIdentities=new Map(), endpointVersions=new Map(), subscriberVersions=new Map();
         for(const id of ids){
             const transport=transports.get(id);
-            if(!realityIds.has(id)){await preflight(id,()=>transport.requireSupportedCore(),anchor);continue;}
+            if(!realityIds.has(id)){
+                subscriberVersions.set(id,await preflight(id,()=>transport.requireSupportedCore(),anchor));
+                continue;
+            }
             const identity=await preflight(id,()=>transport.requireSupportedCoreIdentity?.(),anchor);
             if(typeof identity?.buildDigest!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(identity.buildDigest))throw fail('REBUILD_XRAY_VERSION_UNKNOWN');
             coreIdentities.set(id,[identity.version,identity.buildDigest]);
             endpointVersions.set(id,identity.version);
+            subscriberVersions.set(id,identity.version);
         }
         for(const link of realityLinks)assertRealityFingerprint(link,endpointVersions,roles);
-        return {coreIdentities,endpointVersions};
+        return {coreIdentities,endpointVersions,subscriberVersions};
     }
 
     async function prepareComposition({nodes,links,ids,states,endpointVersions,readBridgeMain,keyStore=Link}){
@@ -828,12 +834,20 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             isOrdinaryMembershipConsent(req);
         const ordinaryTransports=new Map();
         let clientPublicationCard, clientPublicationMain, extraEditPreimage, editedExtraPublication, preparedClientPublication;
+        let subscriberFingerprints, observedSubscriberVersion;
+        const assertSubscriberFingerprintVersion=async()=>{
+            if(!subscriberFingerprints?.applied.length)return;
+            const version=await transports.get(req.nodeId).requireSupportedCore();
+            if(version!==observedSubscriberVersion||subscriberFingerprints.blocked)throw fail('REBUILD_PREVIEW_CHANGED');
+        };
         const settleExtraPublication=async(publication,session)=>{
             const card=clientPublicationCard;
             const prior=Object.hasOwn(card,publicationField)
                 ? {$eq:card[publicationField],$exists:true} : {$exists:false};
+            const draftCAS=subscriberFingerprints?.applied.length
+                ? {[subscriberFingerprintDraft]:{$eq:card[subscriberFingerprintDraft],$exists:true}} : {};
             const result=await Node.updateOne({_id:card._id,active:true,type:'xray',ip:card.ip,
-                cascadeRole:card.cascadeRole,useCustomConfig:{$ne:true},[publicationField]:prior},
+                cascadeRole:card.cascadeRole,useCustomConfig:{$ne:true},[publicationField]:prior,...draftCAS},
             publication.update,{session,timestamps:false});
             if(result.acknowledged!==true||result.matchedCount!==1)throw fail('REBUILD_LINK_CHANGED');
         };
@@ -984,7 +998,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             async build(ids,links,retirement,singleton,anchor,removalPlan,removed){
                 const needsIpv6=links.some(isIpv6Link);
                 const readNodes=(majority,session)=>{
-                    const query=Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${extraRelayPinField} +${cascadePublicationField}${exactRemoval||!retire&&!req.remove?` +${publicationField}`:''}`);
+                    const query=Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${extraRelayPinField} +${cascadePublicationField}${exactRemoval||!retire&&!req.remove?` +${publicationField}`:''}${nodeSelected&&!retire&&!req.remove?` +${subscriberFingerprintDraft}`:''}`);
                     return (session?query.session(session):majority?query.read('primary').readConcern('majority'):query).lean();
                 };
                 const nodes=ids.length?await readNodes(scopedRead||exactRemoval||publicationConfirmed||needsIpv6):[];
@@ -1114,7 +1128,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 // `links` is the complete desired component, excluding both
                 // the requested removal and any retained deletion tombstones.
-                const {coreIdentities,endpointVersions}=await observeCompositionCores({ids,links,roles,transports,preflight,anchor});
+                const {coreIdentities,endpointVersions,subscriberVersions}=await observeCompositionCores({ids,links,roles,transports,preflight,anchor});
                 const composition=await prepareComposition({nodes:composedNodes,links,ids,states,endpointVersions,keyStore,
                     readBridgeMain:id=>retire?baseline.get(id).main:transports.get(id).read('main')});
                 const {links:preparedLinks,panelTls,usersByNode}=composition;
@@ -1281,17 +1295,30 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         desired:Array.isArray(card.xray?.extraInbounds)?card.xray.extraInbounds:[],
                         applied:extras.length?{v:1,ip:card.ip,extras}:undefined};
                     extraNamingChanges=describeExtraNaming(extras,extraClientRoster.desired);
+                    if(subscriberPortal(card)){
+                        observedSubscriberVersion=subscriberVersions.get(req.nodeId);
+                        extraEditPreimage=await readProfile(req.nodeId,'main');
+                        subscriberFingerprints=planSubscriberFingerprints(card,extraEditPreimage,clientPublicationMain,observedSubscriberVersion);
+                    }
                     const changed=changedRows(extras,clientPublicationMain);
                     const edited=changed.map(row=>row.tag);
                     const named=extraNamingChanges.map(row=>row.tag).filter(tag=>!edited.includes(tag));
-                    if(publicationAuthority!==false&&(edited.length||named.length)){
-                        extraEditPreimage=await readProfile(req.nodeId,'main');
-                        const proven=extras.filter(row=>edited.includes(row.tag)||named.includes(row.tag)).every(row=>{
+                    const fingerprints=subscriberFingerprints?.applied.filter(row=>subscriberFingerprints.edited.includes(row.tag))??[];
+                    if(publicationAuthority!==false&&(edited.length||named.length||subscriberFingerprints?.applied.length)){
+                        extraEditPreimage??=await readProfile(req.nodeId,'main');
+                        const proven=extras.filter(row=>edited.includes(row.tag)||named.includes(row.tag)||fingerprints.some(edit=>edit.tag===row.tag)).every(row=>{
                             const old=extraEditPreimage?.inbounds?.filter(i=>i.tag===row.tag&&i.protocol==='vless');
                             return old?.length===1&&matchesExtraReceipt(row,old[0]);
                         });
                         editedExtraPublication=proven&&prepareExtraPublication(card,clientPublicationMain,
-                            {nodeId:req.nodeId,added:[],removed:[],edited,named});
+                            {nodeId:req.nodeId,added:[],removed:[],edited,named,fingerprints});
+                        if(editedExtraPublication&&subscriberFingerprints?.applied.length){
+                            const update=subscriberFingerprintUpdate(card,subscriberFingerprints);
+                            editedExtraPublication.update={
+                                $set:{...editedExtraPublication.update?.$set,...update.$set},
+                                ...(update.$unset&&{$unset:update.$unset}),
+                            };
+                        }
                         publicationAuthority=editedExtraPublication
                             ? {clientAuthority,extraEdit:{before:extraClientRoster.applied,after:editedExtraPublication.update}} : false;
                     }
@@ -1300,7 +1327,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 return {coreIdentities,kcpVersions,transit,extraRelayScoped,extraRelayPaths,scopedInputRefusal,survivingExits,ipv6Admission,
                     cascadePublication:cascadePlan,
                     ...(exactRemoval&&{removal:removalProjection}),
-                    accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,extraNamingChanges,
+                    accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,extraNamingChanges,subscriberFingerprints,
                     ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true,mayPreserveScopedMembership,relayMembership})}),candidates:candidates.map(p=>{
                     if(p.profile!=='main')return p;
                     const tags=mismatched.get(p.nodeId).filter(tag=>p.config.inbounds.some(i=>i.tag===tag&&i.protocol==='vless'));
@@ -2005,8 +2032,23 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const provider=require('./rebuildMainAuthority').createSerialMainAuthority({...stockInputs,confirmation});
                 return makeSerial(provider)(req.linkId,joined);
             },
-            checkClientAuthority:()=>checkClientAuthority(exactRemoval,{membershipWindow:exactRemoval}),
-            prepareExtraClientPublication(change,relayMembership){
+            async checkClientAuthority(){
+                await checkClientAuthority(exactRemoval,{membershipWindow:exactRemoval});
+                await assertSubscriberFingerprintVersion();
+            },
+            allowsExtraClientPublication(change){
+                if(!subscriberPortal(clientPublicationCard))return true;
+                const rows=clientPublicationCard.xray?.extraInbounds??[];
+                return change.added.every(tag=>{
+                    const row=rows.find(inbound=>inbound.inboundTag===tag);
+                    return row?.security!=='reality'||fingerprintAllowed(fingerprintValues(row),subscriberFingerprints?.version);
+                });
+            },
+            async prepareExtraClientPublication(change,relayMembership){
+                if(subscriberPortal(clientPublicationCard)&&change.added.length){
+                    const version=await transports.get(req.nodeId).requireSupportedCore();
+                    if(version!==observedSubscriberVersion)throw fail('REBUILD_PREVIEW_CHANGED');
+                }
                 const publication=prepareExtraPublication(clientPublicationCard,clientPublicationMain,change);
                 if(!publication)throw fail('REBUILD_PREVIEW_CHANGED');
                 if(relayMembership)publication.update.$set[extraRelayPinField]=relayMembership.pins;
@@ -2015,8 +2057,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             async publishExtraNaming(verify){
                 if(!editedExtraPublication?.update||Link.db!==Node.db)throw fail('REBUILD_PREVIEW_CHANGED');
                 await Link.db.transaction(async session=>{
-                    await checkClientAuthority(true);
+                    await checkClientAuthority(true,subscriberFingerprints?.applied.length?{session}:undefined);
                     await verify();
+                    await assertSubscriberFingerprintVersion();
                     await settleExtraPublication(editedExtraPublication,session);
                 },{writeConcern:{w:'majority'}});
                 await invalidateExtraPublication();
@@ -2149,6 +2192,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(retire){await req.finish?.(session);await verifyApply();}
                     if(publication?.update){
                         if(membership)await membership.verify();
+                        if(subscriberFingerprints?.applied.length){
+                            await checkClientAuthority(true,{session});
+                            await assertSubscriberFingerprintVersion();
+                        }
                         await settleExtraPublication(publication,session);
                     }
                     if(publicationAccepted){

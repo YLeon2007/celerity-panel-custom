@@ -874,3 +874,44 @@ test('API replacement of unrelated Xray fields does not backfill missing legacy 
     assert.equal(rows[0].xray.apiPort, 61004);
     assert.equal(rows[0].xray.realityGuard, undefined);
 });
+
+test('Panel and MCP default only new portal REALITY listeners, render legacy warning and stage updates', async () => {
+    reset();
+    const pool = ['chrome', 'firefox', 'safari'];
+    const draft = 'rebuildSubscriberFingerprintDraft';
+    const page = await request('/panel/nodes/add', { lang: 'ru' });
+    const created = await request('/panel/nodes', { lang: 'ru', form: { ...baseForm, _csrf: token(page.body),
+        cascadeRole: 'portal', xrayFingerprintForm: '1', xrayFingerprintEdited: '0', 'xray.fingerprint': 'random',
+        'xray.fingerprintPool': '', xray_extra_id: 'added-main-extra', xray_extra_port: '8443' } });
+    assert.match(created.location, /^\/panel\/nodes\/[a-f0-9]{24}$/);
+    assert.deepEqual(rows[0].xray.fingerprintPool, pool);
+    assert.deepEqual(rows[0].xray.extraInbounds[0].fingerprintPool, pool);
+    const call = (action, data, id) => mcp.manageNode({ action, data, id: id && String(id) });
+    const mcpNode = await call('create', { name: 'MCP portal', type: 'xray', cascadeRole: 'portal', ip: '198.51.100.90',
+        xray: { fingerprint: 'safari', extraInbounds: [{ id: 'new', inboundTag: 'mcpextra', port: 8444 }] } });
+    assert.equal(mcpNode.success, true);
+    const saved = rows[1];
+    assert.equal(saved.xray.fingerprint, 'safari');
+    assert.deepEqual(saved.xray.fingerprintPool, []);
+    assert.deepEqual(saved.xray.extraInbounds[0].fingerprintPool, pool);
+    saved.xray.fingerprint = 'random';
+    delete saved.xray.fingerprintPool;
+    saved.xrayVersion = '26.11.9';
+    const updated = await call('update', { xray: { fingerprintPool: ['firefox', 'safari'] } }, saved._id);
+    assert.equal(updated.success, true);
+    assert.equal(saved.xray.fingerprint, 'random');
+    assert.equal(Object.hasOwn(saved.xray, 'fingerprintPool'), false);
+    assert.deepEqual(saved[draft][0].choice.fingerprintPool, ['firefox', 'safari']);
+    const render = await request('/panel/nodes/' + saved._id, { lang: 'ru' });
+    assert.equal(render.code, 200);
+    assert.match(render.body, /random не работает с Xray 26\.11\+/);
+    translated(render.body, 'ru', 'nodes.xrayFingerprintDraft');
+    assert.match(render.body, /Последняя известная версия Xray портала: 26\.11\.9/);
+    assert.match(render.body, /name="xrayFingerprintMode" value="pool" checked/);
+    assert.match(render.body, /name="xrayFingerprintEdited" id="xrayFingerprintEdited" value="0"/);
+    const viaApi = await request('/api/nodes/' + saved._id, { method: 'PUT', data: { xray: { fingerprint: 'chrome', fingerprintPool: [] } } });
+    assert.equal(viaApi.code, 200);
+    assert.equal(saved.xray.fingerprint, 'random');
+    assert.equal(saved[draft][0].choice.fingerprint, 'chrome');
+    assert.deepEqual(pushes, []);
+});

@@ -172,7 +172,7 @@ const xrayExtraInboundSchema = new mongoose.Schema({
     // Optional set of fingerprints; when non-empty, one is chosen at random when
     // the subscription cache is (re)built, rotating per cache TTL rather than on
     // every request (overrides the single `fingerprint`).
-    fingerprintPool: { type: [String], default: [] },
+    fingerprintPool: { type: [String], default: undefined },
     alpn: { type: [String], default: [] },
 
     realityDest: { type: String, default: 'www.google.com:443' },
@@ -209,7 +209,7 @@ const xrayConfigSchema = new mongoose.Schema({
     // Optional set of fingerprints; when non-empty, one is chosen at random when
     // the subscription cache is (re)built, rotating per cache TTL rather than on
     // every request (overrides the single `fingerprint`).
-    fingerprintPool: { type: [String], default: [] },
+    fingerprintPool: { type: [String], default: undefined },
     // ALPN — comma-separated or array: h3, h2, http/1.1
     alpn: { type: [String], default: [] },
 
@@ -413,6 +413,8 @@ const hyNodeSchema = new mongoose.Schema({
     // Private Rebuild settlement metadata, separate from replaceable Xray drafts.
     // No default: never infer applied listeners from a legacy document.
     rebuildAppliedExtraInbounds: { type: mongoose.Schema.Types.Mixed, select: false },
+    rebuildSubscriberFingerprintDraft: { type: mongoose.Schema.Types.Mixed, select: false },
+    rebuildSubscriberFingerprintPublished: { type: Boolean, select: false },
     rebuildAppliedCascadePortal: { type: mongoose.Schema.Types.Mixed, select: false },
     // Private guard only, not an applied-state or subscription receipt.
     rebuildExtraInboundRelayExitPins: { type: [String], default: undefined, select: false },

@@ -11,6 +11,7 @@ const INBOUND_FIELDS = [
 ];
 const MAIN_FIELDS = [...INBOUND_FIELDS, 'tlsSource'];
 const EXTRA_FIELDS = [...INBOUND_FIELDS, 'port', 'label', 'uniqueName', 'flag'];
+const FINGERPRINT_FIELDS = ['fingerprint', 'fingerprintPool'];
 
 function pick(source, fields) {
     return Object.fromEntries(fields.filter(field => source[field] !== undefined).map(field => [field, source[field]]));
@@ -25,4 +26,5 @@ function projectSubscriptionXray(xray) {
 }
 
 const projectSubscriptionExtra = inbound => pick(inbound, EXTRA_FIELDS);
-module.exports = { projectSubscriptionXray, projectSubscriptionExtra };
+const projectSubscriptionFingerprint = inbound => pick(inbound || {}, FINGERPRINT_FIELDS);
+module.exports = { projectSubscriptionXray, projectSubscriptionExtra, projectSubscriptionFingerprint };

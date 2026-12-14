@@ -27,7 +27,9 @@ const { withNodeWrite, deleteStockNode, assertNodeEditAllowed, assertNodeExitsUn
 const { stockNodeDeleteProofEnabled } = require('../services/rebuildNodeDeleteGuard');
 const { requirePanelCsrf } = require('./panel/csrf');
 const { rejectForeignExtraInboundExit, carryExtraInboundExits, hasStoredExtraInboundExit } = require('../services/rebuildExtraInboundExitStore');
-const { extraPublicationUnset } = require('../services/rebuildExtraInboundPublication');
+const { extraPublicationUnset, publicationField } = require('../services/rebuildExtraInboundPublication');
+const { draftField: subscriberFingerprintDraft, isPortal: subscriberPortal, stageSubscriberFingerprints } =
+    require('../services/rebuildSubscriberFingerprint');
 const { EXTRA_INBOUND_EXIT_INVALID } = require('../services/rebuildExtraInboundExits');
 const nodeIpv6 = require('../services/rebuildNodeIpv6');
 
@@ -363,13 +365,16 @@ router.post('/', requireScope('nodes:write'), async (req, res) => {
             status: 'offline',
         };
 
-        if (nodeType === 'xray' && xray) {
-            const invalid = sanitizeEncryptionInput(xray, res.locals.t);
+        if (nodeType === 'xray' && (xray || subscriberPortal(nodeData))) {
+            const candidate = xray || {};
+            const invalid = sanitizeEncryptionInput(candidate, res.locals.t);
             if (invalid) return res.status(400).json({ error: invalid });
-            const encryptionError = await settleVlessEncryption(xray, null, nodeData, undefined,
-                vless.takeRegenerateIds(xray), res.locals.t);
+            const draft = stageSubscriberFingerprints({profile: nodeData, next: candidate, patch: xray});
+            if (draft) nodeData[subscriberFingerprintDraft] = draft;
+            const encryptionError = await settleVlessEncryption(candidate, null, nodeData, undefined,
+                vless.takeRegenerateIds(candidate), res.locals.t);
             if (encryptionError) return res.status(400).json({ error: encryptionError });
-            nodeData.xray = xray;
+            nodeData.xray = candidate;
         }
 
         if (nodeType === 'virtual') {
@@ -409,6 +414,7 @@ router.post('/', requireScope('nodes:write'), async (req, res) => {
     } catch (error) {
         if (sendNodeWriteConflict(res, error)) return;
         if (error instanceof RealityGuardInputError) return res.status(400).json({ error: error.message });
+        if (error?.code === 'SUBSCRIBER_FINGERPRINT_INVALID') return res.status(400).json({ error: error.message });
         logger.error(`[Nodes API] Create node error: ${error.message}`);
         res.status(500).json({ error: error.message });
     }
@@ -487,7 +493,7 @@ router.put('/:id', requireScope('nodes:write'), (req, res, next) => {
             const bindGuard = !!updates.xray || guardMode !== undefined;
             const profileEdit = updates.xray || ['type', 'cascadeRole', 'active'].some(key => Object.hasOwn(updates, key));
             const projection = profileEdit
-                ? vless.EDIT_XRAY_SELECT
+                ? `${vless.EDIT_XRAY_SELECT} +${subscriberFingerprintDraft} +${publicationField}`
                 : `type ip virtual${guardMode !== undefined ? ` ${PROFILE_FIELDS} ${MODE_PATH}` : ''}`;
             const existing = (bindGuard || profileEdit ? null : current) ?? await HyNode.findById(req.params.id).select(projection).lean();
             if (!existing) {
@@ -519,7 +525,9 @@ router.put('/:id', requireScope('nodes:write'), (req, res, next) => {
                 const ids = vless.takeRegenerateIds(patch);
                 // Keep legacy replacement semantics. Encryption edits are partial
                 // so adding/rotating a key does not reset the listener or TLS.
-                const next = encryptionEdit ? { ...existing.xray, ...patch } : patch;
+                const fingerprintOnly = subscriberPortal(profile) && Object.keys(patch).length > 0 &&
+                    Object.keys(patch).every(key => ['fingerprint', 'fingerprintPool'].includes(key));
+                const next = encryptionEdit || fingerprintOnly ? { ...existing.xray, ...patch } : { ...patch };
                 // A legacy Xray replacement without an extra-inbound roster
                 // cannot implicitly clear the portal card's routing choices.
                 if (next.extraInbounds === undefined && hasStoredExtraInboundExit(existing.xray)) {
@@ -527,6 +535,9 @@ router.put('/:id', requireScope('nodes:write'), (req, res, next) => {
                 }
                 if (Array.isArray(next.extraInbounds)) next.extraInbounds = next.extraInbounds.map(extra => ({ ...extra }));
                 carryExtraInboundExits(existing.xray, next, { foreign: true });
+                const draft = stageSubscriberFingerprints({previous: existing, profile, next, patch,
+                    version: existing.type === 'xray' ? existing.xrayVersion : undefined});
+                if (!isDeepStrictEqual(draft, existing[subscriberFingerprintDraft])) updates[subscriberFingerprintDraft] = draft;
                 const encryptionError = await settleVlessEncryption(next, existing.xray, profile,
                     existing.type === 'xray' ? existing.xrayVersion : undefined, ids, res.locals.t);
                 if (encryptionError) return { invalid: encryptionError };
@@ -537,7 +548,7 @@ router.put('/:id', requireScope('nodes:write'), (req, res, next) => {
                     next.accessLogs = { ...next.accessLogs, ingestTokenEncrypted: existing.xray.accessLogs.ingestTokenEncrypted };
                 }
                 await assertRebuildVlessEditAllowed(current, existing.xray, next, profile);
-                if ((encryptionOnly && !encryptionEdit) || (current && encryptionEdit && isDeepStrictEqual(existing.xray, next))) {
+                if ((encryptionOnly && !encryptionEdit) || ((fingerprintOnly || current && encryptionEdit) && isDeepStrictEqual(existing.xray, next))) {
                     delete updates.xray;
                 } else updates.xray = next;
             } else if (profileEdit && hasEncryptionState(existing.xray)) {
@@ -586,14 +597,14 @@ router.put('/:id', requireScope('nodes:write'), (req, res, next) => {
         if (!node) return res.status(404).json({ error: 'Node not found' });
 
         // Auto-push config to the node if any config-affecting field changed.
-        const configUpdates = Object.fromEntries(Object.entries(updates).filter(([key]) => key !== MODE_PATH));
+        const configUpdates = Object.fromEntries(Object.entries(updates).filter(([key]) => key !== MODE_PATH && key !== subscriberFingerprintDraft));
         if (Object.keys(configUpdates).length) {
             syncService.schedulePush(node._id, configUpdates);
         }
 
-        // Инвалидируем кэш
-        await invalidateNodesCache();
-        
+        const savedOnlyDraft = Object.keys(updates).length === 1 && Object.hasOwn(updates, subscriberFingerprintDraft);
+        if (!savedOnlyDraft) await invalidateNodesCache();
+
         logger.info(`[Nodes API] Updated node ${node.name}`);
         
         res.json(redactNode(node));
@@ -602,6 +613,7 @@ router.put('/:id', requireScope('nodes:write'), (req, res, next) => {
         // Casting and persistence errors can contain the submitted values.
         if (error instanceof RealityGuardConflictError) return res.status(409).json({ error: error.message });
         if (error instanceof RealityGuardInputError) return res.status(400).json({ error: error.message });
+        if (error?.code === 'SUBSCRIBER_FINGERPRINT_INVALID') return res.status(400).json({ error: error.message });
         logger.error('[Nodes API] Update node failed');
         res.status(500).json({ error: 'Failed to update node' });
     }

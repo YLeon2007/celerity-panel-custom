@@ -52,7 +52,14 @@ function fixture(t) {
             const source = filter.cascadeRole === 'bridge' ? gateways : rows;
             return structuredClone(source.filter(row => !filter._id || filter._id.$in.includes(row._id))
                 .map(row => Object.fromEntries(fields.split(/\s+/).map(key => key.replace(/^\+/, '')).concat('_id')
-                    .filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]]))));
+                    .filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]])))
+                .map(projected => {
+                    if (!fields.includes('xray.fingerprint') || projected.xray) return projected;
+                    const sourceRow = source.find(row => row._id === projected._id);
+                    const xray = sourceRow?.xray || {};
+                    return { ...projected, xray: Object.fromEntries(['fingerprint', 'fingerprintPool']
+                        .filter(key => Object.hasOwn(xray, key)).map(key => [key, xray[key]])) };
+                }));
         } };
         return query;
     });
@@ -233,4 +240,34 @@ test('duplicate route labels get distinct client tags and keep their manifest ID
     assert.deepEqual(nodes[0].inbounds.map(i => [i.inboundId, i.expectedTag]), [
         [`main@${id(1)}`, tags[0]], [`main@${id(2)}`, tags[1]], ['extra:settled', tags[2]],
     ]);
+});
+
+test('perExit subscriptions use applied primary and extra fingerprints across warm caches', async t => {
+    const { node, request, bodies, active } = fixture(t);
+    const draft = 'rebuildSubscriberFingerprintDraft';
+    const published = 'rebuildSubscriberFingerprintPublished';
+    const read = async () => {
+        const [status, body] = await request('raw');
+        assert.equal(status, 200);
+        return uris(body).map(uri => [uri.username, uri.searchParams.get('fp')]);
+    };
+    node[field] = snapshot('both');
+    node.xray.security = 'reality';
+    node.xray.fingerprint = 'random';
+    const extra = node.rebuildAppliedExtraInbounds.extras[0].client;
+    extra.security = 'reality';
+    extra.fingerprint = 'random';
+    const original = expected.map(uuid => [uuid, 'random']);
+    assert.deepEqual(await read(), original);
+    node[draft] = [{ id: null, choice: { fingerprint: 'safari', fingerprintPool: [] } }];
+    assert.deepEqual(await read(), original);
+    assert.equal(bodies.size, 1);
+    assert.equal(active()[0][draft], undefined);
+    node[published] = true;
+    Object.assign(node.xray, { fingerprint: 'random', fingerprintPool: ['safari'] });
+    Object.assign(extra, { fingerprint: 'firefox' });
+    assert.deepEqual(await read(), [[uuid, 'safari'], [routed(1), 'safari'], [uuid, 'firefox']]);
+    assert.equal(active()[0].xray.fingerprint, 'random');
+    assert.equal(active()[0].xray.fingerprintPool, undefined);
+    assert.equal(bodies.size, 2);
 });

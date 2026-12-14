@@ -13,7 +13,7 @@
     const oneLine = value => typeof value === 'string' ? value.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, ' ').trim().slice(0, 120) : '';
     const validPort = value => Number.isInteger(value) && value > 0 && value <= 65535;
     const namingFields = ['label', 'uniqueName', 'flag'];
-    const clientFields = ['tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'privateKey', 'publicKey', 'shortIds', 'flow', 'cascadePublication', ...namingFields];
+    const clientFields = ['tag', 'port', 'protocol', 'transport', 'security', 'dest', 'sni', 'keys', 'privateKey', 'publicKey', 'shortIds', 'flow', 'cascadePublication', 'fingerprint', ...namingFields];
     const hiddenClientFields = new Set(['keys', 'privateKey', 'publicKey', 'shortIds']);
     const publicationCodes = new Set(['REBUILD_PUBLICATION_INVALID', 'REBUILD_PUBLICATION_UNSUPPORTED', 'REBUILD_PUBLICATION_STALE']);
     const publicationRouteId = value => Number.isInteger(value) && value >= 1 && value <= 4095;
@@ -29,7 +29,13 @@
         publicProbeUrl(settings.probeUrl) &&
         typeof settings.probeInterval === 'string' && /^\d{1,5}(?:ms|s|m|h)(?![\s\S])/.test(settings.probeInterval));
 
+    const fingerprints = new Set(['chrome', 'firefox', 'safari', 'ios', 'android', 'edge', '360', 'qq', 'random', 'randomized', 'unknown']);
     function clientValue(field, value, copy) {
+        if (field === 'fingerprint') {
+            if (Array.isArray(value)) return value.length > 0 && value.length <= fingerprints.size && value.every(item => fingerprints.has(item))
+                ? `${copy.fingerprintPool} (${value.join(', ')})` : null;
+            return fingerprints.has(value) ? value : null;
+        }
         if (field === 'uniqueName') return typeof value === 'boolean' ? (value ? copy.enabled : copy.disabled) : null;
         if (field === 'label' || field === 'flag') return typeof value === 'string' ? oneLine(value) || '—' : null;
         if (value == null || value === '') return '—';
@@ -82,6 +88,7 @@
                     const hidden = hiddenClientFields.has(field);
                     const before = hidden ? null : clientValue(field, change.before, copy);
                     const after = hidden ? null : clientValue(field, change.after, copy);
+                    if (field === 'fingerprint' && (!copy.fields.fingerprint || !copy.fingerprintPool || before === null || after === null)) return null;
                     const label = copy.fields[field] || copy.fields.keys;
                     fields.push(`  • ${label}: ${hidden ? (field === 'keys' ? copy.keyChanged : copy.changed)
                         : before === null || after === null || before === after ? copy.changed : `${before} → ${after}`}`);
@@ -819,6 +826,18 @@
             text.warning = [publicationRefused && operationErrorText({ code: publicationCode }), !publication && labels.unavailable,
                 publication?.direct && labels.cascadePublication.directWarning, text.warning].filter(Boolean).join('\n\n');
         }
+        const fingerprint = report.subscriberFingerprints;
+        if (fingerprint && report.nodes.some(row => row.nodeId === fingerprint.nodeId) && copy) {
+            const version = typeof fingerprint.version === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(fingerprint.version)
+                ? fingerprint.version : copy.fingerprintVersionUnknown;
+            const warning = Array.isArray(fingerprint.warnings) && fingerprint.warnings.map(row => {
+                const tag = oneLine(row?.tag);
+                return tag && validPort(row.port) ? `${tag} : ${row.port}` : '';
+            }).filter(Boolean).join(', ');
+            text.warning = [copy.fingerprintVersion?.replace('{version}', version),
+                warning && `${warning} — ${copy.fingerprintRandomWarning}`,
+                fingerprint.blocked && copy.fingerprintBlocked, text.warning].filter(Boolean).join('\n\n');
+        }
         const ipv6Blocked = Object.hasOwn(report, 'ipv6Refusal');
         if (ipv6Blocked) {
             const reason = ['REBUILD_IPV6_ADDRESS_REQUIRED', 'REBUILD_IPV6_TRANSPORT_UNSUPPORTED',
@@ -847,7 +866,7 @@
             text.warning = [text.warning, reason && `${reason}${node}`, describeHold(labels, report.transitRefusal, lookupNode)].filter(Boolean).join('\n\n');
         }
         if (report.noChanges === true && !removing) text.details = [labels.scopedNoChanges, text.details].filter(Boolean).join('\n\n');
-        const blocked = !publication || publicationRefused || ipv6Blocked || removalRefused || Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||
+        const blocked = !publication || publicationRefused || fingerprint?.blocked === true || ipv6Blocked || removalRefused || Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||
             Boolean(report.transitRefusal) || report.nodes.some(node => node.routingServiceRequired === true) || fallbacks === null ||
             (removing ? report.removal !== true || report.nodes.length === 0 : report.removal === true);
         const hasClientChanges = text.protectedChanged || report.protectedChanged === true ||
@@ -869,9 +888,11 @@
         }
         const title = allowed ? (removing ? labels.removeTitle : labels.deployTitle) : labels.refused;
         if (clientLines) {
-            const namingOnly = report.clientChanges.every(row => row.inbounds.every(inbound =>
-                inbound.changes.every(change => namingFields.includes(change.field))));
-            text.warning = [namingOnly ? copy.namingWarning : copy.warning, text.warning].filter(Boolean).join('\n\n');
+            const fields = report.clientChanges.flatMap(row => row.inbounds.flatMap(inbound => inbound.changes.map(change => change.field)));
+            const namingOnly = fields.every(field => namingFields.includes(field));
+            const subscriberSettingsOnly = !namingOnly && fields.every(field => field === 'fingerprint' || namingFields.includes(field));
+            const warning = namingOnly ? copy.namingWarning : subscriberSettingsOnly ? copy.fingerprintWarning : copy.warning;
+            text.warning = [warning, text.warning].filter(Boolean).join('\n\n');
         }
         if (removalRefused) text.warning = [refusal?.message || labels.unavailable, text.warning].filter(Boolean).join('\n\n');
         const applyLabel = optIn ? (removing ? removalCopy.review : copy.review) : removing ? labels.remove : labels.apply;

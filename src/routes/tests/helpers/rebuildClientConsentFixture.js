@@ -26,7 +26,7 @@ const oldSni = 'old-cover.fixture.invalid', newSni = 'new-cover.fixture.invalid'
 const uuid = n => `00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const machineId = 'a'.repeat(32), backupId = 'b'.repeat(32);
 const extra = { id:'extra-card', inboundTag:'managed-extra', port:45001, security:'none', transport:'tcp' };
-const query = get => ({ select() { return this; }, read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; },
+const query = get => ({ select() { return this; }, read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; }, session() { return this; },
     lean: async () => structuredClone(get()) });
 
 function mount(t, { installed = false, draft = false, empty = false, subscription = false, extraInstalled = false,
@@ -110,14 +110,26 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
                 [P,card.active,card.type,card.ip,card.cascadeRole]);
             assert.deepEqual(filter[publicationField],Object.hasOwn(card,publicationField)
                 ? {$eq:card[publicationField],$exists:true} : {$exists:false});
-            assert.deepEqual(Object.keys(update.$set ?? update.$unset),[publicationField]);
+            if(filter.rebuildSubscriberFingerprintDraft)assert.deepEqual(filter.rebuildSubscriberFingerprintDraft,
+                {$eq:card.rebuildSubscriberFingerprintDraft,$exists:true});
+            assert.ok([...Object.keys(update.$set ?? {}),...Object.keys(update.$unset ?? {})].every(field=>
+                [publicationField,'rebuildSubscriberFingerprintDraft','rebuildSubscriberFingerprintPublished',
+                    'xray.fingerprint','xray.fingerprintPool'].includes(field)||/^xray\.extraInbounds\.\d+\.fingerprint(?:Pool)?$/.test(field)));
             if (update.$set?.[publicationField]?.extras.some(row =>
                 !card[publicationField]?.extras.some(old => old.tag === row.tag && old.inboundSha256 === row.inboundSha256))) {
                 assert.ok(trace.includes(`readback:${P}:main`));
             }
             if (hooks.refusePublication) return {acknowledged:true,matchedCount:0};
-            if(update.$set)card[publicationField]=structuredClone(update.$set[publicationField]);
-            else delete card[publicationField];
+            const slot = field => {
+                const parts = field.split('.'), key = parts.pop();
+                return [parts.reduce((target,segment)=>target[segment],card),key];
+            };
+            for(const [field,value] of Object.entries(update.$set ?? {})){
+                const [target,key]=slot(field); target[key]=structuredClone(value);
+            }
+            for(const field of Object.keys(update.$unset ?? {})){
+                const [target,key]=slot(field); delete target[key];
+            }
             trace.push('extra:settle');
             return {acknowledged:true,matchedCount:1};
         }};
@@ -150,7 +162,7 @@ function mount(t, { installed = false, draft = false, empty = false, subscriptio
                 held();await verify?.();
                 const {stdin}=opts;
                 if(cmd==='/usr/bin/head -c 34 /etc/machine-id')return ok(`${machineId}\n`);
-                if(cmd==='/usr/local/bin/xray version')return ok('Xray 26.11.9 (fixture)\n');
+                if(cmd==='/usr/local/bin/xray version')return ok(`Xray ${hooks.coreVersion ?? '26.11.9'} (fixture)\n`);
                 if(cmd.startsWith('if test -f ')){
                     const p=cmd.includes(BRIDGE)?'bridge':'main';
                     if(restarted)trace.push(`readback:${node}:${p}`);

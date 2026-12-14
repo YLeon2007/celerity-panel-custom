@@ -168,7 +168,7 @@ function form(node) {
         body[`xray.${key}`] = String(node.xray[key] ?? '');
     }
     for (const key of ['alpn', 'fingerprintPool', 'realitySni', 'realityShortIds']) {
-        body[`xray.${key}`] = node.xray[key].join(', ');
+        body[`xray.${key}`] = (node.xray[key] || []).join(', ');
     }
     body['xray.manualKey'] = '***SET***';
     return body;
@@ -512,9 +512,29 @@ test('unknown save outcome does not authorize push or pool cleanup', async () =>
     const body = form(node);
     body.ip = '198.51.100.20'; body.port = '8443';
     const response = await post(body);
-    assert.match(response.headers.get('location'), /modeled%20save%20outcome%20unknown/);
+    assert.match(response.headers.get('location'), /Failed%20to%20update%20node/);
     assert.deepEqual(rows, before);
     assert.equal(dispatches.length, 0);
     assert.equal(closed, 0);
     pool.removeConnection(ID, 'fixture cleanup');
+});
+
+test('portal form retains the legacy absent pool and stages an explicit selection without dispatch', async () => {
+    const node = reset({ xrayVersion: '26.11.9' });
+    const draft = 'rebuildSubscriberFingerprintDraft';
+    const ordinary = { ...form(node), xrayFingerprintForm: '1', xrayFingerprintEdited: '0' };
+    ordinary.comment = 'Unrelated edit';
+    const first = await post(ordinary);
+    assert.equal(first.headers.get('location'), '/panel/nodes');
+    assert.equal(Object.hasOwn(rows[0].xray, 'fingerprintPool'), false);
+    assert.equal(Object.hasOwn(rows[0], draft), false);
+    const response = await post({ ...ordinary, xrayFingerprintEdited: '1', 'xray.fingerprintPool': 'chrome,random' });
+    assert.equal(response.headers.get('location'), '/panel/nodes');
+    assert.deepEqual(rows[0][draft], [{ id: null, tag: node.xray.inboundTag,
+        choice: { fingerprint: 'chrome', fingerprintPool: ['chrome', 'random'] } }]);
+    assert.equal(rows[0].xray.fingerprint, 'random');
+    assert.equal(Object.hasOwn(rows[0].xray, 'fingerprintPool'), false);
+    assert.equal(dispatches.length, 0);
+    await post({ ...ordinary, xrayFingerprintEdited: '1', 'xray.fingerprintPool': '' });
+    assert.equal(Object.hasOwn(rows[0], draft), false, 'reselecting the applied value clears the pending draft');
 });

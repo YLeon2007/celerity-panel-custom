@@ -7,8 +7,9 @@
     const e = extra || {};
     const transport = e.transport || 'tcp';
     const security = e.security || 'reality';
-    const fingerprint = e.fingerprint || 'random';
-    const fingerprintPool = e.fingerprintPool || [];
+    const fpChoice = locals.fingerprintView || e;
+    const fingerprint = fpChoice.fingerprint || 'random';
+    const fingerprintPool = fpChoice.fingerprintPool || [];
     const fpMode = fingerprintPool.length > 0 ? 'pool' : 'single';
     const fingerprintList = ['chrome','firefox','safari','ios','android','edge','360','qq','random','randomized'];
     const fpLabel = (f) => f === 'ios' ? 'iOS' : (f === 'qq' ? 'QQ' : (f === '360' ? '360' : f.charAt(0).toUpperCase() + f.slice(1)));
@@ -118,10 +119,13 @@
         <div class="form-row">
             <div class="form-group">
                 <label><%= t('nodes.xrayFingerprint') %></label>
-                <select class="extra-fp-mode" onchange="updateExtraFingerprintModeUI(this)">
+                <input type="hidden" class="extra-fp-edited" name="xray_extra_fingerprintEdited" value="">
+                <select class="extra-fp-mode" onchange="editExtraSubscriberFingerprint(this)">
                     <option value="single" <%= fpMode === 'single' ? 'selected' : '' %>><%= t('nodes.xrayFingerprintModeSingle') %></option>
                     <option value="pool" <%= fpMode === 'pool' ? 'selected' : '' %>><%= t('nodes.xrayFingerprintModePool') %></option>
                 </select>
+                <% if (fpChoice.pending) { %><p class="hint"><%= t('nodes.xrayFingerprintDraft') %></p><% } %>
+                <p class="hint fp-random-warning" data-saved="<%= fpChoice.warnsRandom === true %>" <%= fpChoice.warnsRandom ? '' : 'hidden' %>><%= t('nodes.xrayFingerprintRandomWarning') %></p>
             </div>
             <div class="form-group extra-alpn-group" style="<%= security === 'tls' ? '' : 'display:none' %>">
                 <label><%= t('nodes.xrayAlpn') %></label>
@@ -132,7 +136,7 @@
         <%# Single fingerprint — always submitted (one per row) so the parallel
             xray_extra_*[] arrays stay index-aligned; ignored when pool is used. %>
         <div class="form-group extra-fp-single" style="<%= fpMode === 'single' ? '' : 'display:none' %>">
-            <select name="xray_extra_fingerprint">
+            <select name="xray_extra_fingerprint" onchange="editExtraSubscriberFingerprint(this)">
                 <% fingerprintList.forEach(function(f) { %>
                     <option value="<%= f %>" <%= fingerprint === f ? 'selected' : '' %>><%= fpLabel(f) %></option>
                 <% }); %>
@@ -146,7 +150,7 @@
                 <% fingerprintList.forEach(function(f) { %>
                     <label class="fp-checkbox">
                         <input type="checkbox" class="extra-fp-pool-cb" value="<%= f %>"
-                               <%= fingerprintPool.indexOf(f) !== -1 ? 'checked' : '' %> onchange="syncExtraFingerprintPool(this)">
+                               <%= fingerprintPool.indexOf(f) !== -1 ? 'checked' : '' %> onchange="editExtraSubscriberFingerprint(this)">
                         <span><%= fpLabel(f) %></span>
                     </label>
                 <% }); %>

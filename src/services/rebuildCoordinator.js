@@ -302,7 +302,7 @@ async function runGraph(d, req, retire = false) {
             if(needsIpv6&&!req.preview&&!confirmedLinks)throw beforeDeleteDispatch(fail('REBUILD_PREVIEW_REQUIRED'));
             progress?.success();
             progress?.start('servers');
-            const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped:relayGuard,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,extraNamingChanges,
+            const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped:relayGuard,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,extraNamingChanges,subscriberFingerprints,
                 ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership,lifecycleCard,scopedInputRefusal,survivingExits,removal,
                 ipv6Admission,ipv6Refusal,cascadePublication}=
                 await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor,removalPlan,removed));
@@ -444,7 +444,24 @@ async function runGraph(d, req, retire = false) {
                     clientPatch.push([req.nodeId,'extra-naming',patch]);
                 }
             }
-            const protectedChanged=profileClientsChanged||!!naming||publicationChanged;
+            const fingerprintChanged=!!subscriberFingerprints?.changes.length;
+            let fingerprintBlocked=subscriberFingerprints?.blocked===true;
+            if(fingerprintChanged){
+                let row=clientChanges.find(change=>change.nodeId===req.nodeId);
+                if(!row){
+                    row={nodeId:req.nodeId,nodeName:d.nodeName?.(req.nodeId)??'',inbounds:[]};
+                    clientChanges.push(row);
+                }
+                for(const {tag,port,before,after} of subscriberFingerprints.changes){
+                    let inbound=row.inbounds.find(value=>value.tag===tag);
+                    if(!inbound){inbound={tag,port,changes:[]};row.inbounds.push(inbound);}
+                    inbound.changes.push({field:'fingerprint',before,after});
+                }
+                const {version,applied}=subscriberFingerprints;
+                clientPatch.push([req.nodeId,'subscriber-fingerprint',version,applied]);
+                fingerprint.update(linkSnapshotBytes({subscriberFingerprints:{version,applied,blocked:fingerprintBlocked}}));
+            }
+            const protectedChanged=profileClientsChanged||!!naming||publicationChanged||fingerprintChanged;
             let clientExtraChange;
             if(nodeSelected&&memberships.length===1&&memberships[0].nodeId===req.nodeId&&
                 extraClientRoster?.nodeId===req.nodeId&&typeof d.prepareExtraClientPublication==='function'&&
@@ -463,6 +480,10 @@ async function runGraph(d, req, retire = false) {
                         fingerprint.update(linkSnapshotBytes({clientMembership:extraClientRoster}));
                         clientPatch.push([nodeId,kind,tag,inbound]);
                         clientExtraChange={nodeId,added:kind==='added'?[tag]:[],removed:kind==='removed'?[tag]:[],edited:[]};
+                        if(d.allowsExtraClientPublication?.(clientExtraChange)===false){
+                            fingerprintBlocked=true;
+                            clientExtraChange=undefined;
+                        }
                     }
                 }
             }
@@ -532,7 +553,7 @@ async function runGraph(d, req, retire = false) {
                 }
             }
             const accountExitPreviewOnly=accountScope&&!accountActivation;
-            const namingOnly=!!naming&&exactProfiles&&!profileClientsChanged&&!retire&&!req.remove&&!removed.length&&
+            const namingOnly=(!!naming||fingerprintChanged)&&exactProfiles&&!profileClientsChanged&&!retire&&!req.remove&&!removed.length&&
                 !accountScope&&!kcpVersions?.length&&!scopedConfirmation&&typeof d.publishExtraNaming==='function';
             let ordinaryScoped, scopedRefusal;
             if((extraRelayScoped||scopedConfirmation)&&!lifecycleRefusal&&!ordinaryLifecycle&&!namingOnly){
@@ -609,7 +630,8 @@ async function runGraph(d, req, retire = false) {
             // The fixed-roster pair writer is never a fallback for Add/Drop.
             const publicationSupported=!publicationChanged||cascadePublication.enabled&&!!explicitAnchor&&!nodeSelected&&
                 !retire&&!req.remove&&!removed.length&&!scoped&&!scopedConfirmation&&!accountScope&&!memberships.length;
-            const admissible=publicationSupported&&(!!removalMembership||(!memberships.length||!!ordinaryLifecycle)&&protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
+            const admissible=publicationSupported&&!fingerprintBlocked&&(!fingerprintChanged||!memberships.length&&!ordinaryScoped)&&
+                (!!removalMembership||(!memberships.length||!!ordinaryLifecycle)&&protectedChanged&&safeClients&&clientPatch.length>0&&!retire&&!req.remove&&!removed.length&&
                 (!naming||namingOnly||profileClientsChanged||nodeRoutingOnly||!!ordinaryScoped)&&
                 (!scoped||!!ordinaryLifecycle?.activateMembership||namingOnly||ordinaryScoped&&!!naming)&&
                 !accountScope&&!routingNodes.size&&singletonCompatible&&(nodeSelected||!!explicitAnchor)&&clientAuthority!==false);
@@ -628,7 +650,7 @@ async function runGraph(d, req, retire = false) {
             }
             const stale=req.expectedPreview!==undefined&&req.expectedPreview!==previewId;
             const clientAccepted=accepts&&!stale&&consent!==undefined&&req.acceptClientChanges===consent;
-            const result={allowed:(!memberships.length||!!ordinaryLifecycle||!!removalMembership)&&!accountExitPreviewOnly&&!transitBlocked&&singletonCompatible&&
+            const result={allowed:!fingerprintBlocked&&(!memberships.length||!!ordinaryLifecycle||!!removalMembership)&&!accountExitPreviewOnly&&!transitBlocked&&singletonCompatible&&
                 (!protectedChanged||clientAccepted)&&!routingNodes.size&&(!exactRemoval||safeClients),nodes:report,previewId};
             if(ipv6Checks)result.ipv6Checks=ipv6Checks;
             if(exactRemoval){
@@ -644,6 +666,10 @@ async function runGraph(d, req, retire = false) {
             if(extra?.changes.length)result.extraInboundExitChanges=extra.changes;
             if(extraRelayPaths?.length)result.extraInboundRelayPaths=extraRelayPaths;
             if(clientChanges.length)result.clientChanges=clientChanges;
+            if(subscriberFingerprints&&(fingerprintChanged||fingerprintBlocked||subscriberFingerprints.warnings.length)){
+                result.subscriberFingerprints={nodeId:req.nodeId,version:subscriberFingerprints.version,
+                    warnings:subscriberFingerprints.warnings,blocked:fingerprintBlocked};
+            }
             if(publicationChanged){
                 result.cascadePublications=publicationChanges.map(({nodeId,before,after})=>({nodeId,before,after}));
                 if(!publicationSupported)result.cascadePublicationRefusal='REBUILD_PUBLICATION_UNSUPPORTED';
@@ -702,7 +728,7 @@ async function runGraph(d, req, retire = false) {
                     allowed:false,nodes:report,...(exactRemoval&&{removal:true}),
                 }));
             }
-            if(admissible&&accepts&&stale){
+            if((admissible||fingerprintChanged||fingerprintBlocked)&&accepts&&stale){
                 if(kcpVersions?.length)refuseStaleKcpPreview();
                 throw previewRefusal('REBUILD_PREVIEW_CHANGED',result);
             }
@@ -842,7 +868,7 @@ async function runGraph(d, req, retire = false) {
             if(ordinaryLifecycle?.activateMembership){
                 if(!confirmedLinks||!clientAccepted)throw fail('REBUILD_PREVIEW_REQUIRED');
                 progress?.start('prepare');
-                d.prepareExtraClientPublication(lifecycle.change,lifecycle.relayMembership);
+                await d.prepareExtraClientPublication(lifecycle.change,lifecycle.relayMembership);
                 const status=await ordinaryLifecycle.activateMembership({desired,removed,retirement,candidates,clientAccepted},d.finish);
                 // The owning Apply callback must return normally and dispose
                 // its transports before the lock can attest handback.

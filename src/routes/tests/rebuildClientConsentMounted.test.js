@@ -372,3 +372,144 @@ test('an extra inbound flag is a subscriber naming change that publishes with co
     assert.equal(node[publicationField].extras[0].client.flag,'🇱🇻');
     assert.equal(name(await subscribeRaw(f)),`🇱🇻 ${oldLabel}`);
 });
+
+const fingerprintDraft = 'rebuildSubscriberFingerprintDraft';
+
+for (const failure of [null, 'stale-draft', 'version-changed', 'settlement-refused']) {
+    test(`mounted REALITY subscription update preserves prior publication until confirmed (${failure ?? 'success and inverse'})`, async t => {
+        const f = mount(t, { subscription: true, extraInstalled: true,
+            extraNaming: { security: 'reality', fingerprint: 'random', ...(() => {
+                const { privateKey, publicKey } = generateX25519KeysLocal();
+                return { realityPrivateKey: privateKey, realityPublicKey: publicKey };
+            })() } });
+        const node = f.cards.find(card => card._id === P), selector = { nodeId: P };
+        node.xray.fingerprint = 'random';
+        node.xrayVersion = '26.3.27'; // Actual core observation takes precedence.
+        const request = async () => {
+            const response = await f.send('/api/files/fixture-token?format=raw');
+            assert.equal(response.status, 200);
+            return response.body.split('\n').filter(line => line.startsWith('vless://')).map(line => new URL(line))
+                .filter(url => [String(node.port), String(extra.port)].includes(url.port)).map(url => url.searchParams.get('fp'));
+        };
+        const old = ['random', 'random'];
+        assert.deepEqual(await request(), old);
+        node[fingerprintDraft] = [
+            { id: null, tag: 'clients', choice: { fingerprint: 'chrome', fingerprintPool: ['safari'] } },
+            { id: extra.id, tag: extra.inboundTag, choice: { fingerprint: 'firefox', fingerprintPool: [] } },
+        ];
+        const { status, body } = await f.preview(selector);
+        assert.equal(status, 200);
+        assert.ok(body.acceptClientChanges, JSON.stringify(body));
+        assert.equal(body.subscriberFingerprints.version, '26.11.9');
+        assert.deepEqual(body.subscriberFingerprints.warnings.map(row => row.tag), ['clients', extra.inboundTag]);
+        assert.deepEqual(body.clientChanges[0].inbounds.flatMap(row => row.changes), [
+            { field: 'fingerprint', before: 'random', after: ['safari'] },
+            { field: 'fingerprint', before: 'random', after: 'firefox' },
+        ]);
+        assert.deepEqual(await request(), old, 'warm subscription body is unchanged before consent');
+        assert.equal((await f.confirm({ ...body, acceptClientChanges: undefined }, selector)).status, 409);
+        assert.deepEqual(await request(), old);
+        assert.deepEqual(f.trace, []);
+        if (failure === 'stale-draft') node[fingerprintDraft][1].choice.fingerprint = 'safari';
+        if (failure === 'version-changed') f.hooks.coreVersion = '26.3.27';
+        if (failure === 'settlement-refused') f.hooks.refusePublication = true;
+        const applied = await f.confirm(body, selector);
+        if (failure) {
+            assert.equal(applied.status, 409);
+            assert.deepEqual(await request(), old);
+            assert.ok(node[fingerprintDraft]);
+            assert.deepEqual(f.trace, []);
+            return;
+        }
+        assert.equal(applied.status, 200, JSON.stringify(applied.body));
+        assert.deepEqual(await request(), ['safari', 'firefox']);
+        assert.equal(Object.hasOwn(node, fingerprintDraft), false);
+        assert.ok(!f.trace.some(row => row.startsWith('stage:') || row.startsWith('put:')));
+        assert.ok(f.trace.indexOf('nodes:invalidate') > f.trace.indexOf('commit'));
+        assert.equal((await f.confirm(body, selector)).status, 409);
+        f.hooks.coreVersion = '26.3.27';
+        node[fingerprintDraft] = [{ id: null, tag: 'clients', choice: { fingerprint: 'random', fingerprintPool: [] } }];
+        const inverse = (await f.preview(selector)).body;
+        assert.equal(inverse.subscriberFingerprints.version, '26.3.27');
+        assert.equal((await f.confirm(inverse, selector)).status, 200);
+        assert.deepEqual(await request(), ['random', 'firefox']);
+    });
+}
+
+test('mounted Preview withholds consent for a mixed pool on observed 26.11.9', async t => {
+    const f = mount(t), card = f.cards.find(row => row._id === P);
+    card.xrayVersion = '26.3.27';
+    card[fingerprintDraft] = [{ id: null, tag: 'clients', choice: { fingerprint: 'chrome', fingerprintPool: ['safari', 'random'] } }];
+    const { status, body } = await f.preview({ nodeId: P });
+    assert.equal(status, 200);
+    assert.equal(body.allowed, false);
+    assert.equal(body.acceptClientChanges, undefined);
+    assert.equal(body.subscriberFingerprints.blocked, true);
+    assert.deepEqual(f.trace, []);
+});
+
+test('the shipped Preview renders mounted fingerprint changes and cancellation leaves both versions pending', async t => {
+    const { readFileSync } = require('node:fs');
+    const { join } = require('node:path');
+    const { createHash } = require('node:crypto');
+    const vm = require('node:vm'), ejs = require('ejs');
+    const f = mount(t), card = f.cards.find(row => row._id === P);
+    card.xray.fingerprint = 'random';
+    card[fingerprintDraft] = [{ id: null, tag: 'clients', choice: { fingerprint: 'chrome', fingerprintPool: ['chrome', 'safari'] } }];
+    const report = (await f.preview({ nodeId: P })).body;
+    assert.ok(report.acceptClientChanges);
+    const root = join(__dirname, '../../..');
+    const asset = readFileSync(join(root, 'public/js/rebuild-preview.js'));
+    const locale = require('../../locales/ru.json');
+    const html = await ejs.renderFile(join(root, 'views/partials/rebuild-preview.ejs'), {
+        lang: 'ru', t: key => require('../../middleware/i18n').t(key, 'ru'), locales: locale,
+    });
+    assert.ok(html.includes(`/js/rebuild-preview.js?v=${createHash('sha256').update(asset).digest('hex').slice(0, 16)}`));
+    const slots = Object.fromEntries(['Title', 'Details', 'Warning', 'Apply', 'Cancel', 'Body'].map(key => [key, {}]));
+    const seen = [];
+    const dialog = {
+        open: false,
+        showModal() {
+            this.open = true;
+            seen.push({ details: slots.Details.textContent, warning: slots.Warning.textContent, applyHidden: slots.Apply.hidden });
+            queueMicrotask(() => (seen.length === 1 ? slots.Apply : slots.Cancel).onclick({ detail: 1 }));
+        },
+        close() { this.open = false; this.onclose(); },
+    };
+    const window = {}, document = { getElementById: id => id === 'rebuildPreview' ? dialog : slots[id.slice('rebuildPreview'.length)] };
+    const context = vm.createContext({ window, document });
+    vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
+    vm.runInContext(asset.toString(), context);
+    const approval = await window.C3RebuildPreview.confirmDeploy({ report, removing: false, lookupNode: () => ({ label: 'Portal', role: 'portal' }) });
+    assert.equal(approval, null);
+    assert.equal(seen.length, 2);
+    for (const view of seen) {
+        assert.equal(view.applyHidden, false);
+        assert.match(view.details, /clients/);
+        assert.match(view.details, /random → .*chrome, safari/);
+        assert.ok(view.warning.includes(locale.nodes.xrayFingerprintRandomWarning));
+        assert.ok(view.warning.includes(locale.network.rebuildPreview.clientChanges.fingerprintWarning));
+        assert.match(view.warning, /26\.11\.9/);
+    }
+    assert.equal(card.xray.fingerprint, 'random');
+    assert.ok(card[fingerprintDraft]);
+    assert.deepEqual(f.trace, []);
+});
+
+test('a naming-only Preview cannot publish a fingerprint draft saved after review', async t => {
+    const keys = generateX25519KeysLocal();
+    const f = mount(t, { extraInstalled: true, extraNaming: { security: 'reality', fingerprint: 'random',
+        realityPrivateKey: keys.privateKey, realityPublicKey: keys.publicKey } });
+    const portal = f.cards.find(card => card._id === P), selector = { nodeId: P };
+    portal.xray.extraInbounds[0].label = 'Renamed';
+    const naming = (await f.preview(selector)).body;
+    assert.ok(naming.acceptClientChanges);
+    assert.deepEqual(naming.clientChanges[0].inbounds[0].changes.map(change => change.field), ['label']);
+    portal[fingerprintDraft] = [{id: extra.id, tag: extra.inboundTag, choice: {fingerprint: 'safari', fingerprintPool: []}}];
+    const refused = await f.confirm(naming, selector);
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.error.code, 'REBUILD_PREVIEW_CHANGED');
+    assert.equal(portal[publicationField].extras[0].client.fingerprint, 'random');
+    assert.notEqual(portal[publicationField].extras[0].client.label, 'Renamed');
+    assert.deepEqual(f.trace, []);
+});

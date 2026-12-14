@@ -27,6 +27,8 @@ const { buildNodeUiMeta } = require('../../utils/nodeUi');
 const config = require('../../../config');
 const logger = require('../../utils/logger');
 const vless = require('../../utils/vlessEncryption');
+const {draftField: subscriberFingerprintDraft, stageSubscriberFingerprints, subscriberFingerprintFormView} =
+    require('../../services/rebuildSubscriberFingerprint');
 const { isRebuildEnabled } = require('../../services/rebuildMode');
 const { assertRebuildVlessEditAllowed } = require('../../services/rebuildClientConfigOwnership');
 const { projectLinkHealth, observationSelect } = require('../../services/rebuildReverseLinkHealth');
@@ -47,6 +49,7 @@ const nodeIpv6 = require('../../services/rebuildNodeIpv6');
 const {
     render,
     parseXrayFormFields,
+    subscriberFingerprintFormPatch,
     readExtraInboundExitForm,
     clientEncryptionProfile,
     hasEncryptionState,
@@ -484,6 +487,9 @@ router.post('/nodes', requireSensitiveNodeFormCsrf, async (req, res) => {
         const guardMode = guardFormMode(req.body);
         if (nodeType === 'xray') {
             nodeData.xray = parseXrayFormFields(req.body);
+            const draft = stageSubscriberFingerprints({profile: nodeData, next: nodeData.xray,
+                patch: subscriberFingerprintFormPatch(req.body, nodeData.xray)});
+            if (draft) nodeData[subscriberFingerprintDraft] = draft;
             assertGuardModeAllowed(guardMode, { ...nodeData, xray: { security: 'reality', realityDest: 'www.google.com:443', ...nodeData.xray } });
             if (guardMode !== undefined) nodeData.xray.realityGuard = { mode: guardMode };
             const xrayError = validateXrayFormFields(nodeData.xray, nodeData)
@@ -519,6 +525,9 @@ router.post('/nodes', requireSensitiveNodeFormCsrf, async (req, res) => {
     } catch (error) {
         if (error instanceof RealityGuardInputError) {
             return res.redirect(`/panel/nodes/add?error=${encodeURIComponent(res.locals.t(error.localeKey))}`);
+        }
+        if (error?.code === 'SUBSCRIBER_FINGERPRINT_INVALID') {
+            return res.redirect(`/panel/nodes/add?error=${encodeURIComponent(res.locals.t('nodes.xrayFingerprintInvalid'))}`);
         }
         logger.error(`[Panel] Create node error: ${error.message}`);
         res.redirect(`/panel/nodes/add?error=${encodeURIComponent(error.message)}`);
@@ -648,7 +657,7 @@ router.get('/nodes/:id', async (req, res) => {
         if (rebuild) linkQuery.lean();
         const [node, groups, cascadeLinks, settings, guardEnabled, candidateNodes] = await Promise.all([
             HyNode.findById(req.params.id)
-                .select('+xray.manualKey')
+                .select(`+xray.manualKey +${subscriberFingerprintDraft} +${publicationField}`)
                 .populate('groups', 'name color'),
             getActiveGroups(),
             linkQuery.populate('portalNode', 'name ip flag')
@@ -685,6 +694,9 @@ router.get('/nodes/:id', async (req, res) => {
         // Project node to a plain object whose xray sub-block has the secret
         // PEM replaced by ***SET*** (or empty). Sibling fields are unchanged.
         const renderNode = (typeof node.toObject === 'function') ? node.toObject() : { ...node };
+        renderNode.subscriberFingerprint = subscriberFingerprintFormView(renderNode);
+        delete renderNode[subscriberFingerprintDraft];
+        delete renderNode[publicationField];
         renderNode.xray = sanitizeXrayForRender(node.xray);
         renderNode.xrayEncryptionRebuild = rebuild;
         renderNode.xrayEncryptionAvailable = clientEncryptionProfile(renderNode) && !vless.versionError(
@@ -863,13 +875,14 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
         if (exitChoices && !isRebuildEnabled()) throw invalidExtraExit();
         // Both private Xray fields must survive the full subdocument merge below.
         const result = await withNodeWrite(nodeId, async (options, current, verify) => {
-            const read = () => HyNode.findById(nodeId).select(vless.EDIT_XRAY_SELECT);
+            const read = () => HyNode.findById(nodeId).select(`${vless.EDIT_XRAY_SELECT} +${subscriberFingerprintDraft} +${publicationField}`);
             // Check raw policy/portal eligibility, not hydrated defaults. Use
             // the captured row to construct the same hydrated form save.
             const readPins = exitChoices !== undefined || current?.get(PIN_FIELD) != null;
-            const captureRaw = guardMode !== undefined || readPins;
+            const captureRaw = guardMode !== undefined || readPins || req.body.type === 'xray';
             const rawRead = captureRaw && read().lean();
-            if (readPins) rawRead.select(`+${PIN_FIELD}`).read('primary').readConcern('majority').maxTimeMS(5000);
+            if (readPins) rawRead.select(`+${PIN_FIELD}`);
+            if (rawRead && (readPins || current)) rawRead.read('primary').readConcern('majority').maxTimeMS(5000);
             const raw = captureRaw ? await rawRead : null;
             const existingNode = captureRaw ? raw && HyNode.hydrate(raw) : current ?? await read();
             if (!existingNode) {
@@ -953,6 +966,16 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
                 const domainForValidate = String(req.body.domain || '').trim();
                 const profile = { ...updates, cascadeRole: updates.cascadeRole ?? existingNode.cascadeRole,
                     role: existingNode.get('role'), name: existingNode.name, _id: existingNode._id };
+                // An empty form control does not materialize a missing legacy pool.
+                if (!Object.hasOwn(raw.xray ?? {}, 'fingerprintPool') && !updates.xray.fingerprintPool?.length) delete updates.xray.fingerprintPool;
+                for (const extra of updates.xray.extraInbounds) {
+                    const old = raw.xray?.extraInbounds?.find(row => row.id === extra.id);
+                    if (old && !Object.hasOwn(old, 'fingerprintPool') && !extra.fingerprintPool?.length) delete extra.fingerprintPool;
+                }
+                const draft = stageSubscriberFingerprints({previous: raw, profile, next: updates.xray,
+                    patch: subscriberFingerprintFormPatch(req.body, parsedXray),
+                    version: ip === existingNode.ip && existingNode.type === 'xray' ? existingNode.xrayVersion : undefined});
+                if (!isDeepStrictEqual(draft, raw[subscriberFingerprintDraft])) updates[subscriberFingerprintDraft] = draft ?? undefined;
                 let addedPins = [];
                 if (exitChoices) {
                     addedPins = await applyPanelExtraInboundExits(current, raw, profile, parsedXray.extraInbounds, exitChoices);
@@ -1072,7 +1095,7 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
         // and guard policy/state are managed by their own workflows.
         const changedUpdates = Object.fromEntries(Object.entries(updates).filter(([key]) => {
             const root = key.split('.')[0];
-            if (root === PIN_FIELD) return false;
+            if (root === PIN_FIELD || root === subscriberFingerprintDraft) return false;
             if (root === 'xray') return !isDeepStrictEqual(withoutExtraInboundExits(withoutGuard(before.xray)),
                 withoutExtraInboundExits(withoutGuard(after.xray)));
             return !isDeepStrictEqual(before[root], after[root]);
@@ -1087,14 +1110,18 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
         const lifecycleChanged = before.type !== after.type || before.cascadeRole !== after.cascadeRole
             || before.active !== after.active;
         if (lifecycleChanged || Object.keys(changedUpdates).length) {
-            const { [PIN_FIELD]: _private, ...runtimeUpdates } = updates;
+            const { [PIN_FIELD]: _private, [subscriberFingerprintDraft]: _draft, ...runtimeUpdates } = updates;
             syncService.schedulePush(nodeId, lifecycleChanged ? runtimeUpdates : changedUpdates);
         }
 
         // Invalidate active-nodes, subscription, and dashboard caches so ranking/config changes apply immediately
-        await invalidateNodesCache();
+        const savedOnlyDraft = Object.hasOwn(updates, subscriberFingerprintDraft) && !lifecycleChanged && !Object.keys(changedUpdates).length;
+        if (!savedOnlyDraft) await invalidateNodesCache();
         res.redirect('/panel/nodes');
     } catch (error) {
+        if (error?.code === 'SUBSCRIBER_FINGERPRINT_INVALID') {
+            return res.redirect(`/panel/nodes/${nodeId}?error=${encodeURIComponent(res.locals.t('nodes.xrayFingerprintInvalid'))}`);
+        }
         if (error?.code === EXTRA_INBOUND_EXIT_INVALID) {
             return res.redirect(`/panel/nodes/${nodeId}?error=${encodeURIComponent(res.locals.t('nodes.xrayExtraInboundExitInvalid'))}`);
         }

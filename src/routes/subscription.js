@@ -24,8 +24,9 @@ const { extractHwidHeaders } = require('../utils/hwidHeaders');
 const hwidDeviceService = require('../services/hwidDeviceService');
 const webhookService = require('../services/webhookService');
 const { buildClientEncryption } = require('../utils/vlessEncryption');
-const { projectSubscriptionXray } = require('../utils/subscriptionNodeProjection');
+const { projectSubscriptionXray, projectSubscriptionFingerprint } = require('../utils/subscriptionNodeProjection');
 const { publicationField, appliedExtraRows } = require('../services/rebuildExtraInboundPublication');
+const { publishedField: subscriberFingerprintPublished } = require('../services/rebuildSubscriberFingerprint');
 const { isRebuildEnabled } = require('../services/rebuildMode');
 const {
     publicationField: cascadePublicationField,
@@ -124,7 +125,7 @@ async function applyRebuildPublication(nodes, otherApplied, user, directlyLinked
     // Not from the active-node cache or hydrated populate: either can contain
     // desired or stale rows. Read only the private receipt and ownership scope.
     const rows = await HyNode.find({_id: {$in: ids}, active: true, type: 'xray'})
-        .select(`_id ip active type cascadeRole useCustomConfig groups +${publicationField} +${cascadePublicationField}`)
+        .select(`_id ip active type cascadeRole useCustomConfig groups +${publicationField} +${cascadePublicationField} +${subscriberFingerprintPublished} xray.fingerprint xray.fingerprintPool`)
         .read('primary').readConcern('majority').maxTimeMS(5000).lean();
     const cards = new Map(rows.map(card => [String(card._id), card]));
     const userGroups = new Set((user.groups || []).map(ref => String(ref._id || ref)));
@@ -144,6 +145,11 @@ async function applyRebuildPublication(nodes, otherApplied, user, directlyLinked
         // Strip desired extras in a request-local view; keep stock main fields.
         const projected = projectSubscriptionXray(node.xray || {});
         delete projected.extraInbounds;
+        if (managed && card[subscriberFingerprintPublished] === true) {
+            delete projected.fingerprint;
+            delete projected.fingerprintPool;
+            Object.assign(projected, projectSubscriptionFingerprint(card.xray));
+        }
         return {...(typeof node.toObject === 'function' ? node.toObject() : node), xray: projected, [rebuildExtras]: rows,
             ...(cascade && {[appliedCascadePublication]: cascade})};
     }));
@@ -3119,10 +3125,12 @@ function rebuildRosterCacheSuffix(user, nodes) {
     // visible roster and the effective publication resolved by this request.
     const roster = nodes.map(node => {
         const cascade = node[appliedCascadePublication];
+        const fingerprints = node[rebuildExtras] && node.cascadeRole === 'portal'
+            ? [projectSubscriptionFingerprint(node.xray), node[rebuildExtras].map(row => [row.tag, projectSubscriptionFingerprint(row.client)])] : null;
         return [String(node._id), node._resolvedSources?.map(source => String(source._id)), cascade && [
             cascade, user.xrayUuid, node.name, node.flag, node.domain, node.ip, node.sni, node.port,
             node.xray, [...(node[cascadeExitFlags] || [])], [...(node[cascadeExitNames] || [])],
-        ]];
+        ], ...(fingerprints ? [fingerprints] : [])];
     });
     return `+rebuild-roster:${createHash('sha256').update(JSON.stringify(roster)).digest('hex')}`;
 }

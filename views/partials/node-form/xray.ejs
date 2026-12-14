@@ -23,24 +23,31 @@
                 </div>
 
                 <%
-                    var _fpPool = node?.xray?.fingerprintPool || [];
+                    var _fpView = node?.subscriberFingerprint;
+                    var _fpChoice = _fpView?.main || node?.xray;
+                    var _fpPool = _fpChoice?.fingerprintPool || [];
                     var _fpMode = _fpPool.length > 0 ? 'pool' : 'single';
                     var _fpList = ['chrome','firefox','safari','ios','android','edge','360','qq','random','randomized'];
                     var _fpLabel = function(f) { return f === 'ios' ? 'iOS' : (f === 'qq' ? 'QQ' : (f === '360' ? '360' : f.charAt(0).toUpperCase() + f.slice(1))); };
                 %>
-                <div class="form-group fp-mode-group">
+                <div class="form-group fp-mode-group" id="mainSubscriberFingerprint" data-new="<%= !node?._id %>">
+                    <input type="hidden" name="xrayFingerprintForm" value="1">
+                    <input type="hidden" name="xrayFingerprintEdited" id="xrayFingerprintEdited" value="0">
                     <label class="block-label"><i class="ti ti-fingerprint"></i> <%= t('nodes.xrayFingerprint') %></label>
                     <small class="hint" style="display:block;margin-bottom:8px;"><%= t('nodes.xrayFingerprintHint') %></small>
+                    <small class="hint" id="subscriberFingerprintVersion" <%= _fpView ? '' : 'hidden' %>><%= t('nodes.xrayFingerprintVersion').replace('{version}', _fpView?.version || t('nodes.xrayFingerprintVersionUnknown')) %></small>
+                    <% if (_fpChoice?.pending) { %><p class="hint"><%= t('nodes.xrayFingerprintDraft') %></p><% } %>
+                    <p class="hint fp-random-warning" data-saved="<%= _fpChoice?.warnsRandom === true %>" <%= _fpChoice?.warnsRandom ? '' : 'hidden' %>><%= t('nodes.xrayFingerprintRandomWarning') %></p>
                     <div class="radio-group" role="radiogroup" aria-label="<%= t('nodes.xrayFingerprint') %>">
                         <label class="radio-row">
-                            <input type="radio" name="xrayFingerprintMode" value="single" <%= _fpMode === 'single' ? 'checked' : '' %> onchange="updateXrayFingerprintModeUI()">
+                            <input type="radio" name="xrayFingerprintMode" value="single" <%= _fpMode === 'single' ? 'checked' : '' %> onchange="editMainSubscriberFingerprint()">
                             <span class="radio-label">
                                 <strong><%= t('nodes.xrayFingerprintModeSingle') %></strong>
                                 <small class="radio-hint"><%= t('nodes.xrayFingerprintModeSingleHint') %></small>
                             </span>
                         </label>
                         <label class="radio-row">
-                            <input type="radio" name="xrayFingerprintMode" value="pool" <%= _fpMode === 'pool' ? 'checked' : '' %> onchange="updateXrayFingerprintModeUI()">
+                            <input type="radio" name="xrayFingerprintMode" value="pool" <%= _fpMode === 'pool' ? 'checked' : '' %> onchange="editMainSubscriberFingerprint()">
                             <span class="radio-label">
                                 <strong><%= t('nodes.xrayFingerprintModePool') %></strong>
                                 <small class="radio-hint"><%= t('nodes.xrayFingerprintModePoolHint') %></small>
@@ -49,9 +56,9 @@
                     </div>
 
                     <div id="xrayFingerprintSingle" class="fp-mode-block" style="margin-top:8px;<%= _fpMode === 'single' ? '' : 'display:none' %>">
-                        <select id="xrayFingerprint" name="xray.fingerprint">
+                        <select id="xrayFingerprint" name="xray.fingerprint" onchange="editMainSubscriberFingerprint()">
                             <% _fpList.forEach(function(f) { %>
-                                <option value="<%= f %>" <%= (node?.xray?.fingerprint === f || (!node?.xray?.fingerprint && f === 'random')) ? 'selected' : '' %>><%= _fpLabel(f) %></option>
+                                <option value="<%= f %>" <%= (_fpChoice?.fingerprint || 'random') === f ? 'selected' : '' %>><%= _fpLabel(f) %></option>
                             <% }); %>
                         </select>
                     </div>
@@ -63,7 +70,7 @@
                         <div class="fp-checkbox-grid">
                             <% _fpList.forEach(function(f) { %>
                                 <label class="fp-checkbox">
-                                    <input type="checkbox" class="xray-fp-pool-cb" name="xray.fingerprintPool" value="<%= f %>"
+                                    <input type="checkbox" class="xray-fp-pool-cb" name="xray.fingerprintPool" value="<%= f %>" onchange="editMainSubscriberFingerprint()"
                                            <%= _fpPool.indexOf(f) !== -1 ? 'checked' : '' %> <%= _fpMode === 'pool' ? '' : 'disabled' %>>
                                     <span><%= _fpLabel(f) %></span>
                                 </label>
@@ -430,7 +437,7 @@
 
                     <div id="extraInboundsContainer">
                         <% (node?.xray?.extraInbounds || []).forEach(function(extra, idx) { %>
-                            <%- include('xray-extra-inbound', { extra: extra, idx: idx, encryptionAvailable: node?.xrayEncryptionAvailable === true, extraInboundExitOptions: locals.extraInboundExitOptions, t }) %>
+                            <%- include('xray-extra-inbound', { extra: extra, idx: idx, fingerprintView: _fpView?.extras[idx], encryptionAvailable: node?.xrayEncryptionAvailable === true, extraInboundExitOptions: locals.extraInboundExitOptions, t }) %>
                         <% }); %>
                     </div>
 

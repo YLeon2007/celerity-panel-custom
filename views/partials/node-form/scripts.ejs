@@ -642,6 +642,7 @@ function onCascadeRoleChange() {
     const role = document.getElementById('cascadeRole').value;
     const isBridge = role === 'bridge';
     const isPortal = role === 'portal';
+    updateNewSubscriberFingerprintDefaults();
 <% if (Array.isArray(locals.extraInboundExitOptions)) { -%>
     updateExtraInboundExitUI();
 <% } -%>
@@ -783,7 +784,51 @@ function updateXrayFingerprintModeUI() {
     const poolBlock = document.getElementById('xrayFingerprintPoolBlock');
     if (single) single.style.display = mode === 'single' ? '' : 'none';
     if (poolBlock) poolBlock.style.display = mode === 'pool' ? '' : 'none';
-    document.querySelectorAll('input.xray-fp-pool-cb').forEach(cb => { cb.disabled = mode !== 'pool'; });
+    const boxes = [...document.querySelectorAll('input.xray-fp-pool-cb')];
+    boxes.forEach(cb => { cb.disabled = mode !== 'pool'; });
+    const pool = mode === 'pool' ? boxes.filter(cb => cb.checked).map(cb => cb.value) : [];
+    showSubscriberFingerprintWarning(document.getElementById('mainSubscriberFingerprint'),
+        document.getElementById('xraySecurity')?.value, pool, document.getElementById('xrayFingerprint')?.value);
+}
+
+const defaultSubscriberFingerprintPool = ['chrome', 'firefox', 'safari'];
+function showSubscriberFingerprintWarning(container, security, pool, single) {
+    const warning = container?.querySelector('.fp-random-warning');
+    if (!warning) return;
+    const portal = document.getElementById('cascadeRole')?.value === 'portal';
+    warning.hidden = !portal || security !== 'reality' || !(warning.dataset.saved === 'true' ||
+        (pool.length ? pool.includes('random') : single === 'random'));
+}
+function editMainSubscriberFingerprint() {
+    document.getElementById('xrayFingerprintEdited').value = '1';
+    updateXrayFingerprintModeUI();
+}
+function editExtraSubscriberFingerprint(control) {
+    const card = _findExtraCard(control);
+    card.querySelector('.extra-fp-edited').value = card.querySelector('[name="xray_extra_id"]').value;
+    updateExtraFingerprintModeUI(card.querySelector('.extra-fp-mode'));
+}
+function updateNewSubscriberFingerprintDefaults() {
+    const portal = document.getElementById('cascadeRole')?.value === 'portal';
+    const main = document.getElementById('mainSubscriberFingerprint');
+    const version = document.getElementById('subscriberFingerprintVersion');
+    if (version) version.hidden = !portal;
+    if (main?.dataset.new === 'true' && document.getElementById('xrayFingerprintEdited').value !== '1') {
+        const pool = portal && document.getElementById('xraySecurity').value === 'reality';
+        const radio = main.querySelector(`[name="xrayFingerprintMode"][value="${pool ? 'pool' : 'single'}"]`);
+        radio.checked = true;
+        main.querySelectorAll('.xray-fp-pool-cb').forEach(box => { box.checked = pool && defaultSubscriberFingerprintPool.includes(box.value); });
+    }
+    updateXrayFingerprintModeUI();
+    for (const card of document.querySelectorAll('#extraInboundsContainer .extra-inbound-card')) {
+        const mode = card.querySelector('.extra-fp-mode');
+        if (card.dataset.newSubscriberInbound === 'true' && !card.querySelector('.extra-fp-edited').value) {
+            const pool = portal && card.querySelector('[name="xray_extra_security"]').value === 'reality';
+            mode.value = pool ? 'pool' : 'single';
+            card.querySelectorAll('.extra-fp-pool-cb').forEach(box => { box.checked = pool && defaultSubscriberFingerprintPool.includes(box.value); });
+        }
+        updateExtraFingerprintModeUI(mode);
+    }
 }
 
 <% if (locals.realityGuardView && !node?._id) { %>
@@ -826,6 +871,7 @@ if (document.getElementById('xrayRealityGuardGroup')?.form?.id === 'nodeForm') {
 
 function updateXraySecurityUI() {
     updateRealityGuardUI();
+    updateNewSubscriberFingerprintDefaults();
     const security = document.getElementById('xraySecurity').value;
     document.getElementById('realityFields').style.display = security === 'reality' ? '' : 'none';
     document.getElementById('alpnGroup').style.display = security === 'tls' ? '' : 'none';
@@ -975,6 +1021,7 @@ function addExtraInbound() {
     const node = tpl.content.cloneNode(true);
     const root = node.querySelector('details');
     root.dataset.extraIdx = String(container.children.length);
+    root.dataset.newSubscriberInbound = 'true';
 <% if (Array.isArray(locals.extraInboundExitOptions)) { -%>
     root.dataset.inboundTag = tag;
 <% } -%>
@@ -1068,18 +1115,6 @@ function updateExtraInboundSummary(el) {
     if (summary) summary.textContent = transport.toUpperCase() + ' / ' + security + ' : ' + port;
 }
 
-// Serialize a row's checked fingerprint-pool checkboxes into its sibling hidden
-// CSV input. The hidden input (not the checkboxes) is submitted so the parallel
-// xray_extra_*[] arrays stay index-aligned (one value per row).
-function syncExtraFingerprintPool(el) {
-    const card = _findExtraCard(el);
-    if (!card) return;
-    const hidden = card.querySelector('input.extra-fp-pool-csv');
-    if (!hidden) return;
-    const values = Array.from(card.querySelectorAll('input.extra-fp-pool-cb:checked')).map(c => c.value);
-    hidden.value = values.join(',');
-}
-
 // Toggle an extra inbound's fingerprint UI between "single" and "pool" modes.
 // The hidden CSV input is the source of truth: filled from the checked boxes in
 // pool mode, emptied in single mode (so the pool is cleared on save).
@@ -1096,6 +1131,8 @@ function updateExtraFingerprintModeUI(selectEl) {
     hidden.value = (mode === 'pool')
         ? Array.from(card.querySelectorAll('input.extra-fp-pool-cb:checked')).map(c => c.value).join(',')
         : '';
+    showSubscriberFingerprintWarning(card, card.querySelector('[name="xray_extra_security"]')?.value,
+        hidden.value ? hidden.value.split(',') : [], card.querySelector('[name="xray_extra_fingerprint"]')?.value);
 }
 
 function updateExtraInboundTitle(input) {

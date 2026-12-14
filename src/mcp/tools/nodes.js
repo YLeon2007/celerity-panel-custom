@@ -17,7 +17,8 @@ const logger = require('../../utils/logger');
 const { isXrayBridge, setupXrayForRole } = require('../../services/xrayNodeAutoSetup');
 const { withNodeWrite, deleteStockNode, assertNodeEditAllowed, describeRoleError } = require('../../services/rebuildRelayRoleGuard');
 const nodeIpv6 = require('../../services/rebuildNodeIpv6');
-const { extraPublicationUnset } = require('../../services/rebuildExtraInboundPublication');
+const { extraPublicationUnset, publicationField } = require('../../services/rebuildExtraInboundPublication');
+const { draftField: subscriberFingerprintDraft, stageSubscriberFingerprints } = require('../../services/rebuildSubscriberFingerprint');
 const { rejectForeignExtraInboundExit, carryExtraInboundExits } = require('../../services/rebuildExtraInboundExitStore');
 const { EXTRA_INBOUND_EXIT_INVALID } = require('../../services/rebuildExtraInboundExits');
 
@@ -330,6 +331,7 @@ async function manageNode(args, emit, translate) {
     try {
         return await manageNodeAction(args, emit, translate);
     } catch (error) {
+        if (error?.code === 'SUBSCRIBER_FINGERPRINT_INVALID') return { code: 400, error: error.message };
         if (error?.code === EXTRA_INBOUND_EXIT_INVALID) return { code: 400, error: 'Extra inbound exits can only be edited on the Rebuild portal card.' };
         if (error instanceof RealityGuardConflictError) return { error: error.message, code: 409 };
         if (error instanceof RealityGuardInputError) return { error: error.message, code: 400 };
@@ -462,11 +464,13 @@ async function manageNodeAction(args, emit, translate) {
             }
 
             // Xray + remaining common fields, mirroring routes/nodes.js POST.
-            if (nodeType === 'xray' && data.xray) {
-                const error = await settleVlessEncryption(data.xray, null, nodeData, undefined,
-                    vless.takeRegenerateIds(data.xray), translate);
+            if (nodeType === 'xray' && (data.xray || nodeData.cascadeRole === 'portal')) {
+                nodeData.xray = data.xray || {};
+                const draft = stageSubscriberFingerprints({profile: nodeData, next: nodeData.xray, patch: data.xray});
+                if (draft) nodeData[subscriberFingerprintDraft] = draft;
+                const error = await settleVlessEncryption(nodeData.xray, null, nodeData, undefined,
+                    vless.takeRegenerateIds(nodeData.xray), translate);
                 if (error) return { error, code: 400 };
-                nodeData.xray = data.xray;
             }
             if (data.statsPort !== undefined) nodeData.statsPort = data.statsPort;
             if (data.paths !== undefined) nodeData.paths = data.paths;
@@ -523,7 +527,7 @@ async function manageNodeAction(args, emit, translate) {
                 const bindGuard = guardMode !== undefined;
                 const profileEdit = xrayEdit || ['type', 'cascadeRole', 'active'].some(key => Object.hasOwn(updates, key));
                 const projection = profileEdit
-                    ? vless.EDIT_XRAY_SELECT
+                    ? `${vless.EDIT_XRAY_SELECT} +${subscriberFingerprintDraft} +${publicationField}`
                     : 'type ip virtual' + (bindGuard ? ` ${PROFILE_FIELDS} ${MODE_PATH}` : '');
                 const existing = (bindGuard || profileEdit ? null : current) ?? await HyNode.findById(id).select(projection).lean();
                 if (!existing) return { error: `Node '${id}' not found`, code: 404 };
@@ -552,12 +556,16 @@ async function manageNodeAction(args, emit, translate) {
                 if (xrayEdit) {
                     if (Array.isArray(next.extraInbounds)) next.extraInbounds = next.extraInbounds.map(extra => ({ ...extra }));
                     carryExtraInboundExits(existing.xray, next, { foreign: true });
+                    const draft = stageSubscriberFingerprints({previous: existing, profile, next, patch,
+                        version: existing.type === 'xray' ? existing.xrayVersion : undefined});
+                    if (!isDeepStrictEqual(draft, existing[subscriberFingerprintDraft])) updates[subscriberFingerprintDraft] = draft;
                     const error = await settleVlessEncryption(next, existing.xray, profile,
                         existing.type === 'xray' ? existing.xrayVersion : undefined, ids, translate);
                     if (error) return { error, code: 400 };
                     await assertRebuildVlessEditAllowed(current, existing.xray, next, profile);
                     for (const key of Object.keys(patch)) {
                         if (next[key] !== undefined && !vless.FIELDS.includes(key)
+                            && (!['fingerprint', 'fingerprintPool', 'extraInbounds'].includes(key) || !isDeepStrictEqual(existing.xray?.[key], next[key]))
                             && !(current && encryptionEdit && isDeepStrictEqual(existing.xray?.[key], next[key]))) {
                             updates[`xray.${key}`] = next[key];
                         }
@@ -600,12 +608,13 @@ async function manageNodeAction(args, emit, translate) {
             if (result?.error) return result;
             const node = result?.node;
             if (!node) return { error: `Node '${id}' not found`, code: 404 };
-            await invalidateNodesCache();
+            const savedOnlyDraft = Object.keys(updates).length === 1 && Object.hasOwn(updates, subscriberFingerprintDraft);
+            if (!savedOnlyDraft) await invalidateNodesCache();
 
             // Auto-push config to the node if any config-affecting field changed.
             // Virtual nodes have no remote service to push to — schedulePush will
             // simply emit a no-op via the existing type guards in syncService.
-            const configUpdates = Object.fromEntries(Object.entries(updates).filter(([key]) => key !== MODE_PATH));
+            const configUpdates = Object.fromEntries(Object.entries(updates).filter(([key]) => key !== MODE_PATH && key !== subscriberFingerprintDraft));
             if (Object.keys(configUpdates).length) {
                 getSyncService().schedulePush(node._id, configUpdates);
             }
