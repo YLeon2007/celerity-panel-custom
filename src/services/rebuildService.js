@@ -317,7 +317,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         return legacyMembershipTarget({card,change,candidates,users:composition.usersByNode.get(nodeId),
             accessLogs,transports,links:desired,coreIdentities,verify:requireFence});
     }
-    async function openTransports(nodes,states,transports,bindings,verifyLock,preflight=(_,fn)=>fn(),mainApply=false,admission){
+    async function openTransports(nodes,states,transports,bindings,verifyLock,preflight=(_,fn)=>fn(),mainApply=false,admission,reuseScopedAttestation=false){
         await verifyLock();
         const cards=mainApply?require('./rebuildMainAuthority'):undefined;
         const readMainCard=id=>Node.findOne({_id:id,active:true,type:'xray'}).select(cards.MAIN_CARD_SELECT)
@@ -371,7 +371,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             const transport=connectBoundRelay(node,binding,verifyLock,direct?state:undefined,async()=>{
                 await checkCard?.();
                 return verifyBinding(id,binding);
-            },mainApply);
+            },mainApply,reuseScopedAttestation);
             transports.set(id,transport);
             await preflight(id,()=>transport.attest(admission));
         }
@@ -379,7 +379,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             const id=String(node._id);
             if(bindings.has(id))continue;
             if(!mainApply){transports.set(id,await preflight(id,()=>connect(node)));continue;}
-            const transport=createMainApplyTransport(node,cards.mainCardIdentity(node),cardCheck(node));
+            const transport=createMainApplyTransport(node,cards.mainCardIdentity(node),cardCheck(node),reuseScopedAttestation);
             transports.set(id,transport);
             await preflight(id,()=>transport.attest(admission));
         }
@@ -1120,7 +1120,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         await readKcpAdmission(Node,kcpLinks,nodes,await installedStates(ids)));
                 }
                 if(retire&&!req.preview&&states.has(req.nodeId))throw fail('REBUILD_L2TP_STATE_TRANSITION');
-                verifyBinding=await openTransports(nodes,states,transports,bindings,verifyLock,preflight,stockMain||scopedMain||pathScope&&connect===createTransport,admission);
+                verifyBinding=await openTransports(nodes,states,transports,bindings,verifyLock,preflight,
+                    stockMain||scopedMain||pathScope&&connect===createTransport,admission,scopedMain);
                 const accountExitsByRelay=await readRelayAccountExits(L2tpUser,{states,bindings,verifyLock});
                 accountExits=accountExitsByRelay;
                 if(accountExitsByRelay.size)await verifyApply();

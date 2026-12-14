@@ -391,6 +391,15 @@ class NodeSSH {
             const exec = (command, options, verify) => this.#exec(command, options, verify, assertConnection);
             if (hold) Object.defineProperty(exec, 'verifyConnection', { value() { assertConnection(); return true; } });
             if (hold && !captureBridgeSocket) {
+                if (this.#hostKeyOptions) {
+                    // The reusable attestation is valid only on this admitted
+                    // host-key-verified client and its original live socket.
+                    Object.defineProperty(exec, 'verifyAttestationConnection', { value() {
+                        assertConnection();
+                        if (socket?.writable !== true) throw new Error('SSH attestation socket is unavailable');
+                        return true;
+                    } });
+                }
                 Object.defineProperty(exec, 'dispose', { value: async () => {
                     try {
                         assertConnection();

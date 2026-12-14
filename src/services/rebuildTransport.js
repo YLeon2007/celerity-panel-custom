@@ -549,7 +549,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         typeof authority.sshOptions?.expectedHostKeySha256==='string'&&scopedSha256.test(authority.sshOptions.expectedHostKeySha256)&&
         !!authority.sshOptions.expectedEndpoint;
     let connected=false, attemptedStage=false, attestationStarted=false, attested=false, closed=false;
-    let execPinned, runtimeUnsafe=false, mainWindowUsed=false, membershipWriterFence;
+    let execPinned, runtimeUnsafe=false, mainWindowUsed=false, membershipWriterFence, scopedAttestation;
     // A pooled channel can reconnect between commands. A bound transport keeps
     // one direct client from machine-ID attestation through cleanup, with no replay.
     if(authority)ssh.usePool=false;
@@ -568,8 +568,9 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         } catch { /* Logging cannot change the refusal. */ }
         return error;
     }
-    const attestMachine=(pinned=authority.mainApply)=>measure('attest-machine',node,()=>readAttestation(pinned));
-    async function readAttestation(pinned){
+    const attestMachine=(pinned=authority.mainApply,expectedMachineId)=>
+        measure('attest-machine',node,()=>readAttestation(pinned,expectedMachineId));
+    async function readAttestation(pinned,expectedMachineId){
         let result;
         try{result=await (pinned?execPinned(readMachineId,{timeout:10000,maxOutputBytes:34}):ssh.exec(readMachineId,{timeout:10000}));}
         catch(error){
@@ -579,7 +580,15 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         if(result.stderr!=='')throw machineFailure('attest','stderr');
         if(typeof result.stdout!=='string'||!/^[a-f0-9]{32}\n?(?![\s\S])/.test(result.stdout))
             throw machineFailure('attest','invalid');
-        if(![authority.machineId,`${authority.machineId}\n`].includes(result.stdout))throw machineFailure('attest','mismatch');
+        const machineId=expectedMachineId??authority.machineId;
+        if(![machineId,`${machineId}\n`].includes(result.stdout))throw machineFailure('attest','mismatch');
+    }
+    function verifyScopedAttestation({exec,machineId}){
+        if(!closed&&exec===execPinned&&machineId===authority.machineId){
+            try{if(exec.verifyAttestationConnection()===true)return;}
+            catch{ /* Keep the connection diagnostic private. */ }
+        }
+        throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
     }
     async function attest({retryInitialConnect=false}={}){
         if(closed||attestationStarted)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
@@ -616,8 +625,18 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         connected=true;
         await authority.verify();
         if(closed)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
-        if(authority.machineId!=null)await attestMachine();
-        await authority.verify();attested=true;
+        const machineId=authority.machineId;
+        const cacheable=authority.reuseScopedAttestation===true&&authority.mainApply&&machineId!=null&&
+            typeof execPinned?.verifyAttestationConnection==='function';
+        if(machineId!=null)await attestMachine(undefined,cacheable?machineId:undefined);
+        const verified=await authority.verify();
+        if(cacheable){
+            if(verified===false)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+            const attestation={exec:execPinned,machineId};
+            verifyScopedAttestation(attestation);
+            scopedAttestation=attestation;
+        }
+        attested=true;
     }
     async function verifyIdentity(){
         await authority.verify();
@@ -1012,12 +1031,19 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
     }
     async function runOrdinaryScopedRead(command,options){
-        await verifyOrdinaryScopedRead();
-        await attestMachine(true);
-        await verifyOrdinaryScopedRead();
-        const reply=await execPinned(command,options,options.stdin===undefined?undefined:verifyOrdinaryScopedRead);
-        await attestMachine(true);
-        await verifyOrdinaryScopedRead();
+        // The operation owns this transport. A dead or replaced socket must
+        // fail here; only fresh admission can attest another connection.
+        const attestation=scopedAttestation;
+        const verify=async()=>{
+            await verifyOrdinaryScopedRead();
+            if(attestation)verifyScopedAttestation(attestation);
+        };
+        await verify();
+        if(!attestation)await attestMachine(true);
+        await verify();
+        const reply=await execPinned(command,options,options.stdin===undefined?undefined:verify);
+        if(!attestation)await attestMachine(true);
+        await verify();
         return reply;
     }
     async function readOrdinaryScopedProfile(profile,sha256){
@@ -1434,22 +1460,22 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     return transport;
 }
 
-function createBoundRelayTransport(node,fence,verifyLock,installation,verifyBinding=()=>fence.check(),mainApply=false){
+function createBoundRelayTransport(node,fence,verifyLock,installation,verifyBinding=()=>fence.check(),mainApply=false,reuseScopedAttestation=false){
     const {nodeId,host:ip,port,username,sshHostKeySha256,machineId}=fence.binding;
     // Same binding as DIRECT. In list mode, use the operator endpoint and
     // take only authentication material from the corroborating card.
     const target={_id:nodeId,name:nodeId,ip,ssh:{port,username,password:node.ssh.password,privateKey:node.ssh.privateKey}};
     const revalidate=async()=>{if(await verifyLock()===false)throw fail('REBUILD_LOCK_LOST');return verifyBinding();};
-    return createTransport(target,undefined,{machineId,installation,merged:fence.merged,mainApply,relay:true,sshOptions:{expectedHostKeySha256:sshHostKeySha256,
+    return createTransport(target,undefined,{machineId,installation,merged:fence.merged,mainApply,relay:true,reuseScopedAttestation,sshOptions:{expectedHostKeySha256:sshHostKeySha256,
         expectedEndpoint:{ip,port,username}},async verify(){await revalidate();},async verifyMainBinding(){
         if(await revalidate()===false)throw fence.merged?identityChanged():fail('REBUILD_L2TP_BINDING_MISMATCH');
     }});
 }
-function createMainApplyTransport(node,{machineId,sshHostKeySha256},verify){
+function createMainApplyTransport(node,{machineId,sshHostKeySha256},verify,reuseScopedAttestation=false){
     const {ip}=node, port=node.ssh?.port||22, username=node.ssh?.username||'root';
     const target={...node,ssh:{...node.ssh,port,username}};
     const sshOptions=sshHostKeySha256===null?undefined:{expectedHostKeySha256:sshHostKeySha256,expectedEndpoint:{ip,port,username}};
-    return createTransport(target,undefined,{mainApply:true,machineId,sshOptions,verify,verifyMainBinding:verify});
+    return createTransport(target,undefined,{mainApply:true,machineId,sshOptions,verify,verifyMainBinding:verify,reuseScopedAttestation});
 }
 // BRIDGE admission is not an Apply transport. Only the two fixed machine-ID
 // reads and verified disposal of their original pinned session are available.
