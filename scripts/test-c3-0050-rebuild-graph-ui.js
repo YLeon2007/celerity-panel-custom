@@ -57,7 +57,9 @@ async function graphUI(t, { rebuild = true, confirmations = [], preview = { allo
     };
     function element(tag = '') {
         const listeners = new Map(), classes = new Set((attr(tag, 'class') || '').split(' '));
-        const el = { tag, value: attr(tag, 'value') ?? '', defaultValue: attr(tag, 'value') ?? '',
+        const dataset = Object.fromEntries([...tag.matchAll(/\sdata-([\w-]+)="([^"]*)"/g)]
+            .map(([, key, value]) => [key.replace(/-([a-z])/g, (_, part) => part.toUpperCase()), value]));
+        const el = { tag, dataset, value: attr(tag, 'value') ?? '', defaultValue: attr(tag, 'value') ?? '',
             hidden: /\shidden(?=\s|>)/.test(tag), disabled: /\sdisabled(?=\s|>)/.test(tag), checked: /\schecked(?=\s|>)/.test(tag),
             style: { display: attr(tag, 'style')?.match(/display:\s*([^;]+)/)?.[1] ?? '' },
             innerHTML: '', textContent: '', options: [], appendChild(option) {
@@ -117,7 +119,7 @@ async function graphUI(t, { rebuild = true, confirmations = [], preview = { allo
             script.onload(); // resolve external graph library loading without network
         } },
     };
-    const context = vm.createContext({ window, document, cytoscape: () => graph, AbortController, URL, URLSearchParams,
+    const context = vm.createContext({ window, document, cytoscape: () => graph, AbortController, AbortSignal, URL, URLSearchParams,
         setTimeout(fn, delay) { timers.set(++sequence, { fn, delay }); return sequence; },
         clearTimeout: id => timers.delete(id), setInterval() {},
         MutationObserver: class { constructor(fn) { this.fn = fn; } observe(el) { observers.set(el, this.fn); } },
@@ -239,6 +241,7 @@ for (const kind of ['main', 'quick']) {
     test(`rebuild ${kind} create skips unavailable port checks and never asserts availability`, async t => {
         const ui = await graphUI(t);
         const { form, modal, port, auto, mode, hintId } = await openCreate(ui, kind);
+        if (kind === 'main') assert.equal(ui.get('linkIpVersionHint').textContent, en.network.ipVersion4Hint);
         assert.deepEqual(ui.checks(), [], 'opening and changing a valid listener must not probe the strict route');
         assert.equal(ui.get(hintId), null, 'no advisory status (unknown, checking, occupied or available) in rebuild');
         assert(!(port.getAttribute('aria-describedby') || '').split(' ').includes(hintId));
@@ -508,7 +511,10 @@ for (const view of ['nodes', 'network']) for (const lang of ['en', 'ru', 'zh-CN'
         } } });
         await ui.window._cascadeDeploy(linkId);
         assert.deepEqual(ui.writes().map(call => call.url), [previewUrl]);
-        assert.equal(ui.toasts.at(-1)[0], locale.network.rebuildCoreTooOld);
+        // This DOM has no showModal. The shared Preview shows a blocking alert.
+        assert.equal(ui.refusals.length, 1);
+        assert.equal(ui.refusals[0].split('\n')[0], locale.network.rebuildCoreTooOld);
+        assert.doesNotMatch(ui.refusals[0], /private diagnostic/);
         assert.ok(ui.html.includes(locale.network.kcpHint));
         assert.ok(ui.html.includes(locale.network.kcpHeaderWechat));
         for (const [key, min, max, def] of [['kcpMtu', 576, 1460, 1350], ['kcpTti', 10, 100, 20],
