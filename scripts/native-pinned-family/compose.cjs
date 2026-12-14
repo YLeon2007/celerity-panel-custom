@@ -28,7 +28,7 @@ function makeLink(hex, source, target, mode, ipVersion, tunnelPort, priority) {
 }
 const changingId = 'c'.repeat(24);
 const links = [makeLink('a', 'portal', 'first', 'forward', 4, 25120, 10),
-    makeLink('b', 'portal', 'relay', 'forward', 4, 25121, 20),
+    makeLink('b', 'portal', 'relay', 'reverse', 4, 25121, 20),
     makeLink('c', 'relay', 'pinned', 'reverse', 4, 25122, 10)];
 const usersByNode = { [ids.portal]: [{ userId: 'fixture-subscriber', xrayUuid: uuid }] };
 const dialerVersions = Object.fromEntries(Object.entries(ids).map(([role, id]) => [id, versions[role]]));
