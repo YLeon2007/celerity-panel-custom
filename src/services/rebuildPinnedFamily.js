@@ -90,11 +90,12 @@ function predecessor({composition, anchor, preimages, candidates, links}) {
 
 async function inspectPinnedFamily(input) {
     const {composition, links, Node, Link, verify, verifyOwner, transports, retain, checkSnapshot, invalidate,
-        coreIdentities, linkVersion, preview, recheckCores} = input;
+        coreIdentities, linkVersion, preview, recheckCores, controllerMaintenance} = input;
     let refusal = reason.PREDECESSOR;
     try {
         const {familyRestarts,checks,to,from,listener,linkId,path} = input.pathMode
             ? require('./rebuildPathCutover').pathPredecessor(input) : predecessor(input);
+        if(controllerMaintenance) need(path && equal(path.receipt,path.applied) && familyRestarts.length===0);
         refusal = reason.RELAY_PEERS;
         need(preview || cutoverOwner(retain)?.nonStale === true);
         for (const card of composition.nodes) {
@@ -107,8 +108,10 @@ async function inspectPinnedFamily(input) {
             const query = Link.find({_id:{$in:links.map(row=>row._id)}}).select('_id status +rebuildDesiredEdited').read('primary');
             const rows = await (session ? query.session(session) : query.readConcern('majority')).lean();
             const expected = new Set(links.map(id));
-            need(rows.length === expected.size && rows.every(row=>expected.delete(id(row)) && (id(row) === linkId
-                ? (row.rebuildDesiredEdited === true || !!path && equal(path.receipt,path.applied) && ['online','offline','deployed'].includes(row.status)) : !row.rebuildDesiredEdited && ['online','offline','deployed'].includes(row.status))));
+            need(rows.length === expected.size && rows.every(row=>expected.delete(id(row)) &&
+                (!controllerMaintenance && id(row)===linkId && row.rebuildDesiredEdited===true ||
+                    (id(row)!==linkId || path && equal(path.receipt,path.applied)) &&
+                    !row.rebuildDesiredEdited && ['online','offline','deployed'].includes(row.status))));
         };
         await verify();
         await badges();
@@ -163,7 +166,7 @@ async function inspectPinnedFamily(input) {
                 before:images.get(key).before,generation:expected.get(key)[1]});
             need(inspection === true);
         }
-        const controllers=path && await require('./rebuildPathCutover').prepareControllers(path,transports,verifyOwner);
+        const controllers=path && await require('./rebuildPathCutover').prepareControllers(path,transports,verifyOwner,listener);
         refusal = reason.PATH_READINESS;
         await ready(true);
         const binding = digest(linkSnapshotBytes({kind:path?'path-group-v1':'reverse-family-v1', linkId, linkVersion, familyRestarts,
@@ -210,6 +213,10 @@ async function inspectPinnedFamily(input) {
                 await controllers?.ready();
                 await ready(false);
                 await estate();
+                if(controllerMaintenance){
+                    await badges();
+                    return {status:'applied'};
+                }
                 await transactOnce(Link,Node,async session=>{
                     await checkSnapshot(session);
                     await verify({session});

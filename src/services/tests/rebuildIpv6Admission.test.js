@@ -449,6 +449,34 @@ test('settled dual sibling does not force cutover for an ordinary anchor, pendin
     assert.equal(needsCutover([ordinary,link],ordinary),true);
 });
 
+test('only the selected source can repair a settled controller', async () => {
+    const {prepareControllers} = require('../rebuildPathCutover');
+    const {controllerConfigs} = require('../rebuildPathProfiles');
+    const {nodes,link} = firstDual('forward');
+    const nodeId = link.portalNode;
+    const desired = controllerConfigs(compose({nodes,links:[link]}),[link]);
+    let host = {bootId:'00000000-0000-4000-8000-000000000001',generation:'a'.repeat(32),
+        config:desired.get(nodeId),running:false,enabled:true};
+    const effects = [];
+    const transports = new Map([[nodeId,{pathController:()=>({
+        inspect:async()=>host,preflight:async()=>host,
+        async apply({action}) {effects.push(action); return null;},
+    })}]]);
+    const path = {prior:desired,desired};
+    const verify = async()=>true;
+    const ordinary = await prepareControllers(path,transports,verify);
+    assert.deepEqual(ordinary.summary,[{nodeId,action:'keep'}]);
+    await ordinary.apply();
+    assert.deepEqual(effects,[]);
+    const selected = await prepareControllers(path,transports,verify,nodeId);
+    assert.deepEqual(selected.summary,[{nodeId,action:'update'}]);
+    await selected.apply();
+    assert.deepEqual(effects,['update']);
+    host = {...host,generation:null,config:null,enabled:false};
+    await assert.rejects(prepareControllers(path,transports,verify),{code:'REBUILD_PATH_CONTROLLER_UNAVAILABLE'});
+    assert.deepEqual((await prepareControllers(path,transports,verify,nodeId)).summary,[{nodeId,action:'install'}]);
+});
+
 test('dual Preview and Apply report degraded TCP and Apply rechecks both families before its first write', async () => {
     const f = firstDual('forward');
     let down = 6;

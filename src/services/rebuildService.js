@@ -1102,9 +1102,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     throw fail('REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE');
                 const stockMain=(transit?.blocked||withdrawal)&&serialEligible&&!serial;
                 const pathScope=links.some(row=>row.dualStack===true||row.rebuildAppliedPathGroup!==undefined);
-                const pathCutover=pathScope&&require('./rebuildPathCutover').needsCutover(links,anchor);
+                const pathPlanner=pathScope&&require('./rebuildPathCutover');
+                const pathCutover=pathPlanner&&pathPlanner.needsCutover(links,anchor);
+                const nodeControllerRead=pathPlanner&&nodeSelected&&pathPlanner.pathMaintenanceAnchor(links,req.nodeId);
                 const extraRelayScoped=extraRelayDesired||extraRelayApplied||pathCutover;
-                const scopedMainRefusal=scopedReadRefusal??(!extraRelayScoped ? scopedReason.SCOPE_MISSING
+                const scopedMainRefusal=scopedReadRefusal??(!extraRelayScoped&&!nodeControllerRead ? scopedReason.SCOPE_MISSING
                     : singleton||ids.length<(pathScope?2:3)||ids.length>128||!links.length||links.length>128 ? scopedReason.COMPONENT_SCOPE : undefined);
                 const scopedMain=scopedMainRefusal===undefined;
                 states=await installedStates(ids,{});
@@ -1413,7 +1415,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 await finish();
                 return {status:'applied'};
             },
-            async inspectOrdinaryScoped({nodes,links,preimages,candidates,anchor,linkVersion,checkSnapshot,naming}){
+            async inspectOrdinaryScoped({nodes,links,preimages,candidates,anchor,linkVersion,checkSnapshot,naming,controllerMaintenance}){
                 if(!scopedInputs)return scopedInputRefusal??scopedReason.INSPECTION;
                 if(!anchor)return scopedReason.ANCHOR;
                 const {composition,coreIdentities}=scopedInputs;
@@ -1455,9 +1457,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         require('./rebuildPathCutover').needsCutover(links,anchor);
                     const selection=!pathMode&&ordinarySelectorPredecessors(composition,preimages,candidates,nodeSelected?req.nodeId:undefined);
                     if(!selection){
-                        if(nodeSelected||naming||states.size||bindings.size||!req.linkId||String(anchor._id)!==req.linkId)return observation;
+                        if(naming||states.size||bindings.size)return observation;
+                        if(nodeSelected ? !controllerMaintenance||!pathMode||String(anchor.portalNode)!==req.nodeId
+                            : !req.linkId||String(anchor._id)!==req.linkId)return observation;
                         return await require('./rebuildPinnedFamily').inspectPinnedFamily({
-                            composition,anchor,links,candidates,preimages,Node,Link,transports,linkVersion,coreIdentities,pathMode,
+                            composition,anchor,links,candidates,preimages,Node,Link,transports,linkVersion,coreIdentities,pathMode,controllerMaintenance,
                             verify,verifyOwner,checkSnapshot,retain:retainApply,preview:req.preview===true,
                             async recheckCores(){
                                 const fresh=await observeCompositionCores({ids:nodes,links,roles,transports,anchor});

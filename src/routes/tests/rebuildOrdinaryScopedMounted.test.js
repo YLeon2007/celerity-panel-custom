@@ -181,13 +181,17 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
         ...faults.state.fields });
     let owner, candidate;
     const noEffect = async () => { events.push('unexpected-effect'); assert.fail('fixture entered an effect'); };
-    const modelTransport = node => {
+    const modelTransport = (node, identity, verifyMainBinding) => {
         const id = String(node._id);
         assert.ok(store ? store.owner : owner);
         assert.equal(peers.has(id), false, 'one original connector per peer per request');
         const row = profile => bySlot.get(`${id}:${profile}`);
         const transport = {
-            async attest(options) { events.push('attest'); faults.attestOptions?.push([id, options]); },
+            async attest(options) {
+                events.push('attest');
+                faults.attestOptions?.push([id, options]);
+                await fixture?.attest?.(id, identity, verifyMainBinding);
+            },
             async requireSupportedCore() {},
             ...(fixture && { async requireSupportedCoreIdentity() { return { version: '26.11.9', buildDigest: sha('fixture-core') }; } }),
             async verifyMainConnection(note) {
@@ -201,7 +205,15 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
             },
             async readOrdinaryScopedDirectAuthority() { return 'unverified fixture DIRECT receipt'; },
             mainConnectionIssue() { return peers.get(id) === transport ? undefined : 'closed fixture reader'; },
-            async read(profile) { return JSON.parse(row(profile).bytes); },
+            async read(profile) {
+                if (fixture?.missingProfile === `${id}:${profile}`) {
+                    const {readClassicProfile} = require('../../services/classicAppliedConfig');
+                    const paths = {main:'/usr/local/etc/xray/config.json',bridge:'/usr/local/etc/xray-bridge/config.json'};
+                    return readClassicProfile({exec:async () => ({code:0,stdout:'C3_CLASSIC_PROFILE_ABSENT',stderr:''})},
+                        paths[profile],{allowAbsent:profile==='bridge'});
+                }
+                return JSON.parse(row(profile).bytes);
+            },
             async observeMain(command) {
                 if (command.includes('import lzma,hashlib,json,select')) {
                     events.push(`python:${id}`);
@@ -1038,20 +1050,42 @@ function scopedHostModel(stepFault) {
     };
 }
 
-for (const fault of ['degraded', 'both', 'stale', 'rollback', 'lost', 'roundtrip6']) {
+for (const fault of ['degraded', 'both', 'stale', 'rollback', 'lost', 'roundtrip6', 'replacement', 'shared']) {
     test(`mounted dual controller ${fault}`, async t => {
         const { pathGroupFor } = require('../../services/rebuildPathGroup');
-        const replay = process.env.REBUILD_FAMILY_FIXTURE;
+        const replay = fault === 'shared' ? undefined : process.env.REBUILD_FAMILY_FIXTURE;
         const projection = replay ? JSON.parse(readFileSync(replay, 'utf8')) : undefined;
         const {fixture,relay,desired} = require('../../services/tests/helpers/stockOrdinaryFamily')
             .stockFamilyFixture(projection, fault === 'roundtrip6' ? 6 : 4);
         const linkId = String(desired._id), nodeId = String(relay._id);
         const gateway = fixture.composition.nodes.find(row => String(row._id) === String(desired.bridgeNode));
         gateway.ipv6 ??= '2001:4860::202';
-        Object.assign(desired, {ipVersion:fault === 'roundtrip6' ? 6 : 4, dualStack:true, returnDelaySec:10});
-        desired.pathGroup = pathGroupFor(desired);
         const initial = {bootId:'00000000-0000-4000-8000-000000000001',generation:null,config:null,enabled:false,running:false};
         let host = initial;
+        let sibling;
+        if (fault === 'shared') {
+            const {composeRebuildProfiles} = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+            const {controllerConfigs} = require('../../services/rebuildPathProfiles');
+            const {appliedLink} = require('../../services/rebuildAppliedLink');
+            const extra = {...gateway,_id:'000000000000000000000707',ip:'192.0.2.207',ipv6:'2001:4860::207',
+                ssh:{...gateway.ssh,machineId:'e'.repeat(32),hostKeySha256:'e'.repeat(64)}};
+            fixture.composition.nodes.push(extra);
+            fixture.composition.controlPlaneAddresses.push(extra.ip);
+            fixture.composition.dialerVersions.set(extra._id,'26.11.9');
+            sibling = {...desired,_id:'000000000000000000000706',bridgeNode:extra._id,priority:300,
+                tunnelPort:desired.tunnelPort+40,tunnelUuid:'00000000-0000-4000-8000-000000000706',
+                ipVersion:4,dualStack:true,returnDelaySec:20,status:'deployed',rebuildDesiredEdited:false};
+            sibling.pathGroup=pathGroupFor(sibling);
+            sibling.rebuildApplied=appliedLink(sibling);
+            sibling.rebuildAppliedPathGroup={...sibling.pathGroup,returnDelaySec:20};
+            fixture.links.push(sibling);
+            const links=fixture.links.map(row=>row===desired?{...row,ipVersion:4}:row);
+            const applied=composeRebuildProfiles({...fixture.composition,links});
+            fixture.current=applied.map(({config,...row})=>({...row,bytes:Buffer.from(JSON.stringify(config))}));
+            host={...initial,generation:'a'.repeat(32),config:controllerConfigs(applied,links).get(nodeId),enabled:true,running:true};
+        }
+        Object.assign(desired, {ipVersion:fault === 'roundtrip6' ? 6 : 4, dualStack:true, returnDelaySec:10});
+        desired.pathGroup = pathGroupFor(desired);
         const effects = [], checks = [];
         fixture.proveIpv6Pair = async ({verify,family,port}) => {
             await verify();
@@ -1067,9 +1101,11 @@ for (const fault of ['degraded', 'both', 'stale', 'rollback', 'lost', 'roundtrip
                 async apply(plan){
                     await verify();
                     assert.deepEqual(plan.before,host);
+                    if (plan.action === 'keep') return null;
                     effects.push(plan.action);
                     const before=host;
-                    host={...host, generation:String(effects.length).padStart(32,'0'), config:plan.config,
+                    host={...host, ...(Object.hasOwn(plan,'release')&&{release:plan.release}),
+                        generation:String(effects.length).padStart(32,'0'), config:plan.config,
                         enabled:!!plan.config, running:!!plan.config};
                     if (fault === 'lost') throw Object.assign(Error(),{remoteOutcomeUncertain:true});
                     return {action:plan.action,before,after:host};
@@ -1092,6 +1128,7 @@ for (const fault of ['degraded', 'both', 'stale', 'rollback', 'lost', 'roundtrip
         const mounted = await mountStockScoped(t, () => assert.fail('selector writer'), {business:true, fixture});
         const hashes = () => [...mounted.bySlot.values()].map(row=>row.sha256);
         const before = hashes();
+        const siblingReceipt = sibling && raw(mounted.store.current.links.get(sibling._id).rebuildAppliedPathGroup);
         const transition = async action => {
             const {status,body}=await mounted.send('/rebuild/preview',{linkId});
             assert.equal(status,200,body.error?.code);
@@ -1109,7 +1146,7 @@ for (const fault of ['degraded', 'both', 'stale', 'rollback', 'lost', 'roundtrip
             if (['lost','stale','rollback'].includes(fault)) assert.ok(reply.status>=400||reply.body.status==='unknown');
             else assert.equal(reply.status,200,reply.body.error?.code);
         };
-        await transition('install');
+        await transition(sibling?'update':'install');
         assert.equal(!!mounted.owner,fault==='lost');
         if (['stale','both','rollback'].includes(fault)) {
             assert.deepEqual(hashes(),before);
@@ -1119,8 +1156,94 @@ for (const fault of ['degraded', 'both', 'stale', 'rollback', 'lost', 'roundtrip
         else {
             assert.equal(host.config.groups[0].returnDelaySec,10);
             assert.equal(mounted.store.current.links.get(linkId).rebuildAppliedPathGroup.groupId,linkId);
-            assert.ok(checks.length>=4 && checks.every(([port])=>port===desired.tunnelPort));
+            assert.ok(checks.length>=4 && checks.every(([port])=>[desired.tunnelPort,sibling?.tunnelPort].includes(port)));
             if (replay) assert.equal(desired.tunnelPort,10086);
+            if (fault === 'replacement') {
+                const settled = host;
+                const profiles = () => [...mounted.bySlot.values()].map(row => [row.sha256, ...row.native]);
+                const installedProfiles = profiles();
+                const preview = selector => mounted.send('/rebuild/preview', selector);
+                const nodePreview = () => preview({nodeId});
+                const nodeApply = expectedPreview => mounted.send('/topology/deploy', {nodeId,expectedPreview});
+                const applyLink = expectedPreview => mounted.send(`/links/${linkId}/deploy`,{expectedPreview});
+                const card = mounted.store.current.nodes.get(nodeId);
+                const activeLinks = () => [...mounted.store.current.links.values()].map(raw);
+                const appliedLinks = activeLinks();
+
+                host = {...settled, config:{...settled.config,apiPort:settled.config.apiPort+1}};
+                assert.equal((await preview({linkId})).body.allowed,false,'foreign controller');
+                host = {...initial, bootId:'00000000-0000-4000-8000-000000000002'};
+                const enrolled = {machineId:'e'.repeat(32),sshHostKeySha256:'f'.repeat(64)};
+                fixture.attest = async (id, identity, verifyBinding) => {
+                    await verifyBinding();
+                    if (id===nodeId && identity.sshHostKeySha256!==enrolled.sshHostKeySha256)
+                        throw Object.assign(Error(),{code:'SSH_HOST_KEY_MISMATCH'});
+                    if (id===nodeId && identity.machineId!==enrolled.machineId)
+                        throw Object.assign(Error(),{code:'REBUILD_APPLY_MACHINE_ID_MISMATCH'});
+                };
+                assert.notEqual((await preview({linkId})).status,200);
+                card.ssh.hostKeySha256 = enrolled.sshHostKeySha256;
+                assert.notEqual((await preview({linkId})).status,200);
+                card.ssh.machineId = enrolled.machineId;
+
+                fixture.missingProfile = `${nodeId}:main`;
+                assert.notEqual((await preview({linkId})).status,200);
+                fixture.missingProfile = `${nodeId}:bridge`;
+                const absentBridge = await preview({linkId});
+                assert.equal(absentBridge.body.allowed,false);
+                assert.equal(absentBridge.body.pathControllers,undefined);
+                fixture.missingProfile = undefined;
+                assert.deepEqual(effects,['install']);
+
+                const linkPreview = await preview({linkId});
+                assert.equal(linkPreview.body.allowed,true,linkPreview.body.transitRefusal);
+                assert.deepEqual(linkPreview.body.pathControllers,[{nodeId,action:'install'}]);
+                assert.deepEqual(linkPreview.body.familyRestarts,[]);
+                const nodePlan = await nodePreview();
+                assert.equal(nodePlan.status,200,nodePlan.body.error?.code);
+                assert.equal(nodePlan.body.allowed,true,nodePlan.body.transitRefusal??nodePlan.body.ipv6Refusal);
+                assert.deepEqual(nodePlan.body.pathControllers,[{nodeId,action:'install'}]);
+                assert.notEqual(linkPreview.body.previewId,nodePlan.body.previewId);
+                assert.equal((await nodeApply(linkPreview.body.previewId)).status,409);
+                // A re-enrolled replacement can attest successfully, but the
+                // earlier Preview still belongs to the original SSH binding.
+                enrolled.sshHostKeySha256 = 'c'.repeat(64);
+                card.ssh.hostKeySha256 = enrolled.sshHostKeySha256;
+                assert.equal((await nodeApply(nodePlan.body.previewId)).status,409);
+                const afterPin = await nodePreview();
+                host = {...host, bootId:'00000000-0000-4000-8000-000000000003'};
+                assert.equal((await nodeApply(afterPin.body.previewId)).status,409);
+                assert.deepEqual(effects,['install']);
+
+                const fresh = await nodePreview();
+                assert.deepEqual(fresh.body.pathControllers,[{nodeId,action:'install'}]);
+                assert.equal((await nodeApply(fresh.body.previewId)).status,200);
+                assert.deepEqual(host.config,settled.config);
+                assert.deepEqual(profiles(),installedProfiles);
+                assert.deepEqual(activeLinks(),appliedLinks);
+
+                // The release-aware planner upgrades a running legacy
+                // controller. On older builds exercise the same update path
+                // with an owned stopped service.
+                const {CONTROLLER_RELEASE} = require('../../services/rebuildPathController');
+                host = CONTROLLER_RELEASE ? {...host,release:'legacy'} : {...host,running:false};
+                const update = await nodePreview();
+                assert.deepEqual(update.body.pathControllers,[{nodeId,action:'update'}]);
+                assert.equal((await nodeApply(update.body.previewId)).status,200);
+                assert.equal(host.running,true);
+                if(CONTROLLER_RELEASE) assert.equal(host.release,CONTROLLER_RELEASE);
+                // A fresh link Preview can also confirm repair of the same
+                // applied controller with no Xray profile changes.
+                host = {...initial,bootId:host.bootId,generation:'d'.repeat(32)};
+                const retry = await preview({linkId});
+                assert.equal(retry.body.allowed,true,retry.body.transitRefusal);
+                assert.deepEqual(retry.body.pathControllers,[{nodeId,action:'install'}]);
+                assert.equal((await applyLink(retry.body.previewId)).status,200);
+                assert.deepEqual(effects,['install','install','update','install']);
+                assert.deepEqual(profiles(),installedProfiles);
+                assert.equal(mounted.owner,undefined);
+                return;
+            }
             const draft=mounted.store.current.links.get(linkId);
             draft.returnDelaySec=new BSON.Int32(17);
             draft.rebuildDesiredEdited=true;
@@ -1130,7 +1253,18 @@ for (const fault of ['degraded', 'both', 'stale', 'rollback', 'lost', 'roundtrip
             const updated=mounted.store.current.links.get(linkId);
             for (const field of ['dualStack','pathGroup','returnDelaySec']) delete updated[field];
             updated.status='pending';updated.rebuildDesiredEdited=true;
-            await transition('remove');
+            await transition(sibling?'update':'remove');
+            if (sibling) {
+                assert.equal(host.enabled,true);
+                assert.equal(host.running,true);
+                assert.deepEqual(host.config.groups.map(row=>row.groupId),[sibling._id]);
+                assert.equal(mounted.store.current.links.get(linkId).rebuildAppliedPathGroup,undefined);
+                assert.deepEqual(raw(mounted.store.current.links.get(sibling._id).rebuildAppliedPathGroup),siblingReceipt);
+                assert.deepEqual(effects,['update','update','update']);
+                assert.equal(mounted.owner,undefined);
+                assert.deepEqual(hashes(),before);
+                return;
+            }
             assert.equal(host.config,null);
             assert.deepEqual(effects,['install','update','remove']);
             assert.equal(mounted.store.current.links.get(linkId).rebuildAppliedPathGroup,undefined);

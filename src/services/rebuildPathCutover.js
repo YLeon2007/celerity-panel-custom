@@ -91,6 +91,14 @@ function pathPredecessor({composition,anchor,links,preimages,candidates}) {
         path:{receipt,applied,prior:controllerConfigs(old,prior),desired:controllerConfigs(candidates,links)}};
 }
 
+// Node Preview can maintain the controller that owns this node's applied
+// groups. It cannot confirm a group edit on behalf of a link selector.
+function pathMaintenanceAnchor(links,nodeId) {
+    return links.filter(row=>String(row.portalNode)===nodeId && row.active===true && !row.rebuildDelete &&
+        row.dualStack===true && row.rebuildAppliedPathGroup && equal(groupReceipt(row),row.rebuildAppliedPathGroup))
+        .sort((a,b)=>id(a).localeCompare(id(b)))[0];
+}
+
 // Only the selected, already installed edge needs the guarded in-place
 // cutover. A fresh link has no previous pair. A settled sibling is not a
 // request to switch the anchor. Never demote an unconfirmed group edit.
@@ -171,27 +179,38 @@ async function readyController(client,config) {
     }
 }
 
-async function prepareControllers(path,transports,verify){
+async function prepareControllers(path,transports,verify,selectedNode){
     const plans=[], completed=[];
     for(const nodeId of [...new Set([...path.prior.keys(),...path.desired.keys()])].sort()){
+        const prior=path.prior.get(nodeId)??null;
+        const desired=path.desired.get(nodeId)??null;
+        const selected=nodeId===selectedNode;
+        // The pair writer admits new groups. Only the scoped selector may
+        // maintain an existing controller without a group change.
+        const mutable=selected || selectedNode===undefined && !equal(prior,desired);
+        if(!mutable) need(equal(prior,desired));
         need(typeof transports.get(nodeId)?.pathController==='function','REBUILD_PATH_CONTROLLER_UNAVAILABLE');
         const client=transports.get(nodeId).pathController({verify});
-        const desired=path.desired.get(nodeId)??null;
-        const before=await (desired?client.preflight():client.inspect());
-        need(equal(before.config,path.prior.get(nodeId)??null),'REBUILD_PATH_CONTROLLER_UNAVAILABLE');
+        const before=await (mutable&&desired?client.preflight():client.inspect());
         const plan=planPathController(before,desired);
-        plans.push({nodeId,client,plan,expected:before});
+        // Inspect/preflight authenticate absence, including the controller's
+        // own empty tombstone after compensation. The complete before state
+        // still binds both the Preview token and the receiver's mutation CAS.
+        need(equal(plan.before.config,prior) || selected&&plan.action==='install',
+            'REBUILD_PATH_CONTROLLER_UNAVAILABLE');
+        plans.push({nodeId,client,plan,mutable,expected:before});
     }
     const inspect=async()=>{
         for(const entry of plans) need(equal(await entry.client.inspect(),entry.expected),'REBUILD_PREVIEW_CHANGED');
     };
     return {
-        binding:plans.map(({nodeId,plan})=>[nodeId,plan]),
-        summary:plans.map(({nodeId,plan})=>({nodeId,action:plan.action})),
+        binding:plans.map(({nodeId,plan,mutable})=>[nodeId,plan,mutable]),
+        summary:plans.map(({nodeId,plan,mutable})=>({nodeId,action:mutable?plan.action:'keep'})),
         inspect,
         get changed(){return completed.length>0;},
         async apply(){
             for(const entry of plans){
+                if(!entry.mutable) continue;
                 const receipt=await entry.client.apply(entry.plan);
                 if(receipt){entry.expected=receipt.after;completed.push({entry,receipt});}
             }
@@ -208,4 +227,4 @@ async function prepareControllers(path,transports,verify){
     };
 }
 
-module.exports={pathPredecessor,prepareControllers,groupReceipt,needsCutover,preparePairControllers};
+module.exports={pathPredecessor,prepareControllers,groupReceipt,needsCutover,preparePairControllers,pathMaintenanceAnchor};

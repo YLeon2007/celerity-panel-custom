@@ -492,8 +492,10 @@ async function runGraph(d, req, retire = false) {
             const liveScoped=hasObservedScopedTransit(observedMain,links);
             const desiredScoped=transit?.after?.length>0;
             const hasPaths=links.some(row=>row.dualStack===true||row.rebuildAppliedPathGroup!==undefined);
+            const controllerAnchor=hasPaths&&nodeSelected&&exactProfiles&&
+                require('./rebuildPathCutover').pathMaintenanceAnchor(links,req.nodeId);
             const pathScope=hasPaths && (removed.some(row=>row.rebuildAppliedPathGroup) ||
-                require('./rebuildPathCutover').needsCutover(links,explicitAnchor));
+                !!controllerAnchor || require('./rebuildPathCutover').needsCutover(links,explicitAnchor));
             const extraRelayScoped=pathScope||relayGuard&&!(exactRemoval&&!extraRelayPaths?.length&&removal?.releasesAllAppliedPins?.()===true);
             const scoped=liveScoped||desiredScoped||!!transit?.blocked||extraRelayScoped===true;
             const firstPath=desired.some(row=>row.dualStack===true && unappliedDraft(row));
@@ -585,7 +587,8 @@ async function runGraph(d, req, retire = false) {
                 else if(typeof d.inspectOrdinaryScoped!=='function')scopedRefusal=scopedReason.INSPECTION;
                 else {
                     const inspection=await d.inspectOrdinaryScoped({nodes,links,preimages,candidates,
-                        anchor,linkVersion,naming,checkSnapshot:session=>checkSnapshot(true,session)});
+                        anchor:controllerAnchor||anchor,controllerMaintenance:!!controllerAnchor,
+                        linkVersion,naming,checkSnapshot:session=>checkSnapshot(true,session)});
                     const nativeRefusal=projectNativeTransitRefusal(inspection);
                     if(isOrdinaryScopedRefusal(inspection))scopedRefusal=inspection;
                     else if(nativeRefusal)scopedRefusal=nativeRefusal;
