@@ -91,6 +91,72 @@ function pathPredecessor({composition,anchor,links,preimages,candidates}) {
         path:{receipt,applied,prior:controllerConfigs(old,prior),desired:controllerConfigs(candidates,links)}};
 }
 
+// Only the selected, already installed edge needs the guarded in-place
+// cutover. A fresh link has no previous pair. A settled sibling is not a
+// request to switch the anchor. Never demote an unconfirmed group edit.
+function needsCutover(links, anchor) {
+    return links.some(row => {
+        if (!row.dualStack && row.rebuildAppliedPathGroup === undefined) return false;
+        if (row.dualStack && row.rebuildApplied === null && !row.rebuildAppliedPathGroup &&
+            !row.rebuildApplyEpoch && !row.rebuildAppliedMainSha256 && !row.rebuildKcpApplied &&
+            !row.rebuildAppliedExit && !row.rebuildDelete && !row.lifecycle) return false;
+        return id(row) === String(anchor?._id) || row.rebuildDelete || row.active === false ||
+            !equal(groupReceipt(row), row.rebuildAppliedPathGroup);
+    });
+}
+
+async function preparePairControllers({links,preimages,candidates,transports,verify,retain}) {
+    const priorLinks=links.filter(row=>row.rebuildAppliedPathGroup !== undefined);
+    const desired=controllerConfigs(candidates,links);
+    // After a failed first install the ordinary writer can already have
+    // published MAIN. Only accept an exact candidate as that retry image.
+    // Uncommitted groups must still be absent from the host controller.
+    const retrySources=new Set(links.filter(row=>row.dualStack && row.rebuildApplied===null)
+        .map(row=>String(row.portalNode)));
+    const previous=preimages.filter(row=>row.config).map(row=>{
+        if(row.profile!=='main' || !retrySources.has(String(row.nodeId)) ||
+            !equal(row.config,candidates.find(item=>slot(item)===slot(row))?.config)) return row;
+        const existing=new Set(priorLinks.map(id));
+        const config=structuredClone(row.config);
+        config.routing.balancers=config.routing.balancers.filter(balancer=>
+            !links.some(link=>!existing.has(id(link)) && link.dualStack &&
+                balancer.tag===`rebuild-path-group-${id(link)}`));
+        return {...row,config};
+    });
+    const prior=controllerConfigs(previous,priorLinks);
+    for (const link of links) if (link.dualStack) {
+        need(groupReceipt(link) && desired.has(String(link.portalNode)));
+        if (link.rebuildAppliedPathGroup) need(equal(groupReceipt(link),link.rebuildAppliedPathGroup));
+    }
+    need(typeof retain === 'function' && desired.size > 0,'REBUILD_PATH_CONTROLLER_UNAVAILABLE');
+    const controls=await prepareControllers({prior,desired},transports,verify);
+    return {
+        binding: controls.binding, summary: controls.summary, inspect: controls.inspect,
+        async publish(finish) {
+            let settling=false;
+            try {
+                await controls.inspect();
+                await controls.apply();
+                await controls.ready();
+                await verify();
+                settling=true;
+                return await finish();
+            } catch (error) {
+                let uncertain=error?.remoteOutcomeUncertain===true || settling;
+                if (!uncertain && controls.changed) {
+                    try { await controls.rollback(); await controls.inspect(); }
+                    catch { uncertain=true; }
+                }
+                if (!uncertain) throw error;
+                retain();
+                throw Object.assign(new Error('REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN'), {
+                    code:'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN',remoteOutcomeUncertain:true,retryAllowed:false,
+                });
+            }
+        },
+    };
+}
+
 async function readyController(client,config) {
     for(const group of config?.groups??[]){
         const deadline=performance.now()+12500;
@@ -108,6 +174,7 @@ async function readyController(client,config) {
 async function prepareControllers(path,transports,verify){
     const plans=[], completed=[];
     for(const nodeId of [...new Set([...path.prior.keys(),...path.desired.keys()])].sort()){
+        need(typeof transports.get(nodeId)?.pathController==='function','REBUILD_PATH_CONTROLLER_UNAVAILABLE');
         const client=transports.get(nodeId).pathController({verify});
         const desired=path.desired.get(nodeId)??null;
         const before=await (desired?client.preflight():client.inspect());
@@ -141,4 +208,4 @@ async function prepareControllers(path,transports,verify){
     };
 }
 
-module.exports={pathPredecessor,prepareControllers,groupReceipt};
+module.exports={pathPredecessor,prepareControllers,groupReceipt,needsCutover,preparePairControllers};

@@ -496,7 +496,7 @@ test('pathController brackets status and guards change handoff on the same attes
         frames++;
         if (frame.op === 'change') return reply(0, `${JSON.stringify({ ...frame.target, bootId })}\n`, '');
         assert.equal(frame.groupId, idString);
-        return reply(0, `${JSON.stringify(status)}\n`, '');
+        return reply(0, `${JSON.stringify({ groupId: idString, status })}\n`, '');
     };
     await assert.rejects(controller.status(idString), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
     await f.transport.attest();

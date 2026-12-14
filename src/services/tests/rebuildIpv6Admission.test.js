@@ -31,13 +31,17 @@ function fixture(mode = 'forward', ipVersion = 6, dual) {
     const model = rows => ({ find({ _id } = {}) {
         return { select() { return this; }, read() { return this; }, readConcern() { return this; },
             lean: async () => structuredClone(_id?.$in ? rows.filter(row => _id.$in.includes(row._id)) : rows) };
-    }, updateOne: async () => { effects.push('db'); return { acknowledged: true, matchedCount: 1 }; },
+    }, updateOne: async (query, update) => {
+        effects.push('db');
+        Object.assign(rows.find(row => row._id === query._id), update.$set);
+        return { acknowledged: true, matchedCount: 1 };
+    },
     db: { transaction: fn => fn({}) } });
     const service = createRebuildService({ Node: model(nodes), Link: model([link]), State: model([]),
         locks: { async run(fn) {
             assert.equal(held, false);
             held = true;
-            try { return await fn(async () => held && !fixture.lockLost); }
+            try { return await fn(async () => held && !fixture.lockLost, () => effects.push('retain')); }
             finally { held = false; }
         } },
         assertNoRelayAccountIntent: async () => {},
@@ -54,6 +58,7 @@ function fixture(mode = 'forward', ipVersion = 6, dual) {
             return { id: node._id, requireSupportedCore: async () => {}, close: async () => {},
                 read: async profile => structuredClone(configs.find(p => p.nodeId === node._id && p.profile === profile).config),
                 checkActivation: async options => fixture.onCheck(options),
+                pathController: options => fixture.controller(node, options),
                 stagePair: async () => effects.push('stage'),
                 async putPair(pair) {
                     effects.push('put');
@@ -365,9 +370,87 @@ for (const mode of ['forward', 'reverse']) test(`real ${mode} composer admits du
     assert.deepEqual(prove.map(pair => [pair.family, pair.previousBindings]), [[6, []], [4, [[profile, listener.ip]]]]);
 });
 
+function firstDual(mode) {
+    const { pathGroupFor } = require('../rebuildPathGroup');
+    const nodes = nodesFor();
+    const link = { ...edge(mode, 4), dualStack: true, returnDelaySec: 10, rebuildApplied: null };
+    link.pathGroup = pathGroupFor(link);
+    const preimages = compose({nodes,links:[edge(mode,4)]});
+    for (const { config } of preimages) {
+        config.inbounds = config.inbounds.filter(row => row.port !== link.tunnelPort);
+    }
+    const f = fixture(mode, 4, { nodes, links: [link], preimages, candidates: compose({nodes, links:[link]}) });
+    f.host = { bootId:'00000000-0000-4000-8000-000000000001', generation:null, config:null, enabled:false, running:false };
+    f.controller = (node, {verify}) => {
+        assert.equal(node._id, link.portalNode);
+        return {
+            preflight: async () => f.host, inspect: async () => f.host,
+            async apply(plan) {
+                await verify();
+                assert.deepEqual(plan.before, f.host);
+                f.effects.push(plan.action);
+                const before = f.host;
+                f.host = { ...before, generation:'a'.repeat(32), config:plan.config, enabled:true, running:true };
+                return { before, after:f.host };
+            },
+            async status() {
+                if (f.failReady) throw failure('REBUILD_PATH_CONTROLLER_UNAVAILABLE');
+                return { controller:'running', activeFamily:6, paths:[{family:6,ok:true}], observedAt:new Date().toISOString() };
+            },
+            async rollback(receipt) {
+                f.effects.push('rollback'); f.host=receipt.before; return f.host;
+            },
+        };
+    };
+    return f;
+}
+
+for (const mode of ['forward','reverse']) test(`first dual ${mode} publishes controller and the applied group`, async () => {
+    const f = firstDual(mode);
+    const preview = await f.execute({preview:true});
+    assert.equal(preview.allowed,true,preview.transitRefusal ?? preview.ipv6Refusal);
+    assert.deepEqual(preview.pathControllers,[{nodeId:f.link.portalNode,action:'install'}]);
+    assert.deepEqual(f.effects,[]);
+    await f.execute({expectedPreview:preview.previewId});
+    assert.deepEqual(f.effects.slice(-2),['install','db']);
+    assert.deepEqual(f.link.rebuildAppliedPathGroup,{...f.link.pathGroup,returnDelaySec:10});
+});
+
+test('first dual readiness refusal restores the controller before settlement', async () => {
+    const f = firstDual('forward');
+    const preview = await f.execute({preview:true});
+    f.failReady = true;
+    await assert.rejects(f.execute({expectedPreview:preview.previewId}),{code:'REBUILD_PATH_CONTROLLER_UNAVAILABLE'});
+    assert.deepEqual(f.effects.slice(-2),['install','rollback']);
+    assert.equal(f.host.config,null);
+    assert.ok(!f.effects.includes('db'));
+    f.failReady = false;
+    const listener = f.configs.find(row=>row.nodeId===f.link.bridgeNode && row.profile==='bridge');
+    listener.config.foreign = true;
+    const refused = await f.execute({preview:true});
+    assert.equal(refused.ipv6Refusal,'REBUILD_PATH_PROBE_UNAVAILABLE');
+    delete listener.config.foreign;
+    const retry = await f.execute({preview:true});
+    assert.equal(retry.allowed,true,retry.ipv6Refusal ?? retry.transitRefusal);
+    assert.deepEqual(retry.pathControllers,[{nodeId:f.link.portalNode,action:'install'}]);
+    await f.execute({expectedPreview:retry.previewId});
+    assert.deepEqual(f.effects.slice(-2),['install','db']);
+});
+
+test('settled dual sibling does not force cutover for an ordinary anchor, pending edits do', () => {
+    const {groupReceipt,needsCutover} = require('../rebuildPathCutover');
+    const ordinary = {...edge('forward',4),_id:id(11)};
+    const {link} = firstDual('forward');
+    link.rebuildApplied = {};
+    link.rebuildAppliedPathGroup = groupReceipt(link);
+    assert.equal(needsCutover([ordinary,link],ordinary),false);
+    assert.equal(needsCutover([ordinary,link],link),true);
+    link.returnDelaySec = 15;
+    assert.equal(needsCutover([ordinary,link],ordinary),true);
+});
+
 test('dual Preview and Apply report degraded TCP and Apply rechecks both families before its first write', async () => {
-    // Use legacy ipVersion=6 to exercise the existing coordinator mount in isolation.
-    const f = fixture('forward', 6, dualFixture('forward', 6));
+    const f = firstDual('forward');
     let down = 6;
     f.onProbe = async ({ family }) => {
         if (down === 'both' || down === family) throw failure(`REBUILD_IPV${family}_TCP_UNAVAILABLE`);

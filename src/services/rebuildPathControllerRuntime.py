@@ -17,8 +17,10 @@ XRAY = '/usr/local/bin/xray'
 MAX_CONFIG = 65536
 MAX_GROUPS = 32
 MAX_PATHS = 64
-PERIOD = 1.0
-PROBE_TIMEOUT = 0.75
+# Keep two independent samples. A failed path must not consume the whole
+# polling period twice before a warm standby can be selected.
+PERIOD = 0.625
+PROBE_TIMEOUT = 0.55
 API_TIMEOUT = 1.6
 FAILURES = 2
 FRESH_SEC = 8

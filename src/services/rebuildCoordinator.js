@@ -491,9 +491,17 @@ async function runGraph(d, req, retire = false) {
             }
             const liveScoped=hasObservedScopedTransit(observedMain,links);
             const desiredScoped=transit?.after?.length>0;
-            const pathScope=links.some(row=>row.dualStack===true||row.rebuildAppliedPathGroup!==undefined);
+            const hasPaths=links.some(row=>row.dualStack===true||row.rebuildAppliedPathGroup!==undefined);
+            const pathScope=hasPaths && (removed.some(row=>row.rebuildAppliedPathGroup) ||
+                require('./rebuildPathCutover').needsCutover(links,explicitAnchor));
             const extraRelayScoped=pathScope||relayGuard&&!(exactRemoval&&!extraRelayPaths?.length&&removal?.releasesAllAppliedPins?.()===true);
             const scoped=liveScoped||desiredScoped||!!transit?.blocked||extraRelayScoped===true;
+            const firstPath=desired.some(row=>row.dualStack===true && unappliedDraft(row));
+            if(firstPath && (scoped || retire || req.remove || removed.length || accountScope || memberships.length || nodeSelected))
+                throw fail('REBUILD_PATH_GROUP_INVALID');
+            const pairControllers=hasPaths&&!scoped&&!retire&&!req.remove&&!removed.length&&!memberships.length&&!accountScope
+                ? await d.inspectPairControllers({links:desired,preimages,candidates}) : undefined;
+            if(pairControllers)fingerprint.update(linkSnapshotBytes({pairControllers:pairControllers.binding}));
             let removalMembership;
             if(exactRemoval&&removal&&memberships.length===1&&memberships[0].change?.kind==='removed'&&safeClients&&
                 !scoped&&!accountScope&&!kcpVersions?.length&&clientAuthority!==false&&!clientPatch.length){
@@ -661,6 +669,7 @@ async function runGraph(d, req, retire = false) {
                     report.find(node=>node.nodeId===step.nodeId).bridgeRestartCount=1;
             }
             if(ordinaryScoped?.pathControllers)result.pathControllers=ordinaryScoped.pathControllers;
+            if(pairControllers)result.pathControllers=pairControllers.summary;
             if(ipv6Checks)result.ipv6Checks=ipv6Checks;
             if(exactRemoval){
                 result.removal=true;
@@ -917,6 +926,7 @@ async function runGraph(d, req, retire = false) {
             }
             progress?.success();
             let index=0;
+            await pairControllers?.inspect();
             if(d.stagePair) for(const [nodeId,pair] of pairs) {
                 progress?.start('prepare',progressNodeName?.(nodeId),++index,pairs.size);
                 await verify(); await d.stagePair(nodeId,pair);
@@ -963,8 +973,12 @@ async function runGraph(d, req, retire = false) {
                 progress?.success();
             }
             progress?.start('finish');
-            await verify(); await d.finish({nodes,desired,removed,retirement,candidates,clientAccepted,
-                ...(publicationChanged&&{publicationAccepted:true,checkPublicationSnapshot:session=>checkSnapshot(true,session)})});return result;
+            await verify();
+            const finish=()=>d.finish({nodes,desired,removed,retirement,candidates,clientAccepted,
+                ...(publicationChanged&&{publicationAccepted:true,checkPublicationSnapshot:session=>checkSnapshot(true,session)})});
+            if(pairControllers)await pairControllers.publish(finish);
+            else await finish();
+            return result;
         });
     }); } catch (error) {
         if(!exactRemoval||removalStarted)throw error;

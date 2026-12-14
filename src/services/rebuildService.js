@@ -1102,7 +1102,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     throw fail('REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE');
                 const stockMain=(transit?.blocked||withdrawal)&&serialEligible&&!serial;
                 const pathScope=links.some(row=>row.dualStack===true||row.rebuildAppliedPathGroup!==undefined);
-                const extraRelayScoped=extraRelayDesired||extraRelayApplied||pathScope;
+                const pathCutover=pathScope&&require('./rebuildPathCutover').needsCutover(links,anchor);
+                const extraRelayScoped=extraRelayDesired||extraRelayApplied||pathCutover;
                 const scopedMainRefusal=scopedReadRefusal??(!extraRelayScoped ? scopedReason.SCOPE_MISSING
                     : singleton||ids.length<(pathScope?2:3)||ids.length>128||!links.length||links.length>128 ? scopedReason.COMPONENT_SCOPE : undefined);
                 const scopedMain=scopedMainRefusal===undefined;
@@ -1117,7 +1118,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         await readKcpAdmission(Node,kcpLinks,nodes,await installedStates(ids)));
                 }
                 if(retire&&!req.preview&&states.has(req.nodeId))throw fail('REBUILD_L2TP_STATE_TRANSITION');
-                verifyBinding=await openTransports(nodes,states,transports,bindings,verifyLock,preflight,stockMain||scopedMain,admission);
+                verifyBinding=await openTransports(nodes,states,transports,bindings,verifyLock,preflight,stockMain||scopedMain||pathScope&&connect===createTransport,admission);
                 const accountExitsByRelay=await readRelayAccountExits(L2tpUser,{states,bindings,verifyLock});
                 accountExits=accountExitsByRelay;
                 if(accountExitsByRelay.size)await verifyApply();
@@ -1450,7 +1451,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 };
                 let observation=scopedReason.PREDECESSOR;
                 try {
-                    const pathMode=links.some(row=>row.dualStack===true||row.rebuildAppliedPathGroup!==undefined);
+                    const pathMode=links.some(row=>row.dualStack===true||row.rebuildAppliedPathGroup!==undefined)&&
+                        require('./rebuildPathCutover').needsCutover(links,anchor);
                     const selection=!pathMode&&ordinarySelectorPredecessors(composition,preimages,candidates,nodeSelected?req.nodeId:undefined);
                     if(!selection){
                         if(nodeSelected||naming||states.size||bindings.size||!req.linkId||String(anchor._id)!==req.linkId)return observation;
@@ -2127,6 +2129,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 if(publicationConfirmed)publicationEffects=true;
                 return transports.get(id).putPair(pair);
             },
+            async inspectPairControllers(input){
+                return require('./rebuildPathCutover').preparePairControllers({...input,transports,
+                    verify:verifyApply,retain:retainApply});
+            },
             async checkOrdinarySettlement({desired,candidates}){
                 if([...states.values()].some(state=>state.routingMode!=='follow-relay'||state.routingVersion!==1))return false;
                 if(!desired.length)return true;
@@ -2194,6 +2200,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                                 rebuildAppliedMainSha256:link.rebuildAppliedMainSha256})},
                             {$set:{...(isReverse(link)||kcp?unverified:{status:'deployed',lastError:''}),rebuildApplied:appliedLink(link),
                                 rebuildApplyEpoch:epoch,rebuildAppliedMainSha256:mainPins.get(String(link.portalNode)),
+                                ...(link.dualStack===true&&{rebuildAppliedPathGroup:require('./rebuildPathCutover').groupReceipt(link)}),
                                 ...(exit!==undefined?{rebuildAppliedExit:exit}:{}),
                                  ...(kcp?{rebuildKcpApplied:kcpApplyFingerprint(link,epoch)}:{})},
                             $unset:{rebuildReverseObservation:'',rebuildDesiredEdited:'',

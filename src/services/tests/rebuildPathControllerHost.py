@@ -39,6 +39,13 @@ class FakeApi:
 
 
 class SelectionTests(unittest.IsolatedAsyncioTestCase):
+    def test_two_probes_fit_failover_budget(self):
+        self.assertEqual(runtime.FAILURES, 2)
+        # Loss just after a successful probe, without API and scheduler latency.
+        period = max(runtime.PERIOD, runtime.PROBE_TIMEOUT)
+        self.assertLessEqual(runtime.PERIOD + period + runtime.PROBE_TIMEOUT, 1.9)
+        self.assertGreaterEqual(runtime.PROBE_TIMEOUT, 0.5)
+
     async def test_failover_return_delay_restart_and_outage(self):
         api = FakeApi()
         selector = runtime.Selection(GROUP)
@@ -134,6 +141,17 @@ class HostTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
+        # In an unprivileged suite, model the guest owner only for files
+        # created by this fixture. Keep modes, inode and link checks real.
+        if os.geteuid() != 0:
+            def guest_owner(info, path):
+                if (info.st_uid, info.st_gid) != (os.geteuid(), os.getegid()) or not path.is_relative_to(root):
+                    return info
+                return os.stat_result((*info[:4], 0, 0, *info[6:]))
+            lstat, fstat = Path.lstat, os.fstat
+            self.enterContext(patch.object(Path, 'lstat', lambda path: guest_owner(lstat(path), path)))
+            self.enterContext(patch.object(os, 'fstat', lambda fd: guest_owner(
+                fstat(fd), Path(os.readlink(f'/proc/self/fd/{fd}')))))
         etc = root / 'etc'
         self.system = etc / 'systemd' / 'system'
         self.system.mkdir(parents=True)
@@ -258,6 +276,12 @@ class HostTests(unittest.TestCase):
             self.change(before, '1', CONFIG)
         self.assertEqual(host.MANIFEST.read_bytes(), b'other owner\n')
         self.assertEqual(self.calls, [])
+
+    def test_other_owner_declined(self):
+        with self.assertRaisesRegex(host.Refused, 'foreign'):
+            host.directory(self.system, uid=50001)
+        with self.assertRaisesRegex(host.Refused, 'foreign'):
+            host.read_fixed(self.machine, 0o644, 128, uid=50001)
 
     def test_dynamic_runtime_link_and_foreign_link(self):
         before = self.request()

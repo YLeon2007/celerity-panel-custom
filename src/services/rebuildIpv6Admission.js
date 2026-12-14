@@ -46,8 +46,11 @@ function planIpv6Pairs(composition, accountOptions) {
             dialerTag: reverse ? `rebuild-rp-dial-${linkId.slice(-8)}` : egressTag(edge)};
         const previousDual = appliedDual(edge);
         if (link.dualStack !== true && previousDual === false) return [pair];
+        const firstDual = previousDual === false && link.dualStack === true && link.rebuildApplied === null &&
+            !link.rebuildApplyEpoch && !link.rebuildAppliedMainSha256 && !link.rebuildDelete && !link.lifecycle;
         const identity = {previousDual, legacyUuid: link.tunnelUuid,
-            ...(previousDual === true && {dualV6Uuid: ipv6TunnelUuid(edge)}),
+            ...(firstDual && {firstDual: true}),
+            ...((previousDual === true || firstDual) && {dualV6Uuid: ipv6TunnelUuid(edge)}),
             reverseTag: reverse ? egressTag(edge) : undefined};
         if (link.dualStack !== true) return [{...pair, pathIdentity: identity,
             sourceAddress: normalizeIpv6Input(dialer.node.ipv6).value}];
@@ -145,7 +148,13 @@ function inspectIpv6Admission({pairs, candidates, preimages, transports, prove =
             expectedClients?.length === 1 && typeof dialId === 'string' && dialId === expectedClients[0][0];
         const addressError = addressProblem(pair);
         if (pair.pathIdentity) {
-            const previousBindings = !addressError && matchesCandidate ? inspectPathBinding(pair, preimages) : undefined;
+            // A retry can see a complete listener published before controller
+            // readiness failed. Require the exact profile and both owned sockets.
+            const owner = row => row.nodeId === listenerId && row.profile === listenerProfile;
+            const retry = pair.pathIdentity.firstDual && matchesCandidate &&
+                equal(preimages.find(owner)?.config, candidates.find(owner)?.config);
+            const inspected = retry ? {...pair, pathIdentity: {...pair.pathIdentity, previousDual: true}} : pair;
+            const previousBindings = !addressError && matchesCandidate ? inspectPathBinding(inspected, preimages) : undefined;
             return {pair, listener, dialer, previousBindings,
                 problem: addressError ?? (previousBindings ? undefined : check.dualStack ? PATH_PROBE_UNAVAILABLE : PROBE_UNAVAILABLE)};
         }
