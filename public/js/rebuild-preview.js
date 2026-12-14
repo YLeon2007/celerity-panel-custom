@@ -1019,13 +1019,13 @@
         }
     }
 
-    async function panelJson(path, { method = 'GET', csrf, body, timeout = 30000, signal, operationId } = {}) {
+    async function panelJson(path, { method = 'GET', csrf, body, timeout = 30000, signal, operationId, journal } = {}) {
         const url = new URL(path, window.location.origin).href;
         const response = await fetch(url, {
             method, mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
             headers: { Accept: 'application/json', ...(body && { 'Content-Type': 'application/json' }), ...(csrf && { 'x-csrf-token': csrf }),
                 ...(operationId && { 'X-Rebuild-Operation-Id': operationId,
-                    ...((method === 'DELETE' || window.C3RebuildProgress) && { 'X-Rebuild-Operation-Journal': '1' }) }) },
+                    ...((journal || method === 'DELETE' || window.C3RebuildProgress) && { 'X-Rebuild-Operation-Journal': '1' }) }) },
             ...(body && { body: JSON.stringify(body) }),
             signal: timeout === null ? signal
                 : signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
@@ -1040,9 +1040,13 @@
         if (!publicId(portalId) || !panelToken(csrf) || csrf !== window._networkCsrfToken) throw new Error('Invalid publication request');
         return cascadeJson(`/rebuild/portals/${portalId}/publication`, { method: body ? 'PUT' : 'GET', csrf, body });
     }
-    const requestPreview = (body, csrf) => withPreviewRequest(signal => cascadeJson('/rebuild/preview', {
-        method: 'POST', csrf, body, signal, timeout: null,
-    }));
+    function requestPreview(body, csrf) {
+        let operationId;
+        try { operationId = newOperationId(); } catch (_) { /* Preview is available without the advisory journal. */ }
+        return withPreviewRequest(signal => cascadeJson('/rebuild/preview', {
+            method: 'POST', csrf, body, signal, timeout: null, operationId, journal: true,
+        }));
+    }
     const pendingApplyKey = 'c3.rebuild.pendingApply';
     const isOperationId = id => typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/.test(id);
     // The tab retains only the non-secret lookup ID, not the selector, consent,
@@ -1059,8 +1063,7 @@
     let applyAttempt = restoredId ? { id: restoredId, kind: restoredKind, unknown: true } : undefined;
     const applyPending = currentId => !!applyAttempt && (applyAttempt.unknown === true || currentId !== applyAttempt.id);
 
-    function beginApply(kind = 'apply') {
-        if (applyAttempt) return null;
+    function newOperationId() {
         // getRandomValues also works when randomUUID is unavailable on HTTP.
         const crypto = window.crypto;
         if (!crypto?.getRandomValues) return undefined;
@@ -1068,7 +1071,12 @@
         bytes[6] = (bytes[6] & 15) | 64;
         bytes[8] = (bytes[8] & 63) | 128;
         const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
-        const id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+        return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    }
+    function beginApply(kind = 'apply') {
+        if (applyAttempt) return null;
+        const id = newOperationId();
+        if (!id) return undefined;
         applyAttempt = { id, kind, csrf: window._networkCsrfToken };
         try { window.sessionStorage?.setItem(storageKey(kind), id); }
         catch (_) { /* The in-page guard remains active. */ }

@@ -440,7 +440,7 @@ class DirectReceipt:
 
 
 def direct_main_wire(session_factory, *, direct, machine_id, backup_id, node_id, network, verify_writers, prove_final,
-                     scoped_stop=None, rollback_steps=None, preview_only=False):
+                     scoped_stop=None, rollback_steps=None, preview_only=False, restart_timing=False):
     """Use the same held session for the wire and the owned DIRECT receipt.
 
     Installation binding and both proof callbacks are trusted host inputs,
@@ -517,4 +517,5 @@ def direct_main_wire(session_factory, *, direct, machine_id, backup_id, node_id,
         return True
 
     return HostMainWire(session_factory, on_read=pin_baseline, on_capture=pin_drained, on_verify=finish,
-                        on_discard=discard, scoped_stop=scoped_stop, rollback_steps=wire_steps, preview_only=preview_only)
+                        on_discard=discard, scoped_stop=scoped_stop, rollback_steps=wire_steps, preview_only=preview_only,
+                        restart_timing=restart_timing)

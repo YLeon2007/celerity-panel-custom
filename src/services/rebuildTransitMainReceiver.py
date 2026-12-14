@@ -266,6 +266,10 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
         if deadline is None:
             deadline = now + LIFETIME
         require(type(deadline) in (int, float) and math.isfinite(deadline) and now < deadline <= now + LIFETIME, AUTHORITY)
+        restart_timing = type(bootstrap) is dict and 'restartTiming' in bootstrap
+        if restart_timing:
+            bootstrap = dict(bootstrap)
+            require(bootstrap.pop('restartTiming') is True and 'previewOnly' not in bootstrap, AUTHORITY)
         machine, managed, grant, routes = _bootstrap(bootstrap, direct)
         rollover = 'agentConfig' in bootstrap
         rollback_only = 'rollbackOnly' in bootstrap
@@ -322,7 +326,7 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
         if grant is None:
             wire = HostMainWire(factory, on_verify=verify_rollback_final if rollback_only else lambda _, end: verify_hold(end),
                                 rollover=rollover, scoped_stop=scoped_stop, rollback_steps=rollback_steps,
-                                preview_only=preview_only)
+                                preview_only=preview_only, restart_timing=restart_timing)
             return wire.serve_held(0, 1, deadline=deadline, lock_factory=lambda: flock, verify_hold=verify_hold)
 
         final_observer = MainRuntimeObserver(managed, routes_for, deadline=deadline, packaged_proof=proof)
@@ -335,7 +339,7 @@ def serve(bootstrap, proof_bytes, direct, *, deadline=None):
 
         wire = direct_main_wire(factory, direct=direct, machine_id=machine, **grant,
                                 verify_writers=authority.check, prove_final=prove_final, scoped_stop=scoped_stop,
-                                rollback_steps=rollback_steps, preview_only=preview_only)
+                                rollback_steps=rollback_steps, preview_only=preview_only, restart_timing=restart_timing)
         original_deadline = direct.DEADLINE
         try:
             direct.DEADLINE = deadline  # The loaded DIRECT observers use this same absolute end.

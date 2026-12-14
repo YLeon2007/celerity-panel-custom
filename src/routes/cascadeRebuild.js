@@ -357,6 +357,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         if(binding)outcome.progress=operations.track(id,binding,kind);
     }catch{/* Journal failure does not change the original route. */}
  };
+ const timed=(outcome,fn)=>require('../services/rebuildOperationTiming').withOperationTiming(outcome.progress,fn);
  const record=(outcome,status,transitRefusal)=>{
     if(outcome.applyRow&&status==='unknown'&&transitRefusal?.code===scopedUnknownCode){
         const detail=projectCutoverFailureDetail(transitRefusal.detail);
@@ -412,7 +413,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const deleteRefused=deleteOperation&&(outcome.applyStarted ? outcome.removalRefusal||deleteRefusedBeforeDispatch(e,outcome.deleteInput)
             : code==='REBUILD_INVALID_REQUEST'||code==='REBUILD_PREVIEW_REQUIRED');
         if(deleteRefused)deleteOperation.row.status='not-dispatched';
-        const disposition=outcome.rolledBack?'rolled-back':outcome.applyRow?.status==='not-dispatched'||outcome.noDispatchConfirmed===true||deleteRefused?'refused':'unknown';
+        const disposition=outcome.rolledBack?'rolled-back':outcome.preview||outcome.applyRow?.status==='not-dispatched'||outcome.noDispatchConfirmed===true||deleteRefused?'refused':'unknown';
         const transitRefusal=outcome.activationRefusal??projectNativeTransitRefusal(preview?.transitRefusal)
             ??projectOperationTransitRefusal(scopedUnknownRefusalForError(e),disposition);
         record(outcome,disposition,transitRefusal);
@@ -431,7 +432,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false,outcome)=>{
   const body=req.body, expectedPreview=body?.expectedPreview;
   const startingApply=lateKcpCheck=>{
-    if(outcome){outcome.applyStarted=true;outcome.lateKcpCheck=lateKcpCheck;}
+    if(outcome&&!preview){outcome.applyStarted=true;outcome.lateKcpCheck=lateKcpCheck;}
   };
   const consent=body&&Object.hasOwn(body,'acceptClientChanges');
   if(consent&&(!allowConsent||preview||remove||!req.is('application/json')||Object.getPrototypeOf(body)!==Object.prototype||
@@ -669,6 +670,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     return res.status(202).json(accepted);
  });
  router.post('/rebuild/preview',...write,wrap(async(req,outcome)=>{
+    outcome.preview=true;
     watch(req,outcome,'preview',req.get('X-Rebuild-Operation-Id'));
     const remove=req.body?.remove;
     outcome.removal=remove===true;
@@ -678,8 +680,9 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(outcome.removal){
         const input=removalInput(req,true);
         outcome.removalLinkId=input.linkId;
-        result=removalReport(await service.execute(input),input.linkId);
-    }else result=await run(req,true,false,true);
+        if(outcome.progress)input.progress=outcome.progress;
+        result=removalReport(await timed(outcome,()=>service.execute(input)),input.linkId);
+    }else result=await timed(outcome,()=>run(req,true,false,true,false,outcome));
     record(outcome,result.allowed===true?'succeeded':'refused',result.transitRefusal);
     return result;
  }));
@@ -701,7 +704,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         typeof service.resolveMembershipOperation==='function'){
         outcome.membershipRecovery={id:id??randomUUID(),binding:journalBinding(req)||null};
     }
-    const result=await run(req,false,false,p==='/topology/deploy',true,outcome);
+    const result=await timed(outcome,()=>run(req,false,false,p==='/topology/deploy',true,outcome));
     // Also outside the owning callback for unscoped Apply.
     if(result.status==='rolled-back'||result.status==='not-dispatched'){
         outcome.noDispatchConfirmed=noDispatchHandedBack(result);

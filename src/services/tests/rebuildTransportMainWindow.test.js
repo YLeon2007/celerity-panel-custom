@@ -11,6 +11,7 @@ require.cache[require.resolve('../../utils/logger')] = { exports: { debug() {}, 
 require.cache[require.resolve('../cryptoService')] = { exports: { decryptSafe: value => value } };
 const NodeSSH = require('../nodeSSH');
 const pool = require('../sshPoolService');
+const { createOperationTiming, withOperationTiming } = require('../rebuildOperationTiming');
 const { captureRelayBinding, relayListKey } = require('../rebuildRelayAuthorization');
 const fs = require('node:fs');
 const read = fs.readFileSync;
@@ -35,7 +36,8 @@ let lastBootstrap;
 require.cache[directModule] = { exports: { bundledMainReceiverCommand(options, proof) {
     lastBootstrap = options;
     assert.deepEqual(options, { ...bootstrap(options.machineId), ...(options.rollbackOnly && { rollbackOnly: true, rollbackSteps }),
-        ...(options.scopedStop && { scopedStop: options.scopedStop }), ...(options.previewOnly && { previewOnly: true }) });
+        ...(options.scopedStop && { scopedStop: options.scopedStop }), ...(options.previewOnly && { previewOnly: true }),
+        ...(options.restartTiming && { restartTiming: true }) });
     assert.equal(proof, proofBytes);
     return { command: MAIN, preamble: Buffer.from(PREAMBLE) };
 }, bundledMainFingerprintCommand: () => 'fixture fingerprint' } };
@@ -125,6 +127,32 @@ function fixture(t, { machine = MACHINE, deferOpen = false, factory = createBoun
         drift: () => { env[relayListKey] = JSON.stringify([{ ...binding, machineId: 'b'.repeat(32) }]); },
         counts: () => ({ dials, eof, closes }) };
 }
+
+test('timed MAIN restart uses host durations and keeps the received business envelope and raw request verifier', async t => {
+    const f = fixture(t);
+    const timing = createOperationTiming();
+    f.state.attestExit = true;
+    let verified;
+    f.state.scopedReply = '{"ok":true,"value":{"fixture":true},"restartTiming":{"restartMs":21,"readinessMs":35}}\n';
+    await withOperationTiming({ timing }, async () => {
+        await f.transport.attest();
+        const wire = await f.transport.openOrdinaryScopedMainWindow({ ...f.options, maxFrameBytes: 1024, attestExit: true,
+            bootstrap: { ...f.options.bootstrap, scopedStop: {} }, verifyBeforeFrame(encoded) {
+            verified = encoded; return true;
+        } });
+        assert.equal(lastBootstrap.restartTiming, true);
+        assert.deepEqual(await wire.request({ action: 'restart' }), { ok: true, value: { fixture: true } });
+        assert.equal(verified, '{"action":"restart"}');
+        f.state.scopedReply = '{"ok":true,"value":null}\n';
+        assert.deepEqual(await wire.request({ action: 'restart' }), { ok: true, value: null });
+        await wire.finish();
+    });
+    const samples = timing.finish().filter(event => event.type === 'timing');
+    assert.deepEqual(samples.map(({ metric, durationMs, incomplete }) => [metric, incomplete ? null : durationMs, incomplete]), [
+        ['xray-restart', 21, undefined], ['xray-readiness', 35, undefined], ['xray-restart-rpc', null, true],
+    ]);
+    assert.equal(f.calls.filter(command => command === ATTEST).length, 1);
+});
 
 test('only an attested bound transport opens the fixed receiver; held frames and EOF join on that wire', async t => {
     const f = fixture(t);

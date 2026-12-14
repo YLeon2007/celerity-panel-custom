@@ -129,6 +129,8 @@ function watchBridgeSocket(client, socket) {
     };
 }
 
+const { startMetric, measure } = require('./rebuildOperationTiming');
+
 class NodeSSH {
     #hostKeyOptions;
     #identityEpoch;
@@ -198,8 +200,8 @@ class NodeSSH {
     }
 
     /** One pinned admission, including time spent in the direct-slot queue. */
-    async connectDirectOnce(timeout, allow) {
-        return this.#connectDirectOnce(timeout, true, allow);
+    async connectDirectOnce(timeout, allow, retry = false) {
+        return this.#connectDirectOnce(timeout, true, allow, true, undefined, retry);
     }
 
     // A fresh BRIDGE read session owns its dial even if admission never reaches
@@ -252,8 +254,8 @@ class NodeSSH {
 
     // Ordinary MAIN Apply retains the same card-based authentication policy
     // as legacy Apply. If its caller provided a DB pin it still governs KEX.
-    async connectApplyOnce(timeout) {
-        return this.#connectDirectOnce(timeout, false, undefined, true);
+    async connectApplyOnce(timeout, retry = false) {
+        return this.#connectDirectOnce(timeout, false, undefined, true, undefined, retry);
     }
 
     // Health checks on ordinary cards use the existing node credential policy,
@@ -341,7 +343,7 @@ class NodeSSH {
         }
     }
 
-    async #connectDirectOnce(timeout, requirePin, allow, hold = requirePin, captureBridgeSocket) {
+    async #connectDirectOnce(timeout, requirePin, allow, hold = requirePin, captureBridgeSocket, retry = false) {
         managementPool().hostKeyOptions(this.node, this.#hostKeyOptions);
         if (this.usePool || (requirePin && !this.#hostKeyOptions) || this.#pendingDirect || this.directClient) {
             throw new Error(requirePin ? 'SSH one-shot admission requires a fresh pinned direct client'
@@ -367,7 +369,7 @@ class NodeSSH {
             if (allow && await allow() !== true) throw new Error('SSH observation is no longer admitted');
             checkDeadline();
             opening = true;
-            client = await this._openDirectClient(signal, hold, captureBridgeSocket);
+            client = await this._openDirectClient(signal, hold, captureBridgeSocket, retry);
             checkDeadline();
             this.directClient = this.#verifiedDirectClient = client;
             // A machine-attested sequence must use this client, not whichever
@@ -413,13 +415,13 @@ class NodeSSH {
                         if (!socket || heldUsed) throw new Error('SSH held exec requires an unused original socket');
                         heldUsed = true;
                         const controller = this.#pendingHeld = new AbortController();
-                        return openHeldExec(command, limits, {
+                        return measure('ssh-reuse', this.node, () => openHeldExec(command, limits, {
                             client, socket, assertConnection, signal: controller.signal,
                             onTerminal: failure => {
                                 if (this.#pendingHeld === controller) this.#pendingHeld = null;
                                 if (failure) revoke();
                             },
-                        });
+                        }));
                     },
                 });
             }
@@ -442,7 +444,7 @@ class NodeSSH {
     async _connectDirectWithRetry(attempt = 0) {
         const maxRetries = getDirectMaxRetries();
         try {
-            return await this._openDirectClient();
+            return await this._openDirectClient(undefined, false, undefined, attempt > 0);
         } catch (err) {
             if (attempt < maxRetries) {
                 const delay = Math.pow(2, attempt) * 500;
@@ -494,7 +496,7 @@ class NodeSSH {
     /**
      * One handshake attempt. Resolves with a ready Client or rejects.
      */
-    async _openDirectClient(signal, keepOriginal = false, captureBridgeSocket) {
+    async _openDirectClient(signal, keepOriginal = false, captureBridgeSocket, retry = false) {
         this.#assertIdentityEpoch();
         return this.#openClient({
             host: this.node.ip,
@@ -506,10 +508,10 @@ class NodeSSH {
             // report a dead connection normally (no replacement client).
             ...(keepOriginal && { keepaliveInterval: 12000, keepaliveCountMax: 3 }),
             ...managementPool().hostKeyConfig(this.node, this.#hostKeyOptions),
-        }, signal, captureBridgeSocket);
+        }, signal, captureBridgeSocket, retry);
     }
 
-    #openClient(config, signal, captureBridgeSocket) {
+    #openClient(config, signal, captureBridgeSocket, retry) {
         return new Promise((resolve, reject) => {
             const client = new Client();
 
@@ -532,6 +534,7 @@ class NodeSSH {
                 return;
             }
 
+            let dial;
             if (signal) {
                 let settled = false;
                 const ignoreError = () => {}; // The disposed socket can still report a late error.
@@ -543,9 +546,10 @@ class NodeSSH {
                     signal.removeEventListener('abort', onAbort);
                     return true;
                 };
-                const onReady = () => { if (cleanup()) resolve(client); };
+                const onReady = () => { if (cleanup()) { dial?.(); resolve(client); } };
                 const onError = error => {
                     if (!cleanup()) return; // Revoke readiness before destroying the pending socket.
+                    dial?.(true);
                     if (!captureBridgeSocket) discardPendingClient(client);
                     reject(rejectedKey ? Object.assign(new Error('SSH host key changed'), { code: 'SSH_HOST_KEY_MISMATCH' }) : error);
                 };
@@ -554,6 +558,7 @@ class NodeSSH {
                 client.on('ready', onReady).on('end', onClosed).on('close', onClosed).on('error', onError);
                 signal.addEventListener('abort', onAbort, { once: true });
                 if (signal.aborted) return onAbort();
+                dial = startMetric('ssh-connect', this.node, { retry });
                 try { client.connect(config); } catch (error) { onError(error); }
                 finally {
                     // ssh2 sets _sock in connect(), before asynchronous socket
@@ -567,6 +572,7 @@ class NodeSSH {
             const fail = error => {
                 if (settled) return;
                 settled = true;
+                dial?.(true);
                 clearTimeout(deadline);
                 discardPendingClient(client);
                 reject(error);
@@ -576,10 +582,12 @@ class NodeSSH {
             client.on('ready', () => {
                 if (settled) return;
                 settled = true;
+                dial?.();
                 clearTimeout(deadline);
                 logger.info(`[SSH] Connected (direct) to ${this.node.name} (${this.node.ip})`);
                 resolve(client);
             }).on('error', fail).once('end', closed).once('close', closed);
+            dial = startMetric('ssh-connect', this.node, { retry });
             try { client.connect(config); } catch (error) { fail(error); }
         });
     }
@@ -727,6 +735,7 @@ class NodeSSH {
             }
 
             let settled = false;
+            const reuse = !this.usePool ? startMetric('ssh-reuse', this.node) : undefined;
             let stdinController = null;
             let pendingStream;
             const revoke = () => settle(markExecConnectionFailure(createExecStdinError()));
@@ -744,6 +753,7 @@ class NodeSSH {
                     discardLateExecStream(pendingStream);
                     pendingStream = undefined;
                 }
+                reuse?.(Boolean(error));
                 if (error) reject(asFailure(error));
                 else resolve(result);
             };
@@ -776,6 +786,7 @@ class NodeSSH {
                     client.on('end', revoke).on('close', revoke).on('error', revoke);
                 }
                 client.exec(command, (err, stream) => {
+                    reuse?.(Boolean(err));
                     if (settled) {
                         discardLateExecStream(stream);
                         return;

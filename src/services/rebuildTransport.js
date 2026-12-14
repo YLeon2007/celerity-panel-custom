@@ -16,7 +16,9 @@ const {coreVersionConnectionError}=require('./rebuildOperationErrors');
 const {markMainObserveFailure,markScopedReceiverRefusal}=require('./rebuildOrdinaryScopedNativeDiagnostics');
 const {execFailureReason,isExecConnectionFailure}=require('./sshExecFailure');
 const {createIpv6PairProof}=require('./rebuildIpv6Wire');
-const ipv6Readers=new WeakMap(), proveIpv6Pair=createIpv6PairProof(ipv6Readers);
+const { measure, hasOperationTiming, observeMainRestart }=require('./rebuildOperationTiming');
+const ipv6Readers=new WeakMap(), ipv6PairProof=createIpv6PairProof(ipv6Readers);
+const proveIpv6Pair=input=>measure('route-proof',undefined,()=>ipv6PairProof(input),{success:value=>value===true});
 const fail=(code,detail)=>Object.assign(new Error(code),{code,...(detail&&{detail})});
 const profileBytes=config=>JSON.stringify(config);
 const profileSha256=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -545,7 +547,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         } catch { /* Logging cannot change the refusal. */ }
         return error;
     }
-    async function attestMachine(pinned=authority.mainApply){
+    const attestMachine=(pinned=authority.mainApply)=>measure('attest-machine',node,()=>readAttestation(pinned));
+    async function readAttestation(pinned){
         let result;
         try{result=await (pinned?execPinned(readMachineId,{timeout:10000,maxOutputBytes:34}):ssh.exec(readMachineId,{timeout:10000}));}
         catch(error){
@@ -572,8 +575,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             const timeout=retry?Math.floor((remaining-reserve)/(connectBackoff.length+1-attempt)):CONNECT_TIMEOUT_MS;
             if(timeout<1)throw fail('REBUILD_L2TP_SSH_CONNECT_FAILED');
             try{
-                if(authority.mainApply&&!authority.relay&&!authority.unreachable)execPinned=await ssh.connectApplyOnce(timeout);
-                else execPinned=await ssh.connectDirectOnce(timeout);
+                if(authority.mainApply&&!authority.relay&&!authority.unreachable)execPinned=await ssh.connectApplyOnce(timeout,attempt>0);
+                else execPinned=await ssh.connectDirectOnce(timeout,undefined,attempt>0);
             }catch(error){
                 if(authority.merged&&error?.code==='SSH_HOST_KEY_MISMATCH')throw identityChanged();
                 const delay=connectBackoff[attempt];
@@ -747,12 +750,16 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             if(proof.length<64||proof.length>MAX_MAIN_PROOF_BYTES||proof.readUInt16LE(18)!==machine)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
             proofs.set(arch,proof);
         }
-        const {command,preamble}=require('./rebuildRelayDirect').bundledMainReceiverCommand(bootstrap,proof);
+        const timed=hasOperationTiming()&&!bootstrap.previewOnly;
+        const timingBootstrap=timed?{...bootstrap,restartTiming:true}:undefined;
+        const requestTiming=timed&&Buffer.byteLength(JSON.stringify(timingBootstrap))<=16384;
+        const {command,preamble}=require('./rebuildRelayDirect').bundledMainReceiverCommand(requestTiming?timingBootstrap:bootstrap,proof);
         const limits=heldOptions(command,{timeout,maxFrameBytes,preamble,attestExit:scoped||rollback,
             scopedMainDiagnostics:scoped,verifyBeforeFrame:json=>verify(true,json)});
         await verify(false);
         live();
-        return execPinned.openHeld(command,limits);
+        if(!timed)return execPinned.openHeld(command,limits);
+        return observeMainRestart(await execPinned.openHeld(command,limits),node,requestTiming);
     }
     async function openOrdinaryScopedReadWindow({bootstrap,timeout,maxFrameBytes,verifyOwner}){
         // Both ends restrict Preview to hold (including guarded baseline) and release.
@@ -835,10 +842,10 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             await verify();
             let veto, stage;
             try{
-                return await run(command,options,false,undefined,(command,options)=>execPinned(command,options,async()=>{
+                return await measure('python-probe',node,()=>run(command,options,false,undefined,(command,options)=>execPinned(command,options,async()=>{
                     try{await verify();return true;}
                     catch(error){veto={error};throw error;}
-                }),value=>{stage=value;});
+                }),value=>{stage=value;}),{success:reply=>reply?.code===0});
             }catch(error){
                 if(veto)throw veto.error;
                 if(stage!=='exec'||isExecConnectionFailure(error)||transientDial(error)||
@@ -970,7 +977,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             throw refused();
         const path=paths[profile];
         const command=`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c '${scopedProfileProbe}' ${path}`;
-        const reply=await runOrdinaryScopedRead(command,{timeout:12000,maxOutputBytes:scopedProfileWireLimit});
+        const reply=await measure('python-probe',node,()=>runOrdinaryScopedRead(command,{timeout:12000,maxOutputBytes:scopedProfileWireLimit}),
+            {success:reply=>reply?.code===0&&reply.stderr===''});
         if(reply?.code===70&&reply.stderr==='')throw refused(scopedProfileChecks.get(reply.stdout));
         if(reply?.code!==0||reply.stderr!==''||typeof reply.stdout!=='string'||reply.stdout.length>scopedProfileWireLimit)
             throw refused();
@@ -1202,8 +1210,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         if(account){
             if(!bridgeUnchanged)throw fail('REBUILD_L2TP_APPLY_NETWORK_REFUSED');
             // No panel-side systemctl writes in the account-only scope.
-            await relayNetwork('restart',networkProof,{account});
-            await relayNetwork('verify_after_restart',networkProof,{account});
+            await measure('xray-restart-rpc',node,()=>relayNetwork('restart',networkProof,{account}),{incomplete:true});
+            await measure('xray-readiness',node,()=>relayNetwork('verify_after_restart',networkProof,{account}),{incomplete:true});
             return;
         }
         // Release the previous socket owner before moving any listener between
@@ -1230,11 +1238,11 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         }
         if(authority?.installation){
             await check('systemctl enable xray.service',undefined,true);
-            await relayNetwork('restart',networkProof);
-        }else await check('systemctl enable xray.service && systemctl restart xray.service && systemctl is-active --quiet xray.service',undefined,true);
-        if(side.active)await check('systemctl enable xray-bridge.service && systemctl restart xray-bridge.service && systemctl is-active --quiet xray-bridge.service',undefined,true);
+            await measure('xray-restart-rpc',node,()=>relayNetwork('restart',networkProof),{incomplete:true});
+        }else await measure('xray-restart-rpc',node,()=>check('systemctl enable xray.service && systemctl restart xray.service && systemctl is-active --quiet xray.service',undefined,true),{incomplete:true});
+        if(side.active)await measure('xray-restart-rpc',node,()=>check('systemctl enable xray-bridge.service && systemctl restart xray-bridge.service && systemctl is-active --quiet xray-bridge.service',undefined,true),{incomplete:true});
         else if(side.state==='loaded'&&!bridgeUnchanged) await check('systemctl disable xray-bridge.service',undefined,true);
-        if(authority?.installation)await relayNetwork('verify_after_restart',networkProof);
+        if(authority?.installation)await measure('xray-readiness',node,()=>relayNetwork('verify_after_restart',networkProof),{incomplete:true});
     }
     let accountProfileUsed=false;
     async function clearStages(account=false){
@@ -1312,7 +1320,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         }}),
         ...(authority?.verifyMainBinding&&{openMainWindow:options=>openMainWindow(options),
             openOrdinaryScopedMainWindow:options=>openMainWindow(options,true),openOrdinaryScopedReadWindow}),
-        ...(familyAuthority&&{replaceFamilyProfile,
+        ...(familyAuthority&&{replaceFamilyProfile:input=>measure('profile-activation-rpc',node,()=>replaceFamilyProfile(input),{incomplete:true}),
             async inspectFamilyProfile({profile,before,generation}){
                 if(!['main','bridge'].includes(profile)||!Buffer.isBuffer(before)||!familyGeneration.test(generation))return false;
                 const reply=await runOrdinaryScopedRead(familyCommand(profile,authority.machineId,generation,before),

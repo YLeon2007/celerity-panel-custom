@@ -1,5 +1,7 @@
 'use strict';
 
+const { measure } = require('./rebuildOperationTiming');
+
 const {createHash, randomBytes} = require('node:crypto');
 const {isDeepStrictEqual: equal} = require('node:util');
 const {isIP} = require('node:net');
@@ -144,7 +146,9 @@ async function inspectPinnedFamily(input) {
         const ready = async previous => {
             for (const check of checks) {
                 const transport = transports.get(check.nodeId);
-                need(await transport.checkFamilyReadiness({...check, address:previous && check.previousAddress || check.address}) === true,
+                need(await measure('native-readiness',check.nodeId,
+                    ()=>transport.checkFamilyReadiness({...check, address:previous && check.previousAddress || check.address}),
+                    {success:value=>value===true}) === true,
                     'REBUILD_READBACK_MISMATCH');
             }
         };

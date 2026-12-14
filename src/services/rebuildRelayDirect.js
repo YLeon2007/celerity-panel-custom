@@ -487,6 +487,8 @@ function bundledHeldReceiver(bootstrap, proof, membership) {
 const recoveryUnsent = new WeakSet();
 const installRecoveryWasNotSent = error => recoveryUnsent.has(error);
 
+const { measure } = require('./rebuildOperationTiming');
+
 function createRelayDirect({ node, env = process.env, SSH, fence: authority, verifyRemoveStdin = false } = {}) {
     const nodeId = String(node?._id ?? node?.id ?? '');
     const fence = authority ?? captureRelayBinding(env, nodeId, node);
@@ -530,7 +532,8 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
         }
     }
 
-    async function attestMachine(timeout) {
+    const attestMachine = timeout => measure('attest-machine', node, () => readAttestation(timeout));
+    async function readAttestation(timeout) {
         let result;
         try { result = await execPinned(MACHINE_ID_COMMAND, { timeout, maxOutputBytes: 34 }); }
         catch { /* Unavailable, not evidence of a changed identity. */ }

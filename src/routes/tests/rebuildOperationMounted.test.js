@@ -211,6 +211,91 @@ async function terminal(app, id) {
     assert.fail('journal did not settle');
 }
 
+test('mounted Preview journals only opted-in measurements, isolated from Apply and from the business reply', async t => {
+    const store = persistence(), previewId = randomUUID(), failedId = randomUUID(), legacyId = randomUUID(), applyId = randomUUID();
+    const expectedPreview = '4'.repeat(128);
+    const observed = [];
+    const service = { async execute(input) {
+        observed.push(typeof input.progress?.start === 'function');
+        if (input.linkId === relay) throw Object.assign(Error('fixture-private command'), { code: 'REBUILD_LINK_NOT_FOUND' });
+        return { allowed: true, previewId: expectedPreview };
+    } };
+    const app = await mount(t, service, store.operations);
+    const preview = (id, body, journal = true) => app.send(base + '/rebuild/preview', { method: 'POST', id, body, journal }).result;
+    assert.deepEqual((await preview(previewId, { linkId })).body, { allowed: true, previewId: expectedPreview });
+    const row = await terminal(app, previewId);
+    assert.equal(row.kind, 'preview');
+    assert.equal(row.status, 'succeeded');
+    assert(row.events.some(e => e.type === 'operation-timing' && Number.isSafeInteger(e.durationMs) && e.durationMs >= 0));
+    assert.deepEqual((await app.status(previewId)).status, 404);
+    assert.equal((await preview(failedId, { linkId: relay })).status, 404);
+    const failedRow = await terminal(app, failedId);
+    assert.equal(failedRow.status, 'failed');
+    assert(failedRow.events.some(e => e.type === 'operation-timing'));
+    assert(!JSON.stringify(failedRow).includes('fixture-private'));
+    assert.deepEqual((await post(app, applyId, { body: { linkId, expectedPreview } }).result).body.operationId, applyId);
+    assert.equal((await terminal(app, applyId)).kind, 'apply');
+    assert.equal((await preview(legacyId, { linkId }, false)).status, 200);
+    assert.deepEqual(observed, [true, true, true, false]);
+    assert.equal((await app.poll(legacyId)).status, 404);
+    assert.equal((await app.poll(previewId, 'other')).status, 404);
+});
+
+test('mounted Apply persists handshake attempts, retry and attestation against the original request', async t => {
+    const { Client } = require('ssh2');
+    const { EventEmitter } = require('node:events');
+    const NodeSSH = require('../../services/nodeSSH');
+    const { createTransport } = require('../../services/rebuildTransport');
+    const machineId = '8'.repeat(32), expectedPreview = '4'.repeat(128);
+    const inventory = { _id: portal, ip: '192.0.2.166', ssh: { password: 'fixture-private-ssh' } };
+    const counts = { attempts: 0, ready: 0, exec: 0 };
+    let tickMs = 0;
+    t.mock.method(Client.prototype, 'connect', function () {
+        counts.attempts++;
+        tickMs += 7;
+        if (counts.attempts === 1) {
+            this.emit('error', Object.assign(Error('fixture-private dial'), { code: 'ECONNREFUSED' }));
+            return;
+        }
+        counts.ready++;
+        this._sock = { destroy() {} };
+        this.emit('ready');
+    });
+    t.mock.method(Client.prototype, 'exec', function (command, cb) {
+        assert.match(command, /\/etc\/machine-id$/);
+        counts.exec++;
+        tickMs += 11;
+        const stream = Object.assign(new EventEmitter(), { stderr: new EventEmitter() });
+        cb(null, stream);
+        stream.emit('data', Buffer.from(machineId + '\n'));
+        stream.stderr.emit('end');
+        stream.emit('close', 0);
+    });
+    t.mock.method(Client.prototype, 'end', function () {});
+    const store = persistence(() => tickMs), id = randomUUID();
+    const app = await mount(t, { async execute() {
+        const transport = createTransport(inventory, NodeSSH, { mainApply: true, machineId, verify: async () => true });
+        try { await transport.attest({ retryInitialConnect: true }); }
+        finally { await transport.close(); }
+        return { allowed: true, previewId: expectedPreview };
+    } }, store.operations);
+    assert.equal((await post(app, id, { body: { linkId, expectedPreview } }).result).status, 200);
+    const row = await terminal(app, id);
+    assert.equal(row.status, 'succeeded');
+    assert.deepEqual(counts, { attempts: 2, ready: 1, exec: 1 });
+    const summaries = row.events.filter(e => e.type === 'timing-summary');
+    assert(summaries.every(e => e.nodeId === portal));
+    assert.deepEqual(Object.fromEntries(summaries.map(e => [e.metric, [e.count, e.errors, e.durationMs]])), {
+        'ssh-connect': [counts.attempts, counts.attempts - counts.ready, 14],
+        'ssh-retry': [1, 0, 7], 'ssh-reuse': [counts.exec, 0, 11], 'attest-machine': [counts.exec, 0, 11],
+    });
+    assert.equal(row.events.find(e => e.type === 'operation-timing').durationMs, 25);
+    assert.equal(store.writes.length, 1);
+    for (const text of [JSON.stringify(row), JSON.stringify(store.rows.get(id))]) {
+        assert(!text.includes(machineId) && !text.includes(inventory.ip) && !text.includes(inventory.ssh.password));
+    }
+});
+
 function ordinary() {
     const link = { _id: linkId, portalNode: portal, bridgeNode: relay, active: true };
     const fixtureUuid = 'e10ffaa0-ec04-4469-9606-7f5eb64dee40';
@@ -581,4 +666,23 @@ test('native Mongo journal survives a fresh reader and enforces inactive retenti
     assert.equal(model.hydrate(persisted).validateSync(), undefined);
     assert.deepEqual([persisted.status, persisted.error, persisted.transitRefusal], ['unknown', 'unconfirmed', transitRefusal]);
     assert.deepEqual((await createRebuildOperationStore().get(openId, openBinding)).transitRefusal, transitRefusal);
+
+    const { measure } = require('../../services/rebuildOperationTiming');
+    let monotonic = 0;
+    const timedStore = createRebuildOperationStore({ monotonicNow: () => monotonic });
+    const timedId = randomUUID();
+    const submitter = await mount(t, { execute: () => measure('route-proof', portal, async () => {
+        monotonic += 37;
+        return { allowed: true };
+    }) }, timedStore);
+    assert.equal((await submitter.send(base + '/rebuild/preview', { method: 'POST', id: timedId, body: { linkId } }).result).status, 200);
+    const freshApp = await mount(t, {}, createRebuildOperationStore());
+    const timedRow = await terminal(freshApp, timedId);
+    const rawTimed = await collection.findOne({ _id: timedId }, { readConcern: { level: 'majority' } });
+    assert.equal(model.hydrate(rawTimed).validateSync(), undefined);
+    assert.deepEqual(timedRow.events.filter(e => e.type).map(({ at, ...e }) => e), [
+        { type: 'timing', metric: 'route-proof', nodeId: portal, durationMs: 37, failed: false },
+        { type: 'timing-summary', metric: 'route-proof', nodeId: portal, durationMs: 37, count: 1, errors: 0 },
+        { type: 'operation-timing', durationMs: 37 },
+    ]);
 });

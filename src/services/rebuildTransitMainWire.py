@@ -284,9 +284,12 @@ class _Channel:
             data = data[size:]
         self.remaining()
 
-    def ok(self, value=None):
+    def ok(self, value=None, restart_timing=None):
         self._peer_waiting()
-        self.send({'ok': True, 'value': value})
+        reply = {'ok': True, 'value': value}
+        if restart_timing is not None:
+            reply['restartTiming'] = restart_timing
+        self.send(reply)
 
     def terminal_eof(self):
         require(self._read_wait(1) == b'', PHASE)
@@ -338,7 +341,7 @@ class HostMainWire:
     """
 
     def __init__(self, session_factory, *, on_read=None, on_capture=None, on_reconcile=None, on_verify=None, on_discard=None,
-                 rollover=False, scoped_stop=None, rollback_steps=None, preview_only=False):
+                 rollover=False, scoped_stop=None, rollback_steps=None, preview_only=False, restart_timing=False):
         self._factory = session_factory
         self._on_read = on_read
         self._on_capture = on_capture
@@ -350,6 +353,7 @@ class HostMainWire:
         self._scope = None if scoped_stop is None else _scope_binding(scoped_stop)
         require(type(preview_only) is bool and (not preview_only or self._scope is not None and rollback_steps is None), REQUEST)
         self._preview_only = preview_only
+        self._restart_timing = restart_timing
         self._opening = False
         require(rollback_steps is None or not rollover, REQUEST)
         self._rollback = None if rollback_steps is None else _rollback_pins(rollback_steps)
@@ -442,7 +446,11 @@ class HostMainWire:
         del before, capture, desired, desired_bytes, first
 
         channel.request('restart')
-        channel.ok(_snapshot(session.restart()))
+        if self._restart_timing:
+            timing = {}
+            channel.ok(_snapshot(session.restart(timing=timing)), restart_timing=timing)
+        else:
+            channel.ok(_snapshot(session.restart()))
         channel.request('start')
         session.start()
         channel.ok()

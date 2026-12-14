@@ -2,6 +2,7 @@
 
 const { createHmac } = require('node:crypto');
 const { projectOperationTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
+const { createOperationTiming } = require('./rebuildOperationTiming');
 const mainSteps = Object.freeze(['agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile']);
 const resolveSteps = Object.freeze(['resolve-prepare', 'resolve-observe', 'resolve-rollback', 'resolve-final']);
 const steps = Object.freeze(['snapshot', 'servers', 'prepare', 'keys', 'publish', 'verify', 'finish', 'account-activation', ...mainSteps, 'rollback']);
@@ -34,10 +35,11 @@ function projectStage(value) {
 
 // This observer is request-owned, not a writer or admission gate. It never
 // awaits persistence in a host phase. Only the route can record the outcome.
-function createProgress(save, now) {
+function createProgress(save, now, { timed = false, monotonicNow } = {}) {
     let current = initial(), started = true, status = 'running', error, transitRefusal, mismatch = false;
     let completed = 0, total = 0, revision = 0, scheduled = 0, draining;
     const events = [{ at: now(), ...current, result: 'started' }];
+    const timing = timed ? createOperationTiming(monotonicNow) : undefined;
     function changed(result) {
         if (result) {
             events.push({ at: now(), ...current, result, ...(error && { error }) });
@@ -76,6 +78,7 @@ function createProgress(save, now) {
     }
     return {
         start, success, plan,
+        ...(timing && { timing }),
         heartbeat() { if (status === 'running') changed(); },
         readbackMismatch() { mismatch = true; },
         inverse(nodeName, index, count) {
@@ -99,6 +102,11 @@ function createProgress(save, now) {
                 error = settled ? disposition : mismatch ? 'readback-mismatch' : 'unconfirmed';
                 transitRefusal = projectOperationTransitRefusal(refusal, disposition);
                 changed(status);
+            }
+            if (timing) {
+                const at = now();
+                events.push(...timing.finish().map(event => ({ at, ...event })));
+                if (events.length > maxEvents) events.splice(0, events.length - maxEvents);
             }
             await draining;
         },

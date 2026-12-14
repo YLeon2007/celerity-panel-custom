@@ -53,6 +53,7 @@ const {PRIVATE_KEY_SELECT}=require('../utils/vlessEncryption');
 const {createMembershipRecoveryAdapter}=require('./rebuildMembershipRecoveryAdapter');
 const {profileEvidence,publicationDescriptor,digest:membershipDigest}=require('./rebuildMembershipResolution');
 const {membershipWriterDrained}=require('./rebuildMembershipWriterFence');
+const {measure}=require('./rebuildOperationTiming');
 const scopedDigest=bytes=>createHash('sha256').update(bytes).digest('hex');
 
 const pythonStdlibProbe="exec /usr/bin/timeout -k 1s 5s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -IB -c 'import lzma,hashlib,json,select'";
@@ -1489,7 +1490,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(unpinned.length)return peerIdentityRequired;
                     for(const node of composition.nodes){
                         const nodeId=String(node._id);
-                        const reply=await transports.get(nodeId).observeMain(pythonStdlibProbe);
+                        const reply=await measure('python-probe',nodeId,()=>transports.get(nodeId).observeMain(pythonStdlibProbe),
+                            {success:reply=>reply?.code===0&&reply.stdout===''&&reply.stderr===''});
                         if([1,127].includes(reply?.code)&&reply.stdout==='')
                             return {code:pythonStdlibMissing,detail:{code:pythonStdlibMissing,nodeId}};
                         if(reply?.code!==0||reply.stdout!==''||reply.stderr!=='')return observation;
@@ -1529,17 +1531,17 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         cards:composition.nodes.map(node=>[String(node._id),mainCardBinding(node)]).sort(),
                         authority:roster.map(({id})=>[id,states.get(id)??null,bindings.has(id)?relayBindingIdentity(bindings.get(id)):null]),
                         cores:[...coreIdentities]}));
-                    const qualified=prior.flatMap(previousExtras=>{
+                    const qualified=measure('stage-images',portalId,()=>prior.flatMap(previousExtras=>{
                         const stageInput={portalId,inboundTag,previousExtras,admissionSha256,composition,links,nodes:roster,before,current,target};
                         const images=deriveOrdinaryScopedStageImages(stageInput), plan=images&&planOrdinaryScopedActivation(images.plannerInput);
                         return plan?[{stageInput,images,plan}]:[];
-                    });
+                    }),{success:rows=>rows.length===1});
                     if(qualified.length!==1)return observation;
                     const [{stageInput,images,plan}]=qualified;
                     const timeout=30*60*1000;
                     observation=scopedReason.NATIVE_READINESS;
-                    const native=await prepareOrdinaryScopedNative({images,plan,composition,links,portalId,inboundTag,peers,transports,
-                        states,bindings,sync,verify,verifyOwner,timeout,readDirectAuthority});
+                    const native=await measure('native-readiness',portalId,()=>prepareOrdinaryScopedNative({images,plan,composition,links,portalId,inboundTag,peers,transports,
+                        states,bindings,sync,verify,verifyOwner,timeout,readDirectAuthority}),{success:Boolean});
                     if(!native||typeof native.binding!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(native.binding)||
                         !(native.bootstraps instanceof Map)||
                         !['readHost','testMain','verifyReconciled','verifyOpening','verifyPreviewOpening'].every(method=>typeof native[method]==='function'))
@@ -1567,7 +1569,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         observation=scopedReason.PATH_READINESS;
                         const businessPath=verifyBusinessPath(business);
                         observation=scopedReason.NATIVE_READINESS;
-                        await native.verifyPreviewOpening(businessPath);
+                        await measure('native-readiness',portalId,()=>native.verifyPreviewOpening(businessPath));
                     }
                     observation=scopedReason.AUTHORITY_OBSERVATION;
                     await verify();

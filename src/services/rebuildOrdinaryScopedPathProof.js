@@ -1,5 +1,7 @@
 'use strict';
 
+const { measure } = require('./rebuildOperationTiming');
+
 const { markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
 const { createHash } = require('node:crypto');
@@ -297,7 +299,7 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
     const staticHosts = unaffectedHosts(plan);
     const live = () => need(ordinary() && !poisoned && performance.now() < deadline);
     const authority = async () => { live(); need(await verify(operation) === true); live(); };
-    return Object.freeze({ async observePath(phase, identity, pins) {
+    const observe = async (phase, identity, pins) => {
         if (occupied) { poisoned = true; throw refuse('PATH_REQUEST', portalId); }
         occupied = true;
         let step = 'PATH_REQUEST', subject = portalId;
@@ -389,7 +391,8 @@ function createOrdinaryScopedPathObserver({ plan, deadline, verify, readHost, te
                     gaps: requests[i].checks.gaps })) });
         } catch (error) { poisoned = true; throw refuse(step, subject, error); }
         finally { occupied = false; }
-    } });
+    };
+    return Object.freeze({ observePath: (phase, identity, pins) => measure('route-proof', undefined, () => observe(phase, identity, pins)) });
 }
 
 module.exports = { planOrdinaryScopedPathObservations, createOrdinaryScopedPathObserver, unaffectedHosts };

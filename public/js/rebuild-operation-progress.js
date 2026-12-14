@@ -39,7 +39,7 @@
         root.querySelector('[data-progress-percent]').textContent = hasPlan ? `${detail.percent}%` : '';
         const entries = [];
         for (const event of detail?.events ?? []) {
-            if (typeof event?.at !== 'string' || !Number.isFinite(Date.parse(event.at))) continue;
+            if (event?.type !== undefined || typeof event?.at !== 'string' || !Number.isFinite(Date.parse(event.at))) continue;
             const row = document.createElement('tr');
             const error = event.result === 'failed' || event.result === 'unknown';
             if (error) row.dataset.error = '';

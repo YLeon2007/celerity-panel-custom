@@ -62,6 +62,8 @@ const {
     writeExecStdin,
 } = require('./sshExecStdin');
 
+const { startMetric, measure } = require('./rebuildOperationTiming');
+
 class SSHPool {
     constructor() {
         // Connection pool: nodeId -> { client, meta }
@@ -188,13 +190,14 @@ class SSHPool {
         //    (issue #70: prevents parallel handshakes during the race window
         //    between createConnection() and its 'ready' handler).
         if (existing && existing.connecting && existing.promise) {
-            return verify(await existing.promise);
+            return measure('ssh-join', cardId, async () => verify(await existing.promise));
         }
         
         // 2. Alive connection - reuse.
         if (existing && existing.client && existing.client._sock?.writable) {
             existing.lastUsed = Date.now();
             existing.useCount++;
+            startMetric('ssh-reuse', cardId)?.();
             return existing.client;
         }
         
@@ -236,8 +239,9 @@ class SSHPool {
         
         const ownsSlot = () => this.connections.get(nodeId)?.client === client;
         const ownsIdentity = () => cardKey(node) === cardId && this.identityEpoch(cardId, pin) === epoch;
-        let retryTimer, retrying = false;
+        let retryTimer, retrying = false, dial;
         const rejectAttempt = error => {
+            dial?.(true);
             clearTimeout(timeout);
             clearTimeout(retryTimer);
             rejectOuter(error);
@@ -290,12 +294,14 @@ class SSHPool {
                 }
                 this.connections.set(nodeId, { client, cardId, pin, nodeName, host: node.ip,
                     createdAt: Date.now(), lastUsed: Date.now(), useCount: 1 });
+                dial?.();
                 logger.info(`[SSHPool] ✓ Connected: ${nodeName} (${node.ip}) [pool: ${this.connections.size}]`);
                 resolveOuter(client);
             })
             .on('error', err => {
                 clearTimeout(timeout);
                 if (!ownsSlot() || retrying) return;
+                dial?.(true);
                 if (ownsIdentity() && this.connections.get(nodeId).connecting && retryCount < this.config.maxRetries) {
                     const delay = Math.pow(2, retryCount) * 500;
                     logger.warn(`[SSHPool] ${nodeName}: retry ${retryCount + 1}/${this.config.maxRetries} in ${delay}ms`);
@@ -334,6 +340,7 @@ class SSHPool {
         // (bad host, unparseable key). Without this guard the outerPromise
         // would stay pending and the placeholder would leak until cleanup.
         try {
+            dial = startMetric('ssh-connect', cardId, { retry: retryCount > 0 });
             client.connect(sshConfig);
         } catch (err) {
             clearTimeout(timeout);
@@ -341,7 +348,7 @@ class SSHPool {
             if (cur && cur.client === client) {
                 this.connections.delete(nodeId);
             }
-            rejectOuter(err);
+            rejectAttempt(err);
         }
         
         return outerPromise;

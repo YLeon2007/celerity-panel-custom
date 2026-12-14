@@ -3,6 +3,7 @@
 const { createProgress, initial, kinds, errors, maxEvents, projectStage, results, statuses, unit } = require('./rebuildOperationProgress');
 const { projectOperationTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
 const { projectObservation } = require('./rebuildOrdinaryApplyObservation');
+const { projectTiming } = require('./rebuildOperationTiming');
 
 const history = 50;
 const ttlMs = 30 * 24 * 60 * 60 * 1000;
@@ -14,7 +15,7 @@ const date = value => value instanceof Date && Number.isFinite(value.getTime());
 const expiry = at => new Date(+at + ttlMs);
 const projectError = error => errors.includes(error) ? error : 'unconfirmed';
 
-function createRebuildOperationStore({ connect = defaultConnection, now = () => new Date() } = {}) {
+function createRebuildOperationStore({ connect = defaultConnection, now = () => new Date(), monotonicNow } = {}) {
     let legacyExpiry;
     function backfillLegacyExpiry(collection) {
         // Old sessions may never write again. Give their original timestamps
@@ -66,7 +67,7 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                     await backfillLegacyExpiry(collection);
                     await prune(collection, binding);
                 }
-            }, now);
+            }, now, { timed: kind === 'apply' || kind === 'preview', monotonicNow });
             const { heartbeat: _heartbeat, finish, ...observer } = progress;
             return { ...observer, finish(disposition, transitRefusal, observation) {
                 if (!finished && kind === 'apply' && disposition === 'unknown') ordinaryObservation = projectObservation(observation);
@@ -100,8 +101,13 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
             const total = unit(row.total) ? row.total : 0;
             const completed = unit(row.completed) ? Math.min(row.completed, total) : 0;
             const events = (Array.isArray(row.events) ? row.events.slice(-maxEvents) : []).flatMap(event => {
+                if (!date(event?.at)) return [];
+                if (event.type !== undefined) {
+                    const timing = projectTiming(event);
+                    return timing ? [{ at: event.at.toISOString(), ...timing }] : [];
+                }
                 const phase = projectStage(event);
-                if (!phase || !date(event.at) || !results.includes(event.result)) return [];
+                if (!phase || !results.includes(event.result)) return [];
                 return [{ at: event.at.toISOString(), ...phase, result: event.result,
                     ...(['failed', 'unknown'].includes(event.result) && { error: projectError(event.error) }) }];
             });

@@ -644,7 +644,7 @@ class HostMainSession:
                 self._agent_earliest_start = self._clock() + 1 + 1 / os.sysconf('SC_CLK_TCK')
             return self._written
 
-    def restart(self):
+    def restart(self, timing=None):
         with self._action(('published',), 'restarted'):
             if self._main_earliest_start is not None:
                 require(self._deadline is None or self._main_earliest_start < self._deadline, AUTHORITY)
@@ -653,13 +653,18 @@ class HostMainSession:
                     self._window._sleep(remaining)
                 require(self._clock() >= self._main_earliest_start, AUTHORITY)
             self._window.require_quiet()
+            started = self._clock() if timing is not None else 0.0
             try:
                 self._run(list(RESTART), 25)
             except (OSError, subprocess.SubprocessError):
                 raise WindowError('REBUILD_MAIN_RESTART_UNCONFIRMED') from None
+            ready_start = self._clock() if timing is not None else 0.0
             self._window.join_xray_restart()
             current = self._sample(xray=self._window._xray, main=self._written)
             self._prove_runtime('restart', current)
+            if timing is not None:
+                timing.update(restartMs=round((ready_start - started) * 1000),
+                              readinessMs=round((self._clock() - ready_start) * 1000))
             return current
 
     def start(self, *, peer_ready=None):

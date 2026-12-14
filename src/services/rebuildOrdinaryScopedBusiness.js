@@ -6,6 +6,7 @@ const { mongo: { BSON, ObjectId } } = require('mongoose');
 const { applyWriterVerifier, cutoverOwner, nodeLockVerifier, REBUILD_LOCK_COLLECTION } = require('./rebuildLocks');
 const { transactOnce } = require('./rebuildRelayInstallTransaction');
 const { deriveOrdinaryScopedStageImages } = require('./rebuildOrdinaryScopedStageImages');
+const { measure } = require('./rebuildOperationTiming');
 const { activateOrdinaryScoped, planOrdinaryScopedActivation } = require('./rebuildOrdinaryScopedApply');
 const { createOrdinaryScopedAdapter } = require('./rebuildOrdinaryScopedAdapter');
 const { markScopeFailure } = require('./rebuildOrdinaryScopedRefusals');
@@ -174,9 +175,11 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
     // native CAS. Commit the freshly locked private rows to this plan too.
     const admissionSha256 = sha(JSON.stringify(['ordinary-scoped-business-v1', stageInput.admissionSha256, sha(admittedCard.bytes),
         [...admittedLinks.keys()].sort().map(id => [id, sha(admittedLinks.get(id).bytes)])]));
-    const images = deriveOrdinaryScopedStageImages({ ...stageInput, composition, admissionSha256,
-        links: [...admittedLinks.values()].map(({ row }) => row) });
-    const plan = images && planOrdinaryScopedActivation(images.plannerInput);
+    const { images, plan } = measure('stage-images', portalId, () => {
+        const images = deriveOrdinaryScopedStageImages({ ...stageInput, composition, admissionSha256,
+            links: [...admittedLinks.values()].map(({ row }) => row) });
+        return { images, plan: images && planOrdinaryScopedActivation(images.plannerInput) };
+    }, { success: value => Boolean(value.plan) });
     need(plan);
     const mains = rows => Object.freeze(Object.fromEntries(rows.filter(row => row.profile === 'main')
         .map(({ nodeId, sha256 }) => [nodeId, sha256])));

@@ -270,7 +270,11 @@ class Host(unittest.TestCase):
             self.assertEqual(written.data, publication.desired)
             self.assertEqual(written.metadata, publication.before.metadata)
             self.assertNotEqual(written.generation, publication.before.generation)
-            restarted = session.restart()
+            self.on_command = lambda command: self.manager.sleep(0.021) if command == 'restart' else None
+            self.on_runtime = lambda phase: self.manager.sleep(0.035) if phase == 'restart' else None
+            restart_timing = {}
+            restarted = session.restart(timing=restart_timing)
+            self.assertEqual(restart_timing, {'restartMs': 21, 'readinessMs': 35})
             self.assertEqual(self.competitor(), 23)
             self.assertNotEqual(restarted.xray, original.xray)
             session.start()

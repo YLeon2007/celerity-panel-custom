@@ -1,5 +1,7 @@
 'use strict';
 
+const { measure } = require('./rebuildOperationTiming');
+
 const { createHash } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
@@ -75,7 +77,8 @@ function createOrdinaryScopedPathNative({ transports, touched, verify, portalId 
         try {
             await check(transport);
             step = 'PATH_EXEC';
-            const result = await transport.observeOrdinaryScopedPath(command, stdin, rpcTimeout);
+            const result = await measure('python-probe', nodeId,
+                () => transport.observeOrdinaryScopedPath(command, stdin, rpcTimeout), { success: reply => reply?.code === 0 });
             step = 'PATH_AUTHORITY';
             await check(transport);
             step = 'PATH_REPLY';
@@ -145,7 +148,8 @@ function createOrdinaryScopedPathNative({ transports, touched, verify, portalId 
             occupied = false;
         }
     }
-    return Object.freeze({ readHost: request => observe(request, false), testMain: request => observe(request, true) });
+    return Object.freeze({ readHost: request => measure('native-readiness', request.nodeId, () => observe(request, false)),
+        testMain: request => measure('route-proof', request.nodeId, () => observe(request, true)) });
 }
 
 module.exports = { createOrdinaryScopedPathNative };

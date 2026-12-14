@@ -18,7 +18,7 @@ const pathFor = id => base + '/rebuild/operations/' + id;
 
 // Model only the raw Mongo boundary. A lost insert ACK can leave an advisory row;
 // a lost ACK does not undo writes. Reopening the store shares just the rows.
-function persistence() {
+function persistence(monotonicNow) {
     const rows = new Map(), commands = [], writes = [], maintenance = [];
     let clock = Date.now();
     const faults = {};
@@ -94,7 +94,7 @@ function persistence() {
         if (faults.afterInsert) return faults.afterInsert({ ok: 1, n });
         return { ok: 1, n };
     } };
-    const newStore = () => createRebuildOperationStore({ connect: () => ({ db, collection }), now: () => new Date(clock) });
+    const newStore = () => createRebuildOperationStore({ connect: () => ({ db, collection }), now: () => new Date(clock), monotonicNow });
     return { rows, commands, writes, maintenance, faults, newStore, operations: newStore(),
         now: () => new Date(clock), advance: ms => { clock += ms; } };
 }

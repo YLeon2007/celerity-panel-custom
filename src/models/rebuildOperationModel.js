@@ -2,6 +2,7 @@
 
 const { Schema, model } = require('mongoose');
 const { steps, statuses, results, errors, kinds } = require('../services/rebuildOperationProgress');
+const { types, metrics, nodePattern } = require('../services/rebuildOperationTiming');
 const { nativeDetailCodes } = require('../services/rebuildOrdinaryScopedNativeDiagnostics');
 const { ordinaryScopedReasons, pythonStdlibMissing, activationRefusalCode, scopedUnknownCode, activationDetailCodes, pinDiffs, acquisitionReasons } = require('../services/rebuildOrdinaryScopedRefusals');
 const phase = {
@@ -9,7 +10,9 @@ const phase = {
 };
 const stage = new Schema(phase, { _id: false, strict: 'throw' });
 const event = new Schema({ ...phase, at: Date, result: { type: String, enum: results },
-    error: { type: String, enum: errors } }, { _id: false, strict: 'throw' });
+    error: { type: String, enum: errors }, type: { type: String, enum: types }, metric: { type: String, enum: metrics },
+    nodeId: { type: String, match: nodePattern }, durationMs: Number, count: Number, errors: Number,
+    incomplete: Boolean, failed: Boolean }, { _id: false, strict: 'throw' });
 
 // All detail expires. This is not an admission registry.
 const schema = new Schema({ _id: String, binding: String, kind: { type: String, enum: kinds }, status: { type: String, enum: statuses },
