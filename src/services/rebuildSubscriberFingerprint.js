@@ -103,11 +103,12 @@ function subscriberFingerprintFormView(card) {
     const rows = appliedExtraRows(card);
     const drafts = card[draftField];
     const view = (inbound, id, tag, published) => {
+        if (!isReality(inbound)) return;
         const draft = draftFor(drafts, id, tag);
         const choice = draft || published || inbound;
         return { ...Object.fromEntries(fields.map(field => [field, choice?.[field]])), pending: !!draft,
-            warnsRandom: isReality(inbound) && (fingerprintValues(choice).includes('random') ||
-                (draft && fingerprintValues(published || inbound).includes('random'))) };
+            warnsRandom: fingerprintValues(choice).includes('random') ||
+                !!draft && fingerprintValues(published || inbound).includes('random') };
     };
     return {version: versionOf(card.xrayVersion), main: view(card.xray, null, mainTag(card.xray)),
         extras: extras(card.xray).map(row => view(row, row.id, row.inboundTag, rows.find(r => r.tag === row.inboundTag)?.client))};
@@ -127,11 +128,12 @@ function planSubscriberFingerprints(card, observed, candidate, observedVersion) 
     function consider(inbound, id, tag, published) {
         if (!isReality(inbound)) return;
         const before = target(observed, tag), after = target(candidate, tag);
-        if (!before || !after || before.streamSettings?.security !== 'reality' || after.streamSettings?.security !== 'reality') return;
+        if (after?.streamSettings?.security !== 'reality') return;
         const draft = draftFor(card[draftField], id, tag);
         const baseline = published ?? inbound;
         if (fingerprintValues(baseline).includes('random') || draft && fingerprintValues(draft).includes('random'))
-            warnings.push({tag, port: before.port});
+            warnings.push({tag, port: after.port});
+        if (before?.streamSettings?.security !== 'reality') return;
         if (!draft || sameChoice(baseline, draft)) return;
         changes.push({tag, port: after.port, before: reportValue(baseline), after: reportValue(draft)});
         applied.push({id, tag, choice: draft});
