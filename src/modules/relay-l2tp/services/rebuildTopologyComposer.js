@@ -1,11 +1,14 @@
 'use strict';
 
+const { isIP } = require('node:net');
 const generator = require('../../../services/configGenerator');
 const { tunnelSettings } = require('../../../services/rebuildLinkKeys');
 const { tunnelName } = require('../../../services/rebuildTunnelTls');
 const { assertRealityFingerprint } = require('../../../services/rebuildRealityFingerprint');
 const { reverseObservationEmail } = require('../../../services/rebuildReverseIdentity');
 const { planCascadePublication } = require('../../../services/rebuildCascadePublication');
+const { dualGroup, ipv6TunnelUuid, familyTag, ingressTag, egressTag, linkRoute, addPathProbes, PATH_PROBE_IP }
+    = require('../../../services/rebuildPathProfiles');
 const { CASCADE_TRANSPORTS, isKcpTransport, isKcpSecurity, xrayListenerProtocols, isIpv6Link,
     cascadeDialAddress } = require('../../../utils/cascadeTransport');
 const { compileRebuildGraph, rebuildId, requireRebuild } = require('../domain/rebuildTopologyCompiler');
@@ -16,8 +19,7 @@ const REBUILD_POLICY_RULE_PREFIX = 'rebuild-policy-';
 const EXTRA_INBOUND_RULE_PREFIX = 'rebuild-extra-inbound-';
 const PUBLICATION_RULE_PREFIX = 'rebuild-cascade-publication-';
 const short = entry => entry.id.slice(-8);
-const ingressTag = entry => `${entry.mode === 'reverse' ? 'rebuild-rp-ingress' : 'fwd-hop'}-${short(entry)}`;
-const egressTag = entry => `${entry.mode === 'reverse' ? 'rebuild-rp-egress' : 'fwd'}-${short(entry)}`;
+const transitTags = edge => edge.link.dualStack === true ? [ingressTag(edge), familyTag(ingressTag(edge), 6)] : [ingressTag(edge)];
 const validPort = port => Number.isSafeInteger(port) && port > 0 && port <= 65535;
 const encrypted = key => typeof key === 'string' && key.length > 0 && key !== 'none' && !/\s/.test(key);
 
@@ -33,12 +35,19 @@ function projectLinks(graph, channels, options, dialerVersions) {
         const transport = link.tunnelTransport ?? 'tcp';
         const { tunnelEncryption = 'vless-enc' } = link;
         const port = link.tunnelPort;
-        const id = link.tunnelUuid;
         let wire = security === 'tls' ? { ...link, tlsServerName: tunnelName(link) } : link;
+        const group = dualGroup(entry);
         const ipv6 = isIpv6Link(link);
-        const address = cascadeDialAddress(link, server);
-        requireRebuild(typeof address === 'string' && /^\S+$/.test(address), 'REBUILD_INVALID_NODE_ADDRESS');
-        requireRebuild(validPort(port) && typeof id === 'string' && /^\S+$/.test(id)
+        if (group) {
+            for (const endpoint of [entry.source, entry.target]) {
+                const node = graph.byNodeId.get(endpoint).node;
+                cascadeDialAddress({ ...link, ipVersion: 6 }, node);
+                requireRebuild(isIP(node.ip) === 4 && node.ip !== '0.0.0.0', 'REBUILD_INVALID_NODE_ADDRESS');
+            }
+        }
+        const address = group ? null : cascadeDialAddress(link, server);
+        requireRebuild(group || (typeof address === 'string' && /^\S+$/.test(address)), 'REBUILD_INVALID_NODE_ADDRESS');
+        requireRebuild(validPort(port) && typeof link.tunnelUuid === 'string' && /^\S+$/.test(link.tunnelUuid)
             && ['none', 'tls', 'reality'].includes(security)
             && ['vless-enc', 'none'].includes(tunnelEncryption)
             && CASCADE_TRANSPORTS.includes(transport)
@@ -62,33 +71,40 @@ function projectLinks(graph, channels, options, dialerVersions) {
             requireRebuild(encrypted(decryption) && encrypted(encryption), 'REBUILD_INVALID_TUNNEL_KEY_SETTINGS');
         }
 
-        // Xray creates the source-side outbound and the target-side inbound
-        // from these reverse tags. There is no legacy control-domain route.
-        const client = { id, ...(reverse ? { reverse: { tag: egressTag(entry) } } : {}) };
-        if (reverse && protocol === 'vless' && security === 'reality' && (link.tunnelTransport ?? 'tcp') === 'tcp') {
-            const email = reverseObservationEmail(entry.id, id);
-            if (email) client.email = email;
-        }
-        const endpoint = { address, port };
-        const dialUser = protocol === 'vmess' ? { id, alterId: 0, security: 'auto' } : { id, encryption };
-        const dialSettings = reverse
-            ? { ...endpoint, ...dialUser, reverse: { tag: ingressTag(entry) } }
-            : { vnext: [{ ...endpoint, users: [dialUser] }] };
-        result.set(entry.id, {
-            listener: {
-                tag: reverse ? `rebuild-rp-conn-${short(entry)}` : ingressTag(entry),
-                listen: ipv6 ? address : '0.0.0.0', port, protocol,
-                settings: { clients: [client], ...(protocol === 'vless' ? { decryption } : {}) },
-                streamSettings: generator.buildCascadeTunnelStreamSettings(wire, { ...options, server: true }),
-                ...(!reverse ? { sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: true } } : {}),
-            },
-            dialer: {
-                tag: reverse ? `rebuild-rp-dial-${short(entry)}` : egressTag(entry),
-                protocol, settings: dialSettings,
-                streamSettings: generator.buildCascadeTunnelStreamSettings(wire, { ...options, rebuildTunnel: true }),
-                ...(!reverse && link.muxEnabled ? { mux: { enabled: true, concurrency: link.muxConcurrency || 8 } } : {}),
-            },
+        const paths = (group ? group.paths.map(path => path.family) : [ipv6 ? 6 : 4]).map(family => {
+            const tag = value => group ? familyTag(value, family) : value;
+            const id = group && family === 6 ? ipv6TunnelUuid(entry) : link.tunnelUuid;
+            // Xray registers the native reverse ingress/egress dynamically.
+            const client = { id, ...(reverse ? { reverse: { tag: tag(egressTag(entry)) } } : {}) };
+            if (reverse && protocol === 'vless' && security === 'reality' && transport === 'tcp') {
+                const email = reverseObservationEmail(entry.id, id);
+                if (email) client.email = email;
+            }
+            const endpoint = { address: group ? cascadeDialAddress({ ...link, ipVersion: family }, server) : address, port };
+            const dialUser = protocol === 'vmess' ? { id, alterId: 0, security: 'auto' } : { id, encryption };
+            const dialSettings = reverse
+                ? { ...endpoint, ...dialUser, reverse: { tag: tag(ingressTag(entry)) } }
+                : { vnext: [{ ...endpoint, users: [dialUser] }] };
+            const streamSettings = generator.buildCascadeTunnelStreamSettings(wire, { ...options, server: true });
+            if (group && family === 6) (streamSettings.sockopt ??= {}).v6only = true;
+            return {
+                listener: {
+                    tag: tag(reverse ? `rebuild-rp-conn-${short(entry)}` : ingressTag(entry)),
+                    listen: group || ipv6 ? endpoint.address : '0.0.0.0', port, protocol,
+                    settings: { clients: [client], ...(protocol === 'vless' ? { decryption } : {}) },
+                    streamSettings,
+                    ...(!reverse && { sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: true,
+                        ...(group && { ipsExcluded: [`${PATH_PROBE_IP}/32`] }) } }),
+                },
+                dialer: {
+                    tag: tag(reverse ? `rebuild-rp-dial-${short(entry)}` : egressTag(entry)),
+                    protocol, settings: dialSettings,
+                    streamSettings: generator.buildCascadeTunnelStreamSettings(wire, { ...options, rebuildTunnel: true }),
+                    ...(!reverse && link.muxEnabled ? { mux: { enabled: true, concurrency: link.muxConcurrency || 8 } } : {}),
+                },
+            };
         });
+        result.set(entry.id, { group, paths });
     }
     return result;
 }
@@ -145,34 +161,36 @@ function addLinkArtifacts(config, entry, projected) {
     // A reverse edge switches which endpoint dials, not the payload direction.
     // Append only: Xray falls back to the first outbound (blackhole).
     for (const edge of entry.incoming) {
-        const { listener, dialer } = projected.get(edge.id);
-        if (edge.mode === 'reverse') config.outbounds.push(dialer);
-        else config.inbounds.push(listener);
+        for (const { listener, dialer } of projected.get(edge.id).paths) {
+            if (edge.mode === 'reverse') config.outbounds.push(dialer);
+            else config.inbounds.push(listener);
+        }
     }
     for (const edge of entry.outgoing) {
-        const { listener, dialer } = projected.get(edge.id);
-        if (edge.mode === 'reverse') config.inbounds.push(listener);
-        else config.outbounds.push(dialer);
+        for (const { listener, dialer } of projected.get(edge.id).paths) {
+            if (edge.mode === 'reverse') config.inbounds.push(listener);
+            else config.outbounds.push(dialer);
+        }
     }
 }
 
 function addPolicy(config, tags, { geoLinks, defaultLink }, graph, prefix, { resolveDomains = true } = {}) {
     const rules = [];
-    function add(suffix, outboundTag, selector) {
+    function add(suffix, action, selector) {
         const rule = { type: 'field', ruleTag: `${prefix}${suffix}`,
-            inboundTag: tags.slice(), outboundTag, ...selector };
+            inboundTag: tags.slice(), ...action, ...selector };
         config.routing.rules.push(rule);
         rules.push(rule);
     }
     for (const [index, link] of geoLinks.entries()) {
-        const tag = link.portalExit || graph.byNodeId.get(link.target).hasExit ? egressTag(link) : 'block';
-        if (link.domains.length) add(`geo-${index}-domain`, tag, { domain: link.domains });
+        const action = link.portalExit || graph.byNodeId.get(link.target).hasExit ? linkRoute(link) : { outboundTag: 'block' };
+        if (link.domains.length) add(`geo-${index}-domain`, action, { domain: link.domains });
         if (link.geoip.length) {
-            add(`geo-${index}-ip`, tag, { ip: link.geoip });
+            add(`geo-${index}-ip`, action, { ip: link.geoip });
             if (resolveDomains) config.routing.domainStrategy = 'IPOnDemand';
         }
     }
-    add('default', defaultLink ? egressTag(defaultLink) : 'block');
+    add('default', defaultLink ? linkRoute(defaultLink) : { outboundTag: 'block' });
     return rules;
 }
 
@@ -186,7 +204,7 @@ function addPublicationRoutes(config, primaryTag, snapshot, physical) {
         for (const exit of exits) {
             if (!exit.publishInSubscription) continue;
             config.routing.rules.push(field(`exit-${exit.routeId}`, {
-                vlessRoute: String(exit.routeId), outboundTag: egressTag(byId.get(exit.linkId)),
+                vlessRoute: String(exit.routeId), ...linkRoute(byId.get(exit.linkId)),
             }));
         }
     }
@@ -194,9 +212,13 @@ function addPublicationRoutes(config, primaryTag, snapshot, physical) {
     // A preferred forward/relay path still owns the ordinary entry. A
     // Geo-only or detached portal also keeps its closed shared default.
     if (!exits.some(exit => exit.linkId === physical.defaultLink?.id)) return;
-    const selector = exits.filter(exit => exit.includeInBalancer && !byId.get(exit.linkId).domains)
-        .map(exit => egressTag(byId.get(exit.linkId)));
-    if (selector.length === 1) return field('default', { outboundTag: selector[0] });
+    const members = exits.filter(exit => exit.includeInBalancer && !byId.get(exit.linkId).domains)
+        .map(exit => byId.get(exit.linkId));
+    if (members.length === 1) return field('default', linkRoute(members[0]));
+    // Xray balancers cannot select another balancer. Mixing a dual group
+    // into this selector would silently route through only its IPv4 tag.
+    requireRebuild(members.every(edge => edge.link.dualStack !== true), 'REBUILD_PATH_GROUP_INVALID');
+    const selector = members.map(egressTag);
 
     if (fallback === 'direct' && (selector.length === 0 || balancerStrategy !== 'random')) {
         // Append so unclassified ingress still falls back to blackhole.
@@ -221,7 +243,7 @@ function addPublicationRoutes(config, primaryTag, snapshot, physical) {
     return field('default', { balancerTag: tag });
 }
 
-function assertProfileOwnership(main, bridge, node) {
+function assertProfileOwnership(main, bridge, node, pairedListeners) {
     const sockets = new Map();
     // Retain the port reservation across addresses, including MAIN/BRIDGE:
     // wildcard listeners may cover concrete binds in either family.
@@ -230,8 +252,9 @@ function assertProfileOwnership(main, bridge, node) {
         requireRebuild(validPort(inbound.port) && protocols.length, 'REBUILD_INVALID_LISTENER');
         for (const protocol of protocols) {
             const socket = `${protocol}:${inbound.port}`;
-            if (sockets.has(socket)) throw listenerCollisionError(inbound.port, node.name, sockets.get(socket));
-            sockets.set(socket, inbound.tag);
+            const prior = sockets.get(socket);
+            if (prior && pairedListeners.get(prior) !== inbound) throw listenerCollisionError(inbound.port, node.name, prior.tag);
+            sockets.set(socket, inbound);
         }
     }
     for (const config of [main, bridge]) {
@@ -271,6 +294,8 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
     const { channels, byRelay, byIngress } = planAccountExitChannels(graph, { accountExitsByRelay, chainApply, resolveAccountExit });
     const occupied = collectOccupiedAccountPorts(occupiedPortsByNode);
     const projected = projectLinks(graph, channels, options, dialerVersions);
+    const pairedListeners = new Map([...projected.values()].filter(item => item.group)
+        .map(({ paths: [primary, fallback] }) => [primary.listener, fallback.listener]));
     const users = collectUsers(usersByNode);
     const profiles = [];
     const accountPortMapByRelay = new Map();
@@ -280,7 +305,7 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
             outgoing: [...physical.outgoing, ...(channels.outgoing.get(nodeId) ?? [])] };
         const { config: main, tags, subscriberDenies } = mainProfile(entry, users.has(nodeId) ? users.get(nodeId) : [], options, bridgesWithClientInbound.has(nodeId));
         const bridge = blackholeProfile();
-        const transit = physical.incoming.map(ingressTag);
+        const transit = physical.incoming.flatMap(transitTags);
         let sharedPolicy = [];
         if (entry.isExit) {
             bridge.log = generator.buildXrayLogSection(entry.node);
@@ -306,8 +331,8 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
             // Only generated client and forward-hop inbounds have sniffing.
             // Leave reverse connectors and non-transit client settings alone.
             if (entry.carryDomain || channels.carryFrom.size || relayChoices) {
-                const sniff = new Set(entry.incoming.filter(edge => channels.carryFrom.has(edge.id)).map(ingressTag));
-                const extraWireTags = new Set(entry.incoming.filter(edge => channels.extraWires.has(edge.id)).map(ingressTag));
+                const sniff = new Set(entry.incoming.filter(edge => channels.carryFrom.has(edge.id)).flatMap(transitTags));
+                const extraWireTags = new Set(entry.incoming.filter(edge => channels.extraWires.has(edge.id)).flatMap(transitTags));
                 for (const [index, { carryDomain }] of relayChoices ?? []) {
                     if (carryDomain) sniff.add(extraTag(index));
                 }
@@ -319,7 +344,7 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
             for (const { edge, policy } of channels.policies.get(nodeId) ?? []) {
                 if (byIngress.has(edge)) continue;
                 const kind = edge.physicalId ? 'transit' : 'portal';
-                addPolicy(main, [ingressTag(edge)], policy, graph, `${REBUILD_POLICY_RULE_PREFIX}${kind}-${short(edge)}-`);
+                addPolicy(main, transitTags(edge), policy, graph, `${REBUILD_POLICY_RULE_PREFIX}${kind}-${short(edge)}-`);
             }
             // Route bytes take precedence over Geo, after the subscriber ACLs.
             const publicationDefault = publication?.exits.length && tags.length
@@ -340,7 +365,7 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
                 for (const [index, { edge }] of relayChoices ?? []) choices.set(index, edge);
                 const defaults = [...choices].sort(([a], [b]) => a - b).map(([index, edge]) => ({
                     type: 'field', ruleTag: `${EXTRA_INBOUND_RULE_PREFIX}${index}-default`,
-                    inboundTag: [extraTag(index)], outboundTag: egressTag(edge),
+                    inboundTag: [extraTag(index)], ...linkRoute(edge),
                 }));
                 main.routing.rules.splice(-1, 0, ...defaults);
             }
@@ -359,7 +384,8 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
                 occupiedPorts: occupied.get(nodeId) ?? [], addPolicy: (config, tags, policy, prefix) =>
                     addPolicy(config, tags, policy, graph, prefix, { resolveDomains: false }) }));
         }
-        assertProfileOwnership(main, bridge, entry.node);
+        addPathProbes({ main, bridge, entry, projected, occupiedPorts: occupied.get(nodeId) });
+        assertProfileOwnership(main, bridge, entry.node, pairedListeners);
         // These are complete generated profiles, not fragment merges. Their
         // ownership check above knows the socket protocol, unlike the classic
         // fragment composer's address/port-only duplicate check.
