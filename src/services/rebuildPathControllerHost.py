@@ -1,6 +1,6 @@
 """Pinned, stdin-driven host lifecycle for the Rebuild path controller.
 
-The panel injects the exact shipped runtime and unit above this program.
+The panel injects the exact shipped runtime and unit for each supported release.
 No paths or shell commands are taken from stdin.
 """
 from datetime import datetime
@@ -18,9 +18,8 @@ from rebuildPathControllerRuntime import (DIRECTORY, FRESH_SEC, HEX24, HEX32, IS
                                           atomic_write, config_for, decode, encode, keys, matches, probe_bindings,
                                           status_for, sync_dir)
 
-# The SSH receiver supplies the two packaged byte strings in its bootstrap.
-SHIPPED_RUNTIME: bytes
-SHIPPED_UNIT: bytes
+# The SSH bootstrap supplies only pairs from the panel package.
+SHIPPED_ARTIFACTS: dict
 
 
 UNIT_NAME = 'c3-path-controller.service'
@@ -82,13 +81,6 @@ def read_fixed(path, mode, maximum, uid=0):
         data = stream.read(maximum + 1)
     require(len(data) <= maximum)
     return data
-
-
-def read_owned_json(path, mode, maximum):
-    try:
-        return decode(read_fixed(path, mode, maximum))
-    except (ValueError, RecursionError) as error:
-        raise Refused('foreign') from error
 
 
 def identity(machine):
@@ -158,13 +150,21 @@ def check_layout(paths):
                 and os.readlink(WANT) == str(UNIT))
 
 
-def manifest(generation, config):
-    return dict(owner=OWNER, version=1, generation=generation,
-                configSha256=sha256(encode(config)).hexdigest() if config is not None else None)
+def artifacts_for(release, reason='foreign'):
+    require(type(release) is str and release in SHIPPED_ARTIFACTS, reason)
+    return SHIPPED_ARTIFACTS[release]
+
+
+def manifest(generation, config, release):
+    raw = dict(owner=OWNER, version=1, generation=generation,
+               configSha256=sha256(encode(config)).hexdigest() if config is not None else None)
+    if release not in (None, 'legacy'):
+        raw.update(version=2, release=release)
+    return raw
 
 
 def empty_state(boot, generation=None):
-    return dict(bootId=boot, generation=generation, config=None, running=False, enabled=False)
+    return dict(bootId=boot, generation=generation, config=None, running=False, enabled=False, release=None)
 
 
 def runtime_uid(pid):
@@ -204,7 +204,7 @@ def inspect(boot, paths, staged=False):
     properties = manager()
     quiescent(properties)
     require(not properties['DropInPaths'] and properties['NeedDaemonReload'] == 'no')
-    config, generation = None, None
+    config, generation, release = None, None, None
     if metadata(DIRECTORY) is not None:
         directory(DIRECTORY, 0o755)
         names = {entry.name for entry in DIRECTORY.iterdir()}
@@ -214,20 +214,26 @@ def inspect(boot, paths, staged=False):
             names.discard('intent.json')
         if names:
             require('owner.json' in names)
-            raw = read_owned_json(MANIFEST, 0o600, 1024)
-            require(keys(raw, 'owner', 'version', 'generation', 'configSha256') and matches(HEX32, raw['generation']))
+            manifest_bytes = read_fixed(MANIFEST, 0o600, 1024)
+            try:
+                raw = decode(manifest_bytes)
+            except (ValueError, RecursionError) as error:
+                raise Refused('foreign') from error
+            require(type(raw) is dict and 'configSha256' in raw and matches(HEX32, raw.get('generation')))
             generation = raw['generation']
             if raw['configSha256'] is not None:
                 require(names == {'owner.json', 'controller.py', 'config.json'})
+                release = raw.get('release', 'legacy')
+                expected_runtime, expected_unit = artifacts_for(release)
                 config_bytes = read_fixed(CONFIG, 0o644, MAX_CONFIG)
                 try:
                     config = config_for(decode(config_bytes))
                 except (ValueError, RecursionError) as error:
                     raise Refused('foreign') from error
-                require(config_bytes == encode(config) and read_fixed(PROGRAM, 0o644, 65536) == SHIPPED_RUNTIME)
+                require(config_bytes == encode(config) and read_fixed(PROGRAM, 0o644, 65536) == expected_runtime)
             else:
                 require(names == {'owner.json'})
-            require(raw == manifest(generation, config))
+            require(manifest_bytes == encode(manifest(generation, config, release)))
         else:
             require(staged)
     if config is None:
@@ -236,7 +242,7 @@ def inspect(boot, paths, staged=False):
                 and properties['ActiveState'] == 'inactive' and properties['MainPID'] == '0')
         runtime_layout(properties)
         return empty_state(boot, generation), properties
-    require(read_fixed(UNIT, 0o644, 65536) == SHIPPED_UNIT and properties['LoadState'] == 'loaded'
+    require(read_fixed(UNIT, 0o644, 65536) == expected_unit and properties['LoadState'] == 'loaded'
             and properties['FragmentPath'] == str(UNIT))
     enabled = metadata(WANT) is not None
     require(properties['UnitFileState'] == ('enabled' if enabled else 'disabled'))
@@ -246,7 +252,8 @@ def inspect(boot, paths, staged=False):
     else:
         require(properties['ActiveState'] in ('inactive', 'failed') and properties['MainPID'] == '0', 'service')
     runtime_layout(properties)
-    return dict(bootId=boot, generation=generation, config=config, running=running, enabled=enabled), properties
+    return dict(bootId=boot, generation=generation, config=config, running=running, enabled=enabled,
+                release=release), properties
 
 
 def guard_binary():
@@ -323,10 +330,11 @@ def verify_intermediate(before, after, paths):
     # The inverse may only replace canonical bytes from this transition.
     check_layout(paths)
     directory(DIRECTORY, 0o755)
+    pairs = [artifacts_for(state['release']) for state in (before, after) if state['config'] is not None]
     permitted = {
-        UNIT: (0o644, {SHIPPED_UNIT}), PROGRAM: (0o644, {SHIPPED_RUNTIME}),
+        UNIT: (0o644, {unit for _, unit in pairs}), PROGRAM: (0o644, {source for source, _ in pairs}),
         CONFIG: (0o644, {encode(state['config']) for state in (before, after) if state['config'] is not None}),
-        MANIFEST: (0o600, {encode(manifest(state['generation'], state['config'])) for state in (before, after)
+        MANIFEST: (0o600, {encode(manifest(state['generation'], state['config'], state['release'])) for state in (before, after)
                           if state['generation'] is not None}),
     }
     require(read_fixed(INTENT, 0o600, 1024) == encode(dict(owner=OWNER, generation=after['generation'])))
@@ -361,9 +369,10 @@ def set_state(state):
         for path in (UNIT, PROGRAM, CONFIG):
             unlink(path)
     else:
-        atomic_write(PROGRAM, SHIPPED_RUNTIME, 0o644, durable=True)
+        source, unit = artifacts_for(state['release'])
+        atomic_write(PROGRAM, source, 0o644, durable=True)
         atomic_write(CONFIG, encode(config), 0o644, durable=True)
-        atomic_write(UNIT, SHIPPED_UNIT, 0o644, durable=True)
+        atomic_write(UNIT, unit, 0o644, durable=True)
     if state['enabled'] and metadata(WANT) is None:
         if metadata(WANTS) is None:
             WANTS.mkdir(mode=0o755)
@@ -373,7 +382,7 @@ def set_state(state):
     if state['generation'] is None:
         unlink(MANIFEST)
     else:
-        atomic_write(MANIFEST, encode(manifest(state['generation'], config)), 0o600, durable=True)
+        atomic_write(MANIFEST, encode(manifest(state['generation'], config, state['release'])), 0o600, durable=True)
     write_manager('daemon-reload')
     properties = manager()
     require(not properties['DropInPaths'] and properties['NeedDaemonReload'] == 'no', 'service')
@@ -482,12 +491,13 @@ def request(frame):
         before, _ = inspect(boot, paths)
         require(frame['expected'] == before, 'stale')
         to = frame['target']
-        require(keys(to, 'config', 'running', 'enabled', 'generation')
+        require(keys(to, 'config', 'running', 'enabled', 'generation', 'release')
                 and matches(HEX32, to['generation']) and to['generation'] != before['generation']
                 and type(to['running']) is bool and type(to['enabled']) is bool, 'invalid')
         if to['config'] is None:
-            require(not to['running'] and not to['enabled'], 'invalid')
+            require(not to['running'] and not to['enabled'] and to['release'] is None, 'invalid')
         else:
+            artifacts_for(to['release'], 'invalid')
             to = dict(to, config=config_for(to['config']))
             preflight()
         return transition(boot, paths, before, dict(to, bootId=boot))

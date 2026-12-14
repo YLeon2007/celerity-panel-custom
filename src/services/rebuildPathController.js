@@ -1,24 +1,58 @@
 'use strict';
 
-const { randomBytes } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { isDeepStrictEqual: same } = require('node:util');
+const { deflateSync } = require('node:zlib');
+const { version: CONTROLLER_RELEASE } = require('../../package.json');
+const compatibility = require('./rebuildPathControllerCompat/releases.json');
 
-const asset = name => readFileSync(join(__dirname, name));
+const asset = (...parts) => readFileSync(join(__dirname, ...parts));
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+const numeric = '(?:0|[1-9][0-9]*)';
+const pre = `(?:${numeric}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)`;
+const semver = new RegExp(`^${numeric}\\.${numeric}\\.${numeric}` +
+    `(?:-${pre}(?:\\.${pre})*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?![\\s\\S])`);
+const validRelease = value => typeof value === 'string' && value.length <= 128 && semver.test(value);
+if (!validRelease(CONTROLLER_RELEASE)) throw new Error('Invalid panel release for path controller');
+
 const runtime = asset('rebuildPathControllerRuntime.py').toString('base64');
 const unit = asset('c3-path-controller.service').toString('base64');
+const artifacts = new Map();
+function historicalAsset(dir, name, hash) {
+    const data = asset('rebuildPathControllerCompat', dir, name);
+    if (createHash('sha256').update(data).digest('hex') !== hash) throw new Error('Invalid path controller compatibility artifact');
+    return data.toString('base64');
+}
+for (const [dir, entry] of Object.entries(compatibility)) {
+    const pair = [historicalAsset(dir, 'controller.py', entry.runtimeSha256),
+        historicalAsset(dir, 'c3-path-controller.service', entry.unitSha256)];
+    for (const release of entry.releases) {
+        if ((release !== 'legacy' && !validRelease(release)) || artifacts.has(release)) {
+            throw new Error('Invalid path controller compatibility release');
+        }
+        artifacts.set(release, pair);
+    }
+}
+if (artifacts.has(CONTROLLER_RELEASE) && !same(artifacts.get(CONTROLLER_RELEASE), [runtime, unit])) {
+    throw new Error('Path controller artifacts changed at an existing release');
+}
+artifacts.set(CONTROLLER_RELEASE, [runtime, unit]);
 const host = asset('rebuildPathControllerHost.py').toString('utf8');
+const shippedArtifacts = [...artifacts].map(([release, [source, service]]) =>
+    `${JSON.stringify(release)}: (base64.b64decode('${source}'), base64.b64decode('${service}'))`).join(',\n');
 const program = `import base64, sys, types
-SHIPPED_RUNTIME = base64.b64decode('${runtime}')
-SHIPPED_UNIT = base64.b64decode('${unit}')
+CONTROLLER_RELEASE = ${JSON.stringify(CONTROLLER_RELEASE)}
+SHIPPED_ARTIFACTS = {${shippedArtifacts}}
 module = types.ModuleType('rebuildPathControllerRuntime')
 sys.modules[module.__name__] = module
-exec(compile(SHIPPED_RUNTIME, '<controller>', 'exec'), module.__dict__)
+exec(compile(SHIPPED_ARTIFACTS[CONTROLLER_RELEASE][0], '<controller>', 'exec'), module.__dict__)
 ${host}
 raise SystemExit(host_main())`;
-const command = seconds => `exec /usr/bin/timeout -k 2s ${seconds}s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -S -c ${quote(program)}`;
+const payload = deflateSync(program).toString('base64');
+const bootstrap = `import base64, zlib; exec(zlib.decompress(base64.b64decode('${payload}')))`;
+const command = seconds => `exec /usr/bin/timeout -k 2s ${seconds}s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -S -c ${quote(bootstrap)}`;
 const readCommand = command(18);
 const writeCommand = command(115);
 if (Buffer.byteLength(writeCommand) >= 65536) throw new Error('Path controller receiver exceeds SSH command limit');
@@ -61,22 +95,33 @@ function normalize(config) {
     return { version: 1, apiPort: config.apiPort, groups };
 }
 
-function snapshot(value) {
-    if (!exact(value, 'bootId', 'generation', 'config', 'running', 'enabled') || !bootIdValid(value.bootId) ||
+function snapshot(value, synthetic = false) {
+    const fields = ['bootId', 'generation', 'config', 'running', 'enabled'];
+    // Keep the planner compatible with older in-process fixtures. An actual
+    // receiver reply must explicitly attest a release, even for absence.
+    if (synthetic && exact(value, ...fields)) value = { ...value, release: value.config === null ? null : CONTROLLER_RELEASE };
+    if (!exact(value, ...fields, 'release') || !bootIdValid(value.bootId) ||
         !(generationValid(value.generation) || value.generation === null && value.config === null) ||
         typeof value.running !== 'boolean' || typeof value.enabled !== 'boolean' ||
-        value.config === null && (value.running || value.enabled)) throw error(invalid);
+        (value.config === null ? value.running || value.enabled || value.release !== null :
+            !artifacts.has(value.release))) throw error(invalid);
     return { ...value, config: normalize(value.config) };
 }
 
 function planPathController(before, config) {
-    const observed = snapshot(before);
+    const observed = snapshot(before, true);
     const desired = normalize(config);
     let action = 'keep';
     if (observed.config === null && desired !== null) action = 'install';
     else if (observed.config !== null && desired === null) action = 'remove';
-    else if (desired !== null && (!same(observed.config, desired) || !observed.running || !observed.enabled)) action = 'update';
-    return { action, before: observed, config: desired };
+    else if (desired !== null && (observed.release !== CONTROLLER_RELEASE || !same(observed.config, desired) ||
+        !observed.running || !observed.enabled)) action = 'update';
+    if (!Object.hasOwn(before, 'release')) {
+        delete observed.release;
+        return { action, before: observed, config: desired };
+    }
+    // The caller includes this plan in its Preview binding.
+    return { action, before: observed, config: desired, release: desired === null ? null : CONTROLLER_RELEASE };
 }
 
 function decode(reply) {
@@ -165,8 +210,8 @@ function createPathController({ execPinned, machineId, verify, onDispatch } = {}
         busy = true;
         try {
             await guard();
-            const { config, running, enabled } = preimage;
-            const target = { generation: randomBytes(16).toString('hex'), config, running, enabled };
+            const { config, running, enabled, release } = preimage;
+            const target = { generation: randomBytes(16).toString('hex'), config, running, enabled, release };
             let reply, dispatched = false, refusalBeforeStdin;
             try {
                 reply = await execPinned(writeCommand, options({ op: 'change', expected, target }, 119000), async () => {
@@ -207,14 +252,17 @@ function createPathController({ execPinned, machineId, verify, onDispatch } = {}
         }
     }
     async function apply(plan) {
-        const checked = planPathController(plan?.before, plan?.config);
-        if (plan.action !== checked.action) throw error(invalid);
+        const checked = planPathController(snapshot(plan?.before, true), plan?.config);
+        if (plan.action !== checked.action ||
+            ((Object.hasOwn(plan.before, 'release') || Object.hasOwn(plan, 'release')) && plan.release !== checked.release)) {
+            throw error(invalid);
+        }
         if (checked.action === 'keep') {
             if (!same(await inspect(), checked.before)) throw error(failed, { detail: 'stale' });
             return null;
         }
         const enabled = checked.config !== null;
-        const after = await change(checked.before, { config: checked.config, enabled, running: enabled });
+        const after = await change(checked.before, { config: checked.config, enabled, running: enabled, release: checked.release });
         return { action: checked.action, before: checked.before, after };
     }
     async function rollback(receipt) {
@@ -222,6 +270,7 @@ function createPathController({ execPinned, machineId, verify, onDispatch } = {}
         const before = snapshot(receipt.before), after = snapshot(receipt.after);
         if (before.bootId !== after.bootId || before.generation === after.generation ||
             !generationValid(after.generation) || planPathController(before, after.config).action !== receipt.action ||
+            after.release !== (after.config === null ? null : CONTROLLER_RELEASE) ||
             after.running !== (after.config !== null) || after.enabled !== after.running) throw error(invalid);
         return change(after, before);
     }
@@ -235,4 +284,4 @@ function createPathController({ execPinned, machineId, verify, onDispatch } = {}
     return { inspect, preflight, apply, rollback, status };
 }
 
-module.exports = { createPathController, planPathController };
+module.exports = { CONTROLLER_RELEASE, createPathController, planPathController };

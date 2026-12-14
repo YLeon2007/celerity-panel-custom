@@ -23,6 +23,7 @@ CONFIG = {'version': 1, 'apiPort': 9010, 'groups': [{
               {'pathId': 'v4', 'family': 4, 'tag': 'original', 'priority': 1, 'probePort': 30004}],
 }]}
 GROUP = CONFIG['groups'][0]
+PANEL_RELEASE = runtime.decode((Path(__file__).resolve().parents[3] / 'package.json').read_bytes())['version']
 
 
 class FakeApi:
@@ -173,6 +174,9 @@ class HostTests(unittest.TestCase):
         self.recovery_error = False
         self.job = ''
         self.src = Path(runtime.__file__).resolve().parent
+        historical = self.src / 'rebuildPathControllerCompat' / 'legacy'
+        self.legacy_pair = ((historical / 'controller.py').read_bytes(), (historical / self.unit.name).read_bytes())
+        self.current_pair = ((self.src / 'rebuildPathControllerRuntime.py').read_bytes(), (self.src / self.unit.name).read_bytes())
         edits = dict(SYSTEMD=self.system, UNIT=self.unit, WANTS=self.wants, WANT=self.want,
                      DIRECTORY=self.package, MANIFEST=self.package / 'owner.json', INTENT=self.package / 'intent.json',
                      CONFIG=self.package / 'config.json', PROGRAM=self.package / 'controller.py',
@@ -180,8 +184,8 @@ class HostTests(unittest.TestCase):
                      manager=self.manager, write_manager=self.write_manager,
                      main_owned_bindings=lambda config, group: [[11, 12], [11, 13]],
                      unit_paths=lambda: {self.system, self.vendor}, guard_binary=lambda: None,
-                     SHIPPED_RUNTIME=(self.src / 'rebuildPathControllerRuntime.py').read_bytes(),
-                     SHIPPED_UNIT=(self.src / self.unit.name).read_bytes())
+                     SHIPPED_ARTIFACTS={'legacy': self.legacy_pair, '1.6.60': self.legacy_pair,
+                                        PANEL_RELEASE: self.current_pair})
         patcher = patch.multiple(host, create=True, **edits)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -216,15 +220,17 @@ class HostTests(unittest.TestCase):
             return reply['status']
         return reply
 
-    def change(self, before, revision, config, enabled=True, running=True):
+    def change(self, before, revision, config, enabled=True, running=True, release=PANEL_RELEASE):
         return self.request('change', expected=before,
-                            target=dict(generation=revision * 32, config=config, enabled=enabled, running=running))
+                            target=dict(generation=revision * 32, config=config, enabled=enabled, running=running,
+                                        release=release if config is not None else None))
 
     def test_install_reboot_remove_and_inverse(self):
         before = self.request()
         self.assertEqual(before, host.empty_state(BOOT))
         self.assertFalse(self.package.exists())
         installed = self.change(before, '1', CONFIG)
+        self.assertEqual(installed['release'], PANEL_RELEASE)
         self.assertTrue(installed['running'] and self.want.is_symlink())
         self.assertEqual(host.CONFIG.read_bytes(), runtime.encode(CONFIG))
         self.assertEqual(self.request('status', groupId=GROUP_ID), runtime.status_for(GROUP, 'running'))
@@ -244,6 +250,7 @@ class HostTests(unittest.TestCase):
         with self.assertRaisesRegex(host.Refused, 'stale'):
             self.change(installed, '2', None, False, False)
         removed = self.change(newer, '2', None, False, False)
+        self.assertIsNone(removed['release'])
         self.assertFalse(self.unit.exists() or self.want.is_symlink() or host.PROGRAM.exists())
         self.assertEqual(self.request(), removed)
         self.assertEqual(self.request('status', groupId=GROUP_ID), runtime.status_for(None, 'unknown'))
@@ -252,6 +259,94 @@ class HostTests(unittest.TestCase):
         self.assertEqual(restored['config'], installed['config'])
         with self.assertRaisesRegex(host.Refused, 'stale'):
             self.change(removed, '4', CONFIG)
+
+    def seed_predecessor(self, release='legacy'):
+        self.package.mkdir(mode=0o755)
+        self.wants.mkdir(mode=0o755)
+        runtime.atomic_write(host.PROGRAM, self.legacy_pair[0], 0o644)
+        runtime.atomic_write(host.CONFIG, runtime.encode(CONFIG), 0o644)
+        runtime.atomic_write(self.unit, self.legacy_pair[1], 0o644)
+        owner = dict(owner='c3-rebuild-path-controller', version=1, generation='1' * 32,
+                     configSha256=runtime.sha256(runtime.encode(CONFIG)).hexdigest())
+        if release != 'legacy':
+            owner.update(version=2, release=release)
+        runtime.atomic_write(host.MANIFEST, runtime.encode(owner), 0o600)
+        self.want.symlink_to(self.unit)
+        self.runtime.mkdir()
+        self.active = True
+        return owner
+
+    def test_legacy_preflight_update_and_rollback_keep_prior_artifacts(self):
+        owner = self.seed_predecessor()
+        paths = (host.PROGRAM, host.CONFIG, self.unit)
+        old_bytes = tuple(path.read_bytes() for path in paths)
+        before = self.request('preflight')
+        self.assertEqual((before['release'], before['config']), ('legacy', CONFIG))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(host.MANIFEST.read_bytes(), runtime.encode(owner))
+        self.assertEqual(self.request('status', groupId=GROUP_ID), runtime.status_for(GROUP, 'running'))
+
+        after = self.change(before, '2', CONFIG)
+        self.assertEqual(after['release'], PANEL_RELEASE)
+        self.assertEqual(runtime.decode(host.MANIFEST.read_bytes()),
+                         dict(owner, version=2, release=PANEL_RELEASE, generation='2' * 32))
+        with self.assertRaisesRegex(host.Refused, 'stale'):
+            self.change(dict(after, release='legacy'), '3', CONFIG)
+        restored = self.change(after, '3', CONFIG, release='legacy')
+        self.assertEqual(restored, dict(before, generation='3' * 32))
+        self.assertEqual(tuple(path.read_bytes() for path in paths), old_bytes)
+        self.assertEqual(host.MANIFEST.read_bytes(), runtime.encode(dict(owner, generation='3' * 32)))
+        self.assertEqual(os.readlink(self.want), str(self.unit))
+        with self.assertRaisesRegex(host.Refused, 'stale'):
+            self.change(before, '4', CONFIG)
+
+    def test_versioned_predecessor_survives_failed_and_explicit_rollback_across_different_artifacts(self):
+        owner = self.seed_predecessor('1.6.60')
+        newer_release = '9.0.0'
+        newer_pair = tuple(data + b'\n# successor fixture\n' for data in self.legacy_pair)
+        paths = (host.PROGRAM, self.unit, host.CONFIG, host.MANIFEST)
+        old_bytes = tuple(path.read_bytes() for path in paths)
+        with patch.dict(host.SHIPPED_ARTIFACTS, {newer_release: newer_pair}):
+            before = self.request('preflight')
+            self.assertEqual(before['release'], '1.6.60')
+            self.start_error = True
+            with self.assertRaisesRegex(host.Refused, 'restored'):
+                self.change(before, '2', CONFIG, release=newer_release)
+            self.assertEqual(self.request(), before)
+            self.assertEqual(tuple(path.read_bytes() for path in paths), old_bytes)
+            self.assertFalse(host.INTENT.exists())
+
+            after = self.change(before, '3', CONFIG, release=newer_release)
+            self.assertEqual(after['release'], newer_release)
+            self.assertEqual(tuple(path.read_bytes() for path in paths[:2]), newer_pair)
+            restored = self.change(after, '4', CONFIG, release='1.6.60')
+            self.assertEqual(restored, dict(before, generation='4' * 32))
+            self.assertEqual(tuple(path.read_bytes() for path in paths[:3]), old_bytes[:3])
+            self.assertEqual(host.MANIFEST.read_bytes(), runtime.encode(dict(owner, generation='4' * 32)))
+
+    def test_tampered_release_files_and_frame_bytes_fail_closed(self):
+        owner = self.seed_predecessor('1.6.60')
+        before = self.request()
+        for path, data in ((host.MANIFEST, runtime.encode(dict(owner, release='99.0.0'))),
+                           (host.MANIFEST, runtime.encode(dict(owner, version=1))),
+                           (host.PROGRAM, self.legacy_pair[0] + b'\n'),
+                           (self.unit, self.legacy_pair[1] + b'\n')):
+            with self.subTest(path=path, data_size=len(data)):
+                previous = path.read_bytes()
+                path.write_bytes(data)
+                with self.assertRaisesRegex(host.Refused, 'foreign'):
+                    self.request('preflight')
+                with self.assertRaisesRegex(host.Refused, 'foreign'):
+                    self.change(before, '2', CONFIG)
+                self.assertEqual(path.read_bytes(), data)
+                path.write_bytes(previous)
+
+        for target in (dict(release='99.0.0'), dict(release=None), dict(release='legacy', runtime='untrusted')):
+            with self.subTest(target=target), self.assertRaisesRegex(host.Refused, 'invalid'):
+                self.request('change', expected=before,
+                             target=dict(generation='2' * 32, config=CONFIG, enabled=True, running=True, **target))
+        self.assertFalse(host.INTENT.exists())
+        self.assertEqual(self.calls, [])
 
     def test_foreign_file_symlink_and_machine_mismatch_never_dispatch(self):
         before = self.request()

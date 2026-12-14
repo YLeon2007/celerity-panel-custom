@@ -1,0 +1,7 @@
+{
+  "legacy": {
+    "releases": ["legacy", "1.6.60"],
+    "runtimeSha256": "37647cc744a45bf8f9242609462c44e28480eaa4cc1812bc32c03c25df937f8f",
+    "unitSha256": "33cbfd9d2abd9962bca9c9a9c0df84738439594dcac416a74cfd65003c6ba048"
+  }
+}
