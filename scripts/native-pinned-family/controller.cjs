@@ -80,7 +80,7 @@ async function main() {
         const composition = {nodes,links:inventory().map(preparedLink),usersByNode,dialerVersions:new Map(Object.entries(dialerVersions))};
         const candidates = composeRebuildProfiles(composition);
         for (const row of candidates) assert.equal(sha(JSON.stringify(row.config)),sha(stage.images[role(row.nodeId)+'-'+row.profile]));
-        const pairs = planIpv6Pairs(composition);
+        const pairs = planIpv6Pairs(composition,{accountExitsByRelay:{},chainApply:false});
         const invoke = async previewId => {
             let retain;
             const preview = !previewId;
