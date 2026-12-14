@@ -6,8 +6,10 @@ const ejs = require('ejs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { readFileSync } = require('node:fs');
+const { runInNewContext } = require('node:vm');
 
 const id = '3'.repeat(24);
+const fallbackPath = path.resolve(__dirname, '../../../public/js/network.js');
 
 test('map edits round-trip a numeric IPv6 family and omit an unchanged or absent family', async () => {
     const { editPatch, projectEditFields, editValues } = await import('../../../public/js/network/src/core/edit-fields.js');
@@ -29,9 +31,153 @@ test('the rendered fallback map exposes the family control only in Rebuild', asy
     const selector = /<select[^>]+name="ipVersion"[\s\S]+?<option value="4">IPv4<\/option>[\s\S]+?<option value="6">IPv6<\/option>/;
     const rebuild = await render(true);
     assert.ok(selector.test(rebuild), 'Rebuild has an IPv4/IPv6 select');
-    const bytes = readFileSync(path.resolve(__dirname, '../../../public/js/network.js'));
-    assert.ok(rebuild.includes(`/js/network.js?v=${createHash('sha256').update(bytes).digest('hex').slice(0, 16)}`));
-    assert.ok(!/name="ipVersion"/.test(await render(false)), 'Classic has no family field');
+    const digest = createHash('sha256').update(readFileSync(fallbackPath)).digest('hex').slice(0, 16);
+    const url = `/js/network.js?v=${digest}`;
+    assert.ok(rebuild.includes(url));
+    const nodesView = readFileSync(path.resolve(__dirname, '../../../views/nodes.ejs'), 'utf8');
+    assert.ok(nodesView.includes(`window._c3Rebuild ? '${url}' : '/js/network.min.js?`));
+    const classic = await render(false);
+    assert.ok(!/name="ipVersion"/.test(classic), 'Classic has no family field');
+    assert.ok(classic.includes('/js/network.min.js?'));
+});
+
+async function submitFallbackEdit(saved, edit) {
+    const portalNode = '1'.repeat(24), bridgeNode = '2'.repeat(24);
+    const endpoint = `/api/cascade/links/${id}`;
+    const origin = 'https://panel.example.test';
+    const source = readFileSync(fallbackPath, 'utf8');
+    const boot = '    // ==================== START ====================';
+    assert.ok(source.includes(boot));
+
+    const control = (name = '', type = 'text') => ({
+        name, type, checked: false, value: '', dataset: {}, style: {}, options: [],
+        setAttribute(key, value) { if (key === 'data-has-ipv6') this.dataset.hasIpv6 = value; },
+        appendChild(option) { this.options.push(option); },
+        get selectedOptions() { return this.options.filter(option => option.value === this.value); },
+    });
+    const form = Object.fromEntries([
+        'name', 'linkId', 'mode', 'portalNodeId', 'bridgeNodeId', 'tunnelPort', 'tunnelProtocol', 'tunnelTransport',
+        'tunnelSecurity', 'ipVersion', 'tunnelDomain', 'realityDest', 'realitySni', 'realityShortIds',
+        'realityPrivateKey', 'realityPublicKey', 'realityFingerprint', 'muxConcurrency', 'priority',
+    ].map(name => [name, control(name)]));
+    for (const name of ['autoDeploy', 'muxEnabled', 'tunnelEncryption']) form[name] = control(name, 'checkbox');
+    Object.assign(form.ipVersion.dataset, { noPortal: 'missing portal IPv6', kcp: 'mKCP needs IPv4' });
+    form.tunnelSecurity.options = [{ value: 'none' }, { value: 'tls' }, { value: 'reality' }];
+    form.realityFingerprint.options = [{ value: '' }, { value: 'chrome' }, { value: 'firefox' }];
+    const btn = {};
+    const active = new Set();
+    const elements = {
+        addLinkForm: form, selectPortal: form.portalNodeId, selectBridge: form.bridgeNodeId,
+        linkIdInput: form.linkId, modeHint: {}, linkModalSubmit: btn,
+        addLinkModal: { classList: { add: key => active.add(key), remove: key => active.delete(key), contains: key => active.has(key) } },
+        geoRoutingEnabled: control('', 'checkbox'), geoRoutingDomains: control(), geoRoutingGeoip: control(),
+    };
+    const controls = [...Object.values(form), elements.geoRoutingEnabled, elements.geoRoutingDomains, elements.geoRoutingGeoip];
+    Object.assign(form, {
+        querySelector: selector => selector === '[type="submit"]' ? btn : null,
+        querySelectorAll: selector => selector === 'input, select, textarea' ? controls : [],
+        reset() {},
+    });
+    const document = {
+        readyState: 'loading', addEventListener() {}, createElement: () => control(),
+        getElementById: key => elements[key] ?? null,
+        querySelector: selector => selector === '#addLinkForm [name="realityFingerprint"]' ? form.realityFingerprint : null,
+    };
+    const requests = [];
+    let reloads = 0, errors = 0;
+    const window = { _c3Rebuild: true, _networkCsrfToken: 'c'.repeat(43), location: { origin },
+        showToast(_message, type) { if (type === 'error') ++errors; },
+        reload: async () => { ++reloads; } };
+    const fetch = async (target, options) => {
+        const url = new URL(target, origin);
+        const json = body => ({ url: url.href, ok: true, status: 200, json: async () => body });
+        if (options?.method === 'PUT') {
+            requests.push({ url: url.href, method: options.method, csrf: options.headers['x-csrf-token'], body: JSON.parse(options.body) });
+            return json({ executionMode: 'rebuild', desiredSaved: true, linkId: id, status: 'saved' });
+        }
+        if (target === '/api/nodes') return json([
+            { _id: portalNode, name: 'Portal', ipv6: '2001:db8::1' }, { _id: bridgeNode, name: 'Relay' },
+        ]);
+        if (target === '/api/cascade/links') return json({ topologyRevision: 7, deployedRevision: 7, links: [] });
+        if (target === endpoint) return json({
+            name: 'Pinned reverse link', portalNode, bridgeNode, mode: 'reverse', tunnelSecurity: 'reality',
+            realityFingerprint: '', realitySni: ['front.example.test'], realityShortIds: ['aaaa'], ...saved,
+        });
+        throw new Error('Unexpected fixture request');
+    };
+    // Evaluate the shipped script and open/submit its real modal. Replace only graph reload and expose handlers before boot.
+    runInNewContext(source.replace(boot, `    window.openEdit = openEditLinkModal;
+    window.submit = onAddLinkSubmit;
+    loadTopology = window.reload;
+${boot}`), { window, document, fetch, URL, clearTimeout, cytoscape() {} });
+    await window.openEdit(id);
+    assert.ok(active.has('active'));
+    edit(form, elements);
+    await window.submit({ target: form, preventDefault() {} });
+
+    assert.equal(requests.length, 1);
+    const [request] = requests;
+    assert.equal(request.method, 'PUT');
+    assert.equal(request.url, origin + endpoint);
+    assert.ok(request.csrf === window._networkCsrfToken, 'PUT retained the panel CSRF header');
+    assert.equal(errors, 0, 'the editor accepted the save response');
+    assert.equal(reloads, 1);
+    return request.body;
+}
+
+test('fallback Rebuild editor sends only the changed family of a reverse REALITY link', async () => {
+    const v6 = await submitFallbackEdit({}, form => { form.ipVersion.value = '6'; });
+    assert.deepEqual(Object.keys(v6), ['ipVersion']);
+    assert.equal(v6.ipVersion, 6);
+    const v4 = await submitFallbackEdit({ ipVersion: 6, realityFingerprint: 'chrome',
+        realityPrivateKey: 'synthetic-saved-private', realityPublicKey: 'synthetic-saved-public' },
+    form => { form.ipVersion.value = '4'; });
+    assert.deepEqual(Object.keys(v4), ['ipVersion']);
+    assert.equal(v4.ipVersion, 4);
+});
+
+test('fallback Rebuild family PUT preserves rename and explicit Save & Deploy intent', async () => {
+    const body = await submitFallbackEdit({ ipVersion: 4 }, form => {
+        form.ipVersion.value = '6';
+        form.name.value = 'New name';
+        form.autoDeploy.checked = true;
+    });
+    assert.deepEqual(Object.keys(body).sort(), ['autoDeploy', 'ipVersion', 'name']);
+    assert.equal(body.ipVersion, 6);
+    assert.equal(body.name, 'New name');
+    assert.equal(body.autoDeploy, true);
+});
+
+test('fallback Rebuild family change keeps explicit REALITY, priority and geo edits in the PUT', async () => {
+    const editCases = [
+        ['realityPrivateKey', {}, form => { form.realityPrivateKey.value = 'synthetic-private-edit'; }, 'synthetic-private-edit'],
+        ['realityPublicKey', {}, form => { form.realityPublicKey.value = 'synthetic-public-edit'; }, 'synthetic-public-edit'],
+        ['realityPrivateKey', { realityPrivateKey: 'synthetic-saved-key' }, form => { form.realityPrivateKey.value = ''; }, ''],
+        ['realityFingerprint', {}, form => { form.realityFingerprint.value = 'firefox'; }, 'firefox'],
+        ['priority', {}, form => { form.priority.value = '20'; }, 20],
+    ];
+    for (const [field, saved, change, expected] of editCases) {
+        const body = await submitFallbackEdit(saved, form => {
+            form.ipVersion.value = '6';
+            change(form);
+        });
+        assert.equal(body.ipVersion, 6);
+        assert.ok(body[field] === expected, `PUT retained explicit ${field} edit`);
+    }
+    const geo = await submitFallbackEdit({ geoRouting: { enabled: true, domains: ['test'] } }, (form, elements) => {
+        form.ipVersion.value = '6';
+        elements.geoRoutingEnabled.checked = false;
+    });
+    assert.equal(geo.ipVersion, 6);
+    assert.equal(geo.geoRouting?.enabled, false);
+});
+
+test('fallback Rebuild editor keeps the ordinary PUT when the family is unchanged', async () => {
+    const body = await submitFallbackEdit({ ipVersion: 6 }, form => { form.name.value = 'New name'; });
+    assert.ok(!Object.hasOwn(body, 'ipVersion'));
+    assert.equal(body.name, 'New name');
+    assert.equal(body.mode, 'reverse');
+    assert.ok(!Object.hasOwn(body, 'autoDeploy'));
 });
 
 test('map form blocks the wrong listener and mKCP before submitting IPv6', async () => {

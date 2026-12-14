@@ -484,6 +484,7 @@
     let linkModalMode = 'create';
     let linkModalSavedFingerprint = null;
     let linkModalFamily;
+    let linkModalEditBaseline = null;
     let linkModalGeneration = 0;
     let injectedFingerprintOption;
     const pendingCreateRequests = { main: null, quick: null };
@@ -1549,6 +1550,32 @@
 
     // ==================== ADD LINK MODAL ====================
 
+    function linkFamilyPeerValues(form) {
+        const values = new Map();
+        // Compare displayed values (including unnamed geo controls and blank
+        // REALITY keys) before the normal request can add defaults or omit fields.
+        for (const control of form.querySelectorAll('input, select, textarea')) {
+            if (['linkId', 'ipVersion', 'name', 'autoDeploy'].includes(control.name)) continue;
+            values.set(control, control.type === 'checkbox' ? control.checked : control.value);
+        }
+        return values;
+    }
+
+    function familyOnlyLinkUpdate(form, linkId, data) {
+        const baseline = linkModalEditBaseline;
+        if (baseline?.linkId !== linkId) return data;
+        const peerValues = linkFamilyPeerValues(form);
+        if (peerValues.size !== baseline.peerValues.size) return data;
+        for (const [control, value] of peerValues) {
+            if (!baseline.peerValues.has(control) || baseline.peerValues.get(control) !== value) return data;
+        }
+
+        const patch = { ipVersion: data.ipVersion };
+        if (data.name !== baseline.name) patch.name = data.name;
+        if (data.autoDeploy === true) patch.autoDeploy = true;
+        return patch;
+    }
+
     function updateLinkSubmitIntent() {
         const edit = linkModalMode === 'edit';
         const form = document.getElementById('addLinkForm');
@@ -1618,6 +1645,7 @@
 
     async function openAddLinkModal({ editing = false } = {}) {
         const generation = ++linkModalGeneration;
+        linkModalEditBaseline = null;
         setKcpFormStatus('');
         resetPortWarning('main');
         const modal       = document.getElementById('addLinkModal');
@@ -1784,10 +1812,14 @@
         }
         document.getElementById('addLinkModal').classList.add('active');
         updateLinkFormWarnings();
+        if (rebuild && form.ipVersion && (linkModalFamily === 4 || linkModalFamily === 6)) {
+            linkModalEditBaseline = { linkId, name: form.name.value, peerValues: linkFamilyPeerValues(form) };
+        }
     }
 
     function closeModal() {
         ++linkModalGeneration;
+        linkModalEditBaseline = null;
         resetPortWarning('main');
         document.getElementById('addLinkModal').classList.remove('active');
         const form = document.getElementById('addLinkForm');
@@ -2089,12 +2121,14 @@
             linkFormWrites.add('main');
             const requestScope = linkId ? 'edit:' + linkId : 'main';
             if(rebuild && data.autoDeploy===true)data.interactivePreview=true;
+            const body = rebuild && linkId && data.ipVersion !== undefined
+                ? familyOnlyLinkUpdate(form, linkId, data) : data;
             const headers = createRequestHeaders(data, requestScope);
             const sessionToken = csrfToken;
             const res = await fetchTopologyWrite(linkId ? ('/api/cascade/links/' + linkId) : '/api/cascade/links', {
                 method: linkId ? 'PUT' : 'POST',
                 headers,
-                body: JSON.stringify(data),
+                body: JSON.stringify(body),
             }, sessionToken);
             const savedSnapshot = await handleDraftMutationResponse(res, linkId ? 'link.apply' : 'link.create', linkId || undefined, () => {
                 if (!rebuild || data.tunnelTransport !== 'kcp' || generation !== linkModalGeneration
