@@ -10,6 +10,7 @@ const { cutoverFailureDetail } = require('./rebuildOrdinaryScopedNativeDiagnosti
 const { takeInitialReadRefusal } = require('./rebuildOrdinaryScopedAdapter');
 const { projectInitialReadRefusal } = require('./rebuildOrdinaryScopedJournal');
 const { validMainMetadata } = require('./rebuildOrdinaryLifecycle');
+const { readNodesSerial } = require('./rebuildOrdinaryScopedReadBatch');
 
 const sha = data => createHash('sha256').update(data).digest('hex');
 const hex = (value, n) => typeof value === 'string' && value.length === n && /^[a-f0-9]+$/.test(value);
@@ -89,7 +90,7 @@ function preimagePin(value, expected) {
 }
 
 async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verify, retain, settleBusiness, verifyBusiness,
-    operationId = randomUUID() }) {
+    operationId = randomUUID(), readNodes = readNodesSerial }) {
     const admitted = plans.get(plan), owner = cutoverOwner(retain);
     if (!admitted || owner?.nonStale !== true || used.has(plan) || process.env.C3_REBUILD_CHAIN_APPLY !== undefined ||
         adapter?.protocol !== 'ordinary-scoped-exact-v1' ||
@@ -140,32 +141,48 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         return sealed;
     };
     const open = (id, side, pin) => artifacts.read(artifactCtx(id), side, pin);
-    const checkEstate = async (estate, tx) => {
-        for (const { id } of roster) for (const profile of profiles) {
-            const key = slot(id, profile);
-            if (!promoted) detail = { code: 'ESTATE', nodeId: id, profile, pinDiff: 'read' };
-            const read = await observe(id, profile);
-            const expected = tx ? get(id, profile) : opening.get(key);
-            const matches = read.sha256 === estate.get(key).digest && equal(read, expected);
-            if (!matches && !promoted) {
-                const digestMatches = read.sha256 === estate.get(key).digest && read.sha256 === expected.sha256;
-                const generationMatches = read.generation === expected.generation;
-                detail.pinDiff = digestMatches ? 'generation' : generationMatches ? 'digest' : 'digest-and-generation';
-            }
-            need(matches);
-            if (!tx) latest.set(key, read);
+    const openingReadErrors = new WeakMap();
+    const openingRead = async (diagnostic, verifyRead) => {
+        try { return await verifyRead(); }
+        catch (error) {
+            if (promoted) throw error;
+            const wrapped = new Error('REBUILD_ORDINARY_SCOPED_UNPROVED');
+            openingReadErrors.set(wrapped, { error, diagnostic });
+            throw wrapped;
         }
+    };
+    const checkEstate = async (estate, tx) => {
+        const observations = await readNodes(nodes, async id => {
+            const pins = [];
+            for (const profile of profiles) {
+                const key = slot(id, profile), diagnostic = { code: 'ESTATE', nodeId: id, profile, pinDiff: 'read' };
+                await openingRead(diagnostic, async () => {
+                    const read = await observe(id, profile);
+                    const expected = tx ? get(id, profile) : opening.get(key);
+                    const matches = read.sha256 === estate.get(key).digest && equal(read, expected);
+                    if (!matches && !promoted) {
+                        const digestMatches = read.sha256 === estate.get(key).digest && read.sha256 === expected.sha256;
+                        const generationMatches = read.generation === expected.generation;
+                        diagnostic.pinDiff = digestMatches ? 'generation' : generationMatches ? 'digest' : 'digest-and-generation';
+                    }
+                    need(matches);
+                    pins.push([key, read]);
+                });
+            }
+            return pins;
+        });
+        if (!tx) for (const pins of observations) for (const [key, read] of pins) latest.set(key, read);
     };
     const checkPins = async () => {
-        for (const { id } of roster) for (const profile of profiles) {
-            need(equal(await observe(id, profile), get(id, profile)));
-        }
+        await readNodes(nodes, async id => {
+            for (const profile of profiles) need(equal(await observe(id, profile), get(id, profile)));
+        });
     };
+    const directPeers = new Map(roster.filter(({ direct }) => direct !== undefined).map(({ id, direct }) => [id, direct]));
     const checkDirect = async () => {
-        for (const { id, direct } of roster) if (direct !== undefined) {
-            if (!promoted) detail = { code: 'DIRECT', nodeId: id };
-            need(await adapter.readDirect(id) === direct);
-        }
+        await readNodes(directPeers.keys(), id => openingRead({ code: 'DIRECT', nodeId: id }, async () => {
+            need(await adapter.readDirect(id) === directPeers.get(id));
+        }));
     };
     let result;
     try {
@@ -395,6 +412,11 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         });
         result = { status: final.status, retryAllowed: false };
     } catch (error) {
+        const readFailure = openingReadErrors.get(error);
+        if (readFailure) {
+            detail = readFailure.diagnostic;
+            error = readFailure.error;
+        }
         if (terminalStage) {
             try { require('../utils/logger').warn(JSON.stringify({
                 event: 'rebuild.ordinary_scoped.post_finish_refused', operationId, phase: terminalStage,

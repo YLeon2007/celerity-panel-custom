@@ -1,6 +1,7 @@
 'use strict';
 
 const { markScopeFailure, scopeFailureDetail, verifyScopedConnection } = require('./rebuildOrdinaryScopedRefusals');
+const { readNodesSerial } = require('./rebuildOrdinaryScopedReadBatch');
 const { nativeDetailForError, markNativeFailure, markScopedStepFailure, markScopedReceiverRefusal } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 
 const { createHash } = require('node:crypto');
@@ -77,7 +78,7 @@ const metadata = value => Array.isArray(value) && value.length === 3 && value.ev
  * advanced. The caller owns the original SSH connections and business CAS.
  */
 function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuthority, readDirectAuthority,
-    openGuardedWindow, verifyReconciled, proveRoute, verifyRelease, verifyOpening }) {
+    openGuardedWindow, verifyReconciled, proveRoute, verifyRelease, verifyOpening, readNodes = readNodesSerial }) {
     need(ordinary() && digest(plan?.planDigest) && Array.isArray(plan.steps) && plan.steps.length > 0 &&
         typeof journal?.read === 'function' && peers instanceof Map && peers.size > 1 && peers.size <= 128 &&
         Number.isInteger(timeout) && timeout > 0 && timeout <= MAX_TIMEOUT &&
@@ -332,10 +333,10 @@ function createOrdinaryScopedAdapter({ plan, journal, peers, timeout, verifyAuth
             need(candidate === identity);
             await scopeAuthority();
             // This authority read precedes the Apply engine's separate DIRECT check.
-            for (const host of hosts.values()) {
-                try { await directRead(host); }
-                catch (error) { throw markScopeFailure(failure(), scopeFailureDetail(error) ?? { code: 'SCOPE:DIRECT', nodeId: host.id }); }
-            }
+            await readNodes(hosts.keys(), async id => {
+                try { await directRead(hosts.get(id)); }
+                catch (error) { throw markScopeFailure(failure(), scopeFailureDetail(error) ?? { code: 'SCOPE:DIRECT', nodeId: id }); }
+            });
             await scopeAuthority();
             acquisition ??= (async () => {
                 await acquire();

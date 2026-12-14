@@ -8,6 +8,7 @@ const { getOrdinaryScopedStageProof } = require('./rebuildOrdinaryScopedStageIma
 const { stockSyncIsNoop } = require('./rebuildTransitMainApply');
 const { markNativeFailure } = require('./rebuildOrdinaryScopedNativeDiagnostics');
 const { usersReplyChecks } = require('./rebuildOrdinaryScopedUsersReplyChecks');
+const { readNodesSerial } = require('./rebuildOrdinaryScopedReadBatch');
 
 const { scopedMode: ordinary } = require('./rebuildMode');
 const failure = () => Object.assign(new Error('REBUILD_MAIN_AUTHORITY_UNPROVED'), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' });
@@ -183,9 +184,9 @@ function validateObservation(value) {
 }
 
 async function prepareOrdinaryScopedNativeAdmission(input) {
-    let nodeId = input?.portalId, step = 'ADMISSION_INPUT';
     try {
-        const { images, plan, composition, portalId, inboundTag, peers, transports, states, bindings, verify, verifyOwner, timeout } = input;
+        const { images, plan, composition, portalId, inboundTag, peers, transports, states, bindings, verify, verifyOwner, timeout,
+            readNodes = readNodesSerial } = input;
         const { plannerInput } = images;
         const proof = getOrdinaryScopedStageProof(plannerInput);
         need(ordinary() && proof && plan && equal(planOrdinaryScopedActivation(plannerInput), plan) &&
@@ -195,115 +196,121 @@ async function prepareOrdinaryScopedNativeAdmission(input) {
             typeof verify === 'function' && typeof verifyOwner === 'function' &&
             Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 30 * 60 * 1000);
         const deadline = performance.now() + timeout;
-        const fence = async (id, transport, position) => {
-            let check = 'ADMISSION_DEADLINE';
-            const live = () => need(ordinary() && performance.now() < deadline);
-            try {
-                live();
-                check = 'ADMISSION_OWNER';
-                need(await verifyOwner() !== false);
-                check = 'ADMISSION_SNAPSHOT';
-                need(await verify() === true);
-                check = 'ADMISSION_CONNECTION';
-                if (transport) {
-                    need(await transport.verifyMainConnection() === true);
-                    if (position) check = 'ADMISSION_CONNECTION_ISSUE';
-                    need(transport.mainConnectionIssue() === undefined);
-                }
-                check = 'ADMISSION_DEADLINE';
-                live();
-            } catch (error) { throw refuse(check, id, position ? undefined : error, { fence: position }); }
+        let authorityTail = Promise.resolve();
+        const fence = (id, transport, position) => {
+            // Reprove each original fence. Serialize the shared authority
+            // callback, while independent remote host observations overlap.
+            const authority = authorityTail.then(async () => {
+                let check = 'ADMISSION_DEADLINE';
+                const live = () => need(ordinary() && performance.now() < deadline);
+                try {
+                    live();
+                    check = 'ADMISSION_OWNER';
+                    need(await verifyOwner() !== false);
+                    check = 'ADMISSION_SNAPSHOT';
+                    need(await verify() === true);
+                    check = 'ADMISSION_CONNECTION';
+                    if (transport) {
+                        need(await transport.verifyMainConnection() === true);
+                        if (position) check = 'ADMISSION_CONNECTION_ISSUE';
+                        need(transport.mainConnectionIssue() === undefined);
+                    }
+                    check = 'ADMISSION_DEADLINE';
+                    live();
+                } catch (error) { throw refuse(check, id, position ? undefined : error, { fence: position }); }
+            });
+            // A failed shared fence also vetoes the checks queued behind it.
+            authorityTail = authority;
+            return authority;
         };
         const cards = new Map(composition.nodes.map(node => [String(node._id), node]));
         const steps = new Map(plan.steps.map(step => [step.id, Object.freeze({ ...step })]));
         const touched = [...new Set(plan.steps.map(step => step.nodeId))].sort();
-        const bootstraps = new Map(), admitted = new Map();
-        const admission = [];
         await fence(portalId);
-        for (const id of touched) {
-            nodeId = id;
-            step = 'ADMISSION_PEER';
-            const node = cards.get(id), transport = transports.get(id), peer = peers.get(id);
-            const state = states.get(id), binding = bindings.get(id)?.binding;
-            const plannedPeer = plannerInput.nodes.find(row => row.id === id);
-            need(node && transport === peer?.transport && !!state === !!binding &&
-                peer.direct === (plannedPeer?.direct ?? null) &&
-                (state ? hex(peer.direct, 64) : peer.direct === null) &&
-                ['openOrdinaryScopedMainWindow', 'observeMain', 'mainConnectionIssue', 'verifyMainConnection', 'checkMainRoutingService']
-                    .every(method => typeof transport?.[method] === 'function'));
-            step = 'ADMISSION_IDENTITY';
-            const card = mainCardIdentity(node);
-            const identity = binding ?? card;
-            need(hex(identity.machineId, 32) && hex(identity.sshHostKeySha256, 64) && (!binding ||
-                (binding.nodeId === id && (card.machineId === null || card.machineId === binding.machineId) &&
-                    (card.sshHostKeySha256 === null || card.sshHostKeySha256 === binding.sshHostKeySha256))));
-            const opening = proof.openingPins.find(pin => pin.nodeId === id && pin.profile === 'main');
-            step = 'BOOTSTRAP_DIRECT';
-            const direct = bootstrapDirect(state, id, identity.machineId);
-            const phases = [plannerInput.before, plannerInput.prepared, plannerInput.switched, plannerInput.after].map((rows, i) => {
-                step = 'ADMISSION_IMAGE_MISSING';
-                const index = rows.findIndex(row => row.nodeId === id && row.profile === 'main');
-                need(index >= 0);
-                step = 'ADMISSION_IMAGE_DIGEST';
-                const bytes = Buffer.from(rows[index].bytes), digest = sha(bytes);
-                need(digest === proof.phaseDigests[i][index]);
-                step = 'ADMISSION_IMAGE_DECODE';
-                const config = JSON.parse(bytes);
-                step = 'ADMISSION_API';
-                validateApi(config);
-                return { bytes, digest, config };
-            });
-            await fence(id, transport);
-            step = 'MAIN_OBSERVE_EXEC';
-            const first = await observeMain(transport, node, true);
-            step = 'MAIN_RUNTIME';
-            validateObservation(first);
-            step = 'MAIN_OPENING_PIN';
-            need(first.main === opening.sha256 && first.generation.join(':') === opening.generation);
-            step = 'MANAGED_TAGS';
-            const managed = first.flows.map(([name]) => name).sort();
-            const subscriberTags = new Set([node.xray?.inboundTag || 'vless-in', ...(node.xray?.extraInbounds ?? []).map(row => row.inboundTag)]);
-            need(managed.every(name => subscriberTags.has(name)) && (id !== portalId || managed.includes(inboundTag)));
-            step = 'USERS_STOCK_SYNC';
-            const users = (composition.usersByNode instanceof Map ? composition.usersByNode.get(id) : composition.usersByNode?.[id]) ?? [];
-            const stockUsers = users.filter(user => user.xrayUuid).map(user => ({ id: user.xrayUuid, email: user.userId, flow: '' }));
-            const resolveFlows = config => new Map(first.flows.map(([name, configured]) => {
-                step = 'MANAGED_FLOW_INBOUND';
-                const inbound = config.inbounds.find(row => row.tag === name);
-                need(inbound?.protocol === 'vless');
-                step = 'MANAGED_FLOW_VALUE';
-                const value = configured ?? inbound.settings?.clients?.[0]?.flow ?? '';
-                need(flow(value));
-                return [name, value];
-            }));
-            const effectiveFlows = resolveFlows(phases[0].config);
-            for (const phase of phases) {
-                const resolved = resolveFlows(phase.config);
-                step = 'MANAGED_FLOW_DRIFT';
-                need(equal(resolved, effectiveFlows));
+        const entries = await readNodes(touched, async id => {
+            let step = 'ADMISSION_PEER';
+            try {
+                const node = cards.get(id), transport = transports.get(id), peer = peers.get(id);
+                const state = states.get(id), binding = bindings.get(id)?.binding;
+                const plannedPeer = plannerInput.nodes.find(row => row.id === id);
+                need(node && transport === peer?.transport && !!state === !!binding &&
+                    peer.direct === (plannedPeer?.direct ?? null) &&
+                    (state ? hex(peer.direct, 64) : peer.direct === null) &&
+                    ['openOrdinaryScopedMainWindow', 'observeMain', 'mainConnectionIssue', 'verifyMainConnection', 'checkMainRoutingService']
+                        .every(method => typeof transport?.[method] === 'function'));
+                step = 'ADMISSION_IDENTITY';
+                const card = mainCardIdentity(node);
+                const identity = binding ?? card;
+                need(hex(identity.machineId, 32) && hex(identity.sshHostKeySha256, 64) && (!binding ||
+                    (binding.nodeId === id && (card.machineId === null || card.machineId === binding.machineId) &&
+                        (card.sshHostKeySha256 === null || card.sshHostKeySha256 === binding.sshHostKeySha256))));
+                const opening = proof.openingPins.find(pin => pin.nodeId === id && pin.profile === 'main');
+                step = 'BOOTSTRAP_DIRECT';
+                const direct = bootstrapDirect(state, id, identity.machineId);
+                const phases = [plannerInput.before, plannerInput.prepared, plannerInput.switched, plannerInput.after].map((rows, i) => {
+                    step = 'ADMISSION_IMAGE_MISSING';
+                    const index = rows.findIndex(row => row.nodeId === id && row.profile === 'main');
+                    need(index >= 0);
+                    step = 'ADMISSION_IMAGE_DIGEST';
+                    const bytes = Buffer.from(rows[index].bytes), digest = sha(bytes);
+                    need(digest === proof.phaseDigests[i][index]);
+                    step = 'ADMISSION_IMAGE_DECODE';
+                    const config = JSON.parse(bytes);
+                    step = 'ADMISSION_API';
+                    validateApi(config);
+                    return { bytes, digest, config };
+                });
+                await fence(id, transport);
+                step = 'MAIN_OBSERVE_EXEC';
+                const first = await observeMain(transport, node, true);
+                step = 'MAIN_RUNTIME';
+                validateObservation(first);
+                step = 'MAIN_OPENING_PIN';
+                need(first.main === opening.sha256 && first.generation.join(':') === opening.generation);
+                step = 'MANAGED_TAGS';
+                const managed = first.flows.map(([name]) => name).sort();
+                const subscriberTags = new Set([node.xray?.inboundTag || 'vless-in', ...(node.xray?.extraInbounds ?? []).map(row => row.inboundTag)]);
+                need(managed.every(name => subscriberTags.has(name)) && (id !== portalId || managed.includes(inboundTag)));
                 step = 'USERS_STOCK_SYNC';
-                need(stockSyncIsNoop(phase.bytes, managed, effectiveFlows, stockUsers));
-                step = 'USERS_CONFIG';
-                phase.roster = subscriberRoster(phase.config, managed, effectiveFlows, id);
-            }
-            step = 'USERS_PHASE_DRIFT';
-            need(phases.every(phase => phase.roster === phases[0].roster));
-            step = 'BOOTSTRAP_ROUTES';
-            const routes = deriveRoutes(phases.map(phase => phase.config), managed);
-            const bootstrap = Object.freeze({ machineId: identity.machineId, managed: Object.freeze(managed),
-                direct: direct && Object.freeze({ ...direct, network: Object.freeze(direct.network) }),
-                routes: Object.freeze(routes.map(Object.freeze)) });
-            await observeServing(transport, node, first, managed, phases[0].config, phases[0].roster, id);
-            await fence(id, transport);
-            const byHash = new Map(phases.map(phase => [phase.digest, phase]));
-            bootstraps.set(id, bootstrap);
-            admitted.set(id, { node, transport, first, latest: first, managed, byHash });
-            admission.push([id, identity.sshHostKeySha256, peer.direct, bootstrap, first, phases[0].roster]);
-        }
-        nodeId = portalId;
-        step = 'ADMISSION_INPUT';
+                const users = (composition.usersByNode instanceof Map ? composition.usersByNode.get(id) : composition.usersByNode?.[id]) ?? [];
+                const stockUsers = users.filter(user => user.xrayUuid).map(user => ({ id: user.xrayUuid, email: user.userId, flow: '' }));
+                const resolveFlows = config => new Map(first.flows.map(([name, configured]) => {
+                    step = 'MANAGED_FLOW_INBOUND';
+                    const inbound = config.inbounds.find(row => row.tag === name);
+                    need(inbound?.protocol === 'vless');
+                    step = 'MANAGED_FLOW_VALUE';
+                    const value = configured ?? inbound.settings?.clients?.[0]?.flow ?? '';
+                    need(flow(value));
+                    return [name, value];
+                }));
+                const effectiveFlows = resolveFlows(phases[0].config);
+                for (const phase of phases) {
+                    const resolved = resolveFlows(phase.config);
+                    step = 'MANAGED_FLOW_DRIFT';
+                    need(equal(resolved, effectiveFlows));
+                    step = 'USERS_STOCK_SYNC';
+                    need(stockSyncIsNoop(phase.bytes, managed, effectiveFlows, stockUsers));
+                    step = 'USERS_CONFIG';
+                    phase.roster = subscriberRoster(phase.config, managed, effectiveFlows, id);
+                }
+                step = 'USERS_PHASE_DRIFT';
+                need(phases.every(phase => phase.roster === phases[0].roster));
+                step = 'BOOTSTRAP_ROUTES';
+                const routes = deriveRoutes(phases.map(phase => phase.config), managed);
+                const bootstrap = Object.freeze({ machineId: identity.machineId, managed: Object.freeze(managed),
+                    direct: direct && Object.freeze({ ...direct, network: Object.freeze(direct.network) }),
+                    routes: Object.freeze(routes.map(Object.freeze)) });
+                await observeServing(transport, node, first, managed, phases[0].config, phases[0].roster, id);
+                await fence(id, transport);
+                const byHash = new Map(phases.map(phase => [phase.digest, phase]));
+                return { id, bootstrap, host: { node, transport, first, latest: first, managed, byHash },
+                    row: [id, identity.sshHostKeySha256, peer.direct, bootstrap, first, phases[0].roster] };
+            } catch (error) { throw refuse(step, id, error); }
+        });
+        const bootstraps = new Map(entries.map(({ id, bootstrap }) => [id, bootstrap]));
+        const admitted = new Map(entries.map(({ id, host }) => [id, host]));
         await fence(portalId);
-        const binding = sha(JSON.stringify(['ordinary-scoped-native-admission-v1', plan.planDigest, admission]));
+        const binding = sha(JSON.stringify(['ordinary-scoped-native-admission-v1', plan.planDigest, entries.map(({ row }) => row)]));
         let operation, checking = false, invalid = false;
         const verified = new Set();
         async function verifyReconciled(ctx, snapshot, transport) {
@@ -358,7 +365,7 @@ async function prepareOrdinaryScopedNativeAdmission(input) {
             finally { checking = false; }
         }
         return Object.freeze({ binding, bootstraps, verifyReconciled });
-    } catch (error) { throw refuse(step, nodeId, error); }
+    } catch (error) { throw refuse('ADMISSION_INPUT', input?.portalId, error); }
 }
 
 module.exports = { prepareOrdinaryScopedNativeAdmission };

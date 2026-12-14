@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { isDeepStrictEqual: equal } = require('node:util');
+const { setImmediate: tick } = require('node:timers/promises');
 const { makeLocks, withNodes, noDispatchHandedBack } = require('../rebuildLocks');
 const { createFileCutoverJournal, reserveOrdinaryCutover } = require('../rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
@@ -15,6 +16,7 @@ const { markNativeFailure } = require('../rebuildOrdinaryScopedNativeDiagnostics
 const { scopedUnknownRefusalForError, projectOperationTransitRefusal, verifyScopedConnection } = require('../rebuildOrdinaryScopedRefusals');
 
 const { deriveOrdinaryScopedStageImages } = require('../rebuildOrdinaryScopedStageImages');
+const { createOrdinaryScopedReadBatch } = require('../rebuildOrdinaryScopedReadBatch');
 const { stockFixture, P: portal, R: receiver, S: downstream, IDLE: idle, EAST, THIRD, sha, row } = require('./helpers/stockOrdinaryScoped');
 
 // Exact-row Mongo predicates at the storage seam; no driver/sockets.
@@ -77,6 +79,8 @@ function fixture(t, fault, stock = stockFixture(EAST, THIRD), preceding) {
     const input = images.plannerInput, plan = planOrdinaryScopedActivation(input), trace = [], dispatches = [], operands = [];
     assert.ok(plan);
     const directNodes = input.nodes.filter(node => node.direct).map(node => node.id).sort();
+    const cards = stock.composition.nodes.map((node, i) => ({ ...node, machineId: (i + 1).toString(16).repeat(32) }));
+    const readNodes = createOrdinaryScopedReadBatch(cards, new Map(cards.map(({ _id }) => [_id, {}])), new Map());
     let ran = false, directReads = 0, identity, scopeHeld = true;
     if (fault === 'opening-generation') change(idle, fs.readFileSync(file(idle, 'main')));
     const adapter = {
@@ -145,7 +149,7 @@ function fixture(t, fault, stock = stockFixture(EAST, THIRD), preceding) {
         async close() { trace.push('close'); return !['close', 'opening-ssh-drain'].includes(fault); },
     };
     const run = () => locks.run((verify, retain) => withNodes(input.nodes.map(n => n.id), () => activateOrdinaryScoped({
-        plan, journal, artifacts, adapter, verify, retain,
+        plan, journal, artifacts, adapter, verify, retain, readNodes,
         async settleBusiness({ mainPins }) {
             assert.equal(ran, false); ran = true;
             assert.equal(mainPins[idle], sha(input.before.find(x => x.nodeId === idle && x.profile === 'main').bytes));
@@ -160,7 +164,7 @@ function fixture(t, fault, stock = stockFixture(EAST, THIRD), preceding) {
         },
         async verifyBusiness({ status }) { trace.push('business-read'); return ran === (status === 'applied'); },
     })), { allowStaleUnlock: false });
-    return { run, plan, trace, dispatches, operands, store, journal, artifacts, root, directory,
+    return { run, plan, trace, dispatches, operands, store, journal, artifacts, root, directory, adapter,
         lockStatus: () => locks.status({ inspectCutover: true }), releaseCutover: ticket => locks.releaseCutover(ticket),
         input, images, read, initialIdle, file, get identity() { return identity; } };
 }
@@ -196,6 +200,31 @@ test('applied cutover has global DIRECT proof, two route barriers, exact pins an
         'commit', 'business-read', 'close', 'business-read', 'business-read',
     ]);
     assert.equal(fs.statSync(f.file(idle, 'main')).ino, f.initialIdle);
+    assert.equal(f.store.row, null);
+});
+
+test('opening estate refusal waits for admitted peers before cleanup and leaves no intent', async t => {
+    const f = fixture(t), read = f.adapter.readProfile;
+    const held = Promise.withResolvers(), entered = Promise.withResolvers(), started = [];
+    f.adapter.readProfile = async (id, profile) => {
+        started.push([id, profile]);
+        if (id === portal) return { ...await read(id, profile), sha256: sha('drift') };
+        entered.resolve();
+        await held.promise;
+        return read(id, profile);
+    };
+    const result = f.run();
+    try {
+        await Promise.race([entered.promise, result]);
+        await tick();
+        assert.ok(started.some(([id, profile]) => id !== portal && profile === 'main'));
+        assert.equal(f.trace.includes('close'), false);
+        assert.ok(f.store.row);
+    } finally { held.resolve(); await result; }
+    const outcome = await result;
+    assert.equal(outcome.status, 'not-dispatched');
+    assert.deepEqual(outcome.transitRefusal.detail, { code: 'ESTATE', nodeId: portal, profile: 'main', pinDiff: 'digest' });
+    assert.deepEqual(f.dispatches, []);
     assert.equal(f.store.row, null);
 });
 

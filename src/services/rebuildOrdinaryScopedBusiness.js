@@ -280,7 +280,7 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
         cutover: Object.freeze({ before: Object.freeze(images.cutover.before), after: Object.freeze(images.cutover.after),
             routeOnlyChanged: images.cutover.routeOnlyChanged }),
         async run({ journal, artifacts, peers, timeout, readDirectAuthority, openGuardedWindow, verifyReconciled, scopedOperationId,
-            proveRoute, verifyRelease, verifyCommitConnections, verifyOpening } = {}) {
+            proveRoute, verifyRelease, verifyCommitConnections, verifyOpening, readNodes } = {}) {
             need(!started);
             started = true;
             held();
@@ -322,7 +322,7 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
                 return true;
             };
             const adapter = createOrdinaryScopedAdapter({ plan, journal, peers, timeout, readDirectAuthority, openGuardedWindow,
-                verifyReconciled, proveRoute, verifyOpening, verifyAuthority: checkAuthority,
+                verifyReconciled, proveRoute, verifyOpening, readNodes, verifyAuthority: checkAuthority,
                 async verifyRelease(candidate, hostTerminal) {
                     held();
                     await verifyWriter();
@@ -333,7 +333,7 @@ async function prepareBusiness({ Node, Link, stageInput, verify, retain, verifyS
                     return true;
                 },
             });
-            return activateOrdinaryScoped({ plan, journal, artifacts, adapter, verify, retain, verifyBusiness, operationId: scopedOperationId,
+            return activateOrdinaryScoped({ plan, journal, artifacts, adapter, verify, retain, verifyBusiness, readNodes, operationId: scopedOperationId,
                 async settleBusiness(value, check) {
                     need(!terminal && value.status === 'applied');
                     checkTerminal(value);

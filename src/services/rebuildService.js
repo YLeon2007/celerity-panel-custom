@@ -7,6 +7,7 @@ const {cascadePublicationField,configuredForPublication,captureCascadePublicatio
     settleCascadePublication,verifyCascadePublication}=require('./rebuildCascadePublicationSettlement');
 const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,activationNotDispatched,scopeFailureDetail,verifyScopedConnection}=require('./rebuildOrdinaryScopedRefusals');
 const {nativeDetailForError,projectNativeDetail}=require('./rebuildOrdinaryScopedNativeDiagnostics');
+const {createOrdinaryScopedReadBatch}=require('./rebuildOrdinaryScopedReadBatch');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
 const {withNodes,makeLocks,cutoverOwner,membershipOwner,nodeLockVerifier,persistUnreachableIntent}=require('./rebuildLocks');
@@ -1497,14 +1498,23 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     });
                     if(unpinned.some(node=>String(node._id)===portalId))return portalIdentityRequired;
                     if(unpinned.length)return peerIdentityRequired;
-                    for(const node of composition.nodes){
-                        const nodeId=String(node._id);
-                        const reply=await measure('python-probe',nodeId,()=>transports.get(nodeId).observeMain(pythonStdlibProbe),
-                            {success:reply=>reply?.code===0&&reply.stdout===''&&reply.stderr===''});
-                        if([1,127].includes(reply?.code)&&reply.stdout==='')
-                            return {code:pythonStdlibMissing,detail:{code:pythonStdlibMissing,nodeId}};
-                        if(reply?.code!==0||reply.stdout!==''||reply.stderr!=='')return observation;
-                    }
+                    const readNodes=createOrdinaryScopedReadBatch(composition.nodes,transports,bindings);
+                    const ids=composition.nodes.map(node=>String(node._id));
+                    const refusals=new WeakMap();
+                    const readRefusal=reason=>{
+                        const error=fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                        refusals.set(error,reason);
+                        return error;
+                    };
+                    try {
+                        await readNodes(ids,async nodeId=>{
+                            const reply=await measure('python-probe',nodeId,()=>transports.get(nodeId).observeMain(pythonStdlibProbe),
+                                {success:reply=>reply?.code===0&&reply.stdout===''&&reply.stderr===''});
+                            if([1,127].includes(reply?.code)&&reply.stdout==='')
+                                throw readRefusal({code:pythonStdlibMissing,detail:{code:pythonStdlibMissing,nodeId}});
+                            if(reply?.code!==0||reply.stdout!==''||reply.stderr!=='')throw readRefusal(observation);
+                        });
+                    }catch(error){return refusals.get(error)??observation;}
                     const peers=new Map(), roster=[], before=[], current=[];
                     const readDirectAuthority=async(id,transport)=>{
                         if(transport!==transports.get(id))throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
@@ -1513,26 +1523,37 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         if(typeof pin!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(pin))throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
                         return pin;
                     };
-                    for(const node of composition.nodes){
-                        const id=String(node._id), transport=transports.get(id);
-                        observation=scopedReason.DIRECT_AUTHORITY;
-                        const direct=await readDirectAuthority(id,transport);
+                    let opening;
+                    try {
+                        opening=await readNodes(ids,async id=>{
+                            const transport=transports.get(id);
+                            let reason=scopedReason.DIRECT_AUTHORITY;
+                            try {
+                                const direct=await readDirectAuthority(id,transport);
+                                reason=scopedReason.PROFILE_PINS;
+                                const pins=await observeProfilePins(transport), profiles=[];
+                                reason=scopedReason.PROFILE_PREIMAGE;
+                                for(const [i,profile] of ['main','bridge'].entries()){
+                                    const [sha256,generation]=pins[i];
+                                    const bytes=await transport.readOrdinaryScopedProfile(profile,sha256);
+                                    if(!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>(8<<20)||scopedDigest(bytes)!==sha256||
+                                        !isDeepStrictEqual(JSON.parse(bytes.toString('utf8')),preimages.find(row=>row.nodeId===id&&row.profile===profile)?.config))
+                                        throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                                    profiles.push({pin:{nodeId:id,profile,sha256,generation:generation.join(':')},bytes});
+                                }
+                                reason=scopedReason.PROFILE_GENERATION;
+                                if(!isDeepStrictEqual(await observeProfilePins(transport),pins))throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                                return {id,transport,direct,profiles};
+                            }catch{throw readRefusal(reason);}
+                        });
+                    }catch(error){return refusals.get(error)??observation;}
+                    for(const {id,transport,direct,profiles} of opening){
                         peers.set(id,{transport,direct});
                         roster.push({id,role:roles.get(id),...(direct&&{direct})});
-                        observation=scopedReason.PROFILE_PINS;
-                        const pins=await observeProfilePins(transport);
-                        observation=scopedReason.PROFILE_PREIMAGE;
-                        for(const [i,profile] of ['main','bridge'].entries()){
-                            const [sha256,generation]=pins[i];
-                            const bytes=await transport.readOrdinaryScopedProfile(profile,sha256);
-                            if(!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>(8<<20)||scopedDigest(bytes)!==sha256||
-                                !isDeepStrictEqual(JSON.parse(bytes.toString('utf8')),preimages.find(row=>row.nodeId===id&&row.profile===profile)?.config))return observation;
-                            const pin={nodeId:id,profile,sha256,generation:generation.join(':')};
+                        for(const {pin,bytes} of profiles){
                             before.push(pin);
                             current.push({...pin,bytes});
                         }
-                        observation=scopedReason.PROFILE_GENERATION;
-                        if(!isDeepStrictEqual(await observeProfilePins(transport),pins))return observation;
                     }
                     observation=scopedReason.STAGE_IMAGES;
                     const target=candidates.map(({nodeId,profile,config})=>({nodeId,profile,bytes:Buffer.from(profileBytes(config))}));
@@ -1550,7 +1571,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const timeout=30*60*1000;
                     observation=scopedReason.NATIVE_READINESS;
                     const native=await measure('native-readiness',portalId,()=>prepareOrdinaryScopedNative({images,plan,composition,links,portalId,inboundTag,peers,transports,
-                        states,bindings,sync,verify,verifyOwner,timeout,readDirectAuthority}),{success:Boolean});
+                        states,bindings,sync,verify,verifyOwner,timeout,readDirectAuthority,readNodes}),{success:Boolean});
                     if(!native||typeof native.binding!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(native.binding)||
                         !(native.bootstraps instanceof Map)||
                         !['readHost','testMain','verifyReconciled','verifyOpening','verifyPreviewOpening'].every(method=>typeof native[method]==='function'))
@@ -1615,7 +1636,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         }
                         const verifyCommitConnections=()=>held()&&[...transports.values()].every(transport=>
                             typeof transport.mainConnectionIssue==='function'&&transport.mainConnectionIssue()===undefined);
-                        const outcome=await business.run({journal,artifacts,peers,timeout,readDirectAuthority,
+                        const outcome=await business.run({journal,artifacts,peers,timeout,readDirectAuthority,readNodes,
                             scopedOperationId:req.scopedOperationId,
                             openGuardedWindow(id,transport,options){
                                 if(transport!==peers.get(id)?.transport||!touched.has(id))throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');

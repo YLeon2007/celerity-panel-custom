@@ -3,11 +3,13 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { spawnSync } = require('node:child_process');
+const { setImmediate: tick } = require('node:timers/promises');
 const { stockFixture, P, R, S, EAST, row, sha, tag } = require('./helpers/stockOrdinaryScoped');
 const { deriveOrdinaryScopedStageImages } = require('../rebuildOrdinaryScopedStageImages');
 const { planOrdinaryScopedActivation } = require('../rebuildOrdinaryScopedApply');
 const { prepareOrdinaryScopedNativeAdmission: prepare } = require('../rebuildOrdinaryScopedNativeAdmission');
 const { nativeDetailForError } = require('../rebuildOrdinaryScopedNativeDiagnostics');
+const { createOrdinaryScopedReadBatch } = require('../rebuildOrdinaryScopedReadBatch');
 
 process.env.NODE_ENV = 'production';
 delete process.env.C3_REBUILD_CHAIN_APPLY;
@@ -73,7 +75,7 @@ function fixture() {
         if (direct) {
             states.set(id, { node: id, rebuildMachineId: node.machineId, backupId: 'e'.repeat(32),
                 clientCidr: '10.42.0.0/24', tproxyPort: 18000, fwmark: 20, routeTable: 120 });
-            bindings.set(id, { binding: { nodeId: id, machineId: node.machineId, sshHostKeySha256: node.sshHostKeySha256 } });
+            bindings.set(id, { binding: { nodeId: id, host: node.ip, machineId: node.machineId, sshHostKeySha256: node.sshHostKeySha256 } });
         }
     }
     const checks = {};
@@ -101,8 +103,10 @@ const refused = { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED' };
 
 test('readiness binds the same native epochs across fresh connections and prepares touched MAIN only', async () => {
     const f = fixture();
-    const a = await prepare(f.args), b = await prepare(fixture().args);
-    assert.equal(a.binding, b.binding);
+    const baseline = await prepare(fixture().args);
+    f.args.readNodes = createOrdinaryScopedReadBatch(f.args.composition.nodes, f.args.transports, f.args.bindings);
+    const a = await prepare(f.args);
+    assert.equal(a.binding, baseline.binding);
     assert.match(a.binding, /^[a-f0-9]{64}$/);
     assert.deepEqual([...a.bootstraps.keys()].sort(), [P, R, S]);
     assert.deepEqual(a.bootstraps.get(P).managed, [tag, 'Direct-Extra', 'Other-Extra', 'main-0'].sort());
@@ -110,6 +114,30 @@ test('readiness binds the same native epochs across fresh connections and prepar
     assert.deepEqual(a.bootstraps.get(R).direct, { nodeId: R, backupId: 'e'.repeat(32),
         network: { clientCidr: '10.42.0.0/24', tproxyPort: 18000, fwmark: 20, routeTable: 120 } });
     assert.ok(a.bootstraps.get(P).routes.length);
+});
+
+test('readiness joins independent node observations before returning the refusal', async () => {
+    const f = fixture(), release = Promise.withResolvers(), entered = new Set();
+    f.args.readNodes = createOrdinaryScopedReadBatch(f.args.composition.nodes, f.args.transports, f.args.bindings);
+    for (const id of [P, R, S]) {
+        const transport = f.args.transports.get(id), observe = transport.observeMain;
+        transport.observeMain = async command => {
+            entered.add(id);
+            if (id === P) return { code: 70 };
+            await release.promise;
+            return observe(command);
+        };
+    }
+    let settled = false;
+    const rejected = assert.rejects(prepare(f.args), error => {
+        assert.equal(nativeDetailForError(error).nodeId, P);
+        return error.code === refused.code;
+    }).finally(() => { settled = true; });
+    try {
+        await tick();
+        assert.deepEqual(entered, new Set([P, R, S]));
+        assert.equal(settled, false);
+    } finally { release.resolve(); await rejected; }
 });
 
 test('missing native API, bad opening pin and a changed agent during readiness refuse', async () => {
@@ -121,6 +149,19 @@ test('missing native API, bad opening pin and a changed agent during readiness r
         mutate(f.hosts.get(P));
         await assert.rejects(prepare(f.args), refused);
     }
+});
+
+test('a transient failure of the shared fence vetoes queued observations in the same batch', async () => {
+    const f = fixture();
+    f.args.readNodes = createOrdinaryScopedReadBatch(f.args.composition.nodes, f.args.transports, f.args.bindings);
+    let calls = 0;
+    f.checks.verify = () => ++calls !== 2;
+    await assert.rejects(prepare(f.args), error => {
+        assert.deepEqual(nativeDetailForError(error), { code: 'ADMISSION_SNAPSHOT', nodeId: P });
+        return error.code === refused.code;
+    });
+    assert.equal(calls, 2);
+    assert.ok([...f.hosts.values()].every(host => host.observations === 0));
 });
 
 test('the embedded users observer reports a fixed step on listener failure', async () => {
