@@ -28,6 +28,7 @@ const base = api + '/rebuild/operations/';
 const apply = '#nodesTable [data-apply-node-settings]', approve = '#rebuildPreviewApply';
 const resolveApply = '#rebuildPreviewResolve';
 const meter = '#rebuildOperationProgress', journal = '#rebuildOperationJournal';
+const operationIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const at = '2026-12-01T12:00:00.000Z';
 const marker = '40df2cda-4420-4cdb-9ea0-f9ec0f223a9e';
 const writeShape = (kind, route) => ({ expectedPreview: token,
@@ -166,7 +167,17 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
             }
             if (path === preview) {
                 assert.deepEqual(body, state.kind === 'delete' ? { linkId, remove: true } : state.route ? { linkId } : { nodeId });
-                assert.equal(req.headers['x-rebuild-operation-journal'], undefined);
+                const optIn = req.headers['x-rebuild-operation-journal'];
+                const id = req.headers['x-rebuild-operation-id'];
+                if (state.route) {
+                    assert.equal(optIn, undefined);
+                    assert.equal(id, undefined);
+                } else {
+                    assert.equal(optIn, '1');
+                    assert.match(id, operationIdPattern);
+                    assert.ok(!state.previewIds.has(id));
+                    state.previewIds.add(id);
+                }
                 return send(state.kind === 'delete' ? { ...report, removal: true } : report);
             }
             assert.equal(path, state.route ?? (state.kind === 'apply' ? deploy : deletePath));
@@ -174,7 +185,8 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
             assert.deepEqual(body, writeShape(state.kind, state.route));
             assert.equal(req.headers['x-rebuild-operation-journal'], '1');
             const id = req.headers['x-rebuild-operation-id'];
-            assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+            assert.match(id, operationIdPattern);
+            assert.ok(!state.previewIds.has(id));
             state.mutations.push(id);
             state.id = id;
             res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 100 });
@@ -188,6 +200,7 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
     const page = `http://127.0.0.1:${server.address().port}/panel/nodes`;
     async function open(kind, options) {
         state = { kind, ...options, phase: 'running', gate: Promise.withResolvers(), polls: [], mutations: [], resolutions: [],
+            previewIds: new Set(),
             readbacks: 0, pageLoads: 0 };
         await browser.navigate(page);
         await browser.evaluate('void sessionStorage.clear()');
