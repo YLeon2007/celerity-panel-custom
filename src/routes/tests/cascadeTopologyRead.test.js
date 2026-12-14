@@ -133,7 +133,7 @@ function fixture(t, rebuild) {
         assert.ok(json.edges.every(({ data }) => !Object.hasOwn(data, 'rebuildApplied')
             || typeof data.rebuildApplied === 'boolean'));
         for (const field of ['ipv6', 'tunnelUuid', 'ssh', 'profile', 'rebuildAppliedMainSha256', 'rebuildReverseObservation',
-            'rebuildKcpApplied', 'rebuildApplyEpoch', 'lifecycle', 'mapPosition']) {
+            'rebuildKcpApplied', 'rebuildAppliedPathGroup', 'rebuildApplyEpoch', 'lifecycle', 'mapPosition']) {
             assert.equal(response.body.includes(`"${field}":`), false, field);
         }
         return json;
@@ -153,7 +153,7 @@ function assertProjection(calls, rebuild) {
         `name portalNode bridgeNode status mode tunnelPort latencyMs tunnelProtocol tunnelTransport muxEnabled
         tunnelSecurity lastError lastHealthCheck rebuildKcpApplied ${rebuild ? `ipVersion dualStack returnDelaySec active rebuildDelete rebuildDesiredEdited lifecycle updatedAt
         tunnelUuid tunnelEncryption rebuildTlsServerName kcpHeader kcpMtu kcpTti kcpUplinkCapacity kcpDownlinkCapacity
-        rebuildApplied rebuildApplyEpoch rebuildReverseObservation rebuildExit rebuildAppliedExit priority geoRouting.enabled` : ''}`);
+        rebuildApplied rebuildAppliedPathGroup rebuildApplyEpoch rebuildReverseObservation rebuildExit rebuildAppliedExit priority geoRouting.enabled` : ''}`);
     for (const { projection, filter } of calls.filter(call => call.filter._id?.$in)) {
         assert.deepEqual(projection, rebuild && filter.active === true ? { _id: 1, ipv6: 1 } : { _id: 1 });
     }

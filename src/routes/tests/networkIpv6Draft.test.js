@@ -198,7 +198,9 @@ test('fallback Rebuild editor keeps the ordinary PUT when the family is unchange
     assert.ok(!Object.hasOwn(body, 'autoDeploy'));
 });
 
-for (const dual of [false, true]) test(`map create form admits only the selected valid path mode (${dual})`, async () => {
+for (const dual of [false, true]) test(dual
+    ? 'map create form admits only the selected valid path mode (true)'
+    : 'map form blocks the wrong listener and mKCP before submitting IPv6', async () => {
     class Element {
         constructor(tag) {
             this.tag = tag;
