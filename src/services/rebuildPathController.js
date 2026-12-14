@@ -99,7 +99,8 @@ function publicStatus(data) {
     if (!exact(data, 'activeFamily', 'lastSwitchAt', 'observedAt', 'paths', 'controller') ||
         ![null, 4, 6].includes(data.activeFamily) || !timestamp(data.lastSwitchAt) || !timestamp(data.observedAt) ||
         !['running', 'stopped', 'unknown'].includes(data.controller) || !Array.isArray(data.paths) ||
-        !bounded(data.paths.length, 2, 8) || data.paths.some(p => !exact(p, 'family', 'ok') ||
+        data.paths.length !== 2 || data.paths[0]?.family !== 6 || data.paths[1]?.family !== 4 ||
+        data.paths.some(p => !exact(p, 'family', 'ok') ||
             ![4, 6].includes(p.family) || ![null, true, false].includes(p.ok))) throw error(unavailable);
     if ((data.controller !== 'running' || data.observedAt === null) && (data.activeFamily !== null ||
         data.lastSwitchAt !== null || data.observedAt !== null || data.paths.some(path => path.ok !== null))) throw error(unavailable);
@@ -113,7 +114,8 @@ function publicStatus(data) {
  * parent binds verify to the current owner, MAIN binding and pinned socket.
  * onDispatch is optional and synchronous for the parent's effect accounting.
  *
- * Preview reads inspect() and calls planPathController(snapshot, desired).
+ * Preview uses preflight() for a desired controller or inspect() for removal
+ * and calls planPathController(snapshot, desired).
  * Supply the entire node config (null means no groups). Project only `action`
  * publicly. Re-inspect under the Apply lock and compare the accepted plan.
  * Apply a matching plan after verifying the desired Xray profiles. apply()
@@ -156,6 +158,7 @@ function createPathController({ execPinned, machineId, verify, onDispatch } = {}
         return data;
     }
     const inspect = () => read({ op: 'inspect' }, snapshot);
+    const preflight = () => read({ op: 'preflight' }, snapshot);
     async function change(expected, preimage) {
         if (uncertain) throw unknown();
         if (busy) throw error(failed, { detail: 'busy' });
@@ -224,9 +227,12 @@ function createPathController({ execPinned, machineId, verify, onDispatch } = {}
     }
     async function status(groupId) {
         if (!groupIdValid(groupId)) throw error(invalid);
-        return read({ op: 'status', groupId }, publicStatus);
+        return read({ op: 'status', groupId }, reply => {
+            if (!exact(reply, 'groupId', 'status') || reply.groupId !== groupId) throw error(unavailable);
+            return publicStatus(reply.status);
+        });
     }
-    return { inspect, apply, rollback, status };
+    return { inspect, preflight, apply, rollback, status };
 }
 
 module.exports = { createPathController, planPathController };

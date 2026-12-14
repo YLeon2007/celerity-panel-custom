@@ -316,6 +316,55 @@ test('a missing dialer address or an untrusted overlapping preimage blocks dual 
     assert.deepEqual(result.checks.map(row => row.ok), [false, false]);
 });
 
+for (const mode of ['forward', 'reverse']) test(`real ${mode} composer admits dual reapply and requires TCP on dual to IPv6`, async () => {
+    const nodes = nodesFor();
+    const link = { ...edge(mode, 6), dualStack: true, returnDelaySec: 10 };
+    const applied = { version: 1, groupId: link._id, sourceNodeId: link.portalNode, gatewayNodeId: link.bridgeNode,
+        paths: [6, 4].map((family, priority) => ({ pathId: `v${family}`, priority, hops: [{ linkId: link._id, family }] })),
+        returnDelaySec: 10 };
+    const make = row => compose({ nodes, links: [row] });
+    const preimages = make(link);
+    const transports = new Map(nodes.map(node => [node._id, { id: node._id }]));
+    const prove = [];
+    const inspect = (row, prior = preimages, deny = false) => inspectIpv6Admission({
+        pairs: planIpv6Pairs({ nodes, links: [row] }, { accountExitsByRelay: {} }),
+        candidates: make(row), preimages: prior, transports,
+        async prove(pair) {
+            prove.push(pair);
+            if (deny) throw failure(tcpUnavailable);
+            return true;
+        },
+    }).probe(async () => true);
+    const reapply = { ...link, rebuildAppliedPathGroup: applied };
+    const listener = nodes[mode === 'forward' ? 1 : 0];
+    const profile = mode === 'forward' ? 'bridge' : 'main';
+    assert.equal((await inspect(reapply)).code, undefined);
+    assert.deepEqual(prove.splice(0).map(pair => [pair.family, pair.previousBindings]),
+        [[6, [[profile, listener.ipv6]]], [4, [[profile, listener.ip]]]]);
+    const single = { ...reapply, dualStack: false };
+    assert.equal((await inspect(single, preimages, true)).code, tcpUnavailable);
+    assert.deepEqual(prove.splice(0).map(pair => [pair.family, pair.previousBindings]), [[6, [[profile, listener.ipv6]]]]);
+    const stranger = structuredClone(preimages);
+    const foreign = stranger.find(row => row.nodeId === listener._id && row.profile === profile).config.inbounds
+        .find(row => row.port === link.tunnelPort && row.listen === listener.ipv6);
+    foreign.settings.clients[0].id = link.tunnelUuid;
+    assert.equal((await inspect(single, stranger)).code, 'REBUILD_IPV6_PROBE_UNAVAILABLE');
+    assert.equal(prove.length, 0);
+    const missing = structuredClone(preimages);
+    const inboundRows = missing.find(row => row.nodeId === listener._id && row.profile === profile).config.inbounds;
+    inboundRows.splice(inboundRows.findIndex(row => row.port === link.tunnelPort && row.listen === listener.ip), 1);
+    assert.equal((await inspect(reapply, missing)).code, 'REBUILD_PATH_PROBE_UNAVAILABLE');
+    assert.equal(prove.length, 0);
+    assert.equal((await inspect(link)).code, 'REBUILD_PATH_PROBE_UNAVAILABLE');
+    assert.deepEqual(prove.map(pair => pair.family), [4]);
+    prove.length = 0;
+    const explicit4 = make({ ...link, dualStack: false, ipVersion: 4 });
+    explicit4.find(row => row.nodeId === listener._id && row.profile === profile).config.inbounds
+        .find(row => row.port === link.tunnelPort).listen = listener.ip;
+    assert.equal((await inspect(link, explicit4)).code, undefined);
+    assert.deepEqual(prove.map(pair => [pair.family, pair.previousBindings]), [[6, []], [4, [[profile, listener.ip]]]]);
+});
+
 test('dual Preview and Apply report degraded TCP and Apply rechecks both families before its first write', async () => {
     // Use legacy ipVersion=6 to exercise the existing coordinator mount in isolation.
     const f = fixture('forward', 6, dualFixture('forward', 6));

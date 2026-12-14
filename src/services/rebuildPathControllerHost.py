@@ -15,7 +15,8 @@ import sys
 import time
 
 from rebuildPathControllerRuntime import (DIRECTORY, FRESH_SEC, HEX24, HEX32, ISO, MAX_CONFIG, RUNTIME, XRAY,
-                                          atomic_write, config_for, decode, encode, keys, matches, status_for, sync_dir)
+                                          atomic_write, config_for, decode, encode, keys, matches, probe_bindings,
+                                          status_for, sync_dir)
 
 # The SSH receiver supplies the two packaged byte strings in its bootstrap.
 SHIPPED_RUNTIME: bytes
@@ -177,13 +178,25 @@ def runtime_uid(pid):
 
 def runtime_layout(properties):
     directory(RUNTIME.parent)
+    private = RUNTIME.parent / 'private' / RUNTIME.name
     if (properties['ActiveState'], properties['SubState']) == ('active', 'running'):
         uid = runtime_uid(properties['MainPID'])
-        directory(RUNTIME, 0o755, uid)
+        info = metadata(RUNTIME)
+        if info is not None and stat.S_ISLNK(info.st_mode):
+            require(info.st_uid == info.st_gid == 0 and os.readlink(RUNTIME) in (str(private), 'private/' + RUNTIME.name))
+            directory(private.parent, 0o700)
+            owned = metadata(private)
+            require(owned is not None and owned.st_uid in (uid, 65534))
+            path, uid = private, owned.st_uid
+        else:
+            require(metadata(private) is None)
+            path = RUNTIME
+        directory(path, 0o755, uid)
         require(all(entry.name == 'status.json' or re.fullmatch(r'\.status\.json\.[a-z0-9_]{8}', entry.name)
-                    for entry in RUNTIME.iterdir()))
+                    for entry in path.iterdir()))
+        return path, uid
     else:
-        require(metadata(RUNTIME) is None)
+        require(metadata(RUNTIME) is None and metadata(private) is None)
 
 
 def inspect(boot, paths, staged=False):
@@ -242,11 +255,62 @@ def guard_binary():
     info = metadata(Path(XRAY))
     require(info is not None and stat.S_ISREG(info.st_mode) and info.st_uid == 0
             and not (info.st_mode & 0o022) and info.st_mode & 0o001, 'prerequisite')
-    # DynamicUser falls back to a static account of the same name if present.
-    with Path('/etc/passwd').open(encoding='utf-8') as stream:
-        require(not any(line.startswith('c3-path-controller:') for line in stream), 'prerequisite')
-    with Path('/etc/group').open(encoding='utf-8') as stream:
-        require(not any(line.startswith('c3-path-controller:') for line in stream), 'prerequisite')
+    version = systemctl('show', '--property=Version', '--value')
+    found = re.fullmatch(rb'(?:systemd )?(\d+)[^\r\n]*\n', version.stdout)
+    require(version.returncode == 0 and not version.stderr and found and int(found[1]) >= 247, 'prerequisite')
+    require(sys.version_info >= (3, 9), 'prerequisite')
+    # Query NSS as DynamicUser does. The unit name resolves while our service
+    # runs, so only allow its already verified transient identity on update.
+    properties = manager()
+    uid = runtime_uid(properties['MainPID']) if properties['ActiveState'] == 'active' else None
+    for database in ('passwd', 'group'):
+        files = command('/usr/bin/getent', '-s', 'files', database, 'c3-path-controller')
+        require(files.returncode == 2 and not files.stdout and not files.stderr, 'prerequisite')
+        result = command('/usr/bin/getent', database, 'c3-path-controller')
+        fields = result.stdout.split(b':')
+        require(not result.stderr and ((result.returncode == 2 and not result.stdout) or
+                (uid is not None and result.returncode == 0 and fields[:1] == [b'c3-path-controller'] and
+                 len(fields) >= 3 and fields[2] == str(uid).encode())), 'prerequisite')
+    for verb in ('bi', 'bo'):
+        result = command(XRAY, 'api', verb, '-help')
+        require(result.returncode == 2 and not result.stdout and
+                result.stderr.startswith(('usage: xray api ' + verb + ' ').encode()), 'prerequisite')
+
+
+def preflight():
+    try:
+        guard_binary()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Refused('prerequisite') from error
+
+
+def main_owned_bindings(config, group):
+    names = ('LoadState', 'ActiveState', 'MainPID', 'InvocationID')
+
+    def generation():
+        result = systemctl('show', *('-p' + name for name in names), '--', 'xray.service')
+        lines = result.stdout.decode('ascii').splitlines()
+        rows = dict(line.split('=', 1) for line in lines)
+        require(result.returncode == 0 and not result.stderr and rows.keys() == set(names) and len(lines) == len(names))
+        require(rows['LoadState'] == 'loaded' and rows['ActiveState'] == 'active' and
+                re.fullmatch(r'[1-9][0-9]{0,9}', rows['MainPID']) and matches(HEX32, rows['InvocationID']))
+        return rows['MainPID'], rows['InvocationID']
+
+    generation_before = generation()
+    process = Path('/proc') / generation_before[0]
+    require(os.path.samefile(process / 'exe', XRAY))
+    table = probe_bindings(config)
+    expected = [table[path['probePort']] for path in group['paths']]
+    necessary = {'socket:[%d]' % inode for pair in expected for inode in pair}
+    for fd in (process / 'fd').iterdir():
+        try:
+            necessary.discard(os.readlink(fd))
+        except FileNotFoundError:
+            continue
+        if not necessary:
+            break
+    require(not necessary and generation() == generation_before and probe_bindings(config) == table)
+    return expected
 
 
 def unlink(path):
@@ -363,13 +427,14 @@ def status(boot, paths, group_id):
     stale = status_for(group, 'running')
     try:
         pid = properties['MainPID']
-        uid = runtime_uid(pid)
-        directory(RUNTIME, 0o755, uid)
-        state = decode(read_fixed(RUNTIME / 'status.json', 0o600, MAX_CONFIG, uid))
+        path, uid = runtime_layout(properties)
+        state = decode(read_fixed(path / 'status.json', 0o600, MAX_CONFIG, uid))
         require(keys(state, 'version', 'invocation', 'configSha256', 'groups') and state['version'] == 1
                 and state['invocation'] == properties['InvocationID']
                 and state['configSha256'] == sha256(encode(config)).hexdigest() and type(state['groups']) is dict)
-        data = state['groups'][group_id]
+        sample = state['groups'][group_id]
+        require(keys(sample, 'status', 'bindings') and sample['bindings'] == main_owned_bindings(config, group))
+        data = sample['status']
         require(keys(data, 'activeFamily', 'lastSwitchAt', 'observedAt', 'paths', 'controller')
                 and data['controller'] == 'running' and matches(ISO, data['observedAt'])
                 and (data['lastSwitchAt'] is None or matches(ISO, data['lastSwitchAt'])) and type(data['paths']) is list
@@ -393,7 +458,7 @@ def request(frame):
     require(type(frame) is dict, 'invalid')
     op, machine_id = frame.get('op'), frame.get('machineId')
     boot = identity(machine_id)
-    require(op in ('inspect', 'change', 'status'), 'invalid')
+    require(op in ('inspect', 'preflight', 'change', 'status'), 'invalid')
     paths = unit_paths()
     directory(SYSTEMD)
     fd = os.open(SYSTEMD, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -404,12 +469,15 @@ def request(frame):
         except BlockingIOError as error:
             raise Refused('busy') from error
         require(identity(machine_id) == boot, 'identity')
-        if op == 'inspect':
+        if op in ('inspect', 'preflight'):
             require(keys(frame, 'op', 'machineId'), 'invalid')
-            return inspect(boot, paths)[0]
+            before, _ = inspect(boot, paths)
+            if op == 'preflight':
+                preflight()
+            return before
         if op == 'status':
             require(keys(frame, 'op', 'machineId', 'groupId'), 'invalid')
-            return status(boot, paths, frame['groupId'])
+            return dict(groupId=frame['groupId'], status=status(boot, paths, frame['groupId']))
         require(keys(frame, 'op', 'machineId', 'expected', 'target'), 'invalid')
         before, _ = inspect(boot, paths)
         require(frame['expected'] == before, 'stale')
@@ -421,7 +489,7 @@ def request(frame):
             require(not to['running'] and not to['enabled'], 'invalid')
         else:
             to = dict(to, config=config_for(to['config']))
-            guard_binary()
+            preflight()
         return transition(boot, paths, before, dict(to, bootId=boot))
     finally:
         os.close(fd)

@@ -137,8 +137,28 @@ async def probe(port):
             writer.close()
     try:
         return await asyncio.wait_for(request(), PROBE_TIMEOUT)
-    except (OSError, TimeoutError, ValueError):
+    except (OSError, asyncio.TimeoutError, ValueError):
         return False
+
+
+def probe_bindings(config):
+    """Observe the loopback LISTEN inodes for the API and configured probes."""
+    api = config['apiPort']
+    ports = {path['probePort'] for group in config['groups'] for path in group['paths']}
+    listeners = {}
+    for table, literal in (('tcp', b'\x7f\x00\x00\x01'), ('tcp6', b'\x00' * 10 + b'\xff\xff\x7f\x00\x00\x01')):
+        loopback = ''.join(f'{int.from_bytes(literal[i:i + 4], sys.byteorder):08X}' for i in range(0, len(literal), 4))
+        with open('/proc/self/net/' + table, encoding='ascii') as stream:
+            next(stream)
+            for line in stream:
+                fields = line.split()
+                host, port_hex = fields[1].split(':')
+                port = int(port_hex, 16)
+                if fields[3] == '0A' and host == loopback and (port == api or port in ports):
+                    listeners.setdefault(port, []).append(int(fields[9]))
+    return {port: [listeners[api][0], listeners[port][0]] for port in ports
+            if len(listeners.get(api, [])) == len(listeners.get(port, [])) == 1
+            and min(listeners[api][0], listeners[port][0]) > 0}
 
 
 class Unavailable(Exception):
@@ -150,14 +170,15 @@ class MissingBalancer(Unavailable):
 
 
 def parse_override(data, group):
-    # Stock bi always prints a blank override row when no override is set.
+    # Stock bi prints a blank numbered override row, and may also print a
+    # blank numbered selector row (for example after a cold forward restart).
     match = re.fullmatch(rb'  - Selecting Override:\n    1[ ]+([^\s]*)[ ]*\n  - Selects:\n'
-                         rb'((?:    [0-9]+[ ]+[^\s]+[ ]*\n)*)', data)
+                         rb'((?:    [0-9]+[ ]+[^\s]+[ ]*\n)*|    1[ ]*\n)', data)
     if not match:
         raise Unavailable('invalid balancer reply')
     try:
         target = match[1].decode('ascii') or None
-        selectors = [line.split()[1].decode('ascii') for line in match[2].splitlines()]
+        selectors = [line.split()[1].decode('ascii') for line in match[2].splitlines() if len(line.split()) == 2]
     except UnicodeDecodeError as error:
         raise Unavailable('invalid balancer reply') from error
     # The primary can be absent during a reverse dialer outage, leaving no candidates.
@@ -195,7 +216,7 @@ class RoutingApi:
                         raise MissingBalancer('balancer absent')
                     raise Unavailable('balancer RPC failed')
                 return data
-            except TimeoutError as error:
+            except asyncio.TimeoutError as error:
                 raise Unavailable('balancer RPC timeout') from error
             finally:
                 if child.returncode is None:
@@ -282,6 +303,7 @@ async def observe(selection, api, check=probe, monotonic=time.monotonic, clock=s
         # An interrupted observation breaks continuous recovery evidence.
         selection.passing_since.clear()
         selection.misses.clear()
+        return status_for(group, 'running')
     return status_for(group, 'running', clock(), selection.switched, selection.by_tag.get(verified), checks)
 
 
@@ -310,13 +332,25 @@ async def run(config, config_bytes, invocation):
     config_hash = sha256(config_bytes).hexdigest()
     while not stop.is_set():
         began = time.monotonic()
+        before = probe_bindings(config)
         rows = await asyncio.gather(*(observe(selection, api) for selection in selections))
+        after = probe_bindings(config)
+        groups = {}
+        for selection, row in zip(selections, rows):
+            group = selection.group
+            ports = [path['probePort'] for path in group['paths']]
+            bindings = [before.get(port) for port in ports]
+            if any(binding is None or binding != after.get(port) for binding, port in zip(bindings, ports)):
+                selection.passing_since.clear()
+                selection.misses.clear()
+                row, bindings = status_for(group, 'running'), []
+            groups[group['groupId']] = dict(status=row, bindings=bindings)
         state = dict(version=1, invocation=invocation, configSha256=config_hash,
-                     groups={s.group['groupId']: row for s, row in zip(selections, rows)})
+                     groups=groups)
         atomic_write(RUNTIME / 'status.json', encode(state), 0o600)
         try:
             await asyncio.wait_for(stop.wait(), max(0, began + PERIOD - time.monotonic()))
-        except TimeoutError:
+        except asyncio.TimeoutError:
             pass
 
 

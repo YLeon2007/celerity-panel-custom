@@ -6,6 +6,7 @@ const {normalizeIpv6Input} = require('../utils/netAddress');
 const {compileRebuildGraph} = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const {ingressTag, egressTag} = require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {planAccountExitChannels} = require('../modules/relay-l2tp/services/rebuildAccountExitComposition');
+const {ipv6TunnelUuid} = require('./rebuildPathProfiles');
 const {isDualPathAddress} = require('./rebuildIpv6Wire');
 
 const ADDRESS_REQUIRED = 'REBUILD_IPV6_ADDRESS_REQUIRED';
@@ -15,6 +16,17 @@ const PATH_PROBE_UNAVAILABLE = 'REBUILD_PATH_PROBE_UNAVAILABLE';
 const tcpCode = family => `REBUILD_IPV${family}_TCP_UNAVAILABLE`;
 const failure = code => Object.assign(new Error(code), {code});
 const ownerProfile = node => node.isExit ? 'bridge' : 'main';
+
+function appliedDual(edge) {
+    const {link, source, target, id, physicalId = id} = edge;
+    const raw = link.rebuildAppliedPathGroup;
+    if (raw === undefined) return false;
+    const receipt = raw?.toObject?.() ?? raw;
+    return Number.isInteger(receipt?.returnDelaySec) && receipt.returnDelaySec >= 3 && receipt.returnDelaySec <= 300 &&
+        equal(receipt, {version: 1, groupId: physicalId, sourceNodeId: source, gatewayNodeId: target,
+            paths: [6, 4].map((family, priority) => ({pathId: `v${family}`, priority, hops: [{linkId: physicalId, family}]})),
+            returnDelaySec: receipt.returnDelaySec}) ? true : null;
+}
 
 function planIpv6Pairs(composition, accountOptions) {
     const graph = compileRebuildGraph({...composition, refuseAmbiguousDefault: true});
@@ -32,10 +44,16 @@ function planIpv6Pairs(composition, accountOptions) {
             listenerProfile: ownerProfile(listener), dialerProfile: ownerProfile(dialer),
             listenerTag: reverse ? `rebuild-rp-conn-${linkId.slice(-8)}` : ingressTag(edge),
             dialerTag: reverse ? `rebuild-rp-dial-${linkId.slice(-8)}` : egressTag(edge)};
-        if (link.dualStack !== true) return [pair];
+        const previousDual = appliedDual(edge);
+        if (link.dualStack !== true && previousDual === false) return [pair];
+        const identity = {previousDual, legacyUuid: link.tunnelUuid,
+            ...(previousDual === true && {dualV6Uuid: ipv6TunnelUuid(edge)}),
+            reverseTag: reverse ? egressTag(edge) : undefined};
+        if (link.dualStack !== true) return [{...pair, pathIdentity: identity,
+            sourceAddress: normalizeIpv6Input(dialer.node.ipv6).value}];
         return [6, 4].map(family => {
             const prefix = family === 6 ? 'v6-' : '';
-            return {...pair, check: {...pair.check, family, dualStack: true},
+            return {...pair, pathIdentity: identity, check: {...pair.check, family, dualStack: true},
                 address: family === 6 ? address : listener.node.ip,
                 sourceAddress: family === 6 ? normalizeIpv6Input(dialer.node.ipv6).value : dialer.node.ip,
                 listenerTag: prefix + pair.listenerTag, dialerTag: prefix + pair.dialerTag};
@@ -67,16 +85,31 @@ const clients = inbound => Array.isArray(inbound?.settings?.clients)
     ? inbound.settings.clients.map(client => [client?.id, client?.reverse?.tag]) : undefined;
 const defaultProof = input => require('./rebuildTransport').proveIpv6Pair(input);
 
-function addressProblem({address, sourceAddress, check}) {
-    if (!check.dualStack) return !address ? ADDRESS_REQUIRED : undefined;
-    if (!isDualPathAddress(check.family, address) || !isDualPathAddress(check.family, sourceAddress)) {
-        return check.family === 6 ? ADDRESS_REQUIRED : PATH_PROBE_UNAVAILABLE;
+function addressProblem({address, sourceAddress, check, pathIdentity}) {
+    if (!pathIdentity) return !address ? ADDRESS_REQUIRED : undefined;
+    const family = check.family ?? 6;
+    if (!isDualPathAddress(family, address) || !isDualPathAddress(family, sourceAddress)) {
+        return family === 6 ? ADDRESS_REQUIRED : PATH_PROBE_UNAVAILABLE;
     }
 }
 
-function inspectDualBinding(pair, candidates, preimages) {
-    const {check: {family, listenerId, port}, address, protocol, listenerTag, listenerProfile} = pair;
-    const originalTag = family === 6 ? listenerTag.slice(3) : listenerTag;
+function inspectPathBinding(pair, preimages) {
+    const {check: {family = 6, dualStack, listenerId, port}, address, protocol,
+        listenerTag, listenerProfile, pathIdentity: {previousDual, legacyUuid, dualV6Uuid, reverseTag}} = pair;
+    if (previousDual === null) return;
+    const originalTag = dualStack && family === 6 ? listenerTag.slice(3) : listenerTag;
+    const v6Tag = `v6-${originalTag}`;
+    // An applied physical group must still have its two owned listeners in the
+    // preimages. New derived channels may have no previous listener at all.
+    if (previousDual && (!pair.physicalId || pair.physicalId === pair.check.linkId)) {
+        const old6 = soleArtifact(preimages, listenerId, listenerProfile, 'inbounds', v6Tag);
+        const old4 = soleArtifact(preimages, listenerId, listenerProfile, 'inbounds', originalTag);
+        if (!old6 || !old4 || old6.port !== old4.port || !isDualPathAddress(6, old6.listen) ||
+            !isDualPathAddress(4, old4.listen) || [old6, old4].some(row =>
+                row.protocol !== protocol || !xrayListenerProtocols(row).includes('tcp')) ||
+            !equal(clients(old6), [[dualV6Uuid, reverseTag ? `v6-${reverseTag}` : undefined]]) ||
+            !equal(clients(old4), [[legacyUuid, reverseTag]])) return;
+    }
     const overlapping = preimages.filter(row => row.nodeId === listenerId).flatMap(({profile, config}) =>
         (config?.inbounds ?? []).filter(row => row.port === port && xrayListenerProtocols(row).includes('tcp') &&
             (!row.listen || ['0.0.0.0', '::', address].includes(row.listen) ||
@@ -84,16 +117,14 @@ function inspectDualBinding(pair, candidates, preimages) {
             .map(inbound => ({profile, inbound})));
     const previousBindings = [];
     for (const {profile, inbound} of overlapping) {
-        const tagAllowed = inbound.tag === originalTag || inbound.tag === `v6-${originalTag}`;
-        const intended = tagAllowed && soleArtifact(candidates, listenerId, listenerProfile, 'inbounds', inbound.tag);
-        const previous = tagAllowed && soleArtifact(preimages, listenerId, listenerProfile, 'inbounds', inbound.tag);
-        const bind = inbound.listen;
-        // A single-family IPv6 preimage used the original tag and UUID.
-        // The original IPv4 candidate carries that same tunnel identity.
+        const derived = previousDual && family === 6;
+        const expectedTag = derived ? v6Tag : originalTag;
+        const previous = soleArtifact(preimages, listenerId, listenerProfile, 'inbounds', expectedTag);
+        const expectedClients = [[derived ? dualV6Uuid : legacyUuid, derived && reverseTag ? `v6-${reverseTag}` : reverseTag]];
+        const allowedBinds = previousDual ? [address] : ['0.0.0.0', '::', address];
         if (profile !== listenerProfile || previous !== inbound || inbound.protocol !== protocol ||
-            clients(intended)?.length !== 1 || !equal(clients(inbound), clients(intended)) ||
-            !['0.0.0.0', '::', address].includes(bind)) return undefined;
-        previousBindings.push([profile, bind]);
+            !equal(clients(inbound), expectedClients) || !allowedBinds.includes(inbound.listen)) return;
+        previousBindings.push([profile, inbound.listen]);
     }
     return previousBindings;
 }
@@ -113,10 +144,10 @@ function inspectIpv6Admission({pairs, candidates, preimages, transports, prove =
             outbound?.protocol === protocol && endpoint?.address === address && endpoint?.port === port &&
             expectedClients?.length === 1 && typeof dialId === 'string' && dialId === expectedClients[0][0];
         const addressError = addressProblem(pair);
-        if (check.dualStack) {
-            const previousBindings = !addressError && matchesCandidate ? inspectDualBinding(pair, candidates, preimages) : undefined;
+        if (pair.pathIdentity) {
+            const previousBindings = !addressError && matchesCandidate ? inspectPathBinding(pair, preimages) : undefined;
             return {pair, listener, dialer, previousBindings,
-                problem: addressError ?? (previousBindings ? undefined : PATH_PROBE_UNAVAILABLE)};
+                problem: addressError ?? (previousBindings ? undefined : check.dualStack ? PATH_PROBE_UNAVAILABLE : PROBE_UNAVAILABLE)};
         }
         const problem = addressError ?? (!matchesCandidate ? PROBE_UNAVAILABLE : undefined);
         const previous = soleArtifact(preimages, listenerId, listenerProfile, 'inbounds', listenerTag);
@@ -134,8 +165,9 @@ function inspectIpv6Admission({pairs, candidates, preimages, transports, prove =
         return {pair, listener, dialer, existing, previousIpv4Profile, problem};
     });
     return {
-        ownership: observed.map(({pair, existing, previousIpv4Profile, previousBindings}) => pair.check.dualStack
-            ? {...pair, family: pair.check.family, previousBindings} : {...pair, family: 6, existing, previousIpv4Profile}),
+        ownership: observed.map(({pair: {pathIdentity, ...pair}, existing, previousIpv4Profile, previousBindings}) => pathIdentity
+            ? {...pair, family: pair.check.family ?? 6, previousBindings, previousDual: pathIdentity.previousDual}
+            : {...pair, family: 6, existing, previousIpv4Profile}),
         async probe(verify) {
             const checks = [];
             const checked = async () => {
@@ -143,19 +175,20 @@ function inspectIpv6Admission({pairs, candidates, preimages, transports, prove =
             };
             let group = [];
             for (const observation of observed) {
-                const {pair: {check, address, sourceAddress}, listener, dialer, existing, previousIpv4Profile,
+                const {pair: {check, address, sourceAddress, pathIdentity}, listener, dialer, existing, previousIpv4Profile,
                     previousBindings, problem} = observation;
                 const dual = check.dualStack === true;
-                const guard = dual ? checked : verify;
+                const guard = pathIdentity ? checked : verify;
                 let code = problem;
                 await guard();
                 if (!code) {
                     try {
                         const input = {listener, dialer, address, port: check.port, verify: guard};
-                        Object.assign(input, dual ? {family: check.family, sourceAddress, previousBindings} : {existing, previousIpv4Profile});
+                        Object.assign(input, pathIdentity ? {family: check.family ?? 6, sourceAddress, previousBindings} : {existing, previousIpv4Profile});
                         if (await prove(input) !== true) code = dual ? PATH_PROBE_UNAVAILABLE : PROBE_UNAVAILABLE;
                     } catch (error) {
                         code = error?.code;
+                        if (!dual && pathIdentity && code === PATH_PROBE_UNAVAILABLE) code = PROBE_UNAVAILABLE;
                         const publicFailure = dual
                             ? [PATH_PROBE_UNAVAILABLE, ADDRESS_REQUIRED, tcpCode(check.family)].includes(code)
                             : probeCodes.has(code);

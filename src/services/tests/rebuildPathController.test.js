@@ -78,10 +78,12 @@ test('status reply exposes only checked public fields and rejects extra or malfo
     let calls = 0;
     const client = createPathController({ machineId, verify: async () => true, async execPinned(_command, { stdin }) {
         assert.deepEqual(JSON.parse(stdin), { op: 'status', machineId, groupId });
-        if (calls++ === 0) return ok(status);
-        return ok({ ...status, groupId });
+        if (calls++ === 0) return ok({ groupId, status });
+        if (calls === 2) return ok({ groupId: 'e'.repeat(24), status });
+        return ok({ groupId, status: { ...status, paths: [{family: 6, ok: true}, {family: 6, ok: true}] } });
     } });
     assert.deepEqual(await client.status(groupId), status);
+    await assert.rejects(client.status(groupId), { code: 'REBUILD_PATH_CONTROLLER_UNAVAILABLE' });
     await assert.rejects(client.status(groupId), { code: 'REBUILD_PATH_CONTROLLER_UNAVAILABLE' });
     await assert.rejects(client.status(groupId + '\n'), { code: 'REBUILD_PATH_GROUP_INVALID' });
 });

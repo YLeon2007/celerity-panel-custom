@@ -94,6 +94,9 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
         chosen = b'  - Selecting Override:\n    1   original      \n  - Selects:\n    1   v6-original   \n'
         self.assertEqual(runtime.parse_override(chosen, GROUP), 'original')
         self.assertIsNone(runtime.parse_override(blank, GROUP))
+        self.assertIsNone(runtime.parse_override(blank + b'    1                 \n', GROUP))
+        with self.assertRaises(runtime.Unavailable):
+            runtime.parse_override(blank + b'    1                 \n    2   unexpected  \n', GROUP)
         with self.assertRaises(runtime.Unavailable):
             runtime.parse_override(chosen.replace(b'original      ', b'foreign       '), GROUP)
         api = runtime.RoutingApi(9010)
@@ -157,6 +160,7 @@ class HostTests(unittest.TestCase):
                      CONFIG=self.package / 'config.json', PROGRAM=self.package / 'controller.py',
                      MACHINE_ID=self.machine, BOOT_ID=self.boot, RUNTIME=self.runtime, runtime_uid=lambda pid: 0,
                      manager=self.manager, write_manager=self.write_manager,
+                     main_owned_bindings=lambda config, group: [[11, 12], [11, 13]],
                      unit_paths=lambda: {self.system, self.vendor}, guard_binary=lambda: None,
                      SHIPPED_RUNTIME=(self.src / 'rebuildPathControllerRuntime.py').read_bytes(),
                      SHIPPED_UNIT=(self.src / self.unit.name).read_bytes())
@@ -188,7 +192,11 @@ class HostTests(unittest.TestCase):
             raise subprocess.TimeoutExpired('fixture', 1)
 
     def request(self, op='inspect', **fields):
-        return host.request(dict(op=op, machineId=MACHINE, **fields))
+        reply = host.request(dict(op=op, machineId=MACHINE, **fields))
+        if op == 'status':
+            self.assertEqual(reply['groupId'], fields['groupId'])
+            return reply['status']
+        return reply
 
     def change(self, before, revision, config, enabled=True, running=True):
         return self.request('change', expected=before,
@@ -205,9 +213,11 @@ class HostTests(unittest.TestCase):
         sampled = runtime.status_for(GROUP, 'running', runtime.stamp(), runtime.stamp(), GROUP['paths'][0], {'v6': True, 'v4': False})
         status_path = self.runtime / 'status.json'
         state = dict(version=1, invocation=INVOCATION, configSha256=runtime.sha256(runtime.encode(CONFIG)).hexdigest(),
-                     groups={GROUP_ID: sampled})
+                     groups={GROUP_ID: dict(status=sampled, bindings=[[11, 12], [11, 13]])})
         runtime.atomic_write(status_path, runtime.encode(state), 0o600)
         self.assertEqual(self.request('status', groupId=GROUP_ID), sampled)
+        with patch.object(host, 'main_owned_bindings', return_value=[[21, 22], [21, 23]]):
+            self.assertEqual(self.request('status', groupId=GROUP_ID), runtime.status_for(GROUP, 'running'))
         runtime.atomic_write(status_path, runtime.encode(dict(state, invocation='d' * 32)), 0o600)
         self.assertEqual(self.request('status', groupId=GROUP_ID), runtime.status_for(GROUP, 'running'))
         self.boot.write_text('b' * 8 + BOOT[8:] + '\n')
@@ -247,6 +257,31 @@ class HostTests(unittest.TestCase):
         with self.assertRaisesRegex(host.Refused, 'identity'):
             self.change(before, '1', CONFIG)
         self.assertEqual(host.MANIFEST.read_bytes(), b'other owner\n')
+        self.assertEqual(self.calls, [])
+
+    def test_dynamic_runtime_link_and_foreign_link(self):
+        before = self.request()
+        self.change(before, '1', CONFIG)
+        private = self.runtime.parent / 'private'
+        private.mkdir(mode=0o700)
+        inside = private / self.runtime.name
+        self.runtime.rename(inside)
+        self.runtime.symlink_to('private/' + self.runtime.name)
+        self.assertEqual(self.request('status', groupId=GROUP_ID), runtime.status_for(GROUP, 'running'))
+        self.runtime.unlink()
+        self.runtime.symlink_to(self.vendor)
+        with self.assertRaisesRegex(host.Refused, 'foreign'):
+            self.request()
+
+    def test_prerequisite_refusal_before_intent(self):
+        before = self.request()
+        with patch.object(host, 'guard_binary', side_effect=FileNotFoundError):
+            with self.assertRaisesRegex(host.Refused, 'prerequisite'):
+                self.request('preflight')
+            with self.assertRaisesRegex(host.Refused, 'prerequisite'):
+                self.change(before, '1', CONFIG)
+        self.assertEqual(self.request(), before)
+        self.assertFalse(self.package.exists())
         self.assertEqual(self.calls, [])
 
     def test_failed_start_restores_fresh_absence(self):
