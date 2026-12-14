@@ -33,6 +33,365 @@ const scopedSha256=/^[a-f0-9]{64}(?![\s\S])/;
 const scopedProfileLimit=8<<20, scopedProfileWireLimit=Math.ceil(scopedProfileLimit/3)*4+1;
 const scopedProfileChecks=new Map(['scoped-profile-open','scoped-profile-metadata','scoped-profile-read',
     'scoped-profile-generation','scoped-profile-encode'].map(check=>[`STEP:${check}\n`,`STEP:${check}`]));
+const familyGeneration=/^(?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2}(?![\s\S])/;
+const familyRefusals=new Set(['input','machine','host-lock','main-writer','unit','preimage','family-delta','stage','xray-test','publish']);
+const familyPublishedFailures=new Set(['readback','restart','activation']);
+const familyReply=(steps,result)=>{
+    const match=typeof result?.stdout==='string'&&/^STEP:([a-z-]+)\n(?![\s\S])/.exec(result.stdout);
+    return result?.stderr===''&&match&&steps.has(match[1])?`STEP:${match[1]}`:undefined;
+};
+// The profile and its unit are from a fixed table. Exact bytes travel via
+// guarded stdin, never via argv, stdout or stderr. No writes before EOF + SHA.
+const familyReceiver=String.raw`import fcntl, hashlib, ipaddress, json, os, re, stat, subprocess, sys, uuid
+from contextlib import ExitStack
+from pathlib import Path
+
+ROOT = "/"
+OWNER = 0
+ROOT = Path(ROOT)
+SYSTEM = ROOT / 'etc/systemd/system'
+XRAY = ROOT / 'usr/local/bin/xray'
+CTL = ROOT / 'usr/bin/systemctl'
+PROFILES = {'main': (ROOT / '${MAIN.slice(1)}', 'xray.service'),
+            'bridge': (ROOT / '${BRIDGE.slice(1)}', 'xray-bridge.service')}
+LIMIT = ${scopedProfileLimit}
+REG = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOATIME
+DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+OMIT = set(('ExecCondition ExecStartPre ExecStartPost ExecStop ExecStopPost ExecReload EnvironmentFiles '
+            'BindPaths BindReadOnlyPaths TemporaryFileSystem InaccessiblePaths MountImages ExtensionImages '
+            'ExtensionDirectories NetworkNamespacePath').split())
+EMPTY = OMIT | set(('SourcePath Environment PassEnvironment UnsetEnvironment RootDirectory RootImage '
+                    'JoinsNamespaceOf RequiredBy RequisiteOf BoundBy ConsistsOf UpheldBy '
+                    'Upholds Requisite TriggeredBy Triggers OnFailure OnSuccess PartOf '
+                    'PropagatesStopTo PropagatesReloadTo StopPropagatedFrom').split())
+NONE = set('FailureAction SuccessAction StartLimitAction JobTimeoutAction'.split())
+NO = set('StopWhenUnneeded RefuseManualStart RefuseManualStop PrivateNetwork PrivateTmp PrivateMounts'.split())
+PULL = {'Requires', 'BindsTo', 'Wants'}
+CONFLICT = {'Conflicts', 'ConflictedBy'}
+STOCK = {'sysinit.target', 'system.slice', '-.mount', 'network.target', 'network-online.target'}
+STATE = set('Id LoadState ActiveState SubState Job MainPID ControlPID'.split())
+UNIT = STATE | EMPTY | NONE | NO | PULL | CONFLICT | set(('NeedDaemonReload FragmentPath Type KillMode ExecStart '
+        'InvocationID Result NRestarts DropInPaths User WorkingDirectory').split())
+DROPS = {
+    '90-celerity-config-access.conf': b'# Managed by Celerity Xray setup\n[Service]\nSupplementaryGroups=xray\n',
+    '90-celerity-logs-directory.conf': b'# Managed by Celerity Xray setup\n[Service]\nLogsDirectory=xray\n',
+}
+QUIET = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def generation(s):
+    return f'{s.st_dev}:{s.st_ino}:{s.st_ctime_ns}'
+
+def inode(s):
+    return (s.st_dev, s.st_ino)
+
+def metadata(s):
+    return (s.st_uid, s.st_gid, stat.S_IMODE(s.st_mode))
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def directory(stack, path):
+    fd = os.open(ROOT, DIR)
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    assert info.st_uid == OWNER and not info.st_mode & 0o022
+    for part in path.relative_to(ROOT).parts:
+        fd = os.open(part, DIR, dir_fd=fd)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        assert info.st_uid == OWNER and not info.st_mode & 0o022
+    assert inode(info) == inode(path.lstat())
+    return fd
+
+def snapshot(parent, name, limit, config=False):
+    with os.fdopen(os.open(name, REG, dir_fd=parent), 'rb') as f:
+        fd = f.fileno()
+        s = os.fstat(fd)
+        assert stat.S_ISREG(s.st_mode) and s.st_uid == OWNER and s.st_nlink == 1 and not s.st_mode & 0o7022
+        assert 0 < s.st_size <= limit
+        raw = f.read(s.st_size + 1)
+        assert len(raw) == s.st_size and (not config or not os.listxattr(fd))
+        assert generation(s) == generation(os.fstat(fd)) == generation(os.stat(name, dir_fd=parent, follow_symlinks=False))
+    return raw, s
+
+def binary_pin(stack):
+    parent = directory(stack, XRAY.parent)
+    s = os.stat(XRAY.name, dir_fd=parent, follow_symlinks=False)
+    assert stat.S_ISREG(s.st_mode) and s.st_uid == OWNER and s.st_nlink == 1 and not s.st_mode & 0o7022
+    assert s.st_mode & stat.S_IXUSR and generation(XRAY.lstat()) == generation(s)
+    return generation(s)
+
+def unique(pairs):
+    row = dict(pairs)
+    assert len(row) == len(pairs)
+    return row
+
+def unique_json(pairs):
+    # Xray's Go config decoder can match struct keys case-insensitively.
+    assert len({key.casefold() for key, _ in pairs}) == len(pairs)
+    return dict(pairs)
+
+def invalid_constant(_):
+    raise ValueError()
+
+def parse(raw):
+    # Compare all unrelated numeric tokens exactly (including their type).
+    value = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_json,
+                       parse_int=lambda x: (x,), parse_float=lambda x: (x,), parse_constant=invalid_constant)
+    assert type(value) is dict
+    return value
+
+def family_delta(profile, before, after):
+    old, new = parse(before), parse(after)
+    section, prefix = ('inbounds', 'conn') if profile == 'main' else ('outbounds', 'dial')
+    assert type(old[section]) is list and type(new[section]) is list and len(old[section]) == len(new[section])
+    changed = [i for i, (left, right) in enumerate(zip(old[section], new[section])) if left != right]
+    assert len(changed) == 1
+    left, right = old[section][changed[0]], new[section][changed[0]]
+    tag = left['tag']
+    assert re.fullmatch('rebuild-rp-' + prefix + '-[a-f0-9]{8}', tag) and right['tag'] == tag
+    assert sum(isinstance(row, dict) and row.get('tag') == tag for row in old[section]) == 1
+    field = 'listen' if profile == 'main' else 'address'
+    if profile == 'bridge':
+        left, right = left['settings'], right['settings']
+    a, b = left[field], right[field]
+    assert type(a) is str and type(b) is str and '%' not in a and '%' not in b
+    addresses = [ipaddress.ip_address(value) for value in (a, b)]
+    assert {ip.version for ip in addresses} == {4, 6}
+    assert not any(getattr(ip, 'ipv4_mapped', None) for ip in addresses)
+    if profile == 'main':
+        assert '0.0.0.0' in (a, b)
+    right[field] = a
+    assert old == new
+
+def manager(args):
+    return [str(CTL), '--no-pager', '--no-ask-password', *args]
+
+def observe(args):
+    r = subprocess.run(manager(args), stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=3)
+    assert not r.stderr and len(r.stdout) <= 32768
+    return r.stdout.decode('ascii')
+
+def show(name, keys):
+    lines = observe(['show', '--all', *('-p' + key for key in sorted(keys)), '--', name]).splitlines()
+    row = unique([line.split('=', 1) for line in lines])
+    assert set(row) <= keys and keys - row.keys() <= OMIT and row['Id'] == name and row['Job'] in ('', '0')
+    return row
+
+def idle_agent():
+    # The stock agent persister can rename MAIN without a host flock.
+    agent = show('cc-agent.service', STATE)
+    assert agent['LoadState'] in ('loaded', 'not-found')
+    assert (agent['ActiveState'], agent['SubState'], agent['MainPID'], agent['ControlPID']) == ('inactive', 'dead', '0', '0')
+
+def layout(stack, system_fd, profile, unit, row, argv):
+    assert row['FragmentPath'] == str(SYSTEM / unit)
+    _, fragment = snapshot(system_fd, unit, 16384)
+    drops = row['DropInPaths'].split()
+    folder = SYSTEM / (unit + '.d')
+    try:
+        parent = directory(stack, folder)
+    except FileNotFoundError:
+        assert not drops
+    else:
+        on_disk = set()
+        with os.scandir(parent) as entries:
+            for index, entry in enumerate(entries):
+                assert index < 64
+                if entry.name.endswith('.conf'):
+                    on_disk.add(str(folder / entry.name))
+        assert on_disk == set(drops)
+    if not drops:
+        return (generation(fragment),)
+    assert profile == 'main' and 0 < len(drops) <= 3 and len(set(drops)) == len(drops)
+    pins = [generation(fragment)]
+    for drop in drops:
+        path = Path(drop)
+        assert path.parent == folder and (path.name in DROPS or path.name == '10-donot_touch_single_conf.conf')
+        raw, s = snapshot(parent, path.name, 16384)
+        if path.name in DROPS:
+            assert raw == DROPS[path.name]
+        else:
+            lines = [line.removesuffix(b'\r').strip(b' \t') for line in raw.split(b'\n')]
+            assert all(b'\0' not in line and b'\r' not in line and not line.endswith(b'\\') for line in lines)
+            assert [line for line in lines if line and not line.startswith((b'#', b';'))] == [
+                b'[Service]', b'ExecStart=', b'ExecStart=' + argv.encode('ascii')]
+        pins.append(generation(s))
+    return tuple(pins)
+
+def unit_state(stack, system_fd, profile, path, unit, active=False):
+    assert observe(['list-jobs', '--no-legend', '--plain']) == ''
+    row = show(unit, UNIT)
+    assert row['LoadState'] == 'loaded' and row['NeedDaemonReload'] == 'no' and row['ControlPID'] == '0'
+    assert row['Type'] == 'simple' and row['KillMode'] == 'control-group' and row['User'] == 'nobody'
+    assert row['WorkingDirectory'] in ('', '/')
+    assert not any(row.get(key) for key in EMPTY) and all(row[key] == 'none' for key in NONE)
+    assert all(row[key] == 'no' for key in NO)
+    deps = set().union(*(row[key].split() for key in PULL))
+    conflicts = set().union(*(row[key].split() for key in CONFLICT))
+    assert deps <= STOCK and conflicts <= {'shutdown.target'}
+    for name in sorted(deps | conflicts):
+        dependency = show(name, {'Id', 'LoadState', 'ActiveState', 'Job'})
+        assert dependency['LoadState'] == 'loaded' and dependency['ActiveState'] == ('inactive' if name in conflicts else 'active')
+    argv = None
+    flags = ('-config', '-c') if profile == 'main' else ('-config',)
+    for flag in flags:
+        command = f'{XRAY} run {flag} {path}'
+        start = f'{{ path={XRAY} ; argv[]={command} ; ignore_errors=no ; '
+        if re.fullmatch(re.escape(start) + r'[^{}]*}', row['ExecStart']):
+            argv = command
+            break
+    assert argv is not None
+    running = (row['ActiveState'], row['SubState']) == ('active', 'running')
+    if running:
+        assert re.fullmatch('[1-9][0-9]{0,9}', row['MainPID']) and int(row['MainPID']) > 1
+        assert re.fullmatch('[0-9a-f]{32}', row['InvocationID']) and row['InvocationID'] != '0' * 32
+        assert row['Result'] == 'success'
+    else:
+        # A settled failed unit can be restarted by the inverse operation.
+        assert not active and (row['ActiveState'], row['SubState']) in (('inactive', 'dead'), ('failed', 'failed')) and row['MainPID'] == '0'
+    assert re.fullmatch('0|[1-9][0-9]{0,9}', row['NRestarts'])
+    return row, layout(stack, system_fd, profile, unit, row, argv)
+
+def check_machine(expected):
+    with (ROOT / 'etc/machine-id').open('rb') as stream:
+        assert stream.read(34) in (expected, expected + b'\n')
+
+def replace():
+    global step, published
+    profile, machine, expected, before_sha, after_sha, length = sys.argv[1:]
+    path, unit = PROFILES[profile]
+    length = int(length)
+    assert os.geteuid() == OWNER and 0 < length <= LIMIT
+    raw = sys.stdin.buffer.read(length + 1)
+    assert len(raw) == length and digest(raw) == after_sha
+    step = 'machine'
+    check_machine(machine.encode('ascii'))
+    with ExitStack() as stack:
+        step = 'host-lock'
+        system_fd = directory(stack, SYSTEM)
+        fcntl.flock(system_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        parent = directory(stack, path.parent)
+        fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def check_host():
+            global step
+            step = 'host-lock'
+            assert inode(os.fstat(system_fd)) == inode(SYSTEM.lstat())
+            assert inode(os.fstat(parent)) == inode(path.parent.lstat())
+            try:
+                os.stat('celerity-rebuild-l2tp-network.service', dir_fd=system_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError()
+            step = 'machine'
+            check_machine(machine.encode('ascii'))
+            if profile == 'main':
+                step = 'main-writer'
+                idle_agent()
+            step = 'unit'
+            with ExitStack() as sample:
+                return unit_state(sample, system_fd, profile, path, unit), binary_pin(sample)
+
+        def preimage():
+            global step
+            step = 'preimage'
+            data, s = snapshot(parent, path.name, LIMIT, config=True)
+            assert generation(s) == expected and digest(data) == before_sha
+            return data, metadata(s)
+
+        host = check_host()
+        before, (uid, gid, mode) = preimage()
+        step = 'family-delta'
+        family_delta(profile, before, raw)
+        name = '.rebuild-family-' + uuid.uuid4().hex + '.json'
+        stage = path.parent / name
+        own = None
+        try:
+            step = 'stage'
+            with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent), 'wb') as f:
+                fd = f.fileno()
+                own = inode(os.fstat(fd))
+                f.write(raw)
+                f.flush()
+                os.fchown(fd, uid, gid)
+                os.fchmod(fd, mode)
+                os.fsync(fd)
+            staged, s = snapshot(parent, name, LIMIT, config=True)
+            assert staged == raw and inode(s) == own and metadata(s) == (uid, gid, mode)
+            step = 'xray-test'
+            subprocess.run([str(XRAY), 'run', '-test', '-config', str(stage)], stdout=subprocess.DEVNULL,
+                           **QUIET, timeout=10, check=True)
+            current = check_host()
+            assert current == host
+            step = 'stage'
+            assert generation(os.stat(name, dir_fd=parent, follow_symlinks=False)) == generation(s)
+            # Last preimage check, under both flocks, before the atomic rename.
+            preimage()
+            step = 'publish'
+            os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+            published = True
+            own = None
+
+            def readback():
+                global step
+                step = 'readback'
+                installed, info = snapshot(parent, path.name, LIMIT, config=True)
+                assert inode(info) == inode(s) and installed == raw and metadata(info) == (uid, gid, mode)
+                assert generation(path.lstat()) == generation(info)
+                return generation(info)
+
+            step = 'readback'
+            os.fsync(parent)
+            pin = readback()
+            # Reconfirm the manager, original invocation and writer state
+            # before entering systemd. A file drift also vetoes restart.
+            current = check_host()
+            step = 'activation'
+            assert current == host
+            assert readback() == pin
+            step = 'restart'
+            restarted = subprocess.run(manager(['restart', '--job-mode=fail', '--', unit]),
+                                       stdout=subprocess.DEVNULL, **QUIET, timeout=25)
+            assert restarted.returncode == 0
+            step = 'activation'
+            with ExitStack() as sample:
+                activated = unit_state(sample, system_fd, profile, path, unit, active=True)
+                assert activated[0]['InvocationID'] != host[0][0]['InvocationID']
+                assert activated[1] == host[0][1] and binary_pin(sample) == host[1]
+            assert readback() == pin
+            current = check_host()
+            step = 'activation'
+            assert current == (activated, host[1])
+            assert readback() == pin
+        finally:
+            if own is not None:
+                old_step = step
+                step = 'cleanup'
+                assert inode(os.stat(name, dir_fd=parent, follow_symlinks=False)) == own
+                os.unlink(name, dir_fd=parent)
+                step = old_step
+
+step, published = 'input', False
+try:
+    replace()
+except subprocess.TimeoutExpired:
+    if published:
+        sys.exit(72)  # A timed out local systemctl cannot cancel a manager job.
+    print('STEP:' + step)
+    sys.exit(70)
+except Exception:
+    if step == 'cleanup':
+        sys.exit(72)
+    print('STEP:' + (step if not published or step in ('restart', 'readback') else 'activation'))
+    sys.exit(71 if published else 70)
+print('FAMILY:ok')`;
+const familyQuote=value=>`'${value.replaceAll("'", "'\\''")}'`;
+function familyCommand(profile,machineId,generation,before,after){
+    const argv=[familyReceiver,profile,machineId,generation,profileSha256(before),profileSha256(after),String(after.length)];
+    return `exec /usr/bin/timeout -k 1s 55s /usr/bin/env -i LC_ALL=C PATH=/usr/bin:/bin /usr/bin/python3 -I -B -c ${argv.map(familyQuote).join(' ')}`;
+}
 // ASCII framing preserves bytes even when SSH chunks split a UTF-8 character.
 // Compare the open file and its original name with the same generation
 // definition used by observeProfilePins, which also brackets these reads.
@@ -108,6 +467,11 @@ function requireMembershipAgentState(active){
 function createTransport(node, SSH=require('./nodeSSH'), authority) {
     const ssh=new SSH(node,authority?.sshOptions), token=randomUUID(), staged=new Map();
     const ordinaryPortal=!authority&&node.cascadeRole==='portal';
+    const familyAuthority=authority?.mainApply===true&&!authority.relay&&!authority.installation&&!authority.unreachable&&
+        !authority.merged&&typeof authority.verifyMainBinding==='function'&&
+        typeof authority.machineId==='string'&&/^[a-f0-9]{32}(?![\s\S])/.test(authority.machineId)&&
+        typeof authority.sshOptions?.expectedHostKeySha256==='string'&&scopedSha256.test(authority.sshOptions.expectedHostKeySha256)&&
+        !!authority.sshOptions.expectedEndpoint;
     let connected=false, attemptedStage=false, attestationStarted=false, attested=false, closed=false;
     let execPinned, runtimeUnsafe=false, mainWindowUsed=false, membershipWriterFence;
     // A pooled channel can reconnect between commands. A bound transport keeps
@@ -179,6 +543,70 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         try{if(execPinned?.verifyConnection?.()===true)return;}
         catch{ /* Never expose the original SSH diagnostic. */ }
         return 'connection';
+    }
+    let familyBusy=false, familyUncertain=false;
+    async function replaceFamilyProfile(input){
+        const {profile,before,after,generation,verify,onDispatch}=input??{};
+        const invalid=()=>fail('REBUILD_FAMILY_PROFILE_INVALID');
+        if((profile!=='main'&&profile!=='bridge')||!Buffer.isBuffer(before)||before.length===0||before.length>scopedProfileLimit||
+            !Buffer.isBuffer(after)||after.length===0||after.length>scopedProfileLimit||
+            typeof generation!=='string'||!familyGeneration.test(generation)||typeof verify!=='function'||
+            typeof onDispatch!=='function')throw invalid();
+        const unknown=()=>{
+            familyUncertain=true;
+            return Object.assign(fail('REBUILD_FAMILY_PROFILE_OUTCOME_UNKNOWN'),{remoteOutcomeUncertain:true});
+        };
+        if(familyUncertain)throw unknown();
+        if(familyBusy||mainWindowUsed||attemptedStage)throw fail('REBUILD_FAMILY_PROFILE_BUSY');
+        let active=true, dispatched=false, handoffError;
+        const live=()=>{
+            if(!active||mainConnectionIssue())throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        };
+        const guard=async()=>{
+            live();
+            if(await verify()===false||await authority.verifyMainBinding()===false)throw fail('REBUILD_LOCK_LOST');
+            live();
+        };
+        const bytes=Buffer.from(after), command=familyCommand(profile,authority.machineId,generation,before,bytes);
+        familyBusy=true;
+        try{
+            await guard();
+            let result;
+            try{
+                result=await execPinned(command,{stdin:bytes,timeout:60000,maxOutputBytes:256},async()=>{
+                    try{
+                        // The remote program cannot stage anything until this
+                        // guarded channel delivers the complete stdin payload.
+                        await guard();
+                        if(dispatched)throw unknown();
+                        const notification=onDispatch();
+                        if(typeof notification?.then==='function'){
+                            void Promise.resolve(notification).catch(()=>{});
+                            throw invalid();
+                        }
+                        live();
+                        dispatched=true;
+                        return true;
+                    }catch(error){handoffError={error};throw error;}
+                });
+            }catch{
+                if(dispatched)throw unknown();
+                if(handoffError)throw handoffError.error;
+                throw fail('REBUILD_FAMILY_PROFILE_REFUSED','STEP:handoff');
+            }
+            if(!dispatched)throw fail('REBUILD_FAMILY_PROFILE_REFUSED','STEP:handoff');
+            if(mainConnectionIssue())throw unknown();
+            if(result?.code===0&&result.stdout==='FAMILY:ok\n'&&result.stderr==='')return true;
+            if(result?.code===70){
+                const detail=familyReply(familyRefusals,result);
+                if(detail)throw fail('REBUILD_FAMILY_PROFILE_REFUSED',detail);
+            }
+            if(result?.code===71){
+                const detail=familyReply(familyPublishedFailures,result);
+                if(detail)throw Object.assign(fail('REBUILD_FAMILY_PROFILE_APPLIED_UNVERIFIED',detail),{remoteProfilePublished:true});
+            }
+            throw unknown();
+        }finally{active=false;familyBusy=false;}
     }
     async function openMainWindow(options, scoped=false){
         const live=()=>{
@@ -816,6 +1244,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         }}),
         ...(authority?.verifyMainBinding&&{openMainWindow:options=>openMainWindow(options),
             openOrdinaryScopedMainWindow:options=>openMainWindow(options,true),openOrdinaryScopedReadWindow}),
+        ...(familyAuthority&&{replaceFamilyProfile}),
         ...(authority?.mainApply&&{mainConnectionIssue,async verifyMainConnection(note){
             const refuse=issue=>{note?.(issue);throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');};
             const initial=mainStateIssue();
