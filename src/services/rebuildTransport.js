@@ -178,11 +178,36 @@ def show(name, keys):
     assert set(row) <= keys and keys - row.keys() <= OMIT and row['Id'] == name and row['Job'] in ('', '0')
     return row
 
-def idle_agent():
-    # The stock agent persister can rename MAIN without a host flock.
-    agent = show('cc-agent.service', STATE)
+def relay_writer(system_fd):
+    name = 'cc-agent.service'
+    agent = show(name, STATE | {'Result'})
     assert agent['LoadState'] in ('loaded', 'not-found')
-    assert (agent['ActiveState'], agent['SubState'], agent['MainPID'], agent['ControlPID']) == ('inactive', 'dead', '0', '0')
+    state = (agent['ActiveState'], agent['SubState'], agent['MainPID'], agent['ControlPID'])
+    if state == ('inactive', 'dead', '0', '0'):
+        assert agent['LoadState'] == 'not-found' or agent['Result'] == 'success'
+        return None
+    row = show(name, UNIT)
+    assert all(agent[key] == row[key] for key in agent)
+    assert state[:2] == ('active', 'running') and state[3] == '0' and int(state[2]) > 1
+    assert row['LoadState'] == 'loaded' and row['NeedDaemonReload'] == 'no' and row['Result'] == 'success'
+    assert row['Type'] == 'simple' and row['KillMode'] == 'control-group' and row['User'] in ('', 'root')
+    assert row['FragmentPath'] == str(SYSTEM / name) and not row['DropInPaths']
+    assert not any(row.get(key) for key in EMPTY) and all(row[key] == 'none' for key in NONE)
+    assert all(row[key] == 'no' for key in NO)
+    assert set().union(*(row[k].split() for k in PULL)) <= STOCK
+    assert set().union(*(row[k].split() for k in CONFLICT)) <= {'shutdown.target'}
+    agent_exe = ROOT / 'usr/local/bin/cc-agent'
+    pattern = f'{{ path={agent_exe} ; argv[]={agent_exe} ; ignore_errors=no ; '
+    assert re.fullmatch(re.escape(pattern) + r'[^{}]*}', row['ExecStart'])
+    assert re.fullmatch('[0-9a-f]{32}', row['InvocationID']) and int(row['InvocationID'], 16)
+    _, fragment = snapshot(system_fd, name, 16384)
+    exe = agent_exe.lstat()
+    assert stat.S_ISREG(exe.st_mode) and exe.st_uid == OWNER and not exe.st_mode & 0o7022 and exe.st_mode & 0o100
+    return row['InvocationID'], generation(fragment), generation(exe)
+
+def agent_control(action):
+    subprocess.run(manager([action, '--job-mode=fail', '--', 'cc-agent.service']), stdout=subprocess.DEVNULL,
+                   **QUIET, timeout=12, check=True)
 
 def layout(stack, system_fd, profile, unit, row, argv):
     assert row['FragmentPath'] == str(SYSTEM / unit)
@@ -279,6 +304,7 @@ def replace():
 
         def check_host():
             global step
+            writer = None
             step = 'host-lock'
             assert inode(os.fstat(system_fd)) == inode(SYSTEM.lstat())
             assert inode(os.fstat(parent)) == inode(path.parent.lstat())
@@ -292,10 +318,10 @@ def replace():
             check_machine(machine.encode('ascii'))
             if profile == 'main':
                 step = 'main-writer'
-                idle_agent()
+                writer = relay_writer(system_fd)
             step = 'unit'
             with ExitStack() as sample:
-                return unit_state(sample, system_fd, profile, path, unit), binary_pin(sample)
+                return unit_state(sample, system_fd, profile, path, unit), binary_pin(sample), writer
 
         def preimage():
             global step
@@ -336,6 +362,26 @@ def replace():
             assert generation(os.stat(name, dir_fd=parent, follow_symlinks=False)) == generation(s)
             # Last preimage check, under both flocks, before the atomic rename.
             preimage()
+            if host[2] is not None:
+                # Only a verified relay MAIN can own this writer. A final flush
+                # must never be overwritten, even when it wrote identical bytes.
+                writer = host[2]
+                def resume():
+                    global step
+                    prior = step
+                    step = 'writer-unknown'
+                    assert relay_writer(system_fd) is None
+                    agent_control('start')
+                    active = relay_writer(system_fd)
+                    assert active and active[0] != writer[0] and active[1:] == writer[1:]
+                    step = prior
+                step = 'writer-unknown'
+                agent_control('stop')
+                stack.callback(resume)
+                assert relay_writer(system_fd) is None
+                host = (host[0], host[1], None)
+                assert check_host() == host
+                preimage()
             step = 'publish'
             os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
             published = True
@@ -370,7 +416,7 @@ def replace():
             assert readback() == pin
             current = check_host()
             step = 'activation'
-            assert current == (activated, host[1])
+            assert current == (activated, host[1], None)
             assert readback() == pin
         finally:
             if own is not None:
@@ -384,12 +430,12 @@ step, published = 'input', False
 try:
     replace()
 except subprocess.TimeoutExpired:
-    if published:
+    if published or step == 'writer-unknown':
         sys.exit(72)  # A timed out local systemctl cannot cancel a manager job.
     print('STEP:' + step)
     sys.exit(70)
 except Exception:
-    if step == 'cleanup':
+    if step in ('cleanup', 'writer-unknown'):
         sys.exit(72)
     print('STEP:' + (step if not published or step in ('restart', 'readback') else 'activation'))
     sys.exit(71 if published else 70)

@@ -116,7 +116,8 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     }
     const tunnelEdited=!editing||link.modifiedPaths().some(field=>!['rebuildExit','autoDeploy'].includes(field.split('.')[0]))
         || ['realityFingerprint','realityPrivateKey','realityPublicKey'].some(field=>Object.hasOwn(b,field));
-    if(tunnelEdited&&link.tunnelSecurity==='reality'){
+    // A family-only draft must not regenerate inter-node keys or materialize a legacy fingerprint.
+    if(tunnelEdited&&!familyOnly&&link.tunnelSecurity==='reality'){
         if(link.tunnelTransport==='ws')throw fail('REBUILD_INVALID_REQUEST');
         const choice=Object.hasOwn(b,'realityFingerprint')?b.realityFingerprint:undefined;
         if(choice!=null&&typeof choice!=='string')throw fail('REBUILD_INVALID_REQUEST');
@@ -132,7 +133,7 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     if(selector)await validateExit({Link,Node,selector,from,to,ingress:link.toObject(),componentFor});
     if(tunnelEdited&&link.tunnelTransport==='kcp')await service.verifyDraftKcp(link.toObject(),inventory,verify);
     if(tunnelEdited&&link.tunnelSecurity==='tls')await service.verifyDraftTls(link.toObject(),verify);
-    if(tunnelEdited&&link.tunnelSecurity==='reality')link.realityFingerprint=await service.verifyDraftRealityFingerprint(link.toObject(),verify);
+    if(tunnelEdited&&!familyOnly&&link.tunnelSecurity==='reality')link.realityFingerprint=await service.verifyDraftRealityFingerprint(link.toObject(),verify);
     if(!editing||link.isModified()){
         await verify();
         const changed=!editing||link.modifiedPaths().some(field=>field!=='autoDeploy');
@@ -149,7 +150,7 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
         // identity. Health binds updatedAt; Preview instead binds the selector
         // itself through the existing link snapshot. Do not backfill defaults
         // on sparse rows as a side effect of hydrating the tunnel document.
-        await link.save(selectorOnly?{timestamps:false,pathsToSave:['rebuildExit','rebuildDesiredEdited',
+        await link.save(familyOnly?{pathsToSave:['ipVersion','name','autoDeploy','status','rebuildDesiredEdited','rebuildReverseObservation']}:selectorOnly?{timestamps:false,pathsToSave:['rebuildExit','rebuildDesiredEdited',
             ...(link.isModified('autoDeploy')?['autoDeploy']:[])]}:undefined);
         require('./cascadeService')._invalidateTopologyCache();
     }

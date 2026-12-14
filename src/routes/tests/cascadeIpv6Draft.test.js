@@ -105,6 +105,20 @@ for (const [mode, listener] of [['reverse', portal], ['forward', bridge]]) {
     });
 }
 
+test('a family-only save on a legacy pinned REALITY link does not request new inter-node material', async t => {
+    const f = fixture(t, portal, { pinned: true });
+    assert.equal((await f.send('POST', { ...base, mode: 'reverse' })).status, 200);
+    const row = f.row();
+    row.tunnelSecurity = 'reality';
+    delete row.realityFingerprint;
+    const saved = await f.send('PUT', { ipVersion: 6 });
+    assert.equal(saved.status, 200);
+    assert.equal(f.row().ipVersion, 6);
+    assert.equal(f.row().status, 'pending');
+    assert.equal(f.row().realityPrivateKey, row.realityPrivateKey);
+    assert.equal(f.row().realityPublicKey, row.realityPublicKey);
+});
+
 test('a relay-pinned link may switch only its address family; other tunnel edits stay refused', async t => {
     const f = fixture(t, portal, { pinned: true });
     assert.equal((await f.send('POST', { ...base, mode: 'reverse' })).status, 200);

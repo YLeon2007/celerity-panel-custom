@@ -57,6 +57,19 @@ if args[0] == 'list-jobs':
         print('foreign-job')
     sys.exit(0)
 name = args[-1]
+marker = root / 'agent-stopped'
+if args[0] in ('stop', 'start'):
+    assert name == 'cc-agent.service' and args == [args[0], '--job-mode=fail', '--', name]
+    record(args[0],name)
+    if args[0] == 'stop':
+        marker.touch()
+        if mode == 'managed-drift':
+            recreate()
+    else:
+        if mode == 'managed-lost': sys.exit(1)
+        marker.unlink()
+        (root / 'resumed').touch()
+    sys.exit(0)
 if args[0] == 'restart':
     assert args == ['restart', '--job-mode=fail', '--', unit]
     record('restart', name)
@@ -90,7 +103,11 @@ if name in profiles:
     if mode == 'failed' and epoch == 0:
         props.update(ActiveState='failed', SubState='failed', MainPID='0', Result='exit-code')
 if name == 'cc-agent.service':
-    if mode != 'agent-active':
+    if mode.startswith('managed'):
+        agent = root / 'usr/local/bin/cc-agent'
+        props.update(ExecStart=f'{{ path={agent} ; argv[]={agent} ; ignore_errors=no ; pid=1 ; }}', User='',
+                     InvocationID=('2' if (root / 'resumed').exists() else '1') * 32)
+    if marker.exists() or (mode != 'agent-active' and not mode.startswith('managed')):
         props.update(ActiveState='inactive', SubState='dead', MainPID='0')
 if name == 'shutdown.target':
     props['ActiveState'] = 'inactive'
@@ -131,6 +148,8 @@ async function fixture(t, profile = 'main', authorityChanges = {}, attest = true
     // The fixture path is generated in a trusted temp parent and rebased in the
     // command below, while production defaults stay fixed at / and root UID.
     const script = executable.replace('"__ROOT__"', JSON.stringify(root));
+    put(join(root, '/usr/local/bin/cc-agent'), script, 0o755);
+    put(join(root, directLock, 'cc-agent.service'), '[Service]\nExecStart=/usr/local/bin/cc-agent\n');
     put(join(root, '/usr/local/bin/xray'), script, 0o755);
     put(join(root, '/usr/bin/systemctl'), script, 0o755);
     put(join(root, 'epoch'), '0');
@@ -187,6 +206,20 @@ async function fixture(t, profile = 'main', authorityChanges = {}, attest = true
     return { root, transport, profile, path, before, after, neighbor, events, flags, replace, mode,
         connects: () => connects, calls: () => fs.readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').filter(Boolean) };
 }
+
+test('family MAIN drains and resumes the active stock agent, preserving a late flush', async t => {
+    for (const mode of ['managed', 'managed-drift', 'managed-lost']) {
+        const f = await fixture(t, 'main');
+        f.mode(mode);
+        assert.equal(await f.transport.inspectFamilyProfile({profile:'main',before:f.before,generation:stamp(f.path)}),true);
+        assert.deepEqual(f.calls(),[]);
+        if (mode === 'managed') assert.equal(await f.replace(),true);
+        else await assert.rejects(f.replace(), mode === 'managed-drift' ? refused('preimage') : unknown);
+        const drift = mode === 'managed-drift';
+        assert.deepEqual(fs.readFileSync(f.path),drift ? f.before : f.after);
+        assert.deepEqual(f.calls().slice(1),['stop cc-agent.service',...drift?[]:['restart xray.service'],'start cc-agent.service']);
+    }
+});
 
 test('family preflight checks the running unit and agent without staging or restarting', async t => {
     const f = await fixture(t, 'main');
