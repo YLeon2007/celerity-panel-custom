@@ -29,7 +29,8 @@ const update = (doc, { $set, $unset }) => {
 
 function dbModel(cards, links, fault) {
     const current = { nodes: new Map(cards.map(card => [String(card._id), copy(card)])), links: new Map(links.map(row => [String(row._id), copy(row)])),
-        [REBUILD_LOCK_COLLECTION]: new Map(), c3_rebuild_scoped_business: new Map() };
+        [REBUILD_LOCK_COLLECTION]: new Map(), c3_rebuild_scoped_business: new Map(),
+        c3_rebuild_applied_profile_snapshots: new Map() };
     const trace = [], commits = [], session = {
         inTransaction: () => session.active,
         startTransaction(options) { assert.deepEqual(options, { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' }, readPreference: 'primary' });
@@ -66,6 +67,16 @@ function dbModel(cards, links, fault) {
                 if (rows.has(doc._id)) throw Object.assign(Error('duplicate fixture row'), { code: 11000 });
                 rows.set(doc._id, copy(doc));
                 return { acknowledged: true };
+            },
+            async replaceOne(filter, doc, opts) {
+                assert.equal(name,'c3_rebuild_applied_profile_snapshots');
+                const rows = table(opts);
+                assert.equal(filter._id,doc._id);
+                const exists = rows.has(doc._id);
+                assert.ok(exists || opts.upsert);
+                rows.set(doc._id, copy(doc));
+                return {acknowledged:true,matchedCount:Number(exists),upsertedCount:Number(!exists),
+                    upsertedId:exists?null:doc._id};
             },
             async updateMany(filter, delta, opts) {
                 if (opts?.session && name === 'links' && fault === 'cas' && String(filter._id) === EAST_EDGE) {

@@ -1,16 +1,43 @@
 'use strict';
 
 const crypto=require('node:crypto');
+const {isDeepStrictEqual:equal}=require('node:util');
 const {CASCADE_TRANSPORTS}=require('../utils/cascadeTransport');
 const {readKcpFields,assertKcpSecurity,readIpVersionFields,assertDraftIpVersion}=require('./cascadeDraftTransport');
 const {inputExit,storedExit,sameExit,validateExit,assertExitsUnused,assertExtraInboundExitsUnused,id:objectId}=require('./rebuildExit');
 const {assertRelayExitDraftAllowed}=require('./rebuildExtraInboundExitStore');
 const {componentFor}=require('./rebuildCoordinator');
 const {pathFields,setDraftPathGroup,assertDualStackDraft}=require('./rebuildPathGroup');
+const {listenerCollisionError}=require('../modules/relay-l2tp/domain/rebuildListenerCollision');
 const familyFields=['ipVersion',...pathFields];
 const {DEFAULT_PRIORITY,defaultExitError,priorityConflict}=require('../modules/relay-l2tp/domain/rebuildDefaultExit');
 const fail=code=>Object.assign(new Error(code),{code});
 const fields=('name mode tunnelPort tunnelProtocol tunnelSecurity tunnelEncryption tunnelTransport tunnelDomain tcpFastOpen tcpKeepAlive tcpNoDelay wsPath wsHost grpcServiceName xhttpPath xhttpHost xhttpMode muxEnabled muxConcurrency geoRouting priority autoDeploy realityDest realitySni realityShortIds').split(' ');
+const realityFields=['realitySni','realityFingerprint'];
+const nativeFields=['tunnelPort',...realityFields];
+const draftMetadata=['name','autoDeploy'];
+const draftMarkers=['status','rebuildDesiredEdited','rebuildReverseObservation'];
+// Keep the input vocabulary aligned with the embedded link delta validator.
+const fingerprints=new Set('chrome firefox safari ios android edge 360 qq random randomized'.split(' '));
+const dnsLabel=/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?![\s\S])/;
+const safeSni=list=>list.length>0&&list.length<=64&&list.every(name=>name.length<=253&&!/^[0-9.]+$/.test(name)
+    &&name.split('.').every(label=>dnsLabel.test(label)))&&new Set(list.map(name=>name.toLowerCase())).size===list.length;
+const modified=link=>Array.from(new Set(link.modifiedPaths().map(field=>field.split('.')[0])));
+const snapshot=link=>link.toObject({transform:false,depopulate:true});
+const delta=(before,after)=>[...new Set([...Object.keys(before),...Object.keys(after)])]
+    .filter(field=>Object.hasOwn(before,field)!==Object.hasOwn(after,field)||!equal(before[field],after[field]));
+
+async function assertDraftPortUnused(Link,link,from) {
+    const port=link.tunnelPort;
+    if(from.port===port)throw listenerCollisionError(port,from.name,from.xray?.inboundTag);
+    if((from.xray?.apiPort??61000)===port)throw listenerCollisionError(port,from.name,'API_INBOUND');
+    const extra=from.xray?.extraInbounds?.find(row=>row.port===port);
+    if(extra)throw listenerCollisionError(port,from.name,extra.inboundTag);
+    const siblings=await Link.find({_id:{$ne:link._id},active:true,tunnelPort:port,rebuildDelete:{$ne:true},lifecycle:null,$or:[
+        {portalNode:link.portalNode,mode:{$ne:'forward'}},{bridgeNode:link.portalNode,mode:'forward'},
+    ]}).select('_id').limit(1).lean();
+    if(siblings.length)throw listenerCollisionError(port,from.name);
+}
 
 function endpoint(body, alias, path, previous) {
     const names=[alias,path].filter(key=>Object.hasOwn(body,key));
@@ -29,6 +56,7 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     const selector=inputExit(b);
     const link=editing?await Link.findById(linkId).select('+rebuildReverseObservation'):new Link({tunnelUuid:crypto.randomUUID(),rebuildApplied:null,tunnelEncryption:'vless-enc'});
     if(!link)throw fail('REBUILD_LINK_NOT_FOUND');
+    const initial=editing?snapshot(link):undefined;
     if(Object.hasOwn(b,'active')&&typeof b.active!=='boolean')throw fail('REBUILD_INVALID_REQUEST');
     if(b.active===false){
         if(editing)await assertExitsUnused({Link,Node,removedIds:[link._id]});
@@ -45,7 +73,7 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
         await assertExtraInboundExitsUnused(Node,[link]);
         throw fail('REBUILD_REPLACE_WITH_DELETE_CREATE');
     }
-    const inventory=await Node.find({_id:{$in:[source,target]},active:true,type:'xray'}).select('_id role cascadeRole type active useCustomConfig xray.realitySni xray.realityDest ip ipv6').lean();
+    const inventory=await Node.find({_id:{$in:[source,target]},active:true,type:'xray'}).select('_id name role cascadeRole type active useCustomConfig port xray.apiPort xray.inboundTag xray.extraInbounds.port xray.extraInbounds.inboundTag xray.realitySni xray.realityDest ip ipv6').lean();
     const from=inventory.find(n=>String(n._id)===source),to=inventory.find(n=>String(n._id)===target);
     if(!from||!to||!['portal','relay'].includes(from.cascadeRole)||!['relay','bridge'].includes(to.cascadeRole))throw fail('REBUILD_INVALID_EDGE_ROLE');
     const oldExit=link.get('rebuildExit');
@@ -108,20 +136,39 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
             priorityAdjustment={priorityAdjusted:true,priority,priorityConflict:conflict};
         }
     }
-    const changedPaths=link.modifiedPaths().map(field=>field.split('.')[0]);
+    const changedPaths=modified(link);
+    const fingerprintInput=Object.hasOwn(b,'realityFingerprint')?b.realityFingerprint:undefined;
+    const fingerprint=typeof fingerprintInput==='string'?fingerprintInput.trim():undefined;
+    const fingerprintChanged=!!fingerprint&&fingerprint!==initial?.realityFingerprint;
+    const mayChangeCredentials=['realityPrivateKey','realityPublicKey'].some(field=>Object.hasOwn(b,field)
+        &&b[field]!==''&&b[field]!=null&&b[field]!==initial?.[field]);
     const explicitRealityEdit=['realityFingerprint','realityPrivateKey','realityPublicKey'].some(field=>Object.hasOwn(b,field));
     // Switching only the address family keeps every edge, endpoint and egress
     // tag of a pinned extra-inbound path; Preview still proves TCP reachability.
     const familyOnly=editing&&!explicitRealityEdit&&changedPaths.some(field=>familyFields.includes(field))
         &&changedPaths.every(field=>[...familyFields,'name','autoDeploy'].includes(field));
-    if(!familyOnly&&(!editing||changedPaths.some(field=>!['name','autoDeploy'].includes(field))||explicitRealityEdit)){
+    const portEdit=changedPaths.includes('tunnelPort');
+    const realityEdit=changedPaths.includes('realitySni')||fingerprintChanged;
+    const linkEditOnly=editing&&link.active===true&&link.mode==='reverse'&&link.tunnelTransport==='tcp'
+        &&link.tunnelProtocol==='vless'&&!mayChangeCredentials&&portEdit!==realityEdit
+        &&(!realityEdit||link.tunnelSecurity==='reality')&&(fingerprintInput==null||typeof fingerprintInput==='string')
+        &&changedPaths.every(field=>[...nativeFields,...draftMetadata].includes(field));
+    if(!familyOnly&&!linkEditOnly&&(!editing||changedPaths.some(field=>!draftMetadata.includes(field))||explicitRealityEdit)){
         await assertRelayExitDraftAllowed({Link,Node,link:link.toObject(),editing,
             repartitions:!editing||changedPaths.some(field=>['mode','priority','geoRouting','rebuildExit','active','tunnelTransport','tunnelProtocol'].includes(field))});
     }
     const tunnelEdited=!editing||link.modifiedPaths().some(field=>!['rebuildExit','autoDeploy'].includes(field.split('.')[0]))
         || ['realityFingerprint','realityPrivateKey','realityPublicKey'].some(field=>Object.hasOwn(b,field));
-    // A family-only draft must not regenerate inter-node keys or materialize a legacy fingerprint.
-    if(tunnelEdited&&!familyOnly&&link.tunnelSecurity==='reality'){
+    // Narrow edits preserve the existing REALITY material verbatim, including
+    // sparse legacy fields. Preview binds the observed and composed profiles.
+    if(linkEditOnly){
+        if(changedPaths.includes('realitySni')&&!safeSni(link.realitySni))throw fail('REBUILD_INVALID_REQUEST');
+        if(fingerprintChanged){
+            if(!fingerprints.has(fingerprint))throw fail('REBUILD_INVALID_REQUEST');
+            link.realityFingerprint=fingerprint;
+            if(await service.verifyDraftRealityFingerprint(link.toObject(),verify)!==fingerprint)throw fail('REBUILD_INVALID_REQUEST');
+        }
+    }else if(tunnelEdited&&!familyOnly&&link.tunnelSecurity==='reality'){
         if(link.tunnelTransport==='ws')throw fail('REBUILD_INVALID_REQUEST');
         const choice=Object.hasOwn(b,'realityFingerprint')?b.realityFingerprint:undefined;
         if(choice!=null&&typeof choice!=='string')throw fail('REBUILD_INVALID_REQUEST');
@@ -134,10 +181,15 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
         Object.assign(link,settings);
     }else if(Object.hasOwn(b,'realityFingerprint'))link.realityFingerprint=b.realityFingerprint;
     if(!Number.isInteger(link.tunnelPort)||link.tunnelPort<1||link.tunnelPort>65535||typeof link.name!=='string'||!link.name.trim())throw fail('REBUILD_INVALID_REQUEST');
+    if(linkEditOnly&&portEdit){
+        if(link.dualStack===true)assertDualStackDraft(link,from,to);
+        else assertDraftIpVersion(link,from,to);
+        await assertDraftPortUnused(Link,link,from);
+    }
     if(selector)await validateExit({Link,Node,selector,from,to,ingress:link.toObject(),componentFor});
     if(tunnelEdited&&link.tunnelTransport==='kcp')await service.verifyDraftKcp(link.toObject(),inventory,verify);
     if(tunnelEdited&&link.tunnelSecurity==='tls')await service.verifyDraftTls(link.toObject(),verify);
-    if(tunnelEdited&&!familyOnly&&link.tunnelSecurity==='reality')link.realityFingerprint=await service.verifyDraftRealityFingerprint(link.toObject(),verify);
+    if(tunnelEdited&&!familyOnly&&!linkEditOnly&&link.tunnelSecurity==='reality')link.realityFingerprint=await service.verifyDraftRealityFingerprint(link.toObject(),verify);
     if(!editing||link.isModified()){
         await verify();
         const changed=!editing||link.modifiedPaths().some(field=>field!=='autoDeploy');
@@ -154,7 +206,12 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
         // identity. Health binds updatedAt; Preview instead binds the selector
         // itself through the existing link snapshot. Do not backfill defaults
         // on sparse rows as a side effect of hydrating the tunnel document.
-        await link.save(familyOnly?{pathsToSave:[...familyFields,'name','autoDeploy','status','rebuildDesiredEdited','rebuildReverseObservation']}:selectorOnly?{timestamps:false,pathsToSave:['rebuildExit','rebuildDesiredEdited',
+        const narrowFields=familyOnly?familyFields:linkEditOnly?(portEdit?['tunnelPort']:realityFields):undefined;
+        const pathsToSave=narrowFields&&[...narrowFields,...draftMetadata,...draftMarkers];
+        if(linkEditOnly&&[...modified(link),...delta(initial,snapshot(link))].some(field=>!pathsToSave.includes(field)))
+            throw fail('REBUILD_INVALID_REQUEST');
+        if(linkEditOnly)pathsToSave.push('updatedAt'); // Mongoose adds this in its save hook.
+        await link.save(pathsToSave?{pathsToSave}:selectorOnly?{timestamps:false,pathsToSave:['rebuildExit','rebuildDesiredEdited',
             ...(link.isModified('autoDeploy')?['autoDeploy']:[])]}:undefined);
         require('./cascadeService')._invalidateTopologyCache();
     }

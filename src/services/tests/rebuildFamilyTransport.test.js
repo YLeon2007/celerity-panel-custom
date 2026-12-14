@@ -42,6 +42,11 @@ def recreate():
     drift.write_bytes(path.read_bytes())
     drift.chmod(path.stat().st_mode & 0o777)
     os.replace(drift, path)
+if Path(sys.argv[0]).name == 'ss':
+    assert args[0] == '-Hltn' and args[1] in ('sport = :51480', 'sport = :51481')
+    if mode == 'port-occupied':
+        print('occupied')
+    sys.exit(0)
 if Path(sys.argv[0]).name == 'xray':
     assert args[:3] == ['run', '-test', '-config'] and len(args) == 4
     candidate = Path(args[3]); assert candidate.parent == path.parent and candidate.name.startswith('.rebuild-family-')
@@ -158,6 +163,7 @@ async function fixture(t, profile = 'main', authorityChanges = {}, attest = true
     put(join(root, directLock, 'cc-agent.service'), '[Service]\nExecStart=/usr/local/bin/cc-agent\n');
     put(join(root, '/usr/local/bin/xray'), script, 0o755);
     put(join(root, '/usr/bin/systemctl'), script, 0o755);
+    put(join(root, '/usr/bin/ss'), script, 0o755);
     put(join(root, 'epoch'), '0');
     put(join(root, 'calls'), '');
     const mode = mode => put(join(root, 'control'), JSON.stringify({ unit: unitNames[profile], mode }));
@@ -384,6 +390,80 @@ test('distinguishes verified remote failure after publication from loss/malforme
 });
 
 const id = n => n.toString(16).padStart(24, '0');
+
+const bytes = config => Buffer.from(JSON.stringify(config) + '\n');
+function reverseEditImage(profile, dual, port, sni = 'old.example', fingerprint = 'chrome') {
+    const listener = profile === 'main';
+    const kind = listener ? 'conn' : 'dial';
+    const rows = (dual ? [6, 4] : [4]).map(family => {
+        const prefix = family === 6 ? 'v6-' : '';
+        const address = family === 6 ? '2001:db8::42' : '192.0.2.42';
+        const auth = { id: family === 6 ? 'cdb250f4-1f22-40b8-b87d-c3d717d1ac33' : '129a0000-0000-4000-8000-000000000042',
+            reverse: { tag: `${prefix}rebuild-rp-${listener ? 'egress' : 'ingress'}-00000042` } };
+        return { tag: `${prefix}rebuild-rp-${kind}-00000042`, protocol: 'vless',
+            ...(listener ? { listen: dual ? address : '0.0.0.0', port,
+                settings: { clients: [auth], decryption: 'none' } }
+                : { settings: { address, port, encryption: 'none', ...auth } }),
+            streamSettings: { network: 'tcp', security: 'reality',
+                ...(listener && family === 6 && { sockopt: { v6only: true } }),
+                realitySettings: listener ? { serverNames: [sni], dest: 'old.example:443', privateKey: 'unchanged', shortIds: [''] }
+                    : { serverName: sni, fingerprint, publicKey: 'unchanged', shortId: '' } } };
+    });
+    const peer = { tag: 'unrelated', listen: '127.0.0.1', port: 51483, protocol: 'dokodemo-door' };
+    return { inbounds: [peer, ...(listener ? rows : [])], outbounds: listener ? [] : rows, routing: { rules: [{ outboundTag: 'block' }] } };
+}
+
+test('typed reverse TCP port and REALITY edits install and invert on the selected profiles', async t => {
+    const linkEditId = id(0x42);
+    for (const profile of ['main', 'bridge']) {
+        const f = await fixture(t, profile);
+        const neighbor = stamp(f.neighbor);
+        for (const [dual, port, sni, fingerprint] of [[false, 51481], [true, 51481], [true, 51480, 'new.example', 'firefox']]) {
+            const before = bytes(reverseEditImage(profile, dual, 51480));
+            const after = bytes(reverseEditImage(profile, dual, port, sni, fingerprint));
+            fs.writeFileSync(f.path, before);
+            assert.equal(await f.replace({ linkEditId, before, after }), true);
+            assert.deepEqual(fs.readFileSync(f.path), after);
+            assert.equal(await f.replace({ linkEditId, before: after, after: before }), true);
+            assert.deepEqual(fs.readFileSync(f.path), before);
+        }
+        assert.equal(stamp(f.neighbor), neighbor);
+        assert.deepEqual(fs.readdirSync(dirname(f.path)), ['config.json']);
+        assert.equal(f.calls().filter(line => line === `restart ${unitNames[profile]}`).length, 6);
+    }
+});
+
+test('typed reverse link edit refuses ambiguous selectors and unrelated or unsafe mutations before staging', async t => {
+    const f = await fixture(t);
+    const linkEditId = id(0x42), old = reverseEditImage('main', true, 51480), before = bytes(old);
+    fs.writeFileSync(f.path, before);
+    const valid = reverseEditImage('main', true, 51481), after = bytes(valid);
+    for (const scope of [{ linkEditId: `${linkEditId}\n` }, { linkEditId: null }, { linkEditId, pathLinkId: linkEditId }])
+        await assert.rejects(f.replace({ ...scope, before, after }), { code: 'REBUILD_FAMILY_PROFILE_INVALID' });
+    for (const scope of [{}, { pathLinkId: linkEditId }, { linkEditId: id(0x43) }])
+        await assert.rejects(f.replace({ ...scope, before, after }), refused('family-delta'));
+    for (const mutate of [
+        cfg => { cfg.inbounds[1].port = 51480; },
+        cfg => { cfg.inbounds[1].port = cfg.inbounds[2].port = 51483; },
+        cfg => { cfg.inbounds[1].listen = '::'; },
+        cfg => { cfg.inbounds[1].streamSettings.realitySettings.privateKey = 'new-key'; },
+        cfg => { cfg.inbounds[1].settings.clients[0].id = '129a0000-0000-4000-8000-000000000043'; },
+        cfg => { cfg.inbounds[0].port++; },
+        cfg => { cfg.routing.rules[0].outboundTag = 'different'; },
+        cfg => { cfg.inbounds.push(cfg.inbounds[1]); },
+    ]) {
+        const candidate = structuredClone(valid);
+        mutate(candidate);
+        await assert.rejects(f.replace({ linkEditId, before, after: bytes(candidate) }), refused('family-delta'));
+    }
+    await assert.rejects(f.replace({ linkEditId, before, after: bytes(reverseEditImage('main', true, 51480, 'new.example:443')) }),
+        refused('family-delta'));
+    f.mode('port-occupied');
+    await assert.rejects(f.replace({ linkEditId, before, after }), refused('family-delta'));
+    assert.deepEqual(f.calls(), []);
+    assert.deepEqual(fs.readFileSync(f.path), before);
+});
+
 function composeToggle(pathLinkId, mode, ipVersion, pinned = false) {
     const [portal, relay, gateway, other] = ['portal', 'relay', 'bridge', 'bridge'].map((cascadeRole, i) => ({
         _id: id(i + 1), cascadeRole, type: 'xray', active: true, ip: `192.0.2.${i + 1}`,

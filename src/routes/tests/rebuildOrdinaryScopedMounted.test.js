@@ -247,11 +247,12 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
                     assert.ok(before.equals(row(profile).bytes));
                     return fixture.busy && profile === 'main' ? 'main-writer' : true;
                 },
-                async replaceFamilyProfile({profile,before,after,generation,verify,onDispatch}) {
+                async replaceFamilyProfile({profile,before,after,generation,verify,onDispatch,linkEditId,pathLinkId}) {
                     await verify();
                     const prior = row(profile);
                     assert.ok(prior.bytes.equals(before));
                     assert.equal(generation, prior.native.join(':'));
+                    fixture.onReplace?.({ id, profile, linkEditId, pathLinkId });
                     onDispatch();
                     events.push(`family:${id}:${profile}`);
                     if (profile === 'bridge' && fixture.rejectBridge) {
@@ -265,6 +266,7 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
                 },
                 async checkFamilyReadiness(input) {
                     events.push(`ready:${id}:${input.profile}`);
+                    fixture.onReady?.(id, input);
                     return !fixture.failReady || !events.some(event => event.endsWith(':bridge') && event.startsWith('family:'));
                 },
             }),
@@ -1441,6 +1443,93 @@ for (const fault of ['degraded', 'both', 'stale', 'rollback', 'lost', 'roundtrip
     });
 }
 
+test('mounted dual-stack edit isolates a pinned path from an installed sibling L2TP relay', async t => {
+    const { stockFamilyFixture } = require('../../services/tests/helpers/stockOrdinaryFamily');
+    const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+    const { pathGroupFor } = require('../../services/rebuildPathGroup');
+    const { fixture, relay, desired } = stockFamilyFixture();
+    const sibling = fixture.composition.nodes.find(card => card.cascadeRole === 'relay' && card !== relay);
+    const gateway = fixture.composition.nodes.find(card => card._id === desired.bridgeNode);
+    gateway.ipv6 = '2001:4860::202';
+    const state = {
+        node: sibling._id, status: 'installed', desiredState: 'installed',
+        routingMode: 'follow-relay', routingVersion: 1, tproxyPort: 18000, secretRevision: 1,
+        rebuildInstallToken: 'a'.repeat(32), rebuildMachineId: sibling.ssh.machineId,
+        clientCidr: '172.31.32.0/24', fwmark: 64, routeTable: 118,
+    };
+    fixture.composition.followRelayStates = [state];
+    const applied = composeRebuildProfiles({ ...fixture.composition, links: fixture.links.map(link =>
+        link === desired ? { ...link, ipVersion: 4 } : link) });
+    fixture.current = applied.map(({ config, ...row }) => ({ ...row, bytes: Buffer.from(JSON.stringify(config)) }));
+    Object.assign(desired, { ipVersion: 4, dualStack: true, returnDelaySec: 10 });
+    desired.pathGroup = pathGroupFor(desired);
+    let controller={bootId:'00000000-0000-4000-8000-000000000001',generation:null,
+        config:null,enabled:false,running:false};
+    let generation=0;
+    fixture.controller = (id,{verify}) => ({
+        async preflight(){assert.equal(id,relay._id);return controller;},
+        async inspect(){assert.equal(id,relay._id);return controller;},
+        async apply(plan){
+            await verify();
+            assert.deepEqual(plan.before,controller);
+            if(plan.action==='keep')return null;
+            const before=controller;
+            controller={...before,config:plan.config,enabled:!!plan.config,running:!!plan.config,
+                generation:String(++generation).padStart(32,'0')};
+            return {before,after:controller};
+        },
+        async status(groupId){
+            assert.equal(groupId,String(desired._id));
+            return {controller:'running',activeFamily:6,observedAt:new Date().toISOString(),
+                paths:[{family:6,ok:true},{family:4,ok:true}]};
+        },
+    });
+    const attestOptions = [];
+    const mounted = await mountStockScoped(t, () => assert.fail('selector writer'), {
+        business: true, fixture, faults: { state: { node: sibling._id, fields: state }, attestOptions },
+    });
+    const {createAppliedLinkScopeSnapshot,COLLECTION}=require('../../services/rebuildShortLinkScope');
+    const nodes=[...mounted.store.current.nodes.values()].map(row=>BSON.deserialize(raw(row)));
+    const links=[...mounted.store.current.links.values()].map(row=>BSON.deserialize(raw(row)));
+    const opening=links.find(row=>String(row._id)===String(desired._id));
+    for(const key of ['dualStack','pathGroup','returnDelaySec','rebuildDesiredEdited'])delete opening[key];
+    opening.status='deployed';
+    const snapshot=createAppliedLinkScopeSnapshot({nodes,links,observed:[...mounted.bySlot.values()],composition:fixture.composition});
+    mounted.store.current[COLLECTION].set(snapshot._id,snapshot);
+    const linkId=String(desired._id);
+    const affected=[relay._id,gateway._id].sort();
+    const others=()=>[...mounted.bySlot.values()].filter(({nodeId})=>!affected.includes(nodeId))
+        .map(({sha256,native})=>[sha256,...native]);
+    const initialOthers=others();
+    const testEdit=async dual=>{
+        const response=await mounted.send('/rebuild/preview',{linkId});
+        assert.equal(response.status,200,response.body.error?.code);
+        if(dual)assert.deepEqual(response.body.ipv6Checks?.map(({family,ok})=>[family,ok]),[[6,true],[4,true]]);
+        assert.equal(response.body.allowed,true,response.body.transitRefusal??response.body.ipv6Refusal);
+        const assertAttested=()=>assert.deepEqual([...new Set(attestOptions.splice(0).map(([id])=>id))].sort(),affected);
+        assertAttested();
+        const applied=await mounted.send(`/links/${linkId}/deploy`,{expectedPreview:response.body.previewId});
+        assert.equal(applied.status,200,applied.body.error?.code);
+        assert.equal(applied.body.status,'succeeded');
+        assertAttested();
+        assert.deepEqual(others(),initialOthers);
+        assert.equal(mounted.owner,undefined);
+    };
+    await testEdit(true);
+    let draft=mounted.store.current.links.get(linkId);
+    for(const key of ['dualStack','pathGroup','returnDelaySec'])delete draft[key];
+    draft.rebuildDesiredEdited=true;
+    draft.status='pending';
+    await testEdit(false);
+    draft=mounted.store.current.links.get(linkId);
+    const port=desired.tunnelPort+77;
+    draft.tunnelPort=new BSON.Int32(port);
+    draft.rebuildDesiredEdited=true;
+    draft.status='pending';
+    await testEdit(false);
+    assert.equal(Number(mounted.store.current.links.get(linkId).rebuildApplied.port),port);
+});
+
 for (const initialFamily of [4, 6]) {
     const targetFamily = initialFamily === 4 ? 6 : 4;
     test(`mounted pinned reverse family IPv${initialFamily} → IPv${targetFamily} requires a BRIDGE write`, async t => {
@@ -1541,6 +1630,159 @@ for (const fault of ['bridge', 'lost', 'other edit', 'lost pin', 'profile drift'
         assert.equal(!!mounted.owner, fault === 'lost' || fault === 'readiness');
         assert.equal(mounted.store.commits.length,0);
         assert.equal(mounted.store.current.links.get(linkId).status,'pending');
+    });
+}
+
+const reverseLinkEdits = [
+    ['tunnelPort', 51900, true],
+    ['realitySni', ['another-cover.invalid', 'cover.invalid'], true],
+    ['realityFingerprint', 'firefox', false],
+];
+for (const [dual, field, value, mainChanges] of [false, true].flatMap(dual => reverseLinkEdits.map(row => [dual, ...row]))) {
+    test(`mounted pinned reverse link applies and restores ${field}${dual ? ' with settled dual-stack' : ''}`, async t => {
+        const { stockFamilyFixture } = require('../../services/tests/helpers/stockOrdinaryFamily');
+        const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+        const { appliedLink } = require('../../services/rebuildAppliedLink');
+        const { fixture, relay, desired } = stockFamilyFixture();
+        desired.ipVersion = 4;
+        const linkId = String(desired._id), relayId = String(relay._id), exitId = String(desired.bridgeNode);
+        const controllerReads = [];
+        if (dual) {
+            const { pathGroupFor } = require('../../services/rebuildPathGroup');
+            const { controllerConfigs } = require('../../services/rebuildPathProfiles');
+            fixture.composition.nodes.find(card => card._id === desired.bridgeNode).ipv6 = '2001:4860::202';
+            Object.assign(desired, { dualStack: true, returnDelaySec: 10 });
+            desired.pathGroup = pathGroupFor(desired);
+            desired.rebuildAppliedPathGroup = { ...desired.pathGroup, returnDelaySec: 10 };
+            const installed = composeRebuildProfiles(fixture.composition);
+            fixture.current = installed.map(({ config, ...row }) => ({ ...row, bytes: Buffer.from(JSON.stringify(config)) }));
+            const config = controllerConfigs(installed, fixture.links).get(relayId);
+            fixture.controller = id => {
+                assert.equal(id, relayId);
+                return {
+                    async inspect() {
+                        return { bootId: '00000000-0000-4000-8000-000000000001', generation: 'a'.repeat(32),
+                            config, enabled: true, running: true };
+                    },
+                    preflight: () => assert.fail('controller write preflight'),
+                    apply: () => assert.fail('controller write'),
+                    rollback: () => assert.fail('controller rollback'),
+                    async status(groupId) {
+                        assert.equal(groupId, linkId);
+                        controllerReads.push(groupId);
+                        return { controller: 'running', activeFamily: 6, observedAt: new Date().toISOString(),
+                            paths: [{ family: 6, ok: true }, { family: 4, ok: true }] };
+                    },
+                };
+            };
+        }
+        const original = desired[field];
+        desired[field] = value;
+        const writes = [], ports = [];
+        fixture.onReplace = args => writes.push(args);
+        fixture.onReady = (id, input) => { if (id === relayId) ports.push(input.port); };
+        const mounted = await mountStockScoped(t, () => assert.fail('selector writer'), { business: true, fixture });
+        const before = [...mounted.bySlot].map(([key, row]) => [key, row.sha256, ...row.native]);
+        const cards = [...mounted.store.current.nodes.values()].map(raw);
+        const touched = new Set([...(mainChanges ? [`${relayId}:main`] : []), `${exitId}:bridge`]);
+        const steps = [...touched].map(key => {
+            const [nodeId, profile] = key.split(':');
+            return { nodeId, profile };
+        });
+        const oldPort = desired.rebuildApplied.port;
+        const newPort = desired.tunnelPort;
+        async function apply(fromPort, toPort, snapshotRead=false) {
+            const dialerOnly=snapshotRead&&!mainChanges;
+            writes.length = ports.length = controllerReads.length = 0;
+            const preview = await mounted.send('/rebuild/preview', { linkId });
+            assert.equal(preview.status, 200, preview.body.error?.code);
+            assert.equal(preview.body.allowed, true, preview.body.transitRefusal ?? preview.body.ipv6Refusal);
+            assert.ok(!preview.body.clientChanges?.length);
+            assert.deepEqual(preview.body.familyRestarts, steps);
+            if (dual&&!dialerOnly) {
+                assert.deepEqual(preview.body.pathControllers, [{ nodeId: relayId, action: 'keep' }]);
+                assert.deepEqual(preview.body.ipv6Checks.map(({ family, ok, port }) => [family, ok, port]), [[6, true, toPort], [4, true, toPort]]);
+                assert.deepEqual(controllerReads, [linkId]);
+            } else if(dialerOnly){
+                assert.equal(preview.body.pathControllers,undefined);
+                assert.deepEqual(ports,[]);
+                assert.deepEqual(controllerReads,[]);
+            } else assert.deepEqual(ports, [fromPort]);
+            assert.deepEqual(writes, []);
+            const oldEpoch = mounted.store.current.links.get(linkId).rebuildApplyEpoch;
+            const result = await mounted.send(`/links/${linkId}/deploy`, { expectedPreview: preview.body.previewId });
+            assert.equal(result.status, 200, result.body.error?.code);
+            assert.deepEqual(writes, steps.map(({ nodeId, profile }) => ({ id: nodeId, profile, linkEditId: linkId, pathLinkId: undefined })));
+            if(dialerOnly){
+                assert.deepEqual(ports,[]);
+                assert.deepEqual(controllerReads,[]);
+            } else if (dual) {
+                assert.deepEqual(ports, []);
+                assert.ok(controllerReads.length >= 4);
+            } else {
+                assert.equal(ports.at(-1), toPort);
+                assert.ok(ports.slice(0, -1).every(port => port === fromPort));
+            }
+            const saved = BSON.deserialize(raw(mounted.store.current.links.get(linkId)));
+            assert.equal(saved.rebuildDesiredEdited, undefined);
+            assert.deepEqual(saved.rebuildApplied, appliedLink(saved));
+            assert.deepEqual(saved.rebuildAppliedPathGroup, desired.rebuildAppliedPathGroup);
+            assert.equal(saved.rebuildApplied.port, toPort);
+            assert.notEqual(saved.rebuildApplyEpoch, oldEpoch);
+            assert.equal(saved.rebuildAppliedMainSha256, mounted.bySlot.get(`${relayId}:main`).sha256);
+            assert.deepEqual([...mounted.store.current.nodes.values()].map(raw), cards);
+            assert.equal(mounted.owner, undefined);
+        }
+        await apply(oldPort, newPort);
+        const forward = composeRebuildProfiles(fixture.composition);
+        for (const [index, [key, row]] of [...mounted.bySlot].entries()) {
+            const target = forward.find(({ nodeId, profile }) => `${nodeId}:${profile}` === key);
+            assert.deepEqual(JSON.parse(row.bytes), target.config);
+            assert.equal(row.sha256 !== before[index][1], touched.has(key));
+            assert.equal(row.native[2] !== before[index].at(-1), touched.has(key));
+        }
+        const inverse = mounted.store.current.links.get(linkId);
+        inverse[field] = field === 'tunnelPort' ? new BSON.Int32(original) : original;
+        inverse.status = 'pending';
+        inverse.rebuildDesiredEdited = true;
+        await apply(newPort, oldPort, true);
+        assert.deepEqual([...mounted.bySlot].map(([key, row]) => [key, row.sha256]), before.map(row => row.slice(0, 2)));
+        assert.equal(mounted.store.commits.length, 2);
+    });
+}
+
+for (const fault of ['mixed port and REALITY edit', 'changed REALITY destination', 'wrong applied port', 'unselected preimage drift', 'stale peer generation']) {
+    test(`mounted pinned reverse link refuses ${fault}`, async t => {
+        const { fixture, desired } = require('../../services/tests/helpers/stockOrdinaryFamily').stockFamilyFixture();
+        const linkId = String(desired._id);
+        desired.ipVersion = 4;
+        desired.tunnelPort = 51900;
+        if (fault === 'mixed port and REALITY edit') desired.realitySni = ['another-cover.invalid'];
+        if (fault === 'changed REALITY destination') desired.realityDest = 'another-cover.invalid:443';
+        if (fault === 'wrong applied port') desired.rebuildApplied.port++;
+        const mounted = await mountStockScoped(t, () => assert.fail('selector writer'), { business: true, fixture });
+        const unselected = mounted.bySlot.get(`${fixture.composition.nodes[0]._id}:bridge`);
+        if (fault === 'unselected preimage drift') {
+            const profile = JSON.parse(unselected.bytes);
+            profile.log.loglevel = 'debug';
+            unselected.bytes = Buffer.from(JSON.stringify(profile));
+            unselected.sha256 = sha(unselected.bytes);
+        }
+        const preview = await mounted.send('/rebuild/preview', { linkId });
+        assert.equal(preview.status, 200);
+        if (fault === 'stale peer generation') {
+            assert.equal(preview.body.allowed, true, preview.body.transitRefusal);
+            unselected.native[2] = '99999';
+            const apply = await mounted.send(`/links/${linkId}/deploy`, { expectedPreview: preview.body.previewId });
+            assert.equal(apply.status, 409);
+        } else {
+            assert.equal(preview.body.allowed, false);
+            assert.equal(preview.body.transitRefusal, ordinaryScopedReasons.PREDECESSOR);
+        }
+        assert.equal(mounted.events.some(event => event.startsWith('family:') || event === 'unexpected-effect'), false);
+        assert.equal(mounted.store.commits.length, 0);
+        assert.equal(mounted.store.current.links.get(linkId).rebuildDesiredEdited, true);
+        assert.equal(mounted.owner, undefined);
     });
 }
 

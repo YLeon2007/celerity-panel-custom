@@ -22,6 +22,7 @@ const error = code => Object.assign(new Error(code), {code});
 const need = (condition, code='REBUILD_PREVIEW_CHANGED') => { if (!condition) throw error(code); };
 const slot = row => `${row.nodeId}:${row.profile}`;
 const id = row => String(row._id);
+const normalizedReceipt = receipt => ({...receipt,listener:String(receipt.listener)});
 const unique = (rows, tag) => {
     const matches = rows.filter(row => row.tag === tag);
     need(matches.length === 1);
@@ -88,13 +89,39 @@ function predecessor({composition, anchor, preimages, candidates, links}) {
     return {familyRestarts,checks:[...checks.values()],to,from,listener,linkId};
 }
 
+function planPinnedFamily(input) {
+    const {connectionPredecessor,pathPredecessor} = require('./rebuildPathCutover');
+    if (!input.controllerMaintenance && input.anchor.rebuildDesiredEdited === true) {
+        try { return connectionPredecessor(input); }
+        catch { /* The family and path transitions prove their own predecessors. */ }
+    }
+    return input.pathMode ? pathPredecessor(input) : predecessor(input);
+}
+
 async function inspectPinnedFamily(input) {
     const {composition, links, Node, Link, verify, verifyOwner, transports, retain, checkSnapshot, invalidate,
         coreIdentities, linkVersion, preview, recheckCores, controllerMaintenance} = input;
     let refusal = reason.PREDECESSOR;
     try {
-        const {familyRestarts,checks,to,from,listener,linkId,path} = input.pathMode
-            ? require('./rebuildPathCutover').pathPredecessor(input) : predecessor(input);
+        const {prepareControllers} = require('./rebuildPathCutover');
+        const transition = planPinnedFamily(input);
+        const {familyRestarts,to,from,listener,linkId,linkEdit} = transition;
+        let {checks,path} = transition;
+        need(input.canInspectPinnedScope?.({familyRestarts,checks,path,listener,linkEdit}) !== false);
+        const short = input.shortScope;
+        if (short) {
+            const active = new Set(short.nodeIds);
+            need(equal([...transports.keys()].sort(), short.nodeIds));
+            checks = checks.filter(check => active.has(check.nodeId));
+            if (path) {
+                for (const nodeId of new Set([...path.prior.keys(),...path.desired.keys()])) {
+                    if (!active.has(nodeId)) need(equal(path.prior.get(nodeId), path.desired.get(nodeId)));
+                }
+                const filter = rows => new Map([...rows].filter(([nodeId]) => active.has(nodeId)));
+                path = {...path,prior:filter(path.prior),desired:filter(path.desired)};
+                if (!path.prior.size && !path.desired.size) path = undefined;
+            }
+        }
         const settledPath = path && equal(path.receipt, path.applied) && familyRestarts.length === 0;
         if (controllerMaintenance) need(settledPath);
         // An unchanged link can also repair or update its installed controller.
@@ -123,12 +150,19 @@ async function inspectPinnedFamily(input) {
         refusal = reason.PROFILE_PREIMAGE;
         for (const card of composition.nodes) {
             const nodeId = id(card), transport = transports.get(nodeId);
+            if (!transport && short) {
+                for (const profile of ['main','bridge']) {
+                    const key = `${nodeId}:${profile}`;
+                    expected.set(key,[digest(JSON.stringify(from.get(key))),null]);
+                }
+                continue;
+            }
             const pins = await observeProfilePins(transport);
             for (const [index,profile] of ['main','bridge'].entries()) {
                 const key = `${nodeId}:${profile}`, [sha,gen] = pins[index];
                 const bytes = await transport.readOrdinaryScopedProfile(profile,sha);
                 need(Buffer.isBuffer(bytes) && digest(bytes) === sha && equal(JSON.parse(bytes),from.get(key)));
-                if (profile === 'main' && nodeId === listener) need(links.filter(row=>String(row.portalNode) === nodeId)
+                if (profile === 'main' && (nodeId === listener || linkEdit)) need(links.filter(row=>String(row.portalNode) === nodeId)
                     .every(row=>row.rebuildAppliedMainSha256 === sha));
                 expected.set(key,[sha,gen.join(':')]);
                 if (familyRestarts.some(step=>slot(step) === key)) images.set(key,{before:bytes,after:Buffer.from(JSON.stringify(to.get(key)))});
@@ -155,7 +189,9 @@ async function inspectPinnedFamily(input) {
                 if (previous ? check.beforeDual : check.afterDual) continue;
                 const transport = transports.get(check.nodeId);
                 need(await measure('native-readiness',check.nodeId,
-                    ()=>transport.checkFamilyReadiness({...check, address:previous && check.previousAddress || check.address}),
+                    ()=>transport.checkFamilyReadiness({...check,
+                        address:previous ? check.previousAddress ?? check.address : check.address,
+                        port:previous ? check.previousPort ?? check.port : check.port}),
                     {success:value=>value===true}) === true,
                     'REBUILD_READBACK_MISMATCH');
             }
@@ -169,10 +205,11 @@ async function inspectPinnedFamily(input) {
                 before:images.get(key).before,generation:expected.get(key)[1]});
             need(inspection === true);
         }
-        const controllers=path && await require('./rebuildPathCutover').prepareControllers(path,transports,verifyOwner,listener);
+        const controllers=path && await prepareControllers(path,transports,verifyOwner,linkEdit ? undefined : listener);
         refusal = reason.PATH_READINESS;
         await ready(true);
-        const binding = digest(linkSnapshotBytes({kind:path?'path-group-v1':'reverse-family-v1', linkId, linkVersion, familyRestarts,
+        if (linkEdit && path?.receipt) await controllers.ready({groupId:linkId});
+        const binding = digest(linkSnapshotBytes({kind:linkEdit?'reverse-link-edit-v1':path?'path-group-v1':'reverse-family-v1', linkId, linkVersion, familyRestarts,
             ...(controllerOnly && { controllerOnly: true }),
             ...(controllers&&{controllers:controllers.binding}),
             roster:composition.nodes.map(card=>[id(card),mainCardBinding(card)]).sort(), cores:[...coreIdentities].sort(),
@@ -189,7 +226,8 @@ async function inspectPinnedFamily(input) {
                 const generation = expected.get(key)[1];
                 let dispatched = false, failure;
                 try {
-                    need(await transport.replaceFamilyProfile({profile:step.profile,before,after,generation,verify:verifyOwner,...(path&&{pathLinkId:linkId}),
+                    need(await transport.replaceFamilyProfile({profile:step.profile,before,after,generation,verify:verifyOwner,
+                        ...(linkEdit ? {linkEditId:linkId} : path && {pathLinkId:linkId}),
                         onDispatch(){ dispatched=true; }}) === true && dispatched);
                 } catch (e) {
                     if (e.remoteOutcomeUncertain || dispatched && !e.remoteProfilePublished && e.code !== 'REBUILD_FAMILY_PROFILE_REFUSED') uncertain = true;
@@ -202,19 +240,22 @@ async function inspectPinnedFamily(input) {
                 if (!inverse) done.push(step);
                 if (failure) throw failure;
             };
-            const changedSources=new Set([listener,...familyRestarts.filter(step=>step.profile==='main').map(step=>step.nodeId)]);
-            const affected = links.filter(row=>changedSources.has(String(row.portalNode)));
+            const changedSources=new Set(familyRestarts.filter(step=>step.profile==='main').map(step=>step.nodeId));
+            if (!linkEdit) changedSources.add(listener);
+            const affected = links.filter(row=>id(row) === linkId || changedSources.has(String(row.portalNode)));
             const epoch = randomBytes(16).toString('hex');
             const mainDigest=link=>expected.get(`${link.portalNode}:main`)[0];
+            const settledLink = appliedLink(input.anchor);
             try {
                 await estate();
                 await recheckCores();
                 await badges();
                 await controllers?.inspect();
+                if (linkEdit && path?.receipt) await controllers.ready({groupId:linkId});
                 for (const step of familyRestarts) await replace(step);
                 await estate();
                 await controllers?.apply();
-                await controllers?.ready();
+                await controllers?.ready(linkEdit && path?.receipt ? {groupId:linkId} : undefined);
                 await ready(false);
                 await estate();
                 if(controllerOnly){
@@ -227,7 +268,7 @@ async function inspectPinnedFamily(input) {
                     await badges(session);
                     for (const link of affected) {
                         const mainSha=mainDigest(link);
-                        const update = id(link) === linkId ? {$set:{...unverified,rebuildApplyEpoch:epoch,
+                        const update = id(link) === linkId ? {$set:{...unverified,rebuildApplyEpoch:epoch,rebuildApplied:settledLink,
                             ...(path?.receipt && {rebuildAppliedPathGroup:path.receipt}),
                             rebuildAppliedMainSha256:mainSha},$unset:{rebuildDesiredEdited:'',rebuildReverseObservation:'',
                                 ...(path&&!path.receipt&&{rebuildAppliedPathGroup:''})}}
@@ -236,13 +277,18 @@ async function inspectPinnedFamily(input) {
                             rebuildAppliedMainSha256:link.rebuildAppliedMainSha256},update,{session});
                         need(result.acknowledged === true && result.matchedCount === 1,'REBUILD_LINK_CHANGED');
                     }
+                    await input.stageSnapshot?.(session, [...expected].map(([key,[sha256]]) => {
+                        const [nodeId,profile] = key.split(':');
+                        return {nodeId,profile,sha256};
+                    }));
                     await verifyOwner();
                 },()=>{committing=true;});
                 await verifyOwner();
                 const saved = await Link.find({_id:{$in:affected.map(row=>row._id)}})
-                    .select('+rebuildAppliedMainSha256 +rebuildApplyEpoch +rebuildDesiredEdited +rebuildAppliedPathGroup').read('primary').readConcern('majority').lean();
+                    .select('+rebuildApplied +rebuildAppliedMainSha256 +rebuildApplyEpoch +rebuildDesiredEdited +rebuildAppliedPathGroup').read('primary').readConcern('majority').lean();
                 need(saved.length === affected.length && saved.every(row=>row.rebuildAppliedMainSha256 === mainDigest(row)) &&
                     saved.some(row=>id(row) === linkId && row.rebuildApplyEpoch === epoch && !row.rebuildDesiredEdited &&
+                        row.rebuildApplied && equal(normalizedReceipt(row.rebuildApplied),normalizedReceipt(settledLink)) &&
                         (!path||equal(row.rebuildAppliedPathGroup,path.receipt))));
                 await invalidate();
                 return {status:'applied'};
@@ -253,7 +299,7 @@ async function inspectPinnedFamily(input) {
                     try {
                         for (const step of done.reverse()) await replace(step,true);
                         await controllers?.rollback();
-                        await controllers?.ready();
+                        await controllers?.ready(linkEdit && path?.receipt ? {groupId:linkId} : undefined);
                         await ready(true);
                         await estate();
                     } catch { uncertain=true; }
@@ -269,4 +315,4 @@ async function inspectPinnedFamily(input) {
     } catch { return refusal; }
 }
 
-module.exports = {inspectPinnedFamily};
+module.exports = {inspectPinnedFamily,planPinnedFamily};

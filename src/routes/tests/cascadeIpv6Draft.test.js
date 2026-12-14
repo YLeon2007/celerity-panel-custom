@@ -31,7 +31,7 @@ const bridge = '2'.repeat(24);
 const id = '3'.repeat(24);
 const base = { name: 'Draft', portalNodeId: portal, bridgeNodeId: bridge, tunnelSecurity: 'none' };
 
-function fixture(t, listener, { pinned = false } = {}) {
+function fixture(t, listener, { pinned = false, resolveFingerprint = link => link.realityFingerprint } = {}) {
     const env = { C3_REBUILD_ENABLED: 'true' };
     const previous = process.env.C3_REBUILD_ENABLED;
     process.env.C3_REBUILD_ENABLED = 'true';
@@ -41,7 +41,8 @@ function fixture(t, listener, { pinned = false } = {}) {
     });
     let row, held = false, effects = [];
     const nodes = [{ _id: portal, cascadeRole: 'portal' }, { _id: bridge, cascadeRole: 'bridge' }].map(node => ({
-        ...node, type: 'xray', active: true, ip: '192.0.2.1', ...((listener === 'both' || node._id === listener) && { ipv6: '2001:db8::7' }),
+        ...node, type: 'xray', active: true, port: 20443, ip: '192.0.2.1',
+        ...((listener === 'both' || node._id === listener) && { ipv6: '2001:db8::7' }),
     }));
     const chain = val => ({ select() { return this; }, sort() { return this; }, populate() { return this; },
         limit() { return this; }, read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; },
@@ -69,7 +70,7 @@ function fixture(t, listener, { pinned = false } = {}) {
     t.mock.method(Link.prototype, 'save', async function (options) {
         assert.ok(held);
         await this.validate();
-        const next = this.toObject();
+        const next = this.toObject({ transform: !options?.pathsToSave });
         if (!options?.pathsToSave) row = next;
         else for (const field of new Set(this.modifiedPaths().map(path => path.split('.')[0]))) {
             assert.ok(options.pathsToSave.includes(field), `unexpected draft write: ${field}`);
@@ -84,7 +85,11 @@ function fixture(t, listener, { pinned = false } = {}) {
         held = true;
         try { return await fn(async () => { assert.ok(held); }); } finally { held = false; }
     } }, execute: async input => { effects.push(input.preview ? 'preview' : 'apply'); return { allowed: false }; },
-    verifyDraftKcp() { assert.fail('mKCP host check ran'); } };
+    verifyDraftKcp() { assert.fail('mKCP host check ran'); }, async verifyDraftRealityFingerprint(link, verify) {
+        await verify();
+        effects.push('fingerprint-check');
+        return resolveFingerprint(link);
+    } };
     t.mock.method(rebuildService, 'createRebuildService', () => service);
     const app = express();
     app.use('/api/cascade', routerForRebuild({ env, service, Link, Node }));
@@ -181,11 +186,11 @@ test('POST dualStack requires IPv6 at both endpoints in either direction', async
     assert.deepEqual(f.effects, []);
 });
 
-test('a relay-pinned link may switch only its address family; other tunnel edits stay refused', async t => {
+test('relay-pinned family drafts stay isolated from other tunnel edits', async t => {
     const f = fixture(t, portal, { pinned: true });
     assert.equal((await f.send('POST', { ...base, mode: 'reverse' })).status, 200);
     assert.equal(f.row().ipVersion, undefined);
-    for (const body of [{ tunnelPort: 20000 }, { ipVersion: 6, tunnelPort: 20000 }, { ipVersion: 6, realityFingerprint: 'chrome' }]) {
+    for (const body of [{ tunnelPort: 20000, tcpNoDelay: false }, { ipVersion: 6, tunnelPort: 20000 }, { ipVersion: 6, realityFingerprint: 'chrome' }]) {
         const refused = await f.send('PUT', body);
         assert.equal(refused.status, 409, JSON.stringify(refused));
         assert.equal(refused.body.error.code, 'REBUILD_EXIT_IN_USE');
@@ -198,6 +203,51 @@ test('a relay-pinned link may switch only its address family; other tunnel edits
     assert.equal((await f.send('PUT', { ipVersion: 4 })).status, 200);
     assert.equal(f.row().ipVersion, 4);
     assert.deepEqual(f.effects, ['save', 'save', 'save']);
+});
+
+test('a pinned reverse TCP draft saves only port, SNI and verified fingerprint and still requires Apply', async t => {
+    const f = fixture(t, 'both', { pinned: true });
+    assert.equal((await f.send('POST', { ...base, mode: 'reverse' })).status, 200);
+    Object.assign(f.row(), { tunnelSecurity: 'reality', realitySni: ['old.example'], realityFingerprint: 'chrome',
+        realityDest: 'cover.example:443', realityPrivateKey: 'A'.repeat(43), realityPublicKey: 'B'.repeat(43), realityShortIds: [''] });
+    const preimage = { ...f.row() };
+    const fullForm = { mode: 'reverse', tunnelTransport: 'tcp', tunnelSecurity: 'reality',
+        realityDest: preimage.realityDest, realityShortIds: '', realityPrivateKey: preimage.realityPrivateKey,
+        realityPublicKey: preimage.realityPublicKey };
+    const port = await f.send('PUT', { ...fullForm, tunnelPort: 20001, autoDeploy: true });
+    assert.equal(port.status, 200, JSON.stringify(port));
+    assert.equal(port.body.status, 'awaiting_preview');
+    assert.equal(f.row().tunnelPort, 20001);
+    const reality = await f.send('PUT', { ...fullForm, realitySni: 'new.example, alternate.example', realityFingerprint: 'firefox' });
+    assert.equal(reality.status, 200, JSON.stringify(reality));
+    assert.deepEqual(f.row().realitySni, ['new.example', 'alternate.example']);
+    assert.equal(f.row().realityFingerprint, 'firefox');
+    assert.equal(f.row().rebuildDesiredEdited, true);
+    for (const key of ['realityPrivateKey', 'realityPublicKey', 'realityDest', 'realityShortIds', 'tunnelUuid'])
+        assert.deepEqual(f.row()[key], preimage[key]);
+    assert.deepEqual(f.effects, ['save', 'save', 'preview', 'fingerprint-check', 'save']);
+    const savedRow = { ...f.row() };
+    for (const tunnelPort of [20443, 61000]) {
+        const response = await f.send('PUT', { tunnelPort });
+        assert.equal(response.body.error.code, 'REBUILD_LISTENER_COLLISION');
+        assert.deepEqual(f.row(), savedRow);
+    }
+    for (const body of [{ realitySni: 'link.example:443' }, { realityFingerprint: 'unexpected' }, { tunnelPort: 20002, realitySni: 'newer.example' },
+        { tunnelPort: 20002, realityPrivateKey: 'C'.repeat(43) }, { realitySni: 'newer.example', realityShortIds: 'aa' },
+        { realitySni: 'newer.example', tunnelUuid: '00000000-0000-4000-8000-000000000000' }]) {
+        const response = await f.send('PUT', body);
+        assert.ok(response.status >= 400, JSON.stringify(response));
+        assert.deepEqual(f.row(), savedRow);
+    }
+});
+
+test('a pinned draft refuses an unexpected post-validation REALITY fingerprint', async t => {
+    const f = fixture(t, portal, { pinned: true, resolveFingerprint: () => 'safari' });
+    assert.equal((await f.send('POST', { ...base, mode: 'reverse' })).status, 200);
+    Object.assign(f.row(), { tunnelSecurity: 'reality', realitySni: ['old.example'], realityFingerprint: 'chrome' });
+    assert.equal((await f.send('PUT', { realityFingerprint: 'firefox' })).status, 400);
+    assert.equal(f.row().realityFingerprint, 'chrome');
+    assert.deepEqual(f.effects, ['save', 'fingerprint-check']);
 });
 
 test('REST refuses a v4-only listener and v6/mKCP using the effective edit values', async t => {

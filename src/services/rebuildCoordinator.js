@@ -306,7 +306,7 @@ async function runGraph(d, req, retire = false) {
             progress?.start('servers');
             const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped:relayGuard,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,extraNamingChanges,subscriberFingerprints,
                 ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership,lifecycleCard,scopedInputRefusal,survivingExits,removal,
-                ipv6Admission,ipv6Refusal,cascadePublication}=
+                ipv6Admission,ipv6Refusal,cascadePublication,shortLinkScope}=
                 await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor,removalPlan,removed));
             const publicationChanges=cascadePublication?.changes??[];
             const publicationChanged=publicationChanges.length>0;
@@ -326,6 +326,7 @@ async function runGraph(d, req, retire = false) {
             if(nodeSelected)binding.push('node',req.nodeId,lockedNodes,singleton);
             fingerprint.update(JSON.stringify(binding));
             if(cascadePublication)fingerprint.update(linkSnapshotBytes({cascadePublication:cascadePublication.binding}));
+            if(shortLinkScope)fingerprint.update(linkSnapshotBytes({shortLinkScope}));
 
             survivor?.update(JSON.stringify(['retire-survivors',binding]));
             // Even if the profiles are byte-identical, both REALITY endpoints
@@ -602,6 +603,7 @@ async function runGraph(d, req, retire = false) {
                     for(const entry of report)if(counts.has(entry.nodeId))entry.mainRestartCount=counts.get(entry.nodeId);
                 }
             }
+            if(shortLinkScope&&!ordinaryScoped&&!scopedRefusal)throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
             // An empty planner delta is not evidence: a planner may have
             // refused, or a handler/rule/BRIDGE may have drifted. Compare the
             // complete observed profile roster to the composed desired image.

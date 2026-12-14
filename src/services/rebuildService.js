@@ -213,10 +213,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             state.routingVersion === 1 && !Object.hasOwn(state, accountMapField) &&
             state.rebuildMachineId != null && state.rebuildMachineId === bindings.get(peer)?.binding.machineId);
 
-    async function observeCompositionCores({ids,links,roles,transports,preflight=(_,fn)=>fn(),anchor}){
+    async function observeCompositionCores({ids,links,roles,transports,preflight=(_,fn)=>fn(),anchor,appliedVersions}){
         const realityLinks=links.filter(link=>link.tunnelSecurity==='reality');
         const realityIds=new Set(realityLinks.flatMap(link=>Object.values(realityEndpoints(link))));
-        const coreIdentities=new Map(), endpointVersions=new Map(), subscriberVersions=new Map();
+        const coreIdentities=new Map(), endpointVersions=new Map(appliedVersions), subscriberVersions=new Map();
         for(const id of ids){
             const transport=transports.get(id);
             if(!realityIds.has(id)){
@@ -233,7 +233,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         return {coreIdentities,endpointVersions,subscriberVersions};
     }
 
-    async function prepareComposition({nodes,links,ids,states,endpointVersions,readBridgeMain,keyStore=Link}){
+    async function prepareComposition({nodes,links,ids,states,endpointVersions,readBridgeMain,appliedBridgeClients,keyStore=Link}){
         const followRelayStates=[...states.values()].map(row=>({...row,routingMode:'follow-relay',routingVersion:1}));
         const panelTls=panelTLS(), usersByNode=new Map();
         // _getUsersForNode merges explicit and group assignments using only
@@ -246,8 +246,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const prepared=await prepareLinks(keyStore,links,{env,privateInventory:true});
         // A bridge can serve its managed client interface with no assigned users.
         // Pass its presence to the generator without copying observed parameters.
-        const bridgesWithClientInbound=new Set();
-        for(const node of nodes){
+        const bridgesWithClientInbound=appliedBridgeClients??new Set();
+        for(const node of appliedBridgeClients?[]:nodes){
             const id=String(node._id);
             if(node.cascadeRole!=='bridge'||usersByNode.get(id).length)continue;
             const main=await readBridgeMain(id);
@@ -807,7 +807,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const serialEligible=env.C3_REBUILD_CHAIN_APPLY==='1'&&(!!serial||stockSerialAvailable)&&!retire&&!nodeSelected&&!req.remove&&(req.preview===true||req.expectedPreview?.length===128);
         let stockInputs, accountPorts, accountExits, checkClientAuthority, selectedMainComposition, ordinaryMainComposition, ordinaryMainAdmission;
         let ipv6Admission;
-        let scopedInputs, scopedInputRefusal;
+        let scopedInputs, scopedInputRefusal, shortScope, priorProfiles, snapshotInput;
+        const canStoreLinkSnapshot=typeof Link.db?.getClient==='function'&&typeof Link.db?.collection==='function';
+        const linkSnapshots=canStoreLinkSnapshot&&require('./rebuildShortLinkScope').createLinkScopeSnapshotStore({Link});
         let completedPreviewRoute;
         const scopedOutcomes=new WeakSet();
         const modeIssue=scopedModeIssue(env);
@@ -953,7 +955,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             (serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>
             usingTransports(ordinaryTransports,()=>usingTransports(transports,fn))),
             links:retire?observedLinks:(session,ipv6)=>{
-                const query=Link.find(nodeSelected||req.ordinaryObservation?{}:{$or:[{active:true},{rebuildDelete:true}]},null,fullLinkRead);
+                const projection=scopedRead?{schemaLevelProjections:false}:fullLinkRead;
+                const query=Link.find(nodeSelected||req.ordinaryObservation?{}:{$or:[{active:true},{rebuildDelete:true}]},null,projection);
                 return (session?query.read('primary').session(session):
                     nodeSelected||scopedRead||req.ordinaryObservation||exactRemoval||publicationConfirmed||ipv6?query.read('primary').readConcern('majority'):query).lean();
             },
@@ -1114,6 +1117,43 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     : singleton||ids.length<(pathScope?2:3)||ids.length>128||!links.length||links.length>128 ? scopedReason.COMPONENT_SCOPE : undefined);
                 const scopedMain=scopedMainRefusal===undefined;
                 states=await installedStates(ids,{});
+                const stageLinkSnapshot=async(session,observed)=>{
+                    const fresh=await Link.find({_id:{$in:links.map(row=>row._id)}},null,fullLinkRead)
+                        .read('primary').session(session).lean();
+                    await linkSnapshots.stage({nodes,links:fresh,observed,composition:snapshotInput,session});
+                };
+                const linkSnapshotCandidate=linkSnapshots&&scopedMain&&!nodeSelected&&!exactRemoval&&!plan&&
+                    !retire&&!req.remove&&!removed.length&&!transit?.blocked&&anchor?.rebuildDesiredEdited===true&&
+                    anchor.mode==='reverse'&&roles.get(String(anchor.bridgeNode))==='bridge'&&
+                    links.every(row=>!isKcp(row)&&row.tunnelSecurity!=='tls')&&
+                    [...states.values()].every(state=>!Object.hasOwn(state,accountMapField));
+                if(linkSnapshotCandidate){
+                    const {linkScopeCompositionHints,priorLinkScopeComposition,planShortLinkScope}=require('./rebuildShortLinkScope');
+                    const snapshot=await linkSnapshots.read({nodes,links});
+                    if(snapshot){
+                        const {dialerVersions,bridgesWithClientInbound}=linkScopeCompositionHints(snapshot);
+                        const current=await prepareComposition({nodes:composedNodes,links,ids,states,keyStore,
+                            endpointVersions:dialerVersions,appliedBridgeClients:bridgesWithClientInbound});
+                        try {
+                            const previous=priorLinkScopeComposition({snapshot,composition:current,linkId:String(anchor._id)});
+                            const before=compose(previous),after=compose(current);
+                            const transition=require('./rebuildPinnedFamily').planPinnedFamily({composition:current,anchor,links,
+                                preimages:before,candidates:after,pathMode:pathCutover});
+                            shortScope=planShortLinkScope({nodes,links,linkId:String(anchor._id),previous,current,before,after,snapshot,transition});
+                            priorProfiles=new Map(before.map(row=>[`${row.nodeId}:${row.profile}`,row.config]));
+                            snapshotInput=current;
+                        }catch(error){
+                            // A stored snapshot cannot justify a partial read when
+                            // another draft or unrelated profile bytes differ.
+                            if(!['REBUILD_SHORT_LINK_SCOPE_UNPROVED','REBUILD_PATH_GROUP_INVALID','REBUILD_PREVIEW_CHANGED'].includes(error?.code))throw error;
+                        }
+                    }
+                }
+                const liveIds=shortScope?.nodeIds??ids;
+                const liveCards=shortScope?nodes.filter(node=>liveIds.includes(String(node._id))):nodes;
+                const liveStates=shortScope?new Map([...states].filter(([id])=>liveIds.includes(id))):states;
+                if(shortScope&&liveStates.size)throw fail('REBUILD_L2TP_STATE_TRANSITION');
+                const liveLinks=shortScope?links.filter(link=>String(link._id)===String(anchor._id)):links;
 
                 const kcpLinks=links.filter(link=>link.tunnelTransport==='kcp');
                 let kcpVersions;
@@ -1124,9 +1164,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         await readKcpAdmission(Node,kcpLinks,nodes,await installedStates(ids)));
                 }
                 if(retire&&!req.preview&&states.has(req.nodeId))throw fail('REBUILD_L2TP_STATE_TRANSITION');
-                verifyBinding=await openTransports(nodes,states,transports,bindings,verifyLock,preflight,
+                verifyBinding=await openTransports(liveCards,liveStates,transports,bindings,verifyLock,preflight,
                     stockMain||scopedMain||pathScope&&connect===createTransport,admission,scopedMain);
-                const accountExitsByRelay=await readRelayAccountExits(L2tpUser,{states,bindings,verifyLock});
+                if(shortScope&&bindings.size)throw fail('REBUILD_L2TP_STATE_TRANSITION');
+                const accountExitsByRelay=await readRelayAccountExits(L2tpUser,{states:liveStates,bindings,verifyLock});
                 accountExits=accountExitsByRelay;
                 if(accountExitsByRelay.size)await verifyApply();
                 // Read peers before the core helper (which deliberately
@@ -1138,15 +1179,20 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 // `links` is the complete desired component, excluding both
                 // the requested removal and any retained deletion tombstones.
-                const {coreIdentities,endpointVersions,subscriberVersions}=await observeCompositionCores({ids,links,roles,transports,preflight,anchor});
-                const composition=await prepareComposition({nodes:composedNodes,links,ids,states,endpointVersions,keyStore,
+                const {coreIdentities,endpointVersions,subscriberVersions}=await observeCompositionCores({ids:liveIds,links:liveLinks,
+                    roles,transports,preflight,anchor,appliedVersions:snapshotInput?.dialerVersions});
+                if(shortScope&&[...endpointVersions].some(([id,version])=>snapshotInput.dialerVersions.get(id)!==version))
+                    throw fail('REBUILD_PREVIEW_CHANGED');
+                const composition=snapshotInput??await prepareComposition({nodes:composedNodes,links,ids,states,endpointVersions,keyStore,
                     readBridgeMain:id=>retire?baseline.get(id).main:transports.get(id).read('main')});
+                if(linkSnapshotCandidate)snapshotInput=composition;
                 const {links:preparedLinks,panelTls,usersByNode}=composition;
                 prepared=preparedLinks;
                 const hasAccountExits=[...accountExitsByRelay.values()].some(rows=>rows.some(row=>row.exit!==null));
                 const accountOptions={accountExitsByRelay:hasAccountExits?accountExitsByRelay:{},resolveAccountExit,
                     chainApply:env.C3_REBUILD_CHAIN_APPLY==='1'};
-                const ipv6Pairs=needsIpv6?planIpv6Pairs(composition,accountOptions):[];
+                const ipv6Pairs=needsIpv6?planIpv6Pairs(composition,accountOptions).filter(pair=>!shortScope||
+                    pair.check.linkId===String(anchor._id)&&liveIds.includes(pair.check.listenerId)&&liveIds.includes(pair.check.dialerId)):[];
                 const addressRefusal=ipv6AddressRefusal(ipv6Pairs);
                 if(addressRefusal&&!req.ordinaryObservation)return {ipv6Refusal:addressRefusal,cascadePublication:cascadePlan};
                 // This constructor seam supplies an independent read census only.
@@ -1195,8 +1241,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     &&profilePreview(baseline.get(p.nodeId).bridge??emptyBridge,p.config,'main').protectedChanged)){
                     throw fail('REBUILD_CLIENT_CHANGE');
                 }
-                await verifyTunnelTrust(prepared,panelTls,transports);
-                if(ipv6Pairs.length&&!req.ordinaryObservation){
+                await verifyTunnelTrust(shortScope?prepared.filter(row=>String(row._id)===String(anchor._id)):prepared,panelTls,transports);
+                if((ipv6Pairs.length||shortScope&&needsIpv6)&&!req.ordinaryObservation){
                     const {withoutNodeTelemetry}=require('./rebuildMainPublicationEvidence');
                     const pins=rows=>linkSnapshotBytes({cards:rows.map(withoutNodeTelemetry)
                         .sort((a,b)=>String(a._id).localeCompare(String(b._id)))});
@@ -1213,7 +1259,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             if(!pins(fresh).equals(cardPins))throw fail('REBUILD_PREVIEW_CHANGED');
                             const current=await installedStates(ids,{});
                             if(!isDeepStrictEqual(current,states)||!isDeepStrictEqual(await readRelayAccountExits(L2tpUser,
-                                {states:current,bindings,verifyLock}),accountExitsByRelay))throw fail('REBUILD_L2TP_STATE_TRANSITION');
+                                {states:shortScope?liveStates:current,bindings,verifyLock}),accountExitsByRelay))throw fail('REBUILD_L2TP_STATE_TRANSITION');
                         }};
                 }
                 const mismatched=new Map(nodes.map(n=>[String(n._id),inconsistentKeyTags(n)]));
@@ -1235,7 +1281,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         membershipWindow?admittedMembershipNodes:admittedClientNodes))throw fail('REBUILD_PREVIEW_CHANGED');
                     const current=await installedStates(ids,{session});
                     if(!isDeepStrictEqual(current,states)||!isDeepStrictEqual(await readRelayAccountExits(L2tpUser,
-                        {states:current,bindings,verifyLock}),accountExitsByRelay))throw fail('REBUILD_L2TP_STATE_TRANSITION');
+                        {states:shortScope?liveStates:current,bindings,verifyLock}),accountExitsByRelay))throw fail('REBUILD_L2TP_STATE_TRANSITION');
                     for(const node of nodes){
                         const users=(await sync._getUsersForNode(node)).filter(u=>u.xrayUuid);
                         const credentials=rows=>rows.map(u=>[u.userId,u.xrayUuid]).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
@@ -1252,7 +1298,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 else if(!Link.db||Link.db!==Node.db||Link.db!==State.db)scopedInputRefusal=scopedReason.DATABASE;
                 else if(!prepared.every((row,i)=>!Object.hasOwn(row,'_rebuildVless')||Object.hasOwn(links[i],keyEnvelopeField)))
                     scopedInputRefusal=scopedReason.LINK_KEYS;
-                else scopedInputs={composition,coreIdentities};
+                else scopedInputs={composition,coreIdentities,liveCards,liveLinks,liveIds,
+                    ...(snapshotInput&&{stageLinkSnapshot})};
                 if(transit?.blocked||withdrawal){
                     const keysSettled=prepared.every((link,i)=>!Object.hasOwn(link,'_rebuildVless')||Object.hasOwn(links[i],keyEnvelopeField));
                     transit.serial=serialEligible&&keysSettled;
@@ -1338,6 +1385,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     cascadePublication:cascadePlan,
                     ...(exactRemoval&&{removal:removalProjection}),
                     accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,extraNamingChanges,subscriberFingerprints,
+                    ...(shortScope&&{shortLinkScope:shortScope.binding}),
                     ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true,mayPreserveScopedMembership,relayMembership})}),candidates:candidates.map(p=>{
                     if(p.profile!=='main')return p;
                     const tags=mismatched.get(p.nodeId).filter(tag=>p.config.inbounds.some(i=>i.tag===tag&&i.protocol==='vless'));
@@ -1423,7 +1471,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             async inspectOrdinaryScoped({nodes,links,preimages,candidates,anchor,linkVersion,checkSnapshot,naming,controllerMaintenance}){
                 if(!scopedInputs)return scopedInputRefusal??scopedReason.INSPECTION;
                 if(!anchor)return scopedReason.ANCHOR;
-                const {composition,coreIdentities}=scopedInputs;
+                const {composition,coreIdentities,liveCards,liveLinks,liveIds,stageLinkSnapshot}=scopedInputs;
                 const root=env.ENCRYPTION_KEY, owns=nodes.map(nodeLockVerifier);
                 const held=()=>scopedMode(env)&&root===env.ENCRYPTION_KEY&&owns.every(check=>check());
                 const verifyOwner=async()=>{
@@ -1434,10 +1482,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const verifyHostAuthority=async()=>{
                     await verifyOwner();
                     await verifyApply();
-                    const effectStore=states.size||composition.nodes.some(node=>node.cascadeRole==='relay')?relayGrantStore:undefined;
+                    const effectStore=(!shortScope&&states.size)||liveCards.some(node=>node.cascadeRole==='relay')?relayGrantStore:undefined;
                     const snapshot=await readRelayAuthority(env,effectStore);
                     // Reprove absence as well as the grants that were captured.
-                    for(const node of composition.nodes){
+                    for(const node of liveCards){
                         const id=String(node._id);
                         const current=captureRelayEffect(env,effectStore,snapshot,id,node,{optional:!states.has(id)});
                         const original=bindings.get(id);
@@ -1460,19 +1508,33 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 try {
                     const pathMode=links.some(row=>row.dualStack===true||row.rebuildAppliedPathGroup!==undefined)&&
                         require('./rebuildPathCutover').needsCutover(links,anchor);
-                    const selection=!pathMode&&ordinarySelectorPredecessors(composition,preimages,candidates,nodeSelected?req.nodeId:undefined);
+                    const selection=!shortScope&&!pathMode&&ordinarySelectorPredecessors(composition,preimages,candidates,nodeSelected?req.nodeId:undefined);
                     if(!selection){
-                        if(naming||states.size||bindings.size)return observation;
+                        if(naming)return observation;
                         if(nodeSelected ? !controllerMaintenance||!pathMode||String(anchor.portalNode)!==req.nodeId
                             : !req.linkId||String(anchor._id)!==req.linkId)return observation;
                         return await require('./rebuildPinnedFamily').inspectPinnedFamily({
                             composition,anchor,links,candidates,preimages,Node,Link,transports,linkVersion,coreIdentities,pathMode,controllerMaintenance,
                             verify,verifyOwner,checkSnapshot,retain:retainApply,preview:req.preview===true,
+                            shortScope,stageSnapshot:stageLinkSnapshot,
+                            canInspectPinnedScope({familyRestarts,checks,path,listener,linkEdit}){
+                                if(shortScope)return !bindings.size&&liveIds.every(id=>!states.has(id));
+                                if(!states.size&&!bindings.size)return true;
+                                if(nodeSelected)return false;
+                                const activity=new Set([...familyRestarts,...checks].map(row=>row.nodeId));
+                                activity.add(listener);
+                                if(path)for(const id of new Set([...path.prior.keys(),...path.desired.keys()])){
+                                    if(!linkEdit||!isDeepStrictEqual(path.prior.get(id),path.desired.get(id)))activity.add(id);
+                                }
+                                return [...activity].every(id=>ordinaryRelayPeers(id,states,bindings,roles));
+                            },
                             async recheckCores(){
-                                const fresh=await observeCompositionCores({ids:nodes,links,roles,transports,anchor});
+                                const fresh=await observeCompositionCores({ids:liveIds,links:liveLinks,roles,transports,anchor,
+                                    appliedVersions:shortScope?composition.dialerVersions:undefined});
                                 if(!isDeepStrictEqual(coreIdentities,fresh.coreIdentities)||!isDeepStrictEqual(panelTLS(),composition.panelTls))
                                     throw fail('REBUILD_PREVIEW_CHANGED');
-                                await verifyTunnelTrust(composition.links,composition.panelTls,transports);
+                                await verifyTunnelTrust(shortScope?composition.links.filter(row=>String(row._id)===String(anchor._id)):composition.links,
+                                    composition.panelTls,transports);
                             },
                             async invalidate(){
                                 await cache.invalidateAllSubscriptions();
@@ -2029,6 +2091,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             nodeName:id=>plainName(inventoryNames.get(id)),
             progressNodeName:id=>inventoryNames.get(id),
             async read(id,p,before,expected){
+                if(shortScope&&!transports.has(id)){
+                    if(!before)throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+                    return priorProfiles.get(`${id}:${p}`);
+                }
                 if(!retire||!before){
                     const current=await readProfile(id,p,p==='main'&&expected?profileSha256(profileBytes(expected)):undefined);
                     // Standard Preview and execution share this existing MAIN

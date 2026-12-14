@@ -1,6 +1,7 @@
 'use strict';
 
 const {isDeepStrictEqual: equal} = require('node:util');
+const {isIP} = require('node:net');
 const {setTimeout: wait} = require('node:timers/promises');
 const {composeRebuildProfiles} = require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {compileRebuildGraph} = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
@@ -21,6 +22,130 @@ function groupReceipt(row) {
     const group=pathGroupFor(row);
     need(equal(row.pathGroup,group) && validReturnDelay(row.returnDelaySec));
     return {...group,returnDelaySec:row.returnDelaySec};
+}
+
+const validPort = value => Number.isInteger(value) && value > 0 && value <= 65535;
+const wireUuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/i;
+const realityFingerprints = new Set(['chrome','firefox','safari','ios','android','edge','360','qq','random','randomized']);
+const dnsLabel = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?![\s\S])/;
+const validSni = name => typeof name === 'string' && name.length <= 253 && !/^[0-9.]+$/.test(name) &&
+    name.split('.').every(label=>dnsLabel.test(label));
+const validSniList = names => Array.isArray(names) && names.length > 0 && names.length <= 64 &&
+    names.every(validSni) && new Set(names.map(name=>name.toLowerCase())).size === names.length;
+const normalizedReceipt = receipt => ({...receipt, listener:String(receipt.listener)});
+const profileMap = rows => new Map(rows.map(row=>[slot(row),row.config]));
+function tagged(rows, tag) {
+    const matches = rows.filter(row=>row.tag === tag);
+    need(matches.length === 1);
+    return matches[0];
+}
+
+// Recompose the entire estate using the applied port and the two REALITY
+// settings absent from legacy receipts. The observed fragments are only
+// inputs to reconstruction. Compare every resulting profile before use.
+function connectionPredecessor({composition,anchor,links,preimages,candidates}) {
+    const linkId = id(anchor), listener = String(anchor.portalNode), target = String(anchor.bridgeNode);
+    const graph = compileRebuildGraph({...composition,refuseAmbiguousDefault:true});
+    const edge = graph.byLinkId.get(linkId);
+    const relay = graph.byNodeId.get(listener)?.node;
+    const gateway = graph.byNodeId.get(target);
+    need(edge?.source === listener && edge.target === target && edge.mode === 'reverse' &&
+        relay?.cascadeRole === 'relay' && gateway?.node.cascadeRole === 'bridge' && gateway.isExit &&
+        typeof anchor.tunnelUuid === 'string' && wireUuid.test(anchor.tunnelUuid));
+    const receipt = groupReceipt(anchor), applied = anchor.rebuildAppliedPathGroup;
+    need(equal(receipt,applied));
+    const pathEdges = new Map();
+    for (const [nodeId, entry] of graph.byNodeId) {
+        need(matchesConfirmedRelayExitPins(graph,nodeId,entry.node[PIN_FIELD]));
+        for (const [, {path}] of entry.extraInboundRelayExits ?? []) {
+            if (!path.some(item=>item.id === linkId)) continue;
+            need(path.at(-1).id === linkId);
+            for (const item of path) pathEdges.set(item.id,graph.byLinkId.get(item.id));
+        }
+    }
+    need(pathEdges.has(linkId));
+    for (const row of links) {
+        const selected = id(row) === linkId;
+        const old = row.rebuildApplied;
+        const desired = appliedLink(row);
+        need(row.active === true && !row.rebuildDelete && !row.lifecycle && (row.tunnelTransport ?? 'tcp') === 'tcp' &&
+            old && validPort(old.port) && equal(normalizedReceipt(old),normalizedReceipt(selected ? {...desired,port:old.port} : desired)) &&
+            equal(row.rebuildAppliedExit ?? null,row.rebuildExit ?? null) && /^[a-f0-9]{32}$/.test(row.rebuildApplyEpoch) &&
+            equal(groupReceipt(row),row.rebuildAppliedPathGroup));
+    }
+    const from = profileMap(preimages), to = profileMap(candidates);
+    const main = {nodeId:listener,profile:'main'}, bridge = {nodeId:target,profile:'bridge'};
+    const suffix = linkId.slice(-8);
+    const incomingTag = `rebuild-rp-conn-${suffix}`, outgoingTag = `rebuild-rp-dial-${suffix}`;
+    const incoming = tagged(from.get(slot(main)).inbounds,incomingTag);
+    const outgoing = tagged(from.get(slot(bridge)).outbounds,outgoingTag);
+    const previousPort = anchor.rebuildApplied.port;
+    const portEdit = previousPort !== anchor.tunnelPort;
+    need(incoming.port === previousPort && outgoing.settings.port === previousPort);
+    const reality = anchor.tunnelSecurity === 'reality';
+    let priorReality;
+    if (reality) {
+        const {serverNames} = incoming.streamSettings.realitySettings;
+        const {serverName,fingerprint} = outgoing.streamSettings.realitySettings;
+        need(Array.isArray(serverNames) && serverNames.length > 0 && serverNames.every(name=>typeof name === 'string' && name.length > 0) &&
+            serverName === serverNames[0] && typeof fingerprint === 'string' && fingerprint.length > 0);
+        priorReality = {realitySni:serverNames,realityFingerprint:fingerprint};
+    }
+    const prior = composition.links.map(row=>{
+        if (id(row) !== linkId) return row;
+        const copy = {...row,tunnelPort:previousPort,...priorReality};
+        if (Object.hasOwn(row,'_rebuildVless')) Object.defineProperty(copy,'_rebuildVless',{value:row._rebuildVless});
+        return copy;
+    });
+    const old = composeRebuildProfiles({...composition,links:prior});
+    need(old.length === preimages.length && from.size === old.length && to.size === old.length && candidates.length === old.length &&
+        old.every(row=>equal(row.config,from.get(slot(row)))));
+    const familyRestarts = [main,bridge].filter(step=>!equal(from.get(slot(step)),to.get(slot(step))));
+    need(familyRestarts.length > 0);
+    // Only these leaves on these exact objects may differ. This also vetoes
+    // probe port reallocations, derived tunnels, and other changes elsewhere.
+    const allowed = profileMap(structuredClone(old));
+    for (const prefix of receipt ? ['', 'v6-'] : ['']) {
+        const beforeIn = tagged(allowed.get(slot(main)).inbounds,prefix+incomingTag);
+        const afterIn = tagged(to.get(slot(main)).inbounds,prefix+incomingTag);
+        const beforeOut = tagged(allowed.get(slot(bridge)).outbounds,prefix+outgoingTag);
+        const afterOut = tagged(to.get(slot(bridge)).outbounds,prefix+outgoingTag);
+        need(beforeIn.port === previousPort && beforeOut.settings.port === previousPort &&
+            afterIn.port === anchor.tunnelPort && afterOut.settings.port === anchor.tunnelPort);
+        beforeIn.port = afterIn.port;
+        beforeOut.settings.port = afterOut.settings.port;
+        // The receiver selects either a port edit or a REALITY negotiation
+        // edit in one profile activation. Do not grant Preview for both.
+        if (!portEdit && reality) {
+            const oldIn = beforeIn.streamSettings.realitySettings;
+            const oldOut = beforeOut.streamSettings.realitySettings;
+            const newIn = afterIn.streamSettings.realitySettings;
+            const newOut = afterOut.streamSettings.realitySettings;
+            need(validSniList(oldIn.serverNames) && validSniList(newIn.serverNames) &&
+                oldOut.serverName === oldIn.serverNames[0] && newOut.serverName === newIn.serverNames[0] &&
+                realityFingerprints.has(oldOut.fingerprint) && realityFingerprints.has(newOut.fingerprint));
+            oldIn.serverNames = newIn.serverNames;
+            oldOut.serverName = newOut.serverName;
+            oldOut.fingerprint = newOut.fingerprint;
+        }
+    }
+    need([...allowed].every(([key,config])=>equal(config,to.get(key))));
+    const controllers = {receipt,applied,prior:controllerConfigs(old,prior),desired:controllerConfigs(candidates,links)};
+    need(equal(controllers.prior,controllers.desired));
+    const checks = [];
+    for (const item of pathEdges.values()) {
+        if (item.mode !== 'reverse') continue;
+        const node = graph.byNodeId.get(item.source).node;
+        const api = tagged(to.get(`${item.source}:main`).inbounds,'API_INBOUND');
+        const family = item.link.ipVersion ?? 4;
+        const address = family === 6 ? node.ipv6 : node.ip;
+        need(api.listen === '127.0.0.1' && validPort(api.port) && (item.link.dualStack || isIP(address) === family));
+        checks.push({nodeId:item.source,profile:'main',port:item.link.tunnelPort,apiPort:api.port,
+            tag:`rebuild-rp-egress-${item.id.slice(-8)}`,address,
+            ...(item.id === linkId && {previousPort}),beforeDual:!!item.link.dualStack,afterDual:!!item.link.dualStack});
+    }
+    return {from,to,linkId,listener,familyRestarts,checks,linkEdit:true,
+        ...(controllers.desired.size && {path:controllers})};
 }
 
 // Recreate the applied estate, never splicing observed fragments into the candidate.
@@ -215,10 +340,20 @@ async function prepareControllers(path,transports,verify,selectedNode){
                 if(receipt){entry.expected=receipt.after;completed.push({entry,receipt});}
             }
         },
-        async ready(){
+        async ready({groupId}={}){
             await inspect();
-            for(const {nodeId,expected,client} of plans) if(expected.running)
-                await measure('native-readiness',nodeId,()=>readyController(client,expected.config));
+            let found=false;
+            for(const {nodeId,expected,client} of plans){
+                const groups=expected.config?.groups;
+                const selected=groupId === undefined ? groups : groups?.filter(group=>group.groupId===groupId);
+                if (groupId !== undefined && selected?.length) {
+                    need(!found && expected.enabled && expected.running,'REBUILD_PATH_CONTROLLER_UNAVAILABLE');
+                    found=true;
+                }
+                if(expected.running && selected?.length)
+                    await measure('native-readiness',nodeId,()=>readyController(client,{groups:selected}));
+            }
+            need(groupId === undefined || found,'REBUILD_PATH_CONTROLLER_UNAVAILABLE');
             await inspect();
         },
         async rollback(){
@@ -227,4 +362,4 @@ async function prepareControllers(path,transports,verify,selectedNode){
     };
 }
 
-module.exports={pathPredecessor,prepareControllers,groupReceipt,needsCutover,preparePairControllers,pathMaintenanceAnchor};
+module.exports={connectionPredecessor,pathPredecessor,prepareControllers,groupReceipt,needsCutover,preparePairControllers,pathMaintenanceAnchor};
