@@ -95,7 +95,10 @@ async function inspectPinnedFamily(input) {
     try {
         const {familyRestarts,checks,to,from,listener,linkId,path} = input.pathMode
             ? require('./rebuildPathCutover').pathPredecessor(input) : predecessor(input);
-        if(controllerMaintenance) need(path && equal(path.receipt,path.applied) && familyRestarts.length===0);
+        const settledPath = path && equal(path.receipt, path.applied) && familyRestarts.length === 0;
+        if (controllerMaintenance) need(settledPath);
+        // An unchanged link can also repair or update its installed controller.
+        const controllerOnly = controllerMaintenance || (settledPath && !input.anchor.rebuildDesiredEdited);
         refusal = reason.RELAY_PEERS;
         need(preview || cutoverOwner(retain)?.nonStale === true);
         for (const card of composition.nodes) {
@@ -109,7 +112,7 @@ async function inspectPinnedFamily(input) {
             const rows = await (session ? query.session(session) : query.readConcern('majority')).lean();
             const expected = new Set(links.map(id));
             need(rows.length === expected.size && rows.every(row=>expected.delete(id(row)) &&
-                (!controllerMaintenance && id(row)===linkId && row.rebuildDesiredEdited===true ||
+                (!controllerOnly && id(row)===linkId && row.rebuildDesiredEdited===true ||
                     (id(row)!==linkId || path && equal(path.receipt,path.applied)) &&
                     !row.rebuildDesiredEdited && ['online','offline','deployed'].includes(row.status))));
         };
@@ -170,6 +173,7 @@ async function inspectPinnedFamily(input) {
         refusal = reason.PATH_READINESS;
         await ready(true);
         const binding = digest(linkSnapshotBytes({kind:path?'path-group-v1':'reverse-family-v1', linkId, linkVersion, familyRestarts,
+            ...(controllerOnly && { controllerOnly: true }),
             ...(controllers&&{controllers:controllers.binding}),
             roster:composition.nodes.map(card=>[id(card),mainCardBinding(card)]).sort(), cores:[...coreIdentities].sort(),
             pins:[...expected].sort(),targets:[...images].map(([key,image])=>[key,digest(image.after)]).sort()}));
@@ -213,7 +217,7 @@ async function inspectPinnedFamily(input) {
                 await controllers?.ready();
                 await ready(false);
                 await estate();
-                if(controllerMaintenance){
+                if(controllerOnly){
                     await badges();
                     return {status:'applied'};
                 }

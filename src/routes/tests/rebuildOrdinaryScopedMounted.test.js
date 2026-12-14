@@ -1241,6 +1241,7 @@ for (const fault of ['degraded', 'both', 'stale', 'rollback', 'lost', 'roundtrip
                 assert.equal((await applyLink(retry.body.previewId)).status,200);
                 assert.deepEqual(effects,['install','install','update','install']);
                 assert.deepEqual(profiles(),installedProfiles);
+                assert.deepEqual(activeLinks(),appliedLinks);
                 assert.equal(mounted.owner,undefined);
                 return;
             }
