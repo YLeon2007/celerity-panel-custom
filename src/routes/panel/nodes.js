@@ -45,6 +45,7 @@ const { ACCOUNT_EXIT_ASSIGNED, ACCOUNT_EXIT_ASSIGNED_KEY } = require('../../serv
 const { identityChanged } = require('./rebuildRelayAdmission');
 const portalIdentity = require('../../services/rebuildPortalIdentity');
 const nodeIpv6 = require('../../services/rebuildNodeIpv6');
+const { eligibleSource: pathControllerCandidate } = require('../../services/rebuildPathStatus');
 
 const {
     render,
@@ -748,6 +749,7 @@ router.get('/nodes/:id', async (req, res) => {
             page: 'nodes',
             node: renderNode,
             portalIdentityEnabled: rebuild && portalIdentity.eligible(exitPortal),
+            pathControllerEnabled: rebuild && pathControllerCandidate(exitPortal),
             realityGuardView: realityGuardView(guardEnabled, guardRows),
             l2tpRoleBlock: roleBlock ? describeRoleError(roleBlock, res.locals.t).message : '',
             rebuildRemoval: removal,

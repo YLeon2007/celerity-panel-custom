@@ -1,0 +1,14 @@
+<% const controllerText = key => t(`nodes.pathController.${key}`); %>
+<section class="form-section" data-path-controller data-node-id="<%= node._id %>"
+         aria-labelledby="path-controller-title">
+    <h3 id="path-controller-title"><%= controllerText('title') %></h3>
+    <p role="status">
+        <span data-controller-status
+              <% for (const key of ['loading', 'running', 'stopped', 'missing', 'missingExpected', 'unverified', 'unavailable', 'legacy']) { %>
+              data-<%= key.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase()) %>="<%= controllerText(key) %>"
+              <% } %>><%= controllerText('loading') %></span>
+        <span data-controller-release hidden> · <%= controllerText('release') %> <bdi></bdi></span>
+    </p>
+    <button type="button" class="btn btn-secondary btn-sm" data-controller-refresh><%= controllerText('refresh') %></button>
+</section>
+<script src="/js/rebuild-path-controller-card.js?v=1" defer></script>

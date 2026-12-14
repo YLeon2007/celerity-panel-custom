@@ -32,6 +32,8 @@ const { draftField: subscriberFingerprintDraft, isPortal: subscriberPortal, stag
     require('../services/rebuildSubscriberFingerprint');
 const { EXTRA_INBOUND_EXIT_INVALID } = require('../services/rebuildExtraInboundExits');
 const nodeIpv6 = require('../services/rebuildNodeIpv6');
+const { isRebuildEnabled } = require('../services/rebuildMode');
+const { isLinkId: isNodeId, readNodeControllerStatus } = require('../services/rebuildPathStatus');
 
 function sendNodeWriteConflict(res, error) {
     if (error?.code === EXTRA_INBOUND_EXIT_INVALID) {
@@ -647,6 +649,22 @@ router.delete('/:id', requireScope('nodes:write'), (req, res, next) => {
         if (sendNodeWriteConflict(res, error)) return;
         logger.error('[Nodes API] Delete failed');
         res.status(500).json({ error: 'Failed to delete node' });
+    }
+});
+
+// Read-only Rebuild controller status for the node card.
+router.get('/:id/path-controller', requireScope('nodes:read'), async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!isRebuildEnabled()) return res.status(404).json({ error: 'Not found' });
+    const nodeId = req.params.id;
+    if (!isNodeId(nodeId)) return res.status(400).json({ error: 'Invalid node ID' });
+    try {
+        const Link = require('../models/cascadeLinkModel');
+        const status = await readNodeControllerStatus({ Node: HyNode, Link, nodeId });
+        return status ? res.json(status) : res.status(404).json({ error: 'Node not found' });
+    } catch {
+        logger.error('[Nodes API] Path controller status: INTERNAL_ERROR');
+        return res.status(500).json({ error: 'Internal server error' });
     }
 });
 

@@ -383,6 +383,19 @@
       "forceRequired": "Active clients: {count}. Close this dialog, request a new preview and explicitly confirm forced deletion.",
       "deleting": "Deleting the relay…"
     },
+    "pathController": {
+      "title": "Rebuild path controller",
+      "loading": "Checking the controller…",
+      "running": "Running",
+      "stopped": "Installed, stopped",
+      "missing": "Not installed. No applied route requires the controller.",
+      "missingExpected": "Not installed. An applied route requires the controller.",
+      "unverified": "Could not verify the node’s SSH identity. Check the saved identity and SSH access.",
+      "unavailable": "Could not read the controller status.",
+      "release": "Version",
+      "legacy": "legacy (unversioned)",
+      "refresh": "Refresh status"
+    },
     "portalIdentity": {
       "title": "Node identity",
       "endpoint": "Saved SSH endpoint",
