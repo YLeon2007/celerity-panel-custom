@@ -1,4 +1,4 @@
-"""Read-only host bookends for the ordinary scoped path observer."""
+"""Host bookends and a private executable cache for ordinary scoped path proofs."""
 import base64
 import fcntl
 import hashlib
@@ -19,6 +19,8 @@ PROFILES = {'main': ('xray.service', '/usr/local/etc/xray/config.json'),
             'bridge': ('xray-bridge.service', '/usr/local/etc/xray-bridge/config.json')}
 MAX_PROOF = 32 << 20
 MAX_TABLE = 8 << 20
+CACHE_ROOT = '/'
+CACHE = 'celerity-rebuild-scoped-path'
 DIGEST = re.compile(r'[a-f0-9]{64}')
 TAG = re.compile(r'[A-Za-z0-9_.:-]{1,128}')
 DECIMAL = re.compile(r'[1-9][0-9]{0,24}')
@@ -309,12 +311,25 @@ def check_outbounds(config, payload):
     payload['configuredOutbounds'] = [tag for tag in observed if tag in configured]
 
 
+def proof_memfd(stack):
+    fd = os.memfd_create('celerity-scoped-path', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    stack.callback(os.close, fd)
+    return fd
+
+
+def seal_proof(fd):
+    assert os.pread(fd, 6, 0) == b'\x7fELF\x02\x01'
+    os.fchmod(fd, 0o500)
+    seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+    fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
+    return fd
+
+
 def receive_proof(stack, stream, packed_length, length, expected_sha256):
     import lzma
 
-    assert 64 < packed_length < length <= MAX_PROOF and DIGEST.fullmatch(expected_sha256)
-    fd = os.memfd_create('celerity-scoped-path', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
-    stack.callback(os.close, fd)
+    assert 64 < packed_length < length
+    fd = proof_memfd(stack)
     decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=MAX_PROOF)
     digest = hashlib.sha256()
     remaining = packed_length
@@ -332,11 +347,136 @@ def receive_proof(stack, stream, packed_length, length, expected_sha256):
         digest.update(chunk)
     assert remaining == 0 and not decoder.unused_data and stream.read(1) == b''
     assert size == length and digest.hexdigest() == expected_sha256
-    assert os.pread(fd, 6, 0) == b'\x7fELF\x02\x01'
-    os.fchmod(fd, 0o500)
-    seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
-    fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
+    return seal_proof(fd)
+
+
+def open_dir(stack, name, parent=None):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    stack.callback(os.close, fd)
     return fd
+
+
+def cache_dirs(root, run, cache=None):
+    for fd, name, parent in ((root, CACHE_ROOT, None), (run, 'run', root), (cache, CACHE, run)):
+        if fd is None:
+            continue
+        info = os.fstat(fd)
+        assert stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        assert (named.st_dev, named.st_ino, named.st_mode, named.st_uid) == (info.st_dev, info.st_ino, info.st_mode, info.st_uid)
+        if fd == cache:
+            assert stat.S_IMODE(info.st_mode) == 0o700 and info.st_dev == os.fstat(run).st_dev
+            assert generation(named) == generation(info)
+            return generation(info)
+
+
+def open_cache(stack, create):
+    root = open_dir(stack, CACHE_ROOT)
+    run = open_dir(stack, 'run', root)
+    cache_dirs(root, run)
+    try:
+        cache = open_dir(stack, CACHE, run)
+    except FileNotFoundError:
+        if not create:
+            return None
+        try:
+            os.mkdir(CACHE, 0o700, dir_fd=run)
+        except FileExistsError:
+            pass
+        cache = open_dir(stack, CACHE, run)
+    fcntl.flock(cache, fcntl.LOCK_EX if create else fcntl.LOCK_SH)
+    cache_dirs(root, run, cache)
+    return root, run, cache
+
+
+def cache_file(cache, name):
+    try:
+        info = os.stat(name, dir_fd=cache, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    assert stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+    assert stat.S_IMODE(info.st_mode) == 0o400 and info.st_dev == os.fstat(cache).st_dev
+    return info
+
+
+def read_cached(cache, name, length):
+    info = cache_file(cache, name)
+    if info is None:
+        return None, None
+    pin = generation(info)
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cache), 'rb') as stream:
+        assert generation(os.fstat(stream.fileno())) == pin
+        data = bounded(stream, length) if info.st_size == length else None
+        assert generation(os.fstat(stream.fileno())) == pin
+    assert generation(cache_file(cache, name)) == pin
+    if data is None or len(data) != length or hashlib.sha256(data).hexdigest() != name:
+        return pin, None
+    return pin, data
+
+
+def publish_proof(dirs, directory_pin, name, stale, data):
+    cache = dirs[-1]
+    # An interrupted upload leaves no staging name. Publication never follows
+    # a pathname symlink or overwrites a competing publisher's file.
+    with os.fdopen(os.open('.', os.O_TMPFILE | os.O_RDWR, 0o600, dir_fd=cache), 'wb') as stream:
+        assert stream.write(data) == len(data)
+        stream.flush()
+        fd = stream.fileno()
+        os.fchmod(fd, 0o400)
+        assert cache_dirs(*dirs) == directory_pin
+        current = cache_file(cache, name)
+        if stale is None:
+            assert current is None
+        else:
+            assert current is not None and generation(current) == stale
+            os.unlink(name, dir_fd=cache)
+        info = os.fstat(fd)
+        assert info.st_nlink == 0 and info.st_size == len(data)
+        os.link(f'/proc/self/fd/{fd}', name, dst_dir_fd=cache, follow_symlinks=True)
+        published = cache_file(cache, name)
+        assert generation(published) == generation(os.fstat(fd))
+        assert (published.st_dev, published.st_ino) == (info.st_dev, info.st_ino)
+
+
+def cached_proof(stack, stream, packed_length, length, expected_sha256, verify_upload):
+    assert 64 < length <= MAX_PROOF and DIGEST.fullmatch(expected_sha256)
+    uploaded = None
+    if packed_length:
+        uploaded = receive_proof(stack, stream, packed_length, length, expected_sha256)
+        verify_upload()
+    else:
+        marker = (expected_sha256 + '\n').encode('ascii')
+        assert stream.read(len(marker) + 1) == marker
+    dirs = open_cache(stack, uploaded is not None)
+    if dirs is None:
+        return None, lambda: None
+    cache = dirs[-1]
+    dir_pin = cache_dirs(*dirs)
+    pin, data = read_cached(cache, expected_sha256, length)
+    assert cache_dirs(*dirs) == dir_pin
+    if data is None:
+        if uploaded is None:
+            return None, lambda: None
+        data = os.pread(uploaded, length, 0)
+        assert len(data) == length
+        verify_upload()
+        publish_proof(dirs, dir_pin, expected_sha256, pin, data)
+        dir_pin = cache_dirs(*dirs)
+        pin, data = read_cached(cache, expected_sha256, length)
+        assert data is not None
+
+    def verify_cache():
+        assert generation(cache_file(cache, expected_sha256)) == pin
+        assert cache_dirs(*dirs) == dir_pin
+
+    # /run can be noexec. Execute only from a sealed memfd whose bytes have
+    # been checked against the bundled SHA-256, never from the writable cache.
+    fd = uploaded if uploaded is not None else proof_memfd(stack)
+    if uploaded is None:
+        assert os.write(fd, data) == length
+        seal_proof(fd)
+    verify_cache()
+    return fd, verify_cache
 
 
 def prove(fd, request, mark):
@@ -358,11 +498,27 @@ def main(mark):
     request = decode(base64.b64decode(sys.argv[1], validate=True))
     assert DIGEST.fullmatch(request['binding']) and type(request['held']) is bool
     with ExitStack() as stack:
-        proof_fd = None
-        if len(sys.argv) == 5:
+        if len(sys.argv) == 2:
+            result = observe(request, None, lock_reader=lock_owner, mark=mark)
+        else:
+            mark('path-lock')
+            opening_lock = lock_owner() if request['held'] else None
+
+            def verify_upload():
+                mark('path-lock')
+                assert not request['held'] or lock_owner() == opening_lock
+                mark('path-proof-xz')
+
             mark('path-proof-xz')
-            proof_fd = receive_proof(stack, sys.stdin.buffer, int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])
-        result = observe(request, proof_fd, lock_reader=lock_owner, mark=mark)
+            proof_fd, verify_cache = cached_proof(stack, sys.stdin.buffer, int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], verify_upload)
+            if proof_fd is None:
+                result = dict(binding=request['binding'], flock=opening_lock, proofCache='miss')
+            else:
+                result = observe(request, proof_fd, lock_reader=lock_owner, mark=mark)
+                mark('path-proof-xz')
+                verify_cache()
+            mark('path-lock')
+            assert result['flock'] == opening_lock and (not request['held'] or lock_owner() == opening_lock)
     mark('path-reply-encode')
     print(json.dumps(result, separators=(',', ':')))
 

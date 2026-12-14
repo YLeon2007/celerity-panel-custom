@@ -10,7 +10,7 @@ const { markNativeFailure, pathReplyChecks } = require('./rebuildOrdinaryScopedN
 const { execFailureReason } = require('./sshExecFailure');
 const { MAX_MAIN_PROOF_BYTES: maxProof, SCOPED_PATH_RPC_TIMEOUT_MS } = require('./rebuildSshLimits');
 
-const SOURCE_SHA256 = '8316b2e47214c2bb4ecb709c63d3fad57baeda369a82516d9c763cf629eddac6';
+const SOURCE_SHA256 = '963e7864013a9ed2bccc89d24444d087f6935f2cc48d8e6c31dd8dd9e0f4975d';
 const pathRefusals = new Map(pathReplyChecks.map(check => [`${check}\n`, `PATH_REPLY:${check}`]));
 pathRefusals.set('path-systemd\n', 'PATH_SYSTEMD');
 const ARCH = new Map([['x86_64\n', ['amd64', 62]], ['aarch64\n', ['arm64', 183]]]);
@@ -124,20 +124,36 @@ function createOrdinaryScopedPathNative({ transports, touched, verify, portalId 
             need(encoded.length <= 49152);
             const rpcTimeout = rpc ? SCOPED_PATH_RPC_TIMEOUT_MS : undefined;
             const remoteSeconds = rpc ? rpcTimeout / 1000 : 10;
-            const proofArgs = proof ? ` ${proof.packed.length} ${proof.length} ${proof.sha256}` : '';
-            const raw = await execute(nodeId, transport, rpc ? 'rpc' : 'host',
-                `exec /usr/bin/timeout -k 1s ${remoteSeconds}s ${observer} ${encoded}${proofArgs}`, proof?.packed, rpcTimeout);
-            step = 'PATH_DECODE';
-            const { flock, ...receipt } = JSON.parse(raw);
-            step = 'PATH_FLOCK';
-            if (held) {
-                need(Array.isArray(flock) && flock.length === 6 && pid(flock[0]) && pid(flock[4]) &&
-                    [flock[1], flock[2], flock[3], flock[5]].every(decimal));
-                host.flock ??= flock;
-                need(equal(host.flock, flock));
-            } else need(flock === null);
-            step = 'PATH_BINDING';
-            need(receipt.binding === binding);
+            const read = async upload => {
+                step = 'PATH_WIRE';
+                const packedLength = upload ? proof.packed.length : 0;
+                const proofArgs = proof ? ` ${packedLength} ${proof.length} ${proof.sha256}` : '';
+                // The existing long RPC budget uses a bounded binary stdin.
+                // Cache reads send only the ASCII digest plus newline.
+                const stdin = proof && (upload ? proof.packed : Buffer.from(`${proof.sha256}\n`, 'ascii'));
+                const raw = await execute(nodeId, transport, rpc ? 'rpc' : 'host',
+                    `exec /usr/bin/timeout -k 1s ${remoteSeconds}s ${observer} ${encoded}${proofArgs}`, stdin, rpcTimeout);
+                step = 'PATH_DECODE';
+                const { flock, ...receipt } = JSON.parse(raw);
+                step = 'PATH_FLOCK';
+                if (held) {
+                    need(Array.isArray(flock) && flock.length === 6 && pid(flock[0]) && pid(flock[4]) &&
+                        [flock[1], flock[2], flock[3], flock[5]].every(decimal));
+                    host.flock ??= flock;
+                    need(equal(host.flock, flock));
+                } else need(flock === null);
+                step = 'PATH_BINDING';
+                need(receipt.binding === binding);
+                return receipt;
+            };
+            let receipt = await read(false);
+            if (Object.hasOwn(receipt, 'proofCache')) {
+                step = 'PATH_PROOF';
+                need(rpc && equal(receipt, { binding, proofCache: 'miss' }));
+                receipt = await read(true);
+                step = 'PATH_PROOF';
+                need(!Object.hasOwn(receipt, 'proofCache'));
+            }
             step = 'PATH_PIN';
             if (!rpc) need(equal(receipt.pins, pins));
             return receipt;
