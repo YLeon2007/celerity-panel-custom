@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { createRebuildService } = require('../rebuildService');
 const { runRebuild, previewForError } = require('../rebuildCoordinator');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
-const { planIpv6Pairs, inspectIpv6Admission } = require('../rebuildIpv6Admission');
+const { planIpv6Pairs, ipv6AddressRefusal, inspectIpv6Admission } = require('../rebuildIpv6Admission');
 
 const id = n => n.toString(16).padStart(24, '0');
 const failure = (code, message = code) => Object.assign(new Error(message), { code });
@@ -23,9 +23,9 @@ const edge = (mode, ipVersion) => ({
 
 const compose = composeRebuildProfiles;
 
-function fixture(mode = 'forward', ipVersion = 6) {
-    const nodes = nodesFor(), link = edge(mode, ipVersion), calls = [], effects = [];
-    const configs = compose({ nodes, links: [link] });
+function fixture(mode = 'forward', ipVersion = 6, dual) {
+    const nodes = dual?.nodes ?? nodesFor(), link = dual?.links[0] ?? edge(mode, ipVersion), calls = [], effects = [];
+    const configs = dual?.preimages ?? compose({ nodes, links: [link] });
     let held = false;
     const fixture = { nodes, link, calls, effects, configs, onProbe: async () => true, onCheck: async () => {} };
     const model = rows => ({ find({ _id } = {}) {
@@ -42,7 +42,7 @@ function fixture(mode = 'forward', ipVersion = 6) {
         } },
         assertNoRelayAccountIntent: async () => {},
         env: { C3_REBUILD_ENABLED: 'true' }, cache: { invalidateAllSubscriptions: async () => {} },
-        sync: { _getUsersForNode: async () => [] }, compose,
+        sync: { _getUsersForNode: async () => [] }, compose: dual ? () => structuredClone(dual.candidates) : compose,
         async proveIpv6Pair(pair) {
             assert.ok(held);
             assert.notEqual(pair.listener, pair.dialer);
@@ -55,7 +55,12 @@ function fixture(mode = 'forward', ipVersion = 6) {
                 read: async profile => structuredClone(configs.find(p => p.nodeId === node._id && p.profile === profile).config),
                 checkActivation: async options => fixture.onCheck(options),
                 stagePair: async () => effects.push('stage'),
-                putPair: async () => effects.push('put'),
+                async putPair(pair) {
+                    effects.push('put');
+                    for (const {profile, config} of pair) {
+                        configs.find(row => row.nodeId === node._id && row.profile === profile).config = structuredClone(config);
+                    }
+                },
                 prepareActivation: async () => effects.push('prepare') };
         } });
     return Object.assign(fixture, { execute: options => service.execute({ linkId: link._id, ...options }) });
@@ -221,5 +226,120 @@ test('legacy IPv4 Preview and unconfirmed Apply need no wire probe', async () =>
     assert.equal(Object.hasOwn(preview, 'ipv6Checks'), false);
     await f.execute({ preview: false });
     assert.deepEqual(f.calls, []);
+    assert.ok(f.effects.includes('db'));
+});
+
+function dualFixture(mode, previousFamily = 4) {
+    const nodes = nodesFor(), link = edge(mode, previousFamily);
+    const listener = nodes[mode === 'reverse' ? 0 : 1];
+    const dialer = nodes.find(node => node !== listener);
+    const profiles = family => compose({ nodes, links: [{ ...link, ipVersion: family }] });
+    const preimages = profiles(previousFamily), candidates = profiles(4), v6 = profiles(6);
+    const listenerTag = mode === 'reverse' ? 'rebuild-rp-conn-0000000a' : 'fwd-hop-0000000a';
+    const dialerTag = mode === 'reverse' ? 'rebuild-rp-dial-0000000a' : 'fwd-0000000a';
+    const inbound = candidates.flatMap(row => row.config.inbounds).find(row => row.tag === listenerTag);
+    inbound.listen = listener.ip;
+    const addV6 = (direction, tag) => {
+        const owner = v6.find(row => row.config[direction].some(artifact => artifact.tag === tag));
+        const artifact = owner.config[direction].find(artifact => artifact.tag === tag);
+        artifact.tag = `v6-${tag}`;
+        candidates.find(row => row.nodeId === owner.nodeId && row.profile === owner.profile).config[direction].push(artifact);
+        return artifact;
+    };
+    const otherId = '00000000-0000-4000-8000-000000000016';
+    const v6Inbound = addV6('inbounds', listenerTag);
+    v6Inbound.settings.clients[0].id = otherId;
+    const v6Outbound = addV6('outbounds', dialerTag);
+    const v6User = mode === 'reverse' ? v6Outbound.settings : v6Outbound.settings.vnext[0].users[0];
+    v6User.id = otherId;
+    const transports = new Map(nodes.map(node => [node._id, { id: node._id }]));
+    const input = { nodes, links: [{ ...link, dualStack: true }] };
+    const pairs = () => planIpv6Pairs(input, { accountExitsByRelay: {} });
+    const inspect = prove => inspectIpv6Admission({ pairs: pairs(), candidates, preimages, transports, prove });
+    return { ...input, pairs, inspect, listener, dialer, listenerTag, candidates, preimages, v6User };
+}
+
+for (const [mode, previousFamily] of [['forward', 4], ['reverse', 6]]) {
+    test(`dual ${mode} expands IPv6 and IPv4 and recognizes a previous IPv${previousFamily} tunnel`, async () => {
+        const f = dualFixture(mode, previousFamily);
+        const calls = [];
+        const rows = f.pairs();
+        assert.deepEqual(rows.map(row => [row.check.family, row.listenerTag]), [[6, `v6-${f.listenerTag}`], [4, f.listenerTag]]);
+        const result = await f.inspect(async pair => { calls.push(pair); return true; }).probe(async () => true);
+        assert.deepEqual(result, { checks: [6, 4].map(family => ({ linkId: id(10), dialerId: f.dialer._id,
+            listenerId: f.listener._id, port: 29000, mode, family, dualStack: true, ok: true })) });
+        assert.deepEqual(calls.map(({ family, address, sourceAddress, previousBindings }) => [family, address, sourceAddress, previousBindings]), [
+            [6, f.listener.ipv6, f.dialer.ipv6, [[mode === 'forward' ? 'bridge' : 'main', previousFamily === 4 ? '0.0.0.0' : f.listener.ipv6]]],
+            [4, f.listener.ip, f.dialer.ip, previousFamily === 4 ? [['bridge', '0.0.0.0']] : []],
+        ]);
+    });
+}
+
+test('degraded admission requires one physical proof per dual link and does not hide authorization failures', async () => {
+    const f = dualFixture('forward');
+    const tcp4 = 'REBUILD_IPV4_TCP_UNAVAILABLE';
+    for (const [bad, code] of [[6, tcpUnavailable], [4, tcp4]]) {
+        const result = await f.inspect(async ({ family }) => {
+            if (family === bad) throw failure(code);
+            return true;
+        }).probe(async () => true);
+        assert.equal(result.code, undefined);
+        assert.deepEqual(result.checks.map(row => [row.family, row.ok, row.code]), [6, 4]
+            .map(family => [family, family !== bad, family === bad ? code : undefined]));
+    }
+    const both = await f.inspect(async ({ family }) => { throw failure(family === 6 ? tcpUnavailable : tcp4); })
+        .probe(async () => true);
+    assert.equal(both.code, 'REBUILD_PATHS_UNAVAILABLE');
+    assert.deepEqual(both.checks.map(row => [row.family, row.ok, row.code]), [[6, false, tcpUnavailable], [4, false, tcp4]]);
+    const noProof = await f.inspect(async ({ family }) => family === 4).probe(async () => true);
+    assert.equal(noProof.code, 'REBUILD_PATH_PROBE_UNAVAILABLE');
+    for (const code of ['REBUILD_MACHINE_ID_MISMATCH', 'REBUILD_PREVIEW_CHANGED', 'REBUILD_LOCK_LOST']) {
+        const original = failure(code);
+        await assert.rejects(f.inspect(async () => { throw original; }).probe(async () => true), error => error === original);
+    }
+    f.v6User.id = 'wrong';
+    const mismatch = await f.inspect(async ({ family }) => { assert.equal(family, 4); return true; }).probe(async () => true);
+    assert.equal(mismatch.code, 'REBUILD_PATH_PROBE_UNAVAILABLE');
+});
+
+test('a missing dialer address or an untrusted overlapping preimage blocks dual admission', async () => {
+    const f = dualFixture('forward');
+    delete f.dialer.ipv6;
+    const absent = ipv6AddressRefusal(f.pairs());
+    assert.equal(absent.code, 'REBUILD_IPV6_ADDRESS_REQUIRED');
+    assert.equal(absent.checks[0].family, 6);
+    f.dialer.ipv6 = '2001:db8::1';
+    const prior = f.preimages.flatMap(row => row.config.inbounds).find(inbound => inbound.tag === f.listenerTag);
+    prior.settings.clients[0].id = 'foreign';
+    const result = await f.inspect(async () => assert.fail('an untrusted wildcard must not be probed')).probe(async () => true);
+    assert.equal(result.code, 'REBUILD_PATH_PROBE_UNAVAILABLE');
+    assert.deepEqual(result.checks.map(row => row.ok), [false, false]);
+});
+
+test('dual Preview and Apply report degraded TCP and Apply rechecks both families before its first write', async () => {
+    // Use legacy ipVersion=6 to exercise the existing coordinator mount in isolation.
+    const f = fixture('forward', 6, dualFixture('forward', 6));
+    let down = 6;
+    f.onProbe = async ({ family }) => {
+        if (down === 'both' || down === family) throw failure(`REBUILD_IPV${family}_TCP_UNAVAILABLE`);
+        return true;
+    };
+    const preview = await f.execute({ preview: true });
+    assert.equal(preview.allowed, true);
+    assert.deepEqual(preview.ipv6Checks.map(row => [row.family, row.ok]), [[6, false], [4, true]]);
+    assert.deepEqual(f.effects, []);
+
+    down = 'both';
+    await assert.rejects(f.execute({ expectedPreview: preview.previewId }), error => {
+        assert.equal(error.code, 'REBUILD_PATHS_UNAVAILABLE');
+        assert.deepEqual(previewForError(error).ipv6Checks.map(row => [row.family, row.ok]), [[6, false], [4, false]]);
+        return true;
+    });
+    assert.deepEqual(f.effects, []);
+
+    down = 4;
+    const applied = await f.execute({ expectedPreview: preview.previewId });
+    assert.deepEqual(applied.ipv6Checks.map(row => [row.family, row.ok]), [[6, true], [4, false]]);
+    assert.deepEqual(f.calls.map(row => row.family), [6, 4, 6, 4, 6, 4]);
     assert.ok(f.effects.includes('db'));
 });

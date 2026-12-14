@@ -13,6 +13,7 @@ const verify = async () => true;
 const addressError = { code: 'REBUILD_IPV6_ADDRESS_REQUIRED' };
 const probeError = { code: 'REBUILD_IPV6_PROBE_UNAVAILABLE' };
 const tcpError = { code: 'REBUILD_IPV6_TCP_UNAVAILABLE' };
+const pathProbeError = { code: 'REBUILD_PATH_PROBE_UNAVAILABLE' };
 const machineId = 'a'.repeat(32);
 
 async function endpoint(id, execute, check = verify, onHandoff = async () => {}) {
@@ -82,7 +83,7 @@ function ip(args) {
     return execFileSync('/usr/sbin/ip', args, { encoding: 'utf8', timeout: 1500 });
 }
 
-function wire(command, options, { noRoute = false, xrayFixture = false } = {}) {
+function wire(command, options, { noRoute = false, sourceCidr = '', xrayFixture = false } = {}) {
     assert.match(command, /^exec \/usr\/bin\/timeout -k 1s 6s /);
     if (xrayFixture) {
         assert.equal(command.split('/usr/local/bin/xray').length, 2);
@@ -91,8 +92,8 @@ function wire(command, options, { noRoute = false, xrayFixture = false } = {}) {
     }
     const child = noRoute
         ? spawn('/usr/bin/unshare', ['-Urn', '/bin/sh', '-ec',
-            'test "$(readlink /proc/self/ns/net)" != "$1"; /usr/sbin/ip link set lo up; exec /bin/sh -c "$2"',
-            'route-free-dialer', readlinkSync('/proc/self/ns/net'), command])
+            'test "$(readlink /proc/self/ns/net)" != "$1"; test "$(/usr/sbin/ip -o link show | /usr/bin/wc -l)" = 1; /usr/sbin/ip link set lo up; test -z "$(/usr/sbin/ip -4 route show)$(/usr/sbin/ip -6 route show)"; if test -n "$3"; then /usr/sbin/ip addr add "$3" dev lo; fi; exec /bin/sh -c "$2"',
+            'route-free-dialer', readlinkSync('/proc/self/ns/net'), command, sourceCidr])
         : spawn('/bin/sh', ['-c', command]);
     let stdout = '', stderr = '';
     child.stdout.on('data', chunk => { stdout += chunk; });
@@ -104,19 +105,22 @@ function wire(command, options, { noRoute = false, xrayFixture = false } = {}) {
     return once(child, 'close').then(([code]) => ({ code, stdout, stderr }));
 }
 
-async function withListener(family, host, port, fn) {
+async function withListener(family, host, port, fn, { v6only = false, accepts = 1 } = {}) {
     const child = spawn('/usr/bin/python3', ['-I', '-B', '-S', '-c', `
 import socket,sys
 with socket.socket(int(sys.argv[1]), socket.SOCK_STREAM) as s:
+    if s.family == socket.AF_INET6:
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, int(sys.argv[4]))
     s.settimeout(5)
     s.bind((sys.argv[2], int(sys.argv[3])))
     s.listen(1)
     print("READY", flush=True)
-    c,_=s.accept()
-    with c:
-        c.settimeout(5)
-        print(c.recv(64).hex() or "EMPTY", flush=True)
-`, String(family), host, String(port), 'run', '-config', '/usr/local/etc/xray/config.json']);
+    for _ in range(int(sys.argv[5])):
+        c,_=s.accept()
+        with c:
+            c.settimeout(5)
+            print(c.recv(64).hex() or "EMPTY", flush=True)
+`, String(family), host, String(port), String(Number(v6only)), String(accepts), 'run', '-config', '/usr/local/etc/xray/config.json']);
     const closed = once(child, 'close');
     try {
         const ready = await Promise.race([once(child.stdout, 'data'), closed]);
@@ -129,7 +133,7 @@ with socket.socket(int(sys.argv[1]), socket.SOCK_STREAM) as s:
 }
 
 if (process.env.C3_IPV6_NETNS_PARENT === undefined) {
-    test('native TCP tests in a fresh loopback-only namespace', { timeout: 25000 }, async () => {
+    test('native TCP tests in a fresh loopback-only namespace', { timeout: 45000 }, async () => {
         const env = { ...process.env, C3_IPV6_NETNS_PARENT: readlinkSync('/proc/self/ns/net') };
         delete env.NODE_TEST_CONTEXT;
         const child = spawn('/usr/bin/unshare', ['-Urn', process.execPath, '--test', __filename], {
@@ -140,7 +144,7 @@ if (process.env.C3_IPV6_NETNS_PARENT === undefined) {
         child.stderr.on('data', chunk => { transcript += chunk; });
         const [code] = await once(child, 'close');
         assert.equal(code, 0, transcript);
-        assert.match(transcript, /# pass 11\b/);
+        assert.match(transcript, /# pass 16\b/);
         assert.match(transcript, /# skipped 0\b/);
     });
 } else {
@@ -151,6 +155,9 @@ if (process.env.C3_IPV6_NETNS_PARENT === undefined) {
     ip(['-6', 'addr', 'add', `${address}/128`, 'dev', 'lo', 'nodad']);
     const deprecated = '2001:db8:1658::2';
     ip(['-6', 'addr', 'add', `${deprecated}/128`, 'dev', 'lo', 'nodad', 'preferred_lft', '0']);
+    const v6Source = '2001:db8:1658::4', v4 = '192.0.2.21', v4Source = '192.0.2.22';
+    ip(['-6', 'addr', 'add', `${v6Source}/128`, 'dev', 'lo', 'nodad']);
+    for (const ipv4 of [v4, v4Source]) ip(['-4', 'addr', 'add', `${ipv4}/32`, 'dev', 'lo']);
 
     test('real TCPv6 challenge and response, listener released and closed peer refused', async () => {
         let lastDial;
@@ -241,5 +248,80 @@ if (process.env.C3_IPV6_NETNS_PARENT === undefined) {
         const input = options(listener, dialer, { port: port + 5, verify: async () => !lost });
         await assert.rejects(proveIpv6Pair(input), { code: 'REBUILD_LOCK_LOST' });
         await withListener(10, address, input.port, () => {});
+    });
+
+    const boundWire = (command, opts) => wire(command, opts, { xrayFixture: true });
+    const dualOptions = (listener, dialer, family, number, previousBindings = []) => ({
+        listener, dialer, family, port: number, verify, previousBindings,
+        address: family === 6 ? address : v4, sourceAddress: family === 6 ? v6Source : v4Source,
+    });
+
+    test('real IPv4 and IPv6 prove the same owned dual-stack wildcard, including mapped IPv4 acceptance', async () => {
+        const listener = await endpoint('listener', boundWire), dialer = await endpoint('dialer', wire);
+        const number = port + 6;
+        await withListener(10, '::', number, async child => {
+            for (const family of [6, 4]) {
+                const empty = once(child.stdout, 'data');
+                assert.equal(await proveIpv6Pair(dualOptions(listener, dialer, family, number, [['main', '0.0.0.0']])), true);
+                assert.equal(String((await empty)[0]), 'EMPTY\n');
+            }
+        }, { accepts: 2 });
+    });
+
+    test('an IPv4-only wildcard or IPv6-only listener leaves the other family available for a real challenge', async () => {
+        const listener = await endpoint('listener', boundWire), dialer = await endpoint('dialer', wire);
+        for (const [family, bind, previous, number] of [[4, '0.0.0.0', '0.0.0.0', port + 7], [6, address, address, port + 8]]) {
+            await withListener(family === 4 ? 2 : 10, bind, number, async child => {
+                const other = family === 4 ? 6 : 4;
+                const otherBindings = family === 4 ? [['main', previous]] : [];
+                assert.equal(await proveIpv6Pair(dualOptions(listener, dialer, other, number, otherBindings)), true);
+                const empty = once(child.stdout, 'data');
+                assert.equal(await proveIpv6Pair(dualOptions(listener, dialer, family, number, [['main', previous]])), true);
+                assert.equal(String((await empty)[0]), 'EMPTY\n');
+            }, { v6only: true });
+        }
+    });
+
+    test('an invalid owner, missing expected listener or incorrect challenge is a hard refusal', async () => {
+        const dialer = await endpoint('dialer', unexpected);
+        const listener = await endpoint('listener', boundWire), foreignListener = await endpoint('foreign', wire);
+        const number = port + 9;
+        const input = dualOptions(listener, dialer, 4, number, [['main', v4]]);
+        await assert.rejects(proveIpv6Pair(input), pathProbeError);
+        await withListener(2, v4, number, async () => {
+            await assert.rejects(proveIpv6Pair({ ...input, previousBindings: [['bridge', v4]] }), pathProbeError);
+            await assert.rejects(proveIpv6Pair({ ...input, previousBindings: [] }), pathProbeError);
+            await assert.rejects(proveIpv6Pair({ ...input, listener: foreignListener }), pathProbeError);
+        });
+        const wrongChallenge = await endpoint('wrong', (command, opts) => {
+            const frame = JSON.parse(opts.stdin);
+            frame[4] = '00'.repeat(32);
+            return wire(command, { ...opts, stdin: JSON.stringify(frame) });
+        });
+        await assert.rejects(proveIpv6Pair({ ...input, dialer: wrongChallenge, previousBindings: [] }), pathProbeError);
+    });
+
+    test('physical connection failures on exact source binds are classified by family and the temporary endpoint is reaped', async () => {
+        const listener = await endpoint('listener', wire);
+        for (const [family, sourceCidr, number] of [[6, `${v6Source}/128`, port + 10], [4, `${v4Source}/32`, port + 11]]) {
+            const dialer = await endpoint('dialer', (command, opts) => wire(command, opts, { noRoute: true, sourceCidr }));
+            const input = dualOptions(listener, dialer, family, number);
+            await assert.rejects(proveIpv6Pair(input), { code: `REBUILD_IPV${family}_TCP_UNAVAILABLE` });
+            await withListener(family === 6 ? 10 : 2, input.address, number, () => {});
+        }
+    });
+
+    test('an owned listener disappearing during a failed dial cannot become a degraded path', async () => {
+        const listener = await endpoint('listener', boundWire);
+        const number = port + 12;
+        await withListener(2, v4, number, async child => {
+            const dialer = await endpoint('dialer', async (command, opts) => {
+                const closed = once(child, 'close');
+                child.kill();
+                await closed;
+                return wire(command, opts);
+            });
+            await assert.rejects(proveIpv6Pair(dualOptions(listener, dialer, 4, number, [['main', v4]])), pathProbeError);
+        });
     });
 }
