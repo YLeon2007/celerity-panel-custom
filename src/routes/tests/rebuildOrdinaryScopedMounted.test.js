@@ -122,7 +122,7 @@ for (const [prior, next, nodeSelected] of [[undefined, EAST, false], [EAST, THIR
     });
 }
 
-async function mountStockScoped(t, prepareNative, { business = false, hostWindow, panelSave = false, faults = {} } = {}) {
+async function mountStockScoped(t, prepareNative, { business = false, hostWindow, panelSave = false, faults = {}, fixture } = {}) {
     const previousMode = process.env.NODE_ENV;
     const previousFlag = process.env.C3_REBUILD_CHAIN_APPLY;
     const previousModeFlag = process.env.C3_REBUILD_ENABLED;
@@ -140,7 +140,7 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
     const env = { NODE_ENV: 'production', C3_REBUILD_ENABLED: 'true', PANEL_DOMAIN: 'panel.invalid', ENCRYPTION_KEY: 'k'.repeat(32) };
     const fixtureState = { node: faults.state?.node, status: 'installed', desiredState: 'installed',
         routingMode: 'follow-relay', routingVersion: 1, secretRevision: 1, tproxyPort: 18000 };
-    const f = stockFixture(undefined, panelSave ? undefined : EAST, { ...(panelSave && { inboundTag: 'Exact-Extra-1' }), edit(composition) {
+    const f = fixture ?? stockFixture(undefined, panelSave ? undefined : EAST, { ...(panelSave && { inboundTag: 'Exact-Extra-1' }), edit(composition) {
         composition.followRelayStates = faults.state ? [fixtureState] : [];
         for (const card of composition.nodes) {
             card.ssh = { username: 'root', port: 22, machineId: sha(card.ip).slice(0, 32), hostKeySha256: sha(card.ip) };
@@ -189,6 +189,7 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
         const transport = {
             async attest(options) { events.push('attest'); faults.attestOptions?.push([id, options]); },
             async requireSupportedCore() {},
+            ...(fixture && { async requireSupportedCoreIdentity() { return { version: '26.11.9', buildDigest: sha('fixture-core') }; } }),
             async verifyMainConnection(note) {
                 const tail = store?.owner?.cutover && faults.journal?.read(store.owner.cutover.scope);
                 if (id === faults.offlineNode && (!faults.offlineAfter ||
@@ -310,6 +311,7 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
         finally { owner = undefined; }
     } };
     const service = createRebuildService({ Link, Node, State, L2tpUser: { db }, locks: store ? store.locks : locks, env,
+        ...(f.proveIpv6Pair && { proveIpv6Pair: f.proveIpv6Pair }),
         ...(faults.customCompose && { compose: input => require('../../modules/relay-l2tp/services/rebuildTopologyComposer').composeRebuildProfiles(input) }),
         sync: { _getUsersForNode: async card => f.composition.usersByNode[card._id] ?? [] },
         assertNoRelayAccountIntent: async () => assert.ok(store ? store.owner : owner), cache: store ? {
@@ -1005,6 +1007,62 @@ function scopedHostModel(stepFault) {
             };
         },
     };
+}
+
+for (const initialFamily of [4, 6]) {
+    const targetFamily = initialFamily === 4 ? 6 : 4;
+    test(`mounted pinned reverse family IPv${initialFamily} → IPv${targetFamily} requires a BRIDGE write`, async t => {
+        const { stockFamilyFixture } = require('../../services/tests/helpers/stockOrdinaryFamily');
+        const replay = process.env.REBUILD_FAMILY_FIXTURE;
+        const projection = replay ? JSON.parse(readFileSync(replay, 'utf8')) : undefined;
+        const { fixture, checks, relay, desired, affected, familyFieldsOnly, pinnedPathOnly } = stockFamilyFixture(projection, initialFamily);
+        assert.equal(pinnedPathOnly, true, 'The selected two-hop path is distinct from the primary default');
+        const exactOwners = new Set([`${relay._id}:main`, `${desired.bridgeNode}:bridge`]);
+        assert.equal(affected.length === exactOwners.size && affected.every(row => exactOwners.has(row.join(':'))), true,
+            'Only the relay MAIN listener and destination BRIDGE dialer change');
+        assert.equal(familyFieldsOnly, true, 'All other profile fields, including tags and clients, match the preimage');
+        const mounted = await mountStockScoped(t, () => assert.fail('entered native readiness'), { business: true, fixture });
+        const linkId = String(desired._id);
+        const before = [...mounted.bySlot.values()].map(row => [row.sha256, ...row.native]);
+        const { status, body } = await mounted.send('/rebuild/preview', { linkId });
+        assert.equal(status, 200, body.error?.code);
+        assert.equal(body.allowed, false);
+        assert.equal(body.transitBlocked, true);
+        assert.equal(body.transitRefusal, 'REBUILD_ORDINARY_SCOPED_PREDECESSOR');
+        assert.equal(Boolean(body.clientChanges?.length), false);
+        if (targetFamily === 6) {
+            assert.equal(checks.length, 1);
+            const [probe] = checks;
+            assert.equal(probe.address === relay.ipv6 && probe.port === desired.tunnelPort && probe.previousIpv4Profile === 'main', true);
+            assert.equal(body.ipv6Checks?.length, 1);
+            const [check] = body.ipv6Checks;
+            assert.equal(check.ok === true && check.linkId === linkId && check.listenerId === String(relay._id) &&
+                check.dialerId === String(desired.bridgeNode) && check.port === desired.tunnelPort, true);
+            fixture.probeAllowed = false;
+            const failedProof = await mounted.send('/rebuild/preview', { linkId });
+            assert.equal(failedProof.status, 200);
+            assert.equal(failedProof.body.allowed, false);
+            assert.equal(failedProof.body.ipv6Refusal, 'REBUILD_IPV6_PROBE_UNAVAILABLE');
+            fixture.probeAllowed = true;
+        } else {
+            assert.equal(checks.length, 0);
+            assert.equal(body.ipv6Checks, undefined);
+        }
+        const rejected = await mounted.send(`/links/${linkId}/deploy`, { expectedPreview: body.previewId });
+        assert.equal(rejected.status, 409);
+        assert.equal(rejected.body.error.code, 'REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE');
+        const draft = mounted.store.current.links.get(linkId);
+        draft.ipVersion = new BSON.Int32(initialFamily);
+        const stale = await mounted.send(`/links/${linkId}/deploy`, { expectedPreview: body.previewId });
+        assert.equal(stale.status, 409);
+        assert.equal(stale.body.error.code, 'REBUILD_LINK_CHANGED');
+        assert.equal(mounted.events.some(event => ['native-readiness', 'storage', 'unexpected-effect'].includes(event)), false);
+        assert.equal(mounted.store.trace.some(event => event === 'commit' || event === 'promote' || event.startsWith('write:')), false);
+        assert.deepEqual([...mounted.bySlot.values()].map(row => [row.sha256, ...row.native]), before);
+        assert.equal(mounted.owner, undefined);
+        t.diagnostic('Preview 200, allowed=false, transitBlocked=true, transitRefusal=REBUILD_ORDINARY_SCOPED_PREDECESSOR');
+        t.diagnostic('Apply 409, REBUILD_SCOPED_TRANSIT_APPLY_UNAVAILABLE, no host writes');
+    });
 }
 
 test('mounted scoped Apply journals only the first safe pre-promotion refusal after handback', async t => {
