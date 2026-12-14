@@ -53,7 +53,7 @@ const isKcpTransport = transport => transport === 'kcp';
 const CLASSIC_KCP_REBUILD_ONLY = 'CLASSIC_KCP_REBUILD_ONLY';
 const CLASSIC_KCP_MESSAGE = 'mKCP (UDP) is supported only in Rebuild. Use Rebuild Preview and Apply.';
 function assertClassicTunnelTransport(...links) {
-    if (links.some(isIpv6Link)) throw familyError('CLASSIC_IPV6_REBUILD_ONLY');
+    if (links.some(link => link?.dualStack === true || isIpv6Link(link))) throw familyError('CLASSIC_IPV6_REBUILD_ONLY');
     if (links.some(link => isKcpTransport(link?.tunnelTransport))) {
         throw Object.assign(new Error(CLASSIC_KCP_MESSAGE), { code: CLASSIC_KCP_REBUILD_ONLY });
     }

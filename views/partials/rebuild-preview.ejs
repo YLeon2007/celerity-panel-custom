@@ -47,6 +47,7 @@ previewLabels.clientChanges.status = Object.fromEntries(['online', 'offline', 'e
 previewLabels.mainCutover = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.mainCutover : undefined;
 previewLabels.ordinaryScopedRefusals = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.ordinaryScopedRefusals : undefined;
 previewLabels.scopedModeIssues = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.scopedModeIssues : undefined;
+previewLabels.pathGroup = typeof locales !== 'undefined' ? locales?.network?.pathGroup : undefined;
 previewLabels.operationErrors = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.operationErrors : undefined;
 previewLabels.cascadePublication = typeof locales !== 'undefined' ? locales?.network?.cascadePublication : undefined;
 previewLabels.coreSsh = Object.fromEntries(['unreachable', 'unreachableRemove', 'unnamedNode'].map(key => [key, t('network.rebuildPreview.coreSsh.' + key)]));
@@ -172,8 +173,26 @@ previewLabels.close = t('common.close');
         <% } %>
     </div>
 </dialog>
+<dialog id="rebuildPathGroup" aria-labelledby="rebuildPathGroupTitle">
+    <h2 id="rebuildPathGroupTitle"></h2>
+    <form id="rebuildPathGroupForm" hidden>
+        <label for="rebuildPathFamily"><%= t('network.ipVersion') %></label>
+        <select id="rebuildPathFamily" name="ipVersion" class="form-input">
+            <option value="4">IPv4</option><option value="6">IPv6</option>
+        </select>
+        <label><input type="checkbox" name="dualStack"> <%= t('network.pathGroup.mode') %></label>
+        <div data-path-delay-field hidden>
+            <label for="rebuildPathDelay"><%= t('network.pathGroup.delay') %></label>
+            <input id="rebuildPathDelay" name="returnDelaySec" type="number" min="3" max="300" step="1" required class="form-input">
+        </div>
+        <p class="form-hint"><%= t('network.pathGroup.hint') %></p>
+        <button type="submit" class="btn btn-primary"><%= t('common.save') %></button>
+    </form>
+    <div id="rebuildPathGroupStatus" role="status" style="white-space: pre-line"></div>
+    <button type="button" id="rebuildPathGroupClose" class="btn btn-outline" autofocus><%= t('network.map.close') %></button>
+</dialog>
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=02b53b5dec1b6dcd"></script>
+<script src="/js/rebuild-preview.js?v=593d00c58659afdf"></script>

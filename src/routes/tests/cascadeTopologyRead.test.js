@@ -151,7 +151,7 @@ function assertProjection(calls, rebuild) {
         ssh.password ssh.privateKey lastError lastSync`);
     expected('CascadeLink', query => query.active === true,
         `name portalNode bridgeNode status mode tunnelPort latencyMs tunnelProtocol tunnelTransport muxEnabled
-        tunnelSecurity lastError lastHealthCheck rebuildKcpApplied ${rebuild ? `ipVersion active rebuildDelete rebuildDesiredEdited lifecycle updatedAt
+        tunnelSecurity lastError lastHealthCheck rebuildKcpApplied ${rebuild ? `ipVersion dualStack returnDelaySec active rebuildDelete rebuildDesiredEdited lifecycle updatedAt
         tunnelUuid tunnelEncryption rebuildTlsServerName kcpHeader kcpMtu kcpTti kcpUplinkCapacity kcpDownlinkCapacity
         rebuildApplied rebuildApplyEpoch rebuildReverseObservation rebuildExit rebuildAppliedExit priority geoRouting.enabled` : ''}`);
     for (const { projection, filter } of calls.filter(call => call.filter._id?.$in)) {

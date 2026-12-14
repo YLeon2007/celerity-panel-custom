@@ -1637,6 +1637,41 @@
     "diskThresholdsHint": "Sends host.disk_low / host.disk_critical / host.disk_recovered events."
   },
   "network": {
+    "pathGroup": {
+      "mode": "Dual stack (IPv6 + IPv4)",
+      "hint": "New connections prefer IPv6 and fall back to IPv4. IPv6 must stay healthy for the configured delay before returning. The selected single family is used if dual stack is disabled.",
+      "delay": "Delay before returning to IPv6 (seconds)",
+      "needBoth": "Both endpoints need IPv4 and IPv6 addresses.",
+      "badDelay": "Enter a whole number from 3 to 300 seconds.",
+      "summary": "IPv6 + IPv4 · Return after {seconds}s · Live status",
+      "edit": "Edit link paths",
+      "liveStatus": "Live path status",
+      "loading": "Loading…",
+      "statusUnavailable": "Could not read live path status.",
+      "editUnavailable": "The link path settings could not be edited.",
+      "saved": "Draft saved. Use Preview to review the changes before applying.",
+      "saveUnconfirmed": "Save could not be confirmed. Close and reopen to check the saved settings.",
+      "active": "Active for new connections · {family}",
+      "observed": "Observed · {time}",
+      "lastSwitch": "Last switch · {time}",
+      "ok": "Available",
+      "failed": "Unavailable",
+      "noObservation": "No fresh observation",
+      "checks": "Path TCP checks",
+      "degraded": "Link {link}: only {family} passed its TCP check.",
+      "controllers": "Path controller changes",
+      "controller": {
+        "running": "Controller running",
+        "stopped": "Controller stopped",
+        "unknown": "Controller state unknown"
+      },
+      "actions": {
+        "install": "Install controller",
+        "update": "Update controller",
+        "remove": "Remove controller",
+        "keep": "Keep controller"
+      }
+    },
     "ipVersion": "Tunnel address family",
     "ipVersion4Hint": "Nodes connect over IPv4.",
     "ipVersion6ReverseHint": "In Reverse mode, the listener on the Portal side needs a configured IPv6 address. Both nodes need working IPv6 connectivity.",
@@ -1883,6 +1918,12 @@
         "unreachableRemove": "Server “{nodeName}” is unreachable from the panel (SSH is not responding). Check the server or use “Remove unreachable” to remove the link"
       },
       "operationErrors": {
+        "REBUILD_PATH_GROUP_INVALID": "The path group is invalid or an endpoint lacks an IPv4 address.",
+        "REBUILD_PATH_CONTROLLER_UNAVAILABLE": "The path controller is unavailable on the source node.",
+        "REBUILD_PATH_CONTROLLER_FAILED": "The path controller change failed.",
+        "REBUILD_PATHS_UNAVAILABLE": "Neither path is available.",
+        "REBUILD_IPV4_TCP_UNAVAILABLE": "The dialing node could not establish a TCP connection to the listening node over IPv4.",
+        "REBUILD_PATH_PROBE_UNAVAILABLE": "A path probe could not be completed.",
         "REBUILD_IPV6_ADDRESS_REQUIRED": "Set a global IPv6 address on the listening node to use an IPv6 tunnel.",
         "REBUILD_IPV6_TRANSPORT_UNSUPPORTED": "mKCP does not support IPv6 tunnels. Choose IPv4 or change the transport.",
         "REBUILD_IPV6_TCP_UNAVAILABLE": "The dialing node could not establish a TCP connection to the listening node over IPv6.",

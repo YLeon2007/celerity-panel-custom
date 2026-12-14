@@ -33,6 +33,8 @@ const validators = {
     name: value => text(value) && value.trim().length > 0 && value.length <= 100,
     mode: value => ['reverse', 'forward'].includes(value),
     ipVersion: value => value === 4 || value === 6,
+    dualStack: value => typeof value === 'boolean',
+    returnDelaySec: value => inRange(value, 3, 300),
     tunnelPort: value => inRange(value, 1, 65535),
     priority: Number.isSafeInteger,
     tunnelProtocol: value => ['vless', 'vmess'].includes(value),
@@ -81,6 +83,8 @@ export function editValues(edit) {
         name: edit.name,
         mode: edit.mode ?? 'reverse',
         ipVersion: edit.ipVersion ?? 4,
+        dualStack: edit.dualStack === true,
+        returnDelaySec: edit.returnDelaySec ?? 10,
         tunnelPort: edit.tunnelPort ?? DEFAULT_PORT,
         priority: edit.priority ?? DEFAULT_PRIORITY,
         tunnelProtocol: edit.tunnelProtocol ?? 'vless',
@@ -114,7 +118,8 @@ export function editPatch(edit, proposed) {
     const protocol = submitted('tunnelProtocol');
     const patch = {};
     for (const key of Object.keys(validators)) {
-        if (!Object.hasOwn(proposed, key) || (key === 'tlsServerName' && security !== 'tls')
+        if (!Object.hasOwn(proposed, key) || (key === 'returnDelaySec' && submitted('dualStack') !== true)
+            || (key === 'tlsServerName' && security !== 'tls')
             || (key === 'tunnelEncryption' && !allowsTunnelEncryption(protocol, transport, security))
             || (isKcpField(key) && transport !== 'kcp')) continue;
         const raw = proposed[key];
@@ -133,8 +138,8 @@ export function editPatch(edit, proposed) {
     if (!Object.keys(patch).length && exitPatch === undefined) return patch;
     const result = writableEditFields(patch);
     if (exitPatch !== undefined) result.rebuildExit = exitPatch;
-    const familyEdited = ['ipVersion', 'mode', 'tunnelTransport'].some(key => Object.hasOwn(result, key));
-    if (familyEdited && submitted('ipVersion') === 6 && transport === 'kcp') {
+    const familyEdited = ['ipVersion', 'dualStack', 'returnDelaySec', 'mode', 'tunnelTransport'].some(key => Object.hasOwn(result, key));
+    if (familyEdited && (submitted('dualStack') === true || submitted('ipVersion') === 6) && transport === 'kcp') {
         throw new InvalidEditFields('ipVersionKcpOnlyV4');
     }
     if ((security === 'reality' && !allowsReality(transport))

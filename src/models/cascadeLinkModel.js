@@ -6,6 +6,8 @@
  */
 
 const mongoose = require('mongoose');
+const pathGroupSchema = require('./rebuildPathGroupModel');
+const { validReturnDelay, matchesPathGroup } = require('../services/rebuildPathGroup');
 const { CASCADE_TRANSPORTS, KCP_HEADERS, KCP_NUMERIC_FIELDS, isKcpSecurity, sanitizeKcpInput,
     IP_VERSIONS, sanitizeIpVersionInput } = require('../utils/cascadeTransport');
 const { normalizeRebuildExitNodeId } = require('../modules/relay-l2tp/domain/rebuildPortalExit');
@@ -97,6 +99,30 @@ const cascadeLinkSchema = new mongoose.Schema({
             return fields.ipVersion;
         },
         validate: value => IP_VERSIONS.includes(value),
+    },
+
+    // No defaults on single-family links, including old BSON rows.
+    dualStack: {
+        type: Boolean,
+        cast(value) {
+            if (typeof value !== 'boolean') throw new TypeError('dualStack must be a boolean');
+            return value;
+        },
+        validate: value => value === true || value === false,
+    },
+    returnDelaySec: {
+        type: Number,
+        cast(value) {
+            if (!validReturnDelay(value)) throw new TypeError('Invalid returnDelaySec');
+            return value;
+        },
+        required() { return this.dualStack === true; },
+        validate: validReturnDelay,
+    },
+    pathGroup: {
+        type: pathGroupSchema,
+        required() { return this.dualStack === true; },
+        validate: { validator(value) { return matchesPathGroup(this, value); }, message: 'REBUILD_PATH_GROUP_INVALID' },
     },
 
     tunnelUuid: { type: String, required: true },
@@ -223,6 +249,14 @@ const cascadeLinkSchema = new mongoose.Schema({
     timestamps: true,
     toJSON: { transform: hideRebuildSecrets },
     toObject: { transform: hideRebuildSecrets },
+});
+
+// Mongoose can validate only the edited child paths on a hydrated document.
+// Recheck the complete binding when an embedded hop is edited in place.
+cascadeLinkSchema.pre('validate', function () {
+    if (this.pathGroup && this.isModified('pathGroup') && !matchesPathGroup(this, this.pathGroup)) {
+        this.invalidate('pathGroup', 'REBUILD_PATH_GROUP_INVALID');
+    }
 });
 
 cascadeLinkSchema.index({ portalNode: 1 });

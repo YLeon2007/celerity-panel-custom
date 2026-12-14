@@ -52,6 +52,9 @@ function sendClassicTransportRefusal(req, res, code) {
 function assertClassicIpVersion(body) {
     const { fields, error } = sanitizeIpVersionInput(body ?? {});
     if (error) throw new RequestValidationError('ipVersion must be 4 or 6');
+    if (Object.hasOwn(body ?? {}, 'dualStack') || Object.hasOwn(body ?? {}, 'returnDelaySec') || Object.hasOwn(body ?? {}, 'pathGroup')) {
+        throw Object.assign(new Error(classicIpv6Code), { code: classicIpv6Code });
+    }
     assertClassicTunnelTransport(fields);
 }
 const ERROR_STATUS_BY_CODE = new Map([

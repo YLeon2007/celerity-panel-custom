@@ -484,6 +484,9 @@
     let linkModalMode = 'create';
     let linkModalSavedFingerprint = null;
     let linkModalFamily;
+    let linkModalDualStack = false;
+    let linkModalReturnDelay = 10;
+    const linkFamilyFields = ['ipVersion', 'dualStack', 'returnDelaySec'];
     let linkModalEditBaseline = null;
     let linkModalGeneration = 0;
     let injectedFingerprintOption;
@@ -665,7 +668,7 @@
         document.getElementById('modalCancel').addEventListener('click', closeModal);
         document.getElementById('addLinkForm').addEventListener('submit', onAddLinkSubmit);
         if (rebuild) {
-            for (const id of ['linkIpVersionInput', 'selectPortal', 'selectBridge']) {
+            for (const id of ['linkIpVersionInput', 'linkDualStackInput', 'linkReturnDelayInput', 'selectPortal', 'selectBridge']) {
                 document.getElementById(id)?.addEventListener('change', updateLinkIpVersionWarning);
             }
         }
@@ -1420,6 +1423,10 @@
                 ? '<p class="info-hint">' + escHtml(domainSyncAnchorError(lid)) + '</p>' : ''));
         expireReverseDisplay();
         if (rebuild) {
+            if (d.dualStack === true) {
+                const control = window.C3RebuildPreview?.pathStatusControl?.(lid, d.returnDelaySec);
+                if (control) document.getElementById('nodeInfoBody')?.querySelector('.info-grid')?.appendChild(control);
+            }
             const action = previewLabels?.removeUnreachable;
             const preview = window.C3RebuildPreview;
             if (!action || typeof preview?.removeUnreachable !== 'function' || !/^[a-f0-9]{24}$/i.test(lid || '') ||
@@ -1555,7 +1562,7 @@
         // Compare displayed values (including unnamed geo controls and blank
         // REALITY keys) before the normal request can add defaults or omit fields.
         for (const control of form.querySelectorAll('input, select, textarea')) {
-            if (['linkId', 'ipVersion', 'name', 'autoDeploy'].includes(control.name)) continue;
+            if (['linkId', ...linkFamilyFields, 'name', 'autoDeploy'].includes(control.name)) continue;
             values.set(control, control.type === 'checkbox' ? control.checked : control.value);
         }
         return values;
@@ -1570,7 +1577,7 @@
             if (!baseline.peerValues.has(control) || baseline.peerValues.get(control) !== value) return data;
         }
 
-        const patch = { ipVersion: data.ipVersion };
+        const patch = Object.fromEntries(linkFamilyFields.filter(key => Object.hasOwn(data, key)).map(key => [key, data[key]]));
         if (data.name !== baseline.name) patch.name = data.name;
         if (data.autoDeploy === true) patch.autoDeploy = true;
         return patch;
@@ -1664,6 +1671,8 @@
         form.autoDeploy.checked = true;
         linkModalFamily = undefined;
         if (rebuild && form.ipVersion) form.ipVersion.value = '4';
+        if (rebuild && form.dualStack) form.dualStack.checked = false;
+        if (rebuild && form.returnDelaySec) form.returnDelaySec.value = '10';
         if (rebuild && !editing) {
             form.tunnelTransport.value = 'tcp';
             form.tunnelSecurity.value = 'reality';
@@ -1781,6 +1790,10 @@
         linkModalSavedFingerprint = link.realityFingerprint;
         linkModalFamily = link.ipVersion === undefined ? 4 : link.ipVersion;
         if (rebuild && form.ipVersion) form.ipVersion.value = String(linkModalFamily);
+        linkModalDualStack = link.dualStack === true;
+        linkModalReturnDelay = link.returnDelaySec ?? 10;
+        if (rebuild && form.dualStack) form.dualStack.checked = linkModalDualStack;
+        if (rebuild && form.returnDelaySec) form.returnDelaySec.value = String(linkModalReturnDelay);
         ensureFingerprintOption(
             form.realityFingerprint,
             resolveRealityFingerprint(linkModalSavedFingerprint, 'edit'),
@@ -2055,8 +2068,14 @@
         if (rebuild && form.ipVersion) {
             const family = Number(form.ipVersion.value);
             if (family !== 4 && family !== 6) return;
-            if (family === 6 && updateLinkIpVersionWarning()) return;
+            if (updateLinkIpVersionWarning()) return;
             if (linkId ? family !== linkModalFamily : family === 6) data.ipVersion = family;
+            if (form.dualStack) {
+                const dual = form.dualStack.checked;
+                if (linkId ? dual !== linkModalDualStack : dual) data.dualStack = dual;
+                const seconds = Number(form.returnDelaySec?.value);
+                if (dual && (!linkId || seconds !== linkModalReturnDelay)) data.returnDelaySec = seconds;
+            }
         }
 
         // Tunnel domain (reverse only)
@@ -2121,7 +2140,7 @@
             linkFormWrites.add('main');
             const requestScope = linkId ? 'edit:' + linkId : 'main';
             if(rebuild && data.autoDeploy===true)data.interactivePreview=true;
-            const body = rebuild && linkId && data.ipVersion !== undefined
+            const body = rebuild && linkId && linkFamilyFields.some(key => Object.hasOwn(data, key))
                 ? familyOnlyLinkUpdate(form, linkId, data) : data;
             const headers = createRequestHeaders(data, requestScope);
             const sessionToken = csrfToken;
@@ -2686,15 +2705,29 @@
         const form = document.getElementById('addLinkForm');
         if (!rebuild || !form?.ipVersion) return '';
         const family = form.ipVersion;
+        const dual = form.dualStack?.checked === true;
         const v6 = family.value === '6';
+        family.disabled = dual;
+        if (form.returnDelaySec) form.returnDelaySec.disabled = !dual;
+        const delay = document.getElementById('linkReturnDelayField');
+        if (delay) delay.hidden = !dual;
         const forward = form.mode?.value === 'forward';
         const listener = forward ? form.bridgeNodeId : form.portalNodeId;
         const hint = document.getElementById('linkIpVersionHint');
         const warning = document.getElementById('linkIpVersionWarning');
         const copy = family.dataset;
-        if (hint) hint.textContent = !v6 ? copy.v4Hint : forward ? copy.forwardHint : copy.reverseHint;
-        const blocker = !v6 ? '' : form.tunnelTransport.value === 'kcp' ? copy.kcp
-            : listener?.value && listener.selectedOptions[0]?.dataset.hasIpv6 !== 'true' ? (forward ? copy.noBridge : copy.noPortal) : '';
+        if (hint) hint.textContent = dual ? copy.dualHint : !v6 ? copy.v4Hint : forward ? copy.forwardHint : copy.reverseHint;
+        let blocker = '';
+        if ((v6 || dual) && form.tunnelTransport.value === 'kcp') blocker = copy.kcp;
+        else if (dual) {
+            const missingAddress = [form.portalNodeId, form.bridgeNodeId].some(control =>
+                control?.value && control.selectedOptions[0]?.dataset.hasIpv6 !== 'true');
+            const seconds = Number(form.returnDelaySec?.value);
+            if (missingAddress) blocker = copy.needBoth;
+            else if (!Number.isInteger(seconds) || seconds < 3 || seconds > 300) blocker = copy.badDelay;
+        } else if (v6 && listener?.value && listener.selectedOptions[0]?.dataset.hasIpv6 !== 'true') {
+            blocker = forward ? copy.noBridge : copy.noPortal;
+        }
         if (warning) {
             warning.textContent = blocker;
             warning.hidden = !blocker;

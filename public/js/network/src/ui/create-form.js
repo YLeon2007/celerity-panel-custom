@@ -79,6 +79,10 @@ export function renderCreateForm(container, { store, actions, source, target, ed
     const protocol = select('tunnelProtocol', [option('vless', 'VLESS'), vmess]);
     const transport = select('tunnelTransport', TRANSPORTS.map(([value, text]) => option(value, text)));
     const family = select('ipVersion', [option('4', 'IPv4'), option('6', 'IPv6')]);
+    const dualStack = h('input', { type: 'checkbox', name: 'dualStack' });
+    const returnDelay = numberInput('returnDelaySec', 3, 300, 10);
+    const delayField = h('div.nm-field', { hidden: true },
+        h('label', null, h('span', null, t('pathGroup.delay')), returnDelay));
     const familyHint = h('div.hint', { role: 'status' });
     const familyWarning = h('div.nm-alert.warn', { role: 'status', hidden: true });
     const reality = option('reality', 'REALITY');
@@ -114,7 +118,8 @@ export function renderCreateForm(container, { store, actions, source, target, ed
             ? h('div.hint', { id: 'nm-edit-endpoints-hint' }, editLabel('endpointsHint')) : availability,
         h('div.nm-field', null, h('div', null, label('how')),
             h('div.nm-seg', { role: 'group', 'aria-label': label('how') }, modeButtons), mode, modeHint),
-        h('div.nm-field', null, h('label', null, h('span', null, t('ipVersion')), family), familyHint, familyWarning),
+        h('div.nm-field', null, h('label', null, h('span', null, t('ipVersion')), family),
+            h('label', null, dualStack, ' ', t('pathGroup.mode')), delayField, familyHint, familyWarning),
         exitField, advanced, priorityHint);
     const submit = h('button.nm-btn.primary.block', { type: 'submit' });
     const close = h('button.nm-btn.ghost.icon.sm', { type: 'button', 'aria-label': t('map.close') }, icon('x'));
@@ -223,8 +228,16 @@ export function renderCreateForm(container, { store, actions, source, target, ed
     }
 
     function familyBlocker() {
-        if (family.value !== '6') return '';
+        if (!dualStack.checked && family.value !== '6') return '';
         if (transport.value === 'kcp') return 'ipVersionKcpOnlyV4';
+        if (dualStack.checked) {
+            const endpoints = [editing ? edit.portalNode : from.value, editing ? edit.bridgeNode : to.value];
+            if (endpoints.some(id => store.index.nodes.has(id) && store.index.nodes.get(id).hasIpv6 !== true)) {
+                return 'pathGroup.needBoth';
+            }
+            if (!inRange(returnDelay.valueAsNumber, 3, 300)) return 'pathGroup.badDelay';
+            return '';
+        }
         const forward = mode.value === 'forward';
         const listenerId = forward ? (editing ? edit.bridgeNode : to.value) : (editing ? edit.portalNode : from.value);
         const listener = store.index.nodes.get(listenerId);
@@ -233,7 +246,9 @@ export function renderCreateForm(container, { store, actions, source, target, ed
     }
 
     function updateFamily() {
-        familyHint.textContent = t(family.value !== '6' ? 'ipVersion4Hint'
+        family.disabled = dualStack.checked;
+        delayField.hidden = returnDelay.disabled = !dualStack.checked;
+        familyHint.textContent = t(dualStack.checked ? 'pathGroup.hint' : family.value !== '6' ? 'ipVersion4Hint'
             : mode.value === 'forward' ? 'ipVersion6ForwardHint' : 'ipVersion6ReverseHint');
         const blocker = familyBlocker();
         familyWarning.hidden = !blocker;
@@ -263,7 +278,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
 
     function showStatus(key) {
         const localize = key === 'badExit' ? exitLabel : editing && (key === 'noChanges' || key === 'unknown') ? editLabel : label;
-        status.textContent = key ? key.startsWith('ipVersion') ? t(key) : localize(key) : '';
+        status.textContent = key ? (key.startsWith('ipVersion') || key.startsWith('pathGroup.')) ? t(key) : localize(key) : '';
         status.hidden = !key;
     }
 
@@ -277,6 +292,8 @@ export function renderCreateForm(container, { store, actions, source, target, ed
             if ((control === header || Object.hasOwn(kcpInputs, key)) && kcpFields.disabled) continue;
             values[key] = control === family ? Number(control.value) : control.type === 'number' ? control.valueAsNumber : control.value;
         }
+        if (dualStack.checked) values.returnDelaySec = returnDelay.valueAsNumber;
+        values.dualStack = dualStack.checked;
         if (!encryption.disabled) values.tunnelEncryption = encryption.checked ? 'vless-enc' : 'none';
         if (exitPair) {
             const before = edit.rebuildExit?.nodeId ?? '';
@@ -287,7 +304,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         }
         try {
             const patch = editPatch(edit, values);
-            const blocker = ['ipVersion', 'mode', 'tunnelTransport'].some(key => Object.hasOwn(patch, key)) && familyBlocker();
+            const blocker = ['ipVersion', 'dualStack', 'returnDelaySec', 'mode', 'tunnelTransport'].some(key => Object.hasOwn(patch, key)) && familyBlocker();
             if (blocker) return showStatus(blocker);
             return patch;
         } catch (err) {
@@ -315,6 +332,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         const blocker = familyBlocker();
         if (blocker) return showStatus(blocker);
         if (family.value === '6') body.ipVersion = 6;
+        if (dualStack.checked) Object.assign(body, { dualStack: true, returnDelaySec: returnDelay.valueAsNumber });
         if (!body.name || body.name.length > 100 || !inRange(body.tunnelPort, 1, 65535)
             || !TRANSPORTS.some(([value]) => value === tunnelTransport)
             || !['none', 'tls', 'reality'].includes(tunnelSecurity)
@@ -422,7 +440,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         }
         if (event.target === geo && !geo.disabled) relayGeo = geo.checked;
         if (event.target === transport || event.target === security || event.target === protocol) updateTransport();
-        if (event.target === family) updateFamily();
+        if (event.target === family || event.target === dualStack || event.target === returnDelay) updateFamily();
         showStatus();
     }, eventOptions);
     form.addEventListener('invalid', event => {
@@ -431,7 +449,9 @@ export function renderCreateForm(container, { store, actions, source, target, ed
     }, { ...eventOptions, capture: true });
     form.addEventListener('submit', onSubmit, eventOptions);
     if (editing) {
-        const { tunnelEncryption, ...values } = editValues(edit);
+        const { tunnelEncryption, dualStack: dual, returnDelaySec, ...values } = editValues(edit);
+        dualStack.checked = dual;
+        returnDelay.value = returnDelaySec;
         for (const [key, value] of Object.entries(values)) editControls[key].value = value;
         encryption.checked = tunnelEncryption === 'vless-enc';
     }

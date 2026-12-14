@@ -64,6 +64,7 @@ function listenerFilter(id, hadAddress) {
     const { active, ...desired } = ipv6ListenerLinkFilter(id);
     return { $or: [
         { active, ...desired },
+        { active, dualStack: true, $or: [{ portalNode: id }, { bridgeNode: id }] },
         { 'rebuildApplied.listener': id, 'rebuildApplied.ipVersion': 6 },
         ...(hadAddress ? [
             { 'rebuildApplied.listener': id, 'rebuildApplied.ipVersion': { $exists: false } },

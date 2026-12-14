@@ -797,6 +797,54 @@
         return confirmPreview({ ...options, removing: true }, onStop, 'delete');
     }
 
+    const pathCodes = ['REBUILD_PATH_GROUP_INVALID', 'REBUILD_PATH_CONTROLLER_UNAVAILABLE', 'REBUILD_PATH_CONTROLLER_FAILED',
+        'REBUILD_PATHS_UNAVAILABLE', 'REBUILD_IPV4_TCP_UNAVAILABLE', 'REBUILD_PATH_PROBE_UNAVAILABLE'];
+    const validFamily = value => value === 4 || value === 6;
+    const validDelay = value => Number.isInteger(value) && value >= 3 && value <= 300;
+    const pathCopy = () => window._networkRebuildPreviewI18n?.pathGroup;
+    const familyName = value => `IPv${value}`;
+    function pathPreview(report, lookupNode, labels) {
+        const copy = labels.pathGroup;
+        if (!copy) return {};
+        const checks = Array.isArray(report.ipv6Checks) ? report.ipv6Checks.filter(row => row?.dualStack === true) : [];
+        const controllers = report.pathControllers ?? [];
+        const name = id => oneLine(lookupNode(id)?.label) || `#${id}`;
+        const map = new Map();
+        const lines = [], warnings = [];
+        let blocked = false;
+        for (const row of checks) {
+            if (!publicId(row.linkId) || !validFamily(row.family) || typeof row.ok !== 'boolean') { blocked = true; continue; }
+            if (!map.has(row.linkId)) map.set(row.linkId, new Map());
+            const paths = map.get(row.linkId);
+            if (paths.has(row.family)) { blocked = true; continue; }
+            paths.set(row.family, row.ok);
+            const family = familyName(row.family);
+            const path = publicId(row.dialerId) && publicId(row.listenerId) && validPort(row.port)
+                ? ` ${name(row.dialerId)} → ${name(row.listenerId)} · ${row.port}` : '';
+            const reason = (pathCodes.includes(row.code) || row.code === 'REBUILD_IPV6_TCP_UNAVAILABLE')
+                && fixedLabel(labels.operationErrors, row.code);
+            lines.push([`TCP/${family}${path} (#${row.linkId})`, row.ok ? copy.ok : copy.failed, reason].filter(Boolean).join(' · '));
+        }
+        for (const [id, paths] of map) {
+            if (paths.size !== 2) continue; // A blocked Preview can terminate during the first check.
+            const v6 = paths.get(6), v4 = paths.get(4);
+            if (v6 !== v4) warnings.push(copy.degraded.replace('{family}', familyName(v6 ? 6 : 4)).replace('{link}', `#${id}`));
+            if (!v6 && !v4) blocked = true;
+        }
+        const actions = [];
+        if (!Array.isArray(controllers)) blocked = true;
+        else for (const row of controllers) {
+            const label = fixedLabel(copy.actions, row?.action);
+            if (!label || !publicId(row.nodeId)) { blocked = true; continue; }
+            actions.push(`${name(row.nodeId)} · ${label}`);
+        }
+        const code = report.error?.code ?? report.transitRefusal?.code ?? report.transitRefusal;
+        if (pathCodes.includes(code)) warnings.unshift(fixedLabel(labels.operationErrors, code));
+        return { blocked, warning: warnings.filter(Boolean).join('\n'), details: [
+            lines.length && [copy.checks, ...lines].join('\n'), actions.length && [copy.controllers, ...actions].join('\n'),
+        ].filter(Boolean).join('\n\n') };
+    }
+
     async function confirmPreview(options, onStop, consentKind) {
         const labels = window._networkRebuildPreviewI18n;
         const { report, removing, lookupNode } = options ?? {};
@@ -842,15 +890,18 @@
         const ipv6Blocked = Object.hasOwn(report, 'ipv6Refusal');
         if (ipv6Blocked) {
             const reason = ['REBUILD_IPV6_ADDRESS_REQUIRED', 'REBUILD_IPV6_TRANSPORT_UNSUPPORTED',
-                'REBUILD_IPV6_TCP_UNAVAILABLE', 'REBUILD_IPV6_PROBE_UNAVAILABLE'].includes(report.ipv6Refusal)
+                'REBUILD_IPV6_TCP_UNAVAILABLE', 'REBUILD_IPV6_PROBE_UNAVAILABLE', ...pathCodes].includes(report.ipv6Refusal)
                 && fixedLabel(labels.operationErrors, report.ipv6Refusal);
             const failed = Array.isArray(report.ipv6Checks) && report.ipv6Checks.find(check =>
-                check?.ok === false && check.code === report.ipv6Refusal && publicId(check.dialerId) &&
+                check?.dualStack !== true && check?.ok === false && check.code === report.ipv6Refusal && publicId(check.dialerId) &&
                 publicId(check.listenerId) && Number.isInteger(check.port) && check.port > 0 && check.port <= 65535);
             const name = id => oneLine(lookupNode(id)?.label) || `#${id}`;
             const path = failed && `TCP/IPv6 ${name(failed.dialerId)} → ${name(failed.listenerId)} · ${failed.port}`;
             text.warning = [reason || labels.unavailable, path, text.warning].filter(Boolean).join('\n');
         }
+        const paths = pathPreview(report, lookupNode, labels);
+        if (paths.details) text.details = [paths.details, text.details].filter(Boolean).join('\n\n');
+        if (paths.warning || paths.blocked) text.warning = [paths.warning || labels.unavailable, text.warning].filter(Boolean).join('\n\n');
         const fallbacks = removing ? removalFallbackText(report.removalFallbacks, removalCopy, lookupNode) : '';
         if (fallbacks) text.details = [fallbacks, text.details].filter(Boolean).join('\n\n');
         if (fallbacks === null) text.warning = [labels.unavailable, text.warning].filter(Boolean).join('\n\n');
@@ -867,7 +918,7 @@
             text.warning = [text.warning, reason && `${reason}${node}`, describeHold(labels, report.transitRefusal, lookupNode)].filter(Boolean).join('\n\n');
         }
         if (report.noChanges === true && !removing) text.details = [labels.scopedNoChanges, text.details].filter(Boolean).join('\n\n');
-        const blocked = !publication || publicationRefused || fingerprint?.blocked === true || ipv6Blocked || removalRefused || Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||
+        const blocked = !publication || publicationRefused || paths.blocked || fingerprint?.blocked === true || ipv6Blocked || removalRefused || Object.hasOwn(report, 'error') || report.accountExitPreviewOnly === true || report.transitBlocked === true ||
             Boolean(report.transitRefusal) || report.nodes.some(node => node.routingServiceRequired === true) || fallbacks === null ||
             (removing ? report.removal !== true || report.nodes.length === 0 : report.removal === true);
         const hasClientChanges = text.protectedChanged || report.protectedChanged === true ||
@@ -1600,6 +1651,160 @@
         } catch (_) { return copy.readbackUnavailable; }
     }
 
+    const pathDialog = () => document.getElementById('rebuildPathGroup');
+    const statusAgeMs = 30_000;
+    function pathStatusText(data, copy, now = Date.now()) {
+        const time = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT/.test(value) ? Date.parse(value) : NaN;
+        const observed = time(data?.observedAt), lastSwitch = time(data?.lastSwitchAt);
+        const controller = fixedLabel(copy.controller, data?.controller) || copy.controller.unknown;
+        const fresh = data?.controller === 'running' && now - observed >= -5000 && now - observed <= statusAgeMs;
+        const paths = Array.isArray(data?.paths) ? data.paths : [];
+        const path = family => {
+            const matches = paths.filter(row => row?.family === family);
+            const ok = fresh && matches.length === 1 ? matches[0].ok : null;
+            return ok === true ? copy.ok : ok === false ? copy.failed : copy.noObservation;
+        };
+        const active = fresh && validFamily(data.activeFamily) ? familyName(data.activeFamily) : copy.noObservation;
+        return [copy.active.replace('{family}', () => active), `IPv6 · ${path(6)}`, `IPv4 · ${path(4)}`, controller,
+            copy.observed.replace('{time}', () => Number.isFinite(observed) ? new Date(observed).toLocaleString() : '—'),
+            copy.lastSwitch.replace('{time}', () => Number.isFinite(lastSwitch) ? new Date(lastSwitch).toLocaleString() : '—'),
+        ].join('\n');
+    }
+
+    function pathStatusControl(linkId, delay) {
+        const copy = pathCopy();
+        if (!copy || !publicId(linkId) || !pathDialog()) return;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn btn-sm btn-outline';
+        button.textContent = validDelay(delay) ? copy.summary.replace('{seconds}', String(delay)) : copy.mode;
+        button.addEventListener('click', () => openPathStatus(linkId));
+        return button;
+    }
+
+    function openPathDialog(title) {
+        const dialog = pathDialog();
+        if (!dialog || dialog.open || previewDialogPending) return;
+        document.getElementById('rebuildPathGroupTitle').textContent = title;
+        const status = document.getElementById('rebuildPathGroupStatus');
+        const form = document.getElementById('rebuildPathGroupForm');
+        const close = document.getElementById('rebuildPathGroupClose');
+        form.hidden = true;
+        close.disabled = false;
+        close.onclick = () => dialog.close();
+        status.textContent = pathCopy().loading;
+        const scope = new AbortController();
+        dialog.addEventListener('close', () => scope.abort(), { once: true });
+        dialog.showModal();
+        return { dialog, status, form, close, scope, current: () => dialog.open && !scope.signal.aborted };
+    }
+
+    function openPathStatus(linkId) {
+        const copy = pathCopy();
+        const view = openPathDialog(copy.liveStatus);
+        if (!view) return;
+        let timer;
+        view.scope.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+        async function refresh() {
+            try {
+                const { status, data } = await cascadeJson(`/links/${linkId}/path-status`, { timeout: 10000, signal: view.scope.signal });
+                if (view.current()) view.status.textContent = status === 200 ? pathStatusText(data, copy) : copy.statusUnavailable;
+            } catch (_) {
+                if (view.current()) view.status.textContent = copy.statusUnavailable;
+            } finally {
+                if (view.current()) timer = setTimeout(refresh, 15000);
+            }
+        }
+        void refresh();
+    }
+
+    function renderCardPathStatus(slot, dual, delay) {
+        const control = dual && pathStatusControl(slot.dataset.pathStatusFor, delay);
+        slot.replaceChildren(...(control ? [control] : []));
+    }
+
+    async function openCardPathEditor(button) {
+        const linkId = button.dataset.editRebuildPath;
+        const csrf = window._networkCsrfToken;
+        const copy = pathCopy();
+        if (!copy || !publicId(linkId) || !panelToken(csrf)) return;
+        if (applyAttempt) return showApplyUnknown();
+        const view = openPathDialog(copy.edit);
+        if (!view) return;
+        const { dialog, form, status, close, scope } = view;
+        const fields = form.elements;
+        const sameSession = () => window._networkCsrfToken === csrf;
+        const path = `/links/${linkId}`;
+        const read = async () => {
+            const { status, data } = await cascadeJson(path, { timeout: 10000, signal: scope.signal });
+            if (status !== 200 || data?._id !== linkId || !validFamily(data.ipVersion ?? 4)
+                || (data.dualStack !== undefined && typeof data.dualStack !== 'boolean')
+                || (data.dualStack === true && !validDelay(data.returnDelaySec))) throw new Error('Invalid path draft');
+            return { family: data.ipVersion ?? 4, dual: data.dualStack === true, delay: data.returnDelaySec ?? 10,
+                editable: data.active === true && !data.lifecycle && !data.rebuildDelete && data.applicationState !== 'deleting' };
+        };
+        try {
+            const baseline = await read();
+            if (!view.current()) return;
+            if (!baseline.editable || !sameSession()) { status.textContent = copy.editUnavailable; return; }
+            fields.ipVersion.value = String(baseline.family);
+            fields.dualStack.checked = baseline.dual;
+            fields.returnDelaySec.value = String(baseline.delay);
+            const sync = () => {
+                fields.ipVersion.disabled = fields.dualStack.checked;
+                form.querySelector('[data-path-delay-field]').hidden = fields.returnDelaySec.disabled = !fields.dualStack.checked;
+            };
+            fields.dualStack.onchange = sync;
+            sync();
+            status.textContent = '';
+            form.hidden = false;
+            let saving = false;
+            dialog.addEventListener('cancel', event => { if (saving) event.preventDefault(); }, { signal: scope.signal });
+            form.onsubmit = async event => {
+                event.preventDefault();
+                if (!view.current() || saving || form.hidden) return;
+                if (!sameSession() || applyAttempt || removingUnreachable) { status.textContent = copy.editUnavailable; return; }
+                const dual = fields.dualStack.checked, family = Number(fields.ipVersion.value), delay = Number(fields.returnDelaySec.value);
+                if (!validFamily(family) || dual && !validDelay(delay)) { status.textContent = copy.badDelay; return; }
+                const body = {};
+                if (family !== baseline.family) body.ipVersion = family;
+                if (dual !== baseline.dual) body.dualStack = dual;
+                if (dual && delay !== baseline.delay) body.returnDelaySec = delay;
+                if (!Object.keys(body).length) { dialog.close(); return; }
+                saving = close.disabled = true;
+                form.hidden = true;
+                status.textContent = copy.loading;
+                try {
+                    const reply = await cascadeJson(path, { method: 'PUT', csrf, body, signal: scope.signal });
+                    if (!view.current()) return;
+                    if (reply.status === 409 || reply.status === 400) {
+                        status.textContent = operationErrorText(reply.data?.error) || copy.editUnavailable;
+                        return;
+                    }
+                    if (!sameSession() || reply.status !== 200 || reply.data?.executionMode !== 'rebuild'
+                        || reply.data?.desiredSaved !== true || reply.data.linkId !== linkId) throw new Error('Unconfirmed save');
+                    const saved = await read();
+                    if (!view.current()) return;
+                    if (saved.dual !== dual || saved.family !== family || dual && saved.delay !== delay) throw new Error('Draft changed');
+                    const slot = button.closest('[data-node-cascade-link]')?.querySelector('[data-path-status-for]');
+                    if (slot) renderCardPathStatus(slot, saved.dual, saved.delay);
+                    status.textContent = copy.saved;
+                } catch (_) { if (view.current()) status.textContent = copy.saveUnconfirmed; }
+                finally { saving = close.disabled = false; }
+            };
+        } catch (_) { if (view.current()) status.textContent = copy.editUnavailable; }
+    }
+
+    function installPathCards() {
+        if (!pathCopy() || !pathDialog()) return;
+        for (const slot of document.querySelectorAll('[data-path-status-for][data-path-delay]')) {
+            renderCardPathStatus(slot, true, Number(slot.dataset.pathDelay));
+        }
+        for (const button of document.querySelectorAll('[data-edit-rebuild-path]')) {
+            button.addEventListener('click', () => openCardPathEditor(button));
+        }
+    }
+
     function cardLinkLookup(button) {
         const endpoints = [...(button.closest('[data-node-cascade-link]')?.querySelectorAll('[data-cascade-node]') || [])];
         return id => ({ label: endpoints.find(endpoint => endpoint.dataset.cascadeNode === id)?.dataset.nodeName });
@@ -1740,13 +1945,14 @@
         publicationDraft, publicationSettings, publicationRouteId,
         withPreviewRequest, previewTimeoutMessage,
         beginApply, finishApply, applyRefused, applySucceeded, applyReceipt, deleteReceipt, showApplyUnknown, applyPending,
-        defaultExitHint, adjustedPriorityText,
+        defaultExitHint, adjustedPriorityText, pathStatusControl,
         removeUnreachable, onRemoveReadback, isRemovingUnreachable: () => removingUnreachable });
     if (typeof document.querySelectorAll === 'function') {
         const copy = window._networkRebuildPreviewI18n?.clientChanges;
         if (copy) installCardApplyButtons(copy);
         if (removalCopy()) installRemovalCards();
         installLinkRemovalButtons();
+        installPathCards();
     }
     if (restoredId) void showApplyUnknown();
 })();

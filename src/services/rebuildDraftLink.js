@@ -6,6 +6,8 @@ const {readKcpFields,assertKcpSecurity,readIpVersionFields,assertDraftIpVersion}
 const {inputExit,storedExit,sameExit,validateExit,assertExitsUnused,assertExtraInboundExitsUnused,id:objectId}=require('./rebuildExit');
 const {assertRelayExitDraftAllowed}=require('./rebuildExtraInboundExitStore');
 const {componentFor}=require('./rebuildCoordinator');
+const {pathFields,setDraftPathGroup,assertDualStackDraft}=require('./rebuildPathGroup');
+const familyFields=['ipVersion',...pathFields];
 const {DEFAULT_PRIORITY,defaultExitError,priorityConflict}=require('../modules/relay-l2tp/domain/rebuildDefaultExit');
 const fail=code=>Object.assign(new Error(code),{code});
 const fields=('name mode tunnelPort tunnelProtocol tunnelSecurity tunnelEncryption tunnelTransport tunnelDomain tcpFastOpen tcpKeepAlive tcpNoDelay wsPath wsHost grpcServiceName xhttpPath xhttpHost xhttpMode muxEnabled muxConcurrency geoRouting priority autoDeploy realityDest realitySni realityShortIds').split(' ');
@@ -72,8 +74,11 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
         link.set(field,value);
     }
     if(Object.hasOwn(ipVersionFields,'ipVersion'))link.ipVersion=ipVersionFields.ipVersion;
-    if(!editing||['ipVersion','mode','tunnelTransport'].some(key=>Object.hasOwn(b,key))){
-        assertDraftIpVersion(link,from,to);
+    link.portalNode=source;link.bridgeNode=target;
+    setDraftPathGroup(link,b);
+    if(!editing||['ipVersion','dualStack','returnDelaySec','mode','tunnelTransport'].some(key=>Object.hasOwn(b,key))){
+        if(link.dualStack===true)assertDualStackDraft(link,from,to);
+        else assertDraftIpVersion(link,from,to);
     }
     assertKcpSecurity(link.tunnelTransport,link.tunnelSecurity);
     for(const [key,value] of Object.entries(kcpFields))link.set(key,value);
@@ -87,7 +92,6 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
         link.rebuildTlsServerName=b.tlsServerName;
     }
     if(Object.hasOwn(b,'tunnelUuid'))link.tunnelUuid=b.tunnelUuid;
-    link.portalNode=source;link.bridgeNode=target;
     if(!Number.isSafeInteger(link.priority))throw fail('REBUILD_INVALID_REQUEST');
     let priorityAdjustment;
     if(link.active===true&&link.geoRouting?.enabled!==true){
@@ -108,8 +112,8 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     const explicitRealityEdit=['realityFingerprint','realityPrivateKey','realityPublicKey'].some(field=>Object.hasOwn(b,field));
     // Switching only the address family keeps every edge, endpoint and egress
     // tag of a pinned extra-inbound path; Preview still proves TCP reachability.
-    const familyOnly=editing&&!explicitRealityEdit&&changedPaths.includes('ipVersion')
-        &&changedPaths.every(field=>['ipVersion','name','autoDeploy'].includes(field));
+    const familyOnly=editing&&!explicitRealityEdit&&changedPaths.some(field=>familyFields.includes(field))
+        &&changedPaths.every(field=>[...familyFields,'name','autoDeploy'].includes(field));
     if(!familyOnly&&(!editing||changedPaths.some(field=>!['name','autoDeploy'].includes(field))||explicitRealityEdit)){
         await assertRelayExitDraftAllowed({Link,Node,link:link.toObject(),editing,
             repartitions:!editing||changedPaths.some(field=>['mode','priority','geoRouting','rebuildExit','active','tunnelTransport','tunnelProtocol'].includes(field))});
@@ -150,7 +154,7 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
         // identity. Health binds updatedAt; Preview instead binds the selector
         // itself through the existing link snapshot. Do not backfill defaults
         // on sparse rows as a side effect of hydrating the tunnel document.
-        await link.save(familyOnly?{pathsToSave:['ipVersion','name','autoDeploy','status','rebuildDesiredEdited','rebuildReverseObservation']}:selectorOnly?{timestamps:false,pathsToSave:['rebuildExit','rebuildDesiredEdited',
+        await link.save(familyOnly?{pathsToSave:[...familyFields,'name','autoDeploy','status','rebuildDesiredEdited','rebuildReverseObservation']}:selectorOnly?{timestamps:false,pathsToSave:['rebuildExit','rebuildDesiredEdited',
             ...(link.isModified('autoDeploy')?['autoDeploy']:[])]}:undefined);
         require('./cascadeService')._invalidateTopologyCache();
     }

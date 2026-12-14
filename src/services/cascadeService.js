@@ -41,7 +41,7 @@ const TOPOLOGY_LINK_SELECT = 'name portalNode bridgeNode status mode tunnelPort 
 const TOPOLOGY_REBUILD_LINK_SELECT = 'active rebuildDelete lifecycle updatedAt tunnelUuid tunnelEncryption '
     + 'rebuildTlsServerName kcpHeader kcpMtu kcpTti kcpUplinkCapacity kcpDownlinkCapacity '
     + 'rebuildApplied rebuildApplyEpoch rebuildReverseObservation rebuildDesiredEdited rebuildExit rebuildAppliedExit '
-    + 'priority geoRouting.enabled ipVersion';
+    + 'priority geoRouting.enabled ipVersion dualStack returnDelaySec';
 
 const MAP_ERROR_MESSAGES = new Set([
     'Xray health unknown: no agent token configured',
@@ -1647,6 +1647,7 @@ class CascadeService {
                     lastHealthCheck: topologyTime(l.lastHealthCheck),
                     rebuildApplied: applied,
                     ...(rebuild && { canEdit, hasUnappliedChanges, ...exitDto(row, true),
+                        ...(row.dualStack === true && { dualStack: true, returnDelaySec: row.returnDelaySec }),
                         ...reverseDrawerEvidence(reverse, now),
                         ...(healthPause && { healthPause }),
                         ...(row.rebuildDelete === true || row.lifecycle?.state === 'deleting' ? { applicationState: 'deleting' } : {}),

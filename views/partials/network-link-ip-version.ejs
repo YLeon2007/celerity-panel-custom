@@ -6,10 +6,18 @@
         data-forward-hint="<%= t('network.ipVersion6ForwardHint') %>"
         data-no-portal="<%= t('network.ipVersionNoPortalIpv6') %>"
         data-no-bridge="<%= t('network.ipVersionNoBridgeIpv6') %>"
-        data-kcp="<%= t('network.ipVersionKcpOnlyV4') %>">
+        data-kcp="<%= t('network.ipVersionKcpOnlyV4') %>"
+        data-dual-hint="<%= t('network.pathGroup.hint') %>"
+        data-need-both="<%= t('network.pathGroup.needBoth') %>"
+        data-bad-delay="<%= t('network.pathGroup.badDelay') %>">
         <option value="4">IPv4</option>
         <option value="6">IPv6</option>
     </select>
+    <label><input id="linkDualStackInput" name="dualStack" type="checkbox"> <%= t('network.pathGroup.mode') %></label>
+    <div id="linkReturnDelayField" hidden>
+        <label for="linkReturnDelayInput"><%= t('network.pathGroup.delay') %></label>
+        <input class="form-input" id="linkReturnDelayInput" name="returnDelaySec" type="number" min="3" max="300" step="1" value="10" required disabled>
+    </div>
     <div id="linkIpVersionHint" class="form-hint" role="status"><%= t('network.ipVersion4Hint') %></div>
     <p id="linkIpVersionWarning" class="form-warning" role="alert" hidden></p>
 </div>

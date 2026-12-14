@@ -41,7 +41,7 @@ function fixture(t, listener, { pinned = false } = {}) {
     });
     let row, held = false, effects = [];
     const nodes = [{ _id: portal, cascadeRole: 'portal' }, { _id: bridge, cascadeRole: 'bridge' }].map(node => ({
-        ...node, type: 'xray', active: true, ip: '192.0.2.1', ...(node._id === listener && { ipv6: '2001:db8::7' }),
+        ...node, type: 'xray', active: true, ip: '192.0.2.1', ...((listener === 'both' || node._id === listener) && { ipv6: '2001:db8::7' }),
     }));
     const chain = val => ({ select() { return this; }, sort() { return this; }, populate() { return this; },
         limit() { return this; }, read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; },
@@ -66,10 +66,16 @@ function fixture(t, listener, { pinned = false } = {}) {
         return query;
     });
     t.mock.method(Link, 'find', () => chain([]));
-    t.mock.method(Link.prototype, 'save', async function () {
+    t.mock.method(Link.prototype, 'save', async function (options) {
         assert.ok(held);
         await this.validate();
-        row = this.toObject();
+        const next = this.toObject();
+        if (!options?.pathsToSave) row = next;
+        else for (const field of new Set(this.modifiedPaths().map(path => path.split('.')[0]))) {
+            assert.ok(options.pathsToSave.includes(field), `unexpected draft write: ${field}`);
+            if (Object.hasOwn(next, field)) row[field] = next[field];
+            else delete row[field];
+        }
         effects.push('save');
     });
     t.mock.method(cascadeService, '_invalidateTopologyCache', () => {});
@@ -117,6 +123,62 @@ test('a family-only save on a legacy pinned REALITY link does not request new in
     assert.equal(f.row().status, 'pending');
     assert.equal(f.row().realityPrivateKey, row.realityPrivateKey);
     assert.equal(f.row().realityPublicKey, row.realityPublicKey);
+});
+
+test('pinned dual-path draft preserves its single-family baseline and writes only its own fields', async t => {
+    const f = fixture(t, 'both', { pinned: true });
+    assert.equal((await f.send('POST', { ...base, ipVersion: 6 })).status, 200);
+    assert.equal(f.row().dualStack, undefined);
+    f.row().tunnelSecurity = 'reality';
+    delete f.row().realityFingerprint;
+    const groupId = String(f.row()._id);
+    const group = { version: 1, groupId, sourceNodeId: portal, gatewayNodeId: bridge, paths: [
+        { pathId: 'v6', priority: 0, hops: [{ linkId: groupId, family: 6 }] },
+        { pathId: 'v4', priority: 1, hops: [{ linkId: groupId, family: 4 }] },
+    ] };
+    for (const body of [{ dualStack: 'true' }, { dualStack: true, returnDelaySec: '10' },
+        { dualStack: true, returnDelaySec: 301 }, { dualStack: true, pathGroup: group }]) {
+        assert.equal((await f.send('PUT', body)).status, 400);
+    }
+    const refused = await f.send('PUT', { dualStack: true, tunnelPort: 20000 });
+    assert.equal(refused.body.error.code, 'REBUILD_EXIT_IN_USE');
+    assert.equal((await f.send('PUT', { dualStack: true })).status, 200);
+    assert.equal(f.row().ipVersion, 6);
+    assert.equal(f.row().dualStack, true);
+    assert.equal(f.row().returnDelaySec, 10);
+    assert.deepEqual(f.row().pathGroup, group);
+    assert.equal((await f.send('PUT', { returnDelaySec: 3 })).status, 200);
+    assert.equal(f.row().returnDelaySec, 3);
+    assert.deepEqual(f.row().pathGroup, group);
+    assert.equal((await f.send('PUT', { dualStack: false })).status, 200);
+    assert.equal(f.row().ipVersion, 6);
+    assert.equal(f.row().dualStack, undefined);
+    assert.equal(f.row().pathGroup, undefined);
+    assert.equal(f.row().returnDelaySec, undefined);
+    assert.equal(f.row().realityFingerprint, undefined);
+    assert.deepEqual(f.effects, ['save', 'save', 'save', 'save']);
+});
+
+test('POST dualStack saves a draft with explicit hysteresis', async t => {
+    const f = fixture(t, 'both');
+    const result = await f.send('POST', { ...base, mode: 'forward', dualStack: true, returnDelaySec: 300 });
+    assert.equal(result.status, 200);
+    assert.equal(f.row().mode, 'forward');
+    assert.equal(f.row().dualStack, true);
+    assert.equal(f.row().returnDelaySec, 300);
+    assert.equal(f.row().ipVersion, undefined);
+    assert.equal(f.row().pathGroup.sourceNodeId, portal);
+    assert.equal(f.row().pathGroup.gatewayNodeId, bridge);
+    assert.deepEqual(f.effects, ['save']);
+});
+
+test('POST dualStack requires IPv6 at both endpoints in either direction', async t => {
+    const f = fixture(t, portal);
+    for (const mode of ['reverse', 'forward']) {
+        const result = await f.send('POST', { ...base, mode, dualStack: true });
+        assert.equal(result.body.error?.code, addressCode);
+    }
+    assert.deepEqual(f.effects, []);
 });
 
 test('a relay-pinned link may switch only its address family; other tunnel edits stay refused', async t => {
