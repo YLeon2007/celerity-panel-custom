@@ -122,7 +122,7 @@ function fixture(t, { drop = false, enabled = true, injected = false, noMembersh
     const filename = require.resolve('../rebuildService'), stockRequire = createRequire(filename);
     const coordinator = { ...actualCoordinator, runRebuild: (d,request)=>d.global(verify=>d.withNodes(nodes,async()=>{
         const frozenLinks = await d.links();
-        const { ordinaryMain,lifecycleCard,candidates }=await d.build(nodes,frozenLinks,null,false);
+        const { ordinaryMain,lifecycleCard,candidates }=await d.build(nodes,frozenLinks,null,false,undefined,undefined,[]);
         const lifecycle = admitLifecycle({ request, nodes, links:frozenLinks, preimages,candidates,card:lifecycleCard,
             membershipChanged:!noMembership,ordinaryMain });
         if (!lifecycle?.change) return;
