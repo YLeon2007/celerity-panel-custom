@@ -31,7 +31,8 @@ function readCascadePublication(card) {
             typeof exit.publishInSubscription !== 'boolean' || typeof exit.includeInBalancer !== 'boolean') return null;
         links.add(exit.linkId.toLowerCase());
         lastRouteId = exit.routeId;
-        exits.push({ linkId: exit.linkId, routeId: exit.routeId, label: exit.label, publishInSubscription: exit.publishInSubscription });
+        exits.push({ linkId: exit.linkId, bridgeId: exit.bridgeId.toLowerCase(), routeId: exit.routeId,
+            label: exit.label, publishInSubscription: exit.publishInSubscription });
     }
     return { publishMode: fields.publishMode, exits };
 }

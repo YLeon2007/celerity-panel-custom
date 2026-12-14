@@ -4,7 +4,7 @@
     const card = document.querySelector('[data-portal-publication]');
     const preview = window.C3RebuildPreview;
     if (!card || !preview?.publicationDraft) return;
-    const { portalPublication: portalId, portalLabel, publicationCopy } = card.dataset;
+    const { portalPublication: portalId, portalLabel, portalName, publicationCopy } = card.dataset;
     const copy = JSON.parse(publicationCopy);
     if (!copy.title) return;
     const find = key => card.querySelector(`[data-publication-${key}]`);
@@ -28,6 +28,7 @@
         for (const row of data.links) {
             if (!publicId(row?.linkId) || !publicId(row.bridgeId) || linkIds.has(row.linkId) ||
                 (row.routeId !== null && (!preview.publicationRouteId(row.routeId) || routeIds.has(row.routeId))) ||
+                (row.bridgeFlag !== undefined && typeof row.bridgeFlag !== 'string') ||
                 typeof row.bridgeName !== 'string' || typeof row.subscriptionLabel !== 'string' || row.subscriptionLabel.length > 64 ||
                 typeof row.publishInSubscription !== 'boolean' || typeof row.includeInBalancer !== 'boolean') return false;
             linkIds.add(row.linkId);
@@ -106,7 +107,8 @@
         if (publishMode === 'perExit' || publishMode === 'both') {
             for (const row of rows) {
                 if (!row.publish.checked) continue;
-                const fields = { portal: portalLabel, label: cleanLabel(row.label.value) || row.bridge };
+                const portal = row.bridgeFlag && portalName ? `${row.bridgeFlag} ${portalName}`.trim() : portalLabel;
+                const fields = { portal, label: cleanLabel(row.label.value) || row.bridge };
                 labels.push(copy.entry.replace(/\{(portal|label)\}/g, (_, key) => fields[key]));
             }
         }

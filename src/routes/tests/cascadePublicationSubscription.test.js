@@ -32,7 +32,7 @@ function fixture(t) {
         rebuildAppliedExtraInbounds: { v: 1, ip: '192.0.2.50', extras: [{ tag: 'settled', inboundSha256: 'a'.repeat(64),
             endpoint: { ip: '192.0.2.50', domain: 'extra.example.test' }, client: { port: 8443, security: 'none' } }] } };
     const other = { ...node, _id: id(51), name: 'Other', groups: [id(71)], [field]: snapshot('both') };
-    const rows = [node, other];
+    const rows = [node, other], gateways = [];
     const bodies = new Map(), reads = [];
     let active;
     t.mock.method(cache, 'getActiveNodes', async () => active);
@@ -49,7 +49,8 @@ function fixture(t) {
             assert.equal(pref, 'primary'); return query;
         }, readConcern(level) { assert.equal(level, 'majority'); return query; }, maxTimeMS() { return query; }, async lean() {
             reads.push({ filter, fields });
-            return structuredClone(rows.filter(row => !filter._id || filter._id.$in.includes(row._id))
+            const source = filter.cascadeRole === 'bridge' ? gateways : rows;
+            return structuredClone(source.filter(row => !filter._id || filter._id.$in.includes(row._id))
                 .map(row => Object.fromEntries(fields.split(/\s+/).map(key => key.replace(/^\+/, '')).concat('_id')
                     .filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]]))));
         } };
@@ -69,14 +70,15 @@ function fixture(t) {
         { user: subscriber, cacheToken: 'fixture-token', baseUrl: 'https://panel.example.test/api/files/fixture-token' });
         return [res.statusCode, body];
     }
-    return { node, other, reads, request, bodies, subscriber, active: () => active };
+    return { node, other, gateways, reads, request, bodies, subscriber, active: () => active };
 }
 
 const uris = body => body.split('\n').filter(line => line.startsWith('vless:')).map(line => new URL(line));
 const expected = [uuid, routed(1), uuid];
 
 test('every subscription format uses the applied route UUID on the primary inbound only', async t => {
-    const { node, request } = fixture(t);
+    const { node, request, gateways } = fixture(t);
+    gateways.push({ _id: id(11), flag: '🇱🇻' });
     node[field] = snapshot('both');
     for (const format of ['raw', 'uri', 'shadowrocket', 'yaml', 'clash', 'singbox', 'json', 'v2ray-json', 'xray-json']) {
         const [status, body] = await request(format);
@@ -100,11 +102,11 @@ test('every subscription format uses the applied route UUID on the primary inbou
             assert.deepEqual(proxies.map(p => p.hostname), ['entry.example.test', 'entry.example.test', 'extra.example.test']);
         }
         assert.deepEqual(ids, expected, format);
-        assert.deepEqual(names, ['Portal', 'Portal → Exit "A" <em>', 'Portal (tcp:8443)'], format);
+        assert.deepEqual(names, ['Portal', '🇱🇻 Portal → Exit "A" <em>', 'Portal (tcp:8443)'], format);
     }
     const [status, html] = await request(undefined, 'Mozilla/5.0');
     assert.equal(status, 200);
-    assert.match(html, /Portal → Exit "A" &lt;em&gt;/);
+    assert.match(html, /🇱🇻 Portal → Exit "A" &lt;em&gt;/u);
     assert.match(html, new RegExp(routed(1)));
 });
 
@@ -140,6 +142,46 @@ test('fresh applied receipt controls warm caches, selection, rollback and empty 
     subscriber.xrayUuid = uuid;
     delete node[field];
     assert.deepEqual(await get(), [uuid], 'unset returns to legacy with the current extra roster');
+});
+
+test('only published applied exits use fresh bridge flags across warm bodies and the probe manifest', async t => {
+    const { node, gateways, reads, request, bodies, active } = fixture(t);
+    node.flag = '🇺🇸';
+    node.rebuildAppliedExtraInbounds.extras[0].client.flag = '🏳️';
+    gateways.push({ _id: id(11), flag: ' 🇱🇻 ' }, { _id: id(12), flag: '🇩🇪' }, { _id: id(13), flag: '🇯🇵' });
+    node[field] = snapshot('both', [exit(1, 'West'), exit(2, 'East'), exit(3, 'Hidden', false)]);
+    const names = async () => {
+        const [status, body] = await request('raw');
+        assert.equal(status, 200);
+        return uris(body).map(u => decodeURIComponent(u.hash.slice(1)));
+    };
+    const original = ['🇺🇸 Portal', '🇱🇻 Portal → West', '🇩🇪 Portal → East', '🏳️ Portal (tcp:8443)'];
+    assert.deepEqual(await names(), original);
+    const lookups = reads.filter(({ filter }) => filter.cascadeRole === 'bridge');
+    assert.equal(lookups.length, 1);
+    assert.deepEqual(lookups[0].filter._id.$in.map(String).sort(), [id(11), id(12)]);
+    assert.equal(lookups[0].fields, '_id flag');
+    assert.equal(JSON.stringify(active()).includes('🇱🇻'), false);
+    assert.equal(Object.hasOwn(node[field].exits[0], 'flag'), false);
+    node.cascadePortal = { publishMode: 'single' };
+    assert.deepEqual(await names(), original);
+    assert.equal(bodies.size, 1);
+    gateways[0].flag = '🇪🇪';
+    assert.deepEqual(await names(), [original[0], '🇪🇪 Portal → West', ...original.slice(2)]);
+    assert.equal(bodies.size, 2);
+    node[field].settings.publishMode = 'perExit';
+    const { buildManifest } = require('../../services/probes/manifestService');
+    const { nodes } = await buildManifest({ _id: id(80), name: 'Probe' }, 'fixture-token');
+    const current = await names();
+    assert.deepEqual(current, ['🇪🇪 Portal → West', ...original.slice(2)]);
+    assert.deepEqual(nodes[0].inbounds.map(i => i.expectedTag), current);
+    gateways[0].flag = '  ';
+    gateways.splice(1, 1);
+    assert.deepEqual(await names(), ['🇺🇸 Portal → West', '🇺🇸 Portal → East', original[3]]);
+    node[field].settings.publishMode = 'single';
+    reads.length = 0;
+    assert.deepEqual(await names(), [original[0], original[3]]);
+    assert.equal(reads.some(({ filter }) => filter.cascadeRole === 'bridge'), false);
 });
 
 test('manifest uses the subscriber roster and keeps route and settled extra IDs across label changes', async t => {

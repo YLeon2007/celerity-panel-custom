@@ -1,6 +1,7 @@
 <% const publicationKey = 'network.cascadePublication.';
    const publicationCopy = typeof locales !== 'undefined' ? locales?.network?.cascadePublication : undefined; %>
 <details class="card mt-3" data-portal-publication="<%= node._id %>"
+         data-portal-name="<%= node.name %>"
          data-portal-label="<%= `${node.flag || ''} ${node.name}`.trim() %>"
          data-publication-copy="<%= JSON.stringify(publicationCopy || {}) %>">
     <summary class="card-header" style="display:list-item;cursor:pointer"><%= t(publicationKey + 'title') %></summary>

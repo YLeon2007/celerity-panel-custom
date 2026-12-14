@@ -49,7 +49,7 @@ async function inventory({ Node, Link, portalId }, session) {
     const candidates = all.filter(directCandidate);
     const bridgeIds = [...new Set(candidates.map(row => id(row.bridgeNode)).filter(value => value && value !== portalId))];
     const nodes = bridgeIds.length ? await rawRead(Node.find({ _id: { $in: bridgeIds } })
-        .select('_id role cascadeRole type active useCustomConfig name'), session) : [];
+        .select('_id role cascadeRole type active useCustomConfig name flag'), session) : [];
     const bridges = new Map(nodes.filter(node => managed(node, 'bridge')).map(node => [id(node._id), node]));
     const eligible = candidates.filter(row => bridges.has(id(row.bridgeNode)));
     return { portal, all, eligible, bridges };
@@ -58,8 +58,11 @@ async function inventory({ Node, Link, portalId }, session) {
 function response(portalId, { portal, eligible, bridges }) {
     const links = eligible.map(row => {
         const bridgeId = id(row.bridgeNode);
+        const bridge = bridges.get(bridgeId);
+        const bridgeFlag = typeof bridge.flag === 'string' ? bridge.flag.trim() : '';
         return { linkId: id(row._id), bridgeId, routeId: isValidRouteId(row.routeId) ? row.routeId : null,
-            bridgeName: sanitizeSubscriptionLabel(bridges.get(bridgeId).name), publishInSubscription: row.publishInSubscription !== false,
+            bridgeName: sanitizeSubscriptionLabel(bridge.name), ...(bridgeFlag && { bridgeFlag }),
+            publishInSubscription: row.publishInSubscription !== false,
             subscriptionLabel: sanitizeSubscriptionLabel(row.subscriptionLabel), includeInBalancer: row.includeInBalancer !== false };
     }).sort((a, b) => (a.routeId ?? Infinity) - (b.routeId ?? Infinity) || a.linkId.localeCompare(b.linkId));
     return { portalId, settings: normalizePortalSettings(portal.cascadePortal), links, configured: portal.cascadePortal != null };

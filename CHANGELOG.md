@@ -4,13 +4,13 @@
 
 ### RU
 
-- В карточке портала Rebuild можно настроить общую запись основного входа, отдельные записи прямых обратных выходов или оба вида. Сохранение создаёт черновик. Публикация и возврат исходной маршрутизации требуют свежего предпросмотра и подтверждения Apply. Дополнительный вход сохраняет собственную запись и может использовать свой выход через релей. [Инструкция оператора](docs/rebuild-subscription-exits.ru.md)
+- В карточке портала Rebuild можно настроить общую запись основного входа, отдельные записи прямых обратных выходов или оба вида. Отдельная запись показывает флаг своего шлюза. Если он пуст, используется флаг портала. Сохранение создаёт черновик. Публикация и возврат исходной маршрутизации требуют свежего предпросмотра и подтверждения Apply. Дополнительный вход сохраняет собственную запись и может использовать свой выход через релей. [Инструкция оператора](docs/rebuild-subscription-exits.ru.md)
 - В карточке узла можно сохранить глобальный IPv6 для туннелей, а на карте выбрать семейство для отдельной связи. По умолчанию используется IPv4. Предпросмотр и Apply проверяют TCP/IPv6 между концами на порту туннеля. mKCP использует IPv4.
 - ACL поддерживает запреты по порту назначения и BitTorrent на клиентских входах. Эти правила оставляют API и межузловые туннели вне области действия. Выходной шлюз блокирует `geoip:private` перед выпуском трафика.
 
 ### EN
 
-- A Rebuild portal can publish a shared entry for its primary inbound, individual entries for selected direct reverse exits, or both. Saving records a draft. Publishing and restoring the original routing require a fresh Preview and confirmed Apply. An extra inbound retains its own entry and can use a separate relay exit. [Operator guide in Russian](docs/rebuild-subscription-exits.ru.md)
+- A Rebuild portal can publish a shared entry for its primary inbound, individual entries for selected direct reverse exits, or both. Each exit entry displays its gateway flag and falls back to the portal flag. Saving records a draft. Publishing and restoring the original routing require a fresh Preview and confirmed Apply. An extra inbound retains its own entry and can use a separate relay exit. [Operator guide in Russian](docs/rebuild-subscription-exits.ru.md)
 - A node card can store a global IPv6 address for tunnels, and the network map can set the family per link. IPv4 remains the default. Preview and Apply check TCP over IPv6 between the endpoints on the tunnel port. mKCP uses IPv4.
 - ACLs support destination port and BitTorrent restrictions on subscriber inbounds. These rules leave API and inter-node tunnels outside their scope. Exit gateways block `geoip:private` before forwarding traffic.
 

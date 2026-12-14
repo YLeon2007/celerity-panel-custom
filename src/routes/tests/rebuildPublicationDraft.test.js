@@ -102,6 +102,15 @@ function fixture({ enabled = true } = {}) {
     return f;
 }
 
+test('publication GET reads the current bridge flag without changing the draft', async () => {
+    const f = fixture();
+    f.state.nodes.find(n => n._id === bridge).flag = ' 🇱🇻 ';
+    const reply = await f.send('GET');
+    assert.equal(reply.status, 200);
+    assert.deepEqual(reply.body.links.map(row => row.bridgeFlag), ['🇱🇻', '🇱🇻']);
+    assert.deepEqual(f.writes, []);
+});
+
 test('publication GET projects the draft roster and leaves a legacy portal unconfigured', async () => {
     const f = fixture();
     const reply = await f.send('GET');

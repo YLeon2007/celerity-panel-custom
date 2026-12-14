@@ -123,6 +123,7 @@ test('portal card opens read-only and writes one exact CSRF-protected draft', as
     const lang = 'ru';
     const html = renderCard(lang);
     assert.ok(html.includes('Пользователь увидит'));
+    assert.ok(html.includes('data-portal-name="Portal &lt;name&gt;"'));
     for (const other of [renderCard(lang, false), renderCard(lang, true, { cascadeRole: 'relay' }),
         renderCard(lang, true, { useCustomConfig: true }), renderCard(lang, true, { active: false })]) {
         assert.ok(!other.includes('data-portal-publication'));
@@ -134,10 +135,10 @@ test('portal card opens read-only and writes one exact CSRF-protected draft', as
     const fields = Object.fromEntries(Object.keys(values).map(key => [`[data-setting="${key}"]`, new Element()]));
     const selectors = Object.fromEntries(['editor', 'links', 'save', 'reset', 'reload', 'status', 'direct', 'entries'].map(key => [`[data-publication-${key}]`, new Element()]));
     const card = new Element('details', { ...fields, ...selectors });
-    card.dataset = { portalPublication: portalId, portalLabel: '🌐 Portal <name>', publicationCopy: JSON.stringify(getLocale(lang).network.cascadePublication) };
+    card.dataset = { portalPublication: portalId, portalLabel: '🌐 Portal <name>', portalName: 'Portal <name>', publicationCopy: JSON.stringify(getLocale(lang).network.cascadePublication) };
     const elements = key => selectors[`[data-publication-${key}]`];
     const calls = [];
-    const row = { linkId, bridgeId, routeId: null, bridgeName: 'West <exit>', publishInSubscription: true, subscriptionLabel: '', includeInBalancer: true };
+    const row = { linkId, bridgeId, routeId: null, bridgeName: 'West <exit>', bridgeFlag: '🇱🇻', publishInSubscription: true, subscriptionLabel: '', includeInBalancer: true };
     const dashboard = 'https://panel.example.test';
     const path = `${dashboard}/api/cascade/rebuild/portals/${portalId}/publication`;
     let outcome = 200, release;
@@ -180,7 +181,7 @@ test('portal card opens read-only and writes one exact CSRF-protected draft', as
     mode.value = 'both'; fallback.value = 'direct';
     card.fire('input');
     assert.equal(elements('direct').hidden, false);
-    assert.deepEqual(elements('entries').children.map(entry => entry.textContent), ['🌐 Portal <name>', '🌐 Portal <name> → West <exit>']);
+    assert.deepEqual(elements('entries').children.map(entry => entry.textContent), ['🌐 Portal <name>', '🇱🇻 Portal <name> → West <exit>']);
     assert.equal(elements('links').children.length, 1);
     const [, labelCell, publishCell, balancerCell, routeCell] = elements('links').children[0].children;
     assert.equal(routeCell.textContent, label('routePending'));
@@ -191,7 +192,7 @@ test('portal card opens read-only and writes one exact CSRF-protected draft', as
     balancerCell.children[0].checked = false;
     labelCell.children[0].value = 'Custom <route>';
     card.fire('input');
-    assert.equal(elements('entries').children[1].textContent, '🌐 Portal <name> → Custom <route>');
+    assert.equal(elements('entries').children[1].textContent, '🇱🇻 Portal <name> → Custom <route>');
     assert.equal(calls.length, 1);
     const saving = elements('save').fire('click');
     await elements('save').fire('click');
@@ -215,8 +216,11 @@ test('portal card opens read-only and writes one exact CSRF-protected draft', as
     assert.equal(elements('status').textContent, operationErrorMessage('REBUILD_PUBLICATION_STALE', lang));
     await elements('save').fire('click');
     assert.deepEqual(calls.map(call => call.method), ['GET', 'PUT', 'PUT', 'PUT']);
+    delete row.bridgeFlag;
     await elements('reload').fire('click');
     assert.deepEqual(calls.map(call => call.method), ['GET', 'PUT', 'PUT', 'PUT', 'GET']);
+    mode.value = 'both'; card.fire('input');
+    assert.equal(elements('entries').children[1].textContent, '🌐 Portal <name> → West <exit>');
 });
 
 test('the existing link button deploys publication only on two explicit confirmations', async () => {

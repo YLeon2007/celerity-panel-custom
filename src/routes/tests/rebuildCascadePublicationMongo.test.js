@@ -15,6 +15,8 @@ test('reverse publication commits only with fresh consent, preserves extra and c
     t.mock.method(require('../../services/rebuildMode'), 'isRebuildEnabled', () => true);
     const f = mount(t, { publicationModels: { Node, Link }, subscription: true, extraInstalled: true, extraNaming: { flag: '🇱🇻' } });
     const oid = id => new Types.ObjectId(id);
+    const flags = new Map([[P, '🇺🇸'], [f.rows[0].bridgeNode, '🇩🇪'], [f.rows[1].bridgeNode, '🇯🇵']]);
+    for (const card of f.cards) card.flag = flags.get(card._id);
     await Node.collection.insertMany(f.cards.map(row => ({ ...row, _id: oid(row._id) })));
     await Link.collection.insertMany(f.rows.map(row => ({ ...row, _id: oid(row._id),
         portalNode: oid(row.portalNode), bridgeNode: oid(row.bridgeNode) })));
@@ -43,6 +45,7 @@ test('reverse publication commits only with fresh consent, preserves extra and c
     const draft = await get();
     assert.deepEqual(draft.links.map(r => r.linkId), [L, M]);
     assert.equal(draft.configured, false);
+    assert.deepEqual(draft.links.map(row => row.bridgeFlag), ['🇩🇪', '🇯🇵']);
     const save = label => ok(f.send(path, { settings: { ...draft.settings, publishMode: 'both' },
         links: draft.links.map(({ linkId }, index) => ({ linkId, includeInBalancer: index === 0,
             publishInSubscription: true, subscriptionLabel: index ? 'East' : label })) }, { method: 'PUT' }));
@@ -74,7 +77,8 @@ test('reverse publication commits only with fresh consent, preserves extra and c
     const published = await entries();
     assert.deepEqual(published.map(row => row[0]), [identity, ...saved.links.map(row => uuidWithRoute(identity, row.routeId)), identity]);
     assert.deepEqual(published.at(-1), prior[1]);
-    assert.match(published[1][2], /West 2/);
+    assert.deepEqual(published.slice(0, 3).map(row => row[2]),
+        ['🇺🇸 Portal', '🇩🇪 Portal → West 2', '🇯🇵 Portal → East']);
     assert.deepEqual(f.profile(P).routing.rules.filter(rule => rule.vlessRoute).map(rule => rule.vlessRoute),
         saved.links.map(row => String(row.routeId)));
     const card = () => Node.collection.findOne({ _id: oid(P) });

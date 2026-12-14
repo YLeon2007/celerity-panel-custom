@@ -37,6 +37,12 @@ const extraEndpoint = Symbol('applied extra endpoint');
 // Request-local map inboundTag -> flag of the exit gateway an extra inbound is
 // actually applied through. Never cached with the node (Symbols do not survive JSON).
 const extraExitFlags = Symbol('extra inbound exit flags');
+const cascadeExitFlags = Symbol('published cascade exit flags');
+
+function publishedCascadeExits(node) {
+    const cascade = node[appliedCascadePublication];
+    return cascade && cascade.publishMode !== 'single' ? cascade.exits.filter(exit => exit.publishInSubscription) : [];
+}
 const objectIdText = value => typeof value === 'string' && /^[a-f0-9]{24}$/i.test(value);
 
 // An extra inbound without its own flag shows the flag of the gateway its
@@ -53,7 +59,13 @@ async function applyExtraExitFlags(nodes) {
         .select(`_id xray.extraInbounds.inboundTag xray.extraInbounds.relayExitNodeId xray.extraInbounds.exitLinkId +${PIN_FIELD}`)
         .maxTimeMS(5000).lean();
     const wanted = cards.filter(card => (card.xray?.extraInbounds || []).some(e => e && (e.relayExitNodeId || e.exitLinkId)));
-    if (!wanted.length) return nodes;
+    // The confirmed publication already binds each public link to its bridge.
+    // A subsequent draft can point elsewhere while these routes still serve.
+    const gateways = new Set();
+    for (const portal of portals) {
+        for (const exit of publishedCascadeExits(portal)) gateways.add(exit.bridgeId);
+    }
+    if (!wanted.length && !gateways.size) return nodes;
     const linkIds = new Set();
     for (const card of wanted) {
         const pins = Array.isArray(card[PIN_FIELD]) ? card[PIN_FIELD] : [];
@@ -65,7 +77,6 @@ async function applyExtraExitFlags(nodes) {
     const links = linkIds.size ? await CascadeLink.find({_id: {$in: [...linkIds]}, active: true})
         .select('_id portalNode bridgeNode rebuildApplied').maxTimeMS(5000).lean() : [];
     const byLink = new Map(links.map(link => [String(link._id), link]));
-    const gateways = new Set();
     const choice = new Map();
     for (const card of wanted) {
         const tags = new Map();
@@ -88,9 +99,15 @@ async function applyExtraExitFlags(nodes) {
         .filter(gw => typeof gw.flag === 'string' && gw.flag.trim()).map(gw => [String(gw._id), gw.flag.trim()]));
     return nodes.map(node => {
         const tags = choice.get(String(node._id));
-        if (!tags) return node;
-        const resolved = new Map([...tags].filter(([, gw]) => flags.has(gw)).map(([tag, gw]) => [tag, flags.get(gw)]));
-        return resolved.size ? {...(typeof node.toObject === 'function' ? node.toObject() : node), [extraExitFlags]: resolved} : node;
+        const resolved = new Map();
+        for (const [tag, gw] of tags || []) if (flags.has(gw)) resolved.set(tag, flags.get(gw));
+        const exits = new Map();
+        for (const { linkId, bridgeId } of publishedCascadeExits(node)) {
+            if (flags.has(bridgeId)) exits.set(linkId, flags.get(bridgeId));
+        }
+        if (!resolved.size && !exits.size) return node;
+        return { ...(typeof node.toObject === 'function' ? node.toObject() : node),
+            ...(resolved.size && { [extraExitFlags]: resolved }), ...(exits.size && { [cascadeExitFlags]: exits }) };
     });
 }
 const extraRows = node => node[rebuildExtras] ?? (Array.isArray(node.xray?.extraInbounds)
@@ -354,7 +371,7 @@ async function getActiveNodes(user, withPublicationVersion = false) {
     });
     if (isRebuildEnabled()) nodes = await applyRebuildPublication(nodes, applied, user, directlyLinked);
     try { nodes = await applyExtraExitFlags(nodes); }
-    catch (err) { logger.warn(`[Sub] Extra inbound exit flags unavailable: ${err.message}`); }
+    catch (err) { logger.warn(`[Sub] Exit flags unavailable: ${err.message}`); }
 
     // Filter offline/error nodes flagged by the health checker.
     // Virtual nodes are never pinged (default status='offline') so they bypass.
@@ -594,10 +611,8 @@ function getXrayPublishedInbounds(node, { mainOnly = false } = {}) {
     if (!encryptionRequested(xray) || mainEncryption) {
         const cascade = node[appliedCascadePublication];
         if (cascade?.publishMode !== 'perExit') published.push({ ...main, inboundId: 'main' });
-        if (cascade && cascade.publishMode !== 'single') {
-            for (const exit of cascade.exits) {
-                if (exit.publishInSubscription) published.push({ ...main, exit, inboundId: `main@${exit.linkId}` });
-            }
+        for (const { bridgeId, ...exit } of publishedCascadeExits(node)) {
+            published.push({ ...main, exit, flag: node[cascadeExitFlags]?.get(exit.linkId), inboundId: `main@${exit.linkId}` });
         }
     }
     if (mainOnly) return published;
@@ -3106,7 +3121,7 @@ function rebuildRosterCacheSuffix(user, nodes) {
         const cascade = node[appliedCascadePublication];
         return [String(node._id), node._resolvedSources?.map(source => String(source._id)), cascade && [
             cascade, user.xrayUuid, node.name, node.flag, node.domain, node.ip, node.sni, node.port,
-            node.xray, [...(node[cascadeExitNames] || [])],
+            node.xray, [...(node[cascadeExitFlags] || [])], [...(node[cascadeExitNames] || [])],
         ]];
     });
     return `+rebuild-roster:${createHash('sha256').update(JSON.stringify(roster)).digest('hex')}`;
