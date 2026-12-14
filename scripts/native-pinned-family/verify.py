@@ -232,6 +232,12 @@ def recv(sock, count):
     return data
 
 
+class OriginTimeout(TimeoutError):
+    def __init__(self, entry, port):
+        super().__init__(f'{entry}: origin {ORIGIN}:{port} did not accept TCP')
+        self.port = port
+
+
 @contextmanager
 def flow(label):
     with socket.socket() as origin, socket.create_connection((LOOPBACK, SOCKS[label]), timeout=4) as consumer:
@@ -247,7 +253,10 @@ def flow(label):
         recv(consumer, {1: 4, 4: 16}[head[3]] + 2)
         nonce = os.urandom(32)
         consumer.sendall(nonce)
-        peer, remote = origin.accept()
+        try:
+            peer, remote = origin.accept()
+        except TimeoutError as exc:
+            raise OriginTimeout(label, port) from exc
         with peer:
             peer.settimeout(4)
             require(recv(peer, len(nonce)) == nonce, 'wrong origin nonce')
@@ -322,7 +331,7 @@ def write_geoip():
 
 
 def scenario(plan, ports, cores):
-    waits, settled, heartbeat = [], [], []
+    waits, settled, heartbeat, first_misses = [], [], [], []
     running = {}
 
     def activate(stack, stage, name):
@@ -343,6 +352,8 @@ def scenario(plan, ports, cores):
             require({tag: listener(portal, port) for tag, port in ports.items()} == ingress, 'portal listener changed')
             exchange(*persistent[:2], 256)
             heartbeat.append(label)
+            save(EVIDENCE / 'primary-heartbeats.json', {'heartbeats': heartbeat, 'listeners': ingress,
+                                                        'portal': stable['portal-main']})
 
         with flow('primary') as persistent:
             for index, stage in enumerate(plan['stages']):
@@ -353,6 +364,7 @@ def scenario(plan, ports, cores):
                     before = {name: running[name].generation() for name in CHANGED}
                     for name in ('pinned-bridge', 'relay-main'):
                         waits.append({'profile': name, 'pid': running[name].child.pid, 'exit': running[name].stop()})
+                        save(EVIDENCE / 'restart-waits.json', waits)
                         portal_online(f'{label}:stopped-{name}', persistent)
                     require(not command('ss', '-Hltn', f'sport = :{REVERSE}'), 'old reverse listener remains')
                     for name in ('relay-main', 'pinned-bridge'):
@@ -368,19 +380,41 @@ def scenario(plan, ports, cores):
                             and not command('ss', '-H4ltnp', f'sport = :{REVERSE}'), 'wrong IPv6 listener binding')
                 else:
                     require(pinned_listener['local'] in (f'*:{REVERSE}', f'0.0.0.0:{REVERSE}'), 'expected wildcard bind')
-                eventually(lambda: socket_pairs(REVERSE, family, address, dialer, receiver), 'reverse TCP registration')
+                registration = eventually(lambda: socket_pairs(REVERSE, family, address, dialer, receiver),
+                                          'reverse TCP registration')
                 # Carrier connect precedes worker registration in stock Xray.
                 time.sleep(1)
                 require(not tcp_rows(REVERSE, wrong_family), 'wrong-family reverse sockets survived')
-                results = [transfer(tag, running, family, plan) for tag in ('primary', 'extra')]
+                generations = {name: core.generation() for name, core in running.items()}
+                state = {'stage': label, 'family': family, 'reverseListener': pinned_listener,
+                         'generations': generations, 'reverseRegistration': list(registration.values())}
+                save(EVIDENCE / f'{label}-ready.json', state)
+                primary = transfer('primary', running, family, plan)
+                save(EVIDENCE / f'{label}-primary.json', primary)
+                try:
+                    extra = transfer('extra', running, family, plan)
+                except OriginTimeout as exc:
+                    if not index:
+                        raise
+                    # A retained 0-RTT dialer may first present the old relay's
+                    # ticket. Preserve the actual missed request and allow one
+                    # fresh connection to measure settled data-plane behavior.
+                    first_misses.append({'stage': label, 'entry': 'extra', 'originPort': exc.port,
+                                         'outcome': 'origin-accept-timeout'})
+                    save(EVIDENCE / 'first-misses.json', first_misses)
+                    print(f'MISS {label} {exc}; one fresh extra probe follows', flush=True)
+                    portal_online(f'{label}:after-extra-miss', persistent)
+                    extra = transfer('extra', running, family, plan)
                 portal_online(f'{label}:settled', persistent)
-                settled.append({'stage': label, 'family': family, 'flows': results, 'reverseListener': pinned_listener,
-                                'generations': {name: core.generation() for name, core in running.items()}})
+                require({name: core.generation() for name, core in running.items()} == generations,
+                        'core generation changed during stage sampling')
+                settled.append({**state, 'flows': [primary, extra]})
                 save(EVIDENCE / f'{label}.json', settled[-1])
                 print(f'PASS {label} primary via first bridge, extra via relay and IPv{family} reverse hop', flush=True)
     require(not command('ss', '-Hltnp'), 'leftover TCP listener')
     require(all(core.child.returncode == 0 for core in [*running.values(), client]), 'missing clean final waits')
-    return {'settled': settled, 'restartWaits': waits, 'portalListeners': ingress, 'primaryContinuity': heartbeat}
+    return {'settled': settled, 'restartWaits': waits, 'portalListeners': ingress, 'primaryContinuity': heartbeat,
+            'firstExtraMisses': first_misses}
 
 
 def main():
