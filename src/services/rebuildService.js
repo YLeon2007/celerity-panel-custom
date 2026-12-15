@@ -30,6 +30,7 @@ const {readKcpAdmission,kcpListenerId,hasDirectLifecycle,assertKcpVersionsUnchan
 const {prepareLinks}=require('./rebuildLinkKeys');
 const {fullLinkRead,keyEnvelopeField,linkSnapshotBytes}=require('./rebuildLinkSnapshot');
 const {isIpv6Link}=require('../utils/cascadeTransport');
+const {normalizeIpv6Input}=require('../utils/netAddress');
 const {planIpv6Pairs,ipv6AddressRefusal,inspectIpv6Admission}=require('./rebuildIpv6Admission');
 const {createRebuildRelayBackend}=require('./rebuildRelayBackend');
 const {createRebuildRelayRemove}=require('./rebuildRelayRemove');
@@ -1013,9 +1014,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 };
                 const machineIds = nodes.map(machineId);
                 const addresses = nodes.flatMap(card => [card.ip, card.ipv6]).filter(Boolean);
+                const ipv6Addresses = [...new Set(addresses.map(address => normalizeIpv6Input(address).value).filter(Boolean))];
                 requireProof(machineIds.every(Boolean) && new Set(machineIds).size === nodes.length);
                 const physicalHosts = { $or: [{ type: 'xray' }, { machineId: { $in: machineIds } },
-                    { 'ssh.machineId': { $in: machineIds } }, { ip: { $in: addresses } }, { ipv6: { $in: addresses } }] };
+                    { 'ssh.machineId': { $in: machineIds } }, { ip: { $in: [...new Set([...addresses, ...ipv6Addresses])] } },
+                    ...(ipv6Addresses.length ? [{ ipv6: { $in: ipv6Addresses } }] : [])] };
                 const uniquePhysicalHosts = async session => {
                     const cards = await primaryRead(Node.find(physicalHosts,
                         { _id: 1, active: 1, ip: 1, ipv6: 1, machineId: 1, 'ssh.machineId': 1 }), session);
@@ -1024,7 +1027,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         // An active legacy card may point at this host through another address.
                         const identity = machineId(card);
                         const matchesTarget = machineIds.includes(card.machineId) || machineIds.includes(card.ssh?.machineId) ||
-                            [card.ip, card.ipv6].some(address => addresses.includes(address));
+                            [card.ip, card.ipv6].some(address => addresses.includes(address) ||
+                                ipv6Addresses.includes(normalizeIpv6Input(address).value));
                         requireProof(!matchesTarget && (card.active === false || identity));
                     }
                 };

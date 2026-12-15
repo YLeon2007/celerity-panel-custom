@@ -54,7 +54,12 @@ async function fixture(t, fault = {}) {
     const table = (name,filter={},tx) => [...(tx?.rows??store.current)[name].values()].map(plainCopy)
         .filter(row=>matches(row,filter));
     const Link = { ...store.Link, find: f=>query(tx=>table('links',f,tx)) };
-    const Node = { ...store.Node, find: f=>query(tx=>table('nodes',f,tx)), findOne: f=>query(tx=>table('nodes',f,tx)[0]) };
+    const NodeModel = require('../../models/hyNodeModel');
+    const Node = { ...store.Node, find: f=>query(tx=>{
+        // Exercise the production query caster before matching the fixture rows.
+        NodeModel.find(f).cast(NodeModel);
+        return table('nodes',f,tx);
+    }), findOne: f=>query(tx=>table('nodes',f,tx)[0]) };
     const State = { db, find: f=>query(()=>f.node.$in.includes(S)?[plainCopy(state)]:[]) };
     const snapshotStore = db.collection(COLLECTION);
     const insert = snapshotStore.insertOne.bind(snapshotStore);
@@ -242,6 +247,19 @@ test('another chain with a separate card for the selected physical host refuses 
     assert.equal(report.body.error?.code,'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
     assert.deepEqual(f.contacts,[]);
     assert.deepEqual(f.effects,[]);
+});
+
+test('an alias with an IPv6 address in its management field refuses before SSH', async t => {
+    const f = await fixture(t);
+    const portal = f.store.current.nodes.get(P);
+    const alias = f.store.current.nodes.get(Q);
+    portal.ipv6 = '2001:4860:4860::8844';
+    alias.type = 'hysteria';
+    alias.ip = portal.ipv6;
+    const result = await f.preview();
+    assert.equal(result.status, 409);
+    assert.equal(result.body.error.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    assert.deepEqual(f.contacts, []);
 });
 
 test('an Xray card with implicit active state and no machine identity leaves physical isolation unproved', async t => {
