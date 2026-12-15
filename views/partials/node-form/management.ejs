@@ -102,6 +102,9 @@
             <i class="ti ti-map-2"></i> <%= t('nodes.goToNetworkMap') %>
         </a>
     </div>
+    <% if (locals.canEditRelayReserve) { %>
+    <div class="card-body"><%- include('../relay-reserve-button', { node }) %></div>
+    <% } %>
     <% if (locals.c3Rebuild === true && locals.c3RemoveUnreachable === true && locals.csrfToken) { %>
     <div class="card-body"><%- include('../node-unreachable-links', { node }) %></div>
     <% } %>

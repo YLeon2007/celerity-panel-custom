@@ -9,7 +9,7 @@ import { t } from '../core/i18n.js';
 import { attentionLabel } from '../ui/toolbar.js';
 import { h, svg, icon, clear, rafThrottle, tip } from '../ui/dom.js';
 import {
-    statusName, nodeTitle, ms, count, roleTag, dot, pillContent, linkTip, nodeTip,
+    statusName, nodeTitle, ms, count, roleTag, reserveTag, dot, pillContent, linkTip, nodeTip,
     hasUnappliedChanges, linkPillLabel, linkLatency, linkPause,
 } from '../ui/format.js';
 
@@ -121,7 +121,7 @@ export function mount(el, { store, toolbar, clientConnections }) {
         },
         shared ? h('span.shared', { title: t('map.sharedHint') }, t('map.shared')) : null,
         h('div.row1', null, h('span.flag', null, node.flag || '🖥️'), h('span.nm', null, node.label || node.ip || ''), dot(status)),
-        h('div.row2', null, roleTag(role),
+        h('div.row2', null, roleTag(role), reserveTag(node),
             node.onlineUsers || clientConnections?.eligible(node)
                 ? countFor(node, `chains:card:${lane.rootId}:${branch}`, 'span', icon('users'), ` ${node.onlineUsers || 0}`) : h('span.mono', null, node.ip || '')));
         lane.cards.push(el);
@@ -532,7 +532,7 @@ export function mount(el, { store, toolbar, clientConnections }) {
     function dataSignature() {
         const idx = index();
         const parts = [];
-        for (const n of idx.nodes.values()) parts.push(n.id, n.type, n.cascadeRole, n.status, n.onlineUsers || 0, n.label, n.flag, n.lastError || '');
+        for (const n of idx.nodes.values()) parts.push(n.id, n.type, n.cascadeRole, n.status, n.onlineUsers || 0, n.label, n.flag, n.lastError || '', n.reserveState);
         for (const l of idx.links.values()) parts.push(l.id, model.attentionStatus('link', l), l.status, linkLatency(l), linkPause(l)?.status, l.label,
             l.mode, l.tunnelPort, l.tunnelTransport, l.tunnelVerification, l.tunnelState, l.lastError || '', hasUnappliedChanges(l), model.routeKey(l));
         return JSON.stringify(parts);

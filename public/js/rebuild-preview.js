@@ -1019,7 +1019,7 @@
         }
     }
 
-    async function panelJson(path, { method = 'GET', csrf, body, timeout = 30000, signal, operationId, journal } = {}) {
+    async function panelJson(path, { method = 'GET', csrf, body, timeout = 30000, signal, operationId, journal, allowNoContent } = {}) {
         const url = new URL(path, window.location.origin).href;
         const response = await fetch(url, {
             method, mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
@@ -1030,6 +1030,7 @@
             signal: timeout === null ? signal
                 : signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
         });
+        if (!response.redirected && response.url === url && allowNoContent && response.status === 204) return { status: 204 };
         if (response.redirected || response.url !== url || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') || '')) {
             throw new Error('Unexpected cascade response');
         }
@@ -1844,21 +1845,203 @@
         });
     }
 
+    function reserveChains(data) {
+        const nullableId = id => id === null || publicId(id);
+        const name = value => typeof value === 'string' && value.trim();
+        const chains = new Map();
+        if (!Array.isArray(data?.chains) || Object.hasOwn(data, 'error')) throw new Error('Invalid reserve list');
+        for (const row of data.chains) {
+            if (!publicId(row?.linkId) || chains.has(row.linkId) || !publicId(row.gatewayId) || !name(row.gatewayName)
+                || !nullableId(row.reserveNodeId) || !nullableId(row.appliedReserveNodeId) || !Array.isArray(row.options)) {
+                throw new Error('Invalid reserve chain');
+            }
+            const options = new Map();
+            for (const option of row.options) {
+                if (!publicId(option?.nodeId) || options.has(option.nodeId) || !name(option.name)) throw new Error('Invalid reserve option');
+                options.set(option.nodeId, option.name);
+            }
+            chains.set(row.linkId, { ...row, options });
+        }
+        return chains;
+    }
+
+    function installRelayReserve(runCardApply) {
+        const labels = window._networkRebuildPreviewI18n;
+        const copy = labels?.relayReserve;
+        if (!copy) return;
+        const dialog = document.getElementById('rebuildRelayReserve');
+        if (!dialog) return;
+        const title = dialog.querySelector('[data-reserve-relay]');
+        const status = document.getElementById('rebuildRelayReserveStatus');
+        const list = dialog.querySelector('[data-reserve-chains]');
+        const template = dialog.querySelector('[data-reserve-row]');
+        const close = dialog.querySelector('[data-reserve-close]');
+        const setStatus = message => { status.textContent = message; };
+        const path = id => `/rebuild/relay-reserve/${id}`;
+        let busy = false;
+        let active = false;
+        close.onclick = () => { if (!busy) dialog.close(); };
+        dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+        for (const opener of document.querySelectorAll('[data-relay-reserve]')) opener.addEventListener('click', async () => {
+            const relayId = opener.dataset.relayReserve;
+            const csrf = window._networkCsrfToken;
+            if (!publicId(relayId) || !panelToken(csrf) || active || busy || previewDialogPending || removingUnreachable) return;
+            if (applyAttempt) return showApplyUnknown();
+            active = true;
+            const scope = new AbortController();
+            const current = () => dialog.open && !scope.signal.aborted;
+            const sameSession = () => window._networkCsrfToken === csrf;
+            dialog.addEventListener('close', () => {
+                active = false;
+                scope.abort();
+                if (!dialog.open && opener.isConnected) opener.focus();
+            }, { once: true });
+            const rows = new Map();
+            let readable = false;
+            list.replaceChildren();
+            title.textContent = opener.dataset.nodeName;
+            setStatus(copy.loading);
+            dialog.showModal();
+
+            async function read() {
+                const { status, data } = await cascadeJson(path(relayId), { timeout: 10000, signal: scope.signal });
+                if (status !== 200 || !sameSession()) throw new Error('Reserve read refused');
+                return reserveChains(data);
+            }
+
+            const canEdit = () => current() && readable && !busy && !applyAttempt && !removingUnreachable && sameSession();
+            const choice = row => row.select.value || null;
+            function sync(row) {
+                const changed = choice(row) !== row.chain.reserveNodeId;
+                const pending = row.chain.reserveNodeId !== row.chain.appliedReserveNodeId;
+                row.select.disabled = busy || !readable;
+                row.save.setAttribute('aria-disabled', String(!canEdit() || !changed));
+                row.preview.setAttribute('aria-disabled', String(!canEdit() || changed || !pending));
+            }
+            async function duringAction(action) {
+                const focused = document.activeElement;
+                busy = true;
+                close.setAttribute('aria-disabled', 'true');
+                rows.forEach(sync);
+                try { await action(); }
+                finally {
+                    busy = false;
+                    close.removeAttribute('aria-disabled');
+                    if (current()) {
+                        rows.forEach(sync);
+                        if (document.activeElement === document.body || document.activeElement === dialog) {
+                            (focused?.isConnected && !focused.disabled ? focused : close).focus();
+                        }
+                    }
+                }
+            }
+            function render(chains, updatedId) {
+                const counts = new Map();
+                for (const { gatewayName } of chains.values()) counts.set(gatewayName, (counts.get(gatewayName) ?? 0) + 1);
+                for (const [id, row] of rows) if (!chains.has(id)) { row.form.remove(); rows.delete(id); }
+                readable = true;
+                for (const [id, chain] of chains) {
+                    let row = rows.get(id);
+                    if (!row) {
+                        const form = template.content.firstElementChild.cloneNode(true);
+                        form.dataset.reserveChain = id;
+                        const control = { form, select: form.elements.nodeId, save: form.querySelector('[data-reserve-save]'),
+                            preview: form.querySelector('[data-reserve-preview]') };
+                        form.onsubmit = event => { event.preventDefault(); void save(control); };
+                        control.preview.onclick = () => preview(control);
+                        control.select.onchange = () => sync(control);
+                        row = control;
+                        rows.set(id, row);
+                        list.append(form);
+                    }
+                    const retained = row.chain && id !== updatedId && choice(row) !== row.chain.reserveNodeId ? choice(row) : undefined;
+                    row.chain = chain;
+                    row.form.querySelector('[data-reserve-gateway]').textContent = chain.gatewayName;
+                    const anchor = row.form.querySelector('[data-reserve-anchor]');
+                    anchor.hidden = counts.get(chain.gatewayName) === 1;
+                    anchor.textContent = copy.anchor.replace('{id}', () => id);
+                    const options = new Map(chain.options);
+                    if (chain.reserveNodeId && !options.has(chain.reserveNodeId)) options.set(chain.reserveNodeId, chain.reserveNodeId);
+                    row.select.replaceChildren(new Option(copy.none, ''), ...[...options].map(([id, label]) => new Option(label, id)));
+                    row.select.value = (retained === null || chain.options.has(retained) ? retained : chain.reserveNodeId) || '';
+                    const applied = chain.appliedReserveNodeId;
+                    const label = applied ? chain.options.get(applied) || applied : copy.none;
+                    row.form.querySelector('[data-reserve-state]').textContent = [copy.appliedChoice.replace('{name}', () => label),
+                        chain.reserveNodeId !== applied ? copy.pending : ''].filter(Boolean).join(' ');
+                    sync(row);
+                }
+            }
+
+            async function save(row) {
+                const { linkId, options, reserveNodeId } = row.chain;
+                const nodeId = choice(row);
+                if (!canEdit() || nodeId === reserveNodeId || nodeId !== null && !options.has(nodeId)) return;
+                await duringAction(async () => {
+                    setStatus(copy.loading);
+                    let acknowledged = false;
+                    try {
+                        const { status, data } = await cascadeJson(path(linkId), { method: 'PUT', csrf, body: { nodeId }, allowNoContent: true });
+                        if (csrfRejected(status, data)) return setStatus(labels.clientChanges.sessionChanged);
+                        if ([400, 404, 409, 422, 429].includes(status)) return setStatus(operationErrorText(data?.error) || copy.saveRefused);
+                        acknowledged = status === 204 || status === 200 && data && !Object.hasOwn(data, 'error') && data.success !== false;
+                    } catch (_) { /* An interrupted response is reconciled by a read. */ }
+                    try {
+                        const chains = await read();
+                        if (!current()) return;
+                        render(chains, linkId);
+                        setStatus(chains.get(linkId)?.reserveNodeId === nodeId ? copy.saved : copy.saveUnconfirmed);
+                    } catch (_) {
+                        if (!current()) return;
+                        readable = false;
+                        setStatus(acknowledged ? copy.refreshUnavailable : copy.saveUnconfirmed);
+                    }
+                    void refreshRemovedLink(linkId);
+                });
+            }
+
+            async function preview(row) {
+                const { linkId, reserveNodeId, appliedReserveNodeId } = row.chain;
+                if (!canEdit() || choice(row) !== reserveNodeId || appliedReserveNodeId === reserveNodeId) return;
+                await duringAction(() => runCardApply(row.preview, {
+                    linkId, setStatus,
+                    lookupNode: id => ({ label: id === relayId ? opener.dataset.nodeName : undefined }),
+                    refresh: async () => {
+                        void refreshRemovedLink(linkId);
+                        try {
+                            const chains = await read();
+                            if (!current()) return;
+                            render(chains, linkId);
+                            setStatus(row.form.dataset.applied);
+                        } catch (_) { if (current()) { readable = false; setStatus(copy.refreshUnavailable); } }
+                    },
+                }));
+            }
+
+            try {
+                const chains = await read();
+                if (!current()) return;
+                render(chains);
+                setStatus(chains.size ? '' : copy.noChains);
+            } catch (_) { if (current()) setStatus(copy.unavailable); }
+        });
+    }
+
     function installCardApplyButtons(copy) {
         const buttons = [...document.querySelectorAll('[data-apply-node-settings]'), ...document.querySelectorAll('[data-deploy-rebuild-link]')];
         let busy = false;
-        for (const button of buttons) button.addEventListener('click', async () => {
-            const { applyNodeSettings: nodeId, deployRebuildLink: linkId } = button.dataset;
+        const run = async (button, reserve) => {
+            const { applyNodeSettings: nodeId, deployRebuildLink } = button.dataset;
+            const linkId = reserve?.linkId ?? deployRebuildLink;
             if (!publicId(linkId ?? nodeId) || busy || removingUnreachable || previewDialogPending) return;
             if (applyAttempt) return showApplyUnknown();
             const labels = window._networkRebuildPreviewI18n;
             const selector = linkId ? { linkId } : { nodeId };
-            const lookupNode = linkId ? cardLinkLookup(button)
-                : id => ({ label: buttons.find(control => control.dataset.applyNodeSettings === id)?.dataset.nodeName });
+            const lookupNode = reserve?.lookupNode ?? (linkId ? cardLinkLookup(button)
+                : id => ({ label: buttons.find(control => control.dataset.applyNodeSettings === id)?.dataset.nodeName }));
             const unavailable = linkId ? labels.unavailable : copy.unavailable;
             const csrf = window._networkCsrfToken;
             const sameSession = () => window._networkCsrfToken === csrf;
-            const setStatus = message => {
+            const setStatus = reserve?.setStatus ?? (message => {
                 if (linkId) {
                     const status = button.closest('.cascade-link-actions')?.querySelector('[data-link-deploy-status]');
                     if (status) status.textContent = message;
@@ -1869,16 +2052,16 @@
                     const status = control.closest('[data-node-settings-action]')?.querySelector('[data-node-settings-status]');
                     if (status) status.textContent = message;
                 }
-            };
+            });
             // Link authority is the Preview bound to the link selector, not membership in the returned node roster.
             const matchesTarget = report => validReportShape(report) && !Object.hasOwn(report, 'error') &&
                 (linkId ? report.nodes.length > 0 || report.noChanges === true : report.nodes.some(node => node.nodeId === nodeId));
             let sent = false, operationId;
-            const refresh = async () => {
+            const refresh = reserve?.refresh ?? (async () => {
                 if (linkId) return setStatus(button.closest('.cascade-link-actions')?.dataset.linkApplyResult || '');
                 const observed = sameSession() ? await readNodeStatus(nodeId, copy) : copy.readbackUnavailable;
                 setStatus(`${copy.applied} ${observed}`);
-            };
+            });
             const unknown = async detail => {
                 setStatus(window._networkRebuildPreviewI18n.applyUnknownTitle || copy.unconfirmed);
                 if (operationId) await showApplyUnknown(operationId, detail, async status => {
@@ -1953,7 +2136,9 @@
                 busy = false;
                 buttons.forEach(control => { control.disabled = false; });
             }
-        });
+        };
+        for (const button of buttons) button.addEventListener('click', () => run(button));
+        return run;
     }
 
     window.C3RebuildPreview = Object.freeze({ confirmReport, confirmDeploy, confirmRemove, showRefusal, describeRemovalFailure, describeApplyFailure, describeOperationFailure, operationErrorText,
@@ -1964,7 +2149,7 @@
         removeUnreachable, onRemoveReadback, isRemovingUnreachable: () => removingUnreachable });
     if (typeof document.querySelectorAll === 'function') {
         const copy = window._networkRebuildPreviewI18n?.clientChanges;
-        if (copy) installCardApplyButtons(copy);
+        if (copy) installRelayReserve(installCardApplyButtons(copy));
         if (removalCopy()) installRemovalCards();
         installLinkRemovalButtons();
         installPathCards();

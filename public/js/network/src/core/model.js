@@ -86,7 +86,7 @@ function measuredLatency(link, now) {
  * Build lookup tables. Cascade links, CDN edges and Internet edges are kept apart
  * because views treat them differently.
  */
-function buildIndex(topology) {
+function buildIndex(topology, { rebuild = false } = {}) {
     const nodes = new Map();
     const links = new Map();
     const unmappedLinks = new Map();
@@ -97,6 +97,7 @@ function buildIndex(topology) {
     const originByCdn = new Map();
     let internet = null;
 
+    const reserves = rebuild ? linkState.relayReserveStates(topology?.edges || []) : new Map();
     for (const raw of (topology && topology.nodes) || []) {
         const data = raw && raw.data;
         if (!data || typeof data.id !== 'string') continue;
@@ -104,7 +105,8 @@ function buildIndex(topology) {
             internet = { ...data };
             continue;
         }
-        nodes.set(data.id, { ...data, position: raw.position || null });
+        nodes.set(data.id, { ...data, reserveState: data.cascadeRole === 'relay' ? reserves.get(data.id) : undefined,
+            position: raw.position || null });
         out.set(data.id, []);
         inc.set(data.id, []);
     }

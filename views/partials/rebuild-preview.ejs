@@ -103,6 +103,12 @@ previewLabels.resolveRolledBack = t('network.rebuildProgress.status.rolled-back'
 previewLabels.lang = typeof lang === 'string' ? lang : 'en';
 previewLabels.cancel = t('common.cancel');
 previewLabels.close = t('common.close');
+if (locals.canEditRelayReserve) {
+    previewLabels.relayReserve = Object.fromEntries([
+        'loading', 'noChains', 'unavailable', 'none', 'appliedChoice', 'pending', 'anchor',
+        'saved', 'saveRefused', 'saveUnconfirmed', 'refreshUnavailable',
+    ].map(key => [key, t('network.relayReserve.' + key)]));
+}
 %>
 <style>
     #rebuildPreviewWaiting {
@@ -154,8 +160,8 @@ previewLabels.close = t('common.close');
     .rebuild-preview-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: .5rem; margin-top: 1rem; }
     .rebuild-preview-actions button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
     /* Link path editor: same modal look as the Rebuild preview. */
-    #rebuildPathGroup:not([open]), #rebuildPathGroup [hidden] { display: none; }
-    #rebuildPathGroup {
+    .rebuild-editor:not([open]), .rebuild-editor [hidden] { display: none; }
+    .rebuild-editor {
         color-scheme: dark;
         position: fixed;
         inset: 0;
@@ -172,17 +178,20 @@ previewLabels.close = t('common.close');
         overflow: auto;
         overflow-wrap: anywhere;
     }
-    #rebuildPathGroup::backdrop { background: rgb(0 0 0 / 70%); }
-    #rebuildPathGroupTitle { font-size: 1.25rem; margin: 0 0 1rem; }
-    #rebuildPathGroupForm { display: flex; flex-direction: column; gap: .75rem; }
-    #rebuildPathGroupForm .form-group:not([hidden]) { display: flex; flex-direction: column; gap: .35rem; margin: 0; }
-    #rebuildPathGroupForm .form-input { width: 100%; box-sizing: border-box; }
+    .rebuild-editor::backdrop { background: rgb(0 0 0 / 70%); }
+    .rebuild-editor h2 { font-size: 1.25rem; margin: 0 0 1rem; }
+    .rebuild-editor form { display: flex; flex-direction: column; gap: .75rem; }
+    .rebuild-editor .form-group:not([hidden]) { display: flex; flex-direction: column; gap: .35rem; margin: 0; }
+    .rebuild-editor .form-input { width: 100%; box-sizing: border-box; }
     #rebuildPathGroupForm .rebuild-path-check { display: flex; align-items: center; gap: .5rem; cursor: pointer; }
     #rebuildPathGroupForm .rebuild-path-check input { width: 1rem; height: 1rem; margin: 0; accent-color: #8b5cf6; color-scheme: dark; }
-    #rebuildPathGroupForm .form-hint { margin: 0; color: #94a3b8; font-size: .875rem; line-height: 1.45; }
+    .rebuild-editor .form-hint { margin: 0; color: #94a3b8; font-size: .875rem; line-height: 1.45; }
     #rebuildPathGroupStatus:empty { display: none; }
     #rebuildPathGroupStatus { margin-top: .75rem; line-height: 1.5; }
-    #rebuildPathGroup .rebuild-preview-actions button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+    #rebuildRelayReserve form { border-top: 1px solid #475569; padding: .75rem 0; }
+    #rebuildRelayReserve form .rebuild-preview-actions { margin: 0; }
+    #rebuildRelayReserveStatus:not(:empty) { margin-top: .75rem; }
+    #rebuildRelayReserve [aria-disabled="true"] { opacity: .55; }
 </style>
 <div id="rebuildPreviewWaiting" role="status" hidden><%= t('network.rebuildPreview.waiting') %></div>
 <dialog id="rebuildPreview" aria-labelledby="rebuildPreviewTitle" aria-describedby="rebuildPreviewWarning">
@@ -203,7 +212,7 @@ previewLabels.close = t('common.close');
         <% } %>
     </div>
 </dialog>
-<dialog id="rebuildPathGroup" aria-labelledby="rebuildPathGroupTitle">
+<dialog class="rebuild-editor" id="rebuildPathGroup" aria-labelledby="rebuildPathGroupTitle">
     <h2 id="rebuildPathGroupTitle"></h2>
     <form id="rebuildPathGroupForm" hidden>
         <div class="form-group">
@@ -225,8 +234,30 @@ previewLabels.close = t('common.close');
         <button type="submit" form="rebuildPathGroupForm" class="btn btn-primary" id="rebuildPathGroupSave" hidden><%= t('common.save') %></button>
     </div>
 </dialog>
+<% if (locals.canEditRelayReserve) { %>
+<dialog class="rebuild-editor" id="rebuildRelayReserve" aria-labelledby="rebuildRelayReserveTitle">
+    <h2 id="rebuildRelayReserveTitle"><%= t('network.relayReserve.title') %></h2>
+    <p class="form-hint" data-reserve-relay></p>
+    <p class="form-hint"><%= t('network.relayReserve.hint') %></p>
+    <div data-reserve-chains></div>
+    <div id="rebuildRelayReserveStatus" role="status"></div>
+    <div class="rebuild-preview-actions">
+        <button type="button" class="btn btn-outline" data-reserve-close autofocus><%= t('common.close') %></button>
+    </div>
+    <template data-reserve-row>
+        <form data-applied="<%= t('network.map.rebuild.applied') %>">
+            <label class="form-group"><span data-reserve-gateway></span><span class="form-hint" data-reserve-anchor></span><select class="form-input" name="nodeId"></select></label>
+            <p class="form-hint" data-reserve-state></p>
+            <div class="rebuild-preview-actions">
+                <button type="submit" class="btn btn-primary" data-reserve-save><%= t('common.save') %></button>
+                <button type="button" class="btn btn-outline" data-reserve-preview><%= t('network.relayReserve.preview') %></button>
+            </div>
+        </form>
+    </template>
+</dialog>
+<% } %>
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=31ada6176da1e80b"></script>
+<script src="/js/rebuild-preview.js?v=20397a3a534983c5"></script>

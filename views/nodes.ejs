@@ -6,9 +6,10 @@ const panelToken = typeof csrfToken === 'string' ? csrfToken : '';
 const canRebuildLinks = Boolean(typeof c3Rebuild !== 'undefined' && c3Rebuild === true && panelToken);
 const canApplySettings = node => canRebuildLinks && node._id && node.type === 'xray' && node.active === true &&
     !node.useCustomConfig && ['relay', 'portal', 'bridge'].includes(node.cascadeRole);
+const canEditReserve = node => canApplySettings(node) && node.cascadeRole === 'relay';
 const canRemoveUnreachable = canRebuildLinks && locals.c3RemoveUnreachable === true;
 const canManageLinks = modernMap && canRebuildLinks;
-const mapAssetRevision = 'e5e3bfe642fd93c2';
+const mapAssetRevision = 'ccb2cc41570c0e8c';
 const nodeMetaLabels = {
     transportTitle: t('nodes.nodeMetaTransport'),
     securityTitle: t('nodes.nodeMetaSecurity'),
@@ -290,6 +291,7 @@ function nodeMetaFor(node) {
                                 <% } %>
                                 <%- include('partials/node-delete-button', { node, canReviewDelete: canRemoveUnreachable, deleteClass: 'btn-icon btn-icon-danger' }) %>
                             </div>
+                            <% if (canEditReserve(node)) { %><%- include('partials/relay-reserve-button', { node }) %><% } %>
                             <%- include('partials/node-settings-action', { node, canApplyNodeSettings: canApplySettings(node) }) %>
                             <% if (canRemoveUnreachable && node.type === 'xray') { %>
                                 <%- include('partials/node-unreachable-links', { node }) %>
@@ -404,6 +406,7 @@ function nodeMetaFor(node) {
                         <% } %>
                         <%- include('partials/node-delete-button', { node, canReviewDelete: canRemoveUnreachable, deleteClass: 'btn btn-sm btn-danger' }) %>
                     </div>
+                    <% if (canEditReserve(node)) { %><%- include('partials/relay-reserve-button', { node }) %><% } %>
                     <%- include('partials/node-settings-action', { node, canApplyNodeSettings: canApplySettings(node) }) %>
                     <% if (canRemoveUnreachable && node.type === 'xray') { %>
                         <%- include('partials/node-unreachable-links', { node }) %>
@@ -962,7 +965,7 @@ function nodeMetaFor(node) {
 
 <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
 <% // Both map implementations use this single page-level dialog and script. %>
-<%- include('partials/rebuild-preview', { modernMap, canRemoveUnreachable }) %>
+<%- include('partials/rebuild-preview', { modernMap, canRemoveUnreachable, canEditRelayReserve: nodes.some(canEditReserve) }) %>
 <% if (nodes.some(node => node.cascadeRole === 'relay')) { %>
 <%- include('partials/rebuild-relay-retire') %>
 <% } %>
@@ -1368,6 +1371,7 @@ window._networkI18n = {
     routeNoBridge: <%- JSON.stringify(t('network.routeNoBridge')) %>,
     routeAmbiguous: <%- JSON.stringify(t('network.routeAmbiguous')) %>,
     routeUnknown: <%- JSON.stringify(t('network.routeUnknown')) %>,
+    relayReserve: <%- JSON.stringify(Object.fromEntries(['draft', 'applied', 'draftAndApplied'].map(key => [key, t('network.relayReserve.' + key)]))) %>,
     readinessVerified: <%- JSON.stringify(t('network.readinessVerified')) %>,
     tunnelConnected: <%- JSON.stringify(t('network.tunnelConnected')) %>,
     tunnelDisconnected: <%- JSON.stringify(t('network.tunnelDisconnected')) %>,
@@ -1422,8 +1426,8 @@ function loadNetworkScripts() {
         'https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.30.4/cytoscape.min.js',
         'https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js',
         'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js',
-        '/js/network-link-state.js?v=48376065e49aca64',
-        window._c3Rebuild ? '/js/network.js?v=b964bbf93901a2e8' : '/js/network.min.js?v=6c884281f57bbcce'
+        '/js/network-link-state.js?v=65bb0139d60f12ee',
+        window._c3Rebuild ? '/js/network.js?v=abec4a3f06afeb1a' : '/js/network.min.js?v=6c884281f57bbcce'
     ];
 
     let idx = 0;

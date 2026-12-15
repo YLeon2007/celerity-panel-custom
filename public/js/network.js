@@ -816,10 +816,12 @@
         setEmptyState(false);
 
         const elements = [];
+        const reserves = rebuild ? linkState?.relayReserveStates?.(data.edges || []) : null;
 
         for (const n of data.nodes) {
             const role = n.data.cascadeRole || 'standalone';
-            const roleLabel = ROLE_LABELS[role] || '';
+            const reserveState = role === 'relay' ? reserves?.get(n.data.id) : undefined;
+            const roleLabel = (ROLE_LABELS[role] || '') + (reserveState ? ' · R' : '');
             const displayLabel = (n.data.flag ? n.data.flag + '\u2009' : '') + (n.data.label || n.data.ip || '');
             const subtitle = n.data.ip || '';
 
@@ -828,6 +830,7 @@
                 data: {
                     ...n.data,
                     roleLabel,
+                    reserveState,
                     displayLabel,
                     subtitle,
                     roleBg:     ROLE_BG[role]            || ROLE_BG.standalone,
@@ -1312,8 +1315,9 @@
         }
 
         const sc = d.status || 'offline';
+        const reserveLabel = d.reserveState && i18n.relayReserve?.[d.reserveState];
         const roleLabel = d.roleLabel
-            ? '<span class="info-role-badge role-' + d.cascadeRole + '">' + d.roleLabel + '</span>'
+            ? '<span class="info-role-badge role-' + d.cascadeRole + '"' + (reserveLabel ? ' title="' + escHtml(reserveLabel) + '"' : '') + '>' + d.roleLabel + '</span>'
             : '';
 
         const html =

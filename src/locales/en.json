@@ -1650,6 +1650,25 @@
     "diskThresholdsHint": "Sends host.disk_low / host.disk_critical / host.disk_recovered events."
   },
   "network": {
+    "relayReserve": {
+      "title": "Relay reserve",
+      "hint": "Choose one reserve per chain. Save records a draft. Use Preview and Apply to change the live chain.",
+      "loading": "Reading relay reserve settings…",
+      "noChains": "No eligible chains for this relay.",
+      "unavailable": "Could not read relay reserve settings.",
+      "none": "No reserve",
+      "appliedChoice": "Applied reserve: {name}",
+      "pending": "The saved choice is awaiting Apply.",
+      "anchor": "Anchor link: {id}",
+      "preview": "Preview and Apply",
+      "saved": "Reserve draft saved.",
+      "saveRefused": "The reserve draft was refused.",
+      "saveUnconfirmed": "Could not verify the draft save. Close and reopen to check the current choice.",
+      "refreshUnavailable": "The change was acknowledged. Close and reopen to refresh reserve settings.",
+      "draft": "Reserve relay (draft)",
+      "applied": "Reserve relay (applied)",
+      "draftAndApplied": "Reserve relay (draft and applied)"
+    },
     "pathGroup": {
       "mode": "Dual stack (IPv6 + IPv4)",
       "hint": "New connections prefer IPv6 and fall back to IPv4. IPv6 must stay healthy for the configured delay before returning. The selected single family is used if dual stack is disabled.",

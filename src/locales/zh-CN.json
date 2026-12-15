@@ -1785,6 +1785,25 @@
     "diskThresholdsHint": "发送 host.disk_low / host.disk_critical / host.disk_recovered 事件。"
   },
   "network": {
+    "relayReserve": {
+      "title": "中继备用节点",
+      "hint": "每条链路可选择一个备用中继。保存只会更新草稿。请使用预览和应用来更改运行中的链路。",
+      "loading": "正在读取备用中继设置…",
+      "noChains": "此中继没有符合条件的链路。",
+      "unavailable": "无法读取备用中继设置。",
+      "none": "无备用中继",
+      "appliedChoice": "已应用的备用中继：{name}",
+      "pending": "已保存的选择等待应用。",
+      "anchor": "锚点连接：{id}",
+      "preview": "预览和应用",
+      "saved": "备用中继草稿已保存。",
+      "saveRefused": "备用中继草稿保存请求被拒绝。",
+      "saveUnconfirmed": "无法确认草稿是否已保存。请关闭并重新打开以查看当前选择。",
+      "refreshUnavailable": "更改已确认。请关闭并重新打开以刷新备用中继设置。",
+      "draft": "备用中继（草稿）",
+      "applied": "备用中继（已应用）",
+      "draftAndApplied": "备用中继（草稿和已应用）"
+    },
     "pathGroup": {
       "mode": "双栈（IPv6 + IPv4）",
       "hint": "新连接优先使用 IPv6，故障时切换到 IPv4。IPv6 持续健康达到设定时间后才切回。停用双栈后使用所选的单一地址族。",

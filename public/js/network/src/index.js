@@ -37,7 +37,7 @@ function boot() {
     root.dataset.ready = '1';
 
     const isVisible = () => viewRoot && viewRoot.style.display !== 'none';
-    const store = createStore({ isVisible });
+    const store = createStore({ isVisible, rebuild: root.dataset.rebuild === 'true' });
     const actions = root.dataset.linkActions === 'true' ? createActions(store) : null;
     if (actions) window.C3RebuildPreview?.onRemoveReadback?.(store.refreshAfterWrite);
     const clientConnections = root.dataset.clientConnections === 'true'

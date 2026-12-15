@@ -74,6 +74,12 @@ export function roleTag(role) {
     return h(`span.nm-role.${role}`, null, roleName(role));
 }
 
+export function reserveTag(node) {
+    if (!node.reserveState) return null;
+    const label = t(`relayReserve.${node.reserveState}`);
+    return h(`span.nm-reserve.${node.reserveState}`, { title: label, 'aria-label': label }, 'R');
+}
+
 export function statusPill(status, label = statusName(status)) {
     return h(`span.nm-st.${status || 'pending'}`, null, label);
 }

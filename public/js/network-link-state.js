@@ -101,5 +101,24 @@
         }
         return only(when ? 'stale' : 'unknown', { when });
     }
-    return Object.freeze({ describe, latency, runtimeDeadline, sshRefusalNode, pause });
+    // Each anchor carries a desired branch and an independently settled branch.
+    // Compare the full marker so replacing branch IDs on the same relay is visible.
+    function relayReserveStates(edges) {
+        const id = value => typeof value === 'string' && value.length === 24 && /^[a-f0-9]+$/i.test(value);
+        const marker = value => value && id(value.nodeId) && id(value.inboundLinkId) && id(value.outboundLinkId)
+            && value.inboundLinkId !== value.outboundLinkId ? value : null;
+        const flags = new Map();
+        const add = (nodeId, flag) => flags.set(nodeId, (flags.get(nodeId) || 0) | flag);
+        for (const { data } of edges) {
+            if (!data || data.isCdnEdge || data.isInternetEdge) continue;
+            const desired = marker(data.rebuildRelayReserve);
+            const applied = marker(data.rebuildAppliedRelayReserve);
+            if (applied) add(applied.nodeId, 2);
+            if (desired && !(applied && applied.nodeId === desired.nodeId && applied.inboundLinkId === desired.inboundLinkId
+                && applied.outboundLinkId === desired.outboundLinkId)) add(desired.nodeId, 1);
+        }
+        const names = [null, 'draft', 'applied', 'draftAndApplied'];
+        return new Map([...flags].map(([nodeId, flag]) => [nodeId, names[flag]]));
+    }
+    return Object.freeze({ describe, latency, runtimeDeadline, sshRefusalNode, pause, relayReserveStates });
 });

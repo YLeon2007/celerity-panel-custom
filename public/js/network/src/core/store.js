@@ -15,7 +15,7 @@ import linkState from '../../../network-link-state.js';
 
 const POLL_INTERVAL_MS = 10000;
 
-export function createStore({ isVisible }) {
+export function createStore({ isVisible, rebuild = false }) {
     const listeners = new Map();
     const state = {
         index: model.buildIndex({ nodes: [], edges: [] }),
@@ -93,7 +93,7 @@ export function createStore({ isVisible }) {
             try {
                 const topo = await getTopology();
                 if (started !== generation) return;
-                const index = model.buildIndex(topo);
+                const index = model.buildIndex(topo, { rebuild });
                 const key = model.structureKey(index);
                 const structural = !state.loaded || key !== state.key;
                 state.index = index;

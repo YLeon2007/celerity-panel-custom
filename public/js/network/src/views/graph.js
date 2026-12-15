@@ -11,7 +11,7 @@ import model from '../core/model.js';
 import { createRebuildClient, isObjectId, RebuildRequestError, SessionChanged } from '../core/api.js';
 import { t } from '../core/i18n.js';
 import { h, svg, icon, clear, tip, toast } from '../ui/dom.js';
-import { ROLE_ORDER, roleName, roleTag, dot, pillContent, linkTip, nodeTip, hasUnappliedChanges, linkPillLabel, linkLatency, linkPause } from '../ui/format.js';
+import { ROLE_ORDER, roleName, roleTag, reserveTag, dot, pillContent, linkTip, nodeTip, hasUnappliedChanges, linkPillLabel, linkLatency, linkPause } from '../ui/format.js';
 import { edgeLanes } from './edge-lanes.js';
 
 let dagreRegistered = false;
@@ -294,7 +294,7 @@ export function mount(el, { store, toolbar, canSavePositions, clientConnections 
     // ==================== CARDS ====================
 
     function cardSig(node, role) {
-        return [role, node.cascadeRole, node.status, node.label, node.flag, node.onlineUsers, node.domain, node.ip].join('|');
+        return [role, node.cascadeRole, node.status, node.label, node.flag, node.onlineUsers, node.domain, node.ip, node.reserveState].join('|');
     }
 
     function syncCards() {
@@ -338,6 +338,7 @@ export function mount(el, { store, toolbar, canSavePositions, clientConnections 
                     h('div.nm', null, node.label || node.ip || ''),
                     h('div.meta', null,
                         roleTag(role),
+                        reserveTag(node),
                         users,
                         role === 'cdn' ? h('span', null, node.domain || '') : null)),
                 h('span.st', null, dot(status)));

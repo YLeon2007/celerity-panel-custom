@@ -18,9 +18,10 @@ networkI18n.sshNotConfigured = t('nodes.sshNotConfigured');
 networkI18n.map = locales.network.map;
 networkI18n.linkState = locales.network.linkState;
 networkI18n.pathGroup = locales.network.pathGroup;
+networkI18n.relayReserve = Object.fromEntries(['draft', 'applied', 'draftAndApplied'].map(key => [key, t('network.relayReserve.' + key)]));
 const scriptJson = value => JSON.stringify(value).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 %>
-<link rel="stylesheet" href="/css/network-map.css?v=3f7173e49b251673">
+<link rel="stylesheet" href="/css/network-map.css?v=c1b06b44ec35660c">
 <script type="application/json" id="networkI18n"><%- scriptJson(networkI18n) %></script>
 <% if (canManageLinks) { %>
 <script>window._networkCsrfToken = <%- scriptJson(panelToken) %>;</script>
@@ -31,7 +32,7 @@ const scriptJson = value => JSON.stringify(value).replace(/</g, '\\u003c').repla
     <% } %>
     <a class="btn btn-sm btn-primary" href="/panel/nodes?map=classic"><%= t('network.map.openClassic') %></a>
 </div>
-<div class="network-page" id="networkRoot"<% if (canManageLinks) { %> data-link-actions="true" data-save-positions="true" data-client-connections="true"<% } else { %> data-read-only="true"<% } %>>
+<div class="network-page" id="networkRoot"<% if (locals.c3Rebuild === true) { %> data-rebuild="true"<% } %><% if (canManageLinks) { %> data-link-actions="true" data-save-positions="true" data-client-connections="true"<% } else { %> data-read-only="true"<% } %>>
     <div class="nm-bar"></div>
     <div class="nm-body">
         <div class="nm-stage"></div>

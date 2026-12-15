@@ -11,7 +11,7 @@ import { feature } from 'topojson-client';
 import model from '../core/model.js';
 import { t } from '../core/i18n.js';
 import { h, svg, icon, clear, rafThrottle, tip } from '../ui/dom.js';
-import { nodeTitle, dot, linkTip, nodeTip, count, hasUnappliedChanges, linkPillLabel, linkLatency, linkPause, ms } from '../ui/format.js';
+import { nodeTitle, reserveTag, dot, linkTip, nodeTip, count, hasUnappliedChanges, linkPillLabel, linkLatency, linkPause, ms } from '../ui/format.js';
 import { COUNTRY_GEO } from './geo-data.js';
 import { edgeLanes } from './edge-lanes.js';
 
@@ -242,6 +242,13 @@ export function mount(el, { store, toolbar }) {
                 const lbl = svg('text', { class: 'lbl', x: r + 26, y: 4 });
                 lbl.textContent = `${n.label || n.ip || ''}${n.onlineUsers ? ` · ${n.onlineUsers}` : ''}`;
                 g.append(flag, lbl);
+                if (n.reserveState) {
+                    const reserve = svg('text', { class: `nm-reserve ${n.reserveState}`, x: 0, y: 3, 'text-anchor': 'middle' });
+                    const title = svg('title');
+                    title.textContent = t(`relayReserve.${n.reserveState}`);
+                    reserve.append(title, document.createTextNode('R'));
+                    g.append(reserve);
+                }
             }
             bindHover(g, { kind: 'node', id: n.id }, () => nodeTip(n));
             markersG.appendChild(g);
@@ -386,7 +393,7 @@ export function mount(el, { store, toolbar }) {
                 type: 'button',
                 dataset: { node: n.id },
                 on: { click: () => store.select({ kind: 'node', id: n.id }) },
-            }, dot(model.attentionStatus('node', n)), h('span.nm', null, nodeTitle(n)))));
+            }, dot(model.attentionStatus('node', n)), h('span.nm', null, nodeTitle(n)), reserveTag(n))));
     }
 
     function renderBadge() {

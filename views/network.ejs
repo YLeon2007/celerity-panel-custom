@@ -145,6 +145,7 @@
 window._c3Rebuild = <%= typeof c3Rebuild !== 'undefined' && c3Rebuild ? 'true' : 'false' %>;
 window._networkCsrfToken = <%- JSON.stringify(typeof csrfToken === 'string' ? csrfToken : '') %>;
 window._networkI18n = {
+    relayReserve: <%- JSON.stringify(Object.fromEntries(['draft', 'applied', 'draftAndApplied'].map(key => [key, t('network.relayReserve.' + key)]))) %>,
     linkState: <%- include('partials/network-link-state-labels') %>,
     kcpTransport: <%- JSON.stringify(t('network.kcpTransport')) %>,
     kcpInvalidLink: <%- JSON.stringify(t('network.kcpInvalidLink')) %>,
@@ -179,7 +180,7 @@ window._networkI18n = {
     mkcpApplyUnconfirmed: <%- JSON.stringify(t('network.mkcpApplyUnconfirmed')) %>,
 };
 </script>
-<script src="/js/network-link-state.js?v=48376065e49aca64"></script>
+<script src="/js/network-link-state.js?v=65bb0139d60f12ee"></script>
 <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
-<script src="/js/network.js?v=b964bbf93901a2e8"></script>
+<script src="/js/network.js?v=abec4a3f06afeb1a"></script>
 <% } else { %><script src="/js/network.min.js?v=6c884281f57bbcce"></script><% } %>

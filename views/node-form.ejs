@@ -240,15 +240,16 @@ Object.assign(locals, {
    const canApplyNodeSettings = canUseRebuildNodeActions && node.active === true && !node.useCustomConfig &&
        ['relay', 'portal', 'bridge'].includes(node.cascadeRole);
    const canEditPublication = canApplyNodeSettings && node.cascadeRole === 'portal';
+   const canEditRelayReserve = canApplyNodeSettings && node.cascadeRole === 'relay';
    const canUseRebuildLinkActions = canUseRebuildNodeActions && Boolean(locals.cascadeLinks?.length); %>
 <% if (canEditPublication) { %>
 <%- include('partials/node-form/portal-publication') %>
 <% } %>
-<%- include('partials/node-form/management', { canApplyNodeSettings, canUseRebuildLinkActions }) %>
+<%- include('partials/node-form/management', { canApplyNodeSettings, canUseRebuildLinkActions, canEditRelayReserve }) %>
 
 <% if (canUseRebuildNodeActions && (canApplyNodeSettings || canUseRebuildLinkActions || locals.c3RemoveUnreachable === true)) { %>
 <script>window._networkCsrfToken = <%- JSON.stringify(csrfToken).replace(/</g, '\\u003c') %>;</script>
-<%- include('partials/rebuild-preview', { canRemoveUnreachable: locals.c3RemoveUnreachable === true, canUseRebuildLinkActions }) %>
+<%- include('partials/rebuild-preview', { canRemoveUnreachable: locals.c3RemoveUnreachable === true, canUseRebuildLinkActions, canEditRelayReserve }) %>
 <% } %>
 <% if (canEditPublication) { %>
 <script src="/js/portal-publication.js?v=c0cd2d5d8600997a" defer></script>
