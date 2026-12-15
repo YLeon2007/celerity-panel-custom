@@ -153,6 +153,36 @@ previewLabels.close = t('common.close');
     #rebuildPreviewResolution:empty { margin: 0; }
     .rebuild-preview-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: .5rem; margin-top: 1rem; }
     .rebuild-preview-actions button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+    /* Link path editor: same modal look as the Rebuild preview. */
+    #rebuildPathGroup:not([open]), #rebuildPathGroup [hidden] { display: none; }
+    #rebuildPathGroup {
+        color-scheme: dark;
+        position: fixed;
+        inset: 0;
+        margin: auto;
+        height: fit-content;
+        width: min(32rem, calc(100% - 2rem));
+        max-height: calc(100% - 2rem);
+        box-sizing: border-box;
+        padding: 1.25rem;
+        border: 1px solid #64748b;
+        border-radius: .75rem;
+        background: #111827;
+        color: #f8fafc;
+        overflow: auto;
+        overflow-wrap: anywhere;
+    }
+    #rebuildPathGroup::backdrop { background: rgb(0 0 0 / 70%); }
+    #rebuildPathGroupTitle { font-size: 1.25rem; margin: 0 0 1rem; }
+    #rebuildPathGroupForm { display: flex; flex-direction: column; gap: .75rem; }
+    #rebuildPathGroupForm .form-group:not([hidden]) { display: flex; flex-direction: column; gap: .35rem; margin: 0; }
+    #rebuildPathGroupForm .form-input { width: 100%; box-sizing: border-box; }
+    #rebuildPathGroupForm .rebuild-path-check { display: flex; align-items: center; gap: .5rem; cursor: pointer; }
+    #rebuildPathGroupForm .rebuild-path-check input { width: 1rem; height: 1rem; margin: 0; accent-color: #8b5cf6; color-scheme: dark; }
+    #rebuildPathGroupForm .form-hint { margin: 0; color: #94a3b8; font-size: .875rem; line-height: 1.45; }
+    #rebuildPathGroupStatus:empty { display: none; }
+    #rebuildPathGroupStatus { margin-top: .75rem; line-height: 1.5; }
+    #rebuildPathGroup .rebuild-preview-actions button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 </style>
 <div id="rebuildPreviewWaiting" role="status" hidden><%= t('network.rebuildPreview.waiting') %></div>
 <dialog id="rebuildPreview" aria-labelledby="rebuildPreviewTitle" aria-describedby="rebuildPreviewWarning">
@@ -176,23 +206,27 @@ previewLabels.close = t('common.close');
 <dialog id="rebuildPathGroup" aria-labelledby="rebuildPathGroupTitle">
     <h2 id="rebuildPathGroupTitle"></h2>
     <form id="rebuildPathGroupForm" hidden>
-        <label for="rebuildPathFamily"><%= t('network.ipVersion') %></label>
-        <select id="rebuildPathFamily" name="ipVersion" class="form-input">
-            <option value="4">IPv4</option><option value="6">IPv6</option>
-        </select>
-        <label><input type="checkbox" name="dualStack"> <%= t('network.pathGroup.mode') %></label>
-        <div data-path-delay-field hidden>
+        <div class="form-group">
+            <label for="rebuildPathFamily"><%= t('network.ipVersion') %></label>
+            <select id="rebuildPathFamily" name="ipVersion" class="form-input">
+                <option value="4">IPv4</option><option value="6">IPv6</option>
+            </select>
+        </div>
+        <label class="rebuild-path-check"><input type="checkbox" name="dualStack"> <%= t('network.pathGroup.mode') %></label>
+        <div class="form-group" data-path-delay-field hidden>
             <label for="rebuildPathDelay"><%= t('network.pathGroup.delay') %></label>
             <input id="rebuildPathDelay" name="returnDelaySec" type="number" min="3" max="300" step="1" required class="form-input">
         </div>
         <p class="form-hint"><%= t('network.pathGroup.hint') %></p>
-        <button type="submit" class="btn btn-primary"><%= t('common.save') %></button>
     </form>
     <div id="rebuildPathGroupStatus" role="status" style="white-space: pre-line"></div>
-    <button type="button" id="rebuildPathGroupClose" class="btn btn-outline" autofocus><%= t('network.map.close') %></button>
+    <div class="rebuild-preview-actions">
+        <button type="button" id="rebuildPathGroupClose" class="btn btn-outline" autofocus><%= t('network.map.close') %></button>
+        <button type="submit" form="rebuildPathGroupForm" class="btn btn-primary" id="rebuildPathGroupSave" hidden><%= t('common.save') %></button>
+    </div>
 </dialog>
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=d879fc4c07972d14"></script>
+<script src="/js/rebuild-preview.js?v=31ada6176da1e80b"></script>

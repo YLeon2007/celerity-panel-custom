@@ -1697,7 +1697,14 @@
         const status = document.getElementById('rebuildPathGroupStatus');
         const form = document.getElementById('rebuildPathGroupForm');
         const close = document.getElementById('rebuildPathGroupClose');
+        // Save lives in the dialog footer (form= attribute); it follows the form's visibility.
+        const save = document.getElementById('rebuildPathGroupSave');
+        if (save && typeof MutationObserver === 'function' && !form._pathSaveSync) {
+            form._pathSaveSync = new MutationObserver(() => { save.hidden = form.hidden; });
+            form._pathSaveSync.observe(form, { attributes: true, attributeFilter: ['hidden'] });
+        }
         form.hidden = true;
+        if (save) save.hidden = true;
         close.disabled = false;
         close.onclick = () => dialog.close();
         status.textContent = pathCopy().loading;

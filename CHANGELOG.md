@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.6.63 — Окно путей связи в стиле панели / Link path editor in the panel style
+
+### RU
+
+- Окно «Изменить пути связи» в карточке узла теперь открывается как обычное модальное окно панели: по центру, с затемнением фона, в тёмной теме. Поля выровнены, флажок двойного режима оформлен в цветах панели, кнопки «Закрыть» и «Сохранить» — внизу справа. Поле задержки возврата показывается только в двойном режиме. Логика сохранения не изменилась.
+
+### EN
+
+- The "Edit link paths" window on the node card now opens as a regular panel modal: centred, with a dimmed backdrop and the dark theme. Fields are aligned, the dual-mode checkbox uses the panel colours, and Close and Save sit at the bottom right. The return-delay field appears only in dual mode. Saving behaviour is unchanged.
+
 ## v1.6.62 — Служба Xray от пользователя xray / Xray unit running as the xray user
 
 ### RU
