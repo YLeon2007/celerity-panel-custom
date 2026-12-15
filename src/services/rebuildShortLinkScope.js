@@ -195,7 +195,7 @@ function proveInstalledMain({ row, cards, sourcePins, composition, candidates, r
 
 // Call at verified settlement with complete independent readback pins and
 // settled DB rows under the component fence. Never infer pins from candidates.
-function createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, candidates }) {
+function createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, candidates, retainedSourcePins = new Map() }) {
     const { cards, edges, nodePins, scopeId } = inventory(nodes, links);
     const profiles = observedProfiles(observed, cards);
     const pins = new Map(profiles.map(row => [slot(row), row.sha256]));
@@ -216,7 +216,7 @@ function createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, c
     const linkPins = [...edges].sort(byId).map(([, row]) => {
         need(confirmed.has(row.status) && (row.rebuildDesiredEdited === undefined || row.rebuildDesiredEdited === false));
         const descriptor = applied(row);
-        need((installed.get(String(row.portalNode)) ?? pins.get(`${row.portalNode}:main`)) === descriptor[2]);
+        need((retainedSourcePins.get(rowId(row)) ?? installed.get(String(row.portalNode)) ?? pins.get(`${row.portalNode}:main`)) === descriptor[2]);
         return [...descriptor, fingerprint(workingSnapshot(row)), options(row)];
     });
     return structuredClone({ _id: scopeId, version: VERSION, nodes: nodePins, links: linkPins, profiles,

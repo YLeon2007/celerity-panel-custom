@@ -99,6 +99,43 @@ function fingerprintLinks(links) {
     }
     return digest.digest('hex');
 }
+const reservePreviewTag = (linkId, tail) => createHmac('sha256', previewKey)
+    .update(`relay-reserve-preview-v1\0${linkId}:${tail}`).digest('hex');
+function isRelayReservePreview(req) {
+    const token = req.expectedPreview;
+    return typeof token === 'string' && /^[a-f0-9]{128}(?![\s\S])/.test(token) && typeof req.linkId === 'string' &&
+        token.slice(0, 64) === reservePreviewTag(req.linkId, token.slice(64));
+}
+
+async function reserveSelection(d, req, inventory, explicitAnchor, verify, retire) {
+    const knownPreview = isRelayReservePreview(req);
+    const seeds = explicitAnchor ? ends(explicitAnchor) : req.nodeId ? [req.nodeId] : [];
+    const ids = componentFor(inventory, seeds);
+    const scope = new Set(ids);
+    const rows = inventory.filter(row => ends(row).some(nodeId => scope.has(nodeId)));
+    if (!knownPreview && !rows.some(row => row.rebuildRelayReserve != null || row.rebuildAppliedRelayReserve != null ||
+        Object.hasOwn(row, 'rebuildRelayReserveFor'))) return;
+    const unproved = 'REBUILD_SHORT_LINK_SCOPE_UNPROVED';
+    if (!d.relayReserve || retire || req.nodeId !== undefined || req.nodeSelection !== undefined ||
+        req.remove !== undefined && req.remove !== false || typeof req.preview !== 'boolean' ||
+        Reflect.ownKeys(req).some(key => !['linkId', 'preview', 'remove', 'expectedPreview', 'progress'].includes(key)) ||
+        req.preview === true && req.expectedPreview !== undefined || !explicitAnchor ||
+        (explicitAnchor.rebuildRelayReserve == null) === (explicitAnchor.rebuildAppliedRelayReserve == null)) {
+        throw fail(knownPreview ? 'REBUILD_PREVIEW_CHANGED' : unproved);
+    }
+    if (!req.preview && !knownPreview) throw fail('REBUILD_PREVIEW_REQUIRED');
+    return d.withNodes(ids, async () => {
+        const lane = await d.relayReserve({ rows, ids, req, verify });
+        const tail = createHmac('sha256', previewKey).update(linkSnapshotBytes({ linkId: req.linkId, binding: lane.binding })).digest('hex');
+        const previewId = reservePreviewTag(req.linkId, tail) + tail;
+        const result = { allowed: true, nodes: lane.nodes, previewId };
+        if (req.preview) return result;
+        if (previewId !== req.expectedPreview) throw previewRefusal('REBUILD_PREVIEW_CHANGED', { ...result, allowed: false });
+        const outcome = await lane.activate();
+        return outcome.status === 'applied' ? result : { ...result, ...outcome };
+    });
+}
+
 function componentFor(links, seeds) {
     const seen = new Set(seeds.map(id)), todo = [...seen], adjacent = new Map();
     for (const row of links) {
@@ -248,6 +285,8 @@ async function runGraph(d, req, retire = false) {
         !/^[a-f0-9]{64}(?![\s\S])/.test(req.acceptClientChanges)))throw beforeDeleteDispatch(fail('REBUILD_INVALID_REQUEST'));
     try { return await d.global(async(verify = async()=>{})=>{
         const inventory=await d.links(), explicitAnchor=inventory.find(row=>id(row)===req.linkId);
+        const reserve = await reserveSelection(d, req, inventory, explicitAnchor, verify, retire);
+        if (reserve !== undefined) return reserve;
         const confirmedLinks=!req.preview && req.expectedPreview?.length===128;
         if (!explicitAnchor && !req.nodeId) {
             if(req.remove&&req.linkId)await checkExtraExitBeforeDispatch(()=>d.assertExitsUnused?.([req.linkId]));
@@ -998,4 +1037,4 @@ async function runGraph(d, req, retire = false) {
         throw beforeDeleteDispatch(error);
     }
 }
-module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,defaultExitRefusedBeforeDispatch,exactRemovalRequest,liveScopedTransitionUnavailable,guardedTransitRefusal,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview,isCascadePublicationPreview};
+module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,defaultExitRefusedBeforeDispatch,exactRemovalRequest,liveScopedTransitionUnavailable,guardedTransitRefusal,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview,isCascadePublicationPreview,isRelayReservePreview};

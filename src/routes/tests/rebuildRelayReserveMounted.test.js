@@ -1,0 +1,288 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+const { createHash } = require('node:crypto');
+const { mongo: { BSON } } = require('mongoose');
+const express = require('express');
+const auth = require('../../middleware/auth');
+const { routerForRebuild } = require('../cascadeRebuild');
+const { issuePanelCsrfToken } = require('../panel/csrf');
+const { request } = require('../../services/tests/helpers/rebuildPanelRequest');
+const { dbModel, copy } = require('../../services/tests/helpers/scopedBusinessModel');
+const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+const { prepareLinks } = require('../../services/rebuildLinkKeys');
+const { appliedLink } = require('../../services/rebuildAppliedLink');
+const { createAppliedLinkScopeSnapshot, COLLECTION } = require('../../services/rebuildShortLinkScope');
+const { CONTROLLER_RELEASE } = require('../../services/rebuildPathController');
+const { nodeLockVerifier } = require('../../services/rebuildLocks');
+const stockTransport = require('../../services/rebuildTransport');
+const id = n => n.toString(16).padStart(24, '0');
+const [P, M, R, G, S, T] = [1,2,3,4,5,6].map(id);
+const [INGRESS, EGRESS, ANCHOR, EXIT, SIBLING, SIBLING_EXIT] = [7,8,9,10,11,12].map(id);
+const marker = { nodeId:R, inboundLinkId:INGRESS, outboundLinkId:EGRESS };
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const slot = (nodeId, profile) => `${nodeId}:${profile}`;
+const plainCopy = value => BSON.deserialize(BSON.serialize(value));
+const env = { NODE_ENV:'production', C3_REBUILD_ENABLED:'true', C3_REBUILD_RELAY_RESERVE:'1', ENCRYPTION_KEY:'x'.repeat(32) };
+
+async function fixture(t, fault = {}) {
+    const nodes = [P,M,R,G,S,T].map((_id,i)=>({ _id, name:`Fixture ${i}`, type:'xray', active:true,
+        ip:`192.0.2.${i+1}`, port:24000+i, machineId:String(i+1).repeat(32), sshHostKeySha256:'a'.repeat(64),
+        cascadeRole:['portal','relay','relay','bridge','relay','bridge'][i],
+        xray:{ inboundTag:`client-${i}`, transport:'tcp', security:'none', apiPort:23000+i } }));
+    const edge = (_id,portalNode,bridgeNode,priority,extra) => ({ _id, portalNode, bridgeNode, priority, active:true,
+        status:'deployed', mode:'reverse', tunnelProtocol:'vless', tunnelTransport:'tcp', tunnelSecurity:'none',
+        tunnelEncryption:'vless-enc', tunnelPort:13000+parseInt(_id,16), tunnelUuid:`00000000-0000-4000-8000-${_id.slice(-12)}`, ...extra });
+    const base = [edge(ANCHOR,P,M,10),edge(EXIT,M,G,100),edge(SIBLING,P,S,100,{ geoRouting:{enabled:true,domains:['domain:sibling.invalid']} }),
+        edge(SIBLING_EXIT,S,T,100)];
+    const owned = [edge(INGRESS,P,R,200), edge(EGRESS,R,G,100)].map(row=>({...row,status:'pending',rebuildApplied:null,rebuildRelayReserveFor:ANCHOR}));
+    const state = { node:S, status:'installed', desiredState:'installed', routingMode:'follow-relay', routingVersion:1,
+        tproxyPort:39000, secretRevision:1, routeGroup:null, activePathKey:null };
+    const store = dbModel(nodes, [...base,...owned], fault.commit ? 'commit' : undefined);
+    const { db } = store.Link;
+    const query = cb => ({ select(){return this;}, read(mode){assert.equal(mode,'primary');return this;},
+        readConcern(level){assert.equal(level,'majority');return this;}, maxTimeMS(){return this;},
+        session(tx){assert.equal(tx,store.session); assert.ok(tx.active); this.tx=tx;return this;}, async lean(){return cb(this.tx);} });
+    const table = (name,{_id}={},tx) => [...(tx?.rows??store.current)[name].values()].map(plainCopy)
+        .filter(row=>!_id || (_id.$in ? _id.$in.includes(row._id) : _id===row._id));
+    const Link = { ...store.Link, find: f=>query(tx=>table('links',f,tx)) };
+    const Node = { ...store.Node, find: f=>query(tx=>table('nodes',f,tx)), findOne: f=>query(tx=>table('nodes',f,tx)[0]) };
+    const State = { db, find: f=>query(()=>f.node.$in.includes(S)?[plainCopy(state)]:[]) };
+    const snapshotStore = db.collection(COLLECTION);
+    const insert = snapshotStore.insertOne.bind(snapshotStore);
+    snapshotStore.insertOne = async (row,opts) => ({...await insert(row,opts),insertedId:row._id});
+    const replace = snapshotStore.replaceOne.bind(snapshotStore);
+    snapshotStore.replaceOne = async (...args) => ({...await replace(...args),modifiedCount:1});
+    const getSnapshot = () => [...store.current[COLLECTION].values()].map(plainCopy)[0];
+    const clear = () => { store.current.links.get(ANCHOR).rebuildRelayReserve=null; };
+    const composition = { nodes, links:await prepareLinks(Link,base,{env,privateInventory:true}),
+        followRelayStates:[state], controlPlaneAddresses:nodes.map(row=>row.ip) };
+    const profiles = composeRebuildProfiles(composition);
+    const runtime = new Map(profiles.map(row=>[slot(row.nodeId,row.profile),{bytes:Buffer.from(JSON.stringify(row.config)),generation:1}]));
+    const rawPin = (node,profile) => sha(runtime.get(slot(node,profile)).bytes);
+    const settled = base.map(row=>({...row,rebuildApplied:appliedLink(row),rebuildAppliedMainSha256:rawPin(row.portalNode,'main'),rebuildApplyEpoch:'e'.repeat(32)}));
+    for(const row of settled) store.current.links.set(row._id, copy(row));
+    store.current[COLLECTION].set(ANCHOR,copy({ ...createAppliedLinkScopeSnapshot({ nodes:nodes.filter(row=>row._id!==R), links:settled,
+        observed:profiles.filter(row=>row.nodeId!==R).map(({nodeId,profile})=>({nodeId,profile,sha256:rawPin(nodeId,profile)})),
+        composition,candidates:profiles.filter(row=>row.nodeId!==R) }), testMetadata:{ retained:'yes' } }));
+    store.current.links.get(ANCHOR).rebuildRelayReserve=marker;
+    const original = new Map([...runtime].map(([key,row])=>[key,Buffer.from(row.bytes)]));
+    const sibling = [SIBLING,SIBLING_EXIT,EXIT].map(key=>plainCopy(store.current.links.get(key)));
+    const contacts = [], effects = [];
+    const active = new Set();
+    const bootId = '11111111-1111-1111-1111-111111111111';
+    let controller = { bootId, config:null, generation:null, running:false, enabled:false, release:null };
+    let nextGeneration = 50;
+    const generation = n => ['1','2',String(n)];
+    const assertOwner = () => {
+        assert.ok(store.owner);
+        for (const card of nodes) assert.ok(nodeLockVerifier(card._id)());
+    };
+    function transport(node, _identity, verifyCard) {
+        const key = node._id;
+        assert.ok([P,R,G].includes(key), `unexpected SSH ${key}`);
+        contacts.push(key);
+        return {
+            async attest(){assertOwner();await verifyCard();},
+            async close(){},
+            async verifyMainConnection(){await verifyCard();return true;},
+            async requireSupportedCoreIdentity(){assertOwner();return {version:'26.5.9',buildDigest:'b'.repeat(64)};},
+            async observeMain(command){
+                assertOwner();
+                const selected = [...command.matchAll(/\/usr\/local\/etc\/xray(-bridge)?\/config\.json/g)].map(value=>value[1]?'bridge':'main');
+                assert.ok(selected.length);
+                return { code:0, stdout:JSON.stringify(selected.map(profile=>{
+                    const row=runtime.get(slot(key,profile));
+                    return [sha(row.bytes),generation(row.generation)];
+                }))+'\n',stderr:'' };
+            },
+            async readOrdinaryScopedProfile(profile,sha256){
+                const {bytes}=runtime.get(slot(key,profile));
+                assert.equal(sha(bytes),sha256);return Buffer.from(bytes);
+            },
+            async inspectFamilyProfile({profile,before,generation:stamp}){
+                const row=runtime.get(slot(key,profile));
+                assert.deepEqual(before,row.bytes);assert.equal(stamp,generation(row.generation).join(':'));
+                if(row.generation>1) active.add(slot(key,profile));
+                return true;
+            },
+            async replaceFamilyProfile({profile,before,after,generation:stamp,verify,onDispatch,scope}){
+                assert.equal((await verify()),true);assert.equal(store.owner.allowStaleUnlock,false);
+                const selected=slot(key,profile), row=runtime.get(selected);
+                assert.deepEqual(before,row.bytes);assert.equal(stamp,generation(row.generation).join(':'));
+                assert.deepEqual(scope,{kind:'relay-reserve',role:key===P?'portal':key===R?'reserve':'gateway',direction:scope.direction,
+                    anchorLinkId:ANCHOR,primaryExitLinkId:EXIT,reserveIngressLinkId:INGRESS,reserveExitLinkId:EGRESS});
+                onDispatch();
+                if(fault.refuse===key && scope.direction==='add') throw Object.assign(Error('receiver refusal'),{code:'REBUILD_FAMILY_PROFILE_REFUSED'});
+                active.delete(selected);
+                effects.push(`${scope.direction}:${scope.role}`);
+                runtime.set(selected,{bytes:Buffer.from(after),generation:++nextGeneration});
+                return true;
+            },
+            pathController({verify,onDispatch}){
+                assert.equal(key,P);
+                const inspect=async()=>{assert.equal(await verify(),true);return plainCopy(controller);};
+                return { inspect, preflight:inspect, async apply(plan){
+                    assert.deepEqual(await inspect(),plan.before);
+                    for (const [nodeId,profile] of [[P,'main'],[R,'main'],[G,'bridge']]) assert.ok(active.has(slot(nodeId,profile)));
+                    onDispatch();
+                    effects.push(`controller:${plan.action}`);
+                    const before=controller;
+                    controller={bootId,config:plan.config,generation:(++nextGeneration).toString(16).padStart(32,'0'),
+                        running:!!plan.config,enabled:!!plan.config,release:plan.config?CONTROLLER_RELEASE:null};
+                    return {action:plan.action,before,after:controller};
+                }, async rollback(receipt){
+                    assert.deepEqual(await inspect(),receipt.after);onDispatch();effects.push('controller:rollback');
+                    controller={...receipt.before,generation:(++nextGeneration).toString(16).padStart(32,'0')};return controller;
+                }, async status(groupId){
+                    assert.equal(groupId,ANCHOR);
+                    for (const [nodeId,profile] of [[P,'main'],[R,'main'],[G,'bridge']]) assert.ok(active.has(slot(nodeId,profile)));
+                    effects.push('status'); if(fault.status) throw Error('status unavailable');
+                    return {controller:'running',observedAt:new Date().toISOString(),activeFamily:4,activePathId:'primary',
+                        paths:[{pathId:'primary',family:4,ok:true},{pathId:'reserve',family:4,ok:true}]};
+                }};
+            },
+        };
+    }
+    const load=Module._load;
+    t.mock.method(Module,'_load',function(name,parent,main){
+        if(parent?.filename.endsWith('/rebuildService.js')) {
+            if(name==='./rebuildTransport') return {...stockTransport,createMainApplyTransport:transport,
+                createTransport(){assert.fail('ordinary fallback opened a transport');}};
+            if(name==='./cascadeService') return {_invalidateTopologyCache(){}};
+            if(name==='./rebuildRelayAccountInventory') return {...load.call(this,name,parent,main),async hasStoredAccountExit(){return false;}};
+        }
+        return load.call(this,name,parent,main);
+    });
+    const serviceFile=require.resolve('../../services/rebuildService');
+    const cached=require.cache[serviceFile];
+    delete require.cache[serviceFile];
+    const {createRebuildService}=require(serviceFile);
+    if(cached) require.cache[serviceFile]=cached; else delete require.cache[serviceFile];
+    t.mock.method(require('../../services/configGenerator'),'buildPanelInlineCertificate',()=>null);
+    const service=createRebuildService({Link,Node,State,env,locks:store.locks,assertNoRelayAccountIntent:async()=>{},
+        sync:{async _getUsersForNode(){return [];}}, L2tpUser:{db}, cache:{async invalidateAllSubscriptions(){}}});
+    const app=express();
+    app.use('/api/cascade',auth,routerForRebuild({env,service,Link,Node,State}));
+    const session={authenticated:true,adminUsername:'fixture'};
+    const headers={'x-csrf-token':issuePanelCsrfToken({session}),'content-type':'application/json','content-length':'1'};
+    const send=async(path,body)=>{
+        const response=await request(app,`/api/cascade${path}`,{method:'POST',headers,session,body});
+        return {status:response.status,body:JSON.parse(response.body)};
+    };
+    const preview=(linkId=ANCHOR)=>send('/rebuild/preview',{linkId});
+    const apply=expectedPreview=>send(`/links/${ANCHOR}/deploy`,{expectedPreview});
+    return {preview,apply,clear,effects,contacts,store,getSnapshot,runtime,original,sibling};
+}
+
+const allowed = result => {
+    assert.equal(result.status,200,JSON.stringify(result));
+    assert.equal(result.body.allowed,true);
+    assert.match(result.body.previewId,/^[a-f0-9]{128}$/);
+    return result.body.previewId;
+};
+
+test('mounted Preview and Apply settle reserve Add and inverse without sibling transport or business writes',async t=>{
+    const f=await fixture(t);
+    assert.equal((await f.preview(SIBLING)).status,409);
+    assert.deepEqual(f.contacts,[]);
+    const add=allowed(await f.preview());
+    assert.deepEqual(f.effects,[]);
+    assert.equal(f.store.commits.length,0);
+    assert.equal(allowed(await f.apply(add)),add);
+    assert.deepEqual(f.effects,['add:gateway','add:reserve','add:portal','controller:install','status']);
+    assert.equal(f.getSnapshot()._id,INGRESS);
+    assert.deepEqual(f.getSnapshot().testMetadata,{retained:'yes'});
+    assert.deepEqual(f.getSnapshot().relayReserveSourcePins,[[SIBLING,f.sibling[0].rebuildAppliedMainSha256]]);
+    assert.deepEqual(plainCopy(f.store.current.links.get(ANCHOR)).rebuildAppliedRelayReserve,marker);
+    assert.ok(f.store.current.links.get(INGRESS).rebuildApplied);
+    f.clear();
+    const remove=allowed(await f.preview());
+    assert.equal(allowed(await f.apply(remove)),remove);
+    assert.deepEqual(f.effects.slice(5),['remove:portal','remove:reserve','remove:gateway','controller:remove']);
+    assert.equal(f.getSnapshot()._id,ANCHOR);
+    assert.equal(f.getSnapshot().relayReserveSourcePins,undefined);
+    assert.deepEqual(f.getSnapshot().testMetadata,{retained:'yes'});
+    assert.equal(f.store.current.links.has(INGRESS),false);
+    assert.equal(f.store.current.links.has(EGRESS),false);
+    assert.equal(f.store.current.links.get(ANCHOR).rebuildAppliedRelayReserve,null);
+    assert.deepEqual([SIBLING,SIBLING_EXIT,EXIT].map(key=>plainCopy(f.store.current.links.get(key))),f.sibling);
+    assert.deepEqual(new Set(f.contacts),new Set([P,R,G]));
+    for (const [key,original] of f.original) assert.deepEqual(f.runtime.get(key).bytes,original);
+    assert.equal(f.store.commits.length,2);
+    assert.equal(f.store.owner,undefined);
+});
+
+test('same-byte idle reserve BRIDGE generation drift refuses the mounted confirmation',async t=>{
+    const f=await fixture(t);
+    const token=allowed(await f.preview());
+    f.runtime.get(slot(R,'bridge')).generation++;
+    const result=await f.apply(token);
+    assert.equal(result.status,409);
+    assert.equal(result.body.error.code,'REBUILD_PREVIEW_CHANGED');
+    assert.deepEqual(f.effects,[]);
+    assert.equal(f.store.commits.length,0);
+});
+
+test('independent snapshot metadata drift invalidates the mounted confirmation',async t=>{
+    const f=await fixture(t);
+    const token=allowed(await f.preview());
+    f.store.current[COLLECTION].get(ANCHOR).testMetadata={ retained:'drifted' };
+    const result=await f.apply(token);
+    assert.equal(result.status,409);
+    assert.equal(result.body.error.code,'REBUILD_PREVIEW_CHANGED');
+    assert.deepEqual(f.effects,[]);
+    assert.equal(f.store.commits.length,0);
+    assert.equal(f.store.owner,undefined);
+});
+
+test('independent sibling rule drift refuses the mounted confirmation',async t=>{
+    const f=await fixture(t);
+    const token=allowed(await f.preview());
+    f.contacts.length=0;
+    f.store.current.links.get(SIBLING).geoRouting.domains.push('domain:drift.invalid');
+    assert.equal((await f.apply(token)).status,409);
+    assert.ok(f.contacts.every(key=>[P,R,G].includes(key)));
+    assert.deepEqual(f.effects,[]);
+    assert.equal(f.store.commits.length,0);
+});
+
+test('certified reserve refusal restores only the independently confirmed gateway prefix',async t=>{
+    const f=await fixture(t,{refuse:R});
+    const token=allowed(await f.preview());
+    const result=await f.apply(token);
+    assert.equal(result.status,409);
+    assert.equal(result.body.error.code,'REBUILD_MAIN_CUTOVER_ROLLED_BACK');
+    assert.deepEqual(f.effects,['add:gateway','remove:gateway']);
+    assert.equal(f.store.commits.length,0);
+    assert.equal(f.store.owner,undefined);
+    assert.deepEqual(f.runtime.get(slot(G,'bridge')).bytes,f.original.get(slot(G,'bridge')));
+});
+
+test('failed controller status restores the exact profile prefix and the independently confirmed controller',async t=>{
+    const f=await fixture(t,{status:true});
+    const token=allowed(await f.preview());
+    const result=await f.apply(token);
+    assert.equal(result.status,409);
+    assert.equal(result.body.error.code,'REBUILD_MAIN_CUTOVER_ROLLED_BACK');
+    assert.deepEqual(f.effects,['add:gateway','add:reserve','add:portal','controller:install','status',
+        'remove:portal','remove:reserve','remove:gateway','controller:rollback']);
+    assert.equal(f.store.owner,undefined);
+    assert.equal(f.store.commits.length,0);
+    for (const [key,original] of f.original) assert.deepEqual(f.runtime.get(key).bytes,original);
+});
+
+test('lost majority commit acknowledgement retains the non-stale lock and never inverts',async t=>{
+    const f=await fixture(t,{commit:true});
+    const token=allowed(await f.preview());
+    const result=await f.apply(token);
+    assert.equal(result.status,409);
+    assert.equal(result.body.error.code,'REBUILD_MAIN_CUTOVER_UNRESOLVED');
+    assert.equal(result.body.error.outcome,'unknown');
+    assert.equal(result.body.error.retryAllowed,false);
+    assert.equal(f.store.owner.allowStaleUnlock,false);
+    assert.equal(f.store.commits.length,1);
+    assert.deepEqual(f.effects,['add:gateway','add:reserve','add:portal','controller:install','status']);
+});

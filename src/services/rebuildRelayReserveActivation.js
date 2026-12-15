@@ -1,0 +1,167 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { setTimeout: wait } = require('node:timers/promises');
+const { isDeepStrictEqual: equal } = require('node:util');
+const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
+const { observeSelectedProfilePins } = require('./rebuildOrdinaryLifecycle');
+const { planPathController } = require('./rebuildPathController');
+const { UNPROVED } = require('./rebuildShortLinkScope');
+
+const fail = code => Object.assign(new Error(code), { code });
+const need = (condition, code = UNPROVED) => { if (!condition) throw fail(code); };
+const digest = value => createHash('sha256').update(value).digest('hex');
+const key = ({ nodeId, profile }) => `${nodeId}:${profile}`;
+const knownControllerRefusals = new Set(['stale', 'restored', 'invalid']);
+
+async function readReserveProfilePins(transports, roles) {
+    const result = [];
+    for (const [nodeId, role] of roles) {
+        const profiles = role === 'reserve' ? ['main', 'bridge'] : [role === 'portal' ? 'main' : 'bridge'];
+        const pins = await observeSelectedProfilePins(transports.get(nodeId), profiles);
+        result.push(...profiles.map((profile, i) => ({ nodeId, profile, sha256: pins[i][0], generation: pins[i][1] })));
+    }
+    return result;
+}
+
+async function prepareRelayReserveActivation({ plan, pins, roles, transports, verify, recheck, retain, settle, preview }) {
+    const expected = new Map(pins.map(pin => [key(pin), pin]));
+    const originals = new Map();
+    const changed = [];
+    const changedStep = (step, inverse) => ({ key: key(step), sha: inverse ? step.beforeSha256 : step.afterSha256 });
+    const attest = async transition => {
+        await verify();
+        const fresh = await readReserveProfilePins(transports, roles);
+        need(fresh.length === expected.size);
+        for (const pin of fresh) {
+            const slot = key(pin), prior = expected.get(slot);
+            if (slot === transition?.key) need(pin.sha256 === transition.sha && !equal(pin.generation, prior.generation), 'REBUILD_READBACK_MISMATCH');
+            else need(equal(pin, prior), 'REBUILD_PREVIEW_CHANGED');
+        }
+        if (transition) expected.set(transition.key, fresh.find(pin => key(pin) === transition.key));
+        await verify();
+    };
+    const inspect = async (step, sha, bytes) => {
+        const transport = transports.get(step.nodeId);
+        const { generation } = expected.get(key(step));
+        const read = await transport.readOrdinaryScopedProfile(step.profile, sha);
+        need(Buffer.isBuffer(read) && read.equals(bytes));
+        need(await transport.inspectFamilyProfile({ profile: step.profile, before: read, generation: generation.join(':') }) === true);
+        return read;
+    };
+    for (const step of plan.startup) {
+        const slot = key(step), pin = expected.get(slot);
+        const transport = transports.get(step.nodeId);
+        need(pin?.sha256 === step.beforeSha256 && typeof transport.replaceFamilyProfile === 'function');
+        const bytes = plan.changedProfileBytes(step.nodeId, step.profile);
+        originals.set(slot, { before: await inspect(step, pin.sha256, bytes.before), after: bytes.after });
+    }
+    const portal = transports.get(plan.controller.nodeId);
+    let controllerDispatch = false;
+    const controller = portal.pathController({ verify, onDispatch() { controllerDispatch = true; } });
+    const beforeController = await (plan.controller.desired ? controller.preflight() : controller.inspect());
+    const controllerPlan = planPathController(beforeController, plan.controller.desired);
+    need(equal(beforeController.config, plan.controller.prior) && beforeController.enabled === !!plan.controller.prior &&
+        beforeController.running === !!plan.controller.prior && controllerPlan.action !== 'keep');
+    let currentController = beforeController, receipt;
+    const confirmController = async () => need(equal(await controller.inspect(), currentController), 'REBUILD_PREVIEW_CHANGED');
+    await attest();
+    await confirmController();
+    const binding = digest(linkSnapshotBytes({ scope: plan.binding, pins, controllerPlan }));
+
+    const ready = async config => {
+        await confirmController();
+        const group = config?.groups.find(group => group.groupId === plan.linkId);
+        if (!group) return;
+        const deadline = performance.now() + 12500;
+        for (;;) {
+            const status = await controller.status(group.groupId);
+            const age = Date.now() - Date.parse(status.observedAt);
+            const selected = group.paths.find(path => path.pathId === status.activePathId);
+            if (status.controller === 'running' && age >= -5000 && age <= 10000 && selected && selected.family === status.activeFamily &&
+                status.paths.length === group.paths.length &&
+                group.paths.every(path => status.paths.some(actual =>
+                    actual.pathId === path.pathId && actual.family === path.family && actual.ok === true))) break;
+            need(performance.now() < deadline, 'REBUILD_PATHS_UNAVAILABLE');
+            await wait(300);
+        }
+        await confirmController();
+    };
+    let uncertain = false, committing = false;
+    const replace = async (step, inverse = false) => {
+        const image = originals.get(key(step));
+        const [before, after] = inverse ? [image.after, image.before] : [image.before, image.after];
+        await attest();
+        const generation = expected.get(key(step)).generation.join(':');
+        let dispatched = false;
+        const direction = inverse ? (plan.direction === 'add' ? 'remove' : 'add') : plan.direction;
+        try {
+            need(await transports.get(step.nodeId).replaceFamilyProfile({ profile: step.profile, before, after, generation, verify,
+                onDispatch() { dispatched = true; }, scope: plan.replacementScope(roles.get(step.nodeId), direction) }) === true && dispatched);
+        } catch (cause) {
+            uncertain ||= cause?.remoteOutcomeUncertain === true || dispatched && cause?.code !== 'REBUILD_FAMILY_PROFILE_REFUSED';
+            throw cause;
+        }
+        uncertain = true;
+        const next = changedStep(step, inverse);
+        await attest(next);
+        await inspect(step, next.sha, after);
+        await attest();
+        uncertain = false;
+        if (!inverse) changed.push(step);
+    };
+    const compensate = async () => {
+        await confirmController();
+        for (const step of changed.slice().reverse()) await replace(step, true);
+        if (receipt) {
+            currentController = await controller.rollback(receipt);
+            need(equal(currentController.config, beforeController.config) && currentController.running === beforeController.running &&
+                currentController.enabled === beforeController.enabled && currentController.bootId === beforeController.bootId &&
+                currentController.release === beforeController.release && currentController.generation !== receipt.after.generation);
+        }
+        await attest();
+        await ready(plan.controller.prior);
+    };
+    return { binding, async activate() {
+        need(!preview && typeof retain === 'function', 'REBUILD_LOCK_LOST');
+        try {
+            await recheck();
+            await confirmController();
+            for (const step of plan.startup) await replace(step);
+            await attest();
+            for (const step of changed) await inspect(step, step.afterSha256, originals.get(key(step)).after);
+            await confirmController();
+            controllerDispatch = false;
+            try {
+                receipt = await controller.apply(controllerPlan);
+                need(controllerDispatch && receipt?.action === controllerPlan.action && equal(receipt.before, beforeController) &&
+                    equal(receipt.after?.config, plan.controller.desired) && receipt.after.bootId === beforeController.bootId &&
+                    receipt.after.generation !== beforeController.generation && receipt.after.running === !!plan.controller.desired &&
+                    receipt.after.enabled === !!plan.controller.desired && receipt.after.release === controllerPlan.release);
+            } catch (cause) {
+                uncertain ||= cause?.remoteOutcomeUncertain === true || controllerDispatch && !knownControllerRefusals.has(cause?.detail);
+                throw cause;
+            }
+            currentController = receipt.after;
+            await ready(plan.controller.desired);
+            await attest();
+            const observed = plan.profiles.map(pin => ({ nodeId: pin.nodeId, profile: pin.profile,
+                sha256: expected.get(key(pin))?.sha256 ?? pin.beforeSha256 }));
+            await settle(observed, () => { committing = true; });
+            return { status: 'applied' };
+        } catch (cause) {
+            if (!uncertain && !committing && changed.length) {
+                try { await compensate(); }
+                catch { uncertain = true; }
+            }
+            if (uncertain || committing || cause?.remoteOutcomeUncertain === true) {
+                retain();
+                throw Object.assign(fail('REBUILD_MAIN_CUTOVER_UNRESOLVED'), { remoteOutcomeUncertain: true, retryAllowed: false });
+            }
+            if (changed.length) return { status: 'rolled-back', allowed: false, retryAllowed: false };
+            throw cause;
+        }
+    } };
+}
+
+module.exports = { readReserveProfilePins, prepareRelayReserveActivation };

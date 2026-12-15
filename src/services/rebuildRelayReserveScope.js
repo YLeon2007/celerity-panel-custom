@@ -10,6 +10,7 @@ const { keyEnvelopeField, linkSnapshot, linkSnapshotBytes } = require('./rebuild
 const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { createAppliedLinkScopeSnapshot, UNPROVED } = require('./rebuildShortLinkScope');
 const { planRelayReserveTopology } = require('./rebuildRelayReserveTopology');
+const { controllerConfigs } = require('./rebuildPathProfiles');
 
 const VERSION = 'rebuild-relay-reserve-scope-v1';
 const desiredField = 'rebuildRelayReserve';
@@ -41,7 +42,8 @@ function inventory(rows) {
 function stockGraphs({ nodes, links, linkId }) {
     const cards = inventory(nodes), edges = inventory(links);
     const anchor = edges.get(linkId);
-    need(anchor?.rebuildDesiredEdited === true && anchor.status === 'pending' && anchor[ownerField] === undefined);
+    need(anchor && (confirmedStatuses.has(anchor.status) && anchor.rebuildDesiredEdited !== true ||
+        anchor.status === 'pending' && anchor.rebuildDesiredEdited === true) && anchor[ownerField] === undefined);
     const adding = anchor[appliedField] == null && anchor[desiredField] != null;
     const removing = anchor[appliedField] != null && anchor[desiredField] == null;
     need(adding || removing);
@@ -61,7 +63,10 @@ function stockGraphs({ nodes, links, linkId }) {
     const topology = planRelayReserveTopology(attached).get(linkId);
     need(topology);
     const { portalId, reserveRelayId, reserveIngress, reserveExit, primaryRelayId, primaryExit } = topology;
+    need((reserveIngress.link.priority ?? 100) > (anchor.priority ?? 100));
     const ownedLinkIds = [reserveIngress.id, reserveExit.id];
+    // The stock receiver keys wire tags by the trailing eight hex digits.
+    need(new Set([linkId, primaryExit.id, ...ownedLinkIds].map(key => key.slice(-8))).size === 4);
     for (const [key, row] of edges) {
         if (adding && ownedLinkIds.includes(key)) {
             need(row.status === 'pending' && row.rebuildApplied === null && row.rebuildApplyEpoch == null &&
@@ -98,8 +103,9 @@ function opening(input) {
 // select the pre-add snapshot. Any live idle read then targets only reserveId.
 function relayReserveOpening(input) {
     try {
-        const { snapshotNodes, snapshotLinks, topology: { reserveRelayId }, adding } = opening(input);
-        return { snapshotNodes, snapshotLinks, reserveId: reserveRelayId, needsIdlePins: adding };
+        const { snapshotNodes, snapshotLinks, topology: { reserveRelayId, portalId, gatewayId }, adding } = opening(input);
+        return { snapshotNodes, snapshotLinks, reserveId: reserveRelayId, needsIdlePins: adding,
+            roles: new Map([[gatewayId, 'gateway'], [reserveRelayId, 'reserve'], [portalId, 'portal']]) };
     } catch { throw refusal(); }
 }
 
@@ -146,43 +152,75 @@ function removeOne(rows, key, value) {
     return result;
 }
 
-// Strip only artifacts of the two reverse edges from the attached image and
-// require the full ordered JSON to equal the detached image. The stock
-// composer supplies the artifact content and proves port/tag collisions.
-function proveWireDelta(attached, detached, { portalId, reserveRelayId, gatewayId, reserveIngress, reserveExit }) {
+// Subtract the selected reserve group, then compare the full ordered image.
+function proveWireDelta(attached, detached, { anchor, primaryExit, portalId, reserveRelayId, gatewayId, reserveIngress, reserveExit }) {
     const portal = `${portalId}:main`, relay = `${reserveRelayId}:main`, gateway = `${gatewayId}:bridge`;
     const conn = edge => `rebuild-rp-conn-${edge.id.slice(-8)}`;
     const dial = edge => `rebuild-rp-dial-${edge.id.slice(-8)}`;
     for (const [key, image] of attached) {
         const projected = structuredClone(image);
-        if (key === portal) projected.inbounds = removeOne(projected.inbounds, 'tag', conn(reserveIngress));
+        const old = detached.get(key);
+        if (key === portal) {
+            const balancer = `rebuild-path-group-${anchor.id}`;
+            const subjects = [egressTag(anchor), egressTag(reserveIngress)];
+            projected.inbounds = removeOne(projected.inbounds, 'tag', conn(reserveIngress));
+            for (const pathId of ['primary', 'reserve']) {
+                const tag = `rebuild-path-probe-${anchor.id}-${pathId}`;
+                projected.inbounds = removeOne(projected.inbounds, 'tag', tag);
+                projected.routing.rules = removeOne(projected.routing.rules, 'ruleTag', tag);
+            }
+            projected.routing.balancers = removeOne(projected.routing.balancers, 'tag', balancer);
+            if (!Object.hasOwn(old.routing, 'balancers') && !projected.routing.balancers.length) delete projected.routing.balancers;
+            let routes = 0;
+            projected.routing.rules = projected.routing.rules.map(rule => {
+                if (rule.balancerTag !== balancer) return rule;
+                need(!Object.hasOwn(rule, 'outboundTag'));
+                const { balancerTag, ...rest } = rule;
+                routes++;
+                return { ...rest, outboundTag: subjects[0] };
+            });
+            need(routes > 0 && equal(projected.observatory.subjectSelector.slice(-2), subjects));
+            projected.observatory.subjectSelector = projected.observatory.subjectSelector.slice(0, -2);
+            if (!old.observatory) {
+                need(!projected.observatory.subjectSelector.length);
+                delete projected.observatory;
+            }
+            if (!old.api.services.includes('RoutingService')) {
+                const services = projected.api.services.filter(service => service !== 'RoutingService');
+                need(projected.api.services.length - services.length <= 1);
+                projected.api.services = services;
+            }
+        }
         if (key === relay) {
             projected.inbounds = removeOne(projected.inbounds, 'tag', conn(reserveExit));
             projected.outbounds = removeOne(projected.outbounds, 'tag', dial(reserveIngress));
+            projected.routing.rules = removeOne(projected.routing.rules, 'ruleTag', `rebuild-path-reserve-transit-${reserveIngress.id}`);
             const tag = `${REBUILD_POLICY_RULE_PREFIX}default`;
-            const idle = detached.get(key);
-            const idleDefault = idle.routing.rules.find(rule => rule.ruleTag === tag);
-            // Stock renders a dormant subscriber inbound even on an idle
-            // relay. Its default may transition from block only while the
-            // inbound cannot serve clients or fall through to another owner.
-            need(idle.inbounds.filter(row => row.tag !== 'API_INBOUND').length === 1);
-            const subscriber = idle.inbounds.find(row => row.tag !== 'API_INBOUND');
-            need(subscriber.protocol === 'vless' && equal(subscriber.settings?.clients, []) &&
-                (subscriber.settings.fallbacks === undefined || equal(subscriber.settings.fallbacks, [])));
+            const subscriber = old.inbounds.find(row => row.tag !== 'API_INBOUND');
+            const idleDefault = old.routing.rules.find(rule => rule.ruleTag === tag);
+            need(old.inbounds.filter(row => row.tag !== 'API_INBOUND').length === 1 && subscriber.protocol === 'vless' &&
+                equal(subscriber.settings?.clients, []) && (subscriber.settings.fallbacks === undefined || equal(subscriber.settings.fallbacks, [])));
             need(equal(idleDefault, { type: 'field', ruleTag: tag, inboundTag: [subscriber.tag], outboundTag: 'block' }));
-            need(equal(projected.routing.rules.find(rule => rule.ruleTag === tag), {
-                ...idleDefault, inboundTag: [subscriber.tag, ingressTag(reserveIngress)], outboundTag: egressTag(reserveExit),
-            }));
-            projected.routing.rules = projected.routing.rules.map(rule => rule.ruleTag === tag ? idleDefault : rule);
+            need(equal(projected.routing.rules.find(rule => rule.ruleTag === tag), idleDefault));
         }
         if (key === gateway) {
             projected.outbounds = removeOne(projected.outbounds, 'tag', dial(reserveExit));
+            if (!old.outbounds.some(row => row.tag === 'rebuild-path-probe-response'))
+                projected.outbounds = removeOne(projected.outbounds, 'tag', 'rebuild-path-probe-response');
+            for (const edge of [primaryExit, reserveExit]) {
+                projected.routing.rules = removeOne(projected.routing.rules, 'ruleTag', `rebuild-path-sentinel-${ingressTag(edge)}`);
+            }
+            if (projected.routing.rules.some(rule => rule.ruleTag === 'rebuild-path-reserve-sentinel-block'))
+                projected.routing.rules = removeOne(projected.routing.rules, 'ruleTag', 'rebuild-path-reserve-sentinel-block');
             const tag = ingressTag(reserveExit);
-            need(projected.routing.rules.length === 2);
+            let changed = 0;
             for (const rule of projected.routing.rules) {
+                if (rule.ruleTag || !rule.inboundTag?.includes(tag)) continue;
                 need(rule.inboundTag.filter(value => value === tag).length === 1);
                 rule.inboundTag = rule.inboundTag.filter(value => value !== tag);
+                changed++;
             }
+            need(changed === 2);
         }
         need(json(projected) === json(detached.get(key)));
     }
@@ -204,6 +242,20 @@ function independentIdlePins(input, adding, reserveId) {
     });
 }
 
+const snapshotFields = ['_id', 'version', 'nodes', 'links', 'profiles', 'versions', 'bridgeClientIds', 'followRelayStates'];
+
+function reserveSnapshotPins(snapshot, links, portalId, owned) {
+    if (snapshot.relayReserveSourcePins === undefined) return new Map();
+    const entries = snapshot.relayReserveSourcePins;
+    need(Array.isArray(entries) && entries.length <= links.length);
+    const result = new Map(entries);
+    need(result.size === entries.length && entries.every(([key, hash]) => {
+        const row = links.find(item => rowId(item) === key);
+        return !owned.includes(key) && row && id(row.portalNode) === portalId && row.rebuildAppliedMainSha256 === hash;
+    }));
+    return result;
+}
+
 // Pure proof. The caller owns the complete DB/lock inventory and supplies
 // both idle pins from independent, identity-bound observations. This plans
 // stock physical artifacts with the primary default pinned in both graphs.
@@ -212,7 +264,7 @@ function planRelayReserveScope(input) {
         const { nodes, links, linkId, snapshot } = input;
         const shape = opening(input);
         const { snapshotNodes, snapshotLinks, adding, topology, ownedLinkIds } = shape;
-        const { reserveRelayId } = topology;
+        const { reserveRelayId, portalId, primaryExit, reserveIngress, reserveExit } = topology;
         const { attached, detached } = preparedProfiles(input, shape);
         const identities = nodes.map(node => {
             const { machineId, sshHostKeySha256 } = mainCardIdentity(node);
@@ -233,9 +285,13 @@ function planRelayReserveScope(input) {
         // Install newline exception and verifies stock business evidence too.
         const inSnapshot = row => !adding || row.nodeId !== reserveRelayId;
         const previous = adding ? detached : attached;
-        const predecessor = createAppliedLinkScopeSnapshot({ nodes: snapshotNodes, links: snapshotLinks, observed: snapshot.profiles,
-            composition: { ...previous, nodes: snapshotNodes, affectedNodeIds: snapshotNodes.map(rowId) }, candidates: old.filter(inSnapshot) });
-        need(equal(predecessor, snapshot));
+        const retainedSourcePins = reserveSnapshotPins(snapshot, snapshotLinks, portalId, [linkId, ...ownedLinkIds]);
+        const predecessor = links => createAppliedLinkScopeSnapshot({ nodes: snapshotNodes, links, observed: snapshot.profiles,
+            composition: { ...previous, nodes: snapshotNodes, affectedNodeIds: snapshotNodes.map(rowId) },
+            candidates: old.filter(inSnapshot), retainedSourcePins });
+        const expected = Object.fromEntries(snapshotFields.map(key => [key, snapshot[key]]));
+        need(equal(predecessor(snapshotLinks), expected) || adding && equal(predecessor(snapshotLinks.map(row =>
+            rowId(row) === linkId ? { ...row, [desiredField]: null } : row)), expected));
         const idlePins = independentIdlePins(input.idlePins, adding, reserveRelayId);
         const profiles = [...snapshot.profiles, ...idlePins].sort((a, b) => slot(a).localeCompare(slot(b))).map(pin => {
             const key = slot(pin), a = oldIndex.get(key), b = newIndex.get(key);
@@ -251,7 +307,7 @@ function planRelayReserveScope(input) {
         const rollback = startup.slice().reverse().map(({ nodeId, profile, beforeSha256, afterSha256 }) =>
             Object.freeze({ nodeId, profile, beforeSha256: afterSha256, afterSha256: beforeSha256 }));
         const direction = adding ? 'add' : 'remove';
-        const business = links.map(row => [rowId(row), fingerprint(row), row.rebuildDesiredEdited === true]).sort();
+        const business = links.map(row => [rowId(row), fingerprint(row), row.status, row.rebuildDesiredEdited]).sort();
         const cards = nodes.map(row => [rowId(row), fingerprint(row)]).sort();
         const binding = fingerprint({ version: VERSION, direction, linkId, snapshot, idlePins, business, cards, profiles, startup });
         const plan = { direction, linkId, snapshotId: snapshot._id, binding, ownedLinkIds: Object.freeze(ownedLinkIds),
@@ -260,11 +316,42 @@ function planRelayReserveScope(input) {
             startup: Object.freeze(startup), rollback: Object.freeze(rollback) };
         // Keep credential-bearing expected bytes out of the serializable plan.
         // Activation must independently read and match its live preimage.
-        Object.defineProperty(plan, 'changedProfileBytes', { value(nodeId, profile) {
+        const desired = adding ? attached : detached;
+        const desiredProfiles = adding ? attachedProfiles : detachedProfiles;
+        const detachedControllers = controllerConfigs(detachedProfiles, detached.links);
+        const attachedControllers = controllerConfigs(attachedProfiles, attached.links);
+        const attachedController = attachedControllers.get(portalId);
+        const detachedController = detachedControllers.get(portalId) ?? null;
+        const remainingGroups = attachedController?.groups.filter(group => group.groupId !== linkId);
+        need(remainingGroups && remainingGroups.length + 1 === attachedController.groups.length &&
+            equal(detachedController, remainingGroups.length ? { ...attachedController, groups: remainingGroups } : null));
+        for (const nodeId of new Set([...detachedControllers.keys(), ...attachedControllers.keys()])) {
+            if (nodeId !== portalId) need(equal(detachedControllers.get(nodeId), attachedControllers.get(nodeId)));
+        }
+        Object.defineProperties(plan, { changedProfileBytes: { value(nodeId, profile) {
             const key = slot({ nodeId, profile });
             if (!changed.has(key)) throw refusal();
             return { before: Buffer.from(json(oldIndex.get(key))), after: Buffer.from(json(newIndex.get(key))) };
-        } });
+        } }, controller: { value: { nodeId: portalId, prior: adding ? detachedController : attachedController,
+            desired: adding ? attachedController : detachedController } },
+        replacementScope: { value(role, dir) {
+            return { kind: 'relay-reserve', role, direction: dir, anchorLinkId: linkId, primaryExitLinkId: primaryExit.id,
+                reserveIngressLinkId: reserveIngress.id, reserveExitLinkId: reserveExit.id };
+        } }, successorSnapshot: { value(settledLinks, observed) {
+            const projectedNodes = adding ? nodes : nodes.filter(row => rowId(row) !== reserveRelayId);
+            const pins = observed.filter(row => adding || row.nodeId !== reserveRelayId);
+            const mainSha = pins.find(row => row.nodeId === portalId && row.profile === 'main').sha256;
+            const retained = settledLinks.filter(row => rowId(row) !== linkId && !ownedLinkIds.includes(rowId(row)) &&
+                id(row.portalNode) === portalId && row.rebuildAppliedMainSha256 !== mainSha)
+                .map(row => [rowId(row), row.rebuildAppliedMainSha256]).sort();
+            const composed = createAppliedLinkScopeSnapshot({ nodes: projectedNodes, links: settledLinks, observed: pins,
+                composition: { ...desired, nodes: projectedNodes, affectedNodeIds: projectedNodes.map(rowId) },
+                candidates: desiredProfiles.filter(row => adding || row.nodeId !== reserveRelayId), retainedSourcePins: new Map(retained) });
+            const result = { ...snapshot, ...composed };
+            if (retained.length) result.relayReserveSourcePins = retained;
+            else delete result.relayReserveSourcePins;
+            return result;
+        } } });
         return Object.freeze(plan);
     } catch { throw refusal(); }
 }

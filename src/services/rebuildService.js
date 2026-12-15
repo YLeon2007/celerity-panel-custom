@@ -2,7 +2,7 @@
 const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled,scopedMode,scopedModeIssue}=require('./rebuildMode');
 const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,
-    isOrdinaryMembershipConsent,isOrdinaryScopedPreview,isCascadePublicationPreview,exactRemovalRequest}=require('./rebuildCoordinator');
+    isOrdinaryMembershipConsent,isOrdinaryScopedPreview,isCascadePublicationPreview,exactRemovalRequest,isRelayReservePreview}=require('./rebuildCoordinator');
 const {cascadePublicationField,configuredForPublication,captureCascadePublication,preflightCascadePublication,
     settleCascadePublication,verifyCascadePublication}=require('./rebuildCascadePublicationSettlement');
 const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,activationNotDispatched,scopeFailureDetail,verifyScopedConnection}=require('./rebuildOrdinaryScopedRefusals');
@@ -10,7 +10,7 @@ const {nativeDetailForError,projectNativeDetail}=require('./rebuildOrdinaryScope
 const {createOrdinaryScopedReadBatch}=require('./rebuildOrdinaryScopedReadBatch');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
-const {withNodes,makeLocks,cutoverOwner,membershipOwner,nodeLockVerifier,persistUnreachableIntent}=require('./rebuildLocks');
+const {withNodes,makeLocks,cutoverOwner,membershipOwner,nodeLockVerifier,persistUnreachableIntent,applyWriterVerifier}=require('./rebuildLocks');
 const {composeRebuildProfiles,composeRebuildProfilesWithAccountExits,EXTRA_INBOUND_RULE_PREFIX,egressTag}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {resolveAccountExit}=require('../modules/relay-l2tp/domain/rebuildAccountExit');
 const {readRelayAccountExits,hasStoredAccountExit,RELAY_ACCOUNT_EXIT_STATE_FIELDS}=require('./rebuildRelayAccountInventory');
@@ -790,6 +790,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     }
     async function runGraph(req,alreadyHeld,retire=false,settledRelay){
         gate();const transports=new Map(), bindings=new Map(), roles=new Map();let prepared,states,verifyLock,verifyBinding,settlementSession,retainApply;
+        const reserveEnabled = env.C3_REBUILD_RELAY_RESERVE === '1';
+        const reserveConfirmation = isRelayReservePreview(req);
+        let reserveCommitted = false;
         const nodeSelected=!retire&&req.nodeSelection===true;
         const exactRemoval=!retire&&exactRemovalRequest(req);
         const publicationConfirmed=!retire&&!req.preview&&isCascadePublicationPreview(req);
@@ -954,17 +957,139 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     ? await require('./rebuildLinkHealthPublication').duringHealthApply(()=>fn(verifyApply))
                     : await fn(verifyApply);
             } catch(error) {
+                if(reserveCommitted){
+                    retain();
+                    throw Object.assign(fail('REBUILD_GRAPH_COMMITTED_CLEANUP_FAILED'),{retryAllowed:false});
+                }
                 if(!publicationEffects)throw error;
                 retain();
                 const outcome=publicationCommitted?fail('REBUILD_GRAPH_COMMITTED_CLEANUP_FAILED'):
                     error?.code==='REBUILD_PUBLICATION_STALE'?fail('REBUILD_READBACK_MISMATCH'):error;
                 throw Object.assign(outcome,{remoteOutcomeUncertain:!publicationCommitted,retryAllowed:false});
             }
-        },req.ordinaryObservation||captureAppliedProfileScope?{reclaimHealthOrphan:false,allowStaleUnlock:false}:(publicationConfirmed||membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true}:
+        },req.ordinaryObservation||captureAppliedProfileScope||reserveConfirmation?{reclaimHealthOrphan:false,allowStaleUnlock:false}:(publicationConfirmed||membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true}:
             (serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>
             usingTransports(ordinaryTransports,()=>usingTransports(transports,fn))),
             ...(captureAppliedProfileScope && { captureAppliedProfileScope: check => captureSnapshot(check) }),
+            ...(reserveEnabled && { async relayReserve({rows, ids, req, verify}) {
+                const { relayReserveOpening, planRelayReserveScope } = require('./rebuildRelayReserveScope');
+                const { readReserveProfilePins, prepareRelayReserveActivation } = require('./rebuildRelayReserveActivation');
+                const { settleRelayReserve, sameReserveLinkRows } = require('./rebuildRelayReserveSettlement');
+                const { linkScopeCompositionHints, UNPROVED } = require('./rebuildShortLinkScope');
+                const { withoutNodeTelemetry } = require('./rebuildMainPublicationEvidence');
+                const requireProof = (condition, code = UNPROVED) => { if (!condition) throw fail(code); };
+                const root = env.ENCRYPTION_KEY;
+                requireProof(scopedMode(env) && alreadyHeld === undefined && !settledRelay && stockSerialAvailable &&
+                    compose === composeRebuildProfiles && connectBoundRelay === createBoundRelayTransport && linkSnapshots &&
+                    Link.db === Node.db && Link.db === State.db && typeof root === 'string' && root.trim().length >= 32);
+                requireProof(req.preview || cutoverOwner(retainApply)?.nonStale === true, 'REBUILD_LOCK_LOST');
+                const majorityOwner = applyWriterVerifier(Link.db);
+                const ownsNodes = ids.map(nodeLockVerifier);
+                const verifyOwner = async () => {
+                    requireProof(env.C3_REBUILD_RELAY_RESERVE === '1' && scopedMode(env) && root === env.ENCRYPTION_KEY &&
+                        ownsNodes.every(owns => owns()), 'REBUILD_LOCK_LOST');
+                    await verify();
+                    await majorityOwner();
+                    return true;
+                };
+                const primaryRead = (query, session) => (session ? query.read('primary').session(session) :
+                    query.read('primary').readConcern('majority')).maxTimeMS(5000).lean();
+                const readCards = session => primaryRead(Node.find({_id:{$in:ids}},null,{schemaLevelProjections:false}),session);
+                const readLinks = session => primaryRead(Link.find({},null,{schemaLevelProjections:false}),session);
+                const scope = new Set(ids);
+                const readScope = async session => (await readLinks(session)).filter(row =>
+                    [row.portalNode,row.bridgeNode,row.source,row.target,row.rebuildApplied?.listener].some(value => scope.has(String(value))));
+                const nodes = (await readCards()).sort((a,b)=>String(a._id).localeCompare(String(b._id)));
+                requireProof(nodes.length === ids.length && sameReserveLinkRows(await readScope(),rows));
+                const input = {nodes, links:rows, linkId:req.linkId};
+                const opening = relayReserveOpening(input);
+                const liveIds = [...opening.roles.keys()];
+                const liveCards = nodes.filter(row => opening.roles.has(String(row._id)));
+                const snapshot = await linkSnapshots.read({nodes:opening.snapshotNodes,links:opening.snapshotLinks});
+                requireProof(snapshot);
+                const hints = linkScopeCompositionHints(snapshot);
+                // Only stock reverse TCP/IPv4 members may change. Unchanged
+                // siblings are recomposed from the recorded capability hints.
+                const draft = rows.find(row=>String(row._id)===req.linkId);
+                const marker = draft.rebuildRelayReserve ?? draft.rebuildAppliedRelayReserve;
+                const changingEdges = rows.filter(row => row===draft || [marker.inboundLinkId,marker.outboundLinkId].some(id=>String(id)===String(row._id)) ||
+                    String(row.portalNode)===String(draft.bridgeNode));
+                requireProof(changingEdges.length===4 && changingEdges.every(row=>!isIpv6Link(row) && !isKcp(row) &&
+                    (row.tunnelSecurity ?? 'none')==='none'));
+                requireProof(!captureCascadePublication(nodes,rows) && nodes.every(row=>!inconsistentPublishedKey(row)));
+                const readStates = async session => (await primaryRead(State.find({node:{$in:ids}},null,{schemaLevelProjections:false}),session))
+                    .sort((a,b)=>String(a.node).localeCompare(String(b.node)));
+                const rawStates = await readStates();
+                const activeStates = await installedStates(ids, {});
+                requireProof(rawStates.length === new Set(rawStates.map(row=>String(row.node))).size && rawStates.every(row=>
+                    row.status==='not_installed' && row.desiredState==='absent' && !row.operationId && !row.routeGroup &&
+                    !row.installedAt && !row.backupId && !row.activePathKey && row.rebuildInstallToken===undefined &&
+                    row.rebuildMachineId===undefined && row[accountMapField]===undefined ||
+                    !opening.roles.has(String(row.node)) && row.status==='installed' && row.desiredState==='installed' &&
+                    row.routingMode==='follow-relay' && row.routingVersion===1 && row.routeGroup==null && row.activePathKey==null &&
+                    row[accountMapField]===undefined));
+                requireProof(!await hasStoredAccountExit(L2tpUser,activeStates,verifyOwner));
+                const compositionInput = {nodes, links:rows, ids, states:activeStates, endpointVersions:hints.dialerVersions,
+                    appliedBridgeClients:hints.bridgesWithClientInbound};
+                const composition = await prepareComposition(compositionInput);
+                const sortCards = cards => cards.sort((a,b)=>String(a._id).localeCompare(String(b._id))).map(withoutNodeTelemetry);
+                const cardPreimage = sortCards(nodes.slice());
+                const checkedRows = async session => {
+                    await verifyOwner();
+                    requireProof(isDeepStrictEqual(sortCards(await readCards(session)),cardPreimage) &&
+                        isDeepStrictEqual(await readStates(session),rawStates),'REBUILD_PREVIEW_CHANGED');
+                    return readScope(session);
+                };
+                verifyBinding = await openTransports(liveCards,new Map(),transports,bindings,verifyOwner,preflight,true,undefined,false);
+                requireProof(bindings.size===0 && transports.size===3);
+                const readCores = async () => {
+                    const observed = [];
+                    for(const id of liveIds){
+                        const core = await transports.get(id).requireSupportedCoreIdentity();
+                        requireProof(typeof core?.version==='string' && /^[a-f0-9]{64}$/.test(core?.buildDigest??'') &&
+                            (!hints.dialerVersions.has(id)||hints.dialerVersions.get(id)===core.version));
+                        observed.push([id,core.version,core.buildDigest]);
+                    }
+                    return observed;
+                };
+                const cores = await readCores();
+                const pins = await readReserveProfilePins(transports,opening.roles);
+                const idlePins = opening.needsIdlePins ? pins.filter(pin=>pin.nodeId===opening.reserveId) : undefined;
+                const plan = planRelayReserveScope({...input,snapshot,composition,idlePins});
+                requireProof(pins.every(pin=>plan.profiles.some(row=>row.nodeId===pin.nodeId && row.profile===pin.profile &&
+                    row.beforeSha256===pin.sha256)));
+                const recheck = async () => {
+                    requireProof(sameReserveLinkRows(await checkedRows(),rows) && isDeepStrictEqual(await linkSnapshots.read({
+                        nodes:opening.snapshotNodes,links:opening.snapshotLinks}),snapshot),'REBUILD_PREVIEW_CHANGED');
+                    const next = await prepareComposition(compositionInput);
+                    requireProof(planRelayReserveScope({...input,snapshot,composition:next,idlePins}).binding===plan.binding &&
+                        isDeepStrictEqual(await readCores(),cores) && !await hasStoredAccountExit(L2tpUser,activeStates,verifyOwner),
+                    'REBUILD_PREVIEW_CHANGED');
+                };
+                const lane = await prepareRelayReserveActivation({plan,pins,roles:opening.roles,transports,verify:verifyOwner,
+                    preview:req.preview,retain:retainApply,recheck,async settle(observed,beforeCommit){
+                        await settleRelayReserve({Link,Node,plan,snapshot,rows,observed,verify:verifyOwner,readScope:checkedRows,beforeCommit});
+                    }});
+                await recheck();
+                return {binding:scopedDigest(linkSnapshotBytes({wire:lane.binding,cores,states:rawStates})),
+                    nodes:plan.startup.map(step=>({nodeId:step.nodeId,name:plainName(nodes.find(row=>String(row._id)===step.nodeId).name),
+                        [step.profile]:profilePreview(JSON.parse(plan.changedProfileBytes(step.nodeId,step.profile).before),
+                            JSON.parse(plan.changedProfileBytes(step.nodeId,step.profile).after),step.profile)})),
+                    async activate(){
+                        const result=await lane.activate();
+                        if(result.status==='applied'){
+                            reserveCommitted=true;
+                            await cache.invalidateAllSubscriptions();
+                            require('./cascadeService')._invalidateTopologyCache();
+                        }
+                        return result;
+                    }};
+            } }),
             links:retire?observedLinks:(session,ipv6)=>{
+                if(reserveEnabled||reserveConfirmation){
+                    const query=Link.find({},null,{schemaLevelProjections:false}).read('primary');
+                    return (session?query.session(session):query.readConcern('majority')).lean();
+                }
                 const projection=scopedRead?{schemaLevelProjections:false}:fullLinkRead;
                 const query=Link.find(nodeSelected||req.ordinaryObservation||captureAppliedProfileScope?{}:{$or:[{active:true},{rebuildDelete:true}]},null,projection);
                 return (session?query.read('primary').session(session):
