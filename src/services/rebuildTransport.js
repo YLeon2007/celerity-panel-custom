@@ -39,6 +39,20 @@ const familyGeneration=/^(?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2}(?!
 const familyPathId=/^[a-f0-9]{24}(?![\s\S])/;
 const pathProfileDelta=readFileSync(join(__dirname,'rebuildPathProfileDelta.py'),'utf8');
 const linkProfileDelta=readFileSync(join(__dirname,'rebuildLinkProfileDelta.py'),'utf8');
+let reserveProfileDelta;
+const reserveIds=['anchorLinkId','primaryExitLinkId','reserveIngressLinkId','reserveExitLinkId'];
+function familyReserveSelector(scope,profile){
+    if(scope===null||typeof scope!=='object'||Array.isArray(scope)||
+        ![Object.prototype,null].includes(Object.getPrototypeOf(scope)))return;
+    const keys=['kind','role','direction',...reserveIds], descriptors=Object.getOwnPropertyDescriptors(scope);
+    if(Reflect.ownKeys(descriptors).length!==keys.length||
+        !keys.every(key=>Object.hasOwn(descriptors,key)&&Object.hasOwn(descriptors[key],'value')))return;
+    const [kind,role,direction,...ids]=keys.map(key=>descriptors[key].value);
+    if(kind!=='relay-reserve'||!['portal','reserve','gateway'].includes(role)||!['add','remove'].includes(direction)||
+        profile!==(role==='gateway'?'bridge':'main')||ids.some(id=>typeof id!=='string'||!familyPathId.test(id))||
+        new Set(ids.map(id=>id.slice(-8))).size!==ids.length)return;
+    return [kind,role,direction,...ids].join(':');
+}
 const familyRefusals=new Set(['input','machine','host-lock','main-writer','unit','preimage','family-delta','stage','xray-test','publish']);
 const familyPublishedFailures=new Set(['readback','restart','activation']);
 const familyReply=(steps,result)=>{
@@ -47,7 +61,7 @@ const familyReply=(steps,result)=>{
 };
 // The profile and its unit are from a fixed table. Exact bytes travel via
 // guarded stdin, never via argv, stdout or stderr. No writes before EOF + SHA.
-const familyReceiver=String.raw`import fcntl, hashlib, ipaddress, json, os, re, stat, subprocess, sys, uuid
+const familyReceiver=reserve=>String.raw`import fcntl, hashlib, ipaddress, json, os, re, stat, subprocess, sys, uuid
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -171,6 +185,7 @@ def family_delta(profile, before, after):
 
 ${pathProfileDelta}
 ${linkProfileDelta}
+${reserve??''}
 
 def manager(args):
     return [str(CTL), '--no-pager', '--no-ask-password', *args]
@@ -301,7 +316,8 @@ def replace():
     assert len(scope) <= 1
     selector = scope[0] if scope else ''
     link_edit = re.fullmatch('link-edit:(' + WIRE_ID + ')', selector)
-    assert not scope or link_edit or re.fullmatch(WIRE_ID, selector)
+    relay_reserve = ${reserve===undefined?'False':'RESERVE_SCOPE.fullmatch(selector)'}
+    assert not scope or link_edit or relay_reserve or re.fullmatch(WIRE_ID, selector)
     path, unit = PROFILES[profile]
     inspect = length == 'inspect'
     assert not inspect or not scope
@@ -355,16 +371,20 @@ def replace():
             assert host[0][0]['ActiveState'] == 'active'
             return
         step = 'family-delta'
-        available_port = None
+        available_ports = []
         if link_edit:
             available_port = link_delta(profile, before, raw, link_edit[1], parse)
+            if available_port is not None:
+                available_ports = [available_port]
+        elif relay_reserve:
+            available_ports = reserve_delta(profile, before, raw, relay_reserve, parse)
         elif scope:
             path_delta(profile, before, raw, selector, parse)
         else:
             family_delta(profile, before, raw)
 
         def check_port():
-            if available_port is not None:
+            for available_port in available_ports:
                 check = subprocess.run([str(ROOT / 'usr/bin/ss'), '-Hltn', f'sport = :{available_port}'],
                                        stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=3)
                 assert not check.stdout and not check.stderr
@@ -420,7 +440,7 @@ def replace():
                 host = (host[0], host[1], None)
                 assert check_host() == host
                 preimage()
-            if available_port is not None:
+            if available_ports:
                 step = 'family-delta'
                 check_port()
                 preimage()
@@ -485,9 +505,13 @@ except Exception:
 print('FAMILY:ok')`;
 const familyQuote=value=>`'${value.replaceAll("'", "'\\''")}'`;
 function familyCommand(profile,machineId,generation,before,after,scope){
-    const argv=[familyReceiver,profile,machineId,generation,profileSha256(before),after?profileSha256(after):'-',
+    const reserve=scope?.startsWith('relay-reserve:')?
+        (reserveProfileDelta??=readFileSync(join(__dirname,'rebuildRelayReserveProfileDelta.py'),'utf8')):undefined;
+    const argv=[familyReceiver(reserve),profile,machineId,generation,profileSha256(before),after?profileSha256(after):'-',
         ...(scope===undefined?[]:[scope]),after?String(after.length):'inspect'];
-    return `exec /usr/bin/timeout -k 1s 55s /usr/bin/env -i LC_ALL=C PATH=/usr/bin:/bin /usr/bin/python3 -I -B -c ${argv.map(familyQuote).join(' ')}`;
+    const command=`exec /usr/bin/timeout -k 1s 55s /usr/bin/env -i LC_ALL=C PATH=/usr/bin:/bin /usr/bin/python3 -I -B -c ${argv.map(familyQuote).join(' ')}`;
+    if(reserve!==undefined&&Buffer.byteLength(command)>=65536)throw fail('REBUILD_FAMILY_PROFILE_INVALID');
+    return command;
 }
 // ASCII framing preserves bytes even when SSH chunks split a UTF-8 character.
 // Compare the open file and its original name with the same generation
@@ -678,12 +702,14 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     }
     let familyBusy=false, familyUncertain=false;
     async function replaceFamilyProfile(input){
-        const {profile,before,after,generation,verify,onDispatch,pathLinkId,linkEditId}=input??{};
+        const {profile,before,after,generation,verify,onDispatch,pathLinkId,linkEditId,scope}=input??{};
         const invalid=()=>fail('REBUILD_FAMILY_PROFILE_INVALID');
+        const reserveSelector=scope===undefined?undefined:familyReserveSelector(scope,profile);
         if((profile!=='main'&&profile!=='bridge')||!Buffer.isBuffer(before)||before.length===0||before.length>scopedProfileLimit||
             !Buffer.isBuffer(after)||after.length===0||after.length>scopedProfileLimit||
             typeof generation!=='string'||!familyGeneration.test(generation)||typeof verify!=='function'||
-            typeof onDispatch!=='function'||pathLinkId!==undefined&&linkEditId!==undefined||
+            typeof onDispatch!=='function'||[pathLinkId,linkEditId,scope].filter(value=>value!==undefined).length>1||
+            scope!==undefined&&reserveSelector===undefined||
             [pathLinkId,linkEditId].some(id=>id!==undefined&&(typeof id!=='string'||!familyPathId.test(id))))throw invalid();
         const unknown=()=>{
             familyUncertain=true;
@@ -700,8 +726,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             if(await verify()===false||await authority.verifyMainBinding()===false)throw fail('REBUILD_LOCK_LOST');
             live();
         };
-        const scope=linkEditId===undefined?pathLinkId:`link-edit:${linkEditId}`;
-        const bytes=Buffer.from(after), command=familyCommand(profile,authority.machineId,generation,before,bytes,scope);
+        const selector=reserveSelector??(linkEditId===undefined?pathLinkId:`link-edit:${linkEditId}`);
+        const bytes=Buffer.from(after), command=familyCommand(profile,authority.machineId,generation,before,bytes,selector);
         familyBusy=true;
         try{
             await guard();

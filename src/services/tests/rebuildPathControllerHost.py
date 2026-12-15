@@ -243,7 +243,7 @@ class HostTests(unittest.TestCase):
                      main_owned_bindings=lambda config, group: [[11, 12], [11, 13]],
                      unit_paths=lambda: {self.system, self.vendor}, guard_binary=lambda: None,
                      LEGACY_RELEASES=COMPAT['legacy']['releases'],
-                     SHIPPED_ARTIFACTS={'legacy': self.legacy_pair, '1.6.60': self.legacy_pair,
+                     SHIPPED_ARTIFACTS={**dict.fromkeys(COMPAT['legacy']['releases'], self.legacy_pair),
                                         PANEL_RELEASE: self.current_pair})
         patcher = patch.multiple(host, create=True, **edits)
         patcher.start()
@@ -377,7 +377,7 @@ class HostTests(unittest.TestCase):
             bad['groups'][0]['paths'][1].update(fields)
             with self.subTest(fields=fields), self.assertRaisesRegex(host.Refused, 'invalid'):
                 self.change(before, '1', bad)
-        for release in ('legacy', '1.6.60'):
+        for release in COMPAT['legacy']['releases']:
             with self.subTest(release=release), self.assertRaisesRegex(host.Refused, 'invalid'):
                 self.change(before, '1', cfg, release=release)
         self.assertEqual(self.calls, [])
@@ -424,14 +424,14 @@ class HostTests(unittest.TestCase):
             self.change(before, '4', CONFIG)
 
     def test_versioned_predecessor_survives_failed_and_explicit_rollback_across_different_artifacts(self):
-        owner = self.seed_predecessor('1.6.60')
-        newer_release = '9.0.0'
-        newer_pair = tuple(data + b'\n# successor fixture\n' for data in self.legacy_pair)
+        owner = self.seed_predecessor('1.6.63')
+        newer_release = PANEL_RELEASE
+        newer_pair = self.current_pair
         paths = (host.PROGRAM, self.unit, host.CONFIG, host.MANIFEST)
         old_bytes = tuple(path.read_bytes() for path in paths)
         with patch.dict(host.SHIPPED_ARTIFACTS, {newer_release: newer_pair}):
             before = self.request('preflight')
-            self.assertEqual(before['release'], '1.6.60')
+            self.assertEqual(before['release'], '1.6.63')
             self.start_error = True
             with self.assertRaisesRegex(host.Refused, 'restored'):
                 self.change(before, '2', CONFIG, release=newer_release)
@@ -442,7 +442,7 @@ class HostTests(unittest.TestCase):
             after = self.change(before, '3', CONFIG, release=newer_release)
             self.assertEqual(after['release'], newer_release)
             self.assertEqual(tuple(path.read_bytes() for path in paths[:2]), newer_pair)
-            restored = self.change(after, '4', CONFIG, release='1.6.60')
+            restored = self.change(after, '4', CONFIG, release='1.6.63')
             self.assertEqual(restored, dict(before, generation='4' * 32))
             self.assertEqual(tuple(path.read_bytes() for path in paths[:3]), old_bytes[:3])
             self.assertEqual(host.MANIFEST.read_bytes(), runtime.encode(dict(owner, generation='4' * 32)))

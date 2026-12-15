@@ -8,7 +8,7 @@ const {compileRebuildGraph} = require('../modules/relay-l2tp/domain/rebuildTopol
 const {PIN_FIELD, matchesConfirmedRelayExitPins} = require('./rebuildExtraInboundExitStore');
 const {appliedLink} = require('./rebuildAppliedLink');
 const {pathGroupFor, validReturnDelay} = require('./rebuildPathGroup');
-const {controllerConfigs} = require('./rebuildPathProfiles');
+const {controllerConfigs,egressTag} = require('./rebuildPathProfiles');
 const {planPathController} = require('./rebuildPathController');
 const {measure} = require('./rebuildOperationTiming');
 
@@ -290,14 +290,22 @@ async function preparePairControllers({links,preimages,candidates,transports,ver
     };
 }
 
+function pathControllerReady(group,status,now=Date.now()) {
+    const age=now-Date.parse(status.observedAt);
+    if(status.controller!=='running'||!(age>=-5000&&age<=10000)) return false;
+    const relay=group.paths[0]?.pathId==='primary';
+    if(!relay) return !Object.hasOwn(status,'activePathId')&&
+        status.paths.some(path=>path.family===status.activeFamily&&path.ok===true);
+    return Object.hasOwn(status,'activePathId')&&status.paths.length===group.paths.length&&
+        group.paths.every((path,index)=>status.paths[index].pathId===path.pathId&&status.paths[index].family===path.family)&&
+        status.paths.some(path=>path.pathId===status.activePathId&&path.family===status.activeFamily&&path.ok===true);
+}
+
 async function readyController(client,config) {
     for(const group of config?.groups??[]){
         const deadline=performance.now()+12500;
         for(;;){
-            const status=await client.status(group.groupId);
-            const age=Date.now()-Date.parse(status.observedAt);
-            if(status.controller==='running' && age>=-5000 && age<=10000 &&
-                status.paths.some(item=>item.family===status.activeFamily && item.ok===true)) break;
+            if(pathControllerReady(group,await client.status(group.groupId))) break;
             need(performance.now()<deadline,'REBUILD_PATHS_UNAVAILABLE');
             await wait(300);
         }
@@ -362,4 +370,37 @@ async function prepareControllers(path,transports,verify,selectedNode){
     };
 }
 
-module.exports={connectionPredecessor,pathPredecessor,prepareControllers,groupReceipt,needsCutover,preparePairControllers,pathMaintenanceAnchor};
+// On remove apply the controller plan before removing the portal profile.
+// Restore prior profiles before the inverse restarts a prior controller.
+async function prepareRelayReserveControllers({prior,desired,nodeId,scope,transports,verify}) {
+    const {anchorLinkId,reserveIngressLinkId,direction}=scope??{};
+    const groupId=anchorLinkId;
+    need(scope?.kind==='relay-reserve'&&scope.role==='portal'&&['add','remove'].includes(direction)&&
+        [groupId,reserveIngressLinkId,nodeId].every(value=>typeof value==='string'&&/^[a-f0-9]{24}(?![\s\S])/.test(value))&&
+        groupId.slice(-8)!==reserveIngressLinkId.slice(-8));
+    const [without,withReserve]=direction==='add'?[prior,desired]:[desired,prior];
+    const detached=without.get(nodeId)??null, attached=withReserve.get(nodeId);
+    const groups=attached?.groups;
+    const matches=groups?.filter(group=>group.groupId===groupId)??[];
+    need(matches.length===1);
+    const [group]=matches;
+    const [primary,reserve]=group.paths;
+    need(group.balancerTag===`rebuild-path-group-${groupId}`&&group.paths.length===2&&
+        primary.pathId==='primary'&&reserve.pathId==='reserve'&&primary.priority===0&&reserve.priority===1&&
+        primary.family===reserve.family&&primary.tag===egressTag({mode:'reverse',id:groupId})&&
+        reserve.tag===egressTag({mode:'reverse',id:reserveIngressLinkId}));
+    const others=groups.filter(item=>item!==group);
+    need(equal(detached,others.length?{...attached,groups:others}:null));
+    for(const id of new Set([...prior.keys(),...desired.keys()]))
+        if(id!==nodeId) need(equal(prior.get(id),desired.get(id)));
+    // Other controller configs are outside this transition's transport roster.
+    const controls=await prepareControllers({prior:new Map([[nodeId,prior.get(nodeId)??null]]),
+        desired:new Map([[nodeId,desired.get(nodeId)??null]])},transports,verify);
+    return {...controls,get changed(){return controls.changed;},
+        readyPrior:()=>controls.ready(direction==='remove'?{groupId}:undefined),
+        ready:()=>controls.ready(direction==='add'?{groupId}:undefined),
+    };
+}
+
+module.exports={connectionPredecessor,pathPredecessor,prepareControllers,groupReceipt,needsCutover,preparePairControllers,
+    pathMaintenanceAnchor,pathControllerReady,prepareRelayReserveControllers};

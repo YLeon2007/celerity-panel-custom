@@ -1,6 +1,7 @@
 'use strict';
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const { once } = require('node:events');
 const fs = require('node:fs');
 const { tmpdir } = require('node:os');
@@ -43,7 +44,7 @@ def recreate():
     drift.chmod(path.stat().st_mode & 0o777)
     os.replace(drift, path)
 if Path(sys.argv[0]).name == 'ss':
-    assert args[0] == '-Hltn' and args[1] in ('sport = :51480', 'sport = :51481')
+    assert args[0] == '-Hltn' and args[1].startswith('sport = :') and args[1][9:].isdigit()
     if mode == 'port-occupied':
         print('occupied')
     sys.exit(0)
@@ -176,6 +177,15 @@ async function fixture(t, profile = 'main', authorityChanges = {}, attest = true
     const exec = Object.assign(async (command, options, guard) => {
         if (command === '/usr/bin/head -c 34 /etc/machine-id') return reply(0, `${flags.machine ?? machineId}\n`, '');
         if (flags.controller) return flags.controller(command, options, guard, reply);
+        if (command.includes('scoped-profile-open')) {
+            assert.equal(guard, undefined);
+            assert.ok(command.endsWith(` ${paths[profile]}`));
+            const mapped = command.replace('st.st_uid == 0', `st.st_uid == ${process.getuid()}`)
+                .slice(0, -paths[profile].length) + `'${path}'`;
+            const proc = spawnSync('/bin/sh', ['-c', mapped], { encoding: 'utf8', timeout: 10000, env: {} });
+            assert.ifError(proc.error);
+            return reply(proc.status, proc.stdout, proc.stderr);
+        }
         events.push('exec-open');
         if (command.endsWith("'inspect'")) {
             assert.equal(guard, undefined);
@@ -499,6 +509,108 @@ function composeToggle(pathLinkId, mode, ipVersion, pinned = false) {
         before: Buffer.from(JSON.stringify(config) + '\n'), after: Buffer.from(JSON.stringify(next[i].config) + '\n') }))
         .filter(({ before, after }) => !before.equals(after));
 }
+
+function composeReserve(family, neighbor = false) {
+    const nodes = ['portal', 'relay', 'relay', 'bridge', 'portal'].map((cascadeRole, i) => ({
+        _id: id(i + 1), cascadeRole, type: 'xray', active: true, ip: `192.0.2.${i + 1}`,
+        ipv6: `2001:db8::${i + 1}`, port: 18001 + i,
+        xray: { inboundTag: `client-${i + 1}`, apiPort: 19001 + i, security: 'none' },
+    }));
+    nodes[0].aclRules = ['reject(blocked.invalid)'];
+    const link = (n, a, b, extra = {}) => ({ _id: id(n), portalNode: id(a), bridgeNode: id(b), active: true,
+        mode: 'reverse', priority: n, tunnelPort: 17000 + n, tunnelTransport: 'tcp', tunnelEncryption: 'none',
+        tunnelUuid: `129a0000-0000-4000-8000-${id(n).slice(-12)}`, ipVersion: family, ...extra });
+    const [anchorLinkId, primaryExitLinkId, reserveIngressLinkId, reserveExitLinkId] = [11, 12, 13, 14].map(id);
+    const branch = { nodeId: id(3), inboundLinkId: reserveIngressLinkId, outboundLinkId: reserveExitLinkId };
+    const usersByNode = { [id(1)]: [{ xrayUuid: '129a0000-0000-4000-8000-123456789abc', userId: 'synthetic' }] };
+    const images = add => composeRebuildProfiles({ nodes, usersByNode, links: [
+        link(11, 1, 2, add ? { rebuildRelayReserve: branch } : {}), link(12, 2, 4), link(15, 5, 4),
+        ...(neighbor ? [link(17, 1, 4, { dualStack: true })] : []),
+        ...(add ? [link(13, 1, 3, { rebuildRelayReserveFor: anchorLinkId }),
+            link(14, 3, 4, { rebuildRelayReserveFor: anchorLinkId })] : []),
+    ] });
+    const [old, next] = [images(false), images(true)];
+    return [['portal', 1, 'main'], ['reserve', 3, 'main'], ['gateway', 4, 'bridge']].map(([role, n, profile]) => {
+        const get = rows => Buffer.from(JSON.stringify(rows.find(row => row.nodeId === id(n) && row.profile === profile).config));
+        return { profile, before: get(old), after: get(next), scope: { kind: 'relay-reserve', role, direction: 'add',
+            anchorLinkId, primaryExitLinkId, reserveIngressLinkId, reserveExitLinkId } };
+    });
+}
+
+test('stock family receiver activates all three reserve roles and their exact inverses', async t => {
+    for (const [family, neighbor] of [[4, false], [6, true]]) {
+        for (const { profile, before, after, scope } of composeReserve(family, neighbor)) {
+            const f = await fixture(t, profile);
+            if (profile === 'main') f.mode('managed');
+            fs.writeFileSync(f.path, before);
+            const gen = stamp(f.path), neighborGen = stamp(f.neighbor);
+            assert.equal(await f.replace({ before, after, scope }), true, scope.role);
+            assert.notEqual(stamp(f.path), gen);
+            assert.equal(await f.transport.inspectFamilyProfile({ profile, before: after, generation: stamp(f.path) }), true);
+            const sha = createHash('sha256').update(after).digest('hex');
+            assert.deepEqual(await f.transport.readOrdinaryScopedProfile(profile, sha), after);
+            assert.equal(await f.replace({ before: after, after: before, scope: { ...scope, direction: 'remove' } }), true);
+            assert.deepEqual(fs.readFileSync(f.path), before);
+            assert.equal(stamp(f.neighbor), neighborGen);
+            assert.deepEqual(f.calls().map(line => line.split(' ')[0]), profile === 'main'
+                ? ['validate', 'stop', 'restart', 'start', 'validate', 'stop', 'restart', 'start']
+                : ['validate', 'restart', 'validate', 'restart']);
+        }
+    }
+});
+
+test('reserve selector and Python delta reject changes outside the generated branch', async t => {
+    const [portal, reserve, gateway] = composeReserve(4, true);
+    const f = await fixture(t);
+    fs.writeFileSync(f.path, portal.before);
+    for (const patch of [{ role: 'gateway' }, { bogus: 0 }, { anchorLinkId: portal.scope.reserveIngressLinkId },
+        { reserveExitLinkId: `${portal.scope.reserveExitLinkId}\n` }, { direction: 'flip' }]) {
+        await assert.rejects(f.replace({ ...portal, scope: { ...portal.scope, ...patch } }), { code: 'REBUILD_FAMILY_PROFILE_INVALID' });
+    }
+    await assert.rejects(f.replace({ ...portal, pathLinkId: portal.scope.anchorLinkId }), { code: 'REBUILD_FAMILY_PROFILE_INVALID' });
+    assert.deepEqual(f.events, []);
+    for (const [row, mutations] of [
+        [portal, [
+            cfg => cfg.inbounds.find(row => row.tag === 'client-1').settings.clients.pop(),
+            cfg => { cfg.inbounds.find(row => row.tag.endsWith('-primary')).listen = '0.0.0.0'; },
+            cfg => { cfg.inbounds.find(row => row.tag.endsWith('-primary')).port = cfg.inbounds[0].port; },
+            cfg => { cfg.routing.rules.find(rule => rule.ruleTag === 'rebuild-policy-default').port = '1-65535'; },
+            cfg => { cfg.routing.rules.find(rule => rule.ruleTag === 'rebuild-policy-default').inboundTag.push('API_INBOUND'); },
+            cfg => { cfg.routing.rules.splice(1, 0, cfg.routing.rules.pop()); },
+            cfg => { cfg.routing.balancers.at(-1).fallbackTag = 'block'; },
+            cfg => cfg.observatory.subjectSelector.reverse(),
+            cfg => { cfg.log = { access: cfg.log.access, loglevel: cfg.log.loglevel }; },
+        ]],
+        [reserve, [
+            cfg => { cfg.outbounds.at(-1).settings.address = '127.0.0.1'; },
+            cfg => cfg.outbounds.reverse(),
+            cfg => { cfg.routing.rules.at(-2).inboundTag.push('client-3'); },
+            cfg => { cfg.routing.rules.at(-1).outboundTag = cfg.routing.rules.at(-2).outboundTag; },
+        ]],
+        [gateway, [
+            cfg => cfg.outbounds.unshift(cfg.outbounds.splice(2, 1)[0]),
+            cfg => { cfg.routing.rules.find(rule => rule.ruleTag?.includes('reserve-sentinel-block')).inboundTag.pop(); },
+            cfg => { delete cfg.routing.rules.find(rule => rule.ruleTag?.endsWith('0000000e')).ip; },
+            cfg => { cfg.routing.rules.at(-2).outboundTag = 'freedom'; },
+        ]],
+    ]) {
+        const host = row === portal ? f : await fixture(t, row.profile);
+        fs.writeFileSync(host.path, row.before);
+        for (const mutate of mutations) {
+            const config = JSON.parse(row.after);
+            mutate(config);
+            await assert.rejects(host.replace({ ...row, after: Buffer.from(JSON.stringify(config)) }), refused('family-delta'));
+        }
+        await assert.rejects(host.replace({ ...row, scope: { ...row.scope, direction: 'remove' } }), refused('family-delta'));
+        assert.deepEqual(fs.readFileSync(host.path), row.before);
+        assert.deepEqual(host.calls(), []);
+    }
+    f.mode('port-occupied');
+    await assert.rejects(f.replace(portal), refused('family-delta'));
+    f.mode('agent-active');
+    await assert.rejects(f.replace(portal), refused('main-writer'));
+    assert.deepEqual(f.calls(), []);
+});
 
 test('composed forward and reverse dual profile deltas activate and revert with the stock writer drained', async t => {
     const pathLinkId = id(101);

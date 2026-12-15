@@ -7,6 +7,7 @@ const { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { CONTROLLER_RELEASE, createPathController, planPathController } = require('../rebuildPathController');
+const { pathControllerReady, prepareRelayReserveControllers } = require('../rebuildPathCutover');
 const panelRelease = require('../../../package.json').version;
 const machineId = 'a'.repeat(32);
 const groupId = 'b'.repeat(24);
@@ -108,7 +109,7 @@ test('versionless synthetic plans remain compatible and real replies require an 
     }
 });
 
-test('a successor panel loads the frozen 1.6.60 pair and rejects a corrupted package asset', t => {
+test('a successor panel loads the frozen 1.6.60 and 1.6.63 pair and rejects a corrupted package asset', t => {
     const root = mkdtempSync(join(tmpdir(), 'c3-path-controller-'));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const services = join(root, 'src', 'services');
@@ -124,12 +125,78 @@ test('a successor panel loads the frozen 1.6.60 pair and rejects a corrupted pac
     const historical = join(services, 'rebuildPathControllerCompat', 'legacy', 'controller.py');
     const successor = require(path);
     assert.equal(successor.CONTROLLER_RELEASE, release);
-    const before = { bootId, generation: '1'.repeat(32), config, running: true, enabled: true, release: '1.6.60' };
-    const plan = successor.planPathController(before, config);
-    assert.deepEqual(plan, { action: 'update', before, config, release });
+    for (const predecessor of ['1.6.60', '1.6.63']) {
+        const before = { bootId, generation: '1'.repeat(32), config, running: true, enabled: true, release: predecessor };
+        assert.deepEqual(successor.planPathController(before, config), { action: 'update', before, config, release });
+        assert.throws(() => successor.planPathController({ ...before, config: relayConfig() }, config),
+            { code: 'REBUILD_PATH_GROUP_INVALID' });
+    }
     delete require.cache[path];
     appendFileSync(historical, '\n# corrupted fixture\n');
     assert.throws(() => require(path), /Invalid path controller compatibility artifact/);
+});
+
+test('reserve readiness requires the selected healthy path ID in the attested family', () => {
+    for (const family of [4, 6]) {
+        const [group] = relayConfig(family).groups;
+        const observedAt = '2026-12-14T00:00:01.000Z';
+        const status = { controller: 'running', activeFamily: family, activePathId: 'reserve', observedAt,
+            paths: [{ pathId: 'primary', family, ok: true }, { pathId: 'reserve', family, ok: false }] };
+        const now = Date.parse(observedAt);
+        assert.equal(pathControllerReady(group, status, now), false);
+        assert.equal(pathControllerReady(group, { ...status, activePathId: 'primary' }, now), true);
+        assert.equal(pathControllerReady(group, { ...status, activePathId: 'primary', paths: status.paths.slice().reverse() }, now), false);
+        assert.equal(pathControllerReady(group, { ...status, activePathId: 'primary' }, now + 10001), false);
+        const { activePathId, ...legacy } = status;
+        assert.equal(pathControllerReady(group, legacy, now), false);
+    }
+});
+
+test('reserve controller workflow checks physical egress tags and uses stock CAS receipts for removal and rollback', async () => {
+    const nodeId = 'a'.repeat(24), reserveIngressLinkId = 'c'.repeat(24);
+    const scope = { kind: 'relay-reserve', role: 'portal', direction: 'remove', anchorLinkId: groupId, reserveIngressLinkId,
+        primaryExitLinkId: 'd'.repeat(24), reserveExitLinkId: 'e'.repeat(24) };
+    const selected = relayConfig(6);
+    const [group] = selected.groups;
+    group.balancerTag = `rebuild-path-group-${groupId}`;
+    group.paths.forEach((path, index) => { path.tag = `rebuild-rp-egress-${[groupId, reserveIngressLinkId][index].slice(-8)}`; });
+    let state = { ...absent, generation: '1'.repeat(32), config: selected, release: panelRelease, running: true, enabled: true };
+    const frames = [];
+    const client = createPathController({ machineId, verify: async () => true, async execPinned(_command, { stdin }, handoff) {
+        const frame = JSON.parse(stdin);
+        frames.push(frame.op);
+        if (frame.op === 'change') {
+            assert.deepEqual(frame.expected, state);
+            assert.equal(await handoff(), true);
+            state = { ...frame.target, bootId };
+        } else if (frame.op === 'status') {
+            assert.equal(frame.groupId, groupId);
+            assert.deepEqual(state.config, selected);
+            const observedAt = new Date().toISOString();
+            return ok({ groupId, status: { controller: 'running', activeFamily: 6, activePathId: 'reserve', observedAt,
+                lastSwitchAt: observedAt, paths: [{ pathId: 'primary', family: 6, ok: false },
+                    { pathId: 'reserve', family: 6, ok: true }] } });
+        }
+        return ok(state);
+    } });
+    const input = { nodeId, scope, prior: new Map([[nodeId, selected]]), desired: new Map(),
+        transports: new Map([[nodeId, { pathController: () => client }]]), verify: async () => true };
+    const wrong = structuredClone(selected);
+    wrong.groups[0].paths[1].tag = group.paths[0].tag;
+    await assert.rejects(prepareRelayReserveControllers({ ...input, prior: new Map([[nodeId, wrong]]) }),
+        { code: 'REBUILD_PATH_GROUP_INVALID' });
+    assert.deepEqual(frames, []);
+    const controls = await prepareRelayReserveControllers(input);
+    await controls.readyPrior();
+    await controls.apply();
+    assert.equal(state.config, null);
+    assert.equal(controls.changed, true);
+    await controls.ready();
+    await controls.rollback();
+    assert.deepEqual(state.config, selected);
+    await controls.readyPrior();
+    assert.equal(frames.filter(frame => frame === 'change').length, 2);
+    assert.equal(frames.filter(frame => frame === 'status').length, 2);
 });
 
 test('allowlisted remote refusals differ from ambiguous effects and a late lock loss', async () => {
