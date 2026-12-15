@@ -1145,6 +1145,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const {linkScopeCompositionHints,priorLinkScopeComposition,planShortLinkScope}=require('./rebuildShortLinkScope');
                     const snapshot=await linkSnapshots.read({nodes,links});
                     if(snapshot){
+                        let changesProfiles=false;
                         try {
                             const {dialerVersions,bridgesWithClientInbound,followRelayStates}=linkScopeCompositionHints(snapshot);
                             const current=await prepareComposition({nodes:composedNodes,links,ids,keyStore,
@@ -1152,6 +1153,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                                 appliedRelayStates:followRelayStates});
                             const previous=priorLinkScopeComposition({snapshot,composition:current,linkId:String(anchor._id)});
                             const before=compose(previous),after=compose(current);
+                            changesProfiles=!isDeepStrictEqual(before.map(row=>row.config),after.map(row=>row.config));
                             const transition=require('./rebuildPinnedFamily').planPinnedFamily({composition:current,anchor,links,
                                 preimages:before,candidates:after,pathMode:pathCutover});
                             shortScope=planShortLinkScope({nodes,links,linkId:String(anchor._id),previous,current,before,after,snapshot,transition});
@@ -1159,9 +1161,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             snapshotInput=current;
                             admittedProfileSnapshot=snapshot;
                         }catch(error){
-                            // A stored snapshot cannot justify a partial read when
-                            // another draft or unrelated profile bytes differ.
+                            // Keep controller-only maintenance on its existing path.
+                            // A profile edit with an unproven snapshot stops before host reads.
                             if(!['REBUILD_SHORT_LINK_SCOPE_UNPROVED','REBUILD_PATH_GROUP_INVALID','REBUILD_PREVIEW_CHANGED'].includes(error?.code))throw error;
+                            if(changesProfiles)throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
                         }
                     }
                 }

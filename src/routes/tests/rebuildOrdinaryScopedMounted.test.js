@@ -1542,18 +1542,47 @@ for (const pinned of [true, false]) test(`mounted dual-stack edit isolates ${pin
     attestOptions.length = 0;
     stateReads.length = 0;
     profileReads.length = 0;
+    const snapshots = mounted.store.current[COLLECTION];
+    const [[scopeId, settledSnapshot]] = [...snapshots];
+    const [relayEvidence] = settledSnapshot.followRelayStates;
+    const stale = { ...settledSnapshot, followRelayStates: [{ ...relayEvidence,
+        tproxyPort: new BSON.Int32(Number(relayEvidence.tproxyPort) + 1) }] };
+    snapshots.set(scopeId, stale);
+    const refused = await mounted.send('/rebuild/preview', { linkId });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.error?.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    assert.deepEqual(attestOptions, []);
+    assert.deepEqual(stateReads, []);
+    assert.deepEqual(profileReads, []);
+    assert.deepEqual([...mounted.bySlot.values()].map(row => [row.sha256, ...row.native]), baseline);
+    assert.equal(mounted.owner, undefined);
+    snapshots.set(scopeId, settledSnapshot);
     const affected=[relay._id,gateway._id].sort();
     const changedProfiles=[`${relay._id}:main`,`${gateway._id}:bridge`].sort();
     const others=()=>[...mounted.bySlot.values()].filter(({nodeId})=>!affected.includes(nodeId))
         .map(({sha256,native})=>[sha256,...native]);
     const initialOthers=others();
-    const testEdit=async dual=>{
+    const testEdit=async (dual, checkStaleApply=false)=>{
         const response=await mounted.send('/rebuild/preview',{linkId});
         assert.equal(response.status,200,response.body.error?.code);
         if(dual)assert.deepEqual(response.body.ipv6Checks?.map(({family,ok})=>[family,ok]),[[6,true],[4,true]]);
         assert.equal(response.body.allowed,true,response.body.transitRefusal??response.body.ipv6Refusal);
         const assertAttested=()=>assert.deepEqual([...new Set(attestOptions.splice(0).map(([id])=>id))].sort(),affected);
         assertAttested();
+        if(checkStaleApply){
+            stateReads.length=0;
+            profileReads.length=0;
+            snapshots.set(scopeId,stale);
+            const rejected=await mounted.send(`/links/${linkId}/deploy`,{expectedPreview:response.body.previewId});
+            assert.equal(rejected.status,409);
+            assert.equal(rejected.body.error?.code,'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+            assert.deepEqual(attestOptions,[]);
+            assert.deepEqual(stateReads,[]);
+            assert.deepEqual(profileReads,[]);
+            assert.deepEqual([...mounted.bySlot.values()].map(row=>[row.sha256,...row.native]),baseline);
+            assert.equal(mounted.owner,undefined);
+            snapshots.set(scopeId,settledSnapshot);
+        }
         const applied=await mounted.send(`/links/${linkId}/deploy`,{expectedPreview:response.body.previewId});
         assert.equal(applied.status,200,applied.body.error?.code);
         assert.equal(applied.body.status,'succeeded');
@@ -1566,7 +1595,7 @@ for (const pinned of [true, false]) test(`mounted dual-stack edit isolates ${pin
         assert.deepEqual(others(),initialOthers);
         assert.equal(mounted.owner,undefined);
     };
-    await testEdit(true);
+    await testEdit(true,true);
     let draft=mounted.store.current.links.get(linkId);
     for(const key of ['dualStack','pathGroup','returnDelaySec'])delete draft[key];
     draft.rebuildDesiredEdited=true;
