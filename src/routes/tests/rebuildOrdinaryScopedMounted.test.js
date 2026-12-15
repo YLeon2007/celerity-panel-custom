@@ -1443,11 +1443,16 @@ for (const fault of ['degraded', 'both', 'stale', 'rollback', 'lost', 'roundtrip
     });
 }
 
-test('mounted dual-stack edit isolates a pinned path from an installed sibling L2TP relay', async t => {
+for (const pinned of [true, false]) test(`mounted dual-stack edit isolates ${pinned ? 'a pinned' : 'an unpinned'} path from an installed sibling L2TP relay`, async t => {
     const { stockFamilyFixture } = require('../../services/tests/helpers/stockOrdinaryFamily');
     const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+    const { compileRebuildGraph } = require('../../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+    const { prepareExtraPublication } = require('../../services/rebuildExtraInboundPublication');
+    const { confirmedRelayExitPins, PIN_FIELD } = require('../../services/rebuildExtraInboundExitStore');
     const { pathGroupFor } = require('../../services/rebuildPathGroup');
     const { fixture, relay, desired } = stockFamilyFixture();
+    const portal = fixture.composition.nodes.find(card => card.cascadeRole === 'portal');
+    if (!pinned) delete portal.xray.extraInbounds[0].relayExitNodeId;
     const sibling = fixture.composition.nodes.find(card => card.cascadeRole === 'relay' && card !== relay);
     const gateway = fixture.composition.nodes.find(card => card._id === desired.bridgeNode);
     gateway.ipv6 = '2001:4860::202';
@@ -1458,8 +1463,17 @@ test('mounted dual-stack edit isolates a pinned path from an installed sibling L
         clientCidr: '172.31.32.0/24', fwmark: 64, routeTable: 118,
     };
     fixture.composition.followRelayStates = [state];
-    const applied = composeRebuildProfiles({ ...fixture.composition, links: fixture.links.map(link =>
-        link === desired ? { ...link, ipVersion: 4 } : link) });
+    const openingComposition = { ...fixture.composition, links: fixture.links.map(link =>
+        link === desired ? { ...link, ipVersion: 4 } : link) };
+    const applied = composeRebuildProfiles(openingComposition);
+    if (!pinned) {
+        const openingGraph = compileRebuildGraph(openingComposition);
+        const portalMain = applied.find(row => row.nodeId === portal._id && row.profile === 'main');
+        Object.assign(portal, prepareExtraPublication(portal, portalMain.config, {
+            nodeId: portal._id, added: [], removed: [], edited: [portal.xray.extraInbounds[0].inboundTag],
+        }).update.$set, { [PIN_FIELD]: confirmedRelayExitPins(openingGraph, portal._id) });
+        assert.equal(openingGraph.byNodeId.get(portal._id).extraInboundRelayExits?.size ?? 0, 0);
+    }
     fixture.current = applied.map(({ config, ...row }) => ({ ...row, bytes: Buffer.from(JSON.stringify(config)) }));
     Object.assign(desired, { ipVersion: 4, dualStack: true, returnDelaySec: 10 });
     desired.pathGroup = pathGroupFor(desired);
@@ -1521,6 +1535,7 @@ test('mounted dual-stack edit isolates a pinned path from an installed sibling L
     draft.rebuildDesiredEdited=true;
     draft.status='pending';
     await testEdit(false);
+    if (!pinned) return;
     draft=mounted.store.current.links.get(linkId);
     const port=desired.tunnelPort+77;
     draft.tunnelPort=new BSON.Int32(port);
