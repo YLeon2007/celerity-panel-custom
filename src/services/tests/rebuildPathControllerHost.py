@@ -140,6 +140,33 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
                          observedAt=None, controller='running', paths=[dict(pathId=role, family=6, ok=None)
                                                                         for role in ('primary', 'reserve')]))
 
+    async def test_restarted_relay_controls_a_warm_reserve_until_primary_is_stable(self):
+        group = relay_config()['groups'][0]
+        api = FakeApi()
+        api.target = 'relay-reserve'
+
+        async def healthy(_port):
+            return True
+
+        self.assertTrue(await runtime.reset_group(api, group, check=healthy))
+        self.assertEqual(api.target, 'relay-reserve')
+        selector = runtime.Selection(group)
+        with redirect_stdout(io.StringIO()):
+            await runtime.observe(selector, api, healthy, lambda: 10)
+            self.assertEqual(api.target, 'relay-reserve')
+            await runtime.observe(selector, api, healthy, lambda: 12.9)
+            self.assertEqual(api.target, 'relay-reserve')
+            await runtime.observe(selector, api, healthy, lambda: 13)
+            self.assertEqual(api.target, 'relay-primary')
+
+        api.target = 'relay-reserve'
+
+        async def unavailable(_port):
+            return False
+
+        self.assertTrue(await runtime.reset_group(api, group, check=unavailable))
+        self.assertIsNone(api.target)
+
     async def test_stock_readback_and_post_stop_reset(self):
         blank = b'  - Selecting Override:\n    1                 \n  - Selects:\n'
         chosen = b'  - Selecting Override:\n    1   original      \n  - Selects:\n    1   v6-original   \n'

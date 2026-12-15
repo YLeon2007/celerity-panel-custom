@@ -1069,8 +1069,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     'REBUILD_PREVIEW_CHANGED');
                 };
                 const lane = await prepareRelayReserveActivation({plan,pins,roles:opening.roles,transports,verify:verifyOwner,
-                    preview:req.preview,retain:retainApply,recheck,async settle(observed,beforeCommit){
-                        await settleRelayReserve({Link,Node,plan,snapshot,rows,observed,verify:verifyOwner,readScope:checkedRows,beforeCommit});
+                    preview:req.preview,retain:retainApply,recheck,async settle(observed,beforeCommit,checkBeforeCommit){
+                        await settleRelayReserve({Link,Node,plan,snapshot,rows,observed,verify:verifyOwner,readScope:checkedRows,
+                            beforeCommit,checkBeforeCommit});
                     }});
                 await recheck();
                 return {binding:scopedDigest(linkSnapshotBytes({wire:lane.binding,cores,states:rawStates})),

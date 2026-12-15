@@ -65,6 +65,9 @@ function stockGraphs({ nodes, links, linkId }) {
     const { portalId, reserveRelayId, reserveIngress, reserveExit, primaryRelayId, primaryExit } = topology;
     need((reserveIngress.link.priority ?? 100) > (anchor.priority ?? 100));
     const ownedLinkIds = [reserveIngress.id, reserveExit.id];
+    // A shared reverse carrier or a shared Xray instance can interrupt an
+    // unrelated chain on restart even when its persisted rules are identical.
+    need(cards.size === 4 && edges.size === 4);
     // The stock receiver keys wire tags by the trailing eight hex digits.
     need(new Set([linkId, primaryExit.id, ...ownedLinkIds].map(key => key.slice(-8))).size === 4);
     for (const [key, row] of edges) {

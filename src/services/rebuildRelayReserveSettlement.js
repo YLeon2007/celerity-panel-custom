@@ -14,7 +14,7 @@ const badge = row => [row.status, row.rebuildDesiredEdited];
 const match = (rows, expected) => equal(rows.slice().sort((a, b) => id(a).localeCompare(id(b))).map(row => [linkSnapshotBytes(row), badge(row)]),
     expected.slice().sort((a, b) => id(a).localeCompare(id(b))).map(row => [linkSnapshotBytes(row), badge(row)]));
 
-async function settleRelayReserve({ Link, Node, plan, snapshot, rows, observed, verify, readScope, beforeCommit }) {
+async function settleRelayReserve({ Link, Node, plan, snapshot, rows, observed, verify, readScope, beforeCommit, checkBeforeCommit }) {
     const anchors = new Set([plan.linkId, ...plan.ownedLinkIds]);
     const settled = new Map();
     const removed = [];
@@ -78,6 +78,7 @@ async function settleRelayReserve({ Link, Node, plan, snapshot, rows, observed, 
         }
         await readback(session);
         await verify();
+        await checkBeforeCommit?.();
     }, beforeCommit);
     await verify();
     await readback();

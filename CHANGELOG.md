@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.6.64 — Резервный релей / Relay standby
+
+### RU
+
+- Для отдельной цепочки Rebuild можно выбрать один резервный релей в карточке основного. На карте резерв помечается `R`. Оба маршрута ведут к одному шлюзу. Портал проверяет каждый маршрут до шлюза, переключает новые соединения вместе с закреплёнными дополнительными входами и возвращает основной маршрут после устойчивого восстановления.
+- Добавление и снятие резерва требуют подтверждённого снимка цепочки. При общей службе Xray с соседней цепочкой Preview отклоняет операцию с `REBUILD_SHORT_LINK_SCOPE_UNPROVED`. Перезапуск во время Apply может прервать соединения выбранной цепочки.
+
+### EN
+
+- A dedicated Rebuild chain can use one standby relay, selected on the primary relay's card and marked `R` on the map. Both routes reach the same gateway. The portal checks both routes end to end, switches new connections including pinned extra inbounds, and returns to the primary route after sustained recovery.
+- Adding or removing a standby requires a verified chain snapshot. Preview refuses with `REBUILD_SHORT_LINK_SCOPE_UNPROVED` when another chain shares the Xray service. Apply can interrupt connections on the selected chain during restart.
+
 ## v1.6.63 — Окно путей связи в стиле панели / Link path editor in the panel style
 
 ### RU

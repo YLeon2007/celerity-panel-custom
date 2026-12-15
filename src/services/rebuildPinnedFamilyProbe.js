@@ -66,7 +66,7 @@ function command({address, port, apiPort, tag}) {
 const reserveCarrier = String.raw`import ipaddress, os, socket, subprocess, sys, time
 from pathlib import Path
 
-profile, direction, port, peer, expected = sys.argv[1:]
+profile, direction, port, peer, expected, mode = sys.argv[1:]
 port = int(port)
 service = 'xray' if profile == 'main' else 'xray-bridge'
 config = Path('/usr/local/etc') / service / 'config.json'
@@ -118,11 +118,12 @@ def ready():
     identity = process()
     targets = {ipaddress.ip_address(row[4][0]) for row in socket.getaddrinfo(peer, port, type=socket.SOCK_STREAM)} if peer else set()
     deadline = time.monotonic() + 7
-    while time.monotonic() < deadline:
+    while True:
         if established(identity[0], targets):
             return identity == process() and generation() == expected and established(identity[0], targets)
+        if mode == 'sample' or time.monotonic() >= deadline:
+            return False
         time.sleep(0.2)
-    return False
 
 try:
     if ready():
@@ -132,16 +133,17 @@ except (AssertionError, OSError, ValueError, subprocess.SubprocessError):
     pass
 sys.exit(70)`;
 
-function reserveCarrierCommand({profile, direction, peer, port, generation}) {
+function reserveCarrierCommand({profile, direction, peer, port, generation, waitForReady = true}) {
     const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
     const endpoint = typeof peer === 'string' && (isIP(peer) || /^[a-z0-9][a-z0-9.-]{0,252}(?![\s\S])/i.test(peer));
     if (!((profile === 'main' && direction === 'listener' && peer === undefined) ||
             (profile === 'bridge' && direction === 'dialer' && endpoint)) || !Number.isInteger(port) || port < 1 || port > 65535 ||
-        typeof generation !== 'string' || !/^(?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2}(?![\s\S])/.test(generation)) {
+        typeof waitForReady !== 'boolean' || typeof generation !== 'string' ||
+        !/^(?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2}(?![\s\S])/.test(generation)) {
         throw Object.assign(new Error('REBUILD_INVALID_PROFILE'),{code:'REBUILD_INVALID_PROFILE'});
     }
-    const args = [profile, direction, String(port), peer ?? '', generation].map(quote).join(' ');
-    return `exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(reserveCarrier)} ${args}`;
+    const args = [profile, direction, String(port), peer ?? '', generation, waitForReady ? 'wait' : 'sample'].map(quote).join(' ');
+    return `exec /usr/bin/timeout -k 1s ${waitForReady ? '10s' : '3s'} /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(reserveCarrier)} ${args}`;
 }
 
 module.exports = {command,probe,reserveCarrierCommand};

@@ -20,7 +20,7 @@ const { nodeLockVerifier } = require('../../services/rebuildLocks');
 const stockTransport = require('../../services/rebuildTransport');
 test.after(() => require('../../services/sshPoolService').closeAll());
 const id = n => n.toString(16).padStart(24, '0');
-const [P, M, R, G, S, T] = [1,2,3,4,5,6].map(id);
+const [P, M, R, G, S, T, Q] = [1,2,3,4,5,6,7].map(id);
 const [INGRESS, EGRESS, ANCHOR, EXIT, SIBLING, SIBLING_EXIT] = [7,8,9,10,11,12].map(id);
 const marker = { nodeId:R, inboundLinkId:INGRESS, outboundLinkId:EGRESS };
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -29,14 +29,14 @@ const plainCopy = value => BSON.deserialize(BSON.serialize(value));
 const env = { NODE_ENV:'production', C3_REBUILD_ENABLED:'true', C3_REBUILD_RELAY_RESERVE:'1', ENCRYPTION_KEY:'x'.repeat(32) };
 
 async function fixture(t, fault = {}) {
-    const nodes = [P,M,R,G,S,T].map((_id,i)=>({ _id, name:`Fixture ${i}`, type:'xray', active:true,
+    const nodes = [P,M,R,G,S,T,Q].map((_id,i)=>({ _id, name:`Fixture ${i}`, type:'xray', active:true,
         ip:`192.0.2.${i+1}`, port:24000+i, machineId:String(i+1).repeat(32), sshHostKeySha256:'a'.repeat(64),
-        cascadeRole:['portal','relay','relay','bridge','relay','bridge'][i],
+        cascadeRole:['portal','relay','relay','bridge','relay','bridge','portal'][i],
         xray:{ inboundTag:`client-${i}`, transport:'tcp', security:'none', apiPort:23000+i } }));
     const edge = (_id,portalNode,bridgeNode,priority,extra) => ({ _id, portalNode, bridgeNode, priority, active:true,
         status:'deployed', mode:'reverse', tunnelProtocol:'vless', tunnelTransport:'tcp', tunnelSecurity:'none',
         tunnelEncryption:'vless-enc', tunnelPort:13000+parseInt(_id,16), tunnelUuid:`00000000-0000-4000-8000-${_id.slice(-12)}`, ...extra });
-    const base = [edge(ANCHOR,P,M,10),edge(EXIT,M,G,100),edge(SIBLING,P,S,100,{ geoRouting:{enabled:true,domains:['domain:sibling.invalid']} }),
+    const base = [edge(ANCHOR,P,M,10),edge(EXIT,M,G,100),edge(SIBLING,fault.sharedPortal ? P : Q,S,100,{ geoRouting:{enabled:true,domains:['domain:sibling.invalid']} }),
         edge(SIBLING_EXIT,S,T,100)];
     const owned = [edge(INGRESS,P,R,200), edge(EGRESS,R,G,100)].map(row=>({...row,status:'pending',rebuildApplied:null,rebuildRelayReserveFor:ANCHOR}));
     const state = { node:S, status:'installed', desiredState:'installed', routingMode:'follow-relay', routingVersion:1,
@@ -65,9 +65,14 @@ async function fixture(t, fault = {}) {
     const rawPin = (node,profile) => sha(runtime.get(slot(node,profile)).bytes);
     const settled = base.map(row=>({...row,rebuildApplied:appliedLink(row),rebuildAppliedMainSha256:rawPin(row.portalNode,'main'),rebuildApplyEpoch:'e'.repeat(32)}));
     for(const row of settled) store.current.links.set(row._id, copy(row));
-    store.current[COLLECTION].set(ANCHOR,copy({ ...createAppliedLinkScopeSnapshot({ nodes:nodes.filter(row=>row._id!==R), links:settled,
-        observed:profiles.filter(row=>row.nodeId!==R).map(({nodeId,profile})=>({nodeId,profile,sha256:rawPin(nodeId,profile)})),
-        composition,candidates:profiles.filter(row=>row.nodeId!==R) }), testMetadata:{ retained:'yes' } }));
+    const scoped = fault.sharedPortal ? new Set([P,M,G,S,T]) : new Set([P,M,G]);
+    const snapshotNodes = nodes.filter(row=>scoped.has(row._id));
+    const snapshotLinks = settled.filter(row=>scoped.has(row.portalNode) && scoped.has(row.bridgeNode));
+    const snapshotProfiles = profiles.filter(row=>scoped.has(row.nodeId));
+    store.current[COLLECTION].set(ANCHOR,copy({ ...createAppliedLinkScopeSnapshot({ nodes:snapshotNodes, links:snapshotLinks,
+        observed:snapshotProfiles.map(({nodeId,profile})=>({nodeId,profile,sha256:rawPin(nodeId,profile)})),
+        composition:{...composition,nodes:snapshotNodes,links:composition.links.filter(row=>scoped.has(row.portalNode) && scoped.has(row.bridgeNode)),
+            followRelayStates:fault.sharedPortal?[state]:[]},candidates:snapshotProfiles }), testMetadata:{ retained:'yes' } }));
     store.current.links.get(ANCHOR).rebuildRelayReserve=marker;
     const original = new Map([...runtime].map(([key,row])=>[key,Buffer.from(row.bytes)]));
     const sibling = [SIBLING,SIBLING_EXIT,EXIT].map(key=>plainCopy(store.current.links.get(key)));
@@ -79,7 +84,7 @@ async function fixture(t, fault = {}) {
     const generation = n => ['1','2',String(n)];
     const assertOwner = () => {
         assert.ok(store.owner);
-        for (const card of nodes) assert.ok(nodeLockVerifier(card._id)());
+        for (const id of [P,M,R,G]) assert.ok(nodeLockVerifier(id)());
     };
     function transport(node, _identity, verifyCard) {
         const key = node._id;
@@ -90,14 +95,14 @@ async function fixture(t, fault = {}) {
             async close(){},
             async verifyMainConnection(){await verifyCard();return true;},
             async requireSupportedCoreIdentity(){assertOwner();return {version:'26.5.9',buildDigest:'b'.repeat(64)};},
-            async checkReservePrimaryCarrier(operand) {
+            async checkReservePrimaryCarrier({waitForReady = true, ...operand}) {
                 assertOwner();
                 assert.ok([P,G].includes(key));
                 const [profile, direction, linkId] = key === P ? ['main','listener',ANCHOR] : ['bridge','dialer',EXIT];
                 assert.deepEqual(operand, { profile, direction, ...(key === G && {peer:'192.0.2.2'}), port: 13000+parseInt(linkId,16),
                     generation: generation(runtime.get(slot(key,profile)).generation).join(':') });
-                effects.push(`carrier:${direction}`);
-                return fault.carrierDown !== direction;
+                effects.push(`carrier:${direction}${waitForReady ? '' : ':final'}`);
+                return fault.carrierDown !== direction && (waitForReady || fault.carrierLateFailure !== direction);
             },
             async observeMain(command){
                 assertOwner();
@@ -221,14 +226,14 @@ test('mounted Preview and Apply settle reserve Add and inverse without sibling t
     assert.deepEqual(f.effects,['add:gateway','add:reserve','add:portal','controller:install','status']);
     assert.equal(f.getSnapshot()._id,INGRESS);
     assert.deepEqual(f.getSnapshot().testMetadata,{retained:'yes'});
-    assert.deepEqual(f.getSnapshot().relayReserveSourcePins,[[SIBLING,f.sibling[0].rebuildAppliedMainSha256]]);
+    assert.equal(f.getSnapshot().relayReserveSourcePins,undefined);
     assert.deepEqual(plainCopy(f.store.current.links.get(ANCHOR)).rebuildAppliedRelayReserve,marker);
     assert.ok(f.store.current.links.get(INGRESS).rebuildApplied);
     f.clear();
     const remove=allowed(await f.preview());
     assert.equal(allowed(await f.apply(remove)),remove);
     assert.deepEqual(f.effects.slice(5),['status','remove:portal','remove:reserve','remove:gateway','controller:remove',
-        'carrier:listener','carrier:dialer']);
+        'carrier:listener','carrier:dialer','carrier:listener:final','carrier:dialer:final']);
     assert.equal(f.getSnapshot()._id,ANCHOR);
     assert.equal(f.getSnapshot().relayReserveSourcePins,undefined);
     assert.deepEqual(f.getSnapshot().testMetadata,{retained:'yes'});
@@ -240,6 +245,16 @@ test('mounted Preview and Apply settle reserve Add and inverse without sibling t
     for (const [key,original] of f.original) assert.deepEqual(f.runtime.get(key).bytes,original);
     assert.equal(f.store.commits.length,2);
     assert.equal(f.store.owner,undefined);
+});
+
+test('mounted Add refuses a neighboring chain on the same Xray before SSH',async t=>{
+    const f=await fixture(t, {sharedPortal:true});
+    const result=await f.preview();
+    assert.equal(result.status,409);
+    assert.equal(result.body.error.code,'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    assert.deepEqual(f.contacts,[]);
+    assert.deepEqual(f.effects,[]);
+    assert.equal(f.store.commits.length,0);
 });
 
 test('same-byte idle reserve BRIDGE generation drift refuses the mounted confirmation',async t=>{
@@ -323,6 +338,27 @@ test('lost primary carrier after restart compensates the mounted removal before 
     assert.equal(f.store.owner, undefined);
 });
 
+test('a primary carrier lost after initial readiness aborts removal and rolls back', async t => {
+    const fault = {};
+    const f = await fixture(t, fault);
+    assert.equal((await f.apply(allowed(await f.preview()))).status, 200);
+    const attached = [...f.runtime].map(([key, row]) => [key, Buffer.from(row.bytes)]);
+    f.clear();
+    const token = allowed(await f.preview());
+    f.effects.length = 0;
+    fault.carrierLateFailure = 'listener';
+    const reply = await f.apply(token);
+    assert.equal(reply.status, 409);
+    assert.equal(reply.body.error.code, 'REBUILD_MAIN_CUTOVER_ROLLED_BACK');
+    assert.deepEqual(f.effects, ['status','remove:portal','remove:reserve','remove:gateway','controller:remove',
+        'carrier:listener','carrier:dialer','carrier:listener:final','carrier:dialer:final',
+        'add:gateway','add:reserve','add:portal','controller:rollback','status']);
+    for (const [key, bytes] of attached) assert.deepEqual(f.runtime.get(key).bytes, bytes);
+    assert.equal(f.store.commits.length, 1);
+    assert.ok(f.store.current.links.has(INGRESS));
+    assert.equal(f.store.owner, undefined);
+});
+
 test('independent snapshot metadata drift invalidates the mounted confirmation',async t=>{
     const f=await fixture(t);
     const token=allowed(await f.preview());
@@ -335,11 +371,11 @@ test('independent snapshot metadata drift invalidates the mounted confirmation',
     assert.equal(f.store.owner,undefined);
 });
 
-test('independent sibling rule drift refuses the mounted confirmation',async t=>{
+test('a sibling added on the selected portal invalidates the mounted confirmation',async t=>{
     const f=await fixture(t);
     const token=allowed(await f.preview());
     f.contacts.length=0;
-    f.store.current.links.get(SIBLING).geoRouting.domains.push('domain:drift.invalid');
+    f.store.current.links.get(SIBLING).portalNode=P;
     assert.equal((await f.apply(token)).status,409);
     assert.ok(f.contacts.every(key=>[P,R,G].includes(key)));
     assert.deepEqual(f.effects,[]);

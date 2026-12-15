@@ -99,6 +99,17 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
             status.paths.some(path => path.pathId === 'primary' && path.family === primary.family && path.ok === true),
         'REBUILD_PATHS_UNAVAILABLE');
     };
+    const requirePrimaryCarriers = async waitForReady => {
+        // Drain both observations before an inverse can touch either profile.
+        const startedAt = performance.now();
+        const checks = await Promise.allSettled(plan.primaryCarriers.map(async ({ nodeId, ...carrier }) => {
+            const generation = expected.get(key({ nodeId, profile: carrier.profile })).generation.join(':');
+            return transports.get(nodeId).checkReservePrimaryCarrier({ ...carrier, generation, waitForReady });
+        }));
+        // Bound the age of the older sample even when the peer or SSH stalls.
+        need(waitForReady || performance.now() - startedAt <= 4000, 'REBUILD_PATHS_UNAVAILABLE');
+        need(checks.every(check => check.status === 'fulfilled' && check.value === true), 'REBUILD_PATHS_UNAVAILABLE');
+    };
     let uncertain = false, committing = false;
     const replace = async (step, inverse = false) => {
         const slot = key(step);
@@ -177,15 +188,13 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
             }
             currentController = receipt.after;
             await ready(plan.controller.desired);
-            for (const { nodeId, ...carrier } of plan.primaryCarriers) {
-                const generation = expected.get(key({ nodeId, profile: carrier.profile })).generation.join(':');
-                need(await transports.get(nodeId).checkReservePrimaryCarrier({ ...carrier, generation }) === true,
-                    'REBUILD_PATHS_UNAVAILABLE');
-            }
+            if (plan.direction === 'remove') await requirePrimaryCarriers(true);
             await attest();
             const observed = plan.profiles.map(pin => ({ nodeId: pin.nodeId, profile: pin.profile,
                 sha256: expected.get(key(pin))?.sha256 ?? pin.beforeSha256 }));
-            await settle(observed, () => { committing = true; });
+            await settle(observed, () => { committing = true; }, plan.direction === 'remove'
+                ? async () => { await attest(); await requirePrimaryCarriers(false); }
+                : undefined);
             return { status: 'applied' };
         } catch (cause) {
             if (!uncertain && !committing && changed.length) {

@@ -331,10 +331,17 @@ async def observe(selection, api, check=probe, monotonic=time.monotonic, clock=s
     return status_for(group, 'running', clock(), selection.switched, selection.by_tag.get(verified), checks)
 
 
-async def reset_group(api, group):
+async def reset_group(api, group, check=probe):
     for attempt in range(2):
         try:
-            if await api.info(group) is not None:
+            current = await api.info(group)
+            if has_relay_ids(group['paths']):
+                reserve = group['paths'][1]
+                # A controller-only restart keeps the verified live fallback.
+                # The successor starts a new primary recovery window.
+                if current == reserve['tag'] and await check(reserve['probePort']):
+                    return True
+            if current is not None:
                 await api.change(group, None)
             return True
         except MissingBalancer:

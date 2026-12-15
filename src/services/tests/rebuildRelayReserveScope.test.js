@@ -10,7 +10,7 @@ const { createAppliedLinkScopeSnapshot } = require('../rebuildShortLinkScope');
 const { planRelayReserveScope, relayReserveOpening } = require('../rebuildRelayReserveScope');
 
 const id = n => n.toString(16).padStart(24, '0');
-const [portal, primary, reserve, gateway, neighbor, neighborExit] = [1, 2, 3, 4, 5, 6].map(id);
+const [portal, primary, reserve, gateway, neighbor, neighborExit, neighborPortal] = [1, 2, 3, 4, 5, 6, 7].map(id);
 // The newly owned ID deliberately sorts before the anchor's snapshot key.
 const [inbound, outbound, anchor, primaryExit, sibling, siblingExit] = [9, 10, 11, 12, 13, 14].map(id);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -20,34 +20,40 @@ const pins = profiles => profiles.map(({ nodeId, profile, config }) => ({ nodeId
 const config = (profiles, nodeId, profile) => profiles.find(row => row.nodeId === nodeId && row.profile === profile).config;
 const refusal = { code: 'REBUILD_SHORT_LINK_SCOPE_UNPROVED' };
 
-function fixture({ removing = false, legacyNull = false, installedBytes = false, withdrawnNeighbor = false, dualNeighbor = false } = {}) {
+function fixture({ removing = false, legacyNull = false, installedBytes = false, withdrawnNeighbor = false,
+    dualNeighbor = false, sharedPortal = dualNeighbor, sharedGateway = false } = {}) {
     const card = (n, cascadeRole) => ({ _id: id(n), cascadeRole, type: 'xray', active: true,
         ip: `192.0.2.${n}`, port: 24000 + n, machineId: String(n).repeat(32), sshHostKeySha256: String(n).repeat(64),
         ...(dualNeighbor && { ipv6: `2001:db8::${n}` }),
         xray: { inboundTag: `subscriber-${n}`, transport: 'tcp', security: 'none', apiPort: 23000 + n } });
-    const nodes = [card(1, 'portal'), card(2, 'relay'), card(3, 'relay'), card(4, 'bridge'), card(5, 'relay'), card(6, 'bridge')];
+    const sharing = sharedPortal || sharedGateway;
+    const nodes = [card(1, 'portal'), card(2, 'relay'), card(3, 'relay'), card(4, 'bridge')];
+    if (sharing) nodes.push(card(5, 'relay'));
+    if (sharing && !sharedGateway) nodes.push(card(6, 'bridge'));
+    if (sharing && !sharedPortal) nodes.push(card(7, 'portal'));
     const marker = { nodeId: reserve, inboundLinkId: inbound, outboundLinkId: outbound };
     const edge = (_id, source, target, settings) => ({ _id, portalNode: source, bridgeNode: target, active: true,
         status: 'deployed', mode: 'reverse', tunnelTransport: 'tcp', tunnelProtocol: 'vless', tunnelEncryption: 'none',
         tunnelPort: 13000 + parseInt(_id, 16), tunnelUuid: `00000000-0000-4000-8000-${_id.slice(-12)}`, ...settings });
     const core = [edge(anchor, portal, primary, { priority: 10, ...(legacyNull && { rebuildAppliedRelayReserve: null }) }),
-        edge(primaryExit, primary, gateway),
-        edge(sibling, portal, neighbor, { geoRouting: { enabled: true, domains: ['domain:neighbor.invalid'] },
+        edge(primaryExit, primary, gateway)];
+    if (sharing) core.push(
+        edge(sibling, sharedPortal ? portal : neighborPortal, neighbor, { geoRouting: { enabled: true, domains: ['domain:neighbor.invalid'] },
             ...(dualNeighbor && { dualStack: true }),
             ...(withdrawnNeighbor && { rebuildAppliedRelayReserve: null, rebuildRelayReserve: null }) }),
-        edge(siblingExit, neighbor, neighborExit)];
+        edge(siblingExit, neighbor, sharedGateway ? gateway : neighborExit));
     const branch = [edge(inbound, portal, reserve, { priority: 20, rebuildRelayReserveFor: anchor }),
         edge(outbound, reserve, gateway, { rebuildRelayReserveFor: anchor })];
     const state = { node: neighbor, status: 'installed', desiredState: 'installed', routingMode: 'follow-relay',
         routingVersion: 1, tproxyPort: 39000, secretRevision: 1, routeGroup: null, activePathKey: null };
-    const stock = { nodes, dialerVersions: new Map(), bridgesWithClientInbound: new Set(), followRelayStates: [state],
+    const stock = { nodes, dialerVersions: new Map(), bridgesWithClientInbound: new Set(), followRelayStates: sharing ? [state] : [],
         usersByNode: {}, controlPlaneAddresses: nodes.map(node => node.ip) };
     const withBranch = rows => rows.map(row => row._id === anchor ? { ...row, rebuildRelayReserve: marker } : row).concat(branch);
     const before = composeRebuildProfiles({ ...stock, links: removing ? withBranch(core) : core });
     const after = composeRebuildProfiles({ ...stock, links: removing ? core : withBranch(core) });
     const snapshotNodes = removing ? nodes : nodes.filter(node => node._id !== reserve);
     const snapshotComposition = { ...stock, nodes: snapshotNodes, links: removing ? withBranch(core) : core };
-    const rawNeighbor = config(before, neighbor, 'main');
+    const rawNeighbor = installedBytes && config(before, neighbor, 'main');
     const installBase = installedBytes && config(composeRebuildProfiles({ ...snapshotComposition, followRelayStates: [] }), neighbor, 'main');
     const settled = snapshotComposition.links.map((row, index) => ({ ...row, rebuildApplied: appliedLink(row),
         rebuildAppliedMainSha256: sha(installedBytes && row.portalNode === neighbor ? installBase : config(before, row.portalNode, 'main')),
@@ -125,9 +131,9 @@ test('add composes the absent predecessor and proves both independent idle pins 
     }
 });
 
-test('a previously cleared neighboring reserve does not block Add', () => {
-    const input = fixture({ withdrawnNeighbor: true });
-    check(input, 'add', [`${gateway}:bridge`, `${reserve}:main`, `${portal}:main`]);
+test('a cleared reserve marker does not admit an unrelated chain on the same MAIN', () => {
+    const input = fixture({ withdrawnNeighbor: true, sharedPortal: true });
+    assert.throws(() => plan(input), refusal);
 });
 
 test('refuses Add and Remove before writes when the portal controller owns an unrelated dual group', () => {
@@ -136,6 +142,16 @@ test('refuses Add and Remove before writes when the portal controller owns an un
         const portalMain = config(removing ? input.after : input.before, portal, 'main');
         assert.ok(portalMain.routing.balancers.some(row => row.tag === `rebuild-path-group-${sibling}`));
         assert.throws(() => plan(input), refusal);
+    }
+});
+
+test('refuses an independent reverse chain sharing a restarted MAIN or BRIDGE', () => {
+    for (const removing of [false, true]) {
+        for (const shared of [{ sharedPortal: true }, { sharedGateway: true }]) {
+            const input = fixture({ removing, ...shared });
+            assert.throws(() => relayReserveOpening(input), refusal);
+            assert.throws(() => plan(input), refusal);
+        }
     }
 });
 
@@ -151,16 +167,12 @@ test('remove keeps the detached reserve pair and inverts the independently settl
     assert.equal(inverse.profiles.find(row => slot(row) === `${reserve}:bridge`).afterSha256, sha(config(add.before, reserve, 'bridge')));
 });
 
-test('retains the unrelated DIRECT Install MAIN hash and avoids its transport roster', () => {
+test('an installed DIRECT neighbor sharing the selected portal is not admitted', () => {
     for (const removing of [false, true]) {
-        const input = fixture({ removing, installedBytes: true });
-        const result = plan(input);
-        const main = result.profiles.find(row => slot(row) === `${neighbor}:main`);
+        const input = fixture({ removing, installedBytes: true, sharedPortal: true });
+        const main = input.snapshot.profiles.find(row => slot(row) === `${neighbor}:main`);
         assert.ok(config(input.before, neighbor, 'main').inbounds.some(row => row.tag.startsWith('relay-l2tp-')));
-        assert.equal(main.beforeSha256, digest(JSON.stringify(config(input.before, neighbor, 'main')) + '\n'));
-        assert.equal(main.beforeSha256, main.afterSha256);
-        assert.deepEqual(result.nodeIds, [portal, reserve, gateway]);
-        input.composition.followRelayStates[0].secretRevision++;
+        assert.equal(main.sha256, digest(JSON.stringify(config(input.before, neighbor, 'main')) + '\n'));
         assert.throws(() => plan(input), refusal);
     }
 });
@@ -189,7 +201,7 @@ test('refuses unknown business drift, a default-route switch, and a second draft
     for (const change of [
         input => { input.links[0].unknown = { changed: true }; input.composition.links[0].unknown = { changed: true }; },
         input => { input.links[1].rebuildApplyEpoch = 'a'.repeat(32); },
-        input => { input.links[2].rebuildDesiredEdited = true; },
+        input => { input.links.find(row => row._id === primaryExit).rebuildDesiredEdited = true; },
         input => { input.nodes.find(row => row._id === reserve).machineId = input.nodes[0].machineId; },
         input => { input.links.find(row => row._id === inbound).priority = 0; input.composition.links.find(row => row._id === inbound).priority = 0; },
         input => { input.links.find(row => row._id === outbound).rebuildApplied = { stale: true }; },
