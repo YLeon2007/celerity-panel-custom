@@ -35,7 +35,8 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         need(fresh.length === expected.size);
         for (const pin of fresh) {
             const slot = key(pin), prior = expected.get(slot);
-            if (slot === transition?.key) need(pin.sha256 === transition.sha && !equal(pin.generation, prior.generation), 'REBUILD_READBACK_MISMATCH');
+            if (slot === transition?.key) need(pin.sha256 === transition.sha &&
+                pin.generation.join(':') === transition.generation, 'REBUILD_READBACK_MISMATCH');
             else need(equal(pin, prior), 'REBUILD_PREVIEW_CHANGED');
         }
         if (transition) expected.set(transition.key, fresh.find(pin => key(pin) === transition.key));
@@ -87,6 +88,18 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         }
         await confirmController();
     };
+    const requirePrimary = async () => {
+        const group = plan.controller.prior?.groups.find(group => group.groupId === plan.linkId);
+        const primary = group?.paths.find(path => path.pathId === 'primary');
+        need(primary);
+        const status = await controller.status(group.groupId);
+        const age = Date.now() - Date.parse(status.observedAt);
+        need(status.controller === 'running' && age >= -5000 && age <= 10000 &&
+            status.activePathId === 'primary' && status.activeFamily === primary.family &&
+            status.paths.some(path => path.pathId === 'primary' && path.family === primary.family && path.ok === true),
+        'REBUILD_PATHS_UNAVAILABLE');
+        await confirmController();
+    };
     let uncertain = false, committing = false;
     const replace = async (step, inverse = false) => {
         const image = originals.get(key(step));
@@ -94,16 +107,19 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         await attest();
         const generation = expected.get(key(step)).generation.join(':');
         let dispatched = false;
+        let reply;
         const direction = inverse ? (plan.direction === 'add' ? 'remove' : 'add') : plan.direction;
         try {
-            need(await transports.get(step.nodeId).replaceFamilyProfile({ profile: step.profile, before, after, generation, verify,
-                onDispatch() { dispatched = true; }, scope: plan.replacementScope(roles.get(step.nodeId), direction) }) === true && dispatched);
+            reply = await transports.get(step.nodeId).replaceFamilyProfile({ profile: step.profile, before, after, generation, verify,
+                onDispatch() { dispatched = true; }, scope: plan.replacementScope(roles.get(step.nodeId), direction) });
+            need(dispatched);
         } catch (cause) {
             uncertain ||= cause?.remoteOutcomeUncertain === true || dispatched && cause?.code !== 'REBUILD_FAMILY_PROFILE_REFUSED';
             throw cause;
         }
         uncertain = true;
-        const next = changedStep(step, inverse);
+        need(typeof reply?.generation === 'string' && reply.generation !== generation, 'REBUILD_READBACK_MISMATCH');
+        const next = { ...changedStep(step, inverse), generation: reply.generation };
         await attest(next);
         await inspect(step, next.sha, after);
         await attest();
@@ -127,6 +143,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         try {
             await recheck();
             await confirmController();
+            if (plan.direction === 'remove') await requirePrimary();
             for (const step of plan.startup) await replace(step);
             await attest();
             for (const step of changed) await inspect(step, step.afterSha256, originals.get(key(step)).after);

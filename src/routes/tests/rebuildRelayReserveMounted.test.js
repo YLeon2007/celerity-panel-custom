@@ -118,8 +118,9 @@ async function fixture(t, fault = {}) {
                 if(fault.refuse===key && scope.direction==='add') throw Object.assign(Error('receiver refusal'),{code:'REBUILD_FAMILY_PROFILE_REFUSED'});
                 active.delete(selected);
                 effects.push(`${scope.direction}:${scope.role}`);
-                runtime.set(selected,{bytes:Buffer.from(after),generation:++nextGeneration});
-                return true;
+                const acknowledged = ++nextGeneration;
+                runtime.set(selected,{bytes:Buffer.from(after),generation:fault.sameBytesDrift === key ? ++nextGeneration : acknowledged});
+                return {generation:generation(acknowledged).join(':')};
             },
             pathController({verify,onDispatch}){
                 assert.equal(key,P);
@@ -140,8 +141,9 @@ async function fixture(t, fault = {}) {
                     assert.equal(groupId,ANCHOR);
                     for (const [nodeId,profile] of [[P,'main'],[R,'main'],[G,'bridge']]) assert.ok(active.has(slot(nodeId,profile)));
                     effects.push('status'); if(fault.status) throw Error('status unavailable');
-                    return {controller:'running',observedAt:new Date().toISOString(),activeFamily:4,activePathId:'primary',
-                        paths:[{pathId:'primary',family:4,ok:true},{pathId:'reserve',family:4,ok:true}]};
+                    return {controller:'running',observedAt:new Date().toISOString(),activeFamily:4,
+                        activePathId:fault.primaryDown?'reserve':'primary',
+                        paths:[{pathId:'primary',family:4,ok:!fault.primaryDown},{pathId:'reserve',family:4,ok:true}]};
                 }};
             },
         };
@@ -201,7 +203,7 @@ test('mounted Preview and Apply settle reserve Add and inverse without sibling t
     f.clear();
     const remove=allowed(await f.preview());
     assert.equal(allowed(await f.apply(remove)),remove);
-    assert.deepEqual(f.effects.slice(5),['remove:portal','remove:reserve','remove:gateway','controller:remove']);
+    assert.deepEqual(f.effects.slice(5),['status','remove:portal','remove:reserve','remove:gateway','controller:remove']);
     assert.equal(f.getSnapshot()._id,ANCHOR);
     assert.equal(f.getSnapshot().relayReserveSourcePins,undefined);
     assert.deepEqual(f.getSnapshot().testMetadata,{retained:'yes'});
@@ -224,6 +226,35 @@ test('same-byte idle reserve BRIDGE generation drift refuses the mounted confirm
     assert.equal(result.body.error.code,'REBUILD_PREVIEW_CHANGED');
     assert.deepEqual(f.effects,[]);
     assert.equal(f.store.commits.length,0);
+});
+
+test('reserve removal refuses before any write while only the reserve is healthy', async t => {
+    const fault = {};
+    const f = await fixture(t, fault);
+    const add = allowed(await f.preview());
+    assert.equal(allowed(await f.apply(add)), add);
+    f.clear();
+    const remove = allowed(await f.preview());
+    f.effects.length = 0;
+    fault.primaryDown = true;
+    const reply = await f.apply(remove);
+    assert.equal(reply.status, 409);
+    assert.equal(reply.body.error.code, 'REBUILD_PATHS_UNAVAILABLE');
+    assert.deepEqual(f.effects, ['status']);
+    assert.equal(f.store.commits.length, 1);
+    assert.ok(f.store.current.links.has(INGRESS));
+    assert.equal(f.store.owner, undefined);
+});
+
+test('same-byte drift after the family receiver acknowledgement retains the owner without rollback', async t => {
+    const f = await fixture(t, {sameBytesDrift:G});
+    const token = allowed(await f.preview());
+    const reply = await f.apply(token);
+    assert.equal(reply.status, 409);
+    assert.equal(reply.body.error.code, 'REBUILD_MAIN_CUTOVER_UNRESOLVED');
+    assert.deepEqual(f.effects, ['add:gateway']);
+    assert.equal(f.store.commits.length, 0);
+    assert.equal(f.store.owner.allowStaleUnlock, false);
 });
 
 test('independent snapshot metadata drift invalidates the mounted confirmation',async t=>{

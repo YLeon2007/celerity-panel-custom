@@ -544,12 +544,15 @@ test('stock family receiver activates all three reserve roles and their exact in
             if (profile === 'main') f.mode('managed');
             fs.writeFileSync(f.path, before);
             const gen = stamp(f.path), neighborGen = stamp(f.neighbor);
-            assert.equal(await f.replace({ before, after, scope }), true, scope.role);
+            const added = await f.replace({ before, after, scope });
+            assert.deepEqual(added, { generation: stamp(f.path) }, scope.role);
             assert.notEqual(stamp(f.path), gen);
             assert.equal(await f.transport.inspectFamilyProfile({ profile, before: after, generation: stamp(f.path) }), true);
             const sha = createHash('sha256').update(after).digest('hex');
             assert.deepEqual(await f.transport.readOrdinaryScopedProfile(profile, sha), after);
-            assert.equal(await f.replace({ before: after, after: before, scope: { ...scope, direction: 'remove' } }), true);
+            const removed = await f.replace({ before: after, after: before, scope: { ...scope, direction: 'remove' } });
+            assert.deepEqual(removed, { generation: stamp(f.path) });
+            assert.notEqual(removed.generation, added.generation);
             assert.deepEqual(fs.readFileSync(f.path), before);
             assert.equal(stamp(f.neighbor), neighborGen);
             assert.deepEqual(f.calls().map(line => line.split(' ')[0]), profile === 'main'

@@ -488,10 +488,11 @@ def replace():
                 assert inode(os.stat(name, dir_fd=parent, follow_symlinks=False)) == own
                 os.unlink(name, dir_fd=parent)
                 step = old_step
+        return activated_pin if relay_reserve else None
 
 step, published = 'input', False
 try:
-    replace()
+    pin = replace()
 except subprocess.TimeoutExpired:
     if published or step == 'writer-unknown':
         sys.exit(72)  # A timed out local systemctl cannot cancel a manager job.
@@ -502,7 +503,7 @@ except Exception:
         sys.exit(72)
     print('STEP:' + (step if not published or step in ('restart', 'readback') else 'activation'))
     sys.exit(71 if published else 70)
-print('FAMILY:ok')`;
+print('FAMILY:ok' if pin is None else 'FAMILY:ok:' + pin)`;
 const familyQuote=value=>`'${value.replaceAll("'", "'\\''")}'`;
 function familyCommand(profile,machineId,generation,before,after,scope){
     const reserve=scope?.startsWith('relay-reserve:')?
@@ -756,7 +757,14 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             }
             if(!dispatched)throw fail('REBUILD_FAMILY_PROFILE_REFUSED','STEP:handoff');
             if(mainConnectionIssue())throw unknown();
-            if(result?.code===0&&result.stdout==='FAMILY:ok\n'&&result.stderr==='')return true;
+            if(result?.code===0&&result.stderr===''){
+                if(reserveSelector===undefined&&result.stdout==='FAMILY:ok\n')return true;
+                if(reserveSelector!==undefined&&typeof result.stdout==='string'&&
+                    result.stdout.startsWith('FAMILY:ok:')&&result.stdout.endsWith('\n')){
+                    const appliedGeneration=result.stdout.slice('FAMILY:ok:'.length,-1);
+                    if(familyGeneration.test(appliedGeneration)&&appliedGeneration!==generation)return {generation:appliedGeneration};
+                }
+            }
             if(result?.code===70){
                 const detail=familyReply(familyRefusals,result);
                 if(detail)throw fail('REBUILD_FAMILY_PROFILE_REFUSED',detail);
