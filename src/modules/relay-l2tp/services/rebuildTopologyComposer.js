@@ -317,10 +317,10 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
         const portal = graph.byNodeId.get(anchor.source), relay = graph.byNodeId.get(anchor.target);
         const primaryExit = graph.byLinkId.get(String(marker));
         const gateway = primaryExit && graph.byNodeId.get(primaryExit.target);
-        // A prior Remove must not prevent an ordinary graph edit.
+        // A family-only edit retains the base carrier tags and detached probe.
         if (portal.role !== 'portal' || portal.defaultLink !== anchor || relay.role !== 'relay' ||
             relay.defaultLink !== primaryExit || !gateway?.isExit || [anchor, primaryExit].some(edge =>
-                edge.mode !== 'reverse' || edge.link.dualStack === true || edge.reserveOwned)) continue;
+                edge.mode !== 'reverse' || edge.reserveOwned)) continue;
         const path = { anchor, primaryExit };
         append(primaryByPortal, portal.id, path);
         append(primaryByGateway, gateway.id, path);

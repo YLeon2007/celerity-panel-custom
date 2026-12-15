@@ -557,6 +557,46 @@ test('reserve Remove validates the detached probe and rejects a route placed aft
     }
 });
 
+test('both primary links can use the stock dual-stack cutover after reserve removal', async t => {
+    const { groupReceipt, pathPredecessor } = require('../rebuildPathCutover');
+    const [portal, relay, gateway] = ['portal', 'relay', 'bridge'].map((cascadeRole, i) => ({
+        _id: id(i + 1), cascadeRole, type: 'xray', active: true, ip: `192.0.2.${i + 1}`,
+        ipv6: `2001:db8::${i + 1}`, port: 18001 + i,
+        xray: { inboundTag: `client-${i + 1}`, apiPort: 19001 + i, security: 'none' },
+    }));
+    const link = (n, a, b) => {
+        const row = { _id: id(n), portalNode: a._id, bridgeNode: b._id, active: true,
+            mode: 'reverse', priority: n, tunnelPort: 17000 + n, tunnelTransport: 'tcp', tunnelEncryption: 'none',
+            tunnelUuid: `129a0000-0000-4000-8000-${id(n).slice(-12)}`, ipVersion: 4, rebuildApplyEpoch: 'a'.repeat(32) };
+        row.rebuildApplied = require('../rebuildAppliedLink').appliedLink(row);
+        return row;
+    };
+    const exit = link(12, relay, gateway);
+    const anchor = { ...link(11, portal, relay), rebuildRelayPrimaryProbe: exit._id };
+    const nodes = [portal, relay, gateway];
+    const before = composeRebuildProfiles({ nodes, links: [anchor, exit] });
+    for (const edited of [anchor, exit]) {
+        const desired = { ...edited, dualStack: true, returnDelaySec: 10 };
+        desired.pathGroup = require('../rebuildPathGroup').pathGroupFor(desired);
+        const links = [anchor, exit].map(row => row === edited ? desired : row);
+        const after = composeRebuildProfiles({ nodes, links });
+        const changed = before.filter((row, i) => JSON.stringify(row.config) !== JSON.stringify(after[i].config));
+        assert.deepEqual(changed.map(row => row.nodeId).sort(), [edited.portalNode, edited.bridgeNode].sort());
+        const plan = pathPredecessor({ composition: { nodes, links }, anchor: desired,
+            links, preimages: before, candidates: after });
+        assert.equal(plan.familyRestarts.length, 2);
+        assert.deepEqual(plan.path.receipt, groupReceipt(desired));
+        for (const row of changed) {
+            const old = bytes(row.config), next = bytes(after.find(({ nodeId, profile }) => nodeId === row.nodeId && profile === row.profile).config);
+            const f = await fixture(t, row.profile);
+            fs.writeFileSync(f.path, old);
+            assert.equal(await f.replace({ pathLinkId: edited._id, before: old, after: next }), true);
+            assert.equal(await f.replace({ pathLinkId: edited._id, before: next, after: old }), true);
+            assert.deepEqual(fs.readFileSync(f.path), old);
+        }
+    }
+});
+
 test('stock family receiver activates all three reserve roles and their exact inverses', async t => {
     for (const [family, neighbor] of [[4, false], [6, true]]) {
         for (const { profile, before, after, scope } of composeReserve(family, neighbor)) {

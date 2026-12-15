@@ -97,8 +97,10 @@ function detachedProbeDomain(anchor, primaryExit) {
 }
 
 function detachedSentinelRule(anchor, primaryExit) {
+    const ingress = ingressTag(primaryExit);
     return { ...probeRule(`rebuild-path-detached-sentinel-${anchor.id}`, RESPONSE_TAG),
-        inboundTag: [ingressTag(primaryExit)], domain: [`full:${detachedProbeDomain(anchor, primaryExit)}`],
+        inboundTag: primaryExit.link.dualStack === true ? [ingress, familyTag(ingress, 6)] : [ingress],
+        domain: [`full:${detachedProbeDomain(anchor, primaryExit)}`],
         port: PATH_PROBE_PORT, network: 'tcp' };
 }
 

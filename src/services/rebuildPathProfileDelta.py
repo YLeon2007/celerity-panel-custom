@@ -13,6 +13,7 @@ PATH_CIDR = PATH_IP + '/32'
 RESPONSE = 'rebuild-path-probe-response'
 PROBE_PREFIX = 'rebuild-path-probe-'
 SENTINEL_PREFIX = 'rebuild-path-sentinel-'
+DETACHED_PREFIX = 'rebuild-path-detached-sentinel-'
 GROUP_PREFIX = 'rebuild-path-group-'
 WIRE_ID = r'[0-9a-f]{24}'
 UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
@@ -118,6 +119,16 @@ def scoped_destination(rule, bridge):
                 rule == {'type': 'field', 'inboundTag': rule['inboundTag'], 'outboundTag': 'block', 'ip': ['geoip:private']})
     return re.fullmatch(r'rebuild-policy-(?:(?:portal|transit)-[0-9a-f]{8}-)?(?:default|geo-[0-9]+-(?:ip|domain))',
                         rule.get('ruleTag', '')) is not None
+
+
+def detached_destination(rule, ingress, bridge):
+    label = rule.get('ruleTag', '')
+    domains = rule.get('domain', [])
+    return (bridge and ingress.startswith('rebuild-rp-ingress-') and
+            re.fullmatch(DETACHED_PREFIX + WIRE_ID, label) and len(domains) == 1 and
+            re.fullmatch(r'full:health-[0-9a-f]{48}\.invalid', domains[0]) and
+            rule == {'type': 'field', 'ruleTag': label, 'inboundTag': [ingress, 'v6-' + ingress],
+                     'outboundTag': RESPONSE, 'domain': domains, 'port': json_int(25400), 'network': 'tcp'})
 
 
 def scoped_source(rule):
@@ -275,7 +286,7 @@ def path_delta(profile, before, after, link_id, parse):
             assert index >= first_probe and not past_probes and label not in seen and rule == probe_rules[label]
             seen.add(label)
             continue
-        if index >= first_probe and not label.startswith((PROBE_PREFIX, SENTINEL_PREFIX)):
+        if index >= first_probe and not label.startswith((PROBE_PREFIX, SENTINEL_PREFIX, DETACHED_PREFIX)):
             past_probes = True
         kept.append(rule)
         if source:
@@ -291,7 +302,8 @@ def path_delta(profile, before, after, link_id, parse):
                 tags = rule.get('inboundTag', [])
                 if 'v6-' + ingress not in tags and ingress not in tags:
                     continue
-                assert scoped_destination(rule, profile == 'bridge') and tags.count(ingress) == 1
+                assert (scoped_destination(rule, profile == 'bridge') or
+                        detached_destination(rule, ingress, profile == 'bridge')) and tags.count(ingress) == 1
                 index_v4 = tags.index(ingress)
                 assert tags[index_v4:index_v4 + 2] == [ingress, 'v6-' + ingress]
                 assert tags.count('v6-' + ingress) == 1

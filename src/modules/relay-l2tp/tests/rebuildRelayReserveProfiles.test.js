@@ -57,7 +57,7 @@ function withoutReserve(input) {
         .map(link => link === input.anchor ? anchor : link) };
 }
 
-test('withdrawn reserve probes match only the private destination and yield to a later dual-stack edit', () => {
+test('withdrawn reserve probes match only the private destination across a later dual-stack edit', () => {
     const input = withoutReserve(fixture());
     const anchor = input.links.find(row => row._id === ANCHOR);
     const primary = input.links.find(row => row._id === PRIMARY);
@@ -74,8 +74,11 @@ test('withdrawn reserve probes match only the private destination and yield to a
     assert.equal(route(bridge, ingress(OTHER_INGRESS), {...flow, domain: `full:${probe.settings.address}`}).outboundTag, 'freedom');
     primary.dualStack = true;
     const after = composeRebuildProfiles(input);
-    assert.ok(!cfg(after, P).inbounds.some(row => row.tag === probeTag));
-    assert.ok(!cfg(after, G, 'bridge').routing.rules.some(row => row.ruleTag === `rebuild-path-detached-sentinel-${ANCHOR}`));
+    assert.deepEqual(cfg(after, P), cfg(profiles, P));
+    const dualBridge = cfg(after, G, 'bridge');
+    for (const tag of [ingress(PRIMARY), `v6-${ingress(PRIMARY)}`]) {
+        assert.equal(route(dualBridge, tag, {...flow, domain: `full:${probe.settings.address}`}).outboundTag, response);
+    }
     assert.ok(controllerConfigs(after, input.links).has(M));
 });
 

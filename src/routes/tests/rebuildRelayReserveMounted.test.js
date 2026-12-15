@@ -49,6 +49,7 @@ async function fixture(t, fault = {}) {
     const matches = (row,filter) => Object.entries(filter).every(([key,value]) => {
         if (key === '$or') return value.some(clause => matches(row,clause));
         const actual = key.split('.').reduce((part,field)=>part?.[field],row);
+        if (value instanceof RegExp) return typeof actual === 'string' && value.test(actual);
         return value?.$in ? value.$in.includes(actual) : actual === value;
     });
     const table = (name,filter={},tx) => [...(tx?.rows??store.current)[name].values()].map(plainCopy)
@@ -249,13 +250,14 @@ test('another chain with a separate card for the selected physical host refuses 
     assert.deepEqual(f.effects,[]);
 });
 
-test('an alias with an IPv6 address in its management field refuses before SSH', async t => {
+test('an alias with a noncanonical IPv6 address in its management field refuses before SSH', async t => {
     const f = await fixture(t);
     const portal = f.store.current.nodes.get(P);
     const alias = f.store.current.nodes.get(Q);
     portal.ipv6 = '2001:4860:4860::8844';
     alias.type = 'hysteria';
-    alias.ip = portal.ipv6;
+    alias.ip = '2001:4860:4860:0000:0000:0000:0000:8844';
+    delete alias.machineId;
     const result = await f.preview();
     assert.equal(result.status, 409);
     assert.equal(result.body.error.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');

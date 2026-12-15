@@ -1017,11 +1017,13 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const ipv6Addresses = [...new Set(addresses.map(address => normalizeIpv6Input(address).value).filter(Boolean))];
                 requireProof(machineIds.every(Boolean) && new Set(machineIds).size === nodes.length);
                 const physicalHosts = { $or: [{ type: 'xray' }, { machineId: { $in: machineIds } },
-                    { 'ssh.machineId': { $in: machineIds } }, { ip: { $in: [...new Set([...addresses, ...ipv6Addresses])] } },
-                    ...(ipv6Addresses.length ? [{ ipv6: { $in: ipv6Addresses } }] : [])] };
+                    { 'ssh.machineId': { $in: machineIds } }, { ip: { $in: [...new Set(addresses)] } },
+                    // Legacy management addresses are unnormalized strings. Read
+                    // IPv6 candidates and compare canonical addresses in memory.
+                    ...(ipv6Addresses.length ? [{ ipv6: { $in: ipv6Addresses } }, { ip: /:/ }] : [])] };
                 const uniquePhysicalHosts = async session => {
                     const cards = await primaryRead(Node.find(physicalHosts,
-                        { _id: 1, active: 1, ip: 1, ipv6: 1, machineId: 1, 'ssh.machineId': 1 }), session);
+                        { _id: 1, type: 1, active: 1, ip: 1, ipv6: 1, machineId: 1, 'ssh.machineId': 1 }), session);
                     for (const card of cards) {
                         if (scope.has(String(card._id))) continue;
                         // An active legacy card may point at this host through another address.
@@ -1029,7 +1031,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         const matchesTarget = machineIds.includes(card.machineId) || machineIds.includes(card.ssh?.machineId) ||
                             [card.ip, card.ipv6].some(address => addresses.includes(address) ||
                                 ipv6Addresses.includes(normalizeIpv6Input(address).value));
-                        requireProof(!matchesTarget && (card.active === false || identity));
+                        requireProof(!matchesTarget && (card.type !== 'xray' || card.active === false || identity));
                     }
                 };
                 await uniquePhysicalHosts();
