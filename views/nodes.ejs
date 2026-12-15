@@ -6,7 +6,7 @@ const panelToken = typeof csrfToken === 'string' ? csrfToken : '';
 const canRebuildLinks = Boolean(typeof c3Rebuild !== 'undefined' && c3Rebuild === true && panelToken);
 const canApplySettings = node => canRebuildLinks && node._id && node.type === 'xray' && node.active === true &&
     !node.useCustomConfig && ['relay', 'portal', 'bridge'].includes(node.cascadeRole);
-const canEditReserve = node => canApplySettings(node) && node.cascadeRole === 'relay';
+const canEditReserve = node => locals.c3RelayReserve === true && canApplySettings(node) && node.cascadeRole === 'relay';
 const canRemoveUnreachable = canRebuildLinks && locals.c3RemoveUnreachable === true;
 const canManageLinks = modernMap && canRebuildLinks;
 const mapAssetRevision = 'ccb2cc41570c0e8c';

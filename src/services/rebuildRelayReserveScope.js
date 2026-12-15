@@ -310,16 +310,21 @@ function planRelayReserveScope(input) {
         const rollback = startup.slice().reverse().map(({ nodeId, profile, beforeSha256, afterSha256 }) =>
             Object.freeze({ nodeId, profile, beforeSha256: afterSha256, afterSha256: beforeSha256 }));
         const direction = adding ? 'add' : 'remove';
-        const primaryListener = newIndex.get(`${portalId}:main`).inbounds
-            .find(row => row.tag === `rebuild-rp-conn-${linkId.slice(-8)}`);
+        const portalInbounds = newIndex.get(`${portalId}:main`).inbounds;
+        const primaryListener = portalInbounds.find(row => row.tag === `rebuild-rp-conn-${linkId.slice(-8)}`);
+        const portalApi = portalInbounds.find(row => row.tag === 'API_INBOUND' && row.listen === '127.0.0.1');
+        const reverseTag = primaryListener?.settings?.clients?.[0]?.reverse?.tag;
         const primaryDialer = newIndex.get(`${gatewayId}:bridge`).outbounds
             .find(row => row.tag === `rebuild-rp-dial-${primaryExit.id.slice(-8)}`);
         const primaryCarriers = adding ? [] : [
-            { nodeId: portalId, profile: 'main', direction: 'listener', port: primaryListener?.port },
+            { nodeId: portalId, profile: 'main', direction: 'listener', port: primaryListener?.port,
+                apiPort: portalApi?.port, reverseTag },
             { nodeId: gatewayId, profile: 'bridge', direction: 'dialer', port: primaryDialer?.settings?.port,
                 peer: primaryDialer?.settings?.address },
         ];
         if (!adding) need(primaryCarriers.every(row => Number.isInteger(row.port) && row.port > 0 && row.port <= 65535) &&
+            Number.isInteger(portalApi?.port) && portalApi.port > 0 && portalApi.port <= 65535 &&
+            reverseTag === `rebuild-rp-egress-${linkId.slice(-8)}` &&
             typeof primaryCarriers[1].peer === 'string' && primaryCarriers[1].peer.length > 0);
         const business = links.map(row => [rowId(row), fingerprint(row), row.status, row.rebuildDesiredEdited]).sort();
         const cards = nodes.map(row => [rowId(row), fingerprint(row)]).sort();

@@ -28,10 +28,10 @@ const valueOf = field => `document.querySelector(${quote(field)})`;
 const textOf = field => `${valueOf(field)}?.textContent`;
 const setChoice = value => `(() => { const select = ${valueOf(select)}; select.value = ${quote(value)}; select.dispatchEvent(new Event('change', { bubbles: true })); })()`;
 const sha16 = bytes => createHash('sha256').update(bytes).digest('hex').slice(0, 16);
-function page(lang, c3Rebuild = true, nodesMapQuery = false, useModernMap = c3Rebuild) {
+function page(lang, c3Rebuild = true, nodesMapQuery = false, useModernMap = c3Rebuild, c3RelayReserve = c3Rebuild) {
     return ejs.renderFile(join(root, 'views/nodes.ejs'), { t: key => t(key, lang), lang, locales: getLocale(lang),
         nodes, groups: [], linksCount: 5, ipProtocolCount: {}, loadBalancingEnabled: false,
-        c3Rebuild, csrfToken: csrf, useModernMap, nodesMapQuery });
+        c3Rebuild, c3RelayReserve, csrfToken: csrf, useModernMap, nodesMapQuery });
 }
 
 for (const lang of ['en', 'ru', 'zh-CN']) test(`${lang} relay reserve controls and shipped assets`, async () => {
@@ -39,6 +39,9 @@ for (const lang of ['en', 'ru', 'zh-CN']) test(`${lang} relay reserve controls a
     assert.equal([...html.matchAll(new RegExp(`data-relay-reserve="${relay}"`, 'g'))].length, 2);
     assert.doesNotMatch(html, new RegExp(`data-relay-reserve="${gateway}"`));
     assert.doesNotMatch(await page(lang, false), /data-relay-reserve=|id="rebuildRelayReserve"|data-rebuild="true"/);
+    const featureOff = await page(lang, true, false, true, false);
+    assert.doesNotMatch(featureOff, /data-relay-reserve=|id="rebuildRelayReserve"/);
+    assert.match(featureOff, /data-rebuild="true"/);
     assert.match(html, new RegExp(t('network.relayReserve.title', lang).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
     for (const file of ['js/rebuild-preview.js', 'js/network/dist/index.js', 'css/network-map.css']) {
         assert.ok(html.includes(`/${file}?v=${sha16(readFileSync(join(root, 'public', file)))}'`)

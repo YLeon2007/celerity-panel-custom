@@ -46,8 +46,13 @@ async function fixture(t, fault = {}) {
     const query = cb => ({ select(){return this;}, read(mode){assert.equal(mode,'primary');return this;},
         readConcern(level){assert.equal(level,'majority');return this;}, maxTimeMS(){return this;},
         session(tx){assert.equal(tx,store.session); assert.ok(tx.active); this.tx=tx;return this;}, async lean(){return cb(this.tx);} });
-    const table = (name,{_id}={},tx) => [...(tx?.rows??store.current)[name].values()].map(plainCopy)
-        .filter(row=>!_id || (_id.$in ? _id.$in.includes(row._id) : _id===row._id));
+    const matches = (row,filter) => Object.entries(filter).every(([key,value]) => {
+        if (key === '$or') return value.some(clause => matches(row,clause));
+        const actual = key.split('.').reduce((part,field)=>part?.[field],row);
+        return value?.$in ? value.$in.includes(actual) : actual === value;
+    });
+    const table = (name,filter={},tx) => [...(tx?.rows??store.current)[name].values()].map(plainCopy)
+        .filter(row=>matches(row,filter));
     const Link = { ...store.Link, find: f=>query(tx=>table('links',f,tx)) };
     const Node = { ...store.Node, find: f=>query(tx=>table('nodes',f,tx)), findOne: f=>query(tx=>table('nodes',f,tx)[0]) };
     const State = { db, find: f=>query(()=>f.node.$in.includes(S)?[plainCopy(state)]:[]) };
@@ -99,7 +104,8 @@ async function fixture(t, fault = {}) {
                 assertOwner();
                 assert.ok([P,G].includes(key));
                 const [profile, direction, linkId] = key === P ? ['main','listener',ANCHOR] : ['bridge','dialer',EXIT];
-                assert.deepEqual(operand, { profile, direction, ...(key === G && {peer:'192.0.2.2'}), port: 13000+parseInt(linkId,16),
+                assert.deepEqual(operand, { profile, direction, ...(key === G ? {peer:'192.0.2.2'} :
+                    {apiPort:23000, reverseTag:`rebuild-rp-egress-${ANCHOR.slice(-8)}`}), port: 13000+parseInt(linkId,16),
                     generation: generation(runtime.get(slot(key,profile)).generation).join(':') });
                 effects.push(`carrier:${direction}${waitForReady ? '' : ':final'}`);
                 return fault.carrierDown !== direction && (waitForReady || fault.carrierLateFailure !== direction);
@@ -214,6 +220,19 @@ const allowed = result => {
     }).sort(), [slot(P, 'main'), slot(R, 'main'), slot(G, 'bridge')].sort());
     return result.body.previewId;
 };
+
+test('another chain with a separate card for the selected physical host refuses before SSH',async t=>{
+    const f=await fixture(t);
+    const portal=f.store.current.nodes.get(P);
+    const alias=f.store.current.nodes.get(Q);
+    alias.ssh={ machineId:portal.machineId };
+    delete alias.machineId;
+    const report=await f.preview();
+    assert.equal(report.status,409);
+    assert.equal(report.body.error?.code,'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    assert.deepEqual(f.contacts,[]);
+    assert.deepEqual(f.effects,[]);
+});
 
 test('mounted Preview and Apply settle reserve Add and inverse without sibling transport or business writes',async t=>{
     const f=await fixture(t);

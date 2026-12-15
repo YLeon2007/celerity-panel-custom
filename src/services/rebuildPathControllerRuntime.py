@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -14,6 +15,7 @@ import time
 DIRECTORY = Path('/etc/c3-path-controller')
 RUNTIME = Path('/run/c3-path-controller')
 XRAY = '/usr/local/bin/xray'
+UNIT_NAME = 'c3-path-controller.service'
 MAX_CONFIG = 65536
 MAX_GROUPS = 32
 MAX_PATHS = 64
@@ -331,11 +333,27 @@ async def observe(selection, api, check=probe, monotonic=time.monotonic, clock=s
     return status_for(group, 'running', clock(), selection.switched, selection.by_tag.get(verified), checks)
 
 
-async def reset_group(api, group, check=probe):
+def is_restarting(raw):
+    rows = raw.splitlines()
+    return len(rows) == 1 and re.fullmatch(rb'[ \t]*[1-9][0-9]*[ \t]+' + UNIT_NAME.encode().replace(b'.', rb'\.') +
+                                          rb'[ \t]+restart[ \t]+running[ \t]*', rows[0]) is not None
+
+
+def restart_job():
+    try:
+        output = subprocess.check_output(['/usr/bin/systemctl', '--system', '--no-pager', '--no-ask-password',
+                                          'list-jobs', '--full', '--plain', '--no-legend', UNIT_NAME],
+                                         env={'LC_ALL': 'C'}, stderr=subprocess.DEVNULL, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return is_restarting(output)
+
+
+async def reset_group(api, group, restarting=False, check=probe):
     for attempt in range(2):
         try:
             current = await api.info(group)
-            if has_relay_ids(group['paths']):
+            if restarting and has_relay_ids(group['paths']):
                 reserve = group['paths'][1]
                 # A controller-only restart keeps the verified live fallback.
                 # The successor starts a new primary recovery window.
@@ -387,7 +405,8 @@ async def run(config, config_bytes, invocation):
 
 async def reset(config):
     api = RoutingApi(config['apiPort'])
-    return all(await asyncio.gather(*(reset_group(api, group) for group in config['groups'])))
+    restarting = any(has_relay_ids(group['paths']) for group in config['groups']) and restart_job()
+    return all(await asyncio.gather(*(reset_group(api, group, restarting) for group in config['groups'])))
 
 
 def main():

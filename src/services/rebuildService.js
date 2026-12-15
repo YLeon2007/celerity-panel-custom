@@ -978,6 +978,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const { settleRelayReserve, sameReserveLinkRows } = require('./rebuildRelayReserveSettlement');
                 const { linkScopeCompositionHints, UNPROVED } = require('./rebuildShortLinkScope');
                 const { withoutNodeTelemetry } = require('./rebuildMainPublicationEvidence');
+                const { mainCardIdentity } = require('./rebuildMainAuthority');
                 const requireProof = (condition, code = UNPROVED) => { if (!condition) throw fail(code); };
                 const root = env.ENCRYPTION_KEY;
                 requireProof(scopedMode(env) && alreadyHeld === undefined && !settledRelay && stockSerialAvailable &&
@@ -1006,6 +1007,16 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const opening = relayReserveOpening(input);
                 const liveIds = [...opening.roles.keys()];
                 const liveCards = nodes.filter(row => opening.roles.has(String(row._id)));
+                const machineIds = liveCards.map(card => mainCardIdentity(card).machineId);
+                requireProof(machineIds.every(Boolean) && new Set(machineIds).size === liveCards.length);
+                const physicalHosts = { $or: [{ machineId: { $in: machineIds } },
+                    { 'ssh.machineId': { $in: machineIds } }, { ip: { $in: liveCards.map(card => card.ip) } }] };
+                const uniquePhysicalHosts = async session => {
+                    const matchingCards = await primaryRead(Node.find(physicalHosts, { _id: 1 }), session);
+                    requireProof(matchingCards.length === liveCards.length &&
+                        matchingCards.every(card => opening.roles.has(String(card._id))));
+                };
+                await uniquePhysicalHosts();
                 const snapshot = await linkSnapshots.read({nodes:opening.snapshotNodes,links:opening.snapshotLinks});
                 requireProof(snapshot);
                 const hints = linkScopeCompositionHints(snapshot);
@@ -1039,6 +1050,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     await verifyOwner();
                     requireProof(isDeepStrictEqual(sortCards(await readCards(session)),cardPreimage) &&
                         isDeepStrictEqual(await readStates(session),rawStates),'REBUILD_PREVIEW_CHANGED');
+                    await uniquePhysicalHosts(session);
                     return readScope(session);
                 };
                 verifyBinding = await openTransports(liveCards,new Map(),transports,bindings,verifyOwner,preflight,true,undefined,false,

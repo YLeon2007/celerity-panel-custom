@@ -240,7 +240,7 @@ Object.assign(locals, {
    const canApplyNodeSettings = canUseRebuildNodeActions && node.active === true && !node.useCustomConfig &&
        ['relay', 'portal', 'bridge'].includes(node.cascadeRole);
    const canEditPublication = canApplyNodeSettings && node.cascadeRole === 'portal';
-   const canEditRelayReserve = canApplyNodeSettings && node.cascadeRole === 'relay';
+   const canEditRelayReserve = locals.c3RelayReserve === true && canApplyNodeSettings && node.cascadeRole === 'relay';
    const canUseRebuildLinkActions = canUseRebuildNodeActions && Boolean(locals.cascadeLinks?.length); %>
 <% if (canEditPublication) { %>
 <%- include('partials/node-form/portal-publication') %>

@@ -63,10 +63,10 @@ function command({address, port, apiPort, tag}) {
 
 // Detached profiles no longer have controller probes. Check the primary
 // carriers on the same MAIN and BRIDGE generations that replaced them.
-const reserveCarrier = String.raw`import ipaddress, os, socket, subprocess, sys, time
+const reserveCarrier = String.raw`import ipaddress, json, os, socket, subprocess, sys, time
 from pathlib import Path
 
-profile, direction, port, peer, expected, mode = sys.argv[1:]
+profile, direction, port, peer, expected, mode, api_port, reverse_tag = sys.argv[1:]
 port = int(port)
 service = 'xray' if profile == 'main' else 'xray-bridge'
 config = Path('/usr/local/etc') / service / 'config.json'
@@ -91,7 +91,7 @@ def address(raw):
     value = ipaddress.ip_address(data)
     return getattr(value, 'ipv4_mapped', None) or value
 
-def established(root, targets):
+def owned_sockets(root):
     handles = set()
     for fd in (root / 'fd').iterdir():
         try:
@@ -103,15 +103,38 @@ def established(root, targets):
             next(entries)
             for line in entries:
                 fields = line.split()
-                if fields[3] != '01' or 'socket:[' + fields[9] + ']' not in handles:
-                    continue
-                if direction == 'listener' and int(fields[1].split(':')[1], 16) == port:
-                    return True
-                if direction == 'dialer':
-                    remote, number = fields[2].split(':')
-                    if int(number, 16) == port and address(remote) in targets:
-                        return True
+                if 'socket:[' + fields[9] + ']' in handles:
+                    yield fields
+
+def established(root, targets):
+    for fields in owned_sockets(root):
+        if fields[3] != '01':
+            continue
+        if direction == 'listener' and int(fields[1].split(':')[1], 16) == port:
+            return True
+        if direction == 'dialer':
+            remote, number = fields[2].split(':')
+            if int(number, 16) == port and address(remote) in targets:
+                return True
     return False
+
+def owns_api(root):
+    for fields in owned_sockets(root):
+        host, number = fields[1].split(':')
+        if fields[3] == '0A' and int(number, 16) == int(api_port) and str(address(host)) == '127.0.0.1':
+            return True
+    return False
+
+def registered(root):
+    if direction != 'listener':
+        return True
+    if not owns_api(root):
+        return False
+    # This handler is registered only after the reverse VLESS account is authenticated.
+    reply = subprocess.check_output(['/usr/local/bin/xray', 'api', 'lso', '--server=127.0.0.1:' + api_port, '-t=1'],
+                                    stderr=subprocess.DEVNULL, timeout=1.5)
+    rows = json.loads(reply).get('outbounds', [])
+    return sum(row.get('tag') == reverse_tag for row in rows) == 1 and owns_api(root)
 
 def ready():
     assert generation() == expected
@@ -119,7 +142,7 @@ def ready():
     targets = {ipaddress.ip_address(row[4][0]) for row in socket.getaddrinfo(peer, port, type=socket.SOCK_STREAM)} if peer else set()
     deadline = time.monotonic() + 7
     while True:
-        if established(identity[0], targets):
+        if established(identity[0], targets) and registered(identity[0]):
             return identity == process() and generation() == expected and established(identity[0], targets)
         if mode == 'sample' or time.monotonic() >= deadline:
             return False
@@ -133,16 +156,20 @@ except (AssertionError, OSError, ValueError, subprocess.SubprocessError):
     pass
 sys.exit(70)`;
 
-function reserveCarrierCommand({profile, direction, peer, port, generation, waitForReady = true}) {
+function reserveCarrierCommand({profile, direction, peer, port, generation, apiPort, reverseTag, waitForReady = true}) {
     const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
     const endpoint = typeof peer === 'string' && (isIP(peer) || /^[a-z0-9][a-z0-9.-]{0,252}(?![\s\S])/i.test(peer));
-    if (!((profile === 'main' && direction === 'listener' && peer === undefined) ||
-            (profile === 'bridge' && direction === 'dialer' && endpoint)) || !Number.isInteger(port) || port < 1 || port > 65535 ||
+    const validPort = value => Number.isInteger(value) && value > 0 && value <= 65535;
+    const listener = profile === 'main' && direction === 'listener' && peer === undefined && validPort(apiPort) &&
+        apiPort !== port && typeof reverseTag === 'string' && /^rebuild-rp-egress-[0-9a-f]{8}(?![\s\S])/.test(reverseTag);
+    const dialer = profile === 'bridge' && direction === 'dialer' && endpoint && apiPort === undefined && reverseTag === undefined;
+    if (!(listener || dialer) || !validPort(port) ||
         typeof waitForReady !== 'boolean' || typeof generation !== 'string' ||
         !/^(?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2}(?![\s\S])/.test(generation)) {
         throw Object.assign(new Error('REBUILD_INVALID_PROFILE'),{code:'REBUILD_INVALID_PROFILE'});
     }
-    const args = [profile, direction, String(port), peer ?? '', generation, waitForReady ? 'wait' : 'sample'].map(quote).join(' ');
+    const args = [profile, direction, String(port), peer ?? '', generation, waitForReady ? 'wait' : 'sample',
+        String(apiPort ?? ''), reverseTag ?? ''].map(quote).join(' ');
     return `exec /usr/bin/timeout -k 1s ${waitForReady ? '10s' : '3s'} /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(reserveCarrier)} ${args}`;
 }
 
