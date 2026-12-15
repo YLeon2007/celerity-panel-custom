@@ -333,9 +333,10 @@ function planRelayReserveScope(input) {
         const attachedControllers = controllerConfigs(attachedProfiles, attached.links);
         const attachedController = attachedControllers.get(portalId);
         const detachedController = detachedControllers.get(portalId) ?? null;
-        const remainingGroups = attachedController?.groups.filter(group => group.groupId !== linkId);
-        need(remainingGroups && remainingGroups.length + 1 === attachedController.groups.length &&
-            equal(detachedController, remainingGroups.length ? { ...attachedController, groups: remainingGroups } : null));
+        // Restarting the portal MAIN and controller loses live overrides and
+        // return timers. The scoped writer can attest only the selected group.
+        need(detachedController === null && attachedController?.groups.length === 1 &&
+            attachedController.groups[0].groupId === linkId);
         for (const nodeId of new Set([...detachedControllers.keys(), ...attachedControllers.keys()])) {
             if (nodeId !== portalId) need(equal(detachedControllers.get(nodeId), attachedControllers.get(nodeId)));
         }

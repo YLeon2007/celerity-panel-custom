@@ -20,9 +20,10 @@ const pins = profiles => profiles.map(({ nodeId, profile, config }) => ({ nodeId
 const config = (profiles, nodeId, profile) => profiles.find(row => row.nodeId === nodeId && row.profile === profile).config;
 const refusal = { code: 'REBUILD_SHORT_LINK_SCOPE_UNPROVED' };
 
-function fixture({ removing = false, legacyNull = false, installedBytes = false, withdrawnNeighbor = false } = {}) {
+function fixture({ removing = false, legacyNull = false, installedBytes = false, withdrawnNeighbor = false, dualNeighbor = false } = {}) {
     const card = (n, cascadeRole) => ({ _id: id(n), cascadeRole, type: 'xray', active: true,
         ip: `192.0.2.${n}`, port: 24000 + n, machineId: String(n).repeat(32), sshHostKeySha256: String(n).repeat(64),
+        ...(dualNeighbor && { ipv6: `2001:db8::${n}` }),
         xray: { inboundTag: `subscriber-${n}`, transport: 'tcp', security: 'none', apiPort: 23000 + n } });
     const nodes = [card(1, 'portal'), card(2, 'relay'), card(3, 'relay'), card(4, 'bridge'), card(5, 'relay'), card(6, 'bridge')];
     const marker = { nodeId: reserve, inboundLinkId: inbound, outboundLinkId: outbound };
@@ -32,6 +33,7 @@ function fixture({ removing = false, legacyNull = false, installedBytes = false,
     const core = [edge(anchor, portal, primary, { priority: 10, ...(legacyNull && { rebuildAppliedRelayReserve: null }) }),
         edge(primaryExit, primary, gateway),
         edge(sibling, portal, neighbor, { geoRouting: { enabled: true, domains: ['domain:neighbor.invalid'] },
+            ...(dualNeighbor && { dualStack: true }),
             ...(withdrawnNeighbor && { rebuildAppliedRelayReserve: null, rebuildRelayReserve: null }) }),
         edge(siblingExit, neighbor, neighborExit)];
     const branch = [edge(inbound, portal, reserve, { priority: 20, rebuildRelayReserveFor: anchor }),
@@ -126,6 +128,15 @@ test('add composes the absent predecessor and proves both independent idle pins 
 test('a previously cleared neighboring reserve does not block Add', () => {
     const input = fixture({ withdrawnNeighbor: true });
     check(input, 'add', [`${gateway}:bridge`, `${reserve}:main`, `${portal}:main`]);
+});
+
+test('refuses Add and Remove before writes when the portal controller owns an unrelated dual group', () => {
+    for (const removing of [false, true]) {
+        const input = fixture({ removing, dualNeighbor: true });
+        const portalMain = config(removing ? input.after : input.before, portal, 'main');
+        assert.ok(portalMain.routing.balancers.some(row => row.tag === `rebuild-path-group-${sibling}`));
+        assert.throws(() => plan(input), refusal);
+    }
 });
 
 test('remove keeps the detached reserve pair and inverts the independently settled add images', () => {
