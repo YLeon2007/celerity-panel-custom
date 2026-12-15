@@ -20,6 +20,7 @@ if (!validRelease(CONTROLLER_RELEASE)) throw new Error('Invalid panel release fo
 const runtime = asset('rebuildPathControllerRuntime.py').toString('base64');
 const unit = asset('c3-path-controller.service').toString('base64');
 const artifacts = new Map();
+const legacyReleases = new Set(compatibility.legacy.releases);
 function historicalAsset(dir, name, hash) {
     const data = asset('rebuildPathControllerCompat', dir, name);
     if (createHash('sha256').update(data).digest('hex') !== hash) throw new Error('Invalid path controller compatibility artifact');
@@ -44,6 +45,7 @@ const shippedArtifacts = [...artifacts].map(([release, [source, service]]) =>
     `${JSON.stringify(release)}: (base64.b64decode('${source}'), base64.b64decode('${service}'))`).join(',\n');
 const program = `import base64, sys, types
 CONTROLLER_RELEASE = ${JSON.stringify(CONTROLLER_RELEASE)}
+LEGACY_RELEASES = ${JSON.stringify([...legacyReleases])}
 SHIPPED_ARTIFACTS = {${shippedArtifacts}}
 module = types.ModuleType('rebuildPathControllerRuntime')
 sys.modules[module.__name__] = module
@@ -71,8 +73,11 @@ const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-
 const bounded = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
 const port = value => bounded(value, 1, 65535);
 const unique = (set, value) => !set.has(value) && !!set.add(value);
+const relayPathIds = ['primary', 'reserve'];
+const hasRelayIds = paths => paths.length === relayPathIds.length &&
+    relayPathIds.every((pathId, index) => paths[index]?.pathId === pathId);
 
-function normalize(config) {
+function normalize(config, allowRelay = true) {
     if (config === null) return null;
     if (!exact(config, 'version', 'apiPort', 'groups') || config.version !== 1 || !port(config.apiPort) ||
         !Array.isArray(config.groups) || !bounded(config.groups.length, 1, 32)) throw error(invalid);
@@ -89,6 +94,12 @@ function normalize(config) {
                 !unique(ports, path.probePort)) throw error(invalid);
             return { ...path };
         }).sort((a, b) => a.priority - b.priority);
+        // Repeated families require role identities. Reserve the role names for
+        // the two-path relay manifest, including its primary-first priorities.
+        if (relayPathIds.some(id => pathIds.has(id)) || new Set(paths.map(path => path.family)).size !== paths.length) {
+            if (!allowRelay || !hasRelayIds(paths) || paths[0].priority !== 0 || paths[1].priority !== 1 ||
+                paths[0].family !== paths[1].family) throw error(invalid);
+        }
         return { ...group, paths };
     }).sort((a, b) => a.groupId.localeCompare(b.groupId));
     if (tags.size > 64 || [...tags].some(tag => balancers.has(tag))) throw error(invalid);
@@ -105,7 +116,7 @@ function snapshot(value, synthetic = false) {
         typeof value.running !== 'boolean' || typeof value.enabled !== 'boolean' ||
         (value.config === null ? value.running || value.enabled || value.release !== null :
             !artifacts.has(value.release))) throw error(invalid);
-    return { ...value, config: normalize(value.config) };
+    return { ...value, config: normalize(value.config, !legacyReleases.has(value.release)) };
 }
 
 function planPathController(before, config) {
@@ -141,15 +152,30 @@ const timestamp = value => value === null || typeof value === 'string' &&
     Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 
 function publicStatus(data) {
-    if (!exact(data, 'activeFamily', 'lastSwitchAt', 'observedAt', 'paths', 'controller') ||
+    const statusFields = ['activeFamily', 'lastSwitchAt', 'observedAt', 'paths', 'controller'];
+    const pathFields = ['family', 'ok'];
+    const relay = Object.hasOwn(data ?? {}, 'activePathId');
+    if (relay) {
+        statusFields.push('activePathId');
+        pathFields.push('pathId');
+    }
+    if (!exact(data, ...statusFields) ||
         ![null, 4, 6].includes(data.activeFamily) || !timestamp(data.lastSwitchAt) || !timestamp(data.observedAt) ||
-        !['running', 'stopped', 'unknown'].includes(data.controller) || !Array.isArray(data.paths) ||
-        data.paths.length !== 2 || data.paths[0]?.family !== 6 || data.paths[1]?.family !== 4 ||
-        data.paths.some(p => !exact(p, 'family', 'ok') ||
+        !['running', 'stopped', 'unknown'].includes(data.controller) || !Array.isArray(data.paths) || data.paths.length !== 2 ||
+        data.paths.some(p => !exact(p, ...pathFields) ||
             ![4, 6].includes(p.family) || ![null, true, false].includes(p.ok))) throw error(unavailable);
+    const [first, second] = data.paths;
+    if (relay) {
+        if (!hasRelayIds(data.paths) || first.family !== second.family ||
+            (data.activePathId === null ? data.activeFamily !== null :
+                !data.paths.some(path => path.pathId === data.activePathId && path.family === data.activeFamily))) {
+            throw error(unavailable);
+        }
+    } else if (first.family !== 6 || second.family !== 4) {
+        throw error(unavailable);
+    }
     if ((data.controller !== 'running' || data.observedAt === null) && (data.activeFamily !== null ||
         data.lastSwitchAt !== null || data.observedAt !== null || data.paths.some(path => path.ok !== null))) throw error(unavailable);
-    if (data.activeFamily !== null && !data.paths.some(path => path.family === data.activeFamily)) throw error(unavailable);
     return data;
 }
 

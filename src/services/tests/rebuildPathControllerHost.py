@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import redirect_stdout
+from copy import deepcopy
 import io
 import os
 from pathlib import Path
@@ -24,6 +25,15 @@ CONFIG = {'version': 1, 'apiPort': 9010, 'groups': [{
 }]}
 GROUP = CONFIG['groups'][0]
 PANEL_RELEASE = runtime.decode((Path(__file__).resolve().parents[3] / 'package.json').read_bytes())['version']
+COMPAT = runtime.decode((Path(runtime.__file__).parent / 'rebuildPathControllerCompat' / 'releases.json').read_bytes())
+
+
+def relay_config(family=4):
+    return dict(version=1, apiPort=9010, groups=[dict(groupId=GROUP_ID, balancerTag='relay-balancer',
+                                                    returnDelaySec=3, paths=[
+        dict(pathId='primary', family=family, tag='relay-primary', priority=0, probePort=31000),
+        dict(pathId='reserve', family=family, tag='relay-reserve', priority=1, probePort=31001),
+    ])])
 
 
 class FakeApi:
@@ -97,6 +107,39 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await sample(5), 4)
             self.assertEqual(await sample(8), 6)
 
+    async def test_same_family_health_and_hysteresis_follow_path_id(self):
+        group = relay_config(6)['groups'][0]
+        api, selector = FakeApi(), runtime.Selection(group)
+
+        async def sample(t, primary, reserve):
+            async def check(port):
+                return {31000: primary, 31001: reserve}[port]
+            return await runtime.observe(selector, api, check, lambda: t, lambda: f'at-{t}')
+
+        cases = [
+            (0, True, True, 'primary'), (1, False, True, 'primary'), (2, False, True, 'reserve'),
+            (3, True, True, 'reserve'), (4, False, True, 'reserve'), (5, True, True, 'reserve'),
+            (7, True, True, 'reserve'), (8, True, True, 'primary'), (9, False, False, 'primary'),
+            (10, False, False, None),
+        ]
+        with redirect_stdout(io.StringIO()) as journal:
+            for t, primary, reserve, active in cases:
+                if t == 7:
+                    api.target = None  # An Xray restart cleared the override.
+                result = await sample(t, primary, reserve)
+                self.assertEqual(result['activePathId'], active)
+                self.assertEqual(result['activeFamily'], 6 if active else None)
+                self.assertEqual(result['paths'], [dict(pathId='primary', family=6, ok=primary),
+                                                   dict(pathId='reserve', family=6, ok=reserve)])
+                self.assertEqual(api.target, 'relay-' + active if active else None)
+        events = [runtime.decode(line) for line in journal.getvalue().splitlines()]
+        self.assertEqual([(event['at'], event['pathId']) for event in events],
+                         [('at-0', 'primary'), ('at-2', 'reserve'), ('at-8', 'primary'), ('at-10', None)])
+        api.unavailable = True
+        self.assertEqual(await sample(11, True, True), dict(activePathId=None, activeFamily=None, lastSwitchAt=None,
+                         observedAt=None, controller='running', paths=[dict(pathId=role, family=6, ok=None)
+                                                                        for role in ('primary', 'reserve')]))
+
     async def test_stock_readback_and_post_stop_reset(self):
         blank = b'  - Selecting Override:\n    1                 \n  - Selects:\n'
         chosen = b'  - Selecting Override:\n    1   original      \n  - Selects:\n    1   v6-original   \n'
@@ -115,6 +158,21 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
         api.call = AsyncMock(side_effect=[b'', chosen])
         with self.assertRaisesRegex(runtime.Unavailable, 'unverified'):
             await api.change(GROUP, 'v6-original')
+
+    async def test_reserve_override_is_verified_by_tag(self):
+        group = relay_config()['groups'][0]
+        primary = b'  - Selecting Override:\n    1   relay-primary\n  - Selects:\n    1   relay-primary\n'
+        reserve = b'  - Selecting Override:\n    1   relay-reserve\n  - Selects:\n    1   relay-primary\n'
+        api = runtime.RoutingApi(9010)
+        api.call = AsyncMock(side_effect=[b'', reserve])
+        await api.change(group, 'relay-reserve')
+        self.assertEqual([entry.args for entry in api.call.await_args_list],
+                         [('bo', '-b', 'relay-balancer', 'relay-reserve'), ('bi', 'relay-balancer')])
+        api.call = AsyncMock(side_effect=[b'', primary])
+        with self.assertRaisesRegex(runtime.Unavailable, 'unverified'):
+            await api.change(group, 'relay-reserve')
+        with self.assertRaisesRegex(runtime.Unavailable, 'unexpected balancer candidates'):
+            runtime.parse_override(reserve.replace(b'Selects:\n    1   relay-primary', b'Selects:\n    1   relay-reserve'), group)
 
     async def test_http_403_is_required(self):
         writer = AsyncMock()
@@ -184,6 +242,7 @@ class HostTests(unittest.TestCase):
                      manager=self.manager, write_manager=self.write_manager,
                      main_owned_bindings=lambda config, group: [[11, 12], [11, 13]],
                      unit_paths=lambda: {self.system, self.vendor}, guard_binary=lambda: None,
+                     LEGACY_RELEASES=COMPAT['legacy']['releases'],
                      SHIPPED_ARTIFACTS={'legacy': self.legacy_pair, '1.6.60': self.legacy_pair,
                                         PANEL_RELEASE: self.current_pair})
         patcher = patch.multiple(host, create=True, **edits)
@@ -259,6 +318,70 @@ class HostTests(unittest.TestCase):
         self.assertEqual(restored['config'], installed['config'])
         with self.assertRaisesRegex(host.Refused, 'stale'):
             self.change(removed, '4', CONFIG)
+
+    def test_reserve_status_requires_matching_roles_bindings_and_invocation(self):
+        cfg = relay_config()
+        legacy_id = 'e' * 24
+        legacy = dict(GROUP, groupId=legacy_id)
+        cfg['groups'].append(legacy)
+        installed = self.change(self.request(), '1', cfg)
+        self.assertEqual(installed['config'], cfg)
+        paths = [dict(pathId='primary', family=4, ok=None), dict(pathId='reserve', family=4, ok=None)]
+        stale = dict(activePathId=None, activeFamily=None, observedAt=None, lastSwitchAt=None, paths=paths,
+                     controller='running')
+        self.assertEqual(self.request('status', groupId=GROUP_ID), stale)
+        observed = runtime.stamp()
+        samples = [dict(paths[0], ok=True), dict(paths[1], ok=False)]
+        sampled = dict(stale, activePathId='reserve', activeFamily=4, observedAt=observed, lastSwitchAt=observed,
+                       paths=samples)
+        legacy_sample = dict(activeFamily=6, lastSwitchAt=observed, observedAt=observed, controller='running',
+                             paths=[dict(family=6, ok=True), dict(family=4, ok=False)])
+        bindings = [[11, 12], [11, 13]]
+        status_path = self.runtime / 'status.json'
+
+        def publish(sample=sampled, invocation=INVOCATION, config_hash=None, proof=bindings):
+            state = dict(version=1, invocation=invocation,
+                         configSha256=config_hash or runtime.sha256(runtime.encode(cfg)).hexdigest(),
+                         groups={GROUP_ID: dict(status=sample, bindings=proof),
+                                 legacy_id: dict(status=legacy_sample, bindings=bindings)})
+            runtime.atomic_write(status_path, runtime.encode(state), 0o600)
+
+        publish()
+        self.assertEqual(self.request('status', groupId=GROUP_ID), sampled)
+        self.assertEqual(self.request('status', groupId=legacy_id), legacy_sample)
+        for invalid in (dict(sampled, activePathId='other'), dict(sampled, activePathId=None),
+                        dict(sampled, activeFamily=None), dict(sampled, activeFamily=6),
+                        dict(sampled, paths=samples[::-1]), dict(sampled, paths=[samples[0], samples[0]]),
+                        dict(sampled, paths=[dict(samples[0], ok=1), samples[1]]),
+                        dict(sampled, paths=[dict(samples[0], tag='private'), samples[1]]),
+                        dict(sampled, observedAt='2020-12-14T00:00:01.000Z')):
+            with self.subTest(status=invalid):
+                publish(invalid)
+                self.assertEqual(self.request('status', groupId=GROUP_ID), stale)
+        for mismatch in (dict(invocation='d' * 32), dict(config_hash='0' * 64), dict(proof=bindings[::-1])):
+            with self.subTest(proof=mismatch):
+                publish(**mismatch)
+                self.assertEqual(self.request('status', groupId=GROUP_ID), stale)
+        publish()
+        with patch.object(host, 'manager', side_effect=[self.manager(), dict(self.manager(), MainPID='124')]):
+            self.assertEqual(self.request('status', groupId=GROUP_ID), dict(stale, controller='unknown'))
+        self.change(installed, '2', cfg, running=False)
+        self.assertEqual(self.request('status', groupId=GROUP_ID), dict(stale, controller='stopped'))
+
+    def test_reserve_manifest_refusals_precede_manager_dispatch(self):
+        cfg = relay_config()
+        before = self.request()
+        for fields in (dict(pathId='v4'), dict(pathId='primary'), dict(priority=2), dict(family=6),
+                       dict(tag='relay-primary'), dict(probePort=31000)):
+            bad = deepcopy(cfg)
+            bad['groups'][0]['paths'][1].update(fields)
+            with self.subTest(fields=fields), self.assertRaisesRegex(host.Refused, 'invalid'):
+                self.change(before, '1', bad)
+        for release in ('legacy', '1.6.60'):
+            with self.subTest(release=release), self.assertRaisesRegex(host.Refused, 'invalid'):
+                self.change(before, '1', cfg, release=release)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.request(), before)
 
     def seed_predecessor(self, release='legacy'):
         self.package.mkdir(mode=0o755)

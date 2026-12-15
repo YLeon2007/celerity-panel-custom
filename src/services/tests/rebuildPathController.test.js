@@ -19,6 +19,12 @@ const config = { version: 1, apiPort: 9010, groups: [{
 }] };
 const absent = { bootId, generation: null, config: null, running: false, enabled: false, release: null };
 const ok = value => ({ code: 0, stdout: JSON.stringify(value) + '\n', stderr: '' });
+const relayConfig = (family = 4) => ({ version: 1, apiPort: config.apiPort, groups: [{
+    groupId, balancerTag: 'relay-balancer', returnDelaySec: 10, paths: [
+        { pathId: 'primary', tag: 'relay-primary', family, priority: 0, probePort: 31000 },
+        { pathId: 'reserve', tag: 'relay-reserve', family, priority: 1, probePort: 31001 },
+    ],
+}] });
 
 test('inspect, install, keep, update, remove and inverse use exact fenced generations', async () => {
     let state = absent;
@@ -160,6 +166,73 @@ test('status reply exposes only checked public fields and rejects extra or malfo
     await assert.rejects(client.status(groupId), { code: 'REBUILD_PATH_CONTROLLER_UNAVAILABLE' });
     await assert.rejects(client.status(groupId), { code: 'REBUILD_PATH_CONTROLLER_UNAVAILABLE' });
     await assert.rejects(client.status(groupId + '\n'), { code: 'REBUILD_PATH_GROUP_INVALID' });
+});
+
+test('Preview canonicalizes relay paths alongside a dual-stack group', () => {
+    for (const family of [4, 6]) {
+        const desired = relayConfig(family);
+        desired.groups.unshift({ ...config.groups[0], groupId: 'e'.repeat(24) });
+        desired.groups[1].paths.reverse();
+        const plan = planPathController(absent, desired);
+        assert.equal(plan.action, 'install');
+        assert.deepEqual(plan.config.groups, [relayConfig(family).groups[0], desired.groups[0]]);
+    }
+});
+
+test('Preview refuses malformed reserve manifests and historical runtime claims', () => {
+    for (const change of [
+        paths => { paths[1].pathId = 'v4'; },
+        paths => { paths[0].pathId = 'v6'; paths[1].pathId = 'v4'; },
+        paths => { paths[1].pathId = 'primary'; },
+        paths => { paths[1].priority = 2; },
+        paths => { paths[1].priority = 0; paths[0].priority = 1; },
+        paths => { paths[1].family = 6; },
+        paths => { paths[1].probePort = paths[0].probePort; },
+        paths => { paths[1].tag = paths[0].tag; },
+        paths => { paths.push({ pathId: 'extra', tag: 'extra', family: 4, priority: 2, probePort: 31002 }); },
+    ]) {
+        const desired = relayConfig();
+        change(desired.groups[0].paths);
+        assert.throws(() => planPathController(absent, desired), { code: 'REBUILD_PATH_GROUP_INVALID' }, change.toString());
+    }
+    for (const release of ['legacy', '1.6.60']) {
+        const bad = { ...absent, generation: '1'.repeat(32), config: relayConfig(), running: true, enabled: true, release };
+        assert.throws(() => planPathController(bad, config), { code: 'REBUILD_PATH_GROUP_INVALID' });
+    }
+});
+
+test('status distinguishes primary and reserve in either family', async () => {
+    let status;
+    const client = createPathController({ machineId, verify: async () => true, async execPinned(_command, { stdin }) {
+        assert.deepEqual(JSON.parse(stdin), { op: 'status', machineId, groupId });
+        return ok({ groupId, status });
+    } });
+    for (const family of [4, 6]) {
+        const sampled = { activeFamily: family, activePathId: 'reserve', lastSwitchAt: '2026-12-14T00:00:00.000Z',
+            observedAt: '2026-12-14T00:00:01.000Z', controller: 'running',
+            paths: [{ pathId: 'primary', family, ok: true }, { pathId: 'reserve', family, ok: false }] };
+        for (status of [sampled, { ...sampled, activePathId: 'primary' },
+            { ...sampled, activePathId: null, activeFamily: null }]) {
+            assert.deepEqual(await client.status(groupId), status);
+        }
+        for (const controller of ['running', 'stopped', 'unknown']) {
+            status = { ...sampled, controller, activePathId: null, activeFamily: null, lastSwitchAt: null,
+                observedAt: null, paths: sampled.paths.map(path => ({ ...path, ok: null })) };
+            assert.deepEqual(await client.status(groupId), status);
+        }
+        for (status of [
+            { ...sampled, activeFamily: family === 4 ? 6 : 4 }, { ...sampled, activePathId: 'other' },
+            { ...sampled, activePathId: null }, { ...sampled, activeFamily: null },
+            { ...sampled, observedAt: null }, { ...sampled, controller: 'stopped' },
+            { ...sampled, paths: [...sampled.paths].reverse() },
+            { ...sampled, paths: [sampled.paths[0], sampled.paths[0]] },
+            { ...sampled, paths: [sampled.paths[0], { family, ok: true }] },
+            { ...sampled, paths: [sampled.paths[0], { ...sampled.paths[1], tag: 'private' }] },
+            { ...sampled, paths: [sampled.paths[0], { ...sampled.paths[1], ok: 1 }] },
+        ]) {
+            await assert.rejects(client.status(groupId), { code: 'REBUILD_PATH_CONTROLLER_UNAVAILABLE' });
+        }
+    }
 });
 
 test('the exact SSH receiver loads the packaged Python and refuses an empty frame', async () => {

@@ -17,6 +17,7 @@ XRAY = '/usr/local/bin/xray'
 MAX_CONFIG = 65536
 MAX_GROUPS = 32
 MAX_PATHS = 64
+RELAY_PATH_IDS = ('primary', 'reserve')
 # Keep two independent samples. A failed path must not consume the whole
 # polling period twice before a warm standby can be selected.
 PERIOD = 0.625
@@ -55,7 +56,11 @@ def decode(data):
     return json.loads(data, object_pairs_hook=pairs)
 
 
-def config_for(raw):
+def has_relay_ids(paths):
+    return tuple(path['pathId'] for path in paths) == RELAY_PATH_IDS
+
+
+def config_for(raw, allow_relay=True):
     if not (keys(raw, 'version', 'apiPort', 'groups') and type(raw['version']) is int and raw['version'] == 1
             and bounded(raw['apiPort'], 1, 65535) and type(raw['groups']) is list
             and 0 < len(raw['groups']) <= MAX_GROUPS):
@@ -84,7 +89,12 @@ def config_for(raw):
             priorities.add(path['priority'])
             tags.add(path['tag'])
             ports.add(path['probePort'])
-        canonical.append(dict(group, paths=sorted(group['paths'], key=lambda path: path['priority'])))
+        paths = sorted(group['paths'], key=lambda path: path['priority'])
+        if path_ids.intersection(RELAY_PATH_IDS) or len({path['family'] for path in paths}) != len(paths):
+            if not (allow_relay and has_relay_ids(paths) and [path['priority'] for path in paths] == [0, 1]
+                    and paths[0]['family'] == paths[1]['family']):
+                raise ValueError('invalid relay paths')
+        canonical.append(dict(group, paths=paths))
     if len(tags) > MAX_PATHS or tags & balancers:
         raise ValueError('invalid node scope')
     return dict(raw, groups=sorted(canonical, key=lambda group: group['groupId']))
@@ -95,10 +105,22 @@ def stamp():
 
 
 def status_for(group, controller, observed=None, switched=None, selected=None, checks=None):
-    return dict(activeFamily=selected['family'] if selected else None, lastSwitchAt=switched,
-                observedAt=observed, controller=controller,
-                paths=[dict(family=p['family'], ok=checks[p['pathId']] if checks is not None else None)
-                       for p in group['paths']] if group else [dict(family=f, ok=None) for f in (6, 4)])
+    relay = group is not None and has_relay_ids(group['paths'])
+    paths: list[dict] = []
+    if group is None:
+        paths = [dict(family=family, ok=None) for family in (6, 4)]
+    else:
+        for path in group['paths']:
+            path_id = path['pathId']
+            sample = dict(family=path['family'], ok=checks[path_id] if checks is not None else None)
+            if relay:
+                sample['pathId'] = path_id
+            paths.append(sample)
+    status = dict(activeFamily=selected['family'] if selected else None, lastSwitchAt=switched,
+                  observedAt=observed, controller=controller, paths=paths)
+    if relay:
+        status['activePathId'] = selected['pathId'] if selected else None
+    return status
 
 
 def atomic_write(path, data, mode, durable=False):

@@ -15,11 +15,12 @@ import sys
 import time
 
 from rebuildPathControllerRuntime import (DIRECTORY, FRESH_SEC, HEX24, HEX32, ISO, MAX_CONFIG, RUNTIME, XRAY,
-                                          atomic_write, config_for, decode, encode, keys, matches, probe_bindings,
-                                          status_for, sync_dir)
+                                          atomic_write, config_for, decode, encode, has_relay_ids, keys, matches,
+                                          probe_bindings, status_for, sync_dir)
 
 # The SSH bootstrap supplies only pairs from the panel package.
 SHIPPED_ARTIFACTS: dict
+LEGACY_RELEASES: list
 
 
 UNIT_NAME = 'c3-path-controller.service'
@@ -227,7 +228,7 @@ def inspect(boot, paths, staged=False):
                 expected_runtime, expected_unit = artifacts_for(release)
                 config_bytes = read_fixed(CONFIG, 0o644, MAX_CONFIG)
                 try:
-                    config = config_for(decode(config_bytes))
+                    config = config_for(decode(config_bytes), allow_relay=release not in LEGACY_RELEASES)
                 except (ValueError, RecursionError) as error:
                     raise Refused('foreign') from error
                 require(config_bytes == encode(config) and read_fixed(PROGRAM, 0o644, 65536) == expected_runtime)
@@ -444,14 +445,27 @@ def status(boot, paths, group_id):
         sample = state['groups'][group_id]
         require(keys(sample, 'status', 'bindings') and sample['bindings'] == main_owned_bindings(config, group))
         data = sample['status']
-        require(keys(data, 'activeFamily', 'lastSwitchAt', 'observedAt', 'paths', 'controller')
+        relay = has_relay_ids(group['paths'])
+        status_fields = ('activeFamily', 'lastSwitchAt', 'observedAt', 'paths', 'controller')
+        path_fields = ('family', 'ok')
+        if relay:
+            status_fields += ('activePathId',)
+            path_fields += ('pathId',)
+        require(keys(data, *status_fields)
                 and data['controller'] == 'running' and matches(ISO, data['observedAt'])
                 and (data['lastSwitchAt'] is None or matches(ISO, data['lastSwitchAt'])) and type(data['paths']) is list
                 and len(data['paths']) == len(group['paths']))
         for observed, expected in zip(data['paths'], group['paths']):
-            require(keys(observed, 'family', 'ok') and observed['family'] == expected['family']
+            require(keys(observed, *path_fields) and type(observed['family']) is int
+                    and observed['family'] == expected['family']
+                    and (not relay or observed['pathId'] == expected['pathId'])
                     and (type(observed['ok']) is bool or observed['ok'] is None))
-        require(data['activeFamily'] is None or any(data['activeFamily'] == p['family'] for p in group['paths']))
+        family = data['activeFamily']
+        if family is None:
+            require(not relay or data['activePathId'] is None)
+        else:
+            require(type(family) is int and any(family == p['family'] and
+                    (not relay or data['activePathId'] == p['pathId']) for p in group['paths']))
         age = time.time() - datetime.fromisoformat(data['observedAt'].replace('Z', '+00:00')).timestamp()
         require(-1 <= age <= FRESH_SEC)
         current = manager()
@@ -498,7 +512,10 @@ def request(frame):
             require(not to['running'] and not to['enabled'] and to['release'] is None, 'invalid')
         else:
             artifacts_for(to['release'], 'invalid')
-            to = dict(to, config=config_for(to['config']))
+            try:
+                to = dict(to, config=config_for(to['config'], allow_relay=to['release'] not in LEGACY_RELEASES))
+            except ValueError as error:
+                raise Refused('invalid') from error
             preflight()
         return transition(boot, paths, before, dict(to, bootId=boot))
     finally:
