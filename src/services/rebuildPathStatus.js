@@ -3,12 +3,14 @@
 const { isDeepStrictEqual } = require('node:util');
 const { mainCardIdentity, mainCardBinding, MAIN_CARD_SELECT } = require('./rebuildMainAuthority');
 const { matchesPathGroup, validReturnDelay } = require('./rebuildPathGroup');
+const { reserveMarker } = require('./rebuildRelayReserveTopology');
 const transport = require('./rebuildTransport');
 
-const LINK_SELECT = '_id active lifecycle.state rebuildDelete rebuildApplyEpoch rebuildAppliedPathGroup';
+const LINK_SELECT = '_id active lifecycle.state rebuildDelete rebuildApplyEpoch rebuildAppliedPathGroup rebuildAppliedRelayReserve rebuildApplied.mode rebuildApplied.protocol rebuildApplied.listener';
 const NODE_SELECT = `${MAIN_CARD_SELECT} ssh.password ssh.privateKey`;
 const READ = { maxTimeMS: 2000, timeoutMS: 2000, readPreference: 'primary', readConcern: { level: 'majority' } };
 const FAMILIES = [6, 4];
+const RELAY_PATHS = ['primary', 'reserve'];
 const publicVersion = value => typeof value === 'string' && value.length <= 128 &&
     /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?(?![\s\S])/.test(value);
 const isLinkId = value => typeof value === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(value);
@@ -28,7 +30,25 @@ function appliedGroupSubject(row) {
 
 function appliedSubject(row) {
     if (row?.active !== true || row.rebuildDelete || row.lifecycle) return;
+    if (row.rebuildAppliedRelayReserve != null) {
+        return row.rebuildAppliedPathGroup == null ? appliedReserveSubject(row) : undefined;
+    }
     return appliedGroupSubject(row);
+}
+
+function appliedReserveSubject(row) {
+    if (row.rebuildAppliedRelayReserve == null) return;
+    const groupId = String(row._id);
+    const receipt = row.rebuildApplied;
+    const sourceNodeId = String(receipt?.listener);
+    const epoch = row.rebuildApplyEpoch;
+    if (!isLinkId(groupId) || !isLinkId(sourceNodeId) || receipt?.mode !== 'reverse' || receipt.protocol !== 'vless'
+        || typeof epoch !== 'string' || !/^[a-f0-9]{32}$/.test(epoch)) return;
+    try {
+        const reserve = reserveMarker(row.rebuildAppliedRelayReserve);
+        if (new Set([groupId, reserve.inboundLinkId, reserve.outboundLinkId]).size !== 3 || reserve.nodeId === sourceNodeId) return;
+        return { groupId, sourceNodeId, epoch, reserve };
+    } catch { /* A malformed applied receipt has no status subject. */ }
 }
 
 function projectController(snapshot, expected) {
@@ -94,13 +114,24 @@ function timestamp(value) {
     return Number.isFinite(time) ? new Date(time).toISOString() : null;
 }
 
-function projectPathStatus(raw, now = Date.now()) {
+function projectPathStatus(raw, now = Date.now(), relayReserve = false) {
     const controller = ['running', 'stopped'].includes(raw?.controller) ? raw.controller : 'unknown';
     const observedAt = timestamp(raw?.observedAt);
     const age = observedAt === null ? Infinity : now - Date.parse(observedAt);
     // Same freshness and clock skew bounds as the map and link card.
     const fresh = controller === 'running' && age >= -5000 && age <= 30_000;
     const samples = fresh && Array.isArray(raw.paths) ? raw.paths : [];
+    if (relayReserve) {
+        const family = samples[0]?.family;
+        const paths = RELAY_PATHS.map(pathId => samples.find(sample => sample?.pathId === pathId));
+        const valid = samples.length === paths.length && FAMILIES.includes(family) &&
+            paths.every(path => path?.family === family && [null, true, false].includes(path.ok));
+        const selected = valid && raw.activeFamily === family && paths.find(path => path.pathId === raw.activePathId && path.ok === true);
+        return { activePathId: selected ? selected.pathId : null, activeFamily: selected ? family : null,
+            lastSwitchAt: timestamp(raw?.lastSwitchAt), observedAt, controller,
+            paths: RELAY_PATHS.map((pathId, index) => ({ pathId, family: valid ? family : null,
+                ok: valid ? paths[index].ok : null })) };
+    }
     const paths = FAMILIES.map(family => {
         const matches = samples.filter(sample => sample?.family === family);
         const ok = matches.length === 1 ? matches[0].ok : null;
@@ -118,16 +149,18 @@ async function readPathStatus({ Link, Node, linkId }) {
     // is still live. Address the controller using the settled receipt alone.
     const subject = appliedSubject(link);
     if (!subject) return projectPathStatus();
+    const project = raw => projectPathStatus(raw, Date.now(), Boolean(subject.reserve));
+    const eligible = node => eligibleSource(node) && (!subject.reserve || node.cascadeRole === 'portal');
     const loadNode = () => Node.findById(subject.sourceNodeId).select(NODE_SELECT).setOptions(READ).lean();
     try {
         const node = await loadNode();
-        if (!eligibleSource(node)) return projectPathStatus();
+        if (!eligible(node)) return project();
         const identity = mainCardIdentity(node);
-        if (!identity.machineId || !identity.sshHostKeySha256) return projectPathStatus();
+        if (!identity.machineId || !identity.sshHostKeySha256) return project();
         const binding = cardBinding(node);
         const verify = async () => {
             const current = await loadNode();
-            if (!eligibleSource(current) || !isDeepStrictEqual(cardBinding(current), binding)) {
+            if (!eligible(current) || !isDeepStrictEqual(cardBinding(current), binding)) {
                 throw new Error('REBUILD_MAIN_AUTHORITY_UNPROVED');
             }
             return true;
@@ -141,11 +174,11 @@ async function readPathStatus({ Link, Node, linkId }) {
             await connection.close();
         }
         const [current] = await Promise.all([loadLink(), verify()]);
-        if (!isDeepStrictEqual(appliedSubject(current), subject)) return projectPathStatus();
-        return projectPathStatus(raw);
+        if (!isDeepStrictEqual(appliedSubject(current), subject)) return project();
+        return project(raw);
     } catch {
         // Transport and credential-bearing errors never leave this read path.
-        return projectPathStatus();
+        return project();
     }
 }
 

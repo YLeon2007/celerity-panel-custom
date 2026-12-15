@@ -67,7 +67,7 @@ function fixture(t) {
                         await verify();
                         state.inStatus?.();
                         if (state.statusError) throw Error(sentinel);
-                        return status;
+                        return state.status;
                     },
                 };
             },
@@ -196,4 +196,44 @@ test('path status closes the transport on attestation and status failures and re
     state.closeError = true;
     assert.deepEqual((await get()).json, unknown);
     assert.equal(calls.filter(entry => entry === 'close').length, 3);
+});
+
+test('mounted path status reports independent applied relay roles through a draft removal', async t => {
+    const { state, calls, get } = fixture(t);
+    const [relay, inbound, outbound] = Array.from({ length: 3 }, () => new ObjectId());
+    const marker = { nodeId: relay, inboundLinkId: inbound, outboundLinkId: outbound };
+    Object.assign(state.row, { mode: 'reverse', status: 'pending', rebuildAppliedPathGroup: null,
+        rebuildApplied: { mode: 'reverse', protocol: 'vless', listener: source }, rebuildRelayReserve: marker });
+    state.node.cascadeRole = 'portal';
+    assert.deepEqual((await get()).json, unknown);
+    assert.equal(calls.includes('open'), false);
+
+    state.row.rebuildAppliedRelayReserve = marker;
+    delete state.row.rebuildRelayReserve;
+    state.status = { ...state.status, activePathId: 'reserve', activeFamily: 4,
+        paths: [{ pathId: 'primary', family: 4, ok: false }, { pathId: 'reserve', family: 4, ok: true, private: sentinel }] };
+    const result = await get();
+    assert.equal(result.status, 200);
+    assert.equal(result.headers['cache-control'], 'no-store');
+    assert.deepEqual(result.json, { activePathId: 'reserve', activeFamily: 4, lastSwitchAt: state.status.lastSwitchAt,
+        observedAt: state.status.observedAt, controller: 'running',
+        paths: [{ pathId: 'primary', family: 4, ok: false }, { pathId: 'reserve', family: 4, ok: true }] });
+
+    state.status.observedAt = new Date(Date.now() - 31_000).toISOString();
+    const stale = (await get()).json;
+    assert.equal(stale.activePathId, null);
+    assert.deepEqual(stale.paths, [{ pathId: 'primary', family: null, ok: null },
+        { pathId: 'reserve', family: null, ok: null }]);
+    state.status.observedAt = new Date().toISOString();
+    state.status.paths[1].family = 6;
+    assert.equal((await get()).json.activePathId, null);
+    state.status.paths[1].family = 4;
+
+    state.inStatus = () => { state.row.rebuildAppliedRelayReserve = null; };
+    const raced = (await get()).json;
+    assert.equal(raced.activePathId, null);
+    assert.deepEqual(raced.paths, stale.paths);
+    calls.length = 0;
+    assert.deepEqual((await get()).json, unknown);
+    assert.deepEqual(calls, ['row']);
 });
