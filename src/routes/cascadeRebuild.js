@@ -41,6 +41,7 @@ const {INVALID_KCP_LINK_SETTINGS}=require('../services/cascadeDraftTransport');
 const {saveRebuildDraft}=require('../services/rebuildDraftLink');
 const {readPublicationDraft,savePublicationDraft,INVALID:publicationInvalid,
     UNSUPPORTED:publicationUnsupported,STALE:publicationStale}=require('../services/rebuildPublicationDraft');
+const {readRelayReserveDraft,saveRelayReserveDraft}=require('../services/rebuildRelayReserveDraft');
 const {isRebuildEnabled}=require('../services/rebuildMode');
 const publicationCodes=new Set([publicationInvalid,publicationUnsupported,publicationStale]);
 const {exitRefusalForError,PORTAL_EXIT_INVALID}=require('../services/rebuildExit');
@@ -338,6 +339,7 @@ function formatOperationRefusal(req,res,error){
 // Mounted ONLY in rebuild, behind regular requireAuth. API key credentials are
 // scope checked; session writes also need the panel's actual CSRF token.
 function routerForRebuild({env=process.env,service=createRebuildService({env}),Link=require('../models/cascadeLinkModel'),Node=require('../models/hyNodeModel'),
+    State=require('../modules/relay-l2tp/models/relayL2tpStateModel'),
     operations=createRebuildOperationStore(),operationSessionSecret}={}){
  const router=express.Router(), write=[requireScope('nodes:write'),(req,res,next)=>req.apiKey?next():requirePanelCsrf(req,res,next)], read=requireScope('nodes:read');
  // Process-local, session-bound observations. Active IDs remain until work
@@ -488,19 +490,31 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     return res.json({csrfRequired:true,csrfToken:issuePanelCsrfToken(req)});
  });
  const lockNoStore=(req,res,next)=>{res.set('Cache-Control','no-store');res.removeHeader('Access-Control-Allow-Origin');next();};
+ const draftOrigin=(req,res,next)=>{
+    if(!req.apiKey&&(!originMatchesHost(req)||![undefined,'same-origin'].includes(req.get('Sec-Fetch-Site'))))
+        return res.sendStatus(403);
+    next();
+ };
+ if(isRebuildEnabled(env)&&env.C3_REBUILD_RELAY_RESERVE==='1'){
+    const path='/rebuild/relay-reserve/:id', models={Node,Link,State};
+    const selected=req=>{
+        if(!objectId(req.params.id))throw fail('REBUILD_INVALID_REQUEST');
+        return req.params.id.toLowerCase();
+    };
+    router.get(path,lockNoStore,read,draftOrigin,wrap(req=>readRelayReserveDraft(models,selected(req))));
+    router.put(path,lockNoStore,...write,draftOrigin,wrap(req=>{
+        if(!req.is('application/json'))throw fail('REBUILD_INVALID_REQUEST');
+        return saveRelayReserveDraft({service,...models},selected(req),req.body);
+    }));
+ }
  if(isRebuildEnabled(env)){
     const path='/rebuild/portals/:id/publication';
     const publicationModels=req=>{
         if(!objectId(req.params.id))throw fail(publicationInvalid);
         return {Node,Link,portalId:req.params.id.toLowerCase()};
     };
-    const publicationOrigin=(req,res,next)=>{
-        if(!req.apiKey&&(!originMatchesHost(req)||![undefined,'same-origin'].includes(req.get('Sec-Fetch-Site'))))
-            return res.sendStatus(403);
-        next();
-    };
-    router.get(path,lockNoStore,read,publicationOrigin,wrap(req=>readPublicationDraft(publicationModels(req))));
-    router.put(path,lockNoStore,...write,publicationOrigin,wrap(req=>{
+    router.get(path,lockNoStore,read,draftOrigin,wrap(req=>readPublicationDraft(publicationModels(req))));
+    router.put(path,lockNoStore,...write,draftOrigin,wrap(req=>{
         if(!req.is('application/json'))throw fail(publicationInvalid);
         return savePublicationDraft({service,...publicationModels(req)},req.body);
     }));

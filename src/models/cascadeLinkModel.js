@@ -29,6 +29,12 @@ const appliedLinkSchema = new mongoose.Schema({
     uuid: { type: String, match: /^\S+$/, required: true },
 }, { _id: false, versionKey: false, strict: 'throw' });
 
+const relayReserveSchema = new mongoose.Schema({
+    nodeId: { type: mongoose.Schema.Types.ObjectId, ref: 'HyNode', required: true },
+    inboundLinkId: { type: mongoose.Schema.Types.ObjectId, ref: 'CascadeLink', required: true },
+    outboundLinkId: { type: mongoose.Schema.Types.ObjectId, ref: 'CascadeLink', required: true },
+}, { _id: false, versionKey: false, strict: 'throw' });
+
 const reverseObservationSchema = new mongoose.Schema({
     version: { type: Number, enum: [1], required: true },
     generation: { type: String, match: /^[a-f0-9]{64}$/, required: true },
@@ -62,6 +68,7 @@ function hideRebuildSecrets(_doc, row) {
     delete row._rebuildVless;
     delete row.rebuildApplied;
     delete row.rebuildAppliedPathGroup;
+    delete row.rebuildAppliedRelayReserve;
     delete row.rebuildDesiredEdited;
     delete row.rebuildApplyEpoch;
     delete row.rebuildAppliedMainSha256;
@@ -149,6 +156,10 @@ const cascadeLinkSchema = new mongoose.Schema({
     rebuildTlsServerName: { type: String, default: undefined },
     // Rebuild selects a node; the scoped graph resolves the current tunnel.
     rebuildExit: { type: rebuildExitSchema, default: undefined, validate: value => value === null || value.nodeId !== undefined },
+    // Dedicated P→R and R→G rows are owned by the primary P→M anchor.
+    rebuildRelayReserve: { type: relayReserveSchema, default: undefined },
+    rebuildRelayReserveFor: { type: mongoose.Schema.Types.ObjectId, ref: 'CascadeLink' },
+    rebuildAppliedRelayReserve: { type: relayReserveSchema, select: false, default: undefined },
     // Publication Save allocates this ID. Unconfigured links have no ID.
     routeId: { type: Number, validate: value => value === null || isValidRouteId(value), cast(value) {
         if (!isValidRouteId(value)) throw new mongoose.Error.CastError('Number', value, 'routeId');

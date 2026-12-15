@@ -17,6 +17,7 @@ const realityFields=['realitySni','realityFingerprint'];
 const nativeFields=['tunnelPort',...realityFields];
 const draftMetadata=['name','autoDeploy'];
 const draftMarkers=['status','rebuildDesiredEdited','rebuildReverseObservation'];
+const reserveFields=new Set(['rebuildRelayReserve','rebuildRelayReserveFor','rebuildAppliedRelayReserve']);
 // Keep the input vocabulary aligned with the embedded link delta validator.
 const fingerprints=new Set('chrome firefox safari ios android edge 360 qq random randomized'.split(' '));
 const dnsLabel=/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?![\s\S])/;
@@ -50,12 +51,14 @@ function endpoint(body, alias, path, previous) {
 // One draft writer for REST and MCP. Keep the original Apply lock around all
 // DB reads and persistence, and never dispatch Apply from a draft write.
 async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},outcome={}) {
+ if(Object.keys(b).some(key=>reserveFields.has(key.split('.')[0])))throw fail('REBUILD_INVALID_REQUEST');
  return service.locks.run(async verify=>{
     const editing=linkId!==undefined;
     if(editing&&!objectId(linkId))throw fail('REBUILD_INVALID_REQUEST');
     const selector=inputExit(b);
     const link=editing?await Link.findById(linkId).select('+rebuildReverseObservation'):new Link({tunnelUuid:crypto.randomUUID(),rebuildApplied:null,tunnelEncryption:'vless-enc'});
     if(!link)throw fail('REBUILD_LINK_NOT_FOUND');
+    if(editing&&link.rebuildRelayReserveFor!==undefined)throw fail('REBUILD_EXIT_IN_USE');
     const initial=editing?snapshot(link):undefined;
     if(Object.hasOwn(b,'active')&&typeof b.active!=='boolean')throw fail('REBUILD_INVALID_REQUEST');
     if(b.active===false){
