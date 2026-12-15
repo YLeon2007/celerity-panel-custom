@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.6.61.1 — Служба Xray от пользователя xray / Xray unit running as the xray user
+## v1.6.62 — Служба Xray от пользователя xray / Xray unit running as the xray user
 
 ### RU
 
