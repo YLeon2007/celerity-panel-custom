@@ -269,7 +269,7 @@ async function runGraph(d, req, retire = false) {
             const inputs=rows=>singleton?rows.filter(row=>incidentTo(row,req.nodeId)):scopedRows(rows);
             const links=retirement?.links ?? (singleton?[]:scopedRows(inventory));
             const checkInactive=rows=>{
-                if((observation||nodeSelected&&!singleton)&&rows.some(row=>row.active===false&&!unappliedDraft(row)&&
+                if((observation||req.captureAppliedProfileScope||nodeSelected&&!singleton)&&rows.some(row=>row.active===false&&!unappliedDraft(row)&&
                     nodes.some(node=>incidentTo(row,node))))throw fail('REBUILD_CONFLICTING_LINK_LIFECYCLE');
             };
             checkInactive(inventory);
@@ -310,6 +310,11 @@ async function runGraph(d, req, retire = false) {
                 await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor,removalPlan,removed));
             const publicationChanges=cascadePublication?.changes??[];
             const publicationChanged=publicationChanges.length>0;
+            if (req.captureAppliedProfileScope) {
+                if (!req.preview || !explicitAnchor || removed.length || publicationChanged ||
+                    !d.captureAppliedProfileScope) throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+                return d.captureAppliedProfileScope(session => checkSnapshot(true, session));
+            }
             if(publicationPreview&&!publicationChanged&&!ipv6Refusal)throw fail('REBUILD_PUBLICATION_STALE');
             function refuseIpv6({code,checks},nodes=[]){
                 const result={allowed:false,nodes,ipv6Refusal:code,ipv6Checks:checks,...(exactRemoval&&{removal:true})};

@@ -1509,15 +1509,34 @@ for (const pinned of [true, false]) test(`mounted dual-stack edit isolates ${pin
     const mounted = await mountStockScoped(t, () => assert.fail('selector writer'), {
         business: true, fixture, faults: { state: { node: sibling._id, fields: state }, attestOptions, stateReads },
     });
-    const {createAppliedLinkScopeSnapshot,COLLECTION}=require('../../services/rebuildShortLinkScope');
-    const nodes=[...mounted.store.current.nodes.values()].map(row=>BSON.deserialize(raw(row)));
-    const links=[...mounted.store.current.links.values()].map(row=>BSON.deserialize(raw(row)));
-    const opening=links.find(row=>String(row._id)===String(desired._id));
-    for(const key of ['dualStack','pathGroup','returnDelaySec','rebuildDesiredEdited'])delete opening[key];
-    opening.status='deployed';
-    const snapshot=createAppliedLinkScopeSnapshot({nodes,links,observed:[...mounted.bySlot.values()],composition:fixture.composition});
-    mounted.store.current[COLLECTION].set(snapshot._id,snapshot);
-    const linkId=String(desired._id);
+    const { COLLECTION } = require('../../services/rebuildShortLinkScope');
+    const linkId = String(desired._id);
+    const initialDraft = mounted.store.current.links.get(linkId);
+    const pending = await mounted.send('/rebuild/applied-profile-snapshot', { linkId });
+    assert.equal(pending.status, 409);
+    assert.equal(mounted.store.current[COLLECTION].size, 0);
+    assert.deepEqual(attestOptions, []);
+    assert.deepEqual(stateReads, []);
+    const opening = { ...initialDraft, status: 'deployed' };
+    for (const key of ['dualStack', 'pathGroup', 'returnDelaySec', 'rebuildDesiredEdited']) delete opening[key];
+    mounted.store.current.links.set(linkId, opening);
+    const baseline = [...mounted.bySlot.values()].map(row => [row.sha256, ...row.native]);
+    const bridge = mounted.bySlot.get(`${gateway._id}:bridge`);
+    const appliedDigest = bridge.sha256;
+    bridge.sha256 = 'f'.repeat(64);
+    const drift = await mounted.send('/rebuild/applied-profile-snapshot', { linkId });
+    assert.equal(drift.status, 409);
+    assert.equal(mounted.store.current[COLLECTION].size, 0);
+    bridge.sha256 = appliedDigest;
+    const prepared = await mounted.send('/rebuild/applied-profile-snapshot', { linkId });
+    assert.equal(prepared.status, 200, prepared.body.error?.code);
+    assert.deepEqual(prepared.body, { status: 'prepared' });
+    assert.equal(mounted.store.current[COLLECTION].size, 1);
+    assert.deepEqual([...mounted.bySlot.values()].map(row => [row.sha256, ...row.native]), baseline);
+    assert.equal(mounted.owner, undefined);
+    mounted.store.current.links.set(linkId, initialDraft);
+    attestOptions.length = 0;
+    stateReads.length = 0;
     const affected=[relay._id,gateway._id].sort();
     const others=()=>[...mounted.bySlot.values()].filter(({nodeId})=>!affected.includes(nodeId))
         .map(({sha256,native})=>[sha256,...native]);

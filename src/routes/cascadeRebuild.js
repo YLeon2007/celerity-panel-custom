@@ -669,6 +669,14 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     });
     return res.status(202).json(accepted);
  });
+ router.post('/rebuild/applied-profile-snapshot', ...write, wrap(async (req, outcome) => {
+    outcome.preview = true;
+    const { body } = req;
+    if (!req.is('application/json') || !body || Object.getPrototypeOf(body) !== Object.prototype ||
+        Object.keys(body).length !== 1 || !objectId(body.linkId)) throw fail('REBUILD_INVALID_REQUEST');
+    if (typeof service.prepareAppliedProfileSnapshot !== 'function') throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    return service.prepareAppliedProfileSnapshot(body.linkId);
+ }));
  router.post('/rebuild/preview',...write,wrap(async(req,outcome)=>{
     outcome.preview=true;
     watch(req,outcome,'preview',req.get('X-Rebuild-Operation-Id'));
