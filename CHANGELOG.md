@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.6.61.1 — Служба Xray от пользователя xray / Xray unit running as the xray user
+
+### RU
+
+- Правка связи на закреплённом пути (`dualStack`, IPv4 ↔ IPv6, порт, REALITY) теперь проходит и на узлах, где служба Xray запущена от пользователя `xray`, как её ставит официальный установщик Xray. Раньше Preview отказывал с `REBUILD_ORDINARY_SCOPED_WINDOW_READINESS`. Служба от `root` или другого пользователя по-прежнему отклоняется.
+
+### EN
+
+- Scoped link edits on a pinned path (`dualStack`, IPv4 ↔ IPv6, port, REALITY) now work on nodes whose Xray unit runs as the `xray` user created by the official Xray installer. Preview previously refused with `REBUILD_ORDINARY_SCOPED_WINDOW_READINESS`. Units running as `root` or any other user are still refused.
+
 ## v1.6.61 — Быстрый Preview/Apply и правки отдельных цепочек / Faster Preview/Apply and scoped link edits
 
 ### RU

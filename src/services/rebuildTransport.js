@@ -259,7 +259,9 @@ def unit_state(stack, system_fd, profile, path, unit, active=False):
     assert observe(['list-jobs', '--no-legend', '--plain']) == ''
     row = show(unit, UNIT)
     assert row['LoadState'] == 'loaded' and row['NeedDaemonReload'] == 'no' and row['ControlPID'] == '0'
-    assert row['Type'] == 'simple' and row['KillMode'] == 'control-group' and row['User'] == 'nobody'
+    # Panel-installed units run as nobody; the official Xray installer uses its
+    # own unprivileged xray account. Both are accepted, root/other users are not.
+    assert row['Type'] == 'simple' and row['KillMode'] == 'control-group' and row['User'] in ('nobody', 'xray')
     assert row['WorkingDirectory'] in ('', '/')
     assert not any(row.get(key) for key in EMPTY) and all(row[key] == 'none' for key in NONE)
     assert all(row[key] == 'no' for key in NO)

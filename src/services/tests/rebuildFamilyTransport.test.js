@@ -98,6 +98,8 @@ props = {'Id': name, 'Job': '', 'LoadState': 'loaded', 'ActiveState': 'active', 
          'PrivateNetwork': 'no', 'PrivateTmp': 'no', 'PrivateMounts': 'no', 'FailureAction': 'none', 'SuccessAction': 'none',
          'StartLimitAction': 'none', 'JobTimeoutAction': 'none', 'StopWhenUnneeded': 'no',
          'RefuseManualStart': 'no', 'RefuseManualStop': 'no', 'User': 'nobody'}
+if mode in ('user-xray', 'user-root', 'user-other') and name == unit:
+    props['User'] = {'user-xray': 'xray', 'user-root': 'root', 'user-other': 'www-data'}[mode]
 if name in profiles:
     config = root / profiles[name][1:]
     if mode == 'exec' and name == unit:
@@ -242,6 +244,13 @@ test('family preflight checks the running unit and agent without staging or rest
     assert.equal(await check(),'main-writer');
     f.mode('failed');
     assert.equal(await check(),false);
+    // The official Xray installer runs the unit as its own xray account.
+    f.mode('user-xray');
+    assert.equal(await check(),true);
+    for (const other of ['user-root', 'user-other']) {
+        f.mode(other);
+        assert.equal(await check(),false);
+    }
     assert.equal(stamp(f.path),generation);
     assert.deepEqual(f.calls(),[]);
 });
