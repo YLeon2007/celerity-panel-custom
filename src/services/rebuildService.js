@@ -1135,7 +1135,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const stageLinkSnapshot=async(session,observed)=>{
                     const fresh=await Link.find({_id:{$in:links.map(row=>row._id)}},null,fullLinkRead)
                         .read('primary').session(session).lean();
-                    await linkSnapshots.stage({nodes,links:fresh,observed,composition:snapshotInput,session});
+                    await linkSnapshots.stage({nodes,links:fresh,observed,composition:snapshotInput,
+                        candidates:compose(snapshotInput),session});
                 };
                 const linkSnapshotCandidate=linkSnapshots&&scopedMain&&!nodeSelected&&!exactRemoval&&!plan&&
                     !retire&&!req.remove&&!removed.length&&!transit?.blocked&&anchor?.rebuildDesiredEdited===true&&
@@ -1335,8 +1336,6 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                                 const pins = await observeProfilePins(transport);
                                 for (const [index, profile] of ['main', 'bridge'].entries()) {
                                     const [sha256, generation] = pins[index];
-                                    const candidate = candidates.find(row => row.nodeId === nodeId && row.profile === profile);
-                                    if (!candidate || profileSha256(profileBytes(candidate.config)) !== sha256) throw scopeError();
                                     observed.push({ nodeId, profile, sha256, generation });
                                 }
                             }
@@ -1351,7 +1350,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             await checkLinksSettled(links, session);
                             await checkClientAuthority(true, { membershipWindow: true, session });
                             // The full DB component is still fenced. Use only independently read pins.
-                            preparedSnapshot = await linkSnapshots.stage({ nodes, links, observed, composition, session });
+                            preparedSnapshot = await linkSnapshots.stage({ nodes, links, observed, composition, candidates, session });
                             await verifyLock({ session });
                         });
                         await verifyApply();

@@ -159,16 +159,64 @@ function compositionHints({ dialerVersions = new Map(), bridgesWithClientInbound
         followRelayStates: relayComposition(followRelayStates, cards) };
 }
 
+// DIRECT Install can leave a source link's pre-Install MAIN receipt in Mongo.
+// Reproduce the one stock MAIN-only transformation from that pinned image.
+// Both the normal composer and the installer must describe the same result.
+function proveInstalledMain({ row, cards, sourcePins, composition, candidates, rawPins }) {
+    const { nodeId, profile, sha256 } = row;
+    const states = composition.followRelayStates ?? [];
+    const state = states.find(entry => String(entry.node) === nodeId);
+    const priorPins = sourcePins.get(nodeId);
+    need(profile === 'main' && cards.get(nodeId)?.cascadeRole === 'relay' && state &&
+        state.routeGroup == null && state.activePathKey == null && priorPins?.length);
+
+    const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+    const { composeRebuildProfiles } = require('../modules/relay-l2tp/services/rebuildTopologyComposer');
+    const { composeRebuildRelayPair } = require('./rebuildRelayInstallSteps');
+    try {
+        const graph = compileRebuildGraph(composition);
+        const baseline = profileIndex(composeRebuildProfiles({ ...composition,
+            followRelayStates: states.filter(entry => entry !== state) }), cards);
+        const bridgeSlot = `${nodeId}:bridge`;
+        const main = json(baseline.get(slot(row)).config), bridge = json(baseline.get(bridgeSlot).config);
+        const mainSha256 = digest(main), bridgeSha256 = digest(bridge);
+        need(priorPins.every(pin => pin === mainSha256) && rawPins.get(bridgeSlot) === bridgeSha256);
+        const installed = composeRebuildRelayPair({ main, bridge }, {
+            nodeId, tproxyPort: state.tproxyPort, carryDomain: graph.byNodeId.get(nodeId).carryDomain,
+            controlPlaneAddresses: [...composition.controlPlaneAddresses].sort(), mainSha256, bridgeSha256,
+        });
+        need(installed.bridge === undefined && digest(installed.main) === sha256 &&
+            installed.main === `${json(candidates.get(slot(row)).config)}\n`);
+        return mainSha256;
+    } catch {
+        throw fail();
+    }
+}
+
 // Call at verified settlement with complete independent readback pins and
 // settled DB rows under the component fence. Never infer pins from candidates.
-function createAppliedLinkScopeSnapshot({ nodes, links, observed, composition }) {
+function createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, candidates }) {
     const { cards, edges, nodePins, scopeId } = inventory(nodes, links);
     const profiles = observedProfiles(observed, cards);
     const pins = new Map(profiles.map(row => [slot(row), row.sha256]));
+    const candidateBySlot = candidates && profileIndex(candidates, cards);
+    const sourcePins = new Map();
+    for (const row of edges.values()) {
+        const source = String(row.portalNode);
+        if (!sourcePins.has(source)) sourcePins.set(source, []);
+        sourcePins.get(source).push(row.rebuildAppliedMainSha256);
+    }
+    const installed = new Map();
+    if (candidateBySlot) for (const row of profiles) {
+        if (digest(json(candidateBySlot.get(slot(row)).config)) === row.sha256) continue;
+        const base = proveInstalledMain({ row, cards, sourcePins, composition, candidates: candidateBySlot, rawPins: pins });
+        row.installBaseMainSha256 = base;
+        installed.set(row.nodeId, base);
+    }
     const linkPins = [...edges].sort(byId).map(([, row]) => {
         need(confirmed.has(row.status) && (row.rebuildDesiredEdited === undefined || row.rebuildDesiredEdited === false));
         const descriptor = applied(row);
-        need(pins.get(`${row.portalNode}:main`) === descriptor[2]);
+        need((installed.get(String(row.portalNode)) ?? pins.get(`${row.portalNode}:main`)) === descriptor[2]);
         return [...descriptor, fingerprint(workingSnapshot(row)), options(row)];
     });
     return structuredClone({ _id: scopeId, version: VERSION, nodes: nodePins, links: linkPins, profiles,
@@ -247,11 +295,23 @@ function planShortLinkScope({ nodes, links, linkId, previous, current, before, a
                 equal(past.get(id)._rebuildVless, desired.get(id)._rebuildVless));
         }
         const old = profileIndex(before, cards), next = profileIndex(after, cards);
+        const snapshotProfiles = profileIndex(snapshot.profiles, cards);
         const profilePins = observedProfiles(snapshot.profiles, cards);
+        const retainedRawProfiles = {};
         const changedProfiles = [], targets = [];
         const listener = `${source}:main`, dialer = `${target}:bridge`, suffix = linkId.slice(-8);
         for (const row of profilePins) {
             const key = slot(row), a = old.get(key).config, b = next.get(key).config;
+            const installBase = snapshotProfiles.get(key).installBaseMainSha256;
+            if (installBase !== undefined) {
+                const outgoing = [...edges.values()].filter(edge => String(edge.portalNode) === row.nodeId);
+                need(row.profile === 'main' && hex(installBase, 64) && installBase !== row.sha256 &&
+                    cards.get(row.nodeId).cascadeRole === 'relay' && hints.followRelayStates.some(state => state.node === row.nodeId) &&
+                    outgoing.length && outgoing.every(edge => edge.rebuildAppliedMainSha256 === installBase) &&
+                    digest(`${json(a)}\n`) === row.sha256 && json(a) === json(b));
+                retainedRawProfiles[key] = row.sha256;
+                continue;
+            }
             need(a && b && digest(json(a)) === row.sha256);
             const sha256 = digest(json(b));
             if (sha256 === row.sha256) continue;
@@ -265,7 +325,8 @@ function planShortLinkScope({ nodes, links, linkId, previous, current, before, a
         const nodeIds = [...new Set(changedProfiles.map(row => row.nodeId))].sort();
         if (transition) need(nodeIds.length && changedProfiles.length === transition.familyRestarts.length);
         const binding = fingerprint({ version: VERSION, linkId, snapshot, targets });
-        return Object.freeze({ nodeIds: Object.freeze(nodeIds), changedProfiles: Object.freeze(changedProfiles), binding });
+        return Object.freeze({ nodeIds: Object.freeze(nodeIds), changedProfiles: Object.freeze(changedProfiles),
+            retainedRawProfiles: Object.freeze(retainedRawProfiles), binding });
     } catch {
         throw fail();
     }
@@ -290,10 +351,10 @@ function createLinkScopeSnapshotStore({ Link }) {
         },
         // The existing settlement owns verification, fencing and commit.
         // observed must be independent host or authorized archive readback.
-        async stage({ nodes, links, observed, composition, session }) {
+        async stage({ nodes, links, observed, composition, candidates, session }) {
             try {
                 checkSession(session);
-                const snapshot = createAppliedLinkScopeSnapshot({ nodes, links, observed, composition });
+                const snapshot = createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, candidates });
                 const filter = { _id: snapshot._id }, read = { session, timeoutMS: TIMEOUT };
                 const ack = await store().replaceOne(filter, snapshot, { ...read, upsert: true });
                 need(ack.acknowledged === true && (ack.matchedCount === 1 && ack.upsertedCount === 0 ||

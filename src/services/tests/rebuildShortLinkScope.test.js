@@ -155,6 +155,43 @@ test('stock IPv4 omission matches the complete prior snapshot for a plaintext fa
     assert.deepEqual(planShortLinkScope({ ...input, previous, before }).nodeIds, [portal, selectedExit]);
 });
 
+test('stock L2TP Install MAIN is a byte-pinned predecessor only on an unchanged sibling', () => {
+    const { input, observed, settledLinks } = fixture({ ipVersion: 6 });
+    const { nodes, previous, before } = input;
+    const pristine = composeRebuildProfiles({ ...previous, followRelayStates: [] });
+    const oldMain = find(pristine, relay, 'main');
+    const oldBridge = find(pristine, relay, 'bridge');
+    const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+    const { compileRebuildGraph } = require('../../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+    const { composeRebuildRelayPair } = require('../rebuildRelayInstallSteps');
+    const { main, bridge } = composeRebuildRelayPair({ main: JSON.stringify(oldMain), bridge: JSON.stringify(oldBridge) }, {
+        nodeId: relay, tproxyPort: previous.followRelayStates[0].tproxyPort,
+        carryDomain: compileRebuildGraph(previous).byNodeId.get(relay).carryDomain,
+        controlPlaneAddresses: [...previous.controlPlaneAddresses].sort(),
+        mainSha256: sha(oldMain), bridgeSha256: sha(oldBridge),
+    });
+    assert.equal(bridge, undefined);
+    assert.equal(main, JSON.stringify(find(before, relay, 'main')) + '\n');
+    const oldPin = row => row.portalNode === relay ? { ...row, rebuildAppliedMainSha256: sha(oldMain) } : row;
+    const links = settledLinks.map(oldPin);
+    const rawPins = observed.map(row => key(row) === `${relay}:main` ? { ...row, sha256: digest(main) } : row);
+    const snapshot = createAppliedLinkScopeSnapshot({ nodes, links, observed: rawPins, composition: previous, candidates: before });
+    assert.equal(snapshot.profiles.find(row => key(row) === `${relay}:main`).installBaseMainSha256, sha(oldMain));
+    const planInput = { ...input, snapshot, links: input.links.map(oldPin),
+        previous: { ...previous, links: previous.links.map(oldPin) },
+        current: { ...input.current, links: input.current.links.map(oldPin) } };
+    const plan = planShortLinkScope(planInput);
+    assert.deepEqual(plan.nodeIds, [portal, selectedExit]);
+    assert.equal(plan.retainedRawProfiles[`${relay}:main`], digest(main));
+    const wrongPins = rawPins.map(row => key(row) === `${relay}:main` ? { ...row, sha256: digest(main + '\n') } : row);
+    assert.throws(() => createAppliedLinkScopeSnapshot({ nodes, links, observed: wrongPins, composition: previous, candidates: before }), refusal);
+    const forgedBase = links.map(row => row.portalNode === relay ? { ...row, rebuildAppliedMainSha256: 'e'.repeat(64) } : row);
+    assert.throws(() => createAppliedLinkScopeSnapshot({ nodes, links: forgedBase, observed: rawPins, composition: previous, candidates: before }), refusal);
+    const after = structuredClone(input.after);
+    find(after, relay, 'main').routing.rules.reverse();
+    assert.throws(() => planShortLinkScope({ ...planInput, after }), refusal);
+});
+
 test('snapshot store uses primary majority reads and writes inside the owning transaction', async () => {
     const { input, observed, settledLinks } = fixture();
     let stored, reads = 0, writes = 0;

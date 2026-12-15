@@ -160,7 +160,7 @@ async function inspectPinnedFamily(input) {
                 const key = `${nodeId}:${profile}`;
                 const index = live.indexOf(profile);
                 if (index === -1) {
-                    expected.set(key, [digest(JSON.stringify(from.get(key))), null]);
+                    expected.set(key, [input.shortScope?.retainedRawProfiles?.[key] ?? digest(JSON.stringify(from.get(key))), null]);
                     continue;
                 }
                 const [sha,gen] = pins[index];
