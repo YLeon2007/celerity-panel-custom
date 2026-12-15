@@ -1,10 +1,12 @@
 'use strict';
 
 const { isIP } = require('node:net');
+const { Document } = require('mongoose');
 const { selectActivePath } = require('./routePolicy');
 const { normalizeRebuildExit, normalizeRebuildExitNodeId, PORTAL_EXIT_INVALID } = require('./rebuildPortalExit');
 const { DEFAULT_PRIORITY, defaultExitError, priorityConflict } = require('./rebuildDefaultExit');
 const { resolveExtraInboundExit } = require('../../../services/rebuildExtraInboundExits');
+const { planRelayReserveTopology } = require('../../../services/rebuildRelayReserveTopology');
 
 const ID = /^[A-Za-z0-9_-]+$/;
 const ROLES = new Set(['portal', 'relay', 'bridge', 'standalone']);
@@ -13,6 +15,7 @@ const PORTAL_EXIT_AMBIGUOUS = 'REBUILD_PORTAL_EXIT_AMBIGUOUS';
 const EXTRA_INBOUND_RELAY_EXIT_INVALID = 'REBUILD_EXTRA_INBOUND_RELAY_EXIT_INVALID';
 const EXTRA_INBOUND_RELAY_EXIT_UNREACHABLE = 'REBUILD_EXTRA_INBOUND_RELAY_EXIT_UNREACHABLE';
 const EXTRA_INBOUND_RELAY_EXIT_AMBIGUOUS = 'REBUILD_EXTRA_INBOUND_RELAY_EXIT_AMBIGUOUS';
+const RESERVE_UNPROVED = 'REBUILD_SHORT_LINK_SCOPE_UNPROVED';
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
 function requireRebuild(condition, code) {
@@ -28,6 +31,16 @@ function rebuildId(value) {
 function refId(value) {
     return rebuildId(value?.toHexString ? value : value?._id ?? value?.id ?? value);
 }
+
+// Mongoose can hydrate stored markers without exposing them as schema paths.
+function relayReserveLinkField(link, key) {
+    const raw = link instanceof Document ? link._doc : link;
+    const descriptor = Object.getOwnPropertyDescriptor(raw, key);
+    requireRebuild(!descriptor || Object.hasOwn(descriptor, 'value'), RESERVE_UNPROVED);
+    return descriptor?.value;
+}
+
+const isRelayReserveOwnedLink = link => relayReserveLinkField(link, 'rebuildRelayReserveFor') !== undefined;
 
 function geoSelectors(geo) {
     if (geo?.enabled !== true) return {};
@@ -97,7 +110,7 @@ function exitResolver(byNodeId, nodeIds, eligible = () => true) {
             for (let i = nodeIds.length - 1; i >= 0; i--) {
                 const entry = byNodeId.get(nodeIds[i]);
                 if (entry.role !== 'relay' || entry.node.useCustomConfig || (entry.node.type && entry.node.type !== 'xray')) continue;
-                const usable = entry.outgoing.filter(link => eligible(link, byNodeId) && (link.target === nodeId
+                const usable = entry.outgoing.filter(link => !link.reserveOwned && eligible(link, byNodeId) && (link.target === nodeId
                     || (!link.domains && reachable.has(link.target))));
                 if (!usable.length) continue;
                 // Preserve a legacy direct pick even if the same bridge is
@@ -157,7 +170,7 @@ function resolveExtraInboundRelayPolicy(graph, portalId, value, resolvePath) {
     // Gateway identity is not priority selection: two usable first edges
     // (even parallel ones) are ambiguous. Only the relay suffix is ranked.
     for (const gateway of portal.outgoing) {
-        if (gateway.domains || !eligibleExtraRelayEdge(gateway, byNodeId)
+        if (gateway.reserveOwned || gateway.domains || !eligibleExtraRelayEdge(gateway, byNodeId)
             || byNodeId.get(gateway.target).role !== 'relay') continue;
         let suffix;
         try {
@@ -246,6 +259,7 @@ function compileRebuildGraph({ nodes, links, affectedNodeIds, refuseAmbiguousDef
         requireRebuild(!byLinkId.has(id), 'REBUILD_DUPLICATE_LINK');
         // Preserve the original descriptor, including non-persisted key material.
         const entry = { id, source, target, mode, protocol, priority, ...geoSelectors(link.geoRouting), link };
+        if (isRelayReserveOwnedLink(link)) entry.reserveOwned = true;
         byLinkId.set(id, entry);
         from.outgoing.push(entry);
         to.incoming.push(entry);
@@ -272,6 +286,13 @@ function compileRebuildGraph({ nodes, links, affectedNodeIds, refuseAmbiguousDef
     }
     requireRebuild(nodeIds.length === byNodeId.size, 'REBUILD_CYCLE');
 
+    const orderedNodes = new Map(nodeIds.map(id => [id, byNodeId.get(id)]));
+    const orderedLinks = new Map([...byLinkId].sort(([a], [b]) => compare(a, b)));
+    const graph = { nodeIds, byNodeId: orderedNodes, byLinkId: orderedLinks };
+    // Validate ownership and the exact four physical rows before deriving
+    // policies. An equivalent extra inbound will reuse the physical anchor.
+    graph.relayReserves = planRelayReserveTopology(graph);
+
     const resolvePath = exitResolver(byNodeId, nodeIds);
     for (let i = nodeIds.length - 1; i >= 0; i--) {
         const entry = byNodeId.get(nodeIds[i]);
@@ -280,13 +301,14 @@ function compileRebuildGraph({ nodes, links, affectedNodeIds, refuseAmbiguousDef
             for (const [index, extra] of extras.entries()) {
                 requireRebuild(extra?.relayExitNodeId == null || extra.exitLinkId == null, EXTRA_INBOUND_RELAY_EXIT_INVALID);
                 const selected = resolveExtraInboundExit({ byNodeId, byLinkId }, entry.id, extra?.exitLinkId);
+                requireRebuild(!selected?.reserveOwned, RESERVE_UNPROVED);
                 if (selected) (entry.extraInboundExits ??= new Map()).set(index, selected);
             }
         }
         entry.isExit = entry.role === 'bridge' && entry.incoming.length > 0;
-        entry.geoLinks = entry.outgoing.filter(link => link.domains)
+        entry.geoLinks = entry.outgoing.filter(link => !link.reserveOwned && link.domains)
             .sort((a, b) => a.priority - b.priority || byId(a, b));
-        entry.defaultLink = selectDefaultLink(entry.outgoing.filter(link => !link.domains
+        entry.defaultLink = selectDefaultLink(entry.outgoing.filter(link => !link.reserveOwned && !link.domains
             && (portalPicks.has(link) || byNodeId.get(link.target).hasExit)), refuseAmbiguousDefault);
         if (entry.role === 'portal' && portalPicks.size) {
             const picks = entry.outgoing.filter(link => portalPicks.has(link)).map(link => [link, portalPicks.get(link)]);
@@ -309,9 +331,6 @@ function compileRebuildGraph({ nodes, links, affectedNodeIds, refuseAmbiguousDef
             || ((link.mode === 'reverse' || link.portalExit?.path.slice(0, -1).some(edge => edge.mode === 'reverse'))
                 && hasDomainPolicy(link)));
     }
-    const orderedNodes = new Map(nodeIds.map(id => [id, byNodeId.get(id)]));
-    const orderedLinks = new Map([...byLinkId].sort(([a], [b]) => compare(a, b)));
-    const graph = { nodeIds, byNodeId: orderedNodes, byLinkId: orderedLinks };
     let resolveExtraPath;
     for (const entry of orderedNodes.values()) {
         const extras = entry.node.xray?.extraInbounds;
@@ -328,4 +347,4 @@ function compileRebuildGraph({ nodes, links, affectedNodeIds, refuseAmbiguousDef
 
 module.exports = { compileRebuildGraph, rebuildId, requireRebuild, normalizeRebuildExit, PORTAL_EXIT_AMBIGUOUS, exitResolver,
     resolveExtraInboundRelayExit, EXTRA_INBOUND_RELAY_EXIT_INVALID, EXTRA_INBOUND_RELAY_EXIT_UNREACHABLE,
-    EXTRA_INBOUND_RELAY_EXIT_AMBIGUOUS };
+    EXTRA_INBOUND_RELAY_EXIT_AMBIGUOUS, relayReserveLinkField, isRelayReserveOwnedLink };

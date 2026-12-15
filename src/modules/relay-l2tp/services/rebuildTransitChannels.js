@@ -52,6 +52,8 @@ function buildTransitChannels(graph) {
         return wire;
     };
     const routeSuffix = ({ path, geoLinks, defaultLink }, extra = false) => {
+        requireRebuild(!path.some(edge => edge.reserveOwned) && !geoLinks.some(edge => edge.reserveOwned),
+            'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
         let policy = { geoLinks, defaultLink };
         let hasReverse = false;
         const domain = geoLinks.some(edge => edge.domains.length > 0);
@@ -78,6 +80,13 @@ function buildTransitChannels(graph) {
         for (const [index, selected] of entry.extraInboundRelayExits) {
             const edgeFor = edge => graph.byLinkId.get(edge.id);
             const [gateway, ...path] = selected.path.map(edgeFor);
+            const reserve = graph.relayReserves?.get(gateway.id);
+            if (reserve) {
+                requireRebuild(selected.nodeId === reserve.gatewayId && !selected.geoLinks.length
+                    && path.length === 1 && path[0] === reserve.primaryExit, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+                choices.set(index, { edge: gateway, carryDomain: false });
+                continue;
+            }
             const { policy, carryDomain, domain } = routeSuffix({ path, geoLinks: selected.geoLinks.map(edgeFor),
                 defaultLink: path.at(-1) }, true);
             const existing = physicalPolicies.get(gateway) ?? graph.byNodeId.get(gateway.target);

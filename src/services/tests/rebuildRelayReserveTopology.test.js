@@ -45,8 +45,7 @@ function assertPlan(graph) {
 function rejects(change) {
     const f = fixture();
     change(f);
-    const graph = compileRebuildGraph(f);
-    assert.throws(() => planRelayReserveTopology(graph), REFUSED);
+    assert.throws(() => compileRebuildGraph(f), REFUSED);
 }
 
 test('plans the four compiled physical edges without changing the graph or its settled sibling', () => {
@@ -57,7 +56,7 @@ test('plans the four compiled physical edges without changing the graph or its s
     const before = structuredClone(graph);
     assertPlan(graph);
     assert.deepEqual(graph, before);
-    assert.equal(graph.byNodeId.get(P).defaultLink.id, INGRESS);
+    assert.equal(graph.byNodeId.get(P).defaultLink.id, ANCHOR);
     assert.equal(graph.byNodeId.get(S).defaultLink.id, SIBLING_EXIT);
 });
 
@@ -172,12 +171,12 @@ test('refuses unsupported wire and mixed routing policies on each of the four ed
     });
 });
 
-test('refuses a compiled inbound policy that consumes a reserved branch edge', () => {
-    rejects(({ nodes, reserveIngress }) => {
-        // The existing selector skips a draft reserve ingress and pins the main branch.
-        assert.equal(reserveIngress.rebuildApplied, null);
-        nodes.find(card => card._id === P).xray = { extraInbounds: [{ relayExitNodeId: G }] };
-    });
+test('validates the physical plan before routing an equivalent pinned extra through the anchor', () => {
+    const f = fixture();
+    f.nodes.find(card => card._id === P).xray = { extraInbounds: [{ relayExitNodeId: G }] };
+    const graph = compileRebuildGraph(f);
+    assert.equal(graph.relayReserves.get(ANCHOR).anchor, graph.byLinkId.get(ANCHOR));
+    assert.deepEqual(graph.byNodeId.get(P).extraInboundRelayExits.get(0).path.map(edge => edge.id), [ANCHOR, PRIMARY]);
 });
 
 test('allows an independent compiled inbound policy through a neighboring relay', () => {

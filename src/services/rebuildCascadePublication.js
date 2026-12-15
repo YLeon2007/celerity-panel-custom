@@ -2,7 +2,7 @@
 
 const { isIP } = require('node:net');
 const { isValidRouteId, sanitizePortalSettingsInput, sanitizeSubscriptionLabel } = require('../utils/cascadePublish');
-const { rebuildId, requireRebuild } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+const { rebuildId, requireRebuild, isRelayReserveOwnedLink } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 
 const INVALID = 'REBUILD_PUBLICATION_INVALID';
 const UNSUPPORTED = 'REBUILD_PUBLICATION_UNSUPPORTED';
@@ -47,7 +47,7 @@ function planCascadePublication(node, nodes, links) {
     const routes = new Set(), linkIds = new Set();
     const exits = [];
     for (const link of links) {
-        if (link.active === false || link.rebuildDelete === true || link.lifecycle?.state === 'deleting'
+        if (link.active === false || link.rebuildDelete === true || link.lifecycle?.state === 'deleting' || isRelayReserveOwnedLink(link)
             || (link.mode !== undefined && link.mode !== 'reverse') || ref(link.source ?? link.portalNode) !== portalId) continue;
         const target = ref(link.target ?? link.bridgeNode);
         const bridge = bridges.get(target);

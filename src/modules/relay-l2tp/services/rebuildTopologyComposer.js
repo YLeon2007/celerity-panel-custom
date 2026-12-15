@@ -7,7 +7,8 @@ const { tunnelName } = require('../../../services/rebuildTunnelTls');
 const { assertRealityFingerprint } = require('../../../services/rebuildRealityFingerprint');
 const { reverseObservationEmail } = require('../../../services/rebuildReverseIdentity');
 const { planCascadePublication } = require('../../../services/rebuildCascadePublication');
-const { dualGroup, ipv6TunnelUuid, familyTag, ingressTag, egressTag, linkRoute, addPathProbes, PATH_PROBE_IP }
+const { dualGroup, relayReserveGroup, relayReserveTransitRule, ipv6TunnelUuid, familyTag, ingressTag, egressTag,
+    linkRoute, addPathProbes, PATH_PROBE_IP }
     = require('../../../services/rebuildPathProfiles');
 const { CASCADE_TRANSPORTS, isKcpTransport, isKcpSecurity, xrayListenerProtocols, isIpv6Link,
     cascadeDialAddress } = require('../../../utils/cascadeTransport');
@@ -183,14 +184,14 @@ function addPolicy(config, tags, { geoLinks, defaultLink }, graph, prefix, { res
         rules.push(rule);
     }
     for (const [index, link] of geoLinks.entries()) {
-        const action = link.portalExit || graph.byNodeId.get(link.target).hasExit ? linkRoute(link) : { outboundTag: 'block' };
+        const action = link.portalExit || graph.byNodeId.get(link.target).hasExit ? linkRoute(link, graph) : { outboundTag: 'block' };
         if (link.domains.length) add(`geo-${index}-domain`, action, { domain: link.domains });
         if (link.geoip.length) {
             add(`geo-${index}-ip`, action, { ip: link.geoip });
             if (resolveDomains) config.routing.domainStrategy = 'IPOnDemand';
         }
     }
-    add('default', defaultLink ? linkRoute(defaultLink) : { outboundTag: 'block' });
+    add('default', defaultLink ? linkRoute(defaultLink, graph) : { outboundTag: 'block' });
     return rules;
 }
 
@@ -291,6 +292,24 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
         && (panelTls.serverName === undefined || typeof panelTls.serverName === 'string'), 'REBUILD_INVALID_PANEL_TLS');
     const options = { panelTls };
     const graph = compileRebuildGraph({ nodes, links, affectedNodeIds, refuseAmbiguousDefault: true });
+    const reservesByPortal = new Map(), reservesByGateway = new Map(), reserveByRelay = new Map();
+    const append = (map, key, value) => map.set(key, [...(map.get(key) ?? []), value]);
+    for (const reserve of graph.relayReserves.values()) {
+        const group = relayReserveGroup(reserve);
+        // The physical validator proves that this is M's only exit and that
+        // the anchor has no overriding policy. Keep that stock MAIN intact.
+        requireRebuild(graph.byNodeId.get(reserve.primaryRelayId).defaultLink === reserve.primaryExit,
+            'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+        if (group.paths[0].family === 4) {
+            requireRebuild([reserve.portalId, reserve.primaryRelayId, reserve.reserveRelayId].every(id => {
+                const ip = graph.byNodeId.get(id).node.ip;
+                return isIP(ip) === 4 && ip !== '0.0.0.0';
+            }), 'REBUILD_INVALID_NODE_ADDRESS');
+        }
+        append(reservesByPortal, reserve.portalId, group);
+        append(reservesByGateway, reserve.gatewayId, reserve);
+        reserveByRelay.set(reserve.reserveRelayId, reserve);
+    }
     const { channels, byRelay, byIngress } = planAccountExitChannels(graph, { accountExitsByRelay, chainApply, resolveAccountExit });
     const occupied = collectOccupiedAccountPorts(occupiedPortsByNode);
     const projected = projectLinks(graph, channels, options, dialerVersions);
@@ -305,7 +324,7 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
             outgoing: [...physical.outgoing, ...(channels.outgoing.get(nodeId) ?? [])] };
         const { config: main, tags, subscriberDenies } = mainProfile(entry, users.has(nodeId) ? users.get(nodeId) : [], options, bridgesWithClientInbound.has(nodeId));
         const bridge = blackholeProfile();
-        const transit = physical.incoming.flatMap(transitTags);
+        const transit = physical.incoming.filter(edge => entry.isExit || !edge.reserveOwned).flatMap(transitTags);
         let sharedPolicy = [];
         if (entry.isExit) {
             bridge.log = generator.buildXrayLogSection(entry.node);
@@ -319,6 +338,8 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
                 { type: 'field', inboundTag: transit, outboundTag: 'freedom' });
         } else {
             addLinkArtifacts(main, entry, projected);
+            const reserve = reserveByRelay.get(nodeId);
+            if (reserve) main.routing.rules.push(relayReserveTransitRule(reserve));
             const relayChoices = channels.extraInbounds.get(nodeId);
             const extraTag = index => {
                 // The generator emits the primary subscriber inbound followed
@@ -365,7 +386,7 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
                 for (const [index, { edge }] of relayChoices ?? []) choices.set(index, edge);
                 const defaults = [...choices].sort(([a], [b]) => a - b).map(([index, edge]) => ({
                     type: 'field', ruleTag: `${EXTRA_INBOUND_RULE_PREFIX}${index}-default`,
-                    inboundTag: [extraTag(index)], ...linkRoute(edge),
+                    inboundTag: [extraTag(index)], ...linkRoute(edge, graph),
                 }));
                 main.routing.rules.splice(-1, 0, ...defaults);
             }
@@ -384,7 +405,8 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
                 occupiedPorts: occupied.get(nodeId) ?? [], addPolicy: (config, tags, policy, prefix) =>
                     addPolicy(config, tags, policy, graph, prefix, { resolveDomains: false }) }));
         }
-        addPathProbes({ main, bridge, entry, projected, occupiedPorts: occupied.get(nodeId) });
+        addPathProbes({ main, bridge, entry, projected, occupiedPorts: occupied.get(nodeId),
+            reservesAtSource: reservesByPortal.get(nodeId), reservesAtGateway: reservesByGateway.get(nodeId) });
         assertProfileOwnership(main, bridge, entry.node, pairedListeners);
         // These are complete generated profiles, not fragment merges. Their
         // ownership check above knows the socket protocol, unlike the classic

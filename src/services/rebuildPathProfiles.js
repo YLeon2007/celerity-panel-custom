@@ -2,7 +2,9 @@
 
 const { createHash, createHmac } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { requireRebuild } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+const { requireRebuild, relayReserveLinkField } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+const { normalizeRebuildExitNodeId } = require('../modules/relay-l2tp/domain/rebuildPortalExit');
+const { isIpv6Link } = require('../utils/cascadeTransport');
 
 const INVALID = 'REBUILD_PATH_GROUP_INVALID';
 const UNAVAILABLE = 'REBUILD_PATH_PROBE_UNAVAILABLE';
@@ -28,7 +30,7 @@ const familyTag = (tag, family) => family === 6 ? `v6-${tag}` : tag;
 const ingressTag = entry => `${entry.mode === 'reverse' ? 'rebuild-rp-ingress' : 'fwd-hop'}-${short(entry)}`;
 const egressTag = entry => `${entry.mode === 'reverse' ? 'rebuild-rp-egress' : 'fwd'}-${short(entry)}`;
 const balancerTagFor = entry => `${BALANCER_PREFIX}${entry.physicalId ? `${entry.physicalId}-` : ''}${entry.id}`;
-const linkRoute = entry => entry.link.dualStack === true
+const linkRoute = (entry, graph) => entry.link.dualStack === true || graph?.relayReserves?.has(entry.id)
     ? { balancerTag: balancerTagFor(entry) } : { outboundTag: egressTag(entry) };
 
 function returnDelay(link) {
@@ -52,6 +54,15 @@ function dualGroup(entry) {
             tag: familyTag(egressTag(entry), family), priority })) };
 }
 
+function relayReserveGroup({ anchor, primaryExit, reserveIngress, reserveExit }) {
+    const family = isIpv6Link(anchor.link) ? 6 : 4;
+    requireRebuild([anchor, primaryExit, reserveIngress, reserveExit].every(edge => ID.test(edge.id)
+        && edge.mode === 'reverse' && isIpv6Link(edge.link) === (family === 6)), INVALID);
+    return { groupId: anchor.id, balancerTag: balancerTagFor(anchor), returnDelaySec: returnDelay(anchor.link),
+        paths: [anchor, reserveIngress].map((edge, priority) => ({ pathId: priority === 0 ? 'primary' : 'reserve',
+            family, tag: egressTag(edge), priority })) };
+}
+
 function ipv6TunnelUuid(entry) {
     const digest = createHmac('sha256', entry.link.tunnelUuid.toLowerCase())
         .update(`rebuild-link-ipv6-v1\0${entry.id}`).digest();
@@ -73,6 +84,16 @@ function probeRule(inbound, outbound) {
     return { type: 'field', ruleTag: inbound, inboundTag: [inbound], outboundTag: outbound };
 }
 
+function sentinelRule(tag) {
+    return { ...probeRule(`rebuild-path-sentinel-${tag}`, RESPONSE_TAG), inboundTag: [tag],
+        ip: [`${PATH_PROBE_IP}/32`], port: PATH_PROBE_PORT, network: 'tcp' };
+}
+
+function relayReserveTransitRule({ reserveIngress, reserveExit }) {
+    const tag = ingressTag(reserveIngress);
+    return { ...probeRule(tag, egressTag(reserveExit)), ruleTag: `rebuild-path-reserve-transit-${reserveIngress.id}` };
+}
+
 function allocateProbePort(tag, reserved) {
     const start = createHash('sha256').update(tag).digest().readUInt32BE(0) % PORT_SPAN;
     for (let offset = 0; offset < PORT_SPAN; offset++) {
@@ -89,24 +110,35 @@ function insertProbeRules(config, rules) {
     config.routing.rules.splice(config.api ? 1 : 0, 0, ...rules);
 }
 
-function addPathProbes({ main, bridge, entry, projected, occupiedPorts = [] }) {
+function addPathProbes({ main, bridge, entry, projected, occupiedPorts = [], reservesAtSource = [], reservesAtGateway = [] }) {
     const incoming = entry.incoming.filter(edge => projected.get(edge.id).group);
-    const groups = entry.outgoing.map(edge => projected.get(edge.id).group).filter(Boolean);
-    if (incoming.length) {
+    const dualGroups = entry.outgoing.map(edge => projected.get(edge.id).group).filter(Boolean);
+    const groups = dualGroups.concat(reservesAtSource);
+    if (incoming.length || reservesAtGateway.length) {
         const target = entry.isExit ? bridge : main;
         target.outbounds.push({ tag: RESPONSE_TAG, protocol: 'blackhole', settings: { response: { type: 'http' } } });
-        const rules = incoming.flatMap(edge => PRIORITIES.map(family => {
-            const tag = familyTag(ingressTag(edge), family);
-            return { ...probeRule(`rebuild-path-sentinel-${tag}`, RESPONSE_TAG), inboundTag: [tag],
-                ip: [`${PATH_PROBE_IP}/32`], port: PATH_PROBE_PORT, network: 'tcp' };
-        }));
+        const tags = new Set(incoming.flatMap(edge => PRIORITIES.map(family => familyTag(ingressTag(edge), family))));
+        for (const { primaryExit, reserveExit } of reservesAtGateway) {
+            tags.add(ingressTag(primaryExit));
+            tags.add(ingressTag(reserveExit));
+        }
+        const rules = [...tags].map(sentinelRule);
+        if (reservesAtGateway.length) {
+            const unrelated = entry.incoming.map(ingressTag).filter(tag => !tags.has(tag));
+            if (unrelated.length) rules.push({ ...sentinelRule(unrelated[0]), ruleTag: 'rebuild-path-reserve-sentinel-block',
+                inboundTag: unrelated, outboundTag: 'block' });
+        }
         insertProbeRules(target, rules);
     }
     if (!groups.length) return;
     // Xray exposes one observatory with a single URL per router. Replacing a
     // publication observer would silently change its configured health check.
     requireRebuild(groups.length <= MAX_CONTROLLER_GROUPS && !main.observatory && !main.burstObservatory, INVALID);
-    const reserved = new Set([PATH_PROBE_PORT, ...occupiedPorts, ...[...main.inbounds, ...bridge.inbounds].map(i => i.port)]);
+    const newListeners = new Set(entry.outgoing.filter(edge => edge.reserveOwned && edge.mode === 'reverse')
+        .flatMap(edge => projected.get(edge.id).paths.map(path => path.listener)));
+    const newPorts = new Set([...newListeners].map(listener => listener.port));
+    const existingPorts = [...main.inbounds, ...bridge.inbounds].filter(inbound => !newListeners.has(inbound)).map(i => i.port);
+    const reserved = new Set([PATH_PROBE_PORT, ...occupiedPorts, ...existingPorts]);
     const existing = main.routing.balancers ??= [];
     const tags = [main.api.tag, ...main.outbounds.map(row => row.tag), ...main.inbounds.flatMap(row =>
         (row.settings?.clients ?? []).map(client => client.reverse?.tag).filter(Boolean))];
@@ -115,12 +147,16 @@ function addPathProbes({ main, bridge, entry, projected, occupiedPorts = [] }) {
         && !tags.some(other => other !== tag && other.startsWith(tag)))
         && !existing.some(row => row.selector.some(prefix => subjects.some(tag => tag.startsWith(prefix)))), INVALID);
     const rules = [];
-    for (const { groupId, balancerTag, paths: [primary, fallback] } of groups) {
+    for (const [index, { groupId, balancerTag, paths: [primary, fallback] }] of groups.entries()) {
+        // A reserve tunnel must never displace an installed dual-stack probe.
+        if (index === dualGroups.length) for (const port of newPorts) reserved.add(port);
         requireRebuild(!existing.some(row => row.tag === balancerTag), INVALID);
         existing.push({ tag: balancerTag, selector: [primary.tag], strategy: { type: 'leastPing' }, fallbackTag: fallback.tag });
         for (const { pathId, tag } of [primary, fallback]) {
             const inbound = probeTag(groupId, pathId);
-            main.inbounds.push({ tag: inbound, port: allocateProbePort(inbound, reserved),
+            const port = allocateProbePort(inbound, reserved);
+            requireRebuild(index >= dualGroups.length || !newPorts.has(port), UNAVAILABLE);
+            main.inbounds.push({ tag: inbound, port,
                 listen: LOOPBACK, protocol: 'dokodemo-door', settings: probeSettings() });
             rules.push(probeRule(inbound, tag));
         }
@@ -129,9 +165,42 @@ function addPathProbes({ main, bridge, entry, projected, occupiedPorts = [] }) {
     main.observatory = { subjectSelector: subjects, probeUrl: PROBE_URL, probeInterval: '1s', enableConcurrency: true };
 }
 
-/** Read the installed controller contract from generated MAINs and their raw links. */
+function reserveControllerGroups(links, sources) {
+    const active = links.filter(link => link.active !== false && link.rebuildDelete !== true && link.lifecycle?.state !== 'deleting');
+    const groupByAnchor = new Map();
+    const sourceOf = row => ref(row.source ?? row.portalNode);
+    const entry = row => ({ id: ref(row), source: sourceOf(row), target: ref(row.target ?? row.bridgeNode),
+        mode: row.mode ?? 'reverse', link: row });
+    const pick = predicate => {
+        const matches = active.filter(predicate);
+        requireRebuild(matches.length === 1, INVALID);
+        return entry(matches[0]);
+    };
+    for (const link of active) {
+        const source = sourceOf(link);
+        if (!sources.has(source)) continue;
+        const marker = relayReserveLinkField(link, 'rebuildRelayReserve');
+        if (marker === undefined) continue;
+        const anchor = entry(link);
+        const inboundId = normalizeRebuildExitNodeId(marker?.inboundLinkId);
+        const outboundId = normalizeRebuildExitNodeId(marker?.outboundLinkId);
+        const reserveIngress = pick(row => ref(row) === inboundId);
+        const reserveExit = pick(row => ref(row) === outboundId);
+        const primaryExit = pick(row => sourceOf(row) === anchor.target);
+        requireRebuild(!groupByAnchor.has(anchor.id) && reserveIngress.source === source
+            && reserveIngress.target === normalizeRebuildExitNodeId(marker?.nodeId) && reserveExit.source === reserveIngress.target
+            && reserveExit.target === primaryExit.target && new Set([source, anchor.target, reserveExit.source, reserveExit.target]).size === 4
+            && [reserveIngress, reserveExit].every(edge =>
+                normalizeRebuildExitNodeId(relayReserveLinkField(edge.link, 'rebuildRelayReserveFor')) === anchor.id), INVALID);
+        groupByAnchor.set(anchor.id, { source, group: relayReserveGroup({ anchor, primaryExit, reserveIngress, reserveExit }) });
+    }
+    return groupByAnchor;
+}
+
+/** Read the installed controller contract from generated profiles and their raw links. */
 function controllerConfigs(profiles, links) {
     const sources = new Map(profiles.filter(row => row.profile === 'main').map(row => [String(row.nodeId), row.config]));
+    const reserves = reserveControllerGroups(links, sources);
     const active = new Map();
     for (const link of links) {
         if (link.dualStack !== true || link.active === false || link.rebuildDelete === true || link.lifecycle?.state === 'deleting') continue;
@@ -153,36 +222,39 @@ function controllerConfigs(profiles, links) {
         const ports = new Set([api.port]);
         const groups = balancers.map(({ tag: balancerTag, selector, fallbackTag, strategy }) => {
             const [, physicalId, scopedId] = BALANCER.exec(balancerTag) ?? [];
-            const row = active.get(physicalId);
+            const reserve = reserves.get(physicalId);
+            const row = reserve ?? active.get(physicalId);
             // A caller can pin a different policy over a transit edge. Its
             // already-derived wire ID owns a separate balancer and override,
             // with the same desired delay and two families as the raw link.
             const groupId = scopedId ?? physicalId;
-            requireRebuild(row?.source === nodeId && !seen.has(groupId) && (!scopedId || !active.has(scopedId)), INVALID);
+            requireRebuild(row?.source === nodeId && !seen.has(groupId)
+                && (!scopedId || (!reserve && !active.has(scopedId) && !reserves.has(scopedId))), INVALID);
             seen.add(groupId);
-            const baseTag = egressTag({ id: groupId, mode: row.link.mode ?? 'reverse' });
-            requireRebuild(strategy?.type === 'leastPing' && isDeepStrictEqual(selector, [familyTag(baseTag, 6)])
-                && fallbackTag === baseTag, INVALID);
-            const paths = PRIORITIES.map((family, priority) => {
-                const pathId = `v${family}`;
+            const baseTag = reserve ? null : egressTag({ id: groupId, mode: row.link.mode ?? 'reverse' });
+            const expected = reserve?.group.paths ?? PRIORITIES.map((family, priority) => ({
+                pathId: `v${family}`, family, tag: familyTag(baseTag, family), priority }));
+            requireRebuild(strategy?.type === 'leastPing' && isDeepStrictEqual(selector, [expected[0].tag])
+                && fallbackTag === expected[1].tag, INVALID);
+            const paths = expected.map(path => {
+                const { pathId, tag } = path;
                 const name = probeTag(groupId, pathId);
-                const tag = familyTag(baseTag, family);
                 const inbound = config.inbounds.find(item => item.tag === name);
                 requireRebuild(inbound?.listen === LOOPBACK && inbound.protocol === 'dokodemo-door' && validPort(inbound.port)
                     && !ports.has(inbound.port)
                     && isDeepStrictEqual(inbound.settings, probeSettings()) && config.observatory.subjectSelector?.includes(tag)
                     && config.routing.rules.some(rule => isDeepStrictEqual(rule, probeRule(name, tag))), INVALID);
                 ports.add(inbound.port);
-                return { pathId, family, tag, priority, probePort: inbound.port };
+                return { ...path, probePort: inbound.port };
             });
-            return { groupId, balancerTag, returnDelaySec: returnDelay(row.link), paths };
+            return { groupId, balancerTag, returnDelaySec: reserve?.group.returnDelaySec ?? returnDelay(row.link), paths };
         });
         groups.sort((a, b) => a.groupId.localeCompare(b.groupId));
         result.set(nodeId, { version: 1, apiPort: api.port, groups });
     }
-    requireRebuild([...active.keys()].every(id => seen.has(id)), INVALID);
+    requireRebuild([...active.keys(), ...reserves.keys()].every(id => seen.has(id)), INVALID);
     return result;
 }
 
-module.exports = { controllerConfigs, dualGroup, ipv6TunnelUuid, familyTag, ingressTag, egressTag, linkRoute,
-    addPathProbes, PATH_PROBE_IP };
+module.exports = { controllerConfigs, dualGroup, relayReserveGroup, relayReserveTransitRule, ipv6TunnelUuid, familyTag,
+    ingressTag, egressTag, linkRoute, addPathProbes, PATH_PROBE_IP };
