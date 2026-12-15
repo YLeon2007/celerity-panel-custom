@@ -2280,6 +2280,7 @@
         "rolledBack": "应用未完成。验证已确认恢复了之前的 MAIN 配置。请先检查节点状态，再发起新的应用。",
         "notDispatched": "此次应用未向节点发送任何变更。请检查拒绝原因，然后可以重试。",
         "scopedSshUnavailable": "SSH 连接已中断，节点",
+        "reservePrimaryUnavailable": "主路径尚未就绪，无法移除备用中继。",
         "runtimeRead": {
           "notDispatched": "应用在首次读取时停止。未向节点发送任何更改。",
           "diagnostic": "无法验证节点 {node} 上正在运行的 MAIN Xray。检查项为{check}（{checkId}）。",

@@ -968,7 +968,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     error?.code==='REBUILD_PUBLICATION_STALE'?fail('REBUILD_READBACK_MISMATCH'):error;
                 throw Object.assign(outcome,{remoteOutcomeUncertain:!publicationCommitted,retryAllowed:false});
             }
-        },req.ordinaryObservation||captureAppliedProfileScope||reserveConfirmation?{reclaimHealthOrphan:false,allowStaleUnlock:false}:(publicationConfirmed||membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true}:
+        },reserveConfirmation?{reclaimHealthOrphan:false,allowStaleUnlock:false,ordinaryMembership:true}:
+            req.ordinaryObservation||captureAppliedProfileScope?{reclaimHealthOrphan:false,allowStaleUnlock:false}:(publicationConfirmed||membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true}:
             (serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>
             usingTransports(ordinaryTransports,()=>usingTransports(transports,fn))),
             ...(captureAppliedProfileScope && { captureAppliedProfileScope: check => captureSnapshot(check) }),
@@ -1007,14 +1008,25 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const opening = relayReserveOpening(input);
                 const liveIds = [...opening.roles.keys()];
                 const liveCards = nodes.filter(row => opening.roles.has(String(row._id)));
-                const machineIds = liveCards.map(card => mainCardIdentity(card).machineId);
-                requireProof(machineIds.every(Boolean) && new Set(machineIds).size === liveCards.length);
-                const physicalHosts = { $or: [{ machineId: { $in: machineIds } },
-                    { 'ssh.machineId': { $in: machineIds } }, { ip: { $in: liveCards.map(card => card.ip) } }] };
+                const machineId = card => {
+                    try { return mainCardIdentity(card).machineId; } catch { return null; }
+                };
+                const machineIds = nodes.map(machineId);
+                const addresses = nodes.flatMap(card => [card.ip, card.ipv6]).filter(Boolean);
+                requireProof(machineIds.every(Boolean) && new Set(machineIds).size === nodes.length);
+                const physicalHosts = { $or: [{ type: 'xray' }, { machineId: { $in: machineIds } },
+                    { 'ssh.machineId': { $in: machineIds } }, { ip: { $in: addresses } }, { ipv6: { $in: addresses } }] };
                 const uniquePhysicalHosts = async session => {
-                    const matchingCards = await primaryRead(Node.find(physicalHosts, { _id: 1 }), session);
-                    requireProof(matchingCards.length === liveCards.length &&
-                        matchingCards.every(card => opening.roles.has(String(card._id))));
+                    const cards = await primaryRead(Node.find(physicalHosts,
+                        { _id: 1, active: 1, ip: 1, ipv6: 1, machineId: 1, 'ssh.machineId': 1 }), session);
+                    for (const card of cards) {
+                        if (scope.has(String(card._id))) continue;
+                        // An active legacy card may point at this host through another address.
+                        const identity = machineId(card);
+                        const matchesTarget = machineIds.includes(card.machineId) || machineIds.includes(card.ssh?.machineId) ||
+                            [card.ip, card.ipv6].some(address => addresses.includes(address));
+                        requireProof(!matchesTarget && (card.active === false || identity));
+                    }
                 };
                 await uniquePhysicalHosts();
                 const snapshot = await linkSnapshots.read({nodes:opening.snapshotNodes,links:opening.snapshotLinks});

@@ -102,6 +102,7 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
                     assert.ok(body.nodeId === reserve || body.nodeId === null);
                     desired = body.nodeId;
                     pendingSaveAck = true;
+                    if (desired === reserve) return send({ error: { code: 'REBUILD_LINK_CHANGED' } }, 409);
                     return send({ success: true });
                 }
                 if (path === '/api/cascade/topology' && req.method === 'GET') return send(topology());
@@ -147,7 +148,7 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
         await browser.click(save);
         await browser.wait(`${textOf(editStatus)} === ${quote(words.saved)}`);
         assert.deepEqual(requests, [['GET', route + relay, undefined], ['PUT', route + anchor, { nodeId: reserve }],
-            ['PUT', route + anchor, { nodeId: reserve }], ['GET', route + relay, undefined]]);
+            ['GET', route + relay, undefined], ['PUT', route + anchor, { nodeId: reserve }], ['GET', route + relay, undefined]]);
         await browser.click(preview);
         await browser.wait('document.getElementById("rebuildPreview").open');
         assert.equal(receipts.length, 0);
@@ -160,7 +161,7 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
         await browser.wait(`${textOf(editStatus)} === ${quote(t('network.rebuildProgress.status.rolled-back', 'en'))}`);
         assert.equal(applied, prior);
         assert.equal(receipts.length, 1);
-        assert.equal(requests.filter(([method, path]) => method === 'GET' && path === route + relay).length, 3);
+        assert.equal(requests.filter(([method, path]) => method === 'GET' && path === route + relay).length, 4);
         await browser.click(preview);
         await browser.wait('document.getElementById("rebuildPreview").open');
         await browser.click('#rebuildPreviewApply');

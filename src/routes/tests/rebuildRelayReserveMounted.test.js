@@ -238,6 +238,17 @@ test('another chain with a separate card for the selected physical host refuses 
     assert.deepEqual(f.effects,[]);
 });
 
+test('an Xray card with implicit active state and no machine identity leaves physical isolation unproved', async t => {
+    const f = await fixture(t);
+    delete f.store.current.nodes.get(Q).machineId;
+    delete f.store.current.nodes.get(Q).active;
+    const result = await f.preview();
+    assert.equal(result.status, 409);
+    assert.equal(result.body.error.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    assert.deepEqual(f.contacts, []);
+    assert.deepEqual(f.effects, []);
+});
+
 test('mounted Preview and Apply settle reserve Add and inverse without sibling transport or business writes',async t=>{
     const f=await fixture(t);
     assert.equal((await f.preview(SIBLING)).status,409);
@@ -310,9 +321,14 @@ test('reserve removal refuses before any write if primary fails at the portal ha
     const remove = allowed(await f.preview());
     f.effects.length = 0;
     fault.primaryFailsAtHandoff = true;
-    const reply = await f.apply(remove);
+    const operationId = '3e6ec556-b7e8-4b59-9cd9-ced919eef5a1';
+    const reply = await f.apply(remove, operationId);
     assert.equal(reply.status, 409);
-    assert.equal(reply.body.error.code, 'REBUILD_PATHS_UNAVAILABLE');
+    assert.equal(reply.body.error.code, 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED');
+    assert.equal(reply.body.error.handbackConfirmed, true);
+    assert.equal(reply.body.error.reason, 'REBUILD_PATHS_UNAVAILABLE');
+    assert.equal(reply.body.applyOutcome, 'not-dispatched');
+    assert.deepEqual(await f.status(operationId), { status:200, body:{ operationId, status:'not-dispatched' } });
     assert.deepEqual(f.effects, ['status']);
     assert.equal(f.store.commits.length, 1);
     assert.ok(f.store.current.links.has(INGRESS));

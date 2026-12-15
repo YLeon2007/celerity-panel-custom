@@ -290,10 +290,13 @@ function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed,activation
     const fencePredicate=outcome!=='rolled-back'&&safeFencePredicate(error);
     const sshNodeId=outcome==='not-dispatched'&&activationRefusal?.detail.code==='SCOPE:SSH'&&activationRefusal.detail.nodeId;
     const runtimeFailure=outcome==='not-dispatched'&&runtimeReadFailure(activationRefusal);
+    const unavailable=outcome==='not-dispatched'&&ownValue(error,'reason')==='REBUILD_PATHS_UNAVAILABLE';
     return {code,outcome,retryAllowed:false,...(outcome==='not-dispatched'&&{handbackConfirmed:true}),...(fencePredicate&&{fencePredicate}),
+        ...(unavailable&&{reason:'REBUILD_PATHS_UNAVAILABLE'}),
         failure:runtimeFailure||{phase,reason,...(checks&&{checks}),...(checkId&&{checkId}),...(sshNodeId&&{sshNodeId})},
         message:[copy(label),outcome==='unknown'&&phase&&copy(`phase.${phase}`),reason&&copy(`reason.${reason}`),
-            checks&&`(${checks.join(', ')})`,sshNodeId&&`${copy('scopedSshUnavailable')} #${sshNodeId}`].filter(Boolean).join(' ')};
+            checks&&`(${checks.join(', ')})`,sshNodeId&&`${copy('scopedSshUnavailable')} #${sshNodeId}`,
+            unavailable&&copy('reservePrimaryUnavailable')].filter(Boolean).join(' ')};
 }
 // Do not echo arbitrary fingerprint input or any transport diagnostics. This
 // is the public label vocabulary, not the version-specific acceptance policy.
@@ -738,8 +741,9 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         }
         outcome.rolledBack=result.status==='rolled-back';
         const fencePredicate=safeFencePredicate(result);
+        const pathsUnavailable=outcome.noDispatchConfirmed&&result.reason==='REBUILD_PATHS_UNAVAILABLE';
         throw Object.assign(fail(result.status==='rolled-back'?'REBUILD_MAIN_CUTOVER_ROLLED_BACK':'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED'),
-            {failure:result.failure,...(fencePredicate&&{fencePredicate})});
+            {failure:result.failure,...(fencePredicate&&{fencePredicate}),...(pathsUnavailable&&{reason:result.reason})});
     }
     const reply={executionMode:'rebuild',status:'succeeded',...result};
     if(outcome.applyRow){

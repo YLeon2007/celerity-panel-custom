@@ -1982,17 +1982,20 @@
                 await duringAction(async () => {
                     setStatus(copy.loading);
                     let acknowledged = false;
+                    let refused;
                     try {
                         const { status, data } = await cascadeJson(path(linkId), { method: 'PUT', csrf, body: { nodeId }, allowNoContent: true });
                         if (csrfRejected(status, data)) return setStatus(labels.clientChanges.sessionChanged);
-                        if ([400, 404, 409, 422, 429].includes(status)) return setStatus(operationErrorText(data?.error) || copy.saveRefused);
+                        if ([400, 404, 422, 429].includes(status)) return setStatus(operationErrorText(data?.error) || copy.saveRefused);
+                        if (status === 409) refused = operationErrorText(data?.error) || copy.saveRefused;
                         acknowledged = status === 204 || status === 200 && data && !Object.hasOwn(data, 'error') && data.success !== false;
                     } catch (_) { /* An interrupted response is reconciled by a read. */ }
                     try {
                         const chains = await read();
                         if (!current()) return;
-                        render(chains, linkId);
-                        setStatus(chains.get(linkId)?.reserveNodeId === nodeId ? copy.saved : copy.saveUnconfirmed);
+                        const saved = chains.get(linkId)?.reserveNodeId === nodeId;
+                        render(chains, saved ? linkId : undefined);
+                        setStatus(saved ? copy.saved : refused || copy.saveUnconfirmed);
                     } catch (_) {
                         if (!current()) return;
                         readable = false;

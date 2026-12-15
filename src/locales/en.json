@@ -2168,6 +2168,7 @@
         "rolledBack": "Apply did not complete. Verification confirmed that the previous MAIN configuration was restored. Check node status before starting a new Apply.",
         "notDispatched": "Apply sent no changes to the nodes. Check the refusal reason, then you can try Apply again.",
         "scopedSshUnavailable": "The SSH connection was lost on node",
+        "reservePrimaryUnavailable": "The primary path is not ready for standby removal.",
         "runtimeRead": {
           "notDispatched": "Apply stopped at the initial read. No changes were sent to the nodes.",
           "diagnostic": "Could not verify the running MAIN Xray on node {node}. Check: {check} ({checkId}).",

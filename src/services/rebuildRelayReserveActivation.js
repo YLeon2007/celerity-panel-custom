@@ -110,7 +110,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         need(waitForReady || performance.now() - startedAt <= 4000, 'REBUILD_PATHS_UNAVAILABLE');
         need(checks.every(check => check.status === 'fulfilled' && check.value === true), 'REBUILD_PATHS_UNAVAILABLE');
     };
-    let uncertain = false, committing = false;
+    let uncertain = false, committing = false, submitted = false;
     const replace = async (step, inverse = false) => {
         const slot = key(step);
         const image = originals.get(slot);
@@ -131,7 +131,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         const beforeDispatch = !inverse && direction === 'remove' && role === 'portal' ? requirePrimary : undefined;
         try {
             reply = await transports.get(step.nodeId).replaceFamilyProfile({ profile: step.profile, before, after, generation, verify,
-                beforeDispatch, onDispatch() { dispatched = true; }, scope: plan.replacementScope(role, direction) });
+                beforeDispatch, onDispatch() { dispatched = submitted = true; }, scope: plan.replacementScope(role, direction) });
             need(dispatched);
         } catch (cause) {
             uncertain ||= cause?.remoteOutcomeUncertain === true || dispatched && cause?.code !== 'REBUILD_FAMILY_PROFILE_REFUSED';
@@ -206,6 +206,9 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
                 throw Object.assign(fail('REBUILD_MAIN_CUTOVER_UNRESOLVED'), { remoteOutcomeUncertain: true, retryAllowed: false });
             }
             if (changed.length) return { status: 'rolled-back', allowed: false, retryAllowed: false };
+            if (!submitted && !controllerDispatch && cause?.code === 'REBUILD_PATHS_UNAVAILABLE') {
+                return { status: 'not-dispatched', allowed: false, retryAllowed: false, reason: 'REBUILD_PATHS_UNAVAILABLE' };
+            }
             throw cause;
         }
     } };
