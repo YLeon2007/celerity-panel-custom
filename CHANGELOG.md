@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.6.61 — Быстрый Preview/Apply и правки отдельных цепочек / Faster Preview/Apply and scoped link edits
+
+### RU
+
+- При смене выхода дополнительного входа на стенде из пяти узлов Preview занимает около 21 с вместо 130 с, Apply — около 67 с вместо 340 с. Панель один раз проверяет идентичность каждого узла по SSH, читает данные параллельно, повторно использует результат проверки маршрута из Preview и кэширует проверочную программу.
+- На закреплённом пути дополнительного входа можно включать и отключать `dualStack`, менять семейство IPv4 ↔ IPv6, порт туннеля и параметры REALITY без отключения входа. Apply перезапускает Xray на двух концах связи. На стенде окно сбоев составило около 3 с.
+- После сохранения снимка применённых профилей Rebuild проверяет на узлах только изменяемую цепочку. Профили соседних цепочек сверяются со снимком в БД без обращения к их узлам и чтения их L2TP-состояния. Первый Apply без снимка проверяет всю компоненту и сохраняет снимок. Его можно подготовить заранее через `POST /api/cascade/rebuild/applied-profile-snapshot`.
+- Если Rebuild не удаётся подтвердить снимок, операция отклоняется с кодом `REBUILD_SHORT_LINK_SCOPE_UNPROVED`.
+
+### EN
+
+- Switching an extra inbound's exit on a five-node test setup takes about 21 s in Preview, down from 130 s, and about 67 s in Apply, down from 340 s. The panel checks each node's identity over SSH once, reads in parallel, reuses the route proof from Preview and caches the verification program.
+- On an extra inbound's pinned path, you can toggle `dualStack`, switch between IPv4 and IPv6, and change the tunnel port or REALITY settings without disabling the inbound. Apply restarts Xray at both ends of the link. The measured outage window was about 3 s.
+- Once an applied-profile snapshot is saved, Rebuild runs live checks only on the changed chain. It checks neighboring profiles against the database snapshot without contacting their nodes or reading their L2TP state. The first Apply without a snapshot checks the whole connected component and saves one. You can prepare it in advance with `POST /api/cascade/rebuild/applied-profile-snapshot`.
+- If Rebuild cannot verify the snapshot, it refuses the operation with `REBUILD_SHORT_LINK_SCOPE_UNPROVED`.
+
 ## v1.6.60 — Резервирование пути и измерения Rebuild / Dual paths and Rebuild timings
 
 ### RU
