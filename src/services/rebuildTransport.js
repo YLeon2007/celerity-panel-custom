@@ -4,6 +4,7 @@ const { scopedMode } = require('./rebuildMode');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { performance } = require('node:perf_hooks');
+const { deflateSync } = require('node:zlib');
 const { MAIN, BRIDGE, readClassicProfile }=require('./classicAppliedConfig');
 const {generateBridgeSystemdService}=require('./configGenerator');
 const {READ_CHAIN,VERIFY_CHAIN}=require('./rebuildTunnelTls');
@@ -53,7 +54,7 @@ function familyReserveSelector(scope,profile){
         new Set(ids.map(id=>id.slice(-8))).size!==ids.length)return;
     return [kind,role,direction,...ids].join(':');
 }
-const familyRefusals=new Set(['input','machine','host-lock','main-writer','unit','preimage','family-delta','stage','xray-test','publish']);
+const familyRefusals=new Set(['input','machine','host-lock','main-writer','unit','preimage','family-delta','primary-probe','stage','xray-test','publish']);
 const familyPublishedFailures=new Set(['readback','restart','activation']);
 const familyReply=(steps,result)=>{
     const match=typeof result?.stdout==='string'&&/^STEP:([a-z-]+)\n(?![\s\S])/.exec(result.stdout);
@@ -315,9 +316,13 @@ def replace():
     profile, machine, expected, before_sha, after_sha, *scope, length = sys.argv[1:]
     assert len(scope) <= 1
     selector = scope[0] if scope else ''
+    live_primary = selector.endswith(':live-primary')
+    if live_primary:
+        selector = selector.removesuffix(':live-primary')
     link_edit = re.fullmatch('link-edit:(' + WIRE_ID + ')', selector)
     relay_reserve = ${reserve===undefined?'False':'RESERVE_SCOPE.fullmatch(selector)'}
     assert not scope or link_edit or relay_reserve or re.fullmatch(WIRE_ID, selector)
+    assert not live_primary or relay_reserve and relay_reserve.groups()[:2] == ('portal', 'remove')
     path, unit = PROFILES[profile]
     inspect = length == 'inspect'
     assert not inspect or not scope
@@ -383,6 +388,14 @@ def replace():
         else:
             family_delta(profile, before, raw)
 
+        def check_primary():
+            global step
+            if live_primary:
+                step = 'primary-probe'
+                reserve_probe_primary(before, relay_reserve[3], host[0][0]['MainPID'], parse, XRAY)
+                assert check_host() == host
+                preimage()
+
         def check_port():
             for available_port in available_ports:
                 check = subprocess.run([str(ROOT / 'usr/bin/ss'), '-Hltn', f'sport = :{available_port}'],
@@ -390,6 +403,7 @@ def replace():
                 assert not check.stdout and not check.stderr
 
         check_port()
+        check_primary()
         name = '.rebuild-family-' + uuid.uuid4().hex + '.json'
         stage = path.parent / name
         own = None
@@ -444,7 +458,9 @@ def replace():
                 step = 'family-delta'
                 check_port()
                 preimage()
+            check_primary()
             step = 'publish'
+            assert generation(os.stat(name, dir_fd=parent, follow_symlinks=False)) == generation(s)
             os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
             published = True
             own = None
@@ -505,9 +521,18 @@ except Exception:
     sys.exit(71 if published else 70)
 print('FAMILY:ok' if pin is None else 'FAMILY:ok:' + pin)`;
 const familyQuote=value=>`'${value.replaceAll("'", "'\\''")}'`;
+function packedReserveDelta(){
+    const source = readFileSync(join(__dirname,'rebuildRelayReserveProfileDelta.py'));
+    const payload = deflateSync(source).toString('base64');
+    return `import base64, zlib\n_reserve_inflater = zlib.decompressobj()\n` +
+        `_reserve_bytes = _reserve_inflater.decompress(base64.b64decode('${payload}', validate=True), ${source.length+1})\n` +
+        'assert _reserve_inflater.eof and not (_reserve_inflater.unused_data or _reserve_inflater.unconsumed_tail)\n' +
+        `assert len(_reserve_bytes) == ${source.length} and hashlib.sha256(_reserve_bytes).hexdigest() == '${profileSha256(source)}'\n` +
+        'exec(_reserve_bytes)\ndel _reserve_bytes, _reserve_inflater';
+}
 function familyCommand(profile,machineId,generation,before,after,scope){
     const reserve=scope?.startsWith('relay-reserve:')?
-        (reserveProfileDelta??=readFileSync(join(__dirname,'rebuildRelayReserveProfileDelta.py'),'utf8')):undefined;
+        (reserveProfileDelta??=packedReserveDelta()):undefined;
     const argv=[familyReceiver(reserve),profile,machineId,generation,profileSha256(before),after?profileSha256(after):'-',
         ...(scope===undefined?[]:[scope]),after?String(after.length):'inspect'];
     const command=`exec /usr/bin/timeout -k 1s 55s /usr/bin/env -i LC_ALL=C PATH=/usr/bin:/bin /usr/bin/python3 -I -B -c ${argv.map(familyQuote).join(' ')}`;
@@ -728,7 +753,10 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             if(await verify()===false||await authority.verifyMainBinding()===false)throw fail('REBUILD_LOCK_LOST');
             live();
         };
-        const selector=reserveSelector??(linkEditId===undefined?pathLinkId:`link-edit:${linkEditId}`);
+        // A confirmed Remove requires live primary proof. An inverse of an
+        // unsuccessful Add restores its preimage without depending on Add health.
+        const selector=beforeDispatch ? `${reserveSelector}:live-primary`
+            : reserveSelector??(linkEditId===undefined?pathLinkId:`link-edit:${linkEditId}`);
         const bytes=Buffer.from(after), command=familyCommand(profile,authority.machineId,generation,before,bytes,selector);
         familyBusy=true;
         try{

@@ -562,6 +562,23 @@ test('stock family receiver activates all three reserve roles and their exact in
     }
 });
 
+test('confirmed portal Remove refuses before staging when its primary probe is not owned by Xray', async t => {
+    const [{ profile, before, after, scope }] = composeReserve(4, false);
+    assert.equal(scope.role, 'portal');
+    const f = await fixture(t, profile);
+    fs.writeFileSync(f.path, after);
+    const generation = stamp(f.path);
+    let checkedHandoff = false;
+    await assert.rejects(f.replace({ before: after, after: before,
+        scope: { ...scope, direction: 'remove' }, beforeDispatch: async () => { checkedHandoff = true; },
+    }), refused('primary-probe'));
+    assert.equal(checkedHandoff, true);
+    assert.deepEqual(fs.readFileSync(f.path), after);
+    assert.equal(stamp(f.path), generation);
+    assert.deepEqual(f.calls(), []);
+    assert.deepEqual(fs.readdirSync(dirname(f.path)).sort(), ['config.json']);
+});
+
 test('reserve selector and Python delta reject changes outside the generated branch', async t => {
     const [portal, reserve, gateway] = composeReserve(4, true);
     const f = await fixture(t);

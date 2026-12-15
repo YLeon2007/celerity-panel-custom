@@ -318,3 +318,58 @@ def reserve_delta(profile, before, after, scope, parse):
     assert len(set(ports)) == len(ports) and 25400 not in ports
     assert not any(link_peer_uses_port(row, port) for port in ports for row in old['inbounds'])
     return ports if direction == 'add' else []
+
+
+def reserve_probe_primary(before, anchor, pid, parse, xray_path):
+    import os
+    import socket
+    import sys
+    import time
+    from pathlib import Path
+
+    config = parse(before)
+    probe = tagged(config['inbounds'])[PROBE_PREFIX + anchor + '-primary']
+    port = port_number(probe['port'])
+    process = Path('/proc') / pid
+
+    def binding():
+        assert os.path.samefile(process / 'exe', xray_path)
+        inodes = []
+        addresses = (('tcp', bytes.fromhex('7f000001')),
+                     ('tcp6', bytes.fromhex('00000000000000000000ffff7f000001')))
+        for table, address in addresses:
+            packed = ''.join(f'{int.from_bytes(address[i:i+4], sys.byteorder):08X}'
+                             for i in range(0, len(address), 4))
+            endpoint = f'{packed}:{port:04X}'
+            with open('/proc/self/net/' + table, encoding='ascii') as stream:
+                next(stream)
+                for line in stream:
+                    fields = line.split()
+                    if fields[1] == endpoint and fields[3] == '0A':
+                        inodes.append(fields[9])
+        inode, = inodes
+        assert inode.isdecimal() and int(inode) > 0
+        expected = f'socket:[{inode}]'
+        for fd in (process / 'fd').iterdir():
+            try:
+                if os.readlink(fd) == expected:
+                    return inode
+            except FileNotFoundError:
+                continue
+        raise ValueError()
+
+    pinned = binding()
+    deadline = time.monotonic() + 1.0
+    request = b'GET /health HTTP/1.1\r\nHost: 192.0.2.60:25400\r\nConnection: close\r\n\r\n'
+    with socket.create_connection(('127.0.0.1', port), timeout=1.0) as conn:
+        conn.sendall(request)
+        reply = b''
+        while b'\r\n' not in reply and len(reply) < 256:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0
+            conn.settimeout(remaining)
+            chunk = conn.recv(256 - len(reply))
+            assert chunk
+            reply += chunk
+    assert b'\r\n' in reply and re.fullmatch(rb'HTTP/1\.[01] 403 [\x20-\x7e]*', reply.split(b'\r\n', 1)[0])
+    assert binding() == pinned
