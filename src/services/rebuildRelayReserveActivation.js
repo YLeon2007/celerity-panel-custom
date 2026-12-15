@@ -110,7 +110,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         need(waitForReady || performance.now() - startedAt <= 4000, 'REBUILD_PATHS_UNAVAILABLE');
         need(checks.every(check => check.status === 'fulfilled' && check.value === true), 'REBUILD_PATHS_UNAVAILABLE');
     };
-    let uncertain = false, committing = false, submitted = false;
+    let uncertain = false, committing = false, submitted = false, primaryProbeRefused = false;
     const replace = async (step, inverse = false) => {
         const slot = key(step);
         const image = originals.get(slot);
@@ -135,6 +135,12 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
             need(dispatched);
         } catch (cause) {
             uncertain ||= cause?.remoteOutcomeUncertain === true || dispatched && cause?.code !== 'REBUILD_FAMILY_PROFILE_REFUSED';
+            if (!uncertain && dispatched && beforeDispatch && changed.length === 0 &&
+                cause?.code === 'REBUILD_FAMILY_PROFILE_REFUSED' && cause.detail === 'STEP:primary-probe') {
+                // This receiver acknowledgement precedes the first profile write.
+                primaryProbeRefused = true;
+                throw fail('REBUILD_PATHS_UNAVAILABLE');
+            }
             throw cause;
         }
         uncertain = true;
@@ -206,7 +212,8 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
                 throw Object.assign(fail('REBUILD_MAIN_CUTOVER_UNRESOLVED'), { remoteOutcomeUncertain: true, retryAllowed: false });
             }
             if (changed.length) return { status: 'rolled-back', allowed: false, retryAllowed: false };
-            if (!submitted && !controllerDispatch && cause?.code === 'REBUILD_PATHS_UNAVAILABLE') {
+            if (!controllerDispatch && cause?.code === 'REBUILD_PATHS_UNAVAILABLE' &&
+                (!submitted || primaryProbeRefused)) {
                 return { status: 'not-dispatched', allowed: false, retryAllowed: false, reason: 'REBUILD_PATHS_UNAVAILABLE' };
             }
             throw cause;

@@ -141,6 +141,10 @@ async function fixture(t, fault = {}) {
                 if (fault.primaryFailsAtHandoff && beforeDispatch) fault.primaryDown = true;
                 await beforeDispatch?.();
                 onDispatch();
+                if (fault.primaryProbeRefused && beforeDispatch) {
+                    effects.push('receiver:primary-probe');
+                    throw Object.assign(Error('receiver refusal'), { code:'REBUILD_FAMILY_PROFILE_REFUSED', detail:'STEP:primary-probe' });
+                }
                 if(fault.refuse===key && scope.direction==='add') throw Object.assign(Error('receiver refusal'),{code:'REBUILD_FAMILY_PROFILE_REFUSED'});
                 active.delete(selected);
                 effects.push(`${scope.direction}:${scope.role}`);
@@ -330,6 +334,30 @@ test('reserve removal refuses before any write if primary fails at the portal ha
     assert.equal(reply.body.applyOutcome, 'not-dispatched');
     assert.deepEqual(await f.status(operationId), { status:200, body:{ operationId, status:'not-dispatched' } });
     assert.deepEqual(f.effects, ['status']);
+    assert.equal(f.store.commits.length, 1);
+    assert.ok(f.store.current.links.has(INGRESS));
+    assert.equal(f.store.owner, undefined);
+});
+
+test('an acknowledged receiver primary-probe refusal ends Remove before any profile write', async t => {
+    const fault = {};
+    const f = await fixture(t, fault);
+    assert.equal((await f.apply(allowed(await f.preview()))).status, 200);
+    const attached = [...f.runtime].map(([key, row]) => [key, Buffer.from(row.bytes)]);
+    f.clear();
+    const remove = allowed(await f.preview());
+    f.effects.length = 0;
+    fault.primaryProbeRefused = true;
+    const operationId = 'a497ec05-03da-4144-843a-8113b1dfc606';
+    const reply = await f.apply(remove, operationId);
+    assert.equal(reply.status, 409);
+    assert.equal(reply.body.error.code, 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED');
+    assert.equal(reply.body.error.reason, 'REBUILD_PATHS_UNAVAILABLE');
+    assert.equal(reply.body.error.handbackConfirmed, true);
+    assert.equal(reply.body.applyOutcome, 'not-dispatched');
+    assert.deepEqual(await f.status(operationId), { status:200, body:{ operationId, status:'not-dispatched' } });
+    assert.deepEqual(f.effects, ['status','receiver:primary-probe']);
+    for (const [key, bytes] of attached) assert.deepEqual(f.runtime.get(key).bytes, bytes);
     assert.equal(f.store.commits.length, 1);
     assert.ok(f.store.current.links.has(INGRESS));
     assert.equal(f.store.owner, undefined);
