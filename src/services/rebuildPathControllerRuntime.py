@@ -333,32 +333,31 @@ async def observe(selection, api, check=probe, monotonic=time.monotonic, clock=s
     return status_for(group, 'running', clock(), selection.switched, selection.by_tag.get(verified), checks)
 
 
-def is_restarting(raw):
+def is_stopping(raw):
     rows = raw.splitlines()
     return len(rows) == 1 and re.fullmatch(rb'[ \t]*[1-9][0-9]*[ \t]+' + UNIT_NAME.encode().replace(b'.', rb'\.') +
-                                          rb'[ \t]+restart[ \t]+running[ \t]*', rows[0]) is not None
+                                          rb'[ \t]+stop[ \t]+running[ \t]*', rows[0]) is not None
 
 
-def restart_job():
+def stop_job():
     try:
         output = subprocess.check_output(['/usr/bin/systemctl', '--system', '--no-pager', '--no-ask-password',
                                           'list-jobs', '--full', '--plain', '--no-legend', UNIT_NAME],
                                          env={'LC_ALL': 'C'}, stderr=subprocess.DEVNULL, timeout=2)
     except (OSError, subprocess.SubprocessError):
         return False
-    return is_restarting(output)
+    return is_stopping(output)
 
 
-async def reset_group(api, group, restarting=False, check=probe):
+async def reset_group(api, group, stopping=False):
     for attempt in range(2):
         try:
             current = await api.info(group)
-            if restarting and has_relay_ids(group['paths']):
-                reserve = group['paths'][1]
-                # A controller-only restart keeps the verified live fallback.
-                # The successor starts a new primary recovery window.
-                if current == reserve['tag'] and await check(reserve['probePort']):
-                    return True
+            if not stopping and has_relay_ids(group['paths']) and current == group['paths'][1]['tag']:
+                # A restarted controller rechecks the live reserve and opens a
+                # fresh primary recovery window. The manager can have no queued
+                # restart yet, or its system bus can be unavailable here.
+                return True
             if current is not None:
                 await api.change(group, None)
             return True
@@ -405,8 +404,8 @@ async def run(config, config_bytes, invocation):
 
 async def reset(config):
     api = RoutingApi(config['apiPort'])
-    restarting = any(has_relay_ids(group['paths']) for group in config['groups']) and restart_job()
-    return all(await asyncio.gather(*(reset_group(api, group, restarting) for group in config['groups'])))
+    stopping = any(has_relay_ids(group['paths']) for group in config['groups']) and stop_job()
+    return all(await asyncio.gather(*(reset_group(api, group, stopping) for group in config['groups'])))
 
 
 def main():

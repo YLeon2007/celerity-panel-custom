@@ -196,16 +196,20 @@ async function fixture(t, fault = {}) {
     const service=createRebuildService({Link,Node,State,env,locks:store.locks,assertNoRelayAccountIntent:async()=>{},
         sync:{async _getUsersForNode(){return [];}}, L2tpUser:{db}, cache:{async invalidateAllSubscriptions(){}}});
     const app=express();
+    app.use((req,_res,next)=>{ req.sessionID = 'reserve-fixture-session'; next(); });
     app.use('/api/cascade',auth,routerForRebuild({env,service,Link,Node,State}));
     const session={authenticated:true,adminUsername:'fixture'};
     const headers={'x-csrf-token':issuePanelCsrfToken({session}),'content-type':'application/json','content-length':'1'};
-    const send=async(path,body)=>{
-        const response=await request(app,`/api/cascade${path}`,{method:'POST',headers,session,body});
+    const send=async(path,body,operationId)=>{
+        const method = body === undefined ? 'GET' : 'POST';
+        const requestHeaders = operationId ? {...headers, 'x-rebuild-operation-id':operationId} : headers;
+        const response=await request(app,`/api/cascade${path}`,{method,headers:requestHeaders,session,body});
         return {status:response.status,body:JSON.parse(response.body)};
     };
     const preview=(linkId=ANCHOR)=>send('/rebuild/preview',{linkId});
-    const apply=expectedPreview=>send(`/links/${ANCHOR}/deploy`,{expectedPreview});
-    return {preview,apply,clear,effects,contacts,store,getSnapshot,runtime,original,sibling};
+    const apply=(expectedPreview, operationId)=>send(`/links/${ANCHOR}/deploy`,{expectedPreview},operationId);
+    const status=operationId=>send(`/rebuild/operations/${operationId}`);
+    return {preview,apply,status,clear,effects,contacts,store,getSnapshot,runtime,original,sibling};
 }
 
 const allowed = result => {
@@ -346,9 +350,12 @@ test('lost primary carrier after restart compensates the mounted removal before 
     const token = allowed(await f.preview());
     fault.carrierDown = 'dialer';
     f.effects.length = 0;
-    const reply = await f.apply(token);
+    const operationId = '1c470151-cb99-4acc-b78d-f291113911ba';
+    const reply = await f.apply(token, operationId);
     assert.equal(reply.status, 409);
     assert.equal(reply.body.error.code, 'REBUILD_MAIN_CUTOVER_ROLLED_BACK');
+    assert.equal(reply.body.applyOutcome, 'rolled-back');
+    assert.deepEqual(await f.status(operationId), {status:200, body:{operationId, status:'rolled-back'}});
     assert.deepEqual(f.effects, ['status','remove:portal','remove:reserve','remove:gateway','controller:remove',
         'carrier:listener','carrier:dialer','add:gateway','add:reserve','add:portal','controller:rollback','status']);
     for (const [key, bytes] of attached) assert.deepEqual(f.runtime.get(key).bytes, bytes);

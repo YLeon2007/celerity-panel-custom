@@ -1096,9 +1096,12 @@
         && (data.error.code !== mainNotDispatchedCode || confirmedMainRefusal(status, data.error));
     const applySucceeded = (data, id, expectedPreview) => data?.operationId === id && data.executionMode === 'rebuild'
         && data.status === 'succeeded' && data.allowed === true && data.previewId === expectedPreview && !Object.hasOwn(data, 'error');
+    const applyRolledBack = (status, data, id) => status === 409 && data?.operationId === id && data.applyOutcome === 'rolled-back'
+        && data.error?.code === 'REBUILD_MAIN_CUTOVER_ROLLED_BACK' && data.error.outcome === 'rolled-back';
     function applyReceipt(reply, id, expectedPreview, matchesTarget = () => true) {
         const { status, data } = reply ?? {};
         if (status === 200 && applySucceeded(data, id, expectedPreview) && matchesTarget(data)) return 'succeeded';
+        if (applyRolledBack(status, data, id)) return 'rolled-back';
         if (applyRefused(status, data, id) || csrfRejected(status, data)) return 'failed';
     }
     const manualObservation = (data, id) => data?.operationId === id && data.kind === 'apply' &&
@@ -2005,14 +2008,14 @@
                 await duringAction(() => runCardApply(row.preview, {
                     linkId, setStatus,
                     lookupNode: id => ({ label: id === relayId ? opener.dataset.nodeName : undefined }),
-                    refresh: async () => {
+                    refresh: async (message = row.form.dataset.applied) => {
                         void refreshRemovedLink(linkId);
                         try {
                             const chains = await read();
                             if (!current()) return;
                             render(chains, linkId);
-                            setStatus(row.form.dataset.applied);
-                        } catch (_) { if (current()) { readable = false; setStatus(copy.refreshUnavailable); } }
+                            setStatus(message);
+                        } catch (_) { if (current()) { readable = false; setStatus(`${message} ${copy.refreshUnavailable}`); } }
                     },
                 }));
             }
@@ -2062,15 +2065,17 @@
                 const observed = sameSession() ? await readNodeStatus(nodeId, copy) : copy.readbackUnavailable;
                 setStatus(`${copy.applied} ${observed}`);
             });
+            const refreshRollback = async () => {
+                if (reserve) return refresh(labels.resolveRolledBack);
+                const observed = !linkId && sameSession() ? await readNodeStatus(nodeId, copy) : '';
+                setStatus([labels.resolveRolledBack, observed].filter(Boolean).join(' '));
+            };
             const unknown = async detail => {
                 setStatus(window._networkRebuildPreviewI18n.applyUnknownTitle || copy.unconfirmed);
                 if (operationId) await showApplyUnknown(operationId, detail, async status => {
                     const labels = window._networkRebuildPreviewI18n;
                     if (status === 'succeeded') return refresh();
-                    if (status === 'rolled-back') {
-                        const observed = !linkId && sameSession() ? await readNodeStatus(nodeId, copy) : '';
-                        return setStatus([labels.resolveRolledBack, observed].filter(Boolean).join(' '));
-                    }
+                    if (status === 'rolled-back') return refreshRollback();
                     setStatus(labels.applyNotDispatched);
                 });
             };
@@ -2102,6 +2107,10 @@
                 if (tracked?.error) throw tracked.error;
                 const { status: appliedStatus, data } = tracked ? tracked.value : await send();
                 if (csrfRejected(appliedStatus, data)) { finishApply(operationId); return setStatus(copy.sessionChanged); }
+                if (operationId && applyRolledBack(appliedStatus, data, operationId)) {
+                    finishApply(operationId);
+                    return await refreshRollback();
+                }
                 const refused = operationId && applyRefused(appliedStatus, data, operationId);
                 if (refused || !operationId && ordinaryStale(appliedStatus, data, approval.expectedPreview)) {
                     finishApply(operationId);

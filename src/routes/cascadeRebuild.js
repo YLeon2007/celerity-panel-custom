@@ -405,7 +405,9 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         // Track local validation separately from errors thrown by the writer.
         // Node-selected and consented Apply can recheck mKCP after staging or
         // preparation; the diagnostic's type alone does not prove its phase.
-        if(outcome.applyRow&&(!outcome.applyStarted||refusal?.outcome==='not-dispatched'||preview||listenerCollisionForError(e)||fingerprintIssue
+        if(outcome.applyRow&&outcome.rolledBack){
+            outcome.applyRow.status='rolled-back';
+        }else if(outcome.applyRow&&(!outcome.applyStarted||refusal?.outcome==='not-dispatched'||preview||listenerCollisionForError(e)||fingerprintIssue
             ||code==='REBUILD_PREVIEW_REQUIRED'||code==='REBUILD_NODE_SELECTION_DISABLED'
             ||defaultExitRefusedBeforeDispatch(e,outcome.applyInput)
             ||(!outcome.lateKcpCheck&&operationRefusalForError(e)))){

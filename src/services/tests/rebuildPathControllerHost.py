@@ -148,7 +148,7 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
         async def healthy(_port):
             return True
 
-        self.assertTrue(await runtime.reset_group(api, group, restarting=True, check=healthy))
+        self.assertTrue(await runtime.reset_group(api, group))
         self.assertEqual(api.target, 'relay-reserve')
         selector = runtime.Selection(group)
         with redirect_stdout(io.StringIO()):
@@ -161,22 +161,17 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
 
         api.target = 'relay-reserve'
 
-        async def unavailable(_port):
-            return False
-
-        self.assertTrue(await runtime.reset_group(api, group, restarting=True, check=unavailable))
+        self.assertTrue(await runtime.reset_group(api, group, stopping=True))
         self.assertIsNone(api.target)
 
-        api.target = 'relay-reserve'
-        self.assertTrue(await runtime.reset_group(api, group, check=healthy))
-        self.assertIsNone(api.target)
-
-    def test_only_a_running_own_restart_job_preserves_the_override(self):
+    def test_only_a_running_own_stop_job_clears_the_reserve_override(self):
         unit = 'c3-path-controller.service'
-        self.assertTrue(runtime.is_restarting(f'492 {unit} restart running\n'.encode()))
-        for line in (f'492 {unit} restart waiting', f'492 {unit} stop running',
-                     '492 foreign.service restart running', f'492 {unit} restart running\n493 {unit} stop running'):
-            self.assertFalse(runtime.is_restarting(line.encode()))
+        self.assertTrue(runtime.is_stopping(f'492 {unit} stop running\n'.encode()))
+        for line in ('', f'492 {unit} restart running', f'492 {unit} stop waiting',
+                     '492 foreign.service stop running', f'492 {unit} restart running\n493 {unit} stop running'):
+            self.assertFalse(runtime.is_stopping(line.encode()))
+        with patch.object(runtime.subprocess, 'check_output', side_effect=OSError()):
+            self.assertFalse(runtime.stop_job())
 
     async def test_stock_readback_and_post_stop_reset(self):
         blank = b'  - Selecting Override:\n    1                 \n  - Selects:\n'

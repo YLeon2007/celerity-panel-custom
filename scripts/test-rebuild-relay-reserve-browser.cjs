@@ -60,7 +60,7 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
     const scratch = mkdtempSync(join(process.env.TMPDIR, 'reserve-firefox-'));
     const browser = new Firefox();
     const requests = [], errors = [], receipts = [];
-    let desired = null, applied = prior, refuse = true, pendingSaveAck = false;
+    let desired = null, applied = prior, refuse = true, rollback = true, pendingSaveAck = false;
     const chains = () => [anchor, second].map((linkId, index) => ({ linkId, gatewayId: gateway, gatewayName: nodes[2].name,
         reserveNodeId: index ? null : desired, appliedReserveNodeId: index ? null : applied,
         options: [{ nodeId: reserve, name: nodes[3].name }] }));
@@ -108,6 +108,11 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
                 if (path === '/api/cascade/rebuild/preview' && req.method === 'POST') return send(report);
                 if (path === '/api/cascade/topology/deploy' && req.method === 'POST') {
                     receipts.push(req.headers['x-rebuild-operation-id']);
+                    if (rollback) {
+                        rollback = false;
+                        return send({ operationId: receipts.at(-1), applyOutcome: 'rolled-back',
+                            error: { code: 'REBUILD_MAIN_CUTOVER_ROLLED_BACK', outcome: 'rolled-back' } }, 409);
+                    }
                     applied = desired;
                     return send({ ...report, operationId: receipts.at(-1), executionMode: 'rebuild', status: 'succeeded' });
                 }
@@ -152,8 +157,15 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
         await browser.click(preview);
         await browser.wait('document.getElementById("rebuildPreview").open');
         await browser.click('#rebuildPreviewApply');
-        await browser.wait(`${textOf(editStatus)} === ${quote(t('network.map.rebuild.applied', 'en'))}`);
+        await browser.wait(`${textOf(editStatus)} === ${quote(t('network.rebuildProgress.status.rolled-back', 'en'))}`);
+        assert.equal(applied, prior);
         assert.equal(receipts.length, 1);
+        assert.equal(requests.filter(([method, path]) => method === 'GET' && path === route + relay).length, 3);
+        await browser.click(preview);
+        await browser.wait('document.getElementById("rebuildPreview").open');
+        await browser.click('#rebuildPreviewApply');
+        await browser.wait(`${textOf(editStatus)} === ${quote(t('network.map.rebuild.applied', 'en'))}`);
+        assert.equal(new Set(receipts).size, 2);
         assert.ok(requests.some(([method, path, body]) => method === 'POST' && path === '/api/cascade/topology/deploy'
             && JSON.stringify(body) === JSON.stringify({ linkId: anchor, expectedPreview: ticket })));
         await browser.evaluate(setChoice(''));
