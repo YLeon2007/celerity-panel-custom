@@ -157,6 +157,14 @@ function addPathProbes({ main, bridge, entry, projected, occupiedPorts = [], res
     const newPorts = new Set([...newListeners].map(listener => listener.port));
     const existingPorts = [...main.inbounds, ...bridge.inbounds].filter(inbound => !newListeners.has(inbound)).map(i => i.port);
     const reserved = new Set([PATH_PROBE_PORT, ...occupiedPorts, ...existingPorts]);
+    // Preserve the detached listener's port when new family probes are added.
+    // Keep its position in the profile stable, after the family probes.
+    const detachedProbes = primaryAtSource.map(({ anchor, primaryExit }) => {
+        const inbound = probeTag(anchor.id, 'primary');
+        const port = allocateProbePort(inbound, reserved);
+        requireRebuild(!newPorts.has(port), UNAVAILABLE);
+        return { anchor, primaryExit, inbound, port };
+    });
     const existing = groups.length ? (main.routing.balancers ??= []) : main.routing.balancers ?? [];
     const tags = [main.api.tag, ...main.outbounds.map(row => row.tag), ...main.inbounds.flatMap(row =>
         (row.settings?.clients ?? []).map(client => client.reverse?.tag).filter(Boolean))];
@@ -179,9 +187,7 @@ function addPathProbes({ main, bridge, entry, projected, occupiedPorts = [], res
             rules.push(probeRule(inbound, tag));
         }
     }
-    for (const { anchor, primaryExit } of primaryAtSource) {
-        const inbound = probeTag(anchor.id, 'primary');
-        const port = allocateProbePort(inbound, reserved);
+    for (const { anchor, primaryExit, inbound, port } of detachedProbes) {
         main.inbounds.push({ tag: inbound, port, listen: LOOPBACK, protocol: 'dokodemo-door',
             settings: { ...probeSettings(), address: detachedProbeDomain(anchor, primaryExit) } });
         rules.push(probeRule(inbound, egressTag(anchor)));

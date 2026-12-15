@@ -572,14 +572,20 @@ test('both primary links can use the stock dual-stack cutover after reserve remo
         return row;
     };
     const exit = link(12, relay, gateway);
-    const anchor = { ...link(11, portal, relay), rebuildRelayPrimaryProbe: exit._id };
+    // The detached primary and newly enabled IPv6 probes hash to the same port.
+    const anchor = { ...link(11, portal, relay), _id: '6789abcde012345678000fe4', rebuildRelayPrimaryProbe: exit._id };
     const nodes = [portal, relay, gateway];
     const before = composeRebuildProfiles({ nodes, links: [anchor, exit] });
+    const detachedTag = `rebuild-path-probe-${anchor._id}-primary`;
+    const detachedPort = profiles => profiles.find(row => row.nodeId === portal._id && row.profile === 'main')
+        .config.inbounds.find(row => row.tag === detachedTag).port;
+    assert.equal(detachedPort(before), 25974);
     for (const edited of [anchor, exit]) {
         const desired = { ...edited, dualStack: true, returnDelaySec: 10 };
         desired.pathGroup = require('../rebuildPathGroup').pathGroupFor(desired);
         const links = [anchor, exit].map(row => row === edited ? desired : row);
         const after = composeRebuildProfiles({ nodes, links });
+        assert.equal(detachedPort(after), detachedPort(before));
         const changed = before.filter((row, i) => JSON.stringify(row.config) !== JSON.stringify(after[i].config));
         assert.deepEqual(changed.map(row => row.nodeId).sort(), [edited.portalNode, edited.bridgeNode].sort());
         const plan = pathPredecessor({ composition: { nodes, links }, anchor: desired,
