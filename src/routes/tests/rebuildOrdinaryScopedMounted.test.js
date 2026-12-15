@@ -206,6 +206,7 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
             async readOrdinaryScopedDirectAuthority() { return 'unverified fixture DIRECT receipt'; },
             mainConnectionIssue() { return peers.get(id) === transport ? undefined : 'closed fixture reader'; },
             async read(profile) {
+                faults.profileReads?.push(`${id}:${profile}`);
                 if (fixture?.missingProfile === `${id}:${profile}`) {
                     const {readClassicProfile} = require('../../services/classicAppliedConfig');
                     const paths = {main:'/usr/local/etc/xray/config.json',bridge:'/usr/local/etc/xray-bridge/config.json'};
@@ -221,8 +222,9 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
                         : { code: 0, stderr: '', stdout: '' };
                 }
                 const withMetadata = command.endsWith('--metadata /usr/local/etc/xray/config.json');
-                const profiles = withMetadata ? ['main'] : command.endsWith('/usr/local/etc/xray/config.json /usr/local/etc/xray-bridge/config.json')
+                const profiles = command.endsWith('/usr/local/etc/xray/config.json') ? ['main'] : command.endsWith('/usr/local/etc/xray/config.json /usr/local/etc/xray-bridge/config.json')
                     ? ['main', 'bridge'] : ['bridge'];
+                faults.profileReads?.push(...profiles.map(profile => `${id}:${profile}`));
                 if (id === P && (faults.pinRead || faults.heldEstate === 'read')) throw privateObservationError();
                 return { code: 0, stderr: '', stdout: JSON.stringify(profiles.map(p => {
                     const {sha256, native} = row(p);
@@ -232,6 +234,7 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
                 })) };
             },
             async readOrdinaryScopedProfile(profile, expected) {
+                faults.profileReads?.push(`${id}:${profile}`);
                 assert.equal(expected, row(profile).sha256);
                 events.push(`raw:${node._id}:${profile}`);
                 if (id === P && faults.profile === 'throw') throw privateObservationError();
@@ -1506,8 +1509,9 @@ for (const pinned of [true, false]) test(`mounted dual-stack edit isolates ${pin
     });
     const attestOptions = [];
     const stateReads = [];
+    const profileReads = [];
     const mounted = await mountStockScoped(t, () => assert.fail('selector writer'), {
-        business: true, fixture, faults: { state: { node: sibling._id, fields: state }, attestOptions, stateReads },
+        business: true, fixture, faults: { state: { node: sibling._id, fields: state }, attestOptions, stateReads, profileReads },
     });
     const { COLLECTION } = require('../../services/rebuildShortLinkScope');
     const linkId = String(desired._id);
@@ -1537,7 +1541,9 @@ for (const pinned of [true, false]) test(`mounted dual-stack edit isolates ${pin
     mounted.store.current.links.set(linkId, initialDraft);
     attestOptions.length = 0;
     stateReads.length = 0;
+    profileReads.length = 0;
     const affected=[relay._id,gateway._id].sort();
+    const changedProfiles=[`${relay._id}:main`,`${gateway._id}:bridge`].sort();
     const others=()=>[...mounted.bySlot.values()].filter(({nodeId})=>!affected.includes(nodeId))
         .map(({sha256,native})=>[sha256,...native]);
     const initialOthers=others();
@@ -1556,6 +1562,7 @@ for (const pinned of [true, false]) test(`mounted dual-stack edit isolates ${pin
         for (const nodeIds of stateReads.splice(0)) {
             assert.deepEqual([...nodeIds].sort(), affected, 'L2TP read must stay on changed nodes');
         }
+        assert.deepEqual([...new Set(profileReads.splice(0))].sort(), changedProfiles);
         assert.deepEqual(others(),initialOthers);
         assert.equal(mounted.owner,undefined);
     };

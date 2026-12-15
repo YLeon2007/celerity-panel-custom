@@ -2157,7 +2157,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             nodeName:id=>plainName(inventoryNames.get(id)),
             progressNodeName:id=>inventoryNames.get(id),
             async read(id,p,before,expected){
-                if(shortScope&&!transports.has(id)){
+                if(shortScope&&!shortScope.changedProfiles.some(row=>row.nodeId===id&&row.profile===p)){
                     if(!before)throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
                     return priorProfiles.get(`${id}:${p}`);
                 }

@@ -126,6 +126,7 @@ except Exception:
 `;
 const quote = str => `'${str.replaceAll("'", "'\\''")}'`;
 const observedPair = `exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(profileProbe)} ${MAIN} ${BRIDGE}`;
+const observedMain = `exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(profileProbe)} ${MAIN}`;
 const observedBridge = `exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(profileProbe)} ${BRIDGE}`;
 const observedMainMetadata = `exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(profileProbe)} --metadata ${MAIN}`;
 const generation = value => Array.isArray(value) && value.length === 3 && value.every(leaf =>
@@ -148,9 +149,15 @@ async function readProfilePins(transport, command, count, withMetadata = false) 
 
 const observeProfilePins = (transport, bridgeOnly = false) =>
     readProfilePins(transport, bridgeOnly ? observedBridge : observedPair, bridgeOnly ? 1 : 2);
+const observeSelectedProfilePins = (transport, profiles) => {
+    if (profiles.length === 2 && profiles[0] === 'main' && profiles[1] === 'bridge') return observeProfilePins(transport);
+    need(profiles.length === 1 && (profiles[0] === 'main' || profiles[0] === 'bridge'));
+    return readProfilePins(transport, profiles[0] === 'main' ? observedMain : observedBridge, 1);
+};
 async function observeMainPreimage(transport) {
     const [[sha256, generation, metadata]] = await readProfilePins(transport, observedMainMetadata, 1, true);
     return { sha256, generation: generation.join(':'), metadata };
 }
 
-module.exports = { readAgentRefreshOptions, agentConfigSuccessor, observeProfilePins, observeMainPreimage, validMainMetadata, digest };
+module.exports = { readAgentRefreshOptions, agentConfigSuccessor, observeProfilePins, observeSelectedProfilePins,
+    observeMainPreimage, validMainMetadata, digest };

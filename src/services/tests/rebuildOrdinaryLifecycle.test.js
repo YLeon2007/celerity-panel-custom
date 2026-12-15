@@ -8,7 +8,8 @@ const fs = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { buildAgentConfig } = require('../buildAgentConfig');
-const { agentConfigSuccessor, readAgentRefreshOptions, observeProfilePins, observeMainPreimage } = require('../rebuildOrdinaryLifecycle');
+const { agentConfigSuccessor, readAgentRefreshOptions, observeProfilePins, observeSelectedProfilePins,
+    observeMainPreimage } = require('../rebuildOrdinaryLifecycle');
 const { MAIN, BRIDGE } = require('../classicAppliedConfig');
 const { observeMain } = require('../rebuildMainAuthority');
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -140,9 +141,15 @@ test('native profile probe hashes bytes, distinguishes inode replacement, and re
     assert.deepEqual(await observeMainPreimage(transport), { sha256: digest(raw), generation: after[0][1].join(':'), metadata: metadata(0o640) });
     fs.writeFileSync(bridge, '{"a":1,"a":2}');
     await assert.rejects(observeProfilePins(transport), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED', detail: 'STEP:profile-pins-json' });
+    assert.deepEqual(await observeSelectedProfilePins(transport, ['main']), [after[0]]);
     fs.unlinkSync(bridge);
     fs.symlinkSync(main, bridge);
     await assert.rejects(observeProfilePins(transport, true), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED', detail: 'STEP:profile-pins-open' });
+    fs.unlinkSync(bridge);
+    fs.renameSync(main, bridge);
+    const [bridgeOnly] = await observeSelectedProfilePins(transport, ['bridge']);
+    assert.equal(bridgeOnly[0], digest(raw));
+    assert.equal(bridgeOnly[1][1], after[0][1][1]);
 });
 
 test('profile pin detail rejects missing status, foreign labels and extra bytes', async () => {

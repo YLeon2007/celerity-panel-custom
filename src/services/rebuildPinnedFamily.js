@@ -10,7 +10,7 @@ const {compileRebuildGraph} = require('../modules/relay-l2tp/domain/rebuildTopol
 const {PIN_FIELD, matchesConfirmedRelayExitPins} = require('./rebuildExtraInboundExitStore');
 const {appliedLink} = require('./rebuildAppliedLink');
 const {unverified} = require('./rebuildReverseLinkHealth');
-const {observeProfilePins} = require('./rebuildOrdinaryLifecycle');
+const {observeSelectedProfilePins} = require('./rebuildOrdinaryLifecycle');
 const {linkSnapshotBytes} = require('./rebuildLinkSnapshot');
 const {transactOnce} = require('./rebuildRelayInstallTransaction');
 const {cutoverOwner} = require('./rebuildLocks');
@@ -109,9 +109,13 @@ async function inspectPinnedFamily(input) {
         let {checks,path} = transition;
         need(input.canInspectPinnedScope?.({familyRestarts,checks,path,listener,linkEdit}) !== false);
         const short = input.shortScope;
+        const profileKinds = ['main', 'bridge'];
+        const changedSlots = short && new Set(short.changedProfiles.map(slot));
+        const liveProfiles = nodeId => profileKinds.filter(profile => !short || changedSlots.has(slot({ nodeId, profile })));
         if (short) {
             const active = new Set(short.nodeIds);
             need(equal([...transports.keys()].sort(), short.nodeIds));
+            need(changedSlots.size === familyRestarts.length && familyRestarts.every(step => changedSlots.has(slot(step))));
             checks = checks.filter(check => active.has(check.nodeId));
             if (path) {
                 for (const nodeId of new Set([...path.prior.keys(),...path.desired.keys()])) {
@@ -150,16 +154,16 @@ async function inspectPinnedFamily(input) {
         refusal = reason.PROFILE_PREIMAGE;
         for (const card of composition.nodes) {
             const nodeId = id(card), transport = transports.get(nodeId);
-            if (!transport && short) {
-                for (const profile of ['main','bridge']) {
-                    const key = `${nodeId}:${profile}`;
-                    expected.set(key,[digest(JSON.stringify(from.get(key))),null]);
+            const live = liveProfiles(nodeId);
+            const pins = live.length ? await observeSelectedProfilePins(transport, live) : [];
+            for (const profile of profileKinds) {
+                const key = `${nodeId}:${profile}`;
+                const index = live.indexOf(profile);
+                if (index === -1) {
+                    expected.set(key, [digest(JSON.stringify(from.get(key))), null]);
+                    continue;
                 }
-                continue;
-            }
-            const pins = await observeProfilePins(transport);
-            for (const [index,profile] of ['main','bridge'].entries()) {
-                const key = `${nodeId}:${profile}`, [sha,gen] = pins[index];
+                const [sha,gen] = pins[index];
                 const bytes = await transport.readOrdinaryScopedProfile(profile,sha);
                 need(Buffer.isBuffer(bytes) && digest(bytes) === sha && equal(JSON.parse(bytes),from.get(key)));
                 if (profile === 'main' && (nodeId === listener || linkEdit)) need(links.filter(row=>String(row.portalNode) === nodeId)
@@ -169,8 +173,9 @@ async function inspectPinnedFamily(input) {
             }
         }
         const observe = async (nodeId,changed) => {
-            const pins = await observeProfilePins(transports.get(nodeId));
-            for (const [index,profile] of ['main','bridge'].entries()) {
+            const live = liveProfiles(nodeId);
+            const pins = await observeSelectedProfilePins(transports.get(nodeId), live);
+            for (const [index,profile] of live.entries()) {
                 const key = `${nodeId}:${profile}`, [sha,generation] = pins[index];
                 const pair = [sha,generation.join(':')];
                 if (key === changed?.key) {
