@@ -1452,7 +1452,9 @@ for (const fault of ['degraded', 'both', 'stale', 'rollback', 'lost', 'roundtrip
     });
 }
 
-for (const pinned of [true, false]) test(`mounted dual-stack edit isolates ${pinned ? 'a pinned' : 'an unpinned'} path from an installed sibling L2TP relay`, async t => {
+for (const entrance of ['pinned extra', 'unpinned extra', 'ordinary']) test(`mounted dual-stack edit isolates the ${entrance} path from an installed sibling L2TP relay`, async t => {
+    const pinned = entrance === 'pinned extra';
+    const ordinary = entrance === 'ordinary';
     const { stockFamilyFixture } = require('../../services/tests/helpers/stockOrdinaryFamily');
     const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
     const { compileRebuildGraph } = require('../../modules/relay-l2tp/domain/rebuildTopologyCompiler');
@@ -1461,7 +1463,9 @@ for (const pinned of [true, false]) test(`mounted dual-stack edit isolates ${pin
     const { pathGroupFor } = require('../../services/rebuildPathGroup');
     const { fixture, relay, desired } = stockFamilyFixture();
     const portal = fixture.composition.nodes.find(card => card.cascadeRole === 'portal');
-    if (!pinned) delete portal.xray.extraInbounds[0].relayExitNodeId;
+    const extraTag = portal.xray.extraInbounds[0].inboundTag;
+    if (ordinary) portal.xray.extraInbounds = [];
+    else if (!pinned) delete portal.xray.extraInbounds[0].relayExitNodeId;
     const sibling = fixture.composition.nodes.find(card => card.cascadeRole === 'relay' && card !== relay);
     const gateway = fixture.composition.nodes.find(card => card._id === desired.bridgeNode);
     gateway.ipv6 = '2001:4860::202';
@@ -1479,7 +1483,7 @@ for (const pinned of [true, false]) test(`mounted dual-stack edit isolates ${pin
         const openingGraph = compileRebuildGraph(openingComposition);
         const portalMain = applied.find(row => row.nodeId === portal._id && row.profile === 'main');
         Object.assign(portal, prepareExtraPublication(portal, portalMain.config, {
-            nodeId: portal._id, added: [], removed: [], edited: [portal.xray.extraInbounds[0].inboundTag],
+            nodeId: portal._id, added: [], removed: ordinary ? [extraTag] : [], edited: ordinary ? [] : [extraTag],
         }).update.$set, { [PIN_FIELD]: confirmedRelayExitPins(openingGraph, portal._id) });
         assert.equal(openingGraph.byNodeId.get(portal._id).extraInboundRelayExits?.size ?? 0, 0);
     }
