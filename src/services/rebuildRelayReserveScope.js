@@ -56,7 +56,7 @@ function stockGraphs({ nodes, links, linkId }) {
     for (const row of withBranch) {
         need(row.active === true && (row.rebuildDelete == null || row.rebuildDelete === false) && row.lifecycle == null &&
             row.source === undefined && row.target === undefined && cards.has(id(row.portalNode)) && cards.has(id(row.bridgeNode)));
-        if (rowId(row) !== linkId) need(row[desiredField] === undefined && row[appliedField] == null &&
+        if (rowId(row) !== linkId) need(row[desiredField] == null && row[appliedField] == null &&
             (row.rebuildDesiredEdited === undefined || row.rebuildDesiredEdited === false));
     }
     const attached = compileRebuildGraph({ nodes, links: withBranch, refuseAmbiguousDefault: true });

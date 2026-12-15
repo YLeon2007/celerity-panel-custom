@@ -180,7 +180,7 @@ function reserveControllerGroups(links, sources) {
         const source = sourceOf(link);
         if (!sources.has(source)) continue;
         const marker = relayReserveLinkField(link, 'rebuildRelayReserve');
-        if (marker === undefined) continue;
+        if (marker == null) continue;
         const anchor = entry(link);
         const inboundId = normalizeRebuildExitNodeId(marker?.inboundLinkId);
         const outboundId = normalizeRebuildExitNodeId(marker?.outboundLinkId);

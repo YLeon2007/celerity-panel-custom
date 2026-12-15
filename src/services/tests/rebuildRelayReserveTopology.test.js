@@ -66,6 +66,17 @@ test('returns an empty Map for an unmarked graph', () => {
     assert.deepEqual(planRelayReserveTopology(compileRebuildGraph(f)), new Map());
 });
 
+test('compiles the normal graph after the reserve draft is cleared or removed', () => {
+    const f = fixture();
+    f.links = [row(ANCHOR, P, M, { rebuildRelayReserve: null }), f.primaryExit];
+    const CascadeLink = require('../../models/cascadeLinkModel');
+    for (const links of [f.links, f.links.map(link => CascadeLink.hydrate(link))]) {
+        const graph = compileRebuildGraph({ nodes: f.nodes, links });
+        assert.deepEqual(planRelayReserveTopology(graph), new Map());
+        assert.equal(graph.byNodeId.get(P).defaultLink.id, ANCHOR);
+    }
+});
+
 test('accepts BSON and the same markers in lean rows and hydrated documents', () => {
     const f = fixture();
     const bson = value => new mongoose.Types.ObjectId(value);
@@ -124,10 +135,12 @@ test('refuses missing, swapped, extra, orphaned and multiply claimed owned rows'
         ({ reserveIngress }) => { reserveIngress.active = false; },
         ({ reserveExit }) => { delete reserveExit.rebuildRelayReserveFor; },
         ({ anchor }) => { delete anchor.rebuildRelayReserve; },
+        ({ anchor }) => { anchor.rebuildRelayReserve = null; },
         ({ reserveIngress }) => { reserveIngress.rebuildRelayReserveFor = OTHER; },
         ({ links }) => links.push(row(OTHER, P, S, { rebuildRelayReserveFor: ANCHOR })),
         ({ links, marker }) => links.push(row(OTHER, P, S, { rebuildRelayReserve: { ...marker } })),
         ({ reserveIngress, marker }) => { reserveIngress.rebuildRelayReserve = { ...marker }; },
+        ({ reserveIngress }) => { reserveIngress.rebuildRelayReserve = null; },
     ]) rejects(change);
 });
 

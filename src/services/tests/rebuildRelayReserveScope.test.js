@@ -20,7 +20,7 @@ const pins = profiles => profiles.map(({ nodeId, profile, config }) => ({ nodeId
 const config = (profiles, nodeId, profile) => profiles.find(row => row.nodeId === nodeId && row.profile === profile).config;
 const refusal = { code: 'REBUILD_SHORT_LINK_SCOPE_UNPROVED' };
 
-function fixture({ removing = false, legacyNull = false, installedBytes = false } = {}) {
+function fixture({ removing = false, legacyNull = false, installedBytes = false, withdrawnNeighbor = false } = {}) {
     const card = (n, cascadeRole) => ({ _id: id(n), cascadeRole, type: 'xray', active: true,
         ip: `192.0.2.${n}`, port: 24000 + n, machineId: String(n).repeat(32), sshHostKeySha256: String(n).repeat(64),
         xray: { inboundTag: `subscriber-${n}`, transport: 'tcp', security: 'none', apiPort: 23000 + n } });
@@ -31,7 +31,8 @@ function fixture({ removing = false, legacyNull = false, installedBytes = false 
         tunnelPort: 13000 + parseInt(_id, 16), tunnelUuid: `00000000-0000-4000-8000-${_id.slice(-12)}`, ...settings });
     const core = [edge(anchor, portal, primary, { priority: 10, ...(legacyNull && { rebuildAppliedRelayReserve: null }) }),
         edge(primaryExit, primary, gateway),
-        edge(sibling, portal, neighbor, { geoRouting: { enabled: true, domains: ['domain:neighbor.invalid'] } }),
+        edge(sibling, portal, neighbor, { geoRouting: { enabled: true, domains: ['domain:neighbor.invalid'] },
+            ...(withdrawnNeighbor && { rebuildAppliedRelayReserve: null, rebuildRelayReserve: null }) }),
         edge(siblingExit, neighbor, neighborExit)];
     const branch = [edge(inbound, portal, reserve, { priority: 20, rebuildRelayReserveFor: anchor }),
         edge(outbound, reserve, gateway, { rebuildRelayReserveFor: anchor })];
@@ -120,6 +121,11 @@ test('add composes the absent predecessor and proves both independent idle pins 
         const changedGeneration = input.idlePins.map(pin => ({ ...pin, generation: [...pin.generation.slice(0, 2), '101'] }));
         assert.notEqual(plan({ ...input, idlePins: changedGeneration }).binding, result.binding);
     }
+});
+
+test('a previously cleared neighboring reserve does not block Add', () => {
+    const input = fixture({ withdrawnNeighbor: true });
+    check(input, 'add', [`${gateway}:bridge`, `${reserve}:main`, `${portal}:main`]);
 });
 
 test('remove keeps the detached reserve pair and inverts the independently settled add images', () => {

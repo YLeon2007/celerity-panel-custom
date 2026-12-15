@@ -68,7 +68,7 @@ function planRelayReserveTopology(graph) {
         const reserve = ownValue(raw, 'rebuildRelayReserve');
         const owner = ownValue(raw, 'rebuildRelayReserveFor');
         need(reserve === undefined || owner === undefined);
-        if (reserve !== undefined) anchors.set(edge.id, reserveMarker(reserve));
+        if (reserve != null) anchors.set(edge.id, reserveMarker(reserve));
         if (owner !== undefined) {
             const anchorId = exactId(owner);
             ownerByEdge.set(edge.id, anchorId);
