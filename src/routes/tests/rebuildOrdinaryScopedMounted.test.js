@@ -1463,12 +1463,20 @@ for (const entrance of ['pinned extra', 'unpinned extra', 'ordinary']) test(`mou
     const { pathGroupFor } = require('../../services/rebuildPathGroup');
     const { fixture, relay, desired } = stockFamilyFixture();
     const portal = fixture.composition.nodes.find(card => card.cascadeRole === 'portal');
+    if (pinned) Object.assign(portal.xray, {
+        security: 'reality', realityDest: desired.realityDest, realitySni: desired.realitySni,
+        realityShortIds: desired.realityShortIds, realityPrivateKey: desired.realityPrivateKey,
+        realityPublicKey: desired.realityPublicKey,
+    });
     const extraTag = portal.xray.extraInbounds[0].inboundTag;
     if (ordinary) portal.xray.extraInbounds = [];
     else if (!pinned) delete portal.xray.extraInbounds[0].relayExitNodeId;
     const sibling = fixture.composition.nodes.find(card => card.cascadeRole === 'relay' && card !== relay);
     const gateway = fixture.composition.nodes.find(card => card._id === desired.bridgeNode);
     gateway.ipv6 = '2001:4860::202';
+    // Stock exit-only bridge cards can carry default REALITY fields without
+    // a subscriber listener or a generated subscriber key pair.
+    gateway.xray.security = 'reality';
     const state = {
         node: sibling._id, status: 'installed', desiredState: 'installed',
         routingMode: 'follow-relay', routingVersion: 1, tproxyPort: 18000, secretRevision: 1,
@@ -1479,6 +1487,8 @@ for (const entrance of ['pinned extra', 'unpinned extra', 'ordinary']) test(`mou
     const openingComposition = { ...fixture.composition, links: fixture.links.map(link =>
         link === desired ? { ...link, ipVersion: 4 } : link) };
     const applied = composeRebuildProfiles(openingComposition);
+    assert.ok(!applied.find(row => row.nodeId === gateway._id && row.profile === 'main')
+        .config.inbounds.some(row => row.protocol === 'vless'));
     if (!pinned) {
         const openingGraph = compileRebuildGraph(openingComposition);
         const portalMain = applied.find(row => row.nodeId === portal._id && row.profile === 'main');
@@ -1529,6 +1539,19 @@ for (const entrance of ['pinned extra', 'unpinned extra', 'ordinary']) test(`mou
     for (const key of ['dualStack', 'pathGroup', 'returnDelaySec', 'rebuildDesiredEdited']) delete opening[key];
     mounted.store.current.links.set(linkId, opening);
     const baseline = [...mounted.bySlot.values()].map(row => [row.sha256, ...row.native]);
+    if (pinned) {
+        const { xray } = mounted.store.current.nodes.get(portal._id);
+        const publicKey = xray.realityPublicKey;
+        xray.realityPublicKey = require('node:crypto').generateKeyPairSync('x25519').publicKey.export({ format: 'jwk' }).x;
+        const mismatch = await mounted.send('/rebuild/applied-profile-snapshot', { linkId });
+        assert.equal(mismatch.status, 409);
+        assert.equal(mismatch.body.error?.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+        assert.equal(mounted.store.current[COLLECTION].size, 0);
+        assert.deepEqual(profileReads.slice().sort(), fixture.composition.nodes
+            .filter(card => card.cascadeRole === 'bridge').map(card => `${card._id}:main`).sort());
+        assert.equal(mounted.owner, undefined);
+        xray.realityPublicKey = publicKey;
+    }
     const bridge = mounted.bySlot.get(`${gateway._id}:bridge`);
     const appliedDigest = bridge.sha256;
     bridge.sha256 = 'f'.repeat(64);

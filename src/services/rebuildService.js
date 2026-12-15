@@ -1290,6 +1290,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         }};
                 }
                 const mismatched=new Map(nodes.map(n=>[String(n._id),inconsistentKeyTags(n)]));
+                const servedKeyMismatches=({nodeId,config})=>mismatched.get(nodeId)
+                    .filter(tag=>config.inbounds.some(inbound=>inbound.tag===tag&&inbound.protocol==='vless'));
                 // Health and stats jobs update observation timestamps and node
                 // counters independently of client configuration. Compare every
                 // other field, including card revision, health state, agent/core
@@ -1320,7 +1322,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     state.routingMode==='follow-relay'&&state.routingVersion===1) && (!singleton||states.size===1)
                     ? ids.map(id=>[id,states.get(id)??null,bindings.get(id)?.generation??null,bindings.get(id)?.binding??null]) : false;
                 if (captureAppliedProfileScope) {
-                    if (accountMaps.size || accountExitsByRelay.size || [...mismatched.values()].some(tags=>tags.length))
+                    // A stock exit-only bridge has no subscriber inbound. The
+                    // candidate must still match its independently read bytes.
+                    if (accountMaps.size || accountExitsByRelay.size ||
+                        candidates.some(p=>p.profile==='main'&&servedKeyMismatches(p).length))
                         throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
                     captureSnapshot = async check => {
                         const { observeProfilePins } = require('./rebuildOrdinaryLifecycle');
@@ -1456,7 +1461,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     ...(shortScope&&{shortLinkScope:shortScope.binding}),
                     ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true,mayPreserveScopedMembership,relayMembership})}),candidates:candidates.map(p=>{
                     if(p.profile!=='main')return p;
-                    const tags=mismatched.get(p.nodeId).filter(tag=>p.config.inbounds.some(i=>i.tag===tag&&i.protocol==='vless'));
+                    const tags=servedKeyMismatches(p);
                     return tags.length?{...p,publishedKeyMismatchTags:tags}:p;
                 })};
             },
