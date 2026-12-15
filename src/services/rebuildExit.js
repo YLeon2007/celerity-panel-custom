@@ -163,10 +163,11 @@ async function assertObservedExtraInboundExitsUnused(Node, links, main) {
 // Caller holds the global Rebuild lock. A retired portal link does not imply
 // its source portal node is retired; applied references stay live until readback.
 async function assertExitsUnused({ Link, Node, removedIds, retiredNodeId }) {
+    const { assertRelayReserveFree, fields: reserveFields } = require('./rebuildRelayReserveAdmission');
     const removing = new Set(removedIds.map(id).filter(Boolean));
     if (!removing.size) return;
     const rows = await primary(Link.find({ $or: [{ active: true }, { rebuildApplied: { $ne: null } }] })
-        .select('_id portalNode bridgeNode active lifecycle rebuildDelete geoRouting rebuildExit rebuildApplied rebuildAppliedExit')).lean();
+        .select(`_id portalNode bridgeNode active lifecycle rebuildDelete geoRouting rebuildExit rebuildApplied rebuildAppliedExit ${reserveFields}`)).lean();
     const selected = rows.filter(row => removing.has(id(row._id)));
     if (selected.length) await assertPortalPathExitsUnused(Node, rows, removing, retiredNodeId);
     const found = new Set(selected.map(row => id(row._id)));
@@ -174,7 +175,8 @@ async function assertExitsUnused({ Link, Node, removedIds, retiredNodeId }) {
     // The old path census omits inactive, unapplied rows. An exact desired
     // reference must not be bypassed by an inactive draft or tombstone.
     if (missing.length) selected.push(...await primary(Link.find({ _id: { $in: missing } })
-        .select('_id portalNode')).lean());
+        .select(`_id portalNode bridgeNode ${reserveFields}`)).lean());
+    await assertRelayReserveFree(Link, { linkIds: [...removing], nodeIds: retiredNodeId ? [retiredNodeId] : [], rows: rows.concat(selected) });
     await assertExtraInboundExitsUnused(Node, selected);
     return selected;
 }

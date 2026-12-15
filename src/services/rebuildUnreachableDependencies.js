@@ -311,10 +311,17 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
         const anchor = node ?? targetId;
         const blockers = new Map();
         const add = (kind, id) => blockers.set(`${kind}:${id}`, { kind, id });
-        const links = (await read(collection(Link), 'portalNode bridgeNode source target active rebuildDelete lifecycle '
+        const { assertRelayReserveFree, fields: reserveFields } = require('./rebuildRelayReserveAdmission');
+        const linkRows = await read(collection(Link), 'portalNode bridgeNode source target active rebuildDelete lifecycle '
             + 'geoRouting rebuildExit rebuildAppliedExit rebuildApplied tunnelUuid'
-            + (nodeDelete ? '' : ' status priority rebuildDesiredEdited mode tunnelProtocol')))
-            .map(row => nodeDelete ? link(row) : { ...link(row), row });
+            + (nodeDelete ? '' : ' status priority rebuildDesiredEdited mode tunnelProtocol') + ` ${reserveFields}`);
+        const links = linkRows.map(row => nodeDelete ? link(row) : { ...link(row), row });
+        try {
+            await assertRelayReserveFree(Link, { rows: linkRows, ...(nodeDelete ? { nodeIds: [node] } : { linkIds: [targetId] }) });
+        } catch (error) {
+            if (error?.code !== 'REBUILD_EXIT_IN_USE') throw error;
+            add(nodeDelete ? 'incident-link' : 'dependent-link', anchor);
+        }
         requireProof(new Set(links.map(edge => edge.id)).size === links.length);
         let selected, desiredPaths, appliedPaths;
         if (!nodeDelete) {

@@ -38,7 +38,7 @@ function projectExtraInboundExitOptions(portal, links) {
 
 const pair = row => [normalizeId(row.source ?? row.portalNode), normalizeId(row.target ?? row.bridgeNode)];
 const active = row => row.active === true && row.rebuildDelete !== true && row.lifecycle?.state !== 'deleting';
-const linkFields = '_id portalNode bridgeNode source target active lifecycle rebuildDelete mode tunnelProtocol tunnelTransport priority geoRouting rebuildExit rebuildApplied';
+const linkFields = '_id portalNode bridgeNode source target active lifecycle rebuildDelete mode tunnelProtocol tunnelTransport priority geoRouting rebuildExit rebuildApplied rebuildRelayReserveFor';
 const nodeFields = '_id name type role cascadeRole active useCustomConfig';
 const inventoryLimit = 4096;
 // Read only graph selectors and safe endpoint labels. No credentials, SSH or
@@ -50,10 +50,11 @@ async function readRelayInventory(Link) {
 }
 
 async function relayGraph(portal, inventory, Node) {
+    const { compileRebuildGraph, isRelayReserveOwnedLink } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
     const portalId = normalizeId(portal._id);
     const byEnd = new Map();
     for (const row of inventory) {
-        if (!active(row)) continue;
+        if (!active(row) || isRelayReserveOwnedLink(row)) continue;
         for (const endpoint of pair(row)) {
             if (!byEnd.has(endpoint)) byEnd.set(endpoint, []);
             byEnd.get(endpoint).push(row);
@@ -71,7 +72,6 @@ async function relayGraph(portal, inventory, Node) {
     const nodes = peers.length ? await primary(Node.find({ _id: { $in: peers } })).select(nodeFields).lean() : [];
     // Do not make an unrelated or stale extra selector a prerequisite to
     // selecting or clearing a different listener. Resolve the proposed leaf.
-    const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
     return compileRebuildGraph({ nodes: [...nodes, { ...portal, xray: undefined }], links: [...links] });
 }
 

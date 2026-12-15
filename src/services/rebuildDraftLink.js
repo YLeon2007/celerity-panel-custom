@@ -9,6 +9,7 @@ const {assertRelayExitDraftAllowed}=require('./rebuildExtraInboundExitStore');
 const {componentFor}=require('./rebuildCoordinator');
 const {pathFields,setDraftPathGroup,assertDualStackDraft}=require('./rebuildPathGroup');
 const {listenerCollisionError}=require('../modules/relay-l2tp/domain/rebuildListenerCollision');
+const {assertRelayReserveFree,fields:reserveFieldNames}=require('./rebuildRelayReserveAdmission');
 const familyFields=['ipVersion',...pathFields];
 const {DEFAULT_PRIORITY,defaultExitError,priorityConflict}=require('../modules/relay-l2tp/domain/rebuildDefaultExit');
 const fail=code=>Object.assign(new Error(code),{code});
@@ -17,7 +18,7 @@ const realityFields=['realitySni','realityFingerprint'];
 const nativeFields=['tunnelPort',...realityFields];
 const draftMetadata=['name','autoDeploy'];
 const draftMarkers=['status','rebuildDesiredEdited','rebuildReverseObservation'];
-const reserveFields=new Set(['rebuildRelayReserve','rebuildRelayReserveFor','rebuildAppliedRelayReserve']);
+const reserveFields=new Set(reserveFieldNames.split(' '));
 // Keep the input vocabulary aligned with the embedded link delta validator.
 const fingerprints=new Set('chrome firefox safari ios android edge 360 qq random randomized'.split(' '));
 const dnsLabel=/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?![\s\S])/;
@@ -58,7 +59,6 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     const selector=inputExit(b);
     const link=editing?await Link.findById(linkId).select('+rebuildReverseObservation'):new Link({tunnelUuid:crypto.randomUUID(),rebuildApplied:null,tunnelEncryption:'vless-enc'});
     if(!link)throw fail('REBUILD_LINK_NOT_FOUND');
-    if(editing&&link.rebuildRelayReserveFor!==undefined)throw fail('REBUILD_EXIT_IN_USE');
     const initial=editing?snapshot(link):undefined;
     if(Object.hasOwn(b,'active')&&typeof b.active!=='boolean')throw fail('REBUILD_INVALID_REQUEST');
     if(b.active===false){
@@ -72,6 +72,7 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     const old=editing?[String(link.portalNode),String(link.bridgeNode)]:[];
     const source=endpoint(b,'portalNodeId','portalNode',old[0]),target=endpoint(b,'bridgeNodeId','bridgeNode',old[1]);
     if(!objectId(source)||!objectId(target)||source===target)throw fail('REBUILD_INVALID_REQUEST');
+    await assertRelayReserveFree(Link,editing?{linkIds:[link._id]}:{nodeIds:[source,target]});
     if(editing&&(source!==old[0]||target!==old[1])){
         await assertExtraInboundExitsUnused(Node,[link]);
         throw fail('REBUILD_REPLACE_WITH_DELETE_CREATE');

@@ -12,6 +12,8 @@ const { assertExitsUnused, assertPortalSourceExitsUnused, exitRefusalForError } 
 const { isPristine } = require('./rebuildRelayBackendStore');
 const { PROTECTED: VLESS_PROTECTED, UNAVAILABLE: VLESS_UNAVAILABLE } = require('./rebuildClientConfigOwnership');
 const { PIN_FIELD, IN_USE: EXTRA_EXIT_IN_USE, assertExtraInboundEndpointsUnused } = require('./rebuildExtraInboundExitStore');
+const { assertRelayReserveFree } = require('./rebuildRelayReserveAdmission');
+const { isDeepStrictEqual } = require('node:util');
 
 const BLOCKED = 'REBUILD_L2TP_ROLE_BLOCKED';
 const WRITE_BLOCKED = 'REBUILD_L2TP_NODE_WRITE_BLOCKED';
@@ -159,6 +161,7 @@ async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval
         if (!node) return null;
         if (fullSetup) await assertRelaySetupAllowed(node);
         else if (requireRemoval || bareDelete) await assertRelayNodeWritable(nodeId, WRITE_BLOCKED, bareDelete);
+        if (requireRemoval && node.type === 'xray') await assertNodeReserveFree(nodeId);
         if (bareDelete) await assertNoRelayEnrollment(Node, require('../modules/relay-l2tp/models/l2tpUserModel'), nodeId);
         await verify();
         currentWrites.set(node, verify);
@@ -208,12 +211,16 @@ async function deleteStockNode(nodeId) {
 }
 
 async function assertRelaySetupAllowed(node) {
+    if (node.type === 'xray') await assertNodeReserveFree(node._id);
     await assertRelayNodeWritable(node._id);
     // A second Xray card for the same address still writes the same service.
     if (node.type === 'xray' && node.ip) {
         const Node = require('../models/hyNodeModel');
         const siblings = await primary(Node.find({ ip: node.ip, type: 'xray', _id: { $ne: node._id } }).select('_id')).lean();
-        for (const sibling of siblings) await assertRelayNodeWritable(sibling._id);
+        for (const sibling of siblings) {
+            await assertNodeReserveFree(sibling._id);
+            await assertRelayNodeWritable(sibling._id);
+        }
     }
 }
 
@@ -222,8 +229,24 @@ function changesIdentityField(node, key, value) {
     return (value == null ? value : node.schema.path(key).cast(value)) !== node.get(key);
 }
 
+const assertNodeReserveFree = nodeId => assertRelayReserveFree(require('../models/cascadeLinkModel'), {
+    nodeIds: [nodeId], code: 'REBUILD_NODE_HAS_LINKS',
+});
+
+const reserveCosmeticPaths = new Set(['name', 'description', 'flag', 'country', 'sortOrder', 'mapPosition', 'groups']);
+function changesReserveSettings(node, updates) {
+    const settings = Object.entries(updates).filter(([path]) => !reserveCosmeticPaths.has(path.split('.')[0]));
+    if (!settings.length) return false;
+    const image = doc => doc.toObject({ depopulate: true, transform: false });
+    const candidate = node.constructor.hydrate(image(node));
+    const before = image(candidate);
+    for (const [path, value] of settings) candidate.set(path, value);
+    return !isDeepStrictEqual(image(candidate), before);
+}
+
 async function assertNodeExitsUnused(node) {
     if (!node) return;
+    if (node.type === 'xray') await assertNodeReserveFree(node._id);
     const Link = require('../models/cascadeLinkModel');
     const Node = require('../models/hyNodeModel');
     await assertExtraInboundEndpointsUnused(node);
@@ -240,6 +263,7 @@ async function assertNodeExitsUnused(node) {
 // always resubmits the SSH port and username when saving a cosmetic edit.
 async function assertNodeEditAllowed(node, updates, sshUpdates = {}) {
     if (!node) return; // Non-rebuild write.
+    if (node.type === 'xray' && changesReserveSettings(node, updates)) await assertNodeReserveFree(node._id);
     const changed = key => Object.hasOwn(updates, key) && changesIdentityField(node, key, updates[key]);
     if (changed('cascadeRole')) await assertRelayNodeWritable(node._id, BLOCKED);
     if (['ip', 'type', 'active', 'useCustomConfig', ...sshKeys.map(key => `ssh.${key}`)].some(changed)
@@ -266,6 +290,7 @@ async function assertNodeEditAllowed(node, updates, sshUpdates = {}) {
         const siblings = await primary(Node.find({ ip: node.ip, _id: { $ne: node._id } }).select('ssh'));
         for (const sibling of siblings) {
             if (Object.entries(sshUpdates).some(([key, value]) => changesIdentityField(sibling, key, value))) {
+                await assertNodeReserveFree(sibling._id);
                 await assertRelayNodeWritable(sibling._id);
             }
         }

@@ -116,4 +116,4 @@ function planRelayReserveTopology(graph) {
     return plans;
 }
 
-module.exports = { planRelayReserveTopology };
+module.exports = { planRelayReserveTopology, reserveMarker };

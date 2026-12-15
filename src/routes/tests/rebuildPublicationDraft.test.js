@@ -57,7 +57,10 @@ function fixture({ enabled = true } = {}) {
     } };
     function match(row, filter) {
         return Object.entries(filter).every(([key, value]) => {
+            if (key === '$or') return value.some(clause => match(row, clause));
             if (value?.$in) return value.$in.includes(row[key]);
+            if (value?.$exists !== undefined) return Object.hasOwn(row, key) === value.$exists;
+            if (value?.$ne === null) return row[key] != null;
             if (value?.$ne !== undefined) return row[key] !== value.$ne;
             if (value === null) return row[key] == null;
             return row[key] === value;
@@ -66,7 +69,7 @@ function fixture({ enabled = true } = {}) {
     function model(table) {
         const find = (filter, one) => ({
             select() { return this; }, read() { return this; }, readConcern() { return this; },
-            sort() { return this; }, lean() { return this; },
+            sort() { return this; }, lean() { return this; }, maxTimeMS() { return this; },
             session(value) { this.current = value; return this; },
             then(resolve, reject) {
                 const rows = (this.current ? f.draft : f.state)[table].filter(row => match(row, filter));
@@ -144,6 +147,23 @@ test('publication Save allocates stable route ids and preserves selectors, recei
     assert.deepEqual(f.state.links.slice(2), before.links.slice(2));
     assert.equal(f.commits, 1);
     assert.equal((await f.send('PUT', draft)).body.links[0].routeId, 2);
+});
+
+test('publication GET omits owned rows and Save preserves the reserved component', async () => {
+    const f = fixture();
+    const ownedId = 'a'.repeat(24);
+    f.state.links.push(edge(ownedId, bridge, { rebuildRelayReserveFor: relayLink }));
+    f.state.links.find(row => row._id === relayLink).rebuildAppliedRelayReserve = {
+        nodeId: relay, inboundLinkId: ownedId, outboundLinkId: 'b'.repeat(24),
+    };
+    const before = structuredClone(f.state);
+    const read = await f.send('GET');
+    assert.equal(read.status, 200);
+    assert.deepEqual(read.body.links.map(row => row.linkId), [second, first]);
+    const save = await f.send('PUT', payload());
+    assert.equal(save.status, 409);
+    assert.deepEqual(f.state, before);
+    assert.deepEqual(f.writes, []);
 });
 
 test('publication Save rejects stale, duplicate and client-selected roster entries', async () => {

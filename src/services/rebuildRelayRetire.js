@@ -177,6 +177,7 @@ function createRebuildRelayRetire({ Link, Node, State, L2tpUser, env, sync, rela
         return { ...fixed, state: states[0] ?? null, accounts, directory };
     }
     async function initial(id, verify) {
+        await assertRetireReserveFree(id);
         const snapshot = await target().capture(id);
         await checkRetireExits(id, verify);
         const before = await image(id);
@@ -188,6 +189,9 @@ function createRebuildRelayRetire({ Link, Node, State, L2tpUser, env, sync, rela
         if (!installed && (!isPristine(state) || before.accounts.length)) throw unavailable();
         return { snapshot, before, node, state, installed };
     }
+    const assertRetireReserveFree = id => require('./rebuildRelayReserveAdmission').assertRelayReserveFree(Link, {
+        nodeIds: [id], code: 'REBUILD_RETIRE_PROTECTED_CHANGE',
+    });
     async function snapshotStill(snapshot) {
         if (!await target().isCurrent(snapshot)) throw changed();
     }
@@ -264,6 +268,7 @@ function createRebuildRelayRetire({ Link, Node, State, L2tpUser, env, sync, rela
                 if (typeof retain !== 'function') throw fail('REBUILD_LOCK_LOST');
                 try {
                     fresh();
+                    await assertRetireReserveFree(nodeId);
                     await snapshotStill(data.snapshot);
                     await checkRetireExits(nodeId, verify);
                     await verifyLinks(nodeId, original.previewId);

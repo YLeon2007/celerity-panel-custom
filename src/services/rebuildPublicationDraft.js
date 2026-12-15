@@ -2,6 +2,8 @@
 
 const { isDeepStrictEqual } = require('node:util');
 const { id } = require('./rebuildExit');
+const { assertRelayReserveFree } = require('./rebuildRelayReserveAdmission');
+const { isRelayReserveOwnedLink } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const { PORTAL_DEFAULTS, ROUTE_ID_MAX, normalizePortalSettings, sanitizePortalSettingsInput,
     sanitizeLinkPublishInput, sanitizeSubscriptionLabel, isValidRouteId, pickFreeRouteId } = require('../utils/cascadePublish');
 
@@ -35,7 +37,7 @@ function parseDraft(body) {
 const managed = (node, role) => node?.type === 'xray' && (node.role ?? node.cascadeRole) === role
     && node.active === true && !node.useCustomConfig;
 const directCandidate = row => row.active === true && (row.mode === undefined || row.mode === 'reverse')
-    && row.rebuildDelete !== true && row.lifecycle == null;
+    && row.rebuildDelete !== true && row.lifecycle == null && !isRelayReserveOwnedLink(row);
 const rawRead = (query, session) => (session ? query.session(session) : query.read('primary').readConcern('majority')).lean();
 
 async function inventory({ Node, Link, portalId }, session) {
@@ -44,7 +46,7 @@ async function inventory({ Node, Link, portalId }, session) {
     if (!managed(portal, 'portal')) throw fail(UNSUPPORTED);
     // Departed or ineligible rows still reserve their stored route IDs.
     const all = await rawRead(Link.find({ portalNode: portalId })
-        .select('_id bridgeNode active mode rebuildDelete lifecycle routeId publishInSubscription subscriptionLabel includeInBalancer')
+        .select('_id bridgeNode active mode rebuildDelete lifecycle routeId publishInSubscription subscriptionLabel includeInBalancer rebuildRelayReserveFor')
         .sort({ _id: 1 }), session);
     const candidates = all.filter(directCandidate);
     const bridgeIds = [...new Set(candidates.map(row => id(row.bridgeNode)).filter(value => value && value !== portalId))];
@@ -105,6 +107,7 @@ async function savePublicationDraft({ service, ...models }, body) {
             expected = await Node.db.transaction(async session => {
                 if (await verify() === false) throw fail('REBUILD_LOCK_LOST');
                 const current = await inventory(models, session);
+                await assertRelayReserveFree(Link, { nodeIds: [portalId], session, code: STALE });
                 if (reset) {
                     if (!current.portal.cascadePortal) throw fail(STALE);
                     const result = await Node.updateOne({ _id: portalId, active: true, cascadeRole: 'portal',

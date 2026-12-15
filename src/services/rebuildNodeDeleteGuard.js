@@ -18,7 +18,8 @@ async function assertNoIncidentLinks(Link, id, session) {
     let link;
     try {
         const ids = [new ObjectId(id), String(id).toLowerCase()];
-        link = await Link.collection.findOne({ $or: ['portalNode', 'bridgeNode', 'source', 'target', 'rebuildApplied.listener']
+        link = await Link.collection.findOne({ $or: ['portalNode', 'bridgeNode', 'source', 'target', 'rebuildApplied.listener',
+            'rebuildRelayReserve.nodeId', 'rebuildAppliedRelayReserve.nodeId']
             .map(field => ({ [field]: { $in: ids } })) }, { ...readOptions(session), projection: { _id: 1 } });
     } catch { throw unavailable(); }
     // Never filter by active, status, or deletion intent. A persisted

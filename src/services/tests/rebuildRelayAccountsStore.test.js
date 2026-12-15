@@ -30,13 +30,15 @@ test('account exit reads the current desired component and refuses incomplete no
     } };
     const Link = { db, find(filter) {
         assert.deepEqual(filter, { active: true, rebuildDelete: { $ne: true }, 'lifecycle.state': { $ne: 'deleting' } });
-        return query([link, { ...link, _id: 'e'.repeat(24), portalNode: unrelated, bridgeNode: 'f'.repeat(24) }],
-            ['portalNode', 'bridgeNode', 'rebuildExit', 'geoRouting', 'tunnelUuid', 'tunnelPort']);
+        return query([link, { ...link, _id: 'e'.repeat(24), portalNode: unrelated, bridgeNode: 'f'.repeat(24) },
+            { ...link, _id: '1'.repeat(24), bridgeNode: unrelated, rebuildRelayReserveFor: '2'.repeat(24) }],
+        ['portalNode', 'bridgeNode', 'rebuildExit', 'geoRouting', 'tunnelUuid', 'tunnelPort', 'rebuildRelayReserveFor']);
     } };
     const store = createRebuildRelayAccountsStore({ Link, Node, State: { db }, L2tpUser: { db } });
     const graph = await store.exitGraph(relay);
     assert.deepEqual(graph.nodeIds, [relay, bridge]);
     assert.equal(resolveAccountExit(graph, relay, { nodeId: bridge, relayGeo: false }).defaultLink.id, link._id);
+    assert.throws(() => resolveAccountExit(graph, relay, { nodeId: unrelated, relayGeo: false }), code('EXIT_UNREACHABLE'));
     nodes = nodes.slice(0, 1);
     await assert.rejects(store.exitGraph(relay), code('EXIT_GRAPH_INVALID'));
 });

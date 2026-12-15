@@ -468,9 +468,11 @@ async function planRemoval({ Node, Link, removedIds }) {
     }
     const linkId = id(removedIds[0]);
     if (!linkId) refuse(undefined, CHANGED);
+    const { assertRelayReserveFree, fields: reserveFields } = require('./rebuildRelayReserveAdmission');
     const readInventory = session => read(Link.find({ $or: [{ _id: linkId }, { active: true }, { rebuildDelete: true },
-        { rebuildApplied: { $ne: null } }] }).select(linkFields), session);
+        { rebuildApplied: { $ne: null } }] }).select(`${linkFields} ${reserveFields}`), session);
     const inventory = await readInventory();
+    await assertRelayReserveFree(Link, { linkIds: [linkId], rows: inventory });
     const rows = inventory.filter(row => id(row._id) === linkId), [row] = rows;
     if (rows.length > 1 || row && !exactEnds(row)) refuse(undefined, CHANGED);
     const scope = row ? component(inventory, row) : new Set();

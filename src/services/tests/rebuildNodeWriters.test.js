@@ -185,7 +185,8 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
             assert.ok(held, 'incident check holds the same lock as deletion');
             assert.equal(options.readConcern.level, 'majority');
             assert.equal(options.readPreference, 'primary');
-            assert.deepEqual(filter, { $or: ['portalNode', 'bridgeNode', 'source', 'target', 'rebuildApplied.listener'].map(field => ({
+            assert.deepEqual(filter, { $or: ['portalNode', 'bridgeNode', 'source', 'target', 'rebuildApplied.listener',
+                'rebuildRelayReserve.nodeId', 'rebuildAppliedRelayReserve.nodeId'].map(field => ({
                 [field]: { $in: [rows[1]._id, relayId] },
             })) });
             return incident;
@@ -317,6 +318,24 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
             assert.equal(held, null);
         } finally {
             Object.assign(rows[0], { type: 'hysteria', cascadeRole: 'standalone' });
+            portalIngress = undefined;
+        }
+    });
+    await t.test('pending reserve withdrawal protects the card while allowing display edits', async () => {
+        const reserveLeg = new mongoose.Types.ObjectId();
+        const marker = { nodeId: rows[1]._id, inboundLinkId: reserveLeg, outboundLinkId: new mongoose.Types.ObjectId() };
+        portalIngress = { _id: new mongoose.Types.ObjectId(), portalNode: rows[0]._id, bridgeNode: new mongoose.Types.ObjectId(),
+            active: true, rebuildRelayReserve: null, rebuildAppliedRelayReserve: marker };
+        try {
+            for (const writer of ['REST disable', 'REST enable', 'REST setup', 'REST PUT without role', 'MCP update']) {
+                await writers[writer]('REBUILD_NODE_HAS_LINKS');
+            }
+            assert.deepEqual(effects, []);
+            assert.equal(held, null);
+            assert.equal((await api('PUT', relayId, '', { name: 'Reserved relay' })).status, 200);
+            assert.ok(effects.includes('edit'));
+            effects.length = 0;
+        } finally {
             portalIngress = undefined;
         }
     });

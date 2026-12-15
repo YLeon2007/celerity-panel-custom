@@ -151,6 +151,9 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
                     const node = await getNode();
                     if (String(node?._id) !== id || node.active !== true || node.type !== 'xray' || node.cascadeRole !== 'relay'
                         || node.useCustomConfig || (!fence.listMode && !isIP(node.ip))) throw fail(NOT_OWNED);
+                    if (Link) await require('./rebuildRelayReserveAdmission').assertRelayReserveFree(Link, {
+                        nodeIds: [id], code: NOT_OWNED,
+                    });
                     const authoritySnapshot = await readRelayAuthority(env, relayGrantStore);
                     try { await fence.check(node, authoritySnapshot); }
                     catch (error) { if (error?.code === 'REBUILD_L2TP_INSTALL_DISABLED') throw fail(DISABLED); throw error; }

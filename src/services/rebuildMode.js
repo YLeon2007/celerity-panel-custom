@@ -14,6 +14,10 @@ function isRebuildEnabled(env = process.env) {
     return env.C3_REBUILD_ENABLED === 'true';
 }
 
+function isRelayReserveEnabled(env = process.env) {
+    return isRebuildEnabled(env) && env.C3_REBUILD_RELAY_RESERVE === '1';
+}
+
 // Only an absent NODE_ENV defaults to production for scoped cutovers. Keep
 // rechecking both sources; never cache permission or publish raw env values.
 function scopedModeIssue(env = process.env) {
@@ -48,4 +52,4 @@ function rejectRebuildRoute(_req, res) {
     return res.status(409).json({ error: { code, message } });
 }
 
-module.exports = { isRebuildEnabled, scopedMode, scopedModeIssue, validateRebuildMode, rebuildStrictDisabled, rejectRebuildRoute };
+module.exports = { isRebuildEnabled, isRelayReserveEnabled, scopedMode, scopedModeIssue, validateRebuildMode, rebuildStrictDisabled, rejectRebuildRoute };

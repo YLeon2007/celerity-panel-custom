@@ -7,6 +7,7 @@ const { Duplex } = require('node:stream');
 const { IncomingMessage, ServerResponse } = require('node:http');
 const { Types, mongo: { BSON } } = require('mongoose');
 const { routerForRebuild } = require('../cascadeRebuild');
+const { createCascadeLinksRouter } = require('../cascadeLinks');
 const requireAuth = require('../../middleware/auth');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const Link = require('../../models/cascadeLinkModel');
@@ -15,6 +16,7 @@ const State = require('../../modules/relay-l2tp/models/relayL2tpStateModel');
 const { createAppliedLinkScopeSnapshot, COLLECTION } = require('../../services/rebuildShortLinkScope');
 const { appliedLink } = require('../../services/rebuildAppliedLink');
 const { linkSnapshotBytes } = require('../../services/rebuildLinkSnapshot');
+const { planRemoval } = require('../../services/rebuildRemovalPlan');
 
 test.after(() => require('../../services/sshPoolService').closeAll());
 
@@ -71,6 +73,7 @@ function matches(row, filter) {
         if (value?.$eq === null && actual !== null) return false;
         if (value?.$exists !== undefined) return (actual !== undefined) === value.$exists;
         if (value?.$in) return value.$in.some(entry => hex(entry) === hex(actual));
+        if (value?.$ne === null) return actual != null;
         if (value?.$ne !== undefined) return hex(value.$ne) !== hex(actual);
         if (value === null) return actual == null;
         return hex(value) === hex(actual);
@@ -129,7 +132,7 @@ function fixture(t, { enabled = true } = {}) {
     });
     function data(Model, options) {
         if (options.session) assert.equal(options.session, activeSession);
-        else if (held) {
+        else if (held && options.readConcern) {
             assert.equal(options.readPreference?.mode ?? options.readPreference, 'primary');
             assert.equal(options.readConcern?.level, 'majority');
             f.appliedReads++;
@@ -170,7 +173,13 @@ function fixture(t, { enabled = true } = {}) {
         return { acknowledged: true, deletedCount: removed.length };
     });
     t.mock.method(Link.prototype, 'save', () => assert.fail('ordinary save reached persistence'));
-    const service = { execute() { assert.fail('draft dispatched Rebuild'); }, prepareAppliedProfileSnapshot() { assert.fail('draft created a snapshot'); },
+    const service = { async execute(input) {
+        if (!f.checkRemoval || !input.remove) assert.fail('draft dispatched Rebuild');
+        return service.locks.run(async () => {
+            await planRemoval({ Link, Node, removedIds: [input.linkId] });
+            assert.fail('reserved link reached removal effects');
+        });
+    }, prepareAppliedProfileSnapshot() { assert.fail('draft created a snapshot'); },
         locks: { async run(fn) {
             f.lockCalls++;
             if (held || f.busy) throw Object.assign(Error('busy'), { code: 'REBUILD_BUSY' });
@@ -181,6 +190,7 @@ function fixture(t, { enabled = true } = {}) {
     const app = express();
     app.use(express.json());
     app.use('/api/cascade', requireAuth, routerForRebuild({ env: enabled ? env : { C3_REBUILD_ENABLED: 'true' }, service, Link, Node, State }));
+    app.use('/api/cascade/links', requireAuth, createCascadeLinksRouter({ Link, Node, deploymentEnv: env }));
     const session = { authenticated: true, adminUsername: 'fixture' };
     const csrf = issuePanelCsrfToken({ session });
     f.send = (method, url, body, opts) => request(app, url, { method, body, session, csrf, origin: 'http://panel.fixture.invalid', ...opts });
@@ -191,6 +201,49 @@ function fixture(t, { enabled = true } = {}) {
 }
 
 const options = [{ nodeId: R, name: 'Reserve' }, { nodeId: S, name: 'Second reserve' }];
+
+test('mounted ordinary link writers refuse reserved rows, selectors and new adjacency under the writer fence', async t => {
+    const f = fixture(t);
+    check(await f.send('PUT', path + ANCHOR, { nodeId: R }), 200);
+    const anchor = f.rows().find(row => hex(row._id) === ANCHOR);
+    const { inboundLinkId, outboundLinkId } = anchor.rebuildRelayReserve;
+    const base = '/api/cascade/links';
+    const before = f.bytes();
+    const writeCount = f.writes.length;
+    for (const linkId of [ANCHOR, inboundLinkId]) {
+        const reply = await f.send('GET', `${base}/${linkId}`);
+        assert.equal(reply.status, 200);
+        assert.equal(reply.body._id, hex(linkId));
+        for (const field of ['rebuildRelayReserve', 'rebuildAppliedRelayReserve', 'rebuildRelayReserveFor']) {
+            assert.equal(Object.hasOwn(reply.body, field), false, field);
+        }
+    }
+    for (const linkId of [ANCHOR, EXIT, inboundLinkId, outboundLinkId]) {
+        const reply = await f.send('PUT', `${base}/${linkId}`, { name: 'Change proof' });
+        check(reply, 409);
+        assert.equal(reply.body.error.code, 'REBUILD_EXIT_IN_USE');
+    }
+    check(await f.send('POST', base, { portalNodeId: R, bridgeNodeId: G, name: 'Unexpected adjacency' }), 409);
+    check(await f.send('PUT', `${base}/${ANCHOR}`, { rebuildRelayReserve: null }), 400);
+    f.checkRemoval = true;
+    const expectedPreview = 'a'.repeat(64);
+    for (const linkId of [ANCHOR, EXIT, inboundLinkId, outboundLinkId]) {
+        const reply = await f.send('DELETE', `${base}/${linkId}`, { expectedPreview });
+        check(reply, 409);
+        assert.equal(reply.body.error.code, 'REBUILD_EXIT_IN_USE');
+    }
+    assert.deepEqual(f.bytes(), before);
+    assert.equal(f.writes.length, writeCount);
+    const unrelatedPortal = 'c'.repeat(24), unrelatedBridge = 'd'.repeat(24);
+    f.nodes.push(node(unrelatedPortal, 'portal', 'Unrelated portal', 6), node(unrelatedBridge, 'bridge', 'Unrelated bridge', 7));
+    const other = edge('e'.repeat(24), unrelatedPortal, unrelatedBridge, 10086);
+    f.rows().push(other);
+    check(await f.send('PUT', `${base}/${hex(other._id)}`, {}), 200);
+    f.busy = true;
+    const reply = await f.send('PUT', `${base}/${inboundLinkId}`, { name: 'Change proof' });
+    assert.equal(reply.body.error.code, 'REBUILD_BUSY');
+});
+
 const chain = (desired = null, applied = null, choices = options) => ({ linkId: ANCHOR, gatewayId: G, gatewayName: 'Gateway',
     reserveNodeId: desired, appliedReserveNodeId: applied, options: choices });
 

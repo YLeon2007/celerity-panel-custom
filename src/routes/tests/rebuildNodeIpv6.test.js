@@ -91,6 +91,10 @@ async function fixture(t, { useRealObserver = false } = {}) {
         held();
         return f.links.some(link => matches(link, filter)) ? { _id: otherId } : null;
     }));
+    t.mock.method(Link, 'find', filter => query(() => {
+        held();
+        return f.links.filter(link => matches(link, filter));
+    }));
     const write = (filter, update, options) => query(() => {
         held();
         assert.equal(options.writeConcern.w, 'majority');

@@ -5,7 +5,7 @@ const { FOLLOW_RELAY_MODE, FOLLOW_RELAY_VERSION } = require('../modules/relay-l2
 const { transactOnce } = require('./rebuildRelayInstallTransaction');
 const { collectionName: COLLECTION, readDirectory, writeDirectory, logicalAccount } = require('./rebuildRelayDirectory');
 const { inspectAccountSources, isDormantClassicState, readClassicOperations } = require('./rebuildRelayAccountInventory');
-const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+const { compileRebuildGraph, isRelayReserveOwnedLink } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const { normalizeAccountExit } = require('../modules/relay-l2tp/domain/rebuildAccountExit');
 const { componentFor } = require('./rebuildCoordinator');
 const { APPLIED_ACCOUNT_MAP, collectAppliedAccountIps } = require('./rebuildAccountExitGuard');
@@ -46,8 +46,9 @@ const requireOne = (result, counter) => {
 async function readAccountExitGraph({ Link, Node }, relayId) {
     if (!Link || Link.db !== Node.db) throw accountError('PERSISTENCE_UNAVAILABLE');
     try {
-        const links = await read(Link.find({ active: true, rebuildDelete: { $ne: true }, 'lifecycle.state': { $ne: 'deleting' } })
-            .select('portalNode bridgeNode active rebuildDelete lifecycle mode tunnelProtocol tunnelTransport tunnelUuid tunnelPort priority geoRouting rebuildExit'));
+        const rows = await read(Link.find({ active: true, rebuildDelete: { $ne: true }, 'lifecycle.state': { $ne: 'deleting' } })
+            .select('portalNode bridgeNode active rebuildDelete lifecycle mode tunnelProtocol tunnelTransport tunnelUuid tunnelPort priority geoRouting rebuildExit rebuildRelayReserveFor'));
+        const links = rows.filter(row => !isRelayReserveOwnedLink(row));
         const affectedNodeIds = componentFor(links, [relayId]);
         const nodes = await read(Node.find({ _id: { $in: affectedNodeIds } }).select('name cascadeRole type active useCustomConfig'));
         return compileRebuildGraph({ nodes, links, affectedNodeIds });

@@ -42,7 +42,7 @@ const {saveRebuildDraft}=require('../services/rebuildDraftLink');
 const {readPublicationDraft,savePublicationDraft,INVALID:publicationInvalid,
     UNSUPPORTED:publicationUnsupported,STALE:publicationStale}=require('../services/rebuildPublicationDraft');
 const {readRelayReserveDraft,saveRelayReserveDraft}=require('../services/rebuildRelayReserveDraft');
-const {isRebuildEnabled}=require('../services/rebuildMode');
+const {isRebuildEnabled,isRelayReserveEnabled}=require('../services/rebuildMode');
 const publicationCodes=new Set([publicationInvalid,publicationUnsupported,publicationStale]);
 const {exitRefusalForError,PORTAL_EXIT_INVALID}=require('../services/rebuildExit');
 const {authorityReason,projectManagerChecks}=require('../services/rebuildMainManagerChecks');
@@ -495,7 +495,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         return res.sendStatus(403);
     next();
  };
- if(isRebuildEnabled(env)&&env.C3_REBUILD_RELAY_RESERVE==='1'){
+ if(isRelayReserveEnabled(env)){
     const path='/rebuild/relay-reserve/:id', models={Node,Link,State};
     const selected=req=>{
         if(!objectId(req.params.id))throw fail('REBUILD_INVALID_REQUEST');

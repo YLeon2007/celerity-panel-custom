@@ -41,7 +41,9 @@ function assertDraftIpVersion(link, portal, bridge) {
 function publicCascadeLink(link) {
     if (!link) return link;
     // Exit selectors are projected explicitly by Rebuild-aware callers.
-    const { kcpPassword: _serverOwned, rebuildExit: _desiredExit, rebuildAppliedExit: _appliedExit, ...fields } = typeof link.toJSON === 'function' ? link.toJSON() : link;
+    const { kcpPassword: _serverOwned, rebuildExit: _desiredExit, rebuildAppliedExit: _appliedExit,
+        rebuildRelayReserve: _desiredReserve, rebuildAppliedRelayReserve: _appliedReserve, rebuildRelayReserveFor: _reserveOwner,
+        ...fields } = typeof link.toJSON === 'function' ? link.toJSON() : link;
     return { ...fields, ipVersion: fields.ipVersion === undefined ? 4 : fields.ipVersion };
 }
 

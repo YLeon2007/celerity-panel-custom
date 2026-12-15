@@ -69,6 +69,8 @@ function hideRebuildSecrets(_doc, row) {
     delete row.rebuildApplied;
     delete row.rebuildAppliedPathGroup;
     delete row.rebuildAppliedRelayReserve;
+    delete row.rebuildRelayReserve;
+    delete row.rebuildRelayReserveFor;
     delete row.rebuildDesiredEdited;
     delete row.rebuildApplyEpoch;
     delete row.rebuildAppliedMainSha256;

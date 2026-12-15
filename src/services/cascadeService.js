@@ -21,7 +21,7 @@ const { withClassicNodeConfigWrite, assertClassicNodeConfigWriteHeld,
 const cache = require('./cacheService');
 const logger = require('../utils/logger');
 const webhook = require('./webhookService');
-const { isRebuildEnabled } = require('./rebuildMode');
+const { isRebuildEnabled, isRelayReserveEnabled } = require('./rebuildMode');
 const { CLASSIC_KCP_REBUILD_ONLY, CLASSIC_KCP_MESSAGE, assertClassicTunnelTransport, isIpv6Link,
     cascadeDialAddress } = require('../utils/cascadeTransport');
 const { isGlobalIpv6 } = require('../utils/netAddress');
@@ -32,6 +32,7 @@ const { trackLegacyCascadeUndeploy } = require('../modules/relay-l2tp/services/l
 // Only reuse Classic entries produced by this version's public projection.
 const TOPOLOGY_CACHE_KEY = 'c3:cascade:topology:public-v2';
 const { exitDto } = require('./rebuildExit');
+const reserveMap = require('./rebuildRelayReserveMap');
 const TOPOLOGY_CACHE_TTL = 15;
 const TOPOLOGY_NODE_SELECT = 'name ip domain flag type status onlineUsers cascadeRole mapPosition.x mapPosition.y '
     + 'country port ssh.password ssh.privateKey lastError lastSync';
@@ -1574,6 +1575,7 @@ class CascadeService {
      */
     async getTopology() {
         const rebuild = isRebuildEnabled();
+        const relayReserve = isRelayReserveEnabled();
         // Current-generation, time-sensitive reverse evidence must never be
         // sourced from a Redis map (including maps written by older panels).
         const cached = !rebuild && await cacheGet(TOPOLOGY_CACHE_KEY);
@@ -1584,13 +1586,14 @@ class CascadeService {
         const [allNodes, allLinks] = await Promise.all([
             // Virtual nodes have no IP/country and don't participate in the cascade.
             HyNode.find({ active: true, type: { $ne: 'virtual' } })
-                .select(TOPOLOGY_NODE_SELECT)
+                .select(relayReserve ? `${TOPOLOGY_NODE_SELECT} ${reserveMap.nodeSelect}` : TOPOLOGY_NODE_SELECT)
                 .lean(),
-            CascadeLink.find({ active: true })
-                .select(rebuild ? `${TOPOLOGY_LINK_SELECT} ${TOPOLOGY_REBUILD_LINK_SELECT}` : TOPOLOGY_LINK_SELECT)
+            CascadeLink.find(relayReserve ? reserveMap.linkFilter : { active: true })
+                .select(rebuild ? `${TOPOLOGY_LINK_SELECT} ${TOPOLOGY_REBUILD_LINK_SELECT}${relayReserve ? ` ${reserveMap.linkSelect}` : ''}` : TOPOLOGY_LINK_SELECT)
                 .populate('portalNode bridgeNode', '_id')
                 .lean(),
         ]);
+        const reserveMarkers = relayReserve ? reserveMap.projectRelayReserveMap(allNodes, allLinks) : new Map();
 
         const nodes = allNodes.map(n => ({
             data: {
@@ -1612,7 +1615,7 @@ class CascadeService {
             position: topologyPosition(n.mapPosition),
         }));
 
-        const edges = allLinks.map(row => {
+        const edges = (relayReserve ? allLinks.filter(row => row.active === true) : allLinks).map(row => {
             const canEdit = rebuild && row.active === true && !row.rebuildDelete && !row.lifecycle;
             const applied = rebuild ? topologyApplied(row.rebuildApplied) : undefined;
             // The saved edit is independent of health and receipt presence.
@@ -1646,7 +1649,7 @@ class CascadeService {
                     ...(MAP_APPLY_ERRORS.has(l.lastError) && { applyErrorCode: l.lastError }),
                     lastHealthCheck: topologyTime(l.lastHealthCheck),
                     rebuildApplied: applied,
-                    ...(rebuild && { canEdit, hasUnappliedChanges, ...exitDto(row, true),
+                    ...(rebuild && { canEdit, hasUnappliedChanges, ...exitDto(row, true), ...reserveMarkers.get(String(row._id)),
                         ...(row.dualStack === true && { dualStack: true, returnDelaySec: row.returnDelaySec }),
                         ...reverseDrawerEvidence(reverse, now),
                         ...(healthPause && { healthPause }),

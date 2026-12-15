@@ -31,12 +31,17 @@ const [portal, bridge] = [id(1), id(2)];
 const auth = { method: 'GET', session: { authenticated: true } };
 const edge = (json, name) => json.edges.find(row => row.data.label === name).data;
 
-function fixture(t, rebuild) {
+function fixture(t, rebuild, reserve = false) {
     const mode = process.env.C3_REBUILD_ENABLED;
     process.env.C3_REBUILD_ENABLED = String(rebuild);
+    const previousReserve = process.env.C3_REBUILD_RELAY_RESERVE;
+    if (reserve) process.env.C3_REBUILD_RELAY_RESERVE = '1';
+    else delete process.env.C3_REBUILD_RELAY_RESERVE;
     t.after(() => {
         if (mode === undefined) delete process.env.C3_REBUILD_ENABLED;
         else process.env.C3_REBUILD_ENABLED = mode;
+        if (previousReserve === undefined) delete process.env.C3_REBUILD_RELAY_RESERVE;
+        else process.env.C3_REBUILD_RELAY_RESERVE = previousReserve;
     });
     const clock = t.mock.method(Date, 'now', () => expiresAt - 1);
     const nodes = [
@@ -101,11 +106,14 @@ function fixture(t, rebuild) {
         calls.push({ name, filter, projection });
         // The seam is below Mongoose casting and selection; apply its actual
         // driver projection to BSON-cloned documents (including Date/ObjectId).
-        return docs.filter(row => Object.entries(filter).every(([key, value]) => {
+        const matches = (row, query) => Object.entries(query).every(([key, value]) => {
+            if (key === '$or') return value.some(clause => matches(row, clause));
             if (value?.$in) return value.$in.some(v => v.equals(row[key]));
             if (value?.$ne !== undefined) return row[key] !== value.$ne;
+            if (value?.$exists !== undefined) return Object.hasOwn(row, key) === value.$exists;
             return row[key] === value;
-        })).map(row => applyProjection(BSON.deserialize(BSON.serialize(row)),
+        });
+        return docs.filter(row => matches(row, filter)).map(row => applyProjection(BSON.deserialize(BSON.serialize(row)),
             Object.values(projection ?? {}).includes(1) ? { _id: 1, ...projection } : projection));
     };
     for (const [model, docs] of [[Node, nodes], [Link, rows]]) {
@@ -138,8 +146,46 @@ function fixture(t, rebuild) {
         }
         return json;
     };
-    return { app, get, calls, cacheCalls, clock, add, observed };
+    return { app, get, calls, cacheCalls, clock, add, observed, nodes };
 }
+
+test('mounted topology projects only the validated anchor markers, including pending removal', async t => {
+    const { get, add, nodes } = fixture(t, true, true);
+    const primary = id(5), reserve = id(6), start = id(7), goal = id(8);
+    for (const [_id, cascadeRole] of [[primary, 'relay'], [reserve, 'relay'], [start, 'portal'], [goal, 'bridge']]) {
+        nodes.push({ _id, type: 'xray', cascadeRole, active: true });
+    }
+    const anchor = add('reserve anchor', { portalNode: start, bridgeNode: primary });
+    add('primary exit', { portalNode: primary, bridgeNode: goal });
+    const inbound = add('reserve inbound', { portalNode: start, bridgeNode: reserve, rebuildRelayReserveFor: anchor._id });
+    const outbound = add('reserve outbound', { portalNode: reserve, bridgeNode: goal, rebuildRelayReserveFor: anchor._id });
+    const raw = { nodeId: reserve, inboundLinkId: inbound._id, outboundLinkId: outbound._id };
+    const expected = Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, String(value)]));
+    anchor.rebuildRelayReserve = raw;
+    let graph = await get();
+    assert.deepEqual(edge(graph, 'reserve anchor').rebuildRelayReserve, expected);
+    assert.equal(edge(graph, 'reserve anchor').rebuildAppliedRelayReserve, undefined);
+    assert.ok(graph.edges.every(({ data }) => !Object.hasOwn(data, 'rebuildRelayReserveFor')));
+    anchor.rebuildRelayReserve = null;
+    anchor.rebuildAppliedRelayReserve = raw;
+    graph = await get();
+    assert.equal(edge(graph, 'reserve anchor').rebuildRelayReserve, undefined);
+    assert.deepEqual(edge(graph, 'reserve anchor').rebuildAppliedRelayReserve, expected);
+    outbound.rebuildRelayReserveFor = id(99);
+    assert.equal(edge(await get(), 'reserve anchor').rebuildAppliedRelayReserve, undefined);
+    outbound.rebuildRelayReserveFor = anchor._id;
+    const third = add('inactive third owner', { portalNode: start, bridgeNode: reserve,
+        active: false, rebuildRelayReserveFor: anchor._id });
+    graph = await get();
+    assert.equal(edge(graph, 'reserve anchor').rebuildAppliedRelayReserve, undefined);
+    assert.ok(!graph.edges.some(({ data }) => data.label === third.name));
+    delete third.rebuildRelayReserveFor;
+    anchor.rebuildAppliedRelayReserve = { ...raw, extra: sentinel };
+    assert.equal(edge(await get(), 'reserve anchor').rebuildAppliedRelayReserve, undefined);
+    anchor.rebuildAppliedRelayReserve = raw;
+    delete process.env.C3_REBUILD_RELAY_RESERVE;
+    assert.equal(edge(await get(), 'reserve anchor').rebuildAppliedRelayReserve, undefined);
+});
 
 function assertProjection(calls, rebuild) {
     const expected = (name, query, fields) => {

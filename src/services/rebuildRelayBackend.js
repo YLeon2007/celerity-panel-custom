@@ -15,6 +15,7 @@ const { resolveAccountSources } = require('./rebuildRelayAccountInventory');
 const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const { storedExit, sameExit } = require('./rebuildExit');
 const { grantIdentity, validActor } = require('./rebuildRelayInstallRecoveryStore');
+const { assertRelayReserveFree, fields: reserveFields } = require('./rebuildRelayReserveAdmission');
 
 const fail = code => Object.assign(new Error(code), { code });
 const eligible = (node, id, listMode) => String(node?._id) === id && node.type === 'xray'
@@ -26,7 +27,8 @@ async function readTopology(Node, Link, node, panelDomain, { requireSettled = fa
     // The reattestation witness uses the same private row image as Preview,
     // plus the edited marker. Do not return these rows to the caller.
     const links = await read(requireSettled ? Link.find(filter, null, { schemaLevelProjections: false }) : Link.find(filter)
-        .select('portalNode bridgeNode active rebuildDelete lifecycle status geoRouting priority mode tunnelProtocol tunnelTransport tunnelPort tunnelUuid rebuildApplied rebuildApplyEpoch rebuildExit rebuildAppliedExit +rebuildAppliedMainSha256 +rebuildKcpApplied'));
+        .select(`portalNode bridgeNode active rebuildDelete lifecycle status geoRouting priority mode tunnelProtocol tunnelTransport tunnelPort tunnelUuid rebuildApplied rebuildApplyEpoch rebuildExit rebuildAppliedExit +rebuildAppliedMainSha256 +rebuildKcpApplied ${reserveFields}`));
+    await assertRelayReserveFree(Link, { nodeIds: [id], rows: links, code: 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED' });
     // Offline also describes an applied link whose tunnel is unconfirmed.
     const applied = link => link.active === true && !link.rebuildDelete && !link.lifecycle && ['deployed', 'online', 'offline'].includes(link.status);
     const notApplied = () => fail('REBUILD_L2TP_TOPOLOGY_NOT_APPLIED');

@@ -554,6 +554,25 @@ test('mounted list retirement refuses desired-only preview and applied-only Aban
     noTarget(f); noEffects(f);
 });
 
+test('mounted relay retirement blocks desired reserve and pending withdrawal before reaching the host', async t => {
+    const f = fixture(t), send = http(t, f);
+    const binding = { nodeId: id, inboundLinkId: 'd'.repeat(24), outboundLinkId: 'e'.repeat(24) };
+    const anchor = f.data.links[0];
+    anchor.rebuildRelayReserve = binding;
+    const blocked = [409, { error: { code: 'REBUILD_RETIRE_PROTECTED_CHANGE' } }];
+    assert.deepEqual(await send('preview'), blocked);
+    noTarget(f); noEffects(f);
+    delete anchor.rebuildRelayReserve;
+    f.agentError = fault('ECONNREFUSED'); f.sshError = fault('EHOSTUNREACH');
+    const [status, { preview }] = await send('preview');
+    assert.equal(status, 200);
+    anchor.rebuildRelayReserve = null;
+    anchor.rebuildAppliedRelayReserve = binding;
+    f.trace.length = 0;
+    assert.deepEqual(await send('confirm', { ticket: preview.ticket, decision: 'abandon' }), blocked);
+    noTarget(f); noEffects(f);
+});
+
 test('abandon with changed local evidence refuses without probing, even via the route stale handler', async t => {
     const f = fixture(t), send = http(t, f);
     f.agentError = fault('ECONNREFUSED'); f.sshError = fault('EHOSTUNREACH');
