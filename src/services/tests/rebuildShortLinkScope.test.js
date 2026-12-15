@@ -6,7 +6,8 @@ const { createHash } = require('node:crypto');
 const { mongo: { BSON } } = require('mongoose');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { appliedLink } = require('../rebuildAppliedLink');
-const { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, priorLinkScopeComposition, planShortLinkScope } = require('../rebuildShortLinkScope');
+const { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, priorLinkScopeComposition, planShortLinkScope,
+    linkScopeCompositionHints } = require('../rebuildShortLinkScope');
 
 const id = n => n.toString(16).padStart(24, '0');
 const uuid = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -99,6 +100,20 @@ test('legacy source MAIN pins cannot stand in for any missing or stale applied s
         ? { ...row, sha256: sha(find(input.after, selectedExit, 'bridge')) } : row);
     const differentSnapshot = createAppliedLinkScopeSnapshot({ ...input, links: settledLinks, observed: wrong });
     assert.throws(() => planShortLinkScope({ ...input, snapshot: differentSnapshot }), refusal);
+});
+
+test('snapshot supplies only the relay settings used by the compiler and pins its output', () => {
+    const { input, observed, settledLinks } = fixture();
+    const { previous, nodes } = input;
+    previous.followRelayStates[0].rebuildInstallToken = 'fixture-only-install-token';
+    const snapshot = createAppliedLinkScopeSnapshot({ nodes, links: settledLinks, observed, composition: previous });
+    const { followRelayStates } = linkScopeCompositionHints(snapshot);
+    assert.deepEqual(followRelayStates, [{ node: relay, status: 'installed', desiredState: 'installed',
+        routingMode: 'follow-relay', routingVersion: 1, tproxyPort: 39000, secretRevision: 1,
+        routeGroup: null, activePathKey: null }]);
+    assert.deepEqual(composeRebuildProfiles({ ...previous, followRelayStates }), input.before);
+    const drifted = { ...snapshot, followRelayStates: [{ ...followRelayStates[0], tproxyPort: 39001 }] };
+    assert.throws(() => planShortLinkScope({ ...input, snapshot: drifted }), refusal);
 });
 
 test('rejects unrelated bytes or business drift including a second draft, peer epoch and physical alias', () => {

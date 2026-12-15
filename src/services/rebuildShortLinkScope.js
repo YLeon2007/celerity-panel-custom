@@ -6,7 +6,7 @@ const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { appliedLink } = require('./rebuildAppliedLink');
 const { keyEnvelopeField, linkSnapshot, linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 
-const VERSION = 'rebuild-short-link-scope-v1';
+const VERSION = 'rebuild-short-link-scope-v2';
 const COLLECTION = 'c3_rebuild_applied_profile_snapshots';
 const UNPROVED = 'REBUILD_SHORT_LINK_SCOPE_UNPROVED';
 const PROFILES = ['main', 'bridge'];
@@ -132,11 +132,31 @@ function observedProfiles(rows, cards) {
     });
 }
 
-function compositionHints({ dialerVersions = new Map(), bridgesWithClientInbound = new Set() } = {}, cards) {
+function relayComposition(rows, cards) {
+    need(Array.isArray(rows) && rows.length <= cards.size);
+    const seen = new Set();
+    return rows.map(state => {
+        const node = String(state.node);
+        const { tproxyPort, secretRevision, activePathKey } = state;
+        const routeGroup = state.routeGroup == null ? null : String(state.routeGroup);
+        need(cards.get(node)?.cascadeRole === 'relay' && !seen.has(node) &&
+            state.status === 'installed' && state.desiredState === 'installed' &&
+            state.routingMode === 'follow-relay' && state.routingVersion === 1 &&
+            port(tproxyPort) && Number.isSafeInteger(secretRevision) && secretRevision >= 1 &&
+            (routeGroup === null || hex(routeGroup, 24)) &&
+            (activePathKey == null || typeof activePathKey === 'string' && activePathKey.length <= 1024));
+        seen.add(node);
+        return { node, status: 'installed', desiredState: 'installed', routingMode: 'follow-relay',
+            routingVersion: 1, tproxyPort, secretRevision, routeGroup, activePathKey: activePathKey ?? null };
+    }).sort((a, b) => a.node.localeCompare(b.node));
+}
+
+function compositionHints({ dialerVersions = new Map(), bridgesWithClientInbound = new Set(), followRelayStates = [] } = {}, cards) {
     need(dialerVersions instanceof Map && [...dialerVersions].every(([id, version]) => cards.has(id) &&
         typeof version === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(version) && version.trim() === version));
     need(bridgesWithClientInbound instanceof Set && [...bridgesWithClientInbound].every(id => cards.get(id)?.cascadeRole === 'bridge'));
-    return { versions: [...dialerVersions].sort(byId), bridgeClientIds: [...bridgesWithClientInbound].sort() };
+    return { versions: [...dialerVersions].sort(byId), bridgeClientIds: [...bridgesWithClientInbound].sort(),
+        followRelayStates: relayComposition(followRelayStates, cards) };
 }
 
 // Call at verified settlement with complete independent readback pins and
@@ -156,8 +176,10 @@ function createAppliedLinkScopeSnapshot({ nodes, links, observed, composition })
 }
 
 function linkScopeCompositionHints(snapshot) {
-    need(snapshot?.version === VERSION && Array.isArray(snapshot.versions) && Array.isArray(snapshot.bridgeClientIds));
-    return { dialerVersions: new Map(snapshot.versions), bridgesWithClientInbound: new Set(snapshot.bridgeClientIds) };
+    need(snapshot?.version === VERSION && Array.isArray(snapshot.versions) && Array.isArray(snapshot.bridgeClientIds) &&
+        Array.isArray(snapshot.followRelayStates));
+    return { dialerVersions: new Map(snapshot.versions), bridgesWithClientInbound: new Set(snapshot.bridgeClientIds),
+        followRelayStates: snapshot.followRelayStates };
 }
 
 // The caller runs the stock composer with the same prepared settings and
@@ -207,7 +229,8 @@ function planShortLinkScope({ nodes, links, linkId, previous, current, before, a
             equal(nodePins, inventory(current.nodes, current.links).nodePins));
         const past = index(previous.links, rowId), desired = index(current.links, rowId);
         need(past.size === edges.size && desired.size === edges.size);
-        const hints = { versions: snapshot.versions, bridgeClientIds: snapshot.bridgeClientIds };
+        const hints = { versions: snapshot.versions, bridgeClientIds: snapshot.bridgeClientIds,
+            followRelayStates: snapshot.followRelayStates };
         need(equal(hints, compositionHints(previous, cards)) && equal(hints, compositionHints(current, cards)));
         for (const [i, [id, row]] of [...edges].sort(byId).entries()) {
             const evidence = snapshot.links[i];

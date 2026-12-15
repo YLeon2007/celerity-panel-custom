@@ -233,8 +233,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         return {coreIdentities,endpointVersions,subscriberVersions};
     }
 
-    async function prepareComposition({nodes,links,ids,states,endpointVersions,readBridgeMain,appliedBridgeClients,keyStore=Link}){
-        const followRelayStates=[...states.values()].map(row=>({...row,routingMode:'follow-relay',routingVersion:1}));
+    async function prepareComposition({nodes,links,ids,states,appliedRelayStates,endpointVersions,readBridgeMain,appliedBridgeClients,keyStore=Link}){
+        const followRelayStates=appliedRelayStates??[...states.values()].map(row=>({...row,routingMode:'follow-relay',routingVersion:1}));
         const panelTls=panelTLS(), usersByNode=new Map();
         // _getUsersForNode merges explicit and group assignments using only
         // lean reads. The same membership feeds Preview, Apply and recovery.
@@ -1116,7 +1116,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const scopedMainRefusal=scopedReadRefusal??(!extraRelayScoped&&!nodeControllerRead ? scopedReason.SCOPE_MISSING
                     : singleton||ids.length<(pathScope?2:3)||ids.length>128||!links.length||links.length>128 ? scopedReason.COMPONENT_SCOPE : undefined);
                 const scopedMain=scopedMainRefusal===undefined;
-                states=await installedStates(ids,{});
+                let admittedProfileSnapshot;
                 const stageLinkSnapshot=async(session,observed)=>{
                     const fresh=await Link.find({_id:{$in:links.map(row=>row._id)}},null,fullLinkRead)
                         .read('primary').session(session).lean();
@@ -1125,16 +1125,16 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const linkSnapshotCandidate=linkSnapshots&&scopedMain&&!nodeSelected&&!exactRemoval&&!plan&&
                     !retire&&!req.remove&&!removed.length&&!transit?.blocked&&anchor?.rebuildDesiredEdited===true&&
                     anchor.mode==='reverse'&&roles.get(String(anchor.bridgeNode))==='bridge'&&
-                    links.every(row=>!isKcp(row)&&row.tunnelSecurity!=='tls')&&
-                    [...states.values()].every(state=>!Object.hasOwn(state,accountMapField));
+                    links.every(row=>!isKcp(row)&&row.tunnelSecurity!=='tls');
                 if(linkSnapshotCandidate){
                     const {linkScopeCompositionHints,priorLinkScopeComposition,planShortLinkScope}=require('./rebuildShortLinkScope');
                     const snapshot=await linkSnapshots.read({nodes,links});
                     if(snapshot){
-                        const {dialerVersions,bridgesWithClientInbound}=linkScopeCompositionHints(snapshot);
-                        const current=await prepareComposition({nodes:composedNodes,links,ids,states,keyStore,
-                            endpointVersions:dialerVersions,appliedBridgeClients:bridgesWithClientInbound});
                         try {
+                            const {dialerVersions,bridgesWithClientInbound,followRelayStates}=linkScopeCompositionHints(snapshot);
+                            const current=await prepareComposition({nodes:composedNodes,links,ids,keyStore,
+                                endpointVersions:dialerVersions,appliedBridgeClients:bridgesWithClientInbound,
+                                appliedRelayStates:followRelayStates});
                             const previous=priorLinkScopeComposition({snapshot,composition:current,linkId:String(anchor._id)});
                             const before=compose(previous),after=compose(current);
                             const transition=require('./rebuildPinnedFamily').planPinnedFamily({composition:current,anchor,links,
@@ -1142,6 +1142,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             shortScope=planShortLinkScope({nodes,links,linkId:String(anchor._id),previous,current,before,after,snapshot,transition});
                             priorProfiles=new Map(before.map(row=>[`${row.nodeId}:${row.profile}`,row.config]));
                             snapshotInput=current;
+                            admittedProfileSnapshot=snapshot;
                         }catch(error){
                             // A stored snapshot cannot justify a partial read when
                             // another draft or unrelated profile bytes differ.
@@ -1151,9 +1152,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 const liveIds=shortScope?.nodeIds??ids;
                 const liveCards=shortScope?nodes.filter(node=>liveIds.includes(String(node._id))):nodes;
-                const liveStates=shortScope?new Map([...states].filter(([id])=>liveIds.includes(id))):states;
+                states=await installedStates(liveIds,{});
+                const liveStates=states;
                 if(shortScope&&liveStates.size)throw fail('REBUILD_L2TP_STATE_TRANSITION');
                 const liveLinks=shortScope?links.filter(link=>String(link._id)===String(anchor._id)):links;
+                const recheckProfileSnapshot=async session=>{
+                    if(admittedProfileSnapshot&&!isDeepStrictEqual(await linkSnapshots.read({nodes,links,session}),admittedProfileSnapshot))
+                        throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+                };
 
                 const kcpLinks=links.filter(link=>link.tunnelTransport==='kcp');
                 let kcpVersions;
@@ -1185,7 +1191,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     throw fail('REBUILD_PREVIEW_CHANGED');
                 const composition=snapshotInput??await prepareComposition({nodes:composedNodes,links,ids,states,endpointVersions,keyStore,
                     readBridgeMain:id=>retire?baseline.get(id).main:transports.get(id).read('main')});
-                if(linkSnapshotCandidate)snapshotInput=composition;
+                if(linkSnapshotCandidate&&[...states.values()].every(state=>!Object.hasOwn(state,accountMapField)))snapshotInput=composition;
                 const {links:preparedLinks,panelTls,usersByNode}=composition;
                 prepared=preparedLinks;
                 const hasAccountExits=[...accountExitsByRelay.values()].some(rows=>rows.some(row=>row.exit!==null));
@@ -1257,7 +1263,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         async recheck(){
                             const fresh=await readNodes(true);
                             if(!pins(fresh).equals(cardPins))throw fail('REBUILD_PREVIEW_CHANGED');
-                            const current=await installedStates(ids,{});
+                            await recheckProfileSnapshot();
+                            const current=await installedStates(liveIds,{});
                             if(!isDeepStrictEqual(current,states)||!isDeepStrictEqual(await readRelayAccountExits(L2tpUser,
                                 {states:shortScope?liveStates:current,bindings,verifyLock}),accountExitsByRelay))throw fail('REBUILD_L2TP_STATE_TRANSITION');
                         }};
@@ -1279,7 +1286,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const fresh=await readNodes(majority,session);
                     if(!isDeepStrictEqual(membershipWindow?membershipNodes(fresh):selectedNodes(fresh),
                         membershipWindow?admittedMembershipNodes:admittedClientNodes))throw fail('REBUILD_PREVIEW_CHANGED');
-                    const current=await installedStates(ids,{session});
+                    await recheckProfileSnapshot(session);
+                    const current=await installedStates(liveIds,{session});
                     if(!isDeepStrictEqual(current,states)||!isDeepStrictEqual(await readRelayAccountExits(L2tpUser,
                         {states:shortScope?liveStates:current,bindings,verifyLock}),accountExitsByRelay))throw fail('REBUILD_L2TP_STATE_TRANSITION');
                     for(const node of nodes){

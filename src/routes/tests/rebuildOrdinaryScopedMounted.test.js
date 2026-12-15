@@ -346,7 +346,13 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
         if (fixture && filter._id?.$in) return rows.filter(row=>filter._id.$in.map(String).includes(String(row._id)));
         return filter.active === true ? rows.filter(row => row.active === true) : rows;
     }), updateOne: noEffect };
-    const State = { db: faults.splitDb ? {} : db, find: () => query(() => faults.state ? [relayState(faults.state.node)] : []), updateOne: noEffect };
+    const State = { db: faults.splitDb ? {} : db, find: filter => query(() => {
+        if (!faults.state) return [];
+        if (!faults.stateReads) return [relayState(faults.state.node)];
+        const nodeIds = filter.node.$in.map(String);
+        faults.stateReads.push(nodeIds);
+        return nodeIds.includes(faults.state.node) ? [relayState(faults.state.node)] : [];
+    }), updateOne: noEffect };
     const locks = { async run(fn, options) {
         assert.equal(owner, undefined);
         owner = { options };
@@ -1499,8 +1505,9 @@ for (const pinned of [true, false]) test(`mounted dual-stack edit isolates ${pin
         },
     });
     const attestOptions = [];
+    const stateReads = [];
     const mounted = await mountStockScoped(t, () => assert.fail('selector writer'), {
-        business: true, fixture, faults: { state: { node: sibling._id, fields: state }, attestOptions },
+        business: true, fixture, faults: { state: { node: sibling._id, fields: state }, attestOptions, stateReads },
     });
     const {createAppliedLinkScopeSnapshot,COLLECTION}=require('../../services/rebuildShortLinkScope');
     const nodes=[...mounted.store.current.nodes.values()].map(row=>BSON.deserialize(raw(row)));
@@ -1526,6 +1533,10 @@ for (const pinned of [true, false]) test(`mounted dual-stack edit isolates ${pin
         assert.equal(applied.status,200,applied.body.error?.code);
         assert.equal(applied.body.status,'succeeded');
         assertAttested();
+        assert.ok(stateReads.length > 0, 'changed nodes were checked for L2TP');
+        for (const nodeIds of stateReads.splice(0)) {
+            assert.deepEqual([...nodeIds].sort(), affected, 'L2TP read must stay on changed nodes');
+        }
         assert.deepEqual(others(),initialOthers);
         assert.equal(mounted.owner,undefined);
     };
