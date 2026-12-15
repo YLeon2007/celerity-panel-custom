@@ -12,7 +12,7 @@ const { dualGroup, relayReserveGroup, relayReserveTransitRule, ipv6TunnelUuid, f
     = require('../../../services/rebuildPathProfiles');
 const { CASCADE_TRANSPORTS, isKcpTransport, isKcpSecurity, xrayListenerProtocols, isIpv6Link,
     cascadeDialAddress } = require('../../../utils/cascadeTransport');
-const { compileRebuildGraph, rebuildId, requireRebuild } = require('../domain/rebuildTopologyCompiler');
+const { compileRebuildGraph, rebuildId, requireRebuild, relayReserveLinkField } = require('../domain/rebuildTopologyCompiler');
 const { listenerCollisionError } = require('../domain/rebuildListenerCollision');
 const { planAccountExitChannels, collectOccupiedAccountPorts, attachAccountExits } = require('./rebuildAccountExitComposition');
 
@@ -293,6 +293,7 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
     const options = { panelTls };
     const graph = compileRebuildGraph({ nodes, links, affectedNodeIds, refuseAmbiguousDefault: true });
     const reservesByPortal = new Map(), reservesByGateway = new Map(), reserveByRelay = new Map();
+    const primaryByPortal = new Map(), primaryByGateway = new Map();
     const append = (map, key, value) => map.set(key, [...(map.get(key) ?? []), value]);
     for (const reserve of graph.relayReserves.values()) {
         const group = relayReserveGroup(reserve);
@@ -309,6 +310,19 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
         append(reservesByPortal, reserve.portalId, group);
         append(reservesByGateway, reserve.gatewayId, reserve);
         reserveByRelay.set(reserve.reserveRelayId, reserve);
+    }
+    for (const anchor of graph.byLinkId.values()) {
+        if (relayReserveLinkField(anchor.link, 'rebuildRelayPrimaryProbe') !== true || graph.relayReserves.has(anchor.id)) continue;
+        const portal = graph.byNodeId.get(anchor.source), relay = graph.byNodeId.get(anchor.target);
+        const primaryExit = relay.defaultLink;
+        const gateway = primaryExit && graph.byNodeId.get(primaryExit.target);
+        requireRebuild(portal.role === 'portal' && portal.defaultLink === anchor && relay.role === 'relay' &&
+            relay.outgoing.length === 1 && gateway?.isExit &&
+            [anchor, primaryExit].every(edge => edge.mode === 'reverse' && !dualGroup(edge)),
+        'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+        const path = { anchor, primaryExit };
+        append(primaryByPortal, portal.id, path);
+        append(primaryByGateway, gateway.id, path);
     }
     const { channels, byRelay, byIngress } = planAccountExitChannels(graph, { accountExitsByRelay, chainApply, resolveAccountExit });
     const occupied = collectOccupiedAccountPorts(occupiedPortsByNode);
@@ -406,7 +420,8 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
                     addPolicy(config, tags, policy, graph, prefix, { resolveDomains: false }) }));
         }
         addPathProbes({ main, bridge, entry, projected, occupiedPorts: occupied.get(nodeId),
-            reservesAtSource: reservesByPortal.get(nodeId), reservesAtGateway: reservesByGateway.get(nodeId) });
+            reservesAtSource: reservesByPortal.get(nodeId), reservesAtGateway: reservesByGateway.get(nodeId),
+            primaryAtSource: primaryByPortal.get(nodeId), primaryAtGateway: primaryByGateway.get(nodeId) });
         assertProfileOwnership(main, bridge, entry.node, pairedListeners);
         // These are complete generated profiles, not fragment merges. Their
         // ownership check above knows the socket protocol, unlike the classic

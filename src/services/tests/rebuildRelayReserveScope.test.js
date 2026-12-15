@@ -20,7 +20,7 @@ const pins = profiles => profiles.map(({ nodeId, profile, config }) => ({ nodeId
 const config = (profiles, nodeId, profile) => profiles.find(row => row.nodeId === nodeId && row.profile === profile).config;
 const refusal = { code: 'REBUILD_SHORT_LINK_SCOPE_UNPROVED' };
 
-function fixture({ removing = false, legacyNull = false, installedBytes = false, withdrawnNeighbor = false,
+function fixture({ removing = false, legacyNull = false, installedBytes = false, withdrawnNeighbor = false, detachedProbe = false,
     dualNeighbor = false, sharedPortal = dualNeighbor, sharedGateway = false } = {}) {
     const card = (n, cascadeRole) => ({ _id: id(n), cascadeRole, type: 'xray', active: true,
         ip: `192.0.2.${n}`, port: 24000 + n, machineId: String(n).repeat(32), sshHostKeySha256: String(n).repeat(64),
@@ -35,7 +35,8 @@ function fixture({ removing = false, legacyNull = false, installedBytes = false,
     const edge = (_id, source, target, settings) => ({ _id, portalNode: source, bridgeNode: target, active: true,
         status: 'deployed', mode: 'reverse', tunnelTransport: 'tcp', tunnelProtocol: 'vless', tunnelEncryption: 'none',
         tunnelPort: 13000 + parseInt(_id, 16), tunnelUuid: `00000000-0000-4000-8000-${_id.slice(-12)}`, ...settings });
-    const core = [edge(anchor, portal, primary, { priority: 10, ...(legacyNull && { rebuildAppliedRelayReserve: null }) }),
+    const core = [edge(anchor, portal, primary, { priority: 10, ...(legacyNull && { rebuildAppliedRelayReserve: null }),
+        ...(detachedProbe && { rebuildRelayPrimaryProbe: true }) }),
         edge(primaryExit, primary, gateway)];
     if (sharing) core.push(
         edge(sibling, sharedPortal ? portal : neighborPortal, neighbor, { geoRouting: { enabled: true, domains: ['domain:neighbor.invalid'] },
@@ -50,7 +51,8 @@ function fixture({ removing = false, legacyNull = false, installedBytes = false,
         usersByNode: {}, controlPlaneAddresses: nodes.map(node => node.ip) };
     const withBranch = rows => rows.map(row => row._id === anchor ? { ...row, rebuildRelayReserve: marker } : row).concat(branch);
     const before = composeRebuildProfiles({ ...stock, links: removing ? withBranch(core) : core });
-    const after = composeRebuildProfiles({ ...stock, links: removing ? core : withBranch(core) });
+    const afterLinks = removing ? core.map(row => row._id === anchor ? { ...row, rebuildRelayPrimaryProbe: true } : row) : withBranch(core);
+    const after = composeRebuildProfiles({ ...stock, links: afterLinks });
     const snapshotNodes = removing ? nodes : nodes.filter(node => node._id !== reserve);
     const snapshotComposition = { ...stock, nodes: snapshotNodes, links: removing ? withBranch(core) : core };
     const rawNeighbor = installedBytes && config(before, neighbor, 'main');
@@ -155,14 +157,16 @@ test('refuses an independent reverse chain sharing a restarted MAIN or BRIDGE', 
     }
 });
 
-test('remove keeps the detached reserve pair and inverts the independently settled add images', () => {
-    const add = fixture();
+test('remove keeps the primary probe and produces the predecessor for reattaching the same reserve', () => {
+    const add = fixture({ detachedProbe: true });
     const remove = fixture({ removing: true });
     assert.deepEqual(add.before, remove.after);
     assert.deepEqual(add.after, remove.before);
     const forward = plan(add);
     const inverse = check(remove, 'remove', [`${portal}:main`, `${reserve}:main`, `${gateway}:bridge`]);
     assert.deepEqual(inverse.startup, forward.rollback);
+    assert.equal(inverse.primaryCarriers.find(row => row.direction === 'listener').healthPort,
+        config(remove.after, portal, 'main').inbounds.find(row => row.tag === `rebuild-path-probe-${anchor}-primary`).port);
     assert.notEqual(inverse.binding, forward.binding);
     assert.equal(inverse.profiles.find(row => slot(row) === `${reserve}:bridge`).afterSha256, sha(config(add.before, reserve, 'bridge')));
 });

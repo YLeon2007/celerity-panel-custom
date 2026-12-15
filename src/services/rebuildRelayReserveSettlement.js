@@ -29,7 +29,10 @@ async function settleRelayReserve({ Link, Node, plan, snapshot, rows, observed, 
         need(main);
         const update = { status: 'deployed', lastError: '', rebuildApplyEpoch: epoch,
             rebuildApplied: { ...appliedLink(row), listener: row.portalNode }, rebuildAppliedMainSha256: main.sha256 };
-        if (id(row) === plan.linkId) update.rebuildAppliedRelayReserve = plan.direction === 'add' ? row.rebuildRelayReserve : null;
+        if (id(row) === plan.linkId) {
+            update.rebuildAppliedRelayReserve = plan.direction === 'add' ? row.rebuildRelayReserve : null;
+            if (plan.direction === 'remove') update.rebuildRelayPrimaryProbe = true;
+        }
         const next = { ...row, ...update };
         delete next.rebuildDesiredEdited;
         delete next.rebuildReverseObservation;

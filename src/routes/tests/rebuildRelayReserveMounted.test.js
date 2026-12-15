@@ -104,8 +104,10 @@ async function fixture(t, fault = {}) {
                 assertOwner();
                 assert.ok([P,G].includes(key));
                 const [profile, direction, linkId] = key === P ? ['main','listener',ANCHOR] : ['bridge','dialer',EXIT];
+                const health = JSON.parse(runtime.get(slot(key,profile)).bytes).inbounds.find(row =>
+                    row.tag === `rebuild-path-probe-${ANCHOR}-primary`);
                 assert.deepEqual(operand, { profile, direction, ...(key === G ? {peer:'192.0.2.2'} :
-                    {apiPort:23000, reverseTag:`rebuild-rp-egress-${ANCHOR.slice(-8)}`}), port: 13000+parseInt(linkId,16),
+                    {apiPort:23000, reverseTag:`rebuild-rp-egress-${ANCHOR.slice(-8)}`, healthPort:health.port}), port: 13000+parseInt(linkId,16),
                     generation: generation(runtime.get(slot(key,profile)).generation).join(':') });
                 effects.push(`carrier:${direction}${waitForReady ? '' : ':final'}`);
                 return fault.carrierDown !== direction && (waitForReady || fault.carrierLateFailure !== direction);
@@ -278,9 +280,26 @@ test('mounted Preview and Apply settle reserve Add and inverse without sibling t
     assert.equal(f.store.current.links.has(INGRESS),false);
     assert.equal(f.store.current.links.has(EGRESS),false);
     assert.equal(f.store.current.links.get(ANCHOR).rebuildAppliedRelayReserve,null);
+    assert.equal(f.store.current.links.get(ANCHOR).rebuildRelayPrimaryProbe,true);
     assert.deepEqual([SIBLING,SIBLING_EXIT,EXIT].map(key=>plainCopy(f.store.current.links.get(key))),f.sibling);
     assert.deepEqual(new Set(f.contacts),new Set([P,R,G]));
-    for (const [key,original] of f.original) assert.deepEqual(f.runtime.get(key).bytes,original);
+    for (const [key,original] of f.original) {
+        const config = JSON.parse(f.runtime.get(key).bytes);
+        if (key === slot(P, 'main')) {
+            const tag = `rebuild-path-probe-${ANCHOR}-primary`;
+            assert.equal(config.inbounds.find(row => row.tag === tag).listen, '127.0.0.1');
+            config.inbounds = config.inbounds.filter(row => row.tag !== tag);
+            assert.equal(config.routing.rules.find(row => row.ruleTag === tag).outboundTag, `rebuild-rp-egress-${ANCHOR.slice(-8)}`);
+            config.routing.rules = config.routing.rules.filter(row => row.ruleTag !== tag);
+        }
+        if (key === slot(G, 'bridge')) {
+            const tag = `rebuild-path-sentinel-rebuild-rp-ingress-${EXIT.slice(-8)}`;
+            assert.equal(config.routing.rules.find(row => row.ruleTag === tag).outboundTag, 'rebuild-path-probe-response');
+            config.routing.rules = config.routing.rules.filter(row => row.ruleTag !== tag);
+            config.outbounds = config.outbounds.filter(row => row.tag !== 'rebuild-path-probe-response');
+        }
+        assert.deepEqual(Buffer.from(JSON.stringify(config)),original);
+    }
     assert.equal(f.store.commits.length,2);
     assert.equal(f.store.owner,undefined);
 });

@@ -23,7 +23,7 @@ const markerKeys = ['nodeId', 'inboundLinkId', 'outboundLinkId'];
 const nodeFields = '_id name type role cascadeRole active useCustomConfig ip ipv6 port machineId sshHostKeySha256 '
     + 'ssh.port ssh.username ssh.machineId ssh.hostKeySha256 xray.apiPort xray.agentPort xray.extraInbounds +rebuildExtraInboundRelayExitPins';
 const linkFields = '_id portalNode bridgeNode source target active rebuildDelete lifecycle mode tunnelProtocol tunnelTransport '
-    + 'priority geoRouting rebuildExit dualStack pathGroup routeId tunnelPort tunnelUuid rebuildRelayReserve rebuildRelayReserveFor '
+    + 'priority geoRouting rebuildExit dualStack pathGroup routeId tunnelPort tunnelUuid rebuildRelayReserve rebuildRelayReserveFor rebuildRelayPrimaryProbe '
     + '+rebuildAppliedRelayReserve +rebuildApplied +rebuildAppliedExit +rebuildAppliedPathGroup '
     + '+rebuildApplyEpoch +rebuildAppliedMainSha256 +rebuildKcpApplied';
 const id = value => {

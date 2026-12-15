@@ -69,6 +69,7 @@ function hideRebuildSecrets(_doc, row) {
     delete row.rebuildApplied;
     delete row.rebuildAppliedPathGroup;
     delete row.rebuildAppliedRelayReserve;
+    delete row.rebuildRelayPrimaryProbe;
     delete row.rebuildRelayReserve;
     delete row.rebuildRelayReserveFor;
     delete row.rebuildDesiredEdited;
@@ -162,6 +163,8 @@ const cascadeLinkSchema = new mongoose.Schema({
     rebuildRelayReserve: { type: relayReserveSchema, default: undefined },
     rebuildRelayReserveFor: { type: mongoose.Schema.Types.ObjectId, ref: 'CascadeLink' },
     rebuildAppliedRelayReserve: { type: relayReserveSchema, select: false, default: undefined },
+    // Installed with the detached primary path so Remove can prove live data flow.
+    rebuildRelayPrimaryProbe: { type: Boolean, default: undefined },
     // Publication Save allocates this ID. Unconfigured links have no ID.
     routeId: { type: Number, validate: value => value === null || isValidRouteId(value), cast(value) {
         if (!isValidRouteId(value)) throw new mongoose.Error.CastError('Number', value, 'routeId');

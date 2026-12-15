@@ -144,6 +144,32 @@ def reserve_sentinel(tag, inbound, target=RESPONSE):
     return {**reserve_rule(tag, inbound, target), 'ip': [PATH_CIDR], 'port': json_int(25400), 'network': 'tcp'}
 
 
+def detach_primary_probe(config, role, anchor, primary):
+    if role == 'portal':
+        tag = PROBE_PREFIX + anchor + '-primary'
+        row = tagged(config['inbounds']).get(tag)
+        if row is None:
+            return
+        assert 20000 <= port_number(row['port']) < 26000
+        assert row == {'tag': tag, 'port': row['port'], 'listen': '127.0.0.1', 'protocol': 'dokodemo-door',
+                       'settings': {'address': PATH_IP, 'port': json_int(25400), 'network': 'tcp'}}
+        rule, = reserve_strip(config['routing']['rules'], 'ruleTag', [tag])
+        assert rule == reserve_rule(tag, [tag], reserve_tag('egress', anchor))
+        reserve_strip(config['inbounds'], 'tag', [tag])
+        return port_number(row['port'])
+    if role == 'gateway':
+        ingress = reserve_tag('ingress', primary)
+        tag = SENTINEL_PREFIX + ingress
+        rules = config['routing']['rules']
+        if not any(rule.get('ruleTag') == tag for rule in rules):
+            return
+        rule, = reserve_strip(rules, 'ruleTag', [tag])
+        assert rule == reserve_sentinel(tag, [ingress])
+        assert rules[-1]['inboundTag'] == [ingress]
+        response, = reserve_strip(config['outbounds'], 'tag', [RESPONSE])
+        assert response == RESERVE_RESPONSE
+
+
 def reserve_portal(old, new, anchor, incoming):
     reserve_api(old)
     assert old['outbounds'][0] == {'protocol': 'blackhole', 'tag': 'block'}
@@ -297,7 +323,7 @@ def reserve_delta(profile, before, after, scope, parse):
     assert profile == ('bridge' if role == 'gateway' else 'main')
     detached, attached = (before, after) if direction == 'add' else (after, before)
     old, new = parse(detached), parse(attached)
-    assert reserve_encode(new) == attached
+    assert reserve_encode(new) == attached and reserve_encode(old) == detached
     for config in (old, new):
         for section in ('inbounds', 'outbounds'):
             assert type(config[section]) is list
@@ -306,15 +332,20 @@ def reserve_delta(profile, before, after, scope, parse):
         assert type(rules) is list
         labels = [rule['ruleTag'] for rule in rules if 'ruleTag' in rule]
         assert len(labels) == len(set(labels))
+    detached_probe_port = detach_primary_probe(old, role, anchor, primary)
     if role == 'portal':
         ports = reserve_portal(old, new, anchor, incoming)
+        if detached_probe_port is not None:
+            assert detached_probe_port not in (ports[0], ports[2])
+            if detached_probe_port == ports[1]:
+                del ports[1]
     elif role == 'reserve':
         ports = reserve_relay(old, new, incoming, exit_link)
     else:
         ports = reserve_gateway(old, new, primary, exit_link)
     # Keep each retained route, account and profile field byte identical after
     # projecting away the validated delta and undoing its exact selector edit.
-    assert reserve_encode(new) == detached
+    assert reserve_encode(new) == reserve_encode(old)
     assert len(set(ports)) == len(ports) and 25400 not in ports
     assert not any(link_peer_uses_port(row, port) for port in ports for row in old['inbounds'])
     return ports if direction == 'add' else []

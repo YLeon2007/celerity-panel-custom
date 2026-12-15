@@ -110,11 +110,12 @@ function insertProbeRules(config, rules) {
     config.routing.rules.splice(config.api ? 1 : 0, 0, ...rules);
 }
 
-function addPathProbes({ main, bridge, entry, projected, occupiedPorts = [], reservesAtSource = [], reservesAtGateway = [] }) {
+function addPathProbes({ main, bridge, entry, projected, occupiedPorts = [], reservesAtSource = [], reservesAtGateway = [],
+    primaryAtSource = [], primaryAtGateway = [] }) {
     const incoming = entry.incoming.filter(edge => projected.get(edge.id).group);
     const dualGroups = entry.outgoing.map(edge => projected.get(edge.id).group).filter(Boolean);
     const groups = dualGroups.concat(reservesAtSource);
-    if (incoming.length || reservesAtGateway.length) {
+    if (incoming.length || reservesAtGateway.length || primaryAtGateway.length) {
         const target = entry.isExit ? bridge : main;
         target.outbounds.push({ tag: RESPONSE_TAG, protocol: 'blackhole', settings: { response: { type: 'http' } } });
         const tags = new Set(incoming.flatMap(edge => PRIORITIES.map(family => familyTag(ingressTag(edge), family))));
@@ -122,24 +123,26 @@ function addPathProbes({ main, bridge, entry, projected, occupiedPorts = [], res
             tags.add(ingressTag(primaryExit));
             tags.add(ingressTag(reserveExit));
         }
+        for (const { primaryExit } of primaryAtGateway) tags.add(ingressTag(primaryExit));
         const rules = [...tags].map(sentinelRule);
-        if (reservesAtGateway.length) {
+        if (reservesAtGateway.length || primaryAtGateway.length) {
             const unrelated = entry.incoming.map(ingressTag).filter(tag => !tags.has(tag));
             if (unrelated.length) rules.push({ ...sentinelRule(unrelated[0]), ruleTag: 'rebuild-path-reserve-sentinel-block',
                 inboundTag: unrelated, outboundTag: 'block' });
         }
         insertProbeRules(target, rules);
     }
-    if (!groups.length) return;
+    if (!groups.length && !primaryAtSource.length) return;
     // Xray exposes one observatory with a single URL per router. Replacing a
     // publication observer would silently change its configured health check.
-    requireRebuild(groups.length <= MAX_CONTROLLER_GROUPS && !main.observatory && !main.burstObservatory, INVALID);
+    requireRebuild(groups.length + primaryAtSource.length <= MAX_CONTROLLER_GROUPS &&
+        (!groups.length || !main.observatory && !main.burstObservatory), INVALID);
     const newListeners = new Set(entry.outgoing.filter(edge => edge.reserveOwned && edge.mode === 'reverse')
         .flatMap(edge => projected.get(edge.id).paths.map(path => path.listener)));
     const newPorts = new Set([...newListeners].map(listener => listener.port));
     const existingPorts = [...main.inbounds, ...bridge.inbounds].filter(inbound => !newListeners.has(inbound)).map(i => i.port);
     const reserved = new Set([PATH_PROBE_PORT, ...occupiedPorts, ...existingPorts]);
-    const existing = main.routing.balancers ??= [];
+    const existing = groups.length ? (main.routing.balancers ??= []) : main.routing.balancers ?? [];
     const tags = [main.api.tag, ...main.outbounds.map(row => row.tag), ...main.inbounds.flatMap(row =>
         (row.settings?.clients ?? []).map(client => client.reverse?.tag).filter(Boolean))];
     const subjects = groups.flatMap(group => group.paths.map(path => path.tag));
@@ -161,8 +164,14 @@ function addPathProbes({ main, bridge, entry, projected, occupiedPorts = [], res
             rules.push(probeRule(inbound, tag));
         }
     }
+    for (const { anchor } of primaryAtSource) {
+        const inbound = probeTag(anchor.id, 'primary');
+        const port = allocateProbePort(inbound, reserved);
+        main.inbounds.push({ tag: inbound, port, listen: LOOPBACK, protocol: 'dokodemo-door', settings: probeSettings() });
+        rules.push(probeRule(inbound, egressTag(anchor)));
+    }
     insertProbeRules(main, rules);
-    main.observatory = { subjectSelector: subjects, probeUrl: PROBE_URL, probeInterval: '1s', enableConcurrency: true };
+    if (groups.length) main.observatory = { subjectSelector: subjects, probeUrl: PROBE_URL, probeInterval: '1s', enableConcurrency: true };
 }
 
 function reserveControllerGroups(links, sources) {

@@ -16,6 +16,7 @@ const VERSION = 'rebuild-relay-reserve-scope-v1';
 const desiredField = 'rebuildRelayReserve';
 const appliedField = 'rebuildAppliedRelayReserve';
 const ownerField = 'rebuildRelayReserveFor';
+const probeField = 'rebuildRelayPrimaryProbe';
 const profileNames = ['main', 'bridge'];
 const confirmedStatuses = new Set(['deployed', 'online', 'offline']);
 const need = condition => { if (!condition) throw new Error(UNPROVED); };
@@ -80,6 +81,7 @@ function stockGraphs({ nodes, links, linkId }) {
         if (row !== anchor) return row;
         const projected = { ...row };
         delete projected[desiredField];
+        if (removing) projected[probeField] = true;
         return projected;
     });
     const detached = compileRebuildGraph({ nodes, links: withoutBranch, refuseAmbiguousDefault: true });
@@ -128,6 +130,7 @@ function preparedProfiles({ nodes, links, composition }, { withBranch, withoutBr
         const copy = { ...row };
         if (raw[desiredField] === undefined) delete copy[desiredField];
         else copy[desiredField] = raw[desiredField];
+        if (raw[probeField] === true) copy[probeField] = true;
         for (const field of ['_rebuildVless', 'rebuildApplied']) {
             if (Object.hasOwn(row, field)) Object.defineProperty(copy, field, { value: row[field] });
         }
@@ -162,7 +165,7 @@ function proveWireDelta(attached, detached, { anchor, primaryExit, portalId, res
     const dial = edge => `rebuild-rp-dial-${edge.id.slice(-8)}`;
     for (const [key, image] of attached) {
         const projected = structuredClone(image);
-        const old = detached.get(key);
+        const old = structuredClone(detached.get(key));
         if (key === portal) {
             const balancer = `rebuild-path-group-${anchor.id}`;
             const subjects = [egressTag(anchor), egressTag(reserveIngress)];
@@ -171,6 +174,10 @@ function proveWireDelta(attached, detached, { anchor, primaryExit, portalId, res
                 const tag = `rebuild-path-probe-${anchor.id}-${pathId}`;
                 projected.inbounds = removeOne(projected.inbounds, 'tag', tag);
                 projected.routing.rules = removeOne(projected.routing.rules, 'ruleTag', tag);
+                if (pathId === 'primary' && old.inbounds.some(row => row.tag === tag)) {
+                    old.inbounds = removeOne(old.inbounds, 'tag', tag);
+                    old.routing.rules = removeOne(old.routing.rules, 'ruleTag', tag);
+                }
             }
             projected.routing.balancers = removeOne(projected.routing.balancers, 'tag', balancer);
             if (!Object.hasOwn(old.routing, 'balancers') && !projected.routing.balancers.length) delete projected.routing.balancers;
@@ -208,6 +215,14 @@ function proveWireDelta(attached, detached, { anchor, primaryExit, portalId, res
         }
         if (key === gateway) {
             projected.outbounds = removeOne(projected.outbounds, 'tag', dial(reserveExit));
+            const primaryTag = `rebuild-path-sentinel-${ingressTag(primaryExit)}`;
+            if (old.routing.rules.some(rule => rule.ruleTag === primaryTag)) {
+                old.routing.rules = removeOne(old.routing.rules, 'ruleTag', primaryTag);
+                old.routing.rules = old.routing.rules.filter(rule => rule.ruleTag !== 'rebuild-path-reserve-sentinel-block');
+                if (!old.routing.rules.some(rule => rule.ruleTag?.startsWith('rebuild-path-sentinel-'))) {
+                    old.outbounds = removeOne(old.outbounds, 'tag', 'rebuild-path-probe-response');
+                }
+            }
             if (!old.outbounds.some(row => row.tag === 'rebuild-path-probe-response'))
                 projected.outbounds = removeOne(projected.outbounds, 'tag', 'rebuild-path-probe-response');
             for (const edge of [primaryExit, reserveExit]) {
@@ -225,7 +240,7 @@ function proveWireDelta(attached, detached, { anchor, primaryExit, portalId, res
             }
             need(changed === 2);
         }
-        need(json(projected) === json(detached.get(key)));
+        need(json(projected) === json(old));
     }
     return [gateway, relay, portal];
 }
@@ -312,18 +327,20 @@ function planRelayReserveScope(input) {
         const direction = adding ? 'add' : 'remove';
         const portalInbounds = newIndex.get(`${portalId}:main`).inbounds;
         const primaryListener = portalInbounds.find(row => row.tag === `rebuild-rp-conn-${linkId.slice(-8)}`);
+        const primaryProbe = portalInbounds.find(row => row.tag === `rebuild-path-probe-${linkId}-primary`);
         const portalApi = portalInbounds.find(row => row.tag === 'API_INBOUND' && row.listen === '127.0.0.1');
         const reverseTag = primaryListener?.settings?.clients?.[0]?.reverse?.tag;
         const primaryDialer = newIndex.get(`${gatewayId}:bridge`).outbounds
             .find(row => row.tag === `rebuild-rp-dial-${primaryExit.id.slice(-8)}`);
         const primaryCarriers = adding ? [] : [
             { nodeId: portalId, profile: 'main', direction: 'listener', port: primaryListener?.port,
-                apiPort: portalApi?.port, reverseTag },
+                apiPort: portalApi?.port, reverseTag, healthPort: primaryProbe?.port },
             { nodeId: gatewayId, profile: 'bridge', direction: 'dialer', port: primaryDialer?.settings?.port,
                 peer: primaryDialer?.settings?.address },
         ];
         if (!adding) need(primaryCarriers.every(row => Number.isInteger(row.port) && row.port > 0 && row.port <= 65535) &&
             Number.isInteger(portalApi?.port) && portalApi.port > 0 && portalApi.port <= 65535 &&
+            Number.isInteger(primaryProbe?.port) && primaryProbe.port >= 20000 && primaryProbe.port < 26000 &&
             reverseTag === `rebuild-rp-egress-${linkId.slice(-8)}` &&
             typeof primaryCarriers[1].peer === 'string' && primaryCarriers[1].peer.length > 0);
         const business = links.map(row => [rowId(row), fingerprint(row), row.status, row.rebuildDesiredEdited]).sort();
