@@ -298,7 +298,7 @@ test('mounted Preview and Apply settle reserve Add and inverse without sibling t
     assert.equal(f.store.current.links.has(INGRESS),false);
     assert.equal(f.store.current.links.has(EGRESS),false);
     assert.equal(f.store.current.links.get(ANCHOR).rebuildAppliedRelayReserve,null);
-    assert.equal(f.store.current.links.get(ANCHOR).rebuildRelayPrimaryProbe,true);
+    assert.equal(f.store.current.links.get(ANCHOR).rebuildRelayPrimaryProbe,EXIT);
     assert.deepEqual([SIBLING,SIBLING_EXIT,EXIT].map(key=>plainCopy(f.store.current.links.get(key))),f.sibling);
     assert.deepEqual(new Set(f.contacts),new Set([P,R,G]));
     for (const [key,original] of f.original) {
@@ -311,8 +311,10 @@ test('mounted Preview and Apply settle reserve Add and inverse without sibling t
             config.routing.rules = config.routing.rules.filter(row => row.ruleTag !== tag);
         }
         if (key === slot(G, 'bridge')) {
-            const tag = `rebuild-path-sentinel-rebuild-rp-ingress-${EXIT.slice(-8)}`;
-            assert.equal(config.routing.rules.find(row => row.ruleTag === tag).outboundTag, 'rebuild-path-probe-response');
+            const tag = `rebuild-path-detached-sentinel-${ANCHOR}`;
+            assert.equal(config.routing.rules[0].ruleTag, tag);
+            assert.match(config.routing.rules[0].domain[0], /^full:health-[a-f0-9]{48}\.invalid$/);
+            assert.equal(config.routing.rules[0].outboundTag, 'rebuild-path-probe-response');
             config.routing.rules = config.routing.rules.filter(row => row.ruleTag !== tag);
             config.outbounds = config.outbounds.filter(row => row.tag !== 'rebuild-path-probe-response');
         }

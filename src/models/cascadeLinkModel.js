@@ -164,7 +164,7 @@ const cascadeLinkSchema = new mongoose.Schema({
     rebuildRelayReserveFor: { type: mongoose.Schema.Types.ObjectId, ref: 'CascadeLink' },
     rebuildAppliedRelayReserve: { type: relayReserveSchema, select: false, default: undefined },
     // Installed with the detached primary path so Remove can prove live data flow.
-    rebuildRelayPrimaryProbe: { type: Boolean, default: undefined },
+    rebuildRelayPrimaryProbe: { type: mongoose.Schema.Types.ObjectId, ref: 'CascadeLink', default: undefined },
     // Publication Save allocates this ID. Unconfigured links have no ID.
     routeId: { type: Number, validate: value => value === null || isValidRouteId(value), cast(value) {
         if (!isValidRouteId(value)) throw new mongoose.Error.CastError('Number', value, 'routeId');

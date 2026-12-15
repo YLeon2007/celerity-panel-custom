@@ -312,14 +312,15 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
         reserveByRelay.set(reserve.reserveRelayId, reserve);
     }
     for (const anchor of graph.byLinkId.values()) {
-        if (relayReserveLinkField(anchor.link, 'rebuildRelayPrimaryProbe') !== true || graph.relayReserves.has(anchor.id)) continue;
+        const marker = relayReserveLinkField(anchor.link, 'rebuildRelayPrimaryProbe');
+        if (marker == null || graph.relayReserves.has(anchor.id)) continue;
         const portal = graph.byNodeId.get(anchor.source), relay = graph.byNodeId.get(anchor.target);
-        const primaryExit = relay.defaultLink;
+        const primaryExit = graph.byLinkId.get(String(marker));
         const gateway = primaryExit && graph.byNodeId.get(primaryExit.target);
-        requireRebuild(portal.role === 'portal' && portal.defaultLink === anchor && relay.role === 'relay' &&
-            relay.outgoing.length === 1 && gateway?.isExit &&
-            [anchor, primaryExit].every(edge => edge.mode === 'reverse' && !dualGroup(edge)),
-        'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+        // A prior Remove must not prevent an ordinary graph edit.
+        if (portal.role !== 'portal' || portal.defaultLink !== anchor || relay.role !== 'relay' ||
+            relay.defaultLink !== primaryExit || !gateway?.isExit || [anchor, primaryExit].some(edge =>
+                edge.mode !== 'reverse' || edge.link.dualStack === true || edge.reserveOwned)) continue;
         const path = { anchor, primaryExit };
         append(primaryByPortal, portal.id, path);
         append(primaryByGateway, gateway.id, path);

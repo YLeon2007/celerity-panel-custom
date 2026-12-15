@@ -213,6 +213,12 @@ function protectedInterfaces(config, reserveAnchor) {
         if (['dokodemo-door','socks'].includes(i.protocol) && (i.tag==='API_INBOUND'|| /^(?:cascade-|relay-l2tp-|rebuild-relay-ingress$)/.test(i.tag))) return false;
         if (/^rebuild-path-probe-[a-f0-9]{24}-v[46]$/.test(i.tag) && i.listen==='127.0.0.1' &&
             i.protocol==='dokodemo-door' && equal(i.settings,{address:'192.0.2.60',port:25400,network:'tcp'})) return false;
+        const detachedAddress = i.settings?.address;
+        if (Number.isInteger(i.port) && i.port >= 20000 && i.port < 26000 &&
+            /^rebuild-path-probe-[a-f0-9]{24}-primary$/.test(i.tag) &&
+            typeof detachedAddress === 'string' && /^health-[a-f0-9]{48}\.invalid$/.test(detachedAddress) &&
+            equal(i, { tag:i.tag, port:i.port, listen:'127.0.0.1', protocol:'dokodemo-door',
+                settings:{address:detachedAddress,port:25400,network:'tcp'} })) return false;
         if (reserveAnchor && Number.isInteger(i.port) && i.port >= 20000 && i.port < 26000 &&
             (i.tag === `rebuild-path-probe-${reserveAnchor}-primary` ||
             i.tag === `rebuild-path-probe-${reserveAnchor}-reserve`) &&

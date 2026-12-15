@@ -81,7 +81,7 @@ function stockGraphs({ nodes, links, linkId }) {
         if (row !== anchor) return row;
         const projected = { ...row };
         delete projected[desiredField];
-        if (removing) projected[probeField] = true;
+        if (removing) projected[probeField] = edges.get(primaryExit.id)._id;
         return projected;
     });
     const detached = compileRebuildGraph({ nodes, links: withoutBranch, refuseAmbiguousDefault: true });
@@ -130,7 +130,7 @@ function preparedProfiles({ nodes, links, composition }, { withBranch, withoutBr
         const copy = { ...row };
         if (raw[desiredField] === undefined) delete copy[desiredField];
         else copy[desiredField] = raw[desiredField];
-        if (raw[probeField] === true) copy[probeField] = true;
+        if (raw[probeField] != null) copy[probeField] = raw[probeField];
         for (const field of ['_rebuildVless', 'rebuildApplied']) {
             if (Object.hasOwn(row, field)) Object.defineProperty(copy, field, { value: row[field] });
         }
@@ -215,11 +215,10 @@ function proveWireDelta(attached, detached, { anchor, primaryExit, portalId, res
         }
         if (key === gateway) {
             projected.outbounds = removeOne(projected.outbounds, 'tag', dial(reserveExit));
-            const primaryTag = `rebuild-path-sentinel-${ingressTag(primaryExit)}`;
+            const primaryTag = `rebuild-path-detached-sentinel-${anchor.id}`;
             if (old.routing.rules.some(rule => rule.ruleTag === primaryTag)) {
                 old.routing.rules = removeOne(old.routing.rules, 'ruleTag', primaryTag);
-                old.routing.rules = old.routing.rules.filter(rule => rule.ruleTag !== 'rebuild-path-reserve-sentinel-block');
-                if (!old.routing.rules.some(rule => rule.ruleTag?.startsWith('rebuild-path-sentinel-'))) {
+                if (!old.routing.rules.some(rule => rule.outboundTag === 'rebuild-path-probe-response')) {
                     old.outbounds = removeOne(old.outbounds, 'tag', 'rebuild-path-probe-response');
                 }
             }
@@ -346,7 +345,8 @@ function planRelayReserveScope(input) {
         const business = links.map(row => [rowId(row), fingerprint(row), row.status, row.rebuildDesiredEdited]).sort();
         const cards = nodes.map(row => [rowId(row), fingerprint(row)]).sort();
         const binding = fingerprint({ version: VERSION, direction, linkId, snapshot, idlePins, business, cards, profiles, startup, primaryCarriers });
-        const plan = { direction, linkId, snapshotId: snapshot._id, binding, ownedLinkIds: Object.freeze(ownedLinkIds),
+        const plan = { direction, linkId, primaryExitLinkId: primaryExit.id, snapshotId: snapshot._id, binding,
+            ownedLinkIds: Object.freeze(ownedLinkIds),
             nodeIds: Object.freeze(changedProfiles.map(row => row.nodeId).sort()), idlePins: Object.freeze(idlePins),
             profiles: Object.freeze(profiles), changedProfiles: Object.freeze(changedProfiles),
             startup: Object.freeze(startup), rollback: Object.freeze(rollback) };

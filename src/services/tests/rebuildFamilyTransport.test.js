@@ -510,7 +510,7 @@ function composeToggle(pathLinkId, mode, ipVersion, pinned = false) {
         .filter(({ before, after }) => !before.equals(after));
 }
 
-function composeReserve(family, neighbor = false) {
+function composeReserve(family, neighbor = false, detachedProbe = false) {
     const nodes = ['portal', 'relay', 'relay', 'bridge', 'portal'].map((cascadeRole, i) => ({
         _id: id(i + 1), cascadeRole, type: 'xray', active: true, ip: `192.0.2.${i + 1}`,
         ipv6: `2001:db8::${i + 1}`, port: 18001 + i,
@@ -524,7 +524,8 @@ function composeReserve(family, neighbor = false) {
     const branch = { nodeId: id(3), inboundLinkId: reserveIngressLinkId, outboundLinkId: reserveExitLinkId };
     const usersByNode = { [id(1)]: [{ xrayUuid: '129a0000-0000-4000-8000-123456789abc', userId: 'synthetic' }] };
     const images = add => composeRebuildProfiles({ nodes, usersByNode, links: [
-        link(11, 1, 2, add ? { rebuildRelayReserve: branch } : {}), link(12, 2, 4), link(15, 5, 4),
+        link(11, 1, 2, add ? { rebuildRelayReserve: branch } : detachedProbe ? { rebuildRelayPrimaryProbe: primaryExitLinkId } : {}),
+        link(12, 2, 4), ...(detachedProbe ? [] : [link(15, 5, 4)]),
         ...(neighbor ? [link(17, 1, 4, { dualStack: true })] : []),
         ...(add ? [link(13, 1, 3, { rebuildRelayReserveFor: anchorLinkId }),
             link(14, 3, 4, { rebuildRelayReserveFor: anchorLinkId })] : []),
@@ -536,6 +537,25 @@ function composeReserve(family, neighbor = false) {
             anchorLinkId, primaryExitLinkId, reserveIngressLinkId, reserveExitLinkId } };
     });
 }
+
+test('reserve Remove validates the detached probe and rejects a route placed after its policy', async t => {
+    for (const { profile, before: detached, after: attached, scope } of composeReserve(4, false, true)) {
+        if (scope.role === 'reserve') continue;
+        const f = await fixture(t, profile);
+        if (profile === 'main') f.mode('managed');
+        fs.writeFileSync(f.path, attached);
+        const remove = { before: attached, scope: { ...scope, direction: 'remove' } };
+        const invalid = JSON.parse(detached);
+        const rules = invalid.routing.rules;
+        rules.push(...rules.splice(profile === 'main' ? 1 : 0, 1));
+        await assert.rejects(f.replace({ ...remove, after: bytes(invalid, false) }), refused('family-delta'));
+        assert.deepEqual(fs.readFileSync(f.path), attached);
+        assert.deepEqual(f.calls(), []);
+        assert.deepEqual(await f.replace({ ...remove, after: detached }), { generation: stamp(f.path) });
+        assert.deepEqual(fs.readFileSync(f.path), detached);
+        assert.deepEqual(await f.replace({ before: detached, after: attached, scope }), { generation: stamp(f.path) });
+    }
+});
 
 test('stock family receiver activates all three reserve roles and their exact inverses', async t => {
     for (const [family, neighbor] of [[4, false], [6, true]]) {

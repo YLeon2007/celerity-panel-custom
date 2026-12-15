@@ -31,7 +31,11 @@ async function settleRelayReserve({ Link, Node, plan, snapshot, rows, observed, 
             rebuildApplied: { ...appliedLink(row), listener: row.portalNode }, rebuildAppliedMainSha256: main.sha256 };
         if (id(row) === plan.linkId) {
             update.rebuildAppliedRelayReserve = plan.direction === 'add' ? row.rebuildRelayReserve : null;
-            if (plan.direction === 'remove') update.rebuildRelayPrimaryProbe = true;
+            if (plan.direction === 'remove') {
+                const primaryExit = rows.find(row => id(row) === plan.primaryExitLinkId);
+                need(primaryExit);
+                update.rebuildRelayPrimaryProbe = primaryExit._id;
+            }
         }
         const next = { ...row, ...update };
         delete next.rebuildDesiredEdited;

@@ -57,6 +57,28 @@ function withoutReserve(input) {
         .map(link => link === input.anchor ? anchor : link) };
 }
 
+test('withdrawn reserve probes match only the private destination and yield to a later dual-stack edit', () => {
+    const input = withoutReserve(fixture());
+    const anchor = input.links.find(row => row._id === ANCHOR);
+    const primary = input.links.find(row => row._id === PRIMARY);
+    anchor.rebuildRelayPrimaryProbe = PRIMARY;
+    const probeTag = `rebuild-path-probe-${ANCHOR}-primary`;
+    const profiles = composeRebuildProfiles(input);
+    const probe = cfg(profiles, P).inbounds.find(row => row.tag === probeTag);
+    const bridge = cfg(profiles, G, 'bridge');
+    const flow = {port: 25400, network: 'tcp'};
+    assert.equal(probe.listen, '127.0.0.1');
+    assert.match(probe.settings.address, /^health-[a-f\d]{48}\.invalid$/);
+    assert.equal(route(bridge, ingress(PRIMARY), {...flow, domain: `full:${probe.settings.address}`}).outboundTag, response);
+    assert.equal(route(bridge, ingress(PRIMARY), {...flow, ip: sentinel.ip}).outboundTag, 'freedom');
+    assert.equal(route(bridge, ingress(OTHER_INGRESS), {...flow, domain: `full:${probe.settings.address}`}).outboundTag, 'freedom');
+    primary.dualStack = true;
+    const after = composeRebuildProfiles(input);
+    assert.ok(!cfg(after, P).inbounds.some(row => row.tag === probeTag));
+    assert.ok(!cfg(after, G, 'bridge').routing.rules.some(row => row.ruleTag === `rebuild-path-detached-sentinel-${ANCHOR}`));
+    assert.ok(controllerConfigs(after, input.links).has(M));
+});
+
 test('keeps both owned rows physical and excludes them from shared and explicit route selection', () => {
     const input = fixture();
     const graph = compileRebuildGraph({ ...input, refuseAmbiguousDefault: true });

@@ -89,6 +89,19 @@ function sentinelRule(tag) {
         ip: [`${PATH_PROBE_IP}/32`], port: PATH_PROBE_PORT, network: 'tcp' };
 }
 
+function detachedProbeDomain(anchor, primaryExit) {
+    const wireId = primaryExit.link.tunnelUuid.toLowerCase();
+    // Bind the synthetic destination to the private final reverse account.
+    const hash = createHmac('sha256', wireId).update(`rebuild-detached-v1:${anchor.id}:${primaryExit.id}`);
+    return `health-${hash.digest('hex').slice(0, 48)}.invalid`;
+}
+
+function detachedSentinelRule(anchor, primaryExit) {
+    return { ...probeRule(`rebuild-path-detached-sentinel-${anchor.id}`, RESPONSE_TAG),
+        inboundTag: [ingressTag(primaryExit)], domain: [`full:${detachedProbeDomain(anchor, primaryExit)}`],
+        port: PATH_PROBE_PORT, network: 'tcp' };
+}
+
 function relayReserveTransitRule({ reserveIngress, reserveExit }) {
     const tag = ingressTag(reserveIngress);
     return { ...probeRule(tag, egressTag(reserveExit)), ruleTag: `rebuild-path-reserve-transit-${reserveIngress.id}` };
@@ -123,19 +136,19 @@ function addPathProbes({ main, bridge, entry, projected, occupiedPorts = [], res
             tags.add(ingressTag(primaryExit));
             tags.add(ingressTag(reserveExit));
         }
-        for (const { primaryExit } of primaryAtGateway) tags.add(ingressTag(primaryExit));
         const rules = [...tags].map(sentinelRule);
-        if (reservesAtGateway.length || primaryAtGateway.length) {
+        if (reservesAtGateway.length) {
             const unrelated = entry.incoming.map(ingressTag).filter(tag => !tags.has(tag));
             if (unrelated.length) rules.push({ ...sentinelRule(unrelated[0]), ruleTag: 'rebuild-path-reserve-sentinel-block',
                 inboundTag: unrelated, outboundTag: 'block' });
         }
+        for (const { anchor, primaryExit } of primaryAtGateway) rules.push(detachedSentinelRule(anchor, primaryExit));
         insertProbeRules(target, rules);
     }
     if (!groups.length && !primaryAtSource.length) return;
     // Xray exposes one observatory with a single URL per router. Replacing a
     // publication observer would silently change its configured health check.
-    requireRebuild(groups.length + primaryAtSource.length <= MAX_CONTROLLER_GROUPS &&
+    requireRebuild(groups.length <= MAX_CONTROLLER_GROUPS &&
         (!groups.length || !main.observatory && !main.burstObservatory), INVALID);
     const newListeners = new Set(entry.outgoing.filter(edge => edge.reserveOwned && edge.mode === 'reverse')
         .flatMap(edge => projected.get(edge.id).paths.map(path => path.listener)));
@@ -164,10 +177,11 @@ function addPathProbes({ main, bridge, entry, projected, occupiedPorts = [], res
             rules.push(probeRule(inbound, tag));
         }
     }
-    for (const { anchor } of primaryAtSource) {
+    for (const { anchor, primaryExit } of primaryAtSource) {
         const inbound = probeTag(anchor.id, 'primary');
         const port = allocateProbePort(inbound, reserved);
-        main.inbounds.push({ tag: inbound, port, listen: LOOPBACK, protocol: 'dokodemo-door', settings: probeSettings() });
+        main.inbounds.push({ tag: inbound, port, listen: LOOPBACK, protocol: 'dokodemo-door',
+            settings: { ...probeSettings(), address: detachedProbeDomain(anchor, primaryExit) } });
         rules.push(probeRule(inbound, egressTag(anchor)));
     }
     insertProbeRules(main, rules);

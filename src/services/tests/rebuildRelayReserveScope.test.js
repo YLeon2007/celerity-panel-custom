@@ -36,7 +36,7 @@ function fixture({ removing = false, legacyNull = false, installedBytes = false,
         status: 'deployed', mode: 'reverse', tunnelTransport: 'tcp', tunnelProtocol: 'vless', tunnelEncryption: 'none',
         tunnelPort: 13000 + parseInt(_id, 16), tunnelUuid: `00000000-0000-4000-8000-${_id.slice(-12)}`, ...settings });
     const core = [edge(anchor, portal, primary, { priority: 10, ...(legacyNull && { rebuildAppliedRelayReserve: null }),
-        ...(detachedProbe && { rebuildRelayPrimaryProbe: true }) }),
+        ...(detachedProbe && { rebuildRelayPrimaryProbe: primaryExit }) }),
         edge(primaryExit, primary, gateway)];
     if (sharing) core.push(
         edge(sibling, sharedPortal ? portal : neighborPortal, neighbor, { geoRouting: { enabled: true, domains: ['domain:neighbor.invalid'] },
@@ -51,7 +51,7 @@ function fixture({ removing = false, legacyNull = false, installedBytes = false,
         usersByNode: {}, controlPlaneAddresses: nodes.map(node => node.ip) };
     const withBranch = rows => rows.map(row => row._id === anchor ? { ...row, rebuildRelayReserve: marker } : row).concat(branch);
     const before = composeRebuildProfiles({ ...stock, links: removing ? withBranch(core) : core });
-    const afterLinks = removing ? core.map(row => row._id === anchor ? { ...row, rebuildRelayPrimaryProbe: true } : row) : withBranch(core);
+    const afterLinks = removing ? core.map(row => row._id === anchor ? { ...row, rebuildRelayPrimaryProbe: primaryExit } : row) : withBranch(core);
     const after = composeRebuildProfiles({ ...stock, links: afterLinks });
     const snapshotNodes = removing ? nodes : nodes.filter(node => node._id !== reserve);
     const snapshotComposition = { ...stock, nodes: snapshotNodes, links: removing ? withBranch(core) : core };

@@ -1,5 +1,6 @@
 # Embedded after the stock family/path/link helpers, using their number tokens.
 import hashlib
+import hmac
 import json
 import re
 
@@ -150,22 +151,30 @@ def detach_primary_probe(config, role, anchor, primary):
         row = tagged(config['inbounds']).get(tag)
         if row is None:
             return
+        domain = row['settings']['address']
+        assert re.fullmatch(r'health-[0-9a-f]{48}\.invalid', domain)
         assert 20000 <= port_number(row['port']) < 26000
         assert row == {'tag': tag, 'port': row['port'], 'listen': '127.0.0.1', 'protocol': 'dokodemo-door',
-                       'settings': {'address': PATH_IP, 'port': json_int(25400), 'network': 'tcp'}}
+                       'settings': {'address': domain, 'port': json_int(25400), 'network': 'tcp'}}
+        assert config['routing']['rules'][1].get('ruleTag') == tag and config['inbounds'][-1] is row
         rule, = reserve_strip(config['routing']['rules'], 'ruleTag', [tag])
         assert rule == reserve_rule(tag, [tag], reserve_tag('egress', anchor))
         reserve_strip(config['inbounds'], 'tag', [tag])
         return port_number(row['port'])
     if role == 'gateway':
         ingress = reserve_tag('ingress', primary)
-        tag = SENTINEL_PREFIX + ingress
+        tag = 'rebuild-path-detached-sentinel-' + anchor
         rules = config['routing']['rules']
         if not any(rule.get('ruleTag') == tag for rule in rules):
             return
+        assert rules[0].get('ruleTag') == tag and rules[-1]['inboundTag'] == [ingress]
+        dialer = tagged(config['outbounds'])[reserve_tag('dial', primary)]
+        _, _, auth = reserve_wire(dialer, primary, False, new=False)
+        digest = hmac.new(auth.encode('ascii'), f'rebuild-detached-v1:{anchor}:{primary}'.encode('ascii'), 'sha256').hexdigest()
         rule, = reserve_strip(rules, 'ruleTag', [tag])
-        assert rule == reserve_sentinel(tag, [ingress])
-        assert rules[-1]['inboundTag'] == [ingress]
+        assert rule == {**reserve_rule(tag, [ingress], RESPONSE), 'domain': [f'full:health-{digest[:48]}.invalid'],
+                        'port': json_int(25400), 'network': 'tcp'}
+        assert config['outbounds'][-1] == RESERVE_RESPONSE
         response, = reserve_strip(config['outbounds'], 'tag', [RESPONSE])
         assert response == RESERVE_RESPONSE
 
