@@ -264,7 +264,7 @@ function planRelayReserveScope(input) {
         const { nodes, links, linkId, snapshot } = input;
         const shape = opening(input);
         const { snapshotNodes, snapshotLinks, adding, topology, ownedLinkIds } = shape;
-        const { reserveRelayId, portalId, primaryExit, reserveIngress, reserveExit } = topology;
+        const { reserveRelayId, portalId, gatewayId, primaryExit, reserveIngress, reserveExit } = topology;
         const { attached, detached } = preparedProfiles(input, shape);
         const identities = nodes.map(node => {
             const { machineId, sshHostKeySha256 } = mainCardIdentity(node);
@@ -307,9 +307,20 @@ function planRelayReserveScope(input) {
         const rollback = startup.slice().reverse().map(({ nodeId, profile, beforeSha256, afterSha256 }) =>
             Object.freeze({ nodeId, profile, beforeSha256: afterSha256, afterSha256: beforeSha256 }));
         const direction = adding ? 'add' : 'remove';
+        const primaryListener = newIndex.get(`${portalId}:main`).inbounds
+            .find(row => row.tag === `rebuild-rp-conn-${linkId.slice(-8)}`);
+        const primaryDialer = newIndex.get(`${gatewayId}:bridge`).outbounds
+            .find(row => row.tag === `rebuild-rp-dial-${primaryExit.id.slice(-8)}`);
+        const primaryCarriers = adding ? [] : [
+            { nodeId: portalId, profile: 'main', direction: 'listener', port: primaryListener?.port },
+            { nodeId: gatewayId, profile: 'bridge', direction: 'dialer', port: primaryDialer?.settings?.port,
+                peer: primaryDialer?.settings?.address },
+        ];
+        if (!adding) need(primaryCarriers.every(row => Number.isInteger(row.port) && row.port > 0 && row.port <= 65535) &&
+            typeof primaryCarriers[1].peer === 'string' && primaryCarriers[1].peer.length > 0);
         const business = links.map(row => [rowId(row), fingerprint(row), row.status, row.rebuildDesiredEdited]).sort();
         const cards = nodes.map(row => [rowId(row), fingerprint(row)]).sort();
-        const binding = fingerprint({ version: VERSION, direction, linkId, snapshot, idlePins, business, cards, profiles, startup });
+        const binding = fingerprint({ version: VERSION, direction, linkId, snapshot, idlePins, business, cards, profiles, startup, primaryCarriers });
         const plan = { direction, linkId, snapshotId: snapshot._id, binding, ownedLinkIds: Object.freeze(ownedLinkIds),
             nodeIds: Object.freeze(changedProfiles.map(row => row.nodeId).sort()), idlePins: Object.freeze(idlePins),
             profiles: Object.freeze(profiles), changedProfiles: Object.freeze(changedProfiles),
@@ -332,7 +343,7 @@ function planRelayReserveScope(input) {
             const key = slot({ nodeId, profile });
             if (!changed.has(key)) throw refusal();
             return { before: Buffer.from(json(oldIndex.get(key))), after: Buffer.from(json(newIndex.get(key))) };
-        } }, controller: { value: { nodeId: portalId, prior: adding ? detachedController : attachedController,
+        } }, primaryCarriers: { value: primaryCarriers }, controller: { value: { nodeId: portalId, prior: adding ? detachedController : attachedController,
             desired: adding ? attachedController : detachedController } },
         replacementScope: { value(role, dir) {
             return { kind: 'relay-reserve', role, direction: dir, anchorLinkId: linkId, primaryExitLinkId: primaryExit.id,

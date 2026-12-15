@@ -703,7 +703,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     }
     let familyBusy=false, familyUncertain=false;
     async function replaceFamilyProfile(input){
-        const {profile,before,after,generation,verify,onDispatch,pathLinkId,linkEditId,scope}=input??{};
+        const {profile,before,after,generation,verify,onDispatch,pathLinkId,linkEditId,scope,beforeDispatch}=input??{};
         const invalid=()=>fail('REBUILD_FAMILY_PROFILE_INVALID');
         const reserveSelector=scope===undefined?undefined:familyReserveSelector(scope,profile);
         if((profile!=='main'&&profile!=='bridge')||!Buffer.isBuffer(before)||before.length===0||before.length>scopedProfileLimit||
@@ -711,6 +711,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             typeof generation!=='string'||!familyGeneration.test(generation)||typeof verify!=='function'||
             typeof onDispatch!=='function'||[pathLinkId,linkEditId,scope].filter(value=>value!==undefined).length>1||
             scope!==undefined&&reserveSelector===undefined||
+            beforeDispatch!==undefined&&(typeof beforeDispatch!=='function'||scope?.role!=='portal'||scope?.direction!=='remove')||
             [pathLinkId,linkEditId].some(id=>id!==undefined&&(typeof id!=='string'||!familyPathId.test(id))))throw invalid();
         const unknown=()=>{
             familyUncertain=true;
@@ -739,6 +740,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
                         // The remote program cannot stage anything until this
                         // guarded channel delivers the complete stdin payload.
                         await guard();
+                        if(beforeDispatch)await beforeDispatch();
                         if(dispatched)throw unknown();
                         const notification=onDispatch();
                         if(typeof notification?.then==='function'){
@@ -1462,6 +1464,11 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             async checkFamilyReadiness(input){
                 const reply=await runOrdinaryScopedRead(require('./rebuildPinnedFamilyProbe').command(input),
                     {timeout:13000,maxOutputBytes:256});
+                return reply?.code===0&&reply.stdout==='READY\n'&&reply.stderr==='';
+            },
+            async checkReservePrimaryCarrier(input){
+                const {reserveCarrierCommand}=require('./rebuildPinnedFamilyProbe');
+                const reply=await runOrdinaryScopedRead(reserveCarrierCommand(input),{timeout:12000,maxOutputBytes:256});
                 return reply?.code===0&&reply.stdout==='READY\n'&&reply.stderr==='';
             },
         }),

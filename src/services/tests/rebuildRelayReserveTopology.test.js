@@ -177,6 +177,7 @@ test('validates the physical plan before routing an equivalent pinned extra thro
     const graph = compileRebuildGraph(f);
     assert.equal(graph.relayReserves.get(ANCHOR).anchor, graph.byLinkId.get(ANCHOR));
     assert.deepEqual(graph.byNodeId.get(P).extraInboundRelayExits.get(0).path.map(edge => edge.id), [ANCHOR, PRIMARY]);
+    assertPlan(graph);
 });
 
 test('allows an independent compiled inbound policy through a neighboring relay', () => {

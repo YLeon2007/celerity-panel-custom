@@ -61,4 +61,87 @@ function command({address, port, apiPort, tag}) {
     return `exec /usr/bin/timeout -k 1s 11s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c '${probe.replaceAll("'", "'\\''")}' ${address} ${port} ${apiPort} ${tag}`;
 }
 
-module.exports = {command,probe};
+// Detached profiles no longer have controller probes. Check the primary
+// carriers on the same MAIN and BRIDGE generations that replaced them.
+const reserveCarrier = String.raw`import ipaddress, os, socket, subprocess, sys, time
+from pathlib import Path
+
+profile, direction, port, peer, expected = sys.argv[1:]
+port = int(port)
+service = 'xray' if profile == 'main' else 'xray-bridge'
+config = Path('/usr/local/etc') / service / 'config.json'
+
+def generation():
+    row = config.stat(follow_symlinks=False)
+    return '%s:%s:%s' % (row.st_dev, row.st_ino, row.st_ctime_ns)
+
+def process():
+    output = subprocess.check_output(['/usr/bin/systemctl', 'show', '-p', 'MainPID', '--value', '--', service + '.service'], timeout=2)
+    pid = int(output)
+    assert pid > 1
+    root = Path('/proc') / str(pid)
+    assert os.path.samefile('/usr/local/bin/xray', root / 'exe')
+    start = (root / 'stat').read_bytes().rsplit(b') ', 1)[1].split()[19]
+    return root, start
+
+def address(raw):
+    data = bytes.fromhex(raw)
+    if sys.byteorder == 'little':
+        data = b''.join(data[i:i+4][::-1] for i in range(0, len(data), 4))
+    value = ipaddress.ip_address(data)
+    return getattr(value, 'ipv4_mapped', None) or value
+
+def established(root, targets):
+    handles = set()
+    for fd in (root / 'fd').iterdir():
+        try:
+            handles.add(os.readlink(fd))
+        except FileNotFoundError:
+            pass
+    for name in ('tcp', 'tcp6'):
+        with (root / 'net' / name).open() as entries:
+            next(entries)
+            for line in entries:
+                fields = line.split()
+                if fields[3] != '01' or 'socket:[' + fields[9] + ']' not in handles:
+                    continue
+                if direction == 'listener' and int(fields[1].split(':')[1], 16) == port:
+                    return True
+                if direction == 'dialer':
+                    remote, number = fields[2].split(':')
+                    if int(number, 16) == port and address(remote) in targets:
+                        return True
+    return False
+
+def ready():
+    assert generation() == expected
+    identity = process()
+    targets = {ipaddress.ip_address(row[4][0]) for row in socket.getaddrinfo(peer, port, type=socket.SOCK_STREAM)} if peer else set()
+    deadline = time.monotonic() + 7
+    while time.monotonic() < deadline:
+        if established(identity[0], targets):
+            return identity == process() and generation() == expected and established(identity[0], targets)
+        time.sleep(0.2)
+    return False
+
+try:
+    if ready():
+        print('READY')
+        sys.exit(0)
+except (AssertionError, OSError, ValueError, subprocess.SubprocessError):
+    pass
+sys.exit(70)`;
+
+function reserveCarrierCommand({profile, direction, peer, port, generation}) {
+    const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
+    const endpoint = typeof peer === 'string' && (isIP(peer) || /^[a-z0-9][a-z0-9.-]{0,252}(?![\s\S])/i.test(peer));
+    if (!((profile === 'main' && direction === 'listener' && peer === undefined) ||
+            (profile === 'bridge' && direction === 'dialer' && endpoint)) || !Number.isInteger(port) || port < 1 || port > 65535 ||
+        typeof generation !== 'string' || !/^(?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2}(?![\s\S])/.test(generation)) {
+        throw Object.assign(new Error('REBUILD_INVALID_PROFILE'),{code:'REBUILD_INVALID_PROFILE'});
+    }
+    const args = [profile, direction, String(port), peer ?? '', generation].map(quote).join(' ');
+    return `exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ${quote(reserveCarrier)} ${args}`;
+}
+
+module.exports = {command,probe,reserveCarrierCommand};

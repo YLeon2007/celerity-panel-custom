@@ -18,6 +18,7 @@ const { createAppliedLinkScopeSnapshot, COLLECTION } = require('../../services/r
 const { CONTROLLER_RELEASE } = require('../../services/rebuildPathController');
 const { nodeLockVerifier } = require('../../services/rebuildLocks');
 const stockTransport = require('../../services/rebuildTransport');
+test.after(() => require('../../services/sshPoolService').closeAll());
 const id = n => n.toString(16).padStart(24, '0');
 const [P, M, R, G, S, T] = [1,2,3,4,5,6].map(id);
 const [INGRESS, EGRESS, ANCHOR, EXIT, SIBLING, SIBLING_EXIT] = [7,8,9,10,11,12].map(id);
@@ -89,6 +90,15 @@ async function fixture(t, fault = {}) {
             async close(){},
             async verifyMainConnection(){await verifyCard();return true;},
             async requireSupportedCoreIdentity(){assertOwner();return {version:'26.5.9',buildDigest:'b'.repeat(64)};},
+            async checkReservePrimaryCarrier(operand) {
+                assertOwner();
+                assert.ok([P,G].includes(key));
+                const [profile, direction, linkId] = key === P ? ['main','listener',ANCHOR] : ['bridge','dialer',EXIT];
+                assert.deepEqual(operand, { profile, direction, ...(key === G && {peer:'192.0.2.2'}), port: 13000+parseInt(linkId,16),
+                    generation: generation(runtime.get(slot(key,profile)).generation).join(':') });
+                effects.push(`carrier:${direction}`);
+                return fault.carrierDown !== direction;
+            },
             async observeMain(command){
                 assertOwner();
                 const selected = [...command.matchAll(/\/usr\/local\/etc\/xray(-bridge)?\/config\.json/g)].map(value=>value[1]?'bridge':'main');
@@ -108,12 +118,14 @@ async function fixture(t, fault = {}) {
                 if(row.generation>1) active.add(slot(key,profile));
                 return true;
             },
-            async replaceFamilyProfile({profile,before,after,generation:stamp,verify,onDispatch,scope}){
+            async replaceFamilyProfile({profile,before,after,generation:stamp,verify,onDispatch,scope,beforeDispatch}){
                 assert.equal((await verify()),true);assert.equal(store.owner.allowStaleUnlock,false);
                 const selected=slot(key,profile), row=runtime.get(selected);
                 assert.deepEqual(before,row.bytes);assert.equal(stamp,generation(row.generation).join(':'));
                 assert.deepEqual(scope,{kind:'relay-reserve',role:key===P?'portal':key===R?'reserve':'gateway',direction:scope.direction,
                     anchorLinkId:ANCHOR,primaryExitLinkId:EXIT,reserveIngressLinkId:INGRESS,reserveExitLinkId:EGRESS});
+                if (fault.primaryFailsAtHandoff && beforeDispatch) fault.primaryDown = true;
+                await beforeDispatch?.();
                 onDispatch();
                 if(fault.refuse===key && scope.direction==='add') throw Object.assign(Error('receiver refusal'),{code:'REBUILD_FAMILY_PROFILE_REFUSED'});
                 active.delete(selected);
@@ -203,7 +215,8 @@ test('mounted Preview and Apply settle reserve Add and inverse without sibling t
     f.clear();
     const remove=allowed(await f.preview());
     assert.equal(allowed(await f.apply(remove)),remove);
-    assert.deepEqual(f.effects.slice(5),['status','remove:portal','remove:reserve','remove:gateway','controller:remove']);
+    assert.deepEqual(f.effects.slice(5),['status','remove:portal','remove:reserve','remove:gateway','controller:remove',
+        'carrier:listener','carrier:dialer']);
     assert.equal(f.getSnapshot()._id,ANCHOR);
     assert.equal(f.getSnapshot().relayReserveSourcePins,undefined);
     assert.deepEqual(f.getSnapshot().testMetadata,{retained:'yes'});
@@ -228,7 +241,7 @@ test('same-byte idle reserve BRIDGE generation drift refuses the mounted confirm
     assert.equal(f.store.commits.length,0);
 });
 
-test('reserve removal refuses before any write while only the reserve is healthy', async t => {
+test('reserve removal refuses before any write if primary fails at the portal handoff', async t => {
     const fault = {};
     const f = await fixture(t, fault);
     const add = allowed(await f.preview());
@@ -236,7 +249,7 @@ test('reserve removal refuses before any write while only the reserve is healthy
     f.clear();
     const remove = allowed(await f.preview());
     f.effects.length = 0;
-    fault.primaryDown = true;
+    fault.primaryFailsAtHandoff = true;
     const reply = await f.apply(remove);
     assert.equal(reply.status, 409);
     assert.equal(reply.body.error.code, 'REBUILD_PATHS_UNAVAILABLE');
@@ -255,6 +268,26 @@ test('same-byte drift after the family receiver acknowledgement retains the owne
     assert.deepEqual(f.effects, ['add:gateway']);
     assert.equal(f.store.commits.length, 0);
     assert.equal(f.store.owner.allowStaleUnlock, false);
+});
+
+test('lost primary carrier after restart compensates the mounted removal before committing', async t => {
+    const fault = {};
+    const f = await fixture(t, fault);
+    assert.equal((await f.apply(allowed(await f.preview()))).status, 200);
+    const attached = [...f.runtime].map(([key, row]) => [key, Buffer.from(row.bytes)]);
+    f.clear();
+    const token = allowed(await f.preview());
+    fault.carrierDown = 'dialer';
+    f.effects.length = 0;
+    const reply = await f.apply(token);
+    assert.equal(reply.status, 409);
+    assert.equal(reply.body.error.code, 'REBUILD_MAIN_CUTOVER_ROLLED_BACK');
+    assert.deepEqual(f.effects, ['status','remove:portal','remove:reserve','remove:gateway','controller:remove',
+        'carrier:listener','carrier:dialer','add:gateway','add:reserve','add:portal','controller:rollback','status']);
+    for (const [key, bytes] of attached) assert.deepEqual(f.runtime.get(key).bytes, bytes);
+    assert.equal(f.store.commits.length, 1);
+    assert.ok(f.store.current.links.has(INGRESS));
+    assert.equal(f.store.owner, undefined);
 });
 
 test('independent snapshot metadata drift invalidates the mounted confirmation',async t=>{

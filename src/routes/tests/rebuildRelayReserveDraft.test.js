@@ -305,6 +305,19 @@ test('add reads a stock snapshot and atomically saves both dedicated encrypted d
     assert.notEqual(inbound.tunnelUuid, outbound.tunnelUuid);
 });
 
+test('mounted PUT preserves an extra inbound pinned through the same primary to the same gateway', async t => {
+    const f = fixture(t);
+    const portal = f.nodes.find(row => hex(row._id) === P);
+    portal.xray.extraInbounds.push({ port: 8443, relayExitNodeId: new Types.ObjectId(G) });
+    const before = BSON.serialize(portal);
+    const reply = await f.send('PUT', path + ANCHOR, { nodeId: R });
+    check(reply, 200);
+    assert.equal(reply.body.reserveNodeId, R);
+    assert.equal(reply.body.gatewayId, G);
+    assert.deepEqual(BSON.serialize(portal), before);
+    assert.deepEqual(f.writes, ['insert', 'insert', 'update']);
+});
+
 test('refusals preserve inventory across invalid snapshot, busy lock and transaction abort', async t => {
     const f = fixture(t);
     const first = f.bytes();

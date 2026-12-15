@@ -109,7 +109,13 @@ function planRelayReserveTopology(graph) {
     if (plans.size) {
         for (const entry of graph.byNodeId.values()) {
             for (const policy of entry.extraInboundRelayExits?.values() ?? []) {
-                need(!policy.path.some(edge => branchEdges.has(edge.id)));
+                if (!policy.path.some(edge => branchEdges.has(edge.id))) continue;
+                const [first, second] = policy.path;
+                const plan = plans.get(first.id);
+                // The composer shares the anchor's balancer for this exact
+                // policy. Other overlaps can have different routing semantics.
+                need(plan && entry.id === plan.portalId && policy.nodeId === plan.gatewayId &&
+                    policy.path.length === 2 && second.id === plan.primaryExit.id && policy.geoLinks.length === 0);
             }
         }
     }
