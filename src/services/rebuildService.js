@@ -1055,7 +1055,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     return observed;
                 };
                 const cores = await readCores();
-                const pins = await readReserveProfilePins(transports,opening.roles);
+                const pins = await readReserveProfilePins(transports,opening.roles,opening.needsIdlePins);
                 const idlePins = opening.needsIdlePins ? pins.filter(pin=>pin.nodeId===opening.reserveId) : undefined;
                 const plan = planRelayReserveScope({...input,snapshot,composition,idlePins});
                 requireProof(pins.every(pin=>plan.profiles.some(row=>row.nodeId===pin.nodeId && row.profile===pin.profile &&
@@ -1074,9 +1074,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     }});
                 await recheck();
                 return {binding:scopedDigest(linkSnapshotBytes({wire:lane.binding,cores,states:rawStates})),
-                    nodes:plan.startup.map(step=>({nodeId:step.nodeId,name:plainName(nodes.find(row=>String(row._id)===step.nodeId).name),
-                        [step.profile]:profilePreview(JSON.parse(plan.changedProfileBytes(step.nodeId,step.profile).before),
-                            JSON.parse(plan.changedProfileBytes(step.nodeId,step.profile).after),step.profile)})),
+                    nodes:plan.startup.map(step=>{
+                        const {before,after}=plan.changedProfileBytes(step.nodeId,step.profile);
+                        return {nodeId:step.nodeId,name:plainName(nodes.find(row=>String(row._id)===step.nodeId).name),
+                            profiles:[profilePreview(JSON.parse(before),JSON.parse(after),step.profile,false,req.linkId)]};
+                    }),
                     async activate(){
                         const result=await lane.activate();
                         if(result.status==='applied'){

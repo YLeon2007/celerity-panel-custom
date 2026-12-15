@@ -206,13 +206,18 @@ function checkRetirementLinks(links) {
 }
 // Only managed transport/control interfaces may disappear without a client diff.
 // A named subscriber on a purported tunnel makes it a client for this check.
-function protectedInterfaces(config) {
+function protectedInterfaces(config, reserveAnchor) {
     if (!Array.isArray(config?.inbounds)) throw fail('REBUILD_BASELINE_INVALID');
     const projected = config.inbounds.filter(i => {
         if (!i || typeof i !== 'object') throw fail('REBUILD_BASELINE_INVALID');
         if (['dokodemo-door','socks'].includes(i.protocol) && (i.tag==='API_INBOUND'|| /^(?:cascade-|relay-l2tp-|rebuild-relay-ingress$)/.test(i.tag))) return false;
         if (/^rebuild-path-probe-[a-f0-9]{24}-v[46]$/.test(i.tag) && i.listen==='127.0.0.1' &&
             i.protocol==='dokodemo-door' && equal(i.settings,{address:'192.0.2.60',port:25400,network:'tcp'})) return false;
+        if (reserveAnchor && Number.isInteger(i.port) && i.port >= 20000 && i.port < 26000 &&
+            (i.tag === `rebuild-path-probe-${reserveAnchor}-primary` ||
+            i.tag === `rebuild-path-probe-${reserveAnchor}-reserve`) &&
+            equal(i, { tag:i.tag, port:i.port, listen:'127.0.0.1', protocol:'dokodemo-door',
+                settings:{address:'192.0.2.60',port:25400,network:'tcp'} })) return false;
         const native=/^(v6-)?rebuild-rp-conn-([a-f0-9]{8})$/.exec(i.tag);
         const account = i.settings?.clients?.length === 1 ? i.settings.clients[0] : null;
         if (native && i.protocol === 'vless' && account?.reverse?.tag === `${native[1]??''}rebuild-rp-egress-${native[2]}`
@@ -229,13 +234,13 @@ function hasProtectedClientInbound(main, tag) {
     if (!main) throw fail('REBUILD_MAIN_UNREADABLE');
     return protectedInterfaces(main).some(i => i.protocol === 'vless' && i.tag === tag);
 }
-function profilePreview(before, after, profile, protectBridge = false) {
+function profilePreview(before, after, profile, protectBridge = false, reserveAnchor) {
     if (!before && profile==='main') throw fail('REBUILD_MAIN_UNREADABLE');
     const sections=[...new Set([...Object.keys(before||{}),...Object.keys(after)])].filter(k=>!equal(before?.[k],after[k]));
     const legacy=Boolean(before?.reverse?.portals?.length || before?.reverse?.bridges?.length);
     const native=after.inbounds?.some(i=>i.settings?.clients?.some(c=>c.reverse?.tag)) || after.outbounds?.some(o=>o.settings?.reverse?.tag);
     const protectedChanged = (profile === 'main' || protectBridge)
-        && !equal(protectedInterfaces(before ?? { inbounds: [] }), protectedInterfaces(after));
+        && !equal(protectedInterfaces(before ?? { inbounds: [] }, reserveAnchor), protectedInterfaces(after, reserveAnchor));
     return {profile, change:!before?'create':sections.length?'replace':'unchanged', ...(legacy&&native&&!after.reverse?{tunnelMigration:'legacy-to-vless-reverse'}:{}),sections:sections.filter(k=>['inbounds','outbounds','routing','reverse','log','api','stats','policy','dns','observatory'].includes(k)).sort(),protectedChanged};
 }
 // Exact DELETE keeps the original link until verified settlement. Legacy

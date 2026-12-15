@@ -103,6 +103,9 @@ async function fixture(t, fault = {}) {
                 assertOwner();
                 const selected = [...command.matchAll(/\/usr\/local\/etc\/xray(-bridge)?\/config\.json/g)].map(value=>value[1]?'bridge':'main');
                 assert.ok(selected.length);
+                if (key === R && selected.includes('bridge') && fault.missingReserveBridge) {
+                    return { code:70, stdout:'STEP:profile-pins-open\n', stderr:'' };
+                }
                 return { code:0, stdout:JSON.stringify(selected.map(profile=>{
                     const row=runtime.get(slot(key,profile));
                     return [sha(row.bytes),generation(row.generation)];
@@ -195,6 +198,12 @@ const allowed = result => {
     assert.equal(result.status,200,JSON.stringify(result));
     assert.equal(result.body.allowed,true);
     assert.match(result.body.previewId,/^[a-f0-9]{128}$/);
+    assert.deepEqual(result.body.nodes.map(({ nodeId, profiles }) => {
+        assert.equal(profiles?.length, 1);
+        assert.equal(profiles[0].change, 'replace');
+        assert.equal(profiles[0].protectedChanged, false);
+        return slot(nodeId, profiles[0].profile);
+    }).sort(), [slot(P, 'main'), slot(R, 'main'), slot(G, 'bridge')].sort());
     return result.body.previewId;
 };
 
@@ -239,6 +248,16 @@ test('same-byte idle reserve BRIDGE generation drift refuses the mounted confirm
     assert.equal(result.body.error.code,'REBUILD_PREVIEW_CHANGED');
     assert.deepEqual(f.effects,[]);
     assert.equal(f.store.commits.length,0);
+});
+
+test('a Setup-only reserve with no BRIDGE file gives a scoped Preview refusal', async t => {
+    const f = await fixture(t, { missingReserveBridge:true });
+    const result = await f.preview();
+    assert.equal(result.status,409);
+    assert.equal(result.body.error.code,'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    assert.deepEqual(f.effects,[]);
+    assert.equal(f.store.commits.length,0);
+    assert.equal(f.store.owner,undefined);
 });
 
 test('reserve removal refuses before any write if primary fails at the portal handoff', async t => {
