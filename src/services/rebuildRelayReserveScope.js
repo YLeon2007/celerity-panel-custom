@@ -8,6 +8,7 @@ const { composeRebuildProfiles, ingressTag, egressTag, REBUILD_POLICY_RULE_PREFI
     require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { keyEnvelopeField, linkSnapshot, linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
+const { withoutNodeTelemetry } = require('./rebuildMainPublicationEvidence');
 const { createAppliedLinkScopeSnapshot, UNPROVED } = require('./rebuildShortLinkScope');
 const { planRelayReserveTopology } = require('./rebuildRelayReserveTopology');
 const { controllerConfigs } = require('./rebuildPathProfiles');
@@ -343,7 +344,9 @@ function planRelayReserveScope(input) {
             reverseTag === `rebuild-rp-egress-${linkId.slice(-8)}` &&
             typeof primaryCarriers[1].peer === 'string' && primaryCarriers[1].peer.length > 0);
         const business = links.map(row => [rowId(row), fingerprint(row), row.status, row.rebuildDesiredEdited]).sort();
-        const cards = nodes.map(row => [rowId(row), fingerprint(row)]).sort();
+        // Use the same card projection as the under-lock recheck so routine
+        // agent and traffic samples cannot invalidate a confirmed Preview.
+        const cards = nodes.map(row => [rowId(row), fingerprint(withoutNodeTelemetry(row))]).sort();
         const binding = fingerprint({ version: VERSION, direction, linkId, snapshot, idlePins, business, cards, profiles, startup, primaryCarriers });
         const plan = { direction, linkId, primaryExitLinkId: primaryExit.id, snapshotId: snapshot._id, binding,
             ownedLinkIds: Object.freeze(ownedLinkIds),

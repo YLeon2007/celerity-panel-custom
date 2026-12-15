@@ -220,8 +220,9 @@ async function fixture(t, fault = {}) {
     };
     const preview=(linkId=ANCHOR)=>send('/rebuild/preview',{linkId});
     const apply=(expectedPreview, operationId)=>send(`/links/${ANCHOR}/deploy`,{expectedPreview},operationId);
+    const applyTopology=(expectedPreview, operationId)=>send('/topology/deploy',{linkId:ANCHOR,expectedPreview},operationId);
     const status=operationId=>send(`/rebuild/operations/${operationId}`);
-    return {preview,apply,status,clear,effects,contacts,store,getSnapshot,runtime,original,sibling};
+    return {preview,apply,applyTopology,status,clear,effects,contacts,store,getSnapshot,runtime,original,sibling};
 }
 
 const allowed = result => {
@@ -275,14 +276,23 @@ test('an Xray card with implicit active state and no machine identity leaves phy
     assert.deepEqual(f.effects, []);
 });
 
-test('mounted Preview and Apply settle reserve Add and inverse without sibling transport or business writes',async t=>{
+test('mounted Preview and Apply settle reserve Add and inverse across node telemetry without sibling writes',async t=>{
     const f=await fixture(t);
+    const sample = tick => {
+        for (const nodeId of [P,M,R,G]) {
+            Object.assign(f.store.current.nodes.get(nodeId), {
+                onlineUsers: tick, agentLastSeen: new Date(tick), updatedAt: new Date(tick),
+                traffic: { upload: tick, download: 2 * tick },
+            });
+        }
+    };
     assert.equal((await f.preview(SIBLING)).status,409);
     assert.deepEqual(f.contacts,[]);
     const add=allowed(await f.preview());
     assert.deepEqual(f.effects,[]);
     assert.equal(f.store.commits.length,0);
-    assert.equal(allowed(await f.apply(add)),add);
+    sample(1);
+    assert.equal(allowed(await f.applyTopology(add)),add);
     assert.deepEqual(f.effects,['add:gateway','add:reserve','add:portal','controller:install','status']);
     assert.equal(f.getSnapshot()._id,INGRESS);
     assert.deepEqual(f.getSnapshot().testMetadata,{retained:'yes'});
@@ -291,7 +301,8 @@ test('mounted Preview and Apply settle reserve Add and inverse without sibling t
     assert.ok(f.store.current.links.get(INGRESS).rebuildApplied);
     f.clear();
     const remove=allowed(await f.preview());
-    assert.equal(allowed(await f.apply(remove)),remove);
+    sample(2);
+    assert.equal(allowed(await f.applyTopology(remove)),remove);
     assert.deepEqual(f.effects.slice(5),['status','remove:portal','remove:reserve','remove:gateway','controller:remove',
         'carrier:listener','carrier:dialer','carrier:listener:final','carrier:dialer:final']);
     assert.equal(f.getSnapshot()._id,ANCHOR);
@@ -324,6 +335,18 @@ test('mounted Preview and Apply settle reserve Add and inverse without sibling t
     }
     assert.equal(f.store.commits.length,2);
     assert.equal(f.store.owner,undefined);
+});
+
+test('a node card edit still invalidates the mounted reserve confirmation', async t => {
+    const f = await fixture(t);
+    const token = allowed(await f.preview());
+    f.store.current.nodes.get(R).name = 'Renamed reserve';
+    const result = await f.applyTopology(token);
+    assert.equal(result.status, 409);
+    assert.equal(result.body.error.code, 'REBUILD_PREVIEW_CHANGED');
+    assert.deepEqual(f.effects, []);
+    assert.equal(f.store.commits.length, 0);
+    assert.equal(f.store.owner, undefined);
 });
 
 test('mounted Add refuses a neighboring chain on the same Xray before SSH',async t=>{
