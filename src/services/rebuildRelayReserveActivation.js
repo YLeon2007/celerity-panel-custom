@@ -32,18 +32,13 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
     const expected = new Map(pins.map(pin => [key(pin), pin]));
     const originals = new Map();
     const changed = [];
-    const changedStep = (step, inverse) => ({ key: key(step), sha: inverse ? step.beforeSha256 : step.afterSha256 });
-    const attest = async transition => {
+    const attest = async () => {
         await verify();
         const fresh = await readReserveProfilePins(transports, roles);
         need(fresh.length === expected.size);
         for (const pin of fresh) {
-            const slot = key(pin), prior = expected.get(slot);
-            if (slot === transition?.key) need(pin.sha256 === transition.sha &&
-                pin.generation.join(':') === transition.generation, 'REBUILD_READBACK_MISMATCH');
-            else need(equal(pin, prior), 'REBUILD_PREVIEW_CHANGED');
+            need(equal(pin, expected.get(key(pin))), 'REBUILD_PREVIEW_CHANGED');
         }
-        if (transition) expected.set(transition.key, fresh.find(pin => key(pin) === transition.key));
         await verify();
     };
     const inspect = async (step, sha, bytes) => {
@@ -106,10 +101,18 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
     };
     let uncertain = false, committing = false;
     const replace = async (step, inverse = false) => {
-        const image = originals.get(key(step));
+        const slot = key(step);
+        const image = originals.get(slot);
         const [before, after] = inverse ? [image.after, image.before] : [image.before, image.after];
-        await attest();
-        const generation = expected.get(key(step)).generation.join(':');
+        const prior = expected.get(slot);
+        const generation = prior.generation.join(':');
+        if (inverse) {
+            await verify();
+            await inspect(step, prior.sha256, before);
+            await verify();
+        } else {
+            await attest();
+        }
         let dispatched = false;
         let reply;
         const direction = inverse ? (plan.direction === 'add' ? 'remove' : 'add') : plan.direction;
@@ -125,12 +128,20 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         }
         uncertain = true;
         need(typeof reply?.generation === 'string' && reply.generation !== generation, 'REBUILD_READBACK_MISMATCH');
-        const next = { ...changedStep(step, inverse), generation: reply.generation };
-        await attest(next);
-        await inspect(step, next.sha, after);
-        await attest();
+        await verify();
+        const [[sha256, stamp]] = await observeSelectedProfilePins(transports.get(step.nodeId), [step.profile]);
+        need(sha256 === (inverse ? step.beforeSha256 : step.afterSha256) &&
+            stamp.join(':') === reply.generation, 'REBUILD_READBACK_MISMATCH');
+        expected.set(slot, { nodeId: step.nodeId, profile: step.profile, sha256, generation: stamp });
+        await inspect(step, sha256, after);
+        await verify();
         uncertain = false;
-        if (!inverse) changed.push(step);
+        if (!inverse) {
+            // The local ACK and readback identify this step even if an
+            // independent pin has moved. Inverse may still CAS this slot.
+            changed.push(step);
+            await attest();
+        }
     };
     const compensate = async () => {
         await confirmController();

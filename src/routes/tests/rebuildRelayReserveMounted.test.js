@@ -135,6 +135,9 @@ async function fixture(t, fault = {}) {
                 effects.push(`${scope.direction}:${scope.role}`);
                 const acknowledged = ++nextGeneration;
                 runtime.set(selected,{bytes:Buffer.from(after),generation:fault.sameBytesDrift === key ? ++nextGeneration : acknowledged});
+                if (fault.idleBridgeDrift && key === G && scope.direction === 'add') {
+                    runtime.get(slot(R, 'bridge')).generation = ++nextGeneration;
+                }
                 return {generation:generation(acknowledged).join(':')};
             },
             pathController({verify,onDispatch}){
@@ -285,6 +288,17 @@ test('same-byte drift after the family receiver acknowledgement retains the owne
     assert.equal(reply.status, 409);
     assert.equal(reply.body.error.code, 'REBUILD_MAIN_CUTOVER_UNRESOLVED');
     assert.deepEqual(f.effects, ['add:gateway']);
+    assert.equal(f.store.commits.length, 0);
+    assert.equal(f.store.owner.allowStaleUnlock, false);
+});
+
+test('a drifted read-only reserve BRIDGE still permits inverse of the confirmed gateway write', async t => {
+    const f = await fixture(t, {idleBridgeDrift:true});
+    const reply = await f.apply(allowed(await f.preview()));
+    assert.equal(reply.status, 409);
+    assert.equal(reply.body.error.code, 'REBUILD_MAIN_CUTOVER_UNRESOLVED');
+    assert.deepEqual(f.effects, ['add:gateway', 'remove:gateway']);
+    for (const [key, bytes] of f.original) assert.deepEqual(f.runtime.get(key).bytes, bytes);
     assert.equal(f.store.commits.length, 0);
     assert.equal(f.store.owner.allowStaleUnlock, false);
 });
