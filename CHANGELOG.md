@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.6.65 — Окно удаления релея по центру / Centered relay removal dialog
+
+### RU
+
+- Окно «Удалить реле» на странице узлов и окна допуска и очистки на странице L2TP открываются по центру экрана, с отступами внутри и затемнением фона. Раньше общий сброс отступов прижимал их к левому верхнему углу.
+
+### EN
+
+- The "Delete relay" dialog on the nodes page and the admission and cleanup dialogs on the L2TP page open centered, with inner padding and a dimmed backdrop. The global margin reset previously pinned them to the top-left corner.
+
 ## v1.6.64 — Резервный релей / Relay standby
 
 ### RU

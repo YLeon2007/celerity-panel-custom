@@ -7,8 +7,14 @@ const retireMessages = Object.fromEntries(retireKeys.map(key => [key, t(`nodes.r
 retireMessages.accountExitAssigned = t('rebuildL2tp.messages.accountExitAssigned');
 %>
 <style>
-    #relay-retire-dialog { position: fixed; color: inherit; width: min(36rem, calc(100% - 2rem)); overflow: auto; }
-    #relay-retire-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+    /* The global reset (* { margin: 0 }) removes the browser's centering margin of a modal dialog. */
+    #relay-retire-dialog { position: fixed; inset: 0; margin: auto; height: fit-content; max-height: calc(100% - 2rem);
+        box-sizing: border-box; padding: 1.25rem; color: inherit; background: var(--bg-elevated, #1f1f23);
+        width: min(36rem, calc(100% - 2rem)); overflow: auto; }
+    #relay-retire-dialog h3 { margin: 0 0 .75rem; }
+    #relay-retire-dialog p { margin: 0 0 .5rem; }
+    #relay-retire-dialog .form-actions { margin-top: 1rem; }
+    #relay-retire-dialog::backdrop { background: rgb(0 0 0 / 70%); }
     #relay-retire-dialog p { overflow-wrap: anywhere; }
     #relay-retire-message { white-space: pre-line; }
     #relay-retire-dialog:not([open]), #relay-retire-dialog [hidden] { display: none; }

@@ -65,7 +65,11 @@ function secretControl(kind, url, index, login) {
     #rebuild-l2tp [data-relay-control]:has(> :is(:disabled, [aria-disabled="true"])) { cursor: not-allowed; }
     #rebuild-l2tp [data-relay-control] > :is(:disabled, [aria-disabled="true"]) { pointer-events: none; }
     #rebuild-l2tp [data-relay-refresh-reason]:not([hidden]) { display: block; margin-top: .35rem; }
-    #rebuild-l2tp dialog.card { position: fixed; color: inherit; overflow: auto; width: min(37rem, calc(100% - 2rem)); }
+    /* The global reset (* { margin: 0 }) removes the browser's centering margin of a modal dialog. */
+    #rebuild-l2tp dialog.card { position: fixed; inset: 0; margin: auto; height: fit-content; max-height: calc(100% - 2rem);
+        box-sizing: border-box; padding: 0; color: inherit; background: var(--bg-elevated, #1f1f23);
+        overflow: auto; width: min(37rem, calc(100% - 2rem)); }
+    #rebuild-l2tp dialog.card::backdrop { background: rgb(0 0 0 / 70%); }
     #rebuild-l2tp dialog.card code, #rebuild-l2tp [data-foreign-cleanup-title] { overflow-wrap: anywhere; }
     #rebuild-l2tp [data-admission-console] pre { white-space: pre-wrap; }
     /* The shared .btn display otherwise overrides the browser's hidden style. */

@@ -300,3 +300,17 @@ test('cancel discards the local ticket; lost confirmation reply never replays', 
     ]);
     assert.deepEqual(f.reloads, []);
 });
+
+test('relay dialogs are centered despite the global margin reset', () => {
+    // style.css resets every element's margin, which removes the browser's own centering of a modal dialog.
+    const rules = [
+        [resolve(root, 'views/partials/rebuild-relay-retire.ejs'), /#relay-retire-dialog \{([^}]*)\}/],
+        [resolve(root, 'views/rebuild-l2tp.ejs'), /#rebuild-l2tp dialog\.card \{([^}]*)\}/],
+    ];
+    for (const [file, pattern] of rules) {
+        const body = readFileSync(file, 'utf8').match(pattern)?.[1];
+        assert.ok(body, `${file} styles its dialog`);
+        for (const need of ['position: fixed', 'inset: 0', 'margin: auto', 'height: fit-content'])
+            assert.ok(body.includes(need), `${file} dialog keeps ${need}`);
+    }
+});
