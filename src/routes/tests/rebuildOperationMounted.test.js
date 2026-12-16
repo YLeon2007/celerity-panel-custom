@@ -689,6 +689,18 @@ test('native Mongo journal survives a fresh reader and enforces inactive retenti
     assert.deepEqual(inspected.reserveActivationFailure, inspectFailure);
     assert.equal(Object.hasOwn(await createRebuildOperationStore().get(inspectId, openBinding), 'reserveActivationFailure'), false);
 
+    for (const [detail, expectedDetail] of [['STEP:preimage', 'STEP:preimage'], ['STEP:preimage\nprivate stdout', undefined]]) {
+        const refusalId = randomUUID();
+        const refusal = writer.track(refusalId, openBinding, 'apply');
+        const failure = { stage: 'profile-replace', code: 'REBUILD_FAMILY_PROFILE_REFUSED', role: 'portal', profile: 'main' };
+        refusal.start('snapshot');
+        refusal.reserveActivationFailure({ ...failure, detail });
+        await refusal.finish('unknown');
+        const refused = await collection.findOne({ _id: refusalId }, { readConcern: { level: 'majority' } });
+        assert.deepEqual(refused.reserveActivationFailure, expectedDetail ? { ...failure, detail: expectedDetail } : failure);
+        assert.equal(Object.hasOwn(await createRebuildOperationStore().get(refusalId, openBinding), 'reserveActivationFailure'), false);
+    }
+
     const { measure } = require('../../services/rebuildOperationTiming');
     let monotonic = 0;
     const timedStore = createRebuildOperationStore({ monotonicNow: () => monotonic });

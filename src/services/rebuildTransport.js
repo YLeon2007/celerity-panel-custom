@@ -61,9 +61,9 @@ function familyReserveSelector(scope,profile){
         new Set(ids.map(id=>id.slice(-8))).size!==ids.length)return;
     return [kind,role,direction,...ids,...(dual?['dual-primary']:[]),...(hot?['hot-portal']:[])].join(':');
 }
-const familyRefusals=new Set(['input','machine','host-lock','main-writer','unit','preimage','family-delta','primary-probe','stage','xray-test','publish','hot-preflight']);
 const familyPublishedFailures=new Set(['readback','restart','activation']);
-const {familyInspectStages,hotReserveStages}=require('./rebuildReserveActivationDiagnostic');
+const {familyInspectStages,familyReplaceRefusalStages,hotReserveStages}=require('./rebuildReserveActivationDiagnostic');
+const familyRefusals=new Set(familyReplaceRefusalStages);
 const familyInspectRefusals=new Set(familyInspectStages);
 const hotReserveFailures=new Set(hotReserveStages);
 const familyReply=(steps,result)=>{
