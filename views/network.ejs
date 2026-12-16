@@ -176,11 +176,13 @@ window._networkI18n = {
     csrfSavedDraft: <%- JSON.stringify(t('network.csrfSavedDraft')) %>,
     positionsSaveFailed: <%- JSON.stringify(t('network.positionsSaveFailed')) %>,
     mkcpAppliedUnverified: <%- JSON.stringify(t('network.mkcpAppliedUnverified')) %>,
+    pathOnlineIpv4: <%- JSON.stringify(t('network.pathOnlineIpv4')) %>,
+    pathOnlineIpv6: <%- JSON.stringify(t('network.pathOnlineIpv6')) %>,
     mkcpRuntimeUnsupported: <%- JSON.stringify(t('network.mkcpRuntimeUnsupported')) %>,
     mkcpApplyUnconfirmed: <%- JSON.stringify(t('network.mkcpApplyUnconfirmed')) %>,
 };
 </script>
-<script src="/js/network-link-state.js?v=65bb0139d60f12ee"></script>
+<script src="/js/network-link-state.js?v=8e521f50906ebc3a"></script>
 <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
-<script src="/js/network.js?v=abec4a3f06afeb1a"></script>
+<script src="/js/network.js?v=c1f015bd0d984a0f"></script>
 <% } else { %><script src="/js/network.min.js?v=6c884281f57bbcce"></script><% } %>

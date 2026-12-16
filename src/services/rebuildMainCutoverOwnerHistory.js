@@ -90,7 +90,7 @@ async function mainCutoverHistory(db, lockName, row, appliedHead) {
 
 const nodeTelemetry = new Set(['status', 'lastError', 'lastSync', 'xrayVersion', 'agentVersion', 'agentStatus',
     'agentLastSeen', 'onlineUsers', 'maxOnlineUsers', 'healthFailures', 'traffic', 'updatedAt']);
-const linkTelemetry = new Set(['status', 'lastError', 'lastHealthCheck', 'latencyMs', 'updatedAt', 'rebuildReverseObservation']);
+const linkTelemetry = new Set(['status', 'lastError', 'lastHealthCheck', 'latencyMs', 'updatedAt', 'rebuildReverseObservation', 'rebuildPathObservation']);
 
 function telemetryOnly(change, allowed) {
     if (change?.$v !== 2 || !change.diff || Object.keys(change).length !== 2) return false;

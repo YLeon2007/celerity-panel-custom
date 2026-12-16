@@ -2,7 +2,7 @@
 // Match the client namespace (no leading `network.`); don't serialize panel settings.
 const labels = [
     'refresh', 'loadingTopology', 'noNodesOrLinks', 'networkError', 'openNode', 'routePath',
-    'mkcpAppliedUnverified', 'mkcpRuntimeUnsupported', 'mkcpApplyUnconfirmed', 'kcpRealityUnavailable',
+    'mkcpAppliedUnverified', 'mkcpRuntimeUnsupported', 'mkcpApplyUnconfirmed', 'kcpRealityUnavailable', 'pathOnlineIpv4', 'pathOnlineIpv6',
     'tunnelEncryption', 'tunnelEncryptionHint',
     'ipVersion', 'ipVersion4Hint', 'ipVersion6ForwardHint', 'ipVersion6ReverseHint',
     'ipVersionNoPortalIpv6', 'ipVersionNoBridgeIpv6', 'ipVersionKcpOnlyV4',
@@ -16,7 +16,7 @@ networkI18n.tunnelUnknown = t('network.map.tunnelUnknown');
 networkI18n.terminal = t('nodes.terminal');
 networkI18n.sshNotConfigured = t('nodes.sshNotConfigured');
 networkI18n.map = locales.network.map;
-networkI18n.linkState = locales.network.linkState;
+networkI18n.linkState = { ...locales.network.linkState, pathOnlineIpv4: networkI18n.pathOnlineIpv4, pathOnlineIpv6: networkI18n.pathOnlineIpv6 };
 networkI18n.pathGroup = locales.network.pathGroup;
 networkI18n.relayReserve = Object.fromEntries(['draft', 'applied', 'draftAndApplied'].map(key => [key, t('network.relayReserve.' + key)]));
 const scriptJson = value => JSON.stringify(value).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');

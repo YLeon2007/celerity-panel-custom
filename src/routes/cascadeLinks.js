@@ -354,7 +354,8 @@ async function listLinks(Link, filter = {}, rebuild = false) {
 function projectLinkLifecycle(link, rebuild = false) {
     const exit = exitDto(link, rebuild);
     const hasApplyReceipt = !!link.rebuildApplied;
-    const kcp = hasKcpStatus(link) && !(rebuild && hasPathGroupStatus(link));
+    const pathGroup = rebuild && hasPathGroupStatus(link);
+    const kcp = hasKcpStatus(link) && !pathGroup;
     link = projectLinkHealth(link, rebuild);
     const { applicationState, routeState, tunnelState, clientReadiness, pppReadiness, xrayReadiness, ...publicLink } = publicCascadeLink(link);
     const deleting = link.lifecycle?.state === 'deleting' || (rebuild && link.rebuildDelete === true);
@@ -370,7 +371,7 @@ function projectLinkLifecycle(link, rebuild = false) {
                 : applied ? 'applied'
                     : ['offline', 'error'].includes(link.status) ? 'reconcile_required' : 'not_applied',
         routeState: 'unknown',
-        tunnelState: link.status === 'online' ? 'connected' : link.status === 'offline' ? 'disconnected' : 'unknown',
+        tunnelState: pathGroup ? tunnelState : link.status === 'online' ? 'connected' : link.status === 'offline' ? 'disconnected' : 'unknown',
     };
 }
 

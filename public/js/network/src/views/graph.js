@@ -498,10 +498,10 @@ export function mount(el, { store, toolbar, canSavePositions, clientConnections 
             }
             if (rec.pill) {
                 const key = [status, info.status, linkLatency(info, now), info.mode, info.tunnelTransport, info.tunnelVerification,
-                    info.tunnelState, hasUnappliedChanges(info), info.label].join('|');
+                    info.tunnelState, info.activeFamily, hasUnappliedChanges(info), info.label].join('|');
                 rec.pill.className = `nm-pill ${info.isCdnEdge ? 'cdn' : status}${st}`;
                 if (key !== rec.key) {
-                    rec.pill.setAttribute('aria-label', linkPillLabel(info, status));
+                    rec.pill.setAttribute('aria-label', linkPillLabel(info, status, now));
                     rec.pill.replaceChildren();
                     rec.pill.append(...pillContent(info, now).map(c => (typeof c === 'string' ? document.createTextNode(c) : c)));
                     rec.key = key;

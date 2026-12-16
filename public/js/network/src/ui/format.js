@@ -103,9 +103,10 @@ export function hasUnappliedChanges(link) {
 export const linkLatency = linkState.latency;
 export const linkPause = linkState.pause;
 
-export function linkPillLabel(link, status) {
+export function linkPillLabel(link, status, now) {
     if (link.isCdnEdge) return t('map.cdnEntry');
-    const name = `${link.label || ''}: ${statusName(status)}`;
+    const key = status === 'online' && linkState.pathOnlineKey(link, now);
+    const name = `${link.label || ''}: ${key ? t(key) : statusName(status)}`;
     return hasUnappliedChanges(link) ? `${name} · ${t('map.edit.unapplied')}` : name;
 }
 
@@ -141,6 +142,9 @@ export function linkStatusDetail(link, now = Date.now()) {
             && link.tunnelTransport !== 'kcp' && !link.tunnelVerification
             && Number.isSafeInteger(expiry) && expiry <= now;
         description = t(expired ? 'map.details.linkObservationStaleDesc' : 'map.details.linkUnverifiedDesc');
+    } else if (status === 'online' && linkState.pathOnlineKey(link, now)) {
+        title = t(linkState.pathOnlineKey(link, now));
+        expires = t('map.details.observationExpires', { when: ago(expiry, now) });
     } else if (until !== null) {
         title = t('map.details.linkObserved');
         description = t('map.details.linkObservedDesc');
@@ -167,7 +171,9 @@ export function pillContent(link, now) {
         case 'online': {
             const rtt = linkLatency(link, now);
             health = [icon(m)];
-            if (rtt !== null) health.push(h('span.ms', null, ms(rtt)));
+            const key = linkState.pathOnlineKey(link, now);
+            if (key) health.push(` ${t(key)}`);
+            else if (rtt !== null) health.push(h('span.ms', null, ms(rtt)));
             break;
         }
         default: health = [icon(m), ` ${t('map.details.unverifiedShort')}`];

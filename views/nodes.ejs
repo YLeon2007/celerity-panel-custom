@@ -9,7 +9,7 @@ const canApplySettings = node => canRebuildLinks && node._id && node.type === 'x
 const canEditReserve = node => locals.c3RelayReserve === true && canApplySettings(node) && node.cascadeRole === 'relay';
 const canRemoveUnreachable = canRebuildLinks && locals.c3RemoveUnreachable === true;
 const canManageLinks = modernMap && canRebuildLinks;
-const mapAssetRevision = 'ccb2cc41570c0e8c';
+const mapAssetRevision = 'a3b151692dfdc79d';
 const nodeMetaLabels = {
     transportTitle: t('nodes.nodeMetaTransport'),
     securityTitle: t('nodes.nodeMetaSecurity'),
@@ -1377,6 +1377,8 @@ window._networkI18n = {
     tunnelDisconnected: <%- JSON.stringify(t('network.tunnelDisconnected')) %>,
     tunnelUnknown: <%- JSON.stringify(t('network.tunnelUnknown')) %>,
     mkcpAppliedUnverified: <%- JSON.stringify(t('network.mkcpAppliedUnverified')) %>,
+    pathOnlineIpv4: <%- JSON.stringify(t('network.pathOnlineIpv4')) %>,
+    pathOnlineIpv6: <%- JSON.stringify(t('network.pathOnlineIpv6')) %>,
     mkcpRuntimeUnsupported: <%- JSON.stringify(t('network.mkcpRuntimeUnsupported')) %>,
     mkcpApplyUnconfirmed: <%- JSON.stringify(t('network.mkcpApplyUnconfirmed')) %>,
     operationProgress: <%- JSON.stringify(t('network.operationProgress')) %>,
@@ -1426,8 +1428,8 @@ function loadNetworkScripts() {
         'https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.30.4/cytoscape.min.js',
         'https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js',
         'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js',
-        '/js/network-link-state.js?v=65bb0139d60f12ee',
-        window._c3Rebuild ? '/js/network.js?v=abec4a3f06afeb1a' : '/js/network.min.js?v=6c884281f57bbcce'
+        '/js/network-link-state.js?v=8e521f50906ebc3a',
+        window._c3Rebuild ? '/js/network.js?v=c1f015bd0d984a0f' : '/js/network.min.js?v=6c884281f57bbcce'
     ];
 
     let idx = 0;

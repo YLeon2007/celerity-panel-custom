@@ -45,6 +45,20 @@ const reverseObservationSchema = new mongoose.Schema({
     latencyMs: { type: Number, validate: value => value == null || (Number.isFinite(value) && value > 0) },
 }, { _id: false, versionKey: false, strict: 'throw' });
 
+const pathObservationSchema = new mongoose.Schema({
+    version: { type: Number, enum: [1], required: true },
+    generation: { type: String, match: /^[a-f0-9]{64}$/, required: true },
+    observedAt: { type: Date, required: true },
+    controller: { type: String, enum: ['running', 'stopped'], required: true },
+    activePathId: { type: String, enum: ['v6', 'v4', null] },
+    activeFamily: { type: Number, enum: [6, 4, null] },
+    paths: { type: [new mongoose.Schema({
+        pathId: { type: String, enum: ['v6', 'v4'], required: true },
+        family: { type: Number, enum: [6, 4], required: true },
+        ok: { type: Boolean },
+    }, { _id: false, versionKey: false, strict: 'throw' })], required: true },
+}, { _id: false, versionKey: false, strict: 'throw' });
+
 const rebuildExitSchema = new mongoose.Schema({
     nodeId: {
         type: mongoose.Schema.Types.ObjectId,
@@ -76,6 +90,7 @@ function hideRebuildSecrets(_doc, row) {
     delete row.rebuildApplyEpoch;
     delete row.rebuildAppliedMainSha256;
     delete row.rebuildReverseObservation;
+    delete row.rebuildPathObservation;
     delete row.rebuildKcpApplied;
     return row;
 }
@@ -245,6 +260,7 @@ const cascadeLinkSchema = new mongoose.Schema({
     rebuildApplyEpoch: { type: String, select: false, match: /^[a-f0-9]{32}$/ },
     rebuildAppliedMainSha256: { type: String, select: false, match: /^[a-f0-9]{64}$/ },
     rebuildReverseObservation: { type: reverseObservationSchema, select: false },
+    rebuildPathObservation: { type: pathObservationSchema, select: false },
     rebuildKcpApplied: { type: String, select: false, match: /^[a-f0-9]{64}$/ },
     // Metadata only. Startup must never infer a fresh deploy from this flag.
     autoDeploy: { type: Boolean, default: false },

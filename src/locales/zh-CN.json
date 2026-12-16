@@ -2497,6 +2497,8 @@
     "legendOffline": "离线",
     "legendDeployed": "已部署",
     "mkcpAppliedUnverified": "已应用 — 连接未经验证",
+    "pathOnlineIpv4": "在线 · IPv4",
+    "pathOnlineIpv6": "在线 · IPv6",
     "linkState": {
       "label": "链路状态",
       "deleting": "正在删除",

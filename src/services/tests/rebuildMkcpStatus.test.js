@@ -25,7 +25,8 @@ test('network drawer shows the localized action and parallel reads cannot carry 
         const elements = [];
         vm.runInNewContext(projection, { elements, rebuild: true, edges: [{ data: edge }],
             visibleNodeIds: new Set(['a', 'b']), confirmedDeletions: new Set(), listedLinkIds: new Set(['link']),
-            _allLinks: [{ _id: 'link', ...link }], linkProgress: new Map(), buildEdgeLabel: () => '' });
+            _allLinks: [{ _id: 'link', ...link }], linkProgress: new Map(), buildEdgeLabel: () => '',
+            linkState: require('../../../public/js/network-link-state') });
         return elements[0].data;
     }
     for (const [edge, link] of [[base, kcp], [kcp, base]]) {

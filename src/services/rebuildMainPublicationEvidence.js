@@ -31,7 +31,7 @@ const typed = { promoteValues: false, bsonRegExp: true };
 
 // Same v1 business image as serial Apply: sort top-level keys only. Nested
 // field order and types are material. Only independent health samples vary.
-const telemetry = ['status', 'lastError', 'lastHealthCheck', 'latencyMs', 'updatedAt', 'rebuildReverseObservation'];
+const telemetry = ['status', 'lastError', 'lastHealthCheck', 'latencyMs', 'updatedAt', 'rebuildReverseObservation', 'rebuildPathObservation'];
 function mainPublicationImage(row, written = []) {
     return BSON.serialize(Object.fromEntries(Object.keys(row).sort().filter(key =>
         !telemetry.includes(key) || written.includes(key)).map(key => [key, row[key]])));

@@ -17,11 +17,13 @@
         'ios', 'android', 'edge', '360', 'qq', 'random', 'randomized', 'unknown']);
 
     function expireReverseStatus(row, now = Date.now()) {
-        if (row.isInternetEdge || row.mode === 'forward' || row.status !== 'online') return row;
+        const group = [4, 6].includes(row.activeFamily) ||
+            (row.status === 'offline' && row.tunnelState === 'down' && Number.isSafeInteger(row.observationExpiresAt));
+        if (row.isInternetEdge || (!group && (row.mode === 'forward' || row.status !== 'online'))) return row;
         const until = row.observationExpiresAt;
         if (Number.isSafeInteger(until) && now < until && until - now <= 90_000) return row;
         return { ...row, status: 'deployed', tunnelState: 'unknown', lastHealthCheck: null,
-            latencyMs: null, observationExpiresAt: undefined };
+            latencyMs: null, observationExpiresAt: undefined, ...(group && { activeFamily: null }) };
     }
 
     function resolveRealityFingerprint(saved, mode) {
@@ -514,8 +516,9 @@
             const fresh = rebuild ? expireReverseStatus(current, now) : current;
             if (fresh !== current) {
                 edge.data({ status: fresh.status, tunnelState: fresh.tunnelState, observationExpiresAt: null,
-                    lastHealthCheck: null, latencyMs: null });
-            } else if (rebuild && current.mode !== 'forward' && !current.isInternetEdge && current.status === 'online'
+                    lastHealthCheck: null, latencyMs: null, ...(fresh.activeFamily === null && { activeFamily: null }) });
+            } else if (rebuild && !current.isInternetEdge && (linkState?.hasPathObservation(current)
+                || (current.mode !== 'forward' && current.status === 'online'))
                 && Number.isSafeInteger(current.observationExpiresAt) && current.observationExpiresAt > now) {
                 // Drawer priority (e.g. unapplied changes) cannot suppress the canonical TTL.
                 next = Math.min(next, current.observationExpiresAt);
@@ -878,14 +881,23 @@
                 Object.assign(edgeData, { tunnelState: 'unknown', routeState: 'unknown', latencyMs: null,
                     observationExpiresAt: undefined, clientReadiness: undefined, xrayReadiness: undefined, appliedOperationId: undefined });
             }
-            if (rebuild && !edgeData.isInternetEdge && edgeData.mode !== 'forward' && edgeData.status === 'online') {
+            const pathEvidence = rebuild && linkState?.hasPathObservation(edgeData);
+            if (pathEvidence || (rebuild && !edgeData.isInternetEdge && edgeData.mode !== 'forward' && edgeData.status === 'online')) {
                 // Two parallel reads can straddle a cut or edit. Both must
                 // still say online; use the earlier of the two deadlines.
-                edgeData.observationExpiresAt = link?.status === 'online'
+                const agreed = link?.status === edgeData.status && (!pathEvidence ||
+                    (linkState.hasPathObservation(link) && link.activeFamily === edgeData.activeFamily));
+                edgeData.observationExpiresAt = agreed
                     ? Math.min(edgeData.observationExpiresAt, link.observationExpiresAt) : undefined;
+                if (pathEvidence && !Number.isSafeInteger(edgeData.observationExpiresAt)) {
+                    edgeData.status = 'deployed';
+                    edgeData.tunnelState = 'unknown';
+                    edgeData.activeFamily = null;
+                    edgeData.lastHealthCheck = null;
+                }
                 edgeData = expireReverseStatus(edgeData);
             }
-            if (rebuild && !edgeData.isInternetEdge && edgeData.mode !== 'forward' && edgeData.status !== 'online') {
+            if (rebuild && !edgeData.isInternetEdge && edgeData.mode !== 'forward' && edgeData.status !== 'online' && !pathEvidence) {
                 edgeData.tunnelState = 'unknown';
             }
             elements.push({
@@ -919,6 +931,8 @@
         const ms = linkState?.latency(d, now, !rebuild);
         if (ms != null) parts.push((i18n.linkState?.ms || '{ms} ms').replace('{ms}', ms));
         if (d.muxEnabled) parts.push('MUX');
+        const familyLabel = i18n[linkState?.pathOnlineKey(d, now)];
+        if (familyLabel) parts.push('·', familyLabel);
         return parts.join(' ');
     }
 

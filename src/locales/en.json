@@ -2472,6 +2472,8 @@
     "tunnelDisconnected": "Disconnected",
     "tunnelUnknown": "Connection is unconfirmed",
     "mkcpAppliedUnverified": "Applied — runtime unverified",
+    "pathOnlineIpv4": "Online · IPv4",
+    "pathOnlineIpv6": "Online · IPv6",
     "mkcpRuntimeUnsupported": "cc-agent 1.5.1 cannot verify mKCP. Test client traffic through the intended route.",
     "mkcpApplyUnconfirmed": "No matching mKCP Apply receipt. Review the saved link in Rebuild before applying it.",
     "operationProgress": "Job / phase / reason / next action",

@@ -7,7 +7,7 @@ const fullLinkRead = Object.freeze({ schemaLevelProjections: false, projection: 
 // Ignore top-level health fields (including Mongoose's timestamp) and the edit badge.
 // Keep every other field, including unknown fields and nested objects, in the guard.
 function linkSnapshot({ status, lastHealthCheck, latencyMs, lastError, updatedAt, rebuildReverseObservation,
-    rebuildDesiredEdited, ...working }) {
+    rebuildPathObservation, rebuildDesiredEdited, ...working }) {
     return working;
 }
 

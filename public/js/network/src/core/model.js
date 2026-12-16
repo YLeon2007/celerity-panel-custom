@@ -62,6 +62,7 @@ function observationExpiry(link, now = Date.now()) {
 function attention(kind, data, now = Date.now()) {
     if (isSynthetic(kind, data)) return 'ok';
     const status = data?.status;
+    if (kind === 'link' && linkState.hasPathObservation(data) && linkState.pathDeadline(data, now) === null) return 'unverified';
     if (status === 'error' || status === 'offline') return 'problem';
     if (status !== 'online' || data.missingEndpoint) return 'unverified';
     if (kind === 'link' && (data.tunnelTransport === 'kcp' || data.tunnelVerification === 'mkcp_runtime_unsupported'
@@ -74,6 +75,7 @@ function attention(kind, data, now = Date.now()) {
 function attentionStatus(kind, data, now = Date.now()) {
     if (attention(kind, data, now) !== 'unverified') return data.status;
     const status = data?.status;
+    if (kind === 'link' && linkState.hasPathObservation(data) && !data.missingEndpoint) return 'deployed';
     if (status === 'online' && !data.missingEndpoint) return data.tunnelVerification === 'mkcp_apply_unconfirmed' ? 'pending' : 'deployed';
     return ['pending', 'deployed', 'syncing'].includes(status) ? status : 'unknown';
 }

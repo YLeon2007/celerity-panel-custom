@@ -151,6 +151,17 @@ async function withClassicAgentWriter(nodeId, fn, nodeLock) {
 // the exact, aged telemetry-only row, never an ordinary writer reservation.
 const active=new Set(), releasingCutovers=new Set(), rowId='apply', staleMs=120000;
 const releasingHealth=new Set(), healthPublication=Symbol('link-health publication');
+// This panel is the sole Apply writer. Announce Apply before its Mongo insert
+// so an already-open status session can close before any writer is dispatched.
+const pathReaders = new Set();
+let writerAdmissions = 0;
+async function afterPathReaders(fn) {
+    writerAdmissions++;
+    try {
+        if (pathReaders.size) await Promise.allSettled(pathReaders);
+        return await fn();
+    } finally { writerAdmissions--; }
+}
 // Bind internal observers to the existing writer generation; never acquire,
 // transfer or export its token for an observation.
 const applyWriter = new AsyncLocalStorage();
@@ -165,6 +176,23 @@ function applyWriterVerifier(db) {
 function mongoStore(){return require('mongoose').connection.collection(lockName);}
 function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=MAIN_CUTOVER_JOURNAL_DIR}={}) {
     const sameDb = db => db?.collection(lockName) === store;
+    async function withIdlePathSource(nodeId, read) {
+        const key = nodeKey(nodeId);
+        if (writerAdmissions || queues.has(key)) return;
+        const reader = enqueueNode(key, async () => {
+            const owns = nodeLockVerifier(key);
+            const allowed = () => writerAdmissions === 0 && owns() && queues.get(key) === ticket;
+            if (!allowed()) return;
+            const owner = await store.findOne({ _id: rowId, healthOnly: { $ne: true } },
+                { ...lockRead, projection: { _id: 1 } });
+            if (owner !== null || !allowed()) return;
+            return read(allowed);
+        });
+        const ticket = queues.get(key);
+        pathReaders.add(reader);
+        try { return await reader; }
+        finally { pathReaders.delete(reader); }
+    }
     const exactMembership = (row, id) => row?._id === rowId && validGeneration(row.token) &&
         row.allowStaleUnlock === false && row.membershipOperation === id &&
         Object.keys(row).length === 6 && row.heartbeat instanceof Date && Number.isFinite(+row.heartbeat) &&
@@ -786,7 +814,8 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             if (!ownsNode() || (row !== null && writerRoster(row.membershipNodes ?? row.cutoverNodes).includes(nodeKey(nodeId)))) throw blocked();
         } catch { throw blocked(); }
     }
-    return {run,runLinkHealth:fn=>run(fn,undefined,healthPublication),runRestore,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed,
+    return {run:(fn,options)=>afterPathReaders(()=>run(fn,options)),runLinkHealth:fn=>run(fn,undefined,healthPublication),
+        runRestore:fn=>afterPathReaders(()=>runRestore(fn)),withIdlePathSource,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed,
         withMainCutoverRecovery,withMembershipRecovery,membershipActive:id=>activeMembership.has(id)};
 }
 const assertAgentWriterAllowed = async nodeId => makeLocks().assertAgentWriterAllowed(nodeId);

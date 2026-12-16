@@ -57,12 +57,14 @@ export function createStore({ isVisible, rebuild = false }) {
             if (paused) next = Math.min(next, paused.until);
             const deadline = linkState.runtimeDeadline(link, now);
             if (deadline !== null) next = Math.min(next, deadline);
-            if (link.status !== 'online') continue;
+            const pathObservation = linkState.hasPathObservation(link);
+            if (link.status !== 'online' && !pathObservation) continue;
             const status = model.attentionStatus('link', link, now);
-            if (status !== 'online') {
+            if (status !== link.status) {
                 Object.assign(link, { status, latencyMs: null, tunnelState: 'unknown', lastHealthCheck: null, observationExpiresAt: null });
+                if (pathObservation) delete link.activeFamily;
                 changed = true;
-            } else if (link.mode !== 'forward') {
+            } else if (pathObservation || link.mode !== 'forward') {
                 const until = model.observationExpiry(link, now);
                 if (until != null) next = Math.min(next, until);
             }

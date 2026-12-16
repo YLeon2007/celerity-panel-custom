@@ -24,6 +24,15 @@
         : !link.hasUnappliedChanges && (link.applicationState === 'not_applied' || link.status === 'pending');
     const busy = link => ['deleting', 'applying'].includes(link.applicationState) || link.status === 'syncing';
     const applyErrorOf = link => knownErrors.get(link.applyErrorCode || link.lastError);
+    const hasPathObservation = link => [4, 6].includes(link?.activeFamily) ||
+        (link?.status === 'offline' && link.tunnelState === 'down' && Number.isSafeInteger(link.observationExpiresAt));
+    const pathDeadline = (link, now) => hasPathObservation(link) && fresh(link.observationExpiresAt, REVERSE_WINDOW, now)
+        ? link.observationExpiresAt : null;
+    function pathOnlineKey(link, now = Date.now()) {
+        if (link.status !== 'online' || pathDeadline(link, now) === null) return;
+        if (link.activeFamily === 4) return 'pathOnlineIpv4';
+        if (link.activeFamily === 6) return 'pathOnlineIpv6';
+    }
     function checkTime(link, now) {
         const times = [time(link.lastHealthCheck), time(link.lastObservationAt)].filter(at => observed(at, now));
         return times.length ? Math.max(...times) : null;
@@ -33,6 +42,7 @@
             || draft(link) || link.hasUnappliedChanges || applyErrorOf(link));
     }
     function runtimeDeadline(link, now = Date.now(), classic = false) {
+        if (!classic && hasPathObservation(link)) return canShowRuntime(link) ? pathDeadline(link, now) : null;
         // Forward uses the latest projected probe state, not an expiring observation.
         if (link.mode === 'forward' || !canShowRuntime(link) || !['online', 'offline', 'deployed'].includes(link.status)) return null;
         if (!classic) {
@@ -81,6 +91,10 @@
         const until = retained?.until ?? runtimeDeadline(link, now, classic);
         const status = retained?.status ?? link.status;
         const withPause = text => [applying && show('applying'), text, retained && show('paused')].filter(Boolean).join(' · ');
+        if (!classic && hasPathObservation(link)) {
+            if (until === null) return only(when ? 'stale' : 'unknown', { when });
+            return { text: show(pathOnlineKey(link, now) || 'down'), until };
+        }
         const isForward = link.mode === 'forward';
         const hasState = until !== null || (isForward && canShowRuntime(link));
         if (hasState && (status === 'offline' || (!isForward && status === 'deployed'))) {
@@ -120,5 +134,6 @@
         const names = [null, 'draft', 'applied', 'draftAndApplied'];
         return new Map([...flags].map(([nodeId, flag]) => [nodeId, names[flag]]));
     }
-    return Object.freeze({ describe, latency, runtimeDeadline, sshRefusalNode, pause, relayReserveStates });
+    return Object.freeze({ describe, latency, runtimeDeadline, sshRefusalNode, pause, relayReserveStates,
+        hasPathObservation, pathDeadline, pathOnlineKey });
 });

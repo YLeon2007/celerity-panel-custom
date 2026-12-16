@@ -3,5 +3,10 @@
     "releases": ["legacy", "1.6.60", "1.6.63"],
     "runtimeSha256": "37647cc744a45bf8f9242609462c44e28480eaa4cc1812bc32c03c25df937f8f",
     "unitSha256": "33cbfd9d2abd9962bca9c9a9c0df84738439594dcac416a74cfd65003c6ba048"
+  },
+  "v1.6.67": {
+    "releases": ["1.6.67"],
+    "runtimeSha256": "074fc10c15053562fcda338bb43bf88a030d96bc6b17a2fef5e94b4416ef07c7",
+    "unitSha256": "25db10d1d213c2b599d17c7d80da75a8a2689bd337943d880543279a59440678"
   }
 }

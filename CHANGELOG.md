@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.6.68 — Статус двойного канала / Dual-stack link status
+
+### RU
+
+- Список и карта связей показывают активное семейство IPv6 или IPv4. При подтверждённом отказе обоих каналов отображается статус «Не в сети».
+- Фоновый опрос контроллера пропускает узлы с занятой блокировкой и освобождает SSH-сессию до начала Apply.
+
+### EN
+
+- The link list and map show the active IPv6 or IPv4 path. A link shows Offline when both paths are confirmed down.
+- Scheduled controller reads skip locked nodes and close their SSH sessions before Apply starts.
+
 ## v1.6.67 — Резерв закреплённого входа / Pinned inbound reserve
 
 ### RU

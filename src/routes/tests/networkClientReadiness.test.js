@@ -81,7 +81,7 @@ test('edge readiness fails closed without current explicit client proof', () => 
         rebuild: false,
         edges: [{ data: { linkId: 'link', source: 'p', target: 'b', clientReadiness: scopedProof } }],
         visibleNodeIds: new Set(['p', 'b']), confirmedDeletions: new Set(), listedLinkIds: new Set(['link']),
-        _allLinks: [{ _id: 'link', clientReadiness: undefined }], linkProgress: new Map(), buildEdgeLabel: () => '' });
+        _allLinks: [{ _id: 'link', clientReadiness: undefined }], linkProgress: new Map(), buildEdgeLabel: () => '', linkState: require('../../../public/js/network-link-state') });
     assert.equal(elements[0].data.clientReadiness, undefined, 'fresh inventory must override stale green edge proof');
 });
 
@@ -96,7 +96,7 @@ test('rebuild map expires reverse evidence and rejects an old green graph after 
             expireReverseStatus: row => network.expireReverseStatus(row, now),
             edges: [{ data: edge }], visibleNodeIds: new Set(['p', 'b']), confirmedDeletions: new Set(),
             listedLinkIds: new Set(['link']), _allLinks: [{ _id: 'link', ...link }],
-            linkProgress: new Map(), buildEdgeLabel: () => '' });
+            linkProgress: new Map(), buildEdgeLabel: () => '', linkState: require('../../../public/js/network-link-state') });
         return elements[0].data;
     };
     const list = { status: 'online', tunnelState: 'connected', observationExpiresAt: stamp + 40_000 };

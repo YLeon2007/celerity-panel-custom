@@ -534,7 +534,7 @@ export function mount(el, { store, toolbar, clientConnections }) {
         const parts = [];
         for (const n of idx.nodes.values()) parts.push(n.id, n.type, n.cascadeRole, n.status, n.onlineUsers || 0, n.label, n.flag, n.lastError || '', n.reserveState);
         for (const l of idx.links.values()) parts.push(l.id, model.attentionStatus('link', l), l.status, linkLatency(l), linkPause(l)?.status, l.label,
-            l.mode, l.tunnelPort, l.tunnelTransport, l.tunnelVerification, l.tunnelState, l.lastError || '', hasUnappliedChanges(l), model.routeKey(l));
+            l.mode, l.tunnelPort, l.tunnelTransport, l.tunnelVerification, l.tunnelState, l.activeFamily, l.lastError || '', hasUnappliedChanges(l), model.routeKey(l));
         return JSON.stringify(parts);
     }
 

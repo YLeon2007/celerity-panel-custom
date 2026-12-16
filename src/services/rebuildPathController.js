@@ -41,8 +41,14 @@ if (artifacts.has(CONTROLLER_RELEASE) && !same(artifacts.get(CONTROLLER_RELEASE)
 }
 artifacts.set(CONTROLLER_RELEASE, [runtime, unit]);
 const host = asset('rebuildPathControllerHost.py').toString('utf8');
-const shippedArtifacts = [...artifacts].map(([release, [source, service]]) =>
-    `${JSON.stringify(release)}: (base64.b64decode('${source}'), base64.b64decode('${service}'))`).join(',\n');
+const releasesByArtifact = new Map();
+for (const [release, [source, service]] of artifacts) {
+    const pair = `(base64.b64decode('${source}'), base64.b64decode('${service}'))`;
+    if (!releasesByArtifact.has(pair)) releasesByArtifact.set(pair, []);
+    releasesByArtifact.get(pair).push(release);
+}
+const shippedArtifacts = [...releasesByArtifact].map(([pair, releases]) =>
+    `**dict.fromkeys(${JSON.stringify(releases)}, ${pair})`).join(',\n');
 const program = `import base64, sys, types
 CONTROLLER_RELEASE = ${JSON.stringify(CONTROLLER_RELEASE)}
 LEGACY_RELEASES = ${JSON.stringify([...legacyReleases])}

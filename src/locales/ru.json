@@ -2472,6 +2472,8 @@
     "tunnelDisconnected": "Не соединён",
     "tunnelUnknown": "Соединение не подтверждено",
     "mkcpAppliedUnverified": "Применено — связь не проверена",
+    "pathOnlineIpv4": "В сети · IPv4",
+    "pathOnlineIpv6": "В сети · IPv6",
     "mkcpRuntimeUnsupported": "cc-agent 1.5.1 не проверяет mKCP. Проверьте клиентский трафик по нужному маршруту.",
     "mkcpApplyUnconfirmed": "Нет подтверждения применения текущих настроек mKCP. Проверьте сохранённый участок в Rebuild перед применением.",
     "operationProgress": "Задание / фаза / причина / следующее действие",

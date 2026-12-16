@@ -109,6 +109,21 @@ test('versionless synthetic plans remain compatible and real replies require an 
     }
 });
 
+test('a controller installed by 1.6.67 retains dual and reserve compatibility on upgrade', async () => {
+    for (const installedConfig of [config, relayConfig()]) {
+        const before = { bootId, generation: '1'.repeat(32), config: installedConfig,
+            running: true, enabled: true, release: '1.6.67' };
+        const client = createPathController({ machineId, verify: async () => true, async execPinned(command) {
+            assert.ok(Buffer.byteLength(command) < 65536);
+            return ok(before);
+        } });
+        assert.deepEqual(await client.inspect(), before);
+        assert.deepEqual(planPathController(before, installedConfig), {
+            action: 'update', before, config: installedConfig, release: panelRelease,
+        });
+    }
+});
+
 test('a successor panel loads the frozen 1.6.60 and 1.6.63 pair and rejects a corrupted package asset', t => {
     const root = mkdtempSync(join(tmpdir(), 'c3-path-controller-'));
     t.after(() => rmSync(root, { recursive: true, force: true }));

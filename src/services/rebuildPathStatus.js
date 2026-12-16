@@ -182,4 +182,58 @@ async function readPathStatus({ Link, Node, linkId }) {
     }
 }
 
-module.exports = { isLinkId, eligibleSource, readNodeControllerStatus, readPathStatus };
+// The scheduled reader owns a short, pinned socket. It exposes only the fixed
+// machine identity read and controller status requests to the sweep.
+async function readPathSource({ Node, sourceNodeId, subjects, allowed }) {
+    const readings = new Map();
+    try {
+        if (!allowed() || !subjects.length) return readings;
+        const loadNode = () => Node.findById(sourceNodeId).select(NODE_SELECT).setOptions(READ).lean();
+        const node = await loadNode();
+        if (!eligibleSource(node) || (subjects.some(subject => subject.reserve) && node.cascadeRole !== 'portal')) return readings;
+        const { machineId, sshHostKeySha256 } = mainCardIdentity(node);
+        if (!machineId || !sshHostKeySha256 || !allowed()) return readings;
+        const binding = cardBinding(node);
+        const verify = async () => {
+            if (!allowed()) return false;
+            const current = await loadNode();
+            return allowed() && eligibleSource(current) && isDeepStrictEqual(cardBinding(current), binding);
+        };
+        const port = node.ssh?.port || 22, username = node.ssh?.username || 'root';
+        const SSH = require('./nodeSSH');
+        const ssh = new SSH({ ...node, ssh: { ...node.ssh, port, username } }, {
+            expectedHostKeySha256: sshHostKeySha256,
+            expectedEndpoint: { ip: node.ip, port, username },
+        });
+        ssh.usePool = false;
+        const deadline = performance.now() + 6000;
+        const remaining = () => Math.ceil(deadline - performance.now());
+        const canRead = () => allowed() && remaining() > 0;
+        let exec;
+        try {
+            exec = await ssh.connectDirectOnce(2500, async () => canRead() && await verify() && canRead());
+            const read = (command, options) => {
+                if (!canRead()) throw new Error('REBUILD_PATH_STATUS_UNAVAILABLE');
+                return exec(command, { ...options, timeout: Math.min(options.timeout, remaining()) });
+            };
+            const id = await read('/usr/bin/head -c 34 /etc/machine-id', { timeout: 1500, maxOutputBytes: 34 });
+            if (id?.code !== 0 || id.stderr !== '' || ![machineId, `${machineId}\n`].includes(id.stdout)) return readings;
+            const { status } = require('./rebuildPathController').createPathController({ execPinned: read, machineId, verify: canRead });
+            for (const subject of subjects) {
+                if (!canRead()) break;
+                const checkedAt = new Date();
+                try {
+                    const raw = await status(subject.groupId);
+                    readings.set(subject.groupId, { status: projectPathStatus(raw, Date.now(), Boolean(subject.reserve)), checkedAt });
+                } catch { /* A failed read is not a negative observation. */ }
+            }
+        } finally {
+            try { await exec?.dispose(); }
+            finally { ssh.disconnect(); }
+        }
+        if (await verify()) return readings;
+    } catch { /* Advisory errors and SSH output stay private. */ }
+    return new Map();
+}
+
+module.exports = { isLinkId, eligibleSource, appliedGroupSubject, readNodeControllerStatus, readPathStatus, readPathSource };

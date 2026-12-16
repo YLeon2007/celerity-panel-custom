@@ -7,6 +7,7 @@ const { serializeLinkHealth, publishLinkHealth, publicationFailed, checkedHealth
 const { MAIN_CARD_SELECT, mainCardBinding } = require('./rebuildMainAuthority');
 const { validDialerAddress } = require('./rebuildReverseTcpRtt');
 const { cascadeDialAddress, sanitizeIpVersionInput } = require('../utils/cascadeTransport');
+const { projectPathObservation } = require('./rebuildPathObservation');
 
 const appliedStatuses = ['deployed', 'online', 'offline'];
 const isReverse = link => (link.mode ?? 'reverse') === 'reverse';
@@ -16,7 +17,7 @@ const hasPathGroupStatus = link => link.dualStack === true || link.rebuildApplie
 const singleFamilyFilter = { dualStack: { $ne: true }, rebuildAppliedPathGroup: { $exists: false } };
 const noObservation = { lastHealthCheck: null, latencyMs: null };
 const unverified = Object.freeze({ status: 'deployed', ...noObservation, lastError: '' });
-const observationSelect = '+rebuildApplied +rebuildApplyEpoch +rebuildReverseObservation +rebuildKcpApplied +rebuildAppliedPathGroup';
+const observationSelect = '+rebuildApplied +rebuildApplyEpoch +rebuildReverseObservation +rebuildPathObservation +rebuildKcpApplied +rebuildAppliedPathGroup';
 const maxAgeMs = 90_000;
 const maxLatencyAgeMs = 180_000;
 // 1.6.52 casts and compares the whole ordered proof, and its lean public
@@ -61,20 +62,20 @@ function hasCurrentKcpApply(link) {
         && typeof epoch === 'string' && /^[a-f0-9]{32}$/.test(epoch) && stamp === kcpApplyFingerprint(link, epoch);
 }
 
-function projectLinkHealth(row, rebuild) {
+function projectLinkHealth(row, rebuild, now = Date.now()) {
     if (rebuild && hasPathGroupStatus(row)) {
         // A TCP or reverse-receiver sample covers only one family. Live health
         // for a path group comes from the attested source controller.
-        const { rebuildAppliedPathGroup, rebuildApplied, rebuildApplyEpoch, rebuildReverseObservation,
+        const { rebuildAppliedPathGroup, rebuildApplied, rebuildApplyEpoch, rebuildReverseObservation, rebuildPathObservation,
             rebuildKcpApplied, observationExpiresAt, tunnelVerification, ...link } =
             typeof row.toObject === 'function' ? row.toObject() : row;
         const status = appliedStatuses.includes(link.status)
             ? row.rebuildApplied === null ? 'pending' : 'deployed' : link.status;
         return { ...link, ...noObservation, status, tunnelState: 'unknown',
-            ...(['pending', 'deployed'].includes(status) && { lastError: '' }) };
+            ...(['pending', 'deployed'].includes(status) && { lastError: '' }), ...projectPathObservation(row, now, maxAgeMs) };
     }
-    if (!hasKcpStatus(row)) return rebuild ? projectReverseHealth(row) : row;
-    const { rebuildKcpApplied, rebuildApplied, rebuildApplyEpoch, rebuildReverseObservation,
+    if (!hasKcpStatus(row)) return rebuild ? projectReverseHealth(row, now) : row;
+    const { rebuildKcpApplied, rebuildApplied, rebuildApplyEpoch, rebuildReverseObservation, rebuildPathObservation,
         observationExpiresAt, tunnelVerification, applicationState, routeState, clientReadiness,
         xrayReadiness, pppReadiness, ...link } = typeof row.toObject === 'function' ? row.toObject() : row;
     const applied = appliedStatuses.includes(link.status);
@@ -183,7 +184,7 @@ function resolveLatency(row, target, previous, probe, checkedCard, established) 
 
 // Read-time expiry also covers a stopped cron, and raw legacy status is never proof.
 function projectReverseHealth(row, now = Date.now()) {
-    const { rebuildApplied, rebuildReverseObservation: proof, rebuildApplyEpoch, observationExpiresAt, ...link } = row;
+    const { rebuildApplied, rebuildReverseObservation: proof, rebuildPathObservation, rebuildApplyEpoch, observationExpiresAt, ...link } = row;
     if (!isReverse(link)) {
         // Forward settlement changes the status to deployed without clearing
         // the old TCP sample. Family-aware rows need a fresh post-Apply read.
@@ -257,7 +258,7 @@ async function getObservation(request, node, { linkId, port, identity }) {
     }
 }
 
-function createReverseObserver({ Link, Node, request, readLatency }) {
+function createReverseObserver({ Link, Node, request, readLatency, sweepPaths }) {
     const inFlight = new Map(), background = new Map();
     let sweeping = false, manualBusy = false, cursor;
     const receiver = (listener, options = primary) => Node.findOne({ _id: listener, active: true, type: 'xray', useCustomConfig: { $ne: true },
@@ -411,6 +412,7 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
         async sweep() {
             if (sweeping) return;
             sweeping = true;
+            const pathWork = sweepPaths?.().catch(() => { /* Advisory path observations expire independently. */ });
             const page = range => Link.find({ ...tupleFilter, ...range }, undefined, primary).sort({ _id: 1 })
                 .select(observationSelect).limit(batchSize).maxTimeMS(timeoutMs).lean();
             try {
@@ -422,7 +424,10 @@ function createReverseObserver({ Link, Node, request, readLatency }) {
                     const failed = serializeLinkHealth() && results.find(result => result.status === 'rejected' && publicationFailed(result.reason));
                     if (failed) throw failed.reason;
                 }
-            } finally { sweeping = false; }
+            } finally {
+                await pathWork;
+                sweeping = false;
+            }
         },
     };
 }

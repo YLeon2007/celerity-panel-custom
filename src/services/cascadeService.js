@@ -25,7 +25,7 @@ const { isRebuildEnabled, isRelayReserveEnabled } = require('./rebuildMode');
 const { CLASSIC_KCP_REBUILD_ONLY, CLASSIC_KCP_MESSAGE, assertClassicTunnelTransport, isIpv6Link,
     cascadeDialAddress } = require('../utils/cascadeTransport');
 const { isGlobalIpv6 } = require('../utils/netAddress');
-const { clearOldReverseHealth, hasKcpStatus, projectLinkHealth, createReverseObserver, reverseDrawerEvidence, reverseSample } = require('./rebuildReverseLinkHealth');
+const { clearOldReverseHealth, hasKcpStatus, hasPathGroupStatus, projectLinkHealth, createReverseObserver, reverseDrawerEvidence, reverseSample } = require('./rebuildReverseLinkHealth');
 const { serializeLinkHealth, publishLinkHealth, publicationFailed, checkedHealthWrite, pausedLinkHealth } = require('./rebuildLinkHealthPublication');
 const { trackLegacyCascadeUndeploy } = require('../modules/relay-l2tp/services/legacyCascadeUndeploy');
 
@@ -41,7 +41,7 @@ const TOPOLOGY_LINK_SELECT = 'name portalNode bridgeNode status mode tunnelPort 
 // Private inputs for Rebuild write eligibility, Apply history and health.
 const TOPOLOGY_REBUILD_LINK_SELECT = 'active rebuildDelete lifecycle updatedAt tunnelUuid tunnelEncryption '
     + 'rebuildTlsServerName kcpHeader kcpMtu kcpTti kcpUplinkCapacity kcpDownlinkCapacity '
-    + 'rebuildApplied rebuildApplyEpoch rebuildReverseObservation rebuildDesiredEdited rebuildExit rebuildAppliedExit '
+    + 'rebuildApplied rebuildApplyEpoch rebuildReverseObservation rebuildPathObservation rebuildDesiredEdited rebuildExit rebuildAppliedExit '
     + 'priority geoRouting.enabled ipVersion dualStack returnDelaySec rebuildAppliedPathGroup';
 
 const MAP_ERROR_MESSAGES = new Set([
@@ -83,6 +83,9 @@ function topologyApplied(receipt) {
 }
 
 const reverseObserver = createReverseObserver({ Link: CascadeLink, Node: HyNode,
+    sweepPaths: require('./rebuildPathObservation').createPathObservationSweep({ Link: CascadeLink,
+        withIdleSource: (sourceNodeId, read) => require('./rebuildLocks').makeLocks().withIdlePathSource(sourceNodeId, read),
+        readSource: (sourceNodeId, subjects, allowed) => require('./rebuildPathStatus').readPathSource({ Node: HyNode, sourceNodeId, subjects, allowed }) }),
     readLatency: require('./rebuildReverseTcpRtt').readReverseTcpRttSample,
     request: (...args) => require('./syncService').readRebuildReverseObservation(...args) });
 
@@ -1635,8 +1638,9 @@ class CascadeService {
                     target: String(l.bridgeNode?._id || l.bridgeNode),
                     label: l.name,
                     status: l.status,
-                    tunnelState: l.tunnelVerification ? l.tunnelState : undefined,
+                    tunnelState: (l.tunnelVerification || (rebuild && hasPathGroupStatus(row))) ? l.tunnelState : undefined,
                     tunnelVerification: l.tunnelVerification,
+                    activeFamily: rebuild ? l.activeFamily : undefined,
                     observationExpiresAt: rebuild ? l.observationExpiresAt : undefined,
                     tunnelPort: l.tunnelPort,
                     latencyMs: l.latencyMs,
