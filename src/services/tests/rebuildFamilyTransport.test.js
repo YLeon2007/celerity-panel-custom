@@ -510,7 +510,7 @@ function composeToggle(pathLinkId, mode, ipVersion, pinned = false) {
         .filter(({ before, after }) => !before.equals(after));
 }
 
-function composeReserve(family, neighbor = false, detachedProbe = false, primaryDual = false) {
+function composeReserve(family, neighbor = false, detachedProbe = false, primaryDual = false, exitFamily = 6) {
     const roles = primaryDual ? ['portal', 'relay', 'relay', 'bridge', 'relay', 'bridge'] : ['portal', 'relay', 'relay', 'bridge', 'portal'];
     const nodes = roles.map((cascadeRole, i) => ({
         _id: id(i + 1), cascadeRole, type: 'xray', active: true, ip: `192.0.2.${i + 1}`,
@@ -525,7 +525,7 @@ function composeReserve(family, neighbor = false, detachedProbe = false, primary
     const [anchorLinkId, primaryExitLinkId, reserveIngressLinkId, reserveExitLinkId] = [11, 12, 13, 14].map(id);
     const branch = { nodeId: id(3), inboundLinkId: reserveIngressLinkId, outboundLinkId: reserveExitLinkId };
     const usersByNode = { [id(1)]: [{ xrayUuid: '129a0000-0000-4000-8000-123456789abc', userId: 'synthetic' }] };
-    const primary = link(12, 2, 4, primaryDual ? { dualStack: true, returnDelaySec: 17 } : {});
+    const primary = link(12, 2, 4, primaryDual ? { dualStack: true, ipVersion: exitFamily, returnDelaySec: 17 } : {});
     if (primaryDual) {
         primary.pathGroup = require('../rebuildPathGroup').pathGroupFor(primary);
         primary.rebuildAppliedPathGroup = require('../rebuildPathCutover').groupReceipt(primary);
@@ -537,7 +537,7 @@ function composeReserve(family, neighbor = false, detachedProbe = false, primary
             : detachedProbe ? [] : [link(15, 5, 4)]),
         ...(neighbor ? [link(17, 1, 4, { dualStack: true })] : []),
         ...(add ? [link(13, 1, 3, { rebuildRelayReserveFor: anchorLinkId }),
-            link(14, 3, 4, { rebuildRelayReserveFor: anchorLinkId, ...(primaryDual && { ipVersion: 6 }) })] : []),
+            link(14, 3, 4, { rebuildRelayReserveFor: anchorLinkId, ...(primaryDual && { ipVersion: exitFamily }) })] : []),
     ] });
     const [old, next] = [images(false), images(true)];
     return [['portal', 1, 'main'], ['reserve', 3, 'main'], ['gateway', 4, 'bridge']].map(([role, n, profile]) => {
@@ -587,8 +587,8 @@ sys.byteorder = 'little'
 });
 
 test('dual primary reserve receiver replaces only the three authorized profiles and rejects alias or sibling drift', async t => {
-    for (const family of [4, 6]) {
-        for (const { profile, before, after, scope } of composeReserve(family, false, true, true)) {
+    for (const [family, exitFamily] of [[4, 6], [6, 6], [6, 4]]) {
+        for (const { profile, before, after, scope } of composeReserve(family, false, true, true, exitFamily)) {
             const f = await fixture(t, profile);
             fs.writeFileSync(f.path, before);
             const neighborGeneration = stamp(f.neighbor);

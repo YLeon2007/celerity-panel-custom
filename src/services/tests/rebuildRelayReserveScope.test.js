@@ -25,7 +25,7 @@ const config = (profiles, nodeId, profile) => profiles.find(row => row.nodeId ==
 const refusal = { code: 'REBUILD_SHORT_LINK_SCOPE_UNPROVED' };
 
 function fixture({ removing = false, legacyNull = false, installedBytes = false, withdrawnNeighbor = false, detachedProbe = false,
-    dualPrimary = false, anchorFamily = 4, dualNeighbor = false, sharedPortal = dualNeighbor, sharedGateway = false } = {}) {
+    dualPrimary = false, anchorFamily = 4, exitFamily = 6, dualNeighbor = false, sharedPortal = dualNeighbor, sharedGateway = false } = {}) {
     const card = (n, cascadeRole) => ({ _id: id(n), cascadeRole, type: 'xray', active: true,
         ip: `192.0.2.${n}`, port: 24000 + n, machineId: String(n).repeat(32), sshHostKeySha256: String(n).repeat(64),
         ...((dualNeighbor || dualPrimary) && { ipv6: `2001:db8::${n}` }),
@@ -42,9 +42,10 @@ function fixture({ removing = false, legacyNull = false, installedBytes = false,
     const core = [edge(anchor, portal, primary, { priority: 10, ...(dualPrimary && { ipVersion: anchorFamily }),
         ...(legacyNull && { rebuildAppliedRelayReserve: null }),
         ...(detachedProbe && { rebuildRelayPrimaryProbe: primaryExit }) }),
-        edge(primaryExit, primary, gateway, dualPrimary ? { dualStack: true, returnDelaySec: 17 } : {})];
+        edge(primaryExit, primary, gateway, dualPrimary ? { dualStack: true, ipVersion: exitFamily, returnDelaySec: 17 } : {})];
     if (dualPrimary) {
         core[1].pathGroup = pathGroupFor(core[1]);
+        core[1].rebuildAppliedPathGroup = groupReceipt(core[1]);
         nodes[0].xray.extraInbounds = [{ port: 8443, inboundTag: 'pinned-gateway', security: 'none', relayExitNodeId: gateway }];
     }
     if (sharing) core.push(
@@ -53,7 +54,7 @@ function fixture({ removing = false, legacyNull = false, installedBytes = false,
             ...(withdrawnNeighbor && { rebuildAppliedRelayReserve: null, rebuildRelayReserve: null }) }),
         edge(siblingExit, neighbor, sharedGateway ? gateway : neighborExit));
     const branch = [edge(inbound, portal, reserve, { priority: 20, rebuildRelayReserveFor: anchor, ...(dualPrimary && { ipVersion: anchorFamily }) }),
-        edge(outbound, reserve, gateway, { rebuildRelayReserveFor: anchor, ...(dualPrimary && { ipVersion: 6 }) })];
+        edge(outbound, reserve, gateway, { rebuildRelayReserveFor: anchor, ...(dualPrimary && { ipVersion: exitFamily }) })];
     const state = { node: neighbor, status: 'installed', desiredState: 'installed', routingMode: 'follow-relay',
         routingVersion: 1, tproxyPort: 39000, secretRevision: 1, routeGroup: null, activePathKey: null };
     const stock = { nodes, dialerVersions: new Map(), bridgesWithClientInbound: new Set(), followRelayStates: sharing && !dualPrimary ? [state] : [],
@@ -208,6 +209,13 @@ test('scopes a settled dual exit and sibling chain to P MAIN, R2 MAIN and G BRID
             `rebuild-path-group-${anchor}`);
         assert.equal(routes.find(row => row.domain?.includes('domain:neighbor.invalid')).outboundTag, `rebuild-rp-egress-${sibling.slice(-8)}`);
     }
+});
+
+test('preserves the inherited IPv4 exit of a dual primary while retaining both primary families', () => {
+    const add = fixture({ dualPrimary: true, sharedPortal: true, anchorFamily: 6, exitFamily: 4 });
+    const remove = fixture({ removing: true, dualPrimary: true, sharedPortal: true, anchorFamily: 6, exitFamily: 4 });
+    check(add, 'add', [`${gateway}:bridge`, `${reserve}:main`, `${portal}:main`]);
+    check(remove, 'remove', [`${portal}:main`, `${reserve}:main`, `${gateway}:bridge`]);
 });
 
 test('requires an exact applied dual group and a stock sibling with its own exit', () => {

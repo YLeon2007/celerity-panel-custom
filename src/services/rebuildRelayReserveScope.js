@@ -13,7 +13,6 @@ const { createAppliedLinkScopeSnapshot, UNPROVED } = require('./rebuildShortLink
 const { planRelayReserveTopology } = require('./rebuildRelayReserveTopology');
 const { controllerConfigs, familyTag } = require('./rebuildPathProfiles');
 const { groupReceipt } = require('./rebuildPathCutover');
-const { isIpv6Link } = require('../utils/cascadeTransport');
 
 const VERSION = 'rebuild-relay-reserve-scope-v1';
 const desiredField = 'rebuildRelayReserve';
@@ -103,7 +102,7 @@ function stockGraphs({ nodes, links, linkId }) {
     const primaryDual = primaryExit.link.dualStack === true;
     if (primaryDual) {
         const receipt = groupReceipt(primaryExit.link);
-        need(equal(primaryExit.link.rebuildAppliedPathGroup, receipt) && isIpv6Link(reserveExit.link));
+        need(equal(primaryExit.link.rebuildAppliedPathGroup, receipt));
     }
     // The stock receiver keys wire tags by the trailing eight hex digits.
     need(new Set([...edges.keys()].map(key => key.slice(-8))).size === edges.size);
@@ -300,7 +299,8 @@ const snapshotFields = ['_id', 'version', 'nodes', 'links', 'profiles', 'version
 function reserveSnapshotPins(snapshot, links, portalId, owned) {
     if (snapshot.relayReserveSourcePins === undefined) return new Map();
     const entries = snapshot.relayReserveSourcePins;
-    need(Array.isArray(entries) && entries.length <= links.length);
+    need(Array.isArray(entries) && entries.length <= links.length && entries.every(entry =>
+        Array.isArray(entry) && entry.length === 2 && typeof entry[1] === 'string' && /^[a-f0-9]{64}$/.test(entry[1])));
     const result = new Map(entries);
     need(result.size === entries.length && entries.every(([key, hash]) => {
         const row = links.find(item => rowId(item) === key);
@@ -447,4 +447,4 @@ function planRelayReserveScope(input) {
     } catch { throw refusal(); }
 }
 
-module.exports = { relayReserveOpening, planRelayReserveScope };
+module.exports = { relayReserveOpening, planRelayReserveScope, reserveSnapshotPins };

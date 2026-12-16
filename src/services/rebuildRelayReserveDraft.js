@@ -11,6 +11,7 @@ const { componentFor } = require('./rebuildCoordinator');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { appliedLink } = require('./rebuildAppliedLink');
 const { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, linkScopeCompositionHints } = require('./rebuildShortLinkScope');
+const { reserveSnapshotPins } = require('./rebuildRelayReserveScope');
 const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 const { sanitizeSubscriptionLabel } = require('../utils/cascadePublish');
 
@@ -182,8 +183,10 @@ async function proveStockSnapshot(Link, store, chain, session) {
         }
         return { nodeId: row.nodeId, profile: row.profile, sha256: row.installBaseMainSha256 ?? row.sha256 };
     });
-    const current = rows => createAppliedLinkScopeSnapshot({ nodes, links: rows, observed, composition });
-    const expected = { ...snapshot, profiles: observed };
+    const { relayReserveSourcePins, ...base } = snapshot;
+    const retainedSourcePins = reserveSnapshotPins(snapshot, links, chain.portalId, [chain.linkId]);
+    const current = rows => createAppliedLinkScopeSnapshot({ nodes, links: rows, observed, composition, retainedSourcePins });
+    const expected = { ...base, profiles: observed };
     need(equal(expected, current(links)) || equal(expected, current(links.map(withoutEmptyReserve))));
 }
 

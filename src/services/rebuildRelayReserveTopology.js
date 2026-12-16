@@ -115,8 +115,11 @@ function planRelayReserveTopology(graph) {
             stockEdge(edge, edge === primaryExit);
             branchEdges.add(edge.id);
         }
-        need((reserveIngress.link.ipVersion ?? 4) === (anchor.link.ipVersion ?? 4)
-            && (reserveExit.link.ipVersion ?? 4) === (primaryExit.link.ipVersion ?? 4));
+        if ((reserveIngress.link.ipVersion ?? 4) !== (anchor.link.ipVersion ?? 4) ||
+            (reserveExit.link.ipVersion ?? 4) !== (primaryExit.link.ipVersion ?? 4)) {
+            const code = 'REBUILD_PATH_GROUP_INVALID';
+            throw Object.assign(new Error(code), { code });
+        }
         plans.set(anchorId, { anchor, primaryExit, reserveIngress, reserveExit, portalId, primaryRelayId, reserveRelayId, gatewayId });
     }
 

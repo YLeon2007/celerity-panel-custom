@@ -22,6 +22,7 @@ const { planRemoval } = require('../../services/rebuildRemovalPlan');
 test.after(() => require('../../services/sshPoolService').closeAll());
 
 const [P, M, R, G, S, OTHER, ANCHOR, EXIT] = Array.from({ length: 8 }, (_, i) => (i + 1).toString(16).padStart(24, '0'));
+const [NEIGHBOR, NEIGHBOR_EXIT, SIBLING, SIBLING_EXIT] = [9, 10, 11, 12].map(i => i.toString(16).padStart(24, '0'));
 const path = '/api/cascade/rebuild/relay-reserve/';
 const env = { C3_REBUILD_ENABLED: 'true', C3_REBUILD_RELAY_RESERVE: '1' };
 const privateValue = 'fixture-private-value';
@@ -96,7 +97,7 @@ function project(row, projection) {
     return result;
 }
 
-function fixture(t, { enabled = true, dual = false, missingFamily = false, staleDelay = false } = {}) {
+function fixture(t, { enabled = true, dual = false, missingFamily = false, staleDelay = false, withdrawnSibling = false } = {}) {
     const nodes = [node(P, 'portal', 'Portal', 1), node(M, 'relay', 'Main relay', 2), node(R, 'relay', 'Reserve', 3),
         node(G, 'bridge', 'Gateway', 4), node(S, 'relay', 'Second reserve', 5)];
     const states = [];
@@ -110,8 +111,21 @@ function fixture(t, { enabled = true, dual = false, missingFamily = false, stale
         exit.rebuildAppliedPathGroup = { ...exit.pathGroup, returnDelaySec: staleDelay ? 11 : 10 };
     }
     let held = false, activeSession, working;
-    let snapshot = createAppliedLinkScopeSnapshot({ nodes: nodes.filter(row => [P, M, G].includes(hex(row._id))), links: rows,
-        observed: [P, M, G].flatMap(nodeId => ['main', 'bridge'].map(profile => ({ nodeId, profile, sha256: 'b'.repeat(64) }))) });
+    const component = [P, M, G];
+    const retainedSourcePins = new Map();
+    if (withdrawnSibling) {
+        component.push(NEIGHBOR, NEIGHBOR_EXIT);
+        nodes.push(node(NEIGHBOR, 'relay', 'Neighbor', 6), node(NEIGHBOR_EXIT, 'bridge', 'Neighbor gateway', 7));
+        Object.assign(rows[0], { rebuildRelayPrimaryProbe: new Types.ObjectId(EXIT), rebuildAppliedMainSha256: 'c'.repeat(64) });
+        const neighborLink = edge(SIBLING, P, NEIGHBOR, 10087);
+        neighborLink.geoRouting = { enabled: true, domains: ['domain:neighbor.invalid'] };
+        rows.push(neighborLink, edge(SIBLING_EXIT, NEIGHBOR, NEIGHBOR_EXIT, 10086));
+        retainedSourcePins.set(SIBLING, neighborLink.rebuildAppliedMainSha256);
+    }
+    let snapshot = createAppliedLinkScopeSnapshot({ nodes: nodes.filter(row => component.includes(hex(row._id))), links: rows,
+        observed: component.flatMap(nodeId => ['main', 'bridge'].map(profile => ({ nodeId, profile,
+            sha256: (withdrawnSibling && nodeId === P && profile === 'main' ? 'c' : 'b').repeat(64) }))), retainedSourcePins });
+    if (withdrawnSibling) snapshot.relayReserveSourcePins = [...retainedSourcePins];
     const f = { nodes, states, writes: [], transactions: 0, lockCalls: 0, snapshotReads: 0, appliedReads: 0 };
     const collection = Link.db.collection.bind(Link.db);
     t.mock.method(Link.db, 'collection', (name, ...args) => name === COLLECTION ? {
@@ -206,6 +220,7 @@ function fixture(t, { enabled = true, dual = false, missingFamily = false, stale
     f.rows = () => rows;
     f.bytes = () => rows.map(linkSnapshotBytes);
     f.clearSnapshot = () => { snapshot = null; };
+    f.changeRetainedSource = key => { snapshot.relayReserveSourcePins[0][0] = key; };
     return f;
 }
 
@@ -234,6 +249,20 @@ test('dual reserve admission names an absent family and hides a pending delay ch
         const f = fixture(t, { dual: true, staleDelay: true });
         assert.deepEqual((await f.send('GET', path + M)).body.chains, []);
     });
+});
+
+test('a second Add accepts the retained sibling receipt after Remove', async t => {
+    const f = fixture(t, { dual: true, withdrawnSibling: true });
+    const before = linkSnapshotBytes(f.rows().find(row => hex(row._id) === SIBLING));
+    check(await f.send('PUT', path + ANCHOR, { nodeId: R }), 200);
+    assert.deepEqual(linkSnapshotBytes(f.rows().find(row => hex(row._id) === SIBLING)), before);
+});
+
+test('a retained receipt for a different source cannot authorize a second Add', async t => {
+    const f = fixture(t, { dual: true, withdrawnSibling: true });
+    f.changeRetainedSource(SIBLING_EXIT);
+    check(await f.send('PUT', path + ANCHOR, { nodeId: R }), 409);
+    assert.deepEqual(f.writes, []);
 });
 
 test('mounted ordinary link writers refuse reserved rows, selectors and new adjacency under the writer fence', async t => {

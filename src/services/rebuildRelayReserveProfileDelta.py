@@ -277,7 +277,7 @@ def reserve_relay(old, new, incoming, exit_link, dual):
     dialer, = reserve_strip(new['outbounds'], 'tag', [dial])
     a, port, auth1 = reserve_wire(listener, exit_link, True)
     b, _, auth2 = reserve_wire(dialer, incoming, False)
-    assert (a.version == 6 if dual else a.version == b.version) and auth1 != auth2
+    assert (dual or a.version == b.version) and auth1 != auth2
     assert not reserve_has(new, claimed)
     return [port]
 
@@ -314,7 +314,7 @@ def reserve_gateway(old, new, primary, exit_link, dual):
         v6_tag = 'v6-' + primary_tag
         v6_dial = 'v6-' + primary_dial
         v6, v6_port, v6_auth = reserve_wire(outbounds[v6_dial], primary, False, new=False, ipv6_alias=True)
-        assert a.version == 4 and b.version == v6.version == 6 and b != v6 and v6_port == primary_port
+        assert a.version == 4 and v6.version == 6 and b != v6 and v6_port == primary_port
         assert len({auth1, auth2, v6_auth}) == 3
         assert previous == [primary_tag, v6_tag] and outbounds[RESPONSE] == RESERVE_RESPONSE
         assert existing[:-2] == [reserve_sentinel(SENTINEL_PREFIX + tag, [tag]) for tag in (v6_tag, primary_tag)]
