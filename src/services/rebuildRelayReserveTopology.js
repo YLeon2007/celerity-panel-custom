@@ -46,6 +46,14 @@ function stockNode(graph, id, role) {
     return entry;
 }
 
+function hasPinnedPrimaryPath(portal, anchor, primaryExit) {
+    const pins = portal.node.rebuildExtraInboundRelayExitPins;
+    if (!Array.isArray(pins) || pins.length !== 2 || !pins.includes(anchor.id) || !pins.includes(primaryExit.id)) return false;
+    const policies = [...(portal.extraInboundRelayExits?.values() ?? [])];
+    return policies.filter(({ path, geoLinks, nodeId }) => path.length === 2 && path[0].id === anchor.id &&
+        path[1].id === primaryExit.id && nodeId === primaryExit.target && geoLinks.length === 0).length === 1;
+}
+
 function requireReserveAddress(family, ...cards) {
     const missing = cards.some(card => family === 6 ? !normalizeIpv6Input(card?.ipv6).value : !isIPv4(card?.ip ?? ''));
     if (missing) {
@@ -139,4 +147,4 @@ function planRelayReserveTopology(graph) {
     return plans;
 }
 
-module.exports = { planRelayReserveTopology, reserveMarker, requireReserveAddress };
+module.exports = { planRelayReserveTopology, reserveMarker, requireReserveAddress, hasPinnedPrimaryPath };

@@ -251,7 +251,12 @@ def reserve_portal(old, new, anchor, incoming, dual):
                  for key, value in rule.items()]
         rule.clear()
         rule.update(items)
-    assert 'rebuild-policy-default' in labels
+    if 'rebuild-policy-default' not in labels:
+        assert dual and len(labels) == 1
+        label, = labels
+        assert re.fullmatch(r'rebuild-extra-inbound-[0-9]+-default', label)
+        pinned, = (rule for rule in rules if rule.get('ruleTag') == label)
+        assert len(pinned['inboundTag']) == 1
     assert not reserve_has(new, {conn, group, isolated[1], *probes})
     return ports
 
@@ -485,27 +490,35 @@ class ReservePortalApi:
         outbounds = json.loads(self.call('lso')).get('outbounds', [])
         return any(row.get('tag') == tag for row in outbounds)
 
-    def edit(self, before, after, scope):
+    def edit(self, before, after, scope, mark):
         import time
 
         retired, introduced = reserve_hot_plan(before, after, scope)
         _, direction, _, _, incoming, _, _, _ = scope.groups()
         reverse = reserve_tag('egress', incoming)
+        mark('hot-verify-before')
         self.verify(before)
         if direction == 'remove':
+            mark('hot-rules')
             self.call('adrules', value={'routing': after['routing']})
+        mark('hot-inbounds')
         for tag in retired:
             self.call('rmi', value={'inbounds': [{'tag': tag}]})
         if introduced:
             self.call('adi', value={'inbounds': introduced})
         if direction == 'add':
+            mark('hot-reverse')
             deadline = time.monotonic() + 12
             while not self.reverse_present(reverse):
                 assert time.monotonic() < deadline
                 time.sleep(0.25)
+            mark('hot-rules')
             self.call('adrules', value={'routing': after['routing']})
-        elif self.reverse_present(reverse):
-            self.call('rmo', value={'outbounds': [{'tag': reverse}]})
+        else:
+            mark('hot-reverse')
+            if self.reverse_present(reverse):
+                self.call('rmo', value={'outbounds': [{'tag': reverse}]})
+        mark('hot-verify-after')
         self.verify(after)
         assert self.reverse_present(reverse) == (direction == 'add')
 

@@ -25,7 +25,8 @@ const config = (profiles, nodeId, profile) => profiles.find(row => row.nodeId ==
 const refusal = { code: 'REBUILD_SHORT_LINK_SCOPE_UNPROVED' };
 
 function fixture({ removing = false, legacyNull = false, installedBytes = false, withdrawnNeighbor = false, detachedProbe = false,
-    dualPrimary = false, anchorFamily = 4, exitFamily = 6, dualNeighbor = false, sharedPortal = dualNeighbor, sharedGateway = false } = {}) {
+    dualPrimary = false, anchorFamily = 4, exitFamily = 6, dualNeighbor = false, sharedPortal = dualNeighbor, sharedGateway = false,
+    pinnedOnly = false } = {}) {
     const card = (n, cascadeRole) => ({ _id: id(n), cascadeRole, type: 'xray', active: true,
         ip: `192.0.2.${n}`, port: 24000 + n, machineId: String(n).repeat(32), sshHostKeySha256: String(n).repeat(64),
         ...((dualNeighbor || dualPrimary) && { ipv6: `2001:db8::${n}` }),
@@ -47,9 +48,11 @@ function fixture({ removing = false, legacyNull = false, installedBytes = false,
         core[1].pathGroup = pathGroupFor(core[1]);
         core[1].rebuildAppliedPathGroup = groupReceipt(core[1]);
         nodes[0].xray.extraInbounds = [{ port: 8443, inboundTag: 'pinned-gateway', security: 'none', relayExitNodeId: gateway }];
+        if (pinnedOnly) nodes[0].rebuildExtraInboundRelayExitPins = [anchor, primaryExit];
     }
     if (sharing) core.push(
-        edge(sibling, sharedPortal ? portal : neighborPortal, neighbor, { geoRouting: { enabled: true, domains: ['domain:neighbor.invalid'] },
+        edge(sibling, sharedPortal ? portal : neighborPortal, neighbor, { ...(pinnedOnly ? { priority: 1 } :
+            { geoRouting: { enabled: true, domains: ['domain:neighbor.invalid'] } }),
             ...(dualNeighbor && { dualStack: true }),
             ...(withdrawnNeighbor && { rebuildAppliedRelayReserve: null, rebuildRelayReserve: null }) }),
         edge(siblingExit, neighbor, sharedGateway ? gateway : neighborExit));
@@ -208,6 +211,37 @@ test('scopes a settled dual exit and sibling chain to P MAIN, R2 MAIN and G BRID
         assert.equal(routes.find(row => row.inboundTag?.includes('pinned-gateway') && row.balancerTag).balancerTag,
             `rebuild-path-group-${anchor}`);
         assert.equal(routes.find(row => row.domain?.includes('domain:neighbor.invalid')).outboundTag, `rebuild-rp-egress-${sibling.slice(-8)}`);
+    }
+});
+
+test('opens the pinned-only reserve in both directions and changes just the selected subscriber route', () => {
+    for (const removing of [false, true]) {
+        const input = fixture({ removing, dualPrimary: true, sharedPortal: true, pinnedOnly: true });
+        const opening = relayReserveOpening(input);
+        assert.equal(opening.reserveId, reserve);
+        assert.equal(opening.needsIdlePins, !removing);
+        const order = [`${gateway}:bridge`, `${reserve}:main`, `${portal}:main`];
+        const result = check(input, removing ? 'remove' : 'add', removing ? order.reverse() : order);
+        const old = config(input.before, portal, 'main'), next = config(input.after, portal, 'main');
+        const get = (profile, tag) => profile.routing.rules.find(row => row.ruleTag === tag);
+        const regular = get(old, 'rebuild-policy-default');
+        assert.equal(regular.outboundTag, `rebuild-rp-egress-${sibling.slice(-8)}`);
+        assert.equal(JSON.stringify(get(next, 'rebuild-policy-default')), JSON.stringify(regular));
+        const pinned = get(removing ? old : next, 'rebuild-extra-inbound-0-default');
+        assert.deepEqual(pinned.inboundTag, ['pinned-gateway']);
+        assert.equal(pinned.balancerTag, `rebuild-path-group-${anchor}`);
+        assert.equal(get(removing ? next : old, pinned.ruleTag).outboundTag, `rebuild-rp-egress-${anchor.slice(-8)}`);
+        assert.ok(result.replacementScope('portal', result.direction).hotPortal);
+        if (removing) assert.ok(result.primaryCarriers.find(row => row.direction === 'listener').healthPort);
+    }
+});
+
+test('requires applied pins for exactly the non-default primary path', () => {
+    for (const pins of [undefined, [anchor], [anchor, siblingExit], [anchor, primaryExit, sibling],
+        [anchor, primaryExit, `draft:${primaryExit}`]]) {
+        const input = fixture({ dualPrimary: true, sharedPortal: true, pinnedOnly: true });
+        input.nodes[0].rebuildExtraInboundRelayExitPins = pins;
+        assert.throws(() => relayReserveOpening(input), refusal);
     }
 });
 

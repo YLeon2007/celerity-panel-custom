@@ -664,11 +664,19 @@ test('native Mongo journal survives a fresh reader and enforces inactive retenti
         detail: { code: 'SCOPE:ACQUIRE', nodeId: 'a'.repeat(24), reason: 'OPEN' } };
     const opening = writer.track(openId, openBinding, 'apply');
     opening.start('prepare');
+    const reserveActivationFailure = { stage: 'profile-replace', code: 'REBUILD_FAMILY_PROFILE_OUTCOME_UNKNOWN',
+        role: 'portal', profile: 'main', detail: 'STEP:hot-inbounds' };
+    opening.reserveActivationFailure({ ...reserveActivationFailure, message: 'private exception message',
+        stack: 'private stack', controllerDiff: ['private field'] });
+    opening.reserveActivationFailure({ stage: 'controller-inspect-after', code: 'REBUILD_PREVIEW_CHANGED', detail: 'private substage' });
     await opening.finish('unknown', transitRefusal);
     const persisted = await collection.findOne({ _id: openId }, { readConcern: { level: 'majority' } });
     assert.equal(model.hydrate(persisted).validateSync(), undefined);
     assert.deepEqual([persisted.status, persisted.error, persisted.transitRefusal], ['unknown', 'unconfirmed', transitRefusal]);
-    assert.deepEqual((await createRebuildOperationStore().get(openId, openBinding)).transitRefusal, transitRefusal);
+    assert.deepEqual(persisted.reserveActivationFailure, reserveActivationFailure);
+    const projectedOpening = await createRebuildOperationStore().get(openId, openBinding);
+    assert.deepEqual(projectedOpening.transitRefusal, transitRefusal);
+    assert.equal(Object.hasOwn(projectedOpening, 'reserveActivationFailure'), false);
 
     const { measure } = require('../../services/rebuildOperationTiming');
     let monotonic = 0;

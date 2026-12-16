@@ -28,10 +28,14 @@ async function readReserveProfilePins(transports, roles, needsIdlePins = false) 
     return result;
 }
 
-async function prepareRelayReserveActivation({ plan, pins, roles, transports, verify, recheck, retain, settle, preview }) {
+async function prepareRelayReserveActivation({ plan, pins, roles, transports, verify, recheck, retain, settle, preview, progress }) {
     const expected = new Map(pins.map(pin => [key(pin), pin]));
     const originals = new Map();
     const changed = [];
+    let location, controllerDiff;
+    const phase = (stage, step) => {
+        location = { stage, ...(step && { role: roles.get(step.nodeId), profile: step.profile }) };
+    };
     const attest = async () => {
         await verify();
         const fresh = await readReserveProfilePins(transports, roles);
@@ -42,12 +46,14 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         await verify();
     };
     const inspect = async (step, sha, bytes) => {
+        phase('profile-inspect-read', step);
         const transport = transports.get(step.nodeId);
         const { generation } = expected.get(key(step));
         const read = await transport.readOrdinaryScopedProfile(step.profile, sha);
         need(Buffer.isBuffer(read) && read.equals(bytes));
         const role = roles.get(step.nodeId);
         const reserveScope = plan.replacementScope(role, plan.direction);
+        phase('profile-inspect-runtime', step);
         need(await transport.inspectFamilyProfile({ profile: step.profile, before: read, generation: generation.join(':'),
             ...(reserveScope.hotPortal && { scope: reserveScope }) }) === true);
         return read;
@@ -67,7 +73,13 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
     need(equal(beforeController.config, plan.controller.prior) && beforeController.enabled === !!plan.controller.prior &&
         beforeController.running === !!plan.controller.prior && controllerPlan.action !== 'keep');
     let currentController = beforeController, receipt;
-    const confirmController = async () => need(equal(await controller.inspect(), currentController), 'REBUILD_PREVIEW_CHANGED');
+    const confirmController = async () => {
+        const observed = await controller.inspect();
+        if (!equal(observed, currentController)) {
+            controllerDiff = Object.keys(currentController).filter(field => !equal(observed[field], currentController[field]));
+            throw fail('REBUILD_PREVIEW_CHANGED');
+        }
+    };
     await attest();
     await confirmController();
     const binding = digest(linkSnapshotBytes({ scope: plan.binding, pins, controllerPlan }));
@@ -125,6 +137,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
             await inspect(step, prior.sha256, before);
             await verify();
         } else {
+            phase('profile-attest-before', step);
             await attest();
         }
         let dispatched = false;
@@ -132,6 +145,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         const direction = inverse ? (plan.direction === 'add' ? 'remove' : 'add') : plan.direction;
         const role = roles.get(step.nodeId);
         const beforeDispatch = !inverse && direction === 'remove' && role === 'portal' ? requirePrimary : undefined;
+        phase('profile-replace', step);
         try {
             reply = await transports.get(step.nodeId).replaceFamilyProfile({ profile: step.profile, before, after, generation, verify,
                 beforeDispatch, onDispatch() { dispatched = submitted = true; }, scope: plan.replacementScope(role, direction) });
@@ -147,6 +161,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
             throw cause;
         }
         uncertain = true;
+        phase('profile-readback', step);
         need(typeof reply?.generation === 'string' && reply.generation !== generation, 'REBUILD_READBACK_MISMATCH');
         await verify();
         const [[sha256, stamp]] = await observeSelectedProfilePins(transports.get(step.nodeId), [step.profile]);
@@ -160,6 +175,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
             // The local ACK and readback identify this step even if an
             // independent pin has moved. Inverse may still CAS this slot.
             changed.push(step);
+            phase('profile-attest-after', step);
             await attest();
         }
     };
@@ -179,13 +195,19 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
     return { binding, async activate() {
         need(!preview && typeof retain === 'function', 'REBUILD_LOCK_LOST');
         try {
+            phase('recheck');
             await recheck();
+            phase('controller-inspect-before');
             await confirmController();
+            phase('sibling-before');
             if (plan.siblingCarrier) await requireCarriers([plan.siblingCarrier], false);
             for (const step of plan.startup) await replace(step);
+            phase('profiles-attest');
             await attest();
             for (const step of changed) await inspect(step, step.afterSha256, originals.get(key(step)).after);
+            phase('controller-inspect-after');
             await confirmController();
+            phase('controller-apply');
             controllerDispatch = false;
             try {
                 receipt = await controller.apply(controllerPlan);
@@ -198,18 +220,24 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
                 throw cause;
             }
             currentController = receipt.after;
+            phase('controller-ready');
             await ready(plan.controller.desired);
             const carriers = [...(plan.direction === 'remove' ? plan.primaryCarriers : []),
                 ...(plan.siblingCarrier ? [plan.siblingCarrier] : [])];
+            phase('carriers-ready');
             if (carriers.length) await requireCarriers(carriers, true);
+            phase('final-attest');
             await attest();
             const observed = plan.profiles.map(pin => ({ nodeId: pin.nodeId, profile: pin.profile,
                 sha256: expected.get(key(pin))?.sha256 ?? pin.beforeSha256 }));
+            phase('settle');
             await settle(observed, () => { committing = true; }, carriers.length
                 ? async () => { await attest(); await requireCarriers(carriers, false); }
                 : undefined);
             return { status: 'applied' };
         } catch (cause) {
+            try { progress?.reserveActivationFailure?.({ ...location, code: cause?.code, detail: cause?.detail, controllerDiff }); }
+            catch { /* Diagnostics must not alter compensation or owner retention. */ }
             if (!uncertain && !committing && changed.length) {
                 try { await compensate(); }
                 catch { uncertain = true; }

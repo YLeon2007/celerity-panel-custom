@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.6.67 — Резерв закреплённого входа / Pinned inbound reserve
+
+### RU
+
+- Резерв можно добавить к цепочке закреплённого дополнительного входа, когда основной вход портала использует отдельный маршрут.
+- Внутренний журнал операции сохраняет код и этап первого сбоя активации резерва.
+
+### EN
+
+- A pinned extra inbound can use a reserve relay when the primary portal inbound follows a separate route.
+- The internal operation journal records the code and stage of the first reserve activation failure.
+
 ## v1.6.66 — Резерв для двойного канала / Reserve relay for a dual-stack path
 
 ### RU

@@ -1,0 +1,32 @@
+'use strict';
+
+const stages = Object.freeze([
+    'recheck', 'controller-inspect-before', 'sibling-before', 'profile-attest-before',
+    'profile-replace', 'profile-readback', 'profile-inspect-read', 'profile-inspect-runtime',
+    'profile-attest-after', 'profiles-attest', 'controller-inspect-after', 'controller-apply',
+    'controller-ready', 'carriers-ready', 'final-attest', 'settle',
+]);
+const codes = Object.freeze([
+    'REBUILD_SHORT_LINK_SCOPE_UNPROVED', 'REBUILD_LOCK_LOST', 'REBUILD_PREVIEW_CHANGED',
+    'REBUILD_PATHS_UNAVAILABLE', 'REBUILD_READBACK_MISMATCH', 'REBUILD_FAMILY_PROFILE_INVALID',
+    'REBUILD_FAMILY_PROFILE_REFUSED', 'REBUILD_FAMILY_PROFILE_BUSY',
+    'REBUILD_FAMILY_PROFILE_APPLIED_UNVERIFIED', 'REBUILD_FAMILY_PROFILE_OUTCOME_UNKNOWN',
+    'REBUILD_PATH_CONTROLLER_UNAVAILABLE', 'REBUILD_PATH_CONTROLLER_FAILED', 'REBUILD_PATH_GROUP_INVALID',
+    'REBUILD_MAIN_AUTHORITY_UNPROVED', 'REBUILD_OPERATION_STALE', 'UNCLASSIFIED',
+]);
+const roles = Object.freeze(['portal', 'reserve', 'gateway']);
+const fields = Object.freeze(['bootId', 'generation', 'config', 'running', 'enabled', 'release']);
+const hotReserveStages = Object.freeze([
+    'hot-verify-before', 'hot-inbounds', 'hot-reverse', 'hot-rules', 'hot-verify-after', 'hot-readback',
+]);
+
+function projectReserveActivationDiagnostic({ stage, code, role, profile, controllerDiff, detail } = {}) {
+    if (!stages.includes(stage)) return;
+    const changes = fields.filter(field => Array.isArray(controllerDiff) && controllerDiff.includes(field));
+    return { stage, code: codes.includes(code) ? code : 'UNCLASSIFIED',
+        ...(roles.includes(role) && { role }), ...(['main', 'bridge'].includes(profile) && { profile }),
+        ...(stage === 'profile-replace' && role === 'portal' && hotReserveStages.some(value => detail === `STEP:${value}`) && { detail }),
+        ...(changes.length && { controllerDiff: changes }) };
+}
+
+module.exports = { projectReserveActivationDiagnostic, hotReserveStages };

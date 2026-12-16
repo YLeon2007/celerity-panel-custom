@@ -63,6 +63,7 @@ function familyReserveSelector(scope,profile){
 }
 const familyRefusals=new Set(['input','machine','host-lock','main-writer','unit','preimage','family-delta','primary-probe','stage','xray-test','publish','hot-preflight']);
 const familyPublishedFailures=new Set(['readback','restart','activation']);
+const hotReserveFailures=new Set(require('./rebuildReserveActivationDiagnostic').hotReserveStages);
 const familyReply=(steps,result)=>{
     const match=typeof result?.stdout==='string'&&/^STEP:([a-z-]+)\n(?![\s\S])/.exec(result.stdout);
     return result?.stderr===''&&match&&steps.has(match[1])?`STEP:${match[1]}`:undefined;
@@ -319,7 +320,7 @@ def check_machine(expected):
         assert stream.read(34) in (expected, expected + b'\n')
 
 def replace():
-    global step, published
+    global step, published, hot_failure
     profile, machine, expected, before_sha, after_sha, *scope, length = sys.argv[1:]
     assert len(scope) <= 1
     selector = scope[0] if scope else ''
@@ -438,6 +439,7 @@ def replace():
         stage = path.parent / name
         own = None
         activated_pin = None
+        hot_phase = None
         try:
             step = 'stage'
             with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent), 'wb') as f:
@@ -522,8 +524,12 @@ def replace():
             assert current == host
             assert readback() == pin
             if hot_portal:
-                step = 'activation'
-                api.edit(parse(before), parse(raw), relay_reserve)
+                def mark_hot(phase):
+                    nonlocal hot_phase
+                    hot_phase = phase
+                mark_hot('hot-verify-before')
+                api.edit(parse(before), parse(raw), relay_reserve, mark_hot)
+                mark_hot('hot-readback')
                 assert check_host() == host and readback() == pin
                 activated_pin = pin
                 return pin
@@ -542,6 +548,11 @@ def replace():
             assert current == (activated, host[1], None)
             assert readback() == pin
             activated_pin = pin
+        except Exception:
+            # Preserve the phase before the agent callback can replace it.
+            if hot_portal and published:
+                hot_failure = hot_phase
+            raise
         finally:
             if own is not None:
                 old_step = step
@@ -551,18 +562,28 @@ def replace():
                 step = old_step
         return activated_pin if relay_reserve else None
 
-step, published = 'input', False
+step, published, hot_failure = 'input', False, None
+
+def report_hot_failure():
+    if hot_failure in ${JSON.stringify([...hotReserveFailures])}:
+        print('STEP:' + hot_failure)
+        return True
+    return False
+
 try:
     pin = replace()
 except subprocess.TimeoutExpired:
     if published or step == 'writer-unknown':
+        report_hot_failure()
         sys.exit(72)  # A timed out local systemctl cannot cancel a manager job.
     print('STEP:' + step)
     sys.exit(70)
 except Exception:
     if step in ('cleanup', 'writer-unknown'):
+        report_hot_failure()
         sys.exit(72)
-    print('STEP:' + (step if not published or step in ('restart', 'readback') else 'activation'))
+    if not report_hot_failure():
+        print('STEP:' + (step if not published or step in ('restart', 'readback') else 'activation'))
     sys.exit(71 if published else 70)
 print('FAMILY:ok' if pin is None else 'FAMILY:ok:' + pin)`;
 const familyQuote=value=>`'${value.replaceAll("'", "'\\''")}'`;
@@ -783,9 +804,9 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             scope!==undefined&&reserveSelector===undefined||
             beforeDispatch!==undefined&&(typeof beforeDispatch!=='function'||scope?.role!=='portal'||scope?.direction!=='remove')||
             [pathLinkId,linkEditId].some(id=>id!==undefined&&(typeof id!=='string'||!familyPathId.test(id))))throw invalid();
-        const unknown=()=>{
+        const unknown=detail=>{
             familyUncertain=true;
-            return Object.assign(fail('REBUILD_FAMILY_PROFILE_OUTCOME_UNKNOWN'),{remoteOutcomeUncertain:true});
+            return Object.assign(fail('REBUILD_FAMILY_PROFILE_OUTCOME_UNKNOWN',detail),{remoteOutcomeUncertain:true});
         };
         if(familyUncertain)throw unknown();
         if(familyBusy||mainWindowUsed||attemptedStage)throw fail('REBUILD_FAMILY_PROFILE_BUSY');
@@ -845,8 +866,12 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
                 if(detail)throw fail('REBUILD_FAMILY_PROFILE_REFUSED',detail);
             }
             if(result?.code===71){
-                const detail=familyReply(familyPublishedFailures,result);
+                const detail=familyReply(familyPublishedFailures,result)??(scope?.hotPortal&&familyReply(hotReserveFailures,result));
                 if(detail)throw Object.assign(fail('REBUILD_FAMILY_PROFILE_APPLIED_UNVERIFIED',detail),{remoteProfilePublished:true});
+            }
+            if(result?.code===72&&scope?.hotPortal){
+                const detail=familyReply(hotReserveFailures,result);
+                if(detail)throw unknown(detail);
             }
             throw unknown();
         }finally{active=false;familyBusy=false;}

@@ -18,6 +18,8 @@ const event = new Schema({ ...phase, at: Date, result: { type: String, enum: res
 const schema = new Schema({ _id: String, binding: String, kind: { type: String, enum: kinds }, status: { type: String, enum: statuses },
     completed: Number, total: Number, current: stage,
     error: { type: String, enum: errors }, events: { type: [event], default: undefined },
+    reserveActivationFailure: new Schema({ stage: String, code: String, role: String, profile: String, detail: String,
+        controllerDiff: { type: [String], default: undefined } }, { _id: false, strict: 'throw' }),
     transitRefusal: new Schema({ code: { type: String, enum: [ordinaryScopedReasons.NATIVE_READINESS, ordinaryScopedReasons.WINDOW_READINESS,
         pythonStdlibMissing, activationRefusalCode, scopedUnknownCode] },
         detail: { code: { type: String, enum: [...nativeDetailCodes, ...activationDetailCodes, pythonStdlibMissing] },

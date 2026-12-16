@@ -10,7 +10,7 @@ const { keyEnvelopeField, linkSnapshot, linkSnapshotBytes } = require('./rebuild
 const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { withoutNodeTelemetry } = require('./rebuildMainPublicationEvidence');
 const { createAppliedLinkScopeSnapshot, UNPROVED } = require('./rebuildShortLinkScope');
-const { planRelayReserveTopology } = require('./rebuildRelayReserveTopology');
+const { planRelayReserveTopology, hasPinnedPrimaryPath } = require('./rebuildRelayReserveTopology');
 const { controllerConfigs, familyTag } = require('./rebuildPathProfiles');
 const { groupReceipt } = require('./rebuildPathCutover');
 
@@ -68,6 +68,8 @@ function stockSibling(graph, topology) {
             link[probeField] == null);
     }
     need(exit.domains == null && exit.geoip == null && graph.byNodeId.get(ingress.target).defaultLink === exit);
+    const portal = graph.byNodeId.get(portalId);
+    need(portal.defaultLink === anchor || portal.defaultLink === ingress && hasPinnedPrimaryPath(portal, anchor, primaryExit));
     return ingress;
 }
 
@@ -123,7 +125,10 @@ function stockGraphs({ nodes, links, linkId }) {
     const reserve = detached.byNodeId.get(reserveRelayId);
     need(!reserve.incoming.length && !reserve.outgoing.length);
     for (const graph of [attached, detached]) {
-        need(graph.byNodeId.get(portalId).defaultLink?.id === linkId &&
+        const portal = graph.byNodeId.get(portalId);
+        const primaryIngress = graph.byLinkId.get(linkId);
+        need((portal.defaultLink === primaryIngress || sibling && portal.defaultLink?.id === sibling.id &&
+            hasPinnedPrimaryPath(portal, primaryIngress, graph.byLinkId.get(primaryExit.id))) &&
             graph.byNodeId.get(primaryRelayId).defaultLink?.id === primaryExit.id);
     }
     return { topology, ownedLinkIds, adding, withBranch, withoutBranch, primaryDual, sibling };
@@ -314,7 +319,7 @@ function reserveSnapshotPins(snapshot, links, portalId, owned) {
 
 // Pure proof. The caller owns the complete DB/lock inventory and supplies
 // both idle pins from independent, identity-bound observations. This plans
-// stock physical artifacts with the primary default pinned in both graphs.
+// stock physical artifacts with the subscriber route pinned in both graphs.
 function planRelayReserveScope(input) {
     try {
         const { nodes, links, linkId, snapshot } = input;

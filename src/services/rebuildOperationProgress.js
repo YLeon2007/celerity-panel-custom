@@ -3,6 +3,7 @@
 const { createHmac } = require('node:crypto');
 const { projectOperationTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
 const { createOperationTiming } = require('./rebuildOperationTiming');
+const { projectReserveActivationDiagnostic } = require('./rebuildReserveActivationDiagnostic');
 const mainSteps = Object.freeze(['agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile']);
 const resolveSteps = Object.freeze(['resolve-prepare', 'resolve-observe', 'resolve-rollback', 'resolve-final']);
 const steps = Object.freeze(['snapshot', 'servers', 'prepare', 'keys', 'publish', 'verify', 'finish', 'account-activation', ...mainSteps, 'rollback']);
@@ -36,7 +37,7 @@ function projectStage(value) {
 // This observer is request-owned, not a writer or admission gate. It never
 // awaits persistence in a host phase. Only the route can record the outcome.
 function createProgress(save, now, { timed = false, monotonicNow } = {}) {
-    let current = initial(), started = true, status = 'running', error, transitRefusal, mismatch = false;
+    let current = initial(), started = true, status = 'running', error, transitRefusal, reserveActivationFailure, mismatch = false;
     let completed = 0, total = 0, revision = 0, scheduled = 0, draining;
     const events = [{ at: now(), ...current, result: 'started' }];
     const timing = timed ? createOperationTiming(monotonicNow) : undefined;
@@ -51,7 +52,8 @@ function createProgress(save, now, { timed = false, monotonicNow } = {}) {
                 scheduled = revision;
                 try {
                     await save({ status, current, completed: total ? completed : 0, total,
-                        events: [...events], ...(error && { error }), ...(transitRefusal && { transitRefusal }), revision, updatedAt: now() });
+                        events: [...events], ...(error && { error }), ...(transitRefusal && { transitRefusal }),
+                        ...(reserveActivationFailure && { reserveActivationFailure }), revision, updatedAt: now() });
                 } catch { /* Advisory I/O does not change the write receipt. */ }
             }
             draining = undefined;
@@ -81,6 +83,11 @@ function createProgress(save, now, { timed = false, monotonicNow } = {}) {
         ...(timing && { timing }),
         heartbeat() { if (status === 'running') changed(); },
         readbackMismatch() { mismatch = true; },
+        reserveActivationFailure(value) {
+            if (status !== 'running' || reserveActivationFailure) return;
+            reserveActivationFailure = projectReserveActivationDiagnostic(value);
+            if (reserveActivationFailure) changed();
+        },
         inverse(nodeName, index, count) {
             // Abandon the forward unit without recording it as successful.
             started = false;

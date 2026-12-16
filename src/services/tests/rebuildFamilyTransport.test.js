@@ -203,9 +203,21 @@ async function fixture(t, profile = 'main', authorityChanges = {}, attest = true
         assert.match(command, /^OWNER = 0$/m);
         // The Python string lives inside the sender's single-quoted shell arg.
         const fixtureRoot = JSON.stringify(root).replaceAll("'", '\\u0027');
-        const mapped = command.replace('ROOT = "/"', () => `ROOT = ${fixtureRoot}`)
+        let mapped = command.replace('ROOT = "/"', () => `ROOT = ${fixtureRoot}`)
             .replace('OWNER = 0', `OWNER = ${process.getuid()}`);
         assert.equal(mapped.includes(`ROOT = ${fixtureRoot}`), true);
+        if (flags.failHotInbounds) {
+            const point = 'def report_hot_failure():\n';
+            assert.equal(mapped.split(point).length, 2);
+            mapped = mapped.replace(point, `stock_call = ReservePortalApi.call
+def fail_adi(self, verb, *args, **kwargs):
+    if verb == "adi":
+        raise AssertionError()
+    return stock_call(self, verb, *args, **kwargs)
+ReservePortalApi.call = fail_adi
+
+${point}`);
+        }
         const proc = spawnSync('/bin/sh', ['-c', mapped], {
             input: flags.truncate ? options.stdin.subarray(0, -1) : options.stdin,
             encoding: 'utf8', timeout: flags.native ? 50000 : 10000, env: {},
@@ -685,6 +697,12 @@ if (process.env.C3_TEST_NATIVE_RESERVE_CORE) test('hot reserve receiver keeps th
     assert.deepEqual(fs.readFileSync(f.path), portal.before);
     assert.equal(await inspect(), true, p.output());
     assert.equal(f.calls().filter(line => line === 'restart xray.service').length, 0);
+    assert.equal(p.child.exitCode, null, p.output());
+    const originalCalls = f.calls().length;
+    f.flags.failHotInbounds = true;
+    await assert.rejects(f.replace({ ...portal, scope }), { ...unknown, detail: 'STEP:hot-inbounds' });
+    assert.deepEqual(fs.readFileSync(f.path), portal.after);
+    assert.deepEqual(f.calls().slice(originalCalls), ['stop cc-agent.service']);
     assert.equal(p.child.exitCode, null, p.output());
 });
 

@@ -15,6 +15,7 @@ const { CASCADE_TRANSPORTS, isKcpTransport, isKcpSecurity, xrayListenerProtocols
 const { compileRebuildGraph, rebuildId, requireRebuild, relayReserveLinkField } = require('../domain/rebuildTopologyCompiler');
 const { listenerCollisionError } = require('../domain/rebuildListenerCollision');
 const { planAccountExitChannels, collectOccupiedAccountPorts, attachAccountExits } = require('./rebuildAccountExitComposition');
+const { hasPinnedPrimaryPath } = require('../../../services/rebuildRelayReserveTopology');
 
 const REBUILD_POLICY_RULE_PREFIX = 'rebuild-policy-';
 const EXTRA_INBOUND_RULE_PREFIX = 'rebuild-extra-inbound-';
@@ -318,9 +319,10 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
         const primaryExit = graph.byLinkId.get(String(marker));
         const gateway = primaryExit && graph.byNodeId.get(primaryExit.target);
         // A family-only edit retains the base carrier tags and detached probe.
-        if (portal.role !== 'portal' || portal.defaultLink !== anchor || relay.role !== 'relay' ||
+        if (portal.role !== 'portal' || relay.role !== 'relay' ||
             relay.defaultLink !== primaryExit || !gateway?.isExit || [anchor, primaryExit].some(edge =>
                 edge.mode !== 'reverse' || edge.reserveOwned)) continue;
+        if (portal.defaultLink !== anchor && !hasPinnedPrimaryPath(portal, anchor, primaryExit)) continue;
         const path = { anchor, primaryExit };
         append(primaryByPortal, portal.id, path);
         append(primaryByGateway, gateway.id, path);
