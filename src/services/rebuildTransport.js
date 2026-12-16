@@ -50,15 +50,18 @@ function familyReserveSelector(scope,profile){
     const dual=Object.hasOwn(descriptors,'primaryDual');
     if(dual&&(descriptors.primaryDual.value!==true||!Object.hasOwn(descriptors.primaryDual,'value')))return;
     if(dual)keys.push('primaryDual');
+    const hot=Object.hasOwn(descriptors,'hotPortal');
+    if(hot&&(!dual||descriptors.hotPortal.value!==true||descriptors.role?.value!=='portal'))return;
+    if(hot)keys.push('hotPortal');
     if(Reflect.ownKeys(descriptors).length!==keys.length||
         !keys.every(key=>Object.hasOwn(descriptors,key)&&Object.hasOwn(descriptors[key],'value')))return;
     const [kind,role,direction,...ids]=keys.slice(0,3+reserveIds.length).map(key=>descriptors[key].value);
     if(kind!=='relay-reserve'||!['portal','reserve','gateway'].includes(role)||!['add','remove'].includes(direction)||
         profile!==(role==='gateway'?'bridge':'main')||ids.some(id=>typeof id!=='string'||!familyPathId.test(id))||
         new Set(ids.map(id=>id.slice(-8))).size!==ids.length)return;
-    return [kind,role,direction,...ids,...(dual?['dual-primary']:[])].join(':');
+    return [kind,role,direction,...ids,...(dual?['dual-primary']:[]),...(hot?['hot-portal']:[])].join(':');
 }
-const familyRefusals=new Set(['input','machine','host-lock','main-writer','unit','preimage','family-delta','primary-probe','stage','xray-test','publish']);
+const familyRefusals=new Set(['input','machine','host-lock','main-writer','unit','preimage','family-delta','primary-probe','stage','xray-test','publish','hot-preflight']);
 const familyPublishedFailures=new Set(['readback','restart','activation']);
 const familyReply=(steps,result)=>{
     const match=typeof result?.stdout==='string'&&/^STEP:([a-z-]+)\n(?![\s\S])/.exec(result.stdout);
@@ -329,7 +332,8 @@ def replace():
     assert not live_primary or relay_reserve and relay_reserve.groups()[:2] == ('portal', 'remove')
     path, unit = PROFILES[profile]
     inspect = length == 'inspect'
-    assert not inspect or not scope
+    hot_portal = relay_reserve and relay_reserve.groups()[-1] == ':hot-portal'
+    assert not inspect or not scope or hot_portal and not live_primary
     assert os.geteuid() == OWNER
     if not inspect:
         length = int(length)
@@ -375,9 +379,28 @@ def replace():
 
         host = check_host()
         before, (uid, gid, mode) = preimage()
+
+        def hot_api():
+            global step
+            step = 'hot-preflight'
+            original = parse(before)
+            reserve_hot_config(original)
+            pid = host[0][0]['MainPID']
+            assert host[0][0]['ActiveState'] == 'active'
+            # Bind the real process to the same stock argv as the manager row.
+            actual = (Path('/proc') / pid / 'cmdline').read_bytes().split(b'\x00')
+            assert actual in [[str(XRAY).encode(), b'run', flag, str(path).encode(), b''] for flag in (b'-config', b'-c')]
+            api = ReservePortalApi(XRAY, pid, original, host[1])
+            api.verify(original)
+            assert check_host() == host
+            preimage()
+            return api
+
         if inspect:
             step = 'unit'
             assert host[0][0]['ActiveState'] == 'active'
+            if hot_portal:
+                hot_api()
             return
         step = 'family-delta'
         available_ports = []
@@ -391,6 +414,9 @@ def replace():
             path_delta(profile, before, raw, selector, parse)
         else:
             family_delta(profile, before, raw)
+        if hot_portal:
+            reserve_hot_plan(parse(before), parse(raw), relay_reserve)
+            api = hot_api()
 
         def check_primary():
             global step
@@ -441,12 +467,18 @@ def replace():
                     global step
                     prior = step
                     step = 'writer-unknown'
+                    # Do not allow startup reconciliation to act on a hot
+                    # publication whose live handoff was never acknowledged.
+                    assert not (hot_portal and published and activated_pin is None)
                     assert relay_writer(system_fd) is None
                     if scope:
                         assert agent_pins(system_fd) == writer[1:]
                     agent_control('start')
                     active = relay_writer(system_fd)
                     assert active and active[0] != writer[0] and active[1:] == writer[1:]
+                    if hot_portal:
+                        assert check_host() == (host[0], host[1], active)
+                        api.verify(parse(raw if published else before))
                     step = prior
                     if scope and activated_pin is not None:
                         assert readback() == activated_pin
@@ -463,6 +495,9 @@ def replace():
                 check_port()
                 preimage()
             check_primary()
+            if hot_portal:
+                checked = hot_api()
+                assert checked.binding == api.binding
             step = 'publish'
             assert generation(os.stat(name, dir_fd=parent, follow_symlinks=False)) == generation(s)
             os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
@@ -486,6 +521,12 @@ def replace():
             step = 'activation'
             assert current == host
             assert readback() == pin
+            if hot_portal:
+                step = 'activation'
+                api.edit(parse(before), parse(raw), relay_reserve)
+                assert check_host() == host and readback() == pin
+                activated_pin = pin
+                return pin
             step = 'restart'
             restarted = subprocess.run(manager(['restart', '--job-mode=fail', '--', unit]),
                                        stdout=subprocess.DEVNULL, **QUIET, timeout=25)
@@ -1486,9 +1527,11 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         ...(authority?.verifyMainBinding&&{openMainWindow:options=>openMainWindow(options),
             openOrdinaryScopedMainWindow:options=>openMainWindow(options,true),openOrdinaryScopedReadWindow}),
         ...(familyAuthority&&{pathController,replaceFamilyProfile:input=>measure('profile-activation-rpc',node,()=>replaceFamilyProfile(input),{incomplete:true}),
-            async inspectFamilyProfile({profile,before,generation}){
+            async inspectFamilyProfile({profile,before,generation,scope}){
                 if(!['main','bridge'].includes(profile)||!Buffer.isBuffer(before)||!familyGeneration.test(generation))return false;
-                const reply=await runOrdinaryScopedRead(familyCommand(profile,authority.machineId,generation,before),
+                const selector=scope===undefined?undefined:familyReserveSelector(scope,profile);
+                if(scope!==undefined&&!selector?.endsWith(':hot-portal'))return false;
+                const reply=await runOrdinaryScopedRead(familyCommand(profile,authority.machineId,generation,before,undefined,selector),
                     {timeout:15000,maxOutputBytes:256});
                 if(reply?.code===70&&familyReply(familyRefusals,reply)==='STEP:main-writer')return 'main-writer';
                 return reply?.code===0&&reply.stdout==='FAMILY:ok\n'&&reply.stderr==='';

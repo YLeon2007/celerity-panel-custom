@@ -5,10 +5,12 @@
 ### RU
 
 - К применённой цепочке с IPv6 и IPv4 на выходе основного релея можно добавить резерв. Резерв использует одно семейство IP на каждом плече. Preview проверяет IPv6 TCP перед применением. Проверка основного маршрута следует за выбором семейства на основном реле, а закреплённый дополнительный вход переключается вместе с основным.
+- Если портал обслуживает ещё одну обычную цепочку, правила резерва меняются без перезапуска MAIN. Preview проверяет, что запущенный Xray поддерживает проверенный способ горячего обновления правил.
 
 ### EN
 
 - A settled chain with an IPv6 and IPv4 primary relay exit can accept a reserve relay. Each reserve leg uses one IP family. Preview checks IPv6 TCP before applying changes. The primary probe follows the primary relay's selected IP family, and pinned extra inbounds follow the same reserve selection.
+- When a portal also serves another ordinary chain, reserve changes update MAIN routing without a restart. Preview checks that the running Xray build supports the qualified live reload.
 
 ## v1.6.65 — Окно удаления релея по центру / Centered relay removal dialog
 

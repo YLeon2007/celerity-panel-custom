@@ -103,6 +103,9 @@ if mode in ('user-xray', 'user-root', 'user-other') and name == unit:
     props['User'] = {'user-xray': 'xray', 'user-root': 'root', 'user-other': 'www-data'}[mode]
 if name in profiles:
     config = root / profiles[name][1:]
+    native_pid = root / 'native.pid'
+    if native_pid.exists():
+        props['MainPID'] = native_pid.read_text().strip()
     if mode == 'exec' and name == unit:
         config = path.with_name('wrong.json')
     props.update(ExecStart=f'{{ path={core} ; argv[]={core} run -config {config} ; ignore_errors=no ; pid=1 ; }}',
@@ -205,7 +208,7 @@ async function fixture(t, profile = 'main', authorityChanges = {}, attest = true
         assert.equal(mapped.includes(`ROOT = ${fixtureRoot}`), true);
         const proc = spawnSync('/bin/sh', ['-c', mapped], {
             input: flags.truncate ? options.stdin.subarray(0, -1) : options.stdin,
-            encoding: 'utf8', timeout: 10000, env: {},
+            encoding: 'utf8', timeout: flags.native ? 50000 : 10000, env: {},
         });
         assert.ifError(proc.error);
         if (flags.drop) throw new Error('private SSH diagnostic');
@@ -593,6 +596,16 @@ test('dual primary reserve receiver replaces only the three authorized profiles 
             fs.writeFileSync(f.path, before);
             const neighborGeneration = stamp(f.neighbor);
             const invalid = JSON.parse(after);
+            if (scope.role === 'portal') {
+                const attached = JSON.parse(after);
+                assert.equal(attached.observatory, undefined);
+                const group = attached.routing.balancers.find(row => row.tag === `rebuild-path-group-${scope.anchorLinkId}`);
+                assert.deepEqual(group, {
+                    tag: `rebuild-path-group-${scope.anchorLinkId}`,
+                    selector: [`rebuild-rp-egress-${scope.anchorLinkId.slice(-8)}`],
+                    strategy: { type: 'random' },
+                });
+            }
             if (scope.role === 'gateway') {
                 invalid.outbounds.find(row => row.tag.startsWith('v6-rebuild-rp-dial-')).settings.port++;
             } else if (scope.role === 'portal') {
@@ -615,6 +628,64 @@ test('dual primary reserve receiver replaces only the three authorized profiles 
             assert.equal(stamp(f.neighbor), neighborGeneration);
         }
     }
+});
+
+// This regression is run in a disposable network namespace with pinned assets.
+if (process.env.C3_TEST_NATIVE_RESERVE_CORE) test('hot reserve receiver keeps the native portal running across Add and Remove', async t => {
+    const images = composeReserve(4, false, true, true);
+    const portal = images.find(row => row.scope.role === 'portal');
+    const reserve = images.find(row => row.scope.role === 'reserve');
+    const f = await fixture(t, 'main');
+    const scope = { ...portal.scope, hotPortal: true };
+    f.flags.native = true;
+    f.mode('managed');
+    fs.writeFileSync(f.path, portal.before);
+    const inspect = () => f.transport.inspectFamilyProfile({ profile: 'main', before: portal.before, generation: stamp(f.path), scope });
+    assert.equal(await inspect(), false);
+    assert.deepEqual(f.calls(), []);
+    const source = process.env.C3_TEST_NATIVE_RESERVE_CORE;
+    assert.equal(createHash('sha256').update(fs.readFileSync(source)).digest('hex'),
+        'e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d');
+    const core = join(f.root, 'usr/local/bin/xray');
+    for (const name of ['xray', 'geoip.dat', 'geosite.dat']) {
+        fs.copyFileSync(join(dirname(source), name), join(dirname(core), name));
+    }
+    fs.chmodSync(core, 0o755);
+    const apiPort = JSON.parse(portal.before).inbounds.find(row => row.tag === 'API_INBOUND').port;
+    function boot(label, path) {
+        const child = spawn(core, ['run', '-config', path], { stdio: ['ignore', 'pipe', 'pipe'], env: {} });
+        let output = '';
+        child.stdout.on('data', chunk => { output = (output + chunk).slice(-8192); });
+        child.stderr.on('data', chunk => { output = (output + chunk).slice(-8192); });
+        const ended = once(child, 'close');
+        t.after(async () => {
+            if (child.exitCode === null && child.signalCode === null) child.kill();
+            assert.deepEqual(await ended, [0, null], `${label}: ${output}`);
+        });
+        return { child, output: () => output };
+    }
+    const p = boot('portal', f.path);
+    fs.writeFileSync(join(f.root, 'native.pid'), String(p.child.pid));
+    for (let round = 0; round < 30; round++) {
+        const probe = spawnSync(core, ['api', 'lsrules', `-s=127.0.0.1:${apiPort}`, '-t=1'], { timeout: 1500, env: {} });
+        if (probe.status === 0) break;
+        assert.equal(p.child.exitCode, null, p.output());
+        await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(await inspect(), true, p.output());
+    const dial = JSON.parse(reserve.after).outbounds.find(row => row.tag.startsWith('rebuild-rp-dial-'));
+    dial.settings.address = '127.0.0.1';
+    const dialPath = join(f.root, 'reserve-dial.json');
+    fs.writeFileSync(dialPath, JSON.stringify({ log: { loglevel: 'warning' }, outbounds: [dial] }));
+    boot('reserve dialer', dialPath);
+    assert.deepEqual(await f.replace({ ...portal, scope }), { generation: stamp(f.path) });
+    assert.deepEqual(fs.readFileSync(f.path), portal.after);
+    assert.deepEqual(await f.replace({ before: portal.after, after: portal.before, scope: { ...scope, direction: 'remove' } }),
+        { generation: stamp(f.path) });
+    assert.deepEqual(fs.readFileSync(f.path), portal.before);
+    assert.equal(await inspect(), true, p.output());
+    assert.equal(f.calls().filter(line => line === 'restart xray.service').length, 0);
+    assert.equal(p.child.exitCode, null, p.output());
 });
 
 test('reserve Remove validates the detached probe and rejects a route placed after its policy', async t => {

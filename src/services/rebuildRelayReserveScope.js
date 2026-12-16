@@ -224,11 +224,14 @@ function proveWireDelta(attached, detached, { anchor, primaryExit, portalId, res
                 routes++;
                 return { ...rest, outboundTag: subjects[0] };
             });
-            need(routes > 0 && equal(projected.observatory.subjectSelector.slice(-2), subjects));
-            projected.observatory.subjectSelector = projected.observatory.subjectSelector.slice(0, -2);
-            if (!old.observatory) {
-                need(!projected.observatory.subjectSelector.length);
-                delete projected.observatory;
+            need(routes > 0);
+            if (primaryExit.link.dualStack !== true) {
+                need(equal(projected.observatory.subjectSelector.slice(-2), subjects));
+                projected.observatory.subjectSelector = projected.observatory.subjectSelector.slice(0, -2);
+                if (!old.observatory) {
+                    need(!projected.observatory.subjectSelector.length);
+                    delete projected.observatory;
+                }
             }
             if (!old.api.services.includes('RoutingService')) {
                 const services = projected.api.services.filter(service => service !== 'RoutingService');
@@ -427,7 +430,8 @@ function planRelayReserveScope(input) {
             desired: adding ? attachedController : detachedController } },
         replacementScope: { value(role, dir) {
             return { kind: 'relay-reserve', role, direction: dir, anchorLinkId: linkId, primaryExitLinkId: primaryExit.id,
-                reserveIngressLinkId: reserveIngress.id, reserveExitLinkId: reserveExit.id, ...(primaryDual && { primaryDual: true }) };
+                reserveIngressLinkId: reserveIngress.id, reserveExitLinkId: reserveExit.id, ...(primaryDual && { primaryDual: true }),
+                ...(siblingCarrier && role === 'portal' && { hotPortal: true }) };
         } }, successorSnapshot: { value(settledLinks, observed) {
             const projectedNodes = adding ? nodes : nodes.filter(row => rowId(row) !== reserveRelayId);
             const pins = observed.filter(row => adding || row.nodeId !== reserveRelayId);

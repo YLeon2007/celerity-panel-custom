@@ -163,9 +163,10 @@ async function fixture(t, fault = {}) {
                 const {bytes}=runtime.get(slot(key,profile));
                 assert.equal(sha(bytes),sha256);return Buffer.from(bytes);
             },
-            async inspectFamilyProfile({profile,before,generation:stamp}){
+            async inspectFamilyProfile({profile,before,generation:stamp,scope}){
                 const row=runtime.get(slot(key,profile));
                 assert.deepEqual(before,row.bytes);assert.equal(stamp,generation(row.generation).join(':'));
+                assert.equal(scope?.hotPortal, dualPrimary && key === P ? true : undefined);
                 if(row.generation>1) active.add(slot(key,profile));
                 return true;
             },
@@ -176,7 +177,7 @@ async function fixture(t, fault = {}) {
                 assert.deepEqual(before,row.bytes);assert.equal(stamp,generation(row.generation).join(':'));
                 assert.deepEqual(scope,{kind:'relay-reserve',role:key===P?'portal':key===R?'reserve':'gateway',direction:scope.direction,
                     anchorLinkId:ANCHOR,primaryExitLinkId:EXIT,reserveIngressLinkId:INGRESS,reserveExitLinkId:EGRESS,
-                    ...(dualPrimary && { primaryDual:true })});
+                    ...(dualPrimary && { primaryDual:true }), ...(dualPrimary && key === P && { hotPortal:true })});
                 if (fault.primaryFailsAtHandoff && beforeDispatch) fault.primaryDown = true;
                 await beforeDispatch?.();
                 onDispatch();

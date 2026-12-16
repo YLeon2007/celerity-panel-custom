@@ -5,7 +5,7 @@ import json
 import re
 
 
-RESERVE_SCOPE = re.compile(r'relay-reserve:(portal|reserve|gateway):(add|remove)' + (':(' + WIRE_ID + ')') * 4 + r'(:dual-primary)?')
+RESERVE_SCOPE = re.compile(r'relay-reserve:(portal|reserve|gateway):(add|remove)' + (':(' + WIRE_ID + ')') * 4 + r'(:dual-primary)?(:hot-portal)?')
 RESERVE_RESPONSE = {'tag': RESPONSE, 'protocol': 'blackhole', 'settings': {'response': {'type': 'http'}}}
 
 
@@ -183,7 +183,7 @@ def detach_primary_probe(config, role, anchor, primary, dual):
             assert response == RESERVE_RESPONSE
 
 
-def reserve_portal(old, new, anchor, incoming):
+def reserve_portal(old, new, anchor, incoming, dual):
     reserve_api(old)
     assert old['outbounds'][0] == {'protocol': 'blackhole', 'tag': 'block'}
     isolated = (reserve_tag('egress', anchor), reserve_tag('egress', incoming))
@@ -205,7 +205,9 @@ def reserve_portal(old, new, anchor, incoming):
     reserve_strip(new['inbounds'], 'tag', [conn, *probes])
     balancers = new['routing']['balancers']
     entry, = reserve_strip(balancers, 'tag', [group])
-    assert entry == {'tag': group, 'selector': [isolated[0]], 'strategy': {'type': 'leastPing'}, 'fallbackTag': isolated[1]}
+    assert entry == {'tag': group, 'selector': [isolated[0]],
+                     'strategy': {'type': 'random' if dual else 'leastPing'},
+                     **({} if dual else {'fallbackTag': isolated[1]})}
     assert all(not tag.startswith(prefix) for row in balancers for prefix in row['selector'] for tag in isolated)
     if 'balancers' not in old['routing']:
         assert not balancers
@@ -217,14 +219,15 @@ def reserve_portal(old, new, anchor, incoming):
     assert all(sum(tag.startswith(path) for tag in reverse) == 1 for path in isolated)
     previous = old.get('observatory', {}).get('subjectSelector', [])
     assert not any(tag.startswith(prefix) for prefix in previous for tag in isolated)
-    observatory = new['observatory']
-    assert observatory == {'subjectSelector': [*previous, *isolated], 'probeUrl': f'http://{PATH_IP}:25400/health',
-                           'probeInterval': '1s', 'enableConcurrency': True}
-    if 'observatory' in old:
-        assert previous
-        observatory['subjectSelector'] = previous
-    else:
-        del new['observatory']
+    if not dual:
+        observatory = new['observatory']
+        assert observatory == {'subjectSelector': [*previous, *isolated], 'probeUrl': f'http://{PATH_IP}:25400/health',
+                               'probeInterval': '1s', 'enableConcurrency': True}
+        if 'observatory' in old:
+            assert previous
+            observatory['subjectSelector'] = previous
+        else:
+            del new['observatory']
     rules = new['routing']['rules']
     index = next(i for i, rule in enumerate(rules) if rule.get('ruleTag') == probes[0])
     assert index >= 1 and all(str(rule.get('ruleTag', '')).startswith(PROBE_PREFIX) for rule in rules[1:index])
@@ -342,7 +345,8 @@ def reserve_gateway(old, new, primary, exit_link, dual):
 
 
 def reserve_delta(profile, before, after, scope, parse):
-    role, direction, anchor, primary, incoming, exit_link, dual = scope.groups()
+    role, direction, anchor, primary, incoming, exit_link, dual, hot = scope.groups()
+    assert not hot or (role == 'portal' and dual)
     assert len({link[-8:] for link in (anchor, primary, incoming, exit_link)}) == 4
     assert profile == ('bridge' if role == 'gateway' else 'main')
     detached, attached = (before, after) if direction == 'add' else (after, before)
@@ -358,7 +362,7 @@ def reserve_delta(profile, before, after, scope, parse):
         assert len(labels) == len(set(labels))
     detached_probe_port = detach_primary_probe(old, role, anchor, primary, dual)
     if role == 'portal':
-        ports = reserve_portal(old, new, anchor, incoming)
+        ports = reserve_portal(old, new, anchor, incoming, dual)
         if detached_probe_port is not None:
             assert detached_probe_port not in (ports[0], ports[2])
             if detached_probe_port == ports[1]:
@@ -373,6 +377,137 @@ def reserve_delta(profile, before, after, scope, parse):
     assert len(set(ports)) == len(ports) and 25400 not in ports
     assert not any(link_peer_uses_port(row, port) for port in ports for row in old['inbounds'])
     return ports if direction == 'add' else []
+
+
+# The router replaces its ordered rule slice atomically on this stock build.
+# Earlier stock builds mutate the live slice during ReloadRules.
+HOT_PORTAL_CORE = 'e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d'
+
+
+def reserve_hot_config(config):
+    reserve_api(config)
+    assert {'HandlerService', 'RoutingService'} <= set(config['api']['services'])
+    assert not any(name in config for name in ('observatory', 'burstObservatory', 'reverse'))
+    assert 'script' not in config['routing']
+    assert all(not rule.get('webhook') for rule in config['routing']['rules'])
+
+
+def reserve_hot_plan(before, after, scope):
+    role, direction, anchor, _, incoming, _, dual, hot = scope.groups()
+    assert role == 'portal' and dual and hot
+    conn = reserve_tag('conn', incoming)
+    group = GROUP_PREFIX + anchor
+    owned = {conn, PROBE_PREFIX + anchor + '-primary', PROBE_PREFIX + anchor + '-reserve'}
+    for config in (before, after):
+        reserve_hot_config(config)
+    assert before['routing'].get('domainStrategy') == after['routing'].get('domainStrategy')
+    assert before['api'] == after['api'] and before['outbounds'] == after['outbounds']
+    assert {row['tag'] for row in before['routing'].get('balancers', [])} == ({group} if direction == 'remove' else set())
+    assert {row['tag'] for row in after['routing'].get('balancers', [])} == ({group} if direction == 'add' else set())
+    old, new = (tagged(config['inbounds']) for config in (before, after))
+    retired = [tag for tag, row in old.items() if new.get(tag) != row]
+    introduced = [row for tag, row in new.items() if old.get(tag) != row]
+    assert set(retired) | {row['tag'] for row in introduced} <= owned
+    assert (conn in retired) == (direction == 'remove')
+    assert (conn in {row['tag'] for row in introduced}) == (direction == 'add')
+    return retired, introduced
+
+
+def reserve_owned_listener(process, port):
+    import os
+    import sys
+    from pathlib import Path
+
+    addresses = (('tcp', bytes.fromhex('7f000001')),
+                 ('tcp6', bytes.fromhex('00000000000000000000ffff7f000001')))
+    inodes = []
+    for table, address in addresses:
+        packed = ''.join(f'{int.from_bytes(address[i:i+4], sys.byteorder):08X}' for i in range(0, len(address), 4))
+        endpoint = f'{packed}:{port:04X}'
+        with (Path('/proc/self/net') / table).open(encoding='ascii') as stream:
+            next(stream)
+            inodes.extend(fields[9] for line in stream if (fields := line.split())[1] == endpoint and fields[3] == '0A')
+    inode, = inodes
+    assert inode.isdecimal() and int(inode) > 0
+    for fd in (process / 'fd').iterdir():
+        try:
+            if os.readlink(fd) == f'socket:[{inode}]':
+                return inode
+        except FileNotFoundError:
+            continue
+    raise ValueError()
+
+
+class ReservePortalApi:
+    def __init__(self, xray, pid, config, binary_stat):
+        import os
+        from pathlib import Path
+
+        self.xray = xray
+        self.process = Path('/proc') / pid
+        self.port = port_number(tagged(config['inbounds'])['API_INBOUND']['port'])
+        assert os.path.samefile(self.process / 'exe', xray)
+        with xray.open('rb') as opened:
+            assert generation(os.fstat(opened.fileno())) == binary_stat
+            assert hashlib.file_digest(opened, 'sha256').hexdigest() == HOT_PORTAL_CORE
+            assert generation(os.fstat(opened.fileno())) == binary_stat == generation(xray.lstat())
+        self.binding = self.observe()
+
+    def observe(self):
+        import os
+
+        assert os.path.samefile(self.process / 'exe', self.xray)
+        start = (self.process / 'stat').read_text().rsplit(')', 1)[1].split()[19]
+        return start, reserve_owned_listener(self.process, self.port)
+
+    def call(self, verb, *args, value=None):
+        import subprocess
+
+        assert self.observe() == self.binding
+        argv = [str(self.xray), 'api', verb, f'-s=127.0.0.1:{self.port}', '-t=2', *args]
+        payload = None
+        if value is not None:
+            argv.append('stdin:')
+            payload = reserve_encode(value)
+        reply = subprocess.run(argv, input=payload or b'', capture_output=True, timeout=4, check=True)
+        assert not reply.stderr and len(reply.stdout) <= (1 << 20) and self.observe() == self.binding
+        return reply.stdout
+
+    def verify(self, config):
+        expect = [{**({'ruleTag': row['ruleTag']} if row.get('ruleTag') else {}),
+                   **({'tag': row['outboundTag']} if row.get('outboundTag') else {})} for row in config['routing']['rules']]
+        assert json.loads(self.call('lsrules')) == {'rules': expect}
+        live = json.loads(self.call('lsi', '-isOnlyTags=true'))['inbounds']
+        assert len(live) == len(config['inbounds'])
+        assert {row['tag'] for row in live} == set(tagged(config['inbounds']))
+
+    def reverse_present(self, tag):
+        outbounds = json.loads(self.call('lso')).get('outbounds', [])
+        return any(row.get('tag') == tag for row in outbounds)
+
+    def edit(self, before, after, scope):
+        import time
+
+        retired, introduced = reserve_hot_plan(before, after, scope)
+        _, direction, _, _, incoming, _, _, _ = scope.groups()
+        reverse = reserve_tag('egress', incoming)
+        self.verify(before)
+        if direction == 'remove':
+            self.call('adrules', value={'routing': after['routing']})
+        for tag in retired:
+            self.call('rmi', value={'inbounds': [{'tag': tag}]})
+        if introduced:
+            self.call('adi', value={'inbounds': introduced})
+        if direction == 'add':
+            deadline = time.monotonic() + 12
+            while not self.reverse_present(reverse):
+                assert time.monotonic() < deadline
+                time.sleep(0.25)
+            self.call('adrules', value={'routing': after['routing']})
+        elif self.reverse_present(reverse):
+            self.call('rmo', value={'outbounds': [{'tag': reverse}]})
+        self.verify(after)
+        assert self.reverse_present(reverse) == (direction == 'add')
 
 
 def reserve_probe_primary(before, anchor, pid, parse, xray_path):

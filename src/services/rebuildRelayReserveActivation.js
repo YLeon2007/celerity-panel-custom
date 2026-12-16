@@ -46,7 +46,10 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         const { generation } = expected.get(key(step));
         const read = await transport.readOrdinaryScopedProfile(step.profile, sha);
         need(Buffer.isBuffer(read) && read.equals(bytes));
-        need(await transport.inspectFamilyProfile({ profile: step.profile, before: read, generation: generation.join(':') }) === true);
+        const role = roles.get(step.nodeId);
+        const reserveScope = plan.replacementScope(role, plan.direction);
+        need(await transport.inspectFamilyProfile({ profile: step.profile, before: read, generation: generation.join(':'),
+            ...(reserveScope.hotPortal && { scope: reserveScope }) }) === true);
         return read;
     };
     for (const step of plan.startup) {

@@ -62,6 +62,7 @@ function relayReserveGroup({ anchor, primaryExit, reserveIngress, reserveExit })
         (dualPrimary ? isIpv6Link(reserveExit.link) === isIpv6Link(primaryExit.link)
             : [primaryExit, reserveExit].every(edge => isIpv6Link(edge.link) === (family === 6))), INVALID);
     return { groupId: anchor.id, balancerTag: balancerTagFor(anchor), returnDelaySec: returnDelay(anchor.link),
+        controllerSelects: dualPrimary,
         paths: [anchor, reserveIngress].map((edge, priority) => ({ pathId: priority === 0 ? 'primary' : 'reserve',
             family, tag: egressTag(edge), priority })) };
 }
@@ -176,11 +177,18 @@ function addPathProbes({ main, bridge, entry, projected, occupiedPorts = [], res
         && !tags.some(other => other !== tag && other.startsWith(tag)))
         && !existing.some(row => row.selector.some(prefix => subjects.some(tag => tag.startsWith(prefix)))), INVALID);
     const rules = [];
-    for (const [index, { groupId, balancerTag, paths: [primary, fallback] }] of groups.entries()) {
+    const observed = [];
+    for (const [index, { groupId, balancerTag, controllerSelects, paths: [primary, fallback] }] of groups.entries()) {
         // A reserve tunnel must never displace an installed dual-stack probe.
         if (index === dualGroups.length) for (const port of newPorts) reserved.add(port);
         requireRebuild(!existing.some(row => row.tag === balancerTag), INVALID);
-        existing.push({ tag: balancerTag, selector: [primary.tag], strategy: { type: 'leastPing' }, fallbackTag: fallback.tag });
+        // A live router update cannot install an Xray observatory. A singleton
+        // selector keeps primary as the default. The controller owns overrides.
+        // Even random requires an observatory if a fallbackTag is present.
+        existing.push({ tag: balancerTag, selector: [primary.tag],
+            strategy: { type: controllerSelects ? 'random' : 'leastPing' },
+            ...(!controllerSelects && { fallbackTag: fallback.tag }) });
+        if (!controllerSelects) observed.push(primary.tag, fallback.tag);
         for (const { pathId, tag } of [primary, fallback]) {
             const inbound = probeTag(groupId, pathId);
             const port = allocateProbePort(inbound, reserved);
@@ -196,7 +204,7 @@ function addPathProbes({ main, bridge, entry, projected, occupiedPorts = [], res
         rules.push(probeRule(inbound, egressTag(anchor)));
     }
     insertProbeRules(main, rules);
-    if (groups.length) main.observatory = { subjectSelector: subjects, probeUrl: PROBE_URL, probeInterval: '1s', enableConcurrency: true };
+    if (observed.length) main.observatory = { subjectSelector: observed, probeUrl: PROBE_URL, probeInterval: '1s', enableConcurrency: true };
 }
 
 function reserveControllerGroups(links, sources) {
@@ -252,7 +260,7 @@ function controllerConfigs(profiles, links) {
         if (!balancers.length) continue;
         const api = config.inbounds.find(row => row.tag === 'API_INBOUND');
         requireRebuild(balancers.length <= MAX_CONTROLLER_GROUPS && api?.listen === LOOPBACK && validPort(api.port)
-            && config.api?.services?.includes('RoutingService') && config.observatory?.probeUrl === PROBE_URL, INVALID);
+            && config.api?.services?.includes('RoutingService'), INVALID);
         const ports = new Set([api.port]);
         const groups = balancers.map(({ tag: balancerTag, selector, fallbackTag, strategy }) => {
             const [, physicalId, scopedId] = BALANCER.exec(balancerTag) ?? [];
@@ -268,15 +276,17 @@ function controllerConfigs(profiles, links) {
             const baseTag = reserve ? null : egressTag({ id: groupId, mode: row.link.mode ?? 'reverse' });
             const expected = reserve?.group.paths ?? PRIORITIES.map((family, priority) => ({
                 pathId: `v${family}`, family, tag: familyTag(baseTag, family), priority }));
-            requireRebuild(strategy?.type === 'leastPing' && isDeepStrictEqual(selector, [expected[0].tag])
-                && fallbackTag === expected[1].tag, INVALID);
+            const controllerSelects = reserve?.group.controllerSelects === true;
+            requireRebuild(strategy?.type === (controllerSelects ? 'random' : 'leastPing') && isDeepStrictEqual(selector, [expected[0].tag])
+                && fallbackTag === (controllerSelects ? undefined : expected[1].tag), INVALID);
             const paths = expected.map(path => {
                 const { pathId, tag } = path;
                 const name = probeTag(groupId, pathId);
                 const inbound = config.inbounds.find(item => item.tag === name);
                 requireRebuild(inbound?.listen === LOOPBACK && inbound.protocol === 'dokodemo-door' && validPort(inbound.port)
                     && !ports.has(inbound.port)
-                    && isDeepStrictEqual(inbound.settings, probeSettings()) && config.observatory.subjectSelector?.includes(tag)
+                    && isDeepStrictEqual(inbound.settings, probeSettings())
+                    && (controllerSelects || config.observatory?.probeUrl === PROBE_URL && config.observatory.subjectSelector?.includes(tag))
                     && config.routing.rules.some(rule => isDeepStrictEqual(rule, probeRule(name, tag))), INVALID);
                 ports.add(inbound.port);
                 return { ...path, probePort: inbound.port };
