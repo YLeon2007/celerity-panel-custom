@@ -11,7 +11,9 @@ const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { withoutNodeTelemetry } = require('./rebuildMainPublicationEvidence');
 const { createAppliedLinkScopeSnapshot, UNPROVED } = require('./rebuildShortLinkScope');
 const { planRelayReserveTopology } = require('./rebuildRelayReserveTopology');
-const { controllerConfigs } = require('./rebuildPathProfiles');
+const { controllerConfigs, familyTag } = require('./rebuildPathProfiles');
+const { groupReceipt } = require('./rebuildPathCutover');
+const { isIpv6Link } = require('../utils/cascadeTransport');
 
 const VERSION = 'rebuild-relay-reserve-scope-v1';
 const desiredField = 'rebuildRelayReserve';
@@ -41,6 +43,35 @@ function inventory(rows) {
     return indexed;
 }
 
+function stockSibling(graph, topology) {
+    const { anchor, primaryExit, reserveIngress, reserveExit, portalId, primaryRelayId, reserveRelayId, gatewayId } = topology;
+    const selected = new Set([anchor, primaryExit, reserveIngress, reserveExit]);
+    const other = [...graph.byLinkId.values()].filter(edge => !selected.has(edge));
+    if (!other.length) {
+        need(graph.byNodeId.size === 4);
+        return;
+    }
+    // One ordinary two-hop sibling rooted at P with distinct downstream hosts.
+    need(primaryExit.link.dualStack === true && other.length === 2 && graph.byNodeId.size === 6);
+    const ingress = other.find(edge => edge.source === portalId);
+    const exit = other.find(edge => edge !== ingress);
+    need(ingress && exit?.source === ingress.target &&
+        new Set([portalId, primaryRelayId, reserveRelayId, gatewayId, ingress.target, exit.target]).size === 6);
+    for (const [nodeId, role] of [[ingress.target, 'relay'], [exit.target, 'bridge']]) {
+        const entry = graph.byNodeId.get(nodeId);
+        need(entry?.role === role && entry.node.active === true && entry.node.type === 'xray' &&
+            (entry.node.useCustomConfig == null || entry.node.useCustomConfig === false));
+    }
+    for (const { mode, protocol, link, portalExit } of other) {
+        need(mode === 'reverse' && protocol === 'vless' && (link.tunnelTransport ?? 'tcp') === 'tcp' &&
+            (link.dualStack == null || link.dualStack === false) && link.pathGroup == null && link.rebuildAppliedPathGroup == null &&
+            link.routeId == null && portalExit == null && link.rebuildExit == null && link.rebuildAppliedExit == null &&
+            link[probeField] == null);
+    }
+    need(exit.domains == null && exit.geoip == null && graph.byNodeId.get(ingress.target).defaultLink === exit);
+    return ingress;
+}
+
 function stockGraphs({ nodes, links, linkId }) {
     const cards = inventory(nodes), edges = inventory(links);
     const anchor = edges.get(linkId);
@@ -67,11 +98,15 @@ function stockGraphs({ nodes, links, linkId }) {
     const { portalId, reserveRelayId, reserveIngress, reserveExit, primaryRelayId, primaryExit } = topology;
     need((reserveIngress.link.priority ?? 100) > (anchor.priority ?? 100));
     const ownedLinkIds = [reserveIngress.id, reserveExit.id];
-    // A shared reverse carrier or a shared Xray instance can interrupt an
-    // unrelated chain on restart even when its persisted rules are identical.
-    need(cards.size === 4 && edges.size === 4);
+    need(attached.relayReserves.size === 1 && attached.byNodeId.size === cards.size && attached.byLinkId.size === edges.size);
+    const sibling = stockSibling(attached, topology);
+    const primaryDual = primaryExit.link.dualStack === true;
+    if (primaryDual) {
+        const receipt = groupReceipt(primaryExit.link);
+        need(equal(primaryExit.link.rebuildAppliedPathGroup, receipt) && isIpv6Link(reserveExit.link));
+    }
     // The stock receiver keys wire tags by the trailing eight hex digits.
-    need(new Set([linkId, primaryExit.id, ...ownedLinkIds].map(key => key.slice(-8))).size === 4);
+    need(new Set([...edges.keys()].map(key => key.slice(-8))).size === edges.size);
     for (const [key, row] of edges) {
         if (adding && ownedLinkIds.includes(key)) {
             need(row.status === 'pending' && row.rebuildApplied === null && row.rebuildApplyEpoch == null &&
@@ -92,7 +127,7 @@ function stockGraphs({ nodes, links, linkId }) {
         need(graph.byNodeId.get(portalId).defaultLink?.id === linkId &&
             graph.byNodeId.get(primaryRelayId).defaultLink?.id === primaryExit.id);
     }
-    return { topology, ownedLinkIds, adding, withBranch, withoutBranch };
+    return { topology, ownedLinkIds, adding, withBranch, withoutBranch, primaryDual, sibling };
 }
 
 function opening(input) {
@@ -225,7 +260,7 @@ function proveWireDelta(attached, detached, { anchor, primaryExit, portalId, res
             }
             if (!old.outbounds.some(row => row.tag === 'rebuild-path-probe-response'))
                 projected.outbounds = removeOne(projected.outbounds, 'tag', 'rebuild-path-probe-response');
-            for (const edge of [primaryExit, reserveExit]) {
+            for (const edge of primaryExit.link.dualStack === true ? [reserveExit] : [primaryExit, reserveExit]) {
                 projected.routing.rules = removeOne(projected.routing.rules, 'ruleTag', `rebuild-path-sentinel-${ingressTag(edge)}`);
             }
             if (projected.routing.rules.some(rule => rule.ruleTag === 'rebuild-path-reserve-sentinel-block'))
@@ -281,7 +316,7 @@ function planRelayReserveScope(input) {
     try {
         const { nodes, links, linkId, snapshot } = input;
         const shape = opening(input);
-        const { snapshotNodes, snapshotLinks, adding, topology, ownedLinkIds } = shape;
+        const { snapshotNodes, snapshotLinks, adding, topology, ownedLinkIds, primaryDual, sibling } = shape;
         const { reserveRelayId, portalId, gatewayId, primaryExit, reserveIngress, reserveExit } = topology;
         const { attached, detached } = preparedProfiles(input, shape);
         const identities = nodes.map(node => {
@@ -332,11 +367,25 @@ function planRelayReserveScope(input) {
         const reverseTag = primaryListener?.settings?.clients?.[0]?.reverse?.tag;
         const primaryDialer = newIndex.get(`${gatewayId}:bridge`).outbounds
             .find(row => row.tag === `rebuild-rp-dial-${primaryExit.id.slice(-8)}`);
+        const alternateDialer = primaryDual && newIndex.get(`${gatewayId}:bridge`).outbounds
+            .find(row => row.tag === familyTag(primaryDialer?.tag, 6));
+        if (primaryDual) need(primaryDialer && alternateDialer?.settings?.port === primaryDialer.settings.port);
+        let siblingCarrier = null;
+        if (sibling) {
+            const siblingTag = `rebuild-rp-conn-${sibling.id.slice(-8)}`;
+            const inbound = portalInbounds.find(row => row.tag === siblingTag);
+            const tag = inbound?.settings?.clients?.[0]?.reverse?.tag;
+            need(tag === `rebuild-rp-egress-${sibling.id.slice(-8)}` && [inbound.port, portalApi?.port].every(
+                port => Number.isInteger(port) && port > 0 && port <= 65535));
+            need(equal(inbound, oldIndex.get(`${portalId}:main`).inbounds.find(row => row.tag === siblingTag)));
+            siblingCarrier = { nodeId: portalId, profile: 'main', direction: 'registration', port: inbound.port,
+                apiPort: portalApi.port, reverseTag: tag };
+        }
         const primaryCarriers = adding ? [] : [
             { nodeId: portalId, profile: 'main', direction: 'listener', port: primaryListener?.port,
                 apiPort: portalApi?.port, reverseTag, healthPort: primaryProbe?.port },
             { nodeId: gatewayId, profile: 'bridge', direction: 'dialer', port: primaryDialer?.settings?.port,
-                peer: primaryDialer?.settings?.address },
+                peer: primaryDialer?.settings?.address, ...(primaryDual && { alternatePeer: alternateDialer.settings.address }) },
         ];
         if (!adding) need(primaryCarriers.every(row => Number.isInteger(row.port) && row.port > 0 && row.port <= 65535) &&
             Number.isInteger(portalApi?.port) && portalApi.port > 0 && portalApi.port <= 65535 &&
@@ -347,7 +396,8 @@ function planRelayReserveScope(input) {
         // Use the same card projection as the under-lock recheck so routine
         // agent and traffic samples cannot invalidate a confirmed Preview.
         const cards = nodes.map(row => [rowId(row), fingerprint(withoutNodeTelemetry(row))]).sort();
-        const binding = fingerprint({ version: VERSION, direction, linkId, snapshot, idlePins, business, cards, profiles, startup, primaryCarriers });
+        const binding = fingerprint({ version: VERSION, direction, linkId, snapshot, idlePins, business, cards, profiles, startup, primaryCarriers,
+            ...(siblingCarrier && { siblingCarrier }) });
         const plan = { direction, linkId, primaryExitLinkId: primaryExit.id, snapshotId: snapshot._id, binding,
             ownedLinkIds: Object.freeze(ownedLinkIds),
             nodeIds: Object.freeze(changedProfiles.map(row => row.nodeId).sort()), idlePins: Object.freeze(idlePins),
@@ -372,11 +422,12 @@ function planRelayReserveScope(input) {
             const key = slot({ nodeId, profile });
             if (!changed.has(key)) throw refusal();
             return { before: Buffer.from(json(oldIndex.get(key))), after: Buffer.from(json(newIndex.get(key))) };
-        } }, primaryCarriers: { value: primaryCarriers }, controller: { value: { nodeId: portalId, prior: adding ? detachedController : attachedController,
+        } }, primaryCarriers: { value: primaryCarriers }, siblingCarrier: { value: siblingCarrier },
+        controller: { value: { nodeId: portalId, prior: adding ? detachedController : attachedController,
             desired: adding ? attachedController : detachedController } },
         replacementScope: { value(role, dir) {
             return { kind: 'relay-reserve', role, direction: dir, anchorLinkId: linkId, primaryExitLinkId: primaryExit.id,
-                reserveIngressLinkId: reserveIngress.id, reserveExitLinkId: reserveExit.id };
+                reserveIngressLinkId: reserveIngress.id, reserveExitLinkId: reserveExit.id, ...(primaryDual && { primaryDual: true }) };
         } }, successorSnapshot: { value(settledLinks, observed) {
             const projectedNodes = adding ? nodes : nodes.filter(row => rowId(row) !== reserveRelayId);
             const pins = observed.filter(row => adding || row.nodeId !== reserveRelayId);

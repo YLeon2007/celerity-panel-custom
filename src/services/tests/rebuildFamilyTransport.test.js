@@ -510,33 +510,112 @@ function composeToggle(pathLinkId, mode, ipVersion, pinned = false) {
         .filter(({ before, after }) => !before.equals(after));
 }
 
-function composeReserve(family, neighbor = false, detachedProbe = false) {
-    const nodes = ['portal', 'relay', 'relay', 'bridge', 'portal'].map((cascadeRole, i) => ({
+function composeReserve(family, neighbor = false, detachedProbe = false, primaryDual = false) {
+    const roles = primaryDual ? ['portal', 'relay', 'relay', 'bridge', 'relay', 'bridge'] : ['portal', 'relay', 'relay', 'bridge', 'portal'];
+    const nodes = roles.map((cascadeRole, i) => ({
         _id: id(i + 1), cascadeRole, type: 'xray', active: true, ip: `192.0.2.${i + 1}`,
         ipv6: `2001:db8::${i + 1}`, port: 18001 + i,
         xray: { inboundTag: `client-${i + 1}`, apiPort: 19001 + i, security: 'none' },
     }));
     nodes[0].aclRules = ['reject(blocked.invalid)'];
+    if (primaryDual) nodes[0].xray.extraInbounds = [{ port: 8443, inboundTag: 'pinned-gateway', security: 'none', relayExitNodeId: id(4) }];
     const link = (n, a, b, extra = {}) => ({ _id: id(n), portalNode: id(a), bridgeNode: id(b), active: true,
         mode: 'reverse', priority: n, tunnelPort: 17000 + n, tunnelTransport: 'tcp', tunnelEncryption: 'none',
         tunnelUuid: `129a0000-0000-4000-8000-${id(n).slice(-12)}`, ipVersion: family, ...extra });
     const [anchorLinkId, primaryExitLinkId, reserveIngressLinkId, reserveExitLinkId] = [11, 12, 13, 14].map(id);
     const branch = { nodeId: id(3), inboundLinkId: reserveIngressLinkId, outboundLinkId: reserveExitLinkId };
     const usersByNode = { [id(1)]: [{ xrayUuid: '129a0000-0000-4000-8000-123456789abc', userId: 'synthetic' }] };
+    const primary = link(12, 2, 4, primaryDual ? { dualStack: true, returnDelaySec: 17 } : {});
+    if (primaryDual) {
+        primary.pathGroup = require('../rebuildPathGroup').pathGroupFor(primary);
+        primary.rebuildAppliedPathGroup = require('../rebuildPathCutover').groupReceipt(primary);
+    }
     const images = add => composeRebuildProfiles({ nodes, usersByNode, links: [
         link(11, 1, 2, add ? { rebuildRelayReserve: branch } : detachedProbe ? { rebuildRelayPrimaryProbe: primaryExitLinkId } : {}),
-        link(12, 2, 4), ...(detachedProbe ? [] : [link(15, 5, 4)]),
+        primary,
+        ...(primaryDual ? [link(15, 1, 5, { geoRouting: { enabled: true, domains: ['domain:sibling.invalid'] } }), link(16, 5, 6)]
+            : detachedProbe ? [] : [link(15, 5, 4)]),
         ...(neighbor ? [link(17, 1, 4, { dualStack: true })] : []),
         ...(add ? [link(13, 1, 3, { rebuildRelayReserveFor: anchorLinkId }),
-            link(14, 3, 4, { rebuildRelayReserveFor: anchorLinkId })] : []),
+            link(14, 3, 4, { rebuildRelayReserveFor: anchorLinkId, ...(primaryDual && { ipVersion: 6 }) })] : []),
     ] });
     const [old, next] = [images(false), images(true)];
     return [['portal', 1, 'main'], ['reserve', 3, 'main'], ['gateway', 4, 'bridge']].map(([role, n, profile]) => {
         const get = rows => Buffer.from(JSON.stringify(rows.find(row => row.nodeId === id(n) && row.profile === profile).config));
         return { profile, before: get(old), after: get(next), scope: { kind: 'relay-reserve', role, direction: 'add',
-            anchorLinkId, primaryExitLinkId, reserveIngressLinkId, reserveExitLinkId } };
+            anchorLinkId, primaryExitLinkId, reserveIngressLinkId, reserveExitLinkId, ...(primaryDual && { primaryDual: true }) } };
     });
 }
+
+test('reserve readiness accepts the exact IPv4 or IPv6 primary peer and requires sibling registration', () => {
+    const { reserveCarrier, reserveCarrierCommand } = require('../rebuildPinnedFamilyProbe');
+    const stub = String.raw`
+def generation(): return '1:2:3'
+def process(): return ('fixture', 1)
+def owned_sockets(root):
+    def record(local, remote, state):
+        return ['0:', local, remote, state, '', '', '', '', '', '10']
+    yield record('0100007F:59D9', '00000000:0000', '0A')
+    yield record('0100007F:426C', os.environ['REMOTE'] + ':426C', '01')
+def printed_api(*args, **kwargs):
+    return json.dumps({'outbounds': [{'tag': os.environ['TAG']}]})
+subprocess.check_output = printed_api
+sys.byteorder = 'little'
+`;
+    const source = reserveCarrier.replace('\ntry:\n    if ready():', `${stub}\ntry:\n    if ready():`);
+    assert.notEqual(source, reserveCarrier);
+    const run = (args, remote, tag = '') => spawnSync('python3', ['-I', '-B', '-c', source, ...args], {
+        encoding: 'utf8', timeout: 3000, env: { REMOTE: remote, TAG: tag },
+    });
+    const dialer = { profile: 'bridge', direction: 'dialer', port: 17004, peer: '192.0.2.2', alternatePeer: '2001:db8::2', generation: '1:2:3' };
+    assert.match(reserveCarrierCommand(dialer), /'2001:db8::2'$/);
+    assert.throws(() => reserveCarrierCommand({ ...dialer, alternatePeer: '192.0.2.8' }), { code: 'REBUILD_INVALID_PROFILE' });
+    const args = ['bridge', 'dialer', '17004', dialer.peer, '1:2:3', 'sample', '', '', '', dialer.alternatePeer];
+    for (const remote of ['020200C0', 'B80D0120000000000000000002000000']) {
+        const result = run(args, remote);
+        assert.equal(result.stderr, '');
+        assert.equal(result.status, 0);
+        assert.equal(result.stdout, 'READY\n');
+    }
+    assert.equal(run(args, '030200C0').status, 70);
+    const tag = 'rebuild-rp-egress-0000000f';
+    const sibling = ['main', 'registration', '17004', '', '1:2:3', 'sample', '23001', tag, '', ''];
+    assert.match(reserveCarrierCommand({profile:'main',direction:'registration',port:17004,generation:'1:2:3',apiPort:23001,reverseTag:tag}),
+        /'registration'.*'rebuild-rp-egress-0000000f' '' ''$/);
+    assert.equal(run(sibling, '020200C0', tag).stdout, 'READY\n');
+    assert.equal(run(sibling, '020200C0', 'rebuild-rp-egress-0000000e').status, 70);
+});
+
+test('dual primary reserve receiver replaces only the three authorized profiles and rejects alias or sibling drift', async t => {
+    for (const family of [4, 6]) {
+        for (const { profile, before, after, scope } of composeReserve(family, false, true, true)) {
+            const f = await fixture(t, profile);
+            fs.writeFileSync(f.path, before);
+            const neighborGeneration = stamp(f.neighbor);
+            const invalid = JSON.parse(after);
+            if (scope.role === 'gateway') {
+                invalid.outbounds.find(row => row.tag.startsWith('v6-rebuild-rp-dial-')).settings.port++;
+            } else if (scope.role === 'portal') {
+                invalid.routing.rules.find(row => row.domain?.includes('domain:sibling.invalid')).outboundTag = 'block';
+            } else {
+                invalid.inbounds.find(row => row.tag.startsWith('rebuild-rp-conn-')).listen = '0.0.0.0';
+            }
+            await assert.rejects(f.replace({ before, after: bytes(invalid, false), scope }), refused('family-delta'));
+            assert.deepEqual(f.calls(), []);
+            assert.deepEqual(await f.replace({ before, after, scope }), { generation: stamp(f.path) });
+            assert.deepEqual(fs.readFileSync(f.path), after);
+            const remove = { before: after, after: before, scope: { ...scope, direction: 'remove' } };
+            if (scope.role === 'gateway') {
+                const detached = JSON.parse(before);
+                detached.routing.rules.find(row => row.ruleTag?.startsWith('rebuild-path-detached-sentinel-')).inboundTag.pop();
+                await assert.rejects(f.replace({ ...remove, after: bytes(detached, false) }), refused('family-delta'));
+            }
+            assert.deepEqual(await f.replace(remove), { generation: stamp(f.path) });
+            assert.deepEqual(fs.readFileSync(f.path), before);
+            assert.equal(stamp(f.neighbor), neighborGeneration);
+        }
+    }
+});
 
 test('reserve Remove validates the detached probe and rejects a route placed after its policy', async t => {
     for (const { profile, before: detached, after: attached, scope } of composeReserve(4, false, true)) {

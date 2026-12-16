@@ -8,6 +8,10 @@ const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/re
 const { appliedLink } = require('../rebuildAppliedLink');
 const { createAppliedLinkScopeSnapshot } = require('../rebuildShortLinkScope');
 const { planRelayReserveScope, relayReserveOpening } = require('../rebuildRelayReserveScope');
+const { pathGroupFor } = require('../rebuildPathGroup');
+const { groupReceipt } = require('../rebuildPathCutover');
+const { controllerConfigs } = require('../rebuildPathProfiles');
+const { readReserveProfilePins, prepareRelayReserveActivation } = require('../rebuildRelayReserveActivation');
 
 const id = n => n.toString(16).padStart(24, '0');
 const [portal, primary, reserve, gateway, neighbor, neighborExit, neighborPortal] = [1, 2, 3, 4, 5, 6, 7].map(id);
@@ -21,10 +25,10 @@ const config = (profiles, nodeId, profile) => profiles.find(row => row.nodeId ==
 const refusal = { code: 'REBUILD_SHORT_LINK_SCOPE_UNPROVED' };
 
 function fixture({ removing = false, legacyNull = false, installedBytes = false, withdrawnNeighbor = false, detachedProbe = false,
-    dualNeighbor = false, sharedPortal = dualNeighbor, sharedGateway = false } = {}) {
+    dualPrimary = false, anchorFamily = 4, dualNeighbor = false, sharedPortal = dualNeighbor, sharedGateway = false } = {}) {
     const card = (n, cascadeRole) => ({ _id: id(n), cascadeRole, type: 'xray', active: true,
         ip: `192.0.2.${n}`, port: 24000 + n, machineId: String(n).repeat(32), sshHostKeySha256: String(n).repeat(64),
-        ...(dualNeighbor && { ipv6: `2001:db8::${n}` }),
+        ...((dualNeighbor || dualPrimary) && { ipv6: `2001:db8::${n}` }),
         xray: { inboundTag: `subscriber-${n}`, transport: 'tcp', security: 'none', apiPort: 23000 + n } });
     const sharing = sharedPortal || sharedGateway;
     const nodes = [card(1, 'portal'), card(2, 'relay'), card(3, 'relay'), card(4, 'bridge')];
@@ -35,19 +39,24 @@ function fixture({ removing = false, legacyNull = false, installedBytes = false,
     const edge = (_id, source, target, settings) => ({ _id, portalNode: source, bridgeNode: target, active: true,
         status: 'deployed', mode: 'reverse', tunnelTransport: 'tcp', tunnelProtocol: 'vless', tunnelEncryption: 'none',
         tunnelPort: 13000 + parseInt(_id, 16), tunnelUuid: `00000000-0000-4000-8000-${_id.slice(-12)}`, ...settings });
-    const core = [edge(anchor, portal, primary, { priority: 10, ...(legacyNull && { rebuildAppliedRelayReserve: null }),
+    const core = [edge(anchor, portal, primary, { priority: 10, ...(dualPrimary && { ipVersion: anchorFamily }),
+        ...(legacyNull && { rebuildAppliedRelayReserve: null }),
         ...(detachedProbe && { rebuildRelayPrimaryProbe: primaryExit }) }),
-        edge(primaryExit, primary, gateway)];
+        edge(primaryExit, primary, gateway, dualPrimary ? { dualStack: true, returnDelaySec: 17 } : {})];
+    if (dualPrimary) {
+        core[1].pathGroup = pathGroupFor(core[1]);
+        nodes[0].xray.extraInbounds = [{ port: 8443, inboundTag: 'pinned-gateway', security: 'none', relayExitNodeId: gateway }];
+    }
     if (sharing) core.push(
         edge(sibling, sharedPortal ? portal : neighborPortal, neighbor, { geoRouting: { enabled: true, domains: ['domain:neighbor.invalid'] },
             ...(dualNeighbor && { dualStack: true }),
             ...(withdrawnNeighbor && { rebuildAppliedRelayReserve: null, rebuildRelayReserve: null }) }),
         edge(siblingExit, neighbor, sharedGateway ? gateway : neighborExit));
-    const branch = [edge(inbound, portal, reserve, { priority: 20, rebuildRelayReserveFor: anchor }),
-        edge(outbound, reserve, gateway, { rebuildRelayReserveFor: anchor })];
+    const branch = [edge(inbound, portal, reserve, { priority: 20, rebuildRelayReserveFor: anchor, ...(dualPrimary && { ipVersion: anchorFamily }) }),
+        edge(outbound, reserve, gateway, { rebuildRelayReserveFor: anchor, ...(dualPrimary && { ipVersion: 6 }) })];
     const state = { node: neighbor, status: 'installed', desiredState: 'installed', routingMode: 'follow-relay',
         routingVersion: 1, tproxyPort: 39000, secretRevision: 1, routeGroup: null, activePathKey: null };
-    const stock = { nodes, dialerVersions: new Map(), bridgesWithClientInbound: new Set(), followRelayStates: sharing ? [state] : [],
+    const stock = { nodes, dialerVersions: new Map(), bridgesWithClientInbound: new Set(), followRelayStates: sharing && !dualPrimary ? [state] : [],
         usersByNode: {}, controlPlaneAddresses: nodes.map(node => node.ip) };
     const withBranch = rows => rows.map(row => row._id === anchor ? { ...row, rebuildRelayReserve: marker } : row).concat(branch);
     const before = composeRebuildProfiles({ ...stock, links: removing ? withBranch(core) : core });
@@ -60,6 +69,7 @@ function fixture({ removing = false, legacyNull = false, installedBytes = false,
     const settled = snapshotComposition.links.map((row, index) => ({ ...row, rebuildApplied: appliedLink(row),
         rebuildAppliedMainSha256: sha(installedBytes && row.portalNode === neighbor ? installBase : config(before, row.portalNode, 'main')),
         rebuildApplyEpoch: String(index + 1).repeat(32),
+        ...(row.pathGroup && { rebuildAppliedPathGroup: groupReceipt(row) }),
         ...(removing && row._id === anchor && { rebuildAppliedRelayReserve: marker }) }));
     const observed = pins(before).filter(pin => removing || pin.nodeId !== reserve).map(pin =>
         installedBytes && slot(pin) === `${neighbor}:main` ? { ...pin, sha256: digest(JSON.stringify(rawNeighbor) + '\n') } : pin);
@@ -169,6 +179,124 @@ test('remove keeps the primary probe and produces the predecessor for reattachin
         config(remove.after, portal, 'main').inbounds.find(row => row.tag === `rebuild-path-probe-${anchor}-primary`).port);
     assert.notEqual(inverse.binding, forward.binding);
     assert.equal(inverse.profiles.find(row => slot(row) === `${reserve}:bridge`).afterSha256, sha(config(add.before, reserve, 'bridge')));
+});
+
+test('scopes a settled dual exit and sibling chain to P MAIN, R2 MAIN and G BRIDGE in both directions', () => {
+    for (const anchorFamily of [4, 6]) {
+        const add = fixture({ dualPrimary: true, sharedPortal: true, anchorFamily, detachedProbe: true });
+        const remove = fixture({ removing: true, dualPrimary: true, sharedPortal: true, anchorFamily });
+        assert.deepEqual(add.before, remove.after);
+        assert.deepEqual(add.after, remove.before);
+        const forward = check(add, 'add', [`${gateway}:bridge`, `${reserve}:main`, `${portal}:main`]);
+        const inverse = check(remove, 'remove', [`${portal}:main`, `${reserve}:main`, `${gateway}:bridge`]);
+        assert.deepEqual(inverse.startup, forward.rollback);
+        assert.equal(inverse.primaryCarriers.find(row => row.direction === 'dialer').alternatePeer, '2001:db8::2');
+        for (const node of [primary, neighbor, neighborExit]) {
+            for (const profile of ['main', 'bridge']) {
+                assert.equal(JSON.stringify(config(add.before, node, profile)), JSON.stringify(config(add.after, node, profile)));
+            }
+        }
+        const controllers = controllerConfigs(add.before, add.links.filter(row => !row.rebuildRelayReserveFor)
+            .map(row => row._id === anchor ? { ...row, rebuildRelayReserve: undefined } : row));
+        const next = controllerConfigs(add.after, add.links);
+        assert.deepEqual(next.get(primary), controllers.get(primary));
+        assert.deepEqual(next.get(primary).groups[0].paths.map(({ pathId, priority }) => [pathId, priority]), [['v6', 0], ['v4', 1]]);
+        assert.equal(next.has(neighbor), false);
+        assert.equal(next.has(neighborExit), false);
+        const routes = config(add.after, portal, 'main').routing.rules;
+        assert.equal(routes.find(row => row.inboundTag?.includes('pinned-gateway') && row.balancerTag).balancerTag,
+            `rebuild-path-group-${anchor}`);
+        assert.equal(routes.find(row => row.domain?.includes('domain:neighbor.invalid')).outboundTag, `rebuild-rp-egress-${sibling.slice(-8)}`);
+    }
+});
+
+test('requires an exact applied dual group and a stock sibling with its own exit', () => {
+    for (const mutate of [
+        input => { input.links.find(row => row._id === primaryExit).rebuildAppliedPathGroup.returnDelaySec++; },
+        input => { input.links.find(row => row._id === siblingExit).bridgeNode = gateway; },
+        input => { input.links.find(row => row._id === sibling).dualStack = true; },
+        input => { input.links.find(row => row._id === outbound).ipVersion = 4; },
+    ]) {
+        const input = fixture({ dualPrimary: true, sharedPortal: true });
+        mutate(input);
+        assert.throws(() => relayReserveOpening(input), refusal);
+    }
+});
+
+test('Remove samples the sibling before writing and waits for both surviving carriers before settlement', async () => {
+    for (const initialReady of [false, true]) {
+        const input = fixture({ removing: true, dualPrimary: true, sharedPortal: true });
+        const result = plan(input);
+        const { roles } = relayReserveOpening(input);
+        const switchOrder = [];
+        const checks = [];
+        const runtime = new Map(input.before.map(({ nodeId, profile, config }) => [slot({ nodeId, profile }), {
+            bytes: Buffer.from(JSON.stringify(config)), generation: 1,
+        }]));
+        let controller = { bootId: '11111111-1111-1111-1111-111111111111', config: result.controller.prior,
+            generation: 'a'.repeat(32), running: true, enabled: true, release: require('../../../package.json').version };
+        const generation = row => ['1', '2', String(row.generation)];
+        const transports = new Map([...roles].map(([nodeId]) => {
+            const get = profile => runtime.get(slot({ nodeId, profile }));
+            const stamp = row => generation(row).join(':');
+            return [nodeId, {
+                async verifyMainConnection() { return true; },
+                async observeMain(command) {
+                    const profiles = [...command.matchAll(/\/usr\/local\/etc\/xray(-bridge)?\/config\.json/g)]
+                        .map(([, bridge]) => bridge ? 'bridge' : 'main');
+                    return { code: 0, stdout: JSON.stringify(profiles.map(profile => [digest(get(profile).bytes), generation(get(profile))])) + '\n', stderr: '' };
+                },
+                async readOrdinaryScopedProfile(profile, sha256) {
+                    assert.equal(digest(get(profile).bytes), sha256);
+                    return get(profile).bytes;
+                },
+                async inspectFamilyProfile() { return true; },
+                async replaceFamilyProfile({ profile, after, beforeDispatch, onDispatch }) {
+                    await beforeDispatch?.();
+                    onDispatch();
+                    switchOrder.push(slot({ nodeId, profile }));
+                    const row = get(profile);
+                    row.bytes = after;
+                    row.generation++;
+                    return { generation: stamp(row) };
+                },
+                async checkReservePrimaryCarrier({ profile, direction, generation, waitForReady, alternatePeer }) {
+                    assert.equal(generation, stamp(get(profile)));
+                    if (direction === 'dialer') assert.equal(alternatePeer, '2001:db8::2');
+                    if (switchOrder.length) assert.equal(switchOrder.length, 3);
+                    checks.push([direction, waitForReady]);
+                    return initialReady;
+                },
+                pathController({ onDispatch }) {
+                    assert.equal(nodeId, portal);
+                    return {
+                        async inspect() { return controller; },
+                        async status() { return { controller: 'running', observedAt: new Date().toISOString(), activePathId: 'primary',
+                            activeFamily: 4, paths: [{ pathId: 'primary', family: 4, ok: true }] }; },
+                        async apply({ action }) {
+                            onDispatch();
+                            const before = controller;
+                            controller = { ...before, config: null, running: false, enabled: false, release: null, generation: 'b'.repeat(32) };
+                            return { action, before, after: controller };
+                        },
+                    };
+                },
+            }];
+        }));
+        const observed = await readReserveProfilePins(transports, roles);
+        const lane = await prepareRelayReserveActivation({ plan: result, pins: observed, roles, transports, verify: async () => true,
+            recheck: async () => {}, retain: () => assert.fail('unexpected retained operation'),
+            async settle(_pins, beforeCommit, finalCheck) {
+                assert.ok(initialReady);
+                await finalCheck();
+                beforeCommit();
+            },
+        });
+        assert.equal((await lane.activate()).status, initialReady ? 'applied' : 'not-dispatched');
+        assert.deepEqual(switchOrder, initialReady ? result.startup.map(slot) : []);
+        assert.deepEqual(checks, initialReady ? [['registration', false], ['listener', true], ['dialer', true], ['registration', true],
+            ['listener', false], ['dialer', false], ['registration', false]] : [['registration', false]]);
+    }
 });
 
 test('an installed DIRECT neighbor sharing the selected portal is not admitted', () => {

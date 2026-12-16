@@ -99,10 +99,10 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
             status.paths.some(path => path.pathId === 'primary' && path.family === primary.family && path.ok === true),
         'REBUILD_PATHS_UNAVAILABLE');
     };
-    const requirePrimaryCarriers = async waitForReady => {
-        // Drain both observations before an inverse can touch either profile.
+    const requireCarriers = async (carriers, waitForReady) => {
+        // Drain every observation before an inverse can touch any profile.
         const startedAt = performance.now();
-        const checks = await Promise.allSettled(plan.primaryCarriers.map(async ({ nodeId, ...carrier }) => {
+        const checks = await Promise.allSettled(carriers.map(async ({ nodeId, ...carrier }) => {
             const generation = expected.get(key({ nodeId, profile: carrier.profile })).generation.join(':');
             return transports.get(nodeId).checkReservePrimaryCarrier({ ...carrier, generation, waitForReady });
         }));
@@ -171,12 +171,14 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         }
         await attest();
         await ready(plan.controller.prior);
+        if (plan.siblingCarrier) await requireCarriers([plan.siblingCarrier], true);
     };
     return { binding, async activate() {
         need(!preview && typeof retain === 'function', 'REBUILD_LOCK_LOST');
         try {
             await recheck();
             await confirmController();
+            if (plan.siblingCarrier) await requireCarriers([plan.siblingCarrier], false);
             for (const step of plan.startup) await replace(step);
             await attest();
             for (const step of changed) await inspect(step, step.afterSha256, originals.get(key(step)).after);
@@ -194,12 +196,14 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
             }
             currentController = receipt.after;
             await ready(plan.controller.desired);
-            if (plan.direction === 'remove') await requirePrimaryCarriers(true);
+            const carriers = [...(plan.direction === 'remove' ? plan.primaryCarriers : []),
+                ...(plan.siblingCarrier ? [plan.siblingCarrier] : [])];
+            if (carriers.length) await requireCarriers(carriers, true);
             await attest();
             const observed = plan.profiles.map(pin => ({ nodeId: pin.nodeId, profile: pin.profile,
                 sha256: expected.get(key(pin))?.sha256 ?? pin.beforeSha256 }));
-            await settle(observed, () => { committing = true; }, plan.direction === 'remove'
-                ? async () => { await attest(); await requirePrimaryCarriers(false); }
+            await settle(observed, () => { committing = true; }, carriers.length
+                ? async () => { await attest(); await requireCarriers(carriers, false); }
                 : undefined);
             return { status: 'applied' };
         } catch (cause) {

@@ -56,8 +56,10 @@ function dualGroup(entry) {
 
 function relayReserveGroup({ anchor, primaryExit, reserveIngress, reserveExit }) {
     const family = isIpv6Link(anchor.link) ? 6 : 4;
-    requireRebuild([anchor, primaryExit, reserveIngress, reserveExit].every(edge => ID.test(edge.id)
-        && edge.mode === 'reverse' && isIpv6Link(edge.link) === (family === 6)), INVALID);
+    const dualPrimary = primaryExit.link.dualStack === true;
+    requireRebuild([anchor, primaryExit, reserveIngress, reserveExit].every(edge => ID.test(edge.id) && edge.mode === 'reverse') &&
+        isIpv6Link(reserveIngress.link) === (family === 6) &&
+        (dualPrimary ? isIpv6Link(reserveExit.link) : [primaryExit, reserveExit].every(edge => isIpv6Link(edge.link) === (family === 6))), INVALID);
     return { groupId: anchor.id, balancerTag: balancerTagFor(anchor), returnDelaySec: returnDelay(anchor.link),
         paths: [anchor, reserveIngress].map((edge, priority) => ({ pathId: priority === 0 ? 'primary' : 'reserve',
             family, tag: egressTag(edge), priority })) };

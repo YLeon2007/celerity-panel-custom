@@ -45,14 +45,18 @@ const reserveIds=['anchorLinkId','primaryExitLinkId','reserveIngressLinkId','res
 function familyReserveSelector(scope,profile){
     if(scope===null||typeof scope!=='object'||Array.isArray(scope)||
         ![Object.prototype,null].includes(Object.getPrototypeOf(scope)))return;
-    const keys=['kind','role','direction',...reserveIds], descriptors=Object.getOwnPropertyDescriptors(scope);
+    const descriptors=Object.getOwnPropertyDescriptors(scope);
+    const keys=['kind','role','direction',...reserveIds];
+    const dual=Object.hasOwn(descriptors,'primaryDual');
+    if(dual&&(descriptors.primaryDual.value!==true||!Object.hasOwn(descriptors.primaryDual,'value')))return;
+    if(dual)keys.push('primaryDual');
     if(Reflect.ownKeys(descriptors).length!==keys.length||
         !keys.every(key=>Object.hasOwn(descriptors,key)&&Object.hasOwn(descriptors[key],'value')))return;
-    const [kind,role,direction,...ids]=keys.map(key=>descriptors[key].value);
+    const [kind,role,direction,...ids]=keys.slice(0,3+reserveIds.length).map(key=>descriptors[key].value);
     if(kind!=='relay-reserve'||!['portal','reserve','gateway'].includes(role)||!['add','remove'].includes(direction)||
         profile!==(role==='gateway'?'bridge':'main')||ids.some(id=>typeof id!=='string'||!familyPathId.test(id))||
         new Set(ids.map(id=>id.slice(-8))).size!==ids.length)return;
-    return [kind,role,direction,...ids].join(':');
+    return [kind,role,direction,...ids,...(dual?['dual-primary']:[])].join(':');
 }
 const familyRefusals=new Set(['input','machine','host-lock','main-writer','unit','preimage','family-delta','primary-probe','stage','xray-test','publish']);
 const familyPublishedFailures=new Set(['readback','restart','activation']);

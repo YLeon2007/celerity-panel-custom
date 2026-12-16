@@ -5,7 +5,7 @@ import json
 import re
 
 
-RESERVE_SCOPE = re.compile(r'relay-reserve:(portal|reserve|gateway):(add|remove)' + (':(' + WIRE_ID + ')') * 4)
+RESERVE_SCOPE = re.compile(r'relay-reserve:(portal|reserve|gateway):(add|remove)' + (':(' + WIRE_ID + ')') * 4 + r'(:dual-primary)?')
 RESERVE_RESPONSE = {'tag': RESPONSE, 'protocol': 'blackhole', 'settings': {'response': {'type': 'http'}}}
 
 
@@ -92,9 +92,10 @@ def reserve_stream(stream, listener):
     return security
 
 
-def reserve_wire(row, link, listener, new=True):
+def reserve_wire(row, link, listener, new=True, ipv6_alias=False):
     kind, route = ('conn', 'egress') if listener else ('dial', 'ingress')
-    assert row['tag'] == reserve_tag(kind, link) and row['protocol'] == 'vless'
+    prefix = 'v6-' if ipv6_alias else ''
+    assert row['tag'] == prefix + reserve_tag(kind, link) and row['protocol'] == 'vless'
     settings = row['settings']
     if listener:
         assert set(row) == {'tag', 'protocol', 'settings', 'streamSettings', 'listen', 'port'}
@@ -112,7 +113,7 @@ def reserve_wire(row, link, listener, new=True):
         assert addr.is_unspecified == (addr.version == 4)
     else:
         assert not addr.is_unspecified
-    assert re.fullmatch(UUID, auth['id'], re.I) and auth['reverse'] == {'tag': reserve_tag(route, link)}
+    assert re.fullmatch(UUID, auth['id'], re.I) and auth['reverse'] == {'tag': prefix + reserve_tag(route, link)}
     if new:
         security = reserve_stream(row['streamSettings'], listener)
         ticket = '600s' if listener else '0rtt'
@@ -145,7 +146,7 @@ def reserve_sentinel(tag, inbound, target=RESPONSE):
     return {**reserve_rule(tag, inbound, target), 'ip': [PATH_CIDR], 'port': json_int(25400), 'network': 'tcp'}
 
 
-def detach_primary_probe(config, role, anchor, primary):
+def detach_primary_probe(config, role, anchor, primary, dual):
     if role == 'portal':
         tag = PROBE_PREFIX + anchor + '-primary'
         row = tagged(config['inbounds']).get(tag)
@@ -167,16 +168,19 @@ def detach_primary_probe(config, role, anchor, primary):
         rules = config['routing']['rules']
         if not any(rule.get('ruleTag') == tag for rule in rules):
             return
-        assert rules[0].get('ruleTag') == tag and rules[-1]['inboundTag'] == [ingress]
+        ingress_tags = [ingress, 'v6-' + ingress] if dual else [ingress]
+        expected_index = len(ingress_tags) if dual else 0
+        assert rules[expected_index].get('ruleTag') == tag and rules[-1]['inboundTag'] == ingress_tags
         dialer = tagged(config['outbounds'])[reserve_tag('dial', primary)]
         _, _, auth = reserve_wire(dialer, primary, False, new=False)
         digest = hmac.new(auth.encode('ascii'), f'rebuild-detached-v1:{anchor}:{primary}'.encode('ascii'), 'sha256').hexdigest()
         rule, = reserve_strip(rules, 'ruleTag', [tag])
-        assert rule == {**reserve_rule(tag, [ingress], RESPONSE), 'domain': [f'full:health-{digest[:48]}.invalid'],
+        assert rule == {**reserve_rule(tag, ingress_tags, RESPONSE), 'domain': [f'full:health-{digest[:48]}.invalid'],
                         'port': json_int(25400), 'network': 'tcp'}
         assert config['outbounds'][-1] == RESERVE_RESPONSE
-        response, = reserve_strip(config['outbounds'], 'tag', [RESPONSE])
-        assert response == RESERVE_RESPONSE
+        if not dual:
+            response, = reserve_strip(config['outbounds'], 'tag', [RESPONSE])
+            assert response == RESERVE_RESPONSE
 
 
 def reserve_portal(old, new, anchor, incoming):
@@ -249,7 +253,7 @@ def reserve_portal(old, new, anchor, incoming):
     return ports
 
 
-def reserve_relay(old, new, incoming, exit_link):
+def reserve_relay(old, new, incoming, exit_link, dual):
     reserve_api(old)
     conn, dial = reserve_tag('conn', exit_link), reserve_tag('dial', incoming)
     ingress, egress = reserve_tag('ingress', incoming), reserve_tag('egress', exit_link)
@@ -273,12 +277,12 @@ def reserve_relay(old, new, incoming, exit_link):
     dialer, = reserve_strip(new['outbounds'], 'tag', [dial])
     a, port, auth1 = reserve_wire(listener, exit_link, True)
     b, _, auth2 = reserve_wire(dialer, incoming, False)
-    assert a.version == b.version and auth1 != auth2
+    assert (a.version == 6 if dual else a.version == b.version) and auth1 != auth2
     assert not reserve_has(new, claimed)
     return [port]
 
 
-def reserve_gateway(old, new, primary, exit_link):
+def reserve_gateway(old, new, primary, exit_link, dual):
     primary_tag, new_tag = reserve_tag('ingress', primary), reserve_tag('ingress', exit_link)
     primary_dial, new_dial = reserve_tag('dial', primary), reserve_tag('dial', exit_link)
     assert 'api' not in old and not reserve_has(old, {new_tag, new_dial})
@@ -289,10 +293,10 @@ def reserve_gateway(old, new, primary, exit_link):
             'domainStrategy': 'UseIPv4', 'finalRules': [{'action': 'block', 'ip': ['geoip:private']}, {'action': 'allow'}]}}
     new_tags = [row['tag'] for row in new['outbounds']]
     assert 0 < new_tags.index(new_dial) < new_tags.index('freedom') and new_tags[-1] == RESPONSE
-    a, _, auth1 = reserve_wire(outbounds[primary_dial], primary, False, new=False)
+    a, primary_port, auth1 = reserve_wire(outbounds[primary_dial], primary, False, new=False)
     dialer, = reserve_strip(new['outbounds'], 'tag', [new_dial])
     b, _, auth2 = reserve_wire(dialer, exit_link, False)
-    assert a.version == b.version and a != b and auth1 != auth2
+    assert a != b and auth1 != auth2
     existing = old['routing']['rules']
     previous = existing[-1]['inboundTag']
     assert type(previous) is list and len(previous) == len(set(previous)) and primary_tag in previous
@@ -306,11 +310,22 @@ def reserve_gateway(old, new, primary, exit_link):
     assert existing[-2:] == policy(previous)
     assert new['routing']['rules'][-2:] == policy(current)
     served = {primary_tag, new_tag}
-    for rule in existing[:-2]:
-        tag, = rule['inboundTag']
-        assert tag in previous and tag not in served and rule == reserve_sentinel(SENTINEL_PREFIX + tag, [tag])
-        served.add(tag)
-    extras = [reserve_sentinel(SENTINEL_PREFIX + tag, [tag]) for tag in (primary_tag, new_tag)]
+    if dual:
+        v6_tag = 'v6-' + primary_tag
+        v6_dial = 'v6-' + primary_dial
+        v6, v6_port, v6_auth = reserve_wire(outbounds[v6_dial], primary, False, new=False, ipv6_alias=True)
+        assert a.version == 4 and b.version == v6.version == 6 and b != v6 and v6_port == primary_port
+        assert len({auth1, auth2, v6_auth}) == 3
+        assert previous == [primary_tag, v6_tag] and outbounds[RESPONSE] == RESERVE_RESPONSE
+        assert existing[:-2] == [reserve_sentinel(SENTINEL_PREFIX + tag, [tag]) for tag in (v6_tag, primary_tag)]
+        served.add(v6_tag)
+    else:
+        assert a.version == b.version
+        for rule in existing[:-2]:
+            tag, = rule['inboundTag']
+            assert tag in previous and tag not in served and rule == reserve_sentinel(SENTINEL_PREFIX + tag, [tag])
+            served.add(tag)
+    extras = [reserve_sentinel(SENTINEL_PREFIX + tag, [tag]) for tag in ((new_tag,) if dual else (primary_tag, new_tag))]
     other = [tag for tag in previous if tag not in served]
     if other:
         extras.append(reserve_sentinel('rebuild-path-reserve-sentinel-block', other, 'block'))
@@ -327,7 +342,7 @@ def reserve_gateway(old, new, primary, exit_link):
 
 
 def reserve_delta(profile, before, after, scope, parse):
-    role, direction, anchor, primary, incoming, exit_link = scope.groups()
+    role, direction, anchor, primary, incoming, exit_link, dual = scope.groups()
     assert len({link[-8:] for link in (anchor, primary, incoming, exit_link)}) == 4
     assert profile == ('bridge' if role == 'gateway' else 'main')
     detached, attached = (before, after) if direction == 'add' else (after, before)
@@ -341,7 +356,7 @@ def reserve_delta(profile, before, after, scope, parse):
         assert type(rules) is list
         labels = [rule['ruleTag'] for rule in rules if 'ruleTag' in rule]
         assert len(labels) == len(set(labels))
-    detached_probe_port = detach_primary_probe(old, role, anchor, primary)
+    detached_probe_port = detach_primary_probe(old, role, anchor, primary, dual)
     if role == 'portal':
         ports = reserve_portal(old, new, anchor, incoming)
         if detached_probe_port is not None:
@@ -349,9 +364,9 @@ def reserve_delta(profile, before, after, scope, parse):
             if detached_probe_port == ports[1]:
                 del ports[1]
     elif role == 'reserve':
-        ports = reserve_relay(old, new, incoming, exit_link)
+        ports = reserve_relay(old, new, incoming, exit_link, dual)
     else:
-        ports = reserve_gateway(old, new, primary, exit_link)
+        ports = reserve_gateway(old, new, primary, exit_link, dual)
     # Keep each retained route, account and profile field byte identical after
     # projecting away the validated delta and undoing its exact selector edit.
     assert reserve_encode(new) == reserve_encode(old)
