@@ -36,6 +36,10 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
     const phase = (stage, step) => {
         location = { stage, ...(step && { role: roles.get(step.nodeId), profile: step.profile }) };
     };
+    const recordFailure = cause => {
+        try { progress?.reserveActivationFailure?.({ ...location, code: cause?.code, detail: cause?.detail, controllerDiff }); }
+        catch { /* Diagnostics do not affect the outcome or owner retention. */ }
+    };
     const attest = async () => {
         await verify();
         const fresh = await readReserveProfilePins(transports, roles);
@@ -65,7 +69,12 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         const transport = transports.get(step.nodeId);
         need(pin?.sha256 === step.beforeSha256 && typeof transport.replaceFamilyProfile === 'function');
         const bytes = plan.changedProfileBytes(step.nodeId, step.profile);
-        originals.set(slot, { before: await inspect(step, pin.sha256, bytes.before), after: bytes.after });
+        try {
+            originals.set(slot, { before: await inspect(step, pin.sha256, bytes.before), after: bytes.after });
+        } catch (cause) {
+            recordFailure(cause);
+            throw cause;
+        }
     }
     const portal = transports.get(plan.controller.nodeId);
     let controllerDispatch = false;
@@ -238,8 +247,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
                 : undefined);
             return { status: 'applied' };
         } catch (cause) {
-            try { progress?.reserveActivationFailure?.({ ...location, code: cause?.code, detail: cause?.detail, controllerDiff }); }
-            catch { /* Diagnostics must not alter compensation or owner retention. */ }
+            recordFailure(cause);
             if (!uncertain && !committing && changed.length) {
                 try { await compensate(); }
                 catch { uncertain = true; }

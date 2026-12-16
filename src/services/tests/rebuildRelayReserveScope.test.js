@@ -266,7 +266,9 @@ test('requires an exact applied dual group and a stock sibling with its own exit
 });
 
 test('Remove samples the sibling before writing and waits for both surviving carriers before settlement', async () => {
-    for (const initialReady of [false, true]) {
+    for (const { initialReady, openingRefusal } of [
+        { initialReady: false }, { initialReady: true }, { initialReady: true, openingRefusal: true },
+    ]) {
         const input = fixture({ removing: true, dualPrimary: true, sharedPortal: true });
         const result = plan(input);
         const { roles } = relayReserveOpening(input);
@@ -292,7 +294,11 @@ test('Remove samples the sibling before writing and waits for both surviving car
                     assert.equal(digest(get(profile).bytes), sha256);
                     return get(profile).bytes;
                 },
-                async inspectFamilyProfile() { return true; },
+                async inspectFamilyProfile({ onRefusal }) {
+                    if (!openingRefusal || nodeId !== portal) return true;
+                    onRefusal('STEP:host-lock');
+                    return false;
+                },
                 async replaceFamilyProfile({ profile, after, beforeDispatch, onDispatch }) {
                     await beforeDispatch?.();
                     onDispatch();
@@ -326,14 +332,25 @@ test('Remove samples the sibling before writing and waits for both surviving car
             }];
         }));
         const observed = await readReserveProfilePins(transports, roles);
-        const lane = await prepareRelayReserveActivation({ plan: result, pins: observed, roles, transports, verify: async () => true,
+        const failures = [];
+        const prepare = () => prepareRelayReserveActivation({ plan: result, pins: observed, roles, transports, verify: async () => true,
             recheck: async () => {}, retain: () => assert.fail('unexpected retained operation'),
+            progress: { reserveActivationFailure: failure => failures.push(failure) },
             async settle(_pins, beforeCommit, finalCheck) {
                 assert.ok(initialReady);
                 await finalCheck();
                 beforeCommit();
             },
         });
+        if (openingRefusal) {
+            await assert.rejects(prepare, refusal);
+            assert.deepEqual(failures, [{ stage: 'profile-inspect-runtime', code: 'REBUILD_SHORT_LINK_SCOPE_UNPROVED',
+                role: 'portal', profile: 'main', detail: 'STEP:host-lock', controllerDiff: undefined }]);
+            assert.deepEqual(switchOrder, []);
+            assert.deepEqual(checks, []);
+            continue;
+        }
+        const lane = await prepare();
         assert.equal((await lane.activate()).status, initialReady ? 'applied' : 'not-dispatched');
         assert.deepEqual(switchOrder, initialReady ? result.startup.map(slot) : []);
         assert.deepEqual(checks, initialReady ? [['registration', false], ['listener', true], ['dialer', true], ['registration', true],
