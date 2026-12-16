@@ -5,7 +5,8 @@ const { isDeepStrictEqual: equal } = require('node:util');
 const { Types } = require('mongoose');
 const { normalizeRebuildExitNodeId } = require('../modules/relay-l2tp/domain/rebuildPortalExit');
 const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
-const { planRelayReserveTopology } = require('./rebuildRelayReserveTopology');
+const { planRelayReserveTopology, requireReserveAddress } = require('./rebuildRelayReserveTopology');
+const { hasSettledSingleHopPathGroup } = require('./rebuildPathGroup');
 const { componentFor } = require('./rebuildCoordinator');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { appliedLink } = require('./rebuildAppliedLink');
@@ -23,7 +24,7 @@ const markerKeys = ['nodeId', 'inboundLinkId', 'outboundLinkId'];
 const nodeFields = '_id name type role cascadeRole active useCustomConfig ip ipv6 port machineId sshHostKeySha256 '
     + 'ssh.port ssh.username ssh.machineId ssh.hostKeySha256 xray.apiPort xray.agentPort xray.extraInbounds +rebuildExtraInboundRelayExitPins';
 const linkFields = '_id portalNode bridgeNode source target active rebuildDelete lifecycle mode tunnelProtocol tunnelTransport '
-    + 'priority geoRouting rebuildExit dualStack pathGroup routeId tunnelPort tunnelUuid rebuildRelayReserve rebuildRelayReserveFor rebuildRelayPrimaryProbe '
+    + 'priority geoRouting rebuildExit ipVersion dualStack returnDelaySec pathGroup routeId tunnelPort tunnelUuid rebuildRelayReserve rebuildRelayReserveFor rebuildRelayPrimaryProbe '
     + '+rebuildAppliedRelayReserve +rebuildApplied +rebuildAppliedExit +rebuildAppliedPathGroup '
     + '+rebuildApplyEpoch +rebuildAppliedMainSha256 +rebuildKcpApplied';
 const id = value => {
@@ -37,11 +38,12 @@ const managed = (row, role) => row?.type === 'xray' && row.cascadeRole === role 
     && row.active === true && (row.useCustomConfig == null || row.useCustomConfig === false);
 const incident = (row, nodeId) => [row.portalNode, row.bridgeNode, row.source, row.target, row.rebuildApplied?.listener]
     .some(endpoint => id(endpoint) === nodeId);
-const stockEdge = row => live(row) && (row.mode === undefined || row.mode === 'reverse')
+const stockEdge = (row, primaryExit = false) => live(row) && (row.mode === undefined || row.mode === 'reverse')
     && (row.tunnelProtocol ?? 'vless') === 'vless' && (row.tunnelTransport ?? 'tcp') === 'tcp'
     && (row.geoRouting?.enabled == null || row.geoRouting.enabled === false) && row.source === undefined && row.target === undefined
-    && row.rebuildExit == null && row.rebuildAppliedExit == null && (row.dualStack == null || row.dualStack === false)
-    && row.pathGroup == null && row.rebuildAppliedPathGroup == null && row.routeId == null;
+    && row.rebuildExit == null && row.rebuildAppliedExit == null && row.routeId == null && [4, 6].includes(row.ipVersion ?? 4)
+    && ((row.dualStack == null || row.dualStack === false) && row.pathGroup == null && row.rebuildAppliedPathGroup == null
+        || primaryExit && hasSettledSingleHopPathGroup(row));
 
 function marker(value) {
     if (value == null) return null;
@@ -75,7 +77,7 @@ function primary({ links, cards }, anchor) {
     if (exits.length !== 1) return null;
     const [exit] = exits;
     const gateway = cards.get(id(exit.bridgeNode));
-    if (!stockEdge(exit) || exit[ownerField] !== undefined || exit[desiredField] != null || exit[appliedField] != null
+    if (!stockEdge(exit, true) || exit[ownerField] !== undefined || exit[desiredField] != null || exit[appliedField] != null
         || !managed(gateway, 'bridge')) return null;
     return { anchor, exit, gateway, portalId, relayId, gatewayId: id(gateway._id), linkId: id(anchor._id) };
 }
@@ -201,17 +203,22 @@ function allocatePort(store, listenerId, peerId) {
 }
 
 function buildPair(Link, store, chain, nodeId) {
+    const reserve = store.cards.get(nodeId);
+    const exitFamily = chain.exit.ipVersion ?? 4;
+    requireReserveAddress(chain.anchor.ipVersion ?? 4, store.cards.get(chain.portalId), reserve);
+    requireReserveAddress(exitFamily, reserve, chain.gateway);
     const priority = store.links.filter(row => same(row.portalNode, chain.portalId))
         .reduce((max, row) => Math.max(max, row.priority ?? 100), 100) + 10;
     need(Number.isSafeInteger(priority));
     const now = new Date();
-    const build = (source, target, name, linkPriority) => new Link({
+    const build = (source, target, name, linkPriority, ipVersion) => new Link({
         name, portalNode: source, bridgeNode: target, mode: 'reverse', tunnelTransport: 'tcp', tunnelProtocol: 'vless',
         tunnelSecurity: 'none', tunnelEncryption: 'vless-enc', tunnelUuid: randomUUID(),
-        tunnelPort: allocatePort(store, source, target), priority: linkPriority, active: true,
+        tunnelPort: allocatePort(store, source, target), priority: linkPriority, active: true, ipVersion,
         rebuildApplied: null, [ownerField]: chain.anchor._id, createdAt: now, updatedAt: now, __v: 0,
     });
-    return [build(chain.portalId, nodeId, 'Relay reserve ingress', priority), build(nodeId, chain.gatewayId, 'Relay reserve exit', 100)];
+    return [build(chain.portalId, nodeId, 'Relay reserve ingress', priority, chain.anchor.ipVersion),
+        build(nodeId, chain.gatewayId, 'Relay reserve exit', 100, exitFamily)];
 }
 
 function proveDesiredPair(store, chain, desired) {

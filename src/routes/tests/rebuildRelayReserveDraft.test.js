@@ -15,6 +15,7 @@ const Node = require('../../models/hyNodeModel');
 const State = require('../../modules/relay-l2tp/models/relayL2tpStateModel');
 const { createAppliedLinkScopeSnapshot, COLLECTION } = require('../../services/rebuildShortLinkScope');
 const { appliedLink } = require('../../services/rebuildAppliedLink');
+const { pathGroupFor } = require('../../services/rebuildPathGroup');
 const { linkSnapshotBytes } = require('../../services/rebuildLinkSnapshot');
 const { planRemoval } = require('../../services/rebuildRemovalPlan');
 
@@ -95,11 +96,19 @@ function project(row, projection) {
     return result;
 }
 
-function fixture(t, { enabled = true } = {}) {
+function fixture(t, { enabled = true, dual = false, missingFamily = false, staleDelay = false } = {}) {
     const nodes = [node(P, 'portal', 'Portal', 1), node(M, 'relay', 'Main relay', 2), node(R, 'relay', 'Reserve', 3),
         node(G, 'bridge', 'Gateway', 4), node(S, 'relay', 'Second reserve', 5)];
     const states = [];
     let rows = [edge(ANCHOR, P, M, 10086), edge(EXIT, M, G, 10086)];
+    if (dual) {
+        nodes.filter(row => [M, R, G].includes(hex(row._id))).forEach((row, i) => { row.ipv6 = `2001:db8::${i + 1}`; });
+        if (missingFamily) delete nodes.find(row => hex(row._id) === R).ipv6;
+        const exit = rows[1];
+        Object.assign(exit, { dualStack: true, ipVersion: 6, returnDelaySec: 10 });
+        exit.pathGroup = pathGroupFor(exit);
+        exit.rebuildAppliedPathGroup = { ...exit.pathGroup, returnDelaySec: staleDelay ? 11 : 10 };
+    }
     let held = false, activeSession, working;
     let snapshot = createAppliedLinkScopeSnapshot({ nodes: nodes.filter(row => [P, M, G].includes(hex(row._id))), links: rows,
         observed: [P, M, G].flatMap(nodeId => ['main', 'bridge'].map(profile => ({ nodeId, profile, sha256: 'b'.repeat(64) }))) });
@@ -201,6 +210,31 @@ function fixture(t, { enabled = true } = {}) {
 }
 
 const options = [{ nodeId: R, name: 'Reserve' }, { nodeId: S, name: 'Second reserve' }];
+
+test('a settled dual exit is offered and the reserve exit is IPv6 only', async t => {
+    const f = fixture(t, { dual: true });
+    const read = await f.send('GET', path + M);
+    assert.equal(read.status, 200);
+    assert.equal(read.body.chains[0]?.linkId, ANCHOR);
+    const before = linkSnapshotBytes(f.rows()[1]);
+    check(await f.send('PUT', path + ANCHOR, { nodeId: R }), 200);
+    assert.deepEqual(f.rows().slice(2).map(row => [row.ipVersion ?? 4, row.dualStack, row.pathGroup]),
+        [[4, undefined, undefined], [6, undefined, undefined]]);
+    assert.deepEqual(linkSnapshotBytes(f.rows()[1]), before);
+});
+
+test('dual reserve admission names an absent family and hides a pending delay change', async t => {
+    await t.test('absent reserve IPv6 address', async t => {
+        const f = fixture(t, { dual: true, missingFamily: true });
+        const saved = await f.send('PUT', path + ANCHOR, { nodeId: R });
+        assert.equal(saved.body.error?.code, 'REBUILD_RELAY_RESERVE_FAMILY_ADDRESS_REQUIRED');
+        assert.deepEqual(f.writes, []);
+    });
+    await t.test('unapplied return delay', async t => {
+        const f = fixture(t, { dual: true, staleDelay: true });
+        assert.deepEqual((await f.send('GET', path + M)).body.chains, []);
+    });
+});
 
 test('mounted ordinary link writers refuse reserved rows, selectors and new adjacency under the writer fence', async t => {
     const f = fixture(t);

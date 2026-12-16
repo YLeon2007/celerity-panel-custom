@@ -976,6 +976,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             ...(captureAppliedProfileScope && { captureAppliedProfileScope: check => captureSnapshot(check) }),
             ...(reserveEnabled && { async relayReserve({rows, ids, req, verify}) {
                 const { relayReserveOpening, planRelayReserveScope } = require('./rebuildRelayReserveScope');
+                const { requireReserveAddress } = require('./rebuildRelayReserveTopology');
                 const { readReserveProfilePins, prepareRelayReserveActivation } = require('./rebuildRelayReserveActivation');
                 const { settleRelayReserve, sameReserveLinkRows } = require('./rebuildRelayReserveSettlement');
                 const { linkScopeCompositionHints, UNPROVED } = require('./rebuildShortLinkScope');
@@ -1038,14 +1039,17 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const snapshot = await linkSnapshots.read({nodes:opening.snapshotNodes,links:opening.snapshotLinks});
                 requireProof(snapshot);
                 const hints = linkScopeCompositionHints(snapshot);
-                // Only stock reverse TCP/IPv4 members may change. Unchanged
-                // siblings are recomposed from the recorded capability hints.
                 const draft = rows.find(row=>String(row._id)===req.linkId);
                 const marker = draft.rebuildRelayReserve ?? draft.rebuildAppliedRelayReserve;
-                const changingEdges = rows.filter(row => row===draft || [marker.inboundLinkId,marker.outboundLinkId].some(id=>String(id)===String(row._id)) ||
+                const owned = rows.filter(row => [marker.inboundLinkId,marker.outboundLinkId].some(id=>String(id)===String(row._id)));
+                const changingEdges = rows.filter(row => row===draft || owned.includes(row) ||
                     String(row.portalNode)===String(draft.bridgeNode));
-                requireProof(changingEdges.length===4 && changingEdges.every(row=>!isIpv6Link(row) && !isKcp(row) &&
+                requireProof(changingEdges.length===4 && owned.length===2 && changingEdges.every(row=>!isKcp(row) &&
                     (row.tunnelSecurity ?? 'none')==='none'));
+                if (opening.needsIdlePins) for (const row of owned) {
+                    requireReserveAddress(row.ipVersion ?? 4, ...[row.portalNode, row.bridgeNode]
+                        .map(id => liveCards.find(card => String(card._id) === String(id))));
+                }
                 requireProof(!captureCascadePublication(nodes,rows) && nodes.every(row=>!inconsistentPublishedKey(row)));
                 const readStates = async session => (await primaryRead(State.find({node:{$in:ids}},null,{schemaLevelProjections:false}),session))
                     .sort((a,b)=>String(a.node).localeCompare(String(b.node)));
@@ -1090,6 +1094,17 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const plan = planRelayReserveScope({...input,snapshot,composition,idlePins});
                 requireProof(pins.every(pin=>plan.profiles.some(row=>row.nodeId===pin.nodeId && row.profile===pin.profile &&
                     row.beforeSha256===pin.sha256)));
+                if (opening.needsIdlePins && owned.some(isIpv6Link)) {
+                    const selected = new Set(owned.filter(isIpv6Link).map(row => String(row._id)));
+                    const pairs = planIpv6Pairs(composition).filter(pair => selected.has(pair.check.linkId));
+                    requireProof(pairs.length === selected.size);
+                    const images = field => plan.changedProfiles.map(({ nodeId, profile }) => ({ nodeId, profile,
+                        config: JSON.parse(plan.changedProfileBytes(nodeId, profile)[field]) }));
+                    const admission = inspectIpv6Admission({ pairs, candidates: images('after'), preimages: images('before'),
+                        transports, prove: proveIpv6Pair });
+                    const result = await admission.probe(verifyOwner);
+                    if (result.code) throw fail(result.code);
+                }
                 const recheck = async () => {
                     requireProof(sameReserveLinkRows(await checkedRows(),rows) && isDeepStrictEqual(await linkSnapshots.read({
                         nodes:opening.snapshotNodes,links:opening.snapshotLinks}),snapshot),'REBUILD_PREVIEW_CHANGED');

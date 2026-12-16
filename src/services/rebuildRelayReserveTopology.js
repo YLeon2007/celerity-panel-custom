@@ -3,6 +3,9 @@
 const { Document, Types } = require('mongoose');
 const { types: { isProxy } } = require('node:util');
 const { normalizeRebuildExitNodeId } = require('../modules/relay-l2tp/domain/rebuildPortalExit');
+const { hasSettledSingleHopPathGroup } = require('./rebuildPathGroup');
+const { isIPv4 } = require('node:net');
+const { normalizeIpv6Input } = require('../utils/netAddress');
 
 const UNPROVED = 'REBUILD_SHORT_LINK_SCOPE_UNPROVED';
 const markerFields = ['nodeId', 'inboundLinkId', 'outboundLinkId'];
@@ -43,7 +46,15 @@ function stockNode(graph, id, role) {
     return entry;
 }
 
-function stockEdge({ id, source, target, mode, protocol, link, domains, geoip, portalExit }) {
+function requireReserveAddress(family, ...cards) {
+    const missing = cards.some(card => family === 6 ? !normalizeIpv6Input(card?.ipv6).value : !isIPv4(card?.ip ?? ''));
+    if (missing) {
+        const code = 'REBUILD_RELAY_RESERVE_FAMILY_ADDRESS_REQUIRED';
+        throw Object.assign(new Error(code), { code });
+    }
+}
+
+function stockEdge({ id, source, target, mode, protocol, link, domains, geoip, portalExit }, primaryExit = false) {
     need(exactId(link._id ?? link.id) === id && exactId(link.source ?? link.portalNode) === source
         && exactId(link.target ?? link.bridgeNode) === target);
     need(mode === 'reverse' && protocol === 'vless' && (link.tunnelProtocol ?? 'vless') === 'vless'
@@ -52,8 +63,9 @@ function stockEdge({ id, source, target, mode, protocol, link, domains, geoip, p
     const geoEnabled = link.geoRouting?.enabled;
     need(domains == null && geoip == null && (geoEnabled == null || geoEnabled === false)
         && portalExit == null && link.rebuildExit == null && link.rebuildAppliedExit == null
-        && (link.dualStack == null || link.dualStack === false) && link.pathGroup == null
-        && link.rebuildAppliedPathGroup == null && link.routeId == null);
+        && link.routeId == null && [4, 6].includes(link.ipVersion ?? 4));
+    need((link.dualStack == null || link.dualStack === false) && link.pathGroup == null && link.rebuildAppliedPathGroup == null
+        || primaryExit && hasSettledSingleHopPathGroup(link));
 }
 
 /** Prove a pair of two-hop branches in a compiled, acyclic physical graph. */
@@ -100,9 +112,11 @@ function planRelayReserveTopology(graph) {
             && reserveRelay.outgoing.length === 1 && reserveRelay.outgoing[0] === reserveExit);
         need(!ownerByEdge.has(primaryExit.id) && !anchors.has(primaryExit.id));
         for (const edge of [anchor, primaryExit, reserveIngress, reserveExit]) {
-            stockEdge(edge);
+            stockEdge(edge, edge === primaryExit);
             branchEdges.add(edge.id);
         }
+        need((reserveIngress.link.ipVersion ?? 4) === (anchor.link.ipVersion ?? 4)
+            && (reserveExit.link.ipVersion ?? 4) === (primaryExit.link.ipVersion ?? 4));
         plans.set(anchorId, { anchor, primaryExit, reserveIngress, reserveExit, portalId, primaryRelayId, reserveRelayId, gatewayId });
     }
 
@@ -122,4 +136,4 @@ function planRelayReserveTopology(graph) {
     return plans;
 }
 
-module.exports = { planRelayReserveTopology, reserveMarker };
+module.exports = { planRelayReserveTopology, reserveMarker, requireReserveAddress };

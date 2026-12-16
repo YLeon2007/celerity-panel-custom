@@ -1,6 +1,7 @@
 'use strict';
 
 const { isIPv4 } = require('node:net');
+const { isDeepStrictEqual: equal } = require('node:util');
 const { normalizeIpv6Input } = require('../utils/netAddress');
 
 const RETURN_DELAY = Object.freeze({ min: 3, max: 300, default: 10 });
@@ -53,6 +54,14 @@ function setDraftPathGroup(link, body) {
     if (!matchesPathGroup(link, link.pathGroup)) link.pathGroup = pathGroupFor(link);
 }
 
+function hasSettledSingleHopPathGroup(link) {
+    if (!validReturnDelay(link?.returnDelaySec) || !matchesPathGroup(link, link.pathGroup)) return false;
+    const wanted = pathGroupFor(link);
+    const desired = link.pathGroup?.toObject?.() ?? link.pathGroup;
+    const applied = link.rebuildAppliedPathGroup?.toObject?.() ?? link.rebuildAppliedPathGroup;
+    return equal(desired, wanted) && equal(applied, { ...wanted, returnDelaySec: link.returnDelaySec });
+}
+
 function assertDualStackDraft(link, ...endpoints) {
     if (!validReturnDelay(link.returnDelaySec) || !matchesPathGroup(link, link.pathGroup)) throw fail(groupError);
     if (link.tunnelTransport === 'kcp') throw fail('REBUILD_IPV6_TRANSPORT_UNSUPPORTED');
@@ -60,4 +69,5 @@ function assertDualStackDraft(link, ...endpoints) {
     if (endpoints.some(node => !normalizeIpv6Input(node?.ipv6).value)) throw fail('REBUILD_IPV6_ADDRESS_REQUIRED');
 }
 
-module.exports = { RETURN_DELAY, validReturnDelay, pathFields, pathGroupFor, matchesPathGroup, setDraftPathGroup, assertDualStackDraft };
+module.exports = { RETURN_DELAY, validReturnDelay, pathFields, pathGroupFor, matchesPathGroup, hasSettledSingleHopPathGroup,
+    setDraftPathGroup, assertDualStackDraft };
