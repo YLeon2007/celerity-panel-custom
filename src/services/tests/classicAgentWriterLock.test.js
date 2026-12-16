@@ -142,12 +142,21 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
     const inert = names => Object.fromEntries(names.map(name => [name, {}]));
     const guard = load('../rebuildRelayRoleGuard', { ...inert(['./rebuildRelayCounts', './rebuildAccountExitGuard',
         './rebuildRelayBackendStore', './rebuildExtraInboundExitStore']), '../middleware/i18n': { t: key => key }, '../models/hyNodeModel': Node,
+        '../models/cascadeLinkModel': { find({ $or }) {
+            assert.ok(row && nodeLockVerifier(id)(), 'reserve ownership must be read under both writer locks');
+            assert.deepEqual($or, [
+                { active: true }, { rebuildDelete: true }, { lifecycle: { $ne: null } },
+                { rebuildRelayReserveFor: { $exists: true } }, { rebuildRelayReserve: { $ne: null } },
+                { rebuildAppliedRelayReserve: { $ne: null } },
+            ]);
+            return query([]);
+        } },
         './rebuildRelayAccountsStore': { async assertNoPendingRelayAccounts() { assert.ok(row); } },
         '../modules/relay-l2tp/models/relayL2tpStateModel': { findOne: () => query(null) },
         './rebuildClientConfigOwnership': {},
         './rebuildNodeDeleteGuard': { describeStockNodeDeleteError() {} },
         './rebuildExit': { exitRefusalForError() {} },
-    }, ['./rebuildMode', './rebuildLocks']);
+    }, ['node:util', './rebuildMode', './rebuildLocks', './rebuildRelayReserveAdmission']);
     const sync = load('../syncService', {
         '../models/hyNodeModel': Node, '../models/hyUserModel': {
             find(filter) {
@@ -215,6 +224,8 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
                 '../services/rebuildNodeDeleteGuard', '../services/rebuildExtraInboundExitStore',
                 '../services/rebuildExtraInboundPublication', '../services/rebuildExtraInboundExits']),
                 '../services/rebuildNodeIpv6': { hasIpv6Edit: () => false, describeNodeIpv6Error: () => null },
+                '../services/rebuildSubscriberFingerprint': require('../rebuildSubscriberFingerprint'),
+                '../services/rebuildPathStatus': require('../rebuildPathStatus'),
                 express, '../models/hyNodeModel': Node, '../utils/logger': logger, '../middleware/auth': auth,
                 '../services/nodeSetup': setup, '../services/syncService': sync, '../services/rebuildRelayRoleGuard': guard,
                 '../services/rebuildMode': require('../rebuildMode'), './panel/csrf': { requirePanelCsrf: unused },

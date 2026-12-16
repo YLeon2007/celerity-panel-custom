@@ -162,13 +162,26 @@ mongoose.connection.collection = (name, ...args) => {
 };
 const Link = require('../../models/cascadeLinkModel');
 Link.collection.buffer = false;
-Link.collection.collection = { async findOne(query) {
-    assert.ok(held, 'edit must check incident ownership under the real Apply lock');
-    assert.deepEqual(query, { active: true, $or: [{ portalNode: id }, { bridgeNode: id }] });
-    linkReads++;
-    if (incident instanceof Error) throw incident;
-    return incident ? { _id: new mongoose.Types.ObjectId() } : null;
-} };
+Link.collection.collection = {
+    async findOne(query) {
+        assert.ok(held, 'edit must check incident ownership under the real Apply lock');
+        assert.deepEqual(query, { active: true, $or: [{ portalNode: id }, { bridgeNode: id }] });
+        linkReads++;
+        if (incident instanceof Error) throw incident;
+        return incident ? { _id: new mongoose.Types.ObjectId() } : null;
+    },
+    async find(query, options) {
+        assert.ok(held, 'edit must check reserve ownership under the real Apply lock');
+        assert.deepEqual(query, { $or: [
+            { active: true }, { rebuildDelete: true }, { lifecycle: { $ne: null } },
+            { rebuildRelayReserveFor: { $exists: true } }, { rebuildRelayReserve: { $ne: null } },
+            { rebuildAppliedRelayReserve: { $ne: null } },
+        ] });
+        assert.equal(options.readPreference.mode, 'primary');
+        assert.equal(options.readConcern.level, 'majority');
+        return { toArray: async () => incident === true ? [{ _id: id, portalNode: id, active: true }] : [] };
+    },
+};
 const State = require('../../modules/relay-l2tp/models/relayL2tpStateModel');
 State.collection.buffer = false;
 State.collection.collection = { async findOne() { assert.ok(held); return null; } };

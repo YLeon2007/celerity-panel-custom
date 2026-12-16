@@ -246,10 +246,21 @@ test('draft HTTP probes a pinned relay in either role under lock, reports the re
         return query(relayNodes.filter(n => n.xray?.extraInbounds?.some(extra => extra.relayExitNodeId != null)));
     } };
     const State = { find: () => query([]) };
+    let priorityReads = 0, reserveReads = 0;
     const siblings = t.mock.method(Link, 'find', filter => {
-        assert.ok(held, 'priority read must hold the draft lock');
-        assert.deepEqual(filter, { portalNode: source, active: true, rebuildDelete: { $ne: true },
-            lifecycle: null, 'geoRouting.enabled': { $ne: true } });
+        assert.ok(held, 'ownership and priority reads must hold the draft lock');
+        if (filter.$or) {
+            assert.deepEqual(filter, { $or: [
+                { active: true }, { rebuildDelete: true }, { lifecycle: { $ne: null } },
+                { rebuildRelayReserveFor: { $exists: true } }, { rebuildRelayReserve: { $ne: null } },
+                { rebuildAppliedRelayReserve: { $ne: null } },
+            ] });
+            reserveReads++;
+        } else {
+            assert.deepEqual(filter, { portalNode: source, active: true, rebuildDelete: { $ne: true },
+                lifecycle: null, 'geoRouting.enabled': { $ne: true } });
+            priorityReads++;
+        }
         return query([]);
     });
     t.mock.method(Link.prototype, 'save', async function () { saved.push(this.realityFingerprint); });
@@ -299,7 +310,9 @@ test('draft HTTP probes a pinned relay in either role under lock, reports the re
     const { status, body } = await post('firefox', 'forward');
     assert.equal(status, 200, JSON.stringify(body));
     assert.equal(body.desiredSaved, true);
-    assert.equal(siblings.mock.callCount(), 4);
+    assert.equal(siblings.mock.callCount(), 8);
+    assert.equal(reserveReads, 4);
+    assert.equal(priorityReads, 4);
     assert.deepEqual(saved, ['firefox']);
     assert.deepEqual(probes, [source, target, target, source, source, target, source, target]);
 });

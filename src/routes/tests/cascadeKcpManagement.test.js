@@ -32,6 +32,19 @@ test('Rebuild POST and PUT save mKCP settings under the existing lock; invalid e
     class Link {
         constructor(value) { Object.assign(this, { _id: id, mode: 'reverse', priority: 100, tunnelPort: 10086 }, value); }
         static findById() { return thenable(stored && new Link(stored)); }
+        static find({ $or }) {
+            assert.ok(locked);
+            assert.deepEqual($or, [
+                { active: true }, { rebuildDelete: true }, { lifecycle: { $ne: null } },
+                { rebuildRelayReserveFor: { $exists: true } }, { rebuildRelayReserve: { $ne: null } },
+                { rebuildAppliedRelayReserve: { $ne: null } },
+            ]);
+            return Object.assign(thenable(stored?.active ? [stored] : []), {
+                read(mode) { assert.equal(mode, 'primary'); return this; },
+                readConcern(level) { assert.equal(level, 'majority'); return this; },
+                maxTimeMS() { return this; },
+            });
+        }
         get(key) { return this[key]; }
         set(key, value) { this[key] = value; }
         modifiedPaths() { return Object.keys(this).filter(key => !require('node:util').isDeepStrictEqual(this[key], stored?.[key])); }
