@@ -1096,7 +1096,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     row.beforeSha256===pin.sha256)));
                 if (opening.needsIdlePins && owned.some(isIpv6Link)) {
                     const selected = new Set(owned.filter(isIpv6Link).map(row => String(row._id)));
-                    const pairs = planIpv6Pairs(composition).filter(pair => selected.has(pair.check.linkId));
+                    // Account exits were excluded above. Plan the physical pairs in the full graph,
+                    // then probe only the newly owned fixed-family edges.
+                    const pairs = planIpv6Pairs(composition, { accountExitsByRelay: {} })
+                        .filter(pair => selected.has(pair.check.linkId));
                     requireProof(pairs.length === selected.size);
                     const images = field => plan.changedProfiles.map(({ nodeId, profile }) => ({ nodeId, profile,
                         config: JSON.parse(plan.changedProfileBytes(nodeId, profile)[field]) }));

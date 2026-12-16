@@ -16,6 +16,9 @@ const { prepareLinks } = require('../../services/rebuildLinkKeys');
 const { appliedLink } = require('../../services/rebuildAppliedLink');
 const { createAppliedLinkScopeSnapshot, COLLECTION } = require('../../services/rebuildShortLinkScope');
 const { CONTROLLER_RELEASE } = require('../../services/rebuildPathController');
+const { pathGroupFor } = require('../../services/rebuildPathGroup');
+const { groupReceipt } = require('../../services/rebuildPathCutover');
+const { createIpv6PairProof } = require('../../services/rebuildIpv6Wire');
 const { nodeLockVerifier } = require('../../services/rebuildLocks');
 const stockTransport = require('../../services/rebuildTransport');
 test.after(() => require('../../services/sshPoolService').closeAll());
@@ -29,16 +32,26 @@ const plainCopy = value => BSON.deserialize(BSON.serialize(value));
 const env = { NODE_ENV:'production', C3_REBUILD_ENABLED:'true', C3_REBUILD_RELAY_RESERVE:'1', ENCRYPTION_KEY:'x'.repeat(32) };
 
 async function fixture(t, fault = {}) {
+    const { dualPrimary = false, sharedPortal = dualPrimary, anchorFamily = 4 } = fault;
     const nodes = [P,M,R,G,S,T,Q].map((_id,i)=>({ _id, name:`Fixture ${i}`, type:'xray', active:true,
         ip:`192.0.2.${i+1}`, port:24000+i, machineId:String(i+1).repeat(32), sshHostKeySha256:'a'.repeat(64),
+        ...(dualPrimary && { ipv6:`2001:db8::${i+1}` }),
         cascadeRole:['portal','relay','relay','bridge','relay','bridge','portal'][i],
         xray:{ inboundTag:`client-${i}`, transport:'tcp', security:'none', apiPort:23000+i } }));
     const edge = (_id,portalNode,bridgeNode,priority,extra) => ({ _id, portalNode, bridgeNode, priority, active:true,
         status:'deployed', mode:'reverse', tunnelProtocol:'vless', tunnelTransport:'tcp', tunnelSecurity:'none',
         tunnelEncryption:'vless-enc', tunnelPort:13000+parseInt(_id,16), tunnelUuid:`00000000-0000-4000-8000-${_id.slice(-12)}`, ...extra });
-    const base = [edge(ANCHOR,P,M,10),edge(EXIT,M,G,100),edge(SIBLING,fault.sharedPortal ? P : Q,S,100,{ geoRouting:{enabled:true,domains:['domain:sibling.invalid']} }),
+    const base = [edge(ANCHOR,P,M,10,dualPrimary ? { ipVersion:anchorFamily } : {}),
+        edge(EXIT,M,G,100,dualPrimary ? { ipVersion:6, dualStack:true, returnDelaySec:17 } : {}),
+        edge(SIBLING,sharedPortal ? P : Q,S,100,{ geoRouting:{enabled:true,domains:['domain:sibling.invalid']} }),
         edge(SIBLING_EXIT,S,T,100)];
-    const owned = [edge(INGRESS,P,R,200), edge(EGRESS,R,G,100)].map(row=>({...row,status:'pending',rebuildApplied:null,rebuildRelayReserveFor:ANCHOR}));
+    if (dualPrimary) {
+        base[1].pathGroup = pathGroupFor(base[1]);
+        nodes[0].xray.extraInbounds = [{ port:8443, inboundTag:'pinned-gateway', security:'none', relayExitNodeId:G }];
+    }
+    const owned = [edge(INGRESS,P,R,200,dualPrimary ? { ipVersion:anchorFamily } : {}),
+        edge(EGRESS,R,G,100,dualPrimary ? { ipVersion:6 } : {})]
+        .map(row=>({...row,status:'pending',rebuildApplied:null,rebuildRelayReserveFor:ANCHOR}));
     const state = { node:S, status:'installed', desiredState:'installed', routingMode:'follow-relay', routingVersion:1,
         tproxyPort:39000, secretRevision:1, routeGroup:null, activePathKey:null };
     const store = dbModel(nodes, [...base,...owned], fault.commit ? 'commit' : undefined);
@@ -61,33 +74,47 @@ async function fixture(t, fault = {}) {
         NodeModel.find(f).cast(NodeModel);
         return table('nodes',f,tx);
     }), findOne: f=>query(tx=>table('nodes',f,tx)[0]) };
-    const State = { db, find: f=>query(()=>f.node.$in.includes(S)?[plainCopy(state)]:[]) };
+    const State = { db, find: f=>query(()=>!dualPrimary && f.node.$in.includes(S)?[plainCopy(state)]:[]) };
     const snapshotStore = db.collection(COLLECTION);
     const insert = snapshotStore.insertOne.bind(snapshotStore);
     snapshotStore.insertOne = async (row,opts) => ({...await insert(row,opts),insertedId:row._id});
     const replace = snapshotStore.replaceOne.bind(snapshotStore);
     snapshotStore.replaceOne = async (...args) => ({...await replace(...args),modifiedCount:1});
+    const businessWrites = [];
+    if (dualPrimary) for (const collection of [Link.collection, Node.collection, snapshotStore]) {
+        for (const method of ['insertOne','replaceOne','updateMany','deleteMany']) {
+            const mutate = collection[method];
+            t.mock.method(collection, method, function (...args) {
+                businessWrites.push([collection.name,method]);
+                return mutate.apply(this,args);
+            });
+        }
+    }
     const getSnapshot = () => [...store.current[COLLECTION].values()].map(plainCopy)[0];
     const clear = () => { store.current.links.get(ANCHOR).rebuildRelayReserve=null; };
     const composition = { nodes, links:await prepareLinks(Link,base,{env,privateInventory:true}),
-        followRelayStates:[state], controlPlaneAddresses:nodes.map(row=>row.ip) };
+        followRelayStates:dualPrimary?[]:[state], controlPlaneAddresses:nodes.map(row=>row.ip) };
     const profiles = composeRebuildProfiles(composition);
     const runtime = new Map(profiles.map(row=>[slot(row.nodeId,row.profile),{bytes:Buffer.from(JSON.stringify(row.config)),generation:1}]));
     const rawPin = (node,profile) => sha(runtime.get(slot(node,profile)).bytes);
-    const settled = base.map(row=>({...row,rebuildApplied:appliedLink(row),rebuildAppliedMainSha256:rawPin(row.portalNode,'main'),rebuildApplyEpoch:'e'.repeat(32)}));
+    const settled = base.map(row=>({...row,rebuildApplied:appliedLink(row),rebuildAppliedMainSha256:rawPin(row.portalNode,'main'),
+        rebuildApplyEpoch:'e'.repeat(32), ...(row.pathGroup && { rebuildAppliedPathGroup:groupReceipt(row) })}));
     for(const row of settled) store.current.links.set(row._id, copy(row));
-    const scoped = fault.sharedPortal ? new Set([P,M,G,S,T]) : new Set([P,M,G]);
+    const scoped = sharedPortal ? new Set([P,M,G,S,T]) : new Set([P,M,G]);
     const snapshotNodes = nodes.filter(row=>scoped.has(row._id));
     const snapshotLinks = settled.filter(row=>scoped.has(row.portalNode) && scoped.has(row.bridgeNode));
     const snapshotProfiles = profiles.filter(row=>scoped.has(row.nodeId));
     store.current[COLLECTION].set(ANCHOR,copy({ ...createAppliedLinkScopeSnapshot({ nodes:snapshotNodes, links:snapshotLinks,
         observed:snapshotProfiles.map(({nodeId,profile})=>({nodeId,profile,sha256:rawPin(nodeId,profile)})),
         composition:{...composition,nodes:snapshotNodes,links:composition.links.filter(row=>scoped.has(row.portalNode) && scoped.has(row.bridgeNode)),
-            followRelayStates:fault.sharedPortal?[state]:[]},candidates:snapshotProfiles }), testMetadata:{ retained:'yes' } }));
+            followRelayStates:sharedPortal && !dualPrimary?[state]:[]},candidates:snapshotProfiles }), testMetadata:{ retained:'yes' } }));
     store.current.links.get(ANCHOR).rebuildRelayReserve=marker;
     const original = new Map([...runtime].map(([key,row])=>[key,Buffer.from(row.bytes)]));
     const sibling = [SIBLING,SIBLING_EXIT,EXIT].map(key=>plainCopy(store.current.links.get(key)));
-    const contacts = [], effects = [];
+    const contacts = [], effects = [], dispatches = [], probes = [], publications = [];
+    const readers = new WeakMap();
+    const proveIpv6Pair = createIpv6PairProof(readers);
+    const pendingProbes = new Map();
     const active = new Set();
     const bootId = '11111111-1111-1111-1111-111111111111';
     let controller = { bootId, config:null, generation:null, running:false, enabled:false, release:null };
@@ -95,13 +122,13 @@ async function fixture(t, fault = {}) {
     const generation = n => ['1','2',String(n)];
     const assertOwner = () => {
         assert.ok(store.owner);
-        for (const id of [P,M,R,G]) assert.ok(nodeLockVerifier(id)());
+        for (const id of [P,M,R,G,...(sharedPortal?[S,T]:[])]) assert.ok(nodeLockVerifier(id)());
     };
     function transport(node, _identity, verifyCard) {
         const key = node._id;
         assert.ok([P,R,G].includes(key), `unexpected SSH ${key}`);
         contacts.push(key);
-        return {
+        const connected = {
             async attest(){assertOwner();await verifyCard();},
             async close(){},
             async verifyMainConnection(){await verifyCard();return true;},
@@ -109,11 +136,13 @@ async function fixture(t, fault = {}) {
             async checkReservePrimaryCarrier({waitForReady = true, ...operand}) {
                 assertOwner();
                 assert.ok([P,G].includes(key));
-                const [profile, direction, linkId] = key === P ? ['main','listener',ANCHOR] : ['bridge','dialer',EXIT];
+                const sibling = operand.direction === 'registration';
+                if (sibling) assert.ok(dualPrimary && sharedPortal && key === P);
+                const [profile, direction, linkId] = key === P ? ['main',sibling?'registration':'listener',sibling?SIBLING:ANCHOR] : ['bridge','dialer',EXIT];
                 const health = JSON.parse(runtime.get(slot(key,profile)).bytes).inbounds.find(row =>
                     row.tag === `rebuild-path-probe-${ANCHOR}-primary`);
-                assert.deepEqual(operand, { profile, direction, ...(key === G ? {peer:'192.0.2.2'} :
-                    {apiPort:23000, reverseTag:`rebuild-rp-egress-${ANCHOR.slice(-8)}`, healthPort:health.port}), port: 13000+parseInt(linkId,16),
+                assert.deepEqual(operand, { profile, direction, ...(key === G ? {peer:'192.0.2.2', ...(dualPrimary && { alternatePeer:'2001:db8::2' }) } :
+                    {apiPort:23000, reverseTag:`rebuild-rp-egress-${linkId.slice(-8)}`, ...(!sibling && { healthPort:health.port })}), port: 13000+parseInt(linkId,16),
                     generation: generation(runtime.get(slot(key,profile)).generation).join(':') });
                 effects.push(`carrier:${direction}${waitForReady ? '' : ':final'}`);
                 return fault.carrierDown !== direction && (waitForReady || fault.carrierLateFailure !== direction);
@@ -141,11 +170,13 @@ async function fixture(t, fault = {}) {
                 return true;
             },
             async replaceFamilyProfile({profile,before,after,generation:stamp,verify,onDispatch,scope,beforeDispatch}){
+                dispatches.push(slot(key,profile));
                 assert.equal((await verify()),true);assert.equal(store.owner.allowStaleUnlock,false);
                 const selected=slot(key,profile), row=runtime.get(selected);
                 assert.deepEqual(before,row.bytes);assert.equal(stamp,generation(row.generation).join(':'));
                 assert.deepEqual(scope,{kind:'relay-reserve',role:key===P?'portal':key===R?'reserve':'gateway',direction:scope.direction,
-                    anchorLinkId:ANCHOR,primaryExitLinkId:EXIT,reserveIngressLinkId:INGRESS,reserveExitLinkId:EGRESS});
+                    anchorLinkId:ANCHOR,primaryExitLinkId:EXIT,reserveIngressLinkId:INGRESS,reserveExitLinkId:EGRESS,
+                    ...(dualPrimary && { primaryDual:true })});
                 if (fault.primaryFailsAtHandoff && beforeDispatch) fault.primaryDown = true;
                 await beforeDispatch?.();
                 onDispatch();
@@ -167,6 +198,7 @@ async function fixture(t, fault = {}) {
                 assert.equal(key,P);
                 const inspect=async()=>{assert.equal(await verify(),true);return plainCopy(controller);};
                 return { inspect, preflight:inspect, async apply(plan){
+                    dispatches.push('controller');
                     assert.deepEqual(await inspect(),plan.before);
                     for (const [nodeId,profile] of [[P,'main'],[R,'main'],[G,'bridge']]) assert.ok(active.has(slot(nodeId,profile)));
                     onDispatch();
@@ -176,25 +208,58 @@ async function fixture(t, fault = {}) {
                         running:!!plan.config,enabled:!!plan.config,release:plan.config?CONTROLLER_RELEASE:null};
                     return {action:plan.action,before,after:controller};
                 }, async rollback(receipt){
+                    dispatches.push('controller:rollback');
                     assert.deepEqual(await inspect(),receipt.after);onDispatch();effects.push('controller:rollback');
                     controller={...receipt.before,generation:(++nextGeneration).toString(16).padStart(32,'0')};return controller;
                 }, async status(groupId){
                     assert.equal(groupId,ANCHOR);
                     for (const [nodeId,profile] of [[P,'main'],[R,'main'],[G,'bridge']]) assert.ok(active.has(slot(nodeId,profile)));
                     effects.push('status'); if(fault.status) throw Error('status unavailable');
-                    return {controller:'running',observedAt:new Date().toISOString(),activeFamily:4,
+                    const reserveFamily = dualPrimary ? 6 : 4;
+                    return {controller:'running',observedAt:new Date().toISOString(),activeFamily:fault.primaryDown ? reserveFamily : anchorFamily,
                         activePathId:fault.primaryDown?'reserve':'primary',
-                        paths:[{pathId:'primary',family:4,ok:!fault.primaryDown},{pathId:'reserve',family:4,ok:true}]};
+                        paths:[{pathId:'primary',family:anchorFamily,ok:!fault.primaryDown},{pathId:'reserve',family:reserveFamily,ok:true}]};
                 }};
             },
         };
+        // Exercise the stock challenge and TCP classification without a socket or host command.
+        readers.set(connected, async (verify, run) => {
+            await verify();
+            return run(async (_command, { stdin, observeStderr }) => {
+                assertOwner();
+                const [action, address, port, ...challenge] = JSON.parse(stdin);
+                const pair = owned.find(row => row.tunnelPort === port);
+                assert.equal(pair?.ipVersion, 6, 'only owned IPv6 pairs may use the probe');
+                assert.equal(address, nodes.find(row => row._id === pair.portalNode).ipv6);
+                probes.push({ action, nodeId:key, linkId:pair._id, address, port });
+                if (action === 'listen') {
+                    assert.equal(key, pair.portalNode);
+                    assert.equal(challenge.length, 2);
+                    assert.ok(challenge.every(value => /^[a-f0-9]{64}$/.test(value)));
+                    assert.equal(pendingProbes.has(port), false);
+                    const terminal = new Promise(resolve => pendingProbes.set(port, { challenge, resolve }));
+                    observeStderr(Buffer.from('LISTENING\n'));
+                    return terminal;
+                }
+                const pending = pendingProbes.get(port);
+                assert.ok(pending);
+                pendingProbes.delete(port);
+                const denied = fault.tcpDenied === pair._id;
+                pending.resolve({ code:denied?73:0, stdout:denied?'':'OK\n', stderr:'LISTENING\n' });
+                assert.equal(action, 'dial');
+                assert.equal(key, pair.bridgeNode);
+                assert.deepEqual(challenge, pending.challenge);
+                return { code:denied?72:0, stdout:denied?'':'OK\n', stderr:'' };
+            });
+        });
+        return connected;
     }
     const load=Module._load;
     t.mock.method(Module,'_load',function(name,parent,main){
         if(parent?.filename.endsWith('/rebuildService.js')) {
             if(name==='./rebuildTransport') return {...stockTransport,createMainApplyTransport:transport,
                 createTransport(){assert.fail('ordinary fallback opened a transport');}};
-            if(name==='./cascadeService') return {_invalidateTopologyCache(){}};
+            if(name==='./cascadeService') return {_invalidateTopologyCache(){publications.push('topology');}};
             if(name==='./rebuildRelayAccountInventory') return {...load.call(this,name,parent,main),async hasStoredAccountExit(){return false;}};
         }
         return load.call(this,name,parent,main);
@@ -205,24 +270,27 @@ async function fixture(t, fault = {}) {
     const {createRebuildService}=require(serviceFile);
     if(cached) require.cache[serviceFile]=cached; else delete require.cache[serviceFile];
     t.mock.method(require('../../services/configGenerator'),'buildPanelInlineCertificate',()=>null);
-    const service=createRebuildService({Link,Node,State,env,locks:store.locks,assertNoRelayAccountIntent:async()=>{},
-        sync:{async _getUsersForNode(){return [];}}, L2tpUser:{db}, cache:{async invalidateAllSubscriptions(){}}});
+    const service=createRebuildService({Link,Node,State,env,locks:store.locks,proveIpv6Pair,assertNoRelayAccountIntent:async()=>{},
+        sync:{async _getUsersForNode(){return [];}}, L2tpUser:{db}, cache:{async invalidateAllSubscriptions(){publications.push('subscriptions');}}});
     const app=express();
-    app.use((req,_res,next)=>{ req.sessionID = 'reserve-fixture-session'; next(); });
+
     app.use('/api/cascade',auth,routerForRebuild({env,service,Link,Node,State}));
     const session={authenticated:true,adminUsername:'fixture'};
-    const headers={'x-csrf-token':issuePanelCsrfToken({session}),'content-type':'application/json','content-length':'1'};
-    const send=async(path,body,operationId)=>{
+    const headers={'x-csrf-token':issuePanelCsrfToken({session}),origin:'http://panel.fixture.invalid',
+        'content-type':'application/json','content-length':'1'};
+    const send=async(path,body,operationId,{session:requestSession=session,sessionID='reserve-fixture-session',headers:extraHeaders}={})=>{
         const method = body === undefined ? 'GET' : 'POST';
-        const requestHeaders = operationId ? {...headers, 'x-rebuild-operation-id':operationId} : headers;
-        const response=await request(app,`/api/cascade${path}`,{method,headers:requestHeaders,session,body});
-        return {status:response.status,body:JSON.parse(response.body)};
+        const requestHeaders = {...headers, ...(operationId && {'x-rebuild-operation-id':operationId}), ...extraHeaders};
+        const response=await request(app,`/api/cascade${path}`,{method,headers:requestHeaders,session:requestSession,sessionID,body});
+        return {status:response.status, body:response.headers['content-type']?.includes('application/json')
+            ? JSON.parse(response.body) : response.body};
     };
-    const preview=(linkId=ANCHOR)=>send('/rebuild/preview',{linkId});
+    const preview=(linkId=ANCHOR,options)=>send('/rebuild/preview',{linkId},undefined,options);
     const apply=(expectedPreview, operationId)=>send(`/links/${ANCHOR}/deploy`,{expectedPreview},operationId);
     const applyTopology=(expectedPreview, operationId)=>send('/topology/deploy',{linkId:ANCHOR,expectedPreview},operationId);
-    const status=operationId=>send(`/rebuild/operations/${operationId}`);
-    return {preview,apply,applyTopology,status,clear,effects,contacts,store,getSnapshot,runtime,original,sibling};
+    const status=(operationId,options)=>send(`/rebuild/operations/${operationId}`,undefined,undefined,options);
+    return {preview,apply,applyTopology,status,clear,effects,contacts,store,getSnapshot,runtime,original,sibling,dispatches,
+        probes,publications,businessWrites,pendingProbes,readController:()=>plainCopy(controller)};
 }
 
 const allowed = result => {
@@ -237,6 +305,123 @@ const allowed = result => {
     }).sort(), [slot(P, 'main'), slot(R, 'main'), slot(G, 'bridge')].sort());
     return result.body.previewId;
 };
+
+const fixedIpv6Probe = (linkId, listener, dialer, address) => ['listen', 'dial'].map((action, index) => ({
+    action, nodeId:index === 0 ? listener : dialer, linkId, address, port:13000+parseInt(linkId,16),
+}));
+const reserveEstate = f => ({
+    links:[...f.store.current.links.values()].map(row=>BSON.serialize(row)),
+    nodes:[...f.store.current.nodes.values()].map(row=>BSON.serialize(row)),
+    snapshots:[...f.store.current[COLLECTION].values()].map(row=>BSON.serialize(row)),
+    profiles:structuredClone(f.runtime), controller:f.readController(),
+});
+
+test('mounted reserve Add and Remove preserve the settled dual exit and P sibling', async t => {
+    const f = await fixture(t, { dualPrimary:true, anchorFamily:6 });
+    const before = reserveEstate(f);
+    const add = allowed(await f.preview());
+    const probes = [...fixedIpv6Probe(INGRESS,P,R,'2001:db8::1'), ...fixedIpv6Probe(EGRESS,R,G,'2001:db8::3')];
+    assert.deepEqual(f.probes, probes);
+    assert.deepEqual(reserveEstate(f), before);
+    assert.deepEqual(f.dispatches, []);
+    assert.deepEqual(f.publications, []);
+    assert.deepEqual(f.businessWrites, []);
+
+    const addId = 'bc51ab5c-7fb0-4129-a6d4-98eae34c358b';
+    const added = await f.applyTopology(add, addId);
+    assert.equal(allowed(added), add);
+    assert.equal(added.body.operationId, addId);
+    assert.deepEqual(await f.status(addId), { status:200, body:{ operationId:addId, status:'succeeded' } });
+    assert.equal((await f.status(addId, {sessionID:'other-session'})).status, 404);
+    assert.equal((await f.status(addId, {session:{authenticated:true,adminUsername:'other-actor'}})).status, 404);
+    assert.deepEqual(f.probes, [...probes,...probes]);
+    assert.deepEqual(f.effects, ['carrier:registration:final','add:gateway','add:reserve','add:portal',
+        'controller:install','status','carrier:registration','carrier:registration:final']);
+    assert.deepEqual(f.readController().config.groups[0].paths.map(({pathId,family})=>[pathId,family]), [['primary',6],['reserve',6]]);
+    const primaryDialerTag = `rebuild-rp-dial-${EXIT.slice(-8)}`;
+    const primaryDialers = bytes => JSON.parse(bytes).outbounds.filter(row =>
+        [primaryDialerTag, `v6-${primaryDialerTag}`].includes(row.tag));
+    const originalDialers = primaryDialers(f.original.get(slot(G,'bridge')));
+    assert.deepEqual(originalDialers.map(row=>row.settings.address), ['2001:db8::2','192.0.2.2']);
+    assert.deepEqual(primaryDialers(f.runtime.get(slot(G,'bridge')).bytes), originalDialers);
+    assert.deepEqual(plainCopy(f.store.current.links.get(ANCHOR)).rebuildAppliedRelayReserve, marker);
+    for (const [linkId, nodeId] of [[INGRESS,P],[EGRESS,R]]) {
+        const row = plainCopy(f.store.current.links.get(linkId));
+        assert.equal(row.status, 'deployed');
+        assert.deepEqual(row.rebuildApplied, appliedLink(row));
+        assert.equal(row.rebuildAppliedMainSha256, sha(f.runtime.get(slot(nodeId,'main')).bytes));
+    }
+    assert.equal(f.getSnapshot()._id, INGRESS);
+    assert.deepEqual(f.getSnapshot().relayReserveSourcePins, [[SIBLING,sha(f.original.get(slot(P,'main')))]]);
+
+    f.clear();
+    const withdrawn = reserveEstate(f);
+    const remove = allowed(await f.preview());
+    assert.deepEqual(reserveEstate(f), withdrawn);
+    const removeId = '30057315-0d3c-4bb5-ab80-a7cf878ab849';
+    assert.equal(allowed(await f.apply(remove, removeId)), remove);
+    assert.deepEqual(await f.status(removeId), { status:200, body:{ operationId:removeId, status:'succeeded' } });
+    assert.deepEqual(f.probes, [...probes,...probes]);
+    assert.deepEqual(f.dispatches, [slot(G,'bridge'),slot(R,'main'),slot(P,'main'),'controller',
+        slot(P,'main'),slot(R,'main'),slot(G,'bridge'),'controller']);
+    assert.deepEqual(f.effects.slice(8), ['carrier:registration:final','status','remove:portal','remove:reserve','remove:gateway',
+        'controller:remove','carrier:listener','carrier:dialer','carrier:registration',
+        'carrier:listener:final','carrier:dialer:final','carrier:registration:final']);
+    assert.equal(f.readController().config, null);
+    assert.deepEqual(f.publications, ['subscriptions','topology','subscriptions','topology']);
+    assert.equal(f.getSnapshot()._id, ANCHOR);
+    assert.equal(f.store.current.links.has(INGRESS), false);
+    assert.equal(f.store.current.links.has(EGRESS), false);
+    assert.equal(f.store.current.links.get(ANCHOR).rebuildAppliedRelayReserve, null);
+    assert.deepEqual([SIBLING,SIBLING_EXIT,EXIT].map(key=>plainCopy(f.store.current.links.get(key))), f.sibling);
+    assert.deepEqual(primaryDialers(f.runtime.get(slot(G,'bridge')).bytes), originalDialers);
+    for (const [key,row] of f.runtime) {
+        if (![slot(P,'main'),slot(R,'main'),slot(G,'bridge')].includes(key)) {
+            assert.deepEqual(row, { bytes:f.original.get(key), generation:1 });
+        }
+    }
+    const retainedPortalRoute = config => JSON.parse(config).routing.rules.find(row=>row.domain?.includes('domain:sibling.invalid'));
+    assert.deepEqual(retainedPortalRoute(f.runtime.get(slot(P,'main')).bytes), retainedPortalRoute(f.original.get(slot(P,'main'))));
+    assert.deepEqual(new Set(f.contacts), new Set([P,R,G]));
+    assert.equal(f.store.commits.length, 2);
+    assert.equal(f.store.owner, undefined);
+});
+
+test('mounted fixed IPv6 TCP denial refuses Preview and a previously allowed Confirm without mutation', async t => {
+    const fault = { dualPrimary:true };
+    const f = await fixture(t, fault);
+    const original = reserveEstate(f);
+    const authFailed = await f.preview(ANCHOR, { session:{} });
+    assert.equal(authFailed.status, 401);
+    const csrfFailed = await f.preview(ANCHOR, { headers:{'x-csrf-token':'invalid'} });
+    assert.equal(csrfFailed.status, 403);
+    assert.equal(csrfFailed.body.code, 'CSRF_TOKEN_INVALID');
+    assert.deepEqual(f.contacts, []);
+
+    const token = allowed(await f.preview());
+    const probes = fixedIpv6Probe(EGRESS,R,G,'2001:db8::3');
+    assert.deepEqual(f.probes, probes);
+    fault.tcpDenied = EGRESS;
+    const denied = await f.preview();
+    assert.equal(denied.status, 409, JSON.stringify(denied));
+    assert.equal(denied.body.error.code, 'REBUILD_IPV6_TCP_UNAVAILABLE');
+    assert.equal(denied.body.previewId, undefined);
+    assert.deepEqual(f.probes, [...probes,...probes]);
+
+    const confirm = await f.apply(token);
+    assert.equal(confirm.status, 409);
+    assert.equal(confirm.body.error.code, 'REBUILD_IPV6_TCP_UNAVAILABLE');
+    assert.deepEqual(f.probes, [...probes,...probes,...probes]);
+    assert.equal(f.pendingProbes.size, 0);
+    assert.deepEqual(reserveEstate(f), original);
+    assert.deepEqual(f.effects, []);
+    assert.deepEqual(f.dispatches, []);
+    assert.deepEqual(f.publications, []);
+    assert.deepEqual(f.businessWrites, []);
+    assert.equal(f.store.commits.length, 0);
+    assert.equal(f.store.owner, undefined);
+    assert.ok([P,M,R,G,S,T].every(nodeId=>!nodeLockVerifier(nodeId)()));
+});
 
 test('another chain with a separate card for the selected physical host refuses before SSH',async t=>{
     const f=await fixture(t);
