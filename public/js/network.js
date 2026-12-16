@@ -860,6 +860,7 @@
             if (!e?.data || !visibleNodeIds.has(e.data.source) || !visibleNodeIds.has(e.data.target)) continue;
             if (confirmedDeletions.has(e.data.linkId) && !listedLinkIds.has(e.data.linkId)) continue;
             const link = _allLinks.find(link => link._id === e.data.linkId);
+            const hadPathEvidence = rebuild && linkState?.hasPathObservation(e.data);
             const projection = {};
             if (link) for (const key of ['routeState', 'tunnelState', 'pppReadiness',
                 'xrayReadiness', 'clientReadiness', 'appliedOperationId', 'desiredVersion', 'lifecycle']) projection[key] = link[key];
@@ -881,10 +882,10 @@
                 Object.assign(edgeData, { tunnelState: 'unknown', routeState: 'unknown', latencyMs: null,
                     observationExpiresAt: undefined, clientReadiness: undefined, xrayReadiness: undefined, appliedOperationId: undefined });
             }
-            const pathEvidence = rebuild && linkState?.hasPathObservation(edgeData);
+            const pathEvidence = hadPathEvidence && !edgeData.tunnelVerification && edgeData.tunnelTransport !== 'kcp';
             if (pathEvidence || (rebuild && !edgeData.isInternetEdge && edgeData.mode !== 'forward' && edgeData.status === 'online')) {
                 // Two parallel reads can straddle a cut or edit. Both must
-                // still say online; use the earlier of the two deadlines.
+                // agree on the observed status. Use the earlier deadline.
                 const agreed = link?.status === edgeData.status && (!pathEvidence ||
                     (linkState.hasPathObservation(link) && link.activeFamily === edgeData.activeFamily));
                 edgeData.observationExpiresAt = agreed
@@ -894,6 +895,8 @@
                     edgeData.tunnelState = 'unknown';
                     edgeData.activeFamily = null;
                     edgeData.lastHealthCheck = null;
+                } else if (pathEvidence && edgeData.status === 'offline') {
+                    edgeData.tunnelState = 'down';
                 }
                 edgeData = expireReverseStatus(edgeData);
             }

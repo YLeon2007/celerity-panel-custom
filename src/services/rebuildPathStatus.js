@@ -182,8 +182,8 @@ async function readPathStatus({ Link, Node, linkId }) {
     }
 }
 
-// The scheduled reader owns a short, pinned socket. It exposes only the fixed
-// machine identity read and controller status requests to the sweep.
+// The scheduled reader owns a short, pinned socket. The receiver checks the
+// machine ID in each status frame on that connection.
 async function readPathSource({ Node, sourceNodeId, subjects, allowed }) {
     const readings = new Map();
     try {
@@ -214,16 +214,14 @@ async function readPathSource({ Node, sourceNodeId, subjects, allowed }) {
             exec = await ssh.connectDirectOnce(2500, async () => canRead() && await verify() && canRead());
             const read = (command, options) => {
                 if (!canRead()) throw new Error('REBUILD_PATH_STATUS_UNAVAILABLE');
-                return exec(command, { ...options, timeout: Math.min(options.timeout, remaining()) });
+                return exec(command, { ...options, timeout: Math.min(options.timeout, remaining()) }, canRead);
             };
-            const id = await read('/usr/bin/head -c 34 /etc/machine-id', { timeout: 1500, maxOutputBytes: 34 });
-            if (id?.code !== 0 || id.stderr !== '' || ![machineId, `${machineId}\n`].includes(id.stdout)) return readings;
-            const { status } = require('./rebuildPathController').createPathController({ execPinned: read, machineId, verify: canRead });
+            const { observeStatus } = require('./rebuildPathController').createPathController({ execPinned: read, machineId, verify: canRead });
             for (const subject of subjects) {
                 if (!canRead()) break;
                 const checkedAt = new Date();
                 try {
-                    const raw = await status(subject.groupId);
+                    const raw = await observeStatus(subject.groupId);
                     readings.set(subject.groupId, { status: projectPathStatus(raw, Date.now(), Boolean(subject.reserve)), checkedAt });
                 } catch { /* A failed read is not a negative observation. */ }
             }

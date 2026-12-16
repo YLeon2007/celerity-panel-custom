@@ -49,7 +49,7 @@ const pathObservationSchema = new mongoose.Schema({
     version: { type: Number, enum: [1], required: true },
     generation: { type: String, match: /^[a-f0-9]{64}$/, required: true },
     observedAt: { type: Date, required: true },
-    controller: { type: String, enum: ['running', 'stopped'], required: true },
+    controller: { type: String, enum: ['running', 'stopped', 'unknown'], required: true },
     activePathId: { type: String, enum: ['v6', 'v4', null] },
     activeFamily: { type: Number, enum: [6, 4, null] },
     paths: { type: [new mongoose.Schema({

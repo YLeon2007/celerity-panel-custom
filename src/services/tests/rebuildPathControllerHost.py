@@ -321,7 +321,7 @@ class HostTests(unittest.TestCase):
 
     def request(self, op='inspect', **fields):
         reply = host.request(dict(op=op, machineId=MACHINE, **fields))
-        if op == 'status':
+        if op in ('status', 'observe-status'):
             self.assertEqual(reply['groupId'], fields['groupId'])
             return reply['status']
         return reply
@@ -330,6 +330,18 @@ class HostTests(unittest.TestCase):
         return self.request('change', expected=before,
                             target=dict(generation=revision * 32, config=config, enabled=enabled, running=running,
                                         release=release if config is not None else None))
+
+    def test_observation_uses_no_host_lock_and_discards_a_racing_generation(self):
+        self.change(self.request(), '1', CONFIG)
+        self.calls.clear()
+        with patch.object(host.fcntl, 'flock', side_effect=AssertionError('unexpected host lock')):
+            self.assertEqual(self.request('observe-status', groupId=GROUP_ID), runtime.status_for(GROUP, 'running'))
+        self.assertEqual(self.calls, [])
+        opening = host.inspect(BOOT, host.unit_paths())
+        closing = dict(opening[0], generation='b' * 32), opening[1]
+        with patch.object(host, 'inspect', side_effect=[opening, closing]):
+            with self.assertRaisesRegex(host.Refused, 'stale'):
+                self.request('observe-status', groupId=GROUP_ID)
 
     def test_install_reboot_remove_and_inverse(self):
         before = self.request()

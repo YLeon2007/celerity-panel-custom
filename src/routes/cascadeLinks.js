@@ -359,8 +359,10 @@ function projectLinkLifecycle(link, rebuild = false) {
     link = projectLinkHealth(link, rebuild);
     const { applicationState, routeState, tunnelState, clientReadiness, pppReadiness, xrayReadiness, ...publicLink } = publicCascadeLink(link);
     const deleting = link.lifecycle?.state === 'deleting' || (rebuild && link.rebuildDelete === true);
-    const missingApplyReceipt = rebuild && isReverse(link) && link.status === 'deployed' && !hasApplyReceipt;
-    const applied = kcp ? link.tunnelVerification === 'mkcp_runtime_unsupported' : CONFIRMED_DEPLOYED_LINK_STATUSES.has(link.status);
+    const pathOffline = pathGroup && link.status === 'offline' && tunnelState === 'down' && Number.isSafeInteger(link.observationExpiresAt);
+    const missingApplyReceipt = rebuild && isReverse(link) && (link.status === 'deployed' || pathOffline) && !hasApplyReceipt;
+    const applied = kcp ? link.tunnelVerification === 'mkcp_runtime_unsupported'
+        : pathOffline || CONFIRMED_DEPLOYED_LINK_STATUSES.has(link.status);
     // Lifecycle status is not a fresh client/route proof. In particular, never
     // reconstruct a complete applied path from mutable desired neighbours.
     return { ...publicLink, ...exit,
@@ -371,7 +373,7 @@ function projectLinkLifecycle(link, rebuild = false) {
                 : applied ? 'applied'
                     : ['offline', 'error'].includes(link.status) ? 'reconcile_required' : 'not_applied',
         routeState: 'unknown',
-        tunnelState: pathGroup ? tunnelState : link.status === 'online' ? 'connected' : link.status === 'offline' ? 'disconnected' : 'unknown',
+        tunnelState: link.status === 'online' ? 'connected' : link.status === 'offline' ? 'disconnected' : 'unknown',
     };
 }
 

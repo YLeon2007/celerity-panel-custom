@@ -425,9 +425,9 @@ def finish_transition(state):
         sync_dir(DIRECTORY.parent)
 
 
-def status(boot, paths, group_id):
+def status(boot, paths, group_id, opening=None):
     require(matches(HEX24, group_id), 'invalid')
-    before, properties = inspect(boot, paths)
+    before, properties = opening if opening is not None else inspect(boot, paths)
     config = before['config']
     group = next((g for g in config['groups'] if g['groupId'] == group_id), None) if config else None
     if not group:
@@ -481,6 +481,16 @@ def request(frame):
     require(type(frame) is dict, 'invalid')
     op, machine_id = frame.get('op'), frame.get('machineId')
     boot = identity(machine_id)
+    if op == 'observe-status':
+        require(keys(frame, 'op', 'machineId', 'groupId') and matches(HEX24, frame['groupId']), 'invalid')
+        paths = unit_paths()
+        # An interrupted advisory SSH read can outlive its socket. Use stable
+        # opening and closing generations without acquiring a writer flock.
+        opening = inspect(boot, paths)
+        result = status(boot, paths, frame['groupId'], opening)
+        require(identity(machine_id) == boot, 'identity')
+        require(inspect(boot, paths) == opening, 'stale')
+        return dict(groupId=frame['groupId'], status=result)
     require(op in ('inspect', 'preflight', 'change', 'status'), 'invalid')
     paths = unit_paths()
     directory(SYSTEMD)

@@ -61,9 +61,24 @@ test('projects only current controller evidence and keeps the observation privat
     assert.ok(!Object.hasOwn(detached, 'rebuildPathObservation'));
 });
 
-test('reverse sweep shares one attested controller session per source and publishes only fenced path observations', async t => {
-    const docs = [row(1), row(2), row(3, id(33)), row(4)];
-    docs[3].rebuildAppliedPathGroup = undefined;
+test('the link list keeps an applied dual link applied when both channels fail', async () => {
+    const { readLinkSnapshot } = require('../../routes/cascadeLinks');
+    const link = { ...row(1), rebuildApplied: { mode: 'reverse' } };
+    link.rebuildPathObservation = { version: 1, generation: pathObservationSubject(link).generation,
+        observedAt: new Date(), controller: 'running', activePathId: null, activeFamily: null, paths: paths(false, false) };
+    const query = { select() { return this; }, populate() { return this; }, sort() { return this; }, async lean() { return [link]; } };
+    const { links: [dto] } = await readLinkSnapshot({ Link: { find: () => query }, rebuild: true,
+        revisions: { revision: 1, deployedRevision: 1 } });
+    assert.equal(dto.status, 'offline');
+    assert.equal(dto.applicationState, 'applied');
+    assert.equal(dto.tunnelState, 'disconnected');
+    assert.ok(Number.isSafeInteger(dto.observationExpiresAt));
+    assert.ok(!Object.hasOwn(dto, 'rebuildPathObservation'));
+});
+
+test('reverse sweep shares one pinned controller session per source and publishes only fenced path observations', async t => {
+    const docs = [row(1), row(2), row(3, id(33)), row(4), row(5)];
+    docs[4].rebuildAppliedPathGroup = undefined;
     const now = new Date(Date.now() - 500);
     const card = nodeId => ({ _id: nodeId, active: true, type: 'xray', cascadeRole: 'relay', ip: '192.0.2.2',
         ssh: { hostKeySha256: '1'.repeat(64), machineId: '2'.repeat(32), username: 'synthetic', password: 'synthetic' } });
@@ -93,21 +108,20 @@ test('reverse sweep shares one attested controller session per source and publis
         assert.equal(timeout, 2500);
         assert.equal(await allow(), true);
         const node = this.node;
-        const exec = async (command, options) => {
+        const exec = async (command, options, verify) => {
+            assert.match(command, /^exec \/usr\/bin\/timeout -k 2s 4s /);
             assert.ok(options.timeout > 0 && options.timeout <= 6000);
-            if (command === '/usr/bin/head -c 34 /etc/machine-id') {
-                calls.push(['attest', node._id]);
-                return { code: 0, stderr: '', stdout: '2'.repeat(32) + '\n' };
-            }
+            assert.ok(await verify());
             const frame = JSON.parse(options.stdin);
             const { groupId } = frame;
-            assert.deepEqual(frame, { op: 'status', groupId, machineId: '2'.repeat(32) });
+            assert.deepEqual(frame, { op: 'observe-status', groupId, machineId: '2'.repeat(32) });
             calls.push(['status', groupId]);
             if (groupId === id(3)) throw new Error('private transport error');
-            const stopped = groupId === id(2);
-            const status = { controller: stopped ? 'stopped' : 'running', lastSwitchAt: null,
-                observedAt: stopped ? null : now.toISOString(), activeFamily: stopped ? null : 4,
-                paths: [{ family: 6, ok: stopped ? null : false }, { family: 4, ok: stopped ? null : true }] };
+            const controller = groupId === id(2) ? 'stopped' : groupId === id(4) ? 'unknown' : 'running';
+            const sampled = controller === 'running';
+            const status = { controller, lastSwitchAt: null,
+                observedAt: sampled ? now.toISOString() : null, activeFamily: sampled ? 4 : null,
+                paths: [{ family: 6, ok: sampled ? false : null }, { family: 4, ok: sampled ? true : null }] };
             return { code: 0, stderr: '', stdout: JSON.stringify({ groupId, status }) + '\n' };
         };
         exec.dispose = async () => { calls.push(['close', node._id]); };
@@ -117,14 +131,16 @@ test('reverse sweep shares one attested controller session per source and publis
         readSource: (nodeId, subjects, allowed) => pathStatus.readPathSource({ Node, sourceNodeId: nodeId, subjects, allowed }) });
     const observer = createReverseObserver({ Link, Node, sweepPaths, request() { assert.fail('single-family probe'); } });
     await observer.sweep();
-    assert.deepEqual(calls.filter(([name]) => name === 'attest').map(([, key]) => key).sort(), [source, id(33)]);
-    assert.deepEqual(calls.filter(([name]) => name === 'status').map(([, key]) => key).sort(), [id(1), id(2), id(3)]);
+    assert.deepEqual(calls.filter(([name]) => name === 'close').map(([, key]) => key).sort(), [source, id(33)]);
+    assert.deepEqual(calls.filter(([name]) => name === 'status').map(([, key]) => key).sort(), [id(1), id(2), id(3), id(4)]);
     assert.equal(calls.filter(([name]) => name === 'close').length, 2);
-    assert.deepEqual(writes.map(([key]) => key), [id(1), id(2)]);
+    assert.deepEqual(writes.map(([key]) => key), [id(1), id(2), id(4)]);
     assert.deepEqual(writes[0][1], { version: 1, generation: pathObservationSubject(docs[0]).generation,
         observedAt: now, controller: 'running', activePathId: 'v4', activeFamily: 4, paths: paths(false, true) });
     assert.equal(writes[1][1].controller, 'stopped');
     assert.equal(writes[1][1].activeFamily, null);
+    assert.equal(writes[2][1].controller, 'unknown');
+    assert.equal(projectLinkHealth({ ...docs[3], rebuildPathObservation: writes[2][1] }, true).status, 'deployed');
 });
 
 test('the link table and map show the localized active family until the observation expires', () => {

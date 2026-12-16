@@ -25,7 +25,8 @@
     const busy = link => ['deleting', 'applying'].includes(link.applicationState) || link.status === 'syncing';
     const applyErrorOf = link => knownErrors.get(link.applyErrorCode || link.lastError);
     const hasPathObservation = link => [4, 6].includes(link?.activeFamily) ||
-        (link?.status === 'offline' && link.tunnelState === 'down' && Number.isSafeInteger(link.observationExpiresAt));
+        (link?.status === 'offline' && ['down', 'disconnected'].includes(link.tunnelState)
+            && Number.isSafeInteger(link.observationExpiresAt));
     const pathDeadline = (link, now) => hasPathObservation(link) && fresh(link.observationExpiresAt, REVERSE_WINDOW, now)
         ? link.observationExpiresAt : null;
     function pathOnlineKey(link, now = Date.now()) {

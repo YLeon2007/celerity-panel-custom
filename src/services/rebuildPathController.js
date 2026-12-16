@@ -62,6 +62,7 @@ const payload = deflateSync(program).toString('base64');
 const bootstrap = `import base64, zlib; exec(zlib.decompress(base64.b64decode('${payload}')))`;
 const command = seconds => `exec /usr/bin/timeout -k 2s ${seconds}s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -S -c ${quote(bootstrap)}`;
 const readCommand = command(18);
+const observeCommand = command(4);
 const writeCommand = command(115);
 if (Buffer.byteLength(writeCommand) >= 65536) throw new Error('Path controller receiver exceeds SSH command limit');
 
@@ -219,11 +220,11 @@ function createPathController({ execPinned, machineId, verify, onDispatch } = {}
     function options(frame, timeout) {
         return { stdin: JSON.stringify({ ...frame, machineId }) + '\n', timeout, maxOutputBytes: 65536 };
     }
-    async function read(frame, validate) {
+    async function read(frame, validate, receiver = readCommand, timeout = 21000) {
         await guard();
         let data;
         try {
-            const reply = await execPinned(readCommand, options(frame, 21000));
+            const reply = await execPinned(receiver, options(frame, timeout));
             const detail = refusal(reply);
             if (detail) throw error(unavailable, { detail });
             data = validate(decode(reply));
@@ -306,14 +307,16 @@ function createPathController({ execPinned, machineId, verify, onDispatch } = {}
             after.running !== (after.config !== null) || after.enabled !== after.running) throw error(invalid);
         return change(after, before);
     }
-    async function status(groupId) {
+    async function readStatus(op, groupId, receiver, timeout) {
         if (!groupIdValid(groupId)) throw error(invalid);
-        return read({ op: 'status', groupId }, reply => {
+        return read({ op, groupId }, reply => {
             if (!exact(reply, 'groupId', 'status') || reply.groupId !== groupId) throw error(unavailable);
             return publicStatus(reply.status);
-        });
+        }, receiver, timeout);
     }
-    return { inspect, preflight, apply, rollback, status };
+    return { inspect, preflight, apply, rollback,
+        status: groupId => readStatus('status', groupId),
+        observeStatus: groupId => readStatus('observe-status', groupId, observeCommand, 6000) };
 }
 
 module.exports = { CONTROLLER_RELEASE, createPathController, planPathController };

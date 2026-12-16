@@ -109,6 +109,10 @@ test('rebuild map expires reverse evidence and rejects an old green graph after 
     assert.equal(run({ ...edgeData, mode: 'forward' }, {}).status, 'online');
     assert.equal(run({ ...edgeData, isInternetEdge: true }, {}).status, 'online');
     assert.equal(run({ ...edgeData, observationExpiresAt: undefined }, {}, stamp, false).status, 'online');
+    const offline = { ...edgeData, status: 'offline', tunnelState: 'down' };
+    assert.equal(run(offline, { ...offline, tunnelState: 'disconnected' }).status, 'offline');
+    assert.equal(run(offline, { status: 'deployed', tunnelState: 'unknown' }).status, 'deployed');
+    assert.equal(run(offline, { ...offline, tunnelState: 'disconnected' }, offline.observationExpiresAt).status, 'deployed');
 });
 
 test('an already open rebuild map and drawer expire without a refresh', () => {

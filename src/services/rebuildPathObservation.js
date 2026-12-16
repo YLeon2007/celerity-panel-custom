@@ -37,14 +37,14 @@ function projectPathObservation(row, now, maxAgeMs) {
 }
 
 function fromReading(subject, { status, checkedAt }) {
-    const stopped = status.controller === 'stopped';
-    if (!stopped && (status.controller !== 'running' || !status.observedAt || status.paths.every(path => path.ok === null))) return;
-    const observedAt = stopped ? checkedAt : new Date(status.observedAt);
-    const activeFamily = stopped ? null : status.activeFamily;
-    return { version: 1, generation: subject.generation, observedAt, controller: status.controller,
+    const sampled = status.controller === 'running' && status.observedAt && status.paths.some(path => path.ok !== null);
+    const observedAt = sampled ? new Date(status.observedAt) : checkedAt;
+    const activeFamily = sampled ? status.activeFamily : null;
+    const controller = sampled ? 'running' : status.controller === 'stopped' ? 'stopped' : 'unknown';
+    return { version: 1, generation: subject.generation, observedAt, controller,
         activePathId: activeFamily === null ? null : `v${activeFamily}`, activeFamily,
         paths: families.map(family => ({ pathId: `v${family}`, family,
-            ok: stopped ? null : status.paths.find(path => path.family === family)?.ok ?? null })) };
+            ok: sampled ? status.paths.find(path => path.family === family)?.ok ?? null : null })) };
 }
 
 function createPathObservationSweep({ Link, readSource, withIdleSource }) {
