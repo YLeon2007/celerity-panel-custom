@@ -50,6 +50,19 @@ class FakeApi:
 
 
 class SelectionTests(unittest.IsolatedAsyncioTestCase):
+    def test_relay_failover_requires_eight_consecutive_misses(self):
+        selector = runtime.Selection(relay_config()['groups'][0])
+        for miss in range(1, 8):
+            self.assertEqual(selector.choose('relay-primary', {'primary': False, 'reserve': True}, miss),
+                             'relay-primary', f'miss {miss}')
+        self.assertEqual(selector.choose('relay-primary', {'primary': False, 'reserve': True}, 8),
+                         'relay-reserve')
+
+    def test_family_failover_requires_two_consecutive_misses(self):
+        selector = runtime.Selection(GROUP)
+        self.assertEqual(selector.choose('v6-original', {'v6': False, 'v4': True}, 1), 'v6-original')
+        self.assertEqual(selector.choose('v6-original', {'v6': False, 'v4': True}, 2), 'original')
+
     def test_two_probes_fit_failover_budget(self):
         self.assertEqual(runtime.FAILURES, 2)
         # Loss just after a successful probe, without API and scheduler latency.
@@ -117,14 +130,15 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
             return await runtime.observe(selector, api, check, lambda: t, lambda: f'at-{t}')
 
         cases = [
-            (0, True, True, 'primary'), (1, False, True, 'primary'), (2, False, True, 'reserve'),
-            (3, True, True, 'reserve'), (4, False, True, 'reserve'), (5, True, True, 'reserve'),
-            (7, True, True, 'reserve'), (8, True, True, 'primary'), (9, False, False, 'primary'),
-            (10, False, False, None),
+            (0, True, True, 'primary'),
+            *((t, False, True, 'primary') for t in range(1, 8)),
+            (8, False, True, 'reserve'), (9, True, True, 'reserve'), (10, False, True, 'reserve'),
+            (11, True, True, 'reserve'), (13, True, True, 'reserve'), (14, True, True, 'primary'),
+            *((t, False, False, 'primary') for t in range(15, 22)), (22, False, False, None),
         ]
         with redirect_stdout(io.StringIO()) as journal:
             for t, primary, reserve, active in cases:
-                if t == 7:
+                if t == 13:
                     api.target = None  # An Xray restart cleared the override.
                 result = await sample(t, primary, reserve)
                 self.assertEqual(result['activePathId'], active)
@@ -134,9 +148,9 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(api.target, 'relay-' + active if active else None)
         events = [runtime.decode(line) for line in journal.getvalue().splitlines()]
         self.assertEqual([(event['at'], event['pathId']) for event in events],
-                         [('at-0', 'primary'), ('at-2', 'reserve'), ('at-8', 'primary'), ('at-10', None)])
+                         [('at-0', 'primary'), ('at-8', 'reserve'), ('at-14', 'primary'), ('at-22', None)])
         api.unavailable = True
-        self.assertEqual(await sample(11, True, True), dict(activePathId=None, activeFamily=None, lastSwitchAt=None,
+        self.assertEqual(await sample(23, True, True), dict(activePathId=None, activeFamily=None, lastSwitchAt=None,
                          observedAt=None, controller='running', paths=[dict(pathId=role, family=6, ok=None)
                                                                         for role in ('primary', 'reserve')]))
 

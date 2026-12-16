@@ -26,6 +26,8 @@ PERIOD = 0.625
 PROBE_TIMEOUT = 0.55
 API_TIMEOUT = 1.6
 FAILURES = 2
+# Let a downstream dual-stack controller recover before selecting a different relay.
+RELAY_FAILURES = 8
 FRESH_SEC = 8
 IDENT = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}')
 HEX24 = re.compile(r'[0-9a-f]{24}')
@@ -293,7 +295,8 @@ class Selection:
             if checks[old['pathId']]:
                 active = old
         available = [path for path in self.paths if checks[path['pathId']]]
-        if active is None or self.misses[active['pathId']] >= FAILURES:
+        failures = RELAY_FAILURES if has_relay_ids(self.paths) else FAILURES
+        if active is None or self.misses[active['pathId']] >= failures:
             return available[0]['tag'] if available else None
         for path in available:
             if path['priority'] >= active['priority']:
