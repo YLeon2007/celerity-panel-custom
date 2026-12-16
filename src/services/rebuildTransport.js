@@ -63,7 +63,9 @@ function familyReserveSelector(scope,profile){
 }
 const familyRefusals=new Set(['input','machine','host-lock','main-writer','unit','preimage','family-delta','primary-probe','stage','xray-test','publish','hot-preflight']);
 const familyPublishedFailures=new Set(['readback','restart','activation']);
-const hotReserveFailures=new Set(require('./rebuildReserveActivationDiagnostic').hotReserveStages);
+const {familyInspectStages,hotReserveStages}=require('./rebuildReserveActivationDiagnostic');
+const familyInspectRefusals=new Set(familyInspectStages);
+const hotReserveFailures=new Set(hotReserveStages);
 const familyReply=(steps,result)=>{
     const match=typeof result?.stdout==='string'&&/^STEP:([a-z-]+)\n(?![\s\S])/.exec(result.stdout);
     return result?.stderr===''&&match&&steps.has(match[1])?`STEP:${match[1]}`:undefined;
@@ -1552,13 +1554,19 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         ...(authority?.verifyMainBinding&&{openMainWindow:options=>openMainWindow(options),
             openOrdinaryScopedMainWindow:options=>openMainWindow(options,true),openOrdinaryScopedReadWindow}),
         ...(familyAuthority&&{pathController,replaceFamilyProfile:input=>measure('profile-activation-rpc',node,()=>replaceFamilyProfile(input),{incomplete:true}),
-            async inspectFamilyProfile({profile,before,generation,scope}){
+            async inspectFamilyProfile({profile,before,generation,scope,onRefusal}){
                 if(!['main','bridge'].includes(profile)||!Buffer.isBuffer(before)||!familyGeneration.test(generation))return false;
                 const selector=scope===undefined?undefined:familyReserveSelector(scope,profile);
                 if(scope!==undefined&&!selector?.endsWith(':hot-portal'))return false;
                 const reply=await runOrdinaryScopedRead(familyCommand(profile,authority.machineId,generation,before,undefined,selector),
                     {timeout:15000,maxOutputBytes:256});
-                if(reply?.code===70&&familyReply(familyRefusals,reply)==='STEP:main-writer')return 'main-writer';
+                if(reply?.code===70){
+                    const detail=familyReply(familyInspectRefusals,reply);
+                    if(detail){
+                        try { onRefusal?.(detail); } catch { /* Observation does not change the verdict. */ }
+                        if(detail==='STEP:main-writer')return 'main-writer';
+                    }
+                }
                 return reply?.code===0&&reply.stdout==='FAMILY:ok\n'&&reply.stderr==='';
             },
             async checkFamilyReadiness(input){

@@ -280,6 +280,23 @@ test('family preflight checks the running unit and agent without staging or rest
     assert.deepEqual(f.calls(),[]);
 });
 
+test('family inspection reports only the exact native refusal without changing its verdict', async t => {
+    const f = await fixture(t, 'main');
+    const details = [];
+    const check = before => f.transport.inspectFamilyProfile({ profile: 'main', before,
+        generation: stamp(f.path), onRefusal: step => details.push(step) });
+    assert.equal(await check(f.before), true);
+    assert.equal(await check(f.after), false);
+    f.mode('failed');
+    assert.equal(await check(f.before), false);
+    f.mode('agent-active');
+    assert.equal(await check(f.before), 'main-writer');
+    f.flags.invalidReply = true;
+    assert.equal(await check(f.before), false);
+    assert.deepEqual(details, ['STEP:preimage', 'STEP:unit', 'STEP:main-writer']);
+    assert.deepEqual(f.calls(), []);
+});
+
 for (const profile of ['main', 'bridge']) {
     test(`replaces just ${profile}, preserves file metadata and rolls it back on the same pinned connection`, async t => {
         const f = await fixture(t, profile);

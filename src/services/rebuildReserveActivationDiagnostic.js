@@ -16,6 +16,7 @@ const codes = Object.freeze([
 ]);
 const roles = Object.freeze(['portal', 'reserve', 'gateway']);
 const fields = Object.freeze(['bootId', 'generation', 'config', 'running', 'enabled', 'release']);
+const familyInspectStages = Object.freeze(['input', 'machine', 'host-lock', 'main-writer', 'unit', 'preimage', 'hot-preflight']);
 const hotReserveStages = Object.freeze([
     'hot-verify-before', 'hot-inbounds', 'hot-reverse', 'hot-rules', 'hot-verify-after', 'hot-readback',
 ]);
@@ -23,10 +24,12 @@ const hotReserveStages = Object.freeze([
 function projectReserveActivationDiagnostic({ stage, code, role, profile, controllerDiff, detail } = {}) {
     if (!stages.includes(stage)) return;
     const changes = fields.filter(field => Array.isArray(controllerDiff) && controllerDiff.includes(field));
+    const detailStages = stage === 'profile-inspect-runtime' ? familyInspectStages
+        : stage === 'profile-replace' && role === 'portal' ? hotReserveStages : [];
     return { stage, code: codes.includes(code) ? code : 'UNCLASSIFIED',
         ...(roles.includes(role) && { role }), ...(['main', 'bridge'].includes(profile) && { profile }),
-        ...(stage === 'profile-replace' && role === 'portal' && hotReserveStages.some(value => detail === `STEP:${value}`) && { detail }),
+        ...(detailStages.some(value => detail === `STEP:${value}`) && { detail }),
         ...(changes.length && { controllerDiff: changes }) };
 }
 
-module.exports = { projectReserveActivationDiagnostic, hotReserveStages };
+module.exports = { projectReserveActivationDiagnostic, familyInspectStages, hotReserveStages };
