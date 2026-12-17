@@ -3,6 +3,7 @@
  */
 
 const router = require('express').Router();
+const { MulterError } = require('multer');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
@@ -217,20 +218,37 @@ router.post('/backup', async (req, res) => {
     }
 });
 
+const parseBackupUpload = backupUpload.single('backup');
+
+function acceptBackupUpload(req, res, next) {
+    parseBackupUpload(req, res, error => {
+        if (error?.code === 'BACKUP_UPLOAD_INVALID_TYPE') {
+            return res.status(400).json({ error: error.message });
+        }
+        if (error instanceof MulterError) {
+            if (error.code === 'LIMIT_FILE_SIZE') {
+                return res.status(413).json({ error: 'Backup file is too large.' });
+            }
+            return res.status(400).json({ error: 'Expected one file in the backup field.' });
+        }
+        next(error);
+    });
+}
+
 // POST /panel/restore
-router.post('/restore', backupUpload.single('backup'), async (req, res) => {
+router.post('/restore', acceptBackupUpload, async (req, res) => {
     if (!req.file) {
         return res.status(400).json({ error: 'Файл backup не загружен' });
     }
 
     try {
         await backupService.restoreUploadedBackup(req.file.path, req.file.originalname);
-        res.json({ success: true, message: 'База данных успешно восстановлена' });
     } catch (error) {
-        sendRestoreError(res, error);
+        return sendRestoreError(res, error);
     } finally {
         await fsp.unlink(req.file.path).catch(() => {});
     }
+    res.json({ success: true, message: 'База данных успешно восстановлена' });
 });
 
 module.exports = router;

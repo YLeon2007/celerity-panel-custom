@@ -32,7 +32,7 @@ const backupUpload = multer({
         if (file.originalname.endsWith('.tar.gz') || file.originalname.endsWith('.tgz')) {
             cb(null, true);
         } else {
-            cb(new Error('Only .tar.gz or .tgz files are allowed'));
+            cb(Object.assign(new Error('Only .tar.gz or .tgz files are allowed'), { code: 'BACKUP_UPLOAD_INVALID_TYPE' }));
         }
     }
 });

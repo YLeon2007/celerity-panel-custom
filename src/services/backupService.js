@@ -51,19 +51,26 @@ function isBackupKeyForPrefix(key, prefix) {
     return BACKUP_FILE_PREFIXES.some(filePrefix => key.startsWith(buildS3Key(normalizedPrefix, filePrefix))) && key.endsWith('.tar.gz');
 }
 
+function createS3Client(s3, secretAccessKey) {
+    const { S3Client } = require('@aws-sdk/client-s3');
+    return new S3Client({
+        region: s3.region || 'us-east-1',
+        endpoint: s3.endpoint || undefined,
+        credentials: { accessKeyId: s3.accessKeyId, secretAccessKey },
+        forcePathStyle: !!s3.endpoint,
+        // S3-compatible endpoints may only support standard PUT/GET framing.
+        ...(s3.endpoint ? {
+            requestChecksumCalculation: 'WHEN_REQUIRED',
+            responseChecksumValidation: 'WHEN_REQUIRED',
+        } : {}),
+    });
+}
+
 function getS3Client(settings) {
-    if (!s3Client && settings?.backup?.s3?.enabled) {
+    const s3 = settings?.backup?.s3;
+    if (!s3Client && s3?.enabled) {
         try {
-            const { S3Client } = require('@aws-sdk/client-s3');
-            s3Client = new S3Client({
-                region: settings.backup.s3.region || 'us-east-1',
-                endpoint: settings.backup.s3.endpoint || undefined,
-                credentials: {
-                    accessKeyId: settings.backup.s3.accessKeyId,
-                    secretAccessKey: cryptoService.decryptSafe(settings.backup.s3.secretAccessKey),
-                },
-                forcePathStyle: !!settings.backup.s3.endpoint, // for MinIO and similar
-            });
+            s3Client = createS3Client(s3, cryptoService.decryptSafe(s3.secretAccessKey));
         } catch (err) {
             logger.error(`[Backup] Failed to initialize S3 client: ${err.message}`);
             return null;
@@ -351,23 +358,15 @@ async function scheduledBackup() {
  * Test S3 connection
  */
 async function testS3Connection(s3Config) {
+    let client;
     try {
         const {
-            S3Client,
             HeadBucketCommand,
             PutObjectCommand,
             DeleteObjectCommand,
         } = require('@aws-sdk/client-s3');
-        
-        const client = new S3Client({
-            region: s3Config.region || 'us-east-1',
-            endpoint: s3Config.endpoint || undefined,
-            credentials: {
-                accessKeyId: s3Config.accessKeyId,
-                secretAccessKey: s3Config.secretAccessKey,
-            },
-            forcePathStyle: !!s3Config.endpoint,
-        });
+
+        client = createS3Client(s3Config, s3Config.secretAccessKey);
         
         await client.send(new HeadBucketCommand({ Bucket: s3Config.bucket }));
 
@@ -395,6 +394,8 @@ async function testS3Connection(s3Config) {
             success: false, 
             error: error.message,
         };
+    } finally {
+        client?.destroy();
     }
 }
 
