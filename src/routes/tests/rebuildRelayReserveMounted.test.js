@@ -84,6 +84,7 @@ async function fixture(t, fault = {}) {
         .map(row=>({...row,status:'pending',rebuildApplied:null,rebuildRelayReserveFor:ANCHOR}));
     const state = { node:S, status:'installed', desiredState:'installed', routingMode:'follow-relay', routingVersion:1,
         tproxyPort:39000, secretRevision:1, routeGroup:null, activePathKey:null };
+    const hasInstalledSibling = !dualPrimary || Boolean(fault.installedSibling);
     const store = dbModel(nodes, [...base,...owned], fault.commit ? 'commit' : undefined);
     const { db } = store.Link;
     const query = cb => ({ select(){return this;}, read(mode){assert.equal(mode,'primary');return this;},
@@ -104,7 +105,7 @@ async function fixture(t, fault = {}) {
         NodeModel.find(f).cast(NodeModel);
         return table('nodes',f,tx);
     }), findOne: f=>query(tx=>table('nodes',f,tx)[0]) };
-    const State = { db, find: f=>query(()=>!dualPrimary && matches(state,f)?[plainCopy(state)]:[]) };
+    const State = { db, find: f=>query(()=>hasInstalledSibling && matches(state,f)?[plainCopy(state)]:[]) };
     const snapshotStore = db.collection(COLLECTION);
     const insert = snapshotStore.insertOne.bind(snapshotStore);
     snapshotStore.insertOne = async (row,opts) => ({...await insert(row,opts),insertedId:row._id});
@@ -122,22 +123,33 @@ async function fixture(t, fault = {}) {
     }
     const getSnapshot = () => [...store.current[COLLECTION].values()].map(plainCopy)[0];
     const clear = () => { store.current.links.get(ANCHOR).rebuildRelayReserve=null; };
-    const composition = { nodes, links:await prepareLinks(Link,base,{env,privateInventory:true}),
-        followRelayStates:dualPrimary?[]:[state], controlPlaneAddresses:nodes.map(row=>row.ip), dialerVersions, panelTls };
-    const profiles = composeRebuildProfiles(composition);
-    const runtime = new Map(profiles.map(row=>[slot(row.nodeId,row.profile),{bytes:Buffer.from(JSON.stringify(row.config)),generation:1}]));
-    const rawPin = (node,profile) => sha(runtime.get(slot(node,profile)).bytes);
-    const settled = base.map(row=>({...row,rebuildApplied:appliedLink(row),rebuildAppliedMainSha256:rawPin(row.portalNode,'main'),
-        rebuildApplyEpoch:'e'.repeat(32), ...(row.pathGroup && { rebuildAppliedPathGroup:groupReceipt(row) })}));
-    for(const row of settled) store.current.links.set(row._id, copy(row));
     const scoped = sharedPortal ? new Set([P,M,G,S,T]) : new Set([P,M,G]);
     const snapshotNodes = nodes.filter(row=>scoped.has(row._id));
+    const controlCards = fault.installedSibling
+        ? nodes.filter(row=>scoped.has(row._id) || fault.siblingKnowsReserve && row._id===R) : nodes;
+    const composition = { nodes, links:await prepareLinks(Link,base,{env,privateInventory:true}),
+        followRelayStates:hasInstalledSibling?[state]:[], controlPlaneAddresses:controlCards.map(row=>row.ip), dialerVersions, panelTls };
+    const profiles = composeRebuildProfiles(composition);
+    const runtime = new Map(profiles.map(row=>[slot(row.nodeId,row.profile),{bytes:Buffer.from(JSON.stringify(row.config)),generation:1}]));
+    let installBaseMainSha256;
+    if (fault.installedSibling === 'direct') {
+        const siblingMain = runtime.get(slot(S,'main'));
+        siblingMain.bytes = Buffer.concat([siblingMain.bytes,Buffer.from('\n')]);
+        const baseMain = composeRebuildProfiles({...composition,followRelayStates:[]})
+            .find(row=>row.nodeId===S && row.profile==='main');
+        installBaseMainSha256 = sha(JSON.stringify(baseMain.config));
+    }
+    const rawPin = (node,profile) => sha(runtime.get(slot(node,profile)).bytes);
+    const settled = base.map(row=>({...row,rebuildApplied:appliedLink(row),
+        rebuildAppliedMainSha256:row.portalNode===S && installBaseMainSha256 || rawPin(row.portalNode,'main'),
+        rebuildApplyEpoch:'e'.repeat(32), ...(row.pathGroup && { rebuildAppliedPathGroup:groupReceipt(row) })}));
+    for(const row of settled) store.current.links.set(row._id, copy(row));
     const snapshotLinks = settled.filter(row=>scoped.has(row.portalNode) && scoped.has(row.bridgeNode));
     const snapshotProfiles = profiles.filter(row=>scoped.has(row.nodeId));
     store.current[COLLECTION].set(ANCHOR,copy({ ...createAppliedLinkScopeSnapshot({ nodes:snapshotNodes, links:snapshotLinks,
         observed:snapshotProfiles.map(({nodeId,profile})=>({nodeId,profile,sha256:rawPin(nodeId,profile)})),
         composition:{...composition,nodes:snapshotNodes,links:composition.links.filter(row=>scoped.has(row.portalNode) && scoped.has(row.bridgeNode)),
-            followRelayStates:sharedPortal && !dualPrimary?[state]:[]},candidates:snapshotProfiles }), testMetadata:{ retained:'yes' } }));
+            followRelayStates:sharedPortal && hasInstalledSibling?[state]:[]},candidates:snapshotProfiles }), testMetadata:{ retained:'yes' } }));
     store.current.links.get(ANCHOR).rebuildRelayReserve=marker;
     const original = new Map([...runtime].map(([key,row])=>[key,Buffer.from(row.bytes)]));
     const sibling = [SIBLING,SIBLING_EXIT,EXIT].map(key=>plainCopy(store.current.links.get(key)));
@@ -246,10 +258,12 @@ async function fixture(t, fault = {}) {
                     assert.equal(groupId,ANCHOR);
                     for (const [nodeId,profile] of [[P,'main'],[R,'main'],[G,'bridge']]) assert.ok(active.has(slot(nodeId,profile)));
                     effects.push('status'); if(fault.status) throw Error('status unavailable');
-                    const reserveFamily = dualPrimary ? 6 : 4;
-                    return {controller:'running',observedAt:new Date().toISOString(),activeFamily:fault.primaryDown ? reserveFamily : anchorFamily,
+                    const {paths} = controller.config.groups.find(group=>group.groupId===groupId);
+                    const primaryFamily = paths.find(path=>path.pathId==='primary').family;
+                    const reserveFamily = paths.find(path=>path.pathId==='reserve').family;
+                    return {controller:'running',observedAt:new Date().toISOString(),activeFamily:fault.primaryDown ? reserveFamily : primaryFamily,
                         activePathId:fault.primaryDown?'reserve':'primary',
-                        paths:[{pathId:'primary',family:anchorFamily,ok:!fault.primaryDown},{pathId:'reserve',family:reserveFamily,ok:true}]};
+                        paths:[{pathId:'primary',family:primaryFamily,ok:!fault.primaryDown},{pathId:'reserve',family:reserveFamily,ok:true}]};
                 }};
             },
         };
@@ -349,6 +363,43 @@ const reserveEstate = f => ({
     nodes:[...f.store.current.nodes.values()].map(row=>BSON.serialize(row)),
     snapshots:[...f.store.current[COLLECTION].values()].map(row=>BSON.serialize(row)),
     profiles:structuredClone(f.runtime), controller:f.readController(),
+});
+
+for (const [installedSibling,siblingKnowsReserve] of [['direct',false],['ordinary',false],['direct',true]]) {
+    test(`mounted reserve preserves ${installedSibling} follow-relay MAIN (reserve address already present: ${siblingKnowsReserve})`,async t=>{
+        const f = await fixture(t,{dualPrimary:true,primarySecurity:'reality',installedSibling,siblingKnowsReserve});
+        const key = slot(S,'main');
+        const opening = { ...f.runtime.get(key), bytes:Buffer.from(f.runtime.get(key).bytes) };
+        const readPin = () => f.getSnapshot().profiles.find(row=>row.nodeId===S && row.profile==='main');
+        const pin = readPin();
+        const rules = JSON.parse(opening.bytes).routing.rules.filter(row=>row.ip?.includes('192.0.2.5'));
+        assert.equal(rules.length,2);
+        assert.ok(rules.every(rule=>rule.ip.includes('192.0.2.3')===siblingKnowsReserve));
+        assert.equal(pin.sha256,sha(opening.bytes));
+        assert.equal(Boolean(pin.installBaseMainSha256),installedSibling==='direct');
+        for (const [action,operation] of [['add','e251ab5c-7fb0-4129-a6d4-98eae34c358b'],['remove','e1057315-0d3c-4bb5-ab80-a7cf878ab849']]) {
+            if (action==='remove') f.clear();
+            const token = allowed(await f.preview());
+            assert.equal(allowed(await f.apply(token,operation)),token);
+            assert.deepEqual(await f.status(operation),{status:200,body:{operationId:operation,status:'succeeded'}});
+            assert.deepEqual(f.runtime.get(key),opening);
+            assert.deepEqual(readPin(),pin);
+            assert.deepEqual(new Set(f.contacts),new Set([P,R,G]));
+        }
+        assert.deepEqual([SIBLING,SIBLING_EXIT,EXIT].map(key=>plainCopy(f.store.current.links.get(key))),f.sibling);
+    });
+}
+
+test('mounted reserve refuses an unproved installed sibling MAIN without writing',async t=>{
+    const f = await fixture(t,{dualPrimary:true,installedSibling:'direct'});
+    f.store.current[COLLECTION].get(ANCHOR).profiles.find(row=>row.nodeId===S && row.profile==='main').sha256 = 'b'.repeat(64);
+    const opening = reserveEstate(f);
+    const result = await f.preview();
+    assert.equal(result.status,409);
+    assert.equal(result.body.error.code,'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    assert.deepEqual(reserveEstate(f),opening);
+    assert.deepEqual(f.dispatches,[]);
+    assert.deepEqual(f.businessWrites,[]);
 });
 
 test('mounted reserve Add and Remove preserve the settled dual exit and P sibling', async t => {

@@ -109,7 +109,7 @@ test('versionless synthetic plans remain compatible and real replies require an 
     }
 });
 
-for (const installedRelease of ['1.6.67', '1.6.68']) test(`a controller installed by ${installedRelease} retains dual and reserve compatibility on upgrade`, async () => {
+for (const installedRelease of ['1.6.67', '1.6.68', '1.6.69']) test(`a controller installed by ${installedRelease} retains dual and reserve compatibility on upgrade`, async () => {
     for (const installedConfig of [config, relayConfig()]) {
         const before = { bootId, generation: '1'.repeat(32), config: installedConfig,
             running: true, enabled: true, release: installedRelease };

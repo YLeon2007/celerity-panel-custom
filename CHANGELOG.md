@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.6.70 — Резерв рядом с L2TP / Reserve alongside L2TP
+
+### RU
+
+- Добавление и снятие резерва сохраняют MAIN соседнего релея с установленным L2TP в режиме `follow-relay`. Проверка воспроизводит исходный профиль по сохранённому SHA-256, даже если новая карточка резерва расширяет список адресов компоненты.
+- Предпросмотр объясняет, когда нужно снять L2TP-допуск или подготовить резервный узел кнопкой «Применить» на его карточке.
+
+### EN
+
+- Adding or removing a reserve preserves the neighboring relay's MAIN with L2TP installed in `follow-relay` mode. The check reproduces the original profile against its recorded SHA-256 even when the new reserve card expands the component's address list.
+- Preview tells the operator when to revoke an L2TP grant or prepare the reserve node using Apply on its card.
+
 ## v1.6.69 — Резерв для REALITY и TLS / Reserve for REALITY and TLS
 
 ### RU

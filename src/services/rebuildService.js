@@ -234,6 +234,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         return {coreIdentities,endpointVersions,subscriberVersions};
     }
 
+    const controlPlaneFor = nodes => [...new Set([env.PANEL_DOMAIN,...nodes.flatMap(n=>[n.ip,n.domain])].filter(Boolean))];
+
     async function prepareComposition({nodes,links,ids,states,appliedRelayStates,endpointVersions,readBridgeMain,appliedBridgeClients,keyStore=Link}){
         const followRelayStates=appliedRelayStates??[...states.values()].map(row=>({...row,routingMode:'follow-relay',routingVersion:1}));
         const panelTls=panelTLS(), usersByNode=new Map();
@@ -243,7 +245,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             const users=await sync._getUsersForNode(node);
             usersByNode.set(String(node._id),users.filter(u=>u.xrayUuid));
         }
-        const controlPlaneAddresses=[...new Set([env.PANEL_DOMAIN,...nodes.flatMap(n=>[n.ip,n.domain])].filter(Boolean))];
+        const controlPlaneAddresses=controlPlaneFor(nodes);
         const prepared=await prepareLinks(keyStore,links,{env,privateInventory:true});
         // A bridge can serve its managed client interface with no assigned users.
         // Pass its presence to the generator without copying observed parameters.
@@ -1082,7 +1084,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const cores = await readCores();
                 const pins = await readReserveProfilePins(transports,opening.roles,{needsIdlePins:opening.needsIdlePins,preview:req.preview});
                 const idlePins = opening.needsIdlePins ? pins.filter(pin=>pin.nodeId===opening.reserveId) : undefined;
-                const plan = planRelayReserveScope({...input,snapshot,composition,idlePins});
+                const planInput = {...input,snapshot,idlePins,
+                    controlPlaneWithoutReserve:controlPlaneFor(nodes.filter(row=>String(row._id)!==opening.reserveId))};
+                const plan = planRelayReserveScope({...planInput,composition});
                 requireProof(pins.every(pin=>plan.profiles.some(row=>row.nodeId===pin.nodeId && row.profile===pin.profile &&
                     row.beforeSha256===pin.sha256)));
                 if (opening.needsIdlePins && owned.some(isIpv6Link)) {
@@ -1103,7 +1107,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     requireProof(sameReserveLinkRows(await checkedRows(),rows) && isDeepStrictEqual(await linkSnapshots.read({
                         nodes:opening.snapshotNodes,links:opening.snapshotLinks}),snapshot),'REBUILD_PREVIEW_CHANGED');
                     const next = await prepareComposition(compositionInput);
-                    requireProof(planRelayReserveScope({...input,snapshot,composition:next,idlePins}).binding===plan.binding &&
+                    requireProof(planRelayReserveScope({...planInput,composition:next}).binding===plan.binding &&
                         isDeepStrictEqual(await readCores(),cores) && !await hasStoredAccountExit(L2tpUser,activeStates,verifyOwner),
                     'REBUILD_PREVIEW_CHANGED');
                 };

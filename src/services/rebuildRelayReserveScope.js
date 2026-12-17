@@ -326,7 +326,7 @@ function planRelayReserveScope(input) {
         const shape = opening(input);
         const { snapshotNodes, snapshotLinks, adding, topology, ownedLinkIds, primaryDual, sibling } = shape;
         const { reserveRelayId, portalId, gatewayId, primaryExit, reserveIngress, reserveExit } = topology;
-        const { attached, detached } = preparedProfiles(input, shape);
+        let { attached, detached } = preparedProfiles(input, shape);
         const identities = nodes.map(node => {
             const { machineId, sshHostKeySha256 } = mainCardIdentity(node);
             need(machineId && sshHostKeySha256 && typeof node.ip === 'string' && node.ip.trim() === node.ip && node.ip);
@@ -334,8 +334,28 @@ function planRelayReserveScope(input) {
         });
         need(new Set(identities.map(row => row[1])).size === nodes.length && new Set(identities.map(row => row[2])).size === nodes.length);
         need(!attached.followRelayStates?.some(state => id(state.node) === reserveRelayId));
-        const attachedProfiles = composeRebuildProfiles(attached), detachedProfiles = composeRebuildProfiles(detached);
-        const old = adding ? detachedProfiles : attachedProfiles;
+        let old = composeRebuildProfiles(adding ? detached : attached);
+        const states = attached.followRelayStates ?? [];
+        if (sibling && states.length === 1 && id(states[0].node) === sibling.target && input.controlPlaneWithoutReserve) {
+            // A newly attached card expands the component, but the sole installed
+            // sibling never participates in this write. Reproduce its exact MAIN
+            // with either the current roster or the roster before adding the card.
+            const pin = snapshot.profiles.find(row => row.nodeId === sibling.target && row.profile === 'main');
+            need(pin);
+            const matchesMain = profiles => {
+                const { config } = profiles.find(row => slot(row) === slot(pin));
+                const suffix = pin.installBaseMainSha256 === undefined ? '' : '\n';
+                return digest(json(config) + suffix) === pin.sha256;
+            };
+            if (!matchesMain(old)) {
+                const controlPlaneAddresses = input.controlPlaneWithoutReserve;
+                attached = { ...attached, controlPlaneAddresses };
+                detached = { ...detached, controlPlaneAddresses };
+                old = composeRebuildProfiles(adding ? detached : attached);
+            }
+        }
+        const attachedProfiles = adding ? composeRebuildProfiles(attached) : old;
+        const detachedProfiles = adding ? old : composeRebuildProfiles(detached);
         const oldIndex = profileIndex(old, nodes), newIndex = profileIndex(adding ? attachedProfiles : detachedProfiles, nodes);
         exactComposition(oldIndex, input.before, nodes);
         exactComposition(newIndex, input.after, nodes);
