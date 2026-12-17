@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.6.73 · Geo-базы HAPP и зависимости / HAPP geo files and dependencies
+
+### RU
+
+- В общей и iOS-вкладке маршрутизации HAPP можно задать HTTPS-адреса GeoIP и Geosite и включить обрезку баз по используемым тегам. При изменении этих настроек подписка выдаёт новую версию профиля.
+- Обновлены Multer до 2.5.0, Mongoose, Axios, Compression, Zod и AWS SDK для S3. Обновлён gRPC и его зависимости в cc-agent 1.6.2.
+- В обоих Compose-файлах Docker хранит до трёх JSON-журналов по 10 МБ на контейнер. При обновлении из исходников sidecar читает новый Compose и пересоздаёт `backend`. Чтобы применить лимит к остальным сервисам, после обновления выполните в каталоге установки `docker compose -f docker-compose.yml up -d`. При установке с Docker Hub сначала обновите `docker-compose.hub.yml` до версии релиза, сохранив свои настройки, затем выполните `docker compose -f docker-compose.hub.yml up -d`. Сервисы с изменившейся конфигурацией будут кратковременно перезапущены.
+
+### EN
+
+- The default and iOS HAPP routing profiles each support HTTPS GeoIP and Geosite URLs and an option to trim geo files to the tags used in the profile. Changing these settings updates the profile version in the subscription.
+- Updated Multer to 2.5.0, along with Mongoose, Axios, Compression, Zod and the AWS SDK for S3. cc-agent 1.6.2 updates gRPC and its dependencies.
+- Both Compose files configure Docker to keep up to three 10 MB JSON logs per container. For source installs, the sidecar reads the updated Compose file and recreates `backend`. Apply rotation to the remaining services after the update by running `docker compose -f docker-compose.yml up -d` from the installation directory. For Docker Hub installs, first update `docker-compose.hub.yml` to the release version while preserving local settings, then run `docker compose -f docker-compose.hub.yml up -d`. Services with configuration changes will briefly restart.
+
 ## v1.6.72 — HAPP No Limit на iOS / HAPP No Limit on iOS
 
 ### RU

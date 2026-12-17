@@ -2,9 +2,16 @@
 # Use this file for quick deployment without building from source
 # Run: docker compose -f docker-compose.hub.yml up -d
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   # Redis - caching
   redis:
+    logging: *default-logging
     image: redis:7-alpine
     container_name: hysteria-redis
     restart: always
@@ -20,6 +27,7 @@ services:
 
   # MongoDB
   mongo:
+    logging: *default-logging
     image: mongo:7
     container_name: hysteria-mongo
     restart: always
@@ -44,6 +52,7 @@ services:
   # released versions (and roll back) by rewriting PANEL_TAG in .env and
   # recreating this service. Defaults to `latest` when unset.
   backend:
+    logging: *default-logging
     image: clickdevtech/hysteria-panel:${PANEL_TAG:-latest}
     container_name: hysteria-backend
     restart: always
@@ -84,6 +93,7 @@ services:
   #
   # Disabled unless UPDATER_SECRET (>=32 chars) is set in .env.
   updater:
+    logging: *default-logging
     image: clickdevtech/celerity-updater:latest
     container_name: hysteria-updater
     restart: always

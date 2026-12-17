@@ -1,9 +1,16 @@
 # Hysteria Backend - Docker Compose
 # Запуск: docker-compose up -d
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   # Redis - кэширование
   redis:
+    logging: *default-logging
     image: redis:7-alpine
     container_name: hysteria-redis
     restart: always
@@ -19,6 +26,7 @@ services:
 
   # MongoDB
   mongo:
+    logging: *default-logging
     image: mongo:7
     container_name: hysteria-mongo
     restart: always
@@ -51,6 +59,7 @@ services:
 
   # Caddy - reverse proxy с автоматическим SSL
   caddy:
+    logging: *default-logging
     image: caddy:2-alpine
     container_name: hysteria-caddy
     restart: always
@@ -71,6 +80,7 @@ services:
 
   # Hysteria Backend
   backend:
+    logging: *default-logging
     build: .
     container_name: hysteria-backend
     restart: always
@@ -112,6 +122,7 @@ services:
   #
   # Disabled unless UPDATER_SECRET (>=32 chars) is set in .env.
   updater:
+    logging: *default-logging
     build: ./updater
     container_name: hysteria-updater
     restart: always
