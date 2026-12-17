@@ -420,12 +420,18 @@ function planRelayReserveScope(input) {
             Number.isInteger(primaryProbe?.port) && primaryProbe.port >= 20000 && primaryProbe.port < 26000 &&
             reverseTag === `rebuild-rp-egress-${linkId.slice(-8)}` &&
             typeof primaryCarriers[1].peer === 'string' && primaryCarriers[1].peer.length > 0);
+        const openingPrimaryRegistration = adding && siblingCarrier ? {
+            nodeId: portalId, profile: 'main', direction: 'registration', port: primaryListener?.port,
+            apiPort: portalApi?.port, reverseTag,
+        } : null;
+        if (openingPrimaryRegistration) need(Number.isInteger(primaryListener?.port) && primaryListener.port > 0 &&
+            primaryListener.port <= 65535 && reverseTag === `rebuild-rp-egress-${linkId.slice(-8)}`);
         const business = links.map(row => [rowId(row), fingerprint(row), row.status, row.rebuildDesiredEdited]).sort();
         // Use the same card projection as the under-lock recheck so routine
         // agent and traffic samples cannot invalidate a confirmed Preview.
         const cards = nodes.map(row => [rowId(row), fingerprint(withoutNodeTelemetry(row))]).sort();
         const binding = fingerprint({ version: VERSION, direction, linkId, snapshot, idlePins, business, cards, profiles, startup, primaryCarriers,
-            ...(siblingCarrier && { siblingCarrier }) });
+            ...(siblingCarrier && { siblingCarrier }), ...(openingPrimaryRegistration && { openingPrimaryRegistration }) });
         const plan = { direction, linkId, primaryExitLinkId: primaryExit.id, snapshotId: snapshot._id, binding,
             ownedLinkIds: Object.freeze(ownedLinkIds),
             nodeIds: Object.freeze(changedProfiles.map(row => row.nodeId).sort()), idlePins: Object.freeze(idlePins),
@@ -451,6 +457,7 @@ function planRelayReserveScope(input) {
             if (!changed.has(key)) throw refusal();
             return { before: Buffer.from(json(oldIndex.get(key))), after: Buffer.from(json(newIndex.get(key))) };
         } }, primaryCarriers: { value: primaryCarriers }, siblingCarrier: { value: siblingCarrier },
+        openingPrimaryRegistration: { value: openingPrimaryRegistration },
         controller: { value: { nodeId: portalId, prior: adding ? detachedController : attachedController,
             desired: adding ? attachedController : detachedController } },
         replacementScope: { value(role, dir) {

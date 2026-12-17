@@ -2065,10 +2065,10 @@
         "warning": "重启节点 {node} 上的 MAIN 将使两条链路中断，预计持续 1–3 秒。",
         "confirmTitle": "确认重启门户 MAIN",
         "confirm": "重启 MAIN 并应用",
-        "unsupportedCore": "门户 #{nodeId} 运行 Xray {version}。此备用链路变更要求门户使用 Xray 26.3.27。"
+        "unsupportedCore": "门户 #{nodeId} 上安装的 Xray {version} 构建不支持此备用链路变更。支持通过 SHA-256 验证的 Xray 26.3.27 和 26.11.9 构建。"
       },
       "operationErrors": {
-        "REBUILD_RELAY_RESERVE_PORTAL_CORE_UNSUPPORTED": "此备用链路变更要求门户使用 Xray 26.3.27。",
+        "REBUILD_RELAY_RESERVE_PORTAL_CORE_UNSUPPORTED": "门户当前的 Xray 构建不支持此备用链路变更。",
         "REBUILD_RELAY_RESERVE_PORTAL_RESTART_CONFIRMATION_REQUIRED": "尚未为此次预览确认重启门户 MAIN。请重新预览并检查重启信息。",
         "REBUILD_PATH_GROUP_INVALID": "路径组无效，或某个端点缺少 IPv4 地址。",
         "REBUILD_PATH_CONTROLLER_UNAVAILABLE": "源节点上的路径控制器不可用。",

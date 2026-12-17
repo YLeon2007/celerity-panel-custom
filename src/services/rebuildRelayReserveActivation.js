@@ -222,7 +222,11 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         }
         await attest();
         await ready(plan.controller.prior);
-        if (plan.siblingCarrier) await requireCarriers([plan.siblingCarrier], true);
+        if (plan.siblingCarrier) {
+            const restoredPrimary = portalRestart && changed.some(step => step.nodeId === portalRestart.nodeId) &&
+                plan.openingPrimaryRegistration;
+            await requireCarriers([plan.siblingCarrier, ...(restoredPrimary ? [restoredPrimary] : [])], true);
+        }
     };
     return { binding, portalRestart, async activate() {
         need(!preview && typeof retain === 'function', 'REBUILD_LOCK_LOST');

@@ -1953,10 +1953,10 @@
         "warning": "Restarting MAIN on {node} will interrupt both chains for an estimated 1–3 seconds.",
         "confirmTitle": "Confirm portal MAIN restart",
         "confirm": "Restart MAIN and apply",
-        "unsupportedCore": "Portal #{nodeId} runs Xray {version}. This reserve change requires Xray 26.3.27 on the portal."
+        "unsupportedCore": "The installed Xray {version} build on portal #{nodeId} is unsupported for this reserve change. The supported builds are Xray 26.3.27 and 26.11.9, verified by SHA-256."
       },
       "operationErrors": {
-        "REBUILD_RELAY_RESERVE_PORTAL_CORE_UNSUPPORTED": "This reserve change requires Xray 26.3.27 on the portal.",
+        "REBUILD_RELAY_RESERVE_PORTAL_CORE_UNSUPPORTED": "The portal's Xray build is unsupported for this reserve change.",
         "REBUILD_RELAY_RESERVE_PORTAL_RESTART_CONFIRMATION_REQUIRED": "The portal MAIN restart was not confirmed for this Preview. Run a fresh Preview to review the restart.",
         "REBUILD_PATH_GROUP_INVALID": "The path group is invalid or an endpoint lacks an IPv4 address.",
         "REBUILD_PATH_CONTROLLER_UNAVAILABLE": "The path controller is unavailable on the source node.",

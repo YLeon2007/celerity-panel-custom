@@ -715,7 +715,8 @@ test('restart portal selector accepts only an explicit true on a dual-primary po
     assert.deepEqual(f.events, []);
 });
 
-if (process.env.C3_TEST_NATIVE_RESTART_PORTAL_CORE) test('old native shared portal requires consent and restarts with exact inverse', async t => {
+if (process.env.C3_TEST_NATIVE_RESTART_PORTAL_CORE) for (const restartFails of [false,true]) test(
+    `old native shared portal restarts with exact inverse and fences uncertain publication (failure: ${restartFails})`, async t => {
     const [portal] = composeReserve(4, false, true, true);
     const f = await fixture(t, 'main');
     f.flags.native = true;
@@ -783,11 +784,21 @@ if (process.env.C3_TEST_NATIVE_RESTART_PORTAL_CORE) test('old native shared port
         assert.deepEqual(f.calls().map(line => line.split(' ')[0]), [...order, ...order]);
         assert.equal(fs.existsSync(join(f.root, 'unexpected-api')), false);
 
-        f.mode('managed-native-core-drift');
-        await assert.rejects(f.replace({ ...portal, scope: restart }), refused('unit'));
-        assert.equal(stamp(f.path), removed.generation);
-        assert.deepEqual(f.calls().slice(2 * order.length).map(line => line.split(' ')[0]), ['stop', 'start']);
-        assert.equal(await inspect(restart), false);
+        if (restartFails) {
+            const live = pid();
+            f.mode('restart-fail');
+            await assert.rejects(f.replace({ ...portal, scope: restart }), unknown);
+            assert.deepEqual(f.calls().slice(2 * order.length).map(line => line.split(' ')[0]), ['stop', 'restart']);
+            assert.ok(fs.existsSync(join(f.root, 'agent-stopped')));
+            assert.equal(pid(), live);
+            assert.deepEqual(fs.readFileSync(f.path), portal.after);
+        } else {
+            f.mode('managed-native-core-drift');
+            await assert.rejects(f.replace({ ...portal, scope: restart }), refused('unit'));
+            assert.equal(stamp(f.path), removed.generation);
+            assert.deepEqual(f.calls().slice(2 * order.length).map(line => line.split(' ')[0]), ['stop', 'start']);
+            assert.equal(await inspect(restart), false);
+        }
     } finally {
         if (pid() !== proc.pid) process.kill(pid(), 'SIGTERM');
         if (proc.exitCode === null && proc.signalCode === null) proc.kill();

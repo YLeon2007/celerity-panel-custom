@@ -181,15 +181,17 @@ async function fixture(t, fault = {}) {
             async checkReservePrimaryCarrier({waitForReady = true, ...operand}) {
                 assertOwner();
                 assert.ok([P,G].includes(key));
-                const sibling = operand.direction === 'registration';
-                if (sibling) assert.ok(dualPrimary && sharedPortal && key === P);
-                const [profile, direction, linkId] = key === P ? ['main',sibling?'registration':'listener',sibling?SIBLING:ANCHOR] : ['bridge','dialer',EXIT];
+                const registration = operand.direction === 'registration';
+                const sibling = registration && operand.reverseTag === `rebuild-rp-egress-${SIBLING.slice(-8)}`;
+                if (registration) assert.ok(dualPrimary && sharedPortal && key === P);
+                const [profile, direction, linkId] = key === P ? ['main',registration?'registration':'listener',sibling?SIBLING:ANCHOR] : ['bridge','dialer',EXIT];
                 const health = JSON.parse(runtime.get(slot(key,profile)).bytes).inbounds.find(row =>
                     row.tag === `rebuild-path-probe-${ANCHOR}-primary`);
                 assert.deepEqual(operand, { profile, direction, ...(key === G ? {peer:'192.0.2.2', ...(dualPrimary && { alternatePeer:'2001:db8::2' }) } :
-                    {apiPort:23000, reverseTag:`rebuild-rp-egress-${linkId.slice(-8)}`, ...(!sibling && { healthPort:health.port })}), port: 13000+parseInt(linkId,16),
+                    {apiPort:23000, reverseTag:`rebuild-rp-egress-${linkId.slice(-8)}`, ...(!registration && { healthPort:health.port })}), port: 13000+parseInt(linkId,16),
                     generation: generation(runtime.get(slot(key,profile)).generation).join(':') });
-                effects.push(`carrier:${direction}${waitForReady ? '' : ':final'}`);
+                effects.push(`carrier:${direction}${registration && !sibling ? ':primary' : ''}${waitForReady ? '' : ':final'}`);
+                if (registration && !sibling && fault.restoredPrimaryDown) return false;
                 return fault.carrierDown !== direction && (waitForReady || fault.carrierLateFailure !== direction);
             },
             async observeMain(command){
@@ -458,6 +460,21 @@ test('mounted unknown portal binary reports the observed version without dispatc
     assert.deepEqual(f.dispatches,[]);
     assert.deepEqual(reserveEstate(f),before);
 });
+
+for (const restoredPrimaryDown of [false,true]) {
+    test(`cold Add compensation verifies original primary registration (down: ${restoredPrimaryDown})`, async t => {
+        const f=await fixture(t,{dualPrimary:true,portalVersion:'26.3.27',portalMode:'restart',status:true,restoredPrimaryDown});
+        const preview=await f.preview();
+        const result=await f.send('/topology/deploy',{
+            linkId:ANCHOR,expectedPreview:allowed(preview),acceptPortalRestart:preview.body.portalRestart.consentToken,
+        });
+        assert.equal(result.status,409);
+        assert.equal(result.body.error.code,restoredPrimaryDown?'REBUILD_MAIN_CUTOVER_UNRESOLVED':'REBUILD_MAIN_CUTOVER_ROLLED_BACK');
+        assert.ok(f.effects.includes('carrier:registration:primary'));
+        assert.equal(Boolean(f.store.owner),restoredPrimaryDown);
+        for (const [key,original] of f.original) assert.deepEqual(f.runtime.get(key).bytes,original);
+    });
+}
 
 test('mounted reserve Add and Remove preserve the settled dual exit and P sibling', async t => {
     const f = await fixture(t, { dualPrimary:true, anchorFamily:6 });
