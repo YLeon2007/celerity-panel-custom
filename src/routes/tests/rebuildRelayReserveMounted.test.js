@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
 const { createHash } = require('node:crypto');
+const { Resolver } = require('node:dns/promises');
 const { mongo: { BSON } } = require('mongoose');
 const express = require('express');
 const auth = require('../../middleware/auth');
@@ -451,16 +452,53 @@ test('an alias with a noncanonical IPv6 address in its management field refuses 
     assert.deepEqual(f.contacts, []);
 });
 
-test('an Xray card with implicit active state and no machine identity leaves physical isolation unproved', async t => {
-    const f = await fixture(t);
-    delete f.store.current.nodes.get(Q).machineId;
-    delete f.store.current.nodes.get(Q).active;
-    const result = await f.preview();
-    assert.equal(result.status, 409);
-    assert.equal(result.body.error.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
-    assert.deepEqual(f.contacts, []);
+function legacyCard(f, i, fields = {}) {
+    const card = {type:'xray', active:true, ip:`198.51.100.${i}`, ...fields, _id:id(100+i)};
+    f.store.current.nodes.set(card._id, card);
+    return card;
+}
+
+function dnsAnswers(t, v4, v6) {
+    const resolve = answer => async () => {
+        if (typeof answer === 'string') throw Object.assign(new Error('private resolver output'), {code:answer});
+        return answer;
+    };
+    return [t.mock.method(Resolver.prototype, 'resolve4', resolve(v4)),
+        t.mock.method(Resolver.prototype, 'resolve6', resolve(v6))];
+}
+
+test('pinned 8443 reserve Preview permits 17 active legacy Xray cards on unrelated addresses', async t => {
+    const f = await fixture(t, {dualPrimary:true, anchorFamily:6});
+    for (let i = 1; i <= 16; i++) legacyCard(f, i);
+    legacyCard(f, 17, {ip:'unrelated.example.test'});
+    const queries = dnsAnswers(t, ['198.51.100.17'], 'ENODATA');
+    allowed(await f.preview());
+    assert.ok(queries.every(query => query.mock.callCount() >= 1));
+    assert.deepEqual(new Set(f.contacts), new Set([P,R,G]));
     assert.deepEqual(f.effects, []);
 });
+
+for (const [label, fields, answers] of [
+    ['IPv4 address', {ip:'192.0.2.3'}],
+    ['mapped IPv4 address', {ipv6:'::FFFF:c000:203'}],
+    ['A record', {ip:'alias.example.test'}, [['198.51.100.42', '192.0.2.3'], 'ENODATA']],
+    ['AAAA record', {ipv6:'alias.example.test'}, ['ENODATA', ['2001:0db8:0:0:0:0:0:3']]],
+    ['unresolvable hostname', {ip:'missing.example.test'}, ['ENOTFOUND','ENOTFOUND']],
+    ['incomplete DNS proof', {ip:'partial.example.test'}, [['198.51.100.42'],'ESERVFAIL']],
+    ['top-level machineId', {machineId:'3'.repeat(32)}],
+    ['nested machineId even with a different top-level value', {machineId:'b'.repeat(32), ssh:{machineId:'3'.repeat(32)}}],
+]) {
+    test(`reserve Preview rejects outside card with ${label} before SSH`, async t => {
+        const f = await fixture(t, {dualPrimary:true, anchorFamily:6});
+        legacyCard(f, 1, fields);
+        if (answers) dnsAnswers(t, ...answers);
+        const result = await f.preview();
+        assert.equal(result.status, 409);
+        assert.equal(result.body.error.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+        assert.deepEqual(f.contacts, []);
+        assert.deepEqual(f.effects, []);
+    });
+}
 
 test('mounted Preview and Apply settle reserve Add and inverse across node telemetry without sibling writes',async t=>{
     const f=await fixture(t);

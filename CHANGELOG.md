@@ -6,11 +6,13 @@
 
 - Список и карта связей показывают активное семейство IPv6 или IPv4. При подтверждённом отказе обоих каналов отображается статус «Не в сети».
 - Фоновый опрос контроллера пропускает узлы с занятой блокировкой и освобождает SSH-сессию до начала Apply.
+- Предпросмотр резерва допускает карточки вне цепочки без `machineId`, если их адреса и DNS-записи A/AAAA не совпадают с адресами цепочки. Совпадение идентификатора хоста, адреса или невозможность разрешить имя блокируют операцию.
 
 ### EN
 
 - The link list and map show the active IPv6 or IPv4 path. A link shows Offline when both paths are confirmed down.
 - Scheduled controller reads skip locked nodes and close their SSH sessions before Apply starts.
+- Reserve Preview accepts cards outside the chain without a `machineId` when their addresses and DNS A/AAAA records do not overlap with the chain. A matching host identity, a matching address, or an unresolved hostname blocks the operation.
 
 ## v1.6.67 — Резерв закреплённого входа / Pinned inbound reserve
 
