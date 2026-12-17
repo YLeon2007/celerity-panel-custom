@@ -2,10 +2,12 @@
 import hashlib
 import hmac
 import json
+import os
 import re
 
 
-RESERVE_SCOPE = re.compile(r'relay-reserve:(portal|reserve|gateway):(add|remove)' + (':(' + WIRE_ID + ')') * 4 + r'(:dual-primary)?(:hot-portal)?')
+RESERVE_SCOPE = re.compile(r'relay-reserve:(portal|reserve|gateway):(add|remove)' + (':(' + WIRE_ID + ')') * 4 +
+                           r'(:dual-primary)?(:hot-portal|:restart-portal)?')
 RESERVE_RESPONSE = {'tag': RESPONSE, 'protocol': 'blackhole', 'settings': {'response': {'type': 'http'}}}
 
 
@@ -350,8 +352,8 @@ def reserve_gateway(old, new, primary, exit_link, dual):
 
 
 def reserve_delta(profile, before, after, scope, parse):
-    role, direction, anchor, primary, incoming, exit_link, dual, hot = scope.groups()
-    assert not hot or (role == 'portal' and dual)
+    role, direction, anchor, primary, incoming, exit_link, dual, mode = scope.groups()
+    assert not mode or (role == 'portal' and dual)
     assert len({link[-8:] for link in (anchor, primary, incoming, exit_link)}) == 4
     assert profile == ('bridge' if role == 'gateway' else 'main')
     detached, attached = (before, after) if direction == 'add' else (after, before)
@@ -367,6 +369,9 @@ def reserve_delta(profile, before, after, scope, parse):
         assert len(labels) == len(set(labels))
     detached_probe_port = detach_primary_probe(old, role, anchor, primary, dual)
     if role == 'portal':
+        # Derive the shared portal from the image so omitting selector flags
+        # cannot route a shared reserve through the ordinary cold writer.
+        assert bool(mode) == bool(reserve_portal_siblings(old, anchor, incoming))
         ports = reserve_portal(old, new, anchor, incoming, dual)
         if detached_probe_port is not None:
             assert detached_probe_port not in (ports[0], ports[2])
@@ -387,6 +392,7 @@ def reserve_delta(profile, before, after, scope, parse):
 # The router replaces its ordered rule slice atomically on this stock build.
 # Earlier stock builds mutate the live slice during ReloadRules.
 HOT_PORTAL_CORE = 'e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d'
+RESTART_PORTAL_CORE = '8255dd939c34cf966cc91517b6324dd3c8d0bcf49ffac8beca049a38c46845ed'
 
 
 def reserve_hot_config(config):
@@ -397,18 +403,39 @@ def reserve_hot_config(config):
     assert all(not rule.get('webhook') for rule in config['routing']['rules'])
 
 
-def reserve_hot_plan(before, after, scope):
-    role, direction, anchor, _, incoming, _, dual, hot = scope.groups()
-    assert role == 'portal' and dual and hot
+def reserve_portal_siblings(config, anchor, incoming):
+    owned = {reserve_tag('conn', link) for link in (anchor, incoming)}
+    inbounds = tagged(config['inbounds'])
+    return [row for tag, row in inbounds.items() if re.fullmatch(r'rebuild-rp-conn-[a-f0-9]{8}', tag)
+            and tag not in owned and 'v6-' + tag not in inbounds]
+
+
+def reserve_portal_image(config, scope, attached):
+    role, _, anchor, _, incoming, _, dual, mode = scope.groups()
+    assert role == 'portal' and dual and mode
+    reserve_hot_config(config)
+    assert config['outbounds'][0] == {'protocol': 'blackhole', 'tag': 'block'}
+    inbounds = tagged(config['inbounds'])
+    sibling, = reserve_portal_siblings(config, anchor, incoming)
+    reserve_wire(sibling, sibling['tag'][-8:], True, new=False)
+    reserve_wire(inbounds[reserve_tag('conn', anchor)], anchor, True, new=False)
     conn = reserve_tag('conn', incoming)
     group = GROUP_PREFIX + anchor
+    assert (conn in inbounds) == attached
+    if attached:
+        reserve_wire(inbounds[conn], incoming, True)
+    assert {row['tag'] for row in config['routing'].get('balancers', [])} == ({group} if attached else set())
+    return port_number(inbounds['API_INBOUND']['port'])
+
+
+def reserve_portal_plan(before, after, scope):
+    _, direction, anchor, _, incoming, _, _, _ = scope.groups()
+    conn = reserve_tag('conn', incoming)
     owned = {conn, PROBE_PREFIX + anchor + '-primary', PROBE_PREFIX + anchor + '-reserve'}
-    for config in (before, after):
-        reserve_hot_config(config)
+    reserve_portal_image(before, scope, direction == 'remove')
+    reserve_portal_image(after, scope, direction == 'add')
     assert before['routing'].get('domainStrategy') == after['routing'].get('domainStrategy')
     assert before['api'] == after['api'] and before['outbounds'] == after['outbounds']
-    assert {row['tag'] for row in before['routing'].get('balancers', [])} == ({group} if direction == 'remove' else set())
-    assert {row['tag'] for row in after['routing'].get('balancers', [])} == ({group} if direction == 'add' else set())
     old, new = (tagged(config['inbounds']) for config in (before, after))
     retired = [tag for tag, row in old.items() if new.get(tag) != row]
     introduced = [row for tag, row in new.items() if old.get(tag) != row]
@@ -416,6 +443,20 @@ def reserve_hot_plan(before, after, scope):
     assert (conn in retired) == (direction == 'remove')
     assert (conn in {row['tag'] for row in introduced}) == (direction == 'add')
     return retired, introduced
+
+
+def reserve_portal_core(xray, binary_stat):
+    with os.fdopen(os.open(xray, REG), 'rb') as opened:
+        s = os.fstat(opened.fileno())
+        assert generation(s) == binary_stat and 0 < s.st_size <= (128 << 20)
+        result = hashlib.file_digest(opened, 'sha256').hexdigest()
+        assert generation(os.fstat(opened.fileno())) == binary_stat == generation(xray.lstat())
+    return result
+
+
+def reserve_portal_start(process, xray, binary_stat):
+    assert generation((process / 'exe').stat()) == binary_stat == generation(xray.lstat())
+    return (process / 'stat').read_text().rsplit(')', 1)[1].split()[19]
 
 
 def reserve_owned_listener(process, port):
@@ -444,26 +485,15 @@ def reserve_owned_listener(process, port):
 
 
 class ReservePortalApi:
-    def __init__(self, xray, pid, config, binary_stat):
-        import os
-        from pathlib import Path
-
+    def __init__(self, xray, process, binary_stat, port, binding):
         self.xray = xray
-        self.process = Path('/proc') / pid
-        self.port = port_number(tagged(config['inbounds'])['API_INBOUND']['port'])
-        assert os.path.samefile(self.process / 'exe', xray)
-        with xray.open('rb') as opened:
-            assert generation(os.fstat(opened.fileno())) == binary_stat
-            assert hashlib.file_digest(opened, 'sha256').hexdigest() == HOT_PORTAL_CORE
-            assert generation(os.fstat(opened.fileno())) == binary_stat == generation(xray.lstat())
-        self.binding = self.observe()
+        self.process = process
+        self.port = port
+        self.binary_stat = binary_stat
+        self.binding = binding
 
     def observe(self):
-        import os
-
-        assert os.path.samefile(self.process / 'exe', self.xray)
-        start = (self.process / 'stat').read_text().rsplit(')', 1)[1].split()[19]
-        return start, reserve_owned_listener(self.process, self.port)
+        return reserve_portal_start(self.process, self.xray, self.binary_stat), reserve_owned_listener(self.process, self.port)
 
     def call(self, verb, *args, value=None):
         import subprocess
@@ -493,7 +523,8 @@ class ReservePortalApi:
     def edit(self, before, after, scope, mark):
         import time
 
-        retired, introduced = reserve_hot_plan(before, after, scope)
+        assert scope.groups()[-1] == ':hot-portal'
+        retired, introduced = reserve_portal_plan(before, after, scope)
         _, direction, _, _, incoming, _, _, _ = scope.groups()
         reverse = reserve_tag('egress', incoming)
         mark('hot-verify-before')

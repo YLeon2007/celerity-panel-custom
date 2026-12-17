@@ -23,7 +23,7 @@ const unknown = { code: 'REBUILD_FAMILY_PROFILE_OUTCOME_UNKNOWN', remoteOutcomeU
 // The only programs invoked by the generated receiver besides Python are these
 // two stand-ins. All reads, writes, renames and locks are actual Linux I/O.
 const executable = `#!/usr/bin/python3
-import hashlib, json, os, sys
+import hashlib, json, os, select, shutil, signal, socket, subprocess, sys, time
 from pathlib import Path
 root = Path(${JSON.stringify('__ROOT__')})
 base = root / 'etc/systemd/system'
@@ -73,6 +73,10 @@ if args[0] in ('stop', 'start'):
         marker.touch()
         if mode == 'managed-drift':
             recreate()
+        if mode == 'managed-native-core-drift':
+            replacement = core.with_name('replacement')
+            shutil.copy2(core, replacement)
+            os.replace(replacement, core)
     else:
         if mode == 'managed-lost': sys.exit(1)
         marker.unlink()
@@ -87,6 +91,27 @@ if args[0] == 'restart':
     if mode == 'restart-fail':
         sys.exit(1)
     (root / 'epoch').write_text(str(1 + int((root / 'epoch').read_text())))
+    if mode == 'managed-native-restart':
+        assert marker.exists()
+        pid_file = root / 'native.pid'
+        old_pid = int(pid_file.read_text())
+        with os.fdopen(os.pidfd_open(old_pid), 'rb') as old:
+            os.kill(old_pid, signal.SIGTERM)
+            assert select.select([old], [], [], 4)[0]
+        with (root / 'native.log').open('ab') as log:
+            child = subprocess.Popen([str(core), 'run', '-config', str(path)], stdin=subprocess.DEVNULL,
+                                     stdout=log, stderr=log, start_new_session=True)
+        pid_file.write_text(str(child.pid))
+        port = next(row['port'] for row in json.loads(path.read_bytes())['inbounds'] if row['tag'] == 'API_INBOUND')
+        for _ in range(80):
+            assert child.poll() is None
+            try:
+                with socket.create_connection(('127.0.0.1', port), timeout=0.1):
+                    break
+            except ConnectionRefusedError:
+                time.sleep(0.025)
+        else:
+            raise RuntimeError()
     if mode == 'post-drift':
         recreate()
     sys.exit(0)
@@ -206,12 +231,14 @@ async function fixture(t, profile = 'main', authorityChanges = {}, attest = true
         let mapped = command.replace('ROOT = "/"', () => `ROOT = ${fixtureRoot}`)
             .replace('OWNER = 0', `OWNER = ${process.getuid()}`);
         assert.equal(mapped.includes(`ROOT = ${fixtureRoot}`), true);
-        if (flags.failHotInbounds) {
+        if (flags.failHotInbounds || flags.denyPortalApi) {
             const point = 'def report_hot_failure():\n';
             assert.equal(mapped.split(point).length, 2);
+            const veto = flags.denyPortalApi ? 'True' : 'verb == "adi"';
             mapped = mapped.replace(point, `stock_call = ReservePortalApi.call
 def fail_adi(self, verb, *args, **kwargs):
-    if verb == "adi":
+    if ${veto}:
+        (ROOT / "unexpected-api").touch()
         raise AssertionError()
     return stock_call(self, verb, *args, **kwargs)
 ReservePortalApi.call = fail_adi
@@ -542,7 +569,7 @@ function composeToggle(pathLinkId, mode, ipVersion, pinned = false) {
         .filter(({ before, after }) => !before.equals(after));
 }
 
-function composeReserve(family, neighbor = false, detachedProbe = false, primaryDual = false, exitFamily = 6) {
+function composeReserve(family, neighbor = false, detachedProbe = false, primaryDual = false, exitFamily = 6, shared = primaryDual) {
     const roles = primaryDual ? ['portal', 'relay', 'relay', 'bridge', 'relay', 'bridge'] : ['portal', 'relay', 'relay', 'bridge', 'portal'];
     const nodes = roles.map((cascadeRole, i) => ({
         _id: id(i + 1), cascadeRole, type: 'xray', active: true, ip: `192.0.2.${i + 1}`,
@@ -565,7 +592,7 @@ function composeReserve(family, neighbor = false, detachedProbe = false, primary
     const images = add => composeRebuildProfiles({ nodes, usersByNode, links: [
         link(11, 1, 2, add ? { rebuildRelayReserve: branch } : detachedProbe ? { rebuildRelayPrimaryProbe: primaryExitLinkId } : {}),
         primary,
-        ...(primaryDual ? [link(15, 1, 5, { geoRouting: { enabled: true, domains: ['domain:sibling.invalid'] } }), link(16, 5, 6)]
+        ...(shared ? [link(15, 1, 5, { geoRouting: { enabled: true, domains: ['domain:sibling.invalid'] } }), link(16, 5, 6)]
             : detachedProbe ? [] : [link(15, 5, 4)]),
         ...(neighbor ? [link(17, 1, 4, { dualStack: true })] : []),
         ...(add ? [link(13, 1, 3, { rebuildRelayReserveFor: anchorLinkId }),
@@ -618,9 +645,9 @@ sys.byteorder = 'little'
     assert.equal(run(sibling, '020200C0', 'rebuild-rp-egress-0000000e').status, 70);
 });
 
-test('dual primary reserve receiver replaces only the three authorized profiles and rejects alias or sibling drift', async t => {
+test('dedicated dual-primary reserve receiver replaces only the three authorized profiles and rejects drift', async t => {
     for (const [family, exitFamily] of [[4, 6], [6, 6], [6, 4]]) {
-        for (const { profile, before, after, scope } of composeReserve(family, false, true, true, exitFamily)) {
+        for (const { profile, before, after, scope } of composeReserve(family, false, true, true, exitFamily, false)) {
             const f = await fixture(t, profile);
             fs.writeFileSync(f.path, before);
             const neighborGeneration = stamp(f.neighbor);
@@ -638,7 +665,7 @@ test('dual primary reserve receiver replaces only the three authorized profiles 
             if (scope.role === 'gateway') {
                 invalid.outbounds.find(row => row.tag.startsWith('v6-rebuild-rp-dial-')).settings.port++;
             } else if (scope.role === 'portal') {
-                invalid.routing.rules.find(row => row.domain?.includes('domain:sibling.invalid')).outboundTag = 'block';
+                invalid.inbounds.find(row => row.tag === 'pinned-gateway').settings.clients.pop();
             } else {
                 invalid.inbounds.find(row => row.tag.startsWith('rebuild-rp-conn-')).listen = '0.0.0.0';
             }
@@ -656,6 +683,115 @@ test('dual primary reserve receiver replaces only the three authorized profiles 
             assert.deepEqual(fs.readFileSync(f.path), before);
             assert.equal(stamp(f.neighbor), neighborGeneration);
         }
+    }
+});
+
+test('shared portal rejects an unknown core and requires an explicit activation mode', async t => {
+    const [portal] = composeReserve(4, false, true, true);
+    const f = await fixture(t, 'main');
+    fs.writeFileSync(f.path, portal.before);
+    const generation = stamp(f.path);
+    for (const mode of ['hotPortal', 'restartPortal']) {
+        const scope = { ...portal.scope, [mode]: true };
+        const refusals = [];
+        assert.equal(await f.transport.inspectFamilyProfile({ ...portal, scope, generation,
+            onRefusal: detail => refusals.push(detail) }), false);
+        assert.deepEqual(refusals, ['STEP:hot-portal-core']);
+        await assert.rejects(f.replace({ ...portal, scope }), refused('hot-portal-core'));
+    }
+    await assert.rejects(f.replace(portal), refused('family-delta'));
+    assert.equal(stamp(f.path), generation);
+    assert.deepEqual(f.calls(), []);
+});
+
+test('restart portal selector accepts only an explicit true on a dual-primary portal', async t => {
+    const [portal, reserve, gateway] = composeReserve(4, false, true, true);
+    const f = await fixture(t, 'main');
+    for (const scope of [{ ...portal.scope, restartPortal: false }, { ...portal.scope, restartPortal: 'true' },
+        { ...portal.scope, restartPortal: true, hotPortal: true }, { ...portal.scope, restartPortal: true, primaryDual: false },
+        { ...reserve.scope, restartPortal: true }, { ...gateway.scope, restartPortal: true }]) {
+        await assert.rejects(f.replace({ ...portal, scope }), { code: 'REBUILD_FAMILY_PROFILE_INVALID' });
+    }
+    assert.deepEqual(f.events, []);
+});
+
+if (process.env.C3_TEST_NATIVE_RESTART_PORTAL_CORE) test('old native shared portal requires consent and restarts with exact inverse', async t => {
+    const [portal] = composeReserve(4, false, true, true);
+    const f = await fixture(t, 'main');
+    f.flags.native = true;
+    f.flags.denyPortalApi = true;
+    f.mode('managed-native-restart');
+    fs.writeFileSync(f.path, portal.before);
+    const neighbor = stamp(f.neighbor);
+    const source = process.env.C3_TEST_NATIVE_RESTART_PORTAL_CORE;
+    const assets = process.env.C3_TEST_NATIVE_RESERVE_ASSETS ?? dirname(source);
+    const sha = '8255dd939c34cf966cc91517b6324dd3c8d0bcf49ffac8beca049a38c46845ed';
+    assert.equal(createHash('sha256').update(fs.readFileSync(source)).digest('hex'), sha);
+    const core = join(f.root, 'usr/local/bin/xray');
+    fs.copyFileSync(source, core);
+    fs.chmodSync(core, 0o755);
+    for (const name of ['geoip.dat', 'geosite.dat']) fs.copyFileSync(join(assets, name), join(dirname(core), name));
+    const pidFile = join(f.root, 'native.pid');
+    const pid = () => Number(fs.readFileSync(pidFile, 'utf8'));
+    const proc = spawn(core, ['run', '-config', f.path], { stdio: ['ignore', 'pipe', 'pipe'], env: {} });
+    const ended = once(proc, 'close');
+    let output = '';
+    for (const stream of [proc.stdout, proc.stderr]) stream.on('data', chunk => { output = (output + chunk).slice(-8192); });
+    fs.writeFileSync(pidFile, String(proc.pid));
+    const apiPort = JSON.parse(portal.before).inbounds.find(row => row.tag === 'API_INBOUND').port;
+    const hot = { ...portal.scope, hotPortal: true };
+    const restart = { ...portal.scope, restartPortal: true };
+    const inspect = (scope, before = portal.before, onRefusal) => f.transport.inspectFamilyProfile({ profile: 'main',
+        before, generation: stamp(f.path), scope, onRefusal });
+    try {
+        for (let attempt = 0; attempt < 30; attempt++) {
+            const probe = spawnSync(core, ['api', 'lsrules', `-s=127.0.0.1:${apiPort}`, '-t=1'], { timeout: 1500, env: {} });
+            if (probe.status === 0) break;
+            assert.equal(proc.exitCode, null, output);
+            await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        const generation = stamp(f.path);
+        assert.equal(await inspect(hot), 'restart-portal', output);
+        assert.equal(await inspect(restart), true);
+        assert.equal(await inspect(hot, Buffer.from('{}')), false);
+        assert.equal(await inspect({ ...hot, direction: 'remove' }), false);
+        await assert.rejects(f.replace({ ...portal, scope: hot }), refused('hot-portal-core'));
+        const invalid = JSON.parse(portal.after);
+        invalid.routing.rules.find(row => row.domain?.includes('domain:sibling.invalid')).outboundTag = 'block';
+        await assert.rejects(f.replace({ ...portal, after: Buffer.from(JSON.stringify(invalid)), scope: restart }), refused('family-delta'));
+        assert.equal(stamp(f.path), generation);
+        assert.deepEqual(f.calls(), []);
+
+        const added = await f.replace({ ...portal, scope: restart });
+        assert.deepEqual(added, { generation: stamp(f.path) });
+        assert.notEqual(added.generation, generation);
+        assert.deepEqual(await ended, [0, null], output);
+        const addedPid = pid();
+        assert.notEqual(addedPid, proc.pid);
+        assert.equal(createHash('sha256').update(fs.readFileSync(`/proc/${addedPid}/exe`)).digest('hex'), sha);
+        assert.deepEqual(fs.readFileSync(f.path), portal.after);
+        const remove = { ...restart, direction: 'remove' };
+        assert.equal(await inspect(remove, portal.after), true);
+        const removed = await f.replace({ before: portal.after, after: portal.before, scope: remove });
+        assert.deepEqual(removed, { generation: stamp(f.path) });
+        assert.notEqual(removed.generation, added.generation);
+        assert.notEqual(pid(), addedPid);
+        assert.equal(createHash('sha256').update(fs.readFileSync(`/proc/${pid()}/exe`)).digest('hex'), sha);
+        assert.deepEqual(fs.readFileSync(f.path), portal.before);
+        assert.equal(stamp(f.neighbor), neighbor);
+        const order = ['stop', 'restart', 'start'];
+        assert.deepEqual(f.calls().map(line => line.split(' ')[0]), [...order, ...order]);
+        assert.equal(fs.existsSync(join(f.root, 'unexpected-api')), false);
+
+        f.mode('managed-native-core-drift');
+        await assert.rejects(f.replace({ ...portal, scope: restart }), refused('unit'));
+        assert.equal(stamp(f.path), removed.generation);
+        assert.deepEqual(f.calls().slice(2 * order.length).map(line => line.split(' ')[0]), ['stop', 'start']);
+        assert.equal(await inspect(restart), false);
+    } finally {
+        if (pid() !== proc.pid) process.kill(pid(), 'SIGTERM');
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+        await ended;
     }
 });
 
@@ -702,6 +838,12 @@ if (process.env.C3_TEST_NATIVE_RESERVE_CORE) test('hot reserve receiver keeps th
         await new Promise(resolve => setTimeout(resolve, 50));
     }
     assert.equal(await inspect(), true, p.output());
+    assert.equal(await f.transport.inspectFamilyProfile({ profile: 'main', before: portal.before, generation: stamp(f.path),
+        scope: { ...portal.scope, restartPortal: true } }), false);
+    await assert.rejects(f.replace({ ...portal, scope: { ...portal.scope, restartPortal: true } }), refused('hot-portal-core'));
+    f.flags.denyPortalApi = true;
+    assert.equal(await inspect(), false);
+    f.flags.denyPortalApi = false;
     const dial = JSON.parse(reserve.after).outbounds.find(row => row.tag.startsWith('rebuild-rp-dial-'));
     dial.settings.address = '127.0.0.1';
     const dialPath = join(f.root, 'reserve-dial.json');

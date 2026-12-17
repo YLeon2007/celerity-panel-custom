@@ -51,20 +51,22 @@ function familyReserveSelector(scope,profile){
     if(dual&&(descriptors.primaryDual.value!==true||!Object.hasOwn(descriptors.primaryDual,'value')))return;
     if(dual)keys.push('primaryDual');
     const hot=Object.hasOwn(descriptors,'hotPortal');
-    if(hot&&(!dual||descriptors.hotPortal.value!==true||descriptors.role?.value!=='portal'))return;
+    const restart=Object.hasOwn(descriptors,'restartPortal');
+    if(hot&&restart||(hot||restart)&&(!dual||descriptors[hot?'hotPortal':'restartPortal'].value!==true||descriptors.role?.value!=='portal'))return;
     if(hot)keys.push('hotPortal');
+    if(restart)keys.push('restartPortal');
     if(Reflect.ownKeys(descriptors).length!==keys.length||
         !keys.every(key=>Object.hasOwn(descriptors,key)&&Object.hasOwn(descriptors[key],'value')))return;
     const [kind,role,direction,...ids]=keys.slice(0,3+reserveIds.length).map(key=>descriptors[key].value);
     if(kind!=='relay-reserve'||!['portal','reserve','gateway'].includes(role)||!['add','remove'].includes(direction)||
         profile!==(role==='gateway'?'bridge':'main')||ids.some(id=>typeof id!=='string'||!familyPathId.test(id))||
         new Set(ids.map(id=>id.slice(-8))).size!==ids.length)return;
-    return [kind,role,direction,...ids,...(dual?['dual-primary']:[]),...(hot?['hot-portal']:[])].join(':');
+    return [kind,role,direction,...ids,...(dual?['dual-primary']:[]),...(hot?['hot-portal']:restart?['restart-portal']:[])].join(':');
 }
 const familyPublishedFailures=new Set(['readback','restart','activation']);
 const {familyInspectStages,familyReplaceRefusalStages,hotReserveStages}=require('./rebuildReserveActivationDiagnostic');
-const familyRefusals=new Set(familyReplaceRefusalStages);
-const familyInspectRefusals=new Set(familyInspectStages);
+const familyRefusals=new Set([...familyReplaceRefusalStages,'hot-portal-core']);
+const familyInspectRefusals=new Set([...familyInspectStages,'hot-portal-core']);
 const hotReserveFailures=new Set(hotReserveStages);
 const familyReply=(steps,result)=>{
     const match=typeof result?.stdout==='string'&&/^STEP:([a-z-]+)\n(?![\s\S])/.exec(result.stdout);
@@ -335,8 +337,11 @@ def replace():
     assert not live_primary or relay_reserve and relay_reserve.groups()[:2] == ('portal', 'remove')
     path, unit = PROFILES[profile]
     inspect = length == 'inspect'
-    hot_portal = relay_reserve and relay_reserve.groups()[-1] == ':hot-portal'
-    assert not inspect or not scope or hot_portal and not live_primary
+    portal_mode = relay_reserve and relay_reserve.groups()[-1]
+    hot_portal = portal_mode == ':hot-portal'
+    restart_portal = portal_mode == ':restart-portal'
+    assert not portal_mode or profile == 'main' and relay_reserve[1] == 'portal' and relay_reserve[7]
+    assert not inspect or not scope or portal_mode and not live_primary
     assert os.geteuid() == OWNER
     if not inspect:
         length = int(length)
@@ -383,27 +388,51 @@ def replace():
         host = check_host()
         before, (uid, gid, mode) = preimage()
 
-        def hot_api():
+        def portal_process(observed):
             global step
             step = 'hot-preflight'
-            original = parse(before)
-            reserve_hot_config(original)
-            pid = host[0][0]['MainPID']
-            assert host[0][0]['ActiveState'] == 'active'
+            row, _ = observed
+            assert row['ActiveState'] == 'active'
             # Bind the real process to the same stock argv as the manager row.
-            actual = (Path('/proc') / pid / 'cmdline').read_bytes().split(b'\x00')
+            process = Path('/proc') / row['MainPID']
+            actual = (process / 'cmdline').read_bytes().split(b'\x00')
             assert actual in [[str(XRAY).encode(), b'run', flag, str(path).encode(), b''] for flag in (b'-config', b'-c')]
-            api = ReservePortalApi(XRAY, pid, original, host[1])
-            api.verify(original)
+            return process
+
+        def prove_portal(allowed):
+            global step
+            step = 'hot-portal-core'
+            core = reserve_portal_core(XRAY, host[1])
+            assert core in allowed
+            process = portal_process(host[0])
+            start = reserve_portal_start(process, XRAY, host[1])
+            binding = (start, reserve_owned_listener(process, api_port))
+            return core, process, binding
+
+        def portal_preflight(allowed):
+            proof = prove_portal(allowed)
+            core, process, binding = proof
+            api = None
+            if core == HOT_PORTAL_CORE:
+                api = ReservePortalApi(XRAY, process, host[1], api_port, binding)
+                api.verify(original)
+            # The restart-only build needs proof of the running executable and
+            # API ownership. It never enters the live routing writer.
             assert check_host() == host
             preimage()
-            return api
+            return proof, api
 
         if inspect:
             step = 'unit'
             assert host[0][0]['ActiveState'] == 'active'
-            if hot_portal:
-                hot_api()
+            if portal_mode:
+                step = 'hot-preflight'
+                original = parse(before)
+                api_port = reserve_portal_image(original, relay_reserve, relay_reserve[2] == 'remove')
+                allowed = (HOT_PORTAL_CORE, RESTART_PORTAL_CORE) if hot_portal else (RESTART_PORTAL_CORE,)
+                proof, _ = portal_preflight(allowed)
+                if hot_portal and proof[0] == RESTART_PORTAL_CORE:
+                    return 'restart-portal'
             return
         step = 'family-delta'
         available_ports = []
@@ -417,9 +446,12 @@ def replace():
             path_delta(profile, before, raw, selector, parse)
         else:
             family_delta(profile, before, raw)
-        if hot_portal:
-            reserve_hot_plan(parse(before), parse(raw), relay_reserve)
-            api = hot_api()
+        if portal_mode:
+            original = parse(before)
+            api_port = reserve_portal_image(original, relay_reserve, relay_reserve[2] == 'remove')
+            reserve_portal_plan(original, parse(raw), relay_reserve)
+            allowed = (HOT_PORTAL_CORE if hot_portal else RESTART_PORTAL_CORE,)
+            portal_binding, api = portal_preflight(allowed)
 
         def check_primary():
             global step
@@ -483,6 +515,9 @@ def replace():
                     if hot_portal:
                         assert check_host() == (host[0], host[1], active)
                         api.verify(parse(raw if published else before))
+                    if restart_portal and activated_pin is not None:
+                        assert check_host() == (activated, host[1], active)
+                        assert reserve_portal_start(successor, XRAY, host[1]) == successor_start
                     step = prior
                     if scope and activated_pin is not None:
                         assert readback() == activated_pin
@@ -499,9 +534,10 @@ def replace():
                 check_port()
                 preimage()
             check_primary()
-            if hot_portal:
-                checked = hot_api()
-                assert checked.binding == api.binding
+            if portal_mode:
+                checked, _ = portal_preflight(allowed)
+                step = 'hot-preflight'
+                assert checked == portal_binding
             step = 'publish'
             assert generation(os.stat(name, dir_fd=parent, follow_symlinks=False)) == generation(s)
             os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
@@ -535,6 +571,9 @@ def replace():
                 assert check_host() == host and readback() == pin
                 activated_pin = pin
                 return pin
+            if restart_portal:
+                assert prove_portal(allowed) == portal_binding
+                assert readback() == pin
             step = 'restart'
             restarted = subprocess.run(manager(['restart', '--job-mode=fail', '--', unit]),
                                        stdout=subprocess.DEVNULL, **QUIET, timeout=25)
@@ -548,6 +587,11 @@ def replace():
             current = check_host()
             step = 'activation'
             assert current == (activated, host[1], None)
+            if restart_portal:
+                assert reserve_portal_core(XRAY, host[1]) == RESTART_PORTAL_CORE
+                successor = portal_process(activated)
+                successor_start = reserve_portal_start(successor, XRAY, host[1])
+                assert (successor, successor_start) != (portal_binding[1], portal_binding[2][0])
             assert readback() == pin
             activated_pin = pin
         except Exception:
@@ -587,7 +631,7 @@ except Exception:
     if not report_hot_failure():
         print('STEP:' + (step if not published or step in ('restart', 'readback') else 'activation'))
     sys.exit(71 if published else 70)
-print('FAMILY:ok' if pin is None else 'FAMILY:ok:' + pin)`;
+print('FAMILY:restart-portal' if pin == 'restart-portal' else 'FAMILY:ok' if pin is None else 'FAMILY:ok:' + pin)`;
 const familyQuote=value=>`'${value.replaceAll("'", "'\\''")}'`;
 function packedReserveDelta(){
     const source = readFileSync(join(__dirname,'rebuildRelayReserveProfileDelta.py'));
@@ -1557,7 +1601,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             async inspectFamilyProfile({profile,before,generation,scope,onRefusal}){
                 if(!['main','bridge'].includes(profile)||!Buffer.isBuffer(before)||!familyGeneration.test(generation))return false;
                 const selector=scope===undefined?undefined:familyReserveSelector(scope,profile);
-                if(scope!==undefined&&!selector?.endsWith(':hot-portal'))return false;
+                const hot=selector?.endsWith(':hot-portal');
+                if(scope!==undefined&&!hot&&!selector?.endsWith(':restart-portal'))return false;
                 const reply=await runOrdinaryScopedRead(familyCommand(profile,authority.machineId,generation,before,undefined,selector),
                     {timeout:15000,maxOutputBytes:256});
                 if(reply?.code===70){
@@ -1567,7 +1612,9 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
                         if(detail==='STEP:main-writer')return 'main-writer';
                     }
                 }
-                return reply?.code===0&&reply.stdout==='FAMILY:ok\n'&&reply.stderr==='';
+                if(reply?.code!==0||reply.stderr!=='')return false;
+                if(hot&&reply.stdout==='FAMILY:restart-portal\n')return 'restart-portal';
+                return reply.stdout==='FAMILY:ok\n';
             },
             async checkFamilyReadiness(input){
                 const reply=await runOrdinaryScopedRead(require('./rebuildPinnedFamilyProbe').command(input),
