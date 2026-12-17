@@ -2334,6 +2334,7 @@
     "fitView": "Вписать",
     "refresh": "Обновить",
     "linkName": "Название связи",
+    "linkNameAuto": "Пусто — «Нода - Нода» автоматически",
     "portalNode": "Portal-нода (вход)",
     "bridgeNode": "Bridge-нода (выход)",
     "tunnelPort": "Порт туннеля",

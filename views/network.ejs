@@ -66,7 +66,7 @@
                 <input type="hidden" id="linkModeInput" name="mode" value="reverse">
                 <div class="form-group">
                     <label><%= t('network.linkName') %></label>
-                    <input type="text" name="name" class="form-input" required placeholder="e.g. YandexCloud → France">
+                    <input type="text" name="name" class="form-input" <%= (typeof c3Rebuild !== 'undefined' && c3Rebuild) ? '' : 'required' %> placeholder="<%= (typeof c3Rebuild !== 'undefined' && c3Rebuild) ? t('network.linkNameAuto') : 'e.g. YandexCloud → France' %>">
                 </div>
                 <div class="form-row">
                     <div class="form-group">
@@ -184,5 +184,5 @@ window._networkI18n = {
 </script>
 <script src="/js/network-link-state.js?v=8e521f50906ebc3a"></script>
 <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
-<script src="/js/network.js?v=c1f015bd0d984a0f"></script>
+<script src="/js/network.js?v=7df011f53d4a668a"></script>
 <% } else { %><script src="/js/network.min.js?v=6c884281f57bbcce"></script><% } %>

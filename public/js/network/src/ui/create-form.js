@@ -206,7 +206,7 @@ export function renderCreateForm(container, { store, actions, source, target, ed
         canChoose = sources.some(node => targets.length > 1 || (targets[0] && targets[0].id !== node.id));
         availability.hidden = canChoose;
         if (!nameTouched) name.value = sourceValue && targetValue
-            ? `${nodeLabel(store.index.nodes.get(sourceValue))} → ${nodeLabel(store.index.nodes.get(targetValue))}`.slice(0, 100) : '';
+            ? `${nodeLabel(store.index.nodes.get(sourceValue))} - ${nodeLabel(store.index.nodes.get(targetValue))}`.slice(0, 100) : '';
         updateDirection();
         updatePriorityHint();
         updateControls();

@@ -2069,7 +2069,8 @@
         const linkId = form.linkId?.value || '';
 
         const data = {
-            name:           form.name.value,
+            // Blank name: the panel names the link "Source - Target".
+            name:           form.name.value.trim(),
             mode:           form.mode.value || 'reverse',
             portalNodeId:   form.portalNodeId.value,
             bridgeNodeId:   form.bridgeNodeId.value,
@@ -2146,7 +2147,7 @@
             geoip:   ipStr  ? ipStr.split(/[,\s]+/).filter(Boolean)  : [],
         };
 
-        if (!data.name || !data.portalNodeId || !data.bridgeNodeId) {
+        if ((!rebuild && !data.name) || !data.portalNodeId || !data.bridgeNodeId) {
             alert(i18n.fillRequired || 'Please fill in all required fields');
             return;
         }
@@ -3062,7 +3063,7 @@
         if (portSubmissionBlocked('quick')) return;
         if (fingerprintSubmissionBlocked('quick')) return;
         var data = {
-            name: document.getElementById('quickLinkName').value,
+            name: document.getElementById('quickLinkName').value.trim(),
             mode: document.getElementById('quickLinkMode').value || 'reverse',
             portalNodeId: document.getElementById('quickPortalId').value,
             bridgeNodeId: document.getElementById('quickBridgeId').value,
@@ -3074,7 +3075,7 @@
             data.tunnelSecurity = document.getElementById('quickTunnelSecurity')?.value || 'reality';
             if (data.tunnelSecurity === 'reality') data.realityFingerprint = CREATE_DEFAULT_FINGERPRINT;
         }
-        if (!data.name || !data.portalNodeId || !data.bridgeNodeId) {
+        if ((!rebuild && !data.name) || !data.portalNodeId || !data.bridgeNodeId) {
             alert(i18n.fillRequired || 'Please fill in all required fields');
             return;
         }

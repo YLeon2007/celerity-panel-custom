@@ -54,6 +54,22 @@ test('public rebuild actions use the DB component; read-only preview, user guard
     assert.equal((await request('POST','/links',edge(portal,relay,1),'missing')).status,403);
     assert.equal(await Link.countDocuments(),0);
     const neighbor=await make(edge(x,y,9)), g=await make(edge(relay,geo,3,{geoRouting:{enabled:true,domains:['full:geo.invalid'],geoip:['ru']}}));
+    // Auto-name: a blank or missing name becomes "Source - Target"; a given name is kept (trimmed).
+    {
+        const auto=await make({...edge(x,exit,21),name:'  '});
+        assert.equal((await Link.findById(auto.linkId).lean()).name,`${x.name} - ${exit.name}`);
+        const {name:_omit,...noName}=edge(portal,geo,22);
+        const missing=await make(noName);
+        assert.equal((await Link.findById(missing.linkId).lean()).name,`${portal.name} - ${geo.name}`);
+        const kept=await make({...edge(x,replacement,23),name:' Своё имя '});
+        assert.equal((await Link.findById(kept.linkId).lean()).name,'Своё имя');
+        await ok('PUT',`/links/${kept.linkId}`,{tunnelPort:41024});
+        assert.equal((await Link.findById(kept.linkId).lean()).name,'Своё имя');
+        await ok('PUT',`/links/${kept.linkId}`,{name:''});
+        assert.equal((await Link.findById(kept.linkId).lean()).name,`${x.name} - ${replacement.name}`);
+        assert.equal((await request('POST','/links',{...edge(x,exit,25),name:5})).status>=400,true);
+        await Link.deleteMany({_id:{$in:[auto.linkId,missing.linkId,kept.linkId].map(v=>new mongoose.Types.ObjectId(v))}});
+    }
     const b=await make(edge(relay,exit,2)); assert.equal(writes.length,0);
     const pr=await make(edge(portal,relay,1,{autoDeploy:true,realityFingerprint:'random'}));assert.equal(pr.status,'awaiting_preview');assert.equal(pr.preview.allowed,true);assert.equal(stages.length,0);
     const deploy='/topology/deploy';

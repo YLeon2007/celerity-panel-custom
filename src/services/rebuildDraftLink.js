@@ -51,6 +51,7 @@ function endpoint(body, alias, path, previous) {
 
 // One draft writer for REST and MCP. Keep the original Apply lock around all
 // DB reads and persistence, and never dispatch Apply from a draft write.
+const autoLinkName=(from,to)=>`${String(from?.name||'').trim()} - ${String(to?.name||'').trim()}`.slice(0,100);
 async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},outcome={}) {
  if(Object.keys(b).some(key=>reserveFields.has(key.split('.')[0])))throw fail('REBUILD_INVALID_REQUEST');
  return service.locks.run(async verify=>{
@@ -105,6 +106,11 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
         }
         link.set(field,value);
     }
+    // A blank name on create (or an explicit blank on edit) takes the endpoint names.
+    if(Object.hasOwn(b,'name')&&b.name!=null&&typeof b.name!=='string')throw fail('REBUILD_INVALID_REQUEST');
+    if(!editing&&!String(link.name??'').trim()||editing&&Object.hasOwn(b,'name')&&!String(b.name??'').trim())
+        link.name=autoLinkName(from,to);
+    else if(typeof link.name==='string')link.name=link.name.trim();
     if(Object.hasOwn(ipVersionFields,'ipVersion'))link.ipVersion=ipVersionFields.ipVersion;
     link.portalNode=source;link.bridgeNode=target;
     setDraftPathGroup(link,b);
@@ -228,4 +234,4 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
  });
 }
 
-module.exports={saveRebuildDraft};
+module.exports={autoLinkName,saveRebuildDraft};

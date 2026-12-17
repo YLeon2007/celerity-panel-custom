@@ -2437,6 +2437,7 @@
     "fitView": "适配视图",
     "refresh": "刷新",
     "linkName": "链路名称",
+    "linkNameAuto": "留空则自动命名为“节点 - 节点”",
     "portalNode": "入口节点（Entry）",
     "bridgeNode": "桥接节点（Exit）",
     "tunnelPort": "隧道端口",

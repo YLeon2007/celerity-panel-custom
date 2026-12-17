@@ -9,7 +9,7 @@ const canApplySettings = node => canRebuildLinks && node._id && node.type === 'x
 const canEditReserve = node => locals.c3RelayReserve === true && canApplySettings(node) && node.cascadeRole === 'relay';
 const canRemoveUnreachable = canRebuildLinks && locals.c3RemoveUnreachable === true;
 const canManageLinks = modernMap && canRebuildLinks;
-const mapAssetRevision = 'a3b151692dfdc79d';
+const mapAssetRevision = 'a3b151692dfdc79e';
 const nodeMetaLabels = {
     transportTitle: t('nodes.nodeMetaTransport'),
     securityTitle: t('nodes.nodeMetaSecurity'),
@@ -490,7 +490,7 @@ function nodeMetaFor(node) {
                 </div>
                 <div class="form-group">
                     <label><%= t('network.linkName') %></label>
-                    <input type="text" name="name" class="form-input" required placeholder="YandexCloud → France">
+                    <input type="text" name="name" class="form-input" <%= (typeof c3Rebuild !== 'undefined' && c3Rebuild) ? '' : 'required' %> placeholder="<%= (typeof c3Rebuild !== 'undefined' && c3Rebuild) ? t('network.linkNameAuto') : 'YandexCloud → France' %>">
                 </div>
 
                 <!-- Mode Switcher -->
@@ -726,7 +726,7 @@ function nodeMetaFor(node) {
                 </div>
                 <div class="form-group">
                     <label><%= t('network.linkName') %></label>
-                    <input type="text" id="quickLinkName" class="form-input" required>
+                    <input type="text" id="quickLinkName" class="form-input" <%= (typeof c3Rebuild !== 'undefined' && c3Rebuild) ? '' : 'required' %> placeholder="<%= (typeof c3Rebuild !== 'undefined' && c3Rebuild) ? t('network.linkNameAuto') : '' %>">
                 </div>
                 <div class="form-row">
                     <div class="form-group">
@@ -1429,7 +1429,7 @@ function loadNetworkScripts() {
         'https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js',
         'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js',
         '/js/network-link-state.js?v=8e521f50906ebc3a',
-        window._c3Rebuild ? '/js/network.js?v=c1f015bd0d984a0f' : '/js/network.min.js?v=6c884281f57bbcce'
+        window._c3Rebuild ? '/js/network.js?v=7df011f53d4a668a' : '/js/network.min.js?v=6c884281f57bbcce'
     ];
 
     let idx = 0;

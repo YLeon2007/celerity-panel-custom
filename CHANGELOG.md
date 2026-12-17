@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.6.74 — Автоимя связей / Automatic link names
+
+### RU
+
+- В Rebuild название связи стало необязательным. Если оставить поле пустым при сохранении или применении, панель назовёт связь по её узлам: «Портал США - rl02». Заполненное название сохраняется как есть, без пробелов по краям. Если стереть название у существующей связи, оно тоже сформируется заново. Новая карта сразу подставляет имя в том же формате.
+
+### EN
+
+- In Rebuild the link name is now optional. A blank name on Save or Apply becomes "Source - Target", for example "Портал США - rl02". A name you enter is kept as is, trimmed. Clearing the name of an existing link regenerates it. The modern map prefills the name in the same format.
+
 ## v1.6.73 · Geo-базы HAPP и зависимости / HAPP geo files and dependencies
 
 ### RU

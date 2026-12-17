@@ -2334,6 +2334,7 @@
     "fitView": "Fit View",
     "refresh": "Refresh",
     "linkName": "Link Name",
+    "linkNameAuto": "Leave blank for \"Node - Node\"",
     "portalNode": "Portal Node (Entry)",
     "bridgeNode": "Bridge Node (Exit)",
     "tunnelPort": "Tunnel Port",
