@@ -80,6 +80,8 @@ function agentConfigSuccessor(node, change, observed, accessLogs) {
 // Only fixed paths and a bounded, stdin-free observer, on the existing
 // attested MAIN transport. Compare both open descriptors and both original
 // names before returning hashes; no profile or agent content leaves here.
+const bridgeMissingCheck = 'profile-pins-bridge-missing';
+const bridgeMissing = `STEP:${bridgeMissingCheck}`;
 const profilePinChecks = new Map(['profile-pins-open', 'profile-pins-metadata', 'profile-pins-read', 'profile-pins-json',
     'profile-pins-hash', 'profile-pins-generation', 'profile-pins-encode'].map(check => [`STEP:${check}\n`, `STEP:${check}`]));
 const profileProbe = String.raw`import hashlib, json, os, stat, sys
@@ -100,7 +102,13 @@ try:
         rows = []
         for path in sys.argv[2 if with_metadata else 1:]:
             check = 'profile-pins-open'
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                # Only the paired command opens BRIDGE after reading a valid MAIN.
+                if rows:
+                    check = '${bridgeMissingCheck}'
+                raise
             stack.callback(os.close, fd)
             check = 'profile-pins-metadata'
             s = os.fstat(fd)
@@ -136,7 +144,13 @@ const validMainMetadata = value => Array.isArray(value) && value.length === 3 &&
 async function readProfilePins(transport, command, count, withMetadata = false) {
     need(await transport.verifyMainConnection() === true);
     const result = await transport.observeMain(command);
-    if (result?.code === 70 && result.stderr === '') throw unavailable(profilePinChecks.get(result.stdout));
+    if (result?.code === 70 && result.stderr === '') {
+        if (command === observedPair && result.stdout === `${bridgeMissing}\n`) {
+            need(await transport.verifyMainConnection() === true);
+            throw unavailable(bridgeMissing);
+        }
+        throw unavailable(profilePinChecks.get(result.stdout));
+    }
     need(result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string' && result.stdout.length <= 512);
     let rows;
     try { rows = JSON.parse(result.stdout); } catch { throw unavailable(); }

@@ -321,7 +321,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         return legacyMembershipTarget({card,change,candidates,users:composition.usersByNode.get(nodeId),
             accessLogs,transports,links:desired,coreIdentities,verify:requireFence});
     }
-    async function openTransports(nodes,states,transports,bindings,verifyLock,preflight=(_,fn)=>fn(),mainApply=false,admission,reuseScopedAttestation=false,{ rejectBoundRelay=false }={}){
+    async function openTransports(nodes,states,transports,bindings,verifyLock,preflight=(_,fn)=>fn(),mainApply=false,admission,reuseScopedAttestation=false,{ boundRelayRefusal }={}){
         await verifyLock();
         const cards=mainApply?require('./rebuildMainAuthority'):undefined;
         const readMainCard=id=>Node.findOne({_id:id,active:true,type:'xray'}).select(cards.MAIN_CARD_SELECT)
@@ -355,7 +355,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             }
             bindings.set(id,binding);
         }
-        if(rejectBoundRelay && bindings.size)throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+        if(boundRelayRefusal && bindings.size)throw fail(boundRelayRefusal);
         const verifyBinding=async(id,binding,snapshot)=>{
             if(!binding.merged)return binding.check();
             const node=await Node.findOne({_id:id,active:true,type:'xray'}).select('ip ssh useCustomConfig cascadeRole').lean();
@@ -1067,7 +1067,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     return readScope(session);
                 };
                 verifyBinding = await openTransports(liveCards,new Map(),transports,bindings,verifyOwner,preflight,true,undefined,false,
-                    { rejectBoundRelay:true });
+                    { boundRelayRefusal:req.preview?'REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT':UNPROVED });
                 requireProof(transports.size===3);
                 const readCores = async () => {
                     const observed = [];
@@ -1080,7 +1080,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     return observed;
                 };
                 const cores = await readCores();
-                const pins = await readReserveProfilePins(transports,opening.roles,opening.needsIdlePins);
+                const pins = await readReserveProfilePins(transports,opening.roles,{needsIdlePins:opening.needsIdlePins,preview:req.preview});
                 const idlePins = opening.needsIdlePins ? pins.filter(pin=>pin.nodeId===opening.reserveId) : undefined;
                 const plan = planRelayReserveScope({...input,snapshot,composition,idlePins});
                 requireProof(pins.every(pin=>plan.profiles.some(row=>row.nodeId===pin.nodeId && row.profile===pin.profile &&

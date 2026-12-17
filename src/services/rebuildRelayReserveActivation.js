@@ -14,13 +14,17 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 const key = ({ nodeId, profile }) => `${nodeId}:${profile}`;
 const knownControllerRefusals = new Set(['stale', 'restored', 'invalid']);
 
-async function readReserveProfilePins(transports, roles, needsIdlePins = false) {
+async function readReserveProfilePins(transports, roles, { needsIdlePins = false, preview = false } = {}) {
     const result = [];
     for (const [nodeId, role] of roles) {
         const profiles = role === 'reserve' ? ['main', 'bridge'] : [role === 'portal' ? 'main' : 'bridge'];
         const pins = await observeSelectedProfilePins(transports.get(nodeId), profiles).catch(error => {
-            if (needsIdlePins && role === 'reserve' && error.code === 'REBUILD_MAIN_AUTHORITY_UNPROVED' &&
-                error.detail === 'STEP:profile-pins-open') throw fail(UNPROVED);
+            if (needsIdlePins && role === 'reserve' && error.code === 'REBUILD_MAIN_AUTHORITY_UNPROVED') {
+                if (error.detail === 'STEP:profile-pins-bridge-missing') {
+                    throw fail(preview ? 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING' : UNPROVED);
+                }
+                if (error.detail === 'STEP:profile-pins-open') throw fail(UNPROVED);
+            }
             throw error;
         });
         result.push(...profiles.map((profile, i) => ({ nodeId, profile, sha256: pins[i][0], generation: pins[i][1] })));

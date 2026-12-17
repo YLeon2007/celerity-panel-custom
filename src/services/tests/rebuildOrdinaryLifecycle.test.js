@@ -143,10 +143,17 @@ test('native profile probe hashes bytes, distinguishes inode replacement, and re
     await assert.rejects(observeProfilePins(transport), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED', detail: 'STEP:profile-pins-json' });
     assert.deepEqual(await observeSelectedProfilePins(transport, ['main']), [after[0]]);
     fs.unlinkSync(bridge);
+    await assert.rejects(observeProfilePins(transport), {
+        code: 'REBUILD_MAIN_AUTHORITY_UNPROVED', detail: 'STEP:profile-pins-bridge-missing',
+    });
+    await assert.rejects(observeProfilePins(transport, true), {
+        code: 'REBUILD_MAIN_AUTHORITY_UNPROVED', detail: 'STEP:profile-pins-open',
+    });
     fs.symlinkSync(main, bridge);
-    await assert.rejects(observeProfilePins(transport, true), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED', detail: 'STEP:profile-pins-open' });
+    await assert.rejects(observeProfilePins(transport), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED', detail: 'STEP:profile-pins-open' });
     fs.unlinkSync(bridge);
     fs.renameSync(main, bridge);
+    await assert.rejects(observeProfilePins(transport), { code: 'REBUILD_MAIN_AUTHORITY_UNPROVED', detail: 'STEP:profile-pins-open' });
     const [bridgeOnly] = await observeSelectedProfilePins(transport, ['bridge']);
     assert.equal(bridgeOnly[0], digest(raw));
     assert.equal(bridgeOnly[1][1], after[0][1][1]);

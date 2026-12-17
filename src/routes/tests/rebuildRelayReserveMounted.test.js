@@ -5,9 +5,14 @@ const assert = require('node:assert/strict');
 const Module = require('node:module');
 const { createHash } = require('node:crypto');
 const { Resolver } = require('node:dns/promises');
+const { readFileSync } = require('node:fs');
+const { resolve } = require('node:path');
+const { runInNewContext, runInContext, createContext } = require('node:vm');
 const { mongo: { BSON } } = require('mongoose');
+const ejs = require('ejs');
 const express = require('express');
 const auth = require('../../middleware/auth');
+const { t: translate } = require('../../middleware/i18n');
 const { routerForRebuild } = require('../cascadeRebuild');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const { request } = require('../../services/tests/helpers/rebuildPanelRequest');
@@ -30,15 +35,25 @@ const marker = { nodeId:R, inboundLinkId:INGRESS, outboundLinkId:EGRESS };
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const slot = (nodeId, profile) => `${nodeId}:${profile}`;
 const plainCopy = value => BSON.deserialize(BSON.serialize(value));
+const root = resolve(__dirname, '../../..');
 const env = { NODE_ENV:'production', C3_REBUILD_ENABLED:'true', C3_REBUILD_RELAY_RESERVE:'1', ENCRYPTION_KEY:'x'.repeat(32) };
 
 async function fixture(t, fault = {}) {
     const { dualPrimary = false, sharedPortal = dualPrimary, anchorFamily = 4, primarySecurity = 'none' } = fault;
+    const fixtureEnv = { ...env };
     const nodes = [P,M,R,G,S,T,Q].map((_id,i)=>({ _id, name:`Fixture ${i}`, type:'xray', active:true,
         ip:`192.0.2.${i+1}`, port:24000+i, machineId:String(i+1).repeat(32), sshHostKeySha256:'a'.repeat(64),
         ...(dualPrimary && { ipv6:`2001:db8::${i+1}` }),
         cascadeRole:['portal','relay','relay','bridge','relay','bridge','portal'][i],
         xray:{ inboundTag:`client-${i}`, transport:'tcp', security:'none', apiPort:23000+i } }));
+    if (fault.reserveGrant || fault.grantMismatch) {
+        const reserve = nodes.find(row => row._id === R);
+        reserve.ssh = { port:22, username:'root' };
+        const binding = { nodeId:R, host:reserve.ip, port:22, username:reserve.ssh.username,
+            machineId:fault.grantMismatch ? 'f'.repeat(32) : reserve.machineId, sshHostKeySha256:reserve.sshHostKeySha256 };
+        fixtureEnv.C3_REBUILD_L2TP_INSTALL_ENABLED = 'true';
+        fixtureEnv.C3_REBUILD_L2TP_RELAYS_JSON = JSON.stringify([binding]);
+    }
     const edge = (_id,portalNode,bridgeNode,priority,extra) => ({ _id, portalNode, bridgeNode, priority, active:true,
         status:'deployed', mode:'reverse', tunnelProtocol:'vless', tunnelTransport:'tcp', tunnelSecurity:'none',
         tunnelEncryption:'vless-enc', tunnelPort:13000+parseInt(_id,16), tunnelUuid:`00000000-0000-4000-8000-${_id.slice(-12)}`, ...extra });
@@ -89,7 +104,7 @@ async function fixture(t, fault = {}) {
         NodeModel.find(f).cast(NodeModel);
         return table('nodes',f,tx);
     }), findOne: f=>query(tx=>table('nodes',f,tx)[0]) };
-    const State = { db, find: f=>query(()=>!dualPrimary && f.node.$in.includes(S)?[plainCopy(state)]:[]) };
+    const State = { db, find: f=>query(()=>!dualPrimary && matches(state,f)?[plainCopy(state)]:[]) };
     const snapshotStore = db.collection(COLLECTION);
     const insert = snapshotStore.insertOne.bind(snapshotStore);
     snapshotStore.insertOne = async (row,opts) => ({...await insert(row,opts),insertedId:row._id});
@@ -166,8 +181,8 @@ async function fixture(t, fault = {}) {
                 assertOwner();
                 const selected = [...command.matchAll(/\/usr\/local\/etc\/xray(-bridge)?\/config\.json/g)].map(value=>value[1]?'bridge':'main');
                 assert.ok(selected.length);
-                if (key === R && selected.includes('bridge') && fault.missingReserveBridge) {
-                    return { code:70, stdout:'STEP:profile-pins-open\n', stderr:'' };
+                if (key === (fault.pinReadNode ?? R) && fault.pinReadFailure) {
+                    return { code:70, stdout:`STEP:${fault.pinReadFailure}\n`, stderr:fault.pinReadStderr ?? '' };
                 }
                 return { code:0, stdout:JSON.stringify(selected.map(profile=>{
                     const row=runtime.get(slot(key,profile));
@@ -286,11 +301,15 @@ async function fixture(t, fault = {}) {
     const {createRebuildService}=require(serviceFile);
     if(cached) require.cache[serviceFile]=cached; else delete require.cache[serviceFile];
     t.mock.method(require('../../services/configGenerator'), 'buildPanelInlineCertificate', () => panelTls ?? null);
-    const service=createRebuildService({Link,Node,State,env,locks:store.locks,proveIpv6Pair,assertNoRelayAccountIntent:async()=>{},
+    const service=createRebuildService({Link,Node,State,env:fixtureEnv,locks:store.locks,proveIpv6Pair,assertNoRelayAccountIntent:async()=>{},
         sync:{async _getUsersForNode(){return [];}}, L2tpUser:{db}, cache:{async invalidateAllSubscriptions(){publications.push('subscriptions');}}});
     const app=express();
-
-    app.use('/api/cascade',auth,routerForRebuild({env,service,Link,Node,State}));
+    // Mount the entrypoint's actual response sanitizer without starting its services.
+    const sanitizer = readFileSync(resolve(root, 'index.js'), 'utf8')
+        .split('// Sanitize error details from 500 responses in production\n')[1]?.split('\n\n')[0];
+    assert.ok(sanitizer?.startsWith('app.use('));
+    runInNewContext(sanitizer, { app, process:{ env:{ NODE_ENV:'production' } } });
+    app.use('/api/cascade',auth,routerForRebuild({env:fixtureEnv,service,Link,Node,State}));
     const session={authenticated:true,adminUsername:'fixture'};
     const headers={'x-csrf-token':issuePanelCsrfToken({session}),origin:'http://panel.fixture.invalid',
         'content-type':'application/json','content-length':'1'};
@@ -305,7 +324,7 @@ async function fixture(t, fault = {}) {
     const apply=(expectedPreview, operationId)=>send(`/links/${ANCHOR}/deploy`,{expectedPreview},operationId);
     const applyTopology=(expectedPreview, operationId)=>send('/topology/deploy',{linkId:ANCHOR,expectedPreview},operationId);
     const status=(operationId,options)=>send(`/rebuild/operations/${operationId}`,undefined,undefined,options);
-    return {preview,apply,applyTopology,status,clear,effects,contacts,store,getSnapshot,runtime,original,sibling,dispatches,
+    return {preview,apply,applyTopology,status,send,csrfToken:headers['x-csrf-token'],clear,effects,contacts,store,getSnapshot,runtime,original,sibling,dispatches,
         probes,publications,businessWrites,pendingProbes,readController:()=>plainCopy(controller)};
 }
 
@@ -657,14 +676,122 @@ test('same-byte idle reserve BRIDGE generation drift refuses the mounted confirm
     assert.equal(f.store.commits.length,0);
 });
 
-test('a Setup-only reserve with no BRIDGE file gives a scoped Preview refusal', async t => {
-    const f = await fixture(t, { missingReserveBridge:true });
+async function openReservePreviewDialog(f, lang) {
+    const html = await ejs.renderFile(resolve(root, 'views/partials/rebuild-preview.ejs'), {
+        t: key => translate(key, lang), locales: require(`../../locales/${lang}.json`), canEditRelayReserve:true,
+    });
+    const ids = new Map([...html.matchAll(/\bid="([\w-]+)"/g)].map(([, id]) => [id, {}]));
+    const get = suffix => ids.get(`rebuildPreview${suffix}`);
+    const dialog = get('');
+    const shown = Promise.withResolvers();
+    dialog.showModal = () => { dialog.open = true; shown.resolve(); };
+    dialog.close = () => { dialog.open = false; dialog.onclose(); };
+    const opener = { dataset:{ relayReserve:M, nodeName:'Fixture relay' }, addEventListener(_name, callback) { this.click = callback; } };
+    const field = () => ({ dataset:{}, focus() {}, setAttribute(key, value) { this[key] = value; },
+        removeAttribute(key) { delete this[key]; } });
+    const control = field();
+    const formFields = new Map(), reserveFields = new Map();
+    const from = fields => selector => {
+        assert.match(html, new RegExp(`\\b${selector.slice(1,-1)}\\b`));
+        if (!fields.has(selector)) fields.set(selector, field());
+        return fields.get(selector);
+    };
+    formFields.set('[data-reserve-preview]', control);
+    reserveFields.set('[data-reserve-chains]', { replaceChildren() {}, append() {} });
+    reserveFields.set('[data-reserve-row]', { content:{ firstElementChild:{ cloneNode: () => ({
+        dataset:{}, elements:{ nodeId:{ replaceChildren() {} } }, querySelector:from(formFields),
+    }) } } });
+    const reserve = ids.get('rebuildRelayReserve');
+    Object.assign(reserve, { querySelector:from(reserveFields), addEventListener() {}, showModal() { this.open = true; } });
+    const origin = 'http://panel.fixture.invalid';
+    const requests = [], replies = [];
+    const context = createContext({ location:{ origin }, _networkCsrfToken:f.csrfToken, URL, AbortController, AbortSignal,
+        setTimeout, clearTimeout, Option:class {}, document:{ getElementById:id => ids.get(id),
+            querySelectorAll:selector => selector === '[data-relay-reserve]' ? [opener] : [] },
+        async fetch(url, init) {
+            const path = new URL(url).pathname;
+            const body = init.body && JSON.parse(init.body);
+            requests.push([init.method, path, body]);
+            const reply = await f.send(path.slice('/api/cascade'.length), body, undefined,
+                { headers:{ ...Object.fromEntries(new Headers(init.headers)), 'accept-language':lang } });
+            replies.push(reply);
+            const response = Response.json(reply.body, { status:reply.status });
+            Object.defineProperty(response, 'url', { value:url });
+            return response;
+        },
+    });
+    context.window = context;
+    const [, labels] = html.match(/<script>\s*(window\._networkRebuildPreviewI18n = [\s\S]*?)<\/script>/);
+    const [, asset, hash] = html.match(/<script src="(\/js\/rebuild-preview\.js)\?v=([a-f0-9]+)"/);
+    const script = readFileSync(resolve(root, `public${asset}`), 'utf8');
+    assert.equal(hash, sha(script).slice(0, 16));
+    runInContext(labels, context);
+    runInContext(script, context);
+    await opener.click();
+    assert.equal(control['aria-disabled'], 'false', JSON.stringify(replies));
+    const action = control.onclick();
+    await Promise.race([shown.promise, action.then(() => assert.fail('Preview did not open its refusal dialog'))]);
+    return { get, dialog, action, requests, result:replies[1] };
+}
+
+for (const [label, fault, code, russian] of [
+    ['a valid L2TP grant', { reserveGrant:true }, 'REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT', /есть L2TP-допуск.*Снимите/],
+    ['a missing reserve BRIDGE', { pinReadFailure:'profile-pins-bridge-missing' }, 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING', /Нажмите «Применить» на его карточке/],
+]) test(`mounted reserve Preview gives manual guidance for ${label}`, async t => {
+    const f = await fixture(t, fault);
+    const before = reserveEstate(f);
+    for (const lang of ['ru', 'en', 'zh-CN']) {
+        const message = require(`../../locales/${lang}.json`).network.rebuildPreview.operationErrors[code];
+        const { get, dialog, action, requests, result } = await openReservePreviewDialog(f, lang);
+        const warning = get('Warning');
+        const displayed = { text:warning.textContent, hidden:warning.hidden, applyHidden:get('Apply').hidden };
+        get('Apply').onclick();
+        const stillOpen = dialog.open;
+        if (stillOpen) dialog.close();
+        await action;
+        assert.equal(result.status,409);
+        assert.equal(result.body.error?.code, code);
+        assert.ok(message);
+        if (lang === 'ru') assert.match(message, russian);
+        assert.deepEqual(result.body, { error:{ code, message } });
+        assert.deepEqual(displayed, { text:message, hidden:false, applyHidden:true });
+        assert.equal(stillOpen, true);
+        assert.deepEqual(requests, [['GET', `/api/cascade/rebuild/relay-reserve/${M}`, undefined],
+            ['POST', '/api/cascade/rebuild/preview', { linkId:ANCHOR }]]);
+    }
+    assert.deepEqual(new Set(f.contacts), new Set(fault.reserveGrant ? [] : [P,R,G]));
+    assert.deepEqual(reserveEstate(f), before);
+    for (const writes of [f.effects, f.dispatches, f.publications, f.store.commits]) assert.deepEqual(writes, []);
+    assert.equal(f.store.owner, undefined);
+});
+
+for (const [label, fault, code] of [
+    ['a mismatched grant identity', { grantMismatch:true }, 'REBUILD_FAILED'],
+    ['an ambiguous reserve open error', { pinReadFailure:'profile-pins-open' }, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED'],
+    ['a different profile PIN failure', { pinReadFailure:'profile-pins-json' }, 'REBUILD_FAILED'],
+    ['foreign stderr alongside the marker', { pinReadFailure:'profile-pins-bridge-missing', pinReadStderr:'private detail' }, 'REBUILD_FAILED'],
+    ['a missing gateway BRIDGE', { pinReadNode:G, pinReadFailure:'profile-pins-open' }, 'REBUILD_FAILED'],
+]) test(`mounted reserve Preview preserves the refusal for ${label}`, async t => {
+    const f = await fixture(t, fault);
     const result = await f.preview();
     assert.equal(result.status,409);
-    assert.equal(result.body.error.code,'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
-    assert.deepEqual(f.effects,[]);
-    assert.equal(f.store.commits.length,0);
-    assert.equal(f.store.owner,undefined);
+    assert.equal(result.body.error?.code, code);
+    const message = require('../../locales/ru.json').network.rebuildPreview.operationErrors[code];
+    assert.deepEqual(result.body, { error:{ code, ...(message && { message }) } });
+    assert.deepEqual(f.dispatches, []);
+});
+
+test('losing reserve BRIDGE after Preview preserves the Confirm refusal without dispatch', async t => {
+    const fault = {};
+    const f = await fixture(t, fault);
+    const token = allowed(await f.preview());
+    fault.pinReadFailure = 'profile-pins-bridge-missing';
+    const before = reserveEstate(f);
+    const result = await f.apply(token);
+    assert.deepEqual(result, { status:409, body:{ error:{ code:'REBUILD_SHORT_LINK_SCOPE_UNPROVED' } } });
+    assert.deepEqual(reserveEstate(f), before);
+    for (const writes of [f.dispatches, f.publications, f.store.commits]) assert.deepEqual(writes, []);
+    assert.equal(f.store.owner, undefined);
 });
 
 test('reserve removal refuses before any write if primary fails at the portal handoff', async t => {
