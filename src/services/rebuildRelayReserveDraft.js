@@ -136,6 +136,16 @@ function available(store, card, owned) {
     return states.length <= 1 && states.every(absentState);
 }
 
+// Candidate only: no reserve markers or links are written by the chain draft.
+// The stock reserve editor must still prove an applied scope before Save.
+async function requireAvailableReserveRelay(models, { nodeId, portalId, gatewayId, ingressFamily, exitFamily }, session) {
+    const store = await inventory(models, { session });
+    const card = store.cards.get(nodeId);
+    need(card && available(store, card, []), 'REBUILD_CHAIN_DRAFT_RESERVE_UNAVAILABLE');
+    requireReserveAddress(ingressFamily, store.cards.get(portalId), card);
+    requireReserveAddress(exitFamily, card, store.cards.get(gatewayId));
+}
+
 function choices(store, chain, { desired, applied, owned }) {
     if (applied && !desired) return [];
     return store.nodes.filter(card => ![chain.portalId, chain.relayId, chain.gatewayId].includes(id(card._id))
@@ -310,4 +320,4 @@ async function saveRelayReserveDraft({ service, Link, Node, State }, linkId, bod
     });
 }
 
-module.exports = { readRelayReserveDraft, saveRelayReserveDraft };
+module.exports = { readRelayReserveDraft, saveRelayReserveDraft, requireAvailableReserveRelay, isStockReserveEdge: stockEdge };

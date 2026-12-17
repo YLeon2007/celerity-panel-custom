@@ -669,38 +669,42 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             ...(state?.failure?.detail&&{detail:state.failure.detail})};
         return {...result,kind:'apply',recovery:'main-cutover'};
     }
-    async function verifyDraftKcp(link,nodes,alreadyHeld){
+    const draftNodes=(ids,session)=>{
+        const query=Node.find({_id:{$in:ids},active:true,type:'xray'});
+        return (session?query.session(session).maxTimeMS(5000):query).lean();
+    };
+    async function verifyDraftKcp(link,nodes,alreadyHeld,session){
         gate();
         return underApply(alreadyHeld,async verify=>{
             const listener=kcpListenerId(link);
             const installed=nodes.some(n=>String(n._id)===listener&&n.cascadeRole==='relay')
-                ?await installedStates([listener]):undefined;
-            await readKcpAdmission(Node,[link],nodes,installed);
+                ?await installedStates([listener],session?{session}:undefined):undefined;
+            await readKcpAdmission(Node,[link],nodes,installed,session);
             await verify();
         });
     }
-    async function verifyDraftTls(link,alreadyHeld){
+    async function verifyDraftTls(link,alreadyHeld,session){
         gate();const ids=[link.portalNode,link.bridgeNode];
         return underApply(alreadyHeld,verify=>withNodes(ids,async()=>{
             const transports=new Map();
             return usingTransports(transports,async()=>{
-                const nodes=await Node.find({_id:{$in:ids},active:true,type:'xray'}).lean();
+                const nodes=await draftNodes(ids,session);
                 if(nodes.length!==2)throw fail('REBUILD_NODE_UNSUPPORTED');
-                await openTransports(nodes,await installedStates(ids),transports,new Map(),verify);
+                await openTransports(nodes,await installedStates(ids,session?{session}:undefined),transports,new Map(),verify);
                 await verifyTunnelTrust([link],panelTLS(),transports);
             });
         }));
     }
-    async function verifyDraftRealityFingerprint(link,alreadyHeld){
+    async function verifyDraftRealityFingerprint(link,alreadyHeld,session){
         gate();
         if(!['forward','reverse'].includes(link.mode))throw fail('REBUILD_INVALID_REQUEST');
         const ids=Object.values(realityEndpoints(link));
         return underApply(alreadyHeld,verify=>withNodes(ids,async()=>{
             const transports=new Map(),bindings=new Map();
             return usingTransports(transports,async()=>{
-                const nodes=await Node.find({_id:{$in:ids},active:true,type:'xray'}).lean();
+                const nodes=await draftNodes(ids,session);
                 if(nodes.length!==2||nodes.some(n=>n.useCustomConfig))throw fail('REBUILD_NODE_UNSUPPORTED');
-                const verifyBinding=await openTransports(nodes,await installedStates(ids),transports,bindings,verify);
+                const verifyBinding=await openTransports(nodes,await installedStates(ids,session?{session}:undefined),transports,bindings,verify);
                 const versions=new Map(),roles=new Map(nodes.map(n=>[String(n._id),n.role??n.cascadeRole]));
                 for(const id of ids)versions.set(id,await transports.get(id).requireSupportedCore());
                 await verify();
@@ -975,6 +979,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             req.ordinaryObservation||captureAppliedProfileScope?{reclaimHealthOrphan:false,allowStaleUnlock:false}:(publicationConfirmed||membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true}:
             (serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>
             usingTransports(ordinaryTransports,()=>usingTransports(transports,fn))),
+            ...(!req.preview&&Link.db?.db?.collection&&{protectChainDraftsFromCancellation: rows =>
+                require('./rebuildChainDraft').protectChainDraftsFromCancellation(Link, rows)}),
             ...(captureAppliedProfileScope && { captureAppliedProfileScope: check => captureSnapshot(check) }),
             ...(reserveEnabled && { async relayReserve({rows, ids, req, verify}) {
                 const { relayReserveOpening, planRelayReserveScope } = require('./rebuildRelayReserveScope');

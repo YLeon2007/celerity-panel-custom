@@ -835,6 +835,7 @@ async function runGraph(d, req, retire = false) {
             await verify();
             progress?.success();
             if(exactRemoval||ordinaryScoped||namingOnly||accountActivation||scopedNoOp||ordinaryLifecycle||serial)await checkIpv6Fresh();
+            await d.protectChainDraftsFromCancellation?.(links);
             if(exactRemoval){
                 const memberId=removalMembership&&memberships[0].nodeId;
                 const peers=new Map([...pairs].filter(([nodeId])=>nodeId!==memberId));

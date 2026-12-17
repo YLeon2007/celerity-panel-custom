@@ -2,7 +2,7 @@
 
 const crypto=require('node:crypto');
 const {isDeepStrictEqual:equal}=require('node:util');
-const {CASCADE_TRANSPORTS}=require('../utils/cascadeTransport');
+const {CASCADE_TRANSPORTS,KCP_NUMERIC_FIELDS}=require('../utils/cascadeTransport');
 const {readKcpFields,assertKcpSecurity,readIpVersionFields,assertDraftIpVersion}=require('./cascadeDraftTransport');
 const {inputExit,storedExit,sameExit,validateExit,assertExitsUnused,assertExtraInboundExitsUnused,id:objectId}=require('./rebuildExit');
 const {assertRelayExitDraftAllowed}=require('./rebuildExtraInboundExitStore');
@@ -14,6 +14,10 @@ const familyFields=['ipVersion',...pathFields];
 const {DEFAULT_PRIORITY,defaultExitError,priorityConflict}=require('../modules/relay-l2tp/domain/rebuildDefaultExit');
 const fail=code=>Object.assign(new Error(code),{code});
 const fields=('name mode tunnelPort tunnelProtocol tunnelSecurity tunnelEncryption tunnelTransport tunnelDomain tcpFastOpen tcpKeepAlive tcpNoDelay wsPath wsHost grpcServiceName xhttpPath xhttpHost xhttpMode muxEnabled muxConcurrency geoRouting priority autoDeploy realityDest realitySni realityShortIds').split(' ');
+// A chain's topology supplies the endpoints and exit policy. Do not accept
+// alternate endpoint aliases, caller identity, or per-portal exit overrides.
+const chainDraftFields=new Set([...fields,'portalNodeId','bridgeNodeId','active','ipVersion','dualStack','returnDelaySec',
+    'kcpHeader',...Object.keys(KCP_NUMERIC_FIELDS),'tlsServerName','realityFingerprint','realityPrivateKey','realityPublicKey']);
 const realityFields=['realitySni','realityFingerprint'];
 const nativeFields=['tunnelPort',...realityFields];
 const draftMetadata=['name','autoDeploy'];
@@ -49,12 +53,12 @@ function endpoint(body, alias, path, previous) {
     return values[0];
 }
 
-// One draft writer for REST and MCP. Keep the original Apply lock around all
-// DB reads and persistence, and never dispatch Apply from a draft write.
 const autoLinkName=(from,to)=>`${String(from?.name||'').trim()} - ${String(to?.name||'').trim()}`.slice(0,100);
-async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},outcome={}) {
- if(Object.keys(b).some(key=>reserveFields.has(key.split('.')[0])))throw fail('REBUILD_INVALID_REQUEST');
- return service.locks.run(async verify=>{
+// Prepare exactly the same desired document for single-link and chain saves.
+// The chain caller supplies a snapshot session and checks partitions on the
+// fused proposal rather than checking incomplete one-edge graphs.
+async function prepareRebuildDraft({service,Link,Node,linkId,body:b,verify,session,chain=false}) {
+    const read=query=>session?query.session(session).maxTimeMS(5000):query;
     const editing=linkId!==undefined;
     if(editing&&!objectId(linkId))throw fail('REBUILD_INVALID_REQUEST');
     const selector=inputExit(b);
@@ -73,14 +77,15 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     const old=editing?[String(link.portalNode),String(link.bridgeNode)]:[];
     const source=endpoint(b,'portalNodeId','portalNode',old[0]),target=endpoint(b,'bridgeNodeId','bridgeNode',old[1]);
     if(!objectId(source)||!objectId(target)||source===target)throw fail('REBUILD_INVALID_REQUEST');
-    await assertRelayReserveFree(Link,editing?{linkIds:[link._id]}:{nodeIds:[source,target]});
+    if(!chain)await assertRelayReserveFree(Link,editing?{linkIds:[link._id]}:{nodeIds:[source,target]});
     if(editing&&(source!==old[0]||target!==old[1])){
         await assertExtraInboundExitsUnused(Node,[link]);
         throw fail('REBUILD_REPLACE_WITH_DELETE_CREATE');
     }
-    const inventory=await Node.find({_id:{$in:[source,target]},active:true,type:'xray'}).select('_id name role cascadeRole type active useCustomConfig port xray.apiPort xray.inboundTag xray.extraInbounds.port xray.extraInbounds.inboundTag xray.realitySni xray.realityDest ip ipv6').lean();
+    const inventory=await read(Node.find({_id:{$in:[source,target]},active:true,type:'xray'}).select('_id name role cascadeRole type active useCustomConfig port xray.apiPort xray.inboundTag xray.extraInbounds.port xray.extraInbounds.inboundTag xray.realitySni xray.realityDest ip ipv6')).lean();
     const from=inventory.find(n=>String(n._id)===source),to=inventory.find(n=>String(n._id)===target);
     if(!from||!to||!['portal','relay'].includes(from.cascadeRole)||!['relay','bridge'].includes(to.cascadeRole))throw fail('REBUILD_INVALID_EDGE_ROLE');
+
     const oldExit=link.get('rebuildExit');
     const previous=storedExit(oldExit?.toObject?.()??oldExit);
     if(selector!==undefined){
@@ -93,7 +98,7 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     const ipVersionFields=readIpVersionFields(b);
     if(Object.hasOwn(b,'tunnelTransport')&&!CASCADE_TRANSPORTS.includes(b.tunnelTransport))throw fail('REBUILD_INVALID_REQUEST');
     for(const field of fields){
-        if(!Object.hasOwn(b,field))continue;
+        if(!Object.hasOwn(b,field)||(chain&&['name','autoDeploy'].includes(field)))continue;
         // Blank form controls are not a request to discard stored settings.
         const value=b[field];
         if(field==='realityDest'&&(value==null||typeof value==='string'&&!value.trim()))continue;
@@ -108,9 +113,10 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     }
     // A blank name on create (or an explicit blank on edit) takes the endpoint names.
     if(Object.hasOwn(b,'name')&&b.name!=null&&typeof b.name!=='string')throw fail('REBUILD_INVALID_REQUEST');
-    if(!editing&&!String(link.name??'').trim()||editing&&Object.hasOwn(b,'name')&&!String(b.name??'').trim())
+    if(chain||!editing&&!String(link.name??'').trim()||editing&&Object.hasOwn(b,'name')&&!String(b.name??'').trim())
         link.name=autoLinkName(from,to);
     else if(typeof link.name==='string')link.name=link.name.trim();
+    if(chain)link.autoDeploy=false;
     if(Object.hasOwn(ipVersionFields,'ipVersion'))link.ipVersion=ipVersionFields.ipVersion;
     link.portalNode=source;link.bridgeNode=target;
     setDraftPathGroup(link,b);
@@ -133,8 +139,8 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     if(!Number.isSafeInteger(link.priority))throw fail('REBUILD_INVALID_REQUEST');
     let priorityAdjustment;
     if(link.active===true&&link.geoRouting?.enabled!==true){
-        const siblings=await Link.find({portalNode:source,active:true,rebuildDelete:{$ne:true},lifecycle:null,
-            'geoRouting.enabled':{$ne:true},...(editing&&{_id:{$ne:link._id}})}).select('_id name priority').sort({_id:1}).lean();
+        const siblings=await read(Link.find({portalNode:source,active:true,rebuildDelete:{$ne:true},lifecycle:null,
+            'geoRouting.enabled':{$ne:true},...(editing&&{_id:{$ne:link._id}})}).select('_id name priority').sort({_id:1})).lean();
         const priorityOf=row=>row.priority===undefined?DEFAULT_PRIORITY:row.priority;
         const competing=siblings.filter(row=>priorityOf(row)===link.priority);
         if(competing.length){
@@ -163,7 +169,7 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
         &&link.tunnelProtocol==='vless'&&!mayChangeCredentials&&portEdit!==realityEdit
         &&(!realityEdit||link.tunnelSecurity==='reality')&&(fingerprintInput==null||typeof fingerprintInput==='string')
         &&changedPaths.every(field=>[...nativeFields,...draftMetadata].includes(field));
-    if(!familyOnly&&!linkEditOnly&&(!editing||changedPaths.some(field=>!draftMetadata.includes(field))||explicitRealityEdit)){
+    if(!chain&&!familyOnly&&!linkEditOnly&&(!editing||changedPaths.some(field=>!draftMetadata.includes(field))||explicitRealityEdit)){
         await assertRelayExitDraftAllowed({Link,Node,link:link.toObject(),editing,
             repartitions:!editing||changedPaths.some(field=>['mode','priority','geoRouting','rebuildExit','active','tunnelTransport','tunnelProtocol'].includes(field))});
     }
@@ -197,9 +203,24 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
         await assertDraftPortUnused(Link,link,from);
     }
     if(selector)await validateExit({Link,Node,selector,from,to,ingress:link.toObject(),componentFor});
-    if(tunnelEdited&&link.tunnelTransport==='kcp')await service.verifyDraftKcp(link.toObject(),inventory,verify);
-    if(tunnelEdited&&link.tunnelSecurity==='tls')await service.verifyDraftTls(link.toObject(),verify);
-    if(tunnelEdited&&!familyOnly&&!linkEditOnly&&link.tunnelSecurity==='reality')link.realityFingerprint=await service.verifyDraftRealityFingerprint(link.toObject(),verify);
+    const verifyAdmission=async()=>{
+        const snapshot=session?[session]:[];
+        if(tunnelEdited&&link.tunnelTransport==='kcp')await service.verifyDraftKcp(link.toObject(),inventory,verify,...snapshot);
+        if(tunnelEdited&&link.tunnelSecurity==='tls')await service.verifyDraftTls(link.toObject(),verify,...snapshot);
+        if(tunnelEdited&&!familyOnly&&!linkEditOnly&&link.tunnelSecurity==='reality')link.realityFingerprint=await service.verifyDraftRealityFingerprint(link.toObject(),verify,...snapshot);
+    };
+    return {link,initial,portEdit,linkEditOnly,familyOnly,tunnelEdited,priorityAdjustment,verifyAdmission};
+}
+
+// One single-link writer for REST and MCP. Keep its original save and preview
+// semantics (including sparse paths and identity) under the Apply lock.
+async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},outcome={}) {
+ if(Object.keys(b).some(key=>reserveFields.has(key.split('.')[0])))throw fail('REBUILD_INVALID_REQUEST');
+ return service.locks.run(async verify=>{
+    const editing=linkId!==undefined;
+    const {link,initial,portEdit,linkEditOnly,familyOnly,tunnelEdited,priorityAdjustment,verifyAdmission}=
+        await prepareRebuildDraft({service,Link,Node,linkId,body:b,verify});
+    await verifyAdmission();
     if(!editing||link.isModified()){
         await verify();
         const changed=!editing||link.modifiedPaths().some(field=>field!=='autoDeploy');
@@ -234,4 +255,4 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
  });
 }
 
-module.exports={autoLinkName,saveRebuildDraft};
+module.exports={autoLinkName,saveRebuildDraft,prepareRebuildDraft,isChainDraftField:key=>chainDraftFields.has(key)};

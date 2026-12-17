@@ -39,6 +39,8 @@ function formatListenerCollision(req,res,error){
 }
 const {INVALID_KCP_LINK_SETTINGS}=require('../services/cascadeDraftTransport');
 const {saveRebuildDraft}=require('../services/rebuildDraftLink');
+const {saveRebuildChainDraft,readRebuildChainDraft,cancelRebuildChainDraft,chainDraftCodes}=require('../services/rebuildChainDraft');
+const publicChainDraftCodes=new Set([...Object.values(chainDraftCodes),'REBUILD_INVALID_REQUEST','REBUILD_INVALID_GEO']);
 const {readPublicationDraft,savePublicationDraft,INVALID:publicationInvalid,
     UNSUPPORTED:publicationUnsupported,STALE:publicationStale}=require('../services/rebuildPublicationDraft');
 const {readRelayReserveDraft,saveRelayReserveDraft}=require('../services/rebuildRelayReserveDraft');
@@ -418,7 +420,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
                 const sshFailure=observed&&{nodeId:observed.nodeId,...(observed.nodeName&&{nodeName:observed.nodeName}),...(removeHint&&{removeHint:true})};
                 // This projection is display/API vocabulary only; settlement
                 // and HTTP status below use the original operation code.
-                const directCode=(outcome.removal&&code===deleteUnknownCode)||publicationCodes.has(code);
+                const directCode=(outcome.removal&&code===deleteUnknownCode)||publicationCodes.has(code)
+                    ||outcome.chainDraft&&publicChainDraftCodes.has(code);
                 const publicCode=code===componentSshUnavailable||code===portalRestartRequired?'REBUILD_FAILED':directCode?code:publicOperationErrorCode(code);
                 const message=operationErrorMessage(publicCode,lang,sshFailure);
                 error={code:publicCode,...(sshFailure&&{sshFailure}),...(message&&{message})};
@@ -444,8 +447,11 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const transitRefusal=outcome.activationRefusal??projectNativeTransitRefusal(preview?.transitRefusal)
             ??projectOperationTransitRefusal(scopedUnknownRefusalForError(e),disposition);
         record(outcome,disposition,transitRefusal);
-        const status=code==='REBUILD_APPLY_STATUS_FULL'?429:code==='REBUILD_PREVIEW_REQUIRED'?428:code==='REBUILD_LINK_NOT_FOUND'?404:
-            (['REBUILD_INVALID_REQUEST',PORTAL_EXIT_INVALID,INVALID_KCP_LINK_SETTINGS,publicationInvalid].includes(code))?400:409;
+        const status=code==='REBUILD_APPLY_STATUS_FULL'?429:code==='REBUILD_PREVIEW_REQUIRED'?428:
+            code==='REBUILD_LINK_NOT_FOUND'||outcome.chainDraft&&code===chainDraftCodes.notFound?404:
+            outcome.chainDraft&&[chainDraftCodes.unavailable,chainDraftCodes.unknown].includes(code)?503:
+            (['REBUILD_INVALID_REQUEST',PORTAL_EXIT_INVALID,INVALID_KCP_LINK_SETTINGS,publicationInvalid].includes(code)
+                ||outcome.chainDraft&&code==='REBUILD_INVALID_GEO')?400:409;
         res.status(status).json({error,...(outcome.operationId&&{operationId:outcome.operationId,
             applyOutcome:outcome.applyRow?.status??outcome.applyOutcome??'unknown'}),
             ...(deleteOperation&&{operationId:deleteOperation.id,kind:'delete',deleteOutcome:deleteOperation.row.status}),
@@ -540,6 +546,25 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }));
  }
  if(isRebuildEnabled(env)){
+    const chainPath='/rebuild/chain-drafts', models={service,Link,Node,State,env};
+    // Unlike generic link CRUD, batches are private to their panel session
+    // and actor. An API-key scope cannot substitute for that ownership.
+    const chainSession=(req,res,next)=>applySession(req)?next():res.sendStatus(403);
+    const chainRoute=fn=>wrap((req,outcome)=>{
+        outcome.chainDraft=true;
+        return fn(req,journalBinding(req));
+    });
+    router.post(chainPath,lockNoStore,requireScope('nodes:write'),chainSession,requirePanelCsrf,chainRoute((req,owner)=>{
+        if(!req.is('application/json'))throw fail('REBUILD_INVALID_REQUEST');
+        return saveRebuildChainDraft(models,owner,req.body);
+    }));
+    router.get(`${chainPath}/:batchId`,lockNoStore,read,chainSession,draftOrigin,chainRoute((req,owner)=>
+        readRebuildChainDraft(models,owner,req.params.batchId)));
+    router.delete(`${chainPath}/:batchId`,lockNoStore,requireScope('nodes:write'),chainSession,requirePanelCsrf,chainRoute((req,owner)=>{
+        if(req.get('Content-Type')&&!req.is('application/json')||req.body!==undefined&&
+            (!req.body||Object.getPrototypeOf(req.body)!==Object.prototype||Reflect.ownKeys(req.body).length))throw fail('REBUILD_INVALID_REQUEST');
+        return cancelRebuildChainDraft(models,owner,req.params.batchId);
+    }));
     const path='/rebuild/portals/:id/publication';
     const publicationModels=req=>{
         if(!objectId(req.params.id))throw fail(publicationInvalid);

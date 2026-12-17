@@ -93,6 +93,7 @@ const exitBlockerForError = error => exitBlockers.get(error);
 const extraInboundExitRefusals = new WeakSet();
 const isExtraInboundExitRefusal = error => extraInboundExitRefusals.has(error);
 const primary = query => query.read('primary').readConcern('majority');
+const scopedRead = (query, session) => session ? query.session(session).maxTimeMS(5000) : primary(query);
 const liveEdge = row => row.active === true && row.rebuildDelete !== true && row.lifecycle?.state !== 'deleting';
 
 const pinRows = (Link, filter) => primary(Link.find(filter)
@@ -117,7 +118,7 @@ function refuseSelectedExtraInboundExit(card, linkIds) {
     if (selected.length) refusePortals([[id(card._id), card.name]], selected.map(extra => extra.inboundTag));
 }
 
-async function assertExtraInboundExitsUnused(Node, links, { relayOnly = false } = {}) {
+async function assertExtraInboundExitsUnused(Node, links, { relayOnly = false, session } = {}) {
     const outgoing = new Map();
     for (const link of links) {
         const source = id(link.portalNode), linkId = id(link._id);
@@ -130,8 +131,8 @@ async function assertExtraInboundExitsUnused(Node, links, { relayOnly = false } 
     const removing = new Set(links.map(link => id(link._id)).filter(Boolean));
     const pinned = { [PIN_FIELD]: { $in: [...removing] } };
     const filter = relayOnly ? pinned : { $or: [{ _id: { $in: [...outgoing.keys()] } }, pinned] };
-    const cards = await primary(Node.find(filter)
-        .select(`_id name xray.extraInbounds.exitLinkId xray.extraInbounds.inboundTag ${PIN_FIELD}`)).lean();
+    const cards = await scopedRead(Node.find(filter)
+        .select(`_id name xray.extraInbounds.exitLinkId xray.extraInbounds.inboundTag ${PIN_FIELD}`), session).lean();
     // An exact reference still matters on a disabled or stale card. Another
     // source's selector or another edge to the same bridge is not a reference.
     const portals = [], inboundTags = [];
@@ -162,26 +163,29 @@ async function assertObservedExtraInboundExitsUnused(Node, links, main) {
 
 // Caller holds the global Rebuild lock. A retired portal link does not imply
 // its source portal node is retired; applied references stay live until readback.
-async function assertExitsUnused({ Link, Node, removedIds, retiredNodeId }) {
+async function assertExitsUnused({ Link, Node, removedIds, retiredNodeId, session }) {
     const { assertRelayReserveFree, fields: reserveFields } = require('./rebuildRelayReserveAdmission');
     const removing = new Set(removedIds.map(id).filter(Boolean));
     if (!removing.size) return;
-    const rows = await primary(Link.find({ $or: [{ active: true }, { rebuildApplied: { $ne: null } }] })
-        .select(`_id portalNode bridgeNode active lifecycle rebuildDelete geoRouting rebuildExit rebuildApplied rebuildAppliedExit ${reserveFields}`)).lean();
+    const rows = await scopedRead(Link.find({ $or: [{ active: true }, { rebuildApplied: { $ne: null } }] })
+        .select(`_id portalNode bridgeNode active lifecycle rebuildDelete geoRouting rebuildExit rebuildApplied rebuildAppliedExit ${reserveFields}`), session).lean();
     const selected = rows.filter(row => removing.has(id(row._id)));
-    if (selected.length) await assertPortalPathExitsUnused(Node, rows, removing, retiredNodeId);
+    if (selected.length) await assertPortalPathExitsUnused(Node, rows, removing, retiredNodeId, session);
     const found = new Set(selected.map(row => id(row._id)));
     const missing = [...removing].filter(linkId => !found.has(linkId));
     // The old path census omits inactive, unapplied rows. An exact desired
     // reference must not be bypassed by an inactive draft or tombstone.
-    if (missing.length) selected.push(...await primary(Link.find({ _id: { $in: missing } })
-        .select(`_id portalNode bridgeNode ${reserveFields}`)).lean());
-    await assertRelayReserveFree(Link, { linkIds: [...removing], nodeIds: retiredNodeId ? [retiredNodeId] : [], rows: rows.concat(selected) });
-    await assertExtraInboundExitsUnused(Node, selected);
+    if (missing.length) selected.push(...await scopedRead(Link.find({ _id: { $in: missing } })
+        .select(`_id portalNode bridgeNode ${reserveFields}`), session).lean());
+    // A chain cancellation must also rule out dormant reserve markers not in
+    // the active or applied path census above, using the same snapshot.
+    await assertRelayReserveFree(Link, { linkIds: [...removing], nodeIds: retiredNodeId ? [retiredNodeId] : [],
+        ...(session ? { session } : { rows: rows.concat(selected) }) });
+    await assertExtraInboundExitsUnused(Node, selected, { session });
     return selected;
 }
 
-async function assertPortalPathExitsUnused(Node, rows, removing, retiredNodeId) {
+async function assertPortalPathExitsUnused(Node, rows, removing, retiredNodeId, session) {
     const retired = id(retiredNodeId);
     const outgoing = new Map();
     for (const row of rows) {
@@ -217,7 +221,7 @@ async function assertPortalPathExitsUnused(Node, rows, removing, retiredNodeId) 
         const applied = row.rebuildApplied != null && id(row.rebuildAppliedExit?.nodeId);
         return [[desired, false], [applied, true]].some(([target, observed]) => target
             && used(start, target, observed, false) && !used(start, target, observed, true));
-    }));
+    }), undefined, session);
 }
 
 // An edit to the portal itself can invalidate its ingress regardless of how
@@ -227,10 +231,11 @@ async function assertPortalSourceExitsUnused({ Link, Node, nodeId }) {
     await refusePinnedPortals(Node, rows.filter(row => pinsMatch(row, () => true)));
 }
 
-async function refusePinnedPortals(Node, rows, inboundTags) {
+async function refusePinnedPortals(Node, rows, inboundTags, session) {
     if (!rows.length) return;
     const portals = [...new Set(rows.map(row => id(row.portalNode)).filter(Boolean))];
-    const cards = await Node.find({ _id: { $in: portals } }).select('_id name').lean();
+    const query = Node.find({ _id: { $in: portals } }).select('_id name');
+    const cards = await (session ? scopedRead(query, session) : query).lean();
     const names = new Map(cards.map(node => [id(node._id), node.name]));
     refusePortals(rows.map(row => {
         const nodeId = id(row.portalNode);

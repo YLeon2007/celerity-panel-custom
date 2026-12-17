@@ -10,6 +10,7 @@ const IN_USE = 'REBUILD_EXTRA_INBOUND_EXIT_IN_USE';
 const invalid = () => Object.assign(new Error(EXTRA_INBOUND_EXIT_INVALID), { code: EXTRA_INBOUND_EXIT_INVALID });
 const inUse = () => Object.assign(new Error(IN_USE), { code: IN_USE });
 const primary = query => query.read('primary').readConcern('majority').maxTimeMS(5000);
+const scopedRead = (query, session) => session ? query.session(session).maxTimeMS(5000) : primary(query);
 const isPortalCard = node => node?.type === 'xray' && node.cascadeRole === 'portal'
     && (node.role == null || node.role === 'portal') && !node.useCustomConfig;
 const extrasOf = xray => Array.isArray(xray?.extraInbounds) ? xray.extraInbounds : [];
@@ -43,13 +44,13 @@ const nodeFields = '_id name type role cascadeRole active useCustomConfig';
 const inventoryLimit = 4096;
 // Read only graph selectors and safe endpoint labels. No credentials, SSH or
 // config probes. Limit compilation to this portal's connected component.
-async function readRelayInventory(Link) {
-    const rows = await primary(Link.find({ active: true })).select(linkFields).limit(inventoryLimit + 1).lean();
+async function readRelayInventory(Link, session) {
+    const rows = await scopedRead(Link.find({ active: true }), session).select(linkFields).limit(inventoryLimit + 1).lean();
     if (rows.length > inventoryLimit) throw invalid();
     return rows;
 }
 
-async function relayGraph(portal, inventory, Node) {
+async function relayGraph(portal, inventory, Node, session) {
     const { compileRebuildGraph, isRelayReserveOwnedLink } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
     const portalId = normalizeId(portal._id);
     const byEnd = new Map();
@@ -69,7 +70,7 @@ async function relayGraph(portal, inventory, Node) {
         }
     }
     const peers = [...scope].filter(id => id !== portalId);
-    const nodes = peers.length ? await primary(Node.find({ _id: { $in: peers } })).select(nodeFields).lean() : [];
+    const nodes = peers.length ? await scopedRead(Node.find({ _id: { $in: peers } }), session).select(nodeFields).lean() : [];
     // Do not make an unrelated or stale extra selector a prerequisite to
     // selecting or clearing a different listener. Resolve the proposed leaf.
     return compileRebuildGraph({ nodes: [...nodes, { ...portal, xray: undefined }], links: [...links] });
@@ -297,26 +298,30 @@ async function assertExtraInboundEndpointsUnused(node, incidentLinkIds) {
 // if no pinned row was edited. The writer owns the roster until save.
 async function assertRelayExitDraftAllowed({ Link, Node, link, editing, repartitions }) {
     if (editing) await require('./rebuildExit').assertExtraInboundExitsUnused(Node, [link], { relayOnly: true });
-    if (!repartitions) return;
-    const portals = await primary(Node.find({ 'xray.extraInbounds.relayExitNodeId': { $ne: null } }))
+    if (repartitions) await assertRelayExitDraftsAllowed({ Link, Node, links: [link] });
+}
+
+async function assertRelayExitDraftsAllowed({ Link, Node, links, session }) {
+    const portals = await scopedRead(Node.find({ 'xray.extraInbounds.relayExitNodeId': { $ne: null } }), session)
         .select(`${nodeFields} xray.extraInbounds.relayExitNodeId`).limit(inventoryLimit + 1).lean();
     if (portals.length > inventoryLimit) throw inUse();
     if (!portals.some(card => extrasOf(card.xray).some(row => row.relayExitNodeId != null))) return;
-    const before = await readRelayInventory(Link);
-    const modifiedId = normalizeId(link._id);
+    const before = await readRelayInventory(Link, session);
+    const modifiedIds = new Set(links.map(link => normalizeId(link._id)));
     // Validate both the saved draft and its future activation: a brand-new
     // null receipt excludes it from the resolver until a successful Apply.
-    const mutated = before.filter(row => normalizeId(row._id) !== modifiedId);
-    const after = [...mutated, link];
-    const activated = link.rebuildApplied === null ? [...mutated, { ...link, rebuildApplied: undefined }] : after;
+    const mutated = before.filter(row => !modifiedIds.has(normalizeId(row._id)));
+    const after = [...mutated, ...links];
+    const activated = links.some(link => link.rebuildApplied === null)
+        ? [...mutated, ...links.map(link => link.rebuildApplied === null ? { ...link, rebuildApplied: undefined } : link)] : after;
     for (const card of portals) {
         const selected = extrasOf(card.xray).filter(row => row.relayExitNodeId != null);
         if (!selected.length) continue;
         try {
-            const to = await relayGraph(card, after, Node);
-            if (!to.byLinkId.has(modifiedId)) continue;
-            const from = await relayGraph(card, before, Node);
-            const future = activated === after ? to : await relayGraph(card, activated, Node);
+            const to = await relayGraph(card, after, Node, session);
+            if (![...modifiedIds].some(id => to.byLinkId.has(id))) continue;
+            const from = await relayGraph(card, before, Node, session);
+            const future = activated === after ? to : await relayGraph(card, activated, Node, session);
             const portal = normalizeId(card._id);
             for (const row of selected) {
                 const target = normalizeId(row.relayExitNodeId);
@@ -345,5 +350,5 @@ function withoutExtraInboundExits(xray) {
 
 module.exports = { FORM_FIELD, PIN_FIELD, IN_USE, invalid, parseChoice, projectExtraInboundExitOptions, readRelayExitOptions,
     carryExtraInboundExits, hasStoredExtraInboundExit, applyPanelExtraInboundExits, rejectForeignExtraInboundExit,
-    assertExtraInboundEndpointsUnused, assertRelayExitDraftAllowed, confirmedRelayExitPins, withoutExtraInboundExits,
+    assertExtraInboundEndpointsUnused, assertRelayExitDraftAllowed, assertRelayExitDraftsAllowed, confirmedRelayExitPins, withoutExtraInboundExits,
     hasPossiblyAppliedRelayExitPins, matchesConfirmedRelayExitPins, planSharedRelayMembership, updatePanelRelayExitPins };

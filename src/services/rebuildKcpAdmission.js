@@ -108,17 +108,16 @@ function checkKcpUdpPorts(links, nodes, hysteria, installed = new Map()) {
     }
 }
 
-async function readKcpAdmission(Node, links, nodes, installed) {
+async function readKcpAdmission(Node, links, nodes, installed, session) {
+    const read = query => (session ? query.session(session).maxTimeMS(5000) : query.read('primary').readConcern('majority')).lean();
     const ids = [...new Set(links.flatMap(refs))].sort();
-    const fresh = await Node.find({ _id: { $in: ids }, active: true, type: 'xray' })
-        .select('_id name ip xrayVersion').read('primary').readConcern('majority').lean();
+    const fresh = await read(Node.find({ _id: { $in: ids }, active: true, type: 'xray' }).select('_id name ip xrayVersion'));
     const versions = observeKcpVersions(links, fresh);
     const addresses = new Map(nodes.map(n => [String(n._id), n.ip]));
     if (fresh.some(n => n.ip !== addresses.get(String(n._id)))) refuseStaleKcpPreview();
     // Do not add a remote firewall or listener writer. This is only an
     // inventory reservation; host-local/firewall reachability is not proved.
-    const hysteria = await Node.find({ type: 'hysteria' }).select('_id ip port portRange portConfigs')
-        .read('primary').readConcern('majority').lean();
+    const hysteria = await read(Node.find({ type: 'hysteria' }).select('_id ip port portRange portConfigs'));
     checkKcpUdpPorts(links, fresh, hysteria, installed);
     // DIRECT's retained MAIN listener check is TCP-only, and its Remove
     // profile check cannot prove fixed mKCP UDP binds. Never stage that layout.
