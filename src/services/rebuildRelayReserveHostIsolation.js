@@ -2,11 +2,13 @@
 
 const { Resolver } = require('node:dns/promises');
 const { isIP } = require('node:net');
+const { performance } = require('node:perf_hooks');
 const { canonicalIpv6 } = require('../utils/netAddress');
 
 const DNS_BUDGET_MS = 2000;
 const FIELD_NAMES = ['ip', 'ipv6'];
 const HOST_LABEL = /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i;
+const NUMERIC_IPV4 = /^(?:\d+|0x[a-f\d]+)(?:\.(?:\d+|0x[a-f\d]+)){0,3}\.?$/i;
 
 function canonicalAddress(raw) {
     let address = raw.trim();
@@ -43,6 +45,7 @@ async function resolveNames(names) {
     let timer;
     try {
         // A and AAAA for all distinct names share a deadline, including retries inside DNS.
+        const expiresAt = performance.now() + DNS_BUDGET_MS;
         const deadline = new Promise(resolve => { timer = setTimeout(resolve, DNS_BUDGET_MS); });
         const work = Promise.all([...names].map(async name => {
             const [v4, v6] = await Promise.all([
@@ -50,7 +53,8 @@ async function resolveNames(names) {
                 resolveFamily(() => resolver.resolve6(name), 6),
             ]);
             const addresses = [...(v4.addresses ?? []), ...(v6.addresses ?? [])];
-            const reason = v4.reason || v6.reason || (addresses.length ? null : 'DNS_NO_ADDRESS');
+            const reason = performance.now() >= expiresAt ? 'DNS_TIMEOUT' :
+                v4.reason || v6.reason || (addresses.length ? null : 'DNS_NO_ADDRESS');
             results.set(name, { addresses, reason });
         }));
         await Promise.race([work, deadline]);
@@ -78,7 +82,16 @@ async function physicalHostConflict(targets, machineIds, outside) {
         if (typeof raw !== 'string') return [{ nodeId, field, reason: 'INVALID_ADDRESS' }];
         const address = canonicalAddress(raw);
         if (address) return [{ nodeId, field, address }];
-        const name = raw.trim().toLowerCase().replace(/\.$/, '');
+        const trimmed = raw.trim();
+        // System address lookup can interpret older numeric IPv4 spellings as literals.
+        if (NUMERIC_IPV4.test(trimmed)) {
+            try {
+                const numeric = new URL(`http://${trimmed}/`).hostname;
+                if (isIP(numeric) === 4) return [{ nodeId, field, address: numeric }];
+            } catch { /* malformed numeric address */ }
+            return [{ nodeId, field, reason: 'INVALID_ADDRESS' }];
+        }
+        const name = trimmed.toLowerCase().replace(/\.$/, '');
         if (name.length > 253 || !name.split('.').every(label => HOST_LABEL.test(label))) {
             return [{ nodeId, field, reason: 'INVALID_ADDRESS' }];
         }
