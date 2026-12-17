@@ -1033,8 +1033,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const owned = rows.filter(row => [marker.inboundLinkId,marker.outboundLinkId].some(id=>String(id)===String(row._id)));
                 const changingEdges = rows.filter(row => row===draft || owned.includes(row) ||
                     String(row.portalNode)===String(draft.bridgeNode));
-                requireProof(changingEdges.length===4 && owned.length===2 && changingEdges.every(row=>!isKcp(row) &&
-                    (row.tunnelSecurity ?? 'none')==='none'));
+                requireProof(changingEdges.length === 4 && owned.length === 2 && changingEdges.every(row => !isKcp(row)));
+                const primary = changingEdges.filter(row => !owned.includes(row));
+                requireProof(primary.every(row => ['none', 'tls', 'reality'].includes(row.tunnelSecurity ?? 'none')) &&
+                    owned.every(row => (row.tunnelSecurity ?? 'none') === 'none'));
                 if (opening.needsIdlePins) for (const row of owned) {
                     requireReserveAddress(row.ipVersion ?? 4, ...[row.portalNode, row.bridgeNode]
                         .map(id => liveCards.find(card => String(card._id) === String(id))));
@@ -1189,7 +1191,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const nodes=ids.length?await readNodes(scopedRead||exactRemoval||publicationConfirmed||needsIpv6):[];
                 if(nodes.length!==ids.length||nodes.some(n=>n.type!=='xray'||!n.active||n.useCustomConfig))throw fail('REBUILD_NODE_UNSUPPORTED');
                 if (captureAppliedProfileScope) {
-                    if (removed.length || !links.length || links.some(row => isKcp(row) || row.tunnelSecurity === 'tls'))
+                    if (removed.length || !links.length || links.some(isKcp))
                         throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
                     await checkLinksSettled(links);
                 }

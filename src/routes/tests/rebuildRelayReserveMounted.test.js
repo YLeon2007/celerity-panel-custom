@@ -33,7 +33,7 @@ const plainCopy = value => BSON.deserialize(BSON.serialize(value));
 const env = { NODE_ENV:'production', C3_REBUILD_ENABLED:'true', C3_REBUILD_RELAY_RESERVE:'1', ENCRYPTION_KEY:'x'.repeat(32) };
 
 async function fixture(t, fault = {}) {
-    const { dualPrimary = false, sharedPortal = dualPrimary, anchorFamily = 4 } = fault;
+    const { dualPrimary = false, sharedPortal = dualPrimary, anchorFamily = 4, primarySecurity = 'none' } = fault;
     const nodes = [P,M,R,G,S,T,Q].map((_id,i)=>({ _id, name:`Fixture ${i}`, type:'xray', active:true,
         ip:`192.0.2.${i+1}`, port:24000+i, machineId:String(i+1).repeat(32), sshHostKeySha256:'a'.repeat(64),
         ...(dualPrimary && { ipv6:`2001:db8::${i+1}` }),
@@ -46,6 +46,20 @@ async function fixture(t, fault = {}) {
         edge(EXIT,M,G,100,dualPrimary ? { ipVersion:6, dualStack:true, returnDelaySec:17 } : {}),
         edge(SIBLING,sharedPortal ? P : Q,S,100,{ geoRouting:{enabled:true,domains:['domain:sibling.invalid']} }),
         edge(SIBLING_EXIT,S,T,100)];
+    for (const row of base.slice(0, 2)) {
+        row.tunnelSecurity = primarySecurity;
+        if (primarySecurity === 'tls') row.rebuildTlsServerName = 'panel.example.test';
+        if (primarySecurity === 'reality') Object.assign(row, {
+            realityDest: '127.0.0.1:9443', realitySni: ['cover.example.test'],
+            realityPrivateKey: 'A'.repeat(43), realityPublicKey: 'B'.repeat(43),
+            realityShortIds: ['aabbccddeeff1122'],
+        });
+    }
+    const dialerVersions = primarySecurity === 'reality' ? new Map([P,M,G].map(id => [id, '26.5.9'])) : undefined;
+    const panelTls = primarySecurity === 'tls' ? {
+        domain: 'panel.example.test', serverName: 'panel.example.test',
+        certificate: ['fixture-cert'], key: ['fixture-key'],
+    } : undefined;
     if (dualPrimary) {
         base[1].pathGroup = pathGroupFor(base[1]);
         nodes[0].xray.extraInbounds = [{ port:8443, inboundTag:'pinned-gateway', security:'none', relayExitNodeId:G }];
@@ -94,7 +108,7 @@ async function fixture(t, fault = {}) {
     const getSnapshot = () => [...store.current[COLLECTION].values()].map(plainCopy)[0];
     const clear = () => { store.current.links.get(ANCHOR).rebuildRelayReserve=null; };
     const composition = { nodes, links:await prepareLinks(Link,base,{env,privateInventory:true}),
-        followRelayStates:dualPrimary?[]:[state], controlPlaneAddresses:nodes.map(row=>row.ip) };
+        followRelayStates:dualPrimary?[]:[state], controlPlaneAddresses:nodes.map(row=>row.ip), dialerVersions, panelTls };
     const profiles = composeRebuildProfiles(composition);
     const runtime = new Map(profiles.map(row=>[slot(row.nodeId,row.profile),{bytes:Buffer.from(JSON.stringify(row.config)),generation:1}]));
     const rawPin = (node,profile) => sha(runtime.get(slot(node,profile)).bytes);
@@ -271,7 +285,7 @@ async function fixture(t, fault = {}) {
     delete require.cache[serviceFile];
     const {createRebuildService}=require(serviceFile);
     if(cached) require.cache[serviceFile]=cached; else delete require.cache[serviceFile];
-    t.mock.method(require('../../services/configGenerator'),'buildPanelInlineCertificate',()=>null);
+    t.mock.method(require('../../services/configGenerator'), 'buildPanelInlineCertificate', () => panelTls ?? null);
     const service=createRebuildService({Link,Node,State,env,locks:store.locks,proveIpv6Pair,assertNoRelayAccountIntent:async()=>{},
         sync:{async _getUsersForNode(){return [];}}, L2tpUser:{db}, cache:{async invalidateAllSubscriptions(){publications.push('subscriptions');}}});
     const app=express();
@@ -450,6 +464,55 @@ test('an alias with a noncanonical IPv6 address in its management field refuses 
     assert.equal(result.status, 409);
     assert.equal(result.body.error.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
     assert.deepEqual(f.contacts, []);
+});
+
+for (const primarySecurity of ['reality', 'tls']) {
+    test(`mounted ${primarySecurity} primary preserves both hops across Add and Remove`, async t => {
+        const f = await fixture(t, { dualPrimary:true, anchorFamily:6, primarySecurity });
+        for (let i = 1; i <= 16; i++) legacyCard(f, i);
+        const primarySuffixes = new Set([ANCHOR, EXIT].map(id => id.slice(-8)));
+        const primary = profiles => [...profiles].flatMap(([key, bytes]) => {
+            const config = JSON.parse(bytes);
+            return [...config.inbounds, ...config.outbounds]
+                .filter(row => /^(v6-)?rebuild-rp-(conn|dial)-/.test(row.tag) && primarySuffixes.has(row.tag.slice(-8)))
+                .map(row => [key, row.tag, JSON.stringify(row.streamSettings)]);
+        });
+        const expected = primary(f.original);
+        assert.equal(expected.length, 6);
+        for (const [, , stream] of expected) assert.equal(JSON.parse(stream).security, primarySecurity);
+        const current = () => primary([...f.runtime].map(([key, value]) => [key, value.bytes]));
+        const addId = '92764b77-45fb-400a-aef5-d18ed67a83a1';
+        const add = allowed(await f.preview());
+        assert.equal(allowed(await f.apply(add, addId)), add);
+        assert.equal((await f.status(addId)).body.status, 'succeeded');
+        for (const id of [INGRESS, EGRESS]) {
+            const row = f.store.current.links.get(id);
+            assert.equal(row.tunnelSecurity, 'none');
+            assert.equal(row.tunnelEncryption, 'vless-enc');
+        }
+        assert.deepEqual(current(), expected);
+        f.clear();
+        const removeId = '799755e5-89a5-4735-926c-76969643585f';
+        const remove = allowed(await f.preview());
+        assert.equal(allowed(await f.apply(remove, removeId)), remove);
+        assert.equal((await f.status(removeId)).body.status, 'succeeded');
+        assert.deepEqual(current(), expected);
+        assert.deepEqual([SIBLING,SIBLING_EXIT,EXIT].map(key=>plainCopy(f.store.current.links.get(key))), f.sibling);
+        assert.ok(f.effects.includes('carrier:listener:final'));
+        assert.ok(f.effects.includes('carrier:dialer:final'));
+    });
+}
+
+test('a secured primary does not admit TLS on its owned reserve link', async t => {
+    const f = await fixture(t, { dualPrimary:true, anchorFamily:6, primarySecurity:'reality' });
+    f.store.current.links.get(EGRESS).tunnelSecurity = 'tls';
+    const before = reserveEstate(f);
+    const denied = await f.preview();
+    assert.equal(denied.status, 409);
+    assert.equal(denied.body.error.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    assert.deepEqual(reserveEstate(f), before);
+    assert.deepEqual(f.contacts, []);
+    assert.deepEqual(f.effects, []);
 });
 
 function legacyCard(f, i, fields = {}) {

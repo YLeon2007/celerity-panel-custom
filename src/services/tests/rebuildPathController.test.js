@@ -109,10 +109,10 @@ test('versionless synthetic plans remain compatible and real replies require an 
     }
 });
 
-test('a controller installed by 1.6.67 retains dual and reserve compatibility on upgrade', async () => {
+for (const installedRelease of ['1.6.67', '1.6.68']) test(`a controller installed by ${installedRelease} retains dual and reserve compatibility on upgrade`, async () => {
     for (const installedConfig of [config, relayConfig()]) {
         const before = { bootId, generation: '1'.repeat(32), config: installedConfig,
-            running: true, enabled: true, release: '1.6.67' };
+            running: true, enabled: true, release: installedRelease };
         const client = createPathController({ machineId, verify: async () => true, async execPinned(command) {
             assert.ok(Buffer.byteLength(command) < 65536);
             return ok(before);

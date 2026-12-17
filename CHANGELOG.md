@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.6.69 — Резерв для REALITY и TLS / Reserve for REALITY and TLS
+
+### RU
+
+- Резерв релея поддерживает REALITY и TLS на якоре и основном выходе. Добавление и снятие резерва сохраняют настройки транспорта основных связей.
+- Для двух резервных связей используется `security: none` с шифрованием `vless-enc`.
+
+### EN
+
+- Relay reserve supports REALITY and TLS on the anchor and primary exit. Adding and removing a reserve preserves the primary links' transport settings.
+- Both reserve links use `security: none` with `vless-enc` encryption.
+
 ## v1.6.68 — Статус двойного канала / Dual-stack link status
 
 ### RU
