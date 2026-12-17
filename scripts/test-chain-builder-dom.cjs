@@ -1,8 +1,11 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const vm = require('node:vm');
-const { readFileSync } = require('node:fs');
+const { readFileSync, mkdtempSync, rmSync } = require('node:fs');
 const { join } = require('node:path');
+const { tmpdir } = require('node:os');
+const { once } = require('node:events');
+const { request: httpRequest } = require('node:http');
 const { pathToFileURL } = require('node:url');
 const { randomUUID, webcrypto } = require('node:crypto');
 const { setImmediate: tick } = require('node:timers/promises');
@@ -33,6 +36,7 @@ class Element {
     removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
     async fire(type, event = { target: this, preventDefault() {} }) {
         await Promise.all([...this.listeners.get(type) || [], this[`on${type}`]].filter(Boolean).map(fn => fn(event)));
+        if (event.bubbles) await this.parent?.fire(type, event);
     }
     showModal() { this.open = true; }
     close() { this.open = false; void this.fire('close'); }
@@ -112,6 +116,162 @@ test('wizard preserves a reserve choice when topology changes and requires expli
     assert.equal(sent[0].links[1].geoRouting, undefined);
     assert.deepEqual(sent[0].links[2].geoRouting, { enabled: true, domains: ['domain:geo.test'], geoip: [] });
     assert.equal(Object.hasOwn(sent[0], 'reserveRelayId'), false);
+});
+
+test('per-hop controls keep their pair on reorder and serialize a mixed draft on the stock POST wire', async t => {
+    const { openChainBuilder } = await import('../public/js/network/src/ui/chain-builder.js');
+    const { createRebuildClient } = await import('../public/js/network/src/core/api.js');
+    const express = require('express');
+    const { issuePanelCsrfToken, requirePanelCsrf } = require('../src/routes/panel/csrf');
+    restoreGlobals(t);
+    global.Node = Element;
+    const session = { authenticated: true };
+    const token = issuePanelCsrfToken({ session });
+    const origin = 'http://panel.invalid';
+    const endpoint = '/api/cascade/rebuild/chain-drafts';
+    global.window = { crypto: webcrypto, _networkCsrfToken: token, location: { origin } };
+    const root = new Element();
+    global.document = { createElement: tag => new Element(tag), createTextNode(text) { const node = new Element('#text'); node.textContent = text; return node; },
+        getElementById: key => key === 'networkI18n' ? i18nEl : null };
+    const sent = [];
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.session = session; next(); });
+    // Modeled save receipt, real HTTP body and CSRF middleware, no persistence.
+    app.post(endpoint, requirePanelCsrf, (req, res) => {
+        sent.push({ url: `${req.protocol}://${req.get('host')}${req.originalUrl}`, method: req.method,
+            csrf: req.get('x-csrf-token'), type: req.get('content-type'), body: req.body });
+        res.json({});
+    });
+    const scratch = mkdtempSync(join(tmpdir(), 'chain-wire-'));
+    const socketPath = join(scratch, 's');
+    const listener = app.listen(socketPath);
+    t.after(async () => {
+        await new Promise(resolve => listener.close(resolve));
+        rmSync(scratch, { recursive: true, force: true });
+    });
+    await once(listener, 'listening');
+    global.fetch = (url, options) => new Promise((resolve, reject) => {
+        const address = new URL(url);
+        const req = httpRequest({ socketPath, agent: false, path: address.pathname + address.search, method: options.method,
+            headers: { ...options.headers, Host: address.host, Origin: origin }, signal: options.signal }, res => {
+            res.setEncoding('utf8');
+            let payload = '';
+            res.on('data', chunk => { payload += chunk; });
+            res.on('error', reject);
+            res.on('end', () => resolve({ url, status: res.statusCode, ok: res.statusCode >= 200 && res.statusCode < 300,
+                headers: new Headers(res.headers), json: async () => JSON.parse(payload) }));
+        });
+        req.on('error', reject);
+        req.end(options.body);
+    });
+    const nodes = inventory();
+    nodes.get(R).port = 10087;
+    const links = new Map([
+        ['a', { source: R, target: S, mode: 'reverse', tunnelPort: 10086 }],
+        ['b', { source: S, target: R, mode: 'reverse', tunnelPort: 10088 }],
+    ]);
+    const client = createRebuildClient();
+    openChainBuilder({ root, reserveEnabled: true, opener: new Element('button'), store: { index: { nodes, links } },
+        actions: { async createChainAndDeploy(body) { await client.saveChainDraft(body); return { status: 'retained' }; } } });
+    const control = (key, owner = root) => owner.find(el => el.name === key);
+    const aria = label => root.find(el => el.getAttribute('aria-label') === label);
+    const click = label => aria(label).fire('click');
+    const on = (el, type) => el.fire(type, { target: el, bubbles: true, preventDefault() {} });
+    const set = async (key, value, owner, type = 'change') => {
+        const el = control(key, owner);
+        assert.ok(el, `missing ${key}`);
+        if (typeof value === 'boolean') el.checked = value;
+        else el.value = String(value);
+        await on(el, type);
+    };
+    const add = async (key, value) => { await set(key, value); await click(words.addRole.replace('{role}', words[key])); };
+    const form = root.find(el => el.tagName === 'form');
+    const hops = () => root.find(el => el.getAttribute('data-chain-rows') === '').children;
+    await set('portalId', P);
+    await add('relays', R);
+    await add('gateways', G);
+    const [ingress, exit] = hops();
+    for (const row of [ingress, exit]) {
+        for (const [key, value] of Object.entries({ mode: 'reverse', tunnelProtocol: 'vless', tunnelTransport: 'tcp',
+            tunnelSecurity: 'reality', ipVersion: '4', priority: '100', returnDelaySec: '10' })) {
+            assert.equal(control(key, row)?.value, value, key);
+        }
+        assert.ok(!control('dualStack', row).checked);
+    }
+    assert.deepEqual([ingress, exit].map(row => control('tunnelPort', row).value), ['10086', '10088']);
+    await set('reserveRelayId', RES);
+    await set('mode', 'forward', exit);
+    assert.equal(control('reserveRelayId').disabled, true, 'even the last hop controls reserve eligibility');
+    assert.equal(control('reserveRelayId').value, RES);
+    await form.fire('submit');
+    assert.equal(sent.length, 0);
+    await set('mode', 'reverse', exit);
+    assert.equal(control('reserveRelayId').disabled, false);
+    await root.find(el => el.getAttribute('data-chain-clear-reserve') === '').fire('click');
+    await set('mode', 'forward', ingress);
+    assert.deepEqual(hops().map(row => control('tunnelPort', row).value), ['10088', '10089']);
+    assert.ok(ingress.textContent.includes(strings.network.map.listensOn.replace('{name}', 'relay-2')));
+    await set('tunnelSecurity', 'tls', ingress);
+    await set('tunnelProtocol', 'vmess', ingress);
+    await set('tlsServerName', 'test.example', ingress);
+    await set('ipVersion', 6, ingress);
+    await set('tunnelPort', 10086, ingress, 'input');
+    await form.fire('submit');
+    assert.equal(sent.length, 0);
+    assert.ok(ingress.textContent.includes(words.portConflict));
+    await set('tunnelPort', 11000, ingress, 'input');
+    await add('gateways', H);
+    const alternative = hops()[2];
+    await set('mode', 'forward', alternative);
+    await set('tunnelTransport', 'kcp', alternative);
+    await set('dualStack', true, alternative);
+    await form.fire('submit');
+    assert.equal(sent.length, 0);
+    assert.ok(ingress.textContent.includes(words.ipv6Required));
+    assert.ok(alternative.textContent.includes(words.kcpOnlyV4));
+    nodes.get(H).hasIpv6 = true;
+    await set('tunnelTransport', 'grpc', alternative);
+    await form.fire('submit');
+    assert.equal(sent.length, 0);
+    assert.ok(alternative.textContent.includes(words.ipv6Required), 'dual stack requires IPv6 on the dialer as well');
+    nodes.get(R).hasIpv6 = true;
+    await set('returnDelaySec', 25, alternative);
+    await set('priority', 90, alternative);
+    await set('tunnelPort', 11001, alternative, 'input');
+    const details = alternative.find(el => el.tagName === 'details');
+    assert.equal(details.open, true, 'invalid hop settings expand');
+    await set('domains', 'geosite:follow-gateway', alternative, 'input');
+    await add('relays', S);
+    assert.equal(hops()[0], ingress, 'a surviving endpoint pair keeps its controls');
+    assert.equal(control('mode', hops()[3]).value, 'reverse', 'a changed endpoint pair starts with Add Link defaults');
+    assert.equal(control('domains', hops()[3]).value, 'geosite:follow-gateway', 'Geo belongs to the gateway, not its upstream relay');
+    await click(words.removeNode.replace('{name}', 'relay-3'));
+    await click(words.up.replace('{name}', 'bridge-5'));
+    for (const [i, row] of [ingress, alternative, exit].entries()) assert.equal(hops()[i], row);
+    assert.equal(control('domains', alternative).value, 'geosite:follow-gateway');
+    await set('domains', '', alternative, 'input');
+    await set('geoip', 'de', exit, 'input');
+    await set('tunnelPort', 11000, exit, 'input');
+    await form.fire('submit');
+    assert.equal(sent.length, 0);
+    assert.ok(ingress.textContent.includes(words.samePort));
+    assert.ok(exit.textContent.includes(words.samePort));
+    await set('tunnelPort', 10088, exit, 'input');
+    await form.fire('submit');
+    await form.fire('submit');
+    assert.equal(sent.length, 1);
+    const [request] = sent;
+    assert.match(request.body.batchId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+    assert.deepEqual(request, { url: `${origin}${endpoint}`, method: 'POST', csrf: token,
+        type: 'application/json', body: { batchId: request.body.batchId, portalId: P, relayIds: [R], gatewayIds: [H, G], links: [
+            { portalNodeId: P, bridgeNodeId: R, tunnelPort: 11000, mode: 'forward', tunnelProtocol: 'vmess', tunnelTransport: 'tcp',
+                tunnelSecurity: 'tls', tlsServerName: 'test.example', ipVersion: 6 },
+            { portalNodeId: R, bridgeNodeId: H, tunnelPort: 11001, mode: 'forward', tunnelProtocol: 'vless', tunnelTransport: 'grpc',
+                tunnelSecurity: 'none', dualStack: true, returnDelaySec: 25, priority: 90 },
+            { portalNodeId: R, bridgeNodeId: G, tunnelPort: 10088, mode: 'reverse', tunnelProtocol: 'vless', tunnelTransport: 'tcp',
+                tunnelSecurity: 'reality', geoRouting: { enabled: true, domains: [], geoip: ['de'] } },
+        ] } });
 });
 
 for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'lost apply', 'lost save']) {

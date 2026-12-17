@@ -13,23 +13,45 @@ test('relay order and gateway default determine row order; a portal can fork dir
     const { chainPairs, buildChainDraft } = await core();
     assert.deepEqual(chainPairs(P, [S, R], [H, G]), [[P, S], [S, R], [R, H], [R, G]]);
     assert.deepEqual(chainPairs(P, [], [H, G]), [[P, H], [P, G]]);
-    const rows = [{ tunnelPort: 10086 }, { tunnelPort: 10087, domains: 'domain:one.test, geosite:example', geoip: 'us\nprivate' }];
-    assert.deepEqual(buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G], fields, rows }), {
+    const rows = [{ ...fields, tunnelPort: 10086 }, { ...fields, tunnelPort: 10087, domains: 'domain:one.test, geosite:example', geoip: 'us\nprivate' }];
+    assert.deepEqual(buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G], rows }), {
         batchId, portalId: P, relayIds: [], gatewayIds: [H, G], links: [
             { ...fields, portalNodeId: P, bridgeNodeId: H, tunnelPort: 10086 },
             { ...fields, portalNodeId: P, bridgeNodeId: G, tunnelPort: 10087,
                 geoRouting: { enabled: true, domains: ['domain:one.test', 'geosite:example'], geoip: ['us', 'private'] } },
         ],
     });
-    assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G], fields, rows,
+    assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G], rows,
         reserveRelayId: RES }), { key: 'reserveUnsupported' });
-    assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G], fields,
-        rows: [rows[0], { tunnelPort: 10087 }] }), { key: 'geoRequired' });
-    assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G], fields,
+    assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G],
+        rows: [rows[0], { ...fields, tunnelPort: 10087 }] }), { key: 'geoRequired' });
+    assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G],
         rows: [rows[0], { ...rows[1], tunnelPort: 10086 }] }), { key: 'samePort' });
     const longRoute = Array.from({ length: 33 }, (_, index) => id(index + 100));
-    assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: longRoute, fields,
+    assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: longRoute,
         rows: longRoute.map(() => rows[0]) }), { key: 'tooManyLinks' });
+});
+
+test('reserve evaluates both fixed reverse TCP VLESS hops, not a shared setting or family', async () => {
+    const { buildChainDraft } = await core();
+    const first = { ...fields, tunnelPort: 10086, ipVersion: 6 };
+    const last = { ...fields, tunnelPort: 10086, ipVersion: 4 };
+    const draft = rows => buildChainDraft({ batchId, portalId: P, relayIds: [R], gatewayIds: [G], rows, reserveRelayId: RES });
+    assert.equal(draft([first, last]).reserveRelayId, RES);
+    for (const override of [{ mode: 'forward' }, { tunnelTransport: 'grpc' }, { dualStack: true, returnDelaySec: 10 }]) {
+        assert.throws(() => draft([{ ...first, ...override }, last]), { key: 'reserveUnsupported' });
+        assert.throws(() => draft([first, { ...last, ...override }]), { key: 'reserveUnsupported' });
+    }
+});
+
+test('TCP and mKCP UDP may share a numeric port at the same listener', async () => {
+    const { buildChainDraft } = await core();
+    const forward = { ...fields, mode: 'forward', tunnelPort: 10086 };
+    const kcp = { ...fields, tunnelTransport: 'kcp', tunnelSecurity: 'none', tunnelPort: 10086,
+        kcpHeader: 'none', kcpMtu: 1350, kcpTti: 20, kcpUplinkCapacity: 100, kcpDownlinkCapacity: 100 };
+    const draft = rows => buildChainDraft({ batchId, portalId: P, relayIds: [R], gatewayIds: [G], rows });
+    assert.deepEqual(draft([forward, kcp]).links.map(row => row.tunnelPort), [10086, 10086]);
+    assert.throws(() => draft([forward, { ...fields, tunnelPort: 10086 }]), { key: 'samePort' });
 });
 
 async function run({ saved = ack, read = ack, preview = 'applied', deleted = { batchId, deleted: true } } = {}) {

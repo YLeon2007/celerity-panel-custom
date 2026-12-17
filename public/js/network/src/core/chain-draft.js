@@ -1,8 +1,8 @@
 import { isObjectId, isBatchId, SessionChanged, RebuildRequestError } from './api.js';
-import { DEFAULT_PRIORITY, TRANSPORTS, KCP_HEADERS, KCP_NUMBERS, allowsReality, allowsVmess, inRange, tlsNameOK } from './edit-fields.js';
+import { DEFAULT_PORT, DEFAULT_PRIORITY, TRANSPORTS, KCP_HEADERS, KCP_NUMBERS, allowsReality, allowsVmess, inRange, tlsNameOK } from './edit-fields.js';
 
-const fail = key => { throw Object.assign(new Error('Invalid chain draft'), { key }); };
-const selectors = text => text.trim().split(/[,\s]+/).filter(Boolean);
+const fail = (key, issues) => { throw Object.assign(new Error('Invalid chain draft'), { key, issues }); };
+const selectors = text => (text ?? '').trim().split(/[,\s]+/).filter(Boolean);
 const inputRefusal = new Map([
     ['REBUILD_INVALID_REQUEST', [400, 'badTopology']],
     ['REBUILD_INVALID_GEO', [400, 'geoRequired']],
@@ -18,9 +18,30 @@ export function chainPairs(portalId, relayIds, gatewayIds) {
     return [...relayIds.map((id, i) => [trunk[i], id]), ...gatewayIds.map(id => [trunk.at(-1), id])];
 }
 
-export function canReserve(relayIds, gatewayIds, fields) {
-    return relayIds.length === 1 && gatewayIds.length === 1 && fields.mode === 'reverse'
-        && fields.tunnelProtocol === 'vless' && fields.tunnelTransport === 'tcp' && fields.dualStack !== true;
+export function canReserve(relayIds, gatewayIds, rows) {
+    // Stock reserve has one primary relay and one default gateway. Both hops
+    // must be reverse TCP/VLESS with fixed families; those families may differ.
+    return relayIds.length === 1 && gatewayIds.length === 1 && rows.length === 2 && rows.every(row =>
+        row.mode === 'reverse' && row.tunnelProtocol === 'vless' && row.tunnelTransport === 'tcp' && !row.dualStack
+        && [4, 6].includes(row.ipVersion ?? 4) && !selectors(row.domains).length && !selectors(row.geoip).length);
+}
+
+export const chainListener = (source, target, mode) => mode === 'forward' ? target : source;
+export const chainSocket = (listener, transport, port) => `${listener}:${transport === 'kcp' ? 'udp' : 'tcp'}:${port}`;
+
+export function knownChainSockets(index) {
+    // Only inventory visible on the map. The save route also checks private
+    // applied receipts and reserved ports; suggestions do not prove availability.
+    const sockets = new Set();
+    if (!index) return sockets;
+    for (const node of index.nodes.values()) {
+        if (node.type === 'xray') sockets.add(chainSocket(node.id, 'tcp', node.port ?? 443));
+    }
+    for (const link of index.links.values()) {
+        if (link.isInternetEdge || link.isCdnEdge) continue;
+        sockets.add(chainSocket(chainListener(link.source, link.target, link.mode), link.tunnelTransport, link.tunnelPort ?? DEFAULT_PORT));
+    }
+    return sockets;
 }
 
 function stockFields(fields) {
@@ -53,34 +74,49 @@ function stockFields(fields) {
     return result;
 }
 
-export function buildChainDraft({ batchId, portalId, relayIds, gatewayIds, reserveRelayId, fields, rows }) {
+export function buildChainDraft({ batchId, portalId, relayIds, gatewayIds, reserveRelayId, rows, index }) {
     const ids = [portalId, ...relayIds, ...gatewayIds];
     if (!isBatchId(batchId) || !gatewayIds.length || !ids.every(isObjectId)
         || new Set(ids.map(id => id.toLowerCase())).size !== ids.length || rows.length !== ids.length - 1) fail('badTopology');
     if (rows.length > 32) fail('tooManyLinks');
-    if (reserveRelayId && (!canReserve(relayIds, gatewayIds, fields) || !isObjectId(reserveRelayId)
+    if (reserveRelayId && (!canReserve(relayIds, gatewayIds, rows) || !isObjectId(reserveRelayId)
         || ids.some(id => id.toLowerCase() === reserveRelayId.toLowerCase()))) fail('reserveUnsupported');
-    const stock = stockFields(fields);
-    const listeners = new Set();
-    const links = chainPairs(portalId, relayIds, gatewayIds).map(([portalNodeId, bridgeNodeId], index) => {
-        const row = rows[index];
-        const { tunnelPort } = row;
-        if (!inRange(tunnelPort, 1, 65535)) fail('badSettings');
-        const listener = stock.mode === 'reverse' ? portalNodeId : bridgeNodeId;
-        const portKey = `${listener}:${tunnelPort}`;
-        if (listeners.has(portKey)) fail('samePort');
-        listeners.add(portKey);
-        const link = { ...stock, portalNodeId, bridgeNodeId, tunnelPort };
-        if (index > relayIds.length) {
-            const domains = selectors(row.domains ?? '');
-            const geoip = selectors(row.geoip ?? '');
-            if (!domains.length && !geoip.length) fail('geoRequired');
-            link.geoRouting = { enabled: true, domains, geoip };
-        } else if (selectors(row.domains ?? '').length || selectors(row.geoip ?? '').length) {
-            fail('clearDefaultGeo');
+    const occupied = knownChainSockets(index), listeners = new Map(), issues = [];
+    const links = chainPairs(portalId, relayIds, gatewayIds).map(([portalNodeId, bridgeNodeId], i) => {
+        const row = rows[i] ?? {};
+        const issue = key => issues.push({ index: i, key });
+        let stock;
+        try { stock = stockFields(row); }
+        catch (error) {
+            if (!error.key) throw error;
+            issue(error.key);
+            return null;
         }
+        const { tunnelPort } = row;
+        const listener = chainListener(portalNodeId, bridgeNodeId, stock.mode);
+        if (!inRange(tunnelPort, 1, 65535)) issue('badSettings');
+        else {
+            const socket = chainSocket(listener, stock.tunnelTransport, tunnelPort);
+            if (occupied.has(socket)) issue('portConflict');
+            if (!listeners.has(socket)) listeners.set(socket, []);
+            listeners.get(socket).push(i);
+        }
+        if (index) {
+            const needsV6 = stock.dualStack ? [portalNodeId, bridgeNodeId] : stock.ipVersion === 6 ? [listener] : [];
+            if (needsV6.some(id => index.nodes.get(id)?.hasIpv6 !== true)) issue('ipv6Required');
+        }
+        const link = { ...stock, portalNodeId, bridgeNodeId, tunnelPort };
+        const domains = selectors(row.domains), geoip = selectors(row.geoip);
+        if (i > relayIds.length) {
+            if (!domains.length && !geoip.length) issue('geoRequired');
+            link.geoRouting = { enabled: true, domains, geoip };
+        } else if (domains.length || geoip.length) issue('clearDefaultGeo');
         return link;
     });
+    for (const matching of listeners.values()) {
+        if (matching.length > 1) for (const i of matching) issues.push({ index: i, key: 'samePort' });
+    }
+    if (issues.length) fail(issues[0].key, issues);
     return { batchId, portalId, relayIds, gatewayIds, links, ...(reserveRelayId && { reserveRelayId }) };
 }
 

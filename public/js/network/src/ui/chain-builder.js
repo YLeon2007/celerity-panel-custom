@@ -1,6 +1,6 @@
 import { isObjectId } from '../core/api.js';
-import { buildChainDraft, canReserve, chainPairs, newBatchId } from '../core/chain-draft.js';
-import { DEFAULT_PORT, DEFAULT_PRIORITY, TRANSPORTS, KCP_HEADERS, KCP_NUMBERS, allowsReality, allowsVmess } from '../core/edit-fields.js';
+import { buildChainDraft, canReserve, chainListener, chainPairs, chainSocket, knownChainSockets, newBatchId } from '../core/chain-draft.js';
+import { DEFAULT_PORT, DEFAULT_PRIORITY, TRANSPORTS, KCP_HEADERS, KCP_NUMBERS, allowsReality, allowsVmess, inRange } from '../core/edit-fields.js';
 import { t } from '../core/i18n.js';
 import { h } from './dom.js';
 import { nodeTitle } from './format.js';
@@ -14,26 +14,7 @@ const number = (name, value, min, max) => input(name, 'number', { value, min, ma
 const button = (label, attrs = {}) => h('button.nm-btn', { type: 'button', ...attrs }, label);
 const field = (label, control) => h('label.nm-field', null, h('span', null, label), control);
 
-export function openChainBuilder({ root, store, actions, reserveEnabled, opener }) {
-    const nodes = [...store.index.nodes.values()].filter(node => node.type === 'xray' && node.active !== false && isObjectId(node.id))
-        .sort((a, b) => nodeTitle(a).localeCompare(nodeTitle(b)) || a.id.localeCompare(b.id));
-    const names = new Map(nodes.map(node => [node.id, nodeTitle(node) || node.id]));
-    const byRole = role => nodes.filter(node => node.cascadeRole === role).map(({ id }) => [id, names.get(id)]);
-    const portal = select('portalId', [['', text('choosePortal')], ...byRole('portal')]);
-    const relays = [], gateways = [];
-    const ports = new Map(), geo = new Map();
-    const relayChoices = byRole('relay'), gatewayChoices = byRole('bridge');
-    const reserve = select('reserveRelayId', []);
-    const reserveNote = h('p.hint', { id: 'nm-chain-reserve-hint' });
-    reserve.setAttribute('aria-describedby', reserveNote.id);
-    const clearReserve = button(text('clearReserve'), { 'data-chain-clear-reserve': '' });
-    let reserveRelayId = '';
-    let pending = false, consumed = false;
-    const rows = h('div', { 'data-chain-rows': '' });
-    const alert = h('p.nm-alert.warn', { role: 'status', hidden: true });
-    const close = button(t('map.close'));
-    const submit = button(text('submit'), { type: 'submit', class: 'primary' });
-    const followup = button(text('reserveContinue'), { hidden: true });
+function connectionControls() {
     const mode = select('mode', ['reverse', 'forward'].map(value => [value, stock(value)]));
     const protocol = select('tunnelProtocol', [['vless', 'VLESS'], ['vmess', 'VMess']]);
     const transport = select('tunnelTransport', TRANSPORTS);
@@ -54,6 +35,45 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
         field(stock('how'), mode), field(stock('protocol'), protocol), field(stock('transport'), transport),
         field(stock('security'), security), tlsField, field(t('ipVersion'), family),
         h('label', null, dual, ' ', t('pathGroup.mode')), delayField, field(text('priority'), priority), kcpFields);
+    function sync() {
+        // Match Add Link's fallbacks without changing settings in other hops.
+        security.options[0].disabled = !allowsReality(transport.value);
+        if (security.options[0].disabled && security.value === 'reality') security.value = 'none';
+        protocol.options[1].disabled = !allowsVmess(mode.value, security.value);
+        if (protocol.options[1].disabled && protocol.value === 'vmess') protocol.value = 'vless';
+        tlsField.hidden = tls.disabled = security.value !== 'tls';
+        family.disabled = dual.checked;
+        delayField.hidden = delay.disabled = !dual.checked;
+        kcpFields.hidden = kcpFields.disabled = transport.value !== 'kcp';
+    }
+    sync();
+    return { settings, sync, mode, transport, collect: () => ({ mode: mode.value, tunnelProtocol: protocol.value,
+        tunnelTransport: transport.value, tunnelSecurity: security.value, tlsServerName: tls.value, ipVersion: Number(family.value),
+        priority: priority.valueAsNumber, dualStack: dual.checked, returnDelaySec: delay.valueAsNumber, kcpHeader: header.value,
+        ...Object.fromEntries(Object.entries(kcp).map(([name, control]) => [name, control.valueAsNumber])) }) };
+}
+
+export function openChainBuilder({ root, store, actions, reserveEnabled, opener }) {
+    const nodes = [...store.index.nodes.values()].filter(node => node.type === 'xray' && node.active !== false && isObjectId(node.id))
+        .sort((a, b) => nodeTitle(a).localeCompare(nodeTitle(b)) || a.id.localeCompare(b.id));
+    const names = new Map(nodes.map(node => [node.id, nodeTitle(node) || node.id]));
+    const byRole = role => nodes.filter(node => node.cascadeRole === role).map(({ id }) => [id, names.get(id)]);
+    const portal = select('portalId', [['', text('choosePortal')], ...byRole('portal')]);
+    const relays = [], gateways = [];
+    const byPair = new Map(), geo = new Map();
+    let hops = [];
+    const relayChoices = byRole('relay'), gatewayChoices = byRole('bridge');
+    const reserve = select('reserveRelayId', []);
+    const reserveNote = h('p.hint', { id: 'nm-chain-reserve-hint' });
+    reserve.setAttribute('aria-describedby', reserveNote.id);
+    const clearReserve = button(text('clearReserve'), { 'data-chain-clear-reserve': '' });
+    let reserveRelayId = '';
+    let pending = false, consumed = false;
+    const rows = h('div', { 'data-chain-rows': '' });
+    const alert = h('p.nm-alert.warn', { role: 'status', hidden: true });
+    const close = button(t('map.close'));
+    const submit = button(text('submit'), { type: 'submit', class: 'primary' });
+    const followup = button(text('reserveContinue'), { hidden: true });
     const fields = h('fieldset.nm-chain-fields');
     const form = h('form', { novalidate: true }, h('div.nm-chain-scroll', null,
         h('p', null, text('intro')), fields), h('div.nm-chain-foot', null, alert, submit, followup, close));
@@ -61,13 +81,9 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
         h('h2', { id: 'nm-chain-builder-title' }, text('title')), form);
 
     const setStatus = (message = '') => { alert.textContent = message; alert.hidden = !message; };
-    const linkFields = () => ({ mode: mode.value, tunnelProtocol: protocol.value, tunnelTransport: transport.value,
-        tunnelSecurity: security.value, tlsServerName: tls.value, ipVersion: Number(family.value),
-        priority: priority.valueAsNumber, dualStack: dual.checked, returnDelaySec: delay.valueAsNumber, kcpHeader: header.value,
-        ...Object.fromEntries(Object.entries(kcp).map(([name, control]) => [name, control.valueAsNumber])) });
-    const eligibleReserve = () => reserveEnabled && canReserve(relays, gateways, linkFields());
+    const linkRows = () => hops.map(hop => hop.collect());
+    const eligibleReserve = () => reserveEnabled && canReserve(relays, gateways, linkRows());
     const reserveChoices = () => relayChoices.filter(([id]) => !relays.includes(id));
-    const portKey = (a, b) => `${a}:${b}`;
     const current = () => dialog.open;
     const ready = () => portal.value && gateways.length;
 
@@ -110,18 +126,12 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
     }
     const relayControl = ordered(text('relays'), 'relays', relays, relayChoices);
     const gatewayControl = ordered(text('gateways'), 'gateways', gateways, gatewayChoices);
-    fields.append(field(text('portal'), portal), relayControl.node, gatewayControl.node, settings, rows,
+    fields.append(field(text('portal'), portal), relayControl.node, gatewayControl.node, rows,
         h('section', null, field(text('reserve'), reserve), reserveNote, clearReserve));
 
-    function syncSettings() {
-        protocol.options[1].disabled = !allowsVmess(mode.value, security.value);
-        security.options[0].disabled = !allowsReality(transport.value);
-        // Unlike a stock single-link form, these settings affect every row.
-        // Preserve an incompatible selection and ask the operator to change it.
-        tlsField.hidden = security.value !== 'tls';
-        family.disabled = dual.checked;
-        delayField.hidden = !dual.checked;
-        kcpFields.hidden = transport.value !== 'kcp';
+    function clearIssues() {
+        setStatus();
+        for (const hop of hops) hop.showIssues([]);
     }
     function syncReserve() {
         const eligible = eligibleReserve();
@@ -133,58 +143,89 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
         reserveNote.textContent = text(!reserveEnabled ? 'reserveOff' : !eligible ? 'reserveUnsupported'
             : !choices.length ? 'reserveUnavailable' : 'reserveHint');
     }
-    function syncRows() {
-        rows.replaceChildren();
-        if (!ready()) return;
-        const used = new Map();
-        const usedAt = id => { if (!used.has(id)) used.set(id, new Set()); return used.get(id); };
-        for (const edge of store.index.links.values()) {
-            if (edge.isInternetEdge || edge.isCdnEdge) continue;
-            for (const id of [edge.source, edge.target]) usedAt(id).add(Number(edge.tunnelPort));
-        }
-        const pairs = chainPairs(portal.value, relays, gateways);
-        pairs.forEach(([a, b], index) => {
-            const key = portKey(a, b);
-            const taken = usedAt(mode.value === 'reverse' ? a : b);
-            let value = ports.get(key);
-            if (value === undefined) {
-                let suggested = DEFAULT_PORT;
-                while (taken.has(suggested) && suggested < 65535) suggested++;
-                value = String(suggested);
-                ports.set(key, value);
-            }
-            taken.add(Number(value));
-            const port = number('tunnelPort', value, 1, 65535);
-            port.addEventListener('input', () => ports.set(key, port.value));
+    function createHop(a, b) {
+        const connection = connectionControls();
+        const port = number('tunnelPort', DEFAULT_PORT, 1, 65535);
+        const legend = h('legend');
+        const listenerHint = h('p.hint');
+        const geoFields = h('div');
+        const warning = h('p.nm-alert.warn', { hidden: true });
+        const node = h('fieldset.nm-chain-hop', null, legend, field(stock('port'), port), listenerHint, connection.settings, geoFields, warning);
+        const listener = () => chainListener(a, b, connection.mode.value);
+        const socket = value => chainSocket(listener(), connection.transport.value, value);
+        let manualPort = false;
+        port.addEventListener('input', () => { manualPort = true; syncPorts(); clearIssues(); });
+        connection.settings.addEventListener('change', event => {
+            connection.sync();
+            if (event.target === connection.mode || event.target === connection.transport) syncPorts();
+            syncReserve(); clearIssues();
+        });
+        connection.settings.addEventListener('input', clearIssues);
+        function arrange(index) {
             const extra = index > relays.length;
             const data = gateways.includes(b) && geo.get(b);
             const isDefault = index === relays.length;
-            let selectors;
+            legend.textContent = `${names.get(a)} → ${names.get(b)}`
+                + (isDefault ? ` · ${text('defaultExit')}` : extra ? ` · ${text('geoExit')}` : '');
+            geoFields.replaceChildren();
             if (extra || isDefault && data && (data.domains || data.geoip)) {
                 const values = data || { domains: '', geoip: '' };
                 const controls = Object.entries(values).map(([key, value]) => {
                     const control = input(key, 'text', { value, autocomplete: 'off' });
-                    control.addEventListener('input', () => { values[key] = control.value; geo.set(b, values); });
+                    control.addEventListener('input', () => {
+                        values[key] = control.value;
+                        geo.set(b, values);
+                        syncReserve(); clearIssues();
+                    });
                     return field(text(key), control);
                 });
-                selectors = h('div', null, !extra && h('p.hint', null, text('clearDefaultGeo')), controls);
+                if (!extra) geoFields.append(h('p.hint', null, text('clearDefaultGeo')));
+                geoFields.append(...controls);
             }
-            rows.append(h('fieldset.nm-chain-hop', null, h('legend', null, `${names.get(a)} → ${names.get(b)}`,
-                isDefault ? ` · ${text('defaultExit')}` : extra ? ` · ${text('geoExit')}` : ''),
-                field(stock('port'), port), h('p.hint', null, t('map.listensOn', { name: names.get(mode.value === 'reverse' ? a : b) })), selectors));
+        }
+        return { node, port, socket, arrange, get manualPort() { return manualPort; },
+            updateHint: () => { listenerHint.textContent = t('map.listensOn', { name: names.get(listener()) }); },
+            collect: () => ({ ...connection.collect(), ...geo.get(b), tunnelPort: port.valueAsNumber }),
+            showIssues(keys) {
+                warning.textContent = keys.map(key => text(key)).join(' ');
+                warning.hidden = !keys.length;
+                if (keys.some(key => ['badSettings', 'badTlsName', 'badKcp', 'kcpOnlyV4', 'ipv6Required'].includes(key))) {
+                    connection.settings.open = true;
+                }
+            } };
+    }
+    function syncPorts() {
+        const used = knownChainSockets(store.index);
+        for (const hop of hops) {
+            if (hop.manualPort && inRange(hop.port.valueAsNumber, 1, 65535)) used.add(hop.socket(hop.port.valueAsNumber));
+        }
+        for (const hop of hops) {
+            hop.updateHint();
+            if (hop.manualPort) continue;
+            let suggested = DEFAULT_PORT;
+            while (used.has(hop.socket(suggested)) && suggested < 65535) suggested++;
+            hop.port.value = String(suggested);
+            used.add(hop.socket(suggested));
+        }
+    }
+    function syncRows() {
+        const pairs = ready() ? chainPairs(portal.value, relays, gateways) : [];
+        hops = pairs.map(([a, b], index) => {
+            const key = `${a}:${b}`;
+            if (!byPair.has(key)) byPair.set(key, createHop(a, b));
+            const hop = byPair.get(key);
+            hop.arrange(index);
+            return hop;
         });
+        rows.replaceChildren(...hops.map(hop => hop.node));
+        syncPorts();
     }
     function updateTopology() {
-        relayControl.sync(); gatewayControl.sync(); syncReserve(); syncRows();
+        relayControl.sync(); gatewayControl.sync(); syncRows(); syncReserve();
         submit.disabled = !ready();
-        setStatus();
+        clearIssues();
     }
     portal.addEventListener('change', updateTopology);
-    settings.addEventListener('change', event => {
-        syncSettings(); syncReserve();
-        if (event.target === mode) syncRows();
-        setStatus();
-    });
     reserve.addEventListener('change', () => { reserveRelayId = reserve.value; updateTopology(); });
     clearReserve.addEventListener('click', () => { reserveRelayId = ''; updateTopology(); reserve.focus(); });
     close.addEventListener('click', () => { if (!pending && current()) dialog.close(); });
@@ -198,20 +239,14 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
             if (reserveRelayId && (!eligibleReserve() || !reserveChoices().some(([id]) => id === reserveRelayId))) {
                 setStatus(text('reserveUnsupported')); return;
             }
-            const fields = linkFields();
-            const pairs = chainPairs(portal.value, relays, gateways);
             const batchId = newBatchId();
             if (!batchId) { setStatus(text('notSaved')); return; }
-            body = buildChainDraft({ batchId, portalId: portal.value, relayIds: [...relays], gatewayIds: [...gateways], fields, reserveRelayId,
-                rows: pairs.map(([a, b]) => ({ ...geo.get(b), tunnelPort: Number(ports.get(portKey(a, b))) })) });
-            for (const [source, target] of pairs) {
-                const needsV6 = fields.dualStack ? [source, target] : fields.ipVersion === 6
-                    ? [fields.mode === 'reverse' ? source : target] : [];
-                if (needsV6.some(id => store.index.nodes.get(id)?.hasIpv6 !== true)) { setStatus(text('ipv6Required')); return; }
-            }
+            body = buildChainDraft({ batchId, portalId: portal.value, relayIds: [...relays], gatewayIds: [...gateways], reserveRelayId,
+                rows: linkRows(), index: store.index });
         } catch (err) {
-            if (['badSettings', 'badTlsName', 'badKcp', 'kcpOnlyV4'].includes(err.key)) settings.open = true;
-            setStatus(text(err.key || 'badSettings')); return;
+            const issues = err.issues ?? [];
+            hops.forEach((hop, i) => hop.showIssues(issues.filter(issue => issue.index === i).map(issue => issue.key)));
+            setStatus(text(issues.length > 1 ? 'checkLinks' : err.key || 'badSettings')); return;
         }
         pending = fields.disabled = submit.disabled = close.disabled = true;
         setStatus(text('working'));
@@ -240,6 +275,6 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
         }
     });
     root.append(dialog);
-    syncSettings(); updateTopology();
+    updateTopology();
     dialog.showModal();
 }
