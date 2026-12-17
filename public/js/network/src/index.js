@@ -192,8 +192,26 @@ function boot() {
         });
     }
 
+    const chainBtn = document.getElementById('networkToolbar')?.querySelector('#btnBuildChain');
+    if (actions && chainBtn && root.dataset.rebuild === 'true') {
+        const stopWaitingForInventory = store.on('data', () => {
+            chainBtn.disabled = false;
+            stopWaitingForInventory();
+        });
+        chainBtn.addEventListener('click', async () => {
+            if (chainBtn.disabled || !isVisible() || root.querySelector('.nm-chain-builder')) return;
+            chainBtn.disabled = true;
+            try {
+                const { openChainBuilder } = await import('./ui/chain-builder.js');
+                if (isVisible()) openChainBuilder({ root, store, actions, reserveEnabled: root.dataset.relayReserveEnabled === 'true', opener: chainBtn });
+            } catch (_) { toast(t('networkError'), 'error'); }
+            finally { chainBtn.disabled = false; }
+        });
+    }
+
     document.addEventListener('keydown', e => {
         if (!isVisible()) return;
+        if (root.querySelector('dialog.nm-chain-builder[open]')) return;
         const typing = e.target.closest && e.target.closest('input, select, textarea, [contenteditable="true"]');
         if (e.key === 'Escape') {
             if (clientConnections?.escape()) return;

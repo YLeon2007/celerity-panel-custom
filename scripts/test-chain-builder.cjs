@@ -1,0 +1,116 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+
+const core = () => import('../public/js/network/src/core/chain-draft.js');
+const id = n => n.toString(16).padStart(24, '0');
+const [P, R, S, G, H, RES] = [1, 2, 3, 4, 5, 6].map(id);
+const batchId = '5b578adf-d853-42d1-bac3-2c717efddbc0';
+const fields = { mode: 'reverse', tunnelProtocol: 'vless', tunnelTransport: 'tcp', tunnelSecurity: 'reality' };
+const ack = { batchId, linkId: id(10), linkIds: [id(10), id(11)], desiredSaved: true, reserveRelayId: RES };
+const payload = { batchId, portalId: P, relayIds: [R], gatewayIds: [G], links: [{}, {}], reserveRelayId: RES };
+
+test('relay order and gateway default determine row order; a portal can fork directly', async () => {
+    const { chainPairs, buildChainDraft } = await core();
+    assert.deepEqual(chainPairs(P, [S, R], [H, G]), [[P, S], [S, R], [R, H], [R, G]]);
+    assert.deepEqual(chainPairs(P, [], [H, G]), [[P, H], [P, G]]);
+    const rows = [{ tunnelPort: 10086 }, { tunnelPort: 10087, domains: 'domain:one.test, geosite:example', geoip: 'us\nprivate' }];
+    assert.deepEqual(buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G], fields, rows }), {
+        batchId, portalId: P, relayIds: [], gatewayIds: [H, G], links: [
+            { ...fields, portalNodeId: P, bridgeNodeId: H, tunnelPort: 10086 },
+            { ...fields, portalNodeId: P, bridgeNodeId: G, tunnelPort: 10087,
+                geoRouting: { enabled: true, domains: ['domain:one.test', 'geosite:example'], geoip: ['us', 'private'] } },
+        ],
+    });
+    assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G], fields, rows,
+        reserveRelayId: RES }), { key: 'reserveUnsupported' });
+    assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G], fields,
+        rows: [rows[0], { tunnelPort: 10087 }] }), { key: 'geoRequired' });
+    assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G], fields,
+        rows: [rows[0], { ...rows[1], tunnelPort: 10086 }] }), { key: 'samePort' });
+    const longRoute = Array.from({ length: 33 }, (_, index) => id(index + 100));
+    assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: longRoute, fields,
+        rows: longRoute.map(() => rows[0]) }), { key: 'tooManyLinks' });
+});
+
+async function run({ saved = ack, read = ack, preview = 'applied', deleted = { batchId, deleted: true } } = {}) {
+    const { runChainDraft } = await core();
+    const calls = [];
+    const result = await runChainDraft({
+        assertSession() {},
+        async saveChainDraft(body) { calls.push(['save', body]); if (saved instanceof Error) throw saved; return saved; },
+        async getChainDraft(id) { calls.push(['read', id]); if (read instanceof Error) throw read; return read; },
+        async deleteChainDraft(id) { calls.push(['delete', id]); if (deleted instanceof Error) throw deleted; return deleted; },
+    }, payload, async id => { calls.push(['preview', id]); return preview; });
+    return { calls, result };
+}
+
+test('a bound batch applies via its anchor and only then returns the stock reserve intent', async () => {
+    assert.deepEqual(await run(), { calls: [['save', payload], ['preview', ack.linkId]], result: { status: 'applied', receipt: ack } });
+    const refused = await run({ preview: 'retained' });
+    assert.deepEqual(refused.calls, [['save', payload], ['preview', ack.linkId]]);
+    assert.equal(refused.result.status, 'retained');
+});
+
+test('only explicit cancellation deletes the exact batch; uncertain delete is not repeated', async () => {
+    const result = await run({ preview: 'cancelled' });
+    assert.deepEqual(result.calls, [['save', payload], ['preview', ack.linkId], ['delete', batchId]]);
+    assert.equal(result.result.status, 'cancelled');
+    const unknown = await run({ preview: 'cancelled', deleted: new Error('lost') });
+    assert.deepEqual(unknown.calls, result.calls);
+    assert.equal(unknown.result.status, 'cancelUnknown');
+    const appliedUnknown = await run({ preview: 'applyUnknown' });
+    assert.deepEqual(appliedUnknown.calls, result.calls.slice(0, 2));
+    assert.equal(appliedUnknown.result.status, 'applyUnknown');
+});
+
+test('an interrupted save is looked up once without retrying or deleting', async () => {
+    const recovered = await run({ saved: new Error('lost'), preview: 'cancelled' });
+    assert.deepEqual(recovered.calls, [['save', payload], ['read', batchId], ['preview', ack.linkId]]);
+    assert.equal(recovered.result.status, 'retained');
+    for (const read of [{ ...ack, batchId: 'other' }, { ...ack, reserveRelayId: null }, { ...ack, linkIds: [ack.linkId, ack.linkId] }]) {
+        const uncertain = await run({ saved: new Error('lost'), read });
+        assert.deepEqual(uncertain.calls, [['save', payload], ['read', batchId]]);
+        assert.equal(uncertain.result.status, 'saveUnknown');
+    }
+});
+
+test('only known pre-save validation refusals allow a corrected submission', async () => {
+    const { RebuildRequestError } = await import('../public/js/network/src/core/api.js');
+    for (const [code, reason] of [['REBUILD_CHAIN_DRAFT_EDGE_EXISTS', 'edgeExists'], ['REBUILD_CHAIN_DRAFT_DEFAULT_CONFLICT', 'defaultConflict']]) {
+        const error = { code };
+        const refused = await run({ saved: new RebuildRequestError(409, { error }) });
+        assert.deepEqual(refused.calls, [['save', payload]]);
+        assert.deepEqual(refused.result, { status: 'inputRefused', reason });
+        const unconfirmed = await run({ saved: new RebuildRequestError(409, { error, desiredSaved: true }), read: null });
+        assert.deepEqual(unconfirmed.calls, [['save', payload], ['read', batchId]]);
+        assert.deepEqual(unconfirmed.result, { status: 'saveUnknown' });
+    }
+});
+
+test('the chain client posts, reads and deletes only the bound same-origin UUID', async t => {
+    const { createRebuildClient } = await import('../public/js/network/src/core/api.js');
+    const token = 'x'.repeat(43);
+    const requests = [];
+    const before = { window: global.window, fetch: global.fetch };
+    t.after(() => Object.assign(global, before));
+    global.window = { _networkCsrfToken: token, location: { origin: 'https://panel.invalid' } };
+    global.fetch = async (url, options) => {
+        requests.push([url, options]);
+        const status = options.method === 'POST' ? 201 : 200;
+        return { url, status, ok: true, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ack };
+    };
+    const client = createRebuildClient();
+    assert.deepEqual(await client.saveChainDraft(payload), ack);
+    await client.getChainDraft(batchId);
+    await client.deleteChainDraft(batchId);
+    const endpoint = 'https://panel.invalid/api/cascade/rebuild/chain-drafts';
+    assert.deepEqual(requests.map(([url, o]) => [url, o.method, o.body, o.headers['x-csrf-token'], o.mode, o.redirect]), [
+        [endpoint, 'POST', JSON.stringify(payload), token, 'same-origin', 'error'],
+        [`${endpoint}/${batchId}`, 'GET', undefined, undefined, 'same-origin', 'error'],
+        [`${endpoint}/${batchId}`, 'DELETE', undefined, token, 'same-origin', 'error'],
+    ]);
+    assert.throws(() => client.getChainDraft(`${batchId}\n`));
+    window._networkCsrfToken = 'y'.repeat(43);
+    await assert.rejects(client.deleteChainDraft(batchId));
+    assert.equal(requests.length, 3);
+});

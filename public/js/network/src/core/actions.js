@@ -1,4 +1,5 @@
 import { createRebuildClient, isObjectId, isPreviewId, linkIdOf, RebuildRequestError, SessionChanged } from './api.js';
+import { runChainDraft } from './chain-draft.js';
 import { editPatch, InvalidEditFields } from './edit-fields.js';
 import { t } from './i18n.js';
 import { toast } from '../ui/dom.js';
@@ -113,6 +114,7 @@ export function createActions(store) {
     // At most one open edit. Keep the read's client and baseline private;
     // neither caller-supplied fields nor a new token can rebind a save.
     let openedEdit = null;
+    let uncertainChain = null;
 
     async function run(task, onBusy) {
         if (busy || window.C3RebuildPreview?.isRemovingUnreachable?.()) return onBusy;
@@ -175,7 +177,7 @@ export function createActions(store) {
         return node ? { label: node.label, role: store.model.roleOf(node) } : null;
     }
 
-    async function previewAndWrite(client, linkId, operation, markWrite, refuse, stillEditable, adjustment) {
+    async function previewAndWrite(client, linkId, operation, markWrite, refuse, stillEditable, adjustment, chain) {
         const dialog = window.C3RebuildPreview;
         const removing = operation === 'remove';
         if (typeof (removing ? dialog?.confirmRemove : dialog?.confirmReport) !== 'function') {
@@ -221,7 +223,7 @@ export function createActions(store) {
         // explicit, server-authorized consent in addition to the stock token.
         const token = report.previewId;
         const allowed = allowsApply(report);
-        const optIn = report.clientChangesConfirmable === true && (removing ? report.removal === true : typeof dialog.confirmDeploy === 'function');
+        const optIn = !chain && report.clientChangesConfirmable === true && (removing ? report.removal === true : typeof dialog.confirmDeploy === 'function');
         const consentToken = report.acceptClientChanges;
         let approved, consent;
         try {
@@ -232,7 +234,8 @@ export function createActions(store) {
                 approved = result?.expectedPreview ?? null;
                 consent = result?.acceptClientChanges;
             } else {
-                approved = await dialog.confirmReport({ report: shownReport, removing, lookupNode });
+                approved = await dialog.confirmReport({ report: shownReport, removing, lookupNode,
+                    ...(chain?.cancel && { onCancel: chain.cancel, cancelWarning: t('map.chainBuilder.cancelWarning') }) });
             }
         } catch (_) {
             await refuse(t('map.rebuild.previewUnavailable'));
@@ -252,7 +255,7 @@ export function createActions(store) {
             await dialog.showApplyUnknown();
             return false;
         }
-        if (removing && !operationId) {
+        if ((removing || chain) && !operationId) {
             await refuse(t('map.rebuild.previewUnavailable'));
             return false;
         }
@@ -280,6 +283,7 @@ export function createActions(store) {
                 const related = err.status === 409 && err.body?.operationId === operationId && err.body.applyOutcome === 'unknown';
                 const detail = related && dialog.describeOperationFailure?.(err.status, err.body.error)?.message;
                 // A stale code without a receipt must not suggest starting a new Preview.
+                chain?.unknown();
                 await refuse(removing ? undefined : detail, undefined, operationId);
                 return false;
             }
@@ -373,6 +377,47 @@ export function createActions(store) {
         return run((markWrite, refuse) => saveAndDeploy(body, markWrite, refuse), draftResult('busy'));
     }
 
+    function createChainAndDeploy(body) {
+        return run(async (markWrite, refuse) => {
+            if (uncertainChain) return uncertainChain;
+            const dialog = window.C3RebuildPreview;
+            if (dialog?.applyPending?.()) {
+                await dialog.showApplyUnknown();
+                return { status: 'notSaved' };
+            }
+            if (typeof dialog?.confirmReport !== 'function' || typeof dialog?.beginApply !== 'function') return { status: 'notSaved' };
+            let client;
+            try { client = createRebuildClient(); } catch (_) { return { status: 'notSaved' }; }
+            markWrite();
+            let error;
+            const result = await runChainDraft(client, body, async (linkId, canCancel) => {
+                let outcome = 'retained';
+                const chain = { ...(canCancel && { cancel: () => { outcome = 'cancelled'; } }), unknown: () => { outcome = 'applyUnknown'; } };
+                if (await previewAndWrite(client, linkId, 'deploy', markWrite, refuse, null, null, chain)) return 'applied';
+                return outcome;
+            }, err => { error = err; });
+            if (result.status === 'saveUnknown' && error) {
+                result.detail = dialog.operationErrorText?.(error.body?.error) || '';
+            }
+            if (['saveUnknown', 'cancelUnknown'].includes(result.status)) {
+                uncertainChain = { ...result, batchId: body.batchId };
+            }
+            if (result.status === 'applied' && result.receipt.reserveRelayId) {
+                const intent = { relayId: body.relayIds[0], gatewayId: body.gatewayIds[0], linkId: result.receipt.linkId,
+                    reserveId: result.receipt.reserveRelayId, nodeName: lookupNode(body.relayIds[0])?.label,
+                    reserveName: lookupNode(result.receipt.reserveRelayId)?.label };
+                result.openReserve = (opener, unavailable) => run(async () => {
+                    try {
+                        client.assertSession();
+                        intent.unavailable = unavailable;
+                        return await dialog.openChainRelayReserve?.(intent, opener);
+                    } catch (_) { return false; }
+                }, false);
+            }
+            return result;
+        }, { status: 'busy' });
+    }
+
     async function editAndDeploy(edgeId, changes) {
         return run(async (markWrite, refuse) => {
             const binding = openedEdit;
@@ -431,6 +476,7 @@ export function createActions(store) {
         },
         checkHealth,
         createAndDeploy,
+        createChainAndDeploy,
         loadEdit,
         editAndDeploy,
     };

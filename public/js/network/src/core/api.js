@@ -3,6 +3,7 @@ import { editPatch, projectEditFields } from './edit-fields.js';
 
 const TIMEOUT_MS = 20000;
 const CASCADE = '/api/cascade';
+const CHAIN_DRAFTS = '/rebuild/chain-drafts';
 
 export async function fetchTopology() {
     const ctrl = new AbortController();
@@ -57,6 +58,12 @@ export function isPreviewId(value) {
     return typeof value === 'string' && /^(?:[0-9a-f]{64}|[0-9a-f]{128})(?![\s\S])/.test(value);
 }
 
+export const isBatchId = id => typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/.test(id);
+function chainDraftPath(id) {
+    if (!isBatchId(id)) throw new Error('Invalid chain draft ID');
+    return `${CHAIN_DRAFTS}/${id}`;
+}
+
 export class SessionChanged extends Error {}
 
 export class RebuildRequestError extends Error {
@@ -103,7 +110,7 @@ export function createRebuildClient() {
         if (window._networkCsrfToken !== token) throw new SessionChanged();
     };
 
-    async function request(path, method, body, operationId, signal) {
+    async function request(path, method, body, operationId, signal, success = [200]) {
         const url = new URL(CASCADE + path, window.location.origin);
         const write = method !== 'GET';
         const preview = window.C3RebuildPreview;
@@ -131,7 +138,7 @@ export function createRebuildClient() {
             throw new RebuildRequestError(res.status);
         }
         const data = await res.json();
-        if (!res.ok || res.status !== 200) throw new RebuildRequestError(res.status, data);
+        if (!res.ok || !success.includes(res.status)) throw new RebuildRequestError(res.status, data);
         return data;
     }
 
@@ -144,6 +151,12 @@ export function createRebuildClient() {
 
     return Object.freeze({
         assertSession,
+        saveChainDraft(body) {
+            if (!isBatchId(body?.batchId)) throw new Error('Invalid chain draft ID');
+            return request(CHAIN_DRAFTS, 'POST', body, undefined, undefined, [200, 201]);
+        },
+        getChainDraft: id => request(chainDraftPath(id), 'GET', undefined, undefined, AbortSignal.timeout(TIMEOUT_MS)),
+        deleteChainDraft: id => request(chainDraftPath(id), 'DELETE'),
         preview(linkId, removing) {
             if (!isObjectId(linkId)) throw new Error('Invalid cascade link ID');
             return window.C3RebuildPreview.withPreviewRequest(signal =>

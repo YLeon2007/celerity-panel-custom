@@ -1,0 +1,265 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const vm = require('node:vm');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { randomUUID, webcrypto } = require('node:crypto');
+const { setImmediate: tick } = require('node:timers/promises');
+
+const id = n => n.toString(16).padStart(24, '0');
+const [P, R, S, G, H, RES, A, B] = [1, 2, 3, 4, 5, 6, 10, 11].map(id);
+const batchId = '5b578adf-d853-42d1-bac3-2c717efddbc0';
+const strings = require('../src/locales/en.json');
+const words = strings.network.map.chainBuilder;
+const i18nEl = { textContent: JSON.stringify(strings.network) };
+const inventory = () => new Map([[P, 'portal'], [R, 'relay'], [S, 'relay'], [G, 'bridge'], [H, 'bridge'], [RES, 'relay']]
+    .map(([id, cascadeRole]) => [id, { id, type: 'xray', label: `${cascadeRole}-${id.slice(-1)}`, cascadeRole }]));
+
+class Element {
+    constructor(tag = 'div') {
+        this.tagName = tag;
+        this.attributes = new Map();
+        this.listeners = new Map();
+        this.children = [];
+        this.dataset = {};
+        this.value = '';
+        this.isConnected = true;
+    }
+    setAttribute(key, value) { this.attributes.set(key, value); this[key] = value === '' ? true : value; }
+    getAttribute(key) { return this.attributes.get(key); }
+    removeAttribute(key) { this.attributes.delete(key); }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, new Set()); this.listeners.get(type).add(fn); }
+    removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+    async fire(type, event = { target: this, preventDefault() {} }) {
+        await Promise.all([...this.listeners.get(type) || [], this[`on${type}`]].filter(Boolean).map(fn => fn(event)));
+    }
+    showModal() { this.open = true; }
+    close() { this.open = false; void this.fire('close'); }
+    focus() { /* Not a native focus test. */ }
+    get valueAsNumber() { return this.value ? Number(this.value) : NaN; }
+    get options() { return this.children; }
+    get textContent() { return this.text ?? this.children.map(child => child.textContent).join(''); }
+    set textContent(value) { this.text = value; this.children = []; }
+    appendChild(child) {
+        if (this.tagName === 'select' && !this.children.length) this.value = child.value;
+        this.children.push(child);
+        child.parent = this;
+    }
+    append(...children) { children.forEach(child => this.appendChild(child)); }
+    replaceChildren(...children) { this.children = []; this.append(...children); }
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); }
+    find(match) { return match(this) ? this : this.children.map(child => child.find(match)).find(Boolean); }
+    querySelector() { return this.find(el => el.tagName === 'button' && !el.disabled); }
+}
+
+function restoreGlobals(t) {
+    const previous = { window: global.window, Node: global.Node, document: global.document, fetch: global.fetch };
+    t.after(() => Object.assign(global, previous));
+}
+
+test('wizard preserves a reserve choice when topology changes and requires explicit clearing', async t => {
+    const dist = join(__dirname, '../public/js/network/dist');
+    const chunk = readFileSync(join(dist, 'index.js'), 'utf8').match(/import\("(\.\/chunks\/chain-builder-[A-Z0-9]+\.js)"\)/)?.[1];
+    assert.ok(chunk, 'shipped entry lazy-loads the chain builder');
+    const { openChainBuilder } = await import(pathToFileURL(join(dist, chunk)));
+    restoreGlobals(t);
+    global.Node = Element;
+    global.window = { crypto: webcrypto };
+    const root = new Element();
+    global.document = { createElement: tag => new Element(tag), createTextNode(text) { const node = new Element('#text'); node.textContent = text; return node; },
+        getElementById: key => key === 'networkI18n' ? i18nEl : null };
+    const sent = [];
+    openChainBuilder({ root, reserveEnabled: true, opener: new Element('button'), store: { index: { nodes: inventory(), links: new Map() } },
+        actions: { async createChainAndDeploy(body) { sent.push(body); return { status: 'retained' }; } } });
+    const name = key => root.find(el => el.name === key);
+    const label = key => root.find(el => el.tagName === 'button' && el.textContent === key);
+    const aria = key => root.find(el => el.getAttribute('aria-label') === key);
+    const form = root.find(el => el.tagName === 'form');
+    const change = async (key, value) => { name(key).value = value; await name(key).fire('change'); };
+    const add = async (key, value, role) => {
+        await change(key, value);
+        await aria(words.addRole.replace('{role}', role)).fire('click');
+    };
+    await change('portalId', P);
+    await add('relays', R, words.relays);
+    await add('gateways', G, words.gateways);
+    await change('reserveRelayId', RES);
+    await add('gateways', H, words.gateways);
+    assert.equal(name('reserveRelayId').disabled, true);
+    assert.equal(name('reserveRelayId').value, RES);
+    await form.fire('submit');
+    assert.equal(sent.length, 0);
+    assert.ok(root.textContent.includes(words.reserveUnsupported));
+    await label(words.clearReserve).fire('click');
+    await form.fire('submit');
+    assert.ok(root.textContent.includes(words.geoRequired));
+    name('domains').value = 'domain:one.test, geosite:two';
+    await name('domains').fire('input');
+    await aria(words.up.replace('{name}', 'bridge-5')).fire('click');
+    await form.fire('submit');
+    assert.equal(sent.length, 0);
+    assert.ok(root.textContent.includes(words.clearDefaultGeo));
+    const all = (node, key) => [...(node.name === key ? [node] : []), ...node.children.flatMap(child => all(child, key))];
+    const controls = all(form, 'domains');
+    assert.equal(controls.length, 2);
+    for (const [index, control] of controls.entries()) { control.value = index ? 'domain:geo.test' : ''; await control.fire('input'); }
+    await form.fire('submit');
+    await form.fire('submit');
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].batchId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+    assert.deepEqual(sent[0].gatewayIds, [H, G]);
+    assert.equal(sent[0].links[1].geoRouting, undefined);
+    assert.deepEqual(sent[0].links[2].geoRouting, { enabled: true, domains: ['domain:geo.test'], geoip: [] });
+    assert.equal(Object.hasOwn(sent[0], 'reserveRelayId'), false);
+});
+
+for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'lost apply', 'lost save']) {
+    test(`ordinary chain Preview DOM: ${intent} issues only the expected writes`, async t => {
+        const { createActions } = await import('../public/js/network/src/core/actions.js');
+        restoreGlobals(t);
+        const preview = new Element();
+        const elements = new Map(['Title', 'Details', 'Warning', 'Apply', 'Cancel', 'Body'].map(key => [`rebuildPreview${key}`, new Element()]));
+        elements.set('rebuildPreview', preview);
+        const reserveDialog = new Element();
+        const reserveStatus = new Element();
+        const reserveList = new Element();
+        const reserveForm = new Element('form');
+        reserveForm.elements = { nodeId: new Element('select') };
+        const rowElements = new Map(['save', 'preview', 'gateway', 'anchor', 'state'].map(key => [`[data-reserve-${key}]`, new Element()]));
+        reserveForm.querySelector = selector => rowElements.get(selector);
+        const reserveElements = new Map([
+            ['[data-reserve-close]', new Element()], ['[data-reserve-relay]', new Element()], ['[data-reserve-chains]', reserveList],
+            ['[data-reserve-row]', { content: { firstElementChild: { cloneNode: () => reserveForm } } }],
+        ]);
+        reserveDialog.querySelector = selector => reserveElements.get(selector);
+        elements.set('rebuildRelayReserve', reserveDialog);
+        elements.set('rebuildRelayReserveStatus', reserveStatus);
+        const nodes = inventory();
+        const report = { allowed: intent !== 'refused', previewId: 'a'.repeat(128), nodes: [{ nodeId: R, profiles:
+            ['main', 'bridge'].map(profile => ({ profile, change: 'unchanged', protectedChanged: false, sections: [] })) }] };
+        const calls = [], tracked = [];
+        let reserveGateway = H, reserveDesired = null, reserveApplied = null;
+        const reservePath = '/rebuild/relay-reserve/';
+        const reserveTicket = 'b'.repeat(128);
+        const token = 'a'.repeat(43);
+        global.document = { getElementById: id => id === 'networkI18n' ? i18nEl : elements.get(id), querySelectorAll: () => [] };
+        global.window = { location: { origin: 'https://panel.invalid' }, crypto: webcrypto, _networkCsrfToken: token,
+            _networkRebuildPreviewI18n: { ...strings.network.rebuildPreview, relayReserve: strings.network.relayReserve, cancel: 'Cancel', close: 'Close', lang: 'en' },
+            C3RebuildProgress: { async track(id, kind, send, classify) {
+                tracked.push([id, kind]);
+                try { const value = await send(); assert.equal(classify({ value }), 'succeeded'); return { value }; }
+                catch (error) { return { error }; }
+            } } };
+        global.fetch = async (url, options) => {
+            const route = url.slice('https://panel.invalid/api/cascade'.length);
+            const data = options.body ? JSON.parse(options.body) : undefined;
+            calls.push([options.method, route, data, options.headers]);
+            if (options.method !== 'GET') assert.equal(options.headers['x-csrf-token'], token);
+            let reply;
+            const saved = { batchId, linkId: A, linkIds: [A, B], desiredSaved: true, reserveRelayId: RES };
+            if (route === '/rebuild/chain-drafts') {
+                if (intent === 'lost save') throw Error('lost save reply');
+                reply = saved;
+            }
+            else if (route === '/rebuild/preview') reply = calls.some(([, path]) => path === `${reservePath}${A}`)
+                ? { ...report, previewId: reserveTicket } : report;
+            else if (route === `/rebuild/chain-drafts/${batchId}`) reply = options.method === 'GET' ? saved : { batchId, deleted: true };
+            else if (route === `/links/${A}/deploy`) {
+                if (intent === 'lost apply') throw Error('lost');
+                reply = { ...report, operationId: options.headers['X-Rebuild-Operation-Id'], executionMode: 'rebuild', status: 'succeeded' };
+            } else if (route === `${reservePath}${R}`) reply = { chains: [{ linkId: A, gatewayId: reserveGateway,
+                gatewayName: 'Gateway', reserveNodeId: reserveDesired, appliedReserveNodeId: reserveApplied,
+                options: [{ nodeId: RES, name: 'Bound reserve' }, { nodeId: S, name: 'Other reserve' }] }] };
+            else if (route === `${reservePath}${A}`) { reserveDesired = data.nodeId; reply = {}; }
+            else if (route === '/topology/deploy') {
+                reserveApplied = reserveDesired;
+                reply = { ...report, previewId: reserveTicket, operationId: options.headers['X-Rebuild-Operation-Id'], executionMode: 'rebuild', status: 'succeeded' };
+            } else throw Error(`Unexpected route ${route}`);
+            return { url, ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => reply };
+        };
+        vm.runInNewContext(readFileSync(require.resolve('../public/js/rebuild-preview.js'), 'utf8'), {
+            window, document, fetch, AbortController, AbortSignal, Error, URL, setTimeout, clearTimeout,
+            Option: function (label, value) { return { label, value }; },
+        });
+        const store = { index: { nodes, links: new Map() }, model: { roleOf: node => node.cascadeRole }, async refreshAfterWrite() {} };
+        const actions = createActions(store);
+        const payload = { batchId, portalId: P, relayIds: [R], gatewayIds: [G], links: [{}, {}], reserveRelayId: RES };
+        if (intent === 'busy dialog') preview.open = true;
+        const done = actions.createChainAndDeploy(payload);
+        assert.equal((await actions.createChainAndDeploy({ ...payload, batchId: randomUUID() })).status, 'busy');
+        await tick();
+        assert.deepEqual(calls.map(([method, path]) => [method, path]), [['POST', '/rebuild/chain-drafts'],
+            ...(intent === 'lost save' ? [['GET', `/rebuild/chain-drafts/${batchId}`]] : []), ['POST', '/rebuild/preview']]);
+        assert.deepEqual(calls.at(-1)[2], { linkId: A });
+        const beforePreviewClose = calls.length;
+        if (intent !== 'busy dialog') {
+            assert.equal(preview.open, true);
+            assert.equal(elements.get('rebuildPreviewApply').hidden, intent === 'refused');
+            assert.equal(elements.get('rebuildPreviewWarning').textContent.includes(words.cancelWarning), !['refused', 'lost save'].includes(intent));
+            if (intent === 'escape') {
+                await preview.fire('cancel');
+                preview.close();
+            } else if (['apply', 'lost apply'].includes(intent)) elements.get('rebuildPreviewApply').onclick();
+            else elements.get('rebuildPreviewCancel').onclick();
+        }
+        if (intent === 'lost apply') {
+            await tick();
+            assert.equal(preview.open, true);
+            assert.equal(elements.get('rebuildPreviewApply').hidden, true);
+            elements.get('rebuildPreviewCancel').onclick();
+        }
+        const result = await done;
+        assert.equal(result.status, { cancel: 'cancelled', escape: 'cancelled', refused: 'retained', 'busy dialog': 'retained',
+            apply: 'applied', 'lost apply': 'applyUnknown', 'lost save': 'retained' }[intent]);
+        assert.equal(typeof result.openReserve === 'function', intent === 'apply');
+        if (intent === 'cancel' || intent === 'escape') {
+            assert.deepEqual(calls.slice(2).map(([method, path]) => [method, path]), [['DELETE', `/rebuild/chain-drafts/${batchId}`]]);
+        } else if (intent === 'apply' || intent === 'lost apply') {
+            assert.deepEqual(calls.slice(2).map(([method, path, body]) => [method, path, body]),
+                [['POST', `/links/${A}/deploy`, { expectedPreview: report.previewId }]]);
+            assert.deepEqual(tracked, [[calls[2][3]['X-Rebuild-Operation-Id'], 'apply']]);
+            assert.equal(calls[2][3]['X-Rebuild-Operation-Journal'], '1');
+        } else assert.equal(calls.length, beforePreviewClose);
+        if (intent === 'apply') {
+            assert.equal(await result.openReserve(null, 'Unbound reserve'), true);
+            assert.equal(reserveStatus.textContent, 'Unbound reserve');
+            assert.equal(reserveList.children.length, 0);
+            reserveDialog.close();
+            reserveGateway = G;
+            assert.equal(await result.openReserve(null, 'Unbound reserve'), true);
+            assert.equal(reserveForm.elements.nodeId.value, RES);
+            assert.equal(reserveForm.elements.nodeId.disabled, true);
+            assert.equal(rowElements.get('[data-reserve-preview]').getAttribute('aria-disabled'), 'true');
+            assert.deepEqual(calls.slice(3).map(([method, path]) => [method, path]), [['GET', reservePath + R], ['GET', reservePath + R]]);
+            // Stock Save is a separate action; only its readback enables stock Preview.
+            await reserveForm.fire('submit');
+            await tick();
+            assert.equal(rowElements.get('[data-reserve-preview]').getAttribute('aria-disabled'), 'false');
+            assert.deepEqual(calls.slice(5).map(([method, path, body]) => [method, path, body]), [
+                ['PUT', reservePath + A, { nodeId: RES }], ['GET', reservePath + R, undefined],
+            ]);
+            const reserveAttempt = rowElements.get('[data-reserve-preview]').fire('click');
+            await tick();
+            assert.equal(preview.open, true);
+            assert.equal(calls.at(-1)[1], '/rebuild/preview');
+            assert.deepEqual(calls.at(-1)[2], { linkId: A });
+            elements.get('rebuildPreviewApply').onclick();
+            await reserveAttempt;
+            assert.deepEqual(calls.slice(8).map(([method, path, body]) => [method, path, body]), [
+                ['POST', '/topology/deploy', { linkId: A, expectedPreview: reserveTicket }], ['GET', reservePath + R, undefined],
+            ]);
+            assert.equal(reserveApplied, RES);
+            assert.notEqual(tracked[0][0], tracked[1][0]);
+        }
+    });
+}
+
+test('all explicit chain-builder locale keys and interpolation slots match', () => {
+    const shape = words => Object.keys(words).sort().map(key => [key, (words[key].match(/\{\w+\}/g) ?? []).sort()]);
+    for (const locale of ['ru', 'zh-CN']) {
+        const translated = require(`../src/locales/${locale}.json`).network.map.chainBuilder;
+        assert.deepEqual(shape(translated), shape(words));
+        assert.ok(Object.keys(words).every(key => typeof translated[key] === 'string' && translated[key] !== words[key]));
+    }
+});

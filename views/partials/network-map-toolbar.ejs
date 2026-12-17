@@ -12,5 +12,10 @@
     <button type="button" class="btn btn-sm btn-primary" id="btnAddLink" disabled>
         <i class="ti ti-plus" aria-hidden="true"></i> <%= t('network.addLink') %>
     </button>
+    <% if (locals.c3Rebuild === true) { %>
+    <button type="button" class="btn btn-sm btn-outline" id="btnBuildChain" disabled>
+        <i class="ti ti-route" aria-hidden="true"></i> <%= t('network.map.chainBuilder.title') %>
+    </button>
+    <% } %>
     <% } %>
 </div>

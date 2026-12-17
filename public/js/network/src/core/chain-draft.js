@@ -1,0 +1,147 @@
+import { isObjectId, isBatchId, SessionChanged, RebuildRequestError } from './api.js';
+import { DEFAULT_PRIORITY, TRANSPORTS, KCP_HEADERS, KCP_NUMBERS, allowsReality, allowsVmess, inRange, tlsNameOK } from './edit-fields.js';
+
+const fail = key => { throw Object.assign(new Error('Invalid chain draft'), { key }); };
+const selectors = text => text.trim().split(/[,\s]+/).filter(Boolean);
+const inputRefusal = new Map([
+    ['REBUILD_INVALID_REQUEST', [400, 'badTopology']],
+    ['REBUILD_INVALID_GEO', [400, 'geoRequired']],
+    ['REBUILD_LISTENER_COLLISION', [409, 'portConflict']],
+    ['REBUILD_CHAIN_DRAFT_EDGE_EXISTS', [409, 'edgeExists']],
+    ['REBUILD_CHAIN_DRAFT_DEFAULT_CONFLICT', [409, 'defaultConflict']],
+    ['REBUILD_CHAIN_DRAFT_RESERVE_UNSUPPORTED', [409, 'reserveRejected']],
+    ['REBUILD_CHAIN_DRAFT_RESERVE_UNAVAILABLE', [409, 'reserveRejected']],
+]);
+
+export function chainPairs(portalId, relayIds, gatewayIds) {
+    const trunk = [portalId, ...relayIds];
+    return [...relayIds.map((id, i) => [trunk[i], id]), ...gatewayIds.map(id => [trunk.at(-1), id])];
+}
+
+export function canReserve(relayIds, gatewayIds, fields) {
+    return relayIds.length === 1 && gatewayIds.length === 1 && fields.mode === 'reverse'
+        && fields.tunnelProtocol === 'vless' && fields.tunnelTransport === 'tcp' && fields.dualStack !== true;
+}
+
+function stockFields(fields) {
+    const { mode, tunnelProtocol, tunnelTransport, tunnelSecurity, ipVersion, priority, dualStack, returnDelaySec } = fields;
+    if (!['reverse', 'forward'].includes(mode) || !TRANSPORTS.some(([value]) => value === tunnelTransport)
+        || !['none', 'tls', 'reality'].includes(tunnelSecurity) || tunnelSecurity === 'reality' && !allowsReality(tunnelTransport)
+        || (tunnelProtocol !== 'vless' && !(tunnelProtocol === 'vmess' && allowsVmess(mode, tunnelSecurity)))
+        || (priority !== undefined && !Number.isSafeInteger(priority))
+        || (ipVersion !== undefined && ![4, 6].includes(ipVersion))) fail('badSettings');
+    if ((dualStack || ipVersion === 6) && tunnelTransport === 'kcp') fail('kcpOnlyV4');
+    const result = { mode, tunnelProtocol, tunnelTransport, tunnelSecurity };
+    if (dualStack) {
+        if (!inRange(returnDelaySec, 3, 300)) fail('badSettings');
+        Object.assign(result, { dualStack: true, returnDelaySec });
+    } else if (ipVersion === 6) result.ipVersion = 6;
+    if (priority !== undefined && priority !== DEFAULT_PRIORITY) result.priority = priority;
+    if (tunnelSecurity === 'tls') {
+        const name = fields.tlsServerName?.trim();
+        if (!tlsNameOK(name)) fail('badTlsName');
+        result.tlsServerName = name;
+    }
+    if (tunnelTransport === 'kcp') {
+        if (!KCP_HEADERS.includes(fields.kcpHeader)) fail('badKcp');
+        result.kcpHeader = fields.kcpHeader;
+        for (const [key, [min, max]] of Object.entries(KCP_NUMBERS)) {
+            if (!inRange(fields[key], min, max)) fail('badKcp');
+            result[key] = fields[key];
+        }
+    }
+    return result;
+}
+
+export function buildChainDraft({ batchId, portalId, relayIds, gatewayIds, reserveRelayId, fields, rows }) {
+    const ids = [portalId, ...relayIds, ...gatewayIds];
+    if (!isBatchId(batchId) || !gatewayIds.length || !ids.every(isObjectId)
+        || new Set(ids.map(id => id.toLowerCase())).size !== ids.length || rows.length !== ids.length - 1) fail('badTopology');
+    if (rows.length > 32) fail('tooManyLinks');
+    if (reserveRelayId && (!canReserve(relayIds, gatewayIds, fields) || !isObjectId(reserveRelayId)
+        || ids.some(id => id.toLowerCase() === reserveRelayId.toLowerCase()))) fail('reserveUnsupported');
+    const stock = stockFields(fields);
+    const listeners = new Set();
+    const links = chainPairs(portalId, relayIds, gatewayIds).map(([portalNodeId, bridgeNodeId], index) => {
+        const row = rows[index];
+        const { tunnelPort } = row;
+        if (!inRange(tunnelPort, 1, 65535)) fail('badSettings');
+        const listener = stock.mode === 'reverse' ? portalNodeId : bridgeNodeId;
+        const portKey = `${listener}:${tunnelPort}`;
+        if (listeners.has(portKey)) fail('samePort');
+        listeners.add(portKey);
+        const link = { ...stock, portalNodeId, bridgeNodeId, tunnelPort };
+        if (index > relayIds.length) {
+            const domains = selectors(row.domains ?? '');
+            const geoip = selectors(row.geoip ?? '');
+            if (!domains.length && !geoip.length) fail('geoRequired');
+            link.geoRouting = { enabled: true, domains, geoip };
+        } else if (selectors(row.domains ?? '').length || selectors(row.geoip ?? '').length) {
+            fail('clearDefaultGeo');
+        }
+        return link;
+    });
+    return { batchId, portalId, relayIds, gatewayIds, links, ...(reserveRelayId && { reserveRelayId }) };
+}
+
+export function newBatchId(crypto = window.crypto) {
+    if (!crypto?.getRandomValues) return null;
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function chainReceipt(data, body) {
+    return data?.batchId === body.batchId && data.desiredSaved === true && !Object.hasOwn(data, 'error')
+        && isObjectId(data.linkId) && Array.isArray(data.linkIds) && data.linkIds.length === body.links.length
+        && data.linkIds.every(isObjectId) && new Set(data.linkIds.map(id => id.toLowerCase())).size === data.linkIds.length
+        && data.linkIds[0] === data.linkId && (data.reserveRelayId ?? null) === (body.reserveRelayId ?? null);
+}
+
+// One attempt per submitted wizard. A lost or malformed write reply can only
+// cause a read of this UUID, never another POST or cleanup of unknown rows.
+export async function runChainDraft(client, body, preview, onRefused) {
+    let receipt, direct = false;
+    try { client.assertSession(); } catch (_) { return { status: 'notSaved' }; }
+    try {
+        receipt = await client.saveChainDraft(body);
+        client.assertSession();
+        direct = chainReceipt(receipt, body);
+    } catch (err) {
+        if (err instanceof SessionChanged || err.csrfRejected) {
+            // A session change after dispatch is ambiguous, even if this tab
+            // can no longer read the result using the original client.
+            return { status: err.csrfRejected ? 'notSaved' : 'saveUnknown' };
+        }
+        if (err instanceof RebuildRequestError) {
+            const refusal = inputRefusal.get(err.body?.error?.code);
+            if (refusal?.[0] === err.status && !Object.hasOwn(err.body, 'desiredSaved')) {
+                return { status: 'inputRefused', reason: refusal[1] };
+            }
+            onRefused?.(err);
+        }
+    }
+    if (!direct) {
+        try {
+            receipt = await client.getChainDraft(body.batchId);
+            client.assertSession();
+        } catch (_) { return { status: 'saveUnknown' }; }
+        if (!chainReceipt(receipt, body)) return { status: 'saveUnknown' };
+    }
+    let result;
+    // Readback can confirm the save, but cannot authorize a compensating
+    // write after a lost POST reply. Do not promise cleanup in that Preview.
+    try { result = await preview(receipt.linkId, direct); }
+    catch (_) { return { status: 'applyUnknown', receipt }; }
+    if (result === 'applied' || result === 'applyUnknown') return { status: result, receipt };
+    if (result !== 'cancelled' || !direct) return { status: 'retained', receipt };
+    try {
+        client.assertSession();
+        const reply = await client.deleteChainDraft(body.batchId);
+        client.assertSession();
+        if (reply?.batchId === body.batchId && reply.deleted === true && !Object.hasOwn(reply, 'error')) return { status: 'cancelled' };
+    } catch (_) { /* Never repeat a cancellation or assume it happened. */ }
+    return { status: 'cancelUnknown', receipt };
+}

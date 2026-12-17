@@ -310,7 +310,7 @@
         return { details: details.join('\n\n'), warning: warnings.join('\n\n'), protectedChanged };
     }
 
-    async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel, explicit, lookup, resolution }, labels) {
+    async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel, explicit, lookup, resolution, onCancel }, labels) {
         const dialog = document.getElementById('rebuildPreview');
         // Never replace a pending question with a different Preview.
         if (previewDialogPending || dialog?.open) return false;
@@ -369,11 +369,14 @@
             followup.hidden = !followupLabel;
         }
         previewDialogPending = true;
+        let cancelled = false;
+        const markCancelled = () => { cancelled = dialog.open; };
         try {
             const approved = new Promise(resolve => {
                 let accepted = false;
                 dialog.onclose = () => resolve(accepted);
-                cancel.onclick = () => dialog.close();
+                cancel.onclick = () => { markCancelled(); dialog.close(); };
+                if (onCancel) dialog.addEventListener('cancel', markCancelled);
                 apply.onclick = event => {
                     if (!allowed || !dialog.open || (explicit && event?.detail > 1)) return;
                     accepted = true;
@@ -445,8 +448,11 @@
                 if (explicit) cancel.focus?.();
                 get('Body').scrollTop = 0;
             });
-            return await approved;
+            const accepted = await approved;
+            if (!accepted && cancelled) onCancel?.();
+            return accepted;
         } finally {
+            if (onCancel) dialog.removeEventListener('cancel', markCancelled);
             dialog.onclose = apply.onclick = cancel.onclick = null;
             if (lookupButton) lookupButton.onclick = null;
             if (resolveButton) resolveButton.onclick = null;
@@ -874,7 +880,7 @@
 
     async function confirmPreview(options, onStop, consentKind) {
         const labels = window._networkRebuildPreviewI18n;
-        const { report, removing, lookupNode, linkId } = options ?? {};
+        const { report, removing, lookupNode, linkId, onCancel, cancelWarning } = options ?? {};
         const stop = message => { onStop?.(message); return null; };
         if (!labels || typeof removing !== 'boolean' || typeof lookupNode !== 'function') {
             return stop(labels?.unavailable);
@@ -988,7 +994,8 @@
         if (removalRefused) text.warning = [refusal?.message || labels.unavailable, text.warning].filter(Boolean).join('\n\n');
         const explicit = optIn || !!restart;
         const applyLabel = explicit ? (removing ? removalCopy.review : copy.review) : removing ? labels.remove : labels.apply;
-        const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel, explicit }, labels);
+        if (allowed && cancelWarning) text.warning = [text.warning, cancelWarning].filter(Boolean).join('\n\n');
+        const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel, explicit, onCancel: allowed ? onCancel : undefined }, labels);
         if (!allowed || accepted !== true) return stop(allowed ? labels.cancelled : title);
         if (explicit) {
             const confirmed = await showRebuildPreview({ title: restart ? restartCopy.confirmTitle : removing ? removalCopy.confirmTitle : copy.title,
@@ -1909,6 +1916,8 @@
         return chains;
     }
 
+    let openChainRelayReserve;
+    const chainReserveSaves = new WeakSet();
     function installRelayReserve(runCardApply) {
         const labels = window._networkRebuildPreviewI18n;
         const copy = labels?.relayReserve;
@@ -1926,11 +1935,11 @@
         let active = false;
         close.onclick = () => { if (!busy) dialog.close(); };
         dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
-        for (const opener of document.querySelectorAll('[data-relay-reserve]')) opener.addEventListener('click', async () => {
+        async function open(opener, intent) {
             const relayId = opener.dataset.relayReserve;
             const csrf = window._networkCsrfToken;
-            if (!publicId(relayId) || !panelToken(csrf) || active || busy || previewDialogPending || removingUnreachable) return;
-            if (applyAttempt) return showApplyUnknown();
+            if (!publicId(relayId) || !panelToken(csrf) || active || busy || previewDialogPending || removingUnreachable) return false;
+            if (applyAttempt) { await showApplyUnknown(); return false; }
             active = true;
             const scope = new AbortController();
             const current = () => dialog.open && !scope.signal.aborted;
@@ -1950,7 +1959,13 @@
             async function read() {
                 const { status, data } = await cascadeJson(path(relayId), { timeout: 10000, signal: scope.signal });
                 if (status !== 200 || !sameSession()) throw new Error('Reserve read refused');
-                return reserveChains(data);
+                const chains = reserveChains(data);
+                if (!intent) return chains;
+                const chain = chains.get(intent.linkId);
+                if (!chain || chain.gatewayId !== intent.gatewayId ||
+                    [chain.reserveNodeId, chain.appliedReserveNodeId].some(id => id !== null && id !== intent.reserveId)
+                    || !chain.options.has(intent.reserveId) && chain.appliedReserveNodeId !== intent.reserveId) return new Map();
+                return new Map([[intent.linkId, chain]]);
             }
 
             const canEdit = () => current() && readable && !busy && !applyAttempt && !removingUnreachable && sameSession();
@@ -1958,8 +1973,8 @@
             function sync(row) {
                 const changed = choice(row) !== row.chain.reserveNodeId;
                 const pending = row.chain.reserveNodeId !== row.chain.appliedReserveNodeId;
-                row.select.disabled = busy || !readable;
-                row.save.setAttribute('aria-disabled', String(!canEdit() || !changed));
+                row.select.disabled = !!intent || busy || !readable;
+                row.save.setAttribute('aria-disabled', String(!canEdit() || !changed || !!intent && chainReserveSaves.has(intent)));
                 row.preview.setAttribute('aria-disabled', String(!canEdit() || changed || !pending));
             }
             async function duringAction(action) {
@@ -2006,8 +2021,9 @@
                     anchor.textContent = copy.anchor.replace('{id}', () => id);
                     const options = new Map(chain.options);
                     if (chain.reserveNodeId && !options.has(chain.reserveNodeId)) options.set(chain.reserveNodeId, chain.reserveNodeId);
+                    if (intent && !options.has(intent.reserveId)) options.set(intent.reserveId, intent.reserveName || intent.reserveId);
                     row.select.replaceChildren(new Option(copy.none, ''), ...[...options].map(([id, label]) => new Option(label, id)));
-                    row.select.value = (retained === null || chain.options.has(retained) ? retained : chain.reserveNodeId) || '';
+                    row.select.value = intent?.reserveId ?? ((retained === null || chain.options.has(retained) ? retained : chain.reserveNodeId) || '');
                     const applied = chain.appliedReserveNodeId;
                     const label = applied ? chain.options.get(applied) || applied : copy.none;
                     row.form.querySelector('[data-reserve-state]').textContent = [copy.appliedChoice.replace('{name}', () => label),
@@ -2020,6 +2036,8 @@
                 const { linkId, options, reserveNodeId } = row.chain;
                 const nodeId = choice(row);
                 if (!canEdit() || nodeId === reserveNodeId || nodeId !== null && !options.has(nodeId)) return;
+                if (intent && (chainReserveSaves.has(intent) || nodeId !== intent.reserveId)) return;
+                if (intent) chainReserveSaves.add(intent);
                 await duringAction(async () => {
                     setStatus(copy.loading);
                     let acknowledged = false;
@@ -2037,6 +2055,7 @@
                         const saved = chains.get(linkId)?.reserveNodeId === nodeId;
                         render(chains, saved ? linkId : undefined);
                         setStatus(saved ? copy.saved : refused || copy.saveUnconfirmed);
+                        if (intent && !acknowledged && !saved) readable = false;
                     } catch (_) {
                         if (!current()) return;
                         readable = false;
@@ -2068,9 +2087,18 @@
                 const chains = await read();
                 if (!current()) return;
                 render(chains);
-                setStatus(chains.size ? '' : copy.noChains);
+                const retained = intent && chains.get(intent.linkId);
+                setStatus(chains.size ? (retained && chainReserveSaves.has(intent) && retained.reserveNodeId !== intent.reserveId
+                    ? copy.saveUnconfirmed : '') : intent?.unavailable || copy.noChains);
             } catch (_) { if (current()) setStatus(copy.unavailable); }
-        });
+            return true;
+        }
+        for (const opener of document.querySelectorAll('[data-relay-reserve]')) opener.addEventListener('click', () => open(opener));
+        openChainRelayReserve = (intent, opener) => {
+            if (![intent?.relayId, intent?.linkId, intent?.gatewayId, intent?.reserveId].every(publicId)) return false;
+            return open({ dataset: { relayReserve: intent.relayId, nodeName: intent.nodeName || intent.relayId },
+                isConnected: opener?.isConnected, focus: () => opener?.focus() }, intent);
+        };
     }
 
     function installCardApplyButtons(copy) {
@@ -2196,6 +2224,7 @@
     }
 
     window.C3RebuildPreview = Object.freeze({ confirmReport, confirmDeploy, confirmRemove, showRefusal, describeRemovalFailure, describeApplyFailure, describeOperationFailure, operationErrorText,
+        openChainRelayReserve: (...args) => openChainRelayReserve?.(...args) ?? false,
         publicationDraft, publicationSettings, publicationRouteId,
         withPreviewRequest, previewTimeoutMessage,
         beginApply, finishApply, applyRefused, applySucceeded, applyReceipt, deleteReceipt, showApplyUnknown, applyPending,
