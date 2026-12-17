@@ -191,6 +191,7 @@ async function fixture(t, fault = {}) {
                     {apiPort:23000, reverseTag:`rebuild-rp-egress-${linkId.slice(-8)}`, ...(!registration && { healthPort:health.port })}), port: 13000+parseInt(linkId,16),
                     generation: generation(runtime.get(slot(key,profile)).generation).join(':') });
                 effects.push(`carrier:${direction}${registration && !sibling ? ':primary' : ''}${waitForReady ? '' : ':final'}`);
+                if (direction === 'listener' && fault.coldPrimaryDown) return false;
                 if (registration && !sibling && fault.restoredPrimaryDown) return false;
                 return fault.carrierDown !== direction && (waitForReady || fault.carrierLateFailure !== direction);
             },
@@ -444,10 +445,30 @@ test('mounted restart-only shared portal binds separate consent to Add and Remov
         assert.equal(f.dispatches.length,seen);
         assert.deepEqual(reserveEstate(f),before);
         assert.equal(allowed(await send(expectedPreview,portalRestart.consentToken)),expectedPreview);
+        if (!removing) {
+            const order = f.effects;
+            assert.ok(order.indexOf('add:portal') < order.indexOf('carrier:listener'));
+            assert.ok(order.indexOf('carrier:listener') < order.indexOf('controller:install'));
+        }
         assert.deepEqual(structuredClone(f.runtime.get(slot(S,'main'))),before.profiles.get(slot(S,'main')));
         assert.equal(f.dispatches.slice(seen).filter(key=>key===slot(P,'main')).length,1);
         previousConsent=portalRestart.consentToken;
     }
+});
+
+test('cold Add rolls back before starting controller if primary has not recovered', async t => {
+    const f=await fixture(t,{dualPrimary:true,portalVersion:'26.3.27',portalMode:'restart',coldPrimaryDown:true});
+    const preview=await f.preview();
+    const result=await f.send('/topology/deploy',{
+        linkId:ANCHOR,expectedPreview:allowed(preview),acceptPortalRestart:preview.body.portalRestart.consentToken,
+    });
+    assert.equal(result.status,409);
+    assert.equal(result.body.error.code,'REBUILD_MAIN_CUTOVER_ROLLED_BACK');
+    assert.ok(f.effects.includes('carrier:listener'));
+    assert.ok(!f.effects.includes('controller:install'));
+    assert.ok(f.effects.includes('carrier:registration:primary'));
+    assert.equal(Boolean(f.store.owner),false);
+    for (const [key,original] of f.original) assert.deepEqual(f.runtime.get(key).bytes,original);
 });
 
 test('mounted unknown portal binary reports the observed version without dispatch', async t => {

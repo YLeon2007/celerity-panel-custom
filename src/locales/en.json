@@ -1950,7 +1950,7 @@
         "unreachableRemove": "Server “{nodeName}” is unreachable from the panel (SSH is not responding). Check the server or use “Remove unreachable” to remove the link"
       },
       "portalRestart": {
-        "warning": "Restarting MAIN on {node} will interrupt both chains for an estimated 1–3 seconds.",
+        "warning": "Restarting MAIN on {node} may interrupt both chains for up to about 7 seconds.",
         "confirmTitle": "Confirm portal MAIN restart",
         "confirm": "Restart MAIN and apply",
         "unsupportedCore": "The installed Xray {version} build on portal #{nodeId} is unsupported for this reserve change. The supported builds are Xray 26.3.27 and 26.11.9, verified by SHA-256."

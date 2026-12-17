@@ -2062,7 +2062,7 @@
         "unreachableRemove": "面板无法访问服务器“{nodeName}”（SSH 无响应）。请检查服务器，或点击“移除不可达链路”移除该链路"
       },
       "portalRestart": {
-        "warning": "重启节点 {node} 上的 MAIN 将使两条链路中断，预计持续 1–3 秒。",
+        "warning": "重启节点 {node} 上的 MAIN 可能使两条链路中断，预计最长约 7 秒。",
         "confirmTitle": "确认重启门户 MAIN",
         "confirm": "重启 MAIN 并应用",
         "unsupportedCore": "门户 #{nodeId} 上安装的 Xray {version} 构建不支持此备用链路变更。支持通过 SHA-256 验证的 Xray 26.3.27 和 26.11.9 构建。"

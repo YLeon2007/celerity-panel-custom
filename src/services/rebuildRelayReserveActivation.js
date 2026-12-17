@@ -116,7 +116,15 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
     await confirmController();
     const binding = digest(linkSnapshotBytes({ scope: plan.binding, pins, controllerPlan, ...(portalRestart && { portalRestart }) }));
 
-    const ready = async config => {
+    let coldAddPrimary;
+    if (portalRestart && plan.direction === 'add') {
+        const primary = plan.controller.desired.groups.find(group => group.groupId === plan.linkId)?.paths[0];
+        const registration = plan.openingPrimaryRegistration;
+        need(registration?.nodeId === portalRestart.nodeId && primary?.pathId === 'primary' && primary.tag === registration.reverseTag);
+        coldAddPrimary = { ...registration, direction: 'listener', healthPort: primary.probePort };
+    }
+
+    const ready = async (config, requiredPathId) => {
         await confirmController();
         const group = config?.groups.find(group => group.groupId === plan.linkId);
         if (!group) return;
@@ -126,6 +134,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             const age = Date.now() - Date.parse(status.observedAt);
             const selected = group.paths.find(path => path.pathId === status.activePathId);
             if (status.controller === 'running' && age >= -5000 && age <= 10000 && selected && selected.family === status.activeFamily &&
+                (requiredPathId === undefined || selected.pathId === requiredPathId) &&
                 status.paths.length === group.paths.length &&
                 group.paths.every(path => status.paths.some(actual =>
                     actual.pathId === path.pathId && actual.family === path.family && actual.ok === true))) break;
@@ -247,6 +256,14 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             for (const step of changed) await inspect(step, step.afterSha256, originals.get(key(step)).after);
             phase('controller-inspect-after');
             await confirmController();
+            if (coldAddPrimary) {
+                // The new router defaults to primary. Wait for that path to
+                // register and pass its own health probe before the controller
+                // can mistake reverse reconnect for an outage and select reserve.
+                phase('cold-add-primary-ready');
+                await requireCarriers([coldAddPrimary], true);
+                await verify();
+            }
             phase('controller-apply');
             controllerDispatch = false;
             try {
@@ -261,7 +278,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             }
             currentController = receipt.after;
             phase('controller-ready');
-            await ready(plan.controller.desired);
+            await ready(plan.controller.desired, coldAddPrimary ? 'primary' : undefined);
             const carriers = [...(plan.direction === 'remove' ? plan.primaryCarriers : []),
                 ...(plan.siblingCarrier ? [plan.siblingCarrier] : [])];
             phase('carriers-ready');
