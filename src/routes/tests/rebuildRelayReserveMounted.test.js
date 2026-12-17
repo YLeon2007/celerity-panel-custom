@@ -174,7 +174,10 @@ async function fixture(t, fault = {}) {
             async attest(){assertOwner();await verifyCard();},
             async close(){},
             async verifyMainConnection(){await verifyCard();return true;},
-            async requireSupportedCoreIdentity(){assertOwner();return {version:'26.5.9',buildDigest:'b'.repeat(64)};},
+            async requireSupportedCoreIdentity(){
+                assertOwner();
+                return {version:key===P ? fault.portalVersion ?? '26.5.9' : '26.5.9',buildDigest:'b'.repeat(64)};
+            },
             async checkReservePrimaryCarrier({waitForReady = true, ...operand}) {
                 assertOwner();
                 assert.ok([P,G].includes(key));
@@ -205,10 +208,18 @@ async function fixture(t, fault = {}) {
                 const {bytes}=runtime.get(slot(key,profile));
                 assert.equal(sha(bytes),sha256);return Buffer.from(bytes);
             },
-            async inspectFamilyProfile({profile,before,generation:stamp,scope}){
+            async inspectFamilyProfile({profile,before,generation:stamp,scope,onRefusal}){
                 const row=runtime.get(slot(key,profile));
                 assert.deepEqual(before,row.bytes);assert.equal(stamp,generation(row.generation).join(':'));
-                assert.equal(scope?.hotPortal, dualPrimary && key === P ? true : undefined);
+                if (dualPrimary && key === P) {
+                    assert.equal(Boolean(scope?.hotPortal) !== Boolean(scope?.restartPortal),true);
+                    if (fault.portalMode === 'unknown') {
+                        onRefusal('STEP:hot-portal-core');
+                        return false;
+                    }
+                    if (scope.hotPortal && fault.portalMode === 'restart') return 'restart-portal';
+                    if (scope.restartPortal && fault.portalMode !== 'restart') return false;
+                } else assert.equal(scope,undefined);
                 if(row.generation>1) active.add(slot(key,profile));
                 return true;
             },
@@ -219,7 +230,8 @@ async function fixture(t, fault = {}) {
                 assert.deepEqual(before,row.bytes);assert.equal(stamp,generation(row.generation).join(':'));
                 assert.deepEqual(scope,{kind:'relay-reserve',role:key===P?'portal':key===R?'reserve':'gateway',direction:scope.direction,
                     anchorLinkId:ANCHOR,primaryExitLinkId:EXIT,reserveIngressLinkId:INGRESS,reserveExitLinkId:EGRESS,
-                    ...(dualPrimary && { primaryDual:true }), ...(dualPrimary && key === P && { hotPortal:true })});
+                    ...(dualPrimary && { primaryDual:true }), ...(dualPrimary && key === P &&
+                        (fault.portalMode === 'restart' ? { restartPortal:true } : { hotPortal:true }))});
                 if (fault.primaryFailsAtHandoff && beforeDispatch) fault.primaryDown = true;
                 await beforeDispatch?.();
                 onDispatch();
@@ -400,6 +412,51 @@ test('mounted reserve refuses an unproved installed sibling MAIN without writing
     assert.deepEqual(reserveEstate(f),opening);
     assert.deepEqual(f.dispatches,[]);
     assert.deepEqual(f.businessWrites,[]);
+});
+
+test('mounted restart-only shared portal binds separate consent to Add and Remove', async t => {
+    const fault={dualPrimary:true,installedSibling:'direct',portalVersion:'26.3.27',portalMode:'restart'};
+    const f=await fixture(t,fault);
+    const send=(expectedPreview,acceptPortalRestart)=>f.send('/topology/deploy',{
+        linkId:ANCHOR,expectedPreview,...(acceptPortalRestart===undefined?{}:{acceptPortalRestart})});
+    let previousConsent;
+    for (const removing of [false,true]) {
+        if (removing) f.clear();
+        const before=reserveEstate(f), seen=f.dispatches.length;
+        const preview=await f.preview();
+        const expectedPreview=allowed(preview);
+        const {portalRestart}=preview.body;
+        assert.deepEqual(portalRestart,{nodeId:P,version:'26.3.27',consentToken:portalRestart?.consentToken});
+        assert.match(portalRestart.consentToken,/^[a-f0-9]{64}$/);
+        assert.notEqual(portalRestart.consentToken,previousConsent);
+        for (const token of [undefined,previousConsent ?? 'e'.repeat(64)]) {
+            const refused=await send(expectedPreview,token);
+            assert.equal(refused.status,409,JSON.stringify(refused));
+            assert.equal(refused.body.error.code,'REBUILD_RELAY_RESERVE_PORTAL_RESTART_CONFIRMATION_REQUIRED');
+        }
+        fault.portalMode='hot';
+        const stale=await send(expectedPreview,portalRestart.consentToken);
+        assert.equal(stale.status,409,JSON.stringify(stale));
+        assert.equal(stale.body.error.code,'REBUILD_PREVIEW_CHANGED');
+        fault.portalMode='restart';
+        assert.equal(f.dispatches.length,seen);
+        assert.deepEqual(reserveEstate(f),before);
+        assert.equal(allowed(await send(expectedPreview,portalRestart.consentToken)),expectedPreview);
+        assert.deepEqual(structuredClone(f.runtime.get(slot(S,'main'))),before.profiles.get(slot(S,'main')));
+        assert.equal(f.dispatches.slice(seen).filter(key=>key===slot(P,'main')).length,1);
+        previousConsent=portalRestart.consentToken;
+    }
+});
+
+test('mounted unknown portal binary reports the observed version without dispatch', async t => {
+    const f=await fixture(t,{dualPrimary:true,portalVersion:'26.3.27',portalMode:'unknown'});
+    const before=reserveEstate(f);
+    const refused=await f.preview();
+    assert.equal(refused.status,409,JSON.stringify(refused));
+    assert.equal(refused.body.error.code,'REBUILD_RELAY_RESERVE_PORTAL_CORE_UNSUPPORTED');
+    assert.match(refused.body.error.message,/26\.3\.27/);
+    assert.deepEqual(f.dispatches,[]);
+    assert.deepEqual(reserveEstate(f),before);
 });
 
 test('mounted reserve Add and Remove preserve the settled dual exit and P sibling', async t => {

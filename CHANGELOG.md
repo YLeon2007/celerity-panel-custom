@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.6.71 — Резерв на Xray 26.3.27 / Reserve on Xray 26.3.27
+
+### RU
+
+- Для общего портала на Xray 26.3.27 Preview предлагает перезапуск MAIN. Обе цепочки портала могут прерваться примерно на 1–3 секунды. Add и Remove требуют отдельного подтверждения, привязанного к текущему Preview.
+- На квалифицированной сборке 26.11.9 сохраняется горячий режим. Способ применения определяется по SHA-256 работающего Xray. При неподдерживаемой сборке Preview сообщает версию ядра.
+
+### EN
+
+- On a shared portal running Xray 26.3.27, Preview offers a MAIN restart. Both portal chains may be interrupted for about 1–3 seconds. Add and Remove require separate confirmation tied to the current Preview.
+- The qualified 26.11.9 build retains live activation. The running Xray executable's SHA-256 selects the activation mode. Preview reports the core version when the build is unsupported.
+
 ## v1.6.70 — Резерв рядом с L2TP / Reserve alongside L2TP
 
 ### RU

@@ -1111,13 +1111,15 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         isDeepStrictEqual(await readCores(),cores) && !await hasStoredAccountExit(L2tpUser,activeStates,verifyOwner),
                     'REBUILD_PREVIEW_CHANGED');
                 };
-                const lane = await prepareRelayReserveActivation({plan,pins,roles:opening.roles,transports,verify:verifyOwner,
+                const portalVersion = cores.find(([id]) => id === plan.controller.nodeId)?.[1];
+                const lane = await prepareRelayReserveActivation({plan,pins,roles:opening.roles,transports,portalVersion,verify:verifyOwner,
                     preview:req.preview,retain:retainApply,recheck,progress:req.progress,async settle(observed,beforeCommit,checkBeforeCommit){
                         await settleRelayReserve({Link,Node,plan,snapshot,rows,observed,verify:verifyOwner,readScope:checkedRows,
                             beforeCommit,checkBeforeCommit});
                     }});
                 await recheck();
                 return {binding:scopedDigest(linkSnapshotBytes({wire:lane.binding,cores,states:rawStates})),
+                    portalRestart:lane.portalRestart,
                     nodes:plan.startup.map(step=>{
                         const {before,after}=plan.changedProfileBytes(step.nodeId,step.profile);
                         return {nodeId:step.nodeId,name:plainName(nodes.find(row=>String(row._id)===step.nodeId).name),

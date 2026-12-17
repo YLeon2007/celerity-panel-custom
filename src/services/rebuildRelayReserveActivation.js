@@ -32,11 +32,18 @@ async function readReserveProfilePins(transports, roles, { needsIdlePins = false
     return result;
 }
 
-async function prepareRelayReserveActivation({ plan, pins, roles, transports, verify, recheck, retain, settle, preview, progress }) {
+async function prepareRelayReserveActivation({ plan, pins, roles, transports, portalVersion, verify, recheck, retain, settle, preview, progress }) {
     const expected = new Map(pins.map(pin => [key(pin), pin]));
     const originals = new Map();
     const changed = [];
-    let location, controllerDiff;
+    let location, controllerDiff, portalRestart;
+    const inverseDirection = plan.direction === 'add' ? 'remove' : 'add';
+    const replacementScope = (role, direction) => {
+        const scope = plan.replacementScope(role, direction);
+        if (!scope.hotPortal || !portalRestart) return scope;
+        const { hotPortal, ...restartScope } = scope;
+        return { ...restartScope, restartPortal: true };
+    };
     const phase = (stage, step) => {
         location = { stage, ...(step && { role: roles.get(step.nodeId), profile: step.profile }) };
     };
@@ -53,19 +60,29 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         }
         await verify();
     };
-    const inspect = async (step, sha, bytes) => {
+    const inspect = async (step, sha, bytes, discover = false) => {
         phase('profile-inspect-read', step);
         const transport = transports.get(step.nodeId);
         const { generation } = expected.get(key(step));
         const read = await transport.readOrdinaryScopedProfile(step.profile, sha);
         need(Buffer.isBuffer(read) && read.equals(bytes));
         const role = roles.get(step.nodeId);
-        const reserveScope = plan.replacementScope(role, plan.direction);
+        const direction = sha === step.beforeSha256 ? plan.direction : inverseDirection;
+        const reserveScope = replacementScope(role, direction);
         phase('profile-inspect-runtime', step);
         let detail;
         const inspected = await transport.inspectFamilyProfile({ profile: step.profile, before: read, generation: generation.join(':'),
-            ...(reserveScope.hotPortal && { scope: reserveScope }), onRefusal(value) { detail = value; } });
-        if (inspected !== true) throw Object.assign(fail(UNPROVED), { detail });
+            ...((reserveScope.hotPortal || reserveScope.restartPortal) && { scope: reserveScope }), onRefusal(value) { detail = value; } });
+        if (discover && reserveScope.hotPortal && inspected === 'restart-portal' && portalVersion === '26.3.27') {
+            portalRestart = Object.freeze({ nodeId: step.nodeId, version: portalVersion });
+        } else if (inspected !== true) {
+            if (preview && reserveScope.hotPortal && detail === 'STEP:hot-portal-core') {
+                throw Object.assign(fail('REBUILD_RELAY_RESERVE_PORTAL_CORE_UNSUPPORTED'), {
+                    detail, portalCore: { nodeId: step.nodeId, version: portalVersion },
+                });
+            }
+            throw Object.assign(fail(UNPROVED), { detail });
+        }
         return read;
     };
     for (const step of plan.startup) {
@@ -74,7 +91,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         need(pin?.sha256 === step.beforeSha256 && typeof transport.replaceFamilyProfile === 'function');
         const bytes = plan.changedProfileBytes(step.nodeId, step.profile);
         try {
-            originals.set(slot, { before: await inspect(step, pin.sha256, bytes.before), after: bytes.after });
+            originals.set(slot, { before: await inspect(step, pin.sha256, bytes.before, true), after: bytes.after });
         } catch (cause) {
             recordFailure(cause);
             throw cause;
@@ -97,7 +114,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
     };
     await attest();
     await confirmController();
-    const binding = digest(linkSnapshotBytes({ scope: plan.binding, pins, controllerPlan }));
+    const binding = digest(linkSnapshotBytes({ scope: plan.binding, pins, controllerPlan, ...(portalRestart && { portalRestart }) }));
 
     const ready = async config => {
         await confirmController();
@@ -157,13 +174,13 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         }
         let dispatched = false;
         let reply;
-        const direction = inverse ? (plan.direction === 'add' ? 'remove' : 'add') : plan.direction;
+        const direction = inverse ? inverseDirection : plan.direction;
         const role = roles.get(step.nodeId);
         const beforeDispatch = !inverse && direction === 'remove' && role === 'portal' ? requirePrimary : undefined;
         phase('profile-replace', step);
         try {
             reply = await transports.get(step.nodeId).replaceFamilyProfile({ profile: step.profile, before, after, generation, verify,
-                beforeDispatch, onDispatch() { dispatched = submitted = true; }, scope: plan.replacementScope(role, direction) });
+                beforeDispatch, onDispatch() { dispatched = submitted = true; }, scope: replacementScope(role, direction) });
             need(dispatched);
         } catch (cause) {
             uncertain ||= cause?.remoteOutcomeUncertain === true || dispatched && cause?.code !== 'REBUILD_FAMILY_PROFILE_REFUSED';
@@ -207,11 +224,15 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, ve
         await ready(plan.controller.prior);
         if (plan.siblingCarrier) await requireCarriers([plan.siblingCarrier], true);
     };
-    return { binding, async activate() {
+    return { binding, portalRestart, async activate() {
         need(!preview && typeof retain === 'function', 'REBUILD_LOCK_LOST');
         try {
             phase('recheck');
             await recheck();
+            if (portalRestart) {
+                const step = plan.startup.find(row => row.nodeId === portalRestart.nodeId && row.profile === 'main');
+                await inspect(step, step.beforeSha256, originals.get(key(step)).before);
+            }
             phase('controller-inspect-before');
             await confirmController();
             phase('sibling-before');

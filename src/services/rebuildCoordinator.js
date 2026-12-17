@@ -101,6 +101,8 @@ function fingerprintLinks(links) {
 }
 const reservePreviewTag = (linkId, tail) => createHmac('sha256', previewKey)
     .update(`relay-reserve-preview-v1\0${linkId}:${tail}`).digest('hex');
+const portalRestartToken = (previewId, { nodeId, version }) => createHmac('sha256', previewKey)
+    .update(JSON.stringify(['relay-reserve-portal-restart-v1', previewId, nodeId, version])).digest('hex');
 function isRelayReservePreview(req) {
     const token = req.expectedPreview;
     return typeof token === 'string' && /^[a-f0-9]{128}(?![\s\S])/.test(token) && typeof req.linkId === 'string' &&
@@ -118,8 +120,8 @@ async function reserveSelection(d, req, inventory, explicitAnchor, verify, retir
     const unproved = 'REBUILD_SHORT_LINK_SCOPE_UNPROVED';
     if (!d.relayReserve || retire || req.nodeId !== undefined || req.nodeSelection !== undefined ||
         req.remove !== undefined && req.remove !== false || typeof req.preview !== 'boolean' ||
-        Reflect.ownKeys(req).some(key => !['linkId', 'preview', 'remove', 'expectedPreview', 'progress'].includes(key)) ||
-        req.preview === true && req.expectedPreview !== undefined || !explicitAnchor ||
+        Reflect.ownKeys(req).some(key => !['linkId', 'preview', 'remove', 'expectedPreview', 'acceptPortalRestart', 'progress'].includes(key)) ||
+        req.preview === true && (req.expectedPreview !== undefined || Object.hasOwn(req, 'acceptPortalRestart')) || !explicitAnchor ||
         (explicitAnchor.rebuildRelayReserve == null) === (explicitAnchor.rebuildAppliedRelayReserve == null)) {
         throw fail(knownPreview ? 'REBUILD_PREVIEW_CHANGED' : unproved);
     }
@@ -129,8 +131,13 @@ async function reserveSelection(d, req, inventory, explicitAnchor, verify, retir
         const tail = createHmac('sha256', previewKey).update(linkSnapshotBytes({ linkId: req.linkId, binding: lane.binding })).digest('hex');
         const previewId = reservePreviewTag(req.linkId, tail) + tail;
         const result = { allowed: true, nodes: lane.nodes, previewId };
-        if (req.preview) return result;
+        const consentToken = lane.portalRestart && portalRestartToken(previewId, lane.portalRestart);
+        if (req.preview) return { ...result, ...(consentToken && { portalRestart: { ...lane.portalRestart, consentToken } }) };
         if (previewId !== req.expectedPreview) throw previewRefusal('REBUILD_PREVIEW_CHANGED', { ...result, allowed: false });
+        if (consentToken && req.acceptPortalRestart !== consentToken) {
+            throw fail('REBUILD_RELAY_RESERVE_PORTAL_RESTART_CONFIRMATION_REQUIRED');
+        }
+        if (!consentToken && Object.hasOwn(req, 'acceptPortalRestart')) throw fail('REBUILD_INVALID_REQUEST');
         const outcome = await lane.activate();
         return outcome.status === 'applied' ? result : { ...result, ...outcome };
     });
@@ -298,6 +305,7 @@ async function runGraph(d, req, retire = false) {
         const inventory=await d.links(), explicitAnchor=inventory.find(row=>id(row)===req.linkId);
         const reserve = await reserveSelection(d, req, inventory, explicitAnchor, verify, retire);
         if (reserve !== undefined) return reserve;
+        if (Object.hasOwn(req, 'acceptPortalRestart')) throw fail('REBUILD_INVALID_REQUEST');
         const confirmedLinks=!req.preview && req.expectedPreview?.length===128;
         if (!explicitAnchor && !req.nodeId) {
             if(req.remove&&req.linkId)await checkExtraExitBeforeDispatch(()=>d.assertExitsUnused?.([req.linkId]));

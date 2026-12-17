@@ -401,9 +401,11 @@ def replace():
 
         def prove_portal(allowed):
             global step
-            step = 'hot-portal-core'
+            step = 'hot-preflight'
             core = reserve_portal_core(XRAY, host[1])
+            step = 'hot-portal-core'
             assert core in allowed
+            step = 'hot-preflight'
             process = portal_process(host[0])
             start = reserve_portal_start(process, XRAY, host[1])
             binding = (start, reserve_owned_listener(process, api_port))
