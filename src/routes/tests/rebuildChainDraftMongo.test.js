@@ -4,12 +4,15 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { once } = require('node:events');
+const { readFileSync } = require('node:fs');
+const { resolve } = require('node:path');
+const { runInNewContext } = require('node:vm');
 const express = require('express');
 const { Types } = require('mongoose');
 const { fixture } = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture');
 const { routerForRebuild } = require('../cascadeRebuild');
 const { issuePanelCsrfToken } = require('../panel/csrf');
-const { makeLocks } = require('../../services/rebuildLocks');
+const { makeLocks, REBUILD_LOCK_COLLECTION } = require('../../services/rebuildLocks');
 const { appliedLink } = require('../../services/rebuildAppliedLink');
 
 Object.assign(process.env, { PANEL_DOMAIN: 'chain-draft.fixture.invalid', ACME_EMAIL: 'test@example.invalid',
@@ -21,7 +24,7 @@ const oid = value => new Types.ObjectId(value);
 const read = { readConcern: { level: 'majority' }, readPreference: 'primary' };
 const write = { writeConcern: { w: 'majority' } };
 const edge = (portalNodeId, bridgeNodeId, fields) => ({ portalNodeId, bridgeNodeId, tunnelSecurity: 'none', ...fields });
-const geoRouting = { enabled: true, domains: ['example'], geoip: ['de'] };
+const geoRouting = { enabled: true, domains: ['category-ru'], geoip: ['ru'] };
 const chain = () => ({ batchId: randomUUID(), portalId: P, relayIds: [R], gatewayIds: [G], links: [edge(P, R), edge(R, G)] });
 const fork = () => ({ batchId: randomUUID(), portalId: P, relayIds: [R, R2], gatewayIds: [G, G2], links: [
     edge(P, R), edge(R, R2), edge(R2, G), edge(R2, G2, { tunnelPort: 10087, geoRouting }),
@@ -55,6 +58,10 @@ test('mounted chain drafts: snapshot save, owner lookup, exact cancellation and 
         if (req.get('X-Fixture-Key')) req.apiKey = { scopes: ['nodes:read', 'nodes:write'] };
         next();
     });
+    const entry = readFileSync(resolve(__dirname, '../../../index.js'), 'utf8');
+    const sanitizer = entry.split('// Sanitize error details from 500 responses in production\n')[1]?.split('\n\n')[0];
+    assert.ok(sanitizer?.startsWith('app.use('));
+    runInNewContext(sanitizer, { app, process: { env: { NODE_ENV: 'production' } } });
     app.use('/api/cascade', routerForRebuild({ env, Link, Node, State, service: { ...service, execute },
         operationSessionSecret: 'fixture-session-secret' }));
     const listener = app.listen(0, '127.0.0.1');
@@ -108,9 +115,11 @@ test('mounted chain drafts: snapshot save, owner lookup, exact cancellation and 
         assert.deepEqual(ordered.map(row => [String(row.portalNode), String(row.bridgeNode)]), [[P, R], [R, R2], [R2, G], [R2, G2]]);
         assert.ok(ordered.every(row => row.autoDeploy === false && row.rebuildApplied === null && row.status === 'pending'));
         assert.equal(new Set(ordered.map(row => row.tunnelUuid)).size, 4);
-        assert.notEqual(ordered[0].name, request.links[0].name);
+        assert.deepEqual(ordered.map(row => row.name), ['portal 1 - relay 2', 'relay 2 - relay 3', 'relay 3 - bridge 4', 'relay 3 - bridge 5']);
         assert.deepEqual(ordered[3].geoRouting, geoRouting);
-        assert.deepEqual((await send('GET', batchId)).body, saved.body);
+        const startRead = mongo.commands.length;
+        assert.deepEqual(await locks.run(async () => (await send('GET', batchId)).body), saved.body);
+        assert.equal(mongo.commands.slice(startRead).filter(c => c.name === 'insert' && c.collection === REBUILD_LOCK_COLLECTION).length, 1);
         assert.equal((await send('GET', batchId, undefined, { Origin: 'https://foreign.invalid' })).status, 403);
         code(await send('GET', batchId, undefined, { 'X-Fixture-Actor': 'other' }), 404, 'REBUILD_CHAIN_DRAFT_NOT_FOUND');
         code(await send('DELETE', batchId, undefined, { 'X-Fixture-Session': 'other-session' }), 404, 'REBUILD_CHAIN_DRAFT_NOT_FOUND');
@@ -185,6 +194,13 @@ test('mounted chain drafts: snapshot save, owner lookup, exact cancellation and 
         assert.deepEqual(await rows(), [neighbor]);
         await Link.collection.deleteOne({ _id: neighbor._id }, write);
 
+        // Reserve-enabled stock Preview includes legacy links lacking an
+        // explicit active field. The draft must not hide that default exit.
+        const { active, ...legacy } = neighbor;
+        await Link.collection.insertOne({ ...legacy, priority: 90 }, write);
+        try { code(await post(chain()), 409, 'REBUILD_CHAIN_DRAFT_DEFAULT_CONFLICT'); }
+        finally { await Link.collection.deleteOne({ _id: legacy._id }, write); }
+
         const forward = chain();
         forward.links[0].mode = 'forward'; // P→R listens at R, as does R→G reverse.
         code(await post(forward), 409, 'REBUILD_LISTENER_COLLISION');
@@ -205,7 +221,11 @@ test('mounted chain drafts: snapshot save, owner lookup, exact cancellation and 
             }
             return reply;
         });
-        try { code(await post(request), 503, 'REBUILD_CHAIN_DRAFT_OUTCOME_UNKNOWN'); }
+        try {
+            const lost = await post(request);
+            code(lost, 503, 'REBUILD_CHAIN_DRAFT_OUTCOME_UNKNOWN');
+            assert.deepEqual(lost.body, { error: { code: 'REBUILD_CHAIN_DRAFT_OUTCOME_UNKNOWN' } });
+        }
         finally { loseCommit.mock.restore(); }
         assert.equal(commits, 1);
         const settled = await send('GET', request.batchId);
@@ -328,13 +348,48 @@ test('mounted chain drafts: snapshot save, owner lookup, exact cancellation and 
             assert.deepEqual([...staged.keys()], [P, R, R2, G, G2]);
             assert.deepEqual(published, [P]);
             const relayRules = staged.get(R2).flatMap(profile => profile.config.routing.rules);
-            assert.ok(relayRules.some(rule => rule.domain?.includes('geosite:example')));
-            assert.ok(relayRules.some(rule => rule.ip?.includes('geoip:de')));
-            assert.ok(!staged.get(P).some(profile => profile.config.routing.rules.some(rule => rule.domain?.includes('geosite:example'))));
+            const geosite = relayRules.findIndex(rule => rule.domain?.includes('geosite:category-ru'));
+            const geoip = relayRules.findIndex(rule => rule.ip?.includes('geoip:ru'));
+            assert.ok(geosite >= 0 && geoip >= 0);
+            const selected = relayRules[geosite];
+            assert.equal(relayRules[geoip].outboundTag, selected.outboundTag);
+            const fallback = relayRules.findIndex(rule => rule.inboundTag?.some(tag => selected.inboundTag.includes(tag)) &&
+                rule.outboundTag && rule.outboundTag !== selected.outboundTag && !rule.ip && !rule.domain);
+            assert.ok(fallback > geosite && fallback > geoip);
+            assert.ok(!staged.get(P).some(profile => profile.config.routing.rules.some(rule => rule.domain?.includes('geosite:category-ru'))));
         } finally { ordinary = undefined; }
         assert.deepEqual(await rows(), before, 'published profiles can lack link settlement receipts');
         code(await send('DELETE', request.batchId), 409, 'REBUILD_CHAIN_DRAFT_CHANGED');
         assert.deepEqual((await send('GET', request.batchId)).body, saved.body);
         assert.deepEqual(await rows(), before);
+    });
+
+    await t.test('keeps the original writer when a commit has no exact majority readback', async () => {
+        // Use fresh disjoint cards so existing fork receipts cannot preempt
+        // the commit boundary being modeled here.
+        const portal = '1'.repeat(24), bridge = '2'.repeat(24);
+        const request = { batchId: randomUUID(), portalId: portal, relayIds: [], gatewayIds: [bridge], links: [edge(portal, bridge)] };
+        await Node.collection.insertMany([card(portal, 'portal', 7), card(bridge, 'bridge', 8)], write);
+        const before = await rows();
+        const lockStore = Link.db.collection(REBUILD_LOCK_COLLECTION);
+        const adminProto = Object.getPrototypeOf(mongo.connection.getClient().db('admin'));
+        const original = adminProto.command;
+        let attempts = 0, writer;
+        const unconfirmed = t.mock.method(adminProto, 'command', async function (command, ...args) {
+            if (command.commitTransaction !== 1) return await original.call(this, command, ...args);
+            attempts++;
+            writer = await lockStore.findOne({}, read);
+            throw new Error('fixture models a COMMIT with no majority observation');
+        });
+        try { code(await post(request), 503, 'REBUILD_CHAIN_DRAFT_OUTCOME_UNKNOWN'); }
+        finally { unconfirmed.mock.restore(); }
+        assert.equal(attempts, 1);
+        assert.deepEqual(await rows(), before);
+        assert.ok(writer?.token);
+        assert.equal(writer.allowStaleUnlock, false);
+        assert.equal((await lockStore.findOne({}, read)).token, writer.token);
+        await assert.rejects(locks.run(() => assert.fail('competing writer entered')), { code: 'REBUILD_BUSY' });
+        code(await send('GET', request.batchId), 404, 'REBUILD_CHAIN_DRAFT_NOT_FOUND');
+        assert.equal((await lockStore.findOne({}, read)).token, writer.token);
     });
 });

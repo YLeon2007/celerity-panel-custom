@@ -302,6 +302,9 @@ app.use((req, res, next) => {
     const originalJson = res.json.bind(res);
     const recoveryNode = req.method === 'POST'
         ? /^\/panel\/rebuild\/relays\/([a-f0-9]{24})\/l2tp\/install\/recover$/.exec(req.originalUrl)?.[1] : undefined;
+    const chainDraft = (req.method === 'POST' && req.originalUrl === '/api/cascade/rebuild/chain-drafts') ||
+        (['GET', 'DELETE'].includes(req.method) &&
+        /^\/api\/cascade\/rebuild\/chain-drafts\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])$/.test(req.originalUrl));
     res.json = function(body) {
         if (res.statusCode >= 500 && process.env.NODE_ENV !== 'development') {
             const recheck = 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK';
@@ -310,6 +313,8 @@ app.use((req, res, next) => {
                 && body.error?.code === recheck && body.error.retryAllowed === false
                 && body.error.outcome === undefined && body.outcome === undefined
                 ? { error: { code: recheck, retryAllowed: false }, nodeId: recoveryNode }
+                : res.statusCode === 503 && chainDraft && ['REBUILD_CHAIN_DRAFT_UNAVAILABLE', 'REBUILD_CHAIN_DRAFT_OUTCOME_UNKNOWN'].includes(body?.error?.code)
+                ? { error: { code: body.error.code } }
                 : { error: 'Internal Server Error' };
         }
         return originalJson(body);

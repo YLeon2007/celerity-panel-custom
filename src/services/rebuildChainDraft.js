@@ -87,7 +87,7 @@ const nodeFields = projection('_id name type role cascadeRole active useCustomCo
 const linkFields = projection('_id portalNode bridgeNode source target active mode name priority tunnelProtocol tunnelTransport tunnelPort geoRouting '
     + 'rebuildApplied rebuildKcpApplied rebuildExit rebuildRelayReserve rebuildRelayReserveFor rebuildDelete lifecycle');
 const related = row => [id(row.portalNode), id(row.bridgeNode), id(row.source), id(row.target)].filter(Boolean);
-const desiredRow = row => row.active === true && row.rebuildDelete !== true && row.lifecycle == null;
+const desiredRow = row => row.active !== false && row.rebuildDelete !== true && row.lifecycle == null;
 const socketProtocol = transport => transport === 'kcp' ? 'udp' : 'tcp';
 const listenerId = row => row.mode === 'forward' ? id(row.bridgeNode) : id(row.portalNode);
 
@@ -121,12 +121,17 @@ function checkListeners(existing, proposed, cards) {
 
 async function checkGraph(models, input, proposed, session) {
     const { Link, Node, env } = models;
-    const existing = await Link.collection.find({ $or: [{ active: true }, { rebuildDelete: true },
+    const reserveEnabled = isRelayReserveEnabled(env);
+    // Match the selected ordinary Preview's census. Separately include the
+    // known applied/lifecycle rows used for conservative collision checks.
+    const ordinaryActive = reserveEnabled ? { active: { $ne: false } } : { active: true };
+    const existing = await Link.collection.find({ $or: [ordinaryActive, { rebuildDelete: true },
         { lifecycle: { $ne: null } }, { rebuildApplied: { $ne: null } }] }, { ...read(session), projection: linkFields })
         .limit(inventoryLimit + 1).toArray();
     need(existing.length <= inventoryLimit, unavailable);
     const [portalId] = input.spine;
-    const fused = [...existing, ...proposed];
+    const stockVisible = row => reserveEnabled || row.active === true || row.rebuildDelete === true;
+    const fused = [...existing.filter(stockVisible), ...proposed];
     const scope = componentFor(fused, [portalId]);
     const selected = new Set(scope);
     const connected = existing.filter(row => related(row).some(nodeId => selected.has(nodeId)));
@@ -147,13 +152,13 @@ async function checkGraph(models, input, proposed, session) {
     const pairs = new Set(connected.map(row => `${id(row.source ?? row.portalNode)}:${id(row.target ?? row.bridgeNode)}`));
     need(!proposed.some(row => pairs.has(`${id(row.portalNode)}:${id(row.bridgeNode)}`)), edgeExists);
     await assertRelayExitDraftsAllowed({ Link, Node, links: proposed, session });
-    const graph = compileRebuildGraph({ nodes: cards, links: [...connected.filter(desiredRow), ...proposed],
+    const graph = compileRebuildGraph({ nodes: cards, links: [...connected.filter(row => stockVisible(row) && desiredRow(row)), ...proposed],
         affectedNodeIds: scope, refuseAmbiguousDefault: true });
     need(proposed.slice(0, input.spine.length).every(row => graph.byNodeId.get(id(row.portalNode)).defaultLink?.id === id(row._id)),
         defaultConflict);
     checkListeners(existing, proposed, byId);
     if (input.reserveRelayId) {
-        need(isRelayReserveEnabled(env) && input.spine.length === 2 && input.gateways.length === 1
+        need(reserveEnabled && input.spine.length === 2 && input.gateways.length === 1
             && proposed.every(row => isStockReserveEdge(row)) && graph.byLinkId.size === 2, reserveUnsupported);
         await requireAvailableReserveRelay(models, { nodeId: input.reserveRelayId, portalId, gatewayId: input.gateways[0],
             ingressFamily: proposed[0].ipVersion ?? 4, exitFamily: proposed[1].ipVersion ?? 4 }, session);
@@ -207,20 +212,34 @@ async function mutate(models, work, observe) {
     const { service, Link, Node } = models;
     let committing = false;
     try {
-        return await service.locks.run(async stockVerify => {
+        return await service.locks.run(async (stockVerify, retain) => {
             const verify = applyWriterVerifier(Link.db);
-            const expected = await transactOnce(Link, Node, async session => {
+            let proposed;
+            try {
+                const expected = await transactOnce(Link, Node, async session => {
+                    await verify();
+                    proposed = await work(session, verify, stockVerify);
+                    await verify();
+                    return proposed;
+                }, () => { committing = true; });
+                const result = await observe(expected);
                 await verify();
-                const result = await work(session, verify, stockVerify);
-                await verify();
+                require('./cascadeService')._invalidateTopologyCache();
                 return result;
-            }, () => { committing = true; });
-            // Keep the owner until primary-majority readback accepts the
-            // entire write. Never replay a transaction after a lost ACK.
-            const result = await observe(expected);
-            await verify();
-            require('./cascadeService')._invalidateTopologyCache();
-            return result;
+            } catch (error) {
+                if (!committing) throw error;
+                // Missing rows don't prove that an already sent COMMIT will
+                // not complete. Retain the existing writer in that case.
+                // Only exact majority readback can permit normal handback.
+                try {
+                    await observe(proposed);
+                    await verify();
+                    require('./cascadeService')._invalidateTopologyCache();
+                } catch {
+                    retain();
+                }
+                throw fail(unknown);
+            }
         }, lockOptions);
     } catch (error) {
         if (committing) throw fail(unknown);
@@ -261,19 +280,20 @@ async function saveRebuildChainDraft(models, owner, body) {
 }
 
 async function readRebuildChainDraft(models, owner, batchId) {
-    const { service, Link } = models;
+    const { Link } = models;
     const batches = storeFor(models, owner, batchId);
-    return service.locks.run(async () => {
-        const verify = applyWriterVerifier(Link.db);
-        await verify();
-        const row = owned(await batches.findOne({ _id: batchId }, read()), owner);
+    const session = await Link.db.startSession();
+    try {
+        session.startTransaction({ readConcern: { level: 'snapshot' }, readPreference: 'primary' });
+        const row = owned(await batches.findOne({ _id: batchId }, read(session)), owner);
         // A saved receipt survives ordinary Preview, Apply and edits. Only
         // cancellation uses the original full-row proof as deletion authority.
-        const count = await Link.collection.countDocuments({ _id: { $in: row.members.map(m => m._id) } }, read());
+        const count = await Link.collection.countDocuments({ _id: { $in: row.members.map(m => m._id) } }, read(session));
         need(count === row.members.length, changed);
-        await verify();
         return receipt(row);
-    }, lockOptions);
+    } finally {
+        await session.endSession();
+    }
 }
 
 async function cancelRebuildChainDraft(models, owner, batchId) {
