@@ -9,6 +9,12 @@
     let previewDialogPending = false;
 
     const publicId = value => typeof value === 'string' && value.length === 24 && /^[a-f0-9]+$/i.test(value);
+    const signedPreview = value => typeof value === 'string' && /^[a-f0-9]{128}(?![\s\S])/.test(value);
+    const consentToken = value => typeof value === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(value);
+    const portalCoreUnsupported = 'REBUILD_RELAY_RESERVE_PORTAL_CORE_UNSUPPORTED';
+    const portalRestartRequired = 'REBUILD_RELAY_RESERVE_PORTAL_RESTART_CONFIRMATION_REQUIRED';
+    const portalRestartRefused = (status, error) => status === 409 && error?.code === portalRestartRequired &&
+        error.outcome === 'not-dispatched';
     const channelRef = value => typeof value === 'string' && /^[a-f0-9]{8}(?![\s\S])/.test(value);
     const oneLine = value => typeof value === 'string' ? value.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, ' ').trim().slice(0, 120) : '';
     const validPort = value => Number.isInteger(value) && value > 0 && value <= 65535;
@@ -540,6 +546,13 @@
         if (typeof code !== 'string') return '';
         if (code === 'REBUILD_DEFAULT_EXIT_AMBIGUOUS') return defaultExitConflictText(error.priority, error.linkNames);
         if (code === 'REBUILD_L2TP_APPLY_BRIDGE_PLACEHOLDER_UNPROVED') return labels?.bridgePlaceholderUnproved || '';
+        if (code === portalCoreUnsupported) {
+            const { nodeId, version } = error.portalCore ?? {};
+            const template = labels?.portalRestart?.unsupportedCore;
+            if (template && publicId(nodeId) && typeof version === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}(?![\s\S])/.test(version)) {
+                return template.replace(/\{(nodeId|version)\}/g, (_, key) => key === 'nodeId' ? nodeId : version);
+            }
+        }
         const ssh = error?.sshFailure;
         const safeName = value => typeof value === 'string' && value.length <= 160 && value.trim() === value
             && /^[\p{L}\p{M}\p{N} ._()#–—-]+(?![\s\S])/u.test(value);
@@ -607,6 +620,7 @@
         // The map also calls this formatter when the outer Apply receipt is unknown.
         // While the attempt is pending, an inner non-dispatch claim cannot settle it.
         if (applyAttempt && error?.code === mainNotDispatchedCode) return null;
+        if (error?.code === portalRestartRequired && !portalRestartRefused(status, error)) return null;
         const typed = describeApplyFailure(status, error, lookupNode);
         if (typed || ![400, 404, 409, 428, 429].includes(status)) return typed;
         const message = operationErrorText(error);
@@ -618,6 +632,9 @@
         const labels = window._networkRebuildPreviewI18n;
         const copy = labels?.mainCutover;
         if (status !== 409 || !labels) return null;
+        if (portalRestartRefused(status, error)) {
+            return { title: labels.refused, message: operationErrorText(error) };
+        }
         const detail = error?.failure;
         const runtimeRead = detail?.phase === 'read' && detail.reason === runtimeUnproved;
         if (copy && error?.code === scopedUnknownCode) {
@@ -845,9 +862,19 @@
         ].filter(Boolean).join('\n\n') };
     }
 
+    function portalRestartOffer(report) {
+        const offer = report.portalRestart;
+        if (!offer || typeof offer !== 'object' || Reflect.ownKeys(offer).length !== 3 ||
+            !['nodeId', 'version', 'consentToken'].every(key => Object.hasOwn(offer, key)) ||
+            !publicId(offer.nodeId) || offer.version !== '26.3.27' || !consentToken(offer.consentToken)) return null;
+        const nodes = report.nodes.filter(node => node.nodeId === offer.nodeId);
+        if (nodes.length !== 1 || nodes[0].profiles.filter(profile => profile.profile === 'main').length !== 1) return null;
+        return { nodeId: offer.nodeId, consentToken: offer.consentToken };
+    }
+
     async function confirmPreview(options, onStop, consentKind) {
         const labels = window._networkRebuildPreviewI18n;
-        const { report, removing, lookupNode } = options ?? {};
+        const { report, removing, lookupNode, linkId } = options ?? {};
         const stop = message => { onStop?.(message); return null; };
         if (!labels || typeof removing !== 'boolean' || typeof lookupNode !== 'function') {
             return stop(labels?.unavailable);
@@ -928,9 +955,21 @@
                 Object.hasOwn(report, 'clientChanges') && !Array.isArray(report.clientChanges)));
         const consentAllowed = removing ? consentKind === 'delete' && report.removal === true && previewId?.length === 128 &&
             removalCopy?.review && removalCopy?.confirmTitle && removalCopy?.confirm : consentKind === 'deploy';
-        const optIn = !!consentAllowed && !blocked && !!clientLines && report.clientChangesConfirmable === true &&
-            typeof acceptClientChanges === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(acceptClientChanges);
-        const allowed = !blocked && (optIn || report.allowed && !hasClientChanges);
+        const restartOffered = Object.hasOwn(report, 'portalRestart');
+        const optIn = !restartOffered && !!consentAllowed && !blocked && !!clientLines && report.clientChangesConfirmable === true &&
+            consentToken(acceptClientChanges);
+        const restartCopy = labels.portalRestart;
+        const restart = restartOffered && consentKind === 'deploy' && !removing && publicId(linkId) &&
+            signedPreview(previewId) && report.allowed && report.noChanges !== true && !blocked && !hasClientChanges &&
+            !Object.hasOwn(report, 'acceptClientChanges') && copy?.review && restartCopy?.warning && restartCopy?.confirmTitle &&
+            restartCopy?.confirm && portalRestartOffer(report);
+        const allowed = !blocked && (restartOffered ? !!restart : optIn || report.allowed && !hasClientChanges);
+        if (restartOffered) {
+            const name = restart && oneLine(lookupNode(restart.nodeId)?.label);
+            const node = restart && (name ? `${name} (#${restart.nodeId})` : `#${restart.nodeId}`);
+            const warning = restart ? restartCopy.warning.replace('{node}', () => node) : labels.unavailable;
+            text.warning = [warning, text.warning].filter(Boolean).join('\n\n');
+        }
         if (allowed && !isPreviewId(previewId)) {
             return stop(labels.unavailable);
         }
@@ -947,16 +986,17 @@
             text.warning = [warning, text.warning].filter(Boolean).join('\n\n');
         }
         if (removalRefused) text.warning = [refusal?.message || labels.unavailable, text.warning].filter(Boolean).join('\n\n');
-        const applyLabel = optIn ? (removing ? removalCopy.review : copy.review) : removing ? labels.remove : labels.apply;
-        const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel, explicit: optIn }, labels);
+        const explicit = optIn || !!restart;
+        const applyLabel = explicit ? (removing ? removalCopy.review : copy.review) : removing ? labels.remove : labels.apply;
+        const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel, explicit }, labels);
         if (!allowed || accepted !== true) return stop(allowed ? labels.cancelled : title);
-        if (optIn) {
-            const confirmed = await showRebuildPreview({ title: removing ? removalCopy.confirmTitle : copy.title,
-                ...text, allowed: true, applyLabel: removing ? removalCopy.confirm : copy.apply, explicit: true }, labels);
+        if (explicit) {
+            const confirmed = await showRebuildPreview({ title: restart ? restartCopy.confirmTitle : removing ? removalCopy.confirmTitle : copy.title,
+                ...text, allowed: true, applyLabel: restart ? restartCopy.confirm : removing ? removalCopy.confirm : copy.apply, explicit: true }, labels);
             if (!confirmed) return stop(labels.cancelled);
         }
         if (!removing) lookupApprovedNode = lookupNode;
-        return { expectedPreview: previewId, ...(optIn && { acceptClientChanges }) };
+        return { expectedPreview: previewId, ...(optIn && { acceptClientChanges }), ...(restart && { acceptPortalRestart: restart.consentToken }) };
     }
 
     const cascade = '/api/cascade';
@@ -1093,6 +1133,7 @@
     const applyRefused = (status, data, id) => [400, 404, 409, 428, 429].includes(status)
         && data?.operationId === id && data.applyOutcome === 'not-dispatched' && typeof data?.error?.code === 'string'
         && data.error.code !== scopedUnknownCode
+        && (data.error.code !== portalRestartRequired || portalRestartRefused(status, data.error))
         && (data.error.code !== mainNotDispatchedCode || confirmedMainRefusal(status, data.error));
     const applySucceeded = (data, id, expectedPreview) => data?.operationId === id && data.executionMode === 'rebuild'
         && data.status === 'succeeded' && data.allowed === true && data.previewId === expectedPreview && !Object.hasOwn(data, 'error');
@@ -1267,7 +1308,7 @@
                     (attempt.runtimeJournalDetail && { warning: unknownWarning(), message: attempt.resolutionMessage });
             } }, labels);
     }
-    const isPreviewId = id => typeof id === 'string' && /^(?:[a-f0-9]{64}|[a-f0-9]{128})(?![\s\S])/.test(id);
+    const isPreviewId = id => consentToken(id) || signedPreview(id);
     const csrfRejected = (status, data) => status === 403 && data?.error === 'CSRF validation failed' && Object.keys(data).length === 2 &&
         ['CSRF_TOKEN_INVALID', 'CSRF_ORIGIN_INVALID', 'CSRF_AUTH_REQUIRED'].includes(data.code);
 
@@ -2095,7 +2136,7 @@
                     await showRefusal(failure?.message || publicationError || unavailable, failure?.title || (linkId ? undefined : copy.title));
                     return;
                 }
-                const approval = await confirmDeploy({ report, removing: false, lookupNode });
+                const approval = await confirmDeploy({ report, removing: false, lookupNode, linkId });
                 if (!approval) return;
                 if (!sameSession()) return setStatus(copy.sessionChanged);
                 if (removingUnreachable) return;
@@ -2115,7 +2156,8 @@
                     return await refreshRollback();
                 }
                 const refused = operationId && applyRefused(appliedStatus, data, operationId);
-                if (refused || !operationId && ordinaryStale(appliedStatus, data, approval.expectedPreview)) {
+                if (refused || !operationId && (ordinaryStale(appliedStatus, data, approval.expectedPreview) ||
+                    approval.acceptPortalRestart && portalRestartRefused(appliedStatus, data?.error))) {
                     finishApply(operationId);
                     if (data?.error?.code === 'REBUILD_PREVIEW_CHANGED') return setStatus(copy.previewChanged);
                     const failure = describeOperationFailure(appliedStatus, data?.error);
@@ -2130,7 +2172,7 @@
                     let detail;
                     if (appliedStatus === 409 && operationId && data?.operationId === operationId && data.applyOutcome === 'unknown') {
                         detail = data.error?.code === 'REBUILD_PREVIEW_CHANGED' ? copy.previewChangedReason
-                            : describeOperationFailure(appliedStatus, data.error)?.message;
+                            : data.error?.code === portalRestartRequired ? undefined : describeOperationFailure(appliedStatus, data.error)?.message;
                     }
                     return await unknown(detail);
                 }

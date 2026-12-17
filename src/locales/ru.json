@@ -1949,7 +1949,15 @@
         "unreachable": "Сервер «{nodeName}» недоступен для панели (SSH не отвечает). Проверьте сервер.",
         "unreachableRemove": "Сервер «{nodeName}» недоступен для панели (SSH не отвечает). Проверьте сервер или удалите связь кнопкой «Удалить недоступный»"
       },
+      "portalRestart": {
+        "warning": "Перезапуск MAIN на узле {node} прервёт обе цепочки примерно на 1–3 секунды.",
+        "confirmTitle": "Подтверждение перезапуска MAIN портала",
+        "confirm": "Перезапустить MAIN и применить",
+        "unsupportedCore": "На портале #{nodeId} установлена версия Xray {version}. Для этого изменения резерва на портале требуется Xray 26.3.27."
+      },
       "operationErrors": {
+        "REBUILD_RELAY_RESERVE_PORTAL_CORE_UNSUPPORTED": "Для этого изменения резерва на портале требуется Xray 26.3.27.",
+        "REBUILD_RELAY_RESERVE_PORTAL_RESTART_CONFIRMATION_REQUIRED": "Перезапуск MAIN портала не подтверждён для этого предпросмотра. Откройте новый предпросмотр, чтобы проверить условия перезапуска.",
         "REBUILD_PATH_GROUP_INVALID": "Группа путей некорректна или на одном из узлов отсутствует адрес IPv4.",
         "REBUILD_PATH_CONTROLLER_UNAVAILABLE": "Контроллер путей на исходном узле недоступен.",
         "REBUILD_PATH_CONTROLLER_FAILED": "Не удалось применить изменение контроллера путей.",

@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { readFileSync } = require('node:fs');
-const { createHash } = require('node:crypto');
+const { createHash, webcrypto } = require('node:crypto');
 const { join } = require('node:path');
 const vm = require('node:vm');
 const ejs = require('ejs');
@@ -28,6 +28,7 @@ test('explicit RU/EN/ZH keys and placeholder parity on the rebuild reason surfac
     const scope = l => ({
         ...l.network.rebuildPreview.operationErrors,
         ...l.network.rebuildPreview.coreSsh,
+        ...l.network.rebuildPreview.portalRestart,
         ...l.network.removeUnreachable.reasons,
         ...l.network.rebuildPreview.mainCutover.reason,
         ...Object.fromEntries(installCheckIds.map(id => [id, l.rebuildL2tp.installChecks[id]])),
@@ -50,15 +51,16 @@ test('explicit RU/EN/ZH keys and placeholder parity on the rebuild reason surfac
     }
 });
 
-function preview(lang, canRemoveUnreachable, document = {}) {
+function preview(lang, canRemoveUnreachable, document = {}, globals = {}) {
     const filename = join(__dirname, '..', 'views/partials/rebuild-preview.ejs');
     const html = ejs.render(readFileSync(filename, 'utf8'), {
         lang, t: key => t(key, lang), locales: copy[lang], canRemoveUnreachable,
     }, { filename });
-    const window = {}, context = vm.createContext({ window, document, fetch() { assert.fail('display cannot dispatch'); } });
+    const window = globals.window ?? {};
+    const context = vm.createContext({ document, fetch() { assert.fail('display cannot dispatch'); }, ...globals, window });
     vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
     const asset = read('public/js/rebuild-preview.js');
-    assert.equal(html.match(/\/js\/rebuild-preview\.js\?v=([0-9a-f]{16})/)[1], createHash('sha256').update(asset).digest('hex').slice(0, 16));
+    assert.equal(html.match(/\/js\/rebuild-preview\.js\?v=([0-9a-f]{16})"/)?.[1], createHash('sha256').update(asset).digest('hex').slice(0, 16));
     vm.runInContext(asset, context);
     return window.C3RebuildPreview;
 }
@@ -98,6 +100,159 @@ for (const lang of languages) test(`subscriber naming has two localized confirma
     assert.deepEqual({ ...await browser.confirmDeploy({ report, removing: false, lookupNode: () => null }) },
         { expectedPreview: report.previewId, acceptClientChanges: report.acceptClientChanges });
     assert.deepEqual(prompts, [labels.review, labels.apply]);
+});
+
+const restartToken = 'b'.repeat(64), signedPreview = 'c'.repeat(128), linkId = 'd'.repeat(24);
+const coreCode = 'REBUILD_RELAY_RESERVE_PORTAL_CORE_UNSUPPORTED';
+const restartCode = 'REBUILD_RELAY_RESERVE_PORTAL_RESTART_CONFIRMATION_REQUIRED';
+function restartReport() {
+    return { allowed: true, previewId: signedPreview,
+        portalRestart: { nodeId: id, version: '26.3.27', consentToken: restartToken },
+        nodes: [{ nodeId: id, role: 'portal', profiles: [
+            { profile: 'main', change: 'replace', protectedChanged: false, sections: ['routing'] },
+        ] }] };
+}
+
+function modalFixture() {
+    const elements = new Map();
+    const get = (suffix = '') => {
+        if (!elements.has(suffix)) elements.set(suffix, {});
+        return elements.get(suffix);
+    };
+    get().close = () => { get().open = false; get().onclose(); };
+    const document = { getElementById: field => /^rebuildPreview/.test(field) ? get(field.replace(/^rebuildPreview/, '')) : null };
+    const show = takeAction => {
+        get().showModal = () => {
+            get().open = true;
+            takeAction({ title: get('Title').textContent, label: get('Apply').textContent, hidden: get('Apply').hidden,
+                warning: get('Warning').textContent, details: get('Details').textContent });
+        };
+    };
+    return { document, show, click: (suffix, detail = 1) => get(suffix).onclick({ detail }) };
+}
+
+test('the shipped link Apply waits for second confirmation and only sends the reopened tokens', async () => {
+    const modal = modalFixture();
+    const posts = [], prompts = [], errors = [];
+    let run, report = restartReport(), responseStatus = 200, unsupportedCore = false;
+    const status = {};
+    const button = { dataset: { deployRebuildLink: linkId }, addEventListener(_, listener) { run = listener; },
+        closest: () => ({ dataset: { linkApplyResult: 'applied' }, querySelector: () => status, querySelectorAll: () => [] }) };
+    modal.document.querySelectorAll = selector => selector === '[data-deploy-rebuild-link]' ? [button] : [];
+    const browser = preview('en', false, modal.document, {
+        window: { _networkCsrfToken: 'a'.repeat(43), location: { origin: 'http://panel.fixture.invalid' }, crypto: webcrypto },
+        URL, AbortController, AbortSignal, setTimeout, clearTimeout, location: { origin: 'http://panel.fixture.invalid' },
+        async fetch(url, options) {
+            const path = new URL(url).pathname;
+            const body = JSON.parse(options.body);
+            posts.push({ path, body });
+            const apply = path === '/api/cascade/topology/deploy';
+            const operationId = options.headers['X-Rebuild-Operation-Id'];
+            return { url, status: apply ? responseStatus : unsupportedCore ? 409 : 200, headers: { get: () => 'application/json' },
+                json: async () => apply ? responseStatus === 409 ? { operationId, applyOutcome: 'not-dispatched',
+                    error: { code: restartCode, outcome: 'not-dispatched', message: marker } }
+                    : { allowed: true, nodes: report.nodes, previewId: report.previewId, executionMode: 'rebuild', status: 'succeeded', operationId }
+                    : unsupportedCore ? { error: { code: coreCode, message: marker, portalCore: { nodeId: id, version: '26.4.1' } } } : report };
+        },
+    });
+    const catalog = copy.en.network.rebuildPreview;
+    modal.show(prompt => {
+        prompts.push(prompt);
+        try {
+            assert.equal(prompt.hidden, false);
+            assert.match(prompt.warning, /MAIN/);
+            assert.match(prompt.warning, /both chains/);
+            assert.match(prompt.warning, /1–3/);
+            assert.ok(prompt.warning.includes(id));
+            assert.ok(!JSON.stringify(prompt).includes(report.portalRestart.consentToken));
+            assert.equal(posts.filter(row => row.path.endsWith('/deploy')).length, prompts.length > 4 ? 1 : 0);
+        } catch (error) { errors.push(error); }
+        queueMicrotask(() => {
+            if (prompts.length === 2) return modal.click('Cancel');
+            modal.click('Apply', 2); // A repeated pointer click is not explicit approval.
+            modal.click('Apply');
+        });
+    });
+    await run();
+    assert.equal(posts.length, 1);
+    report = restamp(report, 'e', 'f');
+    await run();
+    assert.deepEqual(posts, [
+        { path: '/api/cascade/rebuild/preview', body: { linkId } },
+        { path: '/api/cascade/rebuild/preview', body: { linkId } },
+        { path: '/api/cascade/topology/deploy', body: { linkId, expectedPreview: report.previewId, acceptPortalRestart: report.portalRestart.consentToken } },
+    ]);
+    assert.equal(status.textContent, 'applied');
+    responseStatus = 409;
+    report = restamp(report, 'f', 'a');
+    await run();
+    assert.equal(status.textContent, catalog.operationErrors[restartCode]);
+    assert.equal(browser.applyPending(), false);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(prompts.map(prompt => prompt.label), Array.from({ length: 3 }, () => [catalog.clientChanges.review, catalog.portalRestart.confirm]).flat());
+    unsupportedCore = true;
+    const corePrompts = [];
+    modal.show(prompt => { corePrompts.push(prompt); queueMicrotask(() => modal.click('Cancel')); });
+    await run();
+    assert.equal(corePrompts.length, 1);
+    assert.equal(corePrompts[0].hidden, true);
+    assert.equal(corePrompts[0].warning, catalog.portalRestart.unsupportedCore.replace('{nodeId}', id).replace('{version}', '26.4.1'));
+    assert.equal(posts.filter(row => row.path.endsWith('/deploy')).length, 2);
+});
+
+function restamp(report, previewDigit, consentDigit) {
+    return { ...report, previewId: previewDigit.repeat(128), portalRestart: { ...report.portalRestart, consentToken: consentDigit.repeat(64) } };
+}
+
+test('a malformed, contradictory or out-of-scope restart offer keeps the dialog close-only', async () => {
+    const modal = modalFixture();
+    const browser = preview('en', false, modal.document);
+    const report = restartReport(), offer = report.portalRestart;
+    const options = { linkId, removing: false, lookupNode: () => null };
+    const prompts = [];
+    modal.show(prompt => { prompts.push(prompt); queueMicrotask(() => modal.click('Cancel')); });
+    for (const malformed of [null, { ...offer, stale: true }, { ...offer, consentToken: 'B'.repeat(64) },
+        { ...offer, consentToken: restartToken + '\n' }, { ...offer, version: '26.3.28' }, { ...offer, nodeId: linkId },
+        { ...offer, nodeId: `${id}\n` }, { ...offer, consentToken: [restartToken] }]) {
+        assert.equal(await browser.confirmDeploy({ ...options, report: { ...report, portalRestart: malformed } }), null);
+    }
+    for (const invalid of [{ allowed: false }, { nodes: [{ ...report.nodes[0], profiles: [{ ...report.nodes[0].profiles[0], profile: 'bridge' }] }] },
+        { nodes: [...report.nodes, ...report.nodes] }, { noChanges: true }, { acceptClientChanges: restartToken },
+        { previewId: 'c'.repeat(64) }, { transitBlocked: true }]) {
+        assert.equal(await browser.confirmDeploy({ ...options, report: { ...report, ...invalid } }), null);
+    }
+    assert.equal(await browser.confirmDeploy({ ...options, linkId: undefined, report }), null);
+    assert.equal(await browser.confirmReport({ ...options, report }), null);
+    assert.equal(await browser.confirmRemove({ ...options, report: { ...report, removal: true } }), null);
+    assert.equal(prompts.length, 18);
+    assert.ok(prompts.every(prompt => prompt.hidden));
+});
+
+test('unsupported portal core uses only localized copy and validated metadata', () => {
+    for (const lang of languages) {
+        const browser = preview(lang, false);
+        const catalog = copy[lang].network.rebuildPreview;
+        const portalCore = { nodeId: id, version: '26.4.1', stderr: marker };
+        const safe = browser.describeOperationFailure(409, { code: coreCode, message: marker, portalCore });
+        assert.ok(safe);
+        assert.equal(safe.message, catalog.portalRestart.unsupportedCore.replace('{nodeId}', id).replace('{version}', portalCore.version));
+        for (const invalid of [{ ...portalCore, nodeId: marker }, { ...portalCore, version: '26.4.1\n' }, undefined]) {
+            assert.equal(browser.describeOperationFailure(409, { code: coreCode, message: marker, portalCore: invalid }).message,
+                catalog.operationErrors[coreCode]);
+        }
+    }
+});
+
+test('restart Apply refusal needs the matching operation and explicit non-dispatch envelope', () => {
+    const browser = preview('en', false);
+    const operationId = '00000000-0000-4000-8000-000000000001';
+    const error = { code: restartCode, outcome: 'not-dispatched' };
+    const body = { operationId, applyOutcome: 'not-dispatched', error };
+    assert.equal(browser.applyRefused(409, body, operationId), true);
+    assert.equal(browser.applyRefused(400, body, operationId), false);
+    assert.equal(browser.applyRefused(409, { ...body, error: { code: restartCode } }, operationId), false);
+    assert.equal(browser.applyRefused(409, { ...body, applyOutcome: 'unknown' }, operationId), false);
+    assert.equal(browser.applyRefused(409, body, linkId), false);
 });
 
 test('local display only: SSH and mKCP use bounded metadata, not response prose', () => {

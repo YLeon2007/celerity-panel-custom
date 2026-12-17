@@ -66,6 +66,20 @@ const applyStatusLimit=512, applyStatusTtl=15*60*1000;
 const objectId=id=>typeof id==='string'&&/^[a-f\d]{24}(?![\s\S])/i.test(id);
 const signedPreview=value=>typeof value==='string'&&/^[a-f0-9]{128}(?![\s\S])/.test(value);
 const legacyPreview=value=>typeof value==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(value);
+const portalRestartRequired='REBUILD_RELAY_RESERVE_PORTAL_RESTART_CONFIRMATION_REQUIRED';
+const portalCoreUnsupported='REBUILD_RELAY_RESERVE_PORTAL_CORE_UNSUPPORTED';
+const portalRestartFields=new Set(['linkId','expectedPreview','acceptPortalRestart']);
+function formatPortalCoreRefusal(error,lang){
+    const core=ownValue(error,'portalCore');
+    const nodeId=ownValue(core,'nodeId'),version=ownValue(core,'version');
+    if(!objectId(nodeId)||typeof version!=='string'||!/^\d{1,4}\.\d{1,4}\.\d{1,4}(?![\s\S])/.test(version)){
+        return {code:portalCoreUnsupported,message:operationErrorMessage(portalCoreUnsupported,lang)};
+    }
+    const portalCore={nodeId,version};
+    const message=t('network.rebuildPreview.portalRestart.unsupportedCore',lang)
+        .replace(/\{(nodeId|version)\}/g,(_,key)=>portalCore[key]);
+    return {code:portalCoreUnsupported,message,portalCore};
+}
 const deleteUnknownCode='REBUILD_DELETE_OUTCOME_UNKNOWN';
 const removalPreviewFields=new Set(['linkId','remove']);
 const deleteFields=new Set(['linkId','domainLinkId','expectedPreview','acceptClientChanges','expectedTopologyRevision']);
@@ -376,7 +390,13 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const rawCode=errorField(e,'code');
         const code=rawCode===INVALID_KCP_LINK_SETTINGS?rawCode:typeof rawCode==='string'&&rawCode!=='REBUILD_RETIRE_NEIGHBOR_REFUSED'&&/^(?:REBUILD_|L2TP_FOLLOW_RELAY_)[A-Z0-9_]+(?![\s\S])/.test(rawCode)?rawCode:'REBUILD_FAILED';
         const accountKey=[GEO_CHAIN_UNSUPPORTED,PLAIN_CHAIN_UNVERIFIED].includes(code)?accountExitReason(code):null;
-        const refusal=(code===ACCOUNT_EXIT_LAYOUT_LEGACY?{code,retryAllowed:false,
+        const lang=res.locals.lang||detectLanguage(req);
+        // The coordinator reserves this code for a refusal before reserve activation.
+        const restartRefusal=outcome.portalRestartApply&&code===portalRestartRequired;
+        const refusal=(restartRefusal?{code,outcome:'not-dispatched',message:operationErrorMessage(code,lang)}:undefined)
+            ??(code===portalCoreUnsupported&&outcome.preview&&!outcome.removal&&req.path==='/rebuild/preview'
+                ?formatPortalCoreRefusal(e,lang):undefined)
+            ??(code===ACCOUNT_EXIT_LAYOUT_LEGACY?{code,retryAllowed:false,
             message:t('network.rebuildPreview.accountExitLayoutLegacy',res.locals.lang||detectLanguage(req))}:undefined)
             ??(accountKey?{code,message:t(`network.rebuildPreview.${accountKey}`,res.locals.lang||detectLanguage(req))}:undefined)
             ??formatAccountPortRefusal(req,res,e)??formatTransitRefusal(req,res,e,code,outcome)
@@ -399,8 +419,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
                 // This projection is display/API vocabulary only; settlement
                 // and HTTP status below use the original operation code.
                 const directCode=(outcome.removal&&code===deleteUnknownCode)||publicationCodes.has(code);
-                const publicCode=code===componentSshUnavailable?'REBUILD_FAILED':directCode?code:publicOperationErrorCode(code);
-                const message=operationErrorMessage(publicCode,res.locals.lang||detectLanguage(req),sshFailure);
+                const publicCode=code===componentSshUnavailable||code===portalRestartRequired?'REBUILD_FAILED':directCode?code:publicOperationErrorCode(code);
+                const message=operationErrorMessage(publicCode,lang,sshFailure);
                 error={code:publicCode,...(sshFailure&&{sshFailure}),...(message&&{message})};
             }
         }
@@ -420,7 +440,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const deleteRefused=deleteOperation&&(outcome.applyStarted ? outcome.removalRefusal||deleteRefusedBeforeDispatch(e,outcome.deleteInput)
             : code==='REBUILD_INVALID_REQUEST'||code==='REBUILD_PREVIEW_REQUIRED');
         if(deleteRefused)deleteOperation.row.status='not-dispatched';
-        const disposition=outcome.rolledBack?'rolled-back':outcome.preview||outcome.applyRow?.status==='not-dispatched'||outcome.noDispatchConfirmed===true||deleteRefused?'refused':'unknown';
+        const disposition=outcome.rolledBack?'rolled-back':outcome.preview||restartRefusal||outcome.applyRow?.status==='not-dispatched'||outcome.noDispatchConfirmed===true||deleteRefused?'refused':'unknown';
         const transitRefusal=outcome.activationRefusal??projectNativeTransitRefusal(preview?.transitRefusal)
             ??projectOperationTransitRefusal(scopedUnknownRefusalForError(e),disposition);
         record(outcome,disposition,transitRefusal);
@@ -442,18 +462,22 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(outcome&&!preview){outcome.applyStarted=true;outcome.lateKcpCheck=lateKcpCheck;}
   };
   const consent=body&&Object.hasOwn(body,'acceptClientChanges');
+  const portalConsent=body&&Object.hasOwn(body,'acceptPortalRestart');
+  if(portalConsent&&(!outcome?.portalRestartRoute||preview||remove||consent||!req.is('application/json')||
+      Object.getPrototypeOf(body)!==Object.prototype||Reflect.ownKeys(body).some(key=>!portalRestartFields.has(key))||
+      !objectId(body.linkId)||!signedPreview(expectedPreview)||!legacyPreview(body.acceptPortalRestart)))throw fail('REBUILD_INVALID_REQUEST');
   if(consent&&(!allowConsent||preview||remove||!req.is('application/json')||Object.getPrototypeOf(body)!==Object.prototype||
       typeof expectedPreview!=='string'||!/^[a-f0-9]{128}(?![\s\S])/.test(expectedPreview)||
       typeof body.acceptClientChanges!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(body.acceptClientChanges)))throw fail('REBUILD_INVALID_REQUEST');
-  const confirmation=consent?{acceptClientChanges:body.acceptClientChanges}:{};
+  const confirmation=consent?{acceptClientChanges:body.acceptClientChanges}:portalConsent?{acceptPortalRestart:body.acceptPortalRestart}:{};
   const observed=outcome?.progress?{progress:outcome.progress}:{};
   const executeSelected=(input,verify)=>{
-    if(verify===undefined&&!preview&&!remove&&outcome?.operationId&&isOrdinaryScopedPreview(input,!!consent)){
+    if(verify===undefined&&!preview&&!remove&&!portalConsent&&outcome?.operationId&&isOrdinaryScopedPreview(input,!!consent)){
         input.scopedOperationId=outcome.operationId;
     }
     if(outcome&&!preview&&!remove){
         outcome.applyInput=input;
-        if(!consent&&outcome.applyRow)publishObservers.set(input,observation=>{outcome.applyRow.ordinaryObservation=observation;});
+        if(!consent&&!portalConsent&&outcome.applyRow)publishObservers.set(input,observation=>{outcome.applyRow.ordinaryObservation=observation;});
     }
     return verify===undefined?service.execute(input):service.execute(input,verify);
   };
@@ -476,6 +500,9 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
       [body.linkId,body.domainLinkId].some(value=>value!==undefined && (!objectId(value)||value.toLowerCase()!==linkId.toLowerCase()))))
       throw fail('REBUILD_INVALID_REQUEST');
   if(linkId){
+    if(outcome?.portalRestartRoute&&!preview&&!remove&&body?.remove!==true&&!consent&&signedPreview(expectedPreview)){
+        outcome.portalRestartApply=true;
+    }
     startingApply(consent);
     const input={linkId:linkId.toLowerCase(),preview,remove,expectedPreview,...confirmation,...observed};
     return executeSelected(input);
@@ -714,6 +741,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     return result;
  }));
  for(const p of ['/topology/deploy','/links/:id/deploy','/chain/deploy'])router.post(p,...write,wrap(async (req,outcome)=>{
+    outcome.portalRestartRoute=p==='/topology/deploy';
     const id=req.get('X-Rebuild-Operation-Id');
     if(id!==undefined){
         if(!applyId(id)||!applySession(req))throw fail('REBUILD_INVALID_REQUEST');

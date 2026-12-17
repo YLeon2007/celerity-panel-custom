@@ -51,6 +51,8 @@ previewLabels.pathGroup = typeof locales !== 'undefined' ? locales?.network?.pat
 previewLabels.operationErrors = typeof locales !== 'undefined' ? locales?.network?.rebuildPreview?.operationErrors : undefined;
 previewLabels.cascadePublication = typeof locales !== 'undefined' ? locales?.network?.cascadePublication : undefined;
 previewLabels.coreSsh = Object.fromEntries(['unreachable', 'unreachableRemove', 'unnamedNode'].map(key => [key, t('network.rebuildPreview.coreSsh.' + key)]));
+previewLabels.portalRestart = Object.fromEntries(['warning', 'confirmTitle', 'confirm', 'unsupportedCore']
+    .map(key => [key, t('network.rebuildPreview.portalRestart.' + key)]));
 previewLabels.kcpErrors = Object.fromEntries(['rebuildKcpVersionTooOld', 'rebuildKcpVersionUnknown', 'rebuildKcpL2tpListenerUnsupported', 'rebuildKcpUdpPortConflict']
     .map(key => [key, t('network.' + key)]));
 for (const key of ['noPortalExit', 'unknownPortalExit']) previewLabels[key] = t('network.rebuildPreview.' + key);
@@ -260,4 +262,4 @@ if (locals.canEditRelayReserve) {
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=265821587643fde2"></script>
+<script src="/js/rebuild-preview.js?v=99c0fff80bbbf845"></script>

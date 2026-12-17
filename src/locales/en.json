@@ -1949,7 +1949,15 @@
         "unreachable": "Server “{nodeName}” is unreachable from the panel (SSH is not responding). Check the server.",
         "unreachableRemove": "Server “{nodeName}” is unreachable from the panel (SSH is not responding). Check the server or use “Remove unreachable” to remove the link"
       },
+      "portalRestart": {
+        "warning": "Restarting MAIN on {node} will interrupt both chains for an estimated 1–3 seconds.",
+        "confirmTitle": "Confirm portal MAIN restart",
+        "confirm": "Restart MAIN and apply",
+        "unsupportedCore": "Portal #{nodeId} runs Xray {version}. This reserve change requires Xray 26.3.27 on the portal."
+      },
       "operationErrors": {
+        "REBUILD_RELAY_RESERVE_PORTAL_CORE_UNSUPPORTED": "This reserve change requires Xray 26.3.27 on the portal.",
+        "REBUILD_RELAY_RESERVE_PORTAL_RESTART_CONFIRMATION_REQUIRED": "The portal MAIN restart was not confirmed for this Preview. Run a fresh Preview to review the restart.",
         "REBUILD_PATH_GROUP_INVALID": "The path group is invalid or an endpoint lacks an IPv4 address.",
         "REBUILD_PATH_CONTROLLER_UNAVAILABLE": "The path controller is unavailable on the source node.",
         "REBUILD_PATH_CONTROLLER_FAILED": "The path controller change failed.",
