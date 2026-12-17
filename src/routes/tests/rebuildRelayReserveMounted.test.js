@@ -160,6 +160,7 @@ async function fixture(t, fault = {}) {
     const active = new Set();
     const bootId = '11111111-1111-1111-1111-111111111111';
     let controller = { bootId, config:null, generation:null, running:false, enabled:false, release:null };
+    let statusReads = 0;
     let nextGeneration = 50;
     const generation = n => ['1','2',String(n)];
     const assertOwner = () => {
@@ -276,8 +277,10 @@ async function fixture(t, fault = {}) {
                     const {paths} = controller.config.groups.find(group=>group.groupId===groupId);
                     const primaryFamily = paths.find(path=>path.pathId==='primary').family;
                     const reserveFamily = paths.find(path=>path.pathId==='reserve').family;
-                    return {controller:'running',observedAt:new Date().toISOString(),activeFamily:fault.primaryDown ? reserveFamily : primaryFamily,
-                        activePathId:fault.primaryDown?'reserve':'primary',
+                    statusReads += 1;
+                    const reserveActive = fault.primaryDown || fault.reserveAtSettlement && statusReads > 1;
+                    return {controller:'running',observedAt:new Date().toISOString(),activeFamily:reserveActive ? reserveFamily : primaryFamily,
+                        activePathId:reserveActive?'reserve':'primary',
                         paths:[{pathId:'primary',family:primaryFamily,ok:!fault.primaryDown},{pathId:'reserve',family:reserveFamily,ok:true}]};
                 }};
             },
@@ -467,6 +470,19 @@ test('cold Add rolls back before starting controller if primary has not recovere
     assert.ok(f.effects.includes('carrier:listener'));
     assert.ok(!f.effects.includes('controller:install'));
     assert.ok(f.effects.includes('carrier:registration:primary'));
+    assert.equal(Boolean(f.store.owner),false);
+    for (const [key,original] of f.original) assert.deepEqual(f.runtime.get(key).bytes,original);
+});
+
+test('cold Add rolls back if reserve is selected at settlement', async t => {
+    const f=await fixture(t,{dualPrimary:true,portalVersion:'26.3.27',portalMode:'restart',reserveAtSettlement:true});
+    const preview=await f.preview();
+    const result=await f.send('/topology/deploy',{
+        linkId:ANCHOR,expectedPreview:allowed(preview),acceptPortalRestart:preview.body.portalRestart.consentToken,
+    });
+    assert.equal(result.status,409);
+    assert.equal(result.body.error.code,'REBUILD_MAIN_CUTOVER_ROLLED_BACK');
+    assert.ok(f.effects.includes('controller:rollback'));
     assert.equal(Boolean(f.store.owner),false);
     for (const [key,original] of f.original) assert.deepEqual(f.runtime.get(key).bytes,original);
 });

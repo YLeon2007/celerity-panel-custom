@@ -124,11 +124,11 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         coldAddPrimary = { ...registration, direction: 'listener', healthPort: primary.probePort };
     }
 
-    const ready = async (config, requiredPathId) => {
+    const ready = async (config, requiredPathId, waitMs = 12500) => {
         await confirmController();
         const group = config?.groups.find(group => group.groupId === plan.linkId);
         if (!group) return;
-        const deadline = performance.now() + 12500;
+        const deadline = performance.now() + waitMs;
         for (;;) {
             const status = await controller.status(group.groupId);
             const age = Date.now() - Date.parse(status.observedAt);
@@ -288,8 +288,12 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             const observed = plan.profiles.map(pin => ({ nodeId: pin.nodeId, profile: pin.profile,
                 sha256: expected.get(key(pin))?.sha256 ?? pin.beforeSha256 }));
             phase('settle');
-            await settle(observed, () => { committing = true; }, carriers.length
-                ? async () => { await attest(); await requireCarriers(carriers, false); }
+            await settle(observed, () => { committing = true; }, carriers.length || coldAddPrimary
+                ? async () => {
+                    await attest();
+                    if (carriers.length) await requireCarriers(carriers, false);
+                    if (coldAddPrimary) await ready(plan.controller.desired, 'primary', 0);
+                }
                 : undefined);
             return { status: 'applied' };
         } catch (cause) {
