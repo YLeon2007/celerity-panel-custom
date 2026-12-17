@@ -1116,7 +1116,7 @@ function buildClashRules(rules) {
  * delivered via happ://routing/onadd/{base64} link.
  * See: https://www.happ.su/main/dev-docs/routing
  */
-function buildHappRoutingProfile(routing) {
+function buildHappRoutingProfile(routing, includeGeo = true) {
     if (!routing || !routing.enabled) return null;
 
     const rules = Array.isArray(routing.rules) ? routing.rules : [];
@@ -1138,6 +1138,15 @@ function buildHappRoutingProfile(routing) {
         BlockSites: [],
         BlockIp: [],
     };
+
+    if (includeGeo) {
+        if (routing.geoipUrl) profile.Geoipurl = routing.geoipUrl;
+        if (routing.geositeUrl) profile.Geositeurl = routing.geositeUrl;
+        if (routing.useChunkFiles === true) profile.UseChunkFiles = 'true';
+        if (Number.isSafeInteger(routing.geoLastUpdated) && routing.geoLastUpdated > 0) {
+            profile.LastUpdated = String(routing.geoLastUpdated);
+        }
+    }
 
     // Parse remote DNS (tls://IP → DoT, https://url → DoH, plain IP → DoU)
     if (/^tls:\/\//i.test(remoteDns)) {
@@ -3135,6 +3144,17 @@ function rebuildRosterCacheSuffix(user, nodes) {
     return `+rebuild-roster:${createHash('sha256').update(JSON.stringify(roster)).digest('hex')}`;
 }
 
+// Bind cached bodies to effective rules/DNS and version only the Happ
+// consumer of geo settings. An iOS override also gets its own namespace.
+function routingCacheSuffix(routing, userAgent) {
+    const state = routing?.enabled ? [
+        getRoutingDomesticDns(routing.dns), getRoutingRemoteDns(routing.dns),
+        (routing.rules || []).filter(rule => rule.enabled).map(rule => [rule.action, rule.type, rule.value]),
+    ] : null;
+    if (state && isHappUa(userAgent) && routing.geoLastUpdated) state.push(routing.geoLastUpdated);
+    return `+routing:${createHash('sha256').update(JSON.stringify(state)).digest('hex')}`;
+}
+
 /**
  * Render the subscription response for an already-loaded, already-validated
  * user. Exposed so the Marzban-compat route can reuse the entire HWID/cache/
@@ -3226,7 +3246,8 @@ async function serveSubscription(req, res, ctx) {
     const exitFlagState = nodes.filter(n => n[extraExitFlags]).map(n => [String(n._id), [...n[extraExitFlags]]]);
     const rebuildCache = rebuildState.length || exitFlagState.length
         ? `+rebuild-extra:${createHash('sha256').update(JSON.stringify([rebuildState, exitFlagState])).digest('hex')}` : '';
-    const scopedFormat = `${cacheFormat}+vless-v1${clientCompatibility}${encryptionState}${rebuildCache}${rebuildRosterCacheSuffix(user, nodes)}`;
+    const routingVersion = routingCacheSuffix(routingSelection.routing, userAgent);
+    const scopedFormat = `${cacheFormat}+vless-v1${clientCompatibility}${encryptionState}${rebuildCache}${rebuildRosterCacheSuffix(user, nodes)}${routingVersion}`;
     const publicationCacheFormat = publicationVersion
         ? `${scopedFormat}+applied:${publicationVersion}:${nodes.map(n => String(n._id)).join(',')}` : scopedFormat;
     const cached = await cache.getSubscription(cacheToken, publicationCacheFormat);
@@ -3418,7 +3439,7 @@ function sendCachedSubscription(res, data, format, userAgent, settings, hwidExtr
         const routingScheme = isHappClient ? 'happ' : '';
         const selectedRouting = data.routingVariant === 'happ-ios' ? settings?.routingIos : settings?.routing;
         if (selectedRouting?.enabled) {
-            const profile = buildHappRoutingProfile(selectedRouting);
+            const profile = buildHappRoutingProfile(selectedRouting, isHappClient);
             if (profile) {
                 const b64 = Buffer.from(JSON.stringify(profile)).toString('base64');
                 const routingLink = `${routingScheme}://routing/onadd/${b64}`;

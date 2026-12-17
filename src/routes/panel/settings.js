@@ -42,6 +42,19 @@ function cleanSettingsFormValue(value) {
     return String(value || '').trim();
 }
 
+function readRoutingGeoFormValues(body, prefix, updates) {
+    for (const field of ['geoipUrl', 'geositeUrl']) {
+        const key = `${prefix}.${field}`;
+        if (Object.hasOwn(body, key)) updates[key] = body[key];
+    }
+    const chunkKey = `${prefix}.useChunkFiles`;
+    // Old forms omit the whole section. Only a new form or an explicit
+    // checkbox value can change the stored opt-in.
+    if (body[`${prefix}.geoSettings`] === '1' || Object.hasOwn(body, chunkKey)) {
+        updates[chunkKey] = body[chunkKey] === 'on';
+    }
+}
+
 function normalizeRoutingDnsForForm(dns) {
     if (!dns || dns.dot || dns.doh || !dns.remote) return;
     const remote = String(dns.remote || '').trim();
@@ -382,6 +395,7 @@ router.post('/settings', async (req, res) => {
         // Routing settings
         if (req.body['_routingSettings'] !== undefined) {
             const routingDns = readRoutingDnsFormValues(req.body, 'routing');
+            readRoutingGeoFormValues(req.body, 'routing', updates);
             updates['routing.enabled'] = req.body['routing.enabled'] === 'on';
             updates['routing.dns.domestic'] = routingDns.domestic;
             updates['routing.dns.dot']      = routingDns.dot;
@@ -402,13 +416,12 @@ router.post('/settings', async (req, res) => {
                     comment: String(r.comment || '').trim().slice(0, 100),
                     enabled: r.enabled !== false,
                 }));
-            // Invalidate all cached subscriptions so clients receive updated rules immediately
-            await cache.invalidateAllSubscriptions();
         }
 
         // iOS-specific HAPP routing settings
         if (req.body['_routingIosSettings'] !== undefined) {
             const routingIosDns = readRoutingDnsFormValues(req.body, 'routingIos');
+            readRoutingGeoFormValues(req.body, 'routingIos', updates);
             updates['routingIos.enabled'] = req.body['routingIos.enabled'] === 'on';
             updates['routingIos.dns.domestic'] = routingIosDns.domestic;
             updates['routingIos.dns.dot']      = routingIosDns.dot;
@@ -429,7 +442,6 @@ router.post('/settings', async (req, res) => {
                     comment: String(r.comment || '').trim().slice(0, 100),
                     enabled: r.enabled !== false,
                 }));
-            await cache.invalidateAllSubscriptions();
         }
 
         // Backup settings
@@ -549,7 +561,10 @@ router.post('/settings', async (req, res) => {
         res.redirect('/panel/settings?message=' + encodeURIComponent(res.locals.t?.('settings.saved') || 'Settings saved'));
     } catch (error) {
         logger.error('[Panel] Settings save error:', error.message);
-        res.redirect('/panel/settings?error=' + encodeURIComponent(`${res.locals.t?.('common.error') || 'Error'}: ${error.message}`));
+        const message = error.code === 'INVALID_HAPP_GEO_URL'
+            ? res.locals.t?.('settings.routingGeoInvalidUrl') || error.message
+            : error.message;
+        res.redirect('/panel/settings?error=' + encodeURIComponent(`${res.locals.t?.('common.error') || 'Error'}: ${message}`));
     }
 });
 

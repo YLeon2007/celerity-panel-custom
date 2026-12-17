@@ -1,0 +1,24 @@
+<div class="form-section" style="margin-bottom:1.5rem;">
+    <h3><%= t('settings.routingGeoTitle') %></h3>
+    <p class="hint" style="margin-bottom:12px;"><%= t('settings.routingGeoHint') %></p>
+    <input type="hidden" name="<%= prefix %>.geoSettings" value="1">
+    <div class="settings-grid">
+        <div class="form-group">
+            <label for="<%= prefix %>GeoipUrl"><%= t('settings.routingGeoipUrl') %></label>
+            <input type="url" name="<%= prefix %>.geoipUrl" id="<%= prefix %>GeoipUrl" maxlength="2048"
+                   value="<%= profile?.geoipUrl || '' %>">
+        </div>
+        <div class="form-group">
+            <label for="<%= prefix %>GeositeUrl"><%= t('settings.routingGeositeUrl') %></label>
+            <input type="url" name="<%= prefix %>.geositeUrl" id="<%= prefix %>GeositeUrl" maxlength="2048"
+                   value="<%= profile?.geositeUrl || '' %>">
+        </div>
+    </div>
+    <div class="form-group">
+        <label>
+            <input type="checkbox" name="<%= prefix %>.useChunkFiles" <%= profile?.useChunkFiles ? 'checked' : '' %>>
+            <%= t('settings.routingUseChunkFiles') %>
+        </label>
+        <small class="hint"><%= t('settings.routingUseChunkFilesHint') %></small>
+    </div>
+</div>

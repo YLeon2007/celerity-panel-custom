@@ -4,6 +4,24 @@
 
 const mongoose = require('mongoose');
 
+const routingProfiles = ['routing', 'routingIos'];
+const geoFields = ['geoipUrl', 'geositeUrl', 'useChunkFiles'];
+const MAX_GEO_URL_LENGTH = 2048;
+
+function normalizeGeoUrl(value) {
+    if (typeof value !== 'string') return null;
+    const url = value.trim();
+    if (!url) return '';
+    // Reject inputs that the URL parser would silently repair.
+    if (url.length > MAX_GEO_URL_LENGTH || !/^https:\/\/[^/?#]/i.test(url) || /[\s\\\x00-\x1f\x7f]/.test(url)) return null;
+    try {
+        const parsed = new URL(url);
+        return parsed.hostname && !parsed.username && !parsed.password ? url : null;
+    } catch {
+        return null;
+    }
+}
+
 const settingsSchema = new mongoose.Schema({
     _id: {
         type: String,
@@ -203,6 +221,10 @@ const settingsSchema = new mongoose.Schema({
 
     routing: {
         enabled: { type: Boolean, default: false },
+        geoipUrl: { type: String },
+        geositeUrl: { type: String },
+        useChunkFiles: { type: Boolean },
+        geoLastUpdated: { type: Number },
         rules: {
             type: [{
                 _id: false,
@@ -227,6 +249,10 @@ const settingsSchema = new mongoose.Schema({
     // the default `routing` profile. Other clients keep using `routing`.
     routingIos: {
         enabled: { type: Boolean, default: false },
+        geoipUrl: { type: String },
+        geositeUrl: { type: String },
+        useChunkFiles: { type: Boolean },
+        geoLastUpdated: { type: Number },
         rules: {
             type: [{
                 _id: false,
@@ -281,11 +307,60 @@ settingsSchema.statics.get = async function() {
 };
 
 settingsSchema.statics.update = async function(updates) {
-    return this.findByIdAndUpdate('settings', { $set: updates }, { 
-        new: true, 
+    const options = {
+        new: true,
         upsert: true,
         setDefaultsOnInsert: true,
-    });
+    };
+    const profiles = routingProfiles.filter(prefix => geoFields.some(field => Object.hasOwn(updates, `${prefix}.${field}`)));
+    if (!profiles.length) return this.findByIdAndUpdate('settings', { $set: updates }, options);
+
+    const settings = { ...updates };
+    for (const prefix of profiles) {
+        for (const field of ['geoipUrl', 'geositeUrl']) {
+            const key = `${prefix}.${field}`;
+            if (!Object.hasOwn(settings, key)) continue;
+            const value = normalizeGeoUrl(settings[key]);
+            if (value === null) {
+                const error = new Error('Geo file URLs must be valid HTTPS URLs without credentials.');
+                error.code = 'INVALID_HAPP_GEO_URL';
+                throw error;
+            }
+            settings[key] = value;
+        }
+    }
+
+    // Save each selected profile's geo fields and version in the same write.
+    // Retrying on version mismatch also handles two saves in the same second.
+    const projection = profiles.flatMap(prefix => [...geoFields, 'geoLastUpdated'].map(field => `${prefix}.${field}`)).join(' ');
+    for (let attempt = 0; attempt < 8; attempt++) {
+        const previous = await this.findById('settings').select(projection).lean();
+        const filter = { _id: 'settings' };
+        const $set = { ...settings };
+        for (const prefix of profiles) {
+            const profile = previous?.[prefix];
+            const version = profile?.geoLastUpdated;
+            const versionKey = `${prefix}.geoLastUpdated`;
+            filter[versionKey] = version ?? null;
+            let changed = false;
+            for (const field of geoFields) {
+                const key = `${prefix}.${field}`;
+                if (!Object.hasOwn($set, key)) continue;
+                const empty = field === 'useChunkFiles' ? false : '';
+                if ($set[key] === (profile?.[field] ?? empty)) delete $set[key];
+                else changed = true;
+            }
+            if (changed) $set[versionKey] = Math.max(Math.floor(Date.now() / 1000), (version || 0) + 1);
+        }
+        try {
+            const updated = await this.findOneAndUpdate(filter, { $set }, { ...options, upsert: !previous });
+            if (updated) return updated;
+        } catch (error) {
+            // A competing upsert can insert the singleton after our read.
+            if (previous || error.code !== 11000) throw error;
+        }
+    }
+    throw new Error('Routing geo settings changed concurrently. Retry the save.');
 };
 
 module.exports = mongoose.model('Settings', settingsSchema);
