@@ -787,7 +787,9 @@ if (process.env.C3_TEST_NATIVE_RESTART_PORTAL_CORE) for (const restartFails of [
         if (restartFails) {
             const live = pid();
             f.mode('restart-fail');
-            await assert.rejects(f.replace({ ...portal, scope: restart }), unknown);
+            await assert.rejects(f.replace({ ...portal, scope: restart }), {
+                code: 'REBUILD_FAMILY_PROFILE_APPLIED_UNVERIFIED', detail: 'STEP:restart', remoteProfilePublished: true,
+            });
             assert.deepEqual(f.calls().slice(2 * order.length).map(line => line.split(' ')[0]), ['stop', 'restart']);
             assert.ok(fs.existsSync(join(f.root, 'agent-stopped')));
             assert.equal(pid(), live);
@@ -820,12 +822,12 @@ if (process.env.C3_TEST_NATIVE_RESERVE_CORE) test('hot reserve receiver keeps th
     assert.equal(await inspect(), false);
     assert.deepEqual(f.calls(), []);
     const source = process.env.C3_TEST_NATIVE_RESERVE_CORE;
+    const assets = process.env.C3_TEST_NATIVE_RESERVE_ASSETS ?? dirname(source);
     assert.equal(createHash('sha256').update(fs.readFileSync(source)).digest('hex'),
         'e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d');
     const core = join(f.root, 'usr/local/bin/xray');
-    for (const name of ['xray', 'geoip.dat', 'geosite.dat']) {
-        fs.copyFileSync(join(dirname(source), name), join(dirname(core), name));
-    }
+    fs.copyFileSync(source, core);
+    for (const name of ['geoip.dat', 'geosite.dat']) fs.copyFileSync(join(assets, name), join(dirname(core), name));
     fs.chmodSync(core, 0o755);
     const apiPort = JSON.parse(portal.before).inbounds.find(row => row.tag === 'API_INBOUND').port;
     function boot(label, path) {
