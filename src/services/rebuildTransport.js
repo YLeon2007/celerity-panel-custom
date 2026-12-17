@@ -504,10 +504,11 @@ def replace():
                 def resume():
                     global step
                     # A published portal image with no proved successor stays fenced.
-                    if portal_mode and published and activated_pin is None:
+                    if restart_portal and published and activated_pin is None:
                         return
                     prior = step
                     step = 'writer-unknown'
+                    assert not (hot_portal and published and activated_pin is None)
                     assert relay_writer(system_fd) is None
                     if scope:
                         assert agent_pins(system_fd) == writer[1:]
