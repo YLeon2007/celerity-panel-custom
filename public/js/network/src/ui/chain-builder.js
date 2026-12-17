@@ -140,7 +140,7 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
         reserve.value = reserveRelayId;
         reserve.disabled = !eligible || !choices.length;
         clearReserve.hidden = !reserveRelayId;
-        reserveNote.textContent = text(!reserveEnabled ? 'reserveOff' : !eligible ? 'reserveUnsupported'
+        reserveNote.textContent = text(gateways.length > 1 ? 'reserveSingleGateway' : !reserveEnabled ? 'reserveOff' : !eligible ? 'reserveUnsupported'
             : !choices.length ? 'reserveUnavailable' : 'reserveHint');
     }
     function createHop(a, b) {
@@ -237,7 +237,7 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
         let body;
         try {
             if (reserveRelayId && (!eligibleReserve() || !reserveChoices().some(([id]) => id === reserveRelayId))) {
-                setStatus(text('reserveUnsupported')); return;
+                setStatus(text(gateways.length > 1 ? 'reserveSingleGateway' : 'reserveUnsupported')); return;
             }
             const batchId = newBatchId();
             if (!batchId) { setStatus(text('notSaved')); return; }

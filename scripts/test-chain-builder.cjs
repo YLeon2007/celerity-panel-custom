@@ -22,7 +22,7 @@ test('relay order and gateway default determine row order; a portal can fork dir
         ],
     });
     assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G], rows,
-        reserveRelayId: RES }), { key: 'reserveUnsupported' });
+        reserveRelayId: RES }), { key: 'reserveSingleGateway' });
     assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G],
         rows: [rows[0], { ...fields, tunnelPort: 10087 }] }), { key: 'geoRequired' });
     assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G],
@@ -98,7 +98,8 @@ test('an interrupted save is looked up once without retrying or deleting', async
 
 test('only known pre-save validation refusals allow a corrected submission', async () => {
     const { RebuildRequestError } = await import('../public/js/network/src/core/api.js');
-    for (const [code, reason] of [['REBUILD_CHAIN_DRAFT_EDGE_EXISTS', 'edgeExists'], ['REBUILD_CHAIN_DRAFT_DEFAULT_CONFLICT', 'defaultConflict']]) {
+    for (const [code, reason] of [['REBUILD_CHAIN_DRAFT_EDGE_EXISTS', 'edgeExists'], ['REBUILD_CHAIN_DRAFT_DEFAULT_CONFLICT', 'defaultConflict'],
+        ['REBUILD_CHAIN_DRAFT_RESERVE_MULTIPLE_GATEWAYS', 'reserveSingleGateway']]) {
         const error = { code };
         const refused = await run({ saved: new RebuildRequestError(409, { error }) });
         assert.deepEqual(refused.calls, [['save', payload]]);

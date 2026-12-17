@@ -24,6 +24,7 @@ const changed = 'REBUILD_CHAIN_DRAFT_CHANGED';
 const unknown = 'REBUILD_CHAIN_DRAFT_OUTCOME_UNKNOWN';
 const unavailable = 'REBUILD_CHAIN_DRAFT_UNAVAILABLE';
 const reserveUnsupported = 'REBUILD_CHAIN_DRAFT_RESERVE_UNSUPPORTED';
+const reserveMultipleGateways = 'REBUILD_CHAIN_DRAFT_RESERVE_MULTIPLE_GATEWAYS';
 const reserveUnavailable = 'REBUILD_CHAIN_DRAFT_RESERVE_UNAVAILABLE';
 const edgeExists = 'REBUILD_CHAIN_DRAFT_EDGE_EXISTS';
 const defaultConflict = 'REBUILD_CHAIN_DRAFT_DEFAULT_CONFLICT';
@@ -78,6 +79,7 @@ function parse(body) {
             && (row.geoRouting.domains?.length || row.geoRouting.geoip?.length), invalidGeo);
         return row;
     });
+    need(reserveRelayId === null || gateways.length === 1, reserveMultipleGateways);
     return { batchId: body.batchId, ids, spine, gateways, links, reserveRelayId };
 }
 
@@ -343,4 +345,5 @@ async function protectChainDraftsFromCancellation(Link, links) {
 }
 
 module.exports = { saveRebuildChainDraft, readRebuildChainDraft, cancelRebuildChainDraft, protectChainDraftsFromCancellation,
-    chainDraftCodes: { notFound, inUse, changed, unavailable, unknown, reserveUnsupported, reserveUnavailable, edgeExists, defaultConflict } };
+    chainDraftCodes: { notFound, inUse, changed, unavailable, unknown, reserveUnsupported, reserveMultipleGateways,
+        reserveUnavailable, edgeExists, defaultConflict } };

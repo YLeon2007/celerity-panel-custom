@@ -10,6 +10,7 @@ const inputRefusal = new Map([
     ['REBUILD_CHAIN_DRAFT_EDGE_EXISTS', [409, 'edgeExists']],
     ['REBUILD_CHAIN_DRAFT_DEFAULT_CONFLICT', [409, 'defaultConflict']],
     ['REBUILD_CHAIN_DRAFT_RESERVE_UNSUPPORTED', [409, 'reserveRejected']],
+    ['REBUILD_CHAIN_DRAFT_RESERVE_MULTIPLE_GATEWAYS', [409, 'reserveSingleGateway']],
     ['REBUILD_CHAIN_DRAFT_RESERVE_UNAVAILABLE', [409, 'reserveRejected']],
 ]);
 
@@ -79,6 +80,7 @@ export function buildChainDraft({ batchId, portalId, relayIds, gatewayIds, reser
     if (!isBatchId(batchId) || !gatewayIds.length || !ids.every(isObjectId)
         || new Set(ids.map(id => id.toLowerCase())).size !== ids.length || rows.length !== ids.length - 1) fail('badTopology');
     if (rows.length > 32) fail('tooManyLinks');
+    if (reserveRelayId && gatewayIds.length > 1) fail('reserveSingleGateway');
     if (reserveRelayId && (!canReserve(relayIds, gatewayIds, rows) || !isObjectId(reserveRelayId)
         || ids.some(id => id.toLowerCase() === reserveRelayId.toLowerCase()))) fail('reserveUnsupported');
     const occupied = knownChainSockets(index), listeners = new Map(), issues = [];

@@ -16,6 +16,11 @@ const batchId = '5b578adf-d853-42d1-bac3-2c717efddbc0';
 const strings = require('../src/locales/en.json');
 const words = strings.network.map.chainBuilder;
 const i18nEl = { textContent: JSON.stringify(strings.network) };
+const forkHints = {
+    ru: 'Резерв пока доступен для цепочки с одним шлюзом',
+    en: 'Reserve is currently available only for chains with one gateway',
+    'zh-CN': '目前只有单网关链路支持备用中继',
+};
 const inventory = () => new Map([[P, 'portal'], [R, 'relay'], [S, 'relay'], [G, 'bridge'], [H, 'bridge'], [RES, 'relay']]
     .map(([id, cascadeRole]) => [id, { id, type: 'xray', label: `${cascadeRole}-${id.slice(-1)}`, cascadeRole }]));
 
@@ -62,7 +67,7 @@ function restoreGlobals(t) {
     t.after(() => Object.assign(global, previous));
 }
 
-test('wizard preserves a reserve choice when topology changes and requires explicit clearing', async t => {
+test('wizard explains the disabled fork reserve and requires explicit clearing', async t => {
     const dist = join(__dirname, '../public/js/network/dist');
     const chunk = readFileSync(join(dist, 'index.js'), 'utf8').match(/import\("(\.\/chunks\/chain-builder-[A-Z0-9]+\.js)"\)/)?.[1];
     assert.ok(chunk, 'shipped entry lazy-loads the chain builder');
@@ -92,10 +97,15 @@ test('wizard preserves a reserve choice when topology changes and requires expli
     await add('gateways', H, words.gateways);
     assert.equal(name('reserveRelayId').disabled, true);
     assert.equal(name('reserveRelayId').value, RES);
+    const hint = root.find(el => el.id === name('reserveRelayId').getAttribute('aria-describedby'));
+    assert.ok(hint, 'the hint is associated with the reserve selector');
+    assert.equal(hint.textContent, forkHints.en);
     await form.fire('submit');
     assert.equal(sent.length, 0);
-    assert.ok(root.textContent.includes(words.reserveUnsupported));
+    assert.equal(root.find(el => el.getAttribute('role') === 'status').textContent, forkHints.en);
     await label(words.clearReserve).fire('click');
+    assert.equal(name('reserveRelayId').disabled, true);
+    assert.equal(hint.textContent, forkHints.en);
     await form.fire('submit');
     assert.ok(root.textContent.includes(words.geoRequired));
     name('domains').value = 'domain:one.test, geosite:two';
@@ -421,5 +431,8 @@ test('all explicit chain-builder locale keys and interpolation slots match', () 
         const translated = require(`../src/locales/${locale}.json`).network.map.chainBuilder;
         assert.deepEqual(shape(translated), shape(words));
         assert.ok(Object.keys(words).every(key => typeof translated[key] === 'string' && translated[key] !== words[key]));
+    }
+    for (const [locale, hint] of Object.entries(forkHints)) {
+        assert.equal(require(`../src/locales/${locale}.json`).network.map.chainBuilder.reserveSingleGateway, hint);
     }
 });

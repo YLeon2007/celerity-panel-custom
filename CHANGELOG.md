@@ -6,13 +6,13 @@
 
 - На современной карте Rebuild рядом с «Добавить связь» появилась кнопка «Построить цепочку». Выберите портал, последовательность релеев и один или несколько шлюзов. Для каждой связи можно выбрать свой транспорт и семейство IP. На развилке задайте шлюз по умолчанию и правила GeoSite, GeoIP или доменов для остальных шлюзов.
 - Панель сохраняет черновики всей цепочки одной транзакцией и открывает один штатный предпросмотр. При явной отмене предпросмотра панель удаляет весь набор черновиков, если он не менялся и не передавался на Apply. Кнопка «Добавить связь» работает по-прежнему.
-- Для совместимой цепочки с одним релеем и одним шлюзом из мастера можно перейти к штатному добавлению резерва после применения основной цепочки. Резерв на развилке с несколькими шлюзами пока не поддерживается.
+- Для совместимой цепочки с одним релеем и одним шлюзом из мастера можно перейти к штатному добавлению резерва после применения основной цепочки. При выборе нескольких шлюзов поле резерва отключается, а API отклоняет выбор резерва с кодом `REBUILD_CHAIN_DRAFT_RESERVE_MULTIPLE_GATEWAYS`.
 
 ### EN
 
 - The modern Rebuild map adds **Build chain** next to **Add link**. Select a portal, an ordered list of relays, and one or more gateways. Each link can have its own transport and IP family. At a fork, choose a default gateway and set GeoSite, GeoIP, or domain rules for the other gateways.
 - The panel saves all link drafts in one transaction and opens a single standard Preview. Explicitly cancelling Preview removes the entire batch if it has not changed or been admitted to Apply. **Add link** still works as before.
-- For a supported chain with one relay and one gateway, the wizard can open the standard reserve workflow after the primary chain is applied. Reserve switching for a fork with multiple gateways is not supported yet.
+- For a supported chain with one relay and one gateway, the wizard can open the standard reserve workflow after the primary chain is applied. Selecting multiple gateways disables the reserve field, and the API rejects reserve selection with `REBUILD_CHAIN_DRAFT_RESERVE_MULTIPLE_GATEWAYS`.
 
 ## v1.6.74 — Автоимя связей / Automatic link names
 
