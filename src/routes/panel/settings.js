@@ -302,6 +302,7 @@ router.post('/settings', async (req, res) => {
                 updates['subscription.happ.hideSettings'] = req.body['subscription.happ.hideSettings'] === 'on';
                 updates['subscription.happ.notifyExpire'] = req.body['subscription.happ.notifyExpire'] === 'on';
                 updates['subscription.happ.alwaysHwid']   = req.body['subscription.happ.alwaysHwid']   === 'on';
+                updates['subscription.happ.noLimitIos']   = req.body['subscription.happ.noLimitIos']   === 'on';
             }
 
             const VALID_PING_TYPES = ['', 'proxy', 'proxy-head', 'tcp', 'icmp'];

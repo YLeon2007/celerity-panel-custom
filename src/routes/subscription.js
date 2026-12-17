@@ -3232,7 +3232,7 @@ async function serveSubscription(req, res, ctx) {
     const cached = await cache.getSubscription(cacheToken, publicationCacheFormat);
     if (cached) {
         logger.debug(`[Sub] Cache HIT: ${cacheToken}:${cacheFormat}`);
-        return sendCachedSubscription(res, cached, format, userAgent, settings, hwidHeaders);
+        return sendCachedSubscription(res, cached, format, userAgent, settings, hwidHeaders, platform);
     }
 
     logger.debug(`[Sub] Cache MISS: token=${cacheToken.substring(0,8)}..., format=${cacheFormat}`);
@@ -3243,7 +3243,7 @@ async function serveSubscription(req, res, ctx) {
         settings?.subscription?.happProviderId || '', routingSelection.routing, allowEncrypted);
     subscriptionData.routingVariant = routingSelection.variant;
     await cache.setSubscription(cacheToken, publicationCacheFormat, subscriptionData);
-    return sendCachedSubscription(res, subscriptionData, format, userAgent, settings, hwidHeaders);
+    return sendCachedSubscription(res, subscriptionData, format, userAgent, settings, hwidHeaders, platform);
 }
 
 /**
@@ -3367,7 +3367,7 @@ function generateSubscriptionData(user, nodes, format, userAgent, happProviderId
 /**
  * Send cached subscription response
  */
-function sendCachedSubscription(res, data, format, userAgent, settings, hwidExtraHeaders = null) {
+function sendCachedSubscription(res, data, format, userAgent, settings, hwidExtraHeaders = null, platform = 'unknown') {
     // contentFormat reflects what's actually in `data.content` and may differ
     // from the requested `format` when we transparently upgrade the response
     // (HAPP UA + virtual node → xray-json). Falls back to `format` for legacy
@@ -3454,6 +3454,8 @@ function sendCachedSubscription(res, data, format, userAgent, settings, hwidExtr
                     }
                 }
                 if (happ.colorProfile)  headers['color-profile'] = happ.colorProfile;
+                // iOS caps the Network Extension at ~50 MB; No Limit Mode lifts it.
+                if (happ.noLimitIos && platform === 'ios') headers['no-limit-enabled'] = '1';
             }
         }
     }
@@ -3496,6 +3498,8 @@ module.exports.xrayEndpoint = xrayEndpoint;
 module.exports.uuidForInbound = uuidForInbound;
 module.exports._test = {
     buildHappRoutingProfile,
+    sendCachedSubscription,
+    detectClientPlatform,
     buildXrayDns,
     buildSingboxDns,
     buildSingboxRules,

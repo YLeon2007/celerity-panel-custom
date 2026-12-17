@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.6.72 — HAPP No Limit на iOS / HAPP No Limit on iOS
+
+### RU
+
+- В настройках HAPP добавлен переключатель «Снять лимит памяти на iOS (бета)». Когда он включён, подписка для HAPP на iPhone и iPad передаёт `no-limit-enabled: 1`. Это повышает лимит памяти xray-core, если туннель падает с ошибкой «превышен лимит 50 МБ». Android, ПК и другие клиенты заголовок не получают. Нужен Provider ID. По умолчанию переключатель выключен.
+
+### EN
+
+- HAPP settings gain a "Lift iOS memory limit (beta)" toggle. When enabled, the subscription sends `no-limit-enabled: 1` to HAPP on iPhone and iPad only, raising the xray-core memory limit when the tunnel fails with "50 MB limit exceeded". Android, desktop and other clients never receive the header. Requires a Provider ID. Off by default.
+
 ## v1.6.71 — Резерв на Xray 26.3.27 / Reserve on Xray 26.3.27
 
 ### RU

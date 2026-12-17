@@ -109,6 +109,9 @@ const settingsSchema = new mongoose.Schema({
             hideSettings: { type: Boolean, default: false },
             notifyExpire: { type: Boolean, default: false },
             alwaysHwid:   { type: Boolean, default: false },
+            // HAPP No Limit Mode (raises the xray-core RAM limit). Sent only to
+            // HAPP on iOS, where the Network Extension is capped at ~50 MB.
+            noLimitIos:   { type: Boolean, default: false },
             pingType:     { type: String, enum: ['', 'proxy', 'proxy-head', 'tcp', 'icmp'], default: '' },
             pingUrl:      { type: String, default: '' },
             colorProfile: { type: String, default: '' },

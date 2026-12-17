@@ -1485,6 +1485,8 @@
     "happNotifyExpireHint": "订阅到期前 3 天推送通知。",
     "happAlwaysHwid": "强制硬件 ID（HWID）",
     "happAlwaysHwidHint": "用户无法在应用设置中禁用 HWID 传输。",
+    "happNoLimitIos": "解除 iOS 内存限制（测试版）",
+    "happNoLimitIosHint": "仅限 iPhone/iPad 上的 HAPP：发送 no-limit-enabled。当隧道因“超过 50 MB 限制”而失败时，提高 xray-core 的内存上限。HAPP 测试功能，需要 Provider ID。",
     "happHwidTitle": "HWID 设备限制",
     "happHwidIntro": "根据客户端发送的 x-hwid 头，限制单个订阅可用于多少台物理设备。在获取订阅时强制执行。",
     "happHwidMode": "模式",

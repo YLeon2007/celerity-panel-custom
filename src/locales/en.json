@@ -1350,6 +1350,8 @@
     "happNotifyExpireHint": "Push notification 3 days before the subscription expires.",
     "happAlwaysHwid": "Force hardware ID (HWID)",
     "happAlwaysHwidHint": "User cannot disable HWID transmission in app settings.",
+    "happNoLimitIos": "Lift iOS memory limit (beta)",
+    "happNoLimitIosHint": "HAPP on iPhone/iPad only: sends no-limit-enabled. Raises the xray-core memory limit when the tunnel fails with \"50 MB limit exceeded\". HAPP beta feature. Requires Provider ID.",
     "happHwidTitle": "HWID device limit",
     "happHwidIntro": "Limit how many physical devices a single subscription can be used on, by the x-hwid header sent by the client. Enforced at subscription fetch.",
     "happHwidMode": "Mode",

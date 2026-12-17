@@ -175,6 +175,14 @@
                                 <small class="hint" style="display:block; margin-top:2px;"><%= t('settings.happAlwaysHwidHint') %></small>
                             </span>
                         </label>
+                        <label class="checkbox-label happ-toggle-item">
+                            <input type="checkbox" name="subscription.happ.noLimitIos"
+                                   <%= settings?.subscription?.happ?.noLimitIos ? 'checked' : '' %>>
+                            <span class="checkbox-text">
+                                <strong><%= t('settings.happNoLimitIos') %></strong>
+                                <small class="hint" style="display:block; margin-top:2px;"><%= t('settings.happNoLimitIosHint') %></small>
+                            </span>
+                        </label>
                     </div>
 
                     <%# ======== Ping settings ======== %>
