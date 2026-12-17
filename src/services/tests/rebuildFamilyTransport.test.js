@@ -88,7 +88,7 @@ if args[0] in ('stop', 'start'):
 if args[0] == 'restart':
     assert args == ['restart', '--job-mode=fail', '--', unit]
     record('restart', name)
-    if mode == 'restart-fail':
+    if mode in ('restart-fail', 'managed-restart-fail'):
         sys.exit(1)
     (root / 'epoch').write_text(str(1 + int((root / 'epoch').read_text())))
     if mode == 'managed-native-restart':
@@ -786,7 +786,7 @@ if (process.env.C3_TEST_NATIVE_RESTART_PORTAL_CORE) for (const restartFails of [
 
         if (restartFails) {
             const live = pid();
-            f.mode('restart-fail');
+            f.mode('managed-restart-fail');
             await assert.rejects(f.replace({ ...portal, scope: restart }), {
                 code: 'REBUILD_FAMILY_PROFILE_APPLIED_UNVERIFIED', detail: 'STEP:restart', remoteProfilePublished: true,
             });
