@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.6.76 — Компактная страница L2TP / Compact L2TP page
+
+### RU
+
+- На странице L2TP длинные пояснения к установке (про профиль Xray и пакеты Debian 13) и к проверке установки убраны из строки релея под значок ⓘ рядом с кнопками. На компьютере текст показывается при наведении, на телефоне — по нажатию. Окно не обрезается таблицей. Повторное нажатие или нажатие вне окна закрывает его.
+- На телефоне таблицы релеев и учётных записей L2TP больше не скрываются общей мобильной вёрсткой и прокручиваются по горизонтали.
+
+### EN
+
+- On the L2TP page, the long installation notes (Xray profile, Debian 13 packages) and the install-recovery note moved from the relay row into an ⓘ icon next to the buttons. They show on hover on desktop and on tap on phones. The table no longer clips the popup. Tapping again or anywhere outside closes it.
+- On phones, the relay and L2TP account tables are no longer hidden by the global mobile layout and scroll horizontally.
+
 ## v1.6.75 · Мастер цепочек Rebuild / Rebuild chain builder
 
 ### RU

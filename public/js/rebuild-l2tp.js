@@ -1089,6 +1089,15 @@
             return { wrapper, control, reason };
         });
 
+        // Install notes: hover on desktop, tap to toggle on touch screens; a tap elsewhere closes them.
+        for (const toggle of page.querySelectorAll('.l2tp-hint-toggle')) toggle.addEventListener('click', event => {
+            event.preventDefault();
+            const hint = toggle.closest('.l2tp-hint');
+            const open = !hint.classList.contains('is-open');
+            for (const other of page.querySelectorAll('.l2tp-hint.is-open')) other.classList.remove('is-open');
+            hint.classList.toggle('is-open', open);
+            toggle.setAttribute('aria-expanded', String(open));
+        });
         for (const button of admissionButtons) button.addEventListener('click', () => openAdmission?.(button));
         for (const link of removeLinks) link.addEventListener('click', followRemoveLink);
         for (const button of installs) button.addEventListener('click', () => {
@@ -1137,5 +1146,9 @@
         button?.addEventListener('click', () => { if (isCurrent(button)) void reconcileAccounts(); });
         updateMutations();
     }
+    (page.ownerDocument ?? page).addEventListener?.('click', event => {
+        if (event.target?.closest?.('.l2tp-hint')) return;
+        for (const hint of page.querySelectorAll('.l2tp-hint.is-open')) hint.classList.remove('is-open');
+    });
     bindView();
 })();

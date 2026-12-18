@@ -65,6 +65,27 @@ function secretControl(kind, url, index, login) {
     #rebuild-l2tp [data-relay-control]:has(> :is(:disabled, [aria-disabled="true"])) { cursor: not-allowed; }
     #rebuild-l2tp [data-relay-control] > :is(:disabled, [aria-disabled="true"]) { pointer-events: none; }
     #rebuild-l2tp [data-relay-refresh-reason]:not([hidden]) { display: block; margin-top: .35rem; }
+    /* Long install notes stay one hover/tap away so the relay row stays compact on phones. */
+    #rebuild-l2tp .l2tp-hint { display: inline-block; position: relative; vertical-align: middle; margin-right: .35rem; }
+    #rebuild-l2tp .l2tp-hint-toggle { background: none; border: 0; cursor: pointer; color: var(--text-muted, #a1a1aa); font-size: 1.15rem; line-height: 1; padding: .15rem; }
+    #rebuild-l2tp .l2tp-hint:is(:hover, :focus-within) .l2tp-hint-toggle { color: var(--text, #f4f4f5); }
+    /* Fixed, so the table's scroll container never clips it; centred low on phones, near the top-right on desktop. */
+    #rebuild-l2tp .l2tp-hint-body { display: none; position: fixed; z-index: 1000; right: 1.5rem; top: 6rem; width: min(26rem, calc(100vw - 2rem));
+        max-height: calc(100vh - 8rem); overflow: auto; padding: .9rem 1rem; border-radius: 10px; background: #1f1f23;
+        border: 1px solid var(--border-light, #3f3f46); box-shadow: 0 12px 32px rgb(0 0 0 / 55%); white-space: normal; text-align: left; }
+    #rebuild-l2tp .l2tp-hint-body .text-muted { color: var(--text-secondary, #a1a1aa); }
+    #rebuild-l2tp .l2tp-hint:is(:hover, :focus-within, .is-open) > .l2tp-hint-body { display: block; }
+    #rebuild-l2tp .l2tp-hint-body p + p { margin-top: .5rem; }
+    /* Table rows animate in and form their own stacking contexts: lift the row that holds an open hint. */
+    #rebuild-l2tp tr:has(.l2tp-hint:is(:hover, :focus-within, .is-open)) { position: relative; z-index: 30; animation: none; transform: none; }
+    /* backdrop-filter and overflow on the card would trap and clip the fixed popup; drop them while it is open. */
+    #rebuild-l2tp .card:has(.l2tp-hint:is(:hover, :focus-within, .is-open)) { overflow: visible; backdrop-filter: none; -webkit-backdrop-filter: none; z-index: 30; }
+    /* The global phone layout hides .table-wrapper; L2TP has no card view, so keep its tables and let them scroll. */
+    @media (max-width: 768px) {
+        #rebuild-l2tp .table-wrapper { display: block !important; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+        #rebuild-l2tp .table th, #rebuild-l2tp .table td { padding: 10px 12px; }
+        #rebuild-l2tp .l2tp-hint-body { left: 1rem; right: 1rem; top: auto; bottom: 1rem; width: auto; max-height: 70vh; }
+    }
     /* The global reset (* { margin: 0 }) removes the browser's centering margin of a modal dialog. */
     #rebuild-l2tp dialog.card { position: fixed; inset: 0; margin: auto; height: fit-content; max-height: calc(100% - 2rem);
         box-sizing: border-box; padding: 0; color: inherit; background: var(--bg-elevated, #1f1f23);
@@ -158,7 +179,10 @@ function secretControl(kind, url, index, login) {
                                     <% } %>
                                     <% if (actionable && !changed && status === 'installing' && relay.canRecoverInstall === true
                                         && typeof canRequestInstallRecovery !== 'undefined' && canRequestInstallRecovery === true) { %>
-                                        <p class="text-muted" id="install-recovery-<%= relay.id %>"><%= l('installRecoveryHint') %></p>
+                                        <span class="l2tp-hint">
+                                            <button type="button" class="l2tp-hint-toggle" aria-label="<%= l('hintToggle') %>" title="<%= l('hintToggle') %>"><i class="ti ti-info-circle" aria-hidden="true"></i></button>
+                                            <div class="l2tp-hint-body" role="tooltip"><p class="text-muted" id="install-recovery-<%= relay.id %>"><%= l('installRecoveryHint') %></p></div>
+                                        </span>
                                         <span data-relay-control aria-label="<%= l('recoverInstall') %>" aria-describedby="relay-refresh-<%= relay.id %>"><button type="button" class="btn btn-sm btn-secondary" disabled
                                                data-install-recovery-url="<%= relayPath(relay.id) %>/install/recover"
                                                data-node-id="<%= relay.id %>" aria-describedby="install-recovery-<%= relay.id %>"><%= l('recoverInstall') %></button></span>
@@ -167,10 +191,15 @@ function secretControl(kind, url, index, login) {
                                         <%- include('partials/rebuild-l2tp-install-progress', {relay, relayPath, l}) %>
                                     <% } %>
                                     <% if (actionable && !changed && status === 'not_installed' && relay.canInstall === true) { %>
-                                        <p class="text-muted" id="install-profile-<%= relay.id %>"><%= l('installProfileHint') %>
-                                            <a href="/panel/nodes"><%= t('nodes.title') %></a>
-                                        </p>
-                                        <% if (source === 'db') { %><p class="text-muted" id="install-packages-<%= relay.id %>"><%= l('installPackageHint') %></p><% } %>
+                                        <span class="l2tp-hint">
+                                            <button type="button" class="l2tp-hint-toggle" aria-label="<%= l('hintToggle') %>" title="<%= l('hintToggle') %>"><i class="ti ti-info-circle" aria-hidden="true"></i></button>
+                                            <div class="l2tp-hint-body" role="tooltip">
+                                                <p class="text-muted" id="install-profile-<%= relay.id %>"><%= l('installProfileHint') %>
+                                                    <a href="/panel/nodes"><%= t('nodes.title') %></a>
+                                                </p>
+                                                <% if (source === 'db') { %><p class="text-muted" id="install-packages-<%= relay.id %>"><%= l('installPackageHint') %></p><% } %>
+                                            </div>
+                                        </span>
                                         <span data-relay-control aria-label="<%= l('install') %>" aria-describedby="relay-refresh-<%= relay.id %>"><button type="button" class="btn btn-sm btn-primary" disabled data-install-url="<%= relayPath(relay.id) %>/install"
                                                 data-node-id="<%= relay.id %>" data-node-name="<%= relay.name %>" aria-haspopup="dialog"
                                                 aria-describedby="install-profile-<%= relay.id %><%= source === 'db' ? ` install-packages-${relay.id}` : '' %>"><%= l('install') %></button></span>

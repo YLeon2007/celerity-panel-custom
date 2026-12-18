@@ -36,6 +36,8 @@ test('all grant sources and permissions render in EN, RU and ZH; a registry fail
             assert.equal(card.includes(hint), i !== 0);
             assert.equal(card.includes(packageHint), i === 1);
             if (i === 1) assert.ok(card.includes(`aria-describedby="install-profile-${relayId} install-packages-${relayId}"`));
+            // Install notes live in a collapsed hint next to the button, not as inline paragraphs.
+            if (i !== 0) assert.match(card, new RegExp(`class="l2tp-hint"[\\s\\S]*?l2tp-hint-toggle[\\s\\S]*?l2tp-hint-body" role="tooltip"[\\s\\S]*?id="install-profile-${relayId}"`));
             assert.equal(card.includes('href="/panel/nodes"'), i !== 0);
         }
         for (const text of [copy.db, copy.env, copy.none, copy.envReadOnly, copy.verifyInstructions, copy.confirmInstructions]) {
