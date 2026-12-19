@@ -24,6 +24,7 @@ RUN = Path('/run/c3-testb')
 ROLES = dict(zip(('P', 'R1', 'R2', 'A', 'B'), (f'10.77.57.{i}' for i in range(2, 7))))
 ASSETS = {'bin': ('/usr/local/bin/xray', 0o755), 'geoip': ('/usr/local/share/xray/geoip.dat', 0o644),
           'geosite': ('/usr/local/share/xray/geosite.dat', 0o644)}
+XRAY_ASSET_LINKS = {name: Path('../share/xray')/name for name in ('geoip.dat', 'geosite.dat')}
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C', 'HOME': '/root'}
 PANEL_WORKER = RUN/'panel.py'
 PANEL_PAYLOAD = Path('/var/lib/c3-testb-panel.zip')
@@ -220,6 +221,12 @@ def install(tar, manifest, worker, root=Path('/')):
             put(path, iter(lambda: data.read(262144), b''), mode, sha if name == 'panel_payload' else None)
         need(name == 'panel_payload' or digest(path) == sha, 'SEED_DIGEST:' + name)
     need(tar.next() is None, 'SEED_TRAILING_MEMBER')
+    # Plain SSH has no service environment. The pinned Xray resolves default
+    # geodata next to its executable. Alias only the two verified seed assets.
+    for name, target in XRAY_ASSET_LINKS.items():
+        link = root/'usr/local/bin'/name
+        need(link.parent.resolve() == link.parent, 'SEED_ASSET_LINK_PARENT')
+        link.symlink_to(target)
     put(root/str(RUN/'worker.py').lstrip('/'), (worker,), 0o600)
     put(root/str(RUN/'manifest.json').lstrip('/'), (json.dumps(manifest).encode(),), 0o600)
 
@@ -310,6 +317,10 @@ def observe(nonce):
         # again before unpack. The SSH witness checks identity/metadata here.
         files[name] = manifest['files'][name][1] if name == 'panel_payload' else digest(path)
         need([st.st_size, files[name]] == manifest['files'][name], 'GUEST_FILE_DRIFT:' + name)
+    for name, target in XRAY_ASSET_LINKS.items():
+        link = Path('/usr/local/bin')/name
+        need(link.is_symlink() and link.readlink() == target and
+             link.resolve(strict=True) == Path('/usr/local/share/xray')/name, 'SEED_ASSET_LINK:' + name)
     xray = slot(role)
     props = cmd('/usr/bin/systemctl', 'show', '-p', 'LoadState,FragmentPath,ActiveState,MainPID', f'{xray}.service')
     need(dict(line.split('=', 1) for line in props.decode().splitlines()) == {

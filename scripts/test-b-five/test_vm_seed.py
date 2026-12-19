@@ -129,6 +129,11 @@ vm.l.save(vm.WORK/'fixture-seeds.json', {'data':data, 'inodes':list(tracked.valu
                     filename = root/'usr/local'/('bin' if name == 'xray' else 'share/xray')/name
                     self.assertEqual(l.digest(filename), native.ASSETS[name])
                     self.assertEqual(stat.S_IMODE(filename.parent.stat().st_mode), 0o755)
+                    if name != 'xray':
+                        link = root/'usr/local/bin'/name
+                        self.assertTrue(link.is_symlink())
+                        self.assertEqual(link.readlink(), Path('../share/xray')/name)
+                        self.assertEqual(link.resolve(), filename)
                 self.assertEqual((root/'etc/systemd/system'/f'{g.slot(role)}.service').read_bytes(), source[g.slot(role)])
                 main = root/'usr/local/etc/xray/config.json'
                 if role in ('A', 'B'):

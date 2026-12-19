@@ -89,17 +89,20 @@ STAGE_TRACE = rb'''
             const step = match && Number(match[2])===exit ? match[1] : 'ssh-or-guard';
             const text = step==='xray-test' ? raw.slice(0,match.index) : null;
             const sensitive = /-----BEGIN [^-\n]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+\S|\b(?:password|psk|privateKey|secret|cookie|token|authorization)\s*["']?\s*[:=]\s*\S|\b(?:vless|vmess|trojan|ss):\/\//i;
-            const payload = text===null ? null : Buffer.from(sensitive.test(text) ? '[redacted]' : text);
-            const stderr = payload===null ? null : new TextDecoder().decode(payload.subarray(0,2048),{stream:true});
+            const redact=value=>Buffer.from(sensitive.test(value) ? '[redacted]' : value);
+            const bounded=buf=>buf===null ? null : new TextDecoder().decode(buf.subarray(0,2048),{stream:true});
+            const payload = text===null ? null : redact(text);
+            const stdout = step==='xray-test' && exit!==0 && typeof result?.stdout==='string' ? redact(result.stdout) : null;
             console.warn('[WARN] [TESTB_REBUILD_STAGE] '+JSON.stringify({
                 role: ({'10.77.57.2':'P','10.77.57.3':'R1','10.77.57.4':'R2','10.77.57.5':'A','10.77.57.6':'B'})[node.ip]
                    ?? (/^(P|R1|R2|A|B)$/.test(node.name) ? node.name : null),
-                profile,account,step,exit,stderr,stderrTruncated:payload!==null && payload.length>2048,
+                profile,account,step,exit,stderr:bounded(payload),stderrTruncated:payload!==null && payload.length>2048,
+                stdout:bounded(stdout),stdoutTruncated:stdout!==null && stdout.length>2048,
             }));
         } catch { /* A diagnostic never changes the staging result. */ }
     };
     try {
-        await check(`set -eu; umask 077; step=paths; trap 'rc=$?; printf "\\nTESTB_STAGE:%s:%s\\n" "$step" "$rc" >&2; exit "$rc"' 0; test ! -L ${dir}; test ! -L ${path}; step=layout; ${layout}; step=write; (set -C; cat > ${file}); step=xray-test; /usr/local/bin/xray run -test -config ${file} >/dev/null`,bytes,true,account,undefined,reportStage);
+        await check(`set -eu; umask 077; step=paths; trap 'rc=$?; printf "\\nTESTB_STAGE:%s:%s\\n" "$step" "$rc" >&2; exit "$rc"' 0; test ! -L ${dir}; test ! -L ${path}; step=layout; ${layout}; step=write; (set -C; cat > ${file}); step=xray-test; /usr/local/bin/xray run -test -config ${file}`,bytes,true,account,undefined,reportStage);
     } catch (error) { if(!gotStageResult)reportStage(null); throw error; }
 '''
 LOG_LINES = 200

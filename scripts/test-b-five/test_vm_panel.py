@@ -43,7 +43,7 @@ async function run(command, options, write, onExec) {
   if(command.startsWith('systemctl show -p LoadState'))return {code:0,stderr:'',stdout:'loaded'};
   if(command.startsWith('systemctl show -p ExecStart'))return {code:0,stderr:'',stdout:'path=/usr/local/bin/xray ; -config '+paths.main+' ;'};
   const native=command.replace('/usr/local/bin/xray run -test -config '+file,
-     kind==='bad' ? "node -e 'process.stderr.write(\\\"x\\\".repeat(2200));process.exit(7)'" : '/bin/true');
+     kind==='bad' ? "node -e 'process.stderr.write(\\\"x\\\".repeat(2200));console.log(\\\"xray failure\\\");process.exit(7)'" : '/bin/true');
   const result=cp.spawnSync('/bin/sh',['-c',native],{input:options.stdin,encoding:'utf8'});
   return {code:result.status,stderr:result.stderr,stdout:result.stdout};
 }
@@ -64,6 +64,7 @@ for (kind of ['bad','collision','good']) {
                          [('A','main','xray-test',7),('A','main','write',2),('A','main','xray-test',0)])
         self.assertEqual(len(rows[0]['stderr'].encode()), 2048)
         self.assertTrue(rows[0]['stderrTruncated']); self.assertIsNone(rows[1]['stderr'])
+        self.assertEqual(rows[0]['stdout'], 'xray failure\n')
 
     def test_disposable_rebuild_trace_preserves_the_reply_and_source_line_numbers(self):
         with tempfile.TemporaryDirectory() as d:
