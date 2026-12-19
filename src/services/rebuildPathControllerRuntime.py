@@ -360,11 +360,9 @@ class Selection:
                 began = self.passing_since.get(primary['pathId'])
                 if began is not None and now - began >= self.group['returnDelaySec']:
                     return primary['tag']
-                # Clearing a live reserve would expose the primary-only default,
-                # bypassing the hold even without an explicit primary override.
-                if current == reserve['tag'] or checks[reserve['pathId']]:
-                    return reserve['tag']
-                return None
+                # Keep the chosen reserve even after Xray forgets its override.
+                # Sending None would expose the primary before the return gate.
+                return reserve['tag']
         # A missing previously confirmed override is expected on Xray restart.
         # Prefer the last confirmed path if it still works and retain hysteresis.
         active = self.by_tag.get(current)

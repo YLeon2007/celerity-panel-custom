@@ -155,6 +155,8 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
 
         with redirect_stdout(io.StringIO()):
             for i in range(16):
+                if i == 5:
+                    api.target = None  # Xray lost the override during the dwell.
                 row = await runtime.observe(selector, api, check, lambda: i * 0.625)
                 self.assertEqual(row['activePathId'], 'reserve')
             row = await runtime.observe(selector, api, check, lambda: 10)
