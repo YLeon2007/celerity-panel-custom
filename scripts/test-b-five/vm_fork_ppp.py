@@ -574,26 +574,35 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
                 _native(cutoff, 6, SYSTEMCTL, '--no-ask-password', 'stop', unit)
                 need(_inactive(cutoff, unit), 'UNIT_STOP_UNVERIFIED')
 
+            def diagnose(unit, fault):
+                if retain is not None:
+                    try:
+                        _lac_start_diagnostic(unit, str(fault), min(deadline, time.monotonic()+scaled(8)), private, retain)
+                    except (RuntimeError, OSError, ValueError, sp.SubprocessError):
+                        record({'kind':'fork-ppp-unit-diagnostic-unavailable'})
+
             def start(unit):
                 gate()
                 remaining = int(_remaining(deadline, 900))
-                record({'kind':'fork-ppp-lac-unit-intent','phase':'ipsec' if unit == IPSEC_UNIT else 'xl2tpd'})
+                phase = 'ipsec' if unit == IPSEC_UNIT else 'xl2tpd'
+                record({'kind':'fork-ppp-lac-unit-intent','phase':phase})
                 try:
                     _native(deadline, 18 if unit == IPSEC_UNIT else 5, *_systemd_argv(unit, remaining, paths))
                     identity = _invocation(_service(deadline, unit), unit)
                 except Hold as fault:
-                    if retain is not None:
-                        try:
-                            _lac_start_diagnostic(unit, str(fault), min(deadline, time.monotonic()+scaled(8)), private, retain)
-                        except (RuntimeError, OSError, ValueError, sp.SubprocessError):
-                            record({'kind':'fork-ppp-unit-diagnostic-unavailable'})
+                    diagnose(unit, fault)
                     raise
                 running.callback(stop, unit, identity)
                 owned[unit] = identity
+                record({'kind':'fork-ppp-lac-unit-ready','phase':phase})
 
             start(IPSEC_UNIT)
             ike_end = min(deadline, time.monotonic()+scaled(25))
-            _wait(ike_end, gate, lambda: _ipsec_ready(ike_end), bool)
+            try:
+                _wait(ike_end, gate, lambda: _ipsec_ready(ike_end), bool)
+            except Hold as fault:
+                diagnose(IPSEC_UNIT, fault)
+                raise
             start(XL_UNIT)
             link_end = min(deadline, time.monotonic()+scaled(25))
             def fifo():

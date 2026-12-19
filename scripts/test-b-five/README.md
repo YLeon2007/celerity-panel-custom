@@ -28,7 +28,7 @@ The exercise leaves `vm/activation-progress.jsonl` and the typed native receipts
 
 `vm/panel-http-errors.jsonl` preserves only the bounded public error projection, including `error.code`, `error.check` and a redacted `message` when the panel sends one. The stock L2TP Install error DTO does not send a message.
 
-If the local P-side LAC unit fails its start/readback, `vm/fork-ppp-unit.json` retains the unit name, selected `systemctl show` fields, bounded and redacted journal tails (the LAC unit and stock VPN units), kernel `DENIED` messages, `ip link`, the stock xl2tpd runtime directory, and PPP/module/pid-cap observations. The report crosses the original nonce-bound evidence channel before cleanup and never includes config or credentials.
+If the local P-side LAC unit fails its start/readback or the IPsec association wait reaches HOLD, `vm/fork-ppp-unit.json` retains the unit name, selected `systemctl show` fields, bounded and redacted journal tails (the LAC unit and stock VPN units), kernel `DENIED` messages, `ip link`, the stock xl2tpd runtime directory, and PPP/module/pid-cap observations. The report crosses the original nonce-bound evidence channel before cleanup and never includes config or credentials.
 
 The fixture creates exclusive root-owned 0600 P-guest files under `/etc/ipsec.d` and `/etc/strongswan.d` without modifying the stock files or AppArmor policy. `c3-testb-lac-ipsec.service` reports readiness only when `ipsec statusall` confirms the charon daemon and the fixture connection. Its supervisor exits nonzero on premature starter exit, even when starter returns zero. Verified shutdown removes the fixture's own inodes; a failed run leaves disposal to the original VM owner. No PSK enters argv, environment, seed media, or evidence.
 

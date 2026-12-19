@@ -224,6 +224,7 @@ class NativeBoundaryTest(unittest.TestCase):
 
     def test_missing_ike_readback_never_starts_xl2tp_or_dials(self):
         calls = []
+        capture = unittest.mock.Mock(side_effect=lambda *_: calls.append(('diagnostic',)))
         identity = dict(ActiveState='active',SubState='running',MainPID='123',InvocationID='a'*32,
                         ControlGroup='/system.slice/'+ppp.IPSEC_UNIT)
         def native(deadline,timeout,*args,**kwargs):
@@ -241,15 +242,19 @@ class NativeBoundaryTest(unittest.TestCase):
             patch.object(ppp,'_inactive',return_value=True), patch.object(ppp.os.path,'lexists',return_value=False),
             patch.object(ppp,'_native',side_effect=native), patch.object(ppp,'_service',return_value=identity),
             patch.object(ppp,'_wait',side_effect=wait),
+            patch.object(ppp,'_lac_start_diagnostic',capture),
         ):
             with self.assertRaisesRegex(ppp.Hold,'DEADLINE'):
                 with ppp._dial(SimpleNamespace(p_boot='p',p_dmi='p'),lambda:None,time.monotonic()+80,
-                               'a'*32,'b'*32,'10.255.40.11','10.255.40.1',lambda _:None):
+                               'a'*32,'b'*32,'10.255.40.11','10.255.40.1',lambda _:None,self.fail):
                     self.fail('caller ran with no observed IKE state')
         systemd = [arg for arg in calls if arg[0].endswith('/systemd-run')]
         self.assertEqual(len(systemd), 1)
         self.assertIn('--unit='+ppp.IPSEC_UNIT, systemd[0])
         self.assertIn((ppp.SYSTEMCTL,'--no-ask-password','stop',ppp.IPSEC_UNIT), calls)
+        capture.assert_called_once()
+        self.assertEqual(capture.call_args.args[:2], (ppp.IPSEC_UNIT,'FORK_PPP_DEADLINE'))
+        self.assertLess(calls.index(('diagnostic',)), calls.index((ppp.SYSTEMCTL,'--no-ask-password','stop',ppp.IPSEC_UNIT)))
         self.assertFalse(any('connect-lac' in argv for argv in calls))
 
 
