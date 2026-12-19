@@ -869,7 +869,7 @@ class Witness:
                 if str(exc)!='SIMPLE_FORK_TRAFFIC_OVERRIDE_RACE':
                     raise
                 time.sleep(min(.025,left(end)))
-        self.f.keep({'kind':'route','group':group_id,'generation':gen,'status':st,'nativeRpcReply':rpc,
+        self.f.keep({'kind':'route','group':group_id,'generation':gen,'status':st,'nativeRpcSha256':digest(rpc.encode('ascii')),
                      'boot':self.f.rows['P']['boot']},end,repeat=True)
         return RouteSample(group_id,digest(encode(gen)),obs,switched,st['activePathId'],
                            st['paths'][0]['ok'],st['paths'][1]['ok'])

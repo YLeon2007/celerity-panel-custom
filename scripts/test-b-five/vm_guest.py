@@ -112,6 +112,8 @@ def check_evidence(pin, raw):
     proof = json.loads(raw)
     need(type(proof) is dict and type(proof.get('kind')) is str and proof.get('kind') in EVIDENCE_KEYS and
          proof.keys() == EVIDENCE_KEYS[proof['kind']], 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
+    if proof['kind'] == 'route':
+        need(literal(SHA, proof['nativeRpcSha256']), 'PANEL_ACTIVATION_NATIVE_RPC_PIN')
     # These producers carry typed socket/profile projections, never payloads,
     # private keys, raw access lines or panel authentication material.
     fields = [proof]

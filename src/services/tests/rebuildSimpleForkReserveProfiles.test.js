@@ -179,6 +179,15 @@ test('exposes exactly one primary-first balancer and four isolated loopback prob
     assert.deepEqual(p.inbounds.slice(0, prior.inbounds.length), prior.inbounds);
 });
 
+test('the profile never allocates the stock health destination as a new probe listener', () => {
+    const input = fixture();
+    const anchor = input.stock.links.find(row => row._id === ANCHOR);
+    anchor._id = '000000000000000000002478'; // First primary Geo candidate hashes to 25400.
+    const { probes } = composeSimpleForkReserveProfiles(input);
+    assert.equal(probes[0].probePort, 25401);
+    assert.ok(probes.every(row => row.probePort !== 25400));
+});
+
 test('refuses to treat a successful HTTPS connection as evidence when untouched R1 may select another exit', () => {
     const wrong = fixture();
     wrong.probeTargets[B].address = '198.51.100.42'; // GeoIP wins ahead of B's default.

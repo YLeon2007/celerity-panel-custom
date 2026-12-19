@@ -250,6 +250,7 @@ function composeSimpleForkReserveProfiles({ stock, reserveLinks, probeTargets })
 
     const probes = [], rules = [];
     const reserved = ports.get(portal.id);
+    reserved.add(25400); // Preserve the stock health destination reserved by the native writer.
     const paths = [primaryTag, reserveTag].map((tag, priority) => {
         const pathId = priority ? 'reserve' : 'primary';
         const probePorts = endpoints.map(endpoint => {

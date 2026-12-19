@@ -55,6 +55,23 @@ class AssembleTests(unittest.TestCase):
             e.run(session,context)
         session.bind_observer.assert_not_called()
 
+    def test_route_witness_emits_the_exact_serial_evidence_shape(self):
+        runtime = e.traffic
+        sent = []
+        def keep(row, deadline, repeat=False):
+            raw = runtime.encode(row)
+            self.assertEqual(g.check_evidence(sha256(raw).hexdigest(),raw),'route')
+            sent.append(row)
+        anchor = '1'*24
+        fixture = SimpleNamespace(rt=None,deadline=lambda _:10,keep=keep,rows={'P':{'boot':'2'*36}})
+        witness = runtime.Witness(fixture,SimpleNamespace(plan=SimpleNamespace(anchor=anchor,dwell_seconds=10)),None)
+        witness.enrolled = True
+        status = {'activePathId':'reserve','paths':[{'ok':False},{'ok':True}]}
+        with patch.object(runtime,'guest'), patch.object(runtime,'route_read',return_value=({},status,'local fixture read',7,6)):
+            self.assertEqual(witness.route(anchor,10,5).active,'reserve')
+        self.assertEqual(sent[0]['nativeRpcSha256'],sha256(b'local fixture read').hexdigest())
+        self.assertNotIn('nativeRpcReply',sent[0])
+
 
 if __name__ == '__main__':
     unittest.main()

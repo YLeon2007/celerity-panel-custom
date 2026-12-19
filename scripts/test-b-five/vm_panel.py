@@ -317,6 +317,7 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
     end = time.monotonic() + timeout
     phase_end = end
     stage = 'STATE'
+    health_state = 'NO_REPLY'
     run_uid = 65534 if os.geteuid() == 0 else None
 
     def directory(path):
@@ -328,7 +329,7 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
     def budget(cap):
         need(not cancelled(), 'PANEL_CANCELLED')
         left = min(cap, phase_end - time.monotonic())
-        need(left > 0, 'PANEL_TIMEOUT_'+stage)
+        need(left > 0, 'PANEL_TIMEOUT_'+stage+('_'+health_state if stage == 'HEALTH' else ''))
         return left
 
     def enter(label):
@@ -425,11 +426,31 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
         enter('HEALTH')
         phase_end = health_deadline(time.monotonic(), end)
         def health():
-            status, _, body = call('/health')
-            if status != 200:
+            nonlocal health_state
+            try:
+                status, _, body = call('/health')
+            except ConnectionRefusedError:
+                health_state = 'NO_LISTENER'
                 return False
-            report = json.loads(body)
-            return report.get('status') == 'ok' and report.get('cache', {}).get('connected') is True
+            except TimeoutError:
+                health_state = 'HTTP_STALLED'
+                return False
+            except (OSError, http.client.HTTPException):
+                health_state = 'HTTP_UNPROVED'
+                return False
+            if status != 200:
+                health_state = 'NOT_200'
+                return False
+            try:
+                report = json.loads(body)
+                cache = report.get('cache', {}) if type(report) is dict else None
+                if type(cache) is not dict:
+                    raise ValueError()
+            except (ValueError, RecursionError):
+                health_state = 'REPLY_INVALID'
+                return False
+            health_state = 'CACHE_UNREADY' if cache.get('connected') is not True else 'APP_UNREADY'
+            return report.get('status') == 'ok' and cache.get('connected') is True
         await_respond(health)
         budget(1)
         phase_end = end
