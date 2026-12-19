@@ -10,9 +10,10 @@ const { keyEnvelopeField, linkSnapshot, linkSnapshotBytes } = require('./rebuild
 const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { withoutNodeTelemetry } = require('./rebuildMainPublicationEvidence');
 const { createAppliedLinkScopeSnapshot, UNPROVED } = require('./rebuildShortLinkScope');
-const { planRelayReserveTopology, hasPinnedPrimaryPath } = require('./rebuildRelayReserveTopology');
+const { hasPinnedPrimaryPath } = require('./rebuildRelayReserveTopology');
 const { controllerConfigs, familyTag } = require('./rebuildPathProfiles');
 const { groupReceipt } = require('./rebuildPathCutover');
+const { composeSimpleForkReserveProfiles } = require('./rebuildSimpleForkReserveProfiles');
 
 const VERSION = 'rebuild-relay-reserve-scope-v1';
 const desiredField = 'rebuildRelayReserve';
@@ -93,14 +94,16 @@ function stockGraphs({ nodes, links, linkId }) {
         if (rowId(row) !== linkId) need(row[desiredField] == null && row[appliedField] == null &&
             (row.rebuildDesiredEdited === undefined || row.rebuildDesiredEdited === false));
     }
-    const attached = compileRebuildGraph({ nodes, links: withBranch, refuseAmbiguousDefault: true });
-    const topology = planRelayReserveTopology(attached).get(linkId);
+    const attached = compileRebuildGraph({ nodes, links: withBranch, refuseAmbiguousDefault: true, allowSimpleFork: true });
+    const topology = attached.relayReserves.get(linkId);
     need(topology);
     const { portalId, reserveRelayId, reserveIngress, reserveExit, primaryRelayId, primaryExit } = topology;
     need((reserveIngress.link.priority ?? 100) > (anchor.priority ?? 100));
-    const ownedLinkIds = [reserveIngress.id, reserveExit.id];
+    const simple = !!topology.reserveGeoExit;
+    const ownedLinkIds = [reserveIngress.id, reserveExit.id, ...(simple ? [topology.reserveGeoExit.id] : [])];
     need(attached.relayReserves.size === 1 && attached.byNodeId.size === cards.size && attached.byLinkId.size === edges.size);
-    const sibling = stockSibling(attached, topology);
+    if (simple) need(cards.size === 5 && edges.size === 6 && links.every(row => row[probeField] == null));
+    const sibling = simple ? undefined : stockSibling(attached, topology);
     const primaryDual = primaryExit.link.dualStack === true;
     if (primaryDual) {
         const receipt = groupReceipt(primaryExit.link);
@@ -118,7 +121,7 @@ function stockGraphs({ nodes, links, linkId }) {
         if (row !== anchor) return row;
         const projected = { ...row };
         delete projected[desiredField];
-        if (removing) projected[probeField] = edges.get(primaryExit.id)._id;
+        if (removing && !simple) projected[probeField] = edges.get(primaryExit.id)._id;
         return projected;
     });
     const detached = compileRebuildGraph({ nodes, links: withoutBranch, refuseAmbiguousDefault: true });
@@ -131,7 +134,7 @@ function stockGraphs({ nodes, links, linkId }) {
             hasPinnedPrimaryPath(portal, primaryIngress, graph.byLinkId.get(primaryExit.id))) &&
             graph.byNodeId.get(primaryRelayId).defaultLink?.id === primaryExit.id);
     }
-    return { topology, ownedLinkIds, adding, withBranch, withoutBranch, primaryDual, sibling };
+    return { topology, ownedLinkIds, adding, withBranch, withoutBranch, primaryDual, sibling, simple };
 }
 
 function opening(input) {
@@ -148,9 +151,10 @@ function opening(input) {
 // select the pre-add snapshot. Any live idle read then targets only reserveId.
 function relayReserveOpening(input) {
     try {
-        const { snapshotNodes, snapshotLinks, topology: { reserveRelayId, portalId, gatewayId }, adding } = opening(input);
+        const { snapshotNodes, snapshotLinks, topology: { reserveRelayId, portalId, gatewayId, primaryRelayId, geoGatewayId }, adding, simple } = opening(input);
         return { snapshotNodes, snapshotLinks, reserveId: reserveRelayId, needsIdlePins: adding,
-            roles: new Map([[gatewayId, 'gateway'], [reserveRelayId, 'reserve'], [portalId, 'portal']]) };
+            ...(simple && { simple: true, primaryRelayId, gatewayId, geoGatewayId }),
+            roles: new Map([[gatewayId, 'gateway'], ...(simple ? [[geoGatewayId, 'gateway']] : []), [reserveRelayId, 'reserve'], [portalId, 'portal']]) };
     } catch { throw refusal(); }
 }
 
@@ -317,6 +321,96 @@ function reserveSnapshotPins(snapshot, links, portalId, owned) {
     return result;
 }
 
+function planSimpleForkScope(input, shape) {
+    const { nodes, links, linkId, snapshot } = input;
+    const { snapshotNodes, snapshotLinks, adding, topology, ownedLinkIds } = shape;
+    const { portalId, primaryRelayId, reserveRelayId, gatewayId, geoGatewayId, primaryExit,
+        primaryGeoExit, reserveIngress, reserveExit, reserveGeoExit } = topology;
+    const frozenTargets = adding ? input.probeTargets : snapshot.simpleForkProbeTargets;
+    if (!frozenTargets) throw Object.assign(new Error('REBUILD_SIMPLE_FORK_PROBE_UNPROVED'), { code: 'REBUILD_SIMPLE_FORK_PROBE_UNPROVED' });
+    if (adding) need(!Object.hasOwn(snapshot, 'simpleForkProbeTargets'));
+    need(!Object.hasOwn(snapshot, 'relayReserveSourcePins'));
+    const { attached, detached } = preparedProfiles(input, shape);
+    const { affectedNodeIds, ...stock } = detached;
+    const strip = row => {
+        const fields = Object.getOwnPropertyDescriptors(row);
+        for (const field of [desiredField, appliedField, ownerField, probeField]) delete fields[field];
+        return Object.create(Object.getPrototypeOf(row), fields);
+    };
+    const reserveLinks = attached.links.filter(row => ownedLinkIds.includes(rowId(row))).map(strip);
+    const idlePins = independentIdlePins(input.idlePins, adding, reserveRelayId);
+    const independent = [...snapshot.profiles, ...idlePins].sort((a, b) => slot(a).localeCompare(slot(b)));
+    const predecessorSnapshot = Object.fromEntries(snapshotFields.map(key => [key, snapshot[key]]));
+    const prove = controlPlaneAddresses => {
+        const composition = { ...stock, links: stock.links.map(strip), controlPlaneAddresses };
+        const projection = composeSimpleForkReserveProfiles({ stock: composition, reserveLinks, probeTargets: frozenTargets });
+        const before = adding ? projection.previousProfiles : projection.profiles;
+        const after = adding ? projection.profiles : projection.previousProfiles;
+        const oldIndex = profileIndex(before, nodes), newIndex = profileIndex(after, nodes);
+        const readback = observedLinks => createAppliedLinkScopeSnapshot({ nodes: snapshotNodes,
+            links: observedLinks, observed: snapshot.profiles, composition: { ...composition, nodes: snapshotNodes },
+            candidates: before.filter(row => !adding || row.nodeId !== reserveRelayId) });
+        const originals = adding ? [snapshotLinks, snapshotLinks.map(row => rowId(row) === linkId ?
+            { ...row, [desiredField]: null } : row)] : [snapshotLinks];
+        if (!originals.some(rows => {
+            try { return equal(readback(rows), predecessorSnapshot); } catch { return false; }
+        }) || independent.length !== oldIndex.size || independent.some(pin =>
+            digest(json(oldIndex.get(slot(pin))) + (pin.installBaseMainSha256 === undefined ? '' : '\n')) !== pin.sha256)) return null;
+        return { composition, projection, oldIndex, newIndex };
+    };
+    const admitted = prove(detached.controlPlaneAddresses) ?? (input.controlPlaneWithoutReserve && prove(input.controlPlaneWithoutReserve));
+    need(admitted);
+    const { composition, projection, oldIndex, newIndex } = admitted;
+    // R2 must listen before either gateway adds its dialer. Mutate the
+    // portal last on Add and first on Remove. R1 never gets a writer.
+    const order = [`${reserveRelayId}:main`, `${gatewayId}:bridge`, `${geoGatewayId}:bridge`, `${portalId}:main`];
+    const profiles = independent.map(pin => {
+        const key = slot(pin), a = oldIndex.get(key), b = newIndex.get(key);
+        const changed = json(a) !== json(b);
+        need(changed === order.includes(key) && (!changed || pin.installBaseMainSha256 === undefined));
+        return Object.freeze({ nodeId: pin.nodeId, profile: pin.profile, beforeSha256: pin.sha256,
+            afterSha256: changed ? sha(b) : pin.sha256 });
+    });
+    const changed = new Map(profiles.filter(row => row.beforeSha256 !== row.afterSha256).map(row => [slot(row), row]));
+    const direction = adding ? 'add' : 'remove';
+    const startup = (adding ? order : [...order].reverse()).map(key => changed.get(key));
+    need(startup.every(Boolean) && startup.every(row => row.nodeId !== primaryRelayId));
+    const expectedController = projection.controllerConfigs.get(portalId);
+    const controller = { nodeId: portalId, prior: adding ? null : expectedController, desired: adding ? expectedController : null };
+    const binding = fingerprint({ version: 'simple-fork-scope-v1', direction, linkId, snapshot, idlePins, profiles, controller,
+        cards: nodes.map(row => [rowId(row), fingerprint(withoutNodeTelemetry(row))]).sort(),
+        links: links.map(row => [rowId(row), fingerprint(row), row.status, row.rebuildDesiredEdited]).sort() });
+    const plan = { simple: true, direction, linkId, primaryExitLinkId: primaryExit.id, snapshotId: snapshot._id, binding,
+        ownedLinkIds: Object.freeze(ownedLinkIds), nodeIds: Object.freeze(startup.map(row => row.nodeId).sort()),
+        profiles: Object.freeze(profiles), changedProfiles: Object.freeze([...changed.values()]), startup: Object.freeze(startup),
+        rollback: Object.freeze([...startup].reverse().map(({ beforeSha256, afterSha256, ...row }) =>
+            Object.freeze({ ...row, beforeSha256: afterSha256, afterSha256: beforeSha256 }))) };
+    const probeInbounds = projection.probes.map(({ pathId, gatewayId, probePort, address }) => Object.freeze({
+        tag: `rebuild-simple-fork-probe-${linkId}-${pathId}-${gatewayId}`, port: probePort, listen: '127.0.0.1',
+        protocol: 'dokodemo-door', settings: Object.freeze({ address, port: 443, network: 'tcp' }),
+    }));
+    Object.defineProperties(plan, { controller: { value: controller }, probeInbounds: { value: Object.freeze(probeInbounds) },
+        changedProfileBytes: { value(nodeId, profile) {
+            const key = slot({ nodeId, profile });
+            need(changed.has(key));
+            return { before: Buffer.from(json(oldIndex.get(key))), after: Buffer.from(json(newIndex.get(key))) };
+        } }, replacementScope: { value(role, dir, nodeId) {
+            return { kind: 'simple-fork-reserve', role, direction: dir, anchorLinkId: linkId, primaryExitLinkId: primaryExit.id,
+                primaryGeoExitLinkId: primaryGeoExit.id, reserveIngressLinkId: reserveIngress.id, reserveExitLinkId: reserveExit.id,
+                geoOutboundLinkId: reserveGeoExit.id, defaultGatewayId: gatewayId, geoGatewayId,
+                ...(role === 'gateway' && { gatewayId: nodeId }), ...(role === 'portal' && { hotPortal: true }) };
+        } }, successorSnapshot: { value(settledLinks, observed) {
+            const nextNodes = adding ? nodes : nodes.filter(row => rowId(row) !== reserveRelayId);
+            const nextPins = observed.filter(row => adding || row.nodeId !== reserveRelayId);
+            const nextProfiles = (adding ? projection.profiles : projection.previousProfiles)
+                .filter(row => adding || row.nodeId !== reserveRelayId);
+            const next = createAppliedLinkScopeSnapshot({ nodes: nextNodes, links: settledLinks, observed: nextPins,
+                composition: { ...composition, nodes: nextNodes }, candidates: nextProfiles });
+            return adding ? { ...next, simpleForkProbeTargets: structuredClone(frozenTargets) } : next;
+        } } });
+    return Object.freeze(plan);
+}
+
 // Pure proof. The caller owns the complete DB/lock inventory and supplies
 // both idle pins from independent, identity-bound observations. This plans
 // stock physical artifacts with the subscriber route pinned in both graphs.
@@ -324,6 +418,7 @@ function planRelayReserveScope(input) {
     try {
         const { nodes, links, linkId, snapshot } = input;
         const shape = opening(input);
+        if (shape.simple) return planSimpleForkScope(input, shape);
         const { snapshotNodes, snapshotLinks, adding, topology, ownedLinkIds, primaryDual, sibling } = shape;
         const { reserveRelayId, portalId, gatewayId, primaryExit, reserveIngress, reserveExit } = topology;
         let { attached, detached } = preparedProfiles(input, shape);
@@ -480,7 +575,10 @@ function planRelayReserveScope(input) {
             return result;
         } } });
         return Object.freeze(plan);
-    } catch { throw refusal(); }
+    } catch (cause) {
+        if (cause?.code === 'REBUILD_SIMPLE_FORK_PROBE_UNPROVED') throw cause;
+        throw refusal();
+    }
 }
 
 module.exports = { relayReserveOpening, planRelayReserveScope, reserveSnapshotPins };

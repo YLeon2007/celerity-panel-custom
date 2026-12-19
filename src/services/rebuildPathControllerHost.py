@@ -15,12 +15,13 @@ import sys
 import time
 
 from rebuildPathControllerRuntime import (DIRECTORY, FRESH_SEC, HEX24, HEX32, ISO, MAX_CONFIG, RUNTIME, XRAY,
-                                          atomic_write, config_for, decode, encode, has_relay_ids, keys, matches,
+                                          atomic_write, config_for, decode, encode, group_probe_ports, has_relay_ids, keys, matches,
                                           probe_bindings, status_for, sync_dir)
 
 # The SSH bootstrap supplies only pairs from the panel package.
 SHIPPED_ARTIFACTS: dict
 LEGACY_RELEASES: list
+CONTROLLER_RELEASE: str
 
 
 UNIT_NAME = 'c3-path-controller.service'
@@ -228,7 +229,8 @@ def inspect(boot, paths, staged=False):
                 expected_runtime, expected_unit = artifacts_for(release)
                 config_bytes = read_fixed(CONFIG, 0o644, MAX_CONFIG)
                 try:
-                    config = config_for(decode(config_bytes), allow_relay=release not in LEGACY_RELEASES)
+                    config = config_for(decode(config_bytes), allow_relay=release not in LEGACY_RELEASES,
+                                        allow_grouped=release == CONTROLLER_RELEASE)
                 except (ValueError, RecursionError) as error:
                     raise Refused('foreign') from error
                 require(config_bytes == encode(config) and read_fixed(PROGRAM, 0o644, 65536) == expected_runtime)
@@ -308,7 +310,9 @@ def main_owned_bindings(config, group):
     process = Path('/proc') / generation_before[0]
     require(os.path.samefile(process / 'exe', XRAY))
     table = probe_bindings(config)
-    expected = [table[path['probePort']] for path in group['paths']]
+    ports = group_probe_ports(group)
+    require(all(port in table for port in ports))
+    expected = [table[port] for port in ports]
     necessary = {'socket:[%d]' % inode for pair in expected for inode in pair}
     for fd in (process / 'fd').iterdir():
         try:
@@ -523,7 +527,8 @@ def request(frame):
         else:
             artifacts_for(to['release'], 'invalid')
             try:
-                to = dict(to, config=config_for(to['config'], allow_relay=to['release'] not in LEGACY_RELEASES))
+                to = dict(to, config=config_for(to['config'], allow_relay=to['release'] not in LEGACY_RELEASES,
+                                                allow_grouped=to['release'] == CONTROLLER_RELEASE))
             except ValueError as error:
                 raise Refused('invalid') from error
             preflight()

@@ -67,7 +67,7 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
     const reserveNote = h('p.hint', { id: 'nm-chain-reserve-hint' });
     reserve.setAttribute('aria-describedby', reserveNote.id);
     const clearReserve = button(text('clearReserve'), { 'data-chain-clear-reserve': '' });
-    let reserveRelayId = '';
+    let reserveRelayId = '', reserveGatewayCount = 0;
     let pending = false, consumed = false;
     const rows = h('div', { 'data-chain-rows': '' });
     const alert = h('p.nm-alert.warn', { role: 'status', hidden: true });
@@ -84,6 +84,9 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
     const linkRows = () => hops.map(hop => hop.collect());
     const eligibleReserve = () => reserveEnabled && canReserve(relays, gateways, linkRows());
     const reserveChoices = () => relayChoices.filter(([id]) => !relays.includes(id));
+    const reserveModeChanged = () => reserveRelayId && reserveGatewayCount !== gateways.length;
+    const reserveError = () => reserveModeChanged() ? 'reserveModeChanged'
+        : gateways.length > 1 ? 'forkReserveUnsupported' : 'reserveUnsupported';
     const current = () => dialog.open;
     const ready = () => portal.value && gateways.length;
 
@@ -138,10 +141,10 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
         const choices = reserveChoices();
         reserve.replaceChildren(option('', text('noReserve')), ...choices.map(([id, name]) => option(id, name)));
         reserve.value = reserveRelayId;
-        reserve.disabled = !eligible || !choices.length;
+        reserve.disabled = !eligible || !choices.length || Boolean(reserveModeChanged());
         clearReserve.hidden = !reserveRelayId;
-        reserveNote.textContent = text(gateways.length > 1 ? 'reserveSingleGateway' : !reserveEnabled ? 'reserveOff' : !eligible ? 'reserveUnsupported'
-            : !choices.length ? 'reserveUnavailable' : 'reserveHint');
+        reserveNote.textContent = text(!reserveEnabled ? 'reserveOff' : !eligible || reserveModeChanged() ? reserveError()
+            : !choices.length ? 'reserveUnavailable' : gateways.length === 2 ? 'forkReserveHint' : 'reserveHint');
     }
     function createHop(a, b) {
         const connection = connectionControls();
@@ -226,7 +229,12 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
         clearIssues();
     }
     portal.addEventListener('change', updateTopology);
-    reserve.addEventListener('change', () => { reserveRelayId = reserve.value; updateTopology(); });
+    reserve.addEventListener('change', () => {
+        if (reserve.disabled) return;
+        reserveRelayId = reserve.value;
+        reserveGatewayCount = gateways.length;
+        updateTopology();
+    });
     clearReserve.addEventListener('click', () => { reserveRelayId = ''; updateTopology(); reserve.focus(); });
     close.addEventListener('click', () => { if (!pending && current()) dialog.close(); });
     dialog.addEventListener('cancel', event => { if (pending) event.preventDefault(); });
@@ -236,8 +244,8 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
         if (!current() || pending || consumed) return;
         let body;
         try {
-            if (reserveRelayId && (!eligibleReserve() || !reserveChoices().some(([id]) => id === reserveRelayId))) {
-                setStatus(text(gateways.length > 1 ? 'reserveSingleGateway' : 'reserveUnsupported')); return;
+            if (reserveRelayId && (reserveModeChanged() || !eligibleReserve() || !reserveChoices().some(([id]) => id === reserveRelayId))) {
+                setStatus(text(reserveError())); return;
             }
             const batchId = newBatchId();
             if (!batchId) { setStatus(text('notSaved')); return; }

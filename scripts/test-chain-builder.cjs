@@ -22,7 +22,7 @@ test('relay order and gateway default determine row order; a portal can fork dir
         ],
     });
     assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G], rows,
-        reserveRelayId: RES }), { key: 'reserveSingleGateway' });
+        reserveRelayId: RES }), { key: 'forkReserveUnsupported' });
     assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G],
         rows: [rows[0], { ...fields, tunnelPort: 10087 }] }), { key: 'geoRequired' });
     assert.throws(() => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [H, G],
@@ -42,6 +42,36 @@ test('reserve evaluates both fixed reverse TCP VLESS hops, not a shared setting 
         assert.throws(() => draft([{ ...first, ...override }, last]), { key: 'reserveUnsupported' });
         assert.throws(() => draft([first, { ...last, ...override }]), { key: 'reserveUnsupported' });
     }
+});
+
+test('simple fork reserve uses the stock request fields and keeps the default and Geo gateway ordered', async () => {
+    const { buildChainDraft } = await core();
+    const request = { batchId, portalId: P, relayIds: [R], gatewayIds: [G, H], reserveRelayId: RES };
+    const rows = [{ ...fields, tunnelPort: 10086 }, { ...fields, tunnelPort: 10086, ipVersion: 6 },
+        { ...fields, tunnelPort: 10087, domains: 'geosite:example', geoip: 'de,fr' }];
+    assert.deepEqual(buildChainDraft({ ...request, rows }), { ...request, links: [
+        { ...fields, portalNodeId: P, bridgeNodeId: R, tunnelPort: 10086 },
+        { ...fields, portalNodeId: R, bridgeNodeId: G, tunnelPort: 10086, ipVersion: 6 },
+        { ...fields, portalNodeId: R, bridgeNodeId: H, tunnelPort: 10087,
+            geoRouting: { enabled: true, domains: ['geosite:example'], geoip: ['de', 'fr'] } },
+    ] });
+    for (const [row, change] of [[0, { domains: 'geosite:example' }], [1, { geoip: 'de' }],
+        [2, { domains: ' , ', geoip: ' ' }], [2, { geoip: 'de, de' }], [2, { tunnelPort: 10086 }]]) {
+        const edited = rows.map((item, i) => i === row ? { ...item, ...change } : item);
+        assert.throws(() => buildChainDraft({ ...request, rows: edited }),
+            { key: Object.hasOwn(change, 'tunnelPort') ? 'samePort' : 'forkReserveUnsupported' });
+    }
+    for (const change of [{ mode: 'forward' }, { tunnelTransport: 'grpc' }, { tunnelProtocol: 'vmess' }, { dualStack: true }]) {
+        for (const row of rows.keys()) {
+            const edited = rows.map((item, i) => i === row ? { ...item, ...change } : item);
+            assert.throws(() => buildChainDraft({ ...request, rows: edited }), { key: 'forkReserveUnsupported' });
+        }
+    }
+    assert.throws(() => buildChainDraft({ ...request, relayIds: [R, S], rows: [rows[0], ...rows] }),
+        { key: 'forkReserveUnsupported' });
+    assert.throws(() => buildChainDraft({ ...request, gatewayIds: [G, H, id(7)], rows: [...rows, rows[2]] }),
+        { key: 'forkReserveUnsupported' });
+    assert.throws(() => buildChainDraft({ ...request, rows, reserveRelayId: R }), { key: 'forkReserveUnsupported' });
 });
 
 test('TCP and mKCP UDP may share a numeric port at the same listener', async () => {

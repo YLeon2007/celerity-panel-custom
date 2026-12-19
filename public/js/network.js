@@ -417,7 +417,11 @@
         }
         let stopped;
         const previewId = report?.previewId, consent = report?.acceptClientChanges;
-        const options = { report, removing: payload.remove === true, lookupNode: id => _allNodes.get(id) };
+        const edge = payload.linkId && cy?.getElementById?.(`link-${payload.linkId}`)?.data();
+        const desiredFork = Boolean(edge?.rebuildRelayReserve?.geoOutboundLinkId);
+        const appliedFork = Boolean(edge?.rebuildAppliedRelayReserve?.geoOutboundLinkId);
+        const requireReserveRestart = payload.remove !== true && desiredFork !== appliedFork;
+        const options = { report, removing: payload.remove === true, linkId: payload.linkId, requireReserveRestart, lookupNode: id => _allNodes.get(id) };
         const onStop = message => { stopped = message; };
         const approved = options.removing ? await preview.confirmRemove?.(options, onStop)
             : typeof preview.confirmDeploy === 'function' ? await preview.confirmDeploy(options, onStop) : await preview.confirmReport(options, onStop);
@@ -425,13 +429,18 @@
         if (options.removing && stopped === previewLabels.cancelled && report?.clientChangesConfirmable === true) {
             throw new RebuildApplyStopped();
         }
-        const { expectedPreview, acceptClientChanges } = typeof approved === 'string' ? { expectedPreview: approved } : approved ?? {};
+        const { expectedPreview, acceptClientChanges, acceptPortalRestart } = typeof approved === 'string' ? { expectedPreview: approved } : approved ?? {};
+        const restartOffered = requireReserveRestart || report && (Object.hasOwn(report, 'reserveRestart') || Object.hasOwn(report, 'portalRestart'));
+        const restartToken = (report?.reserveRestart ?? report?.portalRestart)?.consentToken;
         if (!expectedPreview || expectedPreview !== previewId ||
             (acceptClientChanges !== undefined && (options.removing && report?.removal !== true ||
-                report?.clientChangesConfirmable !== true || consent !== acceptClientChanges))) {
+                report?.clientChangesConfirmable !== true || consent !== acceptClientChanges)) ||
+            (restartOffered ? options.removing || acceptClientChanges !== undefined || typeof acceptPortalRestart !== 'string' ||
+                acceptPortalRestart !== restartToken || sessionToken !== csrfToken : acceptPortalRestart !== undefined)) {
             throw new RebuildPreviewStopped(stopped || unavailable);
         }
-        return { expectedPreview, ...(acceptClientChanges !== undefined && { acceptClientChanges }) };
+        return { expectedPreview, ...(acceptClientChanges !== undefined && { acceptClientChanges }),
+            ...(acceptPortalRestart !== undefined && { acceptPortalRestart }) };
     }
 
     // Do not reuse legacy chain labels: domain.reconcile excludes pending edges
@@ -1444,6 +1453,9 @@
                 ? '<p class="info-hint">' + escHtml(domainSyncAnchorError(lid)) + '</p>' : ''));
         expireReverseDisplay();
         if (rebuild) {
+            const reserveControls = window.C3RebuildPreview?.relayReserveControls?.(d,
+                id => cy.getElementById(`link-${id}`)?.data(), id => _allNodes.get(id));
+            if (reserveControls?.length) document.getElementById('nodeInfoBody')?.querySelector('.info-grid')?.append(...reserveControls);
             if (d.dualStack === true) {
                 const control = window.C3RebuildPreview?.pathStatusControl?.(lid, d.returnDelaySec);
                 if (control) document.getElementById('nodeInfoBody')?.querySelector('.info-grid')?.appendChild(control);
@@ -2243,7 +2255,7 @@
             Object.assign(payload, await rebuildPreview(payload, report, sessionToken));
             // The Rebuild consent contract binds the link selector and Preview,
             // not the Classic topology revision, which the route rejects here.
-            if (payload.acceptClientChanges !== undefined) delete payload.expectedTopologyRevision;
+            if (payload.acceptClientChanges !== undefined || payload.acceptPortalRestart !== undefined) delete payload.expectedTopologyRevision;
         }
         const scope = 'apply:' + linkId;
         const headers = linkId ? createRequestHeaders({ ...payload, autoDeploy: true,
@@ -2324,7 +2336,7 @@
         }
         const job = responseJob(data, 'link.apply', linkId);
         if (rebuild && data.executionMode === 'rebuild' && data.status === 'succeeded') {
-            if (payload.acceptClientChanges !== undefined &&
+            if ((payload.acceptClientChanges !== undefined || payload.acceptPortalRestart !== undefined) &&
                 (data.previewId !== payload.expectedPreview || data.allowed !== true || Object.hasOwn(data, 'error'))) {
                 await loadTopology();
                 throw new RebuildPreviewStopped(previewLabels.clientChanges.unconfirmed);

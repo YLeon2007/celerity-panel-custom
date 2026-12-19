@@ -33,6 +33,8 @@ const relayReserveSchema = new mongoose.Schema({
     nodeId: { type: mongoose.Schema.Types.ObjectId, ref: 'HyNode', required: true },
     inboundLinkId: { type: mongoose.Schema.Types.ObjectId, ref: 'CascadeLink', required: true },
     outboundLinkId: { type: mongoose.Schema.Types.ObjectId, ref: 'CascadeLink', required: true },
+    geoOutboundLinkId: { type: mongoose.Schema.Types.ObjectId, ref: 'CascadeLink', default: undefined,
+        validate: value => value !== null },
 }, { _id: false, versionKey: false, strict: 'throw' });
 
 const reverseObservationSchema = new mongoose.Schema({
@@ -174,7 +176,7 @@ const cascadeLinkSchema = new mongoose.Schema({
     rebuildTlsServerName: { type: String, default: undefined },
     // Rebuild selects a node; the scoped graph resolves the current tunnel.
     rebuildExit: { type: rebuildExitSchema, default: undefined, validate: value => value === null || value.nodeId !== undefined },
-    // Dedicated P→R and R→G rows are owned by the primary P→M anchor.
+    // Dedicated P→R, R→default G and optional R→Geo G rows are owned by P→M.
     rebuildRelayReserve: { type: relayReserveSchema, default: undefined },
     rebuildRelayReserveFor: { type: mongoose.Schema.Types.ObjectId, ref: 'CascadeLink' },
     rebuildAppliedRelayReserve: { type: relayReserveSchema, select: false, default: undefined },

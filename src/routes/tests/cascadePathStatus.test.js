@@ -219,6 +219,10 @@ test('mounted path status reports independent applied relay roles through a draf
         observedAt: state.status.observedAt, controller: 'running',
         paths: [{ pathId: 'primary', family: 4, ok: false }, { pathId: 'reserve', family: 4, ok: true }] });
 
+    // A simple fork adds another owned exit, not another public failover path.
+    state.row.rebuildAppliedRelayReserve = { ...marker, geoOutboundLinkId: new ObjectId() };
+    assert.deepEqual((await get()).json, result.json);
+
     state.status.observedAt = new Date(Date.now() - 31_000).toISOString();
     const stale = (await get()).json;
     assert.equal(stale.activePathId, null);

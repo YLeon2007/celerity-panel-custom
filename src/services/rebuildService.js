@@ -1038,10 +1038,12 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const hints = linkScopeCompositionHints(snapshot);
                 const draft = rows.find(row=>String(row._id)===req.linkId);
                 const marker = draft.rebuildRelayReserve ?? draft.rebuildAppliedRelayReserve;
-                const owned = rows.filter(row => [marker.inboundLinkId,marker.outboundLinkId].some(id=>String(id)===String(row._id)));
+                const ownedIds = new Set([marker.inboundLinkId,marker.outboundLinkId,marker.geoOutboundLinkId].filter(Boolean).map(String));
+                const owned = rows.filter(row=>ownedIds.has(String(row._id)));
                 const changingEdges = rows.filter(row => row===draft || owned.includes(row) ||
                     String(row.portalNode)===String(draft.bridgeNode));
-                requireProof(changingEdges.length === 4 && owned.length === 2 && changingEdges.every(row => !isKcp(row)));
+                requireProof(changingEdges.length === (opening.simple ? 6 : 4) && owned.length === (opening.simple ? 3 : 2) &&
+                    changingEdges.every(row => !isKcp(row)));
                 const primary = changingEdges.filter(row => !owned.includes(row));
                 requireProof(primary.every(row => ['none', 'tls', 'reality'].includes(row.tunnelSecurity ?? 'none')) &&
                     owned.every(row => (row.tunnelSecurity ?? 'none') === 'none'));
@@ -1076,7 +1078,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 };
                 verifyBinding = await openTransports(liveCards,new Map(),transports,bindings,verifyOwner,preflight,true,undefined,false,
                     { boundRelayRefusal:req.preview?'REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT':UNPROVED });
-                requireProof(transports.size===3);
+                requireProof(transports.size===opening.roles.size);
                 const readCores = async () => {
                     const observed = [];
                     for(const id of liveIds){
@@ -1090,7 +1092,18 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const cores = await readCores();
                 const pins = await readReserveProfilePins(transports,opening.roles,{needsIdlePins:opening.needsIdlePins,preview:req.preview});
                 const idlePins = opening.needsIdlePins ? pins.filter(pin=>pin.nodeId===opening.reserveId) : undefined;
-                const planInput = {...input,snapshot,idlePins,
+                const readProbeTargets = () => {
+                    if (!opening.simple || !opening.needsIdlePins) return undefined;
+                    const raw = env.C3_REBUILD_SIMPLE_FORK_PROBES;
+                    try {
+                        requireProof(typeof raw === 'string' && raw.length > 0 && raw.length <= 2048);
+                        const value = JSON.parse(raw);
+                        requireProof(value && Object.getPrototypeOf(value) === Object.prototype &&
+                            Object.keys(value).length === 2 && Object.hasOwn(value,'geo') && Object.hasOwn(value,'default'));
+                        return {[opening.geoGatewayId]:value.geo,[opening.gatewayId]:value.default};
+                    } catch { throw fail('REBUILD_SIMPLE_FORK_PROBE_UNPROVED'); }
+                };
+                const planInput = {...input,snapshot,idlePins,probeTargets:readProbeTargets(),
                     controlPlaneWithoutReserve:controlPlaneFor(nodes.filter(row=>String(row._id)!==opening.reserveId))};
                 const plan = planRelayReserveScope({...planInput,composition});
                 requireProof(pins.every(pin=>plan.profiles.some(row=>row.nodeId===pin.nodeId && row.profile===pin.profile &&
@@ -1113,7 +1126,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     requireProof(sameReserveLinkRows(await checkedRows(),rows) && isDeepStrictEqual(await linkSnapshots.read({
                         nodes:opening.snapshotNodes,links:opening.snapshotLinks}),snapshot),'REBUILD_PREVIEW_CHANGED');
                     const next = await prepareComposition(compositionInput);
-                    requireProof(planRelayReserveScope({...planInput,composition:next}).binding===plan.binding &&
+                    requireProof(planRelayReserveScope({...planInput,probeTargets:readProbeTargets(),composition:next}).binding===plan.binding &&
                         isDeepStrictEqual(await readCores(),cores) && !await hasStoredAccountExit(L2tpUser,activeStates,verifyOwner),
                     'REBUILD_PREVIEW_CHANGED');
                 };
@@ -1124,12 +1137,15 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             beforeCommit,checkBeforeCommit});
                     }});
                 await recheck();
-                return {binding:scopedDigest(linkSnapshotBytes({wire:lane.binding,cores,states:rawStates})),
-                    portalRestart:lane.portalRestart,
+                const reserveRestart = plan.simple ? { nodes:plan.startup.filter(row=>row.nodeId!==plan.controller.nodeId||lane.portalRestart)
+                    .map(({nodeId,profile})=>({nodeId,profile,estimatedSeconds:[5,10],ppp:false})) } : undefined;
+                return {binding:scopedDigest(linkSnapshotBytes({wire:lane.binding,cores,states:rawStates,reserveRestart})),
+                    portalRestart:plan.simple?undefined:lane.portalRestart,reserveRestart,
                     nodes:plan.startup.map(step=>{
                         const {before,after}=plan.changedProfileBytes(step.nodeId,step.profile);
                         return {nodeId:step.nodeId,name:plainName(nodes.find(row=>String(row._id)===step.nodeId).name),
-                            profiles:[profilePreview(JSON.parse(before),JSON.parse(after),step.profile,false,req.linkId)]};
+                            profiles:[profilePreview(JSON.parse(before),JSON.parse(after),step.profile,false,req.linkId,
+                                plan.simple&&step.nodeId===plan.controller.nodeId?plan.probeInbounds:undefined)]};
                     }),
                     async activate(){
                         const result=await lane.activate();

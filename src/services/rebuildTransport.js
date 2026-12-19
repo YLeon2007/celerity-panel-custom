@@ -42,10 +42,28 @@ const pathProfileDelta=readFileSync(join(__dirname,'rebuildPathProfileDelta.py')
 const linkProfileDelta=readFileSync(join(__dirname,'rebuildLinkProfileDelta.py'),'utf8');
 let reserveProfileDelta;
 const reserveIds=['anchorLinkId','primaryExitLinkId','reserveIngressLinkId','reserveExitLinkId'];
+// Keep the marker's geoOutboundLinkId meaning: the reserve relay's Geo exit.
+const simpleForkIds=[...reserveIds,'primaryGeoExitLinkId','geoOutboundLinkId','geoGatewayId','defaultGatewayId'];
 function familyReserveSelector(scope,profile){
     if(scope===null||typeof scope!=='object'||Array.isArray(scope)||
         ![Object.prototype,null].includes(Object.getPrototypeOf(scope)))return;
     const descriptors=Object.getOwnPropertyDescriptors(scope);
+    const simple=descriptors.kind?.value==='simple-fork-reserve';
+    if(simple){
+        const role=descriptors.role?.value,direction=descriptors.direction?.value;
+        const hot=Object.hasOwn(descriptors,'hotPortal'), restart=Object.hasOwn(descriptors,'restartPortal');
+        if(!['portal','reserve','gateway'].includes(role)||!['add','remove'].includes(direction)||
+            profile!==(role==='gateway'?'bridge':'main')||hot&&restart||
+            (hot||restart)&&(role!=='portal'||descriptors[hot?'hotPortal':'restartPortal'].value!==true))return;
+        const keys=['kind','role','direction',...simpleForkIds,...(role==='gateway'?['gatewayId']:[]),
+            ...(hot?['hotPortal']:restart?['restartPortal']:[])];
+        if(Reflect.ownKeys(descriptors).length!==keys.length||
+            !keys.every(key=>Object.hasOwn(descriptors,key)&&Object.hasOwn(descriptors[key],'value')))return;
+        const ids=simpleForkIds.map(key=>descriptors[key].value), gateway=descriptors.gatewayId?.value;
+        if(ids.some(id=>typeof id!=='string'||!familyPathId.test(id))||new Set(ids).size!==ids.length||
+            new Set(ids.slice(0,6).map(id=>id.slice(-8))).size!==6||role==='gateway'&&!ids.slice(6).includes(gateway))return;
+        return ['simple-fork-reserve',role,direction,...ids,gateway??'-',...(hot?['hot-portal']:restart?['restart-portal']:[])].join(':');
+    }
     const keys=['kind','role','direction',...reserveIds];
     const dual=Object.hasOwn(descriptors,'primaryDual');
     if(dual&&(descriptors.primaryDual.value!==true||!Object.hasOwn(descriptors.primaryDual,'value')))return;
@@ -196,9 +214,7 @@ def family_delta(profile, before, after):
     right[field] = a
     assert old == new
 
-${pathProfileDelta}
-${linkProfileDelta}
-${reserve??''}
+${reserve??`${pathProfileDelta}\n${linkProfileDelta}`}
 
 def manager(args):
     return [str(CTL), '--no-pager', '--no-ask-password', *args]
@@ -332,15 +348,16 @@ def replace():
     if live_primary:
         selector = selector.removesuffix(':live-primary')
     link_edit = re.fullmatch('link-edit:(' + WIRE_ID + ')', selector)
-    relay_reserve = ${reserve===undefined?'False':'RESERVE_SCOPE.fullmatch(selector)'}
+    legacy_reserve, simple_fork = ${reserve===undefined?'False, False':'RESERVE_SCOPE.fullmatch(selector), SIMPLE_FORK_SCOPE.fullmatch(selector)'}
+    relay_reserve = legacy_reserve or simple_fork
     assert not scope or link_edit or relay_reserve or re.fullmatch(WIRE_ID, selector)
-    assert not live_primary or relay_reserve and relay_reserve.groups()[:2] == ('portal', 'remove')
+    assert not live_primary or legacy_reserve and legacy_reserve.groups()[:2] == ('portal', 'remove')
     path, unit = PROFILES[profile]
     inspect = length == 'inspect'
     portal_mode = relay_reserve and relay_reserve.groups()[-1]
     hot_portal = portal_mode == ':hot-portal'
     restart_portal = portal_mode == ':restart-portal'
-    assert not portal_mode or profile == 'main' and relay_reserve[1] == 'portal' and relay_reserve[7]
+    assert not portal_mode or profile == 'main' and relay_reserve[1] == 'portal' and (simple_fork or legacy_reserve[7])
     assert not inspect or not scope or portal_mode and not live_primary
     assert os.geteuid() == OWNER
     if not inspect:
@@ -430,7 +447,8 @@ def replace():
             if portal_mode:
                 step = 'hot-preflight'
                 original = parse(before)
-                api_port = reserve_portal_image(original, relay_reserve, relay_reserve[2] == 'remove')
+                image = simple_fork_portal_image if simple_fork else reserve_portal_image
+                api_port = image(original, relay_reserve, relay_reserve[2] == 'remove')
                 allowed = (HOT_PORTAL_CORE, RESTART_PORTAL_CORE) if hot_portal else (RESTART_PORTAL_CORE,)
                 proof, _ = portal_preflight(allowed)
                 if hot_portal and proof[0] == RESTART_PORTAL_CORE:
@@ -442,16 +460,20 @@ def replace():
             available_port = link_delta(profile, before, raw, link_edit[1], parse)
             if available_port is not None:
                 available_ports = [available_port]
-        elif relay_reserve:
-            available_ports = reserve_delta(profile, before, raw, relay_reserve, parse)
+        elif simple_fork:
+            available_ports = simple_fork_delta(profile, before, raw, simple_fork, parse)
+        elif legacy_reserve:
+            available_ports = reserve_delta(profile, before, raw, legacy_reserve, parse)
         elif scope:
             path_delta(profile, before, raw, selector, parse)
         else:
             family_delta(profile, before, raw)
         if portal_mode:
             original = parse(before)
-            api_port = reserve_portal_image(original, relay_reserve, relay_reserve[2] == 'remove')
-            reserve_portal_plan(original, parse(raw), relay_reserve)
+            image = simple_fork_portal_image if simple_fork else reserve_portal_image
+            plan = simple_fork_portal_plan if simple_fork else reserve_portal_plan
+            api_port = image(original, relay_reserve, relay_reserve[2] == 'remove')
+            plan(original, parse(raw), relay_reserve)
             allowed = (HOT_PORTAL_CORE if hot_portal else RESTART_PORTAL_CORE,)
             portal_binding, api = portal_preflight(allowed)
 
@@ -637,7 +659,9 @@ except Exception:
 print('FAMILY:restart-portal' if pin == 'restart-portal' else 'FAMILY:ok' if pin is None else 'FAMILY:ok:' + pin)`;
 const familyQuote=value=>`'${value.replaceAll("'", "'\\''")}'`;
 function packedReserveDelta(){
-    const source = readFileSync(join(__dirname,'rebuildRelayReserveProfileDelta.py'));
+    // Pack the shared helper definitions with the reserve predicates so even
+    // the longer fork selector stays below the stock SSH command budget.
+    const source = Buffer.from(`${pathProfileDelta}\n${linkProfileDelta}\n${readFileSync(join(__dirname,'rebuildRelayReserveProfileDelta.py'),'utf8')}`);
     const payload = deflateSync(source).toString('base64');
     return `import base64, zlib\n_reserve_inflater = zlib.decompressobj()\n` +
         `_reserve_bytes = _reserve_inflater.decompress(base64.b64decode('${payload}', validate=True), ${source.length+1})\n` +
@@ -646,7 +670,7 @@ function packedReserveDelta(){
         'exec(_reserve_bytes)\ndel _reserve_bytes, _reserve_inflater';
 }
 function familyCommand(profile,machineId,generation,before,after,scope){
-    const reserve=scope?.startsWith('relay-reserve:')?
+    const reserve=scope?.startsWith('relay-reserve:')||scope?.startsWith('simple-fork-reserve:')?
         (reserveProfileDelta??=packedReserveDelta()):undefined;
     const argv=[familyReceiver(reserve),profile,machineId,generation,profileSha256(before),after?profileSha256(after):'-',
         ...(scope===undefined?[]:[scope]),after?String(after.length):'inspect'];
@@ -868,9 +892,10 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             if(await verify()===false||await authority.verifyMainBinding()===false)throw fail('REBUILD_LOCK_LOST');
             live();
         };
-        // A confirmed Remove requires live primary proof. An inverse of an
-        // unsuccessful Add restores its preimage without depending on Add health.
-        const selector=beforeDispatch ? `${reserveSelector}:live-primary`
+        // Legacy Remove also has a remote synthetic sentinel. Simple fork
+        // admission uses paired path proof at the guarded handoff instead;
+        // it does not pretend either HTTPS endpoint is the legacy sentinel.
+        const selector=beforeDispatch&&reserveSelector.startsWith('relay-reserve:') ? `${reserveSelector}:live-primary`
             : reserveSelector??(linkEditId===undefined?pathLinkId:`link-edit:${linkEditId}`);
         const bytes=Buffer.from(after), command=familyCommand(profile,authority.machineId,generation,before,bytes,selector);
         familyBusy=true;

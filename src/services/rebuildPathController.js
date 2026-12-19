@@ -5,8 +5,10 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { isDeepStrictEqual: same } = require('node:util');
 const { deflateSync } = require('node:zlib');
-const { version: CONTROLLER_RELEASE } = require('../../package.json');
+const { version: panelRelease } = require('../../package.json');
 const compatibility = require('./rebuildPathControllerCompat/releases.json');
+// The grouped runtime is a new artifact even while the candidate's package is 1.6.76.
+const CONTROLLER_RELEASE = panelRelease === '1.6.76' ? '1.6.77' : panelRelease;
 
 const asset = (...parts) => readFileSync(join(__dirname, ...parts));
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -77,6 +79,8 @@ const groupIdValid = value => typeof value === 'string' && /^[a-f0-9]{24}(?![\s\
 const generationValid = value => typeof value === 'string' && /^[a-f0-9]{32}(?![\s\S])/.test(value);
 const bootIdValid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/.test(value);
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}(?![\s\S])/.test(value);
+const probeHostname = value => typeof value === 'string' && value.length <= 253 &&
+    /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?(?![\s\S])/.test(value);
 const bounded = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
 const port = value => bounded(value, 1, 65535);
 const unique = (set, value) => !set.has(value) && !!set.add(value);
@@ -84,30 +88,47 @@ const relayPathIds = ['primary', 'reserve'];
 const hasRelayIds = paths => paths.length === relayPathIds.length &&
     relayPathIds.every((pathId, index) => paths[index]?.pathId === pathId);
 
-function normalize(config, allowRelay = true) {
+function normalize(config, allowRelay = true, allowGrouped = true) {
     if (config === null) return null;
     if (!exact(config, 'version', 'apiPort', 'groups') || config.version !== 1 || !port(config.apiPort) ||
         !Array.isArray(config.groups) || !bounded(config.groups.length, 1, 32)) throw error(invalid);
     const ids = new Set(), balancers = new Set(), tags = new Set(), ports = new Set([config.apiPort]);
     const groups = Array.from(config.groups, group => {
-        if (!exact(group, 'groupId', 'balancerTag', 'returnDelaySec', 'paths') || !groupIdValid(group.groupId) ||
+        const fields = ['groupId', 'balancerTag', 'returnDelaySec', 'paths'];
+        const hasHosts = exact(group, ...fields, 'probeHosts');
+        if ((!hasHosts && !exact(group, ...fields)) || !groupIdValid(group.groupId) ||
             !unique(ids, group.groupId) || !identifier(group.balancerTag) || !unique(balancers, group.balancerTag) ||
             !bounded(group.returnDelaySec, 3, 300) || !Array.isArray(group.paths) || !bounded(group.paths.length, 2, 8)) throw error(invalid);
         const pathIds = new Set(), priorities = new Set();
+        let groupedCount = 0;
         const paths = Array.from(group.paths, path => {
-            if (!exact(path, 'pathId', 'family', 'tag', 'priority', 'probePort') || !identifier(path.pathId) ||
+            const fields = ['pathId', 'family', 'tag', 'priority'];
+            const grouped = exact(path, ...fields, 'probePorts');
+            if ((!grouped && !exact(path, ...fields, 'probePort')) || !identifier(path.pathId) ||
                 !unique(pathIds, path.pathId) || ![4, 6].includes(path.family) || !identifier(path.tag) || !unique(tags, path.tag) ||
-                !bounded(path.priority, 0, 255) || !unique(priorities, path.priority) || !port(path.probePort) ||
-                !unique(ports, path.probePort)) throw error(invalid);
-            return { ...path };
+                !bounded(path.priority, 0, 255) || !unique(priorities, path.priority)) throw error(invalid);
+            if (grouped) {
+                if (!allowGrouped || !Array.isArray(path.probePorts) || path.probePorts.length !== 2) throw error(invalid);
+                groupedCount++;
+            }
+            const probes = grouped ? Array.from(path.probePorts) : [path.probePort];
+            if (!probes.every(probe => port(probe) && unique(ports, probe))) throw error(invalid);
+            return grouped ? { ...path, probePorts: probes } : { ...path };
         }).sort((a, b) => a.priority - b.priority);
+        if (groupedCount !== (hasHosts ? paths.length : 0)) throw error(invalid);
+        let probeHosts;
+        if (hasHosts) {
+            if (!Array.isArray(group.probeHosts) || group.probeHosts.length !== 2) throw error(invalid);
+            probeHosts = Array.from(group.probeHosts);
+            if (!probeHosts.every(probeHostname) || probeHosts[0] === probeHosts[1]) throw error(invalid);
+        }
         // Repeated families require role identities. Reserve the role names for
         // the two-path relay manifest, including its primary-first priorities.
-        if (relayPathIds.some(id => pathIds.has(id)) || new Set(paths.map(path => path.family)).size !== paths.length) {
+        if (groupedCount || relayPathIds.some(id => pathIds.has(id)) || new Set(paths.map(path => path.family)).size !== paths.length) {
             if (!allowRelay || !hasRelayIds(paths) || paths[0].priority !== 0 || paths[1].priority !== 1 ||
                 paths[0].family !== paths[1].family) throw error(invalid);
         }
-        return { ...group, paths };
+        return hasHosts ? { ...group, paths, probeHosts } : { ...group, paths };
     }).sort((a, b) => a.groupId.localeCompare(b.groupId));
     if (tags.size > 64 || [...tags].some(tag => balancers.has(tag))) throw error(invalid);
     return { version: 1, apiPort: config.apiPort, groups };
@@ -123,7 +144,7 @@ function snapshot(value, synthetic = false) {
         typeof value.running !== 'boolean' || typeof value.enabled !== 'boolean' ||
         (value.config === null ? value.running || value.enabled || value.release !== null :
             !artifacts.has(value.release))) throw error(invalid);
-    return { ...value, config: normalize(value.config, !legacyReleases.has(value.release)) };
+    return { ...value, config: normalize(value.config, !legacyReleases.has(value.release), value.release === CONTROLLER_RELEASE) };
 }
 
 function planPathController(before, config) {

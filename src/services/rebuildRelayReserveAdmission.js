@@ -53,6 +53,7 @@ async function assertRelayReserveFree(Link, { nodeIds = [], linkIds = [], sessio
             if (id(marker?.nodeId)) protectedSeeds.push(id(marker.nodeId));
             protectedLinks.add(id(marker?.inboundLinkId));
             protectedLinks.add(id(marker?.outboundLinkId));
+            protectedLinks.add(id(marker?.geoOutboundLinkId));
         }
     }
     const connected = connectedNodes(rows.filter(isCurrentLink), protectedSeeds);

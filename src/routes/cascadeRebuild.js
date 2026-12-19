@@ -534,7 +534,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     next();
  };
  if(isRelayReserveEnabled(env)){
-    const path='/rebuild/relay-reserve/:id', models={Node,Link,State};
+    const path='/rebuild/relay-reserve/:id', models={Node,Link,State,allowSimpleFork:true};
     const selected=req=>{
         if(!objectId(req.params.id))throw fail('REBUILD_INVALID_REQUEST');
         return req.params.id.toLowerCase();

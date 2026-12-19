@@ -29,6 +29,7 @@ test('explicit RU/EN/ZH keys and placeholder parity on the rebuild reason surfac
         ...l.network.rebuildPreview.operationErrors,
         ...l.network.rebuildPreview.coreSsh,
         ...l.network.rebuildPreview.portalRestart,
+        ...Object.fromEntries(Object.entries(l.network.rebuildPreview.reserveRestart).map(([key, value]) => [`reserveRestart.${key}`, value])),
         ...l.network.removeUnreachable.reasons,
         ...l.network.rebuildPreview.mainCutover.reason,
         ...Object.fromEntries(installCheckIds.map(id => [id, l.rebuildL2tp.installChecks[id]])),
@@ -162,7 +163,7 @@ test('the shipped link Apply waits for second confirmation and only sends the re
             assert.equal(prompt.hidden, false);
             assert.match(prompt.warning, /MAIN/);
             assert.match(prompt.warning, /both chains/);
-            assert.match(prompt.warning, /1–3/);
+            assert.equal(prompt.warning, catalog.portalRestart.warning.replace('{node}', `#${id}`));
             assert.ok(prompt.warning.includes(id));
             assert.ok(!JSON.stringify(prompt).includes(report.portalRestart.consentToken));
             assert.equal(posts.filter(row => row.path.endsWith('/deploy')).length, prompts.length > 4 ? 1 : 0);
@@ -226,6 +227,46 @@ test('a malformed, contradictory or out-of-scope restart offer keeps the dialog 
     assert.equal(await browser.confirmRemove({ ...options, report: { ...report, removal: true } }), null);
     assert.equal(prompts.length, 18);
     assert.ok(prompts.every(prompt => prompt.hidden));
+});
+
+test('a fork restart set cannot fall back to ordinary Apply', async () => {
+    const modal = modalFixture();
+    const browser = preview('en', false, modal.document);
+    const report = { allowed: true, previewId: signedPreview, nodes: ['1', '2', '3', '4'].map((digit, i) => ({
+        nodeId: digit.repeat(24), name: `Node ${digit}`, profiles: [{ profile: i < 2 ? 'bridge' : 'main',
+            change: 'replace', protectedChanged: false, sections: ['routing'] }],
+    })) };
+    const rows = report.nodes.map(({ nodeId, profiles }) => ({ nodeId, profile: profiles[0].profile, estimatedSeconds: [5, 10], ppp: false }));
+    const offer = { nodes: rows, consentToken: restartToken };
+    const prompts = [];
+    modal.show(prompt => { prompts.push(prompt); queueMicrotask(() => modal.click('Cancel')); });
+    const options = { linkId, removing: false, requireReserveRestart: true, lookupNode: () => null };
+    const bad = [null, {}, { nodes: rows }, { ...offer, consentToken: `${restartToken}\n` },
+        { ...offer, nodes: [] }, { ...offer, nodes: rows.slice(1) }, { ...offer, nodes: [...rows.slice(0, 3), rows[1]] },
+        ...[{ profile: 'main' }, { nodeId: id }, { estimatedSeconds: [10, 5] }, { ppp: 'false' }, { privateField: marker }]
+            .map(fields => ({ ...offer, nodes: [{ ...rows[0], ...fields }, ...rows.slice(1)] }))];
+    for (const reserveRestart of bad) assert.equal(await browser.confirmDeploy({ ...options, report: { ...report, reserveRestart } }), null);
+    for (const fields of [{ portalRestart: restartReport().portalRestart }, { acceptClientChanges: restartToken },
+        { applyOutcome: 'unknown', allowed: false }, { transitBlocked: true }, { previewId: 'b'.repeat(64) }]) {
+        assert.equal(await browser.confirmDeploy({ ...options, report: { ...report, reserveRestart: offer, ...fields } }), null);
+    }
+    assert.equal(await browser.confirmDeploy({ ...options, report }), null);
+    assert.equal(await browser.confirmReport({ ...options, report: { ...report, reserveRestart: offer } }), null);
+    assert.equal(await browser.confirmRemove({ ...options, report: { ...report, reserveRestart: offer, removal: true } }), null);
+    assert.equal(prompts.length, bad.length + 8);
+    assert.ok(prompts.every(prompt => prompt.hidden && prompt.warning.includes(copy.en.network.rebuildPreview.unavailable)));
+    assert.ok(prompts.every(prompt => !prompt.warning.includes(copy.en.network.rebuildPreview.reserveRestart.warning)));
+});
+
+test('probe refusal uses the exact public code and local copy in every language', () => {
+    const code = 'REBUILD_SIMPLE_FORK_PROBE_UNPROVED';
+    assert.equal(publicOperationErrorCode(code), code);
+    for (const lang of languages) {
+        const message = copy[lang].network.rebuildPreview.operationErrors[code];
+        assert.ok(message);
+        assert.equal(operationErrorMessage(code, lang), message);
+        assert.equal(preview(lang, false).describeOperationFailure(409, { code, message: marker }).message, message);
+    }
 });
 
 test('unsupported portal core uses only localized copy and validated metadata', () => {

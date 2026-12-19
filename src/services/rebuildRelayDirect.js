@@ -1055,6 +1055,75 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
     });
 }
 
+// Pure candidate proof for the selected simple-fork R2. Start from the exact
+// ordinary stock detached follow-relay pair, not from a generic MAIN or a
+// policy that routes PPP through the new reserve. This grants no host effects:
+// the service still owns selection, raw pins, DIRECT grant and PPP consent.
+function projectSimpleForkDirectPair({ nodeId, state, scope, bareBefore, bareAfter, stockBefore, controlPlaneAddresses } = {}) {
+    const bad = 'SIMPLE_FORK_PAIR_UNPROVED';
+    const need = value => requireThat(value, bad);
+    const id = value => typeof value === 'string' && tokenMatches(/^[a-f0-9]{24}(?![\s\S])/, value);
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const { attachLocalFollowRelay, REBUILD_RELAY_INGRESS_TAG: socks } = require('../modules/relay-l2tp/services/l2tpFollowRelay');
+    const { field: accountMap } = require('./rebuildAccountApply');
+    const names = ['reserveIngressLinkId', 'geoOutboundLinkId', 'reserveExitLinkId'];
+    const ids = names.map(key => scope?.[key]);
+    need(id(nodeId) && String(state?.node) === nodeId && state.status === 'installed' && state.desiredState === 'installed'
+        && state.routingMode === 'follow-relay' && state.routingVersion === 1 && state.routeGroup == null && state.activePathKey == null
+        && !Object.hasOwn(state, accountMap) && scope?.kind === 'simple-fork-reserve' && scope.role === 'reserve' && ids.every(id));
+    const suffixes = ids.map(value => value.slice(-8));
+    need(new Set(suffixes).size === 3);
+    const [ingress, geo, fallback] = suffixes;
+    const plainRows = rows => Array.isArray(rows) && rows.every(row => row && Object.getPrototypeOf(row) === Object.prototype);
+    const pair = image => image && ['main', 'bridge'].every(profile => {
+        const cfg = image[profile];
+        return cfg && plainRows(cfg.inbounds) && plainRows(cfg.outbounds) && plainRows(cfg.routing?.rules);
+    });
+    need([bareBefore, bareAfter, stockBefore].every(pair) && same(bareBefore.bridge, bareAfter.bridge)
+        && same(bareBefore.bridge, stockBefore.bridge) && stockBefore.bridge.inbounds.length === 0
+        && !stockBefore.bridge.outbounds.some(row => row.settings?.reverse?.tag));
+    const before = bareBefore.main, after = bareAfter.main;
+    const inbounds = after.inbounds.slice(before.inbounds.length);
+    const outbounds = after.outbounds.slice(before.outbounds.length);
+    const rules = after.routing.rules.slice(before.routing.rules.length);
+    need(same(before, { ...after, inbounds: after.inbounds.slice(0, before.inbounds.length),
+        outbounds: after.outbounds.slice(0, before.outbounds.length),
+        routing: { ...after.routing, rules: after.routing.rules.slice(0, before.routing.rules.length) } }));
+    const reverseIngress = `rebuild-rp-ingress-${ingress}`;
+    const egressTag = suffix => `rebuild-rp-egress-${suffix}`;
+    const sockets = new Set([...stockBefore.main.inbounds, ...stockBefore.bridge.inbounds].map(row => row.port));
+    need(inbounds.length === 2 && [geo, fallback].every(suffix => inbounds.filter(row =>
+        row.tag === `rebuild-rp-conn-${suffix}` && row.protocol === 'vless' && row.listen === '0.0.0.0'
+        && row.streamSettings?.network === 'tcp' && row.settings?.clients?.length === 1
+        && row.settings.clients[0]?.reverse?.tag === egressTag(suffix) && integer(row.port, 1, 65535) && !sockets.has(row.port)).length === 1)
+        && inbounds[0].port !== inbounds[1].port);
+    need(outbounds.length === 1 && outbounds[0].tag === `rebuild-rp-dial-${ingress}` && outbounds[0].protocol === 'vless'
+        && outbounds[0].streamSettings?.network === 'tcp' && outbounds[0].settings?.reverse?.tag === reverseIngress);
+    need(rules.length >= 2 && rules.length <= 3 && rules.every((row, i) => {
+        const last = i === rules.length - 1;
+        const selector = Object.hasOwn(row, 'domain') ? 'domain' : 'ip';
+        return exactKeys(row, ['type', 'ruleTag', 'inboundTag', 'outboundTag', ...(!last ? [selector] : [])])
+            && row.type === 'field' && row.ruleTag === `rebuild-simple-fork-classify-${i}` && same(row.inboundTag, [reverseIngress])
+            && row.outboundTag === egressTag(last ? fallback : geo) && (last || Array.isArray(row[selector]) && row[selector].length > 0);
+    }));
+    const installed = structuredClone(stockBefore);
+    const baseline = structuredClone(bareBefore);
+    const sharedPolicy = baseline.main.routing.rules.filter(row => row.outboundTag === 'block');
+    const routeOnly = installed.main.inbounds.find(row => row.tag === socks)?.sniffing?.routeOnly;
+    need(typeof routeOnly === 'boolean' && sharedPolicy.at(-1)?.ruleTag === 'rebuild-policy-default');
+    try {
+        attachLocalFollowRelay({ nodeId, state, main: baseline.main, bridge: baseline.bridge, policy: sharedPolicy,
+            controlPlaneAddresses, carryDomain: !routeOnly });
+    } catch { throw fail(bad); }
+    need(same(baseline.main, installed.main) && same(baseline.bridge, installed.bridge));
+    const next = structuredClone(installed);
+    next.main.inbounds.push(...structuredClone(inbounds));
+    next.main.outbounds.push(...structuredClone(outbounds));
+    next.main.routing.rules.push(...structuredClone(rules));
+    const toPair = images => ['main', 'bridge'].map(profile => ({ profile, config: images[profile] }));
+    return { before: toPair(installed), after: toPair(next) };
+}
+
 const ACCOUNT_EXIT_LAYOUT_LEGACY = 'REBUILD_ACCOUNT_EXIT_LAYOUT_LEGACY';
 
 async function applyRelayNetwork(run, machineId, state, action, proof, merged = false, runtime, publication, account = false) {
@@ -1254,4 +1323,4 @@ const applyAccountMap = (run, machineId, state, input) => accountMapRequest(run,
 module.exports = { createRelayDirect, applyRelayNetwork, installRecoveryWasNotSent, bundledMainFingerprintCommand,
     bundledMembershipReceiverCommand,
     observeApplyAccountMap, applyAccountMap, supportsAccountProfileApply, observeOrdinaryScopedAuthority,
-    bundledMainReceiverCommand, directRequest, directBundleSizes, ACCOUNT_EXIT_LAYOUT_LEGACY };
+    bundledMainReceiverCommand, directRequest, directBundleSizes, ACCOUNT_EXIT_LAYOUT_LEGACY, projectSimpleForkDirectPair };

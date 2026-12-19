@@ -79,13 +79,14 @@ function parse(body) {
             && (row.geoRouting.domains?.length || row.geoRouting.geoip?.length), invalidGeo);
         return row;
     });
-    need(reserveRelayId === null || gateways.length === 1, reserveMultipleGateways);
+    need(reserveRelayId === null || gateways.length === 1 || gateways.length === 2 && spine.length === 2, reserveMultipleGateways);
     return { batchId: body.batchId, ids, spine, gateways, links, reserveRelayId };
 }
 
 const projection = fields => Object.fromEntries(fields.split(' ').map(key => [key, 1]));
 const nodeFields = projection('_id name type role cascadeRole active useCustomConfig port xray.apiPort xray.agentPort xray.inboundTag '
-    + 'xray.extraInbounds.port xray.extraInbounds.inboundTag xray.extraInbounds.exitLinkId xray.extraInbounds.relayExitNodeId');
+    + 'xray.extraInbounds.port xray.extraInbounds.inboundTag xray.extraInbounds.exitLinkId xray.extraInbounds.relayExitNodeId '
+    + 'rebuildExtraInboundRelayExitPins');
 const linkFields = projection('_id portalNode bridgeNode source target active mode name priority tunnelProtocol tunnelTransport tunnelPort geoRouting '
     + 'rebuildApplied rebuildKcpApplied rebuildExit rebuildRelayReserve rebuildRelayReserveFor rebuildDelete lifecycle');
 const related = row => [id(row.portalNode), id(row.bridgeNode), id(row.source), id(row.target)].filter(Boolean);
@@ -160,10 +161,16 @@ async function checkGraph(models, input, proposed, session) {
         defaultConflict);
     checkListeners(existing, proposed, byId);
     if (input.reserveRelayId) {
-        need(reserveEnabled && input.spine.length === 2 && input.gateways.length === 1
-            && proposed.every(row => isStockReserveEdge(row)) && graph.byLinkId.size === 2, reserveUnsupported);
+        const [ingress, fallback, geo] = proposed;
+        need(reserveEnabled && input.spine.length === 2 && graph.byLinkId.size === proposed.length &&
+            isStockReserveEdge(ingress) && isStockReserveEdge(fallback) && (!geo || isStockReserveEdge(geo, false, true)), reserveUnsupported);
+        if (geo) {
+            need(connected.length === 0 && cards.every(card => !card.rebuildExtraInboundRelayExitPins?.length &&
+                !(card.xray?.extraInbounds ?? []).some(extra => extra?.exitLinkId != null || extra?.relayExitNodeId != null)), reserveUnsupported);
+        }
         await requireAvailableReserveRelay(models, { nodeId: input.reserveRelayId, portalId, gatewayId: input.gateways[0],
-            ingressFamily: proposed[0].ipVersion ?? 4, exitFamily: proposed[1].ipVersion ?? 4 }, session);
+            ingressFamily: ingress.ipVersion ?? 4, exitFamily: fallback.ipVersion ?? 4,
+            ...(geo && { geoGatewayId: input.gateways[1], geoFamily: geo.ipVersion ?? 4 }) }, session);
     }
 }
 

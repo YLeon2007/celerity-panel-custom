@@ -216,7 +216,7 @@ function resolvePortalExits(portal, picks, byNodeId, resolvePath) {
 
 // Read-only selector inventories still resolve explicit paths independently
 // of the shared default. Profile composition always opts into strict defaults.
-function compileRebuildGraph({ nodes, links, affectedNodeIds, refuseAmbiguousDefault = false }) {
+function compileRebuildGraph({ nodes, links, affectedNodeIds, refuseAmbiguousDefault = false, allowSimpleFork = false }) {
     requireRebuild(Array.isArray(nodes) && Array.isArray(links)
         && (affectedNodeIds === undefined || Array.isArray(affectedNodeIds)), 'REBUILD_INVALID_INPUT');
     const scope = affectedNodeIds === undefined ? null : new Set(affectedNodeIds.map(rebuildId));
@@ -291,7 +291,7 @@ function compileRebuildGraph({ nodes, links, affectedNodeIds, refuseAmbiguousDef
     const graph = { nodeIds, byNodeId: orderedNodes, byLinkId: orderedLinks };
     // Validate ownership and the exact four physical rows before deriving
     // policies. An equivalent extra inbound will reuse the physical anchor.
-    graph.relayReserves = planRelayReserveTopology(graph);
+    graph.relayReserves = planRelayReserveTopology(graph, { allowSimpleFork });
 
     const resolvePath = exitResolver(byNodeId, nodeIds);
     for (let i = nodeIds.length - 1; i >= 0; i--) {

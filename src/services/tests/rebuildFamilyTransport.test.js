@@ -606,6 +606,145 @@ function composeReserve(family, neighbor = false, detachedProbe = false, primary
     });
 }
 
+function composeSimpleFork() {
+    const { composeSimpleForkReserveProfiles } = require('../rebuildSimpleForkReserveProfiles');
+    const nodes = ['portal', 'relay', 'relay', 'bridge', 'bridge'].map((cascadeRole, i) => ({
+        _id: id(i + 1), cascadeRole, type: 'xray', active: true, ip: `10.77.0.${i + 1}`,
+        port: 18001 + i, xray: { inboundTag: `client-${i + 1}`, apiPort: 19001 + i, security: 'none' },
+    }));
+    const link = (n, a, b, extra = {}) => ({
+        _id: id(n), portalNode: id(a), bridgeNode: id(b), active: true, mode: 'reverse', priority: n,
+        tunnelPort: 17000 + n, tunnelTransport: 'tcp', tunnelEncryption: 'none',
+        tunnelUuid: `129a0000-0000-4000-8000-${id(n).slice(-12)}`, ...extra,
+    });
+    const stock = { nodes, links: [link(11, 1, 2), link(12, 2, 5), link(13, 2, 4, {
+        geoRouting: { enabled: true, domains: ['full:geo.fixture.invalid'], geoip: ['198.51.100.42/32'] },
+    })] };
+    const reserveLinks = [link(14, 1, 3), link(15, 3, 5), link(16, 3, 4)];
+    const { profiles, previousProfiles, changes } = composeSimpleForkReserveProfiles({ stock, reserveLinks, probeTargets: {
+        [id(4)]: { host: 'geo.fixture.invalid' }, [id(5)]: { host: 'default.fixture.invalid', address: '198.51.100.43' },
+    } });
+    const get = (rows, nodeId, profile) => Buffer.from(JSON.stringify(rows.find(row => row.nodeId === nodeId && row.profile === profile).config));
+    return changes.map(({ nodeId, profile }) => ({ profile, before: get(previousProfiles, nodeId, profile), after: get(profiles, nodeId, profile), scope: {
+        kind: 'simple-fork-reserve', role: nodeId === id(1) ? 'portal' : nodeId === id(3) ? 'reserve' : 'gateway', direction: 'add',
+        anchorLinkId: id(11), primaryExitLinkId: id(12), primaryGeoExitLinkId: id(13), reserveIngressLinkId: id(14),
+        reserveExitLinkId: id(15), geoOutboundLinkId: id(16), geoGatewayId: id(4), defaultGatewayId: id(5),
+        ...(profile === 'bridge' && { gatewayId: nodeId }),
+    } }));
+}
+
+test('stock simple fork receiver performs exact four-slot Add and inverse', async t => {
+    const core = process.env.C3_TEST_NATIVE_SIMPLE_FORK_CORE;
+    for (const image of composeSimpleFork()) {
+        const f = await fixture(t, image.profile);
+        fs.writeFileSync(f.path, image.before);
+        if (core) {
+            const localCore = join(f.root, '/usr/local/bin/xray');
+            const assets = process.env.C3_TEST_NATIVE_RESERVE_ASSETS ?? dirname(core);
+            fs.copyFileSync(core, localCore);
+            for (const name of ['geoip.dat', 'geosite.dat']) fs.copyFileSync(join(assets, name), join(dirname(localCore), name));
+            fs.chmodSync(localCore, 0o755);
+            const candidate = join(f.root, 'exact-candidate.json');
+            fs.writeFileSync(candidate, image.after);
+            const syntax = spawnSync(localCore, ['run', '-test', '-config', candidate], { encoding: 'utf8', env: {}, timeout: 10000 });
+            assert.ifError(syntax.error);
+            assert.equal(syntax.status, 0, `${image.scope.role}: ${syntax.stdout}${syntax.stderr}`);
+        }
+        const neighbor = stamp(f.neighbor);
+        const installed = await f.replace(image).catch(error => {
+            throw new Error(`${image.scope.role}: ${error.code} ${error.detail ?? ''}`, { cause: error });
+        });
+        assert.equal(stamp(f.path), installed.generation);
+        assert.deepEqual(fs.readFileSync(f.path), image.after);
+        const removed = await f.replace({ ...image, before: image.after, after: image.before, scope: { ...image.scope, direction: 'remove' } });
+        assert.equal(stamp(f.path), removed.generation);
+        assert.deepEqual(fs.readFileSync(f.path), image.before);
+        assert.equal(stamp(f.neighbor), neighbor);
+        const restart = `restart ${unitNames[image.profile]}`;
+        assert.deepEqual(f.calls().filter(line => line.startsWith('restart ')), [restart, restart]);
+    }
+});
+
+test('stock simple fork refuses protected changes, wrong gateway ownership, and the managed NET marker', async t => {
+    for (const image of composeSimpleFork()) {
+        const f = await fixture(t, image.profile);
+        fs.writeFileSync(f.path, image.before);
+        const invalid = JSON.parse(image.after);
+        if (image.scope.role === 'portal') invalid.inbounds.at(-1).settings.address = 'cross-path.fixture.invalid';
+        if (image.scope.role === 'reserve') invalid.routing.rules.at(-1).outboundTag = 'block';
+        if (image.scope.role === 'gateway') invalid.routing.rules.at(-2).ip[0] = 'geoip:us';
+        const before = stamp(f.path);
+        await assert.rejects(f.replace({ ...image, after: Buffer.from(JSON.stringify(invalid)) }), refused('family-delta'));
+        const unowned = JSON.parse(image.after);
+        unowned.log.loglevel = unowned.log.loglevel === 'error' ? 'info' : 'error';
+        await assert.rejects(f.replace({ ...image, after: Buffer.from(JSON.stringify(unowned)) }), refused('family-delta'));
+        if (image.scope.role === 'gateway') {
+            const gatewayId = image.scope.gatewayId === image.scope.geoGatewayId ? image.scope.defaultGatewayId : image.scope.geoGatewayId;
+            await assert.rejects(f.replace({ ...image, scope: { ...image.scope, gatewayId } }), refused('family-delta'));
+        }
+        await assert.rejects(f.replace({ ...image, scope: { ...image.scope, role: 'primary' } }), { code: 'REBUILD_FAMILY_PROFILE_INVALID' });
+        await assert.rejects(f.replace({ ...image, scope: { ...image.scope, primaryDual: true } }), { code: 'REBUILD_FAMILY_PROFILE_INVALID' });
+        fs.writeFileSync(join(f.root, directLock, 'celerity-rebuild-l2tp-network.service'), 'managed');
+        await assert.rejects(f.replace(image), refused('host-lock'));
+        assert.equal(stamp(f.path), before);
+        assert.deepEqual(f.calls(), []);
+    }
+});
+
+// Run in a fresh loopback-only namespace with 10.77.0.1/32 on lo.
+if (process.env.C3_TEST_NATIVE_SIMPLE_FORK_HOT) test('stock simple fork keeps the native portal invocation during hot Add and Remove', async t => {
+    const [portal, reserve] = composeSimpleFork();
+    const f = await fixture(t, 'main');
+    const core = join(f.root, 'usr/local/bin/xray');
+    const source = process.env.C3_TEST_NATIVE_SIMPLE_FORK_CORE;
+    const assets = process.env.C3_TEST_NATIVE_RESERVE_ASSETS ?? dirname(source);
+    assert.equal(createHash('sha256').update(fs.readFileSync(source)).digest('hex'),
+        'e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d');
+    assert.deepEqual(Object.keys(require('node:os').networkInterfaces()), ['lo']);
+    fs.copyFileSync(source, core);
+    fs.chmodSync(core, 0o755);
+    for (const name of ['geoip.dat', 'geosite.dat']) fs.copyFileSync(join(assets, name), join(dirname(core), name));
+    f.flags.native = true;
+    fs.writeFileSync(f.path, portal.before);
+    const reservePath = join(f.root, 'exact-reserve-main.json');
+    fs.writeFileSync(reservePath, reserve.after);
+    const children = [];
+    const boot = path => {
+        const child = spawn(core, ['run', '-config', path], { stdio: ['ignore', 'pipe', 'pipe'], env: {} });
+        const ended = once(child, 'close');
+        let log = '';
+        for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { log = (log + chunk).slice(-8192); });
+        children.push({ child, ended, log: () => log });
+        return child;
+    };
+    try {
+        const p = boot(f.path);
+        fs.writeFileSync(join(f.root, 'native.pid'), String(p.pid));
+        boot(reservePath);
+        let ready = false;
+        for (let round = 0; round < 30; round++) {
+            const probe = spawnSync(core, ['api', 'lsrules', '-s=127.0.0.1:19001', '-t=1'], { timeout: 1500, env: {} });
+            if (probe.status === 0) { ready = true; break; }
+            await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        assert.equal(ready, true, children.map(row => row.log()).join('\n'));
+        const scope = { ...portal.scope, hotPortal: true };
+        assert.equal(await f.transport.inspectFamilyProfile({ ...portal, generation: stamp(f.path), scope }), true);
+        assert.deepEqual(await f.replace({ ...portal, scope }), { generation: stamp(f.path) });
+        assert.deepEqual(fs.readFileSync(f.path), portal.after);
+        let handoff = false;
+        assert.deepEqual(await f.replace({ before: portal.after, after: portal.before, scope: { ...scope, direction: 'remove' },
+            beforeDispatch() { handoff = true; } }), { generation: stamp(f.path) });
+        assert.equal(handoff, true);
+        assert.deepEqual(fs.readFileSync(f.path), portal.before);
+        assert.equal(p.exitCode, null);
+        assert.deepEqual(f.calls(), []);
+    } finally {
+        for (const { child } of children) if (child.exitCode === null && child.signalCode === null) child.kill();
+        for (const { ended, log } of children) assert.deepEqual(await ended, [0, null], log());
+    }
+});
+
 test('reserve readiness accepts the exact IPv4 or IPv6 primary peer and requires sibling registration', () => {
     const { reserveCarrier, reserveCarrierCommand } = require('../rebuildPinnedFamilyProbe');
     const stub = String.raw`

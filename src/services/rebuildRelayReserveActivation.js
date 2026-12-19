@@ -38,8 +38,8 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
     const changed = [];
     let location, controllerDiff, portalRestart;
     const inverseDirection = plan.direction === 'add' ? 'remove' : 'add';
-    const replacementScope = (role, direction) => {
-        const scope = plan.replacementScope(role, direction);
+    const replacementScope = (role, direction, nodeId) => {
+        const scope = plan.replacementScope(role, direction, nodeId);
         if (!scope.hotPortal || !portalRestart) return scope;
         const { hotPortal, ...restartScope } = scope;
         return { ...restartScope, restartPortal: true };
@@ -68,7 +68,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         need(Buffer.isBuffer(read) && read.equals(bytes));
         const role = roles.get(step.nodeId);
         const direction = sha === step.beforeSha256 ? plan.direction : inverseDirection;
-        const reserveScope = replacementScope(role, direction);
+        const reserveScope = replacementScope(role, direction, step.nodeId);
         phase('profile-inspect-runtime', step);
         let detail;
         const inspected = await transport.inspectFamilyProfile({ profile: step.profile, before: read, generation: generation.join(':'),
@@ -117,7 +117,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
     const binding = digest(linkSnapshotBytes({ scope: plan.binding, pins, controllerPlan, ...(portalRestart && { portalRestart }) }));
 
     let coldAddPrimary;
-    if (portalRestart && plan.direction === 'add') {
+    if (portalRestart && plan.direction === 'add' && !plan.simple) {
         const primary = plan.controller.desired.groups.find(group => group.groupId === plan.linkId)?.paths[0];
         const registration = plan.openingPrimaryRegistration;
         need(registration?.nodeId === portalRestart.nodeId && primary?.pathId === 'primary' && primary.tag === registration.reverseTag);
@@ -189,7 +189,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         phase('profile-replace', step);
         try {
             reply = await transports.get(step.nodeId).replaceFamilyProfile({ profile: step.profile, before, after, generation, verify,
-                beforeDispatch, onDispatch() { dispatched = submitted = true; }, scope: replacementScope(role, direction) });
+                beforeDispatch, onDispatch() { dispatched = submitted = true; }, scope: replacementScope(role, direction, step.nodeId) });
             need(dispatched);
         } catch (cause) {
             uncertain ||= cause?.remoteOutcomeUncertain === true || dispatched && cause?.code !== 'REBUILD_FAMILY_PROFILE_REFUSED';
@@ -278,8 +278,8 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             }
             currentController = receipt.after;
             phase('controller-ready');
-            await ready(plan.controller.desired, coldAddPrimary ? 'primary' : undefined);
-            const carriers = [...(plan.direction === 'remove' ? plan.primaryCarriers : []),
+            await ready(plan.controller.desired, coldAddPrimary || plan.simple ? 'primary' : undefined);
+            const carriers = [...(plan.direction === 'remove' ? plan.primaryCarriers ?? [] : []),
                 ...(plan.siblingCarrier ? [plan.siblingCarrier] : [])];
             phase('carriers-ready');
             if (carriers.length) await requireCarriers(carriers, true);
@@ -288,11 +288,11 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             const observed = plan.profiles.map(pin => ({ nodeId: pin.nodeId, profile: pin.profile,
                 sha256: expected.get(key(pin))?.sha256 ?? pin.beforeSha256 }));
             phase('settle');
-            await settle(observed, () => { committing = true; }, carriers.length || coldAddPrimary
+            await settle(observed, () => { committing = true; }, carriers.length || coldAddPrimary || plan.simple
                 ? async () => {
                     await attest();
                     if (carriers.length) await requireCarriers(carriers, false);
-                    if (coldAddPrimary) await ready(plan.controller.desired, 'primary', 0);
+                    if (coldAddPrimary || plan.simple) await ready(plan.controller.desired, 'primary', 0);
                 }
                 : undefined);
             return { status: 'applied' };

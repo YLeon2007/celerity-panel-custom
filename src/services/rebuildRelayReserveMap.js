@@ -40,11 +40,12 @@ function projectRelayReserveMap(nodes, rows) {
                 }
                 return copy;
             });
-            const graph = compileRebuildGraph({ nodes, links, affectedNodeIds: [...scope], refuseAmbiguousDefault: true });
+            const graph = compileRebuildGraph({ nodes, links, affectedNodeIds: [...scope], refuseAmbiguousDefault: true, allowSimpleFork: true });
             for (const [anchorId, plan] of graph.relayReserves) {
                 if (graph.byNodeId.get(plan.portalId).defaultLink?.id !== anchorId) continue;
-                if (raw.filter(row => id(row[ownerField]) === anchorId).length !== 2) continue;
-                if ([plan.anchor, plan.primaryExit, plan.reserveIngress, plan.reserveExit]
+                if (raw.filter(row => id(row[ownerField]) === anchorId).length !== (plan.reserveGeoExit ? 3 : 2)) continue;
+                if ([plan.anchor, plan.primaryExit, plan.reserveIngress, plan.reserveExit,
+                    ...(plan.reserveGeoExit ? [plan.primaryGeoExit, plan.reserveGeoExit] : [])]
                     .some(({ link }) => link.source !== undefined || link.target !== undefined)) continue;
                 result.set(anchorId, projections.get(anchorId));
             }

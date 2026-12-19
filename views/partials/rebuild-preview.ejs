@@ -53,6 +53,8 @@ previewLabels.cascadePublication = typeof locales !== 'undefined' ? locales?.net
 previewLabels.coreSsh = Object.fromEntries(['unreachable', 'unreachableRemove', 'unnamedNode'].map(key => [key, t('network.rebuildPreview.coreSsh.' + key)]));
 previewLabels.portalRestart = Object.fromEntries(['warning', 'confirmTitle', 'confirm', 'unsupportedCore']
     .map(key => [key, t('network.rebuildPreview.portalRestart.' + key)]));
+previewLabels.reserveRestart = Object.fromEntries(['warning', 'row', 'ppp', 'confirmTitle', 'confirm']
+    .map(key => [key, t('network.rebuildPreview.reserveRestart.' + key)]));
 previewLabels.kcpErrors = Object.fromEntries(['rebuildKcpVersionTooOld', 'rebuildKcpVersionUnknown', 'rebuildKcpL2tpListenerUnsupported', 'rebuildKcpUdpPortConflict']
     .map(key => [key, t('network.' + key)]));
 for (const key of ['noPortalExit', 'unknownPortalExit']) previewLabels[key] = t('network.rebuildPreview.' + key);
@@ -250,6 +252,7 @@ if (locals.canEditRelayReserve) {
         <form data-applied="<%= t('network.map.rebuild.applied') %>">
             <label class="form-group"><span data-reserve-gateway></span><span class="form-hint" data-reserve-anchor></span><select class="form-input" name="nodeId"></select></label>
             <p class="form-hint" data-reserve-state></p>
+            <div data-reserve-live></div>
             <div class="rebuild-preview-actions">
                 <button type="submit" class="btn btn-primary" data-reserve-save><%= t('common.save') %></button>
                 <button type="button" class="btn btn-outline" data-reserve-preview><%= t('network.relayReserve.preview') %></button>
@@ -262,4 +265,4 @@ if (locals.canEditRelayReserve) {
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=66586a8d3a2f5c53"></script>
+<script src="/js/rebuild-preview.js?v=54daf209db389e81"></script>

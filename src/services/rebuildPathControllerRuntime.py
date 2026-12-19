@@ -1,12 +1,14 @@
 """Node-local Rebuild path selection. The routing API only changes ephemeral overrides."""
 import asyncio
 from datetime import datetime, timezone
+from functools import partial
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,7 @@ import time
 DIRECTORY = Path('/etc/c3-path-controller')
 RUNTIME = Path('/run/c3-path-controller')
 XRAY = '/usr/local/bin/xray'
+OS_CA_BUNDLE = '/etc/ssl/certs/ca-certificates.crt'
 UNIT_NAME = 'c3-path-controller.service'
 MAX_CONFIG = 65536
 MAX_GROUPS = 32
@@ -24,12 +27,15 @@ RELAY_PATH_IDS = ('primary', 'reserve')
 # polling period twice before a warm standby can be selected.
 PERIOD = 0.625
 PROBE_TIMEOUT = 0.55
+# A stalled loop or API must not count as continuous grouped recovery.
+GROUPED_MAX_GAP = 2 * PERIOD
 API_TIMEOUT = 1.6
 FAILURES = 2
 # Let a downstream dual-stack controller recover before selecting a different relay.
 RELAY_FAILURES = 8
 FRESH_SEC = 8
 IDENT = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}')
+HOSTNAME = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?')
 HEX24 = re.compile(r'[0-9a-f]{24}')
 HEX32 = re.compile(r'[0-9a-f]{32}')
 ISO = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z')
@@ -64,7 +70,15 @@ def has_relay_ids(paths):
     return tuple(path['pathId'] for path in paths) == RELAY_PATH_IDS
 
 
-def config_for(raw, allow_relay=True):
+def path_probe_ports(path):
+    return path['probePorts'] if 'probePorts' in path else (path['probePort'],)
+
+
+def group_probe_ports(group):
+    return [port for path in group['paths'] for port in path_probe_ports(path)]
+
+
+def config_for(raw, allow_relay=True, allow_grouped=True):
     if not (keys(raw, 'version', 'apiPort', 'groups') and type(raw['version']) is int and raw['version'] == 1
             and bounded(raw['apiPort'], 1, 65535) and type(raw['groups']) is list
             and 0 < len(raw['groups']) <= MAX_GROUPS):
@@ -72,7 +86,9 @@ def config_for(raw, allow_relay=True):
     groups, balancers, tags, ports = set(), set(), set(), {raw['apiPort']}
     canonical = []
     for group in raw['groups']:
-        if not (keys(group, 'groupId', 'balancerTag', 'returnDelaySec', 'paths')
+        fields = ('groupId', 'balancerTag', 'returnDelaySec', 'paths')
+        has_hosts = keys(group, *fields, 'probeHosts')
+        if not ((has_hosts or keys(group, *fields))
                 and matches(HEX24, group['groupId']) and group['groupId'] not in groups
                 and matches(IDENT, group['balancerTag']) and group['balancerTag'] not in balancers
                 and bounded(group['returnDelaySec'], 3, 300) and type(group['paths']) is list
@@ -80,21 +96,37 @@ def config_for(raw, allow_relay=True):
             raise ValueError('invalid group')
         groups.add(group['groupId'])
         balancers.add(group['balancerTag'])
-        path_ids, priorities = set(), set()
+        path_ids, priorities, grouped_count = set(), set(), 0
         for path in group['paths']:
-            if not (keys(path, 'pathId', 'family', 'tag', 'priority', 'probePort')
+            fields = ('pathId', 'family', 'tag', 'priority')
+            grouped = keys(path, *fields, 'probePorts')
+            if not ((grouped or keys(path, *fields, 'probePort'))
                     and matches(IDENT, path['pathId']) and path['pathId'] not in path_ids
                     and type(path['family']) is int and path['family'] in (4, 6)
                     and matches(IDENT, path['tag']) and path['tag'] not in tags
-                    and bounded(path['priority'], 0, 255) and path['priority'] not in priorities
-                    and bounded(path['probePort'], 1, 65535) and path['probePort'] not in ports):
+                    and bounded(path['priority'], 0, 255) and path['priority'] not in priorities):
                 raise ValueError('invalid path')
+            if grouped:
+                if not (allow_grouped and type(path['probePorts']) is list and len(path['probePorts']) == 2):
+                    raise ValueError('invalid probe pair')
+                grouped_count += 1
+            for port in path_probe_ports(path):
+                if not bounded(port, 1, 65535) or port in ports:
+                    raise ValueError('invalid probe port')
+                ports.add(port)
             path_ids.add(path['pathId'])
             priorities.add(path['priority'])
             tags.add(path['tag'])
-            ports.add(path['probePort'])
         paths = sorted(group['paths'], key=lambda path: path['priority'])
-        if path_ids.intersection(RELAY_PATH_IDS) or len({path['family'] for path in paths}) != len(paths):
+        if grouped_count != (len(paths) if has_hosts else 0):
+            raise ValueError('unaligned probe group')
+        if has_hosts:
+            hosts = group['probeHosts']
+            if not (type(hosts) is list and len(hosts) == 2
+                    and all(matches(HOSTNAME, host) and len(host) <= 253 for host in hosts)
+                    and hosts[0] != hosts[1]):
+                raise ValueError('invalid probe hosts')
+        if grouped_count or path_ids.intersection(RELAY_PATH_IDS) or len({path['family'] for path in paths}) != len(paths):
             if not (allow_relay and has_relay_ids(paths) and [path['priority'] for path in paths] == [0, 1]
                     and paths[0]['family'] == paths[1]['family']):
                 raise ValueError('invalid relay paths')
@@ -169,10 +201,35 @@ async def probe(port):
         return False
 
 
+def probe_tls_context():
+    # No config or environment override for trust roots. PROTOCOL_TLS_CLIENT
+    # requires a trusted chain and verifies the supplied server_hostname.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cafile=OS_CA_BUNDLE)
+    return context
+
+
+async def probe_https(port, hostname, *, context):
+    async def request():
+        reader, writer = await asyncio.open_connection('127.0.0.1', port, limit=1024,
+                                                        ssl=context, server_hostname=hostname)
+        try:
+            writer.write(f'GET / HTTP/1.1\r\nHost: {hostname}\r\nConnection: close\r\n\r\n'.encode('ascii'))
+            await writer.drain()
+            # No redirect handling or body processing: only a direct 200 passes.
+            return re.fullmatch(rb'HTTP/1\.[01] 200 [\x20-\x7e]*\r\n', await reader.readline()) is not None
+        finally:
+            writer.transport.abort()  # Don't wait for the peer's TLS shutdown.
+    try:
+        return await asyncio.wait_for(request(), PROBE_TIMEOUT)
+    except (OSError, asyncio.TimeoutError, ValueError):
+        return False
+
+
 def probe_bindings(config):
     """Observe the loopback LISTEN inodes for the API and configured probes."""
     api = config['apiPort']
-    ports = {path['probePort'] for group in config['groups'] for path in group['paths']}
+    ports = {port for group in config['groups'] for port in group_probe_ports(group)}
     listeners = {}
     for table, literal in (('tcp', b'\x7f\x00\x00\x01'), ('tcp6', b'\x00' * 10 + b'\xff\xff\x7f\x00\x00\x01')):
         loopback = ''.join(f'{int.from_bytes(literal[i:i + 4], sys.byteorder):08X}' for i in range(0, len(literal), 4))
@@ -277,8 +334,17 @@ class Selection:
         self.last_tag = None
         self.switched = None
         self.applied = False
+        self.grouped = 'probeHosts' in group
+        self.last_sample = None
+        self.last_bindings = {}
+        self.return_pending = False
 
     def choose(self, current, checks, now):
+        if self.grouped:
+            if self.last_sample is not None and now - self.last_sample > GROUPED_MAX_GAP:
+                self.passing_since.clear()
+                self.misses.clear()
+            self.last_sample = now
         for path in self.paths:
             key = path['pathId']
             if checks[key]:
@@ -287,6 +353,18 @@ class Selection:
             else:
                 self.passing_since.pop(key, None)
                 self.misses[key] = self.misses.get(key, 0) + 1
+        if self.grouped:
+            primary, reserve = self.paths
+            self.return_pending = self.return_pending or current == reserve['tag']
+            if self.return_pending:
+                began = self.passing_since.get(primary['pathId'])
+                if began is not None and now - began >= self.group['returnDelaySec']:
+                    return primary['tag']
+                # Clearing a live reserve would expose the primary-only default,
+                # bypassing the hold even without an explicit primary override.
+                if current == reserve['tag'] or checks[reserve['pathId']]:
+                    return reserve['tag']
+                return None
         # A missing previously confirmed override is expected on Xray restart.
         # Prefer the last confirmed path if it still works and retain hysteresis.
         active = self.by_tag.get(current)
@@ -313,17 +391,48 @@ class Selection:
             self.switched = timestamp
         self.last_tag = tag
         self.applied = True
+        if self.grouped and tag is not None:
+            self.return_pending = tag == self.paths[1]['tag']
 
 
-async def observe(selection, api, check=probe, monotonic=time.monotonic, clock=stamp):
+async def observe(selection, api, check=None, monotonic=time.monotonic, clock=stamp, bindings=None):
     group = selection.group
-    ports = {path['pathId']: path['probePort'] for path in group['paths']}
-    results = await asyncio.gather(*(check(port) for port in ports.values()))
-    checks = dict(zip(ports, results))
+    ports = group_probe_ports(group)
+    started_at = monotonic() if selection.grouped else None
+    if selection.grouped:
+        if check is None:
+            check = partial(probe_https, context=probe_tls_context())
+        # group_probe_ports flattens primary then reserve, each Geo then default.
+        requests = (check(port, host) for path in group['paths']
+                    for port, host in zip(path['probePorts'], group['probeHosts']))
+    else:
+        check = probe if check is None else check
+        requests = (check(port) for port in ports)
+    results = dict(zip(ports, await asyncio.gather(*requests)))
+    sampled_at = monotonic() if started_at is not None else None
+    checks = {path['pathId']: all(results[port] is True for port in path_probe_ports(path))
+              for path in group['paths']}
     verified = None
     try:
         current = await api.info(group)
-        target = selection.choose(current, checks, monotonic())
+        now = monotonic()
+        if started_at is not None:
+            if now - started_at > GROUPED_MAX_GAP:
+                raise Unavailable('expired probe round')
+            if bindings is not None:
+                before, read_bindings = bindings
+                after = read_bindings()
+                for path in group['paths']:
+                    key = path['pathId']
+                    expected = [before.get(port) for port in path_probe_ports(path)]
+                    actual = [after.get(port) for port in path_probe_ports(path)]
+                    if None in actual or actual != expected:
+                        checks[key] = False
+                        actual = None
+                    if selection.last_bindings.get(key) != actual:
+                        selection.passing_since.pop(key, None)
+                    selection.last_bindings[key] = actual
+        target = selection.choose(current, checks, sampled_at if sampled_at is not None else now)
         if target != current:
             await api.change(group, target)
         verified = target
@@ -380,20 +489,30 @@ async def run(config, config_bytes, invocation):
         loop.add_signal_handler(signum, stop.set)
     api = RoutingApi(config['apiPort'])
     selections = [Selection(group) for group in config['groups']]
+    https_check = partial(probe_https, context=probe_tls_context()) if any(s.grouped for s in selections) else None
     config_hash = sha256(config_bytes).hexdigest()
     while not stop.is_set():
         began = time.monotonic()
         before = probe_bindings(config)
-        rows = await asyncio.gather(*(observe(selection, api) for selection in selections))
+        check_binding = (before, lambda: probe_bindings(config))
+        rows = await asyncio.gather(*(observe(selection, api, check=https_check, bindings=check_binding)
+                                      if selection.grouped else observe(selection, api)
+                                      for selection in selections))
         after = probe_bindings(config)
         groups = {}
         for selection, row in zip(selections, rows):
             group = selection.group
-            ports = [path['probePort'] for path in group['paths']]
+            ports = group_probe_ports(group)
             bindings = [before.get(port) for port in ports]
-            if any(binding is None or binding != after.get(port) for binding, port in zip(bindings, ports)):
-                selection.passing_since.clear()
-                selection.misses.clear()
+            invalid_ports = {port for binding, port in zip(bindings, ports) if binding is None or binding != after.get(port)}
+            if invalid_ports:
+                if selection.grouped:
+                    for path in group['paths']:
+                        if invalid_ports.intersection(path_probe_ports(path)):
+                            selection.passing_since.pop(path['pathId'], None)
+                else:
+                    selection.passing_since.clear()
+                    selection.misses.clear()
                 row, bindings = status_for(group, 'running'), []
             groups[group['groupId']] = dict(status=row, bindings=bindings)
         state = dict(version=1, invocation=invocation, configSha256=config_hash,

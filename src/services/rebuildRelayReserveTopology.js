@@ -1,14 +1,16 @@
 'use strict';
 
 const { Document, Types } = require('mongoose');
-const { types: { isProxy } } = require('node:util');
+const { isDeepStrictEqual: equal, types: { isProxy } } = require('node:util');
 const { normalizeRebuildExitNodeId } = require('../modules/relay-l2tp/domain/rebuildPortalExit');
 const { hasSettledSingleHopPathGroup } = require('./rebuildPathGroup');
 const { isIPv4 } = require('node:net');
 const { normalizeIpv6Input } = require('../utils/netAddress');
 
 const UNPROVED = 'REBUILD_SHORT_LINK_SCOPE_UNPROVED';
-const markerFields = ['nodeId', 'inboundLinkId', 'outboundLinkId'];
+const legacyMarkerFields = ['nodeId', 'inboundLinkId', 'outboundLinkId'];
+const forkMarkerFields = [...legacyMarkerFields, 'geoOutboundLinkId'];
+const geoFields = ['enabled', 'domains', 'geoip'];
 
 function need(condition) {
     if (!condition) throw Object.assign(new Error(UNPROVED), { code: UNPROVED });
@@ -34,8 +36,30 @@ function reserveMarker(value) {
     const raw = value instanceof Types.Subdocument ? ownValue(value, '_doc') : value;
     need(raw && typeof raw === 'object' && !isProxy(raw));
     const proto = Object.getPrototypeOf(raw);
+    const markerFields = Object.hasOwn(raw, 'geoOutboundLinkId') ? forkMarkerFields : legacyMarkerFields;
     need((proto === Object.prototype || proto === null) && Reflect.ownKeys(raw).length === markerFields.length);
-    return Object.fromEntries(markerFields.map(key => [key, exactId(ownValue(raw, key))]));
+    const marker = Object.fromEntries(markerFields.map(key => [key, exactId(ownValue(raw, key))]));
+    if (marker.geoOutboundLinkId) need(new Set([marker.inboundLinkId, marker.outboundLinkId, marker.geoOutboundLinkId]).size === 3);
+    return marker;
+}
+
+const rawRow = row => row instanceof Document ? row._doc : row;
+
+function isSimpleForkGeo(geo) {
+    if (!geo || typeof geo !== 'object' || isProxy(geo) || Object.getPrototypeOf(geo) !== Object.prototype ||
+        !Reflect.ownKeys(geo).every(key => geoFields.includes(key)) || ownValue(geo, 'enabled') !== true) return false;
+    let count = 0;
+    for (const key of ['domains', 'geoip']) {
+        if (!Object.hasOwn(geo, key)) continue;
+        const values = ownValue(geo, key);
+        if (!Array.isArray(values) || values.length > 128 || Reflect.ownKeys(values).length !== values.length + 1) return false;
+        for (let i = 0; i < values.length; i++) {
+            const value = ownValue(values, i);
+            if (typeof value !== 'string' || !value.trim() || value.length > 512 || /[\p{Cc}]/u.test(value)) return false;
+        }
+        count += values.length;
+    }
+    return count > 0;
 }
 
 function stockNode(graph, id, role) {
@@ -62,73 +86,141 @@ function requireReserveAddress(family, ...cards) {
     }
 }
 
-function stockEdge({ id, source, target, mode, protocol, link, domains, geoip, portalExit }, primaryExit = false) {
+function stockEdge({ id, source, target, mode, protocol, link, domains, geoip, portalExit }, primaryExit = false, geo = false) {
     need(exactId(link._id ?? link.id) === id && exactId(link.source ?? link.portalNode) === source
         && exactId(link.target ?? link.bridgeNode) === target);
     need(mode === 'reverse' && protocol === 'vless' && (link.tunnelProtocol ?? 'vless') === 'vless'
         && (link.tunnelTransport ?? 'tcp') === 'tcp' && link.active === true
         && (link.rebuildDelete == null || link.rebuildDelete === false) && link.lifecycle == null);
     const geoEnabled = link.geoRouting?.enabled;
-    need(domains == null && geoip == null && (geoEnabled == null || geoEnabled === false)
-        && portalExit == null && link.rebuildExit == null && link.rebuildAppliedExit == null
+    need(geo ? Array.isArray(domains) && Array.isArray(geoip) && isSimpleForkGeo(rawRow(link).geoRouting)
+        : domains == null && geoip == null && (geoEnabled == null || geoEnabled === false));
+    need(portalExit == null && link.rebuildExit == null && link.rebuildAppliedExit == null
         && link.routeId == null && [4, 6].includes(link.ipVersion ?? 4));
     need((link.dualStack == null || link.dualStack === false) && link.pathGroup == null && link.rebuildAppliedPathGroup == null
         || primaryExit && hasSettledSingleHopPathGroup(link));
 }
 
+function proveForkRows(graph, { anchor, primaryExit, primaryGeoExit, reserveIngress, reserveExit, reserveGeoExit }) {
+    const edges = [anchor, primaryExit, primaryGeoExit, reserveIngress, reserveExit, reserveGeoExit];
+    const portal = graph.byNodeId.get(anchor.source);
+    const primary = graph.byNodeId.get(anchor.target);
+    const reserve = graph.byNodeId.get(reserveIngress.target);
+    const gate = graph.byNodeId.get(primaryExit.target);
+    const geoGate = graph.byNodeId.get(primaryGeoExit.target);
+    const roles = [portal, primary, reserve, gate, geoGate];
+    need(roles.every(({ node, role }) => {
+        const extras = node.xray?.extraInbounds ?? [], pins = node.rebuildExtraInboundRelayExitPins ?? [];
+        return node.cascadeRole === role && Array.isArray(extras) && Array.isArray(pins) && pins.length === 0 &&
+            !extras.some(extra => extra?.exitLinkId != null || extra?.relayExitNodeId != null);
+    }));
+    need(portal.outgoing.length === 2 && primary.incoming.length === 1 && primary.incoming[0] === anchor &&
+        gate.incoming.length === 2 && geoGate.incoming.length === 2 &&
+        reserve.outgoing.length === 2 && reserve.outgoing.includes(reserveGeoExit));
+    need(equal(rawRow(primaryGeoExit.link).geoRouting, rawRow(reserveGeoExit.link).geoRouting));
+    need((reserveIngress.priority ?? 100) > (anchor.priority ?? 100));
+    const sockets = new Set();
+    const tags = new Set();
+    for (const edge of edges) {
+        const { link, source, id, priority } = edge;
+        const card = graph.byNodeId.get(source).node;
+        const port = link.tunnelPort === undefined ? 10086 : link.tunnelPort;
+        const socket = `${source}:${port}`, tag = id.slice(-8);
+        // Hydration can supply a missing selector array or cast one of its
+        // contents. Only the dedicated raw/lean inventory can prove equality.
+        need(!(link instanceof Document) && link.source === undefined && link.target === undefined &&
+            link.rebuildRelayPrimaryProbe == null && link.ipVersion !== null && link.tunnelTransport !== null && link.tunnelProtocol !== null &&
+            Number.isSafeInteger(priority) && Number.isInteger(port) && port > 0 && port <= 65535 && !sockets.has(socket) && !tags.has(tag));
+        need(![card.port ?? 443, card.xray?.apiPort ?? 61000, card.xray?.agentPort ?? 62080,
+            ...(card.xray?.extraInbounds ?? []).map(extra => extra.port)].includes(port));
+        sockets.add(socket);
+        tags.add(tag);
+    }
+}
+
 /** Prove a pair of two-hop branches in a compiled, acyclic physical graph. */
-function planRelayReserveTopology(graph) {
+function planRelayReserveTopology(graph, { allowSimpleFork = false } = {}) {
     need(graph?.byLinkId instanceof Map && graph.byNodeId instanceof Map);
     const anchors = new Map();
     const ownerByEdge = new Map();
     const countByOwner = new Map();
     for (const edge of graph.byLinkId.values()) {
         // Hydration keeps raw, untyped markers in _doc. Preserve all nested keys for exact validation.
-        const raw = edge.link instanceof Document ? edge.link._doc : edge.link;
+        const raw = rawRow(edge.link);
         const reserve = ownValue(raw, 'rebuildRelayReserve');
         const owner = ownValue(raw, 'rebuildRelayReserveFor');
         need(reserve === undefined || owner === undefined);
-        if (reserve != null) anchors.set(edge.id, reserveMarker(reserve));
+        if (reserve != null) {
+            const marker = reserveMarker(reserve);
+            // The legacy composer only consumes proven one-gateway branches.
+            need(!marker.geoOutboundLinkId || allowSimpleFork === true);
+            anchors.set(edge.id, marker);
+        }
         if (owner !== undefined) {
             const anchorId = exactId(owner);
             ownerByEdge.set(edge.id, anchorId);
             countByOwner.set(anchorId, (countByOwner.get(anchorId) ?? 0) + 1);
         }
     }
-    for (const [anchorId, count] of countByOwner) need(anchors.has(anchorId) && count === 2);
+    for (const [anchorId, count] of countByOwner) {
+        const marker = anchors.get(anchorId);
+        need(marker && count === (marker.geoOutboundLinkId ? 3 : 2));
+    }
 
     const plans = new Map();
     const branchEdges = new Set();
-    for (const [anchorId, { nodeId: reserveRelayId, inboundLinkId, outboundLinkId }] of anchors) {
+    for (const [anchorId, marker] of anchors) {
+        const { nodeId: reserveRelayId, inboundLinkId, outboundLinkId, geoOutboundLinkId } = marker;
         const anchor = graph.byLinkId.get(anchorId);
         const { source: portalId, target: primaryRelayId } = anchor;
-        need(inboundLinkId !== outboundLinkId && ownerByEdge.get(inboundLinkId) === anchorId
-            && ownerByEdge.get(outboundLinkId) === anchorId);
+        const ownedIds = [inboundLinkId, outboundLinkId, ...(geoOutboundLinkId ? [geoOutboundLinkId] : [])];
+        need(new Set(ownedIds).size === ownedIds.length && ownedIds.every(linkId => ownerByEdge.get(linkId) === anchorId));
         const reserveIngress = graph.byLinkId.get(inboundLinkId);
         const reserveExit = graph.byLinkId.get(outboundLinkId);
+        const reserveGeoExit = geoOutboundLinkId ? graph.byLinkId.get(geoOutboundLinkId) : undefined;
         const primaryRelay = stockNode(graph, primaryRelayId, 'relay');
         const reserveRelay = stockNode(graph, reserveRelayId, 'relay');
         stockNode(graph, portalId, 'portal');
-        need(primaryRelay.outgoing.length === 1);
-        const [primaryExit] = primaryRelay.outgoing;
+        need(primaryRelay.outgoing.length === (reserveGeoExit ? 2 : 1));
+        const primaryGeoExit = reserveGeoExit && primaryRelay.outgoing.find(edge => edge.domains != null);
+        const primaryExit = primaryRelay.outgoing.find(edge => edge !== primaryGeoExit);
         const gatewayId = primaryExit.target;
         stockNode(graph, gatewayId, 'bridge');
         need(new Set([portalId, primaryRelayId, reserveRelayId, gatewayId]).size === 4);
         need(reserveIngress.source === portalId && reserveIngress.target === reserveRelayId
             && reserveExit.source === reserveRelayId && reserveExit.target === gatewayId);
         need(reserveRelay.incoming.length === 1 && reserveRelay.incoming[0] === reserveIngress
-            && reserveRelay.outgoing.length === 1 && reserveRelay.outgoing[0] === reserveExit);
+            && reserveRelay.outgoing.length === ownedIds.length - 1 && reserveRelay.outgoing.includes(reserveExit));
         need(!ownerByEdge.has(primaryExit.id) && !anchors.has(primaryExit.id));
         for (const edge of [anchor, primaryExit, reserveIngress, reserveExit]) {
-            stockEdge(edge, edge === primaryExit);
+            stockEdge(edge, !reserveGeoExit && edge === primaryExit);
             branchEdges.add(edge.id);
         }
-        if ((reserveIngress.link.ipVersion ?? 4) !== (anchor.link.ipVersion ?? 4) ||
-            (reserveExit.link.ipVersion ?? 4) !== (primaryExit.link.ipVersion ?? 4)) {
+        let fork;
+        if (reserveGeoExit) {
+            need(primaryGeoExit && !ownerByEdge.has(primaryGeoExit.id) && !anchors.has(primaryGeoExit.id));
+            const geoGatewayId = primaryGeoExit.target;
+            stockNode(graph, geoGatewayId, 'bridge');
+            need(![portalId, primaryRelayId, reserveRelayId, gatewayId].includes(geoGatewayId) &&
+                reserveGeoExit.source === reserveRelayId && reserveGeoExit.target === geoGatewayId);
+            const applied = ownValue(rawRow(anchor.link), 'rebuildAppliedRelayReserve');
+            need(applied == null || equal(reserveMarker(applied), marker));
+            for (const edge of [primaryExit, primaryGeoExit, reserveIngress, reserveExit, reserveGeoExit]) {
+                need(ownValue(rawRow(edge.link), 'rebuildAppliedRelayReserve') == null);
+            }
+            for (const edge of [primaryGeoExit, reserveGeoExit]) {
+                stockEdge(edge, false, true);
+                branchEdges.add(edge.id);
+            }
+            proveForkRows(graph, { anchor, primaryExit, primaryGeoExit, reserveIngress, reserveExit, reserveGeoExit });
+            fork = { primaryGeoExit, reserveGeoExit, geoGatewayId };
+        }
+        if ([[anchor, reserveIngress], [primaryExit, reserveExit], ...(fork ? [[primaryGeoExit, reserveGeoExit]] : [])]
+            .some(([primary, reserve]) => (primary.link.ipVersion ?? 4) !== (reserve.link.ipVersion ?? 4))) {
             const code = 'REBUILD_PATH_GROUP_INVALID';
             throw Object.assign(new Error(code), { code });
         }
-        plans.set(anchorId, { anchor, primaryExit, reserveIngress, reserveExit, portalId, primaryRelayId, reserveRelayId, gatewayId });
+        plans.set(anchorId, { anchor, primaryExit, reserveIngress, reserveExit, portalId, primaryRelayId, reserveRelayId, gatewayId, ...fork });
     }
 
     if (plans.size) {
@@ -139,7 +231,7 @@ function planRelayReserveTopology(graph) {
                 const plan = plans.get(first.id);
                 // The composer shares the anchor's balancer for this exact
                 // policy. Other overlaps can have different routing semantics.
-                need(plan && entry.id === plan.portalId && policy.nodeId === plan.gatewayId &&
+                need(plan && !plan.primaryGeoExit && entry.id === plan.portalId && policy.nodeId === plan.gatewayId &&
                     policy.path.length === 2 && second.id === plan.primaryExit.id && policy.geoLinks.length === 0);
             }
         }
@@ -147,4 +239,4 @@ function planRelayReserveTopology(graph) {
     return plans;
 }
 
-module.exports = { planRelayReserveTopology, reserveMarker, requireReserveAddress, hasPinnedPrimaryPath };
+module.exports = { planRelayReserveTopology, reserveMarker, requireReserveAddress, hasPinnedPrimaryPath, isSimpleForkGeo };

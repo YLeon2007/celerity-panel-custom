@@ -243,7 +243,13 @@ test('mounted chain drafts: snapshot save, owner lookup, exact cancellation and 
         assert.equal((await send('DELETE', direct.batchId)).status, 200);
         const relayFork = { ...chain(), gatewayIds: [G, G2], reserveRelayId: SPARE };
         relayFork.links.push(edge(R, G2, { tunnelPort: 10087, geoRouting }));
-        for (const refused of [relayFork, { ...direct, batchId: randomUUID(), reserveRelayId: SPARE }]) {
+        const forkSaved = await post(relayFork);
+        assert.equal(forkSaved.status, 200, JSON.stringify(forkSaved.body));
+        assert.equal(forkSaved.body.reserveRelayId, SPARE);
+        assert.equal(forkSaved.body.linkIds.length, 3);
+        assert.ok((await rows()).every(row => !row.rebuildRelayReserve && !row.rebuildRelayReserveFor));
+        assert.equal((await send('DELETE', relayFork.batchId)).status, 200);
+        for (const refused of [{ ...fork(), reserveRelayId: SPARE }, { ...direct, batchId: randomUUID(), reserveRelayId: SPARE }]) {
             const reply = await post(refused);
             code(reply, 409, 'REBUILD_CHAIN_DRAFT_RESERVE_MULTIPLE_GATEWAYS');
             code(await send('GET', refused.batchId), 404, 'REBUILD_CHAIN_DRAFT_NOT_FOUND');

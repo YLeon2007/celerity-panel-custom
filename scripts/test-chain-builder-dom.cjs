@@ -16,11 +16,7 @@ const batchId = '5b578adf-d853-42d1-bac3-2c717efddbc0';
 const strings = require('../src/locales/en.json');
 const words = strings.network.map.chainBuilder;
 const i18nEl = { textContent: JSON.stringify(strings.network) };
-const forkHints = {
-    ru: 'Резерв пока доступен для цепочки с одним шлюзом',
-    en: 'Reserve is currently available only for chains with one gateway',
-    'zh-CN': '目前只有单网关链路支持备用中继',
-};
+
 const inventory = () => new Map([[P, 'portal'], [R, 'relay'], [S, 'relay'], [G, 'bridge'], [H, 'bridge'], [RES, 'relay']]
     .map(([id, cascadeRole]) => [id, { id, type: 'xray', label: `${cascadeRole}-${id.slice(-1)}`, cascadeRole }]));
 
@@ -67,20 +63,27 @@ function restoreGlobals(t) {
     t.after(() => Object.assign(global, previous));
 }
 
-test('wizard explains the disabled fork reserve and requires explicit clearing', async t => {
+test('shipped wizard binds a simple fork reserve and requires explicit clearing when the mode changes', async t => {
     const dist = join(__dirname, '../public/js/network/dist');
     const chunk = readFileSync(join(dist, 'index.js'), 'utf8').match(/import\("(\.\/chunks\/chain-builder-[A-Z0-9]+\.js)"\)/)?.[1];
     assert.ok(chunk, 'shipped entry lazy-loads the chain builder');
     const { openChainBuilder } = await import(pathToFileURL(join(dist, chunk)));
+    const { createRebuildClient } = await import('../public/js/network/src/core/api.js');
     restoreGlobals(t);
     global.Node = Element;
-    global.window = { crypto: webcrypto };
+    const origin = 'https://panel.invalid', csrf = 'A'.repeat(43);
+    global.window = { crypto: webcrypto, location: { origin }, _networkCsrfToken: csrf };
     const root = new Element();
     global.document = { createElement: tag => new Element(tag), createTextNode(text) { const node = new Element('#text'); node.textContent = text; return node; },
         getElementById: key => key === 'networkI18n' ? i18nEl : null };
     const sent = [];
+    global.fetch = async (url, options) => {
+        sent.push([url, options.method, options.headers['x-csrf-token'], options.headers['Content-Type'], options.body]);
+        return { url, status: 201, ok: true, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({}) };
+    };
+    const client = createRebuildClient();
     openChainBuilder({ root, reserveEnabled: true, opener: new Element('button'), store: { index: { nodes: inventory(), links: new Map() } },
-        actions: { async createChainAndDeploy(body) { sent.push(body); return { status: 'retained' }; } } });
+        actions: { async createChainAndDeploy(body) { await client.saveChainDraft(body); return { status: 'retained' }; } } });
     const name = key => root.find(el => el.name === key);
     const label = key => root.find(el => el.tagName === 'button' && el.textContent === key);
     const aria = key => root.find(el => el.getAttribute('aria-label') === key);
@@ -99,33 +102,42 @@ test('wizard explains the disabled fork reserve and requires explicit clearing',
     assert.equal(name('reserveRelayId').value, RES);
     const hint = root.find(el => el.id === name('reserveRelayId').getAttribute('aria-describedby'));
     assert.ok(hint, 'the hint is associated with the reserve selector');
-    assert.equal(hint.textContent, forkHints.en);
+    assert.equal(hint.textContent, words.reserveModeChanged ?? 'map.chainBuilder.reserveModeChanged');
     await form.fire('submit');
     assert.equal(sent.length, 0);
-    assert.equal(root.find(el => el.getAttribute('role') === 'status').textContent, forkHints.en);
+    assert.equal(root.find(el => el.getAttribute('role') === 'status').textContent, hint.textContent);
     await label(words.clearReserve).fire('click');
     assert.equal(name('reserveRelayId').disabled, true);
-    assert.equal(hint.textContent, forkHints.en);
+    assert.equal(hint.textContent, words.forkReserveUnsupported ?? 'map.chainBuilder.forkReserveUnsupported');
     await form.fire('submit');
     assert.ok(root.textContent.includes(words.geoRequired));
     name('domains').value = 'domain:one.test, geosite:two';
     await name('domains').fire('input');
+    assert.equal(name('reserveRelayId').disabled, false);
+    assert.equal(hint.textContent, words.forkReserveHint ?? 'map.chainBuilder.forkReserveHint');
+    await change('reserveRelayId', RES);
     await aria(words.up.replace('{name}', 'bridge-5')).fire('click');
+    assert.equal(name('reserveRelayId').disabled, true);
     await form.fire('submit');
     assert.equal(sent.length, 0);
-    assert.ok(root.textContent.includes(words.clearDefaultGeo));
     const all = (node, key) => [...(node.name === key ? [node] : []), ...node.children.flatMap(child => all(child, key))];
     const controls = all(form, 'domains');
     assert.equal(controls.length, 2);
     for (const [index, control] of controls.entries()) { control.value = index ? 'domain:geo.test' : ''; await control.fire('input'); }
+    assert.equal(name('reserveRelayId').disabled, false);
     await form.fire('submit');
     await form.fire('submit');
     assert.equal(sent.length, 1);
-    assert.match(sent[0].batchId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
-    assert.deepEqual(sent[0].gatewayIds, [H, G]);
-    assert.equal(sent[0].links[1].geoRouting, undefined);
-    assert.deepEqual(sent[0].links[2].geoRouting, { enabled: true, domains: ['domain:geo.test'], geoip: [] });
-    assert.equal(Object.hasOwn(sent[0], 'reserveRelayId'), false);
+    const [url, method, token, contentType, json] = sent[0];
+    assert.deepEqual([url, method, token, contentType], [`${origin}/api/cascade/rebuild/chain-drafts`, 'POST', csrf, 'application/json']);
+    const body = JSON.parse(json);
+    assert.match(body.batchId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+    const stock = { mode: 'reverse', tunnelProtocol: 'vless', tunnelTransport: 'tcp', tunnelSecurity: 'reality' };
+    assert.deepEqual(body, { batchId: body.batchId, portalId: P, relayIds: [R], gatewayIds: [H, G], reserveRelayId: RES,
+        links: [{ ...stock, portalNodeId: P, bridgeNodeId: R, tunnelPort: 10086 },
+            { ...stock, portalNodeId: R, bridgeNodeId: H, tunnelPort: 10086 },
+            { ...stock, portalNodeId: R, bridgeNodeId: G, tunnelPort: 10087,
+                geoRouting: { enabled: true, domains: ['domain:geo.test'], geoip: [] } }] });
 });
 
 test('per-hop controls keep their pair on reorder and serialize a mixed draft on the stock POST wire', async t => {
@@ -284,9 +296,10 @@ test('per-hop controls keep their pair on reorder and serialize a mixed draft on
         ] } });
 });
 
-for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'lost apply', 'lost save']) {
+for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'fork handoff', 'lost apply', 'lost save']) {
     test(`ordinary chain Preview DOM: ${intent} issues only the expected writes`, async t => {
         const { createActions } = await import('../public/js/network/src/core/actions.js');
+        const fork = intent === 'fork handoff';
         restoreGlobals(t);
         const preview = new Element();
         const elements = new Map(['Title', 'Details', 'Warning', 'Apply', 'Cancel', 'Body'].map(key => [`rebuildPreview${key}`, new Element()]));
@@ -296,7 +309,7 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'lo
         const reserveList = new Element();
         const reserveForm = new Element('form');
         reserveForm.elements = { nodeId: new Element('select') };
-        const rowElements = new Map(['save', 'preview', 'gateway', 'anchor', 'state'].map(key => [`[data-reserve-${key}]`, new Element()]));
+        const rowElements = new Map(['save', 'preview', 'gateway', 'anchor', 'state', 'live'].map(key => [`[data-reserve-${key}]`, new Element()]));
         reserveForm.querySelector = selector => rowElements.get(selector);
         const reserveElements = new Map([
             ['[data-reserve-close]', new Element()], ['[data-reserve-relay]', new Element()], ['[data-reserve-chains]', reserveList],
@@ -305,15 +318,22 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'lo
         reserveDialog.querySelector = selector => reserveElements.get(selector);
         elements.set('rebuildRelayReserve', reserveDialog);
         elements.set('rebuildRelayReserveStatus', reserveStatus);
+        const card = new Element('button');
+        card.dataset = { relayReserve: R, nodeName: 'Primary relay' };
+        const pathElements = new Map(['', 'Title', 'Status', 'Form', 'Close'].map(key => [`rebuildPathGroup${key}`, new Element()]));
+        for (const [key, value] of pathElements) elements.set(key, value);
+        const pathDialog = elements.get('rebuildPathGroup'), pathText = elements.get('rebuildPathGroupStatus');
         const nodes = inventory();
         const report = { allowed: intent !== 'refused', previewId: 'a'.repeat(128), nodes: [{ nodeId: R, profiles:
             ['main', 'bridge'].map(profile => ({ profile, change: 'unchanged', protectedChanged: false, sections: [] })) }] };
         const calls = [], tracked = [];
-        let reserveGateway = H, reserveDesired = null, reserveApplied = null;
+        let reserveGateway = H, reserveGeo = {}, reserveDesired = null, reserveApplied = null, reserveRound = 0;
         const reservePath = '/rebuild/relay-reserve/';
         const reserveTicket = 'b'.repeat(128);
         const token = 'a'.repeat(43);
-        global.document = { getElementById: id => id === 'networkI18n' ? i18nEl : elements.get(id), querySelectorAll: () => [] };
+        global.document = { getElementById: id => id === 'networkI18n' ? i18nEl : elements.get(id),
+            querySelectorAll: selector => selector === '[data-relay-reserve]' ? [card] : [],
+            createElement: tag => new Element(tag) };
         global.window = { location: { origin: 'https://panel.invalid' }, crypto: webcrypto, _networkCsrfToken: token,
             _networkRebuildPreviewI18n: { ...strings.network.rebuildPreview, relayReserve: strings.network.relayReserve, cancel: 'Cancel', close: 'Close', lang: 'en' },
             C3RebuildProgress: { async track(id, kind, send, classify) {
@@ -327,34 +347,58 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'lo
             calls.push([options.method, route, data, options.headers]);
             if (options.method !== 'GET') assert.equal(options.headers['x-csrf-token'], token);
             let reply;
-            const saved = { batchId, linkId: A, linkIds: [A, B], desiredSaved: true, reserveRelayId: RES };
+            const saved = { batchId, linkId: A, linkIds: fork ? [A, B, id(12)] : [A, B], desiredSaved: true, reserveRelayId: RES };
             if (route === '/rebuild/chain-drafts') {
                 if (intent === 'lost save') throw Error('lost save reply');
                 reply = saved;
             }
-            else if (route === '/rebuild/preview') reply = calls.some(([, path]) => path === `${reservePath}${A}`)
-                ? { ...report, previewId: reserveTicket } : report;
+            else if (route === '/rebuild/preview') {
+                const reserve = calls.some(([, path]) => path === `${reservePath}${A}`);
+                if (reserve && fork) {
+                    reserveRound++;
+                    const roster = [[RES, 'Cold relay', 'main'], [G, 'Default exit', 'bridge'], [H, 'Geo exit', 'bridge'], [P, 'Portal', 'main']];
+                    const removal = reserveDesired === null;
+                    if (removal) roster.reverse();
+                    reply = { allowed: true, previewId: reserveRound.toString(16).repeat(128),
+                        nodes: roster.map(([nodeId, name, profile]) => ({ nodeId, name,
+                            profiles: [{ profile, change: 'replace', protectedChanged: false, sections: ['routing'] }] })),
+                        reserveRestart: { nodes: (removal ? roster : roster.slice(0, 3)).map(([nodeId, , profile]) => ({ nodeId, profile,
+                            estimatedSeconds: [5, 10], ppp: nodeId === RES })), consentToken: reserveRound.toString(16).repeat(64) } };
+                } else reply = reserve ? { ...report, previewId: reserveTicket } : report;
+            }
             else if (route === `/rebuild/chain-drafts/${batchId}`) reply = options.method === 'GET' ? saved : { batchId, deleted: true };
             else if (route === `/links/${A}/deploy`) {
                 if (intent === 'lost apply') throw Error('lost');
                 reply = { ...report, operationId: options.headers['X-Rebuild-Operation-Id'], executionMode: 'rebuild', status: 'succeeded' };
             } else if (route === `${reservePath}${R}`) reply = { chains: [{ linkId: A, gatewayId: reserveGateway,
-                gatewayName: 'Gateway', reserveNodeId: reserveDesired, appliedReserveNodeId: reserveApplied,
+                gatewayName: 'Gateway', ...reserveGeo, reserveNodeId: reserveDesired, appliedReserveNodeId: reserveApplied,
                 options: [{ nodeId: RES, name: 'Bound reserve' }, { nodeId: S, name: 'Other reserve' }] }] };
             else if (route === `${reservePath}${A}`) { reserveDesired = data.nodeId; reply = {}; }
             else if (route === '/topology/deploy') {
                 reserveApplied = reserveDesired;
-                reply = { ...report, previewId: reserveTicket, operationId: options.headers['X-Rebuild-Operation-Id'], executionMode: 'rebuild', status: 'succeeded' };
+                reply = { ...report, previewId: fork ? reserveRound.toString(16).repeat(128) : reserveTicket,
+                    operationId: options.headers['X-Rebuild-Operation-Id'], executionMode: 'rebuild', status: 'succeeded' };
+            } else if (route === `/links/${A}/path-status`) {
+                reply = { activePathId: 'reserve', activeFamily: 4, controller: 'running', observedAt: new Date().toISOString(),
+                    paths: [{ pathId: 'primary', family: 4, ok: false }, { pathId: 'reserve', family: 4, ok: true }] };
             } else throw Error(`Unexpected route ${route}`);
             return { url, ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => reply };
         };
-        vm.runInNewContext(readFileSync(require.resolve('../public/js/rebuild-preview.js'), 'utf8'), {
+        const renderFile = require('ejs').renderFile;
+        const { t: translate } = require('../src/middleware/i18n');
+        const html = await renderFile(join(__dirname, '../views/partials/rebuild-preview.ejs'), {
+            lang: 'en', locales: strings, t: key => translate(key, 'en'), canEditRelayReserve: true,
+        });
+        const context = vm.createContext({
             window, document, fetch, AbortController, AbortSignal, Error, URL, setTimeout, clearTimeout,
             Option: function (label, value) { return { label, value }; },
         });
+        vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
+        vm.runInContext(readFileSync(require.resolve('../public/js/rebuild-preview.js'), 'utf8'), context);
         const store = { index: { nodes, links: new Map() }, model: { roleOf: node => node.cascadeRole }, async refreshAfterWrite() {} };
         const actions = createActions(store);
-        const payload = { batchId, portalId: P, relayIds: [R], gatewayIds: [G], links: [{}, {}], reserveRelayId: RES };
+        const payload = { batchId, portalId: P, relayIds: [R], gatewayIds: fork ? [G, H] : [G],
+            links: fork ? [{}, {}, {}] : [{}, {}], reserveRelayId: RES };
         if (intent === 'busy dialog') preview.open = true;
         const done = actions.createChainAndDeploy(payload);
         assert.equal((await actions.createChainAndDeploy({ ...payload, batchId: randomUUID() })).status, 'busy');
@@ -370,7 +414,7 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'lo
             if (intent === 'escape') {
                 await preview.fire('cancel');
                 preview.close();
-            } else if (['apply', 'lost apply'].includes(intent)) elements.get('rebuildPreviewApply').onclick();
+            } else if (['apply', 'fork handoff', 'lost apply'].includes(intent)) elements.get('rebuildPreviewApply').onclick();
             else elements.get('rebuildPreviewCancel').onclick();
         }
         if (intent === 'lost apply') {
@@ -381,16 +425,108 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'lo
         }
         const result = await done;
         assert.equal(result.status, { cancel: 'cancelled', escape: 'cancelled', refused: 'retained', 'busy dialog': 'retained',
-            apply: 'applied', 'lost apply': 'applyUnknown', 'lost save': 'retained' }[intent]);
-        assert.equal(typeof result.openReserve === 'function', intent === 'apply');
+            apply: 'applied', 'fork handoff': 'applied', 'lost apply': 'applyUnknown', 'lost save': 'retained' }[intent]);
+        assert.equal(typeof result.openReserve === 'function', intent === 'apply' || fork);
         if (intent === 'cancel' || intent === 'escape') {
             assert.deepEqual(calls.slice(2).map(([method, path]) => [method, path]), [['DELETE', `/rebuild/chain-drafts/${batchId}`]]);
-        } else if (intent === 'apply' || intent === 'lost apply') {
+        } else if (intent === 'apply' || fork || intent === 'lost apply') {
             assert.deepEqual(calls.slice(2).map(([method, path, body]) => [method, path, body]),
                 [['POST', `/links/${A}/deploy`, { expectedPreview: report.previewId }]]);
             assert.deepEqual(tracked, [[calls[2][3]['X-Rebuild-Operation-Id'], 'apply']]);
             assert.equal(calls[2][3]['X-Rebuild-Operation-Journal'], '1');
         } else assert.equal(calls.length, beforePreviewClose);
+        if (fork) {
+            const current = window.C3RebuildPreview;
+            window.C3RebuildPreview = { ...current, allPortalRelayReserve: false };
+            assert.equal(await result.openReserve(null, 'Unbound reserve'), false);
+            assert.equal(calls.length, 3);
+            window.C3RebuildPreview = current;
+            reserveGateway = G;
+            for (const badGeo of [{ geoGatewayId: H }, {}, { geoGatewayId: S, geoGatewayName: 'Wrong exit' }]) {
+                reserveGeo = badGeo;
+                assert.equal(await result.openReserve(null, 'Unbound reserve'), true);
+                assert.equal(reserveList.children.length, 0);
+                reserveDialog.close();
+            }
+            reserveGeo = { geoGatewayId: H, geoGatewayName: 'Bound Geo exit' };
+            assert.equal(await result.openReserve(null, 'Unbound reserve'), true);
+            assert.match(rowElements.get('[data-reserve-gateway]').textContent, /Gateway.*Bound Geo exit/);
+            assert.deepEqual(calls.slice(3).map(([method, path]) => [method, path]), Array.from({ length: 4 }, () => ['GET', reservePath + R]));
+            await reserveForm.fire('submit');
+            await tick();
+            const button = rowElements.get('[data-reserve-preview]');
+            const apply = elements.get('rebuildPreviewApply');
+            const warning = elements.get('rebuildPreviewWarning');
+            const attempt = button.fire('click');
+            await tick();
+            assert.equal(apply.hidden, false);
+            assert.match(warning.textContent, /Cold relay.*5.*10/);
+            assert.match(warning.textContent, /PPP/);
+            apply.onclick();
+            await tick();
+            assert.equal(preview.open, true);
+            assert.equal(calls.filter(([, path]) => path === '/topology/deploy').length, 0);
+            elements.get('rebuildPreviewCancel').onclick();
+            await attempt;
+            const next = button.fire('click');
+            await tick();
+            apply.onclick();
+            await tick();
+            apply.onclick();
+            await next;
+            assert.deepEqual(calls.slice(7).map(([method, path, body]) => [method, path, body]), [
+                ['PUT', reservePath + A, { nodeId: RES }], ['GET', reservePath + R, undefined],
+                ['POST', '/rebuild/preview', { linkId: A }], ['POST', '/rebuild/preview', { linkId: A }],
+                ['POST', '/topology/deploy', { linkId: A, expectedPreview: '2'.repeat(128), acceptPortalRestart: '2'.repeat(64) }],
+                ['GET', reservePath + R, undefined],
+            ]);
+            const live = rowElements.get('[data-reserve-live]');
+            await live.children[0].fire('click');
+            await tick();
+            assert.match(pathText.textContent, /Entire portal.*Gateway.*Bound Geo exit/);
+            assert.match(pathText.textContent, /Relay path for new connections · Reserve relay · IPv4/);
+            assert.match(pathText.textContent, /Primary relay · Unavailable\nReserve relay · Available/);
+            assert.deepEqual(calls.at(-1).slice(0, 3), ['GET', `/links/${A}/path-status`, undefined]);
+            pathDialog.close();
+            reserveDialog.close();
+            const owned = [id(13), id(14), id(15)];
+            const marker = { nodeId: RES, inboundLinkId: owned[0], outboundLinkId: owned[1], geoOutboundLinkId: owned[2] };
+            const links = new Map([[owned[1], { source: RES, target: G }], [owned[2], { source: RES, target: H }]]);
+            const mapControls = current.relayReserveControls({ linkId: A, rebuildAppliedRelayReserve: marker }, key => links.get(key), key => nodes.get(key));
+            assert.match(mapControls[0].textContent, /Entire portal.*bridge-4.*bridge-5/);
+            await mapControls[1].fire('click');
+            await tick();
+            assert.match(pathText.textContent, /Entire portal.*bridge-4.*bridge-5/);
+            assert.deepEqual(calls.at(-1).slice(0, 3), ['GET', `/links/${A}/path-status`, undefined]);
+            pathDialog.close();
+            assert.equal(current.relayReserveControls({ linkId: A, rebuildRelayReserve: marker }, key => links.get(key), key => nodes.get(key)).length, 1);
+            // Withdrawal is saved from the stock card, then confirmed via the stock map Deploy.
+            const beforeWithdrawal = calls.length;
+            await card.fire('click');
+            reserveForm.elements.nodeId.value = '';
+            await reserveForm.fire('submit');
+            await tick();
+            assert.equal(reserveDesired, null);
+            assert.equal(reserveApplied, RES);
+            assert.equal(live.children.length, 1, 'the applied path remains visible while removal is a draft');
+            reserveDialog.close();
+            store.index.links.set(`link-${A}`, { linkId: A, rebuildAppliedRelayReserve: marker });
+            const withdrawal = actions.deploy(`link-${A}`);
+            await tick();
+            assert.equal(apply.hidden, false);
+            assert.match(warning.textContent, /Portal · MAIN/);
+            apply.onclick();
+            await tick();
+            assert.equal(calls.at(-1)[1], '/rebuild/preview');
+            apply.onclick();
+            await withdrawal;
+            assert.equal(reserveApplied, null);
+            assert.deepEqual(calls.slice(beforeWithdrawal).map(([method, path, body]) => [method, path, body]), [
+                ['GET', reservePath + R, undefined], ['PUT', reservePath + A, { nodeId: null }], ['GET', reservePath + R, undefined],
+                ['POST', '/rebuild/preview', { linkId: A }],
+                ['POST', '/topology/deploy', { linkId: A, expectedPreview: '3'.repeat(128), acceptPortalRestart: '3'.repeat(64) }],
+            ]);
+        }
         if (intent === 'apply') {
             assert.equal(await result.openReserve(null, 'Unbound reserve'), true);
             assert.equal(reserveStatus.textContent, 'Unbound reserve');
@@ -431,8 +567,5 @@ test('all explicit chain-builder locale keys and interpolation slots match', () 
         const translated = require(`../src/locales/${locale}.json`).network.map.chainBuilder;
         assert.deepEqual(shape(translated), shape(words));
         assert.ok(Object.keys(words).every(key => typeof translated[key] === 'string' && translated[key] !== words[key]));
-    }
-    for (const [locale, hint] of Object.entries(forkHints)) {
-        assert.equal(require(`../src/locales/${locale}.json`).network.map.chainBuilder.reserveSingleGateway, hint);
     }
 });

@@ -103,6 +103,8 @@ const reservePreviewTag = (linkId, tail) => createHmac('sha256', previewKey)
     .update(`relay-reserve-preview-v1\0${linkId}:${tail}`).digest('hex');
 const portalRestartToken = (previewId, { nodeId, version }) => createHmac('sha256', previewKey)
     .update(JSON.stringify(['relay-reserve-portal-restart-v1', previewId, nodeId, version])).digest('hex');
+const reserveRestartToken = (previewId, nodes) => createHmac('sha256', previewKey)
+    .update(linkSnapshotBytes(['simple-fork-restart-v1', previewId, nodes])).digest('hex');
 function isRelayReservePreview(req) {
     const token = req.expectedPreview;
     return typeof token === 'string' && /^[a-f0-9]{128}(?![\s\S])/.test(token) && typeof req.linkId === 'string' &&
@@ -131,8 +133,10 @@ async function reserveSelection(d, req, inventory, explicitAnchor, verify, retir
         const tail = createHmac('sha256', previewKey).update(linkSnapshotBytes({ linkId: req.linkId, binding: lane.binding })).digest('hex');
         const previewId = reservePreviewTag(req.linkId, tail) + tail;
         const result = { allowed: true, nodes: lane.nodes, previewId };
-        const consentToken = lane.portalRestart && portalRestartToken(previewId, lane.portalRestart);
-        if (req.preview) return { ...result, ...(consentToken && { portalRestart: { ...lane.portalRestart, consentToken } }) };
+        const consentToken = lane.reserveRestart ? reserveRestartToken(previewId, lane.reserveRestart.nodes) :
+            lane.portalRestart && portalRestartToken(previewId, lane.portalRestart);
+        if (req.preview) return { ...result, ...(lane.reserveRestart ? { reserveRestart: { ...lane.reserveRestart, consentToken } } :
+            consentToken && { portalRestart: { ...lane.portalRestart, consentToken } }) };
         if (previewId !== req.expectedPreview) throw previewRefusal('REBUILD_PREVIEW_CHANGED', { ...result, allowed: false });
         if (consentToken && req.acceptPortalRestart !== consentToken) {
             throw fail('REBUILD_RELAY_RESERVE_PORTAL_RESTART_CONFIRMATION_REQUIRED');
@@ -213,10 +217,11 @@ function checkRetirementLinks(links) {
 }
 // Only managed transport/control interfaces may disappear without a client diff.
 // A named subscriber on a purported tunnel makes it a client for this check.
-function protectedInterfaces(config, reserveAnchor) {
+function protectedInterfaces(config, reserveAnchor, admittedProbes) {
     if (!Array.isArray(config?.inbounds)) throw fail('REBUILD_BASELINE_INVALID');
     const projected = config.inbounds.filter(i => {
         if (!i || typeof i !== 'object') throw fail('REBUILD_BASELINE_INVALID');
+        if (admittedProbes?.some(probe => equal(i, probe))) return false;
         if (['dokodemo-door','socks'].includes(i.protocol) && (i.tag==='API_INBOUND'|| /^(?:cascade-|relay-l2tp-|rebuild-relay-ingress$)/.test(i.tag))) return false;
         if (/^rebuild-path-probe-[a-f0-9]{24}-v[46]$/.test(i.tag) && i.listen==='127.0.0.1' &&
             i.protocol==='dokodemo-door' && equal(i.settings,{address:'192.0.2.60',port:25400,network:'tcp'})) return false;
@@ -247,13 +252,13 @@ function hasProtectedClientInbound(main, tag) {
     if (!main) throw fail('REBUILD_MAIN_UNREADABLE');
     return protectedInterfaces(main).some(i => i.protocol === 'vless' && i.tag === tag);
 }
-function profilePreview(before, after, profile, protectBridge = false, reserveAnchor) {
+function profilePreview(before, after, profile, protectBridge = false, reserveAnchor, admittedProbes) {
     if (!before && profile==='main') throw fail('REBUILD_MAIN_UNREADABLE');
     const sections=[...new Set([...Object.keys(before||{}),...Object.keys(after)])].filter(k=>!equal(before?.[k],after[k]));
     const legacy=Boolean(before?.reverse?.portals?.length || before?.reverse?.bridges?.length);
     const native=after.inbounds?.some(i=>i.settings?.clients?.some(c=>c.reverse?.tag)) || after.outbounds?.some(o=>o.settings?.reverse?.tag);
     const protectedChanged = (profile === 'main' || protectBridge)
-        && !equal(protectedInterfaces(before ?? { inbounds: [] }, reserveAnchor), protectedInterfaces(after, reserveAnchor));
+        && !equal(protectedInterfaces(before ?? { inbounds: [] }, reserveAnchor, admittedProbes), protectedInterfaces(after, reserveAnchor, admittedProbes));
     return {profile, change:!before?'create':sections.length?'replace':'unchanged', ...(legacy&&native&&!after.reverse?{tunnelMigration:'legacy-to-vless-reverse'}:{}),sections:sections.filter(k=>['inbounds','outbounds','routing','reverse','log','api','stats','policy','dns','observatory'].includes(k)).sort(),protectedChanged};
 }
 // Exact DELETE keeps the original link until verified settlement. Legacy

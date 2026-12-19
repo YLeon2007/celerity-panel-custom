@@ -8,7 +8,7 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { CONTROLLER_RELEASE, createPathController, planPathController } = require('../rebuildPathController');
 const { pathControllerReady, prepareRelayReserveControllers } = require('../rebuildPathCutover');
-const panelRelease = require('../../../package.json').version;
+const panelRelease = '1.6.77';
 const machineId = 'a'.repeat(32);
 const groupId = 'b'.repeat(24);
 const bootId = '12345678-1234-4321-abcd-123456789abc';
@@ -26,6 +26,70 @@ const relayConfig = (family = 4) => ({ version: 1, apiPort: config.apiPort, grou
         { pathId: 'reserve', tag: 'relay-reserve', family, priority: 1, probePort: 31001 },
     ],
 }] });
+const groupedConfig = (family = 4) => {
+    const desired = relayConfig(family);
+    desired.groups[0].probeHosts = ['geo.fixture.invalid', 'default.fixture.invalid'];
+    desired.groups[0].paths = desired.groups[0].paths.map(({ probePort, ...path }) => ({
+        ...path, probePorts: [probePort + 2, probePort],
+    }));
+    return desired;
+};
+
+test('Preview preserves legacy bytes and accepts only consistent, independent relay probe pairs', () => {
+    assert.equal(JSON.stringify(planPathController(absent, config).config), JSON.stringify(config));
+    for (const family of [4, 6]) {
+        const desired = groupedConfig(family);
+        const unordered = structuredClone(desired);
+        unordered.groups[0].paths.reverse();
+        unordered.groups.push({ ...config.groups[0], groupId: 'e'.repeat(24) });
+        const plan = planPathController(absent, unordered);
+        assert.deepEqual(plan.config.groups, [...desired.groups, unordered.groups[1]]);
+    }
+    for (const edit of [
+        ([primary]) => { primary.probePort = 31005; },
+        ([primary]) => { delete primary.probePorts; primary.probePort = 31005; },
+        ([primary]) => { delete primary.probePorts; },
+        ([primary]) => { primary.probePorts = primary.probePorts.slice(0, 1); },
+        ([primary]) => { primary.probePorts = [31000, 31002, 31005]; },
+        ([primary]) => { primary.probePorts = [31000, 31000]; },
+        ([primary]) => { primary.probePorts = [31000, config.apiPort]; },
+        ([primary, reserve]) => { reserve.probePorts[0] = primary.probePorts[0]; },
+        ([primary]) => { primary.probePorts[0] = 0; },
+        ([primary]) => { primary.probePorts[0] = '31002'; },
+        ([primary]) => { delete primary.probePorts[0]; },
+        ([primary, reserve]) => { primary.pathId = 'v4'; reserve.pathId = 'v6'; reserve.family = 6; },
+    ]) {
+        const desired = groupedConfig();
+        edit(desired.groups[0].paths);
+        assert.throws(() => planPathController(absent, desired), { code: 'REBUILD_PATH_GROUP_INVALID' });
+    }
+    for (const hosts of [undefined, null, 'geo.fixture.invalid', ['geo.fixture.invalid'],
+        ['geo.fixture.invalid', 'default.fixture.invalid', 'other.fixture.invalid'],
+        ['geo.fixture.invalid', 'geo.fixture.invalid'], ['https://geo.fixture.invalid', 'default.fixture.invalid'],
+        ['geo.fixture.invalid:443', 'default.fixture.invalid'], ['127.0.0.1', 'default.fixture.invalid'],
+        ['geo.fixture.invalid\r\n', 'default.fixture.invalid'], ['Geo.fixture.invalid', 'default.fixture.invalid'],
+        ['-geo.fixture.invalid', 'default.fixture.invalid'], ['geo.fixture.invalid.', 'default.fixture.invalid'],
+        [, 'default.fixture.invalid']]) {
+        const desired = groupedConfig();
+        if (hosts === undefined) delete desired.groups[0].probeHosts;
+        else desired.groups[0].probeHosts = hosts;
+        assert.throws(() => planPathController(absent, desired), { code: 'REBUILD_PATH_GROUP_INVALID' });
+    }
+    const old = relayConfig();
+    old.groups[0].probeHosts = groupedConfig().groups[0].probeHosts;
+    assert.throws(() => planPathController(absent, old), { code: 'REBUILD_PATH_GROUP_INVALID' });
+    for (const release of ['legacy', '1.6.67', '1.6.70', '1.6.71', '1.6.72', '1.6.73', '1.6.74', '1.6.75', '1.6.76']) {
+        const before = { ...absent, generation: '1'.repeat(32), config: groupedConfig(),
+            running: true, enabled: true, release };
+        assert.throws(() => planPathController(before, null), { code: 'REBUILD_PATH_GROUP_INVALID' });
+    }
+    const duplicate = groupedConfig();
+    const sibling = structuredClone(config.groups[0]);
+    sibling.groupId = 'e'.repeat(24);
+    sibling.paths[0].probePort = duplicate.groups[0].paths[0].probePorts[0];
+    duplicate.groups.push(sibling);
+    assert.throws(() => planPathController(absent, duplicate), { code: 'REBUILD_PATH_GROUP_INVALID' });
+});
 
 test('inspect, install, keep, update, remove and inverse use exact fenced generations', async () => {
     let state = absent;
@@ -109,7 +173,7 @@ test('versionless synthetic plans remain compatible and real replies require an 
     }
 });
 
-for (const installedRelease of ['1.6.67', '1.6.68', '1.6.69', '1.6.70']) test(`a controller installed by ${installedRelease} retains dual and reserve compatibility on upgrade`, async () => {
+for (const installedRelease of ['1.6.67', '1.6.68', '1.6.69', '1.6.70', '1.6.71', '1.6.72', '1.6.73', '1.6.74', '1.6.75', '1.6.76']) test(`a controller installed by ${installedRelease} retains dual and reserve compatibility on upgrade`, async () => {
     for (const installedConfig of [config, relayConfig()]) {
         const before = { bootId, generation: '1'.repeat(32), config: installedConfig,
             running: true, enabled: true, release: installedRelease };

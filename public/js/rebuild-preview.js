@@ -878,9 +878,44 @@
         return { nodeId: offer.nodeId, consentToken: offer.consentToken };
     }
 
+    const exactFields = (row, keys) => row && typeof row === 'object' && Reflect.ownKeys(row).length === keys.length
+        && keys.every(key => Object.hasOwn(row, key));
+
+    function reserveRestartOffer(report, copy, lookupNode) {
+        const offer = report.reserveRestart;
+        if (!exactFields(offer, ['nodes', 'consentToken']) || !consentToken(offer.consentToken) ||
+            !Array.isArray(offer.nodes) || ![3, 4].includes(offer.nodes.length) || report.nodes.length !== 4 ||
+            !copy?.warning || !copy?.row || !copy?.ppp || !copy?.confirmTitle || !copy?.confirm) return null;
+        const roster = new Map();
+        for (const node of report.nodes) {
+            const { nodeId, profiles } = node;
+            if (!publicId(nodeId) || roster.has(nodeId.toLowerCase()) || profiles.length !== 1 ||
+                !['main', 'bridge'].includes(profiles[0].profile) || profiles[0].change === 'unchanged') return null;
+            roster.set(nodeId.toLowerCase(), node);
+        }
+        if ([...roster.values()].filter(node => node.profiles[0].profile === 'bridge').length !== 2) return null;
+        const remaining = new Map(roster), lines = [];
+        for (const row of offer.nodes) {
+            if (!exactFields(row, ['nodeId', 'profile', 'estimatedSeconds', 'ppp']) || !publicId(row.nodeId) ||
+                !Array.isArray(row.estimatedSeconds) || row.estimatedSeconds.length !== 2 ||
+                row.estimatedSeconds[0] !== 5 || row.estimatedSeconds[1] !== 10 || typeof row.ppp !== 'boolean') return null;
+            const node = remaining.get(row.nodeId.toLowerCase());
+            if (node?.nodeId !== row.nodeId || node.profiles[0].profile !== row.profile) return null;
+            remaining.delete(row.nodeId.toLowerCase());
+            const name = oneLine(node.name) || oneLine(lookupNode(row.nodeId)?.label);
+            const fields = { node: name || `#${row.nodeId}`, profile: row.profile.toUpperCase(),
+                from: row.estimatedSeconds[0], to: row.estimatedSeconds[1] };
+            const line = copy.row.replace(/\{(node|profile|from|to)\}/g, (_, key) => fields[key]);
+            lines.push(row.ppp ? `${line} ${copy.ppp}` : line);
+        }
+        // Both gateways restart; the portal MAIN can be changed without a restart.
+        if ([...remaining.values()].some(node => node.profiles[0].profile !== 'main')) return null;
+        return { warning: [copy.warning, ...lines].join('\n'), consentToken: offer.consentToken };
+    }
+
     async function confirmPreview(options, onStop, consentKind) {
         const labels = window._networkRebuildPreviewI18n;
-        const { report, removing, lookupNode, linkId, onCancel, cancelWarning } = options ?? {};
+        const { report, removing, lookupNode, linkId, onCancel, cancelWarning, requireReserveRestart } = options ?? {};
         const stop = message => { onStop?.(message); return null; };
         if (!labels || typeof removing !== 'boolean' || typeof lookupNode !== 'function') {
             return stop(labels?.unavailable);
@@ -961,19 +996,22 @@
                 Object.hasOwn(report, 'clientChanges') && !Array.isArray(report.clientChanges)));
         const consentAllowed = removing ? consentKind === 'delete' && report.removal === true && previewId?.length === 128 &&
             removalCopy?.review && removalCopy?.confirmTitle && removalCopy?.confirm : consentKind === 'deploy';
-        const restartOffered = Object.hasOwn(report, 'portalRestart');
+        const portalOffered = Object.hasOwn(report, 'portalRestart');
+        const reserveOffered = Object.hasOwn(report, 'reserveRestart') || requireReserveRestart === true;
+        const restartOffered = portalOffered || reserveOffered || Object.hasOwn(report, 'acceptPortalRestart');
         const optIn = !restartOffered && !!consentAllowed && !blocked && !!clientLines && report.clientChangesConfirmable === true &&
             consentToken(acceptClientChanges);
-        const restartCopy = labels.portalRestart;
+        const restartCopy = reserveOffered ? labels.reserveRestart : labels.portalRestart;
         const restart = restartOffered && consentKind === 'deploy' && !removing && publicId(linkId) &&
             signedPreview(previewId) && report.allowed && report.noChanges !== true && !blocked && !hasClientChanges &&
-            !Object.hasOwn(report, 'acceptClientChanges') && copy?.review && restartCopy?.warning && restartCopy?.confirmTitle &&
-            restartCopy?.confirm && portalRestartOffer(report);
+            !Object.hasOwn(report, 'acceptClientChanges') && !Object.hasOwn(report, 'acceptPortalRestart') &&
+            !(portalOffered && reserveOffered) && copy?.review && restartCopy?.warning && restartCopy?.confirmTitle &&
+            restartCopy?.confirm && (reserveOffered ? reserveRestartOffer(report, restartCopy, lookupNode) : portalRestartOffer(report));
         const allowed = !blocked && (restartOffered ? !!restart : optIn || report.allowed && !hasClientChanges);
         if (restartOffered) {
-            const name = restart && oneLine(lookupNode(restart.nodeId)?.label);
-            const node = restart && (name ? `${name} (#${restart.nodeId})` : `#${restart.nodeId}`);
-            const warning = restart ? restartCopy.warning.replace('{node}', () => node) : labels.unavailable;
+            const name = restart?.nodeId && oneLine(lookupNode(restart.nodeId)?.label);
+            const node = restart?.nodeId && (name ? `${name} (#${restart.nodeId})` : `#${restart.nodeId}`);
+            const warning = restart ? restart.warning || restartCopy.warning.replace('{node}', () => node) : labels.unavailable;
             text.warning = [warning, text.warning].filter(Boolean).join('\n\n');
         }
         if (allowed && !isPreviewId(previewId)) {
@@ -1713,33 +1751,76 @@
 
     const pathDialog = () => document.getElementById('rebuildPathGroup');
     const statusAgeMs = 30_000;
-    function pathStatusText(data, copy, now = Date.now()) {
+    const reserveScopeText = ({ gatewayName, geoGatewayName }, copy) => geoGatewayName
+        ? copy.forkScope.replace(/\{(defaultGateway|geoGateway)\}/g, (_, key) => key === 'defaultGateway' ? gatewayName : geoGatewayName)
+        : gatewayName;
+
+    function pathStatusText(data, copy, reserve, now = Date.now()) {
         const time = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT/.test(value) ? Date.parse(value) : NaN;
         const observed = time(data?.observedAt), lastSwitch = time(data?.lastSwitchAt);
         const controller = fixedLabel(copy.controller, data?.controller) || copy.controller.unknown;
         const fresh = data?.controller === 'running' && now - observed >= -5000 && now - observed <= statusAgeMs;
         const paths = Array.isArray(data?.paths) ? data.paths : [];
-        const path = family => {
-            const matches = paths.filter(row => row?.family === family);
-            const ok = fresh && matches.length === 1 ? matches[0].ok : null;
-            return ok === true ? copy.ok : ok === false ? copy.failed : copy.noObservation;
-        };
-        const active = fresh && validFamily(data.activeFamily) ? familyName(data.activeFamily) : copy.noObservation;
-        return [copy.active.replace('{family}', () => active), `IPv6 · ${path(6)}`, `IPv4 · ${path(4)}`, controller,
+        const health = ok => ok === true ? copy.ok : ok === false ? copy.failed : copy.noObservation;
+        let lines;
+        if (reserve) {
+            const ids = ['primary', 'reserve'];
+            const observations = ids.map(id => paths.find(row => row?.pathId === id));
+            const family = observations[0]?.family;
+            const valid = fresh && paths.length === ids.length && validFamily(family)
+                && observations.every(row => row?.family === family && [true, false, null].includes(row.ok));
+            const selected = valid && data.activeFamily === family && observations.find(row => row.pathId === data.activePathId && row.ok === true);
+            const active = selected ? `${copy.relayPaths[selected.pathId]} · ${familyName(family)}` : copy.noObservation;
+            lines = [reserveScopeText(reserve, copy), copy.activeRelayPath.replace('{path}', () => active),
+                ...ids.map((id, i) => `${copy.relayPaths[id]} · ${health(valid ? observations[i].ok : null)}`)];
+        } else {
+            const path = family => {
+                const matches = paths.filter(row => row?.family === family && !Object.hasOwn(row, 'pathId'));
+                return health(fresh && matches.length === 1 ? matches[0].ok : null);
+            };
+            const active = fresh && !paths.some(row => row && Object.hasOwn(row, 'pathId')) && validFamily(data.activeFamily)
+                ? familyName(data.activeFamily) : copy.noObservation;
+            lines = [copy.active.replace('{family}', () => active), `IPv6 · ${path(6)}`, `IPv4 · ${path(4)}`];
+        }
+        return [...lines, controller,
             copy.observed.replace('{time}', () => Number.isFinite(observed) ? new Date(observed).toLocaleString() : '—'),
             copy.lastSwitch.replace('{time}', () => Number.isFinite(lastSwitch) ? new Date(lastSwitch).toLocaleString() : '—'),
         ].join('\n');
     }
 
-    function pathStatusControl(linkId, delay) {
+    function pathStatusControl(linkId, delay, reserve) {
         const copy = pathCopy();
-        if (!copy || !publicId(linkId) || !pathDialog()) return;
+        if (!copy || !publicId(linkId) || !pathDialog() || reserve && !copy.relayPaths) return;
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'btn btn-sm btn-outline';
-        button.textContent = validDelay(delay) ? copy.summary.replace('{seconds}', String(delay)) : copy.mode;
-        button.addEventListener('click', () => openPathStatus(linkId));
+        button.textContent = reserve ? copy.relayStatus : validDelay(delay) ? copy.summary.replace('{seconds}', String(delay)) : copy.mode;
+        if (reserve) button.dataset.reservePathStatus = linkId;
+        button.addEventListener('click', () => openPathStatus(linkId, reserve));
         return button;
+    }
+
+    function relayReserveControls(link, lookupLink, lookupNode) {
+        const copy = pathCopy();
+        const applied = link?.rebuildAppliedRelayReserve;
+        const desired = link?.rebuildRelayReserve;
+        const marker = applied ?? desired;
+        if (!copy?.forkScope || !marker || !publicId(link.linkId) || !publicId(marker.nodeId)) return [];
+        const gateway = linkId => {
+            if (!publicId(linkId)) return '';
+            const exit = lookupLink(linkId);
+            if (!publicId(exit?.target) || exit.source !== marker.nodeId) return '';
+            return oneLine(lookupNode(exit.target)?.label) || `#${exit.target}`;
+        };
+        const gatewayName = gateway(marker.outboundLinkId);
+        const geoGatewayName = gateway(marker.geoOutboundLinkId);
+        if (!gatewayName || Object.hasOwn(marker, 'geoOutboundLinkId') && (!geoGatewayName || marker.geoOutboundLinkId === marker.outboundLinkId)) return [];
+        const scope = { gatewayName, geoGatewayName };
+        const overview = document.createElement('p');
+        overview.dataset.reserveScope = link.linkId;
+        overview.textContent = reserveScopeText(scope, copy);
+        const status = applied && pathStatusControl(link.linkId, undefined, scope);
+        return status ? [overview, status] : [overview];
     }
 
     function openPathDialog(title) {
@@ -1766,16 +1847,16 @@
         return { dialog, status, form, close, scope, current: () => dialog.open && !scope.signal.aborted };
     }
 
-    function openPathStatus(linkId) {
+    function openPathStatus(linkId, reserve) {
         const copy = pathCopy();
-        const view = openPathDialog(copy.liveStatus);
+        const view = openPathDialog(reserve ? copy.relayStatus : copy.liveStatus);
         if (!view) return;
         let timer;
         view.scope.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
         async function refresh() {
             try {
                 const { status, data } = await cascadeJson(`/links/${linkId}/path-status`, { timeout: 10000, signal: view.scope.signal });
-                if (view.current()) view.status.textContent = status === 200 ? pathStatusText(data, copy) : copy.statusUnavailable;
+                if (view.current()) view.status.textContent = status === 200 ? pathStatusText(data, copy, reserve) : copy.statusUnavailable;
             } catch (_) {
                 if (view.current()) view.status.textContent = copy.statusUnavailable;
             } finally {
@@ -1898,7 +1979,7 @@
 
     function reserveChains(data) {
         const nullableId = id => id === null || publicId(id);
-        const name = value => typeof value === 'string' && value.trim();
+        const name = value => Boolean(oneLine(value));
         const chains = new Map();
         if (!Array.isArray(data?.chains) || Object.hasOwn(data, 'error')) throw new Error('Invalid reserve list');
         for (const row of data.chains) {
@@ -1906,12 +1987,18 @@
                 || !nullableId(row.reserveNodeId) || !nullableId(row.appliedReserveNodeId) || !Array.isArray(row.options)) {
                 throw new Error('Invalid reserve chain');
             }
+            const hasGeo = Object.hasOwn(row, 'geoGatewayId');
+            if (hasGeo !== Object.hasOwn(row, 'geoGatewayName') || hasGeo && (!publicId(row.geoGatewayId)
+                || !name(row.geoGatewayName) || row.geoGatewayId.toLowerCase() === row.gatewayId.toLowerCase())) {
+                throw new Error('Invalid reserve Geo gateway');
+            }
             const options = new Map();
             for (const option of row.options) {
                 if (!publicId(option?.nodeId) || options.has(option.nodeId) || !name(option.name)) throw new Error('Invalid reserve option');
                 options.set(option.nodeId, option.name);
             }
-            chains.set(row.linkId, { ...row, options });
+            chains.set(row.linkId, { ...row, gatewayName: oneLine(row.gatewayName),
+                ...(hasGeo && { geoGatewayName: oneLine(row.geoGatewayName) }), options });
         }
         return chains;
     }
@@ -1962,7 +2049,7 @@
                 const chains = reserveChains(data);
                 if (!intent) return chains;
                 const chain = chains.get(intent.linkId);
-                if (!chain || chain.gatewayId !== intent.gatewayId ||
+                if (!chain || chain.gatewayId !== intent.gatewayId || chain.geoGatewayId !== intent.geoGatewayId ||
                     [chain.reserveNodeId, chain.appliedReserveNodeId].some(id => id !== null && id !== intent.reserveId)
                     || !chain.options.has(intent.reserveId) && chain.appliedReserveNodeId !== intent.reserveId) return new Map();
                 return new Map([[intent.linkId, chain]]);
@@ -2015,7 +2102,7 @@
                     }
                     const retained = row.chain && id !== updatedId && choice(row) !== row.chain.reserveNodeId ? choice(row) : undefined;
                     row.chain = chain;
-                    row.form.querySelector('[data-reserve-gateway]').textContent = chain.gatewayName;
+                    row.form.querySelector('[data-reserve-gateway]').textContent = reserveScopeText(chain, pathCopy());
                     const anchor = row.form.querySelector('[data-reserve-anchor]');
                     anchor.hidden = counts.get(chain.gatewayName) === 1;
                     anchor.textContent = copy.anchor.replace('{id}', () => id);
@@ -2028,6 +2115,9 @@
                     const label = applied ? chain.options.get(applied) || applied : copy.none;
                     row.form.querySelector('[data-reserve-state]').textContent = [copy.appliedChoice.replace('{name}', () => label),
                         chain.reserveNodeId !== applied ? copy.pending : ''].filter(Boolean).join(' ');
+                    const live = row.form.querySelector('[data-reserve-live]');
+                    const control = live && applied && pathStatusControl(id, undefined, chain);
+                    live?.replaceChildren(...(control ? [control] : []));
                     sync(row);
                 }
             }
@@ -2066,11 +2156,12 @@
             }
 
             async function preview(row) {
-                const { linkId, reserveNodeId, appliedReserveNodeId } = row.chain;
+                const { linkId, reserveNodeId, appliedReserveNodeId, geoGatewayId } = row.chain;
                 if (!canEdit() || choice(row) !== reserveNodeId || appliedReserveNodeId === reserveNodeId) return;
                 await duringAction(() => runCardApply(row.preview, {
-                    linkId, setStatus,
-                    lookupNode: id => ({ label: id === relayId ? opener.dataset.nodeName : undefined }),
+                    linkId, setStatus, requireReserveRestart: Boolean(geoGatewayId),
+                    lookupNode: id => ({ label: id === relayId ? opener.dataset.nodeName : id === row.chain.gatewayId ? row.chain.gatewayName
+                        : id === geoGatewayId ? row.chain.geoGatewayName : row.chain.options.get(id) }),
                     refresh: async (message = row.form.dataset.applied) => {
                         void refreshRemovedLink(linkId);
                         try {
@@ -2096,6 +2187,8 @@
         for (const opener of document.querySelectorAll('[data-relay-reserve]')) opener.addEventListener('click', () => open(opener));
         openChainRelayReserve = (intent, opener) => {
             if (![intent?.relayId, intent?.linkId, intent?.gatewayId, intent?.reserveId].every(publicId)) return false;
+            if (Object.hasOwn(intent, 'geoGatewayId') && (!publicId(intent.geoGatewayId) ||
+                [intent.gatewayId, intent.relayId, intent.reserveId].some(id => id.toLowerCase() === intent.geoGatewayId.toLowerCase()))) return false;
             return open({ dataset: { relayReserve: intent.relayId, nodeName: intent.nodeName || intent.relayId },
                 isConnected: opener?.isConnected, focus: () => opener?.focus() }, intent);
         };
@@ -2164,7 +2257,7 @@
                     await showRefusal(failure?.message || publicationError || unavailable, failure?.title || (linkId ? undefined : copy.title));
                     return;
                 }
-                const approval = await confirmDeploy({ report, removing: false, lookupNode, linkId });
+                const approval = await confirmDeploy({ report, removing: false, lookupNode, linkId, requireReserveRestart: reserve?.requireReserveRestart });
                 if (!approval) return;
                 if (!sameSession()) return setStatus(copy.sessionChanged);
                 if (removingUnreachable) return;
@@ -2224,11 +2317,12 @@
     }
 
     window.C3RebuildPreview = Object.freeze({ confirmReport, confirmDeploy, confirmRemove, showRefusal, describeRemovalFailure, describeApplyFailure, describeOperationFailure, operationErrorText,
+        allPortalRelayReserve: true,
         openChainRelayReserve: (...args) => openChainRelayReserve?.(...args) ?? false,
         publicationDraft, publicationSettings, publicationRouteId,
         withPreviewRequest, previewTimeoutMessage,
         beginApply, finishApply, applyRefused, applySucceeded, applyReceipt, deleteReceipt, showApplyUnknown, applyPending,
-        defaultExitHint, adjustedPriorityText, pathStatusControl,
+        defaultExitHint, adjustedPriorityText, pathStatusControl, relayReserveControls,
         removeUnreachable, onRemoveReadback, isRemovingUnreachable: () => removingUnreachable });
     if (typeof document.querySelectorAll === 'function') {
         const copy = window._networkRebuildPreviewI18n?.clientChanges;

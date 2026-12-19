@@ -389,6 +389,233 @@ def reserve_delta(profile, before, after, scope, parse):
     return ports if direction == 'add' else []
 
 
+SIMPLE_FORK_PREFIX = 'rebuild-simple-fork-'
+SIMPLE_FORK_SCOPE = re.compile(r'simple-fork-reserve:(portal|reserve|gateway):(add|remove)' +
+                               (':(' + WIRE_ID + ')') * 8 + ':(' + WIRE_ID + r'|-)(:hot-portal|:restart-portal)?')
+SIMPLE_FORK_BLOCK = {'protocol': 'blackhole', 'tag': 'block'}
+SIMPLE_FORK_FREEDOM = {'tag': 'freedom', 'protocol': 'freedom', 'settings': {
+    'domainStrategy': 'UseIPv4', 'finalRules': [{'action': 'block', 'ip': ['geoip:private']}, {'action': 'allow'}]}}
+SIMPLE_FORK_DOMAIN = r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?'
+
+
+def simple_fork_scope(scope):
+    role, direction, anchor, primary_default, incoming, exit_default, primary_geo, exit_geo, geo, default, gateway, mode = scope.groups()
+    assert len({anchor, primary_default, incoming, exit_default, primary_geo, exit_geo, geo, default}) == 8
+    assert len({edge[-8:] for edge in (anchor, primary_default, incoming, exit_default, primary_geo, exit_geo)}) == 6
+    assert (gateway in (geo, default) if role == 'gateway' else gateway == '-') and (not mode or role == 'portal')
+    return role, direction, anchor, incoming, (primary_geo, primary_default), (exit_geo, exit_default), (geo, default), gateway
+
+
+def simple_fork_inventory(config):
+    for section in ('inbounds', 'outbounds'):
+        assert type(config[section]) is list
+        tagged(config[section])
+    rules = config['routing']['rules']
+    assert type(rules) is list
+    labels = [row['ruleTag'] for row in rules if 'ruleTag' in row]
+    assert len(labels) == len(set(labels))
+
+
+def simple_fork_probes(anchor, gateways):
+    return [SIMPLE_FORK_PREFIX + 'probe-' + anchor + '-' + path + '-' + gateway
+            for path in ('primary', 'reserve') for gateway in gateways]
+
+
+def simple_fork_portal_image(config, scope, attached):
+    role, _, anchor, incoming, _, _, gateways, _ = simple_fork_scope(scope)
+    assert role == 'portal'
+    simple_fork_inventory(config)
+    reserve_hot_config(config)
+    assert config['outbounds'][0] == SIMPLE_FORK_BLOCK
+    inbounds = tagged(config['inbounds'])
+    previous, conn = (reserve_tag('conn', edge) for edge in (anchor, incoming))
+    assert {tag for tag in inbounds if re.fullmatch(r'(?:v6-)?rebuild-rp-conn-[a-f0-9]{8}', tag)} == (
+        {previous, conn} if attached else {previous})
+    reserve_wire(inbounds[previous], anchor, True, new=False)
+    if attached:
+        reserve_wire(inbounds[conn], incoming, True)
+    primary, reserve = (reserve_tag('egress', edge) for edge in (anchor, incoming))
+    paths = (primary, reserve) if attached else (primary,)
+    accounts = [row['reverse']['tag'] for inbound in inbounds.values() for row in inbound['settings'].get('clients', [])
+                if 'reverse' in row]
+    assert all(sum(tag.startswith(path) for tag in accounts) == 1 for path in paths)
+    assert all(not tag.startswith(path) for tag in [*inbounds, *tagged(config['outbounds']), config['api']['tag']] for path in paths)
+    group = SIMPLE_FORK_PREFIX + anchor
+    assert config['routing'].get('balancers', []) == ([{'tag': group, 'selector': [primary],
+                                                        'strategy': {'type': 'random'}}] if attached else [])
+    probes = simple_fork_probes(anchor, gateways)
+    assert {tag for tag in inbounds if tag.startswith(SIMPLE_FORK_PREFIX)} == (set(probes) if attached else set())
+    return port_number(inbounds['API_INBOUND']['port'])
+
+
+def simple_fork_portal(old, new, scope):
+    _, _, anchor, incoming, _, _, gateways, _ = simple_fork_scope(scope)
+    simple_fork_portal_image(old, scope, False)
+    simple_fork_portal_image(new, scope, True)
+    probes = simple_fork_probes(anchor, gateways)
+    previous, conn = (reserve_tag('conn', edge) for edge in (anchor, incoming))
+    primary, reserve = (reserve_tag('egress', edge) for edge in (anchor, incoming))
+    group = SIMPLE_FORK_PREFIX + anchor
+    owned = {conn, reserve, group, *probes}
+    assert not reserve_has(old, owned)
+    anchor_host, _, anchor_auth = reserve_wire(tagged(old['inbounds'])[previous], anchor, True, new=False)
+    assert [row['tag'] for row in new['inbounds'][-5:]] == [conn, *probes]
+    listener, *probe_rows = new['inbounds'][-5:]
+    host, port, auth = reserve_wire(listener, incoming, True)
+    assert host == anchor_host and auth != anchor_auth
+    ports, addresses = [port], []
+    for probe in probe_rows:
+        number = probe['port']
+        assert 20000 <= port_number(number) < 26000
+        address = probe['settings']['address']
+        assert type(address) is str and 0 < len(address) <= 253
+        if not re.fullmatch(SIMPLE_FORK_DOMAIN, address):
+            addr = path_address(address)
+            assert not (addr.is_unspecified or addr.is_multicast or addr.is_loopback or addr.is_link_local)
+        assert probe == {'tag': probe['tag'], 'port': number, 'listen': '127.0.0.1', 'protocol': 'dokodemo-door',
+                         'settings': {'address': address, 'port': json_int(443), 'network': 'tcp'}}
+        addresses.append(address)
+        ports.append(port_number(number))
+    assert addresses[:2] == addresses[2:] and addresses[0] != addresses[1]
+    del new['inbounds'][-5:]
+    if 'balancers' in old['routing']:
+        new['routing']['balancers'] = []
+    else:
+        del new['routing']['balancers']
+    rules = new['routing']['rules']
+    assert rules[1:5] == [reserve_rule(tag, [tag], primary if i < 2 else reserve) for i, tag in enumerate(probes)]
+    del rules[1:5]
+    default, = (row for row in rules if row.get('ruleTag') == 'rebuild-policy-default')
+    tags = default['inboundTag']
+    assert type(tags) is list and tags and len(tags) == len(set(tags)) and 'API_INBOUND' not in tags
+    assert set(tags) <= set(tagged(old['inbounds']))
+    assert default == {'type': 'field', 'ruleTag': 'rebuild-policy-default', 'inboundTag': tags, 'balancerTag': group}
+    assert all(row.get('outboundTag') != primary for row in rules)
+    del default['balancerTag']
+    default['outboundTag'] = primary
+    assert not reserve_has(new, owned)
+    return ports
+
+
+def simple_fork_selectors(kind, values):
+    assert type(values) is list and 0 < len(values) <= 4096 and all(type(value) is str and 0 < len(value) <= 512 for value in values)
+    assert len(set(values)) == len(values)
+    for value in values:
+        if kind == 'ip':
+            if not re.fullmatch(r'geoip:(?:[a-z]{2}|private)', value):
+                if '/' in value:
+                    ipaddress.ip_network(value, strict=False)
+                else:
+                    path_address(value)
+        else:
+            assert re.fullmatch(r'(?:domain|full):' + SIMPLE_FORK_DOMAIN, value) or re.fullmatch(r'geosite:[a-z0-9_-]+(?:@[a-z0-9_-]+)?', value)
+
+
+def simple_fork_relay(old, new, incoming, exits):
+    reserve_api(old)
+    assert not any(key in old for key in ('observatory', 'burstObservatory', 'reverse'))
+    assert not old['routing'].get('balancers') and 'script' not in old['routing']
+    assert old['outbounds'] == [SIMPLE_FORK_BLOCK]
+    subscribers = {row['tag'] for row in old['inbounds'] if row['tag'] != 'API_INBOUND'}
+    assert all(row['protocol'] == 'vless' and row['settings']['clients'] == [] and not row['settings'].get('fallbacks')
+               for row in old['inbounds'] if row['tag'] in subscribers)
+    previous = old['routing']['rules']
+    assert all(rule['type'] == 'field' and rule.get('outboundTag') == 'block' and type(rule['inboundTag']) is list
+               and rule['inboundTag'] and set(rule['inboundTag']) <= subscribers for rule in previous[1:])
+    conn = [reserve_tag('conn', edge) for edge in exits]
+    geo, default = (reserve_tag('egress', edge) for edge in exits)
+    ingress, dial = (reserve_tag(kind, incoming) for kind in ('ingress', 'dial'))
+    assert [row['tag'] for row in new['inbounds'][-2:]] == conn and new['outbounds'][-1]['tag'] == dial
+    wires = [reserve_wire(row, edge, True) for row, edge in zip(new['inbounds'][-2:], exits)]
+    _, _, inbound_auth = reserve_wire(new['outbounds'][-1], incoming, False)
+    assert len({inbound_auth, *(auth for _, _, auth in wires)}) == 3
+    rules = new['routing']['rules']
+    classifiers = rules[len(previous):]
+    assert 2 <= len(classifiers) <= 3
+    parts = []
+    for index, row in enumerate(classifiers):
+        label = SIMPLE_FORK_PREFIX + 'classify-' + str(index)
+        last = index == len(classifiers) - 1
+        if last:
+            assert row == reserve_rule(label, [ingress], default)
+        else:
+            kind, = set(row) - {'type', 'ruleTag', 'inboundTag', 'outboundTag'}
+            assert kind in ('domain', 'ip')
+            simple_fork_selectors(kind, row[kind])
+            assert row == {**reserve_rule(label, [ingress], geo), kind: row[kind]}
+            parts.append(kind)
+    assert parts in (['domain'], ['ip'], ['domain', 'ip'])
+    strategy = new['routing']['domainStrategy']
+    assert strategy == ('IPOnDemand' if 'ip' in parts else 'IPIfNonMatch')
+    assert old['routing']['domainStrategy'] == 'IPIfNonMatch'
+    claimed = {*conn, ingress, dial, geo, default, *(row['ruleTag'] for row in classifiers)}
+    assert not reserve_has(old, claimed)
+    del rules[len(previous):]
+    del new['inbounds'][-2:]
+    new['outbounds'].pop()
+    new['routing']['domainStrategy'] = old['routing']['domainStrategy']
+    return [port for _, port, _ in wires]
+
+
+def simple_fork_gateway(old, new, primary, reserve):
+    old_dial, new_dial = (reserve_tag('dial', edge) for edge in (primary, reserve))
+    old_in, new_in = (reserve_tag('ingress', edge) for edge in (primary, reserve))
+    assert old['inbounds'] == [] and not any(key in old for key in ('api', 'observatory', 'burstObservatory', 'reverse'))
+    assert not old['routing'].get('balancers') and 'script' not in old['routing']
+    assert [row['tag'] for row in old['outbounds']] == ['block', old_dial, 'freedom']
+    assert old['outbounds'][0] == SIMPLE_FORK_BLOCK and old['outbounds'][-1] == SIMPLE_FORK_FREEDOM
+    assert new['outbounds'][-1]['tag'] == new_dial and not reserve_has(old, {new_in, new_dial})
+    old_addr, _, old_auth = reserve_wire(old['outbounds'][1], primary, False, new=False)
+    addr, _, auth = reserve_wire(new['outbounds'].pop(), reserve, False)
+    assert addr.version == old_addr.version and addr != old_addr and auth != old_auth
+
+    def policy(tag):
+        return [{'type': 'field', 'ip': ['geoip:private'], 'inboundTag': [tag], 'outboundTag': 'block'},
+                {'type': 'field', 'inboundTag': [tag], 'outboundTag': 'freedom'}]
+
+    assert old['routing']['rules'] == policy(old_in)
+    assert new['routing']['rules'] == policy(old_in) + policy(new_in)
+    del new['routing']['rules'][-2:]
+    return []
+
+
+def simple_fork_delta(profile, before, after, scope, parse):
+    role, direction, _, incoming, primary, exits, gateways, gateway = simple_fork_scope(scope)
+    assert profile == ('bridge' if role == 'gateway' else 'main')
+    detached, attached = (before, after) if direction == 'add' else (after, before)
+    old, new = parse(detached), parse(attached)
+    assert reserve_encode(old) == detached and reserve_encode(new) == attached
+    simple_fork_inventory(old)
+    simple_fork_inventory(new)
+    if role == 'portal':
+        ports = simple_fork_portal(old, new, scope)
+    elif role == 'reserve':
+        ports = simple_fork_relay(old, new, incoming, exits)
+    else:
+        index = gateways.index(gateway)
+        ports = simple_fork_gateway(old, new, primary[index], exits[index])
+    # Authenticate the entire retained configuration, ordering and numeric tokens
+    # after projecting away the exact role-specific additions.
+    assert reserve_encode(new) == detached
+    assert len(set(ports)) == len(ports) and 25400 not in ports
+    assert not any(link_peer_uses_port(row, port) for port in ports for row in old['inbounds'])
+    return ports if direction == 'add' else []
+
+
+def simple_fork_portal_plan(before, after, scope):
+    _, direction, anchor, incoming, _, _, gateways, _ = simple_fork_scope(scope)
+    simple_fork_portal_image(before, scope, direction == 'remove')
+    simple_fork_portal_image(after, scope, direction == 'add')
+    assert before['routing']['domainStrategy'] == after['routing']['domainStrategy']
+    assert before['api'] == after['api'] and before['outbounds'] == after['outbounds']
+    old, new = (tagged(config['inbounds']) for config in (before, after))
+    retired = [tag for tag, row in old.items() if new.get(tag) != row]
+    introduced = [row for tag, row in new.items() if old.get(tag) != row]
+    owned = [reserve_tag('conn', incoming), *simple_fork_probes(anchor, gateways)]
+    assert (retired, [row['tag'] for row in introduced]) == ((owned, []) if direction == 'remove' else ([], owned))
+    return retired, introduced
+
+
 # The router replaces its ordered rule slice atomically on this stock build.
 # Earlier stock builds mutate the live slice during ReloadRules.
 HOT_PORTAL_CORE = 'e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d'
@@ -524,8 +751,10 @@ class ReservePortalApi:
         import time
 
         assert scope.groups()[-1] == ':hot-portal'
-        retired, introduced = reserve_portal_plan(before, after, scope)
-        _, direction, _, _, incoming, _, _, _ = scope.groups()
+        simple = scope.re is SIMPLE_FORK_SCOPE
+        plan = simple_fork_portal_plan if simple else reserve_portal_plan
+        retired, introduced = plan(before, after, scope)
+        direction, incoming = scope[2], scope[5]
         reverse = reserve_tag('egress', incoming)
         mark('hot-verify-before')
         self.verify(before)

@@ -342,6 +342,8 @@ export function createInspector(el, { store, actions, onGoto, loadForm, isVisibl
             head(icon(modeIcon(l.mode)), 'edge', l.label || `${sName} → ${tName}`, sub),
             h('div.nm-insp-body', null,
                 h('div.nm-props', null, prop('activity', t('linkState.label'), state.text, state.hint)),
+                ...(window.C3RebuildPreview?.relayReserveControls?.(l,
+                    linkId => model.edgeOf(index, `link-${linkId}`), nodeId => model.nodeOf(index, nodeId)) ?? []),
                 l.dualStack === true ? window.C3RebuildPreview?.pathStatusControl?.(l.linkId, l.returnDelaySec) : null,
                 priorityHint ? h('div.nm-alert.warn', { 'data-default-exit-conflict': '' }, priorityHint) : null,
                 exitSection([l]),

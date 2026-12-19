@@ -120,8 +120,12 @@
     // Compare the full marker so replacing branch IDs on the same relay is visible.
     function relayReserveStates(edges) {
         const id = value => typeof value === 'string' && value.length === 24 && /^[a-f0-9]+$/i.test(value);
-        const marker = value => value && id(value.nodeId) && id(value.inboundLinkId) && id(value.outboundLinkId)
-            && value.inboundLinkId !== value.outboundLinkId ? value : null;
+        const marker = value => {
+            if (!value || !id(value.nodeId)) return null;
+            const links = [value.inboundLinkId, value.outboundLinkId];
+            if (Object.hasOwn(value, 'geoOutboundLinkId')) links.push(value.geoOutboundLinkId);
+            return links.every(id) && new Set(links.map(link => link.toLowerCase())).size === links.length ? value : null;
+        };
         const flags = new Map();
         const add = (nodeId, flag) => flags.set(nodeId, (flags.get(nodeId) || 0) | flag);
         for (const { data } of edges) {
@@ -130,7 +134,7 @@
             const applied = marker(data.rebuildAppliedRelayReserve);
             if (applied) add(applied.nodeId, 2);
             if (desired && !(applied && applied.nodeId === desired.nodeId && applied.inboundLinkId === desired.inboundLinkId
-                && applied.outboundLinkId === desired.outboundLinkId)) add(desired.nodeId, 1);
+                && applied.outboundLinkId === desired.outboundLinkId && applied.geoOutboundLinkId === desired.geoOutboundLinkId)) add(desired.nodeId, 1);
         }
         const names = [null, 'draft', 'applied', 'draftAndApplied'];
         return new Map([...flags].map(([nodeId, flag]) => [nodeId, names[flag]]));

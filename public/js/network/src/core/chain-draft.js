@@ -19,12 +19,20 @@ export function chainPairs(portalId, relayIds, gatewayIds) {
     return [...relayIds.map((id, i) => [trunk[i], id]), ...gatewayIds.map(id => [trunk.at(-1), id])];
 }
 
+const reserveHop = row => row?.mode === 'reverse' && row.tunnelProtocol === 'vless' && row.tunnelTransport === 'tcp'
+    && !row.dualStack && [4, 6].includes(row.ipVersion ?? 4);
+const emptyGeo = row => !selectors(row.domains).length && !selectors(row.geoip).length;
+
 export function canReserve(relayIds, gatewayIds, rows) {
-    // Stock reserve has one primary relay and one default gateway. Both hops
-    // must be reverse TCP/VLESS with fixed families; those families may differ.
-    return relayIds.length === 1 && gatewayIds.length === 1 && rows.length === 2 && rows.every(row =>
-        row.mode === 'reverse' && row.tunnelProtocol === 'vless' && row.tunnelTransport === 'tcp' && !row.dualStack
-        && [4, 6].includes(row.ipVersion ?? 4) && !selectors(row.domains).length && !selectors(row.geoip).length);
+    if (relayIds.length !== 1 || ![1, 2].includes(gatewayIds.length) || rows.length !== gatewayIds.length + 1) return false;
+    // One ingress and one default exit have no selectors. A simple fork adds
+    // exactly one Geo exit. Connection options still belong to individual hops.
+    const [ingress, fallback, geo] = rows;
+    if (!reserveHop(ingress) || !reserveHop(fallback) || !emptyGeo(ingress) || !emptyGeo(fallback)) return false;
+    if (gatewayIds.length === 1) return true;
+    if (!reserveHop(geo)) return false;
+    const domains = selectors(geo.domains), ips = selectors(geo.geoip);
+    return Boolean(domains.length || ips.length) && new Set(domains).size === domains.length && new Set(ips).size === ips.length;
 }
 
 export const chainListener = (source, target, mode) => mode === 'forward' ? target : source;
@@ -80,9 +88,10 @@ export function buildChainDraft({ batchId, portalId, relayIds, gatewayIds, reser
     if (!isBatchId(batchId) || !gatewayIds.length || !ids.every(isObjectId)
         || new Set(ids.map(id => id.toLowerCase())).size !== ids.length || rows.length !== ids.length - 1) fail('badTopology');
     if (rows.length > 32) fail('tooManyLinks');
-    if (reserveRelayId && gatewayIds.length > 1) fail('reserveSingleGateway');
     if (reserveRelayId && (!canReserve(relayIds, gatewayIds, rows) || !isObjectId(reserveRelayId)
-        || ids.some(id => id.toLowerCase() === reserveRelayId.toLowerCase()))) fail('reserveUnsupported');
+        || ids.some(id => id.toLowerCase() === reserveRelayId.toLowerCase()))) {
+        fail(gatewayIds.length > 1 ? 'forkReserveUnsupported' : 'reserveUnsupported');
+    }
     const occupied = knownChainSockets(index), listeners = new Map(), issues = [];
     const links = chainPairs(portalId, relayIds, gatewayIds).map(([portalNodeId, bridgeNodeId], i) => {
         const row = rows[i] ?? {};

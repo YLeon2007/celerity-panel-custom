@@ -163,6 +163,13 @@ export function createRebuildClient() {
                 request('/rebuild/preview', 'POST', { linkId, ...(removing === true && { remove: true }) }, undefined, signal));
         },
         deploy: (id, expectedPreview, consent, operationId) => apply(`${linkPath(id)}/deploy`, 'POST', expectedPreview, undefined, consent, operationId),
+        deployReserve(linkId, expectedPreview, acceptPortalRestart, operationId) {
+            if (!isObjectId(linkId) || typeof expectedPreview !== 'string' || !/^[a-f0-9]{128}(?![\s\S])/.test(expectedPreview) ||
+                typeof acceptPortalRestart !== 'string' || !/^[a-f0-9]{64}(?![\s\S])/.test(acceptPortalRestart)) {
+                throw new Error('Invalid relay restart approval');
+            }
+            return request('/topology/deploy', 'POST', { linkId, expectedPreview, acceptPortalRestart }, operationId);
+        },
         deployChain(id, expectedPreview, consent, operationId) {
             if (!isObjectId(id)) throw new Error('Invalid cascade link ID');
             return apply('/chain/deploy', 'POST', expectedPreview, { linkId: id }, consent, operationId);

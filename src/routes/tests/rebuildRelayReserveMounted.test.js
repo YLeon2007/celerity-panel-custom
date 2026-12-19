@@ -859,6 +859,7 @@ async function openReservePreviewDialog(f, lang) {
         return fields.get(selector);
     };
     formFields.set('[data-reserve-preview]', control);
+    formFields.set('[data-reserve-live]', { replaceChildren() {} });
     reserveFields.set('[data-reserve-chains]', { replaceChildren() {}, append() {} });
     reserveFields.set('[data-reserve-row]', { content:{ firstElementChild:{ cloneNode: () => ({
         dataset:{}, elements:{ nodeId:{ replaceChildren() {} } }, querySelector:from(formFields),

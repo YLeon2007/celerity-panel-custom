@@ -5,7 +5,7 @@ const { isDeepStrictEqual: equal } = require('node:util');
 const { Types } = require('mongoose');
 const { normalizeRebuildExitNodeId } = require('../modules/relay-l2tp/domain/rebuildPortalExit');
 const { compileRebuildGraph } = require('../modules/relay-l2tp/domain/rebuildTopologyCompiler');
-const { planRelayReserveTopology, requireReserveAddress } = require('./rebuildRelayReserveTopology');
+const { planRelayReserveTopology, requireReserveAddress, reserveMarker, isSimpleForkGeo } = require('./rebuildRelayReserveTopology');
 const { hasSettledSingleHopPathGroup } = require('./rebuildPathGroup');
 const { componentFor } = require('./rebuildCoordinator');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
@@ -21,11 +21,11 @@ const need = (condition, code = UNPROVED) => { if (!condition) throw fail(code);
 const desiredField = 'rebuildRelayReserve';
 const appliedField = 'rebuildAppliedRelayReserve';
 const ownerField = 'rebuildRelayReserveFor';
-const markerKeys = ['nodeId', 'inboundLinkId', 'outboundLinkId'];
+const confirmedStatuses = new Set(['deployed', 'online', 'offline']);
 const nodeFields = '_id name type role cascadeRole active useCustomConfig ip ipv6 port machineId sshHostKeySha256 '
     + 'ssh.port ssh.username ssh.machineId ssh.hostKeySha256 xray.apiPort xray.agentPort xray.extraInbounds +rebuildExtraInboundRelayExitPins';
 const linkFields = '_id portalNode bridgeNode source target active rebuildDelete lifecycle mode tunnelProtocol tunnelTransport '
-    + 'priority geoRouting rebuildExit ipVersion dualStack returnDelaySec pathGroup routeId tunnelPort tunnelUuid rebuildRelayReserve rebuildRelayReserveFor rebuildRelayPrimaryProbe '
+    + 'status autoDeploy priority geoRouting rebuildExit ipVersion dualStack returnDelaySec pathGroup routeId tunnelPort tunnelUuid rebuildRelayReserve rebuildRelayReserveFor rebuildRelayPrimaryProbe '
     + '+rebuildAppliedRelayReserve +rebuildApplied +rebuildAppliedExit +rebuildAppliedPathGroup '
     + '+rebuildApplyEpoch +rebuildAppliedMainSha256 +rebuildKcpApplied';
 const id = value => {
@@ -39,19 +39,22 @@ const managed = (row, role) => row?.type === 'xray' && row.cascadeRole === role 
     && row.active === true && (row.useCustomConfig == null || row.useCustomConfig === false);
 const incident = (row, nodeId) => [row.portalNode, row.bridgeNode, row.source, row.target, row.rebuildApplied?.listener]
     .some(endpoint => id(endpoint) === nodeId);
-const stockEdge = (row, primaryExit = false) => live(row) && (row.mode === undefined || row.mode === 'reverse')
+const forkInventory = (links, ids) => links.filter(row => ids.some(nodeId => incident(row, nodeId)) &&
+    (row.active !== false || row.rebuildApplied != null || row.rebuildDelete === true || row.lifecycle != null));
+const stockEdge = (row, primaryExit = false, geo = false) => live(row) && (row.mode === undefined || row.mode === 'reverse')
     && (row.tunnelProtocol ?? 'vless') === 'vless' && (row.tunnelTransport ?? 'tcp') === 'tcp'
-    && (row.geoRouting?.enabled == null || row.geoRouting.enabled === false) && row.source === undefined && row.target === undefined
+    && (geo ? isSimpleForkGeo(row.geoRouting) : row.geoRouting?.enabled == null || row.geoRouting.enabled === false)
+    && row.source === undefined && row.target === undefined
     && row.rebuildExit == null && row.rebuildAppliedExit == null && row.routeId == null && [4, 6].includes(row.ipVersion ?? 4)
     && ((row.dualStack == null || row.dualStack === false) && row.pathGroup == null && row.rebuildAppliedPathGroup == null
         || primaryExit && hasSettledSingleHopPathGroup(row));
 
 function marker(value) {
     if (value == null) return null;
-    need(Object.getPrototypeOf(value) === Object.prototype && Reflect.ownKeys(value).length === markerKeys.length
-        && markerKeys.every(key => Object.hasOwn(value, key) && id(value[key])));
-    const normalized = Object.fromEntries(markerKeys.map(key => [key, id(value[key])]));
-    need(normalized.inboundLinkId !== normalized.outboundLinkId);
+    const normalized = reserveMarker(value);
+    const ids = [normalized.inboundLinkId, normalized.outboundLinkId,
+        ...(normalized.geoOutboundLinkId ? [normalized.geoOutboundLinkId] : [])];
+    need(new Set(ids).size === ids.length);
     return normalized;
 }
 
@@ -70,20 +73,36 @@ async function inventory({ Link, Node, State }, { session, privateLinks = false 
     return { links, nodes, states, cards: new Map(nodes.map(row => [id(row._id), row])) };
 }
 
-function primary({ links, cards }, anchor) {
+function primary({ links, cards }, anchor, allowSimpleFork) {
     if (!stockEdge(anchor) || anchor[ownerField] !== undefined) return null;
     const portalId = id(anchor.portalNode), relayId = id(anchor.bridgeNode);
     if (!managed(cards.get(portalId), 'portal') || !managed(cards.get(relayId), 'relay')) return null;
     const exits = links.filter(row => live(row) && same(row.portalNode, relayId));
-    if (exits.length !== 1) return null;
-    const [exit] = exits;
+    const fork = allowSimpleFork === true && exits.length === 2;
+    if (exits.length !== 1 && !fork) return null;
+    const geoExit = fork ? exits.find(row => row.geoRouting?.enabled === true) : undefined;
+    if (fork && !geoExit) return null;
+    const exit = exits.find(row => row !== geoExit);
     const gateway = cards.get(id(exit.bridgeNode));
-    if (!stockEdge(exit, true) || exit[ownerField] !== undefined || exit[desiredField] != null || exit[appliedField] != null
+    if (!stockEdge(exit, !fork) || exit[ownerField] !== undefined || exit[desiredField] != null || exit[appliedField] != null
         || !managed(gateway, 'bridge')) return null;
-    return { anchor, exit, gateway, portalId, relayId, gatewayId: id(gateway._id), linkId: id(anchor._id) };
+    const linkId = id(anchor._id), gatewayId = id(gateway._id);
+    const chain = { anchor, exit, gateway, portalId, relayId, gatewayId, linkId };
+    if (!fork) return chain;
+    const geoGatewayId = id(geoExit.bridgeNode), geoGateway = cards.get(geoGatewayId);
+    if (!stockEdge(geoExit, false, true) || geoExit[ownerField] !== undefined || geoExit[desiredField] != null ||
+        geoExit[appliedField] != null || !managed(geoGateway, 'bridge') || geoGatewayId === gatewayId ||
+        [anchor, exit, geoExit].some(row => row.rebuildRelayPrimaryProbe != null)) return null;
+    if (anchor[desiredField] == null && anchor[appliedField] == null) {
+        const detached = forkInventory(links, [portalId, relayId, gatewayId, geoGatewayId]);
+        if (detached.length !== 3 || !detached.every(row => [anchor, exit, geoExit].includes(row))) return null;
+    }
+    return { ...chain, geoExit, geoGateway, geoGatewayId };
 }
 
-function readOwned({ links }, { anchor, linkId, portalId, relayId, gatewayId }) {
+function readOwned(store, chain) {
+    const { links } = store;
+    const { anchor, linkId, portalId, relayId, gatewayId, geoExit, geoGatewayId } = chain;
     const desired = marker(anchor[desiredField]);
     const applied = marker(anchor[appliedField]);
     need(!desired || !applied || equal(desired, applied));
@@ -93,20 +112,24 @@ function readOwned({ links }, { anchor, linkId, portalId, relayId, gatewayId }) 
         need(owned.length === 0);
         return { desired, applied, owned };
     }
-    const { nodeId, inboundLinkId, outboundLinkId } = current;
-    need(![portalId, relayId, gatewayId].includes(nodeId));
+    const { nodeId, inboundLinkId, outboundLinkId, geoOutboundLinkId } = current;
+    need(Boolean(geoExit) === Boolean(geoOutboundLinkId) && ![portalId, relayId, gatewayId, geoGatewayId].includes(nodeId));
     const inbound = owned.find(row => id(row._id) === inboundLinkId);
     const outbound = owned.find(row => id(row._id) === outboundLinkId);
-    need(owned.length === 2 && inbound && outbound
+    const geoOutbound = geoExit && owned.find(row => id(row._id) === geoOutboundLinkId);
+    need(owned.length === (geoExit ? 3 : 2) && inbound && outbound
         && same(inbound.portalNode, portalId) && same(inbound.bridgeNode, nodeId)
         && same(outbound.portalNode, nodeId) && same(outbound.bridgeNode, gatewayId)
-        && owned.every(row => stockEdge(row) && row[desiredField] === undefined && row[appliedField] === undefined));
+        && (!geoExit || geoOutbound && same(geoOutbound.portalNode, nodeId) && same(geoOutbound.bridgeNode, geoGatewayId))
+        && owned.every(row => stockEdge(row, false, row === geoOutbound) && row[desiredField] === undefined && row[appliedField] === undefined));
+    if (geoExit) proveDesiredBranch(store, chain, current);
     if (applied) {
         need(owned.every(row => row.rebuildApplied && equal(row.rebuildApplied, appliedLink(row))));
     } else {
         need(owned.every(row => row.rebuildApplied === null && row.rebuildApplyEpoch === undefined
             && row.rebuildAppliedMainSha256 === undefined && row.rebuildKcpApplied === undefined
             && row.rebuildAppliedExit === undefined && row.rebuildAppliedPathGroup === undefined));
+        if (geoExit) need(owned.every(row => row.status === 'pending' && row.autoDeploy === false));
     }
     return { desired, applied, owned };
 }
@@ -138,23 +161,25 @@ function available(store, card, owned) {
 
 // Candidate only: no reserve markers or links are written by the chain draft.
 // The stock reserve editor must still prove an applied scope before Save.
-async function requireAvailableReserveRelay(models, { nodeId, portalId, gatewayId, ingressFamily, exitFamily }, session) {
+async function requireAvailableReserveRelay(models, { nodeId, portalId, gatewayId, ingressFamily, exitFamily, geoGatewayId, geoFamily }, session) {
     const store = await inventory(models, { session });
     const card = store.cards.get(nodeId);
     need(card && available(store, card, []), 'REBUILD_CHAIN_DRAFT_RESERVE_UNAVAILABLE');
     requireReserveAddress(ingressFamily, store.cards.get(portalId), card);
     requireReserveAddress(exitFamily, card, store.cards.get(gatewayId));
+    if (geoGatewayId) requireReserveAddress(geoFamily, card, store.cards.get(geoGatewayId));
 }
 
 function choices(store, chain, { desired, applied, owned }) {
     if (applied && !desired) return [];
-    return store.nodes.filter(card => ![chain.portalId, chain.relayId, chain.gatewayId].includes(id(card._id))
+    return store.nodes.filter(card => ![chain.portalId, chain.relayId, chain.gatewayId, chain.geoGatewayId].includes(id(card._id))
         && (desired ? id(card._id) === desired.nodeId && available(store, card, owned.concat(chain.anchor)) : available(store, card, [])))
         .sort(byId).map(card => ({ nodeId: id(card._id), name: sanitizeSubscriptionLabel(card.name) }));
 }
 
 function response(store, chain, state = readOwned(store, chain)) {
     return { linkId: chain.linkId, gatewayId: chain.gatewayId, gatewayName: sanitizeSubscriptionLabel(chain.gateway.name),
+        ...(chain.geoExit && { geoGatewayId: chain.geoGatewayId, geoGatewayName: sanitizeSubscriptionLabel(chain.geoGateway.name) }),
         reserveNodeId: state.desired?.nodeId ?? null, appliedReserveNodeId: state.applied?.nodeId ?? null,
         options: choices(store, chain, state) };
 }
@@ -162,7 +187,7 @@ function response(store, chain, state = readOwned(store, chain)) {
 async function readRelayReserveDraft(models, relayId) {
     const store = await inventory(models);
     return { chains: store.links.filter(row => same(row.bridgeNode, relayId)).sort(byId)
-        .map(row => primary(store, row)).filter(Boolean).map(chain => response(store, chain)) };
+        .map(row => primary(store, row, models.allowSimpleFork)).filter(Boolean).map(chain => response(store, chain)) };
 }
 
 // Strip only this feature's explicit empty markers when validating an earlier
@@ -174,6 +199,8 @@ function withoutEmptyReserve(row) {
 }
 
 async function proveStockSnapshot(Link, store, chain, session) {
+    if (chain.geoExit) need([chain.anchor, chain.exit, chain.geoExit].every(row =>
+        confirmedStatuses.has(row.status) && equal(row.rebuildApplied, appliedLink(row))));
     const ids = new Set(componentFor(store.links, [chain.portalId]));
     const links = store.links.filter(row => live(row) && (ids.has(id(row.portalNode)) || ids.has(id(row.bridgeNode))));
     const nodes = store.nodes.filter(node => ids.has(id(node._id)));
@@ -215,33 +242,57 @@ function allocatePort(store, listenerId, peerId) {
     throw fail(UNPROVED);
 }
 
-function buildPair(Link, store, chain, nodeId) {
+function buildBranch(Link, store, chain, nodeId) {
     const reserve = store.cards.get(nodeId);
     const exitFamily = chain.exit.ipVersion ?? 4;
     requireReserveAddress(chain.anchor.ipVersion ?? 4, store.cards.get(chain.portalId), reserve);
     requireReserveAddress(exitFamily, reserve, chain.gateway);
+    const geoFamily = chain.geoExit?.ipVersion ?? 4;
+    if (chain.geoExit) requireReserveAddress(geoFamily, reserve, chain.geoGateway);
     const priority = store.links.filter(row => same(row.portalNode, chain.portalId))
         .reduce((max, row) => Math.max(max, row.priority ?? 100), 100) + 10;
     need(Number.isSafeInteger(priority));
     const now = new Date();
-    const build = (source, target, name, linkPriority, ipVersion) => new Link({
-        name, portalNode: source, bridgeNode: target, mode: 'reverse', tunnelTransport: 'tcp', tunnelProtocol: 'vless',
-        tunnelSecurity: 'none', tunnelEncryption: 'vless-enc', tunnelUuid: randomUUID(),
-        tunnelPort: allocatePort(store, source, target), priority: linkPriority, active: true, ipVersion,
-        rebuildApplied: null, [ownerField]: chain.anchor._id, createdAt: now, updatedAt: now, __v: 0,
-    });
-    return [build(chain.portalId, nodeId, 'Relay reserve ingress', priority, chain.anchor.ipVersion),
-        build(nodeId, chain.gatewayId, 'Relay reserve exit', 100, exitFamily)];
+    const branch = [];
+    const build = (source, target, name, linkPriority, ipVersion, geoRouting) => {
+        const occupied = chain.geoExit ? { ...store, links: [...store.links, ...branch] } : store;
+        const row = new Link({
+            name, portalNode: source, bridgeNode: target, mode: 'reverse', tunnelTransport: 'tcp', tunnelProtocol: 'vless',
+            tunnelSecurity: 'none', tunnelEncryption: 'vless-enc', tunnelUuid: randomUUID(),
+            tunnelPort: allocatePort(occupied, source, target), priority: linkPriority, active: true, ipVersion,
+            rebuildApplied: null, [ownerField]: chain.anchor._id, createdAt: now, updatedAt: now, __v: 0,
+            ...(geoRouting && { geoRouting }),
+        });
+        // Mongoose normally supplies empty selector arrays. Preserve their
+        // absence when copying an older Geo row, as well as raw values/order.
+        if (geoRouting) for (const key of ['domains', 'geoip']) {
+            if (!Object.hasOwn(geoRouting, key)) row.set(`geoRouting.${key}`, undefined);
+        }
+        branch.push(row);
+    };
+    build(chain.portalId, nodeId, 'Relay reserve ingress', priority, chain.anchor.ipVersion);
+    build(nodeId, chain.gatewayId, 'Relay reserve exit', 100, exitFamily);
+    if (chain.geoExit) build(nodeId, chain.geoGatewayId, 'Relay reserve Geo exit', 100, geoFamily, chain.geoExit.geoRouting);
+    return branch;
 }
 
-function proveDesiredPair(store, chain, desired) {
+function proveDesiredBranch(store, chain, desired) {
     // The stock topology planner validates ownership, paths and extra-inbound
     // dependencies. Null desired markers are absent from that graph input.
     const links = store.links.map(row => row === chain.anchor ? { ...row, [desiredField]: desired } : withoutEmptyReserve(row));
     const ids = componentFor(links, [chain.portalId]);
-    const graph = compileRebuildGraph({ nodes: store.nodes, links, affectedNodeIds: ids, refuseAmbiguousDefault: true });
-    const plan = planRelayReserveTopology(graph).get(chain.linkId);
+    const allowSimpleFork = Boolean(chain.geoExit);
+    if (allowSimpleFork) {
+        // Exact census also refuses applied or deleting links omitted by the
+        // live graph. The fork has no sibling/sidecar admission lane.
+        need(ids.length === 5);
+        const relevant = forkInventory(links, ids);
+        need(relevant.length === 6 && relevant.every(live));
+    }
+    const graph = compileRebuildGraph({ nodes: store.nodes, links, affectedNodeIds: ids, refuseAmbiguousDefault: true, allowSimpleFork });
+    const plan = planRelayReserveTopology(graph, { allowSimpleFork }).get(chain.linkId);
     need(plan && id(plan.primaryExit.link._id) === id(chain.exit._id));
+    if (allowSimpleFork) need(plan.primaryGeoExit?.id === id(chain.geoExit._id));
 }
 
 function saveShape(body) {
@@ -252,16 +303,17 @@ function saveShape(body) {
     return body.nodeId.toLowerCase();
 }
 
-function readback(store, linkId) {
+function readback(store, linkId, allowSimpleFork) {
     const row = store.links.find(row => id(row._id) === linkId);
     need(row, 'REBUILD_LINK_NOT_FOUND');
-    const chain = primary(store, row);
+    const chain = primary(store, row, allowSimpleFork);
     need(chain);
     const state = readOwned(store, chain);
-    return { result: response(store, chain, state), rows: [row, chain.exit, ...state.owned.sort(byId)].map(linkSnapshotBytes) };
+    return { result: response(store, chain, state), rows: [row, chain.exit, ...(chain.geoExit ? [chain.geoExit] : []),
+        ...state.owned.sort(byId)].map(linkSnapshotBytes) };
 }
 
-async function saveRelayReserveDraft({ service, Link, Node, State }, linkId, body) {
+async function saveRelayReserveDraft({ service, Link, Node, State, allowSimpleFork }, linkId, body) {
     const nodeId = saveShape(body);
     need(Link.db && Link.db === Node.db && Link.db === State.db && typeof Link.db.transaction === 'function');
     const models = { Link, Node, State };
@@ -272,30 +324,32 @@ async function saveRelayReserveDraft({ service, Link, Node, State }, linkId, bod
             const store = await inventory(models, { session, privateLinks: true });
             const anchor = store.links.find(row => id(row._id) === linkId);
             need(anchor, 'REBUILD_LINK_NOT_FOUND');
-            const chain = primary(store, anchor);
+            const chain = primary(store, anchor, allowSimpleFork);
             need(chain);
             const state = readOwned(store, chain);
             if (nodeId !== null) {
                 need(choices(store, chain, state).some(option => option.nodeId === nodeId));
-                if (state.desired) return readback(store, linkId);
+                if (state.desired) return readback(store, linkId, allowSimpleFork);
                 await proveStockSnapshot(Link, store, chain, session);
             } else if (!state.desired) {
-                return readback(store, linkId);
+                return readback(store, linkId, allowSimpleFork);
             }
 
             let desired = null;
             const options = { session, runValidators: true, timestamps: false };
             const staged = [];
             if (nodeId !== null) {
-                const [inbound, outbound] = buildPair(Link, store, chain, nodeId);
-                desired = { nodeId: new Types.ObjectId(nodeId), inboundLinkId: inbound._id, outboundLinkId: outbound._id };
-                const pair = [inbound, outbound].map(doc => doc.toObject({ transform: false }));
-                proveDesiredPair({ ...store, links: [...store.links, ...pair] }, chain, desired);
+                const members = buildBranch(Link, store, chain, nodeId);
+                const [inbound, outbound, geoOutbound] = members;
+                desired = { nodeId: new Types.ObjectId(nodeId), inboundLinkId: inbound._id, outboundLinkId: outbound._id,
+                    ...(geoOutbound && { geoOutboundLinkId: geoOutbound._id }) };
+                const branch = members.map(doc => doc.toObject({ transform: false }));
+                proveDesiredBranch({ ...store, links: [...store.links, ...branch] }, chain, desired);
                 await checked();
-                const inserted = await Link.insertMany([inbound, outbound], { session, ordered: true, rawResult: true });
-                need(inserted.acknowledged === true && inserted.insertedCount === 2
-                    && same(inserted.insertedIds[0], inbound._id) && same(inserted.insertedIds[1], outbound._id));
-                staged.push(...pair);
+                const inserted = await Link.insertMany(members, { session, ordered: true, rawResult: true });
+                need(inserted.acknowledged === true && inserted.insertedCount === members.length
+                    && members.every((member, i) => same(inserted.insertedIds[i], member._id)));
+                staged.push(...branch);
             } else if (!state.applied) {
                 await checked();
                 const removed = await Link.deleteMany({ _id: { $in: state.owned.map(row => row._id) }, [ownerField]: anchor._id,
@@ -307,13 +361,13 @@ async function saveRelayReserveDraft({ service, Link, Node, State }, linkId, bod
             need(saved.acknowledged === true && saved.matchedCount === 1 && saved.modifiedCount === 1);
             const intended = { ...store, links: store.links.filter(row => nodeId !== null || state.applied || !state.owned.includes(row))
                 .map(row => row === anchor ? { ...row, [desiredField]: desired } : row).concat(staged) };
-            const expected = readback(intended, linkId);
+            const expected = readback(intended, linkId, allowSimpleFork);
             const observed = await inventory(models, { session, privateLinks: true });
-            need(equal(readback(observed, linkId), expected), 'REBUILD_LINK_CHANGED');
+            need(equal(readback(observed, linkId, allowSimpleFork), expected), 'REBUILD_LINK_CHANGED');
             await checked();
             return expected;
         }, { readPreference: 'primary', readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } });
-        const observed = readback(await inventory(models, { privateLinks: true }), linkId);
+        const observed = readback(await inventory(models, { privateLinks: true }), linkId, allowSimpleFork);
         await checked();
         need(equal(expected, observed), 'REBUILD_LINK_CHANGED');
         return observed.result;

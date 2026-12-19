@@ -16,15 +16,17 @@ const changes = new Set(['create', 'replace', 'unchanged']);
 const sections = new Set(['inbounds', 'outbounds', 'routing', 'reverse', 'log', 'api', 'stats', 'policy', 'dns', 'observatory']);
 
 function validReport(report) {
-    // The coordinator reads exactly one MAIN and one bridge profile per node.
+    // The ordinary coordinator reads both profiles; reserve changes show only mutated profiles.
     if (typeof report?.allowed !== 'boolean' || !isPreviewId(report.previewId)
         || !Array.isArray(report.nodes) || !report.nodes.length || Object.hasOwn(report, 'error')) return false;
     const seen = new Set();
+    const reserve = Object.hasOwn(report, 'reserveRestart') || Object.hasOwn(report, 'portalRestart');
     for (const node of report.nodes) {
-        if (!isObjectId(node?.nodeId) || seen.has(node.nodeId) || !Array.isArray(node.profiles) || node.profiles.length !== 2) return false;
+        if (!isObjectId(node?.nodeId) || seen.has(node.nodeId) || !Array.isArray(node.profiles) ||
+            !(reserve ? [1, 2].includes(node.profiles.length) : node.profiles.length === 2)) return false;
         seen.add(node.nodeId);
         const profiles = new Set(node.profiles.map(p => p?.profile));
-        if (!profiles.has('main') || !profiles.has('bridge')) return false;
+        if (profiles.size !== node.profiles.length || [...profiles].some(profile => !['main', 'bridge'].includes(profile))) return false;
         if (!node.profiles.every(p => changes.has(p.change) && typeof p.protectedChanged === 'boolean'
             && Array.isArray(p.sections) && p.sections.every(s => sections.has(s)))) return false;
     }
@@ -223,16 +225,28 @@ export function createActions(store) {
         // explicit, server-authorized consent in addition to the stock token.
         const token = report.previewId;
         const allowed = allowsApply(report);
+        const edge = store.index.links.get(`link-${linkId}`);
+        const desiredFork = Boolean(edge?.rebuildRelayReserve?.geoOutboundLinkId);
+        const appliedFork = Boolean(edge?.rebuildAppliedRelayReserve?.geoOutboundLinkId);
+        const requireReserveRestart = !removing && desiredFork !== appliedFork;
+        const restartOffered = requireReserveRestart || Object.hasOwn(report, 'reserveRestart') || Object.hasOwn(report, 'portalRestart');
+        const restart = restartOffered && operation === 'deploy' && !chain && dialog.allPortalRelayReserve === true
+            && typeof dialog.confirmDeploy === 'function';
+        if (restartOffered && !restart && !removing) {
+            await refuse(t('map.rebuild.previewUnavailable'));
+            return false;
+        }
         const optIn = !chain && report.clientChangesConfirmable === true && (removing ? report.removal === true : typeof dialog.confirmDeploy === 'function');
         const consentToken = report.acceptClientChanges;
-        let approved, consent;
+        let approved, consent, restartConsent;
         try {
             const shownReport = allowed || optIn ? report : { ...report, allowed: false };
-            if (removing || optIn) {
+            if (removing || optIn || restart) {
                 const result = removing ? await dialog.confirmRemove({ report: shownReport, lookupNode })
-                    : await dialog.confirmDeploy({ report: shownReport, removing, lookupNode });
+                    : await dialog.confirmDeploy({ report: shownReport, removing, lookupNode, linkId, requireReserveRestart });
                 approved = result?.expectedPreview ?? null;
                 consent = result?.acceptClientChanges;
+                restartConsent = result?.acceptPortalRestart;
             } else {
                 approved = await dialog.confirmReport({ report: shownReport, removing, lookupNode,
                     ...(chain?.cancel && { onCancel: chain.cancel, cancelWarning: t('map.chainBuilder.cancelWarning') }) });
@@ -242,7 +256,9 @@ export function createActions(store) {
             return false;
         }
         if ((!allowed && !optIn) || approved === null) return false;
-        if (approved !== token || (optIn ? consent !== consentToken || typeof consent !== 'string' : consent !== undefined)) {
+        const offeredRestartConsent = (report.reserveRestart ?? report.portalRestart)?.consentToken;
+        if (approved !== token || (optIn ? consent !== consentToken || typeof consent !== 'string' : consent !== undefined) ||
+            (restart ? optIn || typeof restartConsent !== 'string' || restartConsent !== offeredRestartConsent : restartConsent !== undefined)) {
             await refuse(t('map.rebuild.previewUnavailable'));
             return false;
         }
@@ -265,7 +281,8 @@ export function createActions(store) {
             client.assertSession();
             markWrite();
             if (!removing) store.setLinkApplying?.(linkId);
-            const send = () => client[operation](linkId, token, consent, operationId);
+            const send = () => restart ? client.deployReserve(linkId, token, restartConsent, operationId)
+                : client[operation](linkId, token, consent, operationId);
             const matches = reply => removing ? dialog.deleteReceipt({ status: 200, data: reply }, linkId, token, operationId) === 'succeeded'
                 : reply?.executionMode === 'rebuild' && reply.allowed === true && reply.previewId === token
                     && !Object.hasOwn(reply, 'error') && reply.status === 'succeeded'
@@ -404,13 +421,17 @@ export function createActions(store) {
             }
             if (result.status === 'applied' && result.receipt.reserveRelayId) {
                 const intent = { relayId: body.relayIds[0], gatewayId: body.gatewayIds[0], linkId: result.receipt.linkId,
+                    ...(body.gatewayIds.length === 2 && { geoGatewayId: body.gatewayIds[1] }),
                     reserveId: result.receipt.reserveRelayId, nodeName: lookupNode(body.relayIds[0])?.label,
                     reserveName: lookupNode(result.receipt.reserveRelayId)?.label };
                 result.openReserve = (opener, unavailable) => run(async () => {
                     try {
                         client.assertSession();
+                        const shared = window.C3RebuildPreview;
+                        // An older shared dialog only binds the default gateway.
+                        if (intent.geoGatewayId && shared?.allPortalRelayReserve !== true) return false;
                         intent.unavailable = unavailable;
-                        return await dialog.openChainRelayReserve?.(intent, opener);
+                        return await shared?.openChainRelayReserve?.(intent, opener);
                     } catch (_) { return false; }
                 }, false);
             }

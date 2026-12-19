@@ -46,7 +46,8 @@ function appliedReserveSubject(row) {
         || typeof epoch !== 'string' || !/^[a-f0-9]{32}$/.test(epoch)) return;
     try {
         const reserve = reserveMarker(row.rebuildAppliedRelayReserve);
-        if (new Set([groupId, reserve.inboundLinkId, reserve.outboundLinkId]).size !== 3 || reserve.nodeId === sourceNodeId) return;
+        const edges = [groupId, reserve.inboundLinkId, reserve.outboundLinkId, ...(reserve.geoOutboundLinkId ? [reserve.geoOutboundLinkId] : [])];
+        if (new Set(edges).size !== edges.length || reserve.nodeId === sourceNodeId) return;
         return { groupId, sourceNodeId, epoch, reserve };
     } catch { /* A malformed applied receipt has no status subject. */ }
 }

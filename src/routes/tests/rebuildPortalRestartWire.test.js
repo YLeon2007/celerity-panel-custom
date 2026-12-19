@@ -101,3 +101,18 @@ test('unsupported portal core Preview projects only a safe ID and a numeric trip
         }
     }
 });
+
+test('the stock Preview route returns the localized public fork probe refusal without host details', async t => {
+    const code = 'REBUILD_SIMPLE_FORK_PROBE_UNPROVED';
+    const service = { async execute(input) {
+        assert.equal(input.preview, true);
+        assert.equal(input.linkId, linkId);
+        throw Object.assign(Error('private host probe details'), { code, detail: { private: true } });
+    } };
+    const app = await mount(t, service, persistence().operations);
+    for (const lang of ['en', 'ru', 'zh-CN']) {
+        const reply = await submit(app, '/rebuild/preview', { linkId }, { lang });
+        assert.equal(reply.status, 409);
+        assert.deepEqual(reply.body, { error: { code, message: translate(`network.rebuildPreview.operationErrors.${code}`, lang) } });
+    }
+});
