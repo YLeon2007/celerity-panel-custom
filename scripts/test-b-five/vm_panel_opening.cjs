@@ -2,6 +2,8 @@
 
 // Opening-only port of the retained stock primary/majority observer. Do not
 // export documents or a live writer. Presence is enough to stop enrollment.
+const slow = Number(process.env.TCG_SLOWDOWN || '1');
+if (!Number.isInteger(slow) || slow < 1 || slow > 8) throw Error('TCG_SLOWDOWN');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { createRequire } = require('node:module');
@@ -21,8 +23,8 @@ async function main() {
         typeof replica !== 'string' || !/^[a-f0-9]{24}$/.test(replica)) throw Error('binding');
     const { MongoClient } = load('mongodb');
     const client = new MongoClient(uri, { directConnection: true, retryReads: false, retryWrites: false,
-        readPreference: 'primary', readConcern: { level: 'majority' }, serverSelectionTimeoutMS: 4000,
-        connectTimeoutMS: 3000, socketTimeoutMS: 5000 });
+        readPreference: 'primary', readConcern: { level: 'majority' }, serverSelectionTimeoutMS: 4000 * slow,
+        connectTimeoutMS: 3000 * slow, socketTimeoutMS: 5000 * slow });
     let census;
     try {
         await client.connect();

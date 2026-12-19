@@ -120,7 +120,7 @@ vm.l.save(vm.WORK/'fixture-seeds.json', {'data':data, 'inodes':list(tracked.valu
                 with path.open('rb') as f, tarfile.open(fileobj=f, mode='r|') as t:
                     worker = g.member(t, 'worker.py', 65535).read()
                     raw_manifest = g.member(t, 'manifest', 65535).read()
-                    self.assertEqual(shlex.split(seed['boot'])[-3:], [role, prep.sha(worker), prep.sha(raw_manifest)])
+                    self.assertEqual(shlex.split(seed['boot'])[-4:], [role, prep.sha(worker), prep.sha(raw_manifest), str(prep.timing.factor())])
                     manifest = json.loads(raw_manifest)
                     self.assertEqual((manifest['role'], manifest['mac']), (role, mac(role)))
                     g.install(t, manifest, worker, root)
@@ -218,7 +218,7 @@ vm.l.save(vm.WORK/'fixture-seeds.json', {'data':data, 'inodes':list(tracked.valu
                        '--symlink', 'usr/lib64', '/lib64', '--ro-bind', node, '/sys/block/vdb', '--ro-bind', disk, '/dev/vdb', '--']
             good = sp.run([*sandbox, *argv], capture_output=True, timeout=4)
             self.assertEqual((good.returncode, good.stdout), (0, b'SEED LOADER OK\n'), good.stderr)
-            bad = sp.run([*sandbox, *argv[:-1], 'f'*64], capture_output=True, timeout=4)
+            bad = sp.run([*sandbox, *argv[:-2], 'f'*64, argv[-1]], capture_output=True, timeout=4)
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn(b'seed pin', bad.stderr)
             self.assertEqual(bad.stdout, b'')

@@ -18,6 +18,7 @@ from uuid import uuid4
 from launcher import ROLES as ADDRESSES
 import simple_fork_scenario as scenario
 import vm_panel
+from vm_timing import environment as timing_env, scaled
 
 ROLES = ('P', 'R1', 'R2', 'A', 'B')
 KINDS = dict(zip(ROLES, ('portal', 'relay', 'relay', 'bridge', 'bridge')))
@@ -182,7 +183,7 @@ class _Book:
         # admission refusal. PanelSession.request intentionally hides all HTTP
         # statuses on mismatch; use its exact loopback connector and same ledger.
         session = self.session
-        budget = self.left(cap)
+        budget = self.left(scaled(cap))
         try:
             raw = json.dumps(body, sort_keys=True, separators=(',', ':'), allow_nan=False).encode() if body is not None else None
             need(raw is None or write and len(raw) <= vm_panel.HTTP_LIMIT, 'WIRE_BODY')
@@ -203,7 +204,7 @@ class _Book:
                     session._operations.add(operation)
                 headers['X-CSRF-Token'] = session._csrf
             status, _, response = vm_panel._http_request(method, path, budget, headers, raw)
-            self.left(cap)
+            self.left(scaled(cap))
         except (OSError, ValueError, http.client.HTTPException, RuntimeError, RecursionError):
             session._unknown |= write
             raise Hold('SIMPLE_FORK_BASELINE_'+phase.upper().replace('-', '_')+'_WIRE') from None
@@ -223,8 +224,8 @@ class _Book:
 
     def snapshot(self):
         try:
-            result = self.observe(self.left(10))
-            self.left(10)
+            result = self.observe(self.left(scaled(10)))
+            self.left(scaled(10))
         except Exception:
             raise Hold('SIMPLE_FORK_BASELINE_MAJORITY_READ') from None
         need(type(result) is dict and set(result) == {'cards', 'links', 'locks', 'profileSnapshots'}
@@ -324,11 +325,11 @@ class _Book:
 
     def journal(self, operation, kind):
         path = scenario.OPERATIONS+operation+'/journal'
-        end = time.monotonic()+self.left(10)
+        end = time.monotonic()+self.left(scaled(10))
         while True:
             left = end-time.monotonic()
             need(left > 0, 'JOURNAL_TIMEOUT')
-            row = self._wire(kind+'-journal', 'GET', path, cap=left)
+            row = self._wire(kind+'-journal', 'GET', path, cap=left / scaled(1))
             need(type(row) is dict and row.get('operationId') == operation and row.get('kind') == kind
                  and row.get('status') in ('running', 'succeeded'), 'JOURNAL')
             if row['status'] == 'succeeded':
@@ -375,7 +376,7 @@ class _Book:
         need({(self.cards[k], slot) for k, slot in (('P','main'),('R1','main'),('A','bridge'),('B','bridge'))}
              <= changed, 'PREVIEW_PROFILE_DELTA')
         self.journal(preview_op, 'preview')
-        need(self.left(180) >= 20, 'APPLY_BUDGET')
+        need(self.left(scaled(180)) >= scaled(20), 'APPLY_BUDGET')
         self.note('preview-verified', operationId=preview_op)
         result = self._wire('apply', 'POST', scenario.DEPLOY, body={**selector, 'expectedPreview': ticket},
                             operation=apply_op, cap=180)
@@ -423,7 +424,7 @@ def prepare(session, identify, private_key, readback, *, geo_target, default_tar
     need(all(type(t) is scenario.Target and matches(host, t.host) and len(t.host) <= 253 and
              scenario.hexstr(t.tls_sha256, 64) for t in targets) and geo_target.host != default_target.host
          and type(portal_restart) is bool and type(dwell_seconds) is int and dwell_seconds == STOCK_DWELL_SECONDS
-         and type(limits) is scenario.Limits and type(timeout) in (int,float) and 1 <= timeout <= vm_panel.MAX_PANEL_SECONDS
+         and type(limits) is scenario.Limits and type(timeout) in (int,float) and 1 <= timeout <= scaled(vm_panel.MAX_PANEL_SECONDS)
          and callable(identify) and (before_setup is None or callable(before_setup)) and type(access_logs) is bool
          and type(private_key) is str and 64 <= len(private_key) <= 16384
          and private_key.startswith('-----BEGIN OPENSSH PRIVATE KEY-----\n') and
@@ -435,8 +436,8 @@ def prepare(session, identify, private_key, readback, *, geo_target, default_tar
         need(not getattr(session, '_simple_fork_baseline_spent', False), 'ALREADY_SPENT')
         session._simple_fork_baseline_spent = True
         try:
-            observed = identify(challenge, book.left(40))
-            book.left(40)
+            observed = identify(challenge, book.left(scaled(40)))
+            book.left(scaled(40))
         except Exception:
             raise Hold('SIMPLE_FORK_BASELINE_PINNED_SSH') from None
         need(type(observed) is tuple and len(observed) == 5, 'IDENTITY_ROSTER')
@@ -454,8 +455,8 @@ def prepare(session, identify, private_key, readback, *, geo_target, default_tar
         private_key = None
         if before_setup is not None:
             try:
-                before_setup(book.cards['P'], book.left(30))
-                book.left(30)
+                before_setup(book.cards['P'], book.left(scaled(30)))
+                book.left(scaled(30))
             except Exception:
                 raise Hold('SIMPLE_FORK_BASELINE_BEFORE_SETUP') from None
         for role in ROLES:
@@ -525,7 +526,7 @@ _READ_MAJORITY = r'''
 const { MongoClient } = require('mongodb');
 const { uri, name, replica, member } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const client = new MongoClient(uri, { retryReads: false, readPreference: 'primary',
-    readConcern: { level: 'majority' }, maxPoolSize: 2, serverSelectionTimeoutMS: 2500 });
+    readConcern: { level: 'majority' }, maxPoolSize: 2, serverSelectionTimeoutMS: 2500 * Number(process.env.TCG_SLOWDOWN || 1) });
 const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(object, key))
     .map(key => [key, object[key]]));
 (async () => {
@@ -590,7 +591,7 @@ def majority_reader(runtime, app, env, uid, *, uri, db, replica, verify):
 
     def readback(timeout):
         verify()
-        proc = subprocess.run([runtime/'bin/node', '-e', _READ_MAJORITY], cwd=app, env=env, user=uid, group=uid,
+        proc = subprocess.run([runtime/'bin/node', '-e', _READ_MAJORITY], cwd=app, env={**env, **timing_env()}, user=uid, group=uid,
             extra_groups=() if uid is not None else None, input=wire, capture_output=True,
             timeout=timeout, umask=0o077)
         verify()

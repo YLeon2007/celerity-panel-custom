@@ -1,4 +1,5 @@
 """Read-only R1 guest worker. No service control, configuration reads or fixture writes."""
+from vm_timing import scaled
 from contextlib import contextmanager, ExitStack
 import ctypes
 import errno
@@ -43,11 +44,11 @@ def need(ok, reason):
 
 def inputs(nonce, boot, dmi, name, seconds):
     need(re.fullmatch(r'[a-f0-9]{32}', nonce) and re.fullmatch(BOOT, boot) and re.fullmatch(BOOT, dmi)
-         and re.fullmatch(IFACE, name) and type(seconds) is int and 1 <= seconds <= MAX_SECONDS, 'PPP_INPUT')
+         and re.fullmatch(IFACE, name) and type(seconds) is int and 1 <= seconds <= scaled(MAX_SECONDS), 'PPP_INPUT')
 
 
 def native(*argv):
-    out = sp.run(argv, env=ENV, capture_output=True, stdin=sp.DEVNULL, timeout=3)
+    out = sp.run(argv, env=ENV, capture_output=True, stdin=sp.DEVNULL, timeout=scaled(3))
     need(out.returncode == 0 and len(out.stdout) <= 65536, 'PPP_NATIVE_QUERY')
     return out.stdout
 

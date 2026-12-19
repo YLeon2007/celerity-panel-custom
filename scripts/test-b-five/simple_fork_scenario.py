@@ -16,6 +16,7 @@ from uuid import uuid4
 import r1_ppp_runner
 import vm_panel
 from vm_fabric import MAX_CUT_SECONDS, TEST_TUNNEL_PORTS
+from vm_timing import scaled
 
 NS = 1_000_000_000
 RECOVERY_SAMPLE_GAP_NS = 1_250_000_000  # two periods of the stock grouped controller
@@ -68,6 +69,9 @@ class Limits:
     recover: int = 24
     read: int = 6
     apply_wire: int = 28  # tune from the actual scoped service budget before dispatch
+
+    def scaled(self):
+        return Limits(*(scaled(x) for x in (self.add, self.remove, self.cut, self.recover, self.read, self.apply_wire)))
 
     @property
     def remaining_after_baseline(self):
@@ -198,10 +202,10 @@ def validate(plan, witness, faults, ppp):
     limits = plan.limits
     need(isinstance(limits, Limits) and all(integer(v) for v in
          (limits.add, limits.remove, limits.cut, limits.recover, limits.read, limits.apply_wire, plan.dwell_seconds)) and
-         type(plan.portal_restart) is bool and 3 <= plan.dwell_seconds <= 300 and 1 <= limits.read <= 20 and
-         1 <= limits.apply_wire <= 180 and limits.apply_wire + 3 * limits.read < min(limits.add, limits.remove) and
+         type(plan.portal_restart) is bool and 3 <= plan.dwell_seconds <= 300 and 1 <= limits.read <= scaled(20) and
+         1 <= limits.apply_wire <= scaled(180) and limits.apply_wire + 3 * limits.read < min(limits.add, limits.remove) and
          3 <= limits.cut <= MAX_CUT_SECONDS and limits.recover > plan.dwell_seconds + 2 and
-         limits.remaining_after_baseline <= vm_panel.MAX_EXERCISE_SECONDS, 'BUDGET')
+         limits.remaining_after_baseline <= scaled(vm_panel.MAX_EXERCISE_SECONDS), 'BUDGET')
     need(isinstance(ppp.substrate, dict) and type(ppp.source) is bytes and hexstr(ppp.digest, 64), 'PPP_INPUT')
 
 
@@ -209,6 +213,7 @@ class _Book:
     def __init__(self, panel, plan, witness, faults, record, clock):
         self.panel, self.plan, self.witness, self.faults = panel, plan, witness, faults
         self.record, self.clock = record, clock
+        self.diagnostic = record
         self.deadline = None
         self.operations = set()
         self.flow_evidence = set()
@@ -219,8 +224,8 @@ class _Book:
         need(self.panel.check() >= seconds, 'PANEL_BUDGET')
         self.deadline = self.clock.monotonic_ns() + seconds * NS
 
-    def left(self, cap=180):
-        left = min(cap, self.panel.check(), (self.deadline - self.clock.monotonic_ns()) / NS)
+    def left(self, cap=None):
+        left = min(scaled(180) if cap is None else cap, self.panel.check(), (self.deadline - self.clock.monotonic_ns()) / NS)
         need(left > 0, 'PHASE_TIMEOUT')
         return left
 
@@ -384,11 +389,17 @@ class _Book:
         need(self.generation == row.generation_sha256, 'ROUTE_GENERATION')
         return row
 
-    def wait_primary(self):
+    def wait_primary(self, label=None):
+        first = True
         while True:
             row = self.route()
             if row.active == 'primary' and row.primary_healthy and row.reserve_healthy:
                 return row
+            if label is not None and first:
+                self.diagnostic({'kind':'switch-timing', 'phase':label+'-before-cut',
+                                 'activePath':row.active or 'none', 'primaryOK':row.primary_healthy,
+                                 'reserveOK':row.reserve_healthy})
+            first = False
             self.clock.sleep(min(.2, self.left()))
 
     @staticmethod
@@ -412,7 +423,7 @@ class _Book:
     def fault(self, label, carrier, ppp):
         p = self.plan
         self.phase(p.limits.cut)
-        before = self.wait_primary()
+        before = self.wait_primary(label)
         ppp.checkpoint(label + '-before')
         self.record({'kind': 'intent', 'phase': label, 'linkId': carrier.link_id})
         opened = self.clock.time_ns()
@@ -421,6 +432,9 @@ class _Book:
             while True:
                 row = self.route()
                 if row.active == 'reserve' and not row.primary_healthy and row.reserve_healthy:
+                    self.diagnostic({'kind':'switch-timing', 'phase':label+'-failover',
+                                     'elapsedMs':(row.switched_ns-opened)//1_000_000,
+                                     'budgetMs':p.limits.cut//scaled(1)*1000})
                     need(row.switched_ns > max(opened, before.switched_ns), 'FAILOVER_STALE')
                     break
                 self.clock.sleep(min(.2, self.left()))
@@ -445,6 +459,16 @@ class _Book:
             current = self.route()
             need(abs((self.clock.time_ns() - release_wall) - (self.clock.monotonic_ns() - release_mono)) <=
                  50_000_000 and current.observed_ns >= last.observed_ns, 'RECOVERY_CLOCK')
+            gap = current.observed_ns - last.observed_ns
+            if current.active == 'primary' or gap > RECOVERY_SAMPLE_GAP_NS or not current.reserve_healthy:
+                timing = {'kind':'switch-timing', 'phase':label+'-return',
+                          'elapsedMs':(current.switched_ns-release_wall)//1_000_000,
+                          'sampleGapMs':gap//1_000_000, 'budgetMs':p.limits.recover//scaled(1)*1000,
+                          'dwellMs':p.dwell_seconds*1000, 'activePath':current.active or 'none',
+                          'primaryOK':current.primary_healthy, 'reserveOK':current.reserve_healthy}
+                if healthy is not None:
+                    timing['switchAfterHealthyMs'] = (current.switched_ns-healthy)//1_000_000
+                self.diagnostic(timing)
             if current.active == 'primary':
                 # Require dwell after a positively observed grouped healthy
                 # round on reserve, not merely time since the fault ended.
@@ -481,6 +505,7 @@ def _run(panel, plan, witness, faults, open_ppp, record, *, clock=time):
         record(row)
 
     book = _Book(panel, plan, witness, faults, keep, clock)
+    book.diagnostic = record
     limits = plan.limits
     book.phase(3 * limits.read)
     with open_ppp(book.left) as ppp:

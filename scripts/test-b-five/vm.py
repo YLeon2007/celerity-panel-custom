@@ -1,5 +1,7 @@
 """Five independent Debian TEST B kernels with a private stock SSH and P app probe."""
 from contextlib import ExitStack
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -18,8 +20,10 @@ import traceback
 import uuid
 
 import launcher as l
+from vm_timing import environment as timing_env, scaled
 from vm_fabric import Fabric, MAX_CUT_SECONDS, TEST_TUNNEL_PORTS, mac
-from vm_guest import EVIDENCE_COUNT, MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT, evidence_bytes, serial_frame
+from vm_guest import (EVIDENCE_COUNT, LOG_CHUNK, MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT,
+                      evidence_bytes, serial_frame, timing_fields)
 import vm_panel as panel_runtime
 import vm_panel_seed as panel_seed
 import vm_prepare as prep
@@ -92,8 +96,13 @@ def fence(work, owner):
            all(pulse['ns'][key] == owner['ns'][key] for key in ('net', 'mnt')), 'VM_CREATOR_NAMESPACES')
     owner_holds_lock(owner)
     s = Path('/proc/self/cgroup').read_text().strip().removeprefix('0::')
-    l.need(re.fullmatch(l.SCOPERE, s) and Path(s).name == owner['scope'], 'OWNED_SCOPE')
-    cg = Path('/sys/fs/cgroup' + s)
+    s = Path(s)
+    delegated = s.name == 'supervisor'
+    parent = s.parent if delegated else s
+    l.need(re.fullmatch(l.SCOPERE, str(parent)) and parent.name == owner['scope'], 'OWNED_SCOPE')
+    cg = Path('/sys/fs/cgroup' + str(parent))
+    if delegated:
+        l.need((cg/'supervisor/pids.max').read_text().strip() == str(l.VM_SUPERVISOR_PIDS), 'VM_SUPERVISOR_LIMIT')
     l.need((cg/'cgroup.type').read_text().strip() == 'domain' and
            {k: (cg/k).read_text().strip() for k in l.VM_CAPS} == l.VM_CAPS, 'VM_SCOPE_LIMITS')
     return cg
@@ -106,7 +115,8 @@ def sandbox_args(work, output, owner, source, deadline=0):
         l.need(path.resolve() == path, 'VM_INPUT_PATH:' + path.name)
     return ['/usr/bin/bwrap', '--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent',
             '--cap-drop', 'ALL', '--clearenv', '--setenv', 'LC_ALL', 'C', '--setenv', 'HOME', '/work',
-            '--setenv', 'TMPDIR', '/work', '--setenv', 'LD_LIBRARY_PATH', '/tools/lib/x86_64-linux-gnu',
+            '--setenv', 'TMPDIR', '/work',
+            *(item for key, value in timing_env().items() for item in ('--setenv', key, value)), '--setenv', 'LD_LIBRARY_PATH', '/tools/lib/x86_64-linux-gnu',
             '--setenv', 'QEMU_MODULE_DIR', '/tools/lib/x86_64-linux-gnu/qemu',
             '--proc', '/proc', '--dev', '/dev', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
             '--ro-bind', '/usr/lib/x86_64-linux-gnu', '/usr/lib/x86_64-linux-gnu',
@@ -121,6 +131,92 @@ def sandbox_args(work, output, owner, source, deadline=0):
             owner.get('nonce', '-')]
 
 
+PID_SOCKET = 'vm-cgroup.sock'
+
+
+def proc_parent(pid):
+    return int(Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[1])
+
+
+class VmCgroups:
+    """Delegate only task accounting; bwrap/QEMU never see a cgroup mount."""
+    def __init__(self, cg):
+        members = {int(pid) for pid in (cg/'cgroup.procs').read_text().split()}
+        ours, pid = set(), os.getpid()
+        while pid in members:
+            ours.add(pid)
+            pid = proc_parent(pid)
+        l.need(bool(ours) and ours == members, 'VM_CGROUP_SCOPE_OWNERS')
+        self.supervisor = cg/'supervisor'
+        self.supervisor.mkdir()
+        for pid in ours:
+            (self.supervisor/'cgroup.procs').write_text(str(pid))
+        l.need(not (cg/'cgroup.procs').read_text().strip(), 'VM_CGROUP_SCOPE_NOT_EMPTY')
+        (cg/'cgroup.subtree_control').write_text('+pids')
+        (self.supervisor/'pids.max').write_text(str(l.VM_SUPERVISOR_PIDS))
+        self.groups, self.joined = {}, {}
+        for role, limit in l.VM_PID_LIMITS.items():
+            group = cg/('vm-'+role)
+            group.mkdir()
+            (group/'pids.max').write_text(str(limit))
+            l.need((group/'pids.max').read_text().strip() == str(limit), 'VM_CGROUP_LIMIT:'+role)
+            self.groups[role] = group
+
+    def handle(self, listener, child_pid):
+        try:
+            conn, _ = listener.accept()
+        except BlockingIOError:
+            return
+        with conn:
+            conn.settimeout(scaled(2))
+            try:
+                pid, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                role = conn.recv(16).decode('ascii', 'replace')
+                l.need(uid == os.getuid() and role in self.groups and role not in self.joined and pid > 1,
+                       'VM_CGROUP_HANDOFF')
+                ticks = l.start(pid)
+                parent = proc_parent(pid)
+                while parent > 1 and parent != child_pid:
+                    parent = proc_parent(parent)
+                l.need(parent == child_pid and l.start(pid) == ticks and
+                       str(pid) in (self.supervisor/'cgroup.procs').read_text().split(), 'VM_CGROUP_PEER')
+                group = self.groups[role]
+                (group/'cgroup.procs').write_text(str(pid))
+                l.need(l.start(pid) == ticks and (group/'cgroup.procs').read_text().split() == [str(pid)],
+                       'VM_CGROUP_READBACK:'+role)
+                self.joined[role] = {'pid': pid, 'start': ticks}
+                conn.sendall(b'OK')
+            except (l.Hold, OSError, UnicodeError):
+                try:
+                    conn.sendall(b'NO')
+                except OSError:
+                    pass  # the pre-exec handshake fails closed on EOF too
+                raise
+
+    def readback(self):
+        return {role: {'limit': int((group/'pids.max').read_text()), **self.joined.get(role, {}),
+                       'events': dict((k, int(v)) for k, v in (row.split() for row in
+                                         (group/'pids.events').read_text().splitlines())),
+                       'remaining': int((group/'pids.current').read_text())}
+                for role, group in self.groups.items()}
+
+
+def join_vm_cgroup(role):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
+        conn.settimeout(scaled(4))
+        conn.connect(str(WORK/PID_SOCKET))
+        conn.sendall(role.encode('ascii'))
+        l.need(conn.recv(2) == b'OK', 'VM_CGROUP_JOIN:'+role)
+
+
+def vm_exec_argv(role, args):
+    # The fabric runs a Python thread. Do not run Python in preexec_fn.
+    code = ('import os,sys; sys.path.insert(0,sys.argv.pop(1)); '
+            'from vm import join_vm_cgroup; join_vm_cgroup(sys.argv.pop(1)); '
+            'os.execv(sys.argv[1],sys.argv[1:])')
+    return [sys.executable, '-IB', '-c', code, str(l.HERE), role, *args]
+
+
 def scope_run(work, owner, cg):
     source = l.load(work/'source.json')
     exercise = source.get('exercise')
@@ -132,7 +228,10 @@ def scope_run(work, owner, cg):
         l.verify(work/'harness'/name, digest)
     l.verify(work/'candidate.tar', source['archiveSha256'])
     output = work/'vm'
-    deadline = time.monotonic() + (l.VM_EXERCISE_CONTROLLER_SECONDS if exercise else l.VM_CONTROLLER_SECONDS)
+    controller_cap = l.vm_seconds(bool(exercise))[0]
+    controller_seconds = int(os.environ.get('TESTB_VM_CONTROLLER_SECONDS', controller_cap))
+    l.need(0 < controller_seconds <= controller_cap, 'VM_CONTROLLER_BUDGET')
+    deadline = time.monotonic() + controller_seconds
     args = sandbox_args(work, output, owner, source, deadline)
     output.mkdir(mode=0o700)
     stopped = None
@@ -145,23 +244,46 @@ def scope_run(work, owner, cg):
         signal.signal(s, interrupt)
     cancel = None
     fence(work, owner)
+    groups = VmCgroups(cg)
     with (work/'vm-passwd').open('xb') as passwd:
         passwd.write(SANDBOX_PASSWD)  # only for ssh-keygen getpwuid; never expose host NSS or credentials
-    with (work/'vm-sandbox.log').open('xb') as log, sp.Popen(args, stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT) as child:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener, ExitStack() as stack:
+        # Avoid sockaddr_un's path bound: the new owned output dir and cwd are
+        # fixed, and the same socket inode is visible inside bwrap at /work.
+        old_dir = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.chdir(output)
+            listener.bind(PID_SOCKET)
+        finally:
+            os.fchdir(old_dir)
+            os.close(old_dir)
+        listener.listen(len(l.ROLES))
+        listener.setblocking(False)
+        log = stack.enter_context((work/'vm-sandbox.log').open('xb'))
+        child = stack.enter_context(sp.Popen(args, stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT))
         while child.poll() is None:
             if cancel is None:
                 try:
                     l.need(stopped is None and time.monotonic() < deadline, stopped or 'VM_CONTROLLER_DEADLINE')
                     fence(work, owner)
+                    before = len(groups.joined)
+                    groups.handle(listener, child.pid)
+                    if len(groups.joined) != before:
+                        live = work/'vm-pids-live.next'
+                        l.save(live, groups.readback())
+                        live.replace(work/'vm-pids-live.json')
                 except (l.Hold, OSError) as exc:
                     cancel = str(exc) if isinstance(exc, l.Hold) else f'{type(exc).__name__}:{exc.errno}'
                     l.save(output/'cancel', {'reason': cancel})
-                    deadline = time.monotonic() + 9
+                    deadline = time.monotonic() + scaled(9)
             elif time.monotonic() >= deadline:
                 child.kill()
                 break
             time.sleep(.15)
-        rc = child.wait(timeout=5)
+        rc = child.wait(timeout=scaled(5))
+    (output/PID_SOCKET).unlink()
+    pids = groups.readback()
+    l.save(work/'vm-pids.json', pids)
     l.save(work/'vm-sandbox-wait.json', {'code': rc, 'cancel': cancel, 'pid': child.pid})
     counters = {k: (cg/k).read_text().strip() for k in ('cpu.stat', 'memory.events', 'pids.events', 'memory.peak')}
     l.save(work/'vm-scope-counters.json', counters)
@@ -171,7 +293,9 @@ def scope_run(work, owner, cg):
     l.need(rc == 0 or attempt.exists(), 'VM_SANDBOX_EXIT_' + str(rc))
     l.need(dict(x.split() for x in counters['memory.events'].splitlines())['oom_kill'] == '0' and
            dict(x.split() for x in counters['pids.events'].splitlines())['max'] == '0' and
+           all(row['events']['max'] == 0 and row['remaining'] == 0 for row in pids.values()) and
            int(counters['memory.peak']) < int(l.VM_CAPS['memory.max']), 'VM_SCOPE_CAP_HIT')
+    l.need(set(groups.joined) == set(l.ROLES), 'VM_CGROUP_ROSTER')
     waits = l.load(output/'waits.json')
     l.need(clean_disposal(waits) and
            not any(p.suffix in ('.qcow2', '.qmp', '.serial', '.seed') for p in output.iterdir()), 'VM_DISPOSAL')
@@ -191,7 +315,7 @@ def scope_run(work, owner, cg):
     intent = l.load(output/'panel-probe-intent.json')
     keys = {'nonce', 'boot', 'payloadSha256'}
     catalogue = ACTIVATION_PHASES if exercise else PANEL_PHASES
-    limit = min(MAX_ACTIVATION_SECONDS, panel_runtime.MAX_EXERCISE_SECONDS) if exercise else MAX_PANEL_SECONDS
+    limit = scaled(min(MAX_ACTIVATION_SECONDS, panel_runtime.MAX_EXERCISE_SECONDS) if exercise else MAX_PANEL_SECONDS)
     l.need(set(intent) == keys | {'atNs', 'budgetSeconds'} and all(intent[k] == panel[k] for k in keys) and
            type(intent['budgetSeconds']) is int and 1 <= intent['budgetSeconds'] <= limit and
            runtime['atNs'] < intent['atNs'] < panel['atNs'], 'VM_PANEL_PROBE_INTENT')
@@ -222,7 +346,7 @@ def scope_run(work, owner, cg):
 
 
 def checked(*args, deadline=None):
-    timeout = 12 if deadline is None else min(12, deadline-time.monotonic())
+    timeout = scaled(12) if deadline is None else min(scaled(12), deadline-time.monotonic())
     l.need(timeout > 0, 'VM_OBSERVATION_DEADLINE')
     return sp.run(args, stdin=sp.DEVNULL, capture_output=True, check=True, timeout=timeout).stdout
 
@@ -237,7 +361,7 @@ def connected(path, proc, deadline):
         l.need(proc.poll() is None, 'VM_EXIT_BEFORE_SOCKET:' + path.name)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            sock.settimeout(.25)
+            sock.settimeout(scaled(.25))
             sock.connect(str(path))
             pid, uid, _ = struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
             l.need((pid, uid) == (proc.pid, os.getuid()) and proc.poll() is None, 'VM_SOCKET_PEER:' + path.name)
@@ -252,9 +376,9 @@ def connected(path, proc, deadline):
 
 
 def qmp(path, proc, deadline=None):
-    deadline = time.monotonic() + 3 if deadline is None else min(deadline, time.monotonic()+3)
+    deadline = time.monotonic() + scaled(3) if deadline is None else min(deadline, time.monotonic()+scaled(3))
     with connected(path, proc, deadline) as sock, sock.makefile('rwb', buffering=0) as stream:
-        sock.settimeout(1)
+        sock.settimeout(scaled(1))
         l.need('QMP' in json.loads(stream.readline(32768)), 'VM_QMP_GREETING')
         out = []
         for command in ('qmp_capabilities', 'query-status', 'query-uuid', 'query-pci'):
@@ -302,6 +426,12 @@ def guest_cmdline(command):
     return line
 
 
+def compute_args(role):
+    l.need(role in l.ROLES, 'VM_COMPUTE_ROLE')
+    thread, cpus = ('multi', '2') if role == 'P' else ('single', '1')
+    return ['-accel', f'tcg,thread={thread},tb-size=32', '-cpu', 'max', '-smp', cpus]
+
+
 def start_guest(role, overlays, seed, fabric):
     overlay = WORK/(role+'.qcow2')
     l.absent(overlay, 'VM_OVERLAY_EXISTS')
@@ -316,8 +446,7 @@ def start_guest(role, overlays, seed, fabric):
     gid = str(uuid.uuid4())
     serial, qmp_path = WORK/(role+'.serial'), WORK/(role+'.qmp')
     args = ['/tools/bin/qemu-system-x86_64', '-no-user-config', '-nodefaults', '-name', 'testb-vm-'+role,
-            '-machine', 'pc,smm=off', '-accel', 'tcg,thread=single,tb-size=32', '-cpu', 'max',
-            '-smp', '1', '-m', '768M' if role == 'P' else '448M', '-uuid', gid,
+            '-machine', 'pc,smm=off', *compute_args(role), '-m', f'{l.VM_RAM_MIB[role]}M', '-uuid', gid,
             '-nic', 'none', '-display', 'none', '-monitor', 'none', '-no-reboot',
             '-L', '/tools/share/qemu', '-L', '/tools/lib/qemu', '-bios', '/tools/share/seabios/bios-256k.bin',
             '-kernel', '/input/vmlinuz', '-initrd', '/input/initrd.img', '-append', guest_cmdline(seed['boot']),
@@ -334,7 +463,8 @@ def start_guest(role, overlays, seed, fabric):
         try:
             if role == 'P':  # only P's disposable overlay contains database and app state
                 resource.setrlimit(resource.RLIMIT_FSIZE, (1024*1024**2, limits[1]))
-            proc = sp.Popen(args, stdin=sp.DEVNULL, stdout=log, stderr=log, pass_fds=(endpoint.fileno(),))
+            proc = sp.Popen(vm_exec_argv(role, args), stdin=sp.DEVNULL, stdout=log, stderr=log,
+                            pass_fds=(endpoint.fileno(),))
         finally:
             resource.setrlimit(resource.RLIMIT_FSIZE, limits)
     return dict(role=role, proc=proc, dmi=gid, serial=serial, qmp=qmp_path, buffer=b'', overlay=overlays[overlay])
@@ -445,6 +575,33 @@ def decode_frame(line, tag):
         raise l.Hold('VM_ACTIVATION_JSON') from None
     l.need(type(row) is dict, 'VM_ACTIVATION_JSON')
     return row
+
+
+def receive_panel_log(first, nonce, next_line):
+    tag = 'PANEL_LOG'
+    name, count, sha = (first.get(k) for k in ('name', 'count', 'sha256'))
+    l.need(name in ('panel', 'bootstrap', 'health-ps') and type(count) is int and
+           1 <= count <= (panel_runtime.LOG_LIMIT + LOG_CHUNK - 1) // LOG_CHUNK and
+           type(sha) is str and re.fullmatch(r'[a-f0-9]{64}', sha), 'VM_PANEL_LOG_HEADER')
+    raw = bytearray()
+    row = first
+    for index in range(count):
+        if index:
+            line = next_line()
+            l.need(line.startswith(tag+' '), 'VM_PANEL_LOG_INCOMPLETE')
+            row = decode_frame(line, tag)
+        l.need(row.keys() == {'nonce','name','count','sha256','index','body'} and
+               (row['nonce'], row['name'], row['count'], row['sha256'], row['index']) == (nonce,name,count,sha,index) and
+               type(row['count']) is type(row['index']) is int and type(row['body']) is str, 'VM_PANEL_LOG_SEQUENCE')
+        try:
+            part = base64.b64decode(row['body'], validate=True)
+        except (ValueError, binascii.Error):
+            raise l.Hold('VM_PANEL_LOG_ENCODING') from None
+        l.need(len(part) <= LOG_CHUNK and (index == count-1 or len(part) == LOG_CHUNK), 'VM_PANEL_LOG_CHUNK')
+        raw.extend(part)
+    l.need(len(raw) <= panel_runtime.LOG_LIMIT and len(raw.splitlines()) <= panel_runtime.LOG_LINES and
+           hashlib.sha256(raw).hexdigest() == sha, 'VM_PANEL_LOG_CONTENT')
+    return name, bytes(raw)
 
 
 def check_harness(harness, activation):
@@ -621,8 +778,8 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
     l.need((activation is None) == (bridge is None), 'VM_ACTIVATION_BRIDGE')
     nonce = uuid.uuid4().hex if bridge is None else bridge.nonce
     gate()
-    cap = MAX_PANEL_SECONDS if activation is None else min(MAX_ACTIVATION_SECONDS, panel_runtime.MAX_EXERCISE_SECONDS)
-    budget = min(cap, int(deadline-time.monotonic())-PANEL_RETURN_SECONDS)
+    cap = scaled(MAX_PANEL_SECONDS if activation is None else min(MAX_ACTIVATION_SECONDS, panel_runtime.MAX_EXERCISE_SECONDS))
+    budget = min(cap, int(deadline-time.monotonic())-scaled(PANEL_RETURN_SECONDS))
     l.need(budget >= 1, 'VM_PANEL_NO_STARTUP_BUDGET')
     progress = portal['panelProgress'] = {'nonce': nonce, 'phase': None, 'pending': True}
     catalogue = PANEL_PHASES
@@ -635,6 +792,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
     phases = []
     events = 0
     proof_count = 0
+    exported_logs = set()
     evidence_root = WORK/'native-evidence'
     if activation is not None:
         evidence_root.mkdir(mode=0o700)
@@ -656,6 +814,19 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                 log.write(json.dumps({'phase': phase, 'atNs': time.monotonic_ns()})+'\n')
                 log.flush()
                 os.fsync(log.fileno())
+                continue
+            if line.startswith('PANEL_LOG '):
+                l.need(progress['phase'] in ('BOOTSTRAP', 'HEALTH'), 'VM_PANEL_LOG_PHASE')
+                name, raw = receive_panel_log(decode_frame(line, 'PANEL_LOG'), nonce, lambda: serial_line(portal, deadline))
+                l.need(name != 'health-ps' or progress['phase'] == 'HEALTH', 'VM_PANEL_PS_PHASE')
+                l.need(name not in exported_logs, 'VM_PANEL_LOG_REPLAY')
+                exported_logs.add(name)
+                fd = os.open(name+'.log', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+                with os.fdopen(fd, 'wb') as out:
+                    out.write(raw)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.fsync(directory)
                 continue
             l.need(activation is not None and progress['phase'] == 'EXERCISE' and
                    joined['case'] is None and joined['reason'] is None, 'VM_ACTIVATION_FRAME')
@@ -684,7 +855,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
             elif tag == 'PANEL_EVENT':
                 assert event_log is not None
                 events += 1
-                l.need({'nonce','seq','sha256'} <= row.keys() <= {'nonce','seq','sha256','kind','phase','operationId'} and
+                l.need({'nonce','seq','sha256'} <= row.keys() <= {'nonce','seq','sha256','kind','phase','operationId'} | timing_fields(row).keys() and
                        row['nonce'] == nonce and type(row['seq']) is int and row['seq'] == events <= 384 and
                        all(type(row[k]) is str and re.fullmatch(pattern, row[k]) for k,pattern in
                            (('sha256', r'[a-f0-9]{64}'), ('kind', r'[a-z][a-z0-9-]{0,62}'),
@@ -704,6 +875,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
     progress['pending'] = False
     reply = decode_panel(line)
     check_panel(reply, plan, rows['P']['boot'], nonce)
+    l.need(not exported_logs or reply['status'] == 'HOLD', 'VM_PANEL_LOG_WITH_READY')
     l.need(reply['status'] != panel_runtime.READY or tuple(phases) == catalogue, 'VM_PANEL_PHASE_ROSTER')
     if activation is not None:
         l.save(WORK/'activation-receipt.json', {**joined, 'atNs': time.monotonic_ns()})
@@ -802,7 +974,7 @@ def dispose(vms, overlays, seeds, attested):
                     sent.append(vm)
                 except OSError as exc:
                     errors[vm['role']] = type(exc).__name__
-            deadline = time.monotonic() + 12
+            deadline = time.monotonic() + scaled(12)
             # P may still be canceling its probe. Collect the four unrelated
             # acknowledgements first against the same finite cutoff.
             for vm in sorted(sent, key=lambda vm: vm['role'] == 'P'):
@@ -811,7 +983,7 @@ def dispose(vms, overlays, seeds, attested):
                     acknowledged.add(vm['role'])
                 except (l.Hold, OSError, UnicodeError) as exc:
                     errors[vm['role']] = str(exc) if isinstance(exc, l.Hold) else type(exc).__name__
-            deadline = time.monotonic() + 65
+            deadline = time.monotonic() + scaled(65)
             while time.monotonic() < deadline and any(vm['proc'].poll() is None for vm in sent):
                 time.sleep(.1)
         except (l.Hold, OSError) as exc:
@@ -825,13 +997,13 @@ def dispose(vms, overlays, seeds, attested):
         if forced:
             p.terminate()
         waits[vm['role']] = {'forcedTeardown': forced}
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + scaled(3)
     while time.monotonic() < deadline and any(vm['proc'].poll() is None for vm in vms):
         time.sleep(.05)
     for vm in vms:
         if vm['proc'].poll() is None:
             vm['proc'].kill()
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + scaled(2)
     for vm in vms:
         p = vm['proc']
         rc = p.wait(timeout=max(0, deadline-time.monotonic()))
@@ -909,14 +1081,15 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce=None):
             l.need(hashlib.file_digest(file, alg).hexdigest() == pin, 'VM_INPUT_PIN:' + path)
     l.save(WORK/'inputs.json', {'pins': PINS, 'partUUID': PARTUUID, 'release': RELEASE, 'privateNamespaces': private,
                                'links': opening[0], 'routes': opening[1], 'hostMountsInGuest': False, 'hostDevicesInGuest': False,
-                               'nic': 'one explicit virtio per guest; default NIC disabled', 'accel': 'tcg'})
+                               'nic': 'one explicit virtio per guest; default NIC disabled', 'accel': 'tcg',
+                               'compute': {role: compute_args(role) for role in l.ROLES}})
     vms, overlays, media = [], {}, {}
     attested = False
     started = time.monotonic()
-    l.need(started < deadline <= started+(l.VM_EXERCISE_CONTROLLER_SECONDS if activation else l.VM_CONTROLLER_SECONDS),
+    l.need(started < deadline <= started+l.vm_seconds(activation)[0],
            'VM_INNER_DEADLINE')
     # Reserve time for the original shutdown ACKs/waits, even on a slow probe.
-    observation_end = deadline-DISPOSAL_SECONDS
+    observation_end = deadline-scaled(DISPOSAL_SECONDS)
     with Fabric() as fabric:
         try:
             with tempfile.TemporaryDirectory(prefix='p-payload-', dir=WORK) as staging:
@@ -943,11 +1116,11 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce=None):
             attested = True
             l.save(WORK/'simultaneous.json', {'status': 'VM_BACKEND_SEEDED_BOOT', 'allFiveAlive': True, 'hostBoot': host_boot,
                                              'elapsedMs': round((time.monotonic()-started)*1000), 'guests': rows})
-            runtime = qualify_runtime(vms, rows, seeds, host_boot, fabric, min(observation_end, started+RUNTIME_CUTOFF_SECONDS))
-            l.need(host_routes(observation_end-PANEL_ADMISSION_SECONDS) == opening, 'VM_NAMESPACE_FABRIC_ESCAPE')
+            runtime = qualify_runtime(vms, rows, seeds, host_boot, fabric, min(observation_end, started+scaled(RUNTIME_CUTOFF_SECONDS)))
+            l.need(host_routes(observation_end-scaled(PANEL_ADMISSION_SECONDS)) == opening, 'VM_NAMESPACE_FABRIC_ESCAPE')
             l.save(WORK/'runtime-substrate.json', runtime)
             try:
-                panel_deadline = observation_end-PANEL_ADMISSION_SECONDS
+                panel_deadline = observation_end-scaled(PANEL_ADMISSION_SECONDS)
                 if activation:
                     initial = live_admission(vms, rows, host_boot, runtime, deadline=panel_deadline)
                     l.save(WORK/'activation-live.json', {'nonce': nonce, 'guests': rows, 'atNs': initial['atNs']})

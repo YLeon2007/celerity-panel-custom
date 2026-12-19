@@ -16,6 +16,7 @@ and have visibility into the local, independently enrolled BRIDGE process.
 `subscriber` is the verified VLESS TCP+TLS/Vision client constructor; `https`
 can instead use a separately qualified stock VLESS client of the runner.
 """
+from vm_timing import scaled
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import fcntl
@@ -383,10 +384,10 @@ def subscriber(xray, settings, deadline, *, ss='/usr/bin/ss'):
                 if child.poll() is None:
                     child.terminate()
                 try:
-                    child.wait(timeout=.5)
+                    child.wait(timeout=scaled(.5))
                 except subprocess.TimeoutExpired:
                     child.kill()
-                    child.wait(timeout=1)
+                    child.wait(timeout=scaled(1))
 
 
 def sample(request, dest, hops, sources, dial, origin, retain, timeout):
@@ -403,7 +404,7 @@ def sample(request, dest, hops, sources, dial, origin, retain, timeout):
     from simple_fork_scenario import FlowRequest, Flow
     require(type(request) is FlowRequest and request.target == dest.target and matches(NONCE, request.nonce) and
             request.lane in ('geo', 'default') and set(sources) == set(ROLES) and
-            type(timeout) in (int, float) and 0 < timeout <= 20, 'FLOW_INPUT')
+            type(timeout) in (int, float) and 0 < timeout <= scaled(20), 'FLOW_INPUT')
     deadline = time.monotonic() + timeout
     marks = {}
     for role in ROLES:

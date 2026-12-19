@@ -126,7 +126,7 @@ class Packages(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(p.Hold, 'R1_NATIVE_REFUSED'):
                             p.install(bind, time.monotonic()+45, emit)
-                        emit(kind='hold', reason='R1_NATIVE_REFUSED')
+                        emit(kind='hold', reason='R1_NATIVE_REFUSED', diagnostic=p.command_diagnostic(failure))
                         self.assertFalse(any(r['kind'] == 'prepared' for r in ledger))
                     self.assertEqual(p.frames(wire(ledger), bind), ledger)
                     self.assertEqual([r['transient'] for r in ledger if r['kind'] == 'cleanup'], ['removed'])
@@ -137,10 +137,47 @@ class Packages(unittest.TestCase):
 
 
 class Guard(unittest.TestCase):
+    def test_manager_harness_deadlines_and_receipt_scale_together(self):
+        bind = epoch()
+        for factor in (1, 8):
+            with self.subTest(factor=factor), patch.dict(os.environ, TCG_SLOWDOWN=str(factor)):
+                prefix = [{'kind':'preflight', 'nonce':bind.nonce,'archiveSha256':bind.archive_sha,'archiveCount':len(p.PINS)}]
+                for key in ('audit-before','claim','packages','cleanup',*p.ACTIONS[2:p.ACTIONS.index('manager-reload')]):
+                    row = {'nonce':bind.nonce,'kind':key}
+                    if key == 'cleanup': row.update(transient='removed')
+                    elif key == 'ppp-device': row.update(result='kernel-node-present',guestMs=0)
+                    elif key != 'claim': row.update(kind='action',action=key,exit=0,timedOut=False,guestMs=0,timeoutMs=1)
+                    prefix.append(row)
+                    if key == 'stock-packages':
+                        prefix.append({'nonce':bind.nonce,'kind':'package-postimage','versions':p.VERSIONS,'nftables':None})
+                for action, seconds in (('manager-reload',4),('manager-show',1)):
+                    p.run_action(lambda **row: prefix.append({'nonce':bind.nonce,**row}), action,
+                                 seconds,time.monotonic()+60,'/usr/bin/true')
+                    self.assertEqual(prefix[-1]['timeoutMs'],seconds*factor*1000)
+                    self.assertEqual(p.frames(wire(prefix),bind),prefix)
+                    over = [*prefix[:-1], dict(prefix[-1],timeoutMs=seconds*factor*1000+1)]
+                    with self.assertRaisesRegex(p.Hold,'R1_WIRE_ACTION'):
+                        p.frames(wire(over),bind)
+
+    def test_dpkg_postimage_pins_and_native_diagnostic(self):
+        valid = ''.join(f'{n} installed {v}\n' for n, v in p.VERSIONS.items()).encode()
+        self.assertNotIn('nftables', p.VERSIONS)
+        self.assertEqual(p.pinned_postimage(valid), p.VERSIONS)
+        for invalid in (valid.replace(b' installed ', b' unpacked ', 1), valid+valid.splitlines()[0]+b'\n',
+                        valid.replace(b'2.5.2-1+1', b'2.5.2-1+2')):
+            with self.assertRaisesRegex(p.Hold, 'R1_DPKG_POSTIMAGE'):
+                p.pinned_postimage(invalid)
+        self.assertEqual(p.stock_postimage(b'nftables installed 1.1.3-9\n'), {'status':'installed','version':'1.1.3-9'})
+        self.assertEqual(p.stock_postimage(b''), None)
+        streams = p.command_diagnostic('package-versions', b'x'*4097, b'error')
+        self.assertTrue(streams['truncated'])
+        self.assertEqual(p.base64.b64decode(streams['stderrB64']), b'error')
+        self.assertEqual(sum(len(p.base64.b64decode(streams[k])) for k in ('stdoutB64','stderrB64')),4096)
+
     def test_live_entry_without_disposable_guest_does_not_dispatch(self):
         source = Path(p.__file__).read_bytes()
         args = p.actor_args(epoch(), 20)
-        launcher = ['/usr/bin/python3', '-IBu', '-c', source.decode(), *args]
+        launcher = ['/usr/bin/python3', '-IBu', '-c', p.embed(source).decode(), *args]
         # In a private user/net/mount namespace, UID=0 alone is insufficient.
         if shutil.which('unshare'):
             prefix = ['unshare', '--user', '--map-root-user', '--mount', '--net']
@@ -204,9 +241,9 @@ class Caller(unittest.TestCase):
         self.assertIn('StrictHostKeyChecking=yes', args)
         self.assertEqual(args[-2], 'root@10.77.57.3')
         parts = shlex.split(args[-1])
-        self.assertEqual(parts[:4], ['exec', '/usr/bin/python3', '-IBu', '-c'])
-        self.assertEqual(parts[4].encode(), source)
-        self.assertEqual(parts[5:], p.actor_args(epoch(), 70))
+        self.assertEqual(parts[:6], ['exec', '/usr/bin/env', f'TCG_SLOWDOWN={p.scaled(1)}', '/usr/bin/python3', '-IBu', '-c'])
+        self.assertEqual(parts[6].encode(), p.embed(source))
+        self.assertEqual(parts[7:], p.actor_args(epoch(), 70))
         with self.assertRaisesRegex(p.Hold, 'R1_ACTOR_PIN'):
             p.ssh_command(source+b'\n', p.sha(source), epoch(), 70)
 
@@ -218,18 +255,21 @@ class Caller(unittest.TestCase):
         runtime = {'status': 'VM_PRIVATE_STOCK_SSH_SUBSTRATE', 'sshFrom': 'P', 'challenge': challenge, 'ssh': rows}
         with self.assertRaisesRegex(p.Hold, 'R1_SUBSTRATE'):
             p.runtime_epoch(runtime, rows['R1']['boot'], epoch().archive_sha)
-        ledger = []
+        ledger, evidence = [], []
+        native = p.command_diagnostic('preimage-xl2tpd', b'failed\n', b'fixture detail\n')
 
         def local_only(_source, _pin, bind, _seconds):
             frames = [{'kind': 'preflight', 'nonce': bind.nonce, 'archiveSha256': bind.archive_sha,
-                       'archiveCount': len(p.PINS)}]
+                       'archiveCount': len(p.PINS)}, {'kind':'hold','nonce':bind.nonce,
+                       'reason':'R1_NONPRISTINE','diagnostic':native}]
             return ['/usr/bin/python3', '-IB', '-c', 'import sys; sys.stdout.buffer.write('+repr(wire(frames))+');sys.exit(78)']
 
         with patch.object(p, 'guest_identity'), patch.object(p, 'ssh_command', side_effect=local_only) as dispatch:
-            with self.assertRaisesRegex(p.Hold, 'R1_UNACKNOWLEDGED'):
+            with self.assertRaisesRegex(p.Hold, 'R1_NONPRISTINE'):
                 p.provision_from_substrate(lambda: None, b'', '0'*64, runtime, host_boot=id_for(99),
                                              relay_archive_sha256=epoch().archive_sha,
-                                             deadline=time.monotonic()+90, record=ledger.append)
+                                             deadline=time.monotonic()+90, record=ledger.append,
+                                             retain=lambda pin,body:evidence.append((pin,body)))
         self.assertEqual(dispatch.call_count, 1)
         intent, receipt = ledger
         self.assertEqual(intent['nonce'], receipt['nonce'])
@@ -237,6 +277,12 @@ class Caller(unittest.TestCase):
         self.assertEqual(receipt['status'], 'HOLD')
         self.assertEqual(receipt['actorFrames'][0]['kind'], 'preflight')
         self.assertEqual(receipt['vmDisposal'], 'original-owner-required')
+        import vm_guest
+        import zlib
+        pin, body = evidence[0]
+        encoded = p.base64.b64encode(zlib.compress(body)).decode()
+        self.assertEqual(vm_guest.evidence_bytes(pin, encoded), (body, 'r1-provision'))
+        self.assertEqual(json.loads(body)['diagnostic'], native)
 
     def test_wire_refuses_unknown_extra_or_reordered_frames(self):
         row = {'kind': 'preflight', 'nonce': epoch().nonce, 'archiveSha256': epoch().archive_sha,

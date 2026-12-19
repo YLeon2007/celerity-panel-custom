@@ -18,6 +18,7 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from vm_timing import embed, scaled
 import calendar
 import concurrent.futures as cf
 import json
@@ -561,7 +562,7 @@ def exit_fixture(role,materials,end):
             files[lane] = (crt,keyfile)
             ip = '/usr/sbin/ip'
             run([ip,'addr','add',address+'/32','dev','lo'],end)
-            stack.callback(lambda a=address: run([ip,'addr','del',a+'/32','dev','lo'],time.monotonic()+2))
+            stack.callback(lambda a=address: run([ip,'addr','del',a+'/32','dev','lo'],time.monotonic()+scaled(2)))
             route, = decode(run([ip,'-4','-j','route','get',address],end).stdout)
             need(route.get('type')=='local' and route['dev']=='lo' and route['dst']==address, 'ORIGIN_ROUTE')
             host = run(['/usr/bin/getent','ahostsv4',name],end).stdout.splitlines()
@@ -589,7 +590,7 @@ mod.remote(frame)
 def ssh_command(role):
     need(role in REMOTE, 'SSH_ROLE')
     from vm_guest import ssh_argv
-    return [*ssh_argv(role), 'exec '+shlex.join(['/usr/bin/python3','-IBu','-c',_BOOTSTRAP])]
+    return [*ssh_argv(role), 'exec '+shlex.join(['/usr/bin/env',f'TCG_SLOWDOWN={scaled(1)}','/usr/bin/python3','-IBu','-c',embed(_BOOTSTRAP.encode()).decode()])]
 
 
 def emit(row):
@@ -604,15 +605,15 @@ def remote(frame):
     row,lease,nonce,materials = (frame[k] for k in ('boot','lease','nonce','materials'))
     role = row['role']
     need(set(frame)=={'boot','lease','nonce','materials'} and role in REMOTE and
-         type(lease) is int and 1<=lease<=800 and matches(sf.NONCE,nonce), 'REMOTE_FRAME')
+         type(lease) is int and 1<=lease<=scaled(800) and matches(sf.NONCE,nonce), 'REMOTE_FRAME')
     def stop(*_):
         raise Refused('SIMPLE_FORK_TRAFFIC_GUEST_LEASE')
-    signal.signal(signal.SIGALRM,stop); signal.alarm(lease+2)
+    signal.signal(signal.SIGALRM,stop); signal.alarm(lease+scaled(2))
     lease_end = time.monotonic()+lease
     try:
         with ExitStack() as stack:
-            guest(row, min(lease_end,time.monotonic()+15))
-            origin = (stack.enter_context(exit_fixture(role,materials,min(lease_end,time.monotonic()+15)))
+            guest(row, min(lease_end,time.monotonic()+scaled(15)))
+            origin = (stack.enter_context(exit_fixture(role,materials,min(lease_end,time.monotonic()+scaled(15))))
                       if role in EXIT_ROLES else None)
             emit({'ready':nonce,'role':role,'boot':row['boot'],'dmi':row['dmi']})
             opening = None
@@ -625,7 +626,7 @@ def remote(frame):
                 if request == {'op':'close'}:
                     break
                 millis = request.get('ms')
-                need(type(millis) is int and 1<=millis<=20000,'REMOTE_DEADLINE')
+                need(type(millis) is int and 1<=millis<=scaled(20000),'REMOTE_DEADLINE')
                 end = min(lease_end,time.monotonic()+millis/1000)
                 guest(row,end)
                 if op == 'mark' and request.keys()=={'op','ms'}:
@@ -692,16 +693,16 @@ class Wire:
             return
         self.closed=True
         try:
-            end=time.monotonic()+4
+            end=time.monotonic()+scaled(4)
             self.send({'op':'close'},end,False)
             need(self.receive(end,False)=={'closed':nonce} and not self.buf,'SSH_CLEANUP_ACK')
             need(self.child.wait(timeout=left(end))==0,'SSH_CLEANUP_WAIT')
         finally:
             self.input.close(); self.output.close()
             try:
-                self.child.wait(timeout=.6)
+                self.child.wait(timeout=scaled(.6))
             except sp.TimeoutExpired:
-                self.child.kill(); self.child.wait(timeout=1)
+                self.child.kill(); self.child.wait(timeout=scaled(1))
 
 
 # Join the physical carrier from independently read serving dialer endpoint to
@@ -807,7 +808,7 @@ class Witness:
         self.spent=set(); self.next=sf.ORIGIN_PORTS.start; self.enrolled=False
 
     def _batch(self,roles,op,end,**fields):
-        request=dict(op=op,ms=min(20000,max(1,int(left(end)*1000))),**fields)
+        request=dict(op=op,ms=min(scaled(20000),max(1,int(left(end)*1000))),**fields)
         for role in roles:
             self.f.wires[role].send(request,end)
         result={}
@@ -921,7 +922,7 @@ class Fixture:
         self.wires={}; self.ready={}; self.saved=set(); self.bound=False
 
     def deadline(self,timeout):
-        need(type(timeout) in (int,float) and 0<timeout<=20,'CALLER_DEADLINE')
+        need(type(timeout) in (int,float) and 0<timeout<=scaled(20),'CALLER_DEADLINE')
         return min(self.end,time.monotonic()+min(timeout,self.gate()))
 
     def keep(self,proof,end,repeat=False):
@@ -956,7 +957,7 @@ def provision(boot_rows,*,gate,retain,controller_source,timeout=350):
     from fcntl import LOCK_EX,LOCK_NB,flock
     from math import ceil
     need(type(boot_rows) is dict and set(boot_rows)==set(sf.ROLES) and callable(gate) and callable(retain) and
-         type(timeout) in (int,float) and 1<=timeout<=790,'PROVISION_INPUT')
+         type(timeout) in (int,float) and 1<=timeout<=scaled(790),'PROVISION_INPUT')
     rows={}
     for role,row in boot_rows.items():
         mac='52:54:00:77:57:%02x'%int(ADDRESSES[role].split('.')[-1])
@@ -964,7 +965,7 @@ def provision(boot_rows,*,gate,retain,controller_source,timeout=350):
              row.get('mac')==mac and all(matches(BOOT,row.get(k)) for k in ('boot','dmi')),'BOOT_ROSTER')
         rows[role]={k:row[k] for k in ('role','address','mac','boot','dmi')}
     need(all(len({row[k] for row in rows.values()})==5 for k in ('boot','dmi')), 'BOOT_INDEPENDENCE')
-    end=time.monotonic()+min(timeout,gate()); setup=min(end,time.monotonic()+30)
+    end=time.monotonic()+min(timeout,gate()); setup=min(end,time.monotonic()+scaled(30))
     guest(rows['P'],setup); rt=load_controller(controller_source)
     nonce=uuid4().hex
     with ExitStack() as stack:

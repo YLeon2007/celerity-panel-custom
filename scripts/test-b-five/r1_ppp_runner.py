@@ -11,6 +11,7 @@ and /panel/rebuild/relays/:id/l2tp/install against R1. Connect a separately
 owned stock LAC/IPsec TEST client over the private fabric; do not install
 the LAC into the R1 LNS unit or expose a host /dev/ppp to any guest.
 """
+from vm_timing import embed, scaled
 from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
@@ -30,7 +31,7 @@ from vm_guest import ENV, ssh_argv
 def ssh_command(source, pin, nonce, boot, dmi, iface, seconds):
     ppp.inputs(nonce, boot, dmi, iface, seconds)
     ppp.need(0 < len(source) <= 32768 and hashlib.sha256(source).hexdigest() == pin, 'PPP_SOURCE_PIN')
-    payload = shlex.join(['/usr/bin/python3', '-IBu', '-c', source.decode('utf-8'),
+    payload = shlex.join(['/usr/bin/env', f'TCG_SLOWDOWN={scaled(1)}', '/usr/bin/python3', '-IBu', '-c', embed(source).decode('utf-8'),
                           nonce, boot, dmi, iface, str(seconds)])
     return [*ssh_argv('R1'), 'exec ' + payload]
 
@@ -59,7 +60,7 @@ class Checkpoints:
         return remaining
 
     def _line(self):
-        end = min(self._deadline, time.monotonic()+35)
+        end = min(self._deadline, time.monotonic()+scaled(35))
         while b'\n' not in self._buf:
             self._gate()
             remaining = end-time.monotonic()
@@ -173,7 +174,7 @@ def window(gate, source, pin, *, boot, dmi, labels, iface='ppp0', seconds=180):
             # Terminate only this owned observer/SSH child, never a guest daemon.
             if proc.poll() is None:
                 proc.kill()
-            proc.wait(timeout=3)
+            proc.wait(timeout=scaled(3))
             raise
 
 

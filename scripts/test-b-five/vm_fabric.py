@@ -7,12 +7,13 @@ import threading
 import time
 
 import launcher as l
+from vm_timing import scaled
 
 PRIMARY_PAIRS = {frozenset(('R1', other)) for other in ('P', 'A', 'B')}
 # Dedicated test tunnel range; stock management/store/HTTPS control listeners
 # must be kept out of it by the enrolling runner.
 TEST_TUNNEL_PORTS = range(25000, 25200)
-MAX_CUT_SECONDS = 90
+MAX_CUT_SECONDS = scaled(90)
 
 
 @dataclass(slots=True)

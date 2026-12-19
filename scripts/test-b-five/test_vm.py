@@ -22,6 +22,88 @@ from vm_fabric import mac
 
 
 class VMTests(unittest.TestCase):
+    def test_only_portal_uses_two_vcpus_and_multithreaded_tcg(self):
+        for role in l.ROLES:
+            self.assertEqual(vm.compute_args(role), ['-accel',
+                f'tcg,thread={"multi" if role == "P" else "single"},tb-size=32',
+                '-cpu', 'max', '-smp', '2' if role == 'P' else '1'])
+
+    def test_panel_log_frames_join_and_refuse_invalid_sequences(self):
+        nonce = '7'*32
+        data = b'x'*2199 + b'\n'
+        frames = [x.decode('ascii').strip() for x in guest.panel_log_frames(nonce, 'panel', data)]
+        self.assertGreater(len(frames), 1)
+        tag = 'PANEL_LOG'
+        def receive(frames):
+            return vm.receive_panel_log(vm.decode_frame(frames[0], tag), nonce, iter(frames[1:]).__next__)
+        self.assertEqual(receive(frames), ('panel', data))
+        for changed in (frames[::-1], [frames[0], frames[0]], [frames[0], frames[1].replace(nonce, '8'*32)]):
+            with self.assertRaisesRegex(l.Hold, 'VM_PANEL_LOG'):
+                receive(changed)
+        with self.assertRaisesRegex(l.Hold, 'VM_PANEL_LOG'):
+            receive([x.decode('ascii').strip() for x in guest.panel_log_frames(nonce, 'panel', b'x\n'*201)])
+
+    @patch.object(vm, 'gate')
+    def test_health_logs_cross_original_guest_supervisor_before_cleanup(self, _gate):
+        rows, guests = self.live()
+        payload = '2'*64
+        files = {'bootstrap': b'bootstrap exit=0\n', 'panel': b'p'*2200+b'\nError: native test fixture\n',
+                 'health-ps': b'PID TID STAT COMM\n42 42 R node\n'}
+        script = '''import json, sys
+nonce, boot, payload, logs, path = sys.argv[1:]
+from pathlib import Path
+sys.path.insert(0, path)
+from vm_guest import panel_log_frames, serial_frame
+wire = sys.stdout.buffer
+for phase in ('NETWORK', 'BOOTSTRAP', 'APP', 'HEALTH'):
+    wire.write(f'PANEL_PHASE {nonce} {phase}\\n'.encode())
+for name, body in json.loads(logs).items():
+    for frame in panel_log_frames(nonce, name, body.encode()):
+        wire.write(frame)
+wire.write(f'PANEL_PHASE {nonce} CLEANUP\\n'.encode())
+wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payload, status='HOLD',
+          reason='PANEL_TIMEOUT_HEALTH_NO_LISTENER', waits={'panel': -9}, disposed=True)))
+'''
+        manifest = {'role': 'P', 'files': {'panel_payload': [1, payload]}}
+        peer, serial = socket.socketpair()
+        with tempfile.TemporaryDirectory() as d, peer, serial, serial.makefile('rwb', buffering=0) as wire:
+            path = Path(d)
+            peer.settimeout(.5)
+            guests[0].update(socket=peer, buffer=b'')
+            def start(nonce, timeout, command):
+                return sp.Popen([sys.executable, '-IB', '-c', script, nonce, rows['P']['boot'], payload,
+                                json.dumps({k:v.decode() for k,v in files.items()}), str(l.HERE)],
+                                stdout=sp.PIPE, bufsize=0, start_new_session=True)
+            def supervise():
+                request = wire.readline(guest.SERIAL_LIMIT).rstrip(b'\n')
+                return guest.supervise_panel(wire, serial.sendall, request, manifest)
+            with patch.object(vm, 'WORK', path), patch.object(guest, 'start_panel', side_effect=start), ThreadPoolExecutor(1) as pool:
+                future = pool.submit(supervise)
+                try:
+                    result = vm.qualify_panel(guests, rows, {'payloadSha256': payload}, time.monotonic()+45)
+                    self.assertEqual(result['reason'], 'PANEL_TIMEOUT_HEALTH_NO_LISTENER')
+                    for name, data in files.items():
+                        log = path/(name+'.log')
+                        self.assertEqual(log.read_bytes(), data)
+                        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+                finally:
+                    peer.sendall(b'POWEROFF\n')
+                self.assertEqual(future.result(timeout=3), b'POWEROFF')
+
+    def test_guest_kernel_memory_projection_does_not_publish_raw_log(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root/'meminfo').write_text('MemTotal:     3072000 kB\nMemFree:        12345 kB\n')
+            (root/'vmstat').write_text('oom_kill 1\n')
+            kernel = sp.CompletedProcess([], 0, b'[100] oom-kill: private\n[100] Out of memory: Killed process 5 (private)\n')
+            with patch.object(guest.sp, 'run', return_value=kernel):
+                self.assertEqual(guest.memory_diagnostics(root), {
+                    'memTotalKiB': 3072000, 'oomKills': 1,
+                    'kernelOom': {'oom-kill': 1, 'Out of memory': 1, 'Killed process': 1}})
+            with patch.object(guest.sp, 'run', side_effect=sp.TimeoutExpired('dmesg', 3)):
+                self.assertEqual(guest.memory_diagnostics(root), {
+                    'memTotalKiB': 3072000, 'oomKills': 1, 'kernelOom': None})
+
     @patch.object(vm, 'gate')
     def test_original_fabric_rpc_refuses_wrong_port_replay_and_releases_on_unwind(self, _gate):
         nonce = '1'*32
@@ -196,18 +278,30 @@ print('reboot: Power down',flush=True)
         self.assertIn(work/'harness/native.py', oci)
         self.assertNotIn('/usr/bin/unshare', args)  # bwrap inside the original scope
         self.assertIn(work/'harness/vm.py', args)
-        self.assertIn('MemoryMax=4G', args)
-        self.assertIn('TasksMax=96', args)
+        self.assertIn('MemoryMax=12G', oci)
+        self.assertIn(f'MemoryMax={10 << 30}', args)
+        self.assertIn('TasksMax=1600', args)
+        self.assertIn('Delegate=pids', args)
         self.assertIn('CPUQuota=500%', args)
-        self.assertIn('MemoryHigh=3G', args)
+        self.assertIn(f'MemoryHigh={9 << 30}', args)
         self.assertIn('MemorySwapMax=0', args)
         self.assertIn(f'RuntimeMaxSec={l.VM_SCOPE_SECONDS}s', args)
         self.assertIn(f'{l.VM_WATCHDOG_SECONDS}s', args)
         self.assertGreater(l.VM_SCOPE_SECONDS, l.VM_WATCHDOG_SECONDS)
         self.assertGreaterEqual(l.VM_WATCHDOG_SECONDS - l.VM_CONTROLLER_SECONDS, 20)
-        self.assertGreaterEqual(l.VM_CONTROLLER_SECONDS,
-            vm.RUNTIME_CUTOFF_SECONDS + vm.MAX_PANEL_SECONDS + vm.PANEL_RETURN_SECONDS +
-            vm.PANEL_ADMISSION_SECONDS + vm.DISPOSAL_SECONDS)
+        self.assertEqual(vm.MAX_PANEL_SECONDS, panel.MAX_PANEL_SECONDS)
+        self.assertEqual(vm.MAX_ACTIVATION_SECONDS, panel.MAX_EXERCISE_SECONDS)
+        self.assertEqual(vm.MAX_PANEL_SECONDS, 880)
+        self.assertEqual(vm.MAX_ACTIVATION_SECONDS, 1610)
+        overhead = (vm.RUNTIME_CUTOFF_SECONDS + vm.PANEL_RETURN_SECONDS +
+                    vm.PANEL_ADMISSION_SECONDS + vm.DISPOSAL_SECONDS)
+        self.assertGreaterEqual(l.VM_CONTROLLER_SECONDS, overhead + vm.MAX_PANEL_SECONDS)
+        self.assertGreaterEqual(l.VM_EXERCISE_CONTROLLER_SECONDS, overhead + vm.MAX_ACTIVATION_SECONDS)
+        self.assertGreaterEqual(l.VM_EXERCISE_WATCHDOG_SECONDS - l.VM_EXERCISE_CONTROLLER_SECONDS, 20)
+        self.assertGreater(l.VM_EXERCISE_SCOPE_SECONDS, l.VM_EXERCISE_WATCHDOG_SECONDS)
+        activated = l.scope_command(work, name, 'test-b', 'vm', l.VM_EXERCISE)
+        self.assertIn(f'RuntimeMaxSec={l.VM_EXERCISE_SCOPE_SECONDS}s', activated)
+        self.assertIn(f'{l.VM_EXERCISE_WATCHDOG_SECONDS}s', activated)
         with self.assertRaisesRegex(l.Hold, 'VM_TEST_B_ONLY'):
             l.scope_command(work, name, 'bootstrap', 'vm')
 

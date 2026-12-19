@@ -16,6 +16,7 @@ import launcher as l
 import native
 import vm_guest as guest
 from vm_fabric import mac
+import vm_timing as timing
 
 XKEYGEN = '/usr/bin/ssh-keygen'
 KEYGEN_SHA = '4a16f170f7c80d6643d3ffada36d396c9d7b1d63238a218628e37af38d6107c0'
@@ -41,7 +42,8 @@ RELAY_PINS = {
 # Wait for the serial-numbered read-only block device; authenticate the fixed
 # worker and role manifest before the latter can write to the disposable root.
 LOADER = '''import hashlib,json,os,pathlib,sys,tarfile,time
-for _ in range(100):
+os.environ["TCG_SLOWDOWN"] = sys.argv[5]
+for _ in range(100*int(sys.argv[5])):
  for p in pathlib.Path('/sys/block').glob('vd*'):
   if (p/'serial').exists() and (p/'serial').read_text().strip()=='c3-testb-'+sys.argv[2]:
    if (p/'ro').read_text().strip()!='1': raise RuntimeError('seed writable')
@@ -69,12 +71,12 @@ def boot_command(role, worker_sha, manifest_sha):
     l.need(role in l.ROLES, 'SEED_ROLE')
     loader = base64.b64encode(zlib.compress(LOADER.encode(), 9)).decode()
     return ("/usr/bin/python3 -IB -c 'import sys,base64,zlib;exec(zlib.decompress(base64.b64decode(sys.argv[1])))' "
-            f'{loader} {role} {worker_sha} {manifest_sha}')
+            f'{loader} {role} {worker_sha} {manifest_sha} {timing.factor()}')
 
 
 def keygen(path):
     sp.run([XKEYGEN, '-q', '-t', 'ed25519', '-N', '', '-C', 'c3-testb-vm-ephemeral', '-f', path],
-           env={'PATH': '/usr/bin', 'LC_ALL': 'C'}, stdin=sp.DEVNULL, capture_output=True, timeout=5, check=True)
+           env={'PATH': '/usr/bin', 'LC_ALL': 'C'}, stdin=sp.DEVNULL, capture_output=True, timeout=timing.scaled(5), check=True)
     fields = path.with_suffix('.pub').read_bytes().split()
     l.need(len(fields) == 3 and fields[0] == b'ssh-ed25519' and
            len(base64.b64decode(fields[1], validate=True)) == 51, 'SEED_PUBLIC_KEY')
@@ -178,7 +180,7 @@ def exercise_inputs(archive, sources):
 def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None, *, exercise=None):
     gate()
     l.verify(Path(XKEYGEN), KEYGEN_SHA)
-    worker = Path(__file__).with_name('vm_guest.py').read_bytes()
+    worker = timing.embed(Path(__file__).with_name('vm_guest.py').read_bytes())
     l.need(exercise is None or (panel is not None and relay is not None and bool(exercise)), 'VM_EXERCISE_SEED')
     stock = native.read_candidate_units(archive)
     assets_bytes = assets(zip_path)

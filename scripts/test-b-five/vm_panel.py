@@ -14,6 +14,8 @@ from threading import get_ident
 import time
 import zipfile
 
+from vm_timing import environment as timing_env, scaled
+
 READY = 'P_STOCK_PANEL_READINESS'
 MAX_PAYLOAD = 180 * 1024**2
 MAX_EXPANDED = 480 * 1024**2
@@ -23,8 +25,8 @@ LO = '127.0.0.1'
 PORTS = {'mongo': 27157, 'redis': 16357, 'panel': 3000}
 MODE = '/api/cascade/rebuild/mode'
 BOOT_STAGES = {'DRIVER', 'CONNECT', 'EMPTY_REPLICA', 'INITIATE', 'INITIATE_TIMEOUT', 'PRIMARY', 'MODELS', 'MAJORITY'}
-MAX_PANEL_SECONDS = 370
-MAX_EXERCISE_SECONDS = 1100
+MAX_PANEL_SECONDS = 880
+MAX_EXERCISE_SECONDS = 1610
 # Include cold driver/model startup, the one-shot replica initiation, and
 # primary/majority verification independent of the later health window.
 BOOTSTRAP_SECONDS = 125
@@ -40,6 +42,8 @@ PROBE_PHASES = ('STATE', 'SERVICES', 'REDIS', 'MONGO', 'BOOTSTRAP', 'APP', 'HEAL
 HTTP_CHECKS = {'health': 200, 'loginPage': 200, 'anonymousMode': 401, 'badLogin': 401,
                'login': 200, 'authenticatedMode': 200, 'csrf': 200}
 HTTP_LIMIT = 1024**2
+LOG_LINES = 200
+LOG_LIMIT = 64 * 1024
 EXERCISE_CLEANUP_RESERVE = 15
 OBJECT_ID = '[a-f0-9]{24}'
 OPERATION_ID = r'[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
@@ -69,7 +73,7 @@ def need(ok, code):
 def health_deadline(now, end):
     # This clock starts after the original bootstrap wait, not at guest
     # challenge receipt. Leave time for auth and independent majority reads.
-    deadline = min(now + HEALTH_SECONDS, end - POST_HEALTH_RESERVE_SECONDS)
+    deadline = min(now + scaled(HEALTH_SECONDS), end - scaled(POST_HEALTH_RESERVE_SECONDS))
     need(now < deadline, 'PANEL_TIMEOUT_HEALTH')
     return deadline
 
@@ -232,13 +236,14 @@ class PanelSession:
             raise _ExerciseRefusal('PANEL_EXERCISE_CLOSED')
         return verify()
 
-    def request(self, method, path, *, expect, json_body=None, operation_id=None, timeout=8):
+    def request(self, method, path, *, expect, json_body=None, operation_id=None, timeout=None):
         """No redirects or retries. Caller must check exact product reply and independent readback."""
         self.check()
+        timeout = scaled(8) if timeout is None else timeout
         exercise_need(type(method) is str and type(path) is str and len(path) <= 180 and
                       any(re.fullmatch(p, path) for p in EXERCISE_ROUTES.get(method, ())), 'ROUTE')
         exercise_need(type(expect) is int and 200 <= expect < 600 and not 300 <= expect < 400 and
-                      type(timeout) in (int, float) and 0 < timeout <= 180, 'REQUEST')
+                      type(timeout) in (int, float) and 0 < timeout <= scaled(180), 'REQUEST')
         write = method != 'GET'
         journal = any(re.fullmatch(p, path) for p in JOURNALED.get(method, ()))
         exercise_need((type(operation_id) is str and re.fullmatch(OPERATION_ID, operation_id))
@@ -292,8 +297,40 @@ class Refusal(RuntimeError):
         self.waits, self.disposed = waits, disposed
 
 
-def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None, cancelled=lambda: False,
-          exercise=None, exercise_environment=None):
+def log_tail(path, private):
+    # Set a byte bound as well as a line bound. Do not export a partial
+    # leading line (it could contain the suffix of a fixture secret).
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return b''
+    with os.fdopen(fd, 'rb') as stream:
+        st = os.fstat(stream.fileno())
+        need(stat.S_ISREG(st.st_mode), 'PANEL_LOG_TYPE')
+        start = max(0, st.st_size - LOG_LIMIT)
+        stream.seek(start)
+        data = stream.read(min(st.st_size, LOG_LIMIT))
+    if start:
+        data = data.partition(b'\n')[2]
+    for secret in private:
+        data = data.replace(secret.encode(), b'[redacted]')
+    return b''.join(data.splitlines(keepends=True)[-LOG_LINES:])
+
+
+def health_ps(children):
+    # Read only the original worker and service PIDs, with no argv or env.
+    pids = ','.join(map(str, sorted({os.getpid(), *(child.pid for child in children.values())})))
+    try:
+        ps = sp.run(['/usr/bin/ps', '-L', '-p', pids, '-o', 'pid,ppid,tid,stat,psr,pcpu,time,rss,wchan:32,comm'],
+                    env={'PATH':'/usr/bin:/bin', 'LC_ALL':'C'}, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL,
+                    timeout=scaled(3), check=True)
+        return b''.join(ps.stdout[:LOG_LIMIT].splitlines(keepends=True)[:LOG_LINES])
+    except (OSError, sp.SubprocessError):
+        return b'guest ps unavailable\n'
+
+
+def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: None, cancelled=lambda: False,
+          exercise=None, exercise_environment=None, report_log=None):
     """After exact opening checks, optionally run a trusted synchronous ``exercise(PanelSession)``.
 
     Only the fenced P worker (or the isolated offline TEST) may opt in. No
@@ -301,7 +338,8 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
     non-HTTP work; the original caller still owns the outer worker watchdog.
     """
     app = runtime/'app' if app is None else app
-    limit = MAX_PANEL_SECONDS if exercise is None else MAX_EXERCISE_SECONDS
+    limit = scaled(MAX_PANEL_SECONDS if exercise is None else MAX_EXERCISE_SECONDS)
+    timeout = scaled(45) if timeout is None else timeout
     need(re.fullmatch(r'[0-9a-f]{32}', nonce) and 1 <= timeout <= limit, 'PANEL_CHALLENGE')
     need(exercise is None or callable(exercise), 'PANEL_EXERCISE_CALLBACK')
     need(exercise_environment is None or (exercise is not None and exercise_environment == {
@@ -318,6 +356,7 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
     phase_end = end
     stage = 'STATE'
     health_state = 'NO_REPLY'
+    private = []
     run_uid = 65534 if os.geteuid() == 0 else None
 
     def directory(path):
@@ -368,13 +407,13 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
             time.sleep(min(.15, budget(.15)))
 
     def redis_ping():
-        with socket.create_connection((LO, PORTS['redis']), timeout=budget(1)) as sock:
+        with socket.create_connection((LO, PORTS['redis']), timeout=budget(scaled(1))) as sock:
             sock.sendall(b'*1\r\n$4\r\nPING\r\n')
             with sock.makefile('rb') as stream:
                 return stream.readline(64) == b'+PONG\r\n'
 
     def call(*args, **kwargs):
-        return request(*args, timeout=budget(8), **kwargs)
+        return request(*args, timeout=budget(scaled(8)), **kwargs)
 
     code, result = None, None
     try:
@@ -390,6 +429,7 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
         rs, db = 'testb_'+identity, 'c3_testb_'+identity
         uri = f'mongodb://{member}/{db}?replicaSet={rs}&w=majority'
         login = {'username': 'testb-admin', 'password': secrets.token_urlsafe(32)}
+        private.append(login['password'])
         enter('SERVICES')
         start('mongo', 'bin/mongod', ['--bind_ip', LO, '--port', str(PORTS['mongo']), '--dbpath', mongo_dir,
               '--replSet', rs, '--nounixsocket', '--wiredTigerCacheSizeGB', '0.25', '--oplogSize', '64',
@@ -406,23 +446,31 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
         await_respond(lambda: bool(listeners([PORTS['mongo']])[PORTS['mongo']]))
         owned(children['mongo'], 'mongo')
         enter('BOOTSTRAP')
-        bootstrap = sp.run([runtime/'bin/node', runtime/'bootstrap.cjs', 'bootstrap'], cwd=app, env=env,
-                           user=run_uid, group=run_uid, extra_groups=() if run_uid is not None else None,
-                           input=json.dumps({'member': member, 'set': rs, 'uri': uri, 'login': login}).encode(),
-                           capture_output=True, timeout=budget(BOOTSTRAP_SECONDS), umask=0o077)
+        with (state/'bootstrap.log').open('xb') as log:
+            try:
+                bootstrap = sp.run([runtime/'bin/node', runtime/'bootstrap.cjs', 'bootstrap'], cwd=app, env={**env, **timing_env()},
+                                   user=run_uid, group=run_uid, extra_groups=() if run_uid is not None else None,
+                                   input=json.dumps({'member': member, 'set': rs, 'uri': uri, 'login': login}).encode(),
+                                   capture_output=True, timeout=budget(scaled(BOOTSTRAP_SECONDS)), umask=0o077)
+            except sp.TimeoutExpired as exc:
+                log.write(b'bootstrap deadline exceeded\n'+(exc.stdout or b'')+b'\n'+(exc.stderr or b''))
+                raise
+            log.write(f'bootstrap exit={bootstrap.returncode}\n'.encode()+bootstrap.stdout+b'\n'+bootstrap.stderr)
         label = bootstrap.stderr.decode('ascii', errors='ignore').strip()
         need(bootstrap.returncode == 0, 'PANEL_BOOTSTRAP_'+(label if label in BOOT_STAGES else 'EXIT'))
         replica = json.loads(bootstrap.stdout)['replicaId']
         need(re.fullmatch(r'[0-9a-f]{24}', replica), 'PANEL_REPLICA_ID')
         enter('APP')
+        serve = {'encryptionKey': secrets.token_hex(32), 'sessionSecret': secrets.token_hex(32)}
+        private.extend(serve.values())
         start('panel', 'bin/node', [runtime/'bootstrap.cjs', 'serve'],
               {**env, 'NODE_ENV': 'production', 'PORT': str(PORTS['panel']), 'USE_CADDY': 'true',
                'PANEL_DOMAIN': 'panel.testb.invalid', 'PANEL_IP': LO, 'ACME_EMAIL': 'testb@panel.testb.invalid',
                'SESSION_COOKIE_SECURE': 'false', 'C3_REBUILD_ENABLED': 'true', 'C3_REBUILD_L2TP_RELAYS_JSON': '[]',
-               'MONGO_URI': uri, 'REDIS_URL': f"redis://{LO}:{PORTS['redis']}/0", 'LOG_LEVEL': 'warn',
+               'MONGO_URI': uri, 'REDIS_URL': f"redis://{LO}:{PORTS['redis']}/0", 'LOG_LEVEL': 'info' if report_log is not None else 'warn',
                'AWS_EC2_METADATA_DISABLED': 'true',
                **({'C3_REBUILD_RELAY_RESERVE': '1'} if exercise is not None else {}), **(exercise_environment or {})},
-              {'encryptionKey': secrets.token_hex(32), 'sessionSecret': secrets.token_hex(32)})
+              serve)
         enter('HEALTH')
         phase_end = health_deadline(time.monotonic(), end)
         def health():
@@ -469,8 +517,8 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
         need(isinstance(token, str) and token, 'PANEL_STOCK_CSRF')
         enter('OPENING_MAJORITY')
         owned(children['mongo'], 'mongo')
-        census = observe_opening(runtime, app, env, run_uid, uri=uri, db=db, replica=replica,
-                                 timeout=budget(OPENING_SECONDS))
+        census = observe_opening(runtime, app, {**env, **timing_env()}, run_uid, uri=uri, db=db, replica=replica,
+                                 timeout=budget(scaled(OPENING_SECONDS)))
         live()
         for name, child in children.items():
             owned(child, name)
@@ -481,7 +529,7 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
             # This is not a new serial phase or CLI mode. The original process
             # remains sole owner of the app, stores, authenticated session and wait.
             stage = 'EXERCISE'
-            phase_end = end - EXERCISE_CLEANUP_RESERVE
+            phase_end = end - scaled(EXERCISE_CLEANUP_RESERVE)
 
             def verify_session():
                 live()
@@ -511,10 +559,22 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
             finally:
                 session._close()
     except Exception as exc:
-        # Never serialize URLs, cookies, error payloads or process logs.
+        # No arbitrary exception or process output in the terminal receipt.
         code = (str(exc) if type(exc) is RuntimeError and re.fullmatch(r'PANEL_[A-Z0-9_]+', str(exc))
                 else f'PANEL_{stage}_{type(exc).__name__.upper()}')
     finally:
+        if code and not cancelled() and stage in ('BOOTSTRAP', 'HEALTH') and report_log is not None:
+            if stage == 'HEALTH' and code.startswith('PANEL_TIMEOUT_HEALTH'):
+                try:
+                    report_log('health-ps', health_ps(children))
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            for name in ('bootstrap', 'panel'):
+                try:
+                    report_log(name, log_tail(state/(name+'.log'), private))
+                except (OSError, RuntimeError, ValueError):
+                    # Log export must never erase the original refusal or skip reaping.
+                    pass
         progress('CLEANUP')
         # Stop the app before its stores, but give the stores one shared
         # grace rather than stacking identical waits against the serial cutoff.
@@ -525,13 +585,13 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
                     child.terminate()
                 elif code is None:
                     code = 'PANEL_CHILD_EXIT_'+name.upper()
-            cutoff = time.monotonic() + 5
+            cutoff = time.monotonic() + scaled(5)
             while time.monotonic() < cutoff and any(child.poll() is None for child in batch.values()):
                 time.sleep(.05)
             for child in batch.values():
                 if child.poll() is None:
                     child.kill()
-            cutoff = time.monotonic() + 2
+            cutoff = time.monotonic() + scaled(2)
             for name, child in batch.items():
                 waits[name] = child.wait(timeout=max(0, cutoff-time.monotonic()))
         closed = not any(listeners(PORTS.values()).values())

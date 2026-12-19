@@ -33,6 +33,7 @@ import r1_ppp as observer
 import r1_ppp_provision as stock
 import r1_ppp_runner as runner
 import vm_guest
+from vm_timing import embed, environment as timing_env, scaled
 
 P, R1 = '10.77.57.2', '10.77.57.3'
 LAC_ARCHIVE = Path('/var/lib/c3-testb-lac-debs.tar')
@@ -158,7 +159,7 @@ ip-pre-up-script /bin/true
 
 
 def _remaining(deadline, cap):
-    left = min(cap, deadline-time.monotonic())
+    left = min(scaled(cap), deadline-time.monotonic())
     need(left > 0, 'DEADLINE')
     return left
 
@@ -246,7 +247,7 @@ def prepare_lac(runtime, *, host_boot, archive_sha256, gate, deadline, record):
         need(not any(map(os.path.lexists, (CLAIM, WORK, stock.POLICY))) and
              _inactive(deadline, *SERVICES, *stock.SERVICES), 'P_NONPRISTINE')
         need(_native(deadline, 5, '/usr/bin/dpkg', '--audit') == b'', 'DPKG_PREIMAGE')
-        need(_remaining(deadline, 35) >= 35, 'PACKAGE_BUDGET')
+        need(_remaining(deadline, 35) >= scaled(35), 'PACKAGE_BUDGET')
         gate()
         record({'kind': 'fork-ppp-lac-prep-intent', 'role': 'P', 'archiveSha256': archive_sha256})
         stock.owned_new(CLAIM, (runtime['challenge']+'\n').encode(), 0o400)
@@ -301,9 +302,9 @@ def _memconfigs(password, psk):
 
 
 def _systemd_argv(unit, seconds, paths):
-    need(unit in SERVICES and type(seconds) is int and 5 <= seconds <= 900, 'UNIT_INPUT')
+    need(unit in SERVICES and type(seconds) is int and 5 <= seconds <= scaled(900), 'UNIT_INPUT')
     common = ('/usr/bin/systemd-run', '--quiet', '--collect', '--service-type=exec', '--unit='+unit,
-              '-p', f'RuntimeMaxSec={seconds}s', '-p', 'TimeoutStopSec=4s', '-p', 'KillMode=control-group',
+              '-p', f'RuntimeMaxSec={seconds}s', '-p', f'TimeoutStopSec={scaled(4)}s', '-p', 'KillMode=control-group',
               '-p', 'LimitCORE=0', '-p', 'UMask=0077', '-p', 'StandardOutput=null', '-p', 'StandardError=null')
     if unit == IPSEC_UNIT:
         return (*common, '--setenv=STRONGSWAN_CONF='+paths['strongswan'], '/usr/lib/ipsec/starter',
@@ -421,7 +422,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record):
         del password, psk
         with ExitStack() as running:
             def stop(unit, identity):
-                cutoff = time.monotonic()+9
+                cutoff = time.monotonic()+scaled(9)
                 row = _service(cutoff, unit)
                 need(row['InvocationID'] == identity[0] and row['ControlGroup'] == identity[2], 'UNIT_OWNER_LOST')
                 _native(cutoff, 6, SYSTEMCTL, '--no-ask-password', 'stop', unit)
@@ -436,10 +437,10 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record):
                 owned[unit] = identity
 
             start(IPSEC_UNIT)
-            ike_end = min(deadline, time.monotonic()+25)
+            ike_end = min(deadline, time.monotonic()+scaled(25))
             _wait(ike_end, gate, lambda: _ipsec_ready(ike_end), bool)
             start(XL_UNIT)
-            link_end = min(deadline, time.monotonic()+25)
+            link_end = min(deadline, time.monotonic()+scaled(25))
             def fifo():
                 try:
                     st = (WORK/'control').lstat()
@@ -468,7 +469,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record):
             check()
     # Known local teardown only. Any missing start ACK or lost ownership is a
     # HOLD and leaves the original VM owner responsible for disposal.
-    cutoff = time.monotonic()+5
+    cutoff = time.monotonic()+scaled(5)
     need(os.path.samestat(WORK.lstat(), work_id) and
          _native(cutoff, 3, IP, 'xfrm', 'state', 'list', 'nokeys') == b'' and
          _native(cutoff, 3, IP, 'xfrm', 'policy', 'list') == b'' and _p_routes(cutoff) == before, 'P_TEARDOWN')
@@ -488,6 +489,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record):
 _R1_READ = r'''
 import hashlib,json,os,stat,subprocess,sys
 from pathlib import Path
+from vm_timing import scaled
 nonce,boot,dmi = sys.argv[1:]
 assert os.geteuid() == 0 and Path('/proc/1/comm').read_bytes() == b'systemd\n'
 root = Path('/dev/vda1').lstat()
@@ -501,7 +503,7 @@ units = ['xray.service','strongswan-starter.service','xl2tpd.service','celerity-
 props = 'LoadState,ActiveState,SubState,MainPID,InvocationID,ControlGroup'
 rows = []
 for unit in units:
-    out = subprocess.run(['/usr/bin/systemctl','show','-p',props,unit], timeout=3, stdin=subprocess.DEVNULL,
+    out = subprocess.run(['/usr/bin/systemctl','show','-p',props,unit], timeout=scaled(3), stdin=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True).stdout
     assert len(out) < 2048
     lines = out.decode('ascii').splitlines()
@@ -519,7 +521,7 @@ print(json.dumps(dict(nonce=nonce,machine=machine,main=sha,units=rows)))
 
 def _r1_read(prep, deadline, *, installed):
     nonce = uuid4().hex
-    payload = shlex.join(['/usr/bin/python3', '-IBu', '-c', _R1_READ, nonce, prep.r_boot, prep.r_dmi])
+    payload = shlex.join(['/usr/bin/env', f'TCG_SLOWDOWN={scaled(1)}', '/usr/bin/python3', '-IBu', '-c', embed(_R1_READ.encode()).decode(), nonce, prep.r_boot, prep.r_dmi])
     row = json.loads(_native(deadline, 20, *vm_guest.ssh_argv('R1'), 'exec '+payload, env=vm_guest.ENV))
     need(type(row) is dict and row.keys() == {'nonce', 'machine', 'main', 'units'} and row['nonce'] == nonce and
          stock.literal(r'[a-f0-9]{32}', row['machine']) and stock.literal(HEX64, row['main']) and
@@ -666,11 +668,11 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
     caller_failure = None
     try:
         # Keep local teardown separate from the owner's remaining panel budget.
-        deadline = min(deadline, time.monotonic()+session.check()-12, time.monotonic()+900)
+        deadline = min(deadline, time.monotonic()+session.check()-scaled(12), time.monotonic()+scaled(900))
         def gate():
             session.check()
             _remaining(deadline, 1)
-        need(_remaining(deadline, 75) >= 75, 'OPERATOR_BUDGET')
+        need(_remaining(deadline, 75) >= scaled(75), 'OPERATOR_BUDGET')
         stock.guest_identity('P', prep.p_boot, prep.p_dmi)
         need(_claim_identity() == prep.claim, 'PACKAGE_CLAIM')
         _r1_receipt(r1_preparation, prep)
@@ -719,7 +721,7 @@ _READ_MAJORITY = r'''
 const { MongoClient, ObjectId } = require('mongodb');
 const { uri, name, replica, member, node } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const client = new MongoClient(uri, { retryReads: false, readPreference: 'primary',
-    readConcern: { level:'majority' }, maxPoolSize: 2, serverSelectionTimeoutMS: 2500 });
+    readConcern: { level:'majority' }, maxPoolSize: 2, serverSelectionTimeoutMS: 2500 * Number(process.env.TCG_SLOWDOWN || 1) });
 const project = cols => Object.fromEntries(cols.split(' ').map(k => [k, 1]));
 const binding = ({ nodeId, host, port, username, machineId, sshHostKeySha256 }) =>
     ({ nodeId, host, port, username, machineId, sshHostKeySha256 });
@@ -787,7 +789,7 @@ def majority_reader(runtime, app, env, uid, *, uri, db, replica, node_id, verify
     def readback(timeout):
         verify()
         try:
-            proc = sp.run([runtime/'bin/node','-e',_READ_MAJORITY], cwd=app,env=env,user=uid,group=uid,
+            proc = sp.run([runtime/'bin/node','-e',_READ_MAJORITY], cwd=app,env={**env, **timing_env()},user=uid,group=uid,
                           extra_groups=() if uid is not None else None, input=payload, stdout=sp.PIPE,
                           stderr=sp.DEVNULL,timeout=timeout,umask=0o077)
             need(proc.returncode == 0 and 0 < len(proc.stdout) <= 8192, 'MONGO_READ')

@@ -18,6 +18,8 @@ import tty
 import types
 import zlib
 
+from vm_timing import environment as timing_env, scaled
+
 RUN = Path('/run/c3-testb')
 ROLES = dict(zip(('P', 'R1', 'R2', 'A', 'B'), (f'10.77.57.{i}' for i in range(2, 7))))
 ASSETS = {'bin': ('/usr/local/bin/xray', 0o755), 'geoip': ('/usr/local/share/xray/geoip.dat', 0o644),
@@ -30,10 +32,11 @@ EXERCISE_ROOT = RUN/'exercise'
 SOURCE_PREFIX = 'exercise-'
 EXERCISE_MEMBER_MAX = 128*1024
 EXERCISE_SOURCE_UID = 0
-MAX_ACTIVATION_SECONDS = 1100
+MAX_ACTIVATION_SECONDS = 1610
 AGENT_KIT_ROOT = Path('/var/lib/c3-testb-agent')
 AGENT_KIT_FILES = {'agent_manifest': 'SHA256SUMS', 'agent_amd64': 'cc-agent-linux-amd64', 'agent_arm64': 'cc-agent-linux-arm64'}
 SERIAL_LIMIT = 3899
+LOG_CHUNK = 2048
 RPC_WAIT_SECONDS = 5
 EVIDENCE_MAX = 32*1024
 EVIDENCE_COUNT = 1024
@@ -42,13 +45,14 @@ EVIDENCE_KEYS = {
     'enrollment': {'kind','challenge','roles','marks','nativeApiSha256','noBalancerReply','controllerPin','controllerProbe','originReadiness'},
     'route': {'kind','group','generation','status','nativeRpcSha256','boot'},
     'subscriber': {'kind','request','origin','tlsSha256','path','target','epoch','access','rawWindowSha256'},
+    'r1-provision': {'kind','reason','postimage','diagnostic'},
 }
 BOOT_ID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
 NONCE = r'[a-f0-9]{32}'
 SHA = r'[a-f0-9]{64}'
 RELAY_DEBS = Path('/var/lib/c3-testb-relay-debs.tar')
 LAC_DEBS = Path('/var/lib/c3-testb-lac-debs.tar')
-MAX_PANEL_SECONDS = 370  # Also bounded by the pinned panel worker.
+MAX_PANEL_SECONDS = 880  # Also bounded by the pinned panel worker.
 PANEL_CANCEL_SECONDS = 6
 OPTIONS = ('IdentitiesOnly=yes', 'IdentityAgent=none', 'BatchMode=yes', 'StrictHostKeyChecking=yes',
            f'UserKnownHostsFile={RUN}/known_hosts', 'GlobalKnownHostsFile=/dev/null', 'UpdateHostKeys=no',
@@ -67,7 +71,9 @@ def need(ok, code):
 def ssh_argv(role):
     need(role in ROLES, 'SSH_ROLE')
     return ['/usr/bin/ssh', '-F', '/dev/null', '-T', '-i', str(RUN/'client'),
-            *(flag for option in OPTIONS for flag in ('-o', option)), f'root@{ROLES[role]}']
+            *(flag for option in OPTIONS for flag in ('-o',
+              f'ConnectTimeout={scaled(25)}' if option == 'ConnectTimeout=25' else
+              f'ServerAliveInterval={scaled(20)}' if option == 'ServerAliveInterval=20' else option)), f'root@{ROLES[role]}']
 
 
 def slot(role):
@@ -114,6 +120,27 @@ def check_evidence(pin, raw):
          proof.keys() == EVIDENCE_KEYS[proof['kind']], 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
     if proof['kind'] == 'route':
         need(literal(SHA, proof['nativeRpcSha256']), 'PANEL_ACTIVATION_NATIVE_RPC_PIN')
+    if proof['kind'] == 'r1-provision':
+        # Native dpkg/systemctl/ip output, captured before panel enrollment.
+        # Bound decoded bytes as well as the surrounding compressed frame.
+        d, post, reason = (proof[k] for k in ('diagnostic','postimage','reason'))
+        need((d is None and reason is None) or (type(d) is dict and literal(r'R1_[A-Z0-9_]{1,64}', reason) and
+             d.keys() == {'action','stdoutB64','stderrB64','truncated'} and
+             (d['action'] is None or literal(r'[a-z][a-z0-9-]{0,63}',d['action'])) and
+             type(d['truncated']) is bool and all(type(d[k]) is str and len(d[k]) <= 5464 for k in ('stdoutB64','stderrB64'))),
+             'PANEL_R1_DIAGNOSTIC')
+        if d is not None:
+            streams = [base64.b64decode(d[k], validate=True) for k in ('stdoutB64','stderrB64')]
+            need(sum(map(len,streams)) <= 4096 and (d['action'] is not None or not any(streams)) and
+                 not any(re.search(rb'BEGIN .*PRIVATE KEY|Bearer |connect\.sid', b, re.I) for b in streams), 'PANEL_R1_DIAGNOSTIC')
+        need(post is None or (type(post) is dict and post.keys() == {'versions','nftables'} and
+             type(post['versions']) is dict and len(post['versions']) == 8 and
+             all(literal(r'[a-z0-9][a-z0-9.+-]{0,63}', k) and literal(r'[0-9A-Za-z.:+~\-]{1,128}',v)
+                 for k,v in post['versions'].items()) and
+             (post['nftables'] is None or (type(post['nftables']) is dict and post['nftables'].keys() == {'status','version'} and
+              literal(r'[a-z-]{1,32}',post['nftables']['status']) and (post['nftables']['version'] is None or
+              literal(r'[0-9A-Za-z.:+~\-]{1,128}',post['nftables']['version']))))), 'PANEL_R1_POSTIMAGE')
+        return proof['kind']
     # These producers carry typed socket/profile projections, never payloads,
     # private keys, raw access lines or panel authentication material.
     fields = [proof]
@@ -195,7 +222,7 @@ def install(tar, manifest, worker, root=Path('/')):
 
 
 def cmd(*args, timeout=20):
-    return sp.run(args, env=ENV, stdin=sp.DEVNULL, capture_output=True, check=True, timeout=timeout).stdout
+    return sp.run(args, env=ENV, stdin=sp.DEVNULL, capture_output=True, check=True, timeout=scaled(timeout)).stdout
 
 
 def net():
@@ -305,11 +332,11 @@ def ssh_inventory(nonce):
 
 
 def panel_args(line, manifest):
-    parsed = re.fullmatch(rb'PANEL ([0-9a-f]{32}) ([0-9]{1,3})', line)
+    parsed = re.fullmatch(rb'PANEL ([0-9a-f]{32}) ([0-9]{1,5})', line)
     need(parsed is not None and manifest['role'] == 'P' and 'panel_payload' in manifest['files'], 'PANEL_COMMAND')
     assert parsed is not None
     nonce, timeout = parsed[1].decode(), int(parsed[2])
-    need(1 <= timeout <= MAX_PANEL_SECONDS, 'PANEL_TIMEOUT_BOUND')
+    need(1 <= timeout <= scaled(MAX_PANEL_SECONDS), 'PANEL_TIMEOUT_BOUND')
     return nonce, timeout
 
 
@@ -326,7 +353,7 @@ def activation_args(line, manifest, ssh_challenge=None):
          literal(NONCE, data['nonce']) and literal(NONCE, data['sshChallenge']) and data['nonce'] != data['sshChallenge'] and
          (ssh_challenge is None or data['sshChallenge'] == ssh_challenge) and
          literal(BOOT_ID, data['hostBoot']) and
-         type(data['budget']) is int and 1 <= data['budget'] <= MAX_ACTIVATION_SECONDS, 'ACTIVATION_IDENTITY')
+         type(data['budget']) is int and 1 <= data['budget'] <= scaled(MAX_ACTIVATION_SECONDS), 'ACTIVATION_IDENTITY')
     roles, seeds, relay = data['roles'], data['seeds'], data['relay']
     need(type(roles) is dict and type(seeds) is dict and roles.keys() == seeds.keys() == ROLES.keys() and
          type(relay) is dict and relay.keys() == {'role', 'archiveSha256'} and relay['role'] == 'R1' and
@@ -345,6 +372,22 @@ def activation_args(line, manifest, ssh_challenge=None):
     need(all(len({row[key] for row in roles.values()}) == 5 for key in ('boot', 'dmi', 'nonce')) and
          len({seed['diskSha256'] for seed in seeds.values()}) == 5, 'ACTIVATION_INDEPENDENCE')
     return data
+
+
+TIMING_LIMITS = {'elapsedMs', 'sampleGapMs', 'budgetMs', 'dwellMs', 'switchAfterHealthyMs',
+                 'failures', 'periodMs', 'apiTimeoutMs', 'primaryOK', 'reserveOK', 'activePath',
+                 'timeoutMs', 'guestMs', 'timedOut', 'exit'}
+
+
+def timing_fields(row):
+    if row.get('kind') not in {'switch-timing', 'r1-stock-timing'}:
+        return {}
+    fields = {k: row[k] for k in TIMING_LIMITS & row.keys()}
+    need(all((v in ('primary', 'reserve', 'none') if k == 'activePath' else
+              type(v) is bool if k in ('primaryOK', 'reserveOK', 'timedOut') else
+              type(v) is int and -10800000 <= v <= 10800000) for k, v in fields.items()),
+         'PANEL_ACTIVATION_TIMING')
+    return fields
 
 
 class ActivationContext:
@@ -375,6 +418,8 @@ class ActivationContext:
         need(len(raw) <= 65536, 'PANEL_ACTIVATION_EVENT_BOUND')
         self._record_count += 1
         public = {k: row[k] for k in ('kind', 'phase') if literal(r'[a-z][a-z0-9-]{0,62}', row.get(k))}
+        if timing_fields(row):
+            public.update(timing_fields(row))
         if literal(BOOT_ID, row.get('operationId')):
             public['operationId'] = row['operationId']
         self._emit(serial_frame('PANEL_EVENT', {'nonce': self.nonce, 'seq': self._record_count, **public,
@@ -468,7 +513,7 @@ class WorkerRPC:
         need(not self.broken and not self.cancelled() and self.seq < 24 and seconds > 0, 'PANEL_ACTIVATION_RPC')
         self.seq += 1
         self.broken = True  # transport is spent until the exact synchronous reply joins
-        end = time.monotonic() + min(seconds, RPC_WAIT_SECONDS)
+        end = time.monotonic() + min(seconds, scaled(RPC_WAIT_SECONDS))
         self.emit(serial_frame('FABRIC_REQUEST', {'nonce': self.nonce, 'seq': self.seq, 'op': op, **payload}))
         data = b''
         while not data.endswith(b'\n'):
@@ -584,6 +629,11 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
                 raise
         try:
             options = {}
+            if emit is not None:
+                def report_log(name, contents):
+                    for frame in panel_log_frames(nonce, name, contents):
+                        emit(frame)
+                options['report_log'] = report_log
             if activation is not None:
                 # Verify kit and entry code before the real panel starts. No
                 # ambient environment, external setup mirror or custom writer.
@@ -615,7 +665,7 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
 def start_panel(nonce, timeout, activation=None):
     args = ['panel', nonce, str(timeout)] if activation is None else ['activate', activation.decode('ascii')]
     return sp.Popen(['/usr/bin/python3', '-IB', RUN/'worker.py', *args],
-                    env=ENV, stdin=sp.DEVNULL if activation is None else sp.PIPE,
+                    env={**ENV, **timing_env()}, stdin=sp.DEVNULL if activation is None else sp.PIPE,
                     stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0, start_new_session=True)
 
 
@@ -623,18 +673,26 @@ def cancel_panel(child):
     if child.returncode is None:
         child.terminate()
         try:
-            child.wait(timeout=PANEL_CANCEL_SECONDS)
+            child.wait(timeout=scaled(PANEL_CANCEL_SECONDS))
         except sp.TimeoutExpired:
             # No other waiter can reap this process group leader while we
             # address its original group; never signal the serial worker.
             os.killpg(child.pid, signal.SIGKILL)
-            child.wait(timeout=2)
+            child.wait(timeout=scaled(2))
 
 
 def serial_frame(tag, record=None):
     data = (tag + ('' if record is None else ' '+json.dumps(record, separators=(',', ':'))) + '\n').encode()
     need(len(data) <= SERIAL_LIMIT, 'GUEST_SERIAL_FRAME')
     return data
+
+
+def panel_log_frames(nonce, name, contents):
+    sha = hashlib.sha256(contents).hexdigest()
+    chunks = [contents[i:i+LOG_CHUNK] for i in range(0, len(contents), LOG_CHUNK)] or [b'']
+    for i, raw in enumerate(chunks):
+        yield serial_frame('PANEL_LOG', {'nonce': nonce, 'name': name, 'index': i, 'count': len(chunks),
+                                         'sha256': sha, 'body': base64.b64encode(raw).decode('ascii')})
 
 
 def supervise_panel(wire, send, request, manifest, ssh_challenge=None):
@@ -651,7 +709,7 @@ def supervise_panel(wire, send, request, manifest, ssh_challenge=None):
     assert out is not None
     command, buffer, terminal = b'', b'', None
     pending = None
-    seq, deadline = 0, time.monotonic()+timeout+PANEL_CANCEL_SECONDS+16
+    seq, deadline = 0, time.monotonic()+timeout+scaled(PANEL_CANCEL_SECONDS+16)
     try:
         while True:
             left = deadline-time.monotonic()
@@ -686,7 +744,7 @@ def supervise_panel(wire, send, request, manifest, ssh_challenge=None):
             if not data:
                 # Publish a terminal receipt only after its original worker
                 # exits normally. No result can be produced by cancel_panel.
-                if child.wait(timeout=1) != 0 or buffer or terminal is None or pending is not None:
+                if child.wait(timeout=scaled(1)) != 0 or buffer or terminal is None or pending is not None:
                     terminal = serial_frame('PANEL', {**panel_identity(nonce, manifest), 'status': 'HOLD',
                                             'reason': 'PANEL_WORKER_EXIT', 'waits': {}, 'disposed': False})
                 send(terminal)
@@ -696,6 +754,8 @@ def supervise_panel(wire, send, request, manifest, ssh_challenge=None):
                 row, buffer = buffer.split(b'\n', 1)
                 need(terminal is None and len(row) < SERIAL_LIMIT, 'PANEL_WORKER_FRAME')
                 if row.startswith(prefix) and re.fullmatch(rb'[A-Z_]{1,32}', row[len(prefix):]):
+                    send(row+b'\n')
+                elif row.startswith(b'PANEL_LOG '):
                     send(row+b'\n')
                 elif activation and row.startswith(b'FABRIC_REQUEST '):
                     request = json.loads(row[15:])
@@ -716,6 +776,25 @@ def supervise_panel(wire, send, request, manifest, ssh_challenge=None):
         out.close()
         if child.stdin is not None:
             child.stdin.close()
+
+
+def memory_diagnostics(proc=Path('/proc')):
+    def number(file, pattern):
+        try:
+            found = re.search(pattern, (proc/file).read_text(), re.MULTILINE)
+            return int(found[1]) if found else None
+        except OSError:
+            return None
+
+    markers = ('oom-kill', 'Out of memory', 'Killed process')
+    try:
+        run = sp.run(['/usr/bin/dmesg', '--color=never'], env=ENV,
+                     stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=scaled(3), check=True)
+        oom = {label: sum(label.encode() in line for line in run.stdout.splitlines()) for label in markers}
+    except (OSError, sp.SubprocessError):
+        oom = None
+    return {'memTotalKiB': number('meminfo', r'^MemTotal:\s+([0-9]+)\s+kB$'),
+            'oomKills': number('vmstat', r'^oom_kill ([0-9]+)$'), 'kernelOom': oom}
 
 
 def main(tar, manifest, worker):
@@ -741,6 +820,13 @@ def main(tar, manifest, worker):
                 line = supervise_panel(wire, send, line, manifest, challenge)
         need(line == b'POWEROFF', 'GUEST_POWEROFF_COMMAND')
         send(serial_frame('POWERDOWN'))
+    if role == 'P':
+        # Keep bounded kernel evidence on the console before its overlay is removed.
+        try:
+            with open('/dev/ttyS0', 'wb') as console:
+                console.write(serial_frame('TESTB_MEMORY', memory_diagnostics()))
+        except OSError:
+            pass
 
 
 if __name__ == '__main__':

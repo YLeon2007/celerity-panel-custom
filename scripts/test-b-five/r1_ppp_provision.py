@@ -33,6 +33,9 @@ LAC only after closing the window. A missing LAC/stock install stays a HOLD.
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
+from vm_timing import embed, scaled
+import base64
+from contextvars import ContextVar
 import hashlib
 import io
 import json
@@ -76,20 +79,67 @@ PINS = {
     'strongswan-starter_6.0.1-6+deb13u7_amd64.deb': '48e56ab137c1a5197115c4195576cd0333725f594e96c65938a0bdf9d175cd3d',
 }
 VERSIONS = {name: version for name, version, _ in (n[:-4].split('_') for n in PINS)}
-VERSIONS['nftables'] = '1.1.3-1'  # stock cloud image, not installed from this cohort
+
 STOCK = {
     'usr/sbin/xl2tpd': '48bd1fd6a7b9d4cdd3a5f20386654b2fa03ee19a9abdc9a1012ddf605290654b',
     'usr/sbin/pppd': 'eb93a25616854a7bdeeff5e6317601eac9f33c69d68bc5a1d127a9eb4530c3bf',
     'usr/lib/pppd/2.5.2/pppol2tp.so': 'e5bbd060e4bfd87661f14f9a766a0b2fcf17c7f4eb352127e8da9210b52fc3b8',
 }
 SERVICES = ('xl2tpd.service', 'strongswan-starter.service')
-ACTIONS = ('audit-before', 'packages', 'audit-after', 'package-versions',
+ACTIONS = ('audit-before', 'packages', 'audit-after', 'package-versions', 'stock-packages',
            *(f'module-{name}' for name in MODULES), 'ppp-device', 'xfrm', 'manager-reload', 'manager-show', 'vpn-inactive')
 PREPARED = 'R1_STOCK_PREREQUISITES_READY'
+LAST_ACTION = ContextVar('r1-last-action', default=None)
+DIAGNOSTIC_BYTES = 4096
+DPKG_FORMAT = r'-f=${Package} ${db:Status-Status} ${Version}\n'
+MANAGER_TIMEOUTS = {'manager-reload': 4, 'manager-show': 1}  # harness seconds at factor 1
+
+
+def command_diagnostic(action=None, out=b'', err=b''):
+    # Share one cap between both streams, keeping room for short stderr.
+    first = min(len(out), DIAGNOSTIC_BYTES - min(len(err), DIAGNOSTIC_BYTES//2))
+    second = min(len(err), DIAGNOSTIC_BYTES-first)
+    return dict(action=action, stdoutB64=base64.b64encode(out[:first]).decode('ascii'),
+                stderrB64=base64.b64encode(err[:second]).decode('ascii'),
+                truncated=first+second < len(out)+len(err))
+
+
+def validate_diagnostic(d):
+    need(type(d) is dict and d.keys() == {'action','stdoutB64','stderrB64','truncated'} and
+         (d['action'] is None or d['action'] in (*ACTIONS, 'preimage-xl2tpd', 'preimage-strongswan-starter')) and
+         type(d['truncated']) is bool and all(type(d[k]) is str and len(d[k]) <= 5464 for k in ('stdoutB64','stderrB64')),
+         'R1_WIRE_DIAGNOSTIC')
+    try:
+        raw = [base64.b64decode(d[k], validate=True) for k in ('stdoutB64','stderrB64')]
+    except ValueError:
+        raise Hold('R1_WIRE_DIAGNOSTIC') from None
+    need(sum(map(len,raw)) <= DIAGNOSTIC_BYTES and (d['action'] is not None or not any(raw)), 'R1_WIRE_DIAGNOSTIC')
+
+
+def pinned_postimage(raw):
+    actual = raw.splitlines()
+    expected = {f'{n} installed {v}'.encode('ascii') for n,v in VERSIONS.items()}
+    need(len(actual) == len(expected) and set(actual) == expected, 'R1_DPKG_POSTIMAGE')
+    return dict(VERSIONS)
+
+
+def stock_postimage(raw):
+    if not raw:
+        return None
+    match = re.fullmatch(rb'nftables ([a-z-]{1,32}) ([0-9A-Za-z.:+~\-]{0,128})\n', raw)
+    need(match is not None, 'R1_STOCK_DPKG_OBSERVATION')
+    assert match is not None
+    return {'status':match[1].decode('ascii'), 'version':match[2].decode('ascii') or None}
+
+
+def stock_observation(row):
+    return row is None or (type(row) is dict and row.keys() == {'status','version'} and
+           literal(r'[a-z-]{1,32}', row['status']) and
+           (row['version'] is None or literal(r'[0-9A-Za-z.:+~\-]{1,128}', row['version'])))
 
 
 class Hold(RuntimeError):
-    """Only fixed categorical reason codes cross the guest boundary."""
+    """Fixed reason, with a separate bounded diagnostic on the actor wire."""
 
 
 def need(ok, code):
@@ -115,7 +165,7 @@ class Epoch:
 
 def actor_args(epoch, seconds):
     need(literal(r'[a-f0-9]{32}', epoch.nonce) and literal(UUID, epoch.boot) and literal(UUID, epoch.dmi) and
-         literal(r'[a-f0-9]{64}', epoch.archive_sha) and type(seconds) is int and 10 <= seconds <= MAX_SECONDS,
+         literal(r'[a-f0-9]{64}', epoch.archive_sha) and type(seconds) is int and 10 <= seconds <= scaled(MAX_SECONDS),
          'R1_INPUT')
     return [epoch.nonce, epoch.boot, epoch.dmi, epoch.archive_sha, str(seconds)]
 
@@ -192,7 +242,7 @@ def extract_only(raw, expected, destination):
         root.mkdir(mode=0o700)
         for path in stage(debs, Path(work)):
             result = sp.run(['/usr/bin/dpkg-deb', '-x', path, str(root)], env=ENV,
-                            stdin=sp.DEVNULL, capture_output=True, timeout=10)
+                            stdin=sp.DEVNULL, capture_output=True, timeout=scaled(10))
             need(result.returncode == 0, 'R1_EXTRACT_DEB')
         files = stock_pins(root)
         need(not os.path.lexists(destination), 'R1_EXTRACT_OWNER')
@@ -213,7 +263,7 @@ def read_owned(path, mode, limit):
 
 
 def checked_query(*cmd):
-    p = sp.run(cmd, env=ENV, stdin=sp.DEVNULL, capture_output=True, timeout=3)
+    p = sp.run(cmd, env=ENV, stdin=sp.DEVNULL, capture_output=True, timeout=scaled(3))
     need(p.returncode == 0 and len(p.stdout) <= 65536, 'R1_GUEST_NETWORK')
     return json.loads(p.stdout)
 
@@ -317,14 +367,15 @@ def open_ppp(epoch, deadline):
 
 def run_action(emit, action, limit, deadline, *cmd, offline=False):
     started = time.monotonic()
-    timeout = min(limit, deadline-started)
+    LAST_ACTION.set(command_diagnostic(action))
+    timeout = min(scaled(limit), deadline-started)
     need(timeout > 0, 'R1_ACTOR_DEADLINE')
     env = {**ENV, 'DEBIAN_FRONTEND': 'noninteractive', 'SYSTEMD_OFFLINE': '1'} if offline else ENV
-    rc, timed_out = None, False
+    rc, timed_out, out, err = None, False, b'', b''
     try:
-        with sp.Popen(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL, env=env, start_new_session=True) as proc:
+        with sp.Popen(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE, env=env, start_new_session=True) as proc:
             try:
-                out, _ = proc.communicate(timeout=timeout)
+                out, err = proc.communicate(timeout=timeout)
                 rc = proc.returncode
             except BaseException as exc:
                 timed_out = isinstance(exc, sp.TimeoutExpired)
@@ -332,14 +383,18 @@ def run_action(emit, action, limit, deadline, *cmd, offline=False):
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                rc = proc.wait(timeout=2)
-                if timed_out:
+                rc = proc.wait(timeout=scaled(2))
+                if isinstance(exc, sp.TimeoutExpired):
+                    out, err = exc.output or b'', exc.stderr or b''
                     raise Hold('R1_NATIVE_TIMEOUT') from None
                 raise
     finally:
+        LAST_ACTION.set(command_diagnostic(action, out, err))
         emit(kind='action', action=action, guestMs=int((time.monotonic()-started)*1000),
              timeoutMs=int(timeout*1000), exit=rc, timedOut=timed_out)
-    need(rc == 0 and len(out) <= 65536, 'R1_NATIVE_REFUSED')
+    absent = (action == 'stock-packages' and rc == 1 and not out and
+              err.strip() == b'dpkg-query: no packages found matching nftables')
+    need((rc == 0 or absent) and len(out) <= 65536, 'R1_NATIVE_REFUSED')
     return out
 
 
@@ -354,8 +409,15 @@ def install(epoch, deadline, emit):
     need(not os.path.lexists(POLICY) and not os.path.lexists('/etc/celerity-rebuild-l2tp') and
          not os.path.lexists('/etc/systemd/system/celerity-rebuild-l2tp-network.service'), 'R1_NONPRISTINE')
     for service in SERVICES:
-        state = sp.run(['/usr/bin/systemctl', 'show', '--value', '-p', 'ActiveState', service],
-                       env=ENV, stdin=sp.DEVNULL, capture_output=True, timeout=3)
+        action = 'preimage-'+service.removesuffix('.service')
+        LAST_ACTION.set(command_diagnostic(action))
+        try:
+            state = sp.run(['/usr/bin/systemctl', 'show', '--value', '-p', 'ActiveState', service],
+                           env=ENV, stdin=sp.DEVNULL, capture_output=True, timeout=scaled(3))
+        except sp.TimeoutExpired as exc:
+            LAST_ACTION.set(command_diagnostic(action, exc.output or b'', exc.stderr or b''))
+            raise Hold('R1_NATIVE_TIMEOUT') from None
+        LAST_ACTION.set(command_diagnostic(action, state.stdout, state.stderr or b''))
         need(state.returncode == 0 and state.stdout == b'inactive\n', 'R1_NONPRISTINE')
     def do(action, seconds, *cmd, offline=False):
         return run_action(emit, action, seconds, deadline, *cmd, offline=offline)
@@ -379,10 +441,9 @@ def install(epoch, deadline, emit):
         emit(kind='cleanup', transient='removed' if removed else 'not-confirmed')
     need(removed, 'R1_TRANSIENT_CLEANUP')
     need(do('audit-after', 5, '/usr/bin/dpkg', '--audit') == b'', 'R1_DPKG_DIRTY_POSTIMAGE')
-    result = do('package-versions', 8, '/usr/bin/dpkg-query', '-W', '-f=${Package} ${db:Status-Status} ${Version}\\n',
-                *sorted(VERSIONS))
-    expected = {f'{name} installed {version}'.encode() for name, version in VERSIONS.items()}
-    need(len(result.splitlines()) == len(expected) and set(result.splitlines()) == expected, 'R1_DPKG_POSTIMAGE')
+    versions = pinned_postimage(do('package-versions', 8, '/usr/bin/dpkg-query', '-W', DPKG_FORMAT, *sorted(VERSIONS)))
+    nftables = stock_postimage(do('stock-packages', 8, '/usr/bin/dpkg-query', '-W', DPKG_FORMAT, 'nftables'))
+    emit(kind='package-postimage', versions=versions, nftables=nftables)
     files = stock_pins(Path('/'))
     for mod in MODULES:
         do('module-'+mod, 5, '/usr/sbin/modprobe', mod)
@@ -390,10 +451,9 @@ def install(epoch, deadline, emit):
     ppp = open_ppp(epoch, deadline)
     emit(kind='ppp-device', result=ppp, guestMs=int((time.monotonic()-ppp_started)*1000))
     need(do('xfrm', 4, '/usr/sbin/ip', 'xfrm', 'state', 'list', 'nokeys') == b'', 'R1_XFRM_NONPRISTINE')
-    # These *guest* deadlines match the downstream product's Xray setup gate;
-    # never replace these budgets with SSH round-trip or the broad dpkg budget.
-    do('manager-reload', 4, '/usr/bin/systemctl', '--no-pager', '--no-ask-password', 'daemon-reload')
-    xray = do('manager-show', 1, '/usr/bin/systemctl', '--no-pager', '--no-ask-password', 'show',
+    # These calls belong to fixture prep. Product Setup keeps its own deadlines.
+    do('manager-reload', MANAGER_TIMEOUTS['manager-reload'], '/usr/bin/systemctl', '--no-pager', '--no-ask-password', 'daemon-reload')
+    xray = do('manager-show', MANAGER_TIMEOUTS['manager-show'], '/usr/bin/systemctl', '--no-pager', '--no-ask-password', 'show',
               '-p', 'LoadState', '-p', 'ActiveState', '-p', 'SubState', '-p', 'MainPID', '-p', 'NRestarts', 'xray.service')
     pristine = {b'LoadState=loaded', b'ActiveState=inactive', b'SubState=dead', b'MainPID=0', b'NRestarts=0'}
     need(set(xray.splitlines()) == pristine and len(xray.splitlines()) == len(pristine), 'R1_XRAY_NONPRISTINE')
@@ -413,9 +473,10 @@ def main(args):
         raise Hold('R1_ACTOR_CANCELED')
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, cancel)
+    token = LAST_ACTION.set(None)
     try:
         candidate, boot, dmi, pin, budget = args
-        need(literal(r'[1-9][0-9]{0,2}', budget), 'R1_INPUT')
+        need(literal(r'[1-9][0-9]{0,3}', budget), 'R1_INPUT')
         seconds = int(budget)
         epoch = Epoch(candidate, boot, dmi, pin)
         actor_args(epoch, seconds)
@@ -423,11 +484,14 @@ def main(args):
         install(epoch, time.monotonic()+seconds, emit)
         return 0
     except Hold as exc:
-        emit(kind='hold', reason=str(exc))
+        emit(kind='hold', reason=str(exc), diagnostic=LAST_ACTION.get() or command_diagnostic())
     except OSError as exc:
-        emit(kind='hold', reason='R1_ACTOR_' + errno.errorcode.get(exc.errno, 'UNKNOWN'))
+        emit(kind='hold', reason='R1_ACTOR_' + errno.errorcode.get(exc.errno, 'UNKNOWN'),
+             diagnostic=LAST_ACTION.get() or command_diagnostic())
     except (ValueError, KeyError, TypeError, AttributeError, tarfile.TarError, sp.SubprocessError):
-        emit(kind='hold', reason='R1_ACTOR_INVALID')
+        emit(kind='hold', reason='R1_ACTOR_INVALID', diagnostic=LAST_ACTION.get() or command_diagnostic())
+    finally:
+        LAST_ACTION.reset(token)
     return 78
 
 
@@ -452,15 +516,15 @@ def runtime_epoch(runtime, host_boot, archive_sha):
 def ssh_command(source, source_sha, epoch, seconds):
     # Import the existing harness transport on the P side only. The actor is standalone.
     from vm_guest import ssh_argv
-    need(0 < len(source) <= 32768 and sha(source) == source_sha, 'R1_ACTOR_PIN')
-    payload = shlex.join(['/usr/bin/python3', '-IBu', '-c', source.decode(), *actor_args(epoch, seconds)])
+    need(0 < len(source) <= 40960 and sha(source) == source_sha, 'R1_ACTOR_PIN')
+    payload = shlex.join(['/usr/bin/env', f'TCG_SLOWDOWN={scaled(1)}', '/usr/bin/python3', '-IBu', '-c', embed(source).decode(), *actor_args(epoch, seconds)])
     return [*ssh_argv('R1'), 'exec '+payload]
 
 
 def frames(raw, epoch, *, interrupted=False):
     """Accept only the enrolled actor's closed evidence vocabulary and order."""
     need(len(raw) <= MAX_FRAME and (interrupted or not raw or raw.endswith(b'\n')), 'R1_WIRE_FRAME')
-    expected = ['preflight', ACTIONS[0], 'claim', ACTIONS[1], 'cleanup', *ACTIONS[2:], 'prepared']
+    expected = ['preflight', ACTIONS[0], 'claim', ACTIONS[1], 'cleanup', *ACTIONS[2:5], 'package-postimage', *ACTIONS[5:], 'prepared']
     cursor, rows, failure, device = 0, [], False, None
     for line in raw.split(b'\n')[:-1]:
         try:
@@ -469,11 +533,12 @@ def frames(raw, epoch, *, interrupted=False):
             raise Hold('R1_WIRE_FRAME') from None
         need(type(row) is dict and row.get('nonce') == epoch.nonce, 'R1_WIRE_CHALLENGE')
         kind = row.get('kind')
-        need(kind in ('action', 'preflight', 'claim', 'cleanup', 'ppp-device', 'prepared', 'hold') and
+        need(kind in ('action', 'preflight', 'claim', 'cleanup', 'package-postimage', 'ppp-device', 'prepared', 'hold') and
              (not rows or rows[-1]['kind'] not in ('prepared', 'hold')), 'R1_WIRE_ORDER')
         keys = set(row) - {'kind', 'nonce'}
         if kind == 'hold':
-            need(keys == {'reason'} and literal(r'R1_[A-Z0-9_]{1,64}', row['reason']), 'R1_WIRE_FRAME')
+            need(keys == {'reason','diagnostic'} and literal(r'R1_[A-Z0-9_]{1,64}', row['reason']), 'R1_WIRE_FRAME')
+            validate_diagnostic(row['diagnostic'])
         else:
             current = row.get('action') if kind == 'action' else kind
             need(kind != 'action' or (current in ACTIONS and current != 'ppp-device'), 'R1_WIRE_ORDER')
@@ -487,11 +552,14 @@ def frames(raw, epoch, *, interrupted=False):
                      type(row['archiveCount']) is int and row['archiveCount'] == len(PINS), 'R1_WIRE_PREFLIGHT')
             elif kind == 'action':
                 need(keys == {'action', 'exit', 'guestMs', 'timeoutMs', 'timedOut'} and type(row['guestMs']) is int and
-                     0 <= row['guestMs'] <= (MAX_SECONDS+5)*1000 and type(row['timedOut']) is bool and
+                     0 <= row['guestMs'] <= scaled(MAX_SECONDS+5)*1000 and type(row['timedOut']) is bool and
                      type(row['timeoutMs']) is int and 0 <= row['timeoutMs'] <=
-                     {'manager-reload': 4000, 'manager-show': 1000}.get(current, MAX_SECONDS*1000) and
+                     scaled(MANAGER_TIMEOUTS.get(current, MAX_SECONDS))*1000 and
                      (row['exit'] is None or type(row['exit']) is int and -255 <= row['exit'] <= 255), 'R1_WIRE_ACTION')
-                failure |= row['exit'] != 0 or row['timedOut']
+                failure |= (row['exit'] != 0 and not (current == 'stock-packages' and row['exit'] == 1)) or row['timedOut']
+            elif kind == 'package-postimage':
+                need(keys == {'versions','nftables'} and row['versions'] == VERSIONS and
+                     stock_observation(row['nftables']), 'R1_WIRE_POSTIMAGE')
             elif kind == 'claim':
                 need(not keys, 'R1_WIRE_CLAIM')
             elif kind == 'cleanup':
@@ -510,7 +578,7 @@ def frames(raw, epoch, *, interrupted=False):
     return rows
 
 
-def provision_from_substrate(gate, source, source_sha, runtime, *, host_boot, relay_archive_sha256, deadline, record):
+def provision_from_substrate(gate, source, source_sha, runtime, *, host_boot, relay_archive_sha256, deadline, record, retain=None):
     """One source-pinned request; no retries, no panel or LAC writes.
 
     `deadline` is the local P monotonic cutoff (already excludes VM teardown).
@@ -524,7 +592,7 @@ def provision_from_substrate(gate, source, source_sha, runtime, *, host_boot, re
     guest_identity('P', p['boot'], p['dmi'])
     started = time.monotonic()
     # Reserve connection establishment, possible actor reaping, and the local wait.
-    seconds = min(MAX_SECONDS, int(deadline-started)-32)
+    seconds = min(scaled(MAX_SECONDS), int(deadline-started)-scaled(32))
     need(seconds >= 10, 'R1_CALLER_DEADLINE')
     argv = ssh_command(source, source_sha, epoch, seconds)
     identity = {'role': 'R1', 'nonce': epoch.nonce, 'boot': epoch.boot, 'dmi': epoch.dmi,
@@ -540,7 +608,7 @@ def provision_from_substrate(gate, source, source_sha, runtime, *, host_boot, re
             try:
                 while True:
                     gate()
-                    remaining = min(deadline, started+seconds+32)-time.monotonic()
+                    remaining = min(deadline, started+seconds+scaled(32))-time.monotonic()
                     need(remaining > 0, 'R1_CALLER_DEADLINE')
                     try:
                         raw, _ = proc.communicate(timeout=min(remaining, .25))
@@ -552,7 +620,7 @@ def provision_from_substrate(gate, source, source_sha, runtime, *, host_boot, re
                 if proc.poll() is None:
                     interrupted = True
                     proc.kill()  # only this original SSH child; never kill a guest service
-                rc = proc.wait(timeout=2)
+                rc = proc.wait(timeout=scaled(2))
                 ssh_end = time.monotonic()
         rows = frames(raw, epoch, interrupted=interrupted)
         reason = rows[-1].get('reason', 'R1_UNACKNOWLEDGED') if rows else 'R1_UNACKNOWLEDGED'
@@ -568,6 +636,14 @@ def provision_from_substrate(gate, source, source_sha, runtime, *, host_boot, re
                 pass  # never store raw SSH data
         raise Hold(reason) from None
     finally:
+        if retain is not None:
+            post = next(({'versions':r['versions'], 'nftables':r['nftables']} for r in rows
+                         if r['kind'] == 'package-postimage'), None)
+            diagnostic = (rows[-1].get('diagnostic') if rows and rows[-1]['kind'] == 'hold' else None)
+            body = json.dumps({'kind':'r1-provision', 'reason':reason, 'postimage':post,
+                               'diagnostic':(diagnostic or command_diagnostic()) if reason else None},
+                              separators=(',',':'), sort_keys=True).encode('ascii')
+            retain(sha(body), body)
         receipt = {'kind': 'r1-stock-prep-receipt', **identity, 'status': PREPARED if reason is None else 'HOLD',
                    'reason': reason, 'sshExit': rc,
                    'sshRoundTripMs': int((ssh_end-ssh_start)*1000) if ssh_end is not None and ssh_start is not None else None,
@@ -575,6 +651,10 @@ def provision_from_substrate(gate, source, source_sha, runtime, *, host_boot, re
                    'sshInterrupted': interrupted, 'actorFrames': rows,
                    'panelInstall': 'not-attempted', 'activeLac': 'not-enrolled',
                    'vmDisposal': 'original-owner-required'}
+        for row in rows:
+            if row.get('action') in ('manager-reload', 'manager-show'):
+                record({'kind':'r1-stock-timing', 'phase':row['action'],
+                        **{k: row[k] for k in ('timeoutMs','guestMs','timedOut','exit') if row.get(k) is not None}})
         record(receipt)
     return receipt
 

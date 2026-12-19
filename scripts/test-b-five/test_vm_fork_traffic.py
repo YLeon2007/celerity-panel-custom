@@ -37,7 +37,7 @@ class Contracts(unittest.TestCase):
             command = v.ssh_command(role)
             self.assertIn('StrictHostKeyChecking=yes', command)
             self.assertEqual(command[-2], 'root@'+v.ADDRESSES[role])
-            self.assertRegex(command[-1], r'^exec /usr/bin/python3 -IBu -c ')
+            self.assertRegex(command[-1], r'^exec /usr/bin/env TCG_SLOWDOWN=[1-8] /usr/bin/python3 -IBu -c ')
         for bad in ('P', 'localhost', 'A; id', '10.77.57.6'):
             with self.assertRaises(v.Refused):
                 v.ssh_command(bad)

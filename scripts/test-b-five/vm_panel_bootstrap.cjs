@@ -3,6 +3,8 @@
 // Disposable P only. Derives the model/driver entry points from the exact app.
 // The original donor initialized a replica then seeded and majority-read the
 // stock Admin/Settings models. No enrollment or product documents are seeded.
+const slow = Number(process.env.TCG_SLOWDOWN || '1');
+if (!Number.isInteger(slow) || slow < 1 || slow > 8) throw Error('TCG_SLOWDOWN');
 const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
@@ -14,7 +16,7 @@ let stage = 'DRIVER';
 async function bootstrap() {
     const { MongoClient } = load('mongodb');
     const client = new MongoClient(`mongodb://${input.member}/admin?directConnection=true`, {
-        serverSelectionTimeoutMS: 4000, timeoutMS: 4500,
+        serverSelectionTimeoutMS: 4000 * slow, timeoutMS: 4500 * slow,
     });
     let replicaId;
     try {
@@ -28,9 +30,9 @@ async function bootstrap() {
         // Initial journal/replication writes on the TCG guest take longer
         // than a read. Spend exactly one command and never retry a lost ACK.
         await admin.command({ replSetInitiate: { _id: input.set, members: [{_id: 0, host: input.member}] } },
-            { timeoutMS: 45000 });
+            { timeoutMS: 45000 * slow });
         stage = 'PRIMARY';
-        const end = Date.now() + 13000;
+        const end = Date.now() + 13000 * slow;
         while (Date.now() < end) {
             const hello = await admin.command({ hello: 1 });
             if (hello.isWritablePrimary && hello.setName === input.set) {
@@ -51,7 +53,7 @@ async function bootstrap() {
     const Admin = load('./src/models/adminModel');
     const Settings = load('./src/models/settingsModel');
     try {
-        await mongoose.connect(input.uri, { serverSelectionTimeoutMS: 3500, writeConcern: { w: 'majority' } });
+        await mongoose.connect(input.uri, { serverSelectionTimeoutMS: 3500 * slow, writeConcern: { w: 'majority' } });
         await Promise.all([Admin.init(), Settings.init()]);
         if (await Admin.exists({}) || await Settings.exists({})) throw new Error();
         await Admin.createAdmin(input.login.username, input.login.password);

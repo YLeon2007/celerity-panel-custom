@@ -14,6 +14,7 @@ import simple_fork_scenario as scenario
 import vm_fork_ppp as ppp
 import vm_fork_traffic as traffic
 import vm_guest as guest
+from vm_timing import scaled
 
 
 class Hold(RuntimeError):
@@ -49,7 +50,7 @@ def identify(context, challenge, timeout):
 
     def read(role):
         row = context.roles[role]
-        left = min(14, deadline-time.monotonic())
+        left = min(scaled(14), deadline-time.monotonic())
         need(left > 0, 'IDENTITY_DEADLINE')
         result = subprocess.run([*guest.ssh_argv(role), IDENTITY], stdin=subprocess.DEVNULL,
             capture_output=True, timeout=left, env=guest.ENV)
@@ -70,7 +71,7 @@ def subscriber(session, portal_id, timeout):
     deadline = time.monotonic()+min(timeout, session.check())
 
     def send(method, path, status, body=None):
-        remaining = min(8, deadline-time.monotonic(), session.check())
+        remaining = min(scaled(8), deadline-time.monotonic(), session.check())
         need(remaining > 0, 'SUBSCRIBER_DEADLINE')
         return session.request(method,path,expect=status,json_body=body,timeout=remaining)
 
@@ -112,36 +113,40 @@ def run(session, context):
     """A missing native prerequisite stops before reserve Apply, without replay."""
     need(set(context.roles) == set(baseline.ROLES), 'ROSTER')
     gate, record = context.remaining, context.record
-    need(gate() >= 700, 'BUDGET')
+    need(gate() >= scaled(700), 'BUDGET')
     readback = session.bind_observer(baseline.majority_reader)
     actor, actor_sha = context.source('r1_ppp_provision.py')
     observer, observer_sha = context.source('r1_ppp.py')
     controller, _ = context.source('vm_fork_controller.py')
+    stock_controller = traffic.load_controller(controller)
+    record({'kind':'switch-timing', 'phase':'stock-controller', 'failures':stock_controller.FAILURES,
+            'periodMs':round(stock_controller.PERIOD*1000), 'apiTimeoutMs':round(stock_controller.API_TIMEOUT*1000),
+            'dwellMs':baseline.STOCK_DWELL_SECONDS*1000})
     archive = context.relay['archiveSha256']
 
     def deadline(cap):
-        return time.monotonic()+min(cap,gate()-15)
+        return time.monotonic()+min(scaled(cap),gate()-scaled(15))
 
     r1 = provision.provision_from_substrate(gate, actor, actor_sha, context.substrate,
-        host_boot=context.host_boot,relay_archive_sha256=archive,deadline=deadline(155),record=record)
+        host_boot=context.host_boot,relay_archive_sha256=archive,deadline=deadline(155),record=record,retain=context.retain)
     lac = ppp.prepare_lac(context.substrate, host_boot=context.host_boot,archive_sha256=archive,
         gate=gate,deadline=deadline(145),record=record)
-    limits = scenario.Limits(add=90,remove=90,cut=24,recover=30,read=8,apply_wire=60)
+    limits = scenario.Limits(add=90,remove=90,cut=24,recover=30,read=8,apply_wire=60).scaled()
     with traffic.provision(context.roles,gate=gate,retain=context.retain,controller_source=controller,
-                           timeout=min(760,gate()-15)) as fixture:
+                           timeout=min(scaled(760),gate()-scaled(15))) as fixture:
         clients = []
         def before_setup(portal_id, timeout):
             clients.append(subscriber(session,portal_id,timeout))
         key = provision.read_owned(guest.RUN/'client',0o600,16384).decode('ascii')
         settled = baseline.prepare(session,lambda nonce,timeout: identify(context,nonce,timeout),key,readback,
             geo_target=fixture.geo_target,default_target=fixture.default_target,portal_restart=False,limits=limits,
-            timeout=min(350,gate()-15),record=record,before_setup=before_setup,access_logs=True)
+            timeout=min(scaled(350),gate()-scaled(15)),record=record,before_setup=before_setup,access_logs=True)
         del key
         need(len(clients) == 1, 'SUBSCRIBER_ROSTER')
         relay_readback = session.bind_observer(ppp.majority_reader,node_id=settled.plan.primary)
         with ppp.active(session,settled,lac,r1,readback=relay_readback,r1_source=observer,
                         r1_source_sha256=observer_sha,deadline=deadline(650),record=record) as link:
-            captured = baseline.capture_snapshot(session,settled,readback,timeout=min(110,gate()-15),record=record)
+            captured = baseline.capture_snapshot(session,settled,readback,timeout=min(scaled(110),gate()-scaled(15)),record=record)
             witness = EnrolledWitness(fixture.bind(captured,clients[0]),context,link)
             return scenario.run(session,captured.plan,witness=witness,faults=context.faults,
                                 ppp=scenario.PppInput(substrate=context.substrate,source=observer,digest=observer_sha),record=record)

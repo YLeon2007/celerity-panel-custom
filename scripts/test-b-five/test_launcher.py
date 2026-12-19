@@ -48,6 +48,21 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(len(set(l.ROLES.values())), 5)
         self.assertEqual([l.slot(r) for r in l.ROLES], ['xray'] * 3 + ['xray-bridge'] * 2)
 
+    def test_vm_ram_budget_leaves_host_overhead_and_matches_systemd(self):
+        mib = 1 << 20
+        self.assertEqual(l.VM_RAM_MIB, dict(P=3072, R1=1024, R2=1024, A=1024, B=1024))
+        total = sum(l.VM_RAM_MIB.values()) * mib
+        argv = l.scope_command(Path('/work'), 'scope', 'test-b', 'vm', l.VM_EXERCISE)
+        for prop, key in (('MemoryHigh', 'memory.high'), ('MemoryMax', 'memory.max'),
+                          ('MemorySwapMax', 'memory.swap.max'), ('TasksMax', 'pids.max')):
+            self.assertIn(f'{prop}={l.VM_CAPS[key]}', argv)
+        self.assertGreaterEqual(int(l.VM_CAPS['memory.high']), total + 2048*mib)
+        self.assertGreater(int(l.VM_CAPS['memory.max']), int(l.VM_CAPS['memory.high']))
+        self.assertEqual(l.VM_PID_LIMITS, dict(P=512, R1=256, R2=256, A=256, B=256))
+        self.assertEqual(int(l.VM_CAPS['pids.max']), sum(l.VM_PID_LIMITS.values()) + l.VM_SUPERVISOR_PIDS)
+        self.assertIn('Delegate=pids', argv)
+        self.assertEqual(l.VM_CAPS['memory.swap.max'], '0')
+
     def test_dangling_stop_is_a_stop(self):
         with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as d:
             p = Path(d) / 'stop'

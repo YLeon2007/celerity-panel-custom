@@ -16,6 +16,8 @@ import sys
 import tempfile
 import time
 
+import vm_timing as timing
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 SCRATCH = Path('/home/leon/.hermes/cache/scratch')
@@ -39,22 +41,33 @@ INPUTS = {
     'xray': (Path('/home/leon/c3-tools/xray-26.11.9/Xray-linux-64.zip'), 'b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82'),
 }
 CAPS = {'cpu.max': '600000 100000', 'memory.high': '10737418240', 'memory.max': '12884901888', 'memory.swap.max': '536870912'}
-VM_CAPS = {'cpu.max': '500000 100000', 'memory.high': '3221225472', 'memory.max': '4294967296',
-           'memory.swap.max': '0', 'pids.max': '96'}
-VM_CONTROLLER_SECONDS = 700
-VM_WATCHDOG_SECONDS = 720
-VM_SCOPE_SECONDS = 730
-VM_HARNESS = ('launcher.py', 'native.py', 'vm.py', 'vm_fabric.py', 'vm_guest.py', 'vm_prepare.py',
+VM_RAM_MIB = {'P': 3072, 'R1': 1024, 'R2': 1024, 'A': 1024, 'B': 1024}
+VM_PID_LIMITS = {'P': 512, 'R1': 256, 'R2': 256, 'A': 256, 'B': 256}
+VM_SUPERVISOR_PIDS = 64
+# Leave 2 GiB for TCG, disk cache and the supervisor before soft reclaim.
+VM_CAPS = {'cpu.max': '500000 100000', 'memory.high': str(9 << 30), 'memory.max': str(10 << 30),
+           'memory.swap.max': '0', 'pids.max': str(sum(VM_PID_LIMITS.values()) + VM_SUPERVISOR_PIDS)}
+VM_CONTROLLER_SECONDS = 1210
+VM_WATCHDOG_SECONDS = VM_CONTROLLER_SECONDS + 20
+VM_SCOPE_SECONDS = VM_WATCHDOG_SECONDS + 10
+VM_HARNESS = ('launcher.py', 'vm_timing.py', 'native.py', 'vm.py', 'vm_fabric.py', 'vm_guest.py', 'vm_prepare.py',
               'vm_panel.py', 'vm_panel_seed.py', 'vm_panel_bootstrap.cjs', 'vm_panel_opening.cjs')
 VM_EXERCISE = 'simple-fork'
 VM_EXERCISE_MODULES = ('vm_fork_entry.py', 'simple_fork_baseline.py', 'simple_fork_scenario.py',
                        'subscriber_flow.py', 'r1_ppp.py', 'r1_ppp_runner.py', 'r1_ppp_provision.py',
                        'vm_fork_ppp.py', 'vm_fork_traffic.py')
-VM_EXERCISE_CONTROLLER_SECONDS = 1470
-VM_EXERCISE_WATCHDOG_SECONDS = 1490
-VM_EXERCISE_SCOPE_SECONDS = 1500
+VM_EXERCISE_CONTROLLER_SECONDS = 1980
+VM_EXERCISE_WATCHDOG_SECONDS = VM_EXERCISE_CONTROLLER_SECONDS + 20
+VM_EXERCISE_SCOPE_SECONDS = VM_EXERCISE_WATCHDOG_SECONDS + 10
 SCOPERE = r'/[^\s]+/hermes-testb-five-[a-f0-9]{16}\.scope'
 NS = ('net', 'mnt', 'pid', 'uts', 'cgroup', 'ipc')
+
+
+def vm_seconds(exercise, factor=None, cap=timing.MAX_RUN_SECONDS):
+    factor = timing.factor() if factor is None else factor
+    base = VM_EXERCISE_CONTROLLER_SECONDS if exercise else VM_CONTROLLER_SECONDS
+    scope = min((base + 30) * factor, cap)
+    return scope - 30 * factor, scope - 10 * factor, scope
 
 
 class Hold(RuntimeError):
@@ -196,18 +209,18 @@ def exercise_modules(harness):
     return (*VM_EXERCISE_MODULES, *sorted(extra))
 
 
-def bind_source(run, commit, tree, backend='oci', *, exercise=None, pins=None):
+def bind_source(run, commit, tree, backend='oci', *, exercise=None, pins=None, factor=1):
     need(all(re.fullmatch(r'[0-9a-f]{40}', x) for x in (commit, tree)), 'LITERAL_COMMIT_AND_TREE_REQUIRED')
     need(exercise is None or (exercise == VM_EXERCISE and backend == 'vm'), 'VM_EXERCISE_MODE')
     need(pins is None or (exercise == VM_EXERCISE and type(pins) is dict and all(
          type(k) is str and type(v) is str and re.fullmatch(r'[a-f0-9]{64}', v) for k,v in pins.items())), 'VM_EXERCISE_PINS')
     pins = {} if pins is None else pins
     def git(*args):
-        return sp.check_output([*GIT, *args], env=GIT_ENV, timeout=30)
+        return sp.check_output([*GIT, *args], env=GIT_ENV, timeout=30 * factor)
     need(git('rev-parse', f'{commit}^{{commit}}', f'{commit}^{{tree}}').decode().split() == [commit, tree], 'SOURCE_PAIR')
     staged = run/'harness'
     staged.mkdir(mode=0o700)
-    names = ('launcher.py', 'native.py', 'observe.py') if backend == 'oci' else VM_HARNESS
+    names = ('launcher.py', 'vm_timing.py', 'native.py', 'observe.py') if backend == 'oci' else VM_HARNESS
     if exercise:
         names += exercise_modules(pins)
     for name in names:
@@ -225,7 +238,7 @@ def bind_source(run, commit, tree, backend='oci', *, exercise=None, pins=None):
         (staged/name).chmod(0o400)
     archive = run/'candidate.tar'
     with archive.open('xb') as out:
-        sp.run([*GIT, 'archive', '--format=tar', commit], env=GIT_ENV, stdout=out, timeout=45, check=True)
+        sp.run([*GIT, 'archive', '--format=tar', commit], env=GIT_ENV, stdout=out, timeout=45 * factor, check=True)
     archive.chmod(0o400)
     save(run/'source.json', {'commit': commit, 'tree': tree, 'archiveSha256': digest(archive), 'backend': backend,
                             'exercise': exercise, 'harnessOverlay': pins,
@@ -249,19 +262,25 @@ def pulse(run):
     new.replace(run/'pulse.json')
 
 
-def scope_command(work, name, mode, backend, exercise=None):
+def scope_command(work, name, mode, backend, exercise=None, *, factor=None, cap=timing.MAX_RUN_SECONDS):
     need(backend in ('oci', 'vm'), 'UNKNOWN_BACKEND')
     need(exercise is None or (exercise == VM_EXERCISE and backend == 'vm' and mode == 'test-b'), 'VM_EXERCISE_MODE')
     if backend == 'vm':
         need(mode == 'test-b', 'VM_TEST_B_ONLY')
-        limits = ['CPUQuota=500%', 'MemoryHigh=3G', 'MemoryMax=4G', 'MemorySwapMax=0', 'TasksMax=96',
-                  f'RuntimeMaxSec={VM_EXERCISE_SCOPE_SECONDS if exercise else VM_SCOPE_SECONDS}s', 'TimeoutStopSec=5s']
-        timeout = f'{VM_EXERCISE_WATCHDOG_SECONDS if exercise else VM_WATCHDOG_SECONDS}s'
+        factor = timing.factor() if factor is None else factor
+        controller, watchdog, scope = vm_seconds(bool(exercise), factor, cap)
+        need(controller > 0, 'VM_RUN_BUDGET')
+        scoped_env = {timing.KEY: str(factor), 'TESTB_VM_CONTROLLER_SECONDS': str(controller)}
+        limits = ['CPUQuota=500%', f'MemoryHigh={VM_CAPS["memory.high"]}', f'MemoryMax={VM_CAPS["memory.max"]}',
+                  f'MemorySwapMax={VM_CAPS["memory.swap.max"]}', f'TasksMax={VM_CAPS["pids.max"]}', 'Delegate=pids',
+                  f'RuntimeMaxSec={scope}s', f'TimeoutStopSec={5 * factor}s']
+        timeout = f'{watchdog}s'
         # The VM controller can see the outer watcher/creator and starts bwrap
         # inside the same scope. The guest creator itself sees no host fabric.
         isolation = []
         entry = work/'harness/vm.py'
     else:
+        scoped_env = {}
         limits = ['CPUQuota=600%', 'MemoryHigh=10G', 'MemoryMax=12G', 'MemorySwapMax=512M']
         timeout = '12m'
         isolation = ['/usr/bin/unshare', '-Urnm', '--propagation', 'private',
@@ -270,11 +289,13 @@ def scope_command(work, name, mode, backend, exercise=None):
     return ['/usr/bin/systemd-run', '--user', '--scope', '--collect', '--quiet', '--unit='+name,
             '-p', 'OOMPolicy=stop', *(arg for limit in limits for arg in ('-p', limit)),
             '--', '/usr/bin/nice', '-n', '10', '/usr/bin/timeout', '--foreground', timeout, *isolation,
-            '/usr/bin/env', '-i', *(f'{k}={v}' for k,v in {**ENV, 'HOME': str(work/'home'), 'TMPDIR': str(work/'tmp')}.items()),
+            '/usr/bin/env', '-i', *(f'{k}={v}' for k,v in {**ENV, **scoped_env, 'HOME': str(work/'home'), 'TMPDIR': str(work/'tmp')}.items()),
             '/usr/bin/python3', '-Bs', entry, work, mode]
 
 
 def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
+    started = time.monotonic()
+    factor = timing.host_factor() if backend == 'vm' else 1
     need(backend != 'vm' or mode == 'test-b', 'VM_TEST_B_ONLY')
     need(exercise is None or (exercise == VM_EXERCISE and backend == 'vm' and mode == 'test-b'), 'VM_EXERCISE_MODE')
     need(pins is None or exercise is not None, 'VM_EXERCISE_PINS')
@@ -299,7 +320,7 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
                 owner.update(exercise=exercise, nonce=os.urandom(16).hex())
         save(run/'owner.json', owner)
         save(run/'host-before.json', {'watch': WATCH, 'lock': LOCK_ID, 'gateway': before})
-        bind_source(run, commit, tree, backend, exercise=exercise, pins=pins)
+        bind_source(run, commit, tree, backend, exercise=exercise, pins=pins, factor=factor)
         kernel_guard()
         pulse(run)
         for d in ('home', 'tmp'):
@@ -308,7 +329,13 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
         for var in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'):
             if var in os.environ:
                 env[var] = os.environ[var]
-        argv = scope_command(run, name, mode, backend, exercise)
+        cap = timing.MAX_RUN_SECONDS - int(time.monotonic() - started + .999999)
+        argv = scope_command(run, name, mode, backend, exercise, factor=factor, cap=cap)
+        if backend == 'vm':
+            controller, watchdog, scope = vm_seconds(bool(exercise), factor, cap)
+            save(run/'timing.json', {'TCG_SLOWDOWN': factor, 'hostKvmPresent': Path('/dev/kvm').exists(),
+                                     'controllerSeconds': controller, 'watchdogSeconds': watchdog,
+                                     'scopeSeconds': scope, 'runCapSeconds': timing.MAX_RUN_SECONDS})
         interrupted = False
         def interrupt(*_):
             nonlocal interrupted

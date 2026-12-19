@@ -53,12 +53,63 @@ class PanelTests(unittest.TestCase):
             self.assertEqual(session.request('GET', f'/api/cascade/rebuild/operations/{lost}/journal', expect=200), {})
             self.assertEqual(wire.call_count, 3)
 
+    def test_health_failure_exports_real_log_files_before_cleanup(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, Mock
+
+        with tempfile.TemporaryDirectory() as d:
+            runtime = Path(d)
+            app = runtime/'app'
+            app.mkdir()
+            starts = []
+            def launch(argv, **options):
+                child = Mock(pid=42, stdin=io.BytesIO())
+                child.poll.return_value = None
+                child.wait.return_value = 0
+                child.terminate.side_effect = lambda: setattr(child.poll, 'return_value', 0)
+                if 'serve' in argv:
+                    options['stdout'].write(b'old\n'*30 + b'live\n'*199 + b'Error: fixture-secret\n')
+                return child
+            def observe_log(name, data):
+                self.assertEqual(starts[-1], 'HEALTH')
+                if name != 'health-ps':
+                    self.assertTrue((runtime/'state'/f'{name}.log').is_file())
+                captured[name] = data
+            def fake_listeners(ports):
+                # The first and final maps have no listener; the Mongo probe
+                # sees just the original child after the fake service starts.
+                return {p: [42] if len(ports) == 1 else [] for p in ports}
+            redis = MagicMock()
+            redis.__enter__.return_value.makefile.return_value.__enter__.return_value.readline.return_value = b'+PONG\r\n'
+            captured = {}
+            bootstrap = SimpleNamespace(returncode=0, stdout=b'{"replicaId":"000000000000000000000001"}', stderr=b'bootstrap evidence\n')
+            def fake_run(argv, **options):
+                if argv[0] == '/usr/bin/ps':
+                    self.assertNotIn('args', argv[-1])
+                    self.assertEqual(options['timeout'], 3)
+                    return SimpleNamespace(returncode=0, stdout=b'PID TID STAT COMM\n42 42 R node\n')
+                return bootstrap
+            with patch.object(panel.sp, 'Popen', side_effect=launch), patch.object(panel.sp, 'run', side_effect=fake_run), \
+                 patch.object(panel, 'listeners', side_effect=fake_listeners), patch.object(panel, 'owned'), \
+                 patch.object(panel.socket, 'create_connection', return_value=redis), \
+                 patch.object(panel, 'request', side_effect=ConnectionRefusedError), \
+                 patch.object(panel, 'health_deadline', side_effect=lambda now, end: now+.03), \
+                 patch.object(panel.secrets, 'token_hex', return_value='fixture-secret'):
+                with self.assertRaisesRegex(panel.Refusal, 'PANEL_TIMEOUT_HEALTH_NO_LISTENER'):
+                    panel.probe(runtime, {}, '1'*32, app=app, progress=starts.append, report_log=observe_log)
+            self.assertEqual(starts[-1], 'CLEANUP')
+            self.assertFalse((runtime/'state').exists())
+            self.assertEqual(captured['panel'], b'live\n'*199 + b'Error: [redacted]\n')
+            self.assertIn(b'bootstrap evidence', captured['bootstrap'])
+            self.assertIn(b'42 42 R node', captured['health-ps'])
+
     def test_health_window_starts_after_bootstrap_and_reserves_post_health_time(self):
-        # Prior TCG attempt entered HEALTH at ~202s and expired at ~230s.
-        self.assertEqual(panel.health_deadline(202, 370), 292)
-        self.assertEqual(panel.health_deadline(270, 370), 345)
+        self.assertEqual(panel.HEALTH_SECONDS, 90)
+        self.assertEqual(panel.health_deadline(215, 880), 305)
+        self.assertEqual(panel.health_deadline(235, 1610), 325)
+        self.assertEqual(panel.health_deadline(820, 880), 855)
         with self.assertRaisesRegex(RuntimeError, 'PANEL_TIMEOUT_HEALTH'):
-            panel.health_deadline(346, 370)
+            panel.health_deadline(856, 880)
 
     def test_mongo_initiate_has_its_own_budget_and_is_not_retried(self):
         # Simulate a cold guest where replica initialization exceeds the
@@ -70,11 +121,12 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { runInNewContext } = require('node:vm');
 const source = readFileSync(process.argv[1], 'utf8');
+const factor = Number(process.argv[2]);
 const commands = [];
 let error = '', closes = 0, exitCode = 0;
 const input = { member: '127.0.0.1:27157', set: 'testb_fixture' };
 class MongoClient {
-    constructor(_url, options) { assert.equal(options.timeoutMS, 4500); }
+    constructor(_url, options) { assert.equal(options.timeoutMS, 4500 * factor); }
     async connect() {}
     async close() { closes++; }
     db() { return this; }
@@ -94,7 +146,7 @@ function load(key) {
     if (key === 'mongodb') return { MongoClient };
     assert.fail('loaded panel models before Mongo joined');
 }
-const proc = { argv: ['node', process.argv[1], 'bootstrap'], cwd: () => '/fixture',
+const proc = { argv: ['node', process.argv[1], 'bootstrap'], cwd: () => '/fixture', env: { TCG_SLOWDOWN: String(factor) },
     stderr: { write: text => { error += text; } }, stdout: { write: () => assert.fail('lost command granted readiness') },
     set exitCode(code) { exitCode = code; } };
 runInNewContext(source, { process: proc, require(name) {
@@ -103,16 +155,18 @@ runInNewContext(source, { process: proc, require(name) {
     return require(name);
 } });
 setImmediate(() => {
-    assert.deepEqual(commands, [['hello', null], ['replSetInitiate', 45000]]);
+    assert.deepEqual(commands, [['hello', null], ['replSetInitiate', 45000 * factor]]);
     assert.equal(error, 'INITIATE_TIMEOUT');
     assert.equal(exitCode, 1);
     assert.equal(closes, 1);
 });
 '''
-        result = sp.run([seed.INPUTS['bin/node'], '-e', script, src], env=l.ENV,
-                        capture_output=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertEqual(result.stdout, b'')
+        for factor in (1, 8):
+            with self.subTest(factor=factor):
+                result = sp.run([seed.INPUTS['bin/node'], '-e', script, src, str(factor)], env=l.ENV,
+                                capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertEqual(result.stdout, b'')
 
     def test_poweroff_interrupts_stalled_panel_worker_and_reaps_original_child(self):
         nonce = 'a'*32
