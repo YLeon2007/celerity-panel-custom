@@ -201,7 +201,7 @@ def validate(plan, witness, faults, ppp):
          type(plan.portal_restart) is bool and 3 <= plan.dwell_seconds <= 300 and 1 <= limits.read <= 20 and
          1 <= limits.apply_wire <= 180 and limits.apply_wire + 3 * limits.read < min(limits.add, limits.remove) and
          3 <= limits.cut <= MAX_CUT_SECONDS and limits.recover > plan.dwell_seconds + 2 and
-         limits.remaining_after_baseline <= vm_panel.MAX_PANEL_SECONDS, 'BUDGET')
+         limits.remaining_after_baseline <= vm_panel.MAX_EXERCISE_SECONDS, 'BUDGET')
     need(isinstance(ppp.substrate, dict) and type(ppp.source) is bytes and hexstr(ppp.digest, 64), 'PPP_INPUT')
 
 

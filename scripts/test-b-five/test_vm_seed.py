@@ -59,11 +59,14 @@ class VMSeedTests(unittest.TestCase):
             staged.mkdir()
             out.mkdir()
             (work/'vm-passwd').write_bytes(vm.SANDBOX_PASSWD)
-            for name in l.VM_HARNESS:
-                (staged/name).write_bytes((l.HERE/name).read_bytes())
+            names = (*l.VM_HARNESS, *l.VM_EXERCISE_MODULES)
+            for name in names:
+                raw = (l.HERE/name).read_bytes() if name != 'vm_fork_entry.py' else b'def run(session, context):\n    raise RuntimeError("fixture only")\n'
+                (staged/name).write_bytes(raw)
+            harness = {n: l.digest(staged/n) for n in names}
             outer = l.ns(fields=vm.VM_NS)
             args = vm.sandbox_args(work, out, {'vmHostNamespaces': outer, 'boot': l.boot()},
-                                  {'archiveSha256': l.digest(archive), 'harness': {n: l.digest(staged/n) for n in l.VM_HARNESS}})
+                                  {'archiveSha256': l.digest(archive), 'harness': harness})
             # Run the real builder with the VM's mount and route guards but never
             # enter inner(), whose only purpose is to dispatch QEMU guests.
             script = '''import sys,json
@@ -74,19 +77,29 @@ vm.host_routes()
 vm.check_sandbox_mounts()
 vm.l.verify(vm.Path(p.ARCHIVE),sys.argv[2])
 vm.l.verify(vm.Path(p.XRAY_ZIP), vm.PINS[p.XRAY_ZIP][1])
+harness=json.loads(sys.argv[3])
+vm.check_harness(harness, True)
+bad={**harness,'vm_fork_entry.py':'0'*64}
+try:
+    p.exercise_sources(bad,vm.l.HERE)
+except vm.l.Hold as exc:
+    assert str(exc)=='VM_EXERCISE_SOURCE_PIN:vm_fork_entry.py'
+else:
+    raise AssertionError('changed exercise source pin was admitted')
+exercise=p.exercise_sources(harness,vm.l.HERE)
 tracked={}
 payload=vm.WORK/'panel.zip'
 plan=vm.panel_seed.build(payload,vm.Path(p.ARCHIVE),
      {name: vm.Path('/panel-input')/name for name in vm.panel_seed.INPUTS}, vm.l.HERE,vm.gate)
 relay=vm.WORK/'relay.tar'
 relay_plan=p.relay_debs(relay, {name: p.RELAY_ROOT/name for name in p.RELAY_PINS},vm.gate)
-data=p.prepare(vm.WORK,vm.Path(p.ARCHIVE),vm.Path(p.XRAY_ZIP),tracked,vm.gate,panel=payload,relay=relay)
+data=p.prepare(vm.WORK,vm.Path(p.ARCHIVE),vm.Path(p.XRAY_ZIP),tracked,vm.gate,panel=payload,relay=relay,exercise=exercise)
 payload.unlink()
 relay.unlink()
 for seed in data.values(): seed['disk']=seed['disk'].name
 vm.l.save(vm.WORK/'fixture-seeds.json', {'data':data, 'inodes':list(tracked.values()), 'panel':plan, 'relay':relay_plan})
 '''
-            result = sp.run([*args[:args.index('--')+1], vm.PY, '-Bs', '-c', script, json.dumps(outer), l.digest(archive)],
+            result = sp.run([*args[:args.index('--')+1], vm.PY, '-Bs', '-c', script, json.dumps(outer), l.digest(archive), json.dumps(harness)],
                             capture_output=True, timeout=60, env=l.ENV)
             self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
             receipt = l.load(out/'fixture-seeds.json')
@@ -126,9 +139,18 @@ vm.l.save(vm.WORK/'fixture-seeds.json', {'data':data, 'inodes':list(tracked.valu
                     known = dict(line.split(' ', 1) for line in (private/'known_hosts').read_text().splitlines())
                     self.assertEqual(l.digest(root/str(g.PANEL_PAYLOAD).lstrip('/')), receipt['panel']['payloadSha256'])
                     self.assertEqual(l.digest(root/str(g.PANEL_WORKER).lstrip('/')), l.digest(staged/'vm_panel.py'))
+                    installed = root/str(g.EXERCISE_ROOT).lstrip('/')
+                    pinned = set(('launcher.py', 'vm_fabric.py', *l.VM_EXERCISE_MODULES))
+                    self.assertEqual({path.name for path in installed.iterdir()}, pinned)
+                    for name in pinned:
+                        self.assertEqual(l.digest(installed/name), harness[name])
+                        self.assertEqual(stat.S_IMODE((installed/name).stat().st_mode), 0o400)
+                    self.assertEqual(l.digest(root/str(g.LAC_DEBS).lstrip('/')), receipt['relay']['archiveSha256'])
                 else:
                     self.assertFalse((private/'known_hosts').exists() or (private/'client').exists())
                     self.assertNotIn('panel_payload', manifest['files'])
+                    self.assertFalse((root/str(g.EXERCISE_ROOT).lstrip('/')).exists())
+                    self.assertFalse((root/str(g.LAC_DEBS).lstrip('/')).exists())
                 relay = root/str(g.RELAY_DEBS).lstrip('/')
                 if role == 'R1':
                     self.assertEqual(l.digest(relay), manifest['files']['relay_debs'][1])

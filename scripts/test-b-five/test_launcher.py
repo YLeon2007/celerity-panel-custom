@@ -1,13 +1,48 @@
 """Offline guard/receipt regression tests, not guest acceptance."""
 import os
 from pathlib import Path
+import subprocess as sp
+import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import launcher as l
 
 
 class LauncherTests(unittest.TestCase):
+    def test_vm_activation_stages_only_explicit_harness_pins_over_exact_commit_archive(self):
+        commit, tree = sp.check_output([*l.GIT, 'rev-parse', 'HEAD', 'HEAD^{tree}'], env=l.GIT_ENV, text=True).split()
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            here = root/'worktree-inputs'
+            here.mkdir()
+            for filename in (*l.VM_HARNESS, *l.VM_EXERCISE_MODULES):
+                (here/filename).write_bytes(b'# fixture worktree harness projection\n')
+            pins = {path.name:l.digest(path) for path in here.iterdir()}
+            entry = here/'vm_fork_entry.py'
+            entry.write_bytes(b'# changed after operator pin\n')
+            refusal, run = root/'refusal', root/'staged'
+            refusal.mkdir()
+            run.mkdir()
+            with patch.object(l,'HERE',here):
+                with self.assertRaisesRegex(l.Hold, 'VM_EXERCISE_PIN:vm_fork_entry.py'):
+                    l.bind_source(refusal, commit, tree, 'vm', exercise=l.VM_EXERCISE, pins=pins)
+                self.assertFalse((refusal/'candidate.tar').exists())
+                pins[entry.name] = l.digest(entry)
+                l.bind_source(run, commit, tree, 'vm', exercise=l.VM_EXERCISE, pins=pins)
+            source = l.load(run/'source.json')
+            self.assertEqual((source['commit'], source['tree']), (commit, tree))
+            self.assertEqual(source['harness'], pins)
+            self.assertEqual(source['harnessOverlay'], pins)
+            self.assertEqual((run/'harness'/entry.name).read_bytes(), entry.read_bytes())
+            with tarfile.open(run/'candidate.tar') as archive:
+                name = 'scripts/test-b-five/launcher.py'
+                blob = archive.extractfile(name)
+                self.assertIsNotNone(blob)
+                assert blob is not None
+                self.assertEqual(blob.read(), sp.check_output([*l.GIT, 'show', f'{commit}:{name}'], env=l.GIT_ENV))
+
     def test_roster_is_five_roles_not_four_and_client(self):
         self.assertEqual(tuple(l.ROLES), ('P', 'R1', 'R2', 'A', 'B'))
         self.assertEqual(len(set(l.ROLES.values())), 5)

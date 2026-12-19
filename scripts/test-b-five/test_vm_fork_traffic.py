@@ -1,0 +1,190 @@
+"""TEST witness contracts plus opt-in native controls; no VM launches."""
+import asyncio
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from uuid import uuid4
+import zipfile
+
+import vm_fork_traffic as v
+import subscriber_flow as sf
+import test_subscriber_native as donor
+
+HERE=Path(__file__).resolve().parent
+
+
+class Contracts(unittest.TestCase):
+    def test_targets_are_fixed_and_distinct_on_both_exits(self):
+        self.assertEqual(v.ADDRESSES['P'], '10.77.57.2')
+        self.assertEqual(set(v.EXIT_ROLES), {'A', 'B'})
+        self.assertEqual(tuple(v.LANES), ('geo', 'default'))
+        self.assertEqual(len({row[0] for row in v.LANES.values()}), 2)
+        self.assertEqual(len({row[1] for row in v.LANES.values()}), 2)
+        for name, addr in v.LANES.values():
+            self.assertTrue(name.endswith('.invalid'))
+            self.assertRegex(addr, r'^192\.0\.0\.5[23]$')
+
+    def test_closed_fixed_ssh(self):
+        for role in ('R1', 'R2', 'A', 'B'):
+            command = v.ssh_command(role)
+            self.assertIn('StrictHostKeyChecking=yes', command)
+            self.assertEqual(command[-2], 'root@'+v.ADDRESSES[role])
+            self.assertRegex(command[-1], r'^exec /usr/bin/python3 -IBu -c ')
+        for bad in ('P', 'localhost', 'A; id', '10.77.57.6'):
+            with self.assertRaises(v.Refused):
+                v.ssh_command(bad)
+
+    def test_timestamp_not_rounded(self):
+        self.assertEqual(v.timestamp('2026-12-19T12:00:00.001Z') -
+                         v.timestamp('2026-12-19T12:00:00.000Z'), 1_000_000)
+        for text in ('2026-12-19T12:00:00Z', '2026-12-19T12:00:00.1Z',
+                     '2026-02-31T12:00:00.001Z'):
+            with self.assertRaises((v.Refused, ValueError)):
+                v.timestamp(text)
+
+    def test_closed_observation_windows(self):
+        opening = {'epoch': [22, '11'], 'log': [1, 2], 'offset': 9}
+        self.assertEqual(v.window_mark(opening, dict(opening, offset=11, data='d28=')), b'wo')
+        for row in [dict(opening, offset=11, data='d28=', epoch=[22, '12']),
+                    dict(opening, offset=11, data='d28=', log=[1,3]),
+                    dict(opening, offset=11, data='d28=\n'),
+                    dict(opening, offset=11, data='d28AAAA='),
+                    dict(opening, offset=8, data='')]:
+            with self.assertRaises(v.Refused):
+                v.window_mark(opening, row)
+
+
+def native(parent,xray,node,archive,work):
+    assert os.readlink('/proc/self/ns/net')!=parent
+    assert [r['ifname'] for r in json.loads(donor.run(donor.IP,'-j','link'))]==['lo']
+    assert all(json.loads(donor.run(donor.IP,'-j',family,'route'))==[] for family in ('-4','-6'))
+    donor.run(donor.IP,'link','set','lo','up')
+    for _,addr in v.LANES.values():
+        donor.run(donor.IP,'addr','add',addr+'/32','dev','lo')
+    assert v.digest(xray.read_bytes())==sf.XRAY_SHA256
+    (work/'assets').mkdir()
+    with zipfile.ZipFile(archive) as z:
+        assert v.digest(z.read('xray'))==sf.XRAY_SHA256
+        for name in ('geoip.dat','geosite.dat'):
+            (work/'assets'/name).write_bytes(z.read(name))
+    (work/'hosts').write_text(''.join(f'{addr} {name}\n' for name,addr in v.LANES.values()))
+    (work/'nsswitch.conf').write_text('hosts: files\n')
+    uid=str(uuid4()); email='test-subscriber'
+    trust,material=v.certificates(work,time.monotonic()+7)
+    certs={lane:(work/(lane+'.pem'),work/(lane+'.key')) for lane in v.LANES}
+    recipe=(HERE/'test_subscriber_fixture.cjs').read_text()
+    # Fixture inputs only: stock plain VLESS P configuration and domain-only
+    # Geo, as in baseline.prepare. No rewrite of any composed profile.
+    recipe=recipe.replace("Object.assign(nodes[0].xray, { security: 'tls', tlsSource: 'manual', manualCert: cert, manualKey: key });",
+                          "nodes[0].port = 443; nodes[0].xray.inboundTag = 'vless-in';")
+    recipe=recipe.replace("assert.equal(serving.P.inbounds.find(i => i.tag === 'client-1').settings.clients[0].flow, 'xtls-rprx-vision');",'')
+    recipe=recipe.replace("['full:probe-a.fixture.invalid', 'full:geo.fixture.invalid']", "['full:geo.fixture.invalid']")
+    recipe=recipe.replace("geoip: ['198.51.100.42/32', '198.51.100.52/32']",'geoip: []')
+    recipe=recipe.replace("{ host: 'probe-a.fixture.invalid', address: '198.51.100.42' }", "{ host: 'geo.fixture.invalid' }")
+    recipe=recipe.replace("{ host: 'probe-b.fixture.invalid', address: '198.51.100.43' }", "{ host: 'default.fixture.invalid' }")
+    os.chdir(HERE)
+    inputs=json.dumps({'parent':parent,'uid':uid,'cert':'','key':''})
+    exact=json.loads(donor.run(node,'-e',recipe,data=inputs))
+    # The loopback donor shares one kernel; use a distinct configured stock
+    # P port so its wildcard wouldn't collide with either origin's HTTPS 443.
+    fixture=json.loads(donor.run(node,'-e',recipe.replace('nodes[0].port = 443','nodes[0].port = 18001'),data=inputs))
+    # One rootless netns and five local bwrap children: only role addresses
+    # and manager/SSH aren't genuine VM inputs. The stock config, binary,
+    # TLS, origin's ss tuple, and independent access lines are native.
+    v.ADDRESSES.update({r:f'127.0.0.{i}' for i,r in enumerate(sf.ROLES,1)})
+    setattr(v,'XRAY',str(xray))
+    rt=v.load_controller((HERE/'../../src/services/rebuildPathControllerRuntime.py').read_bytes())
+    group={'balancerTag':fixture['balancer'],'paths':[{'tag':t} for t in fixture['hops']['portal_egress']]}
+    class DonorLogin(v.Login):
+        def config(self,socks):
+            cfg=super().config(socks)
+            cfg['outbounds'][0]['settings']['vnext'][0]['port']=18001
+            return cfg
+    login=DonorLogin(uid,email)
+    login.check(exact['serving']['P'])
+    with ExitStack() as stack:
+        sources={r:donor.syntax_and_start(work,xray,fixture['serving'][r],r,stack) for r in sf.ROLES}
+        for p,tags in zip((19001,19002,19003),(fixture['hops']['portal_egress'],*fixture['hops']['relay_egress'])):
+            donor.until(lambda: all(t in donor.run(xray,'api','lso',f'--server=127.0.0.1:{p}') for t in tags),'registration')
+        def marks():
+            result={}
+            for role,src in sources.items():
+                inc,out=v.project_profile(fixture['serving'][role]); m=src.mark()
+                result[role]={'epoch':list(m.generation[:2]),'in':inc,'out':out,
+                              'owners':v.listeners(src.pid,{r[0] for r in inc})}
+            return result
+        pid=sources['P'].pid
+        api,_=v.rpc_info(pid,19001,None,rt,time.monotonic()+3)
+        assert isinstance(api,dict)
+        missing='rebuild-simple-fork-'+'f'*24
+        try:
+            assert v.rpc_info(pid,19001,None,rt,time.monotonic()+3,absent=missing)[0] is None
+        except v.Refused as exc:
+            observed=subprocess.run([xray,'api','bi','--server=127.0.0.1:19001','-t=1',missing],capture_output=True,timeout=2)
+            raise AssertionError((observed.returncode,observed.stdout,observed.stderr)) from exc
+        count=0
+        for relay,override in (('R1',None),('R2',group['paths'][1]['tag'])):
+            if override:
+                donor.run(xray,'api','bo','--server=127.0.0.1:19001','-b',group['balancerTag'],override)
+            assert v.rpc_info(pid,19001,group,rt,time.monotonic()+3)[0]==override
+            for role,lane in (('A','geo'),('B','default')):
+                with ExitStack() as origins:
+                    origin=v.Origins(role,certs,origins); origins.callback(origin.cancel)
+                    # Stock controller's HTTPS verifier sees the intended exit
+                    # succeed and the other exact name/CA receive non-200.
+                    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); ctx.load_verify_locations(cadata=trust)
+                    ix=(0 if relay=='R1' else 2)
+                    for n,(name,_) in enumerate(v.LANES.values()):
+                        observed=asyncio.run(rt.probe_https(fixture['probePorts'][ix+n],name,context=ctx))
+                        if observed is not (list(v.LANES)[n]==lane):
+                            raise AssertionError((role,lane,n,observed,{r:Path(s.path).read_text().splitlines()[-4:]
+                                                                       for r,s in sources.items()}))
+                    wrong=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    assert not asyncio.run(rt.probe_https(fixture['probePorts'][ix+(lane=='default')],v.LANES[lane][0],context=wrong))
+                    name,addr=v.LANES[lane]; leaf=v.digest(ssl.PEM_cert_to_DER_cert(material[lane][0]))
+                    from simple_fork_scenario import Target
+                    dest=v.Destination(Target(name,leaf),addr,24101+count); nonce=uuid4().hex
+                    before={r:source.mark() for r,source in sources.items()}; observed=marks()
+                    end=time.monotonic()+6
+                    origin.arm(lane,dest.port,nonce,sources[role].pid,end)
+                    with sf.subscriber(xray,login,end) as socks:
+                        assert sf.https(socks,dest,nonce,trust,end)==leaf
+                    receipt=origin.finish(nonce,end)
+                    assert receipt['pid']==sources[role].pid
+                    accepted=sf.OriginReceipt(**receipt)
+                    def sample():
+                        access={r:sf.access_evidence(s.window(before[r]),dest) for r,s in sources.items()}
+                        return v.attributed(observed,access,accepted)
+                    assert donor.until(sample,'native route logs')==('P',relay,role)
+                    count+=1
+    assert count==4 and not donor.run(donor.SS,'-Hltn')
+    print('PASS 4 native guest-shape subscriber routes; real bi/lso; stock TLS health and wrong-exit/wrong-trust controls; zero listeners')
+
+
+class Native(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('TEST_SUBSCRIBER_XRAY') and os.getenv('TEST_FORK_XRAY_ARCHIVE'),'opt-in stock pins')
+    def test_native_stock_routes(self):
+        xray=os.environ['TEST_SUBSCRIBER_XRAY']; archive=os.environ['TEST_FORK_XRAY_ARCHIVE']
+        node=shutil.which('node'); assert node and os.environ.get('TMPDIR')
+        with tempfile.TemporaryDirectory(prefix='testb-vm-fork-traffic-') as directory:
+            out=subprocess.run(['/usr/bin/unshare','-Urn','--fork','--kill-child=SIGKILL',sys.executable,'-B',__file__,
+                                '_native',os.readlink('/proc/self/ns/net'),xray,node,archive,directory],
+                               capture_output=True,text=True,timeout=60)
+            print(out.stdout,end=''); self.assertEqual(out.returncode,0,out.stderr)
+            self.assertIn('PASS 4 native guest-shape subscriber routes;',out.stdout)
+
+
+if __name__ == '__main__':
+    if len(sys.argv)==7 and sys.argv[1]=='_native':
+        os.umask(0o077)
+        native(sys.argv[2],Path(sys.argv[3]),sys.argv[4],Path(sys.argv[5]),Path(sys.argv[6]))
+    else:
+        unittest.main()

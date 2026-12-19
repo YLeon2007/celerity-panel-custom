@@ -1,8 +1,12 @@
 """Offline lifecycle and guard regressions; simulated QEMU replies are not evidence."""
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
 from pathlib import Path
+import socket
+import subprocess as sp
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -18,6 +22,171 @@ from vm_fabric import mac
 
 
 class VMTests(unittest.TestCase):
+    @patch.object(vm, 'gate')
+    def test_original_fabric_rpc_refuses_wrong_port_replay_and_releases_on_unwind(self, _gate):
+        nonce = '1'*32
+        carrier = dict(dialer='R1', listener='P', port=25101, linkId='2'*24, listenerProofSha256='3'*64)
+        def frame(seq, op, **payload):
+            return dict(nonce=nonce, seq=seq, op=op, **payload)
+        with vm.Fabric() as fabric:
+            with vm.FaultBridge(fabric, nonce, time.monotonic()+5) as bridge:
+                with self.assertRaisesRegex(l.Hold, 'VM_FAULT_CARRIER'):
+                    bridge.handle(frame(1, 'cut', carrier={**carrier, 'port': 25102}, seconds=2))
+                self.assertIsNone(fabric._cut)
+            with vm.FaultBridge(fabric, nonce, time.monotonic()+5) as bridge:
+                first = bridge.handle(frame(1, 'cut', carrier=carrier, seconds=2))['result']
+                self.assertTrue(first['active'])
+                self.assertEqual(first['port'], 25101)
+                with self.assertRaisesRegex(l.Hold, 'VM_FAULT_FRAME'):
+                    bridge.handle(frame(1, 'restore', carrier=carrier))
+            self.assertIsNone(fabric._cut)
+            self.assertFalse(bridge.receipts[0]['active'])
+            self.assertTrue(bridge.unwound)
+
+    def test_activation_cannot_use_old_readiness_verb_or_unseeded_portal(self):
+        with self.assertRaisesRegex(RuntimeError, 'ACTIVATION_COMMAND'):
+            guest.activation_args(b'PANEL '+b'0'*32+b' 300', {'role': 'P', 'files': {}})
+        with self.assertRaisesRegex(RuntimeError, 'ACTIVATION_COMMAND'):
+            guest.activation_args(b'ACTIVATE {}', {'role': 'R1', 'files': {}})
+
+    @patch.object(vm, 'gate')
+    def test_staged_invocation_joins_real_serial_to_original_fabric_but_holds_without_native_case(self, _gate):
+        rows, vms = self.live()
+        runtime, seeds = self.runtime(rows)
+        nonce, payload_sha = '9'*32, 'a'*64
+        host_boot = str(uuid.uuid4())
+        for i, seed in enumerate(seeds.values(), 1):
+            seed['diskSha256'] = str(i)*64
+        relay = {'role': 'R1', 'archiveSha256': 'b'*64}
+        plan = {'payloadSha256': payload_sha}
+        entry = b'''def run(session, context):
+    import hashlib, json
+    import simple_fork_scenario as s
+    assert context.roles['P']['boot'] == context.substrate['ssh']['P']['boot']
+    assert context.relay['archiveSha256'] == 'b'*64
+    def keep(row):
+        raw = json.dumps(row).encode(); pin = hashlib.sha256(raw).hexdigest()
+        context.retain(pin, raw)
+        return pin
+    carriers=[]
+    for i, (dialer, listener, port) in enumerate((('R1','P',25101),('A','R1',25103),('B','R1',25102)),1):
+        link = str(i)*24; addr = context.roles[listener]['address']
+        in_tag,out_tag = 'rebuild-rp-egress-'+link[-8:], 'rebuild-rp-ingress-'+link[-8:]
+        proof = keep({'kind':'listener','challenge':'c'*32,'linkId':link,'leg':[port,in_tag,out_tag],
+                      'listener':{'owners':{str(port):[addr,51]},'in':[[port,in_tag,addr]]},
+                      'dialer':{'out':[[addr,port,out_tag]]}})
+        carriers.append(s.Carrier(dialer,listener,port,link,proof))
+    enrolled = keep({'kind':'enrollment','challenge':'c'*32,'roles':{},'marks':{},'nativeApiSha256':'d'*64,'noBalancerReply':'fixture',
+                     'controllerPin':'d'*64,'controllerProbe':{},'originReadiness':{}})
+    context.arm(s.Enrollment('c'*32, tuple(carriers), 10, enrolled, True))
+    assert len(context.faults.snapshot()) == 5
+    for row in carriers:
+        with context.faults.cut_carrier(row.dialer,row.listener,row.port,seconds=2) as read:
+            assert read()['active'] and read()['active']
+        assert not read()['active']
+    context.record({'kind':'hold','phase':'no-native-case','private':'not exported'})
+    raise RuntimeError('SIMPLE_FORK_BASELINE_TEST_WITHOUT_NATIVE')
+'''
+        child_source = '''import json, os, pathlib, sys, types
+sys.path.insert(0, sys.argv[1]); import vm_guest as g, vm_panel as panel
+g.EXERCISE_ROOT = pathlib.Path(sys.argv[2]); g.EXERCISE_SOURCE_UID = os.geteuid()
+request, manifest = sys.argv[3].encode(), json.loads(sys.argv[4]); data = g.activation_args(request, manifest)
+nonce = data['nonce']
+def emit(raw):
+    sys.stdout.buffer.write(raw); sys.stdout.buffer.flush()
+from vm import ACTIVATION_PHASES
+for label in ACTIVATION_PHASES[1:ACTIVATION_PHASES.index('CLEANUP')]:
+    emit(f'PANEL_PHASE {nonce} {label}\\n'.encode())
+try:
+    g.run_activation(panel,data,manifest,types.SimpleNamespace(check=lambda: 10),
+                     g.WorkerRPC(nonce,emit,sys.stdin.buffer,lambda: False),emit)
+except RuntimeError as exc:
+    assert str(exc) == 'SIMPLE_FORK_BASELINE_TEST_WITHOUT_NATIVE', str(exc)
+    emit(g.serial_frame('PANEL_CASE_HOLD', {'nonce':nonce,'reason':str(exc)}))
+else:
+    raise AssertionError('fixture must HOLD, not claim a native case')
+emit(f'PANEL_PHASE {nonce} CLEANUP\\n'.encode())
+emit(g.serial_frame('PANEL',{'nonce':nonce,'boot':data['roles']['P']['boot'],
+     'payloadSha256':manifest['files']['panel_payload'][1],'status':'HOLD','reason':'PANEL_EXERCISE_FAILED',
+     'waits':{},'disposed':True}))
+'''
+        peer, serial = socket.socketpair()
+        with tempfile.TemporaryDirectory() as d, peer, serial, serial.makefile('rwb', buffering=0) as wire, vm.Fabric() as fabric:
+            root = Path(d)
+            path = root/'vm_fork_entry.py'
+            path.write_bytes(entry)
+            path.chmod(0o400)
+            manifest = {'role':'P', 'files': {'panel_payload':[1,payload_sha], 'lac_debs':[1,relay['archiveSha256']],
+                guest.SOURCE_PREFIX+path.name:[len(entry),l.digest(path)]}}
+            peer.settimeout(.2)
+            vms[0]['socket'], vms[0]['buffer'] = peer, b''
+            def start(nonce, seconds, request):
+                return sp.Popen([sys.executable, '-IB', '-c', child_source, str(l.HERE), str(root), request.decode(), json.dumps(manifest)],
+                                stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0, start_new_session=True)
+            def supervise():
+                command = wire.readline(guest.SERIAL_LIMIT).rstrip(b'\n')
+                command_data = guest.activation_args(command, manifest, runtime['challenge'])
+                self.assertEqual(command_data['hostBoot'], host_boot)
+                stop = guest.supervise_panel(wire, serial.sendall, command, manifest, runtime['challenge'])
+                self.assertEqual(stop, b'POWEROFF')
+                serial.sendall(b'POWERDOWN\n')
+            with patch.object(guest, 'start_panel', side_effect=start) as start_mock, patch.object(vm, 'WORK', root), \
+                 ThreadPoolExecutor(1) as pool, vm.FaultBridge(fabric, nonce, time.monotonic()+20) as bridge:
+                future = pool.submit(supervise)
+                try:
+                    reply = vm.qualify_panel(vms, rows, plan, time.monotonic()+50,
+                                            activation=(seeds, runtime, relay, host_boot), bridge=bridge)
+                    self.assertEqual(reply['status'], 'HOLD')
+                    candidate = l.load(root/'activation-receipt.json')
+                    self.assertIsNone(candidate['case'])
+                    self.assertEqual(candidate['reason'], 'SIMPLE_FORK_BASELINE_TEST_WITHOUT_NATIVE')
+                    self.assertEqual(len(bridge.receipts), 3)
+                    self.assertIsNone(fabric._cut)
+                    self.assertEqual(len(list((root/'native-evidence').iterdir())), 4)
+                    with self.assertRaisesRegex(l.Hold, 'VM_FAULT_LISTENER_EVIDENCE'):
+                        vm.check_listener_evidence({**bridge.spent[0], 'listenerProofSha256':bridge.spent[1]['listenerProofSha256']},
+                                                   root/'native-evidence')
+                    self.assertNotIn('not exported', (root/'activation-progress.jsonl').read_text())
+                    peer.sendall(b'POWEROFF\n')
+                    vm.powerdown_ack(vms[0], time.monotonic()+3)
+                    future.result(timeout=3)
+                    start_mock.assert_called_once()
+                finally:
+                    peer.shutdown(socket.SHUT_RDWR)
+
+    def test_original_disposal_joins_real_creator_waits_and_removes_only_bound_media(self):
+        script = '''import socket,sys
+s=socket.socket(fileno=int(sys.argv[1]))
+assert s.recv(64) == b'POWEROFF\\n'
+s.sendall(b'POWERDOWN\\n')
+print('reboot: Power down',flush=True)
+'''
+        with tempfile.TemporaryDirectory() as d, patch.object(vm, 'WORK', Path(d)):
+            vms, overlays, seeds = [], {}, {}
+            try:
+                for role in l.ROLES:
+                    for extension, tracked in (('qcow2', overlays), ('seed', seeds)):
+                        path = Path(d)/(role+'.'+extension)
+                        path.touch()
+                        tracked[path] = l.ident(path.lstat())
+                    peer, child = socket.socketpair()
+                    with child, (Path(d)/(role+'.console')).open('wb') as out:
+                        proc = sp.Popen([sys.executable, '-IB', '-c', script, str(child.fileno())], stdout=out,
+                                        pass_fds=(child.fileno(),), stdin=sp.DEVNULL)
+                    peer.settimeout(.2)
+                    vms.append(dict(role=role, proc=proc, socket=peer, buffer=b'',
+                                    qmp=Path(d)/(role+'.qmp'), serial=Path(d)/(role+'.serial')))
+                receipt = vm.dispose(vms, overlays, seeds, True)
+                self.assertTrue(vm.clean_disposal(receipt))
+                self.assertTrue(all(not path.exists() for path in (*overlays,*seeds)))
+                self.assertEqual(receipt, l.load(Path(d)/'waits.json'))
+            finally:
+                for row in vms:
+                    row['socket'].close()
+                    if row['proc'].poll() is None:
+                        row['proc'].kill()
+                    row['proc'].wait(timeout=3)
+
     def test_vm_selection_is_test_only_and_has_independent_limits(self):
         work = Path('/owned')
         name = 'hermes-testb-five-0123456789abcdef.scope'

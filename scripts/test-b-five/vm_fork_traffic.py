@@ -1,0 +1,987 @@
+"""Native simple-fork witness for the original, root P VM panel worker.
+
+Inside that worker, enter provision(original_boot_rows, gate=panel.check,
+retain=write_evidence, controller_source=exact_candidate_runtime_bytes).
+Before launching the stock panel, use probe_environment() for its *TEST-only*
+C3_REBUILD_SIMPLE_FORK_PROBES value. The yielded fixture exposes geo_target and
+default_target for baseline.prepare; after capture_snapshot, bind(baseline,
+Login(...)) returns the scenario.Witness. Setup must use stock access logging on
+all cards and admit the disposable subscriber before publishing P's MAIN.
+Only the existing vm_guest.ssh_argv selects endpoints; no external address,
+remote command, config path, CA path or source is taken from a wire request.
+The owner retains the original VM/QEMU/fabric fence and must stop on any HOLD.
+"""
+from base64 import b64decode, b64encode
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from hashlib import sha256
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+import calendar
+import concurrent.futures as cf
+import json
+import os
+import re
+import select
+import shlex
+import signal
+import socket
+import ssl
+import stat
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import time
+from uuid import uuid4
+from typing import Protocol
+
+import subscriber_flow as sf
+
+ADDRESSES = dict(zip(sf.ROLES, (f'10.77.57.{i}' for i in range(2, 7))))
+EXIT_ROLES = ('A', 'B')
+REMOTE = ('R1', 'R2', *EXIT_ROLES)
+# Unassigned IETF protocol-assignment addresses, non-global; only exact /32
+# local aliases. The pinned stock geoip.dat PRIVATE contains all RFC 5737
+# blocks, but not these two addresses. Never change the stock PRIVATE guard.
+LANES = {'geo': ('geo.fixture.invalid', '192.0.0.52'),
+         'default': ('default.fixture.invalid', '192.0.0.53')}
+TUNNELS = range(25000, 25200)
+XRAY = '/usr/local/bin/xray'
+LOG = '/var/log/xray/access.log'
+API = 61000
+RUN = Path('/run/c3-testb')
+CA_BUNDLE = Path('/etc/ssl/certs/ca-certificates.crt')
+CONTROL_CONFIG = Path('/etc/c3-path-controller/config.json')
+CONTROL_PROGRAM = CONTROL_CONFIG.with_name('controller.py')
+CONTROL_STATUS = Path('/run/c3-path-controller/status.json')
+CONTROLLER_PIN = 'c27fa23866aa4add1a666389c66088c04ffe3d742723bd7157f3efa6ded42222'
+MAX_FRAME = 400 * 1024
+BOOT = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
+PEM = re.compile(r'-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n')
+KEY = re.compile(r'-----BEGIN PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END PRIVATE KEY-----\n')
+ENV = {'LC_ALL': 'C', 'GOMAXPROCS': '2', 'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'}
+
+
+class Refused(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class Destination:
+    target: 'TargetLike'
+    address: str
+    port: int
+
+    def __post_init__(self):
+        need((self.target.host,self.address) in LANES.values() and matches(sf.SHA,self.target.tls_sha256) and
+             type(self.port) is int and self.port in sf.ORIGIN_PORTS, 'DESTINATION_SCOPE')
+
+    @property
+    def endpoint(self):
+        return self.address,self.port
+
+
+class TargetLike(Protocol):
+    @property
+    def host(self) -> str: ...
+    @property
+    def tls_sha256(self) -> str: ...
+
+
+def need(ok, code):
+    if not ok:
+        raise Refused('SIMPLE_FORK_TRAFFIC_' + code)
+
+
+def clean(fn):
+    from functools import wraps
+    @wraps(fn)
+    def call(*a, **kw):
+        try:
+            return fn(*a, **kw)
+        except Refused:
+            raise
+        except (OSError, ValueError, TypeError, KeyError, IndexError, EOFError, sp.SubprocessError,
+                sf.Refused) as exc:
+            # Only the fixed subscriber reasons are safe; never include a raw SSH or Xray failure.
+            suffix = str(exc).removeprefix('TEST_SUBSCRIBER_') if isinstance(exc, sf.Refused) else ''
+            raise Refused('SIMPLE_FORK_TRAFFIC_' + (suffix if re.fullmatch('[A-Z_]{1,35}', suffix)
+                                                     else 'NATIVE_IO')) from None
+    return call
+
+
+def encode(obj):
+    return (json.dumps(obj, sort_keys=True, separators=(',', ':'), allow_nan=False)+'\n').encode('ascii')
+
+
+def decode(buf):
+    def fields(items):
+        result = dict(items)
+        need(len(result) == len(items), 'DUPLICATE_FIELD')
+        return result
+    return json.loads(buf, object_pairs_hook=fields)
+
+
+def digest(buf):
+    return sha256(buf).hexdigest()
+
+
+def b64(buf):
+    return b64encode(buf).decode('ascii')
+
+
+def matches(pattern, text):
+    return type(text) is str and re.fullmatch(pattern, text) is not None
+
+
+def left(deadline):
+    remaining = deadline-time.monotonic()
+    need(remaining > 0, 'DEADLINE')
+    return remaining
+
+
+def run(argv, end, *, data=None, pass_fds=(), check=True):
+    result = sp.run(argv, input=data, stdin=sp.DEVNULL if data is None else None,
+                    capture_output=True, timeout=left(end), env=ENV, pass_fds=pass_fds)
+    need(not check or result.returncode == 0 and not result.stderr, 'NATIVE_COMMAND')
+    return result
+
+
+def readfile(path, maximum):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(f.fileno())
+        need(stat.S_ISREG(st.st_mode) and st.st_size <= maximum, 'FILE_TYPE')
+        data = f.read(maximum+1)
+        _verify_read(path, st, data, maximum)
+    return data, st
+
+
+def _version(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _verify_read(path, st, data, maximum):
+    need(data is not None and len(data) <= maximum and
+         _version(os.stat(path, follow_symlinks=False)) == _version(st), 'FILE_GENERATION')
+
+
+def guest(row, end):
+    role = row['role']
+    need(role in ADDRESSES and os.geteuid() == 0 and
+         Path('/proc/1/comm').read_text().strip() == 'systemd' and
+         os.stat('/').st_dev == os.stat('/dev/vda1').st_rdev and
+         Path('/proc/sys/kernel/random/boot_id').read_text().strip() == row['boot'] and
+         Path('/sys/class/dmi/id/product_uuid').read_text().strip().lower() == row['dmi'], 'GUEST_EPOCH')
+    manifest = decode(readfile(RUN/'manifest.json', 65536)[0])
+    need(manifest['role'] == role and manifest['mac'] == row['mac'], 'GUEST_SEED')
+    addresses = decode(run(['/usr/sbin/ip', '-j', 'address', 'show', 'dev', 'test0'], end).stdout)
+    need(len(addresses) == 1 and addresses[0]['address'] == row['mac'] and
+         [(v['family'],v['local'],v['prefixlen']) for v in addresses[0]['addr_info']] ==
+         [('inet',ADDRESSES[role],24)], 'PRIVATE_FABRIC')
+    for family in ('-4', '-6'):
+        routes = decode(run(['/usr/sbin/ip', '-j', family, 'route', 'show', 'table', 'all'], end).stdout)
+        need(all(r.get('dst') not in ('default', '0.0.0.0/0', '::/0') and
+                 not r.keys() & {'gateway','via','nhid','nexthops','encap','newdst'} for r in routes), 'PRIVATE_ROUTE')
+
+
+def service(unit, end):
+    fields = ('ActiveState','SubState','MainPID','InvocationID','NeedDaemonReload','ControlPID','Job')
+    raw = run(['/usr/bin/systemctl','show','--all',*('-p'+k for k in fields),'--',unit], end).stdout
+    lines = [line.split('=', 1) for line in raw.decode('ascii').splitlines()]
+    result = dict(lines)
+    need(len(lines) == len(fields) and result.keys() == set(fields) and result['ControlPID'] == '0' and
+         result['Job'] in ('', '0') and result['NeedDaemonReload'] == 'no' and
+         matches(r'0|[1-9][0-9]{0,9}', result['MainPID']), 'UNIT_STATE')
+    return result
+
+
+def proc_epoch(pid):
+    row = Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+    need(row[0] != 'Z' and row[19].isdigit(), 'PROCESS_EPOCH')
+    return [pid, row[19]]
+
+
+def sockets(pid):
+    result = set()
+    for fd in Path(f'/proc/{pid}/fd').iterdir():
+        try:
+            entry = os.readlink(fd)
+        except FileNotFoundError:
+            continue
+        if matches(r'socket:\[[1-9][0-9]*\]', entry):
+            result.add(int(entry[8:-1]))
+    return result
+
+
+def listeners(pid, ports):
+    hits = {p: [] for p in ports}
+    for table in ('tcp','tcp6'):
+        for row in Path('/proc/net',table).read_text().splitlines()[1:]:
+            f = row.split(); hexaddr, hexport = f[1].split(':'); port = int(hexport,16)
+            if port not in hits or f[3] != '0A':
+                continue
+            native = bytes.fromhex(hexaddr)
+            packed = b''.join(int.from_bytes(native[i:i+4], 'big').to_bytes(4,sys.byteorder)
+                              for i in range(0,len(native),4))
+            import ipaddress
+            addr = ipaddress.ip_address(packed)
+            hits[port].append([str(getattr(addr,'ipv4_mapped',None) or addr),int(f[9])])
+    own = sockets(pid)
+    need(all(len(rows) == 1 and rows[0][1] in own for rows in hits.values()), 'LISTENER_OWNER')
+    return {str(k): rows[0] for k, rows in hits.items()}
+
+
+_BINARY_PINS = {}
+
+
+def binary(pid):
+    installed = os.stat(XRAY, follow_symlinks=False)
+    with open(f'/proc/{pid}/exe','rb') as f:
+        inode = os.fstat(f.fileno())
+        token = _version(inode)
+        need(stat.S_ISREG(inode.st_mode) and token == _version(installed), 'XRAY_LIVE_EXE')
+        pin = _BINARY_PINS.get(token)
+        if pin is None:
+            from hashlib import file_digest
+            pin = file_digest(f,'sha256').hexdigest()
+            _BINARY_PINS[token] = pin
+        need(pin == sf.XRAY_SHA256 and _version(os.fstat(f.fileno())) == token, 'XRAY_PIN')
+    return pin
+
+
+def window_mark(opening, current):
+    need(type(current) is dict and current.keys() == opening.keys() | {'data'} and
+         all(current[k] == v for k,v in opening.items() if k != 'offset') and
+         type(current['offset']) is int and 0 <= current['offset']-opening['offset'] <= sf.MAX_LOG,
+         'LOG_EPOCH')
+    try:
+        data = b64decode(current['data'], validate=True)
+    except (ValueError,TypeError):
+        raise Refused('SIMPLE_FORK_TRAFFIC_LOG_ENCODING') from None
+    need(len(data) == current['offset']-opening['offset'] and b64(data) == current['data'], 'LOG_LENGTH')
+    return data
+
+
+def project_profile(config):
+    incoming, outgoing = [], []
+    for row in config['inbounds']:
+        if row['protocol']!='vless':
+            continue
+        clients = row.get('settings', {}).get('clients', [])
+        if not any('reverse' in client for client in clients):
+            continue
+        need(row['port'] in TUNNELS and len(clients)==1 and
+             matches(r'rebuild-rp-egress-[0-9a-f]{8}', clients[0].get('reverse',{}).get('tag')), 'REVERSE_INBOUND')
+        incoming.append([row['port'], clients[0]['reverse']['tag'],row.get('listen','0.0.0.0')])
+    for row in config['outbounds']:
+        settings = row.get('settings',{})
+        rev = settings.get('reverse',{}).get('tag')
+        if not rev:
+            continue
+        need(row['protocol']=='vless' and settings['port'] in TUNNELS and settings['address'] in ADDRESSES.values()
+             and matches(r'rebuild-rp-ingress-[0-9a-f]{8}',rev), 'REVERSE_OUTBOUND')
+        outgoing.append([settings['address'],settings['port'],rev])
+    return incoming, outgoing
+
+
+def snapshot(role, end, offset=None, login=None):
+    is_exit = role in EXIT_ROLES
+    unit = 'xray-bridge.service' if is_exit else 'xray.service'
+    profile = '/usr/local/etc/'+unit.removesuffix('.service')+'/config.json'
+    opening = service(unit,end)
+    if role == 'R2' and opening['ActiveState'] == 'inactive':
+        need(opening['MainPID'] == '0' and service(unit,end) == opening and offset in (None,0), 'IDLE_UNIT')
+        mark = {'epoch':[0,'0'],'invocation':opening['InvocationID'],'profile':None,'log':None,'offset':0,
+                'in':[],'out':[],'owners':{}}
+        return mark if offset is None else dict(mark,data='')
+    pid = int(opening['MainPID']); epoch = proc_epoch(pid)
+    need(opening['ActiveState']=='active' and opening['SubState']=='running' and pid > 1 and
+         matches(sf.NONCE,opening['InvocationID']) and opening['InvocationID'] != '0'*32, 'RUNNING_UNIT')
+    binary(pid)
+    argv = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+    need(argv == [XRAY.encode(), b'run', b'-config', profile.encode(), b''], 'SERVING_ARGV')
+    raw, meta = readfile(profile, 4*1024*1024); config = decode(raw)
+    need(config['log'].get('access') == LOG and config['log'].get('loglevel') != 'none', 'STOCK_ACCESS_UNAVAILABLE')
+    inbound,outbound = project_profile(config)
+    ports = {row[0] for row in inbound}
+    if role == 'P':
+        ports.update((443, API))
+        if login is not None:
+            login.check(config)
+    owners = listeners(pid, ports)
+    log = sf.AccessLog(LOG,pid)
+    logmark = log.mark()
+    need(list(logmark.generation[:2]) == epoch, 'LOG_OWNER_EPOCH')
+    logid = list(logmark.generation[2:]); log_owns = False
+    for fd in Path(f'/proc/{pid}/fd').iterdir():
+        try:
+            fdstat = fd.stat()
+            log_owns |= logid == [fdstat.st_dev, fdstat.st_ino]
+        except FileNotFoundError:
+            continue
+    need(log_owns, 'LOG_FD_OWNER')
+    mark = {'epoch':epoch,'invocation':opening['InvocationID'],'profile':digest(raw),'log':logid,
+            'offset':logmark.offset,'in':inbound,'out':outbound,'owners':owners}
+    if offset is not None:
+        need(type(offset) is int and 0 <= offset <= logmark.offset, 'LOG_OFFSET')
+        data = log.window(sf.LogMark(logmark.generation,offset))
+        mark.update(data=b64(data), offset=offset+len(data))
+    need(proc_epoch(pid)==epoch and service(unit,end)==opening and
+         _version(os.stat(profile,follow_symlinks=False))==_version(meta), 'SERVING_EPOCH')
+    return mark
+
+
+def timestamp(text):
+    need(matches(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z',text), 'CLOCK_FORMAT')
+    dt = datetime.fromisoformat(text[:-1]+'+00:00')
+    return calendar.timegm(dt.utctimetuple())*10**9 + dt.microsecond*1000
+
+
+def rpc_info(pid, port, group, rt, end, *, absent=None):
+    need(listeners(pid,{port})[str(port)][0] == '127.0.0.1', 'API_LOOPBACK')
+    binary(pid)
+    with open(f'/proc/{pid}/exe','rb') as f:
+        need(_version(os.fstat(f.fileno())) == _version(os.stat(XRAY,follow_symlinks=False)), 'XRAY_LIVE_EXE')
+        tag=group['balancerTag'] if group else absent
+        result = run([f'/proc/self/fd/{f.fileno()}','api','bi' if tag else 'lso',
+                      f'--server=127.0.0.1:{port}','-t=1',*([tag] if tag else [])],
+                     end,pass_fds=(f.fileno(),),check=absent is None)
+    if absent is not None:
+        reply=result.stdout+result.stderr
+        need(result.returncode!=0 and re.fullmatch(
+            rb'failed to get health information: rpc error: code = Unknown desc = '
+            rb"(?:(?:app/router: )?cannot find tag|balancer '"+re.escape(absent.encode('ascii'))+rb"' not found)\n",reply),
+            'ROUTING_RPC_PREFLIGHT')
+        return None,reply
+    need(0 < len(result.stdout) <= 16384, 'API_REPLY')
+    return (rt.parse_override(result.stdout,group) if group else decode(result.stdout)), result.stdout
+
+
+@dataclass(frozen=True, repr=False)
+class Login:
+    """Exact pre-enrolled named stock VLESS account on P, no session/cookie."""
+    uuid: str
+    email: str
+    tls: sf.Subscriber | None = None
+
+    def check(self, config):
+        need(matches(BOOT,self.uuid) and type(self.email) is str and 0 < len(self.email) <= 160, 'SUBSCRIBER_LOGIN')
+        row, = (r for r in config['inbounds'] if r.get('tag')=='vless-in')
+        flow = 'xtls-rprx-vision' if self.tls is not None else ''
+        security = 'tls' if self.tls is not None else 'none'
+        clients = [r for r in row['settings']['clients'] if r.get('id')==self.uuid or r.get('email')==self.email]
+        need(len(clients)==1 and clients[0].get('id')==self.uuid and clients[0].get('email')==self.email and
+             clients[0].get('flow','')==flow and clients[0].get('level',0)==0 and row['protocol']=='vless' and
+             row['port']==443 and row['streamSettings'].get('network') in ('tcp','raw') and
+             row['streamSettings'].get('security','none')==security and row['settings']['decryption']=='none', 'SUBSCRIBER_PROFILE')
+        if self.tls is not None:
+            need(self.tls.address==ADDRESSES['P'] and self.tls.port==443 and self.tls.uuid==self.uuid and
+                 self.tls.encryption=='none', 'SUBSCRIBER_TLS_PIN')
+
+    def config(self, socks):
+        # The TEST baseline selects stock non-TLS VLESS on the private Ethernet.
+        # This does not downgrade a TLS inbound: check() requires the exact live
+        # profile and the inner end-to-end origin always verifies CA, name and DER.
+        need(matches(BOOT,self.uuid) and type(socks) is int and 1024<=socks<=65535,'VLESS_CLIENT_INPUT')
+        user={'id':self.uuid,'encryption':'none'}
+        stream={'network':'tcp','security':'none'}
+        if self.tls is not None:
+            need(sf.fixture_host(self.tls.server_name) and isinstance(self.tls.trust_pem,str) and
+                 0<len(self.tls.trust_pem)<=32768,'VLESS_TLS_INPUT')
+            user['flow']='xtls-rprx-vision'
+            stream.update(security='tls',tlsSettings={'serverName':self.tls.server_name,'disableSystemRoot':True,
+                'alpn':['h2','http/1.1'],'certificates':[{'usage':'verify','certificate':self.tls.trust_pem.strip().splitlines()}]})
+        return {'log':{'loglevel':'warning'},'inbounds':[{'listen':'127.0.0.1','port':socks,'tag':'test-socks',
+                 'protocol':'socks','settings':{'auth':'noauth','udp':False}}],
+                'outbounds':[{'protocol':'vless','tag':'test-vless','settings':{'vnext':[
+                    {'address':ADDRESSES['P'],'port':443,'users':[user]}]},'streamSettings':stream}]}
+
+
+@contextmanager
+def temporary_bytes(path, update, limit=1024*1024):
+    old, original = readfile(path,limit)
+    need(original.st_uid==0 and original.st_gid==0 and original.st_nlink==1 and
+         not original.st_mode & 0o022, 'FIXTURE_PREIMAGE')
+    new = update(old)
+    def replace(data):
+        with tempfile.NamedTemporaryFile(dir=path.parent,prefix='.testb-',delete=False) as f:
+            pending = Path(f.name)
+            try:
+                f.write(data); f.flush(); os.fchmod(f.fileno(),stat.S_IMODE(original.st_mode)); os.fsync(f.fileno())
+                os.replace(pending,path)
+            finally:
+                pending.unlink(missing_ok=True)
+    replace(new)
+    try:
+        verified, installed = readfile(path,limit)
+        need(verified==new, 'FIXTURE_WRITE')
+        yield
+    finally:
+        current, final = readfile(path,limit)
+        need(current==new and _version(final)==_version(installed), 'FIXTURE_CLEANUP_CAS')
+        replace(old)
+        need(readfile(path,limit)[0]==old, 'FIXTURE_RESTORE')
+
+
+def certificates(tmp,end):
+    openssl = '/usr/bin/openssl'
+    ca = tmp/'ca.pem'; cakey = tmp/'ca.key'
+    def cmd(*argv):
+        need(run([openssl,*argv],end,check=False).returncode == 0, 'TEST_CERTIFICATE')
+    keygen = ('-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256','-noenc')
+    cmd('req','-x509',*keygen,'-days','1','-subj','/CN=TEST B fork isolated only',
+        '-addext','basicConstraints=critical,CA:TRUE,pathlen:0','-addext','keyUsage=critical,keyCertSign,cRLSign',
+        '-keyout',cakey,'-out',ca)
+    result = {}
+    for lane,(name,_) in LANES.items():
+        cert,key,csr,ext = (tmp/(lane+s) for s in ('.pem','.key','.csr','.ext'))
+        ext.write_text('basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:'+name+'\n')
+        cmd('req',*keygen,'-subj','/CN='+name,'-keyout',key,'-out',csr)
+        cmd('x509','-req','-in',csr,'-CA',ca,'-CAkey',cakey,'-set_serial','0x'+uuid4().hex,
+            '-days','1','-extfile',ext,'-out',cert)
+        cmd('verify','-no-CApath','-no-CAstore','-CAfile',ca,'-verify_hostname',name,cert)
+        result[lane] = [cert.read_text(),key.read_text()]
+    return ca.read_text(), result
+
+
+def probe_environment():
+    # Controller targets use the name itself: a literal would bypass the
+    # stock domain-only Geo rule. End-user downloads use separate TCP ports.
+    return {'C3_REBUILD_SIMPLE_FORK_PROBES': encode({k:{'host':v[0]} for k,v in LANES.items()}).decode().strip()}
+
+
+def local_origin(address,port):
+    sock = socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        sock.bind((address,port)); sock.listen(8)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def probe_response(conn, context, name, allowed):
+    """Separate controller HTTPS listener: wrong exit gets a verified 421, never 200."""
+    end = time.monotonic()+.8
+    try:
+        with conn:
+            conn.settimeout(left(end))
+            with context.wrap_socket(conn,server_side=True) as tls:
+                request = f'GET / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n'.encode('ascii')
+                if sf._read(tls,len(request),end)==request:
+                    sf._send(tls,b'HTTP/1.1 '+(b'200 OK' if allowed else b'421 Misdirected Request')+
+                             b'\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',end)
+    except (OSError, sf.Refused, Refused):
+        pass  # failed/foreign health traffic is never returned as a receipt
+
+
+class Origins:
+    def __init__(self,role,files,stack):
+        self.role,self.files,self.stack = role,files,stack
+        self.stop,self.armed = threading.Event(),None
+        self.pool = stack.enter_context(cf.ThreadPoolExecutor(max_workers=6))
+        for lane,(name,address) in LANES.items():
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(*files[lane])
+            ctx.set_servername_callback(lambda _s,sni,_ctx,n=name: None if sni==n else ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME)
+            server = stack.enter_context(local_origin(address,443))
+            server.settimeout(.10)
+            self.pool.submit(self._probe,server,ctx,name,(role=='A')==(lane=='geo'))
+        stack.callback(self.stop.set)
+
+    def _probe(self, server, ctx, name, allowed):
+        while not self.stop.is_set():
+            try:
+                conn,_ = server.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            # Each fixed target has its own worker; the grouped probes are independent.
+            probe_response(conn,ctx,name,allowed)
+
+    def arm(self,lane,port,nonce,pid,end):
+        need(self.armed is None and lane in LANES and matches(sf.NONCE,nonce) and
+             type(pid) is int and pid>1, 'ORIGIN_ARM')
+        name,address = LANES[lane]; cert,key = self.files[lane]
+        # The isolated exit doesn't import the panel's scenario runner.
+        target = SimpleNamespace(host=name, tls_sha256=digest(ssl.PEM_cert_to_DER_cert(cert.read_text())))
+        dest = Destination(target,address,port)
+        listener = local_origin(address,port)
+        cancel = threading.Event()
+        def receive():
+            with listener:
+                while not cancel.is_set():
+                    if select.select([listener],[],[],min(.025,left(end)))[0]:
+                        return sf.receive(listener,dest,nonce,cert,key,{self.role:pid},end)
+            return None
+        self.armed = (nonce,cancel,self.pool.submit(receive))
+        return {'ready':nonce,'pid':pid,'target':[address,port]}
+
+    def finish(self,nonce,end):
+        armed = self.armed
+        if armed is None or armed[0]!=nonce:
+            raise Refused('SIMPLE_FORK_TRAFFIC_ORIGIN_JOIN')
+        _,cancel,worker = armed
+        cancel.set()
+        row = worker.result(timeout=left(end))
+        self.armed = None
+        return asdict(row) if row is not None else None
+
+    def cancel(self):
+        if self.armed is not None:
+            self.armed[1].set()
+
+
+@contextmanager
+def exit_fixture(role,materials,end):
+    need(role in EXIT_ROLES and materials.keys()==LANES.keys(), 'EXIT_FIXTURE')
+    with ExitStack() as stack:
+        temp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='fork-origins-',dir=RUN)))
+        def hosts(old):
+            need(not any(name.encode() in old for name,_ in LANES.values()), 'HOSTS_PREEXIST')
+            return old.rstrip(b'\n')+b'\n'+b''.join(f'{a} {n}\n'.encode() for n,a in LANES.values())
+        def nss(old):
+            need(len(re.findall(rb'^hosts:.*$',old,re.M))==1, 'NSS_HOSTS')
+            return re.sub(rb'^hosts:.*$',b'hosts: files',old,flags=re.M)
+        stack.enter_context(temporary_bytes(Path('/etc/hosts'),hosts))
+        stack.enter_context(temporary_bytes(Path('/etc/nsswitch.conf'),nss))
+        files = {}
+        for lane,(name,address) in LANES.items():
+            cert,key = materials[lane]
+            need(matches(PEM,cert) and matches(KEY,key) and max(map(len,(cert,key)))<=8192, 'CERT_INPUT')
+            crt,keyfile = temp/(lane+'.pem'),temp/(lane+'.key')
+            for file,body in ((crt,cert),(keyfile,key)):
+                with os.fdopen(os.open(file,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600),'w') as f:
+                    f.write(body)
+            files[lane] = (crt,keyfile)
+            ip = '/usr/sbin/ip'
+            run([ip,'addr','add',address+'/32','dev','lo'],end)
+            stack.callback(lambda a=address: run([ip,'addr','del',a+'/32','dev','lo'],time.monotonic()+2))
+            route, = decode(run([ip,'-4','-j','route','get',address],end).stdout)
+            need(route.get('type')=='local' and route['dev']=='lo' and route['dst']==address, 'ORIGIN_ROUTE')
+            host = run(['/usr/bin/getent','ahostsv4',name],end).stdout.splitlines()
+            need(host and all(line.split()[0].decode()==address for line in host), 'ORIGIN_FILES_ONLY')
+        origin = Origins(role,files,stack)
+        stack.callback(origin.cancel)
+        yield origin
+
+
+# The SSH string is independent of role, nonce, material and operation. Static
+# local, seed-pinned Python bytes are packed once; no supplied code/path/command
+# appears in the typed protocol thereafter.
+_BOOTSTRAP = """import base64,json,sys,types
+line=sys.stdin.buffer.readline(400*1024+1)
+assert len(line)<=400*1024 and line.endswith(b'\\n')
+frame=json.loads(line)
+for name in ('subscriber_flow','vm_fork_traffic'):
+    mod=types.ModuleType(name)
+    sys.modules[name]=mod
+    exec(compile(base64.b64decode(frame.pop(name),validate=True),name,'exec'),mod.__dict__)
+mod.remote(frame)
+"""
+
+
+def ssh_command(role):
+    need(role in REMOTE, 'SSH_ROLE')
+    from vm_guest import ssh_argv
+    return [*ssh_argv(role), 'exec '+shlex.join(['/usr/bin/python3','-IBu','-c',_BOOTSTRAP])]
+
+
+def emit(row):
+    data = encode(row)
+    need(len(data)<=MAX_FRAME, 'FRAME_LIMIT')
+    sys.stdout.buffer.write(data); sys.stdout.buffer.flush()
+
+
+def remote(frame):
+    """Fixed finite guest worker. stdin EOF and lease both dispose the origins."""
+    os.umask(0o077)
+    row,lease,nonce,materials = (frame[k] for k in ('boot','lease','nonce','materials'))
+    role = row['role']
+    need(set(frame)=={'boot','lease','nonce','materials'} and role in REMOTE and
+         type(lease) is int and 1<=lease<=800 and matches(sf.NONCE,nonce), 'REMOTE_FRAME')
+    def stop(*_):
+        raise Refused('SIMPLE_FORK_TRAFFIC_GUEST_LEASE')
+    signal.signal(signal.SIGALRM,stop); signal.alarm(lease+2)
+    lease_end = time.monotonic()+lease
+    try:
+        with ExitStack() as stack:
+            guest(row, min(lease_end,time.monotonic()+15))
+            origin = (stack.enter_context(exit_fixture(role,materials,min(lease_end,time.monotonic()+15)))
+                      if role in EXIT_ROLES else None)
+            emit({'ready':nonce,'role':role,'boot':row['boot'],'dmi':row['dmi']})
+            opening = None
+            while True:
+                data = sys.stdin.buffer.readline(4097)
+                if not data:
+                    break
+                need(len(data)<=4096 and data.endswith(b'\n'), 'REMOTE_WIRE')
+                request = decode(data); op = request.get('op')
+                if request == {'op':'close'}:
+                    break
+                millis = request.get('ms')
+                need(type(millis) is int and 1<=millis<=20000,'REMOTE_DEADLINE')
+                end = min(lease_end,time.monotonic()+millis/1000)
+                guest(row,end)
+                if op == 'mark' and request.keys()=={'op','ms'}:
+                    opening = snapshot(role,end); result = opening
+                elif op == 'window' and request.keys()=={'op','ms'} and opening is not None:
+                    result = snapshot(role,end,opening['offset'])
+                elif op == 'arm' and origin is not None and request.keys()=={'op','ms','lane','port','nonce'}:
+                    if opening is None or proc_epoch(opening['epoch'][0])!=opening['epoch']:
+                        raise Refused('SIMPLE_FORK_TRAFFIC_ORIGIN_BRIDGE_EPOCH')
+                    result = origin.arm(request['lane'],request['port'],request['nonce'],opening['epoch'][0],end)
+                elif op == 'finish' and origin is not None and request.keys()=={'op','ms','nonce'}:
+                    result = origin.finish(request['nonce'],end)
+                else:
+                    need(False,'REMOTE_OPCODE')
+                emit({'result':result})
+        emit({'closed':nonce})
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc,Refused) else ''
+        emit({'refused':reason if matches(r'SIMPLE_FORK_TRAFFIC_[A-Z_]{1,38}',reason) else 'SIMPLE_FORK_TRAFFIC_REMOTE_IO'})
+        raise SystemExit(1) from None
+    finally:
+        signal.alarm(0)
+
+
+class Wire:
+    def __init__(self,role,gate):
+        self.role,self.gate,self.buf=role,gate,bytearray()
+        self.child=sp.Popen(ssh_command(role),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.DEVNULL,env=ENV)
+        assert self.child.stdin is not None and self.child.stdout is not None
+        self.input,self.output=self.child.stdin,self.child.stdout
+        self.closed=False
+        os.set_blocking(self.input.fileno(),False)
+
+    def _wait(self,fd,end,write,gate):
+        while True:
+            if gate:
+                self.gate()
+            read,wrote,_=select.select([] if write else [fd],[fd] if write else [],[],min(left(end),.20))
+            if read or wrote:
+                return
+
+    def send(self,obj,end,gate=True):
+        data=memoryview(encode(obj)); fd=self.input.fileno()
+        need(len(data)<=MAX_FRAME,'FRAME_LIMIT')
+        while data:
+            self._wait(fd,end,True,gate)
+            data=data[os.write(fd,data):]
+
+    def receive(self,end,gate=True):
+        fd=self.output.fileno()
+        while b'\n' not in self.buf:
+            self._wait(fd,end,False,gate)
+            data=os.read(fd,min(65536,MAX_FRAME+1-len(self.buf)))
+            need(data,'SSH_EOF'); self.buf.extend(data)
+            need(len(self.buf)<=MAX_FRAME,'FRAME_LIMIT')
+        line, _, rest = self.buf.partition(b'\n');self.buf=rest
+        result=decode(line)
+        if type(result) is dict and result.keys()=={'refused'} and matches(r'SIMPLE_FORK_TRAFFIC_[A-Z_]{1,38}',result['refused']):
+            raise Refused(result['refused'])
+        return result
+
+    def close(self,nonce):
+        if self.closed:
+            return
+        self.closed=True
+        try:
+            end=time.monotonic()+4
+            self.send({'op':'close'},end,False)
+            need(self.receive(end,False)=={'closed':nonce} and not self.buf,'SSH_CLEANUP_ACK')
+            need(self.child.wait(timeout=left(end))==0,'SSH_CLEANUP_WAIT')
+        finally:
+            self.input.close(); self.output.close()
+            try:
+                self.child.wait(timeout=.6)
+            except sp.TimeoutExpired:
+                self.child.kill(); self.child.wait(timeout=1)
+
+
+# Join the physical carrier from independently read serving dialer endpoint to
+# the listener config/tag AND the actual owner of that listener's socket.
+def edge(marks,dialer,listener):
+    want=ADDRESSES[listener]
+    dial=[(port,tag) for addr,port,tag in marks[dialer]['out'] if addr==want]
+    need(len(dial)<=1,'CARRIER_DIALER')
+    if not dial:
+        return None
+    port,ingress=dial[0]
+    hit=[(egress,bind) for p,egress,bind in marks[listener]['in'] if p==port]
+    need(len(hit)==1 and hit[0][0].split('-')[-1]==ingress.split('-')[-1] and
+         hit[0][1] in ('0.0.0.0',want) and marks[listener]['owners'][str(port)][0] in ('0.0.0.0','::',want),
+         'CARRIER_LISTENER')
+    return port, hit[0][0], ingress
+
+
+def link_id_ok(leg,expected_port,link_id):
+    return leg is not None and leg==(expected_port,'rebuild-rp-egress-'+link_id[-8:],'rebuild-rp-ingress-'+link_id[-8:])
+
+
+def attributed(marks,access,accepted):
+    need(set(access)==set(sf.ROLES) and all(len(v)<=1 for v in access.values()) and
+         sum(bool(access[k]) for k in ('R1','R2'))<=1 and sum(bool(access[k]) for k in EXIT_ROLES)<=1 and
+         accepted.gateway in EXIT_ROLES and accepted.pid==marks[accepted.gateway]['epoch'][0], 'FLOW_AMBIGUOUS')
+    if not access['P']:
+        return None
+    peer,_,tag,p_out=access['P'][0]
+    relays=[]
+    for role in ('R1','R2'):
+        leg=edge(marks,role,'P')
+        if leg and leg[1]==p_out:
+            relays.append((role,leg[2]))
+    need(tag=='vless-in' and len(relays)==1,'SUBSCRIBER_ROUTE')
+    relay,r_in=relays[0]; exit_role=accepted.gateway
+    need(not access['R2' if relay=='R1' else 'R1'] and not access['B' if exit_role=='A' else 'A'], 'UNEXPECTED_ROLE')
+    second=edge(marks,exit_role,relay)
+    need(second,'CARRIER_EXIT')
+    for role,tags in ((relay,(r_in,second[1])),(exit_role,(second[2],'freedom'))):
+        if access[role]:
+            need(access[role][0][0]==peer and access[role][0][2:]==tags,'FLOW_TAG_PEER')
+    return ('P',relay,exit_role) if access[relay] and access[exit_role] else None
+
+
+def route_read(rt, group_id,dwell,primary_tag,end):
+    portal=service('xray.service',end); pid=int(portal['MainPID']); ep=proc_epoch(pid)
+    controller=service('c3-path-controller.service',end); ctrl=int(controller['MainPID']); cp=proc_epoch(ctrl)
+    need(all(x['ActiveState']=='active' and x['SubState']=='running' and matches(sf.NONCE,x['InvocationID'])
+             for x in (portal,controller)), 'CONTROLLER_UNIT')
+    need(Path(f'/proc/{ctrl}/cmdline').read_bytes().split(b'\0')==
+         [b'/usr/bin/python3',b'-I',b'-B',b'-S',os.fsencode(CONTROL_PROGRAM),b'run',b''] and
+         os.path.samefile(f'/proc/{ctrl}/exe','/usr/bin/python3'), 'CONTROLLER_ARGV')
+    program, pm=readfile(CONTROL_PROGRAM,65536)
+    raw, cm=readfile(CONTROL_CONFIG,65536)
+    need(digest(program)==CONTROLLER_PIN and all(x.st_uid==0 and not x.st_mode&0o022 for x in (pm,cm)), 'CONTROLLER_PIN')
+    config=rt.config_for(rt.decode(raw)); group,=config['groups']; paths=group['paths']
+    need(config['apiPort']==API and group['groupId']==group_id and group['returnDelaySec']==dwell and
+         group['balancerTag']=='rebuild-simple-fork-'+group_id and group['probeHosts']==[v[0] for v in LANES.values()] and
+         [p['pathId'] for p in paths]==['primary','reserve'] and all(p['family']==4 for p in paths) and
+         paths[0]['tag']==primary_tag, 'CONTROLLER_SCOPE')
+    probe_ports=rt.group_probe_ports(group)
+    bindings=listeners(pid,{API,*probe_ports})
+    need(all(host=='127.0.0.1' for host,_ in bindings.values()),'PROBE_OWNER')
+    expected=[[bindings[str(API)][1],bindings[str(port)][1]] for port in probe_ports]
+    override,reply=rpc_info(pid,API,group,rt,end)
+    state, sm=readfile(CONTROL_STATUS,65536)
+    uid=os.stat(f'/proc/{ctrl}').st_uid
+    need(61184<=uid<=65519 and sm.st_uid==uid and stat.S_IMODE(sm.st_mode)==0o600 and sm.st_nlink==1,'STATUS_OWNER')
+    state=rt.decode(state)
+    need(set(state)=={'version','invocation','configSha256','groups'} and state['version']==1 and
+         state['invocation']==controller['InvocationID'] and state['configSha256']==digest(raw) and
+         set(state['groups'])=={group_id},'CONTROLLER_GENERATION')
+    sample=state['groups'][group_id]; status=sample['status']
+    need(sample.keys()=={'status','bindings'} and sample['bindings']==expected and
+         status.keys()=={'activeFamily','activePathId','lastSwitchAt','observedAt','paths','controller'} and
+         status['controller']=='running' and type(status['paths']) is list and len(status['paths'])==2 and
+         all(p.keys()=={'family','pathId','ok'} and p['family']==4 and p['pathId']==g['pathId'] and
+             type(p['ok']) is bool for p,g in zip(status['paths'],paths)), 'STATUS_SAMPLE')
+    active=status['activePathId']
+    need(active in (None,'primary','reserve') and status['activeFamily']==(4 if active else None), 'STATUS_PATH')
+    need(override==next((p['tag'] for p in paths if p['pathId']==active),None),'OVERRIDE_RACE')
+    observed,switched=map(timestamp,(status['observedAt'],status['lastSwitchAt']))
+    need(0<=time.time_ns()-observed<=5*10**9 and 0<switched<=observed and
+         service('xray.service',end)==portal and service('c3-path-controller.service',end)==controller and
+         proc_epoch(pid)==ep and proc_epoch(ctrl)==cp and listeners(pid,{API,*probe_ports})==bindings and
+         _version(CONTROL_CONFIG.stat())==_version(cm) and _version(CONTROL_PROGRAM.stat())==_version(pm), 'SELECTOR_EPOCH')
+    generation = {'portal':[ep,portal['InvocationID']], 'controller':[cp,controller['InvocationID']],
+                  'configSha256':digest(raw),'listeners':bindings,'runtimeSha256':CONTROLLER_PIN}
+    return generation,status,reply.decode('ascii'),observed,switched
+
+
+def load_controller(source):
+    need(type(source) is bytes and digest(source)==CONTROLLER_PIN,'CONTROLLER_SOURCE')
+    mod=ModuleType('stock_path_controller')
+    exec(compile(source,'stock_path_controller','exec'),mod.__dict__)
+    return mod
+
+
+class Witness:
+    def __init__(self,fixture,baseline,login):
+        self.f,self.baseline,self.login=fixture,baseline,login
+        self.spent=set(); self.next=sf.ORIGIN_PORTS.start; self.enrolled=False
+
+    def _batch(self,roles,op,end,**fields):
+        request=dict(op=op,ms=min(20000,max(1,int(left(end)*1000))),**fields)
+        for role in roles:
+            self.f.wires[role].send(request,end)
+        result={}
+        for role in roles:
+            row=self.f.wires[role].receive(end)
+            need(type(row) is dict and row.keys()=={'result'}, 'SSH_RESULT')
+            result[role]=row['result']
+        return result
+
+    def _marks(self,end,opening=None):
+        # Read native generations for all roles; P is the actual panel worker,
+        # not an SSH proxy on the host. Inactive R2 alone has an empty window.
+        self.f.gate(); guest(self.f.rows['P'],end)
+        row=snapshot('P',end,None if opening is None else opening['P']['offset'],self.login)
+        return {'P':row,**self._batch(REMOTE,'mark' if opening is None else 'window',end)}
+
+    @clean
+    def enroll(self,plan,challenge,timeout):
+        from simple_fork_baseline import ListenerProof
+        need(not self.enrolled and plan==self.baseline.plan and matches(sf.NONCE,challenge) and
+             not plan.portal_restart, 'HOT_PORTAL_COHORT')
+        end=self.f.deadline(timeout); marks=self._marks(end)
+        from simple_fork_scenario import PAIRS
+        proofs=[]
+        need(tuple((d,l) for d,l,*_ in self.baseline.links)==PAIRS and
+             not marks['R2']['in'] and not marks['R2']['out'], 'BASELINE_SCOPE')
+        for dialer,listener,port,link_id,sha in self.baseline.links:
+            leg=edge(marks,dialer,listener)
+            need(link_id_ok(leg,port,link_id) and marks[listener]['profile']==sha,'BASELINE_CARRIER')
+            evidence=self.f.keep({'kind':'listener','challenge':challenge,'linkId':link_id,'leg':leg,
+                                  'listener':marks[listener],'dialer':marks[dialer]},end)
+            proofs.append(ListenerProof(link_id,dialer,listener,port,sha,evidence))
+        p=marks['P']; api, reply=rpc_info(p['epoch'][0],API,None,self.f.rt,end)
+        need(type(api) is dict, 'BASELINE_API')
+        _,absence=rpc_info(p['epoch'][0],API,None,self.f.rt,end,absent='rebuild-simple-fork-'+plan.anchor)
+        for role,row in self._marks(end,marks).items():
+            window_mark(marks[role],row)
+        evidence=self.f.keep({'kind':'enrollment','challenge':challenge,'roles':self.f.rows,'marks':marks,
+                             'nativeApiSha256':digest(reply),'noBalancerReply':absence.decode('ascii'),'controllerPin':CONTROLLER_PIN,
+                             'controllerProbe':probe_environment(),'originReadiness':self.f.ready},end)
+        found=self.baseline.enrollment(challenge,tuple(proofs),evidence,dwell_seconds=10,portal_restart=False)
+        self.enrolled=True
+        return found
+
+    @clean
+    def route(self,group_id,dwell_seconds,timeout):
+        from simple_fork_scenario import RouteSample
+        need(self.enrolled and group_id==self.baseline.plan.anchor and dwell_seconds==self.baseline.plan.dwell_seconds,
+             'ROUTE_INPUT')
+        end=self.f.deadline(timeout); guest(self.f.rows['P'],end)
+        # A read crossing a stock switch can see the new RPC and previous file.
+        # Retry those reads briefly, never probe, mutate the override or fake status.
+        while True:
+            try:
+                gen,st,rpc,obs,switched=route_read(self.f.rt,group_id,dwell_seconds,
+                                          'rebuild-rp-egress-'+group_id[-8:],end)
+                break
+            except Refused as exc:
+                if str(exc)!='SIMPLE_FORK_TRAFFIC_OVERRIDE_RACE':
+                    raise
+                time.sleep(min(.025,left(end)))
+        self.f.keep({'kind':'route','group':group_id,'generation':gen,'status':st,'nativeRpcReply':rpc,
+                     'boot':self.f.rows['P']['boot']},end,repeat=True)
+        return RouteSample(group_id,digest(encode(gen)),obs,switched,st['activePathId'],
+                           st['paths'][0]['ok'],st['paths'][1]['ok'])
+
+    @clean
+    def flow(self,request,timeout):
+        from simple_fork_scenario import Flow,FlowRequest
+        need(self.enrolled and type(request) is FlowRequest and request.lane in LANES and
+             request.target==self.f.targets[request.lane] and matches(sf.NONCE,request.nonce) and
+             request.nonce not in self.spent and self.next in sf.ORIGIN_PORTS,'FLOW_INPUT')
+        self.spent.add(request.nonce)
+        endpoint=Destination(request.target,LANES[request.lane][1],self.next); self.next+=1
+        end=self.f.deadline(timeout); marks=self._marks(end)
+        arm=self._batch(EXIT_ROLES,'arm',end,lane=request.lane,port=endpoint.port,nonce=request.nonce)
+        need(all(arm[r]=={'ready':request.nonce,'target':list(endpoint.endpoint),'pid':marks[r]['epoch'][0]} for r in EXIT_ROLES),
+             'ORIGIN_ARM_READBACK')
+        with sf.subscriber(XRAY,self.login,end) as socks:
+            leaf=sf.https(socks,endpoint,request.nonce,self.f.trust,end)
+        closed=self._batch(EXIT_ROLES,'finish',end,nonce=request.nonce)
+        hit=[(role,row) for role,row in closed.items() if row is not None]
+        need(len(hit)==1,'ORIGIN_ROSTER')
+        role,row=hit[0]
+        need(type(row) is dict and set(row)=={'gateway','host','nonce','local','peer','pid'} and
+             row['gateway']==role and row['host']==request.target.host and row['nonce']==request.nonce and
+             row['local']==list(endpoint.endpoint) and len(row['peer'])==2 and
+             row['peer'][0] in {address for _,address in LANES.values()} and
+             type(row['peer'][1]) is int and 1<=row['peer'][1]<=65535 and leaf==request.target.tls_sha256,'ORIGIN_RECEIPT')
+        accepted=sf.OriginReceipt(row['nonce'],row['host'],tuple(row['local']),tuple(row['peer']),row['gateway'],row['pid'])
+        while True:
+            windows=self._marks(end,marks)
+            raw={r:window_mark(marks[r],windows[r]) for r in sf.ROLES}
+            evidence={r:sf.access_evidence(raw[r],endpoint) for r in sf.ROLES}
+            path=attributed(marks,evidence,accepted)
+            if path:
+                break
+            time.sleep(min(.025,left(end)))
+        proof={'kind':'subscriber','request':asdict(request),'origin':row,'tlsSha256':leaf,'path':path,
+               'target':endpoint.endpoint,'epoch':{r:(self.f.rows[r]['boot'],marks[r]) for r in sf.ROLES},
+               'access':evidence,'rawWindowSha256':{r:digest(raw[r]) for r in sf.ROLES}}
+        return Flow(request.nonce,request.target.host,leaf,path,self.f.keep(proof,end))
+
+
+class Fixture:
+    def __init__(self,rows,gate,retain,rt,trust,certs,end):
+        from simple_fork_scenario import Target
+        self.rows,self.gate,self.retain,self.rt,self.trust,self.end=rows,gate,retain,rt,trust,end
+        self.targets={lane:Target(name,digest(ssl.PEM_cert_to_DER_cert(certs[lane][0]))) for lane,(name,_) in LANES.items()}
+        self.geo_target=self.targets['geo']; self.default_target=self.targets['default']
+        self.wires={}; self.ready={}; self.saved=set(); self.bound=False
+
+    def deadline(self,timeout):
+        need(type(timeout) in (int,float) and 0<timeout<=20,'CALLER_DEADLINE')
+        return min(self.end,time.monotonic()+min(timeout,self.gate()))
+
+    def keep(self,proof,end,repeat=False):
+        self.gate(); left(end)
+        body=encode(proof); pin=digest(body)
+        need(pin not in self.saved or repeat,'EVIDENCE_REPLAY')
+        if pin not in self.saved:
+            self.retain(pin,body)
+            self.saved.add(pin)
+        self.gate(); left(end)
+        return pin
+
+    def bind(self,baseline,login):
+        from simple_fork_baseline import Baseline, STOCK_DWELL_SECONDS
+        need(not self.bound and type(baseline) is Baseline and baseline.snapshot_verified and type(login) is Login and
+             baseline.plan.dwell_seconds==STOCK_DWELL_SECONDS and baseline.plan.portal_restart is False and
+             (baseline.plan.geo_target,baseline.plan.default_target)==(self.geo_target,self.default_target), 'BIND_SCOPE')
+        self.bound=True
+        return Witness(self,baseline,login)
+
+
+@contextmanager
+@clean
+def provision(boot_rows,*,gate,retain,controller_source,timeout=350):
+    """Caller supplies the original checked serial boot rows and evidence sink.
+
+    Use before baseline.prepare *within* the original P callback. Preconfigure
+    probe_environment() in the stock child's TEST environment before it starts.
+    Provisioning touches only TEST CA/exit name maps and exact /32 origin binds;
+    no Xray profile, service, route to the underlay or authentication mutation.
+    """
+    from fcntl import LOCK_EX,LOCK_NB,flock
+    from math import ceil
+    need(type(boot_rows) is dict and set(boot_rows)==set(sf.ROLES) and callable(gate) and callable(retain) and
+         type(timeout) in (int,float) and 1<=timeout<=790,'PROVISION_INPUT')
+    rows={}
+    for role,row in boot_rows.items():
+        mac='52:54:00:77:57:%02x'%int(ADDRESSES[role].split('.')[-1])
+        need(type(row) is dict and row.get('role')==role and row.get('address')==ADDRESSES[role] and
+             row.get('mac')==mac and all(matches(BOOT,row.get(k)) for k in ('boot','dmi')),'BOOT_ROSTER')
+        rows[role]={k:row[k] for k in ('role','address','mac','boot','dmi')}
+    need(all(len({row[k] for row in rows.values()})==5 for k in ('boot','dmi')), 'BOOT_INDEPENDENCE')
+    end=time.monotonic()+min(timeout,gate()); setup=min(end,time.monotonic()+30)
+    guest(rows['P'],setup); rt=load_controller(controller_source)
+    nonce=uuid4().hex
+    with ExitStack() as stack:
+        lock=stack.enter_context(os.fdopen(os.open(RUN/'fork-traffic.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600),'r+b'))
+        flock(lock.fileno(),LOCK_EX|LOCK_NB)
+        temp=Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='fork-cert-',dir=RUN)))
+        trust,materials=certificates(temp,setup)
+        stack.enter_context(temporary_bytes(CA_BUNDLE,lambda old: old.rstrip(b'\n')+b'\n'+trust.encode('ascii')))
+        f=Fixture(rows,gate,retain,rt,trust,materials,end)
+        source=Path(__file__).read_bytes(); subscriber=Path(sf.__file__).read_bytes()
+        for role in REMOTE:
+            wire=Wire(role,gate); stack.callback(wire.close,nonce); f.wires[role]=wire
+            wire.send({'vm_fork_traffic':b64(source),'subscriber_flow':b64(subscriber),
+                       'boot':rows[role],'nonce':nonce,'lease':ceil(left(end)),
+                       'materials':materials if role in EXIT_ROLES else None},setup)
+        for role,wire in f.wires.items():
+            observed=wire.receive(setup)
+            need(observed=={'ready':nonce,'role':role,'boot':rows[role]['boot'],'dmi':rows[role]['dmi']}, 'SSH_IDENTITY')
+            f.ready[role]=observed
+        yield f

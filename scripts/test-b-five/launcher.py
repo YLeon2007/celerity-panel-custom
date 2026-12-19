@@ -46,6 +46,13 @@ VM_WATCHDOG_SECONDS = 720
 VM_SCOPE_SECONDS = 730
 VM_HARNESS = ('launcher.py', 'native.py', 'vm.py', 'vm_fabric.py', 'vm_guest.py', 'vm_prepare.py',
               'vm_panel.py', 'vm_panel_seed.py', 'vm_panel_bootstrap.cjs', 'vm_panel_opening.cjs')
+VM_EXERCISE = 'simple-fork'
+VM_EXERCISE_MODULES = ('vm_fork_entry.py', 'simple_fork_baseline.py', 'simple_fork_scenario.py',
+                       'subscriber_flow.py', 'r1_ppp.py', 'r1_ppp_runner.py', 'r1_ppp_provision.py',
+                       'vm_fork_ppp.py', 'vm_fork_traffic.py')
+VM_EXERCISE_CONTROLLER_SECONDS = 1470
+VM_EXERCISE_WATCHDOG_SECONDS = 1490
+VM_EXERCISE_SCOPE_SECONDS = 1500
 SCOPERE = r'/[^\s]+/hermes-testb-five-[a-f0-9]{16}\.scope'
 NS = ('net', 'mnt', 'pid', 'uts', 'cgroup', 'ipc')
 
@@ -182,17 +189,37 @@ def room(path):
     need(s.f_bavail * s.f_frsize >= 12 * (1 << 30) and s.f_favail >= 200000, 'SCRATCH_CAPACITY')
 
 
-def bind_source(run, commit, tree, backend='oci'):
+def exercise_modules(harness):
+    extra = set(harness) - set(VM_HARNESS) - set(VM_EXERCISE_MODULES)
+    need(len(extra) <= 6 and all(re.fullmatch(r'(?:simple_fork|vm_fork)_[a-z_]{1,30}\.py', n) for n in extra),
+         'VM_EXERCISE_ROSTER')
+    return (*VM_EXERCISE_MODULES, *sorted(extra))
+
+
+def bind_source(run, commit, tree, backend='oci', *, exercise=None, pins=None):
     need(all(re.fullmatch(r'[0-9a-f]{40}', x) for x in (commit, tree)), 'LITERAL_COMMIT_AND_TREE_REQUIRED')
+    need(exercise is None or (exercise == VM_EXERCISE and backend == 'vm'), 'VM_EXERCISE_MODE')
+    need(pins is None or (exercise == VM_EXERCISE and type(pins) is dict and all(
+         type(k) is str and type(v) is str and re.fullmatch(r'[a-f0-9]{64}', v) for k,v in pins.items())), 'VM_EXERCISE_PINS')
+    pins = {} if pins is None else pins
     def git(*args):
         return sp.check_output([*GIT, *args], env=GIT_ENV, timeout=30)
     need(git('rev-parse', f'{commit}^{{commit}}', f'{commit}^{{tree}}').decode().split() == [commit, tree], 'SOURCE_PAIR')
     staged = run/'harness'
     staged.mkdir(mode=0o700)
     names = ('launcher.py', 'native.py', 'observe.py') if backend == 'oci' else VM_HARNESS
+    if exercise:
+        names += exercise_modules(pins)
     for name in names:
-        blob = git('show', f'{commit}:scripts/test-b-five/{name}')
-        need(blob == (HERE/name).read_bytes(), 'LAUNCHER_GIT_DRIFT:' + name)
+        path = HERE/name
+        if name in pins:
+            need(path.resolve() == path and stat.S_ISREG(path.lstat().st_mode), 'VM_EXERCISE_PIN_PATH:' + name)
+            blob = path.read_bytes()
+            need(hashlib.sha256(blob).hexdigest() == pins[name], 'VM_EXERCISE_PIN:' + name)
+        else:
+            need(path.is_file(), 'VM_HARNESS_MISSING:' + name)
+            blob = git('show', f'{commit}:scripts/test-b-five/{name}')
+            need(blob == path.read_bytes(), 'LAUNCHER_GIT_DRIFT:' + name)
         with (staged/name).open('xb') as out:
             out.write(blob)
         (staged/name).chmod(0o400)
@@ -201,6 +228,7 @@ def bind_source(run, commit, tree, backend='oci'):
         sp.run([*GIT, 'archive', '--format=tar', commit], env=GIT_ENV, stdout=out, timeout=45, check=True)
     archive.chmod(0o400)
     save(run/'source.json', {'commit': commit, 'tree': tree, 'archiveSha256': digest(archive), 'backend': backend,
+                            'exercise': exercise, 'harnessOverlay': pins,
                             'harness': {p.name: digest(p) for p in sorted(staged.iterdir())},
                             'inputs': {k: [str(path), sha] for k, (path, sha) in INPUTS.items()} if backend == 'oci' else {}})
 
@@ -221,13 +249,14 @@ def pulse(run):
     new.replace(run/'pulse.json')
 
 
-def scope_command(work, name, mode, backend):
+def scope_command(work, name, mode, backend, exercise=None):
     need(backend in ('oci', 'vm'), 'UNKNOWN_BACKEND')
+    need(exercise is None or (exercise == VM_EXERCISE and backend == 'vm' and mode == 'test-b'), 'VM_EXERCISE_MODE')
     if backend == 'vm':
         need(mode == 'test-b', 'VM_TEST_B_ONLY')
         limits = ['CPUQuota=500%', 'MemoryHigh=3G', 'MemoryMax=4G', 'MemorySwapMax=0', 'TasksMax=96',
-                  f'RuntimeMaxSec={VM_SCOPE_SECONDS}s', 'TimeoutStopSec=5s']
-        timeout = f'{VM_WATCHDOG_SECONDS}s'
+                  f'RuntimeMaxSec={VM_EXERCISE_SCOPE_SECONDS if exercise else VM_SCOPE_SECONDS}s', 'TimeoutStopSec=5s']
+        timeout = f'{VM_EXERCISE_WATCHDOG_SECONDS if exercise else VM_WATCHDOG_SECONDS}s'
         # The VM controller can see the outer watcher/creator and starts bwrap
         # inside the same scope. The guest creator itself sees no host fabric.
         isolation = []
@@ -245,8 +274,10 @@ def scope_command(work, name, mode, backend):
             '/usr/bin/python3', '-Bs', entry, work, mode]
 
 
-def launch(commit, tree, mode, backend='oci'):
+def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
     need(backend != 'vm' or mode == 'test-b', 'VM_TEST_B_ONLY')
+    need(exercise is None or (exercise == VM_EXERCISE and backend == 'vm' and mode == 'test-b'), 'VM_EXERCISE_MODE')
+    need(pins is None or exercise is not None, 'VM_EXERCISE_PINS')
     need(os.getuid() == os.geteuid() == 1000 and os.environ.get('TMPDIR') == str(SCRATCH) and SCRATCH.resolve() == SCRATCH, 'OUTER_CONTEXT')
     kernel_guard()
     fd = flock_file()
@@ -264,9 +295,11 @@ def launch(commit, tree, mode, backend='oci'):
         owner = {'inode': list(ident(run.lstat())), 'scope': name, 'pid': os.getpid(), 'start': start(os.getpid()), 'ns': ns(), 'boot': boot()}
         if backend == 'vm':
             owner.update(lockFd=fd, vmHostNamespaces=ns(fields=('net', 'mnt', 'pid', 'user')))
+            if exercise:
+                owner.update(exercise=exercise, nonce=os.urandom(16).hex())
         save(run/'owner.json', owner)
         save(run/'host-before.json', {'watch': WATCH, 'lock': LOCK_ID, 'gateway': before})
-        bind_source(run, commit, tree, backend)
+        bind_source(run, commit, tree, backend, exercise=exercise, pins=pins)
         kernel_guard()
         pulse(run)
         for d in ('home', 'tmp'):
@@ -275,7 +308,7 @@ def launch(commit, tree, mode, backend='oci'):
         for var in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'):
             if var in os.environ:
                 env[var] = os.environ[var]
-        argv = scope_command(run, name, mode, backend)
+        argv = scope_command(run, name, mode, backend, exercise)
         interrupted = False
         def interrupt(*_):
             nonlocal interrupted
@@ -312,11 +345,19 @@ def launch(commit, tree, mode, backend='oci'):
         save(run/'host-after.json', {'gateway': after, 'sameGateway': before == after, 'scope': closed, 'stop': stop})
         need(closed in ('absent', 'empty') and before == after and stop is None, 'OUTER_TEARDOWN_OR_WATCH_HOLD')
         if rc == 0:
-            need(backend == 'oci', 'VM_SCOPE_UNEXPECTED_SUCCESS')
-            result = load(run/'bootstrap.json')
-            need(mode == 'bootstrap' and result['status'] == 'BOOTSTRAP_ONLY' and set(result['roles']) == set(ROLES) and
-                 all(not os.path.lexists(run/r/'root') for r in ROLES), 'BOOTSTRAP_RECEIPTS')
-            print('BOOTSTRAP_ONLY: five private native systemd/Xray roles; not TEST B', flush=True)
+            if backend == 'vm':
+                need(exercise == VM_EXERCISE, 'VM_SCOPE_UNEXPECTED_SUCCESS')
+                result = load(run/'vm-joined.json')
+                need(result['status'] == 'NATIVE_CASE_JOINED' and result['nonce'] == owner['nonce'] and
+                     result['archiveSha256'] == load(run/'source.json')['archiveSha256'] and
+                     result['originalWaitsSha256'] == digest(run/'vm'/'waits.json'), 'VM_SCOPE_UNEXPECTED_SUCCESS')
+                save(run/'result.json', {**result, 'status': 'PASS', 'scope': closed})
+                print('PASS: joined five-VM simple-fork TEST B', flush=True)
+            else:
+                result = load(run/'bootstrap.json')
+                need(mode == 'bootstrap' and result['status'] == 'BOOTSTRAP_ONLY' and set(result['roles']) == set(ROLES) and
+                     all(not os.path.lexists(run/r/'root') for r in ROLES), 'BOOTSTRAP_RECEIPTS')
+                print('BOOTSTRAP_ONLY: five private native systemd/Xray roles; not TEST B', flush=True)
         else:
             detail = (run/'failure.json')
             print('HOLD:', load(detail)['error'] if detail.exists() else f'NATIVE_SCOPE_EXIT_{rc}', flush=True)
@@ -331,11 +372,14 @@ def main():
     p.add_argument('commit')
     p.add_argument('tree')
     p.add_argument('--backend', choices=['oci', 'vm'], default='oci')
+    p.add_argument('--exercise', choices=[VM_EXERCISE])
+    p.add_argument('--exercise-pins', type=Path, help='JSON exact SHA-256 map of approved harness-only worktree overlays')
     a = p.parse_args()
     os.umask(0o077)
     try:
-        return launch(a.commit, a.tree, a.mode, a.backend)
-    except (Hold, OSError, sp.SubprocessError) as e:
+        return launch(a.commit, a.tree, a.mode, a.backend, exercise=a.exercise,
+                      pins=load(a.exercise_pins) if a.exercise_pins else None)
+    except (Hold, OSError, ValueError, sp.SubprocessError) as e:
         print('HOLD:', str(e) if isinstance(e, Hold) else f'{type(e).__name__}:{getattr(e, "errno", None)}', file=sys.stderr)
         return 78
 

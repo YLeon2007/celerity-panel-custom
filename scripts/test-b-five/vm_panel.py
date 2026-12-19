@@ -24,6 +24,7 @@ PORTS = {'mongo': 27157, 'redis': 16357, 'panel': 3000}
 MODE = '/api/cascade/rebuild/mode'
 BOOT_STAGES = {'DRIVER', 'CONNECT', 'EMPTY_REPLICA', 'INITIATE', 'INITIATE_TIMEOUT', 'PRIMARY', 'MODELS', 'MAJORITY'}
 MAX_PANEL_SECONDS = 370
+MAX_EXERCISE_SECONDS = 1100
 # Include cold driver/model startup, the one-shot replica initiation, and
 # primary/majority verification independent of the later health window.
 BOOTSTRAP_SECONDS = 125
@@ -52,8 +53,9 @@ EXERCISE_ROUTES = {
     'GET': (MODE, f'{CASCADE}/topology', f'{CASCADE}/links', LINK, f'{LINK}/path-status', RESERVE, PUBLICATION,
             f'{CASCADE}/rebuild/lock', f'{CASCADE}/rebuild/operations/{OPERATION_ID}(?:/journal|/delete)?',
             '/api/nodes', f'/api/nodes/{OBJECT_ID}'),
-    'POST': (*JOURNALED['POST'], f'{CASCADE}/links', f'{CASCADE}/topology/positions', '/api/nodes',
-             f'/panel/rebuild/relays/{OBJECT_ID}/l2tp/install'),
+    'POST': (*JOURNALED['POST'], f'{CASCADE}/links', f'{CASCADE}/topology/positions', '/api/nodes', '/api/groups', '/api/users',
+             f'/panel/rebuild/relays/{OBJECT_ID}/l2tp/(?:admission/(?:probe|verify|confirm)|install|psk/reveal)',
+             '/panel/rebuild/relays/l2tp/accounts/create'),
     'PUT': (LINK, RESERVE, PUBLICATION, f'/api/nodes/{OBJECT_ID}'),
     'DELETE': JOURNALED['DELETE'],
 }
@@ -212,9 +214,16 @@ class PanelSession:
         self._thread = get_ident()
         self._spent, self._operations = set(), set()
         self._unknown = False
+        self._observer = None
 
     def _close(self):
-        self._verify = self._cookie = self._csrf = None
+        self._verify = self._cookie = self._csrf = self._observer = None
+
+    def bind_observer(self, factory, **scope):
+        self.check()
+        exercise_need(callable(factory) and self._observer is not None, 'OBSERVER')
+        assert self._observer is not None
+        return self._observer(factory, scope)
 
     def check(self):
         """Check cancellation, deadline and original ownership; return seconds left."""
@@ -284,7 +293,7 @@ class Refusal(RuntimeError):
 
 
 def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None, cancelled=lambda: False,
-          exercise=None):
+          exercise=None, exercise_environment=None):
     """After exact opening checks, optionally run a trusted synchronous ``exercise(PanelSession)``.
 
     Only the fenced P worker (or the isolated offline TEST) may opt in. No
@@ -292,8 +301,13 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
     non-HTTP work; the original caller still owns the outer worker watchdog.
     """
     app = runtime/'app' if app is None else app
-    need(re.fullmatch(r'[0-9a-f]{32}', nonce) and 1 <= timeout <= MAX_PANEL_SECONDS, 'PANEL_CHALLENGE')
+    limit = MAX_PANEL_SECONDS if exercise is None else MAX_EXERCISE_SECONDS
+    need(re.fullmatch(r'[0-9a-f]{32}', nonce) and 1 <= timeout <= limit, 'PANEL_CHALLENGE')
     need(exercise is None or callable(exercise), 'PANEL_EXERCISE_CALLBACK')
+    need(exercise_environment is None or (exercise is not None and exercise_environment == {
+        'CC_AGENT_OFFLINE_KIT_DIR':'/var/lib/c3-testb-agent', 'C3_REBUILD_L2TP_INSTALL_ENABLED':'true',
+        'C3_REBUILD_SIMPLE_FORK_PROBES':'{"default":{"host":"default.fixture.invalid"},"geo":{"host":"geo.fixture.invalid"}}',
+    }), 'PANEL_EXERCISE_ENVIRONMENT')
     progress('STATE')
     need(not cancelled(), 'PANEL_CANCELLED')
     need(not any(listeners(PORTS.values()).values()), 'PANEL_PORT_OCCUPIED')
@@ -406,7 +420,7 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
                'SESSION_COOKIE_SECURE': 'false', 'C3_REBUILD_ENABLED': 'true', 'C3_REBUILD_L2TP_RELAYS_JSON': '[]',
                'MONGO_URI': uri, 'REDIS_URL': f"redis://{LO}:{PORTS['redis']}/0", 'LOG_LEVEL': 'warn',
                'AWS_EC2_METADATA_DISABLED': 'true',
-               **({'C3_REBUILD_RELAY_RESERVE': '1'} if exercise is not None else {})},
+               **({'C3_REBUILD_RELAY_RESERVE': '1'} if exercise is not None else {}), **(exercise_environment or {})},
               {'encryptionKey': secrets.token_hex(32), 'sessionSecret': secrets.token_hex(32)})
         enter('HEALTH')
         phase_end = health_deadline(time.monotonic(), end)
@@ -451,9 +465,16 @@ def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None
             def verify_session():
                 live()
                 owned(children['panel'], 'panel')
-                return budget(MAX_PANEL_SECONDS)
+                return budget(limit)
 
             session = PanelSession(verify_session, cookies[0], token)
+            def observer_options(factory, scope):
+                def owner():
+                    session.check()
+                    owned(children['mongo'], 'mongo')
+                owner()
+                return factory(runtime, app, env, run_uid, uri=uri, db=db, replica=replica, verify=owner, **scope)
+            session._observer = observer_options
             try:
                 session.check()
                 try:

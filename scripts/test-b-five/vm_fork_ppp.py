@@ -1,0 +1,799 @@
+"""Five-guest TEST B only: P's fixed stock LAC and R1's stock panel install.
+
+The parent must enroll `lac_debs` on P's authenticated read-only seed media
+at LAC_ARCHIVE, independently pin the archive and observer source, and retain
+exclusive ownership of the original five guests. Import EXERCISE_ROUTES into
+that TEST panel's closed route allowlist; use its existing PanelSession.
+
+Call prepare_lac() on P and the original R1 provisioning actor before stock
+baseline setup. After simple_fork_baseline.prepare(), enter active() on P and
+keep the context open through snapshot capture and the scenario's independent
+R1 continuity window. On HOLD do not replay or send panel recovery/cleanup;
+the original owner disposes the guests. No CLI or host dispatch entry point.
+"""
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import base64
+import errno
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import stat
+import subprocess as sp
+import time
+from uuid import uuid4
+
+import r1_ppp as observer
+import r1_ppp_provision as stock
+import r1_ppp_runner as runner
+import vm_guest
+
+P, R1 = '10.77.57.2', '10.77.57.3'
+LAC_ARCHIVE = Path('/var/lib/c3-testb-lac-debs.tar')
+WORK = stock.RUN/'lac'
+CLAIM = stock.RUN/'lac-packages.claim'
+LOGIN = 'testb-fork-lac'
+IPSEC_UNIT, XL_UNIT = 'c3-testb-lac-ipsec.service', 'c3-testb-lac-xl2tpd.service'
+SERVICES = (IPSEC_UNIT, XL_UNIT)
+R1_UNITS = ('xray.service', 'strongswan-starter.service', 'xl2tpd.service',
+            'celerity-rebuild-l2tp-network.service')
+IP = '/usr/sbin/ip'
+SYSTEMCTL = '/usr/bin/systemctl'
+OID, HEX64, SECRET = r'[a-f0-9]{24}', r'[a-f0-9]{64}', r'[A-Za-z0-9_-]{32}'
+UUID4 = r'[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
+PREFIX = '/panel/rebuild/relays'
+RELAY_ROUTE = f'{PREFIX}/{{node}}/l2tp'
+ACCOUNT = f'{PREFIX}/l2tp/accounts/create'
+EXERCISE_ROUTES = {'POST': (f'{PREFIX}/{OID}/l2tp/(?:admission/(?:probe|verify|confirm)|install|psk/reveal)', ACCOUNT)}
+LAC_PINS = {
+    'etc/ppp/options': '5ec5ff67de7a81f6fedb5a32ef06b839f543a410a42055da169c8d2ef3d04246',
+    'usr/sbin/xl2tpd-control': 'e5abc3798b12b839d800cb48de5225e59c40bb9ce5f2c5d79d54f5db1e4fe881',
+    'usr/lib/ipsec/starter': '8111327ec6f670d4c17db45a9dc7665d3efec1a9f2ae55fefd523d29bbb3f90d',
+    'usr/lib/ipsec/charon': '34a53a308cb45f563612bf006bb2ec913a1bee99a5a8a5128c78f5eedbbc5978',
+}
+
+
+class Hold(RuntimeError):
+    pass
+
+
+def need(ok, phase):
+    if not ok:
+        raise Hold('FORK_PPP_' + phase)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Config:
+    ike: bytes
+    strongswan: bytes
+    xl2tp: bytes
+    ppp: bytes
+    secrets: bytes
+
+
+def compile_lac(directory, options_fd, secrets_fd, password, psk):
+    """Pure fixed-role renderer. Only the last two operands are credentials."""
+    path = r'/proc/[1-9][0-9]{0,9}/fd/[1-9][0-9]{0,8}'
+    need(directory == str(WORK) and stock.literal(path, options_fd) and stock.literal(path, secrets_fd)
+         and options_fd != secrets_fd and options_fd.split('/')[2] == secrets_fd.split('/')[2]
+         and stock.literal(SECRET, password) and stock.literal(SECRET, psk), 'CONFIG_INPUT')
+    # A single compatible stock suite, literal fabric addresses, no route install,
+    # and no other selectors. No cleartext dial before both SAs are observed.
+    ike = f'''config setup
+    uniqueids=yes
+conn testb-fork-lac
+    keyexchange=ikev1
+    type=transport
+    authby=psk
+    aggressive=no
+    ike=aes256-sha256-modp2048!
+    esp=aes256-sha256!
+    left={P}
+    leftid={P}
+    leftprotoport=17/1701
+    right={R1}
+    rightid={R1}
+    rightprotoport=17/1701
+    keyingtries=1
+    reauth=no
+    auto=start
+'''
+    strongswan = f'''include /etc/strongswan.conf
+charon {{
+    install_routes = no
+    install_virtual_ip = no
+    interfaces_use = test0
+    plugins {{
+        stroke {{
+            secrets_file = {secrets_fd}
+        }}
+    }}
+}}
+'''
+    xl2tp = f'''[global]
+listen-addr = {P}
+port = 1701
+[lac {LOGIN}]
+lns = {R1}
+require authentication = no
+pppoptfile = {options_fd}
+autodial = no
+redial = no
+length bit = yes
+'''
+    ppp = f'''noauth
+refuse-pap
+refuse-chap
+refuse-mschap
+refuse-eap
+user {LOGIN}
+password {password}
+remotename l2tpd
+ifname ppp0
+unit 0
+mtu 1400
+mru 1400
+noipdefault
+nodefaultroute
+nodefaultroute6
+noresolvconf
+noipv6
+noproxyarp
+nopersist
+nodetach
+net-init-script /bin/true
+net-pre-up-script /bin/true
+net-down-script /bin/true
+ip-up-script /bin/true
+ip-down-script /bin/true
+ip-pre-up-script /bin/true
+'''
+    return Config(*(v.encode('ascii') for v in (ike, strongswan, xl2tp, ppp, f'{P} {R1} : PSK "{psk}"\n')))
+
+
+def _remaining(deadline, cap):
+    left = min(cap, deadline-time.monotonic())
+    need(left > 0, 'DEADLINE')
+    return left
+
+
+def _native(deadline, cap, *argv, ok=(0,), env=stock.ENV):
+    """Fixed argv; never return stderr, exception operands, or command output to receipts."""
+    try:
+        out = sp.run(argv, env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL,
+                     timeout=_remaining(deadline, cap))
+    except (sp.SubprocessError, OSError):
+        raise Hold('FORK_PPP_NATIVE_WAIT') from None
+    need(out.returncode in ok and len(out.stdout) <= 65536, 'NATIVE_STATUS')
+    return out.stdout
+
+
+def _inactive(deadline, *units):
+    return _native(deadline, 5, SYSTEMCTL, 'show', '--value', '-p', 'ActiveState', *units).split() == [b'inactive']*len(units)
+
+
+def _p_device(deadline):
+    stock.registered_kernel_ppp()
+    try:
+        node = stock.DEV.lstat()
+    except FileNotFoundError:
+        # This path is reached only after the original guest fence and the
+        # native devtmpfs/driver check, never on a host or a bind-mounted /dev.
+        try:
+            os.mknod(stock.DEV, stat.S_IFCHR | 0o600, os.makedev(108, 0))
+        except FileExistsError:
+            pass
+        node = stock.DEV.lstat()
+    need(stat.S_ISCHR(node.st_mode) and node.st_uid == 0 and not node.st_mode & 0o007
+         and node.st_rdev == os.makedev(108, 0) and node.st_dev == stock.DEV.parent.stat().st_dev, 'DEVICE_IDENTITY')
+    _remaining(deadline, 3)
+    try:
+        fd = os.open(stock.DEV, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise Hold('FORK_PPP_DEVICE_OPEN_' + errno.errorcode.get(exc.errno, 'UNKNOWN')) from None
+    try:
+        need(os.path.samestat(node, os.fstat(fd)) and os.path.samestat(node, stock.DEV.lstat()), 'DEVICE_IDENTITY')
+    finally:
+        os.close(fd)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PreparedLac:
+    runtime: dict
+    host_boot: str
+    archive_sha256: str
+    p_boot: str
+    p_dmi: str
+    r_boot: str
+    r_dmi: str
+    claim: tuple[int, int]
+
+
+def _claim_identity():
+    row = CLAIM.lstat()
+    need(stat.S_ISREG(row.st_mode) and (row.st_uid, row.st_gid, stat.S_IMODE(row.st_mode), row.st_nlink)
+         == (0, 0, 0o400, 1), 'PACKAGE_CLAIM')
+    return row.st_dev, row.st_ino
+
+
+def _lac_pins(root):
+    stock.stock_pins(root)
+    for relative, expected in LAC_PINS.items():
+        with os.fdopen(os.open(root/relative, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC), 'rb') as f:
+            st = os.fstat(f.fileno())
+            need(stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 1 << 20 and not st.st_mode & 0o022 and
+                 hashlib.file_digest(f, 'sha256').hexdigest() == expected, 'LAC_PAYLOAD_PIN')
+
+
+def prepare_lac(runtime, *, host_boot, archive_sha256, gate, deadline, record):
+    """Native package/device stage on the still-joined P only, no VPN launch."""
+    try:
+        gate()
+        p, r = stock.runtime_epoch(runtime, host_boot, archive_sha256)
+        manifest = stock.guest_identity('P', p['boot'], p['dmi'])
+        meta = manifest['files'].get('lac_debs')
+        need(type(meta) is list and len(meta) == 2 and type(meta[0]) is int and 0 < meta[0] <= stock.MAX_ARCHIVE
+             and meta[1] == archive_sha256, 'ARCHIVE_SEED_BINDING')
+        raw = stock.read_owned(LAC_ARCHIVE, 0o400, stock.MAX_ARCHIVE)
+        need(meta[0] == len(raw), 'ARCHIVE_SEED_BINDING')
+        debs = stock.verified_debs(raw, archive_sha256)
+        need(not any(map(os.path.lexists, (CLAIM, WORK, stock.POLICY))) and
+             _inactive(deadline, *SERVICES, *stock.SERVICES), 'P_NONPRISTINE')
+        need(_native(deadline, 5, '/usr/bin/dpkg', '--audit') == b'', 'DPKG_PREIMAGE')
+        need(_remaining(deadline, 35) >= 35, 'PACKAGE_BUDGET')
+        gate()
+        record({'kind': 'fork-ppp-lac-prep-intent', 'role': 'P', 'archiveSha256': archive_sha256})
+        stock.owned_new(CLAIM, (runtime['challenge']+'\n').encode(), 0o400)
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory(prefix='lac-packages-', dir=stock.RUN) as tmp:
+            paths = stock.stage(debs, Path(tmp))
+            with stock.no_daemon_autostart():
+                stock.run_action(lambda **_: None, 'p-lac-packages', 110, deadline, '/usr/bin/dpkg',
+                                 '--force-confold', '-i', *paths, offline=True)
+        need(not os.path.lexists(stock.POLICY) and _native(deadline, 5, '/usr/bin/dpkg', '--audit') == b'', 'DPKG_POSTIMAGE')
+        rows = _native(deadline, 5, '/usr/bin/dpkg-query', '-W', '-f=${Package} ${db:Status-Status} ${Version}\\n',
+                       *sorted(stock.VERSIONS)).splitlines()
+        need(sorted(rows) == sorted(f'{n} installed {v}'.encode() for n,v in stock.VERSIONS.items()), 'PACKAGE_VERSIONS')
+        _lac_pins(Path('/'))
+        for mod in ('ppp_generic', 'l2tp_ppp', 'xfrm_user'):
+            gate()
+            _native(deadline, 5, '/usr/sbin/modprobe', mod)
+        gate()
+        stock.guest_identity('P', p['boot'], p['dmi'])
+        _p_device(deadline)
+        need(_inactive(deadline, *SERVICES, *stock.SERVICES), 'AUTOSTART')
+        got = PreparedLac(runtime, host_boot, archive_sha256, p['boot'], p['dmi'], r.boot, r.dmi, _claim_identity())
+        record({'kind': 'fork-ppp-lac-prepared', 'role': 'P', 'pppOpen': True, 'archiveSha256': archive_sha256})
+        return got
+    except Hold:
+        raise
+    except (stock.Hold, OSError, ValueError, KeyError, TypeError, sp.SubprocessError):
+        raise Hold('FORK_PPP_PACKAGE_PREP') from None
+
+
+def _seal(fd, contents):
+    os.fchmod(fd, 0o400)
+    need(os.write(fd, contents) == len(contents), 'MEMFD_SIZE')
+    flags = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
+    fcntl.fcntl(fd, fcntl.F_ADD_SEALS, flags)
+    need(fcntl.fcntl(fd, fcntl.F_GET_SEALS) == flags, 'MEMFD_SEALS')
+
+
+@contextmanager
+def _memconfigs(password, psk):
+    with ExitStack() as stack:
+        files = {}
+        for name in ('ppp', 'secrets', 'ike', 'strongswan', 'xl2tp'):
+            fd = os.memfd_create('testb-lac-' + name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+            stack.callback(os.close, fd)
+            files[name] = (fd, f'/proc/{os.getpid()}/fd/{fd}')
+        cfg = compile_lac(str(WORK), files['ppp'][1], files['secrets'][1], password, psk)
+        for name, (fd, _) in files.items():
+            _seal(fd, getattr(cfg, name))
+        del cfg, password, psk
+        yield {name: path for name, (_, path) in files.items()}
+
+
+def _systemd_argv(unit, seconds, paths):
+    need(unit in SERVICES and type(seconds) is int and 5 <= seconds <= 900, 'UNIT_INPUT')
+    common = ('/usr/bin/systemd-run', '--quiet', '--collect', '--service-type=exec', '--unit='+unit,
+              '-p', f'RuntimeMaxSec={seconds}s', '-p', 'TimeoutStopSec=4s', '-p', 'KillMode=control-group',
+              '-p', 'LimitCORE=0', '-p', 'UMask=0077', '-p', 'StandardOutput=null', '-p', 'StandardError=null')
+    if unit == IPSEC_UNIT:
+        return (*common, '--setenv=STRONGSWAN_CONF='+paths['strongswan'], '/usr/lib/ipsec/starter',
+                '--daemon', 'charon', '--nofork', '--conf', paths['ike'])
+    return (*common, '/usr/sbin/xl2tpd', '-D', '-c', paths['xl2tp'], '-p', str(WORK/'pid'), '-C', str(WORK/'control'))
+
+
+def _service(deadline, unit):
+    raw = _native(deadline, 3, SYSTEMCTL, 'show', '-p', 'ActiveState,SubState,MainPID,InvocationID,ControlGroup', unit)
+    rows = raw.decode('ascii').splitlines()
+    fields = dict(line.split('=', 1) for line in rows)
+    need(len(fields) == len(rows) == 5 and set(fields) == {'ActiveState','SubState','MainPID','InvocationID','ControlGroup'}, 'UNIT_SHAPE')
+    return fields
+
+
+def _invocation(row, unit):
+    need(row['ActiveState'] == 'active' and row['SubState'] == 'running' and
+         stock.literal(r'[1-9][0-9]{0,9}', row['MainPID']) and int(row['MainPID']) > 1 and
+         stock.literal(r'[a-f0-9]{32}', row['InvocationID']) and row['ControlGroup'] == '/system.slice/'+unit,
+         'UNIT_NOT_RUNNING')
+    return row['InvocationID'], int(row['MainPID']), row['ControlGroup']
+
+
+def _sa_ready(raw):
+    """Both exact fabric endpoints have an installed ESP transport SA; no key output."""
+    blocks = re.split(rb'(?m)(?=^src )', raw)
+    good = []
+    for block in filter(None, blocks):
+        pair = re.match(rb'^src (\S+) dst (\S+)[ \t]*\n', block)
+        if (pair is None or not re.search(rb'(?m)^\s*proto esp spi 0x[0-9a-f]+ reqid [1-9][0-9]* mode transport\s*$', block)):
+            return False
+        good.append(pair.groups())
+    return sorted(good) == sorted([(P.encode(), R1.encode()), (R1.encode(), P.encode())])
+
+
+def _policy_ready(raw):
+    def host(value, expected):
+        return value in (expected, expected+b'/32')
+    for line, *attrs in (part.splitlines() for part in re.split(rb'(?m)(?=^src )', raw) if part):
+        words = line.split()
+        if (len(words) == 10 and words[0] == b'src' and words[2] == b'dst' and
+                host(words[1], P.encode()) and host(words[3], R1.encode()) and
+                words[4:] == b'proto udp sport 1701 dport 1701'.split() and
+                any(re.match(rb'^\s*dir out\b', item) for item in attrs) and
+                any(item.strip() == f'tmpl src {P} dst {R1}'.encode() for item in attrs) and
+                any(re.match(rb'^\s*proto esp reqid [1-9][0-9]* mode transport\b', item) for item in attrs)):
+            return True
+    return False
+
+
+def _ipsec_ready(deadline):
+    return (_sa_ready(_native(deadline, 3, IP, 'xfrm', 'state', 'list', 'nokeys')) and
+            _policy_ready(_native(deadline, 3, IP, 'xfrm', 'policy', 'list')))
+
+
+def _p_routes(deadline):
+    def query(*args):
+        return json.loads(_native(deadline, 3, IP, '-j', *args))
+    return query('addr', 'show'), query('-4','route','show','table','all'), query('-6','route','show','table','all'), query('-4','rule','show'), query('-6','rule','show')
+
+
+def _route_key(row):
+    return json.dumps(row, sort_keys=True)
+
+
+def _p_active_routes(before, after, local, peer):
+    links, v4, v6, rules4, rules6 = after
+    need(sorted(_route_key(r) for r in links if r['ifname'] != 'ppp0') == sorted(map(_route_key, before[0])) and
+         (v6, rules4, rules6) == before[2:], 'FABRIC_CHANGED')
+    retained = [r for r in v4 if r.get('dev') != 'ppp0']
+    need(sorted(map(_route_key, retained)) == sorted(map(_route_key, before[1])), 'FABRIC_CHANGED')
+    rows = [r for r in v4 if r.get('dev') == 'ppp0']
+    need({(r.get('table', 'main'), r.get('type', 'unicast'), r.get('dst')) for r in rows} ==
+         {('main','unicast',peer), ('local','local',local)} and len(rows) == 2 and
+         all(r.get('protocol') == 'kernel' and not r.keys() & {'gateway','via','nhid','nexthops','encap','newdst'} for r in rows), 'PPP_ROUTE_SCOPE')
+
+
+def _wait(deadline, gate, query, check):
+    while True:
+        gate()
+        _remaining(deadline, 1)
+        value = query()
+        if check(value):
+            gate()
+            return value
+        time.sleep(min(.15, _remaining(deadline, .15)))
+
+
+def _read_p_link():
+    try:
+        return observer.link('ppp0')
+    except observer.Hold as exc:
+        if str(exc) not in ('PPP_INTERFACE_ABSENT','PPP_INTERFACE_NOT_ACTIVE','PPP_IPCP_NOT_ACTIVE'):
+            raise
+        return None
+
+
+@contextmanager
+def _dial(prep, gate, deadline, password, psk, local, peer, record):
+    gate()
+    stock.guest_identity('P', prep.p_boot, prep.p_dmi)
+    _p_device(deadline)
+    _lac_pins(Path('/'))
+    before = _p_routes(deadline)
+    need(_inactive(deadline, *SERVICES, *stock.SERVICES) and not any(os.path.lexists(p) for p in
+         (WORK, '/run/charon.pid', '/run/starter.charon.pid', '/run/charon.ctl', '/run/ppp0.pid')) and
+         _native(deadline, 3, IP, 'xfrm', 'state', 'list', 'nokeys') == b'' and
+         _native(deadline, 3, IP, 'xfrm', 'policy', 'list') == b'', 'P_LAC_PREIMAGE')
+    gate()
+    record({'kind': 'fork-ppp-dial-intent', 'role': 'P'})
+    WORK.mkdir(mode=0o700)
+    work_id = WORK.lstat()
+    owned = {}
+    with _memconfigs(password, psk) as paths:
+        del password, psk
+        with ExitStack() as running:
+            def stop(unit, identity):
+                cutoff = time.monotonic()+9
+                row = _service(cutoff, unit)
+                need(row['InvocationID'] == identity[0] and row['ControlGroup'] == identity[2], 'UNIT_OWNER_LOST')
+                _native(cutoff, 6, SYSTEMCTL, '--no-ask-password', 'stop', unit)
+                need(_inactive(cutoff, unit), 'UNIT_STOP_UNVERIFIED')
+
+            def start(unit):
+                gate()
+                remaining = int(_remaining(deadline, 900))
+                _native(deadline, 5, *_systemd_argv(unit, remaining, paths))
+                identity = _invocation(_service(deadline, unit), unit)
+                running.callback(stop, unit, identity)
+                owned[unit] = identity
+
+            start(IPSEC_UNIT)
+            ike_end = min(deadline, time.monotonic()+25)
+            _wait(ike_end, gate, lambda: _ipsec_ready(ike_end), bool)
+            start(XL_UNIT)
+            link_end = min(deadline, time.monotonic()+25)
+            def fifo():
+                try:
+                    st = (WORK/'control').lstat()
+                except FileNotFoundError:
+                    return False
+                need(stat.S_ISFIFO(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o077, 'CONTROL_FIFO')
+                return True
+            _wait(link_end, gate, fifo, bool)
+            need(_ipsec_ready(link_end), 'IPSEC_NOT_READY')
+            _native(link_end, 4, '/usr/sbin/xl2tpd-control', '-c', str(WORK/'control'), 'connect-lac', LOGIN)
+            link = _wait(link_end, gate, _read_p_link, lambda v: v is not None)
+            need(link[1] == (local, peer), 'IPCP_PEER')
+            xp = owned[XL_UNIT]
+            pp = observer.ppp_pid('ppp0')
+            netns = os.stat('/proc/self/ns/net').st_ino
+            ppp_proc = observer.process(pp, observer.PPP, xp[2], netns, parent=xp[1])
+            def check():
+                gate()
+                need(observer.link('ppp0') == link and observer.ppp_pid('ppp0') == pp and
+                     observer.process(pp, observer.PPP, xp[2], netns, parent=xp[1]) == ppp_proc and
+                     all(_invocation(_service(deadline, name), name) == owner for name,owner in owned.items()) and
+                     _ipsec_ready(deadline), 'P_SESSION_CHANGED')
+                _p_active_routes(before, _p_routes(deadline), local, peer)
+            check()
+            yield check
+            check()
+    # Known local teardown only. Any missing start ACK or lost ownership is a
+    # HOLD and leaves the original VM owner responsible for disposal.
+    cutoff = time.monotonic()+5
+    need(os.path.samestat(WORK.lstat(), work_id) and
+         _native(cutoff, 3, IP, 'xfrm', 'state', 'list', 'nokeys') == b'' and
+         _native(cutoff, 3, IP, 'xfrm', 'policy', 'list') == b'' and _p_routes(cutoff) == before, 'P_TEARDOWN')
+    for name in ('control', 'pid'):
+        try:
+            st = (WORK/name).lstat()
+        except FileNotFoundError:
+            continue
+        need(st.st_uid == 0 and (stat.S_ISFIFO(st.st_mode) if name == 'control' else stat.S_ISREG(st.st_mode)), 'WORK_OWNER_LOST')
+        (WORK/name).unlink()
+    WORK.rmdir()
+    record({'kind': 'fork-ppp-lac-closed', 'role': 'P', 'fabricUnchanged': True})
+
+
+# Executed only over the fixture's pinned OpenSSH handle to the exact R1.
+# No credential files, shell-built operands, or mutation commands.
+_R1_READ = r'''
+import hashlib,json,os,stat,subprocess,sys
+from pathlib import Path
+nonce,boot,dmi = sys.argv[1:]
+assert os.geteuid() == 0 and Path('/proc/1/comm').read_bytes() == b'systemd\n'
+root = Path('/dev/vda1').lstat()
+assert stat.S_ISBLK(root.st_mode) and root.st_rdev == Path('/').stat().st_dev
+assert Path('/proc/sys/kernel/random/boot_id').read_text().strip() == boot
+assert Path('/sys/class/dmi/id/product_uuid').read_text().strip().lower() == dmi
+cfg = json.loads(Path('/run/c3-testb/manifest.json').read_bytes())
+assert cfg['role'] == 'R1' and cfg['mac'] == '52:54:00:77:57:03' and 'relay_debs' in cfg['files']
+assert Path('/sys/class/net/test0/address').read_text().strip() == cfg['mac']
+units = ['xray.service','strongswan-starter.service','xl2tpd.service','celerity-rebuild-l2tp-network.service']
+props = 'LoadState,ActiveState,SubState,MainPID,InvocationID,ControlGroup'
+rows = []
+for unit in units:
+    out = subprocess.run(['/usr/bin/systemctl','show','-p',props,unit], timeout=3, stdin=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True).stdout
+    assert len(out) < 2048
+    lines = out.decode('ascii').splitlines()
+    row = dict(line.split('=',1) for line in lines)
+    assert len(lines) == len(row) == 6 and row.keys() == set(props.split(','))
+    rows.append(row)
+main = Path('/usr/local/etc/xray/config.json')
+assert not main.is_symlink() and 0 < main.stat().st_size <= 4194304
+machine = Path('/etc/machine-id').read_text().strip()
+with main.open('rb') as f:
+    sha = hashlib.file_digest(f,'sha256').hexdigest()
+print(json.dumps(dict(nonce=nonce,machine=machine,main=sha,units=rows)))
+'''
+
+
+def _r1_read(prep, deadline, *, installed):
+    nonce = uuid4().hex
+    payload = shlex.join(['/usr/bin/python3', '-IBu', '-c', _R1_READ, nonce, prep.r_boot, prep.r_dmi])
+    row = json.loads(_native(deadline, 20, *vm_guest.ssh_argv('R1'), 'exec '+payload, env=vm_guest.ENV))
+    need(type(row) is dict and row.keys() == {'nonce', 'machine', 'main', 'units'} and row['nonce'] == nonce and
+         stock.literal(r'[a-f0-9]{32}', row['machine']) and stock.literal(HEX64, row['main']) and
+         type(row['units']) is list and len(row['units']) == len(R1_UNITS), 'R1_NATIVE_READ')
+    for i, (unit, status) in enumerate(zip(R1_UNITS, row['units'])):
+        if i < (3 if installed else 1):
+            need(status['LoadState'] == 'loaded', 'R1_NATIVE_STATE')
+            _invocation(status, unit)
+        elif installed:
+            need((status['LoadState'], status['ActiveState'], status['SubState'], status['MainPID']) ==
+                 ('loaded','active','exited','0'), 'R1_NATIVE_NETWORK')
+        else:
+            need((status['ActiveState'], status['SubState'], status['MainPID']) == ('inactive','dead','0'), 'R1_NATIVE_PREIMAGE')
+    return row
+
+
+def _host_pin():
+    lines = stock.read_owned(stock.RUN/'known_hosts', 0o600, 4096).splitlines()
+    matches = [line.split() for line in lines if line.split() and line.split()[0] == R1.encode()]
+    need(len(matches) == 1 and len(matches[0]) == 3 and matches[0][1] == b'ssh-ed25519', 'HOST_KEY')
+    raw = base64.b64decode(matches[0][2], validate=True)
+    need(len(raw) == 51 and raw.startswith(b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20'), 'HOST_KEY')
+    return stock.sha(raw)
+
+
+def _r1_receipt(receipt, prep):
+    need(type(receipt) is dict and receipt.get('kind') == 'r1-stock-prep-receipt' and
+         receipt.get('role') == 'R1' and receipt.get('status') == stock.PREPARED and receipt.get('sshExit') == 0 and
+         receipt.get('sshInterrupted') is False and receipt.get('reason') is None and
+         receipt.get('boot') == prep.r_boot and receipt.get('dmi') == prep.r_dmi and
+         receipt.get('archiveSha256') == prep.archive_sha256 and stock.literal(HEX64, receipt.get('sourceSha256')) and
+         type(receipt.get('actorFrames')) is list, 'R1_PACKAGE_RECEIPT')
+    epoch = stock.Epoch(receipt.get('nonce'), prep.r_boot, prep.r_dmi, prep.archive_sha256)
+    stock.actor_args(epoch, stock.MAX_SECONDS)
+    raw = b''.join(json.dumps(row).encode()+b'\n' for row in receipt['actorFrames'])
+    rows = stock.frames(raw, epoch)
+    need(rows and rows[-1]['kind'] == 'prepared' and rows[-1]['pppOpen'] in ('guest-node-created','kernel-node-present'),
+         'R1_DEVICE_RECEIPT')
+
+
+def _state_view(row, binding, previous=None):
+    key = {'node': binding['nodeId'], 'machineId': binding['machineId'], 'status': 'installed',
+           'desiredState': 'installed', 'routingMode': 'follow-relay', 'routingVersion': 1, 'secretRevision': 1}
+    need(type(row) is dict and set(row) == key.keys() | {'owner', 'local', 'cidr'} and
+         all(type(row[k]) is type(value) and row[k] == value for k,value in key.items()) and
+         row['owner'] is True, 'INSTALL_MAJORITY')
+    network = ipaddress.IPv4Network(row['cidr'])
+    local = ipaddress.IPv4Address(row['local'])
+    need(network.prefixlen == 24 and network.network_address.packed[:2] == b'\x0a\xff' and
+         16 <= network.network_address.packed[2] <= 239 and str(network) == row['cidr'] and str(local) == row['local'],
+         'INSTALL_POOL')
+    need(local == network.network_address+1 and (previous is None or row == previous), 'INSTALL_MAJORITY')
+    return network
+
+
+def _account(row, login, binding, network):
+    need(type(row) is dict and set(row) == {'login','node','ip','enabled','synced'} and row['login'] == login and
+         row['node'] == binding['nodeId'] and row['enabled'] is True and row['synced'] is True, 'ACCOUNT_MAJORITY')
+    ip = ipaddress.IPv4Address(row['ip'])
+    need(str(ip) == row['ip'] and network.network_address+10 <= ip <= network.network_address+250, 'ACCOUNT_IP')
+    return str(ip)
+
+
+def _stock_calls(session, readback, binding, deadline, gate, native, record, password):
+    """Execute stock wire and compare independently read opening/grant/install/account stages."""
+    base = RELAY_ROUTE.format(node=binding['nodeId'])
+    discovery = {k:v for k,v in binding.items() if k != 'machineId'}
+    def read():
+        gate()
+        row = readback(min(_remaining(deadline, 8), session.check()))
+        gate()
+        need(type(row) is dict and row.keys() == {'cards','grants','states','accounts','locks','pending'}
+             and all(type(row[k]) is list for k in ('cards','grants','states','accounts'))
+             and row['cards'] == [binding] and type(row['locks']) is int and row['locks'] == 0
+             and type(row['pending']) is int and row['pending'] == 0, 'MAJORITY_SCOPE')
+        return row
+    def post(label, path, body, *, status=200, cap=18):
+        gate()
+        record({'kind': 'fork-ppp-panel-intent', 'phase': label, 'nodeId': binding['nodeId']})
+        try:
+            reply = session.request('POST', path, expect=status, json_body=body,
+                                    timeout=min(_remaining(deadline, cap), session.check()))
+        except Exception:
+            raise Hold('FORK_PPP_'+label.upper()+'_NO_ACK') from None
+        gate()
+        need(type(reply) is dict, label.upper()+'_ACK')
+        return reply
+    opening = read()
+    need(not (opening['grants'] or opening['states'] or opening['accounts']), 'NONPRISTINE_MAJORITY')
+    first = post('probe', base+'/admission/probe', {})
+    one = first.get('challenge')
+    need(stock.literal(HEX64, one) and first == {**discovery, 'challenge': one, 'sshHostKeyType': 'ssh-ed25519'}, 'PROBE_ACK')
+    second = post('verify', base+'/admission/verify', {'challenge': one})
+    two = second.get('challenge')
+    need(stock.literal(HEX64, two) and two != one and second == {**binding, 'challenge': two, 'sshHostKeyType': 'ssh-ed25519'}, 'VERIFY_ACK')
+    need(post('confirm', base+'/admission/confirm', {'challenge': two}) == binding, 'CONFIRM_ACK')
+    del first, second, one, two
+    grant = read()
+    need(grant['grants'] == [binding] and not (grant['states'] or grant['accounts']), 'GRANT_MAJORITY')
+    record({'kind': 'fork-ppp-grant-verified', 'nodeId': binding['nodeId']})
+    node = binding['nodeId']
+    need(post('install', base+'/install', {}, cap=150) ==
+         {'executionMode':'rebuild','status':'installed','nodeId':node}, 'INSTALL_ACK')
+    installed = read()
+    need(installed['grants'] == [binding] and len(installed['states']) == len(installed['accounts']) == 1, 'INSTALL_ROSTER')
+    owner = installed['states'][0]
+    network = _state_view(owner, binding)
+    default = _account(installed['accounts'][0], 'relay-bootstrap', binding, network)
+    target = native()
+    need(target['machine'] == binding['machineId'], 'R1_INSTALL_IDENTITY')
+    record({'kind': 'fork-ppp-install-verified', 'nodeId': node, 'mainSha256': target['main']})
+    need(post('account', ACCOUNT, {'login': LOGIN, 'password': password}, status=201, cap=70) ==
+         {'executionMode':'rebuild','status':'created','login':LOGIN,'relayCount':1}, 'ACCOUNT_ACK')
+    accounts = read()
+    need(accounts['grants'] == [binding] and accounts['states'] == [owner] and len(accounts['accounts']) == 2, 'ACCOUNT_ROSTER')
+    roster = {row['login']: row for row in accounts['accounts']}
+    need(set(roster) == {'relay-bootstrap', LOGIN} and _account(roster['relay-bootstrap'], 'relay-bootstrap', binding, network) == default,
+         'ACCOUNT_ROSTER')
+    local = _account(roster[LOGIN], LOGIN, binding, network)
+    need(local != default, 'ACCOUNT_ALIAS')
+    record({'kind': 'fork-ppp-account-verified', 'nodeId': node})
+    reveal = post('psk', base+'/psk/reveal', {})
+    need(reveal.keys() == {'secret'} and stock.literal(SECRET, reveal['secret']), 'PSK_ACK')
+    return local, owner['local'], reveal['secret']
+
+
+@contextmanager
+def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_source_sha256, deadline, record):
+    """Use the same acknowledged baseline session; hold LAC across the caller's work.
+
+    readback must be the independent majority_reader below (separate original
+    mongod owner gate). Caller's reaction to failure is HOLD + guest disposal.
+    Secrets stay in local process memory, stock HTTPS/HTTP loopback request or
+    guest-only IPC; the R1 installer has its own stock credential store.
+    """
+    from simple_fork_baseline import Baseline
+    from vm_panel import PanelSession
+    need(isinstance(session, PanelSession) and type(baseline) is Baseline and type(prep) is PreparedLac and
+         getattr(session, '_simple_fork_baseline_ack', None) is baseline and not baseline.snapshot_verified and
+         not getattr(session, '_fork_ppp_spent', False) and not session._unknown and
+         type(r1_source) is bytes and 0 < len(r1_source) <= 32768 and stock.literal(HEX64, r1_source_sha256) and
+         stock.sha(r1_source) == r1_source_sha256 and callable(readback) and callable(record), 'OPERATOR_INPUT')
+    session._fork_ppp_spent = True
+    caller_failure = None
+    try:
+        # Keep local teardown separate from the owner's remaining panel budget.
+        deadline = min(deadline, time.monotonic()+session.check()-12, time.monotonic()+900)
+        def gate():
+            session.check()
+            _remaining(deadline, 1)
+        need(_remaining(deadline, 75) >= 75, 'OPERATOR_BUDGET')
+        stock.guest_identity('P', prep.p_boot, prep.p_dmi)
+        need(_claim_identity() == prep.claim, 'PACKAGE_CLAIM')
+        _r1_receipt(r1_preparation, prep)
+        opening = _r1_read(prep, deadline, installed=False)
+        node = baseline.plan.primary
+        need(stock.literal(OID, node) and {row[4] for row in baseline.links if row[0] == 'R1'} == {opening['main']},
+             'R1_BASELINE_MAIN')
+        binding = {'nodeId':node, 'host':R1, 'port':22, 'username':'root',
+                   'sshHostKeySha256':_host_pin(), 'machineId':opening['machine']}
+        password = secrets.token_urlsafe(24)
+        local, peer, psk = _stock_calls(session, readback, binding, deadline, gate,
+                                        lambda: _r1_read(prep, deadline, installed=True), record, password)
+        with ExitStack() as cleanup:
+            check = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record))
+            del password, psk
+            # Separate R1 read-only process: validate stock xl2tpd/pppd and the
+            # kernel socket+interface+IPV4 PASS link. Never infer it from P.
+            with runner.window_from_substrate(gate, r1_source, r1_source_sha256, prep.runtime,
+                                              labels=('lac-bound',), seconds=int(_remaining(deadline, 45))) as r1:
+                check()
+                r1.checkpoint('lac-bound')
+            record({'kind':'fork-ppp-r1-opening-verified', 'nodeId':node, 'observation':r1.receipt()})
+            try:
+                yield check
+            except Exception as exc:
+                caller_failure = exc
+                raise
+    except Hold:
+        session._unknown = True
+        raise
+    except observer.Hold as exc:
+        session._unknown = True
+        code = str(exc)
+        need(stock.literal(r'PPP_[A-Z0-9_]{1,70}', code), 'OBSERVATION')
+        raise Hold('FORK_'+code) from None
+    except Exception:
+        session._unknown = True
+        if caller_failure is not None:
+            raise caller_failure from None
+        raise Hold('FORK_PPP_LOCAL_OR_OBSERVATION') from None
+
+
+# Dedicated observer: independently attest the original single-primary replica
+# on both sides of one majority-committed snapshot. No writer service calls.
+_READ_MAJORITY = r'''
+const { MongoClient, ObjectId } = require('mongodb');
+const { uri, name, replica, member, node } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const client = new MongoClient(uri, { retryReads: false, readPreference: 'primary',
+    readConcern: { level:'majority' }, maxPoolSize: 2, serverSelectionTimeoutMS: 2500 });
+const project = cols => Object.fromEntries(cols.split(' ').map(k => [k, 1]));
+const binding = ({ nodeId, host, port, username, machineId, sshHostKeySha256 }) =>
+    ({ nodeId, host, port, username, machineId, sshHostKeySha256 });
+const hex = (v, re) => typeof v === 'string' && re.test(v);
+const generation = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+(async () => {
+    try {
+        const db = client.db(name), admin = db.admin();
+        const check = async () => {
+            const h = await admin.command({hello:1});
+            const c = await admin.command({replSetGetConfig:1,commitmentStatus:true});
+            if (!h.isWritablePrimary || h.me !== member || h.primary !== member || h.hosts?.length !== 1 ||
+                h.hosts[0] !== member || c.commitmentStatus !== true || c.config?._id !== h.setName ||
+                String(c.config.settings.replicaSetId) !== replica) throw Error();
+        };
+        await check();
+        const session = client.startSession({causalConsistency:false});
+        let out;
+        try {
+            session.startTransaction({readPreference:'primary',readConcern:{level:'snapshot'},
+                writeConcern:{w:'majority'},maxCommitTimeMS:2500});
+            const find = (collection, fields, limit, filter={}) => db.collection(collection)
+                .find(filter,{session,maxTimeMS:2000,limit,projection:project(fields)}).toArray();
+            const cards = await find('hynodes','_id name type cascadeRole active ip ssh.port ssh.username machineId sshHostKeySha256',
+                2,{_id:new ObjectId(node),name:'R1',type:'xray',cascadeRole:'relay',active:true});
+            const grants = await find('c3_rebuild_l2tp_relay_grants','nodeId host port username machineId sshHostKeySha256 generation',2);
+            const states = await find('relayl2tpstates','node rebuildMachineId status desiredState routingMode routingVersion secretRevision rebuildInstallToken backupId localAddress clientCidr routeGroup activePathKey',2);
+            const users = await find('l2tpusers','relayNode login ip enabled syncStatus appliedRevision desiredRevision rebuildExit',3);
+            const locks = await find('c3_rebuild_locks','_id',1);
+            const pending = await find('c3_rebuild_relay_accounts','_id',1,{_id:'pending'});
+            const directory = await find('c3_rebuild_relay_accounts','version generation accounts.login accounts.enabled',1,{_id:'directory'});
+            if (directory.length !== (users.length ? 1 : 0) || directory.some(d => d.version !== 1 ||
+                !hex(d.generation,generation) || !Array.isArray(d.accounts) || d.accounts.length !== users.length ||
+                users.some(u => d.accounts.filter(a => a.login === u.login && a.enabled === true).length !== 1))) throw Error();
+            out = {
+                cards: cards.map(r => binding({...r,nodeId:String(r._id),host:r.ip,port:r.ssh?.port,username:r.ssh?.username})),
+                grants: grants.map(r => hex(r.generation,generation) ? binding(r) : null),
+                states: states.map(r => ({node:String(r.node),machineId:r.rebuildMachineId,status:r.status,
+                    desiredState:r.desiredState,routingMode:r.routingMode,routingVersion:r.routingVersion,
+                    secretRevision:r.secretRevision,local:r.localAddress,cidr:r.clientCidr,
+                    owner: hex(r.rebuildInstallToken,generation) && hex(r.backupId,/^[a-f0-9]{32}$/) &&
+                        r.routeGroup == null && (r.activePathKey == null || r.activePathKey === '')})),
+                accounts: users.map(r => ({node:String(r.relayNode),login:r.login,ip:r.ip,enabled:r.enabled,
+                    synced:r.syncStatus === 'synced' && Number.isInteger(r.appliedRevision) && r.appliedRevision > 0 &&
+                        r.appliedRevision === r.desiredRevision && r.rebuildExit == null})),
+                locks:locks.length,pending:pending.length,
+            };
+            await session.commitTransaction();
+        } finally { await session.endSession(); }
+        await check();
+        process.stdout.write(JSON.stringify(out));
+    } finally { await client.close(); }
+})().catch(() => { process.exitCode = 1; });
+'''
+
+
+def majority_reader(runtime, app, env, uid, *, uri, db, replica, node_id, verify):
+    """Return readback(timeout) bound to the original panel worker's Mongo child."""
+    from vm_panel import LO, PORTS
+    member = f'{LO}:{PORTS["mongo"]}'
+    need(stock.literal(r'c3_testb_[a-f0-9]{24}', db) and stock.literal(OID, replica)
+         and stock.literal(OID, node_id) and callable(verify) and
+         uri == f'mongodb://{member}/{db}?replicaSet=testb_{db.rsplit("_",1)[1]}&w=majority', 'MONGO_BINDING')
+    payload = json.dumps({'uri':uri, 'name':db, 'replica':replica, 'member':member, 'node':node_id}).encode()
+    def readback(timeout):
+        verify()
+        try:
+            proc = sp.run([runtime/'bin/node','-e',_READ_MAJORITY], cwd=app,env=env,user=uid,group=uid,
+                          extra_groups=() if uid is not None else None, input=payload, stdout=sp.PIPE,
+                          stderr=sp.DEVNULL,timeout=timeout,umask=0o077)
+            need(proc.returncode == 0 and 0 < len(proc.stdout) <= 8192, 'MONGO_READ')
+            result = json.loads(proc.stdout)
+        except (sp.SubprocessError, OSError, ValueError):
+            raise Hold('FORK_PPP_MONGO_READ') from None
+        verify()
+        return result
+    return readback

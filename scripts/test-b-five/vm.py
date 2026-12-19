@@ -1,4 +1,5 @@
 """Five independent Debian TEST B kernels with a private stock SSH and P app probe."""
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -17,8 +18,8 @@ import traceback
 import uuid
 
 import launcher as l
-from vm_fabric import Fabric, mac
-from vm_guest import MAX_PANEL_SECONDS
+from vm_fabric import Fabric, MAX_CUT_SECONDS, TEST_TUNNEL_PORTS, mac
+from vm_guest import EVIDENCE_COUNT, MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT, evidence_bytes, serial_frame
 import vm_panel as panel_runtime
 import vm_panel_seed as panel_seed
 import vm_prepare as prep
@@ -54,6 +55,8 @@ PANEL_RETURN_SECONDS = 26  # Two child shutdown groups plus the post-probe guest
 PANEL_ADMISSION_SECONDS = 15
 PANEL_PHASES = ('ACCEPTED', 'NETWORK', 'WORKER', 'PAYLOAD', 'UNPACK', 'EXTRACTED_PINS', *panel_runtime.PROBE_PHASES,
                 'NETWORK_AFTER')
+ACTIVATION_PHASES = (*PANEL_PHASES[:PANEL_PHASES.index('CLEANUP')], 'EXERCISE',
+                     *PANEL_PHASES[PANEL_PHASES.index('CLEANUP'):])
 QEMU_SECCOMP = ['-sandbox', 'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny']
 SANDBOX_PASSWD = b'c3-test-b:x:1000:1000:TEST B fixture:/work:/usr/sbin/nologin\n'
 
@@ -97,7 +100,9 @@ def fence(work, owner):
 
 
 def sandbox_args(work, output, owner, source, deadline=0):
-    for path in (*FILES.values(), *PANEL_INPUTS.values(), *RELAY_INPUTS.values(), TOOLS):
+    agent_files = {str(prep.AGENT_ROOT/name): prep.AGENT_DONOR/name for name in prep.guest.AGENT_KIT_FILES.values()}
+    inputs = FILES | PANEL_INPUTS | RELAY_INPUTS | (agent_files if owner.get('exercise') else {})
+    for path in (*inputs.values(), TOOLS):
         l.need(path.resolve() == path, 'VM_INPUT_PATH:' + path.name)
     return ['/usr/bin/bwrap', '--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent',
             '--cap-drop', 'ALL', '--clearenv', '--setenv', 'LC_ALL', 'C', '--setenv', 'HOME', '/work',
@@ -110,19 +115,24 @@ def sandbox_args(work, output, owner, source, deadline=0):
             '--ro-bind', prep.XKEYGEN, prep.XKEYGEN, '--ro-bind', work/'candidate.tar', prep.ARCHIVE,
             '--ro-bind', work/'vm-passwd', '/etc/passwd',
             '--ro-bind', work/'harness', '/staged/harness',
-            *(arg for name, path in (FILES | PANEL_INPUTS | RELAY_INPUTS).items() for arg in ('--ro-bind', path, name)),
+            *(arg for name, path in inputs.items() for arg in ('--ro-bind', path, name)),
             '--bind', output, '/work', '--chdir', '/work', '--', PY, '-Bs', '/staged/harness/vm.py', 'inner',
-            json.dumps(owner['vmHostNamespaces']), owner['boot'], json.dumps(source['harness']), source['archiveSha256'], str(deadline)]
+            json.dumps(owner['vmHostNamespaces']), owner['boot'], json.dumps(source['harness']), source['archiveSha256'], str(deadline),
+            owner.get('nonce', '-')]
 
 
 def scope_run(work, owner, cg):
     source = l.load(work/'source.json')
-    l.need(source['backend'] == 'vm' and set(source['harness']) == set(l.VM_HARNESS), 'VM_SOURCE')
+    exercise = source.get('exercise')
+    l.need(source['backend'] == 'vm' and exercise == owner.get('exercise') and
+           exercise in (None, l.VM_EXERCISE) and
+           (exercise is None or re.fullmatch(r'[a-f0-9]{32}', owner.get('nonce', ''))), 'VM_SOURCE')
+    check_harness(source['harness'], exercise is not None)
     for name, digest in source['harness'].items():
         l.verify(work/'harness'/name, digest)
     l.verify(work/'candidate.tar', source['archiveSha256'])
     output = work/'vm'
-    deadline = time.monotonic() + l.VM_CONTROLLER_SECONDS
+    deadline = time.monotonic() + (l.VM_EXERCISE_CONTROLLER_SECONDS if exercise else l.VM_CONTROLLER_SECONDS)
     args = sandbox_args(work, output, owner, source, deadline)
     output.mkdir(mode=0o700)
     stopped = None
@@ -168,7 +178,7 @@ def scope_run(work, owner, cg):
     if rc != 0:
         error = l.load(attempt)
         l.need(set(error) == {'reason', 'phase', 'atNs'} and re.fullmatch(r'[A-Za-z0-9_:]{1,80}', error['reason']) and
-               error['phase'] in (None, *PANEL_PHASES) and error['atNs'] < waits['powerdownStartedNs'] and
+               error['phase'] in (None, *ACTIVATION_PHASES) and error['atNs'] < waits['powerdownStartedNs'] and
                not any((output/name).exists() for name in ('panel-readiness.json', 'live-admission.json')),
                'VM_PANEL_INCOMPLETE_RECEIPT')
         raise l.Hold('VM_PANEL_INCOMPLETE:' + error['reason'])
@@ -180,19 +190,34 @@ def scope_run(work, owner, cg):
     panel = l.load(output/'panel-readiness.json')
     intent = l.load(output/'panel-probe-intent.json')
     keys = {'nonce', 'boot', 'payloadSha256'}
+    catalogue = ACTIVATION_PHASES if exercise else PANEL_PHASES
+    limit = min(MAX_ACTIVATION_SECONDS, panel_runtime.MAX_EXERCISE_SECONDS) if exercise else MAX_PANEL_SECONDS
     l.need(set(intent) == keys | {'atNs', 'budgetSeconds'} and all(intent[k] == panel[k] for k in keys) and
-           type(intent['budgetSeconds']) is int and 1 <= intent['budgetSeconds'] <= MAX_PANEL_SECONDS and
+           type(intent['budgetSeconds']) is int and 1 <= intent['budgetSeconds'] <= limit and
            runtime['atNs'] < intent['atNs'] < panel['atNs'], 'VM_PANEL_PROBE_INTENT')
     frames = (output/'panel-progress.jsonl').read_text().splitlines()
     phases = tuple(json.loads(frame) for frame in frames)
     labels = tuple(row['phase'] for row in phases)
     ats = (intent['atNs'], *(row['atNs'] for row in phases), panel['atNs'])
     l.need(bool(labels) and labels[0] == 'ACCEPTED' and all(set(row) == {'phase', 'atNs'} for row in phases) and
-           len(labels) == len(set(labels)) and labels == tuple(p for p in PANEL_PHASES if p in labels) and
+           len(labels) == len(set(labels)) and labels == tuple(p for p in catalogue if p in labels) and
            all(type(a) is int and a < b for a, b in zip(ats, ats[1:])) and
-           (panel['status'] != panel_runtime.READY or labels == PANEL_PHASES), 'VM_PANEL_PROGRESS_RECEIPT')
+           (panel['status'] != panel_runtime.READY or labels == catalogue), 'VM_PANEL_PROGRESS_RECEIPT')
     check_receipts(l.load(output/'simultaneous.json'), runtime, admission,
-                   waits, l.load(output/'seed-plan.json'), owner['boot'], panel, plan)
+                   waits, l.load(output/'seed-plan.json'), owner['boot'], panel, plan, activation=bool(exercise))
+    if exercise:
+        joined = l.load(output/'activation-receipt.json')
+        ledger = l.load(output/'fabric-control.json')
+        opening = l.load(output/'activation-live.json')
+        l.need(opening['nonce'] == intent['nonce'] == joined['nonce'] == ledger['nonce'] == owner['nonce'] and
+               opening['guests'] == admission['guests'] and
+               runtime['atNs'] < opening['atNs'] < intent['atNs'] < joined['atNs'] <= panel['atNs'], 'VM_ACTIVATION_EPOCH')
+        l.need(joined['reason'] is None and joined['case'] is not None and panel['status'] == panel_runtime.READY,
+               joined['reason'] or (panel.get('reason') if panel['status'] != panel_runtime.READY else None) or 'VM_NATIVE_CASE_MISSING')
+        check_case(joined['case'], ledger, output/'native-evidence')
+        l.save(work/'vm-joined.json', {'status': 'NATIVE_CASE_JOINED', 'nonce': owner['nonce'], 'archiveSha256': source['archiveSha256'],
+                                      'caseSha256': joined['case']['caseSha256'], 'originalWaitsSha256': l.digest(output/'waits.json')})
+        return
     raise l.Hold(admission['reason'])
 
 
@@ -247,18 +272,20 @@ def qmp(path, proc, deadline=None):
 
 def serial_line(vm, deadline, *, exiting=False):
     while time.monotonic() < deadline:
-        gate()
+        if not exiting:
+            gate()
         # The final queued ACK may still be on the already-pinned serial peer
         # after QEMU exits; live-attestation reads continue to require it live.
         l.need(exiting or vm['proc'].poll() is None, 'VM_EXIT_BEFORE_SERIAL:' + vm['role'])
         if b'\n' in vm['buffer']:
             line, vm['buffer'] = vm['buffer'].split(b'\n', 1)
+            l.need(len(line) < SERIAL_LIMIT, 'VM_SERIAL_OVERSIZE:' + vm['role'])
             return line.decode('ascii')
         try:
             data = vm['socket'].recv(1024)
             l.need(data, 'VM_SERIAL_DISCONNECTED:' + vm['role'])
             vm['buffer'] += data
-            l.need(len(vm['buffer']) < 4096, 'VM_SERIAL_OVERSIZE:' + vm['role'])
+            l.need(len(vm['buffer'].split(b'\n', 1)[0]) < SERIAL_LIMIT, 'VM_SERIAL_OVERSIZE:' + vm['role'])
         except TimeoutError:
             pass
     raise l.Hold('VM_SERIAL_DEADLINE:' + vm['role'])
@@ -392,12 +419,12 @@ def check_panel(reply, plan, boot, nonce):
            'VM_PANEL_READINESS')
 
 
-def panel_phase(line, nonce, previous):
+def panel_phase(line, nonce, previous, catalogue=PANEL_PHASES):
     fields = line.split(' ')
-    l.need(len(fields) == 3 and fields[:2] == ['PANEL_PHASE', nonce] and fields[2] in PANEL_PHASES,
+    l.need(len(fields) == 3 and fields[:2] == ['PANEL_PHASE', nonce] and fields[2] in catalogue,
            'VM_PANEL_PHASE_FRAME')
     phase = fields[2]
-    l.need(phase == 'ACCEPTED' if previous is None else PANEL_PHASES.index(phase) > PANEL_PHASES.index(previous),
+    l.need(phase == 'ACCEPTED' if previous is None else catalogue.index(phase) > catalogue.index(previous),
            'VM_PANEL_PHASE_ORDER')
     return phase
 
@@ -411,32 +438,275 @@ def decode_panel(line):
     return reply
 
 
-def qualify_panel(vms, rows, plan, deadline):
+def decode_frame(line, tag):
+    try:
+        row = json.loads(line[len(tag)+1:])
+    except (ValueError, RecursionError):
+        raise l.Hold('VM_ACTIVATION_JSON') from None
+    l.need(type(row) is dict, 'VM_ACTIVATION_JSON')
+    return row
+
+
+def check_harness(harness, activation):
+    expected = set(l.VM_HARNESS)
+    if activation:
+        expected.update(l.exercise_modules(harness))
+    l.need(type(harness) is dict and set(harness) == expected and all(type(v) is str and
+           re.fullmatch(r'[a-f0-9]{64}', v) for v in harness.values()), 'VM_HARNESS_ROSTER')
+
+
+def carrier_roster():
+    from simple_fork_baseline import EDGES
+    from simple_fork_scenario import PAIRS
+    ports = {(dst, src): port for src,dst,port in EDGES}
+    l.need(set(ports) == set(PAIRS) and len(ports) == len(EDGES) == 3 and len(set(ports.values())) == 3 and
+           all(type(p) is int and p in TEST_TUNNEL_PORTS for p in ports.values()), 'VM_FAULT_ROSTER')
+    return tuple((*pair, ports[pair]) for pair in PAIRS)
+
+
+def same_carrier(carrier, row):
+    return all(row.get(k) == carrier[k] for k in ('dialer', 'listener', 'port'))
+
+
+class FaultBridge:
+    """Serial RPC server for one existing Fabric and one original owner."""
+
+    def __init__(self, fabric, nonce, deadline, record=lambda _: None):
+        self.fabric, self.nonce, self.deadline, self.record = fabric, nonce, deadline, record
+        self.roster = carrier_roster()
+        self.current, self.seq, self.snapshots = None, 0, 0
+        self.spent, self.receipts, self.unwound = [], [], False
+
+    def __enter__(self):
+        return self
+
+    def close_current(self):
+        assert self.current is not None
+        carrier, ctx, observe = self.current
+        self.current = None
+        ctx.__exit__(None, None, None)  # physically restore before serial acknowledgement
+        result = observe()
+        l.need(same_carrier(carrier, result) and result['active'] is False, 'VM_FAULT_RESTORE')
+        self.receipts.append(result)
+        self.record({'kind': 'restored', 'carrier': carrier, 'receipt': result, 'unwound': self.unwound})
+        return result
+
+    def __exit__(self, *_):
+        if self.current is not None:
+            self.unwound = True
+            self.close_current()
+
+    def handle(self, row):
+        gate()
+        l.need(type(row) is dict and row.get('nonce') == self.nonce and type(row.get('seq')) is int and
+               row['seq'] == self.seq+1 and row['seq'] <= 24 and time.monotonic() < self.deadline, 'VM_FAULT_FRAME')
+        self.seq += 1
+        op = row.get('op')
+        keys = {'nonce', 'seq', 'op'}
+        if op == 'snapshot':
+            l.need(row.keys() == keys and self.snapshots == 0 and not self.spent, 'VM_FAULT_SNAPSHOT')
+            self.snapshots += 1
+            result = self.fabric.snapshot()
+        else:
+            l.need(op in ('cut', 'observe', 'restore') and row.keys() == keys | {'carrier'} |
+                   ({'seconds'} if op == 'cut' else set()), 'VM_FAULT_COMMAND')
+            carrier = row['carrier']
+            l.need(type(carrier) is dict and carrier.keys() == {'dialer','listener','port','linkId','listenerProofSha256'} and
+                   type(carrier['port']) is int and all(type(carrier[k]) is str for k in ('linkId','listenerProofSha256')) and
+                   re.fullmatch(r'[a-f0-9]{24}', carrier['linkId']) and re.fullmatch(r'[a-f0-9]{64}', carrier['listenerProofSha256']),
+                   'VM_FAULT_CARRIER')
+            if op == 'cut':
+                seconds = row['seconds']
+                l.need(self.current is None and len(self.spent) < len(self.roster) and
+                       (carrier['dialer'], carrier['listener'], carrier['port']) == self.roster[len(self.spent)] and
+                       all(carrier['linkId'] != prior['linkId'] for prior in self.spent), 'VM_FAULT_CARRIER')
+                l.need(type(seconds) in (int, float) and .01 <= seconds <= min(MAX_CUT_SECONDS, self.deadline-time.monotonic()),
+                       'VM_FAULT_BOUND')
+                self.spent.append(carrier)
+                self.record({'kind': 'intent', 'seq': self.seq, 'carrier': carrier, 'seconds': seconds})
+                gate()
+                l.need(seconds <= self.deadline-time.monotonic(), 'VM_FAULT_BOUND')
+                ctx = self.fabric.cut_carrier(carrier['dialer'], carrier['listener'], carrier['port'], seconds=seconds)
+                observe = ctx.__enter__()
+                self.current = (carrier, ctx, observe)
+                result = observe()
+                l.need(same_carrier(carrier, result) and result['active'] is True, 'VM_FAULT_ACTIVATE')
+            else:
+                l.need(self.current is not None and self.current[0] == carrier, 'VM_FAULT_CARRIER')
+                assert self.current is not None
+                result = self.current[2]() if op == 'observe' else self.close_current()
+                l.need(same_carrier(carrier, result), 'VM_FAULT_RECEIPT')
+        return {'nonce': self.nonce, 'seq': self.seq, 'op': op, 'result': result}
+
+    def receipt(self):
+        return {'nonce': self.nonce, 'carriers': self.spent, 'restores': self.receipts,
+                'snapshots': self.snapshots, 'unwound': self.unwound, 'atNs': time.monotonic_ns()}
+
+
+def read_evidence(root, pin, kind):
+    l.need(type(pin) is str and re.fullmatch(r'[a-f0-9]{64}', pin), 'VM_NATIVE_EVIDENCE_PIN')
+    path = root/(pin+'.json')
+    l.verify(path, pin)
+    row = l.load(path)
+    l.need(type(row) is dict and row.get('kind') == kind, 'VM_NATIVE_EVIDENCE_KIND')
+    return row
+
+
+def check_listener_evidence(carrier, root):
+    l.need(type(carrier) is dict and carrier.keys() == {'dialer','listener','port','linkId','listenerProofSha256'} and
+           type(carrier['port']) is int and (carrier['dialer'], carrier['listener'], carrier['port']) in carrier_roster() and
+           type(carrier['linkId']) is str and re.fullmatch(r'[a-f0-9]{24}', carrier['linkId']), 'VM_FAULT_CARRIER')
+    try:
+        proof = read_evidence(root, carrier['listenerProofSha256'], 'listener')
+        port, link, addr = carrier['port'], carrier['linkId'], l.ROLES[carrier['listener']]
+        ingress, egress = 'rebuild-rp-ingress-'+link[-8:], 'rebuild-rp-egress-'+link[-8:]
+        owner = proof['listener']['owners'][str(port)]
+        l.need(proof['linkId'] == link and proof['leg'] == [port,egress,ingress] and
+               [addr,port,ingress] in proof['dialer']['out'] and
+               any(p == port and tag == egress and bind in ('0.0.0.0',addr) for p,tag,bind in proof['listener']['in']) and
+               len(owner) == 2 and owner[0] in ('0.0.0.0','::',addr) and type(owner[1]) is int and owner[1] > 0,
+               'VM_FAULT_LISTENER_EVIDENCE')
+    except (OSError, ValueError, KeyError, TypeError):
+        raise l.Hold('VM_FAULT_LISTENER_EVIDENCE') from None
+
+
+def check_case(case, ledger, evidence_root):
+    from simple_fork_scenario import FAULT_LABELS, PPP_LABELS, _Book
+    from simple_fork_baseline import STOCK_DWELL_SECONDS
+    from types import SimpleNamespace
+    l.need(type(case) is dict and case.keys() == {'schema', 'addOperationId', 'removeOperationId', 'faults',
+           'caseSha256','pppSha256','pppCheckpoints','traffic','settled','restores'} and
+           case['schema'] == 'c3-test-b-simple-fork/v1' and case['faults'] == list(FAULT_LABELS) and
+           case['pppCheckpoints'] == ['opening', *PPP_LABELS, 'closing'] and
+           all(type(case[k]) is str and re.fullmatch(r'[a-f0-9]{64}', case[k]) for k in ('caseSha256','pppSha256')) and
+           all(type(case[k]) is str and re.fullmatch(panel_runtime.OPERATION_ID, case[k]) for k in ('addOperationId','removeOperationId')) and
+           case['addOperationId'] != case['removeOperationId'] and
+           case['settled'] == {'add': case['addOperationId'], 'remove': case['removeOperationId']}, 'VM_NATIVE_CASE')
+    phases = {'baseline', 'added', 'removed', *(f'{leg}-{phase}' for leg in FAULT_LABELS for phase in ('cut','returned'))}
+    traffic = case['traffic']
+    l.need(type(traffic) is dict and traffic.keys() == phases and
+           all(type(rows) is list and len(rows) == 2 and all(type(x) is str and re.fullmatch(r'[a-f0-9]{64}', x)
+               for x in rows) for rows in traffic.values()) and len({x for rows in traffic.values() for x in rows}) == 2*len(phases),
+           'VM_NATIVE_TRAFFIC')
+    for phase, pins in traffic.items():
+        for lane, gateway, pin in zip(('geo','default'), ('A','B'), pins):
+            proof = read_evidence(evidence_root, pin, 'subscriber')
+            l.need(proof['request']['phase'] == phase and proof['request']['lane'] == lane and
+                   proof['path'] == ['P','R2' if phase.endswith('-cut') else 'R1',gateway], 'VM_NATIVE_TRAFFIC_JOIN')
+    l.need(ledger['unwound'] is False and ledger['snapshots'] == 1 and
+           len(ledger['restores']) == len(ledger['carriers']) == len(case['restores']) == 3 and
+           tuple((r['dialer'], r['listener'], r['port']) for r in ledger['carriers']) == carrier_roster(), 'VM_NATIVE_RESTORES')
+    for label, carrier, restored, child in zip(FAULT_LABELS, ledger['carriers'], ledger['restores'], case['restores']):
+        check_listener_evidence(carrier, evidence_root)
+        _Book.cut_receipt(lambda: restored, SimpleNamespace(**carrier), active=False)
+        sha = hashlib.sha256(json.dumps(restored, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        clocks = ('reserveSwitchedNs', 'dwellLowerBoundNs', 'primaryHealthyOnReserveNs', 'primarySwitchedNs')
+        l.need(sum(restored['drops'].values()) > 0 and type(child) is dict and
+               child.keys() == {'label','linkId','receiptSha256', *clocks} and
+               (child['label'], child['linkId'], child['receiptSha256']) == (label, carrier['linkId'], sha) and
+               all(type(child[k]) is int and child[k] > 0 for k in clocks) and
+               child[clocks[0]] < child[clocks[1]] < child[clocks[2]] and
+               child[clocks[3]] >= child[clocks[2]] + STOCK_DWELL_SECONDS*1_000_000_000, 'VM_NATIVE_RESTORE_JOIN')
+
+
+def activation_command(nonce, budget, rows, seeds, runtime, relay, host_boot):
+    fields = ('role','nonce','boot','dmi','release','pid1','address','mac','slot','filesSha256')
+    return serial_frame('ACTIVATE', {'nonce': nonce, 'budget': budget,
+        'roles': {r: {k: row[k] for k in fields} for r,row in rows.items()}, 'seeds': seeds,
+        'hostBoot': host_boot, 'sshChallenge': runtime['challenge'], 'relay': {k: relay[k] for k in ('role','archiveSha256')}})
+
+
+def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
     portal, = (vm for vm in vms if vm['role'] == 'P')
-    nonce = uuid.uuid4().hex
+    l.need((activation is None) == (bridge is None), 'VM_ACTIVATION_BRIDGE')
+    nonce = uuid.uuid4().hex if bridge is None else bridge.nonce
     gate()
-    budget = min(MAX_PANEL_SECONDS, int(deadline-time.monotonic())-PANEL_RETURN_SECONDS)
+    cap = MAX_PANEL_SECONDS if activation is None else min(MAX_ACTIVATION_SECONDS, panel_runtime.MAX_EXERCISE_SECONDS)
+    budget = min(cap, int(deadline-time.monotonic())-PANEL_RETURN_SECONDS)
     l.need(budget >= 1, 'VM_PANEL_NO_STARTUP_BUDGET')
     progress = portal['panelProgress'] = {'nonce': nonce, 'phase': None, 'pending': True}
+    catalogue = PANEL_PHASES
+    joined = {'nonce': nonce, 'case': None, 'reason': None}
+    if activation is not None:
+        catalogue = ACTIVATION_PHASES
+        progress['catalogue'] = catalogue
     l.save(WORK/'panel-probe-intent.json', {'nonce': nonce, 'boot': rows['P']['boot'],
            'payloadSha256': plan['payloadSha256'], 'atNs': time.monotonic_ns(), 'budgetSeconds': budget})
     phases = []
-    with (WORK/'panel-progress.jsonl').open('x', encoding='ascii') as log, l.directory_fd(WORK) as directory:
+    events = 0
+    proof_count = 0
+    evidence_root = WORK/'native-evidence'
+    if activation is not None:
+        evidence_root.mkdir(mode=0o700)
+    with ExitStack() as stack:
+        log = stack.enter_context((WORK/'panel-progress.jsonl').open('x', encoding='ascii'))
+        event_log = stack.enter_context((WORK/'activation-progress.jsonl').open('x', encoding='ascii')) if activation is not None else None
+        directory = stack.enter_context(l.directory_fd(WORK))
         os.fsync(directory)
         gate()
-        portal['socket'].sendall(f'PANEL {nonce} {budget}\n'.encode())
-        while (line := serial_line(portal, deadline)).startswith('PANEL_PHASE '):
-            phase = panel_phase(line, nonce, progress['phase'])
-            progress['phase'] = phase
-            phases.append(phase)
-            log.write(json.dumps({'phase': phase, 'atNs': time.monotonic_ns()})+'\n')
-            log.flush()
-            os.fsync(log.fileno())
+        portal['socket'].sendall(f'PANEL {nonce} {budget}\n'.encode() if activation is None else
+                                 activation_command(nonce, budget, rows, *activation))
+        while not (line := serial_line(portal, deadline)).startswith('PANEL '):
+            if line.startswith('PANEL_PHASE '):
+                phase = panel_phase(line, nonce, progress['phase'], catalogue)
+                if phase == 'EXERCISE':
+                    l.need(tuple(phases) == catalogue[:catalogue.index(phase)], 'VM_ACTIVATION_BEFORE_MAJORITY')
+                progress['phase'] = phase
+                phases.append(phase)
+                log.write(json.dumps({'phase': phase, 'atNs': time.monotonic_ns()})+'\n')
+                log.flush()
+                os.fsync(log.fileno())
+                continue
+            l.need(activation is not None and progress['phase'] == 'EXERCISE' and
+                   joined['case'] is None and joined['reason'] is None, 'VM_ACTIVATION_FRAME')
+            tag = line.partition(' ')[0]
+            row = decode_frame(line, tag)
+            if tag == 'FABRIC_REQUEST':
+                assert bridge is not None
+                if row.get('op') == 'cut':
+                    check_listener_evidence(row.get('carrier'), evidence_root)
+                portal['socket'].sendall(serial_frame('FABRIC_REPLY', bridge.handle(row)))
+            elif tag == 'PANEL_EVIDENCE':
+                proof_count += 1
+                l.need(row.keys() == {'nonce','seq','kind','sha256','body'} and row['nonce'] == nonce and
+                       type(row['seq']) is int and row['seq'] == proof_count <= EVIDENCE_COUNT, 'VM_NATIVE_EVIDENCE_FRAME')
+                try:
+                    raw, kind = evidence_bytes(row['sha256'], row['body'])
+                except Exception:
+                    raise l.Hold('VM_NATIVE_EVIDENCE_REFUSED') from None
+                l.need(kind == row['kind'], 'VM_NATIVE_EVIDENCE_KIND')
+                with (evidence_root/(row['sha256']+'.json')).open('xb') as out:
+                    out.write(raw)
+                    out.flush()
+                    os.fsync(out.fileno())
+                with l.directory_fd(evidence_root) as fd:
+                    os.fsync(fd)
+            elif tag == 'PANEL_EVENT':
+                assert event_log is not None
+                events += 1
+                l.need({'nonce','seq','sha256'} <= row.keys() <= {'nonce','seq','sha256','kind','phase','operationId'} and
+                       row['nonce'] == nonce and type(row['seq']) is int and row['seq'] == events <= 384 and
+                       all(type(row[k]) is str and re.fullmatch(pattern, row[k]) for k,pattern in
+                           (('sha256', r'[a-f0-9]{64}'), ('kind', r'[a-z][a-z0-9-]{0,62}'),
+                            ('phase', r'[a-z][a-z0-9-]{0,62}'), ('operationId', panel_runtime.OPERATION_ID)) if k in row),
+                       'VM_ACTIVATION_EVENT')
+                event_log.write(json.dumps({**row, 'atNs': time.monotonic_ns()})+'\n')
+                event_log.flush()
+                os.fsync(event_log.fileno())
+            elif tag == 'PANEL_CASE':
+                l.need(row.keys() == {'nonce','case'} and row['nonce'] == nonce and type(row['case']) is dict, 'VM_NATIVE_CASE_FRAME')
+                joined['case'] = row['case']
+            else:
+                l.need(tag == 'PANEL_CASE_HOLD' and row.keys() == {'nonce','reason'} and row['nonce'] == nonce and
+                       type(row['reason']) is str and re.fullmatch(r'[A-Z0-9_]{1,80}', row['reason']), 'VM_NATIVE_CASE_FRAME')
+                joined['reason'] = row['reason']
     l.need(line.startswith('PANEL ') and progress['phase'] is not None, 'VM_PANEL_TERMINAL_FRAME')
     progress['pending'] = False
     reply = decode_panel(line)
     check_panel(reply, plan, rows['P']['boot'], nonce)
-    l.need(reply['status'] != panel_runtime.READY or tuple(phases) == PANEL_PHASES, 'VM_PANEL_PHASE_ROSTER')
+    l.need(reply['status'] != panel_runtime.READY or tuple(phases) == catalogue, 'VM_PANEL_PHASE_ROSTER')
+    if activation is not None:
+        l.save(WORK/'activation-receipt.json', {**joined, 'atNs': time.monotonic_ns()})
     return {**reply, 'atNs': time.monotonic_ns()}
 
 
@@ -446,7 +716,7 @@ def admission_reason(panel):
     return OWNER_HOLD if panel['status'] == panel_runtime.READY else PANEL_HOLD
 
 
-def live_admission(vms, rows, host_boot, substrate, panel=None, deadline=None):
+def live_admission(vms, rows, host_boot, substrate, panel=None, deadline=None, *, activation=False):
     gate()
     l.need(len(vms) == len(l.ROLES) and {vm['role'] for vm in vms} == set(l.ROLES) and l.independent_boots(rows, host_boot) and
            all(len({r[k] for r in rows.values()}) == len(vms) for k in ('pidInSandbox', 'dmi', 'nonce', 'overlayInode')) and
@@ -462,6 +732,10 @@ def live_admission(vms, rows, host_boot, substrate, panel=None, deadline=None):
     if panel is not None:
         l.need(substrate['atNs'] < panel['atNs'] < time.monotonic_ns() and
                panel['nonce'] not in {substrate['challenge'], *(r['nonce'] for r in rows.values())}, 'VM_PANEL_EPOCH')
+    if activation:
+        l.need(panel is not None, 'VM_ACTIVATION_LIVE_PANEL')
+        return {'status': 'VM_POST_EXERCISE_LIVE', 'admission': 'after-original-panel-join', 'allFiveAlive': True,
+                'atNs': time.monotonic_ns(), 'guests': rows}
     # Readiness has already joined and closed. It supplies neither an enrolled
     # native construction nor a still-held original product owner.
     return {'status': 'HOLD', 'reason': admission_reason(panel), 'admission': 'before-product-enrollment', 'allFiveAlive': True,
@@ -477,16 +751,21 @@ def clean_disposal(receipt):
             set(waits) == set(l.ROLES) and all(row == expected for row in waits.values()))
 
 
-def check_receipts(proof, runtime, admission, waits, seeds, host_boot, panel=None, plan=None):
+def check_receipts(proof, runtime, admission, waits, seeds, host_boot, panel=None, plan=None, *, activation=False):
     # This is an audit of the fresh run, not input to the live decision.
     l.need(proof['status'] == 'VM_BACKEND_SEEDED_BOOT' and proof['hostBoot'] == host_boot and proof['allFiveAlive'] is True and
            l.independent_boots(proof['guests'], host_boot) and proof['guests'] == admission['guests'] and
-           admission['status'] == 'HOLD' and admission['reason'] == admission_reason(panel) and
-           admission['admission'] == 'before-product-enrollment' and
-           admission['productDispatches'] == admission['finalFaultDispatches'] == 0 and admission['allFiveAlive'] is True and
-           admission['productPhases'] == dict.fromkeys(l.PRODUCT_PHASES, 'not-exercised') and
+           admission['allFiveAlive'] is True and
            runtime['status'] == SUBSTRATE and runtime['sshFrom'] == 'P' and
            0 < runtime['atNs'] < admission['atNs'] < waits['powerdownStartedNs'] <= waits['atNs'], 'VM_ADMISSION_RECEIPT')
+    if activation:
+        l.need(panel is not None and admission['status'] == 'VM_POST_EXERCISE_LIVE' and
+               admission['admission'] == 'after-original-panel-join', 'VM_ACTIVATION_LIVE_PANEL')
+    else:
+        l.need(admission['status'] == 'HOLD' and admission['reason'] == admission_reason(panel) and
+               admission['admission'] == 'before-product-enrollment' and
+               admission['productDispatches'] == admission['finalFaultDispatches'] == 0 and
+               admission['productPhases'] == dict.fromkeys(l.PRODUCT_PHASES, 'not-exercised'), 'VM_ADMISSION_RECEIPT')
     check_stock_ssh(proof['guests'], seeds, host_boot, runtime['challenge'], runtime['ssh'], runtime['before'], runtime['after'])
     if panel is not None:
         check_panel({k: v for k, v in panel.items() if k != 'atNs'}, plan, proof['guests']['P']['boot'], panel['nonce'])
@@ -501,7 +780,10 @@ def powerdown_ack(vm, deadline):
         progress = vm.get('panelProgress')
         l.need(progress is not None and progress['pending'], 'VM_POWEROFF_ACK:' + vm['role'])
         if line.startswith('PANEL_PHASE '):
-            progress['phase'] = panel_phase(line, progress['nonce'], progress['phase'])
+            progress['phase'] = panel_phase(line, progress['nonce'], progress['phase'], progress.get('catalogue', PANEL_PHASES))
+        elif 'catalogue' in progress and line.startswith(('FABRIC_REQUEST ', 'PANEL_CASE ', 'PANEL_CASE_HOLD ', 'PANEL_EVENT ', 'PANEL_EVIDENCE ')):
+            # Discard in-flight activation work without serving any request.
+            l.need(decode_frame(line, line.partition(' ')[0]).get('nonce') == progress['nonce'], 'VM_POWEROFF_ACK:' + vm['role'])
         else:
             l.need(line.startswith('PANEL ') and decode_panel(line).get('nonce') == progress['nonce'],
                    'VM_POWEROFF_ACK:' + vm['role'])
@@ -513,7 +795,6 @@ def dispose(vms, overlays, seeds, attested):
     started = time.monotonic_ns()
     if attested:
         try:
-            gate()
             sent = []
             for vm in vms:
                 try:
@@ -532,7 +813,6 @@ def dispose(vms, overlays, seeds, attested):
                     errors[vm['role']] = str(exc) if isinstance(exc, l.Hold) else type(exc).__name__
             deadline = time.monotonic() + 65
             while time.monotonic() < deadline and any(vm['proc'].poll() is None for vm in sent):
-                gate()
                 time.sleep(.1)
         except (l.Hold, OSError) as exc:
             errors['gate'] = str(exc) if isinstance(exc, l.Hold) else type(exc).__name__
@@ -603,15 +883,25 @@ def check_sandbox_mounts():
            not os.statvfs(WORK).f_flag & os.ST_RDONLY, 'VM_MOUNT_ACCESS')
 
 
-def inner(host_ns, host_boot, harness, archive_sha, deadline):
-    resource.setrlimit(resource.RLIMIT_FSIZE, (240*1024**2, 1024*1024**2))
+def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce=None):
+    resource.setrlimit(resource.RLIMIT_FSIZE, (320*1024**2, 1024*1024**2))
     private = l.ns(fields=VM_NS)
     l.need(all(private[k] != host_ns[k] for k in private), 'VM_HOST_NAMESPACES_VISIBLE')
     check_sandbox_mounts()
     opening = host_routes()
-    l.need(set(harness) == set(l.VM_HARNESS), 'VM_HARNESS_ROSTER')
+    activation = nonce is not None
+    if activation:
+        l.need(all(os.statvfs(prep.AGENT_ROOT/name).f_flag & os.ST_RDONLY for name in prep.guest.AGENT_KIT_FILES.values()),
+               'VM_AGENT_KIT_MOUNT_ACCESS')
+    l.need(not activation or re.fullmatch(r'[a-f0-9]{32}', nonce), 'VM_ACTIVATION_NONCE')
+    check_harness(harness, activation)
     for name, digest in harness.items():
         l.verify(l.HERE/name, digest)
+    if activation:
+        exercise_sources = prep.exercise_sources(harness, l.HERE)
+        carrier_roster()  # refuse incompatible baseline constants before opening any guest
+    else:
+        exercise_sources = None
     l.verify(Path(prep.ARCHIVE), archive_sha)
     for path, (alg, pin) in PINS.items():
         gate()
@@ -623,7 +913,8 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline):
     vms, overlays, media = [], {}, {}
     attested = False
     started = time.monotonic()
-    l.need(started < deadline <= started+l.VM_CONTROLLER_SECONDS, 'VM_INNER_DEADLINE')
+    l.need(started < deadline <= started+(l.VM_EXERCISE_CONTROLLER_SECONDS if activation else l.VM_CONTROLLER_SECONDS),
+           'VM_INNER_DEADLINE')
     # Reserve time for the original shutdown ACKs/waits, even on a slow probe.
     observation_end = deadline-DISPOSAL_SECONDS
     with Fabric() as fabric:
@@ -637,10 +928,12 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline):
                 relay = Path(staging)/'R1.tar'
                 relay_plan = prep.relay_debs(relay, {key: prep.RELAY_ROOT/key for key in prep.RELAY_PINS}, gate)
                 l.save(WORK/'relay-seed.json', relay_plan)
-                seeds = prep.prepare(WORK, Path(prep.ARCHIVE), Path(prep.XRAY_ZIP), media, gate, panel=payload, relay=relay)
+                selected = prep.exercise_inputs(Path(prep.ARCHIVE), exercise_sources) if exercise_sources is not None else None
+                seeds = prep.prepare(WORK, Path(prep.ARCHIVE), Path(prep.XRAY_ZIP), media, gate, panel=payload, relay=relay,
+                                     exercise=selected)
             resource.setrlimit(resource.RLIMIT_FSIZE, (96*1024**2, 1024*1024**2))
-            l.save(WORK/'seed-plan.json', {role: {k: seed[k] for k in ('diskSha256', 'slot', 'filesSha256')}
-                                         for role, seed in seeds.items()})
+            seed_pins = {role: {k: seed[k] for k in ('diskSha256', 'slot', 'filesSha256')} for role, seed in seeds.items()}
+            l.save(WORK/'seed-plan.json', seed_pins)
             for role in l.ROLES:
                 gate()
                 fabric.snapshot()
@@ -654,7 +947,25 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline):
             l.need(host_routes(observation_end-PANEL_ADMISSION_SECONDS) == opening, 'VM_NAMESPACE_FABRIC_ESCAPE')
             l.save(WORK/'runtime-substrate.json', runtime)
             try:
-                panel = qualify_panel(vms, rows, plan, observation_end-PANEL_ADMISSION_SECONDS)
+                panel_deadline = observation_end-PANEL_ADMISSION_SECONDS
+                if activation:
+                    initial = live_admission(vms, rows, host_boot, runtime, deadline=panel_deadline)
+                    l.save(WORK/'activation-live.json', {'nonce': nonce, 'guests': rows, 'atNs': initial['atNs']})
+                    with (WORK/'fabric-progress.jsonl').open('x', encoding='ascii') as log, l.directory_fd(WORK) as directory:
+                        os.fsync(directory)
+                        def record(event):
+                            log.write(json.dumps({'nonce': nonce, 'atNs': time.monotonic_ns(), **event})+'\n')
+                            log.flush()
+                            os.fsync(log.fileno())
+                        bridge = FaultBridge(fabric, nonce, panel_deadline, record=record)
+                        try:
+                            with bridge:
+                                panel = qualify_panel(vms, rows, plan, panel_deadline,
+                                                     activation=(seed_pins, runtime, relay_plan, host_boot), bridge=bridge)
+                        finally:
+                            l.save(WORK/'fabric-control.json', bridge.receipt())
+                else:
+                    panel = qualify_panel(vms, rows, plan, panel_deadline)
             except (l.Hold, OSError, UnicodeError) as exc:
                 portal, = (vm for vm in vms if vm['role'] == 'P')
                 l.save(WORK/'panel-attempt-error.json', {'reason': str(exc) if isinstance(exc, l.Hold) else type(exc).__name__,
@@ -662,7 +973,7 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline):
                 raise
             l.need(host_routes(observation_end) == opening, 'VM_NAMESPACE_PANEL_ESCAPE')
             l.save(WORK/'panel-readiness.json', panel)
-            admission = live_admission(vms, rows, host_boot, runtime, panel, observation_end)
+            admission = live_admission(vms, rows, host_boot, runtime, panel, observation_end, activation=activation)
             l.save(WORK/'live-admission.json', admission)
             gate()
         finally:
@@ -686,13 +997,15 @@ def controller(work, mode):
         l.save(work/'failure.json', {'error': code, 'frames': frames})
         print('HOLD', code, frames, flush=True)
         return 78
-    raise l.Hold('VM_CONTROLLER_UNEXPECTED_SUCCESS')
+    l.need(owner.get('exercise') == l.VM_EXERCISE, 'VM_CONTROLLER_UNEXPECTED_SUCCESS')
+    return 0
 
 
 if __name__ == '__main__':
     os.umask(0o077)
     if sys.argv[1] == 'inner':
-        inner(json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), sys.argv[5], float(sys.argv[6]))
+        inner(json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), sys.argv[5], float(sys.argv[6]),
+              None if sys.argv[7] == '-' else sys.argv[7])
     else:
         try:
             sys.exit(controller(Path(sys.argv[1]), sys.argv[2]))

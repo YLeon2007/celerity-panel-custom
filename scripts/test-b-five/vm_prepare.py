@@ -23,6 +23,9 @@ XRAY_ZIP = '/input/xray.zip'
 ARCHIVE = '/input/candidate.tar'
 RELAY_DONOR = Path('/home/leon/c3-rebuild-pp16-20261118/pkgs')
 RELAY_ROOT = Path('/relay-input')
+AGENT_DONOR = Path('/home/leon/c3-relay-delete.wELN4jYy/delivery/cc-agent-1.5.1-panel-3c04e55')
+AGENT_ROOT = Path('/agent-input')
+AGENT_MANIFEST_SHA256 = 'b229552a95d647c950cec7000a553cda15558f816f1742c3ada215c7aaf76961'
 # Exact retained relay_vm.provision cohort, not a package resolution or apt fetch.
 RELAY_PINS = {
     'guest-debs/libstrongswan_6.0.1-6+deb13u7_amd64.deb': '647b6591db08aa37bc95b849717e82279260419a368cc6902ad6c769ef4d6e24',
@@ -111,7 +114,7 @@ def relay_debs(output, sources, gate):
 
 
 def put_seed(path, worker, role, files, tracked):
-    destinations = guest.destinations(role, panel='panel_payload' in files, relay='relay_debs' in files)
+    destinations = guest.seed_destinations(role, files)
     l.need(set(files) == set(destinations) and guest.ROLES == l.ROLES, 'SEED_ROLE_ROSTER')
     meta = {k: [v.stat().st_size, l.digest(v)] if isinstance(v, Path) else [len(v), sha(v)] for k, v in files.items()}
     manifest = json.dumps({'role': role, 'mac': mac(role), 'files': meta}, sort_keys=True).encode()
@@ -135,10 +138,48 @@ def put_seed(path, worker, role, files, tracked):
             'slot': guest.slot(role), 'filesSha256': sha(json.dumps({k: v[1] for k, v in meta.items()}, sort_keys=True).encode())}
 
 
-def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None):
+def exercise_sources(harness, directory):
+    # The host's staged, verified harness is the sole source of executable
+    # exercise bytes. Put this closed projection on P's existing seed disk.
+    result = {}
+    for name in ('launcher.py', 'vm_fabric.py', *l.exercise_modules(harness)):
+        file = directory/name
+        l.need(name in harness and file.resolve() == file and stat.S_ISREG(file.lstat().st_mode), 'VM_EXERCISE_SOURCE')
+        data = file.read_bytes()
+        l.need(0 < len(data) <= guest.EXERCISE_MEMBER_MAX and sha(data) == harness[name], 'VM_EXERCISE_SOURCE_PIN:' + name)
+        compile(data, name, 'exec')
+        result[guest.SOURCE_PREFIX+name] = data
+    return result
+
+
+def exercise_inputs(archive, sources):
+    manifest = (AGENT_ROOT/'SHA256SUMS').read_bytes()
+    l.need(0 < len(manifest) <= 1024 and sha(manifest) == AGENT_MANIFEST_SHA256, 'VM_AGENT_KIT_MANIFEST')
+    rows = dict((name, pin) for pin,name in (line.split() for line in manifest.decode('ascii').splitlines()))
+    l.need(rows.keys() == set(guest.AGENT_KIT_FILES.values())-{'SHA256SUMS'}, 'VM_AGENT_KIT_ROSTER')
+    result = {'agent_manifest': manifest}
+    for name in ('agent_amd64', 'agent_arm64'):
+        file = AGENT_ROOT/guest.AGENT_KIT_FILES[name]
+        l.need(stat.S_ISREG(file.lstat().st_mode) and 0 < file.stat().st_size < 32*1024**2 and
+               l.digest(file) == rows[file.name], 'VM_AGENT_KIT_PIN')
+        result[name] = file
+    with tarfile.open(archive,'r:') as tar:
+        unit = tar.getmember('src/services/rebuildPathControllerRuntime.py')
+        l.need(unit.isreg() and 0 < unit.size <= guest.EXERCISE_MEMBER_MAX, 'VM_CONTROLLER_SOURCE')
+        stream = tar.extractfile(unit)
+        assert stream is not None
+        data = stream.read(unit.size+1)
+        l.need(len(data) == unit.size, 'VM_CONTROLLER_SOURCE')
+        compile(data, 'vm_fork_controller.py', 'exec')
+        result[guest.SOURCE_PREFIX+'vm_fork_controller.py'] = data
+    return {**sources, **result}
+
+
+def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None, *, exercise=None):
     gate()
     l.verify(Path(XKEYGEN), KEYGEN_SHA)
     worker = Path(__file__).with_name('vm_guest.py').read_bytes()
+    l.need(exercise is None or (panel is not None and relay is not None and bool(exercise)), 'VM_EXERCISE_SEED')
     stock = native.read_candidate_units(archive)
     assets_bytes = assets(zip_path)
     with tempfile.TemporaryDirectory(prefix='seed-keygen-', dir=work) as path:
@@ -152,6 +193,9 @@ def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None):
             gate()
             extra = ({'panel_worker': Path(__file__).with_name('vm_panel.py').read_bytes(), 'panel_payload': panel}
                      if role == 'P' and panel is not None else {})
+            if role == 'P' and exercise is not None:
+                extra.update(exercise)
+                extra['lac_debs'] = relay
             if role == 'R1' and relay is not None:
                 extra['relay_debs'] = relay
             seeds[role] = put_seed(work/(role+'.seed'), worker, role,
