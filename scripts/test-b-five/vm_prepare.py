@@ -95,6 +95,27 @@ def assets(zip_path):
         return out
 
 
+def stock_bridge_main(archive):
+    # The test supplies the pinned Xray binary offline, so the stock fresh
+    # bridge Setup intentionally skips writing this idle MAIN itself.
+    with tarfile.open(archive, 'r:') as tar:
+        entry = tar.getmember('src/services/xraySetupRuntime.js')
+        l.need(entry.isreg() and 0 < entry.size <= 128*1024, 'VM_BRIDGE_MAIN_SOURCE')
+        stream = tar.extractfile(entry)
+        assert stream is not None
+        source = stream.read()
+    _, marker, rest = source.partition(b'const seedBridgeMainCommand = bash(`\n')
+    body, end, _ = rest.partition(b'\n`);')
+    before = br"printf '%s\\n' '"
+    after = b"' > \"$stage/config.json\" || exit 35"
+    lines = [row[len(before):-len(after)] for row in body.splitlines()
+             if row.startswith(before) and row.endswith(after)]
+    l.need(bool(marker and end) and len(lines) == 1 and lines[0] ==
+           b'{"inbounds":[],"outbounds":[{"tag":"block","protocol":"blackhole"}],"routing":{"rules":[]}}',
+           'VM_BRIDGE_MAIN_BASELINE')
+    return lines[0] + b'\n'
+
+
 def relay_debs(output, sources, gate):
     l.need(set(sources) == set(RELAY_PINS), 'RELAY_DEB_ROSTER')
     debs = {}
@@ -184,6 +205,7 @@ def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None, *, e
     l.need(exercise is None or (panel is not None and relay is not None and bool(exercise)), 'VM_EXERCISE_SEED')
     stock = native.read_candidate_units(archive)
     assets_bytes = assets(zip_path)
+    bridge_main = stock_bridge_main(archive)
     with tempfile.TemporaryDirectory(prefix='seed-keygen-', dir=work) as path:
         keydir = Path(path)
         client, client_public = keygen(keydir/'client')
@@ -200,6 +222,8 @@ def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None, *, e
                 extra['lac_debs'] = relay
             if role == 'R1' and relay is not None:
                 extra['relay_debs'] = relay
+            if guest.slot(role) == 'xray-bridge':
+                extra['bridge_main'] = bridge_main
             seeds[role] = put_seed(work/(role+'.seed'), worker, role,
                                    {**assets_bytes, 'unit': stock[guest.slot(role)], 'host_key': host_keys[role][0],
                                     'authorized': client_public+b'\n', **extra,

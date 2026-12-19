@@ -130,6 +130,14 @@ vm.l.save(vm.WORK/'fixture-seeds.json', {'data':data, 'inodes':list(tracked.valu
                     self.assertEqual(l.digest(filename), native.ASSETS[name])
                     self.assertEqual(stat.S_IMODE(filename.parent.stat().st_mode), 0o755)
                 self.assertEqual((root/'etc/systemd/system'/f'{g.slot(role)}.service').read_bytes(), source[g.slot(role)])
+                main = root/'usr/local/etc/xray/config.json'
+                if role in ('A', 'B'):
+                    self.assertEqual(main.read_bytes(), b'{"inbounds":[],"outbounds":[{"tag":"block","protocol":"blackhole"}],"routing":{"rules":[]}}\n')
+                    self.assertEqual(stat.S_IMODE(main.stat().st_mode), 0o640)
+                    self.assertIn('bridge_main', manifest['files'])
+                else:
+                    self.assertFalse(main.exists())
+                    self.assertNotIn('bridge_main', manifest['files'])
                 self.assertEqual(stat.S_IMODE(private.stat().st_mode), 0o700)
                 # Ask stock ssh-keygen for the actually installed host key's public half.
                 self.assertEqual(stat.S_IMODE((private/'host_key').stat().st_mode), 0o600)

@@ -86,6 +86,7 @@ def destinations(role, panel=False, relay=False):
     need(not relay or role == 'R1', 'SEED_RELAY_ROLE')
     return {**ASSETS, 'unit': (f'/etc/systemd/system/{slot(role)}.service', 0o644),
             'host_key': (str(RUN/'host_key'), 0o600), 'authorized': (str(RUN/'authorized'), 0o600),
+            **({'bridge_main': ('/usr/local/etc/xray/config.json', 0o640)} if slot(role) == 'xray-bridge' else {}),
             **({'client': (str(RUN/'client'), 0o600), 'known_hosts': (str(RUN/'known_hosts'), 0o600)} if role == 'P' else {}),
             **({'panel_worker': (str(PANEL_WORKER), 0o600), 'panel_payload': (str(PANEL_PAYLOAD), 0o400)} if panel else {}),
             **({'relay_debs': (str(RELAY_DEBS), 0o400)} if relay else {})}
@@ -213,6 +214,8 @@ def install(tar, manifest, worker, root=Path('/')):
         path = root/target.lstrip('/')
         ceiling = EXERCISE_MEMBER_MAX if name.startswith(SOURCE_PREFIX) else {
             'panel_payload': 180, 'relay_debs': 8, 'lac_debs': 8}.get(name, 48)*1024**2
+        if name == 'bridge_main':
+            ceiling = 4096
         with member(tar, name, ceiling, size) as data:
             put(path, iter(lambda: data.read(262144), b''), mode, sha if name == 'panel_payload' else None)
         need(name == 'panel_payload' or digest(path) == sha, 'SEED_DIGEST:' + name)
