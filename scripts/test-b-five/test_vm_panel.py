@@ -12,7 +12,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import warnings
 import zipfile
 
@@ -21,6 +21,43 @@ import vm_panel as panel
 import vm_panel_seed as seed
 import vm_guest as guest
 import vm_prepare as prep
+
+
+class PanelHttpDiagnostics(unittest.TestCase):
+    def test_stock_connector_records_only_bounded_non_2xx_error_fields(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        conn = Mock()
+        private = 'synthetic-session-value'
+        body = json.dumps({'error': {'code': 'REBUILD_FIXTURE_REFUSAL', 'message': private + ' ' + 'я'*5000},
+                           'unapproved': 'not-for-evidence'}).encode()
+        reply = SimpleNamespace(status=409, read=lambda _: body, headers=Mock())
+        conn.getresponse.side_effect = lambda: nullcontext(reply)
+        captured = []
+        with patch.object(panel.http.client, 'HTTPConnection', return_value=conn):
+            token = panel.HTTP_ERRORS.set((captured.append, [private])) if hasattr(panel, 'HTTP_ERRORS') else None
+            try:
+                self.assertEqual(panel._http_request('POST', '/api/cascade/rebuild/preview', 1, {})[2], body)
+                reply.status = 302
+                panel._http_request('GET', '/panel/login', 1, {})
+                reply.status = 422
+                reply.read = lambda _: b'<html>raw body not retained</html>'
+                panel._http_request('GET', '/health', 1, {})
+                reply.status = 200
+                panel._http_request('GET', '/health', 1, {})
+            finally:
+                if token is not None:
+                    panel.HTTP_ERRORS.reset(token)
+        self.assertEqual(len(captured), 3)
+        self.assertLessEqual(len(captured[0]), 4096)
+        self.assertNotIn(private.encode(), captured[0])
+        self.assertNotIn(b'not-for-evidence', captured[0])
+        observed = [json.loads(raw) for raw in captured]
+        self.assertEqual([row['status'] for row in observed], [409, 302, 422])
+        self.assertEqual(observed[0]['error'], {'code': 'REBUILD_FIXTURE_REFUSAL'})
+        self.assertTrue(observed[0]['message'].startswith('[redacted] я'))
+        self.assertTrue(observed[0]['truncated'])
+        self.assertIsNone(observed[2]['message'])
 
 
 class PanelTests(unittest.TestCase):

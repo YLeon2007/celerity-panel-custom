@@ -1,4 +1,6 @@
 """P-only seed reader, stock panel probe and in-worker TEST B session."""
+from collections.abc import Callable
+from contextvars import ContextVar
 import hashlib
 import http.client
 import json
@@ -42,6 +44,15 @@ PROBE_PHASES = ('STATE', 'SERVICES', 'REDIS', 'MONGO', 'BOOTSTRAP', 'APP', 'HEAL
 HTTP_CHECKS = {'health': 200, 'loginPage': 200, 'anonymousMode': 401, 'badLogin': 401,
                'login': 200, 'authenticatedMode': 200, 'csrf': 200}
 HTTP_LIMIT = 1024**2
+HTTP_ERROR_LIMIT = 4096
+HTTP_ERROR_COUNT = 8192
+HTTP_ERROR_CODE = r'[A-Za-z][A-Za-z0-9_.:-]{0,95}'
+HTTP_ERROR_PATH = r'/[A-Za-z0-9_/.\-]{1,179}'
+HTTP_ERROR_PRIVATE = re.compile(
+    r'-----BEGIN [^-\n]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+\S|://|'
+    r'\b(?:password|passphrase|psk|privateKey|credential|secret|authorization|'
+    r'cookie|csrf(?:Token)?|connect\.sid|token)\s*["\']?\s*[:=]\s*\S', re.I)
+HTTP_ERRORS: ContextVar[tuple[Callable[[bytes], None], list[str]] | None] = ContextVar('panel_http_errors', default=None)
 LOG_LINES = 200
 LOG_LIMIT = 64 * 1024
 EXERCISE_CLEANUP_RESERVE = 15
@@ -179,12 +190,65 @@ def owned(proc, name):
          proc.poll() is None, 'PANEL_LISTENER_'+name.upper())
 
 
+def capture_http_error(method, path, headers, status, raw, *, incomplete=False):
+    capture = HTTP_ERRORS.get()
+    if capture is None or 200 <= status < 300:
+        return
+    report, private = capture
+    try:
+        dto = json.loads(raw) if raw and len(raw) <= HTTP_LIMIT else None
+    except (ValueError, RecursionError):
+        dto = None
+    dto = dto if type(dto) is dict else {}
+    error = dto.get('error')
+    fields = error if type(error) is dict else {}
+    code = fields.get('code')
+    code = code if type(code) is str and re.fullmatch(HTTP_ERROR_CODE, code) and not any(s in code for s in private if s) else None
+    message = next((v for v in (fields.get('message'), dto.get('message'), error) if type(v) is str), None)
+    if message is not None:
+        # Retain text, not request material, cookies, HTML or arbitrary fields.
+        for secret in sorted(set(private), key=len, reverse=True):
+            if secret:
+                message = message.replace(secret, '[redacted]')
+        if HTTP_ERROR_PRIVATE.search(message):
+            message = '[redacted]'
+        message = message.encode('utf-8', 'replace').decode('utf-8')
+    operation = headers.get('X-Rebuild-Operation-Id')
+    row = {'method': method, 'path': path if re.fullmatch(HTTP_ERROR_PATH, path) else None,
+           'status': status, 'operationId': operation if operation and re.fullmatch(OPERATION_ID, operation) else None,
+           'error': {'code': code}, 'message': message, 'truncated': incomplete or len(raw) > HTTP_LIMIT}
+
+    def encode():
+        return json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+    encoded = encode()
+    if len(encoded) > HTTP_ERROR_LIMIT and message is not None:
+        row['truncated'] = True
+        low, high = 0, min(len(message), HTTP_ERROR_LIMIT)
+        while low < high:
+            split = (low + high + 1) // 2
+            row['message'] = message[:split]
+            if len(encode()) <= HTTP_ERROR_LIMIT:
+                low = split
+            else:
+                high = split - 1
+        row['message'] = message[:low]
+        encoded = encode()
+    report(encoded)
+
+
 def _http_request(method, path, timeout, headers, body=None):
     conn = http.client.HTTPConnection(LO, PORTS['panel'], timeout=timeout)
     try:
         conn.request(method, path, body, headers)
         with conn.getresponse() as reply:
-            body = reply.read(HTTP_LIMIT + 1)
+            try:
+                body = reply.read(HTTP_LIMIT + 1)
+            except (OSError, http.client.HTTPException) as exc:
+                partial = exc.partial if isinstance(exc, http.client.IncompleteRead) else b''
+                capture_http_error(method, path, headers, reply.status, partial, incomplete=True)
+                raise
+            capture_http_error(method, path, headers, reply.status, body)
             need(len(body) <= HTTP_LIMIT, 'PANEL_HTTP_SIZE')
             return reply.status, reply.headers.get_all('Set-Cookie', []), body
     finally:
@@ -330,7 +394,7 @@ def health_ps(children):
 
 
 def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: None, cancelled=lambda: False,
-          exercise=None, exercise_environment=None, report_log=None):
+          exercise=None, exercise_environment=None, report_log=None, report_http_error=None):
     """After exact opening checks, optionally run a trusted synchronous ``exercise(PanelSession)``.
 
     Only the fenced P worker (or the isolated offline TEST) may opt in. No
@@ -356,7 +420,7 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
     phase_end = end
     stage = 'STATE'
     health_state = 'NO_REPLY'
-    private = []
+    private: list[str] = []
     run_uid = 65534 if os.geteuid() == 0 else None
 
     def directory(path):
@@ -416,6 +480,7 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
         return request(*args, timeout=budget(scaled(8)), **kwargs)
 
     code, result = None, None
+    http_capture = HTTP_ERRORS.set((report_http_error, private) if report_http_error is not None else None)
     try:
         # The service account may traverse, but cannot replace runtime input or
         # supervisor logs. Only these private directories are writable to it.
@@ -506,15 +571,20 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
         status, _, body = call('/panel/login')
         need(status == 200 and f'class="login-footer">v{plan["version"]}</a>'.encode() in body, 'PANEL_RENDERED_VERSION')
         need(call(MODE)[0] == 401, 'PANEL_ANONYMOUS_MODE')
-        need(call('/api/login', login={**login, 'password': secrets.token_urlsafe(32)})[0] == 401, 'PANEL_BAD_LOGIN')
+        bad_password = secrets.token_urlsafe(32)
+        private.append(bad_password)
+        need(call('/api/login', login={**login, 'password': bad_password})[0] == 401, 'PANEL_BAD_LOGIN')
         status, headers, body = call('/api/login', login=login)
         cookies = [cookie.split(';', 1)[0] for cookie in headers if cookie.startswith('connect.sid=')]
+        private.extend(cookie.split('=', 1)[1] for cookie in cookies)
         need(status == 200 and json.loads(body).get('success') is True and len(cookies) == 1, 'PANEL_REAL_LOGIN')
         status, _, body = call(MODE, cookie=cookies[0])
         need(status == 200 and json.loads(body) == {'mode': 'rebuild'}, 'PANEL_STOCK_MODE')
         status, _, body = call('/api/cascade/rebuild/csrf-token', cookie=cookies[0])
         token = json.loads(body).get('csrfToken') if status == 200 else None
         need(isinstance(token, str) and token, 'PANEL_STOCK_CSRF')
+        assert isinstance(token, str)
+        private.append(token)
         enter('OPENING_MAJORITY')
         owned(children['mongo'], 'mongo')
         census = observe_opening(runtime, app, {**env, **timing_env()}, run_uid, uri=uri, db=db, replica=replica,
@@ -563,6 +633,7 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
         code = (str(exc) if type(exc) is RuntimeError and re.fullmatch(r'PANEL_[A-Z0-9_]+', str(exc))
                 else f'PANEL_{stage}_{type(exc).__name__.upper()}')
     finally:
+        HTTP_ERRORS.reset(http_capture)
         if code and not cancelled() and stage in ('BOOTSTRAP', 'HEALTH') and report_log is not None:
             if stage == 'HEALTH' and code.startswith('PANEL_TIMEOUT_HEALTH'):
                 try:

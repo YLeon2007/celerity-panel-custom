@@ -634,6 +634,14 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
                     for frame in panel_log_frames(nonce, name, contents):
                         emit(frame)
                 options['report_log'] = report_log
+                http_seq = 0
+                def report_http_error(contents):
+                    nonlocal http_seq
+                    http_seq += 1
+                    need(http_seq <= panel.HTTP_ERROR_COUNT, 'PANEL_HTTP_ERROR_COUNT')
+                    for frame in panel_log_frames(nonce, str(http_seq), contents, tag='PANEL_HTTP_ERROR'):
+                        emit(frame)
+                options['report_http_error'] = report_http_error
             if activation is not None:
                 # Verify kit and entry code before the real panel starts. No
                 # ambient environment, external setup mirror or custom writer.
@@ -687,11 +695,11 @@ def serial_frame(tag, record=None):
     return data
 
 
-def panel_log_frames(nonce, name, contents):
+def panel_log_frames(nonce, name, contents, *, tag='PANEL_LOG'):
     sha = hashlib.sha256(contents).hexdigest()
     chunks = [contents[i:i+LOG_CHUNK] for i in range(0, len(contents), LOG_CHUNK)] or [b'']
     for i, raw in enumerate(chunks):
-        yield serial_frame('PANEL_LOG', {'nonce': nonce, 'name': name, 'index': i, 'count': len(chunks),
+        yield serial_frame(tag, {'nonce': nonce, 'name': name, 'index': i, 'count': len(chunks),
                                          'sha256': sha, 'body': base64.b64encode(raw).decode('ascii')})
 
 
@@ -755,7 +763,7 @@ def supervise_panel(wire, send, request, manifest, ssh_challenge=None):
                 need(terminal is None and len(row) < SERIAL_LIMIT, 'PANEL_WORKER_FRAME')
                 if row.startswith(prefix) and re.fullmatch(rb'[A-Z_]{1,32}', row[len(prefix):]):
                     send(row+b'\n')
-                elif row.startswith(b'PANEL_LOG '):
+                elif row.startswith((b'PANEL_LOG ', b'PANEL_HTTP_ERROR ')):
                     send(row+b'\n')
                 elif activation and row.startswith(b'FABRIC_REQUEST '):
                     request = json.loads(row[15:])

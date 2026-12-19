@@ -586,11 +586,12 @@ def decode_frame(line, tag):
     return row
 
 
-def receive_panel_log(first, nonce, next_line):
-    tag = 'PANEL_LOG'
+def receive_panel_log(first, nonce, next_line, *, http_seq=None):
+    tag = 'PANEL_LOG' if http_seq is None else 'PANEL_HTTP_ERROR'
     name, count, sha = (first.get(k) for k in ('name', 'count', 'sha256'))
-    l.need(name in ('panel', 'bootstrap', 'health-ps') and type(count) is int and
-           1 <= count <= (panel_runtime.LOG_LIMIT + LOG_CHUNK - 1) // LOG_CHUNK and
+    limit = panel_runtime.LOG_LIMIT if http_seq is None else panel_runtime.HTTP_ERROR_LIMIT
+    l.need((name in ('panel', 'bootstrap', 'health-ps') if http_seq is None else name == str(http_seq)) and
+           type(count) is int and 1 <= count <= (limit + LOG_CHUNK - 1) // LOG_CHUNK and
            type(sha) is str and re.fullmatch(r'[a-f0-9]{64}', sha), 'VM_PANEL_LOG_HEADER')
     raw = bytearray()
     row = first
@@ -608,9 +609,28 @@ def receive_panel_log(first, nonce, next_line):
             raise l.Hold('VM_PANEL_LOG_ENCODING') from None
         l.need(len(part) <= LOG_CHUNK and (index == count-1 or len(part) == LOG_CHUNK), 'VM_PANEL_LOG_CHUNK')
         raw.extend(part)
-    l.need(len(raw) <= panel_runtime.LOG_LIMIT and len(raw.splitlines()) <= panel_runtime.LOG_LINES and
+    l.need(len(raw) <= limit and len(raw.splitlines()) <= panel_runtime.LOG_LINES and
            hashlib.sha256(raw).hexdigest() == sha, 'VM_PANEL_LOG_CONTENT')
     return name, bytes(raw)
+
+
+def panel_http_error(raw):
+    try:
+        row = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise l.Hold('VM_PANEL_HTTP_ERROR_JSON') from None
+    l.need(type(row) is dict and row.keys() == {'method','path','status','operationId','error','message','truncated'} and
+           row['method'] in ('GET','POST','PUT','DELETE') and
+           (row['path'] is None or type(row['path']) is str and re.fullmatch(panel_runtime.HTTP_ERROR_PATH, row['path'])) and
+           type(row['status']) is int and 100 <= row['status'] <= 599 and not 200 <= row['status'] < 300 and
+           (row['operationId'] is None or type(row['operationId']) is str and
+            re.fullmatch(panel_runtime.OPERATION_ID, row['operationId'])) and
+           type(row['error']) is dict and row['error'].keys() == {'code'} and
+           (row['error']['code'] is None or type(row['error']['code']) is str and
+            re.fullmatch(panel_runtime.HTTP_ERROR_CODE, row['error']['code'])) and
+           (row['message'] is None or type(row['message']) is str and not panel_runtime.HTTP_ERROR_PRIVATE.search(row['message'])) and
+           type(row['truncated']) is bool, 'VM_PANEL_HTTP_ERROR_SHAPE')
+    return row
 
 
 def check_harness(harness, activation):
@@ -801,6 +821,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
     phases = []
     events = 0
     proof_count = 0
+    http_seq = 0
     exported_logs = set()
     evidence_root = WORK/'native-evidence'
     if activation is not None:
@@ -809,6 +830,8 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
         log = stack.enter_context((WORK/'panel-progress.jsonl').open('x', encoding='ascii'))
         event_log = stack.enter_context((WORK/'activation-progress.jsonl').open('x', encoding='ascii')) if activation is not None else None
         directory = stack.enter_context(l.directory_fd(WORK))
+        http_fd = os.open('panel-http-errors.jsonl', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        http_log = stack.enter_context(os.fdopen(http_fd, 'w', encoding='utf-8'))
         os.fsync(directory)
         gate()
         portal['socket'].sendall(f'PANEL {nonce} {budget}\n'.encode() if activation is None else
@@ -823,6 +846,18 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                 log.write(json.dumps({'phase': phase, 'atNs': time.monotonic_ns()})+'\n')
                 log.flush()
                 os.fsync(log.fileno())
+                continue
+            if line.startswith('PANEL_HTTP_ERROR '):
+                http_seq += 1
+                l.need(http_seq <= panel_runtime.HTTP_ERROR_COUNT and progress['phase'] in ('HEALTH', 'AUTH_HTTP', 'EXERCISE'),
+                       'VM_PANEL_HTTP_ERROR_PHASE')
+                _, raw = receive_panel_log(decode_frame(line, 'PANEL_HTTP_ERROR'), nonce,
+                                           lambda: serial_line(portal, deadline), http_seq=http_seq)
+                row = panel_http_error(raw)
+                http_log.write(json.dumps({'seq': http_seq, 'atNs': time.monotonic_ns(), 'phase': progress['phase'], **row},
+                                          ensure_ascii=False, separators=(',', ':'))+'\n')
+                http_log.flush()
+                os.fsync(http_log.fileno())
                 continue
             if line.startswith('PANEL_LOG '):
                 l.need(progress['phase'] in ('BOOTSTRAP', 'HEALTH'), 'VM_PANEL_LOG_PHASE')
@@ -962,7 +997,8 @@ def powerdown_ack(vm, deadline):
         l.need(progress is not None and progress['pending'], 'VM_POWEROFF_ACK:' + vm['role'])
         if line.startswith('PANEL_PHASE '):
             progress['phase'] = panel_phase(line, progress['nonce'], progress['phase'], progress.get('catalogue', PANEL_PHASES))
-        elif 'catalogue' in progress and line.startswith(('FABRIC_REQUEST ', 'PANEL_CASE ', 'PANEL_CASE_HOLD ', 'PANEL_EVENT ', 'PANEL_EVIDENCE ')):
+        elif line.startswith('PANEL_HTTP_ERROR ') or ('catalogue' in progress and line.startswith((
+                'FABRIC_REQUEST ', 'PANEL_CASE ', 'PANEL_CASE_HOLD ', 'PANEL_EVENT ', 'PANEL_EVIDENCE '))):
             # Discard in-flight activation work without serving any request.
             l.need(decode_frame(line, line.partition(' ')[0]).get('nonce') == progress['nonce'], 'VM_POWEROFF_ACK:' + vm['role'])
         else:

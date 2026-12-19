@@ -78,6 +78,10 @@ from vm_guest import panel_log_frames, serial_frame
 wire = sys.stdout.buffer
 for phase in ('NETWORK', 'BOOTSTRAP', 'APP', 'HEALTH'):
     wire.write(f'PANEL_PHASE {nonce} {phase}\\n'.encode())
+error = dict(method='GET', path='/health', status=503, operationId=None,
+             error={'code':'REBUILD_FIXTURE_REFUSAL'}, message='я'*1500, truncated=False)
+for frame in panel_log_frames(nonce, '1', json.dumps(error, ensure_ascii=False).encode(), tag='PANEL_HTTP_ERROR'):
+    wire.write(frame)
 for name, body in json.loads(logs).items():
     for frame in panel_log_frames(nonce, name, body.encode()):
         wire.write(frame)
@@ -103,6 +107,12 @@ wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payl
                 try:
                     result = vm.qualify_panel(guests, rows, {'payloadSha256': payload}, time.monotonic()+45)
                     self.assertEqual(result['reason'], 'PANEL_TIMEOUT_HEALTH_NO_LISTENER')
+                    errors = path/'panel-http-errors.jsonl'
+                    self.assertEqual(errors.stat().st_mode & 0o777, 0o600)
+                    recorded, = map(json.loads, errors.read_text().splitlines())
+                    self.assertEqual((recorded['seq'], recorded['phase'], recorded['status']), (1, 'HEALTH', 503))
+                    self.assertEqual(recorded['error']['code'], 'REBUILD_FIXTURE_REFUSAL')
+                    self.assertEqual(recorded['message'], 'я'*1500)
                     for name, data in files.items():
                         log = path/(name+'.log')
                         self.assertEqual(log.read_bytes(), data)
