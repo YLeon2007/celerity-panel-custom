@@ -253,14 +253,14 @@ def prepare_lac(runtime, *, host_boot, archive_sha256, gate, deadline, record):
         stock.owned_new(CLAIM, (runtime['challenge']+'\n').encode(), 0o400)
         from tempfile import TemporaryDirectory
         with TemporaryDirectory(prefix='lac-packages-', dir=stock.RUN) as tmp:
-            paths = stock.stage(debs, Path(tmp))
+            paths = stock.stage({name: debs[name] for name in stock.LAC_PINS}, Path(tmp), pins=stock.LAC_PINS)
             with stock.no_daemon_autostart():
                 stock.run_action(lambda **_: None, 'p-lac-packages', 110, deadline, '/usr/bin/dpkg',
                                  '--force-confold', '-i', *paths, offline=True)
         need(not os.path.lexists(stock.POLICY) and _native(deadline, 5, '/usr/bin/dpkg', '--audit') == b'', 'DPKG_POSTIMAGE')
         rows = _native(deadline, 5, '/usr/bin/dpkg-query', '-W', '-f=${Package} ${db:Status-Status} ${Version}\\n',
-                       *sorted(stock.VERSIONS)).splitlines()
-        need(sorted(rows) == sorted(f'{n} installed {v}'.encode() for n,v in stock.VERSIONS.items()), 'PACKAGE_VERSIONS')
+                       *sorted(stock.LAC_VERSIONS)).splitlines()
+        need(sorted(rows) == sorted(f'{n} installed {v}'.encode() for n,v in stock.LAC_VERSIONS.items()), 'PACKAGE_VERSIONS')
         _lac_pins(Path('/'))
         for mod in ('ppp_generic', 'l2tp_ppp', 'xfrm_user'):
             gate()

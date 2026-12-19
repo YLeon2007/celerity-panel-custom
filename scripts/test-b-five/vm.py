@@ -627,9 +627,9 @@ def panel_http_error(raw):
            type(row['status']) is int and 100 <= row['status'] <= 599 and not 200 <= row['status'] < 300 and
            (row['operationId'] is None or type(row['operationId']) is str and
             re.fullmatch(panel_runtime.OPERATION_ID, row['operationId'])) and
-           type(row['error']) is dict and row['error'].keys() == {'code'} and
-           (row['error']['code'] is None or type(row['error']['code']) is str and
-            re.fullmatch(panel_runtime.HTTP_ERROR_CODE, row['error']['code'])) and
+           type(row['error']) is dict and row['error'].keys() == {'code','check'} and
+           all(row['error'][k] is None or type(row['error'][k]) is str and re.fullmatch(pattern, row['error'][k])
+               for k, pattern in (('code', panel_runtime.HTTP_ERROR_CODE), ('check', panel_runtime.HTTP_ERROR_CHECK))) and
            (row['message'] is None or type(row['message']) is str and not panel_runtime.HTTP_ERROR_PRIVATE.search(row['message'])) and
            type(row['truncated']) is bool, 'VM_PANEL_HTTP_ERROR_SHAPE')
     return row

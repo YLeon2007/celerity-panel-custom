@@ -47,6 +47,7 @@ HTTP_LIMIT = 1024**2
 HTTP_ERROR_LIMIT = 4096
 HTTP_ERROR_COUNT = 8192
 HTTP_ERROR_CODE = r'[A-Za-z][A-Za-z0-9_.:-]{0,95}'
+HTTP_ERROR_CHECK = r'[A-Z][A-Z0-9_]{0,95}'
 HTTP_ERROR_PATH = r'/[A-Za-z0-9_/.\-]{1,179}'
 HTTP_ERROR_PRIVATE = re.compile(
     r'-----BEGIN [^-\n]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+\S|://|'
@@ -289,8 +290,9 @@ def capture_http_error(method, path, headers, status, raw, *, incomplete=False):
     dto = dto if type(dto) is dict else {}
     error = dto.get('error')
     fields = error if type(error) is dict else {}
-    code = fields.get('code')
-    code = code if type(code) is str and re.fullmatch(HTTP_ERROR_CODE, code) and not any(s in code for s in private if s) else None
+    def label(key, pattern):
+        value = fields.get(key)
+        return value if type(value) is str and re.fullmatch(pattern, value) and not any(s in value for s in private if s) else None
     message = next((v for v in (fields.get('message'), dto.get('message'), error) if type(v) is str), None)
     if message is not None:
         # Retain text, not request material, cookies, HTML or arbitrary fields.
@@ -303,7 +305,8 @@ def capture_http_error(method, path, headers, status, raw, *, incomplete=False):
     operation = headers.get('X-Rebuild-Operation-Id')
     row = {'method': method, 'path': path if re.fullmatch(HTTP_ERROR_PATH, path) else None,
            'status': status, 'operationId': operation if operation and re.fullmatch(OPERATION_ID, operation) else None,
-           'error': {'code': code}, 'message': message, 'truncated': incomplete or len(raw) > HTTP_LIMIT}
+           'error': {'code': label('code', HTTP_ERROR_CODE), 'check': label('check', HTTP_ERROR_CHECK)},
+           'message': message, 'truncated': incomplete or len(raw) > HTTP_LIMIT}
 
     def encode():
         return json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8')

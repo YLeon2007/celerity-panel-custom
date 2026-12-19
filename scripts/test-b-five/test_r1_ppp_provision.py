@@ -45,12 +45,15 @@ class Packages(unittest.TestCase):
 
     def test_exact_seed_cohort_and_native_unpack(self):
         self.assertEqual(p.PINS, {Path(k).name: v for k, v in vm_prepare.RELAY_PINS.items()})
+        self.assertEqual({pname for pname in p.VERSIONS if pname in ('libjansson4', 'libnftables1', 'nftables')},
+                         {'libjansson4', 'libnftables1', 'nftables'})
         with tempfile.TemporaryDirectory(dir=self.root) as work:
             dest = Path(work) / 'tree'
             receipt = p.extract_only(self.data, self.plan['archiveSha256'], dest)
             self.assertEqual(receipt['status'], 'R1_STOCK_PAYLOADS_EXTRACTED_ONLY')
-            self.assertEqual(receipt['archives'], 8)
+            self.assertEqual(receipt['archives'], 11)
             self.assertEqual(receipt['stockFiles'], p.STOCK)
+            self.assertTrue((dest / 'usr/sbin/nft').is_file())
             self.assertFalse((dest / 'var/lib/dpkg/status').exists())
 
     def test_outer_hash_and_inner_archive_policy(self):
@@ -108,7 +111,7 @@ class Packages(unittest.TestCase):
                     if action == 'manager-show':
                         return b'LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\nNRestarts=0\n'
                     if action == 'vpn-inactive':
-                        return b'inactive\n\ninactive\n'
+                        return b'inactive\n\n' * len(p.R1_INACTIVE_UNITS)
                     return b''
 
                 with patch.multiple(p, RUN=root, CLAIM=claim, POLICY=policy), \
@@ -148,8 +151,9 @@ class Guard(unittest.TestCase):
                     elif key == 'ppp-device': row.update(result='kernel-node-present',guestMs=0)
                     elif key != 'claim': row.update(kind='action',action=key,exit=0,timedOut=False,guestMs=0,timeoutMs=1)
                     prefix.append(row)
-                    if key == 'stock-packages':
-                        prefix.append({'nonce':bind.nonce,'kind':'package-postimage','versions':p.VERSIONS,'nftables':None})
+                    if key == 'package-versions':
+                        prefix.append({'nonce':bind.nonce,'kind':'package-postimage','versions':p.VERSIONS,
+                                       'nftables':{'status':'installed','version':p.VERSIONS['nftables']}})
                 for action, seconds in (('manager-reload',4),('manager-show',1)):
                     p.run_action(lambda **row: prefix.append({'nonce':bind.nonce,**row}), action,
                                  seconds,time.monotonic()+60,'/usr/bin/true')
@@ -161,14 +165,14 @@ class Guard(unittest.TestCase):
 
     def test_dpkg_postimage_pins_and_native_diagnostic(self):
         valid = ''.join(f'{n} installed {v}\n' for n, v in p.VERSIONS.items()).encode()
-        self.assertNotIn('nftables', p.VERSIONS)
+        self.assertNotIn('nftables', p.LAC_VERSIONS)
         self.assertEqual(p.pinned_postimage(valid), p.VERSIONS)
         for invalid in (valid.replace(b' installed ', b' unpacked ', 1), valid+valid.splitlines()[0]+b'\n',
                         valid.replace(b'2.5.2-1+1', b'2.5.2-1+2')):
             with self.assertRaisesRegex(p.Hold, 'R1_DPKG_POSTIMAGE'):
                 p.pinned_postimage(invalid)
-        self.assertEqual(p.stock_postimage(b'nftables installed 1.1.3-9\n'), {'status':'installed','version':'1.1.3-9'})
-        self.assertEqual(p.stock_postimage(b''), None)
+        with self.assertRaisesRegex(p.Hold, 'R1_DPKG_POSTIMAGE'):
+            p.pinned_postimage(b'\n'.join(row for row in valid.splitlines() if not row.startswith(b'nftables ')))
         streams = p.command_diagnostic('package-versions', b'x'*4097, b'error')
         self.assertTrue(streams['truncated'])
         self.assertEqual(p.base64.b64decode(streams['stderrB64']), b'error')

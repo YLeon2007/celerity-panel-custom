@@ -27,7 +27,7 @@ RELAY_ROOT = Path('/relay-input')
 AGENT_DONOR = Path('/home/leon/c3-relay-delete.wELN4jYy/delivery/cc-agent-1.5.1-panel-3c04e55')
 AGENT_ROOT = Path('/agent-input')
 AGENT_MANIFEST_SHA256 = 'b229552a95d647c950cec7000a553cda15558f816f1742c3ada215c7aaf76961'
-# Exact retained relay_vm.provision cohort, not a package resolution or apt fetch.
+# Exact retained relay cohort plus the authenticated Debian trixie nftables closure.
 RELAY_PINS = {
     'guest-debs/libstrongswan_6.0.1-6+deb13u7_amd64.deb': '647b6591db08aa37bc95b849717e82279260419a368cc6902ad6c769ef4d6e24',
     'guest-debs/strongswan_6.0.1-6+deb13u7_all.deb': '40c5a40bdb95f71dc412222aaa061d16cd943bc46b796aa0714e5732cfe1462a',
@@ -37,6 +37,9 @@ RELAY_PINS = {
     'guest-debs/libpcap0.8t64_1.10.5-2_amd64.deb': '6a756d536a5b0cd3ef92f19ff9f22ed80c66baadbc0fe55d599f4aa0c27d3f86',
     'starter/strongswan-charon_6.0.1-6+deb13u7_amd64.deb': '732e382c607023e782fe985298dc2b676619566b5c05c51cfc1a4fccaeab2c46',
     'starter/strongswan-starter_6.0.1-6+deb13u7_amd64.deb': '48e56ab137c1a5197115c4195576cd0333725f594e96c65938a0bdf9d175cd3d',
+    'nftables/libjansson4_2.14-2+b3_amd64.deb': '60707a62fe6c1228c3389b12a13ca4efd76defc5532473e547a29e99cf7d2a6e',
+    'nftables/libnftables1_1.1.3-1_amd64.deb': 'c7cbee3dce8452ae5c3c4269f6f52e96b896d36a46ea3c490e0e11e8ff359896',
+    'nftables/nftables_1.1.3-1_amd64.deb': '2ddfa61baaf3a76e2c499db9e521ba6affb226f85af0b6fef739f346ac5f0c39',
 }
 # The disk is a raw TAR, not a filesystem mount or a writable host share.
 # Wait for the serial-numbered read-only block device; authenticate the fixed

@@ -192,7 +192,9 @@ vm.l.save(vm.WORK/'fixture-seeds.json', {'data':data, 'inodes':list(tracked.valu
             root = Path(tmp)
             donor = Path('/home/leon/c3-1661-pinned-link-testb/l2tp-packages.json')
             l.verify(donor, '4d7f0b9fe5e082817c60a2c9c895274f1dd24b67df0537f6fefdf0e7cf84e60b')
-            self.assertEqual(l.load(donor), prep.RELAY_PINS)
+            self.assertEqual(l.load(donor), {k:v for k,v in prep.RELAY_PINS.items() if not k.startswith('nftables/')})
+            self.assertEqual({Path(k).name.split('_', 1)[0] for k in prep.RELAY_PINS if k.startswith('nftables/')},
+                             {'nftables', 'libnftables1', 'libjansson4'})
             paths = {k: prep.RELAY_DONOR/k for k in prep.RELAY_PINS}
             old, = [k for k in paths if k.startswith('guest-debs/ppp_')]
             corrupt = root/Path(old).name

@@ -136,12 +136,11 @@ def check_evidence(pin, raw):
             need(sum(map(len,streams)) <= 4096 and (d['action'] is not None or not any(streams)) and
                  not any(re.search(rb'BEGIN .*PRIVATE KEY|Bearer |connect\.sid', b, re.I) for b in streams), 'PANEL_R1_DIAGNOSTIC')
         need(post is None or (type(post) is dict and post.keys() == {'versions','nftables'} and
-             type(post['versions']) is dict and len(post['versions']) == 8 and
+             type(post['versions']) is dict and len(post['versions']) == 11 and
              all(literal(r'[a-z0-9][a-z0-9.+-]{0,63}', k) and literal(r'[0-9A-Za-z.:+~\-]{1,128}',v)
                  for k,v in post['versions'].items()) and
-             (post['nftables'] is None or (type(post['nftables']) is dict and post['nftables'].keys() == {'status','version'} and
-              literal(r'[a-z-]{1,32}',post['nftables']['status']) and (post['nftables']['version'] is None or
-              literal(r'[0-9A-Za-z.:+~\-]{1,128}',post['nftables']['version']))))), 'PANEL_R1_POSTIMAGE')
+             {'nftables','libnftables1','libjansson4'} <= post['versions'].keys() and
+             post['nftables'] == {'status':'installed','version':post['versions']['nftables']}), 'PANEL_R1_POSTIMAGE')
         return proof['kind']
     # These producers carry typed socket/profile projections, never payloads,
     # private keys, raw access lines or panel authentication material.

@@ -107,7 +107,8 @@ process.stdout.write(JSON.stringify(wrap()));
         from types import SimpleNamespace
         conn = Mock()
         private = 'synthetic-session-value'
-        body = json.dumps({'error': {'code': 'REBUILD_FIXTURE_REFUSAL', 'message': private + ' ' + 'я'*5000},
+        body = json.dumps({'error': {'code': 'REBUILD_FIXTURE_REFUSAL', 'check': 'HOST_PREFLIGHT',
+                                    'message': private + ' ' + 'я'*5000},
                            'unapproved': 'not-for-evidence'}).encode()
         reply = SimpleNamespace(status=409, read=lambda _: body, headers=Mock())
         conn.getresponse.side_effect = lambda: nullcontext(reply)
@@ -117,6 +118,7 @@ process.stdout.write(JSON.stringify(wrap()));
             try:
                 self.assertEqual(panel._http_request('POST', '/api/cascade/rebuild/preview', 1, {})[2], body)
                 reply.status = 302
+                reply.read = lambda _: json.dumps({'error': {'check': private}}).encode()
                 panel._http_request('GET', '/panel/login', 1, {})
                 reply.status = 422
                 reply.read = lambda _: b'<html>raw body not retained</html>'
@@ -132,7 +134,8 @@ process.stdout.write(JSON.stringify(wrap()));
         self.assertNotIn(b'not-for-evidence', captured[0])
         observed = [json.loads(raw) for raw in captured]
         self.assertEqual([row['status'] for row in observed], [409, 302, 422])
-        self.assertEqual(observed[0]['error'], {'code': 'REBUILD_FIXTURE_REFUSAL'})
+        self.assertEqual(observed[0]['error'], {'code': 'REBUILD_FIXTURE_REFUSAL', 'check': 'HOST_PREFLIGHT'})
+        self.assertIsNone(observed[1]['error']['check'])
         self.assertTrue(observed[0]['message'].startswith('[redacted] я'))
         self.assertTrue(observed[0]['truncated'])
         self.assertIsNone(observed[2]['message'])

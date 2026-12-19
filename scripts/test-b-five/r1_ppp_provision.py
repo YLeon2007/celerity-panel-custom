@@ -68,7 +68,7 @@ MACS = {'P': '52:54:00:77:57:02', 'R1': '52:54:00:77:57:03'}
 IPS = {'P': '10.77.57.2', 'R1': '10.77.57.3'}
 MODULES = ('ppp_generic', 'l2tp_ppp', 'l2tp_netlink', 'inet_diag', 'tcp_diag',
            'udp_diag', 'nfnetlink', 'nf_tables', 'xfrm_user')
-PINS = {
+LAC_PINS = {
     'libstrongswan_6.0.1-6+deb13u7_amd64.deb': '647b6591db08aa37bc95b849717e82279260419a368cc6902ad6c769ef4d6e24',
     'strongswan_6.0.1-6+deb13u7_all.deb': '40c5a40bdb95f71dc412222aaa061d16cd943bc46b796aa0714e5732cfe1462a',
     'strongswan-libcharon_6.0.1-6+deb13u7_amd64.deb': '6285c01d7288018610b2c2a88975a67a50b8de590705c687ea05db3fad9bbf18',
@@ -78,7 +78,13 @@ PINS = {
     'strongswan-charon_6.0.1-6+deb13u7_amd64.deb': '732e382c607023e782fe985298dc2b676619566b5c05c51cfc1a4fccaeab2c46',
     'strongswan-starter_6.0.1-6+deb13u7_amd64.deb': '48e56ab137c1a5197115c4195576cd0333725f594e96c65938a0bdf9d175cd3d',
 }
+PINS = {**LAC_PINS,
+    'libjansson4_2.14-2+b3_amd64.deb': '60707a62fe6c1228c3389b12a13ca4efd76defc5532473e547a29e99cf7d2a6e',
+    'libnftables1_1.1.3-1_amd64.deb': 'c7cbee3dce8452ae5c3c4269f6f52e96b896d36a46ea3c490e0e11e8ff359896',
+    'nftables_1.1.3-1_amd64.deb': '2ddfa61baaf3a76e2c499db9e521ba6affb226f85af0b6fef739f346ac5f0c39',
+}
 VERSIONS = {name: version for name, version, _ in (n[:-4].split('_') for n in PINS)}
+LAC_VERSIONS = {name: VERSIONS[name] for name in (n.split('_', 1)[0] for n in LAC_PINS)}
 
 STOCK = {
     'usr/sbin/xl2tpd': '48bd1fd6a7b9d4cdd3a5f20386654b2fa03ee19a9abdc9a1012ddf605290654b',
@@ -86,7 +92,8 @@ STOCK = {
     'usr/lib/pppd/2.5.2/pppol2tp.so': 'e5bbd060e4bfd87661f14f9a766a0b2fcf17c7f4eb352127e8da9210b52fc3b8',
 }
 SERVICES = ('xl2tpd.service', 'strongswan-starter.service')
-ACTIONS = ('audit-before', 'packages', 'audit-after', 'package-versions', 'stock-packages',
+R1_INACTIVE_UNITS = (*SERVICES, 'nftables.service')
+ACTIONS = ('audit-before', 'packages', 'audit-after', 'package-versions',
            *(f'module-{name}' for name in MODULES), 'ppp-device', 'xfrm', 'manager-reload', 'manager-show', 'vpn-inactive')
 PREPARED = 'R1_STOCK_PREREQUISITES_READY'
 LAST_ACTION = ContextVar('r1-last-action', default=None)
@@ -106,7 +113,7 @@ def command_diagnostic(action=None, out=b'', err=b''):
 
 def validate_diagnostic(d):
     need(type(d) is dict and d.keys() == {'action','stdoutB64','stderrB64','truncated'} and
-         (d['action'] is None or d['action'] in (*ACTIONS, 'preimage-xl2tpd', 'preimage-strongswan-starter')) and
+         (d['action'] is None or d['action'] in (*ACTIONS, *(f'preimage-{u.removesuffix(".service")}' for u in R1_INACTIVE_UNITS))) and
          type(d['truncated']) is bool and all(type(d[k]) is str and len(d[k]) <= 5464 for k in ('stdoutB64','stderrB64')),
          'R1_WIRE_DIAGNOSTIC')
     try:
@@ -121,21 +128,6 @@ def pinned_postimage(raw):
     expected = {f'{n} installed {v}'.encode('ascii') for n,v in VERSIONS.items()}
     need(len(actual) == len(expected) and set(actual) == expected, 'R1_DPKG_POSTIMAGE')
     return dict(VERSIONS)
-
-
-def stock_postimage(raw):
-    if not raw:
-        return None
-    match = re.fullmatch(rb'nftables ([a-z-]{1,32}) ([0-9A-Za-z.:+~\-]{0,128})\n', raw)
-    need(match is not None, 'R1_STOCK_DPKG_OBSERVATION')
-    assert match is not None
-    return {'status':match[1].decode('ascii'), 'version':match[2].decode('ascii') or None}
-
-
-def stock_observation(row):
-    return row is None or (type(row) is dict and row.keys() == {'status','version'} and
-           literal(r'[a-z-]{1,32}', row['status']) and
-           (row['version'] is None or literal(r'[0-9A-Za-z.:+~\-]{1,128}', row['version'])))
 
 
 class Hold(RuntimeError):
@@ -210,9 +202,10 @@ def owned_new(path, data, mode):
         os.close(fd)
 
 
-def stage(debs, work):
+def stage(debs, work, *, pins=PINS):
+    need(debs.keys() == pins.keys(), 'R1_DEB_ROSTER')
     paths = []
-    for name in sorted(PINS):
+    for name in sorted(pins):
         path = work/name
         owned_new(path, debs[name], 0o400)
         paths.append(str(path))
@@ -392,9 +385,7 @@ def run_action(emit, action, limit, deadline, *cmd, offline=False):
         LAST_ACTION.set(command_diagnostic(action, out, err))
         emit(kind='action', action=action, guestMs=int((time.monotonic()-started)*1000),
              timeoutMs=int(timeout*1000), exit=rc, timedOut=timed_out)
-    absent = (action == 'stock-packages' and rc == 1 and not out and
-              err.strip() == b'dpkg-query: no packages found matching nftables')
-    need((rc == 0 or absent) and len(out) <= 65536, 'R1_NATIVE_REFUSED')
+    need(rc == 0 and len(out) <= 65536, 'R1_NATIVE_REFUSED')
     return out
 
 
@@ -408,7 +399,7 @@ def install(epoch, deadline, emit):
     emit(kind='preflight', archiveSha256=epoch.archive_sha, archiveCount=len(debs))
     need(not os.path.lexists(POLICY) and not os.path.lexists('/etc/celerity-rebuild-l2tp') and
          not os.path.lexists('/etc/systemd/system/celerity-rebuild-l2tp-network.service'), 'R1_NONPRISTINE')
-    for service in SERVICES:
+    for service in R1_INACTIVE_UNITS:
         action = 'preimage-'+service.removesuffix('.service')
         LAST_ACTION.set(command_diagnostic(action))
         try:
@@ -442,7 +433,7 @@ def install(epoch, deadline, emit):
     need(removed, 'R1_TRANSIENT_CLEANUP')
     need(do('audit-after', 5, '/usr/bin/dpkg', '--audit') == b'', 'R1_DPKG_DIRTY_POSTIMAGE')
     versions = pinned_postimage(do('package-versions', 8, '/usr/bin/dpkg-query', '-W', DPKG_FORMAT, *sorted(VERSIONS)))
-    nftables = stock_postimage(do('stock-packages', 8, '/usr/bin/dpkg-query', '-W', DPKG_FORMAT, 'nftables'))
+    nftables = {'status': 'installed', 'version': versions['nftables']}
     emit(kind='package-postimage', versions=versions, nftables=nftables)
     files = stock_pins(Path('/'))
     for mod in MODULES:
@@ -457,8 +448,8 @@ def install(epoch, deadline, emit):
               '-p', 'LoadState', '-p', 'ActiveState', '-p', 'SubState', '-p', 'MainPID', '-p', 'NRestarts', 'xray.service')
     pristine = {b'LoadState=loaded', b'ActiveState=inactive', b'SubState=dead', b'MainPID=0', b'NRestarts=0'}
     need(set(xray.splitlines()) == pristine and len(xray.splitlines()) == len(pristine), 'R1_XRAY_NONPRISTINE')
-    vpn = do('vpn-inactive', 4, '/usr/bin/systemctl', 'show', '--value', '-p', 'ActiveState', *SERVICES)
-    need(vpn.split() == [b'inactive', b'inactive'], 'R1_VPN_AUTOSTART')
+    vpn = do('vpn-inactive', 4, '/usr/bin/systemctl', 'show', '--value', '-p', 'ActiveState', *R1_INACTIVE_UNITS)
+    need(vpn.split() == [b'inactive'] * len(R1_INACTIVE_UNITS), 'R1_VPN_AUTOSTART')
     fence()
     need(time.monotonic() < deadline, 'R1_ACTOR_DEADLINE')
     emit(kind='prepared', status=PREPARED, versions=VERSIONS, stockFiles=files, pppOpen=ppp,
@@ -524,7 +515,7 @@ def ssh_command(source, source_sha, epoch, seconds):
 def frames(raw, epoch, *, interrupted=False):
     """Accept only the enrolled actor's closed evidence vocabulary and order."""
     need(len(raw) <= MAX_FRAME and (interrupted or not raw or raw.endswith(b'\n')), 'R1_WIRE_FRAME')
-    expected = ['preflight', ACTIONS[0], 'claim', ACTIONS[1], 'cleanup', *ACTIONS[2:5], 'package-postimage', *ACTIONS[5:], 'prepared']
+    expected = ['preflight', ACTIONS[0], 'claim', ACTIONS[1], 'cleanup', *ACTIONS[2:4], 'package-postimage', *ACTIONS[4:], 'prepared']
     cursor, rows, failure, device = 0, [], False, None
     for line in raw.split(b'\n')[:-1]:
         try:
@@ -556,10 +547,10 @@ def frames(raw, epoch, *, interrupted=False):
                      type(row['timeoutMs']) is int and 0 <= row['timeoutMs'] <=
                      scaled(MANAGER_TIMEOUTS.get(current, MAX_SECONDS))*1000 and
                      (row['exit'] is None or type(row['exit']) is int and -255 <= row['exit'] <= 255), 'R1_WIRE_ACTION')
-                failure |= (row['exit'] != 0 and not (current == 'stock-packages' and row['exit'] == 1)) or row['timedOut']
+                failure |= row['exit'] != 0 or row['timedOut']
             elif kind == 'package-postimage':
                 need(keys == {'versions','nftables'} and row['versions'] == VERSIONS and
-                     stock_observation(row['nftables']), 'R1_WIRE_POSTIMAGE')
+                     row['nftables'] == {'status':'installed', 'version':VERSIONS['nftables']}, 'R1_WIRE_POSTIMAGE')
             elif kind == 'claim':
                 need(not keys, 'R1_WIRE_CLAIM')
             elif kind == 'cleanup':
