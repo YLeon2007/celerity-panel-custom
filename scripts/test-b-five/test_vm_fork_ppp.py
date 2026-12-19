@@ -117,6 +117,43 @@ class CompileTest(unittest.TestCase):
 
 
 class NativeBoundaryTest(unittest.TestCase):
+    def test_lac_start_refusal_retains_fixed_local_diagnostics_without_credentials(self):
+        private = ('e'*32, 'f'*32)
+        retained = []
+        state = b'ActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\n'
+
+        def read_command(argv, **_):
+            if argv[0] == '/usr/bin/systemctl':
+                self.assertIn(ppp.IPSEC_UNIT, argv)
+                self.assertIn('ExecMainStatus', ' '.join(argv))
+                raw = state
+            elif argv[0] == '/usr/bin/journalctl':
+                self.assertEqual(argv[argv.index('-n')+1], '80')
+                raw = f'IKE bootstrap error; value={private[0]}\nsecret PSK literal {private[1]}\n'.encode()
+            elif argv[0] == '/usr/sbin/ip':
+                self.assertEqual(argv[1:], ('link',))
+                raw = b'1: lo: <LOOPBACK>\n'
+            else:
+                self.assertEqual(argv, ('/usr/bin/ls','-la','--','/var/run/xl2tpd'))
+                raw = b'total 0\n'
+            return subprocess.CompletedProcess(argv, 0, raw, b'')
+
+        def retain(pin, raw):
+            self.assertEqual(vm_guest.check_evidence(pin, raw), 'fork-ppp-unit')
+            self.assertFalse(any(secret.encode() in raw for secret in private))
+            retained.append(json.loads(raw))
+
+        kernel = {'modules':{'l2tp_ppp':True}, 'pppDevice':True, 'pidsEvents':{'root':0, 'unit':None}}
+        with patch.object(ppp.sp, 'run', side_effect=read_command), patch.object(ppp, '_lac_kernel_status', return_value=kernel):
+            ppp._lac_start_diagnostic(ppp.IPSEC_UNIT, 'FORK_PPP_UNIT_NOT_RUNNING',
+                                      time.monotonic()+10, private, retain)
+        got, = retained
+        self.assertEqual(got['unit'], ppp.IPSEC_UNIT)
+        self.assertEqual(got['kernel'], kernel)
+        self.assertEqual(got['commands']['show']['stdout'], state.decode())
+        self.assertIn('IKE bootstrap error', got['commands']['journalUnit']['stdout'])
+        self.assertIn('[redacted]', got['commands']['journalUnit']['stdout'])
+
     def test_unenrolled_p_archive_is_not_opened_and_dpkg_cannot_dispatch(self):
         runtime = {'challenge':'f'*32}
         with (patch.object(ppp.stock,'runtime_epoch',return_value=({'boot':'p','dmi':'p'},None)),
@@ -127,6 +164,25 @@ class NativeBoundaryTest(unittest.TestCase):
                                 deadline=time.monotonic()+60,record=self.fail)
             read.assert_not_called()
             native.assert_not_called()
+
+    def test_first_failed_lac_readback_records_before_second_service_or_cleanup(self):
+        down = dict(ActiveState='inactive',SubState='dead',MainPID='0',InvocationID='',ControlGroup='')
+        private = ('e'*32, 'f'*32)
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(ppp,'WORK',Path(tmp)/'lac'), patch.object(ppp.stock,'guest_identity'),
+              patch.object(ppp,'_p_device'), patch.object(ppp,'_lac_pins'), patch.object(ppp,'_p_routes'),
+              patch.object(ppp,'_inactive',return_value=True), patch.object(ppp.os.path,'lexists',return_value=False),
+              patch.object(ppp,'_native',return_value=b'') as native, patch.object(ppp,'_service',return_value=down),
+              patch.object(ppp,'_lac_start_diagnostic') as capture, patch.object(ppp,'_wait') as wait):
+            retain = self.fail
+            with self.assertRaisesRegex(ppp.Hold, '^FORK_PPP_UNIT_NOT_RUNNING$'):
+                with ppp._dial(SimpleNamespace(p_boot='p',p_dmi='p'), lambda:None, time.monotonic()+80,
+                               *private, '10.255.40.11','10.255.40.1',lambda _:None,retain):
+                    self.fail('no admission after failed start')
+            unit, reason, _, credentials, writer = capture.call_args.args
+            self.assertEqual((unit,reason,credentials,writer), (ppp.IPSEC_UNIT,'FORK_PPP_UNIT_NOT_RUNNING',private,retain))
+            wait.assert_not_called()
+            self.assertEqual(len([c for c in native.call_args_list if '/usr/bin/systemd-run' in c.args]), 1)
 
     def test_missing_ike_readback_never_starts_xl2tp_or_dials(self):
         calls = []

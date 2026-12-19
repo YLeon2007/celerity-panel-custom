@@ -40,7 +40,7 @@ LAC_ARCHIVE = Path('/var/lib/c3-testb-lac-debs.tar')
 WORK = stock.RUN/'lac'
 CLAIM = stock.RUN/'lac-packages.claim'
 LOGIN = 'testb-fork-lac'
-IPSEC_UNIT, XL_UNIT = 'c3-testb-lac-ipsec.service', 'c3-testb-lac-xl2tpd.service'
+IPSEC_UNIT, XL_UNIT = vm_guest.LAC_DIAG_UNITS
 SERVICES = (IPSEC_UNIT, XL_UNIT)
 R1_UNITS = ('xray.service', 'strongswan-starter.service', 'xl2tpd.service',
             'celerity-rebuild-l2tp-network.service')
@@ -304,9 +304,10 @@ def _memconfigs(password, psk):
 
 def _systemd_argv(unit, seconds, paths):
     need(unit in SERVICES and type(seconds) is int and 5 <= seconds <= scaled(900), 'UNIT_INPUT')
-    common = ('/usr/bin/systemd-run', '--quiet', '--collect', '--service-type=exec', '--unit='+unit,
+    # Preserve failed unit state and its journal until the original P guest is reaped.
+    common = ('/usr/bin/systemd-run', '--quiet', '--service-type=exec', '--unit='+unit,
               '-p', f'RuntimeMaxSec={seconds}s', '-p', f'TimeoutStopSec={scaled(4)}s', '-p', 'KillMode=control-group',
-              '-p', 'LimitCORE=0', '-p', 'UMask=0077', '-p', 'StandardOutput=null', '-p', 'StandardError=null')
+              '-p', 'LimitCORE=0', '-p', 'UMask=0077', '-p', 'StandardOutput=journal', '-p', 'StandardError=journal')
     if unit == IPSEC_UNIT:
         return (*common, '--setenv=STRONGSWAN_CONF='+paths['strongswan'], '/usr/lib/ipsec/starter',
                 '--daemon', 'charon', '--nofork', '--conf', paths['ike'])
@@ -327,6 +328,60 @@ def _invocation(row, unit):
          stock.literal(r'[a-f0-9]{32}', row['InvocationID']) and row['ControlGroup'] == '/system.slice/'+unit,
          'UNIT_NOT_RUNNING')
     return row['InvocationID'], int(row['MainPID']), row['ControlGroup']
+
+
+def _lac_kernel_status(unit):
+    modules = {name: Path('/sys/module', name).is_dir()
+               for name in ('ppp_generic','l2tp_ppp','l2tp_netlink','l2tp_core','xfrm_user')}
+    try:
+        dev = stock.DEV.lstat()
+        ppp_device = stat.S_ISCHR(dev.st_mode) and dev.st_rdev == os.makedev(108, 0)
+    except OSError:
+        ppp_device = False
+    base = Path('/sys/fs/cgroup')
+    counters = {}
+    for role,path in (('root',base),('system.slice',base/'system.slice'),('unit',base/'system.slice'/unit)):
+        try:
+            with (path/'pids.events').open('rb') as f:
+                match = re.search(rb'(?m)^max ([0-9]{1,20})$', f.read(160))
+        except OSError:
+            match = None
+        counters[role] = int(match[1]) if match is not None else None
+    return {'modules':modules,'pppDevice':ppp_device,'pidsEvents':counters}
+
+
+def _lac_start_diagnostic(unit, reason, deadline, private, retain):
+    need(unit in SERVICES, 'UNIT_INPUT')
+    journal = ('/usr/bin/journalctl','-b','--no-pager','-q','-o','short-monotonic','-n','80')
+    commands = (
+        (SYSTEMCTL,'show','--no-pager','--all', '-p',
+         'LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,Type,MainPID,InvocationID,ControlGroup,Job',unit),
+        (*journal,'-u',unit), (*journal,'-u','xl2tpd.service','-u','strongswan*.service'),
+        (IP,'link'), ('/usr/bin/ls','-la','--','/var/run/xl2tpd'),
+    )
+    def clean(raw, cap):
+        text = raw.decode('utf-8','replace')
+        for value in private:
+            if value:
+                text = text.replace(value, '[redacted]')
+        text = re.sub(r'[^\x20-\x7e\n]|\r', '?', text)
+        text = '\n'.join('[redacted]' if re.search(
+            r'(?i)\b(?:password|psk|authorization|cookie|private key)\s*(?:[=:]|literal\b)|-----BEGIN', s) else s
+            for s in text.split('\n'))
+        return text[-cap:], len(text) > cap
+
+    result = {}
+    for name,argv in zip(vm_guest.LAC_DIAG_COMMANDS,commands,strict=True):
+        try:
+            run = sp.run(argv, env=stock.ENV, stdin=sp.DEVNULL, capture_output=True, timeout=_remaining(deadline,2))
+            stdout, a = clean(run.stdout,3000)
+            stderr, b = clean(run.stderr,384)
+            result[name] = {'exit':run.returncode,'stdout':stdout,'stderr':stderr,'truncated':a or b}
+        except (Hold, OSError, sp.SubprocessError):
+            result[name] = {'exit':None,'stdout':'','stderr':'','truncated':False}
+    proof = {'kind':'fork-ppp-unit','role':'P','unit':unit,'reason':reason,'commands':result,'kernel':_lac_kernel_status(unit)}
+    raw = json.dumps(proof,sort_keys=True,separators=(',',':')).encode()
+    retain(stock.sha(raw),raw)
 
 
 def _sa_ready(raw):
@@ -404,7 +459,7 @@ def _read_p_link():
 
 
 @contextmanager
-def _dial(prep, gate, deadline, password, psk, local, peer, record):
+def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None):
     gate()
     stock.guest_identity('P', prep.p_boot, prep.p_dmi)
     _p_device(deadline)
@@ -419,6 +474,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record):
     WORK.mkdir(mode=0o700)
     work_id = WORK.lstat()
     owned = {}
+    private = (password, psk)
     with _memconfigs(password, psk) as paths:
         del password, psk
         with ExitStack() as running:
@@ -432,8 +488,17 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record):
             def start(unit):
                 gate()
                 remaining = int(_remaining(deadline, 900))
-                _native(deadline, 5, *_systemd_argv(unit, remaining, paths))
-                identity = _invocation(_service(deadline, unit), unit)
+                record({'kind':'fork-ppp-lac-unit-intent','phase':'ipsec' if unit == IPSEC_UNIT else 'xl2tpd'})
+                try:
+                    _native(deadline, 5, *_systemd_argv(unit, remaining, paths))
+                    identity = _invocation(_service(deadline, unit), unit)
+                except Hold as fault:
+                    if retain is not None:
+                        try:
+                            _lac_start_diagnostic(unit, str(fault), min(deadline, time.monotonic()+scaled(8)), private, retain)
+                        except (RuntimeError, OSError, ValueError, sp.SubprocessError):
+                            record({'kind':'fork-ppp-unit-diagnostic-unavailable'})
+                    raise
                 running.callback(stop, unit, identity)
                 owned[unit] = identity
 
@@ -821,7 +886,7 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
                                         lambda: _r1_read(prep, deadline, installed=True), record, password,
                                         before_install=lambda: _r1_unit_snapshot(prep, deadline, binding, retain, record))
         with ExitStack() as cleanup:
-            check = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record))
+            check = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record, retain))
             del password, psk
             # Separate R1 read-only process: validate stock xl2tpd/pppd and the
             # kernel socket+interface+IPV4 PASS link. Never infer it from P.

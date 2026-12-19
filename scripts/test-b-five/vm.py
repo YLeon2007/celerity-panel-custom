@@ -901,11 +901,12 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                 except Exception:
                     raise l.Hold('VM_NATIVE_EVIDENCE_REFUSED') from None
                 l.need(kind == row['kind'], 'VM_NATIVE_EVIDENCE_KIND')
-                with (evidence_root/(row['sha256']+'.json')).open('xb') as out:
+                target = WORK/'fork-ppp-unit.json' if kind == 'fork-ppp-unit' else evidence_root/(row['sha256']+'.json')
+                with open(target, 'xb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW, 0o600)) as out:
                     out.write(raw)
                     out.flush()
                     os.fsync(out.fileno())
-                with l.directory_fd(evidence_root) as fd:
+                with l.directory_fd(target.parent) as fd:
                     os.fsync(fd)
             elif tag == 'PANEL_EVENT':
                 assert event_log is not None

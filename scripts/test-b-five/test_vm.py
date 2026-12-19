@@ -206,6 +206,10 @@ wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payl
     context.record({'kind':'fork-ppp-r1-baseline-main','operationId':'12345678-1234-4234-8234-123456789abc',
                     'panelMainSha256ByDialer':{'A':'a'*64,'B':'a'*64},'nativeMainSha256':'b'*64,
                     'panelReadUnixNs':[1,2],'nativeReadUnixNs':[3,4],'private':'not exported'})
+    keep({'kind':'fork-ppp-unit','role':'P','unit':'c3-testb-lac-ipsec.service','reason':'FORK_PPP_UNIT_NOT_RUNNING',
+          'commands':{name:{'exit':0,'stdout':'fixture','stderr':'','truncated':False}
+                      for name in ('show','journalUnit','journalStock','ipLink','xl2tpdRunDir')},
+          'kernel':{'pppDevice':True,'modules':{'l2tp_ppp':True},'pidsEvents':{'root':0}}})
     raise RuntimeError('SIMPLE_FORK_BASELINE_TEST_WITHOUT_NATIVE')
 '''
         child_source = '''import json, os, pathlib, sys, types
@@ -264,6 +268,9 @@ emit(g.serial_frame('PANEL',{'nonce':nonce,'boot':data['roles']['P']['boot'],
                     self.assertEqual(len(bridge.receipts), 3)
                     self.assertIsNone(fabric._cut)
                     self.assertEqual(len(list((root/'native-evidence').iterdir())), 4)
+                    failure_receipt = root/'fork-ppp-unit.json'
+                    self.assertEqual(l.load(failure_receipt)['unit'], 'c3-testb-lac-ipsec.service')
+                    self.assertEqual(failure_receipt.stat().st_mode & 0o777, 0o600)
                     with self.assertRaisesRegex(l.Hold, 'VM_FAULT_LISTENER_EVIDENCE'):
                         vm.check_listener_evidence({**bridge.spent[0], 'listenerProofSha256':bridge.spent[1]['listenerProofSha256']},
                                                    root/'native-evidence')

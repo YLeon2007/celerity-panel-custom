@@ -49,12 +49,15 @@ EVIDENCE_KEYS = {
     'r1-provision': {'kind','reason','postimage','diagnostic'},
     'r1-unit-snapshot': {'kind','nodeId','bootId','units','pending','ikeNative','outcome','refusals','ensureUnitSha256',
                          'managerJobs','seedService'},
+    'fork-ppp-unit': {'kind','role','unit','reason','commands','kernel'},
 }
 BOOT_ID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
 NONCE = r'[a-f0-9]{32}'
 SHA = r'[a-f0-9]{64}'
 R1_SNAPSHOT_UNITS = ('xl2tpd.service', 'strongswan-starter.service')
 SEED_SERVICE = 'c3-testb-seed.service'
+LAC_DIAG_UNITS = ('c3-testb-lac-ipsec.service','c3-testb-lac-xl2tpd.service')
+LAC_DIAG_COMMANDS = ('show','journalUnit','journalStock','ipLink','xl2tpdRunDir')
 R1_UNIT_LABELS = ('LoadState', 'ActiveState', 'SubState', 'UnitFileState', 'MainPID', 'NeedDaemonReload',
                   'User', 'Group', 'PrivateNetwork', 'KillMode', 'FragmentPath', 'SourcePath')
 R1_UNIT_PRESENCE = ('Job', 'DropInPaths', 'ExecCondition', 'PassEnvironment', 'Environment', 'EnvironmentFiles',
@@ -131,6 +134,22 @@ def check_evidence(pin, raw):
          proof.keys() == EVIDENCE_KEYS[proof['kind']], 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
     if proof['kind'] == 'route':
         need(literal(SHA, proof['nativeRpcSha256']), 'PANEL_ACTIVATION_NATIVE_RPC_PIN')
+    if proof['kind'] == 'fork-ppp-unit':
+        commands, kernel = proof['commands'], proof['kernel']
+        need(proof['role'] == 'P' and proof['unit'] in LAC_DIAG_UNITS and literal(r'FORK_PPP_[A-Z0-9_]{1,54}', proof['reason']) and
+             type(commands) is dict and set(commands) == set(LAC_DIAG_COMMANDS) and type(kernel) is dict and
+             set(kernel) <= {'modules','pppDevice','pidsEvents'}, 'PANEL_LAC_DIAGNOSTIC')
+        for details in commands.values():
+            need(type(details) is dict and details.keys() == {'exit','stdout','stderr','truncated'} and
+                 (details['exit'] is None or (type(details['exit']) is int and -255 <= details['exit'] <= 255)) and
+                 type(details['truncated']) is bool and all(type(details[k]) is str and len(details[k].encode()) <= cap
+                 for k,cap in (('stdout',3000),('stderr',384))), 'PANEL_LAC_DIAGNOSTIC')
+        need(type(kernel.get('pppDevice',False)) is bool and
+             type(kernel.get('modules',{})) is dict and all(literal(r'[a-z0-9_]{1,28}', k) and type(v) is bool
+             for k,v in kernel.get('modules',{}).items()) and type(kernel.get('pidsEvents',{})) is dict and
+             all(k in ('root','system.slice','unit') and (v is None or type(v) is int and v >= 0)
+             for k,v in kernel.get('pidsEvents',{}).items()), 'PANEL_LAC_DIAGNOSTIC')
+        return proof['kind']
     if proof['kind'] == 'r1-unit-snapshot':
         units, refusals = proof['units'], proof['refusals']
         manager, seed = proof['managerJobs'], proof['seedService']
