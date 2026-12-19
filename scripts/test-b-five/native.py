@@ -55,12 +55,12 @@ def scope():
 
 
 def fence(work):
-    l.kernel_guard()
     l.absent(work/'stop', 'SUPERVISOR_STOP')
     l.need(os.environ.get('TMPDIR') == str(work/'tmp'), 'INNER_TMPDIR')
     l.absent(work/'tmp'/l.STOP.name, 'INNER_KERNEL_STOP_MARKER')
     l.need(work.parent == l.SCRATCH and work.resolve() == work and re.fullmatch('test-b-five-[a-z0-9_]{8}', work.name), 'WORK_PATH')
     owner = l.load(work/'owner.json')
+    l.kernel_guard(owner['watch'])
     pulse = l.load(work/'pulse.json')
     l.need(l.ident(work.lstat()) == tuple(owner['inode']) and scope().name == owner['scope'], 'OWNED_SCOPE')
     l.need(all(pulse[k] == owner[k] for k in ('pid', 'start', 'boot')) and l.start(owner['pid']) == owner['start'] and

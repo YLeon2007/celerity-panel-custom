@@ -22,9 +22,30 @@ from vm_fabric import mac
 
 
 class VMTests(unittest.TestCase):
+    def test_kvm_uses_host_cpu_with_same_vcpu_roster(self):
+        for role in l.ROLES:
+            self.assertEqual(vm.compute_args(role, 'kvm'),
+                             ['-accel', 'kvm', '-cpu', 'host', '-smp', '2' if role == 'P' else '1'])
+
+    def test_sandbox_binds_only_kvm_in_kvm_mode(self):
+        args = ('/fixture', '/fixture/vm', {'vmHostNamespaces': {}, 'boot': 'fixture'},
+                {'harness': {}, 'archiveSha256': 'fixture'})
+        for accel in ('tcg', 'kvm'):
+            with self.subTest(accel=accel):
+                argv = vm.sandbox_args(*(Path(x) for x in args[:2]), *args[2:], accel=accel)
+                self.assertEqual(argv.count('--dev-bind'), int(accel == 'kvm'))
+                if accel == 'kvm':
+                    index = argv.index('--dev-bind')
+                    self.assertEqual(argv[index:index+3], ['--dev-bind', '/dev/kvm', '/dev/kvm'])
+                    self.assertLess(argv.index('--dev'), index)
+                else:
+                    self.assertNotIn('/dev/kvm', argv)
+                self.assertTrue({'/sys', '/home', '/run', '/dev/net/tun'}.isdisjoint(argv))
+                self.assertEqual(argv[-1], accel)
+
     def test_only_portal_uses_two_vcpus_and_multithreaded_tcg(self):
         for role in l.ROLES:
-            self.assertEqual(vm.compute_args(role), ['-accel',
+            self.assertEqual(vm.compute_args(role, 'tcg'), ['-accel',
                 f'tcg,thread={"multi" if role == "P" else "single"},tb-size=32',
                 '-cpu', 'max', '-smp', '2' if role == 'P' else '1'])
 

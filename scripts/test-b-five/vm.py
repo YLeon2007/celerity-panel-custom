@@ -20,7 +20,7 @@ import traceback
 import uuid
 
 import launcher as l
-from vm_timing import environment as timing_env, scaled
+from vm_timing import KVM, environment as timing_env, kvm_rw, scaled
 from vm_fabric import Fabric, MAX_CUT_SECONDS, TEST_TUNNEL_PORTS, mac
 from vm_guest import (EVIDENCE_COUNT, LOG_CHUNK, MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT,
                       evidence_bytes, serial_frame, timing_fields)
@@ -83,7 +83,7 @@ def owner_holds_lock(owner):
 
 
 def fence(work, owner):
-    l.kernel_guard()
+    l.kernel_guard(owner['watch'])
     l.absent(work/'stop', 'SUPERVISOR_STOP')
     l.absent(work/'tmp'/l.STOP.name, 'INNER_KERNEL_STOP_MARKER')
     st = work.lstat()
@@ -108,7 +108,8 @@ def fence(work, owner):
     return cg
 
 
-def sandbox_args(work, output, owner, source, deadline=0):
+def sandbox_args(work, output, owner, source, deadline=0, *, accel):
+    l.need(accel in ('kvm', 'tcg'), 'VM_ACCEL')
     agent_files = {str(prep.AGENT_ROOT/name): prep.AGENT_DONOR/name for name in prep.guest.AGENT_KIT_FILES.values()}
     inputs = FILES | PANEL_INPUTS | RELAY_INPUTS | (agent_files if owner.get('exercise') else {})
     for path in (*inputs.values(), TOOLS):
@@ -118,7 +119,9 @@ def sandbox_args(work, output, owner, source, deadline=0):
             '--setenv', 'TMPDIR', '/work',
             *(item for key, value in timing_env().items() for item in ('--setenv', key, value)), '--setenv', 'LD_LIBRARY_PATH', '/tools/lib/x86_64-linux-gnu',
             '--setenv', 'QEMU_MODULE_DIR', '/tools/lib/x86_64-linux-gnu/qemu',
-            '--proc', '/proc', '--dev', '/dev', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
+            '--proc', '/proc', '--dev', '/dev',
+            *(['--dev-bind', str(KVM), str(KVM)] if accel == 'kvm' else []),
+            '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
             '--ro-bind', '/usr/lib/x86_64-linux-gnu', '/usr/lib/x86_64-linux-gnu',
             '--ro-bind', '/usr/lib64', '/usr/lib64', '--ro-bind', '/usr/lib/python3.13', '/usr/lib/python3.13',
             '--ro-bind', PY, PY, '--ro-bind', '/usr/sbin/ip', '/usr/sbin/ip', '--ro-bind', TOOLS, '/tools',
@@ -128,7 +131,7 @@ def sandbox_args(work, output, owner, source, deadline=0):
             *(arg for name, path in inputs.items() for arg in ('--ro-bind', path, name)),
             '--bind', output, '/work', '--chdir', '/work', '--', PY, '-Bs', '/staged/harness/vm.py', 'inner',
             json.dumps(owner['vmHostNamespaces']), owner['boot'], json.dumps(source['harness']), source['archiveSha256'], str(deadline),
-            owner.get('nonce', '-')]
+            owner.get('nonce', '-'), accel]
 
 
 PID_SOCKET = 'vm-cgroup.sock'
@@ -220,6 +223,9 @@ def vm_exec_argv(role, args):
 def scope_run(work, owner, cg):
     source = l.load(work/'source.json')
     exercise = source.get('exercise')
+    accel = owner['accel']
+    l.need(accel in ('kvm', 'tcg') and (accel != 'kvm' or (timing_env() == {'TCG_SLOWDOWN': '1'} and kvm_rw())),
+           'VM_ACCEL')
     l.need(source['backend'] == 'vm' and exercise == owner.get('exercise') and
            exercise in (None, l.VM_EXERCISE) and
            (exercise is None or re.fullmatch(r'[a-f0-9]{32}', owner.get('nonce', ''))), 'VM_SOURCE')
@@ -232,7 +238,7 @@ def scope_run(work, owner, cg):
     controller_seconds = int(os.environ.get('TESTB_VM_CONTROLLER_SECONDS', controller_cap))
     l.need(0 < controller_seconds <= controller_cap, 'VM_CONTROLLER_BUDGET')
     deadline = time.monotonic() + controller_seconds
-    args = sandbox_args(work, output, owner, source, deadline)
+    args = sandbox_args(work, output, owner, source, deadline, accel=accel)
     output.mkdir(mode=0o700)
     stopped = None
 
@@ -339,7 +345,7 @@ def scope_run(work, owner, cg):
         l.need(joined['reason'] is None and joined['case'] is not None and panel['status'] == panel_runtime.READY,
                joined['reason'] or (panel.get('reason') if panel['status'] != panel_runtime.READY else None) or 'VM_NATIVE_CASE_MISSING')
         check_case(joined['case'], ledger, output/'native-evidence')
-        l.save(work/'vm-joined.json', {'status': 'NATIVE_CASE_JOINED', 'nonce': owner['nonce'], 'archiveSha256': source['archiveSha256'],
+        l.save(work/'vm-joined.json', {'status': 'NATIVE_CASE_JOINED', 'accel': accel, 'nonce': owner['nonce'], 'archiveSha256': source['archiveSha256'],
                                       'caseSha256': joined['case']['caseSha256'], 'originalWaitsSha256': l.digest(output/'waits.json')})
         return
     raise l.Hold(admission['reason'])
@@ -426,13 +432,16 @@ def guest_cmdline(command):
     return line
 
 
-def compute_args(role):
+def compute_args(role, accel):
     l.need(role in l.ROLES, 'VM_COMPUTE_ROLE')
+    l.need(accel in ('kvm', 'tcg'), 'VM_ACCEL')
     thread, cpus = ('multi', '2') if role == 'P' else ('single', '1')
+    if accel == 'kvm':
+        return ['-accel', 'kvm', '-cpu', 'host', '-smp', cpus]
     return ['-accel', f'tcg,thread={thread},tb-size=32', '-cpu', 'max', '-smp', cpus]
 
 
-def start_guest(role, overlays, seed, fabric):
+def start_guest(role, overlays, seed, fabric, accel):
     overlay = WORK/(role+'.qcow2')
     l.absent(overlay, 'VM_OVERLAY_EXISTS')
     try:
@@ -446,7 +455,7 @@ def start_guest(role, overlays, seed, fabric):
     gid = str(uuid.uuid4())
     serial, qmp_path = WORK/(role+'.serial'), WORK/(role+'.qmp')
     args = ['/tools/bin/qemu-system-x86_64', '-no-user-config', '-nodefaults', '-name', 'testb-vm-'+role,
-            '-machine', 'pc,smm=off', *compute_args(role), '-m', f'{l.VM_RAM_MIB[role]}M', '-uuid', gid,
+            '-machine', 'pc,smm=off', *compute_args(role, accel), '-m', f'{l.VM_RAM_MIB[role]}M', '-uuid', gid,
             '-nic', 'none', '-display', 'none', '-monitor', 'none', '-no-reboot',
             '-L', '/tools/share/qemu', '-L', '/tools/lib/qemu', '-bios', '/tools/share/seabios/bios-256k.bin',
             '-kernel', '/input/vmlinuz', '-initrd', '/input/initrd.img', '-append', guest_cmdline(seed['boot']),
@@ -1046,20 +1055,24 @@ def host_routes(deadline=None):
     return links, routes
 
 
-def check_sandbox_mounts():
-    l.need(not any(Path(p).exists() for p in ('/sys', '/home', '/run', '/dev/kvm', '/dev/net/tun')) and
+def check_sandbox_mounts(accel):
+    l.need(not any(os.path.lexists(p) for p in ('/sys', '/home', '/run', '/dev/net/tun')) and
            os.getuid() == os.geteuid() == 1000 and set(os.listdir('/etc')) == {'passwd'} and
            Path('/etc/passwd').read_bytes() == SANDBOX_PASSWD, 'VM_UNEXPECTED_EXPOSURE')
+    if accel == 'kvm':
+        l.need(kvm_rw() and not (os.statvfs(KVM).f_flag & (os.ST_RDONLY | os.ST_NODEV)), 'VM_KVM_MOUNT_ACCESS')
+    else:
+        l.need(accel == 'tcg' and not os.path.lexists(KVM), 'VM_UNEXPECTED_EXPOSURE')
     l.need(all(os.statvfs(p).f_flag & os.ST_RDONLY for p in (*FILES, *PANEL_INPUTS, *RELAY_INPUTS, '/tools', '/staged/harness', prep.ARCHIVE,
                                                           prep.XKEYGEN, '/etc/passwd')) and
            not os.statvfs(WORK).f_flag & os.ST_RDONLY, 'VM_MOUNT_ACCESS')
 
 
-def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce=None):
+def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
     resource.setrlimit(resource.RLIMIT_FSIZE, (320*1024**2, 1024*1024**2))
     private = l.ns(fields=VM_NS)
     l.need(all(private[k] != host_ns[k] for k in private), 'VM_HOST_NAMESPACES_VISIBLE')
-    check_sandbox_mounts()
+    check_sandbox_mounts(accel)
     opening = host_routes()
     activation = nonce is not None
     if activation:
@@ -1081,8 +1094,8 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce=None):
             l.need(hashlib.file_digest(file, alg).hexdigest() == pin, 'VM_INPUT_PIN:' + path)
     l.save(WORK/'inputs.json', {'pins': PINS, 'partUUID': PARTUUID, 'release': RELEASE, 'privateNamespaces': private,
                                'links': opening[0], 'routes': opening[1], 'hostMountsInGuest': False, 'hostDevicesInGuest': False,
-                               'nic': 'one explicit virtio per guest; default NIC disabled', 'accel': 'tcg',
-                               'compute': {role: compute_args(role) for role in l.ROLES}})
+                               'nic': 'one explicit virtio per guest; default NIC disabled', 'accel': accel,
+                               'compute': {role: compute_args(role, accel) for role in l.ROLES}})
     vms, overlays, media = [], {}, {}
     attested = False
     started = time.monotonic()
@@ -1110,7 +1123,7 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce=None):
             for role in l.ROLES:
                 gate()
                 fabric.snapshot()
-                vms.append(start_guest(role, overlays, seeds[role], fabric))
+                vms.append(start_guest(role, overlays, seeds[role], fabric, accel))
             rows = attest(vms, seeds, host_boot, started+149)
             l.need(l.independent_boots(rows, host_boot) and all(v['proc'].poll() is None for v in vms), 'VM_BOOT_ROSTER')
             attested = True
@@ -1178,7 +1191,7 @@ if __name__ == '__main__':
     os.umask(0o077)
     if sys.argv[1] == 'inner':
         inner(json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), sys.argv[5], float(sys.argv[6]),
-              None if sys.argv[7] == '-' else sys.argv[7])
+              None if sys.argv[7] == '-' else sys.argv[7], sys.argv[8])
     else:
         try:
             sys.exit(controller(Path(sys.argv[1]), sys.argv[2]))

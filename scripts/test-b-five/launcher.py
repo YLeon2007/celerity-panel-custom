@@ -24,7 +24,8 @@ SCRATCH = Path('/home/leon/.hermes/cache/scratch')
 STOP = SCRATCH / 'c3-7447-kstop.txt'
 LOCK = Path('/home/leon/c3-release-1.6.55-test/ab/dispatch.lock')
 LOCK_ID = (2050, 2637359)
-WATCH = (4075, '78126', 'c3-kernel-watch')
+WATCH_UNIT = 'c3-kernel-watch.service'
+WATCH_ARGV = [b'/bin/bash', b'/home/leon/.hermes/scripts/c3-kernel-watch.sh', b'']
 MAP = ['0', '1000', '1', '1', '100000', '65536']
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8', 'HOME': '/nonexistent'}
 GIT = ('/usr/bin/git', '--no-optional-locks', '--no-replace-objects', '-C', str(REPO))
@@ -105,11 +106,27 @@ def boot():
     return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 
 
-def kernel_guard():
+def enroll_kernel_watch():
     absent(STOP, 'KERNEL_STOP_MARKER')
-    p, ticks, comm = WATCH
+    result = sp.run(['/usr/bin/systemctl', '--user', 'show', WATCH_UNIT, '-p', 'MainPID', '--value'],
+                    capture_output=True, timeout=5)
+    raw = result.stdout.strip()
+    need(result.returncode == 0 and re.fullmatch(rb'[1-9][0-9]*', raw), 'KERNEL_WATCH_ABSENT')
+    pid = int(raw)
     try:
-        need(start(p) == ticks and Path(f'/proc/{p}/comm').read_text().strip() == comm, 'KERNEL_WATCH_CHANGED')
+        watch = (pid, start(pid))
+    except FileNotFoundError as e:
+        raise Hold('KERNEL_WATCH_ABSENT') from e
+    kernel_guard(watch)
+    return watch
+
+
+def kernel_guard(watch):
+    absent(STOP, 'KERNEL_STOP_MARKER')
+    p, ticks = watch
+    try:
+        need(start(p) == ticks and Path(f'/proc/{p}/cmdline').read_bytes().split(b'\0') == WATCH_ARGV,
+             'KERNEL_WATCH_CHANGED')
     except FileNotFoundError as e:
         raise Hold('KERNEL_WATCH_ABSENT') from e
 
@@ -295,33 +312,35 @@ def scope_command(work, name, mode, backend, exercise=None, *, factor=None, cap=
 
 def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
     started = time.monotonic()
-    factor = timing.host_factor() if backend == 'vm' else 1
+    accel = timing.host_accel() if backend == 'vm' else None
+    factor = timing.host_factor(accel=accel) if accel is not None else 1
     need(backend != 'vm' or mode == 'test-b', 'VM_TEST_B_ONLY')
     need(exercise is None or (exercise == VM_EXERCISE and backend == 'vm' and mode == 'test-b'), 'VM_EXERCISE_MODE')
     need(pins is None or exercise is not None, 'VM_EXERCISE_PINS')
     need(os.getuid() == os.geteuid() == 1000 and os.environ.get('TMPDIR') == str(SCRATCH) and SCRATCH.resolve() == SCRATCH, 'OUTER_CONTEXT')
-    kernel_guard()
+    watch = enroll_kernel_watch()
     fd = flock_file()
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as e:
             raise Hold('SHARED_DISPATCH_BUSY') from e
-        kernel_guard()
+        kernel_guard(watch)
         room(SCRATCH)
         before = gateway()
         run = Path(tempfile.mkdtemp(prefix='test-b-five-', dir=SCRATCH))
         print('Evidence:', run, flush=True)
         name = 'hermes-testb-five-' + os.urandom(8).hex() + '.scope'
-        owner = {'inode': list(ident(run.lstat())), 'scope': name, 'pid': os.getpid(), 'start': start(os.getpid()), 'ns': ns(), 'boot': boot()}
+        owner = {'inode': list(ident(run.lstat())), 'scope': name, 'pid': os.getpid(), 'start': start(os.getpid()),
+                 'ns': ns(), 'boot': boot(), 'watch': watch}
         if backend == 'vm':
-            owner.update(lockFd=fd, vmHostNamespaces=ns(fields=('net', 'mnt', 'pid', 'user')))
+            owner.update(lockFd=fd, vmHostNamespaces=ns(fields=('net', 'mnt', 'pid', 'user')), accel=accel)
             if exercise:
                 owner.update(exercise=exercise, nonce=os.urandom(16).hex())
         save(run/'owner.json', owner)
-        save(run/'host-before.json', {'watch': WATCH, 'lock': LOCK_ID, 'gateway': before})
+        save(run/'host-before.json', {'watch': watch, 'lock': LOCK_ID, 'gateway': before})
         bind_source(run, commit, tree, backend, exercise=exercise, pins=pins, factor=factor)
-        kernel_guard()
+        kernel_guard(watch)
         pulse(run)
         for d in ('home', 'tmp'):
             (run/d).mkdir(mode=0o700)
@@ -333,7 +352,7 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
         argv = scope_command(run, name, mode, backend, exercise, factor=factor, cap=cap)
         if backend == 'vm':
             controller, watchdog, scope = vm_seconds(bool(exercise), factor, cap)
-            save(run/'timing.json', {'TCG_SLOWDOWN': factor, 'hostKvmPresent': Path('/dev/kvm').exists(),
+            save(run/'timing.json', {'TCG_SLOWDOWN': factor, 'accel': accel, 'hostKvmPresent': timing.KVM.exists(),
                                      'controllerSeconds': controller, 'watchdogSeconds': watchdog,
                                      'scopeSeconds': scope, 'runCapSeconds': timing.MAX_RUN_SECONDS})
         interrupted = False
@@ -349,7 +368,7 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
                     if stop is None:
                         try:
                             need(not interrupted, 'OPERATOR_STOP')
-                            kernel_guard()
+                            kernel_guard(watch)
                             need(ident(os.fstat(fd)) == LOCK_ID == ident(LOCK.lstat()) and not LOCK.is_symlink(), 'SHARED_LOCK_CHANGED')
                             room(run)
                             pulse(run)
@@ -366,7 +385,7 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
         closed = scope_state(name)
         after = gateway()
         try:
-            kernel_guard()
+            kernel_guard(watch)
         except (Hold, OSError) as exc:
             stop = stop or str(exc)
         save(run/'host-after.json', {'gateway': after, 'sameGateway': before == after, 'scope': closed, 'stop': stop})
@@ -376,6 +395,7 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
                 need(exercise == VM_EXERCISE, 'VM_SCOPE_UNEXPECTED_SUCCESS')
                 result = load(run/'vm-joined.json')
                 need(result['status'] == 'NATIVE_CASE_JOINED' and result['nonce'] == owner['nonce'] and
+                     result['accel'] == accel == load(run/'vm'/'inputs.json')['accel'] and
                      result['archiveSha256'] == load(run/'source.json')['archiveSha256'] and
                      result['originalWaitsSha256'] == digest(run/'vm'/'waits.json'), 'VM_SCOPE_UNEXPECTED_SUCCESS')
                 save(run/'result.json', {**result, 'status': 'PASS', 'scope': closed})

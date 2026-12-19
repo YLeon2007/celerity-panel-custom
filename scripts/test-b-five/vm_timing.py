@@ -1,9 +1,11 @@
 """Timeout policy for the five-VM harness, never the installed product."""
 import os
 from pathlib import Path
+import stat
 
 KEY = 'TCG_SLOWDOWN'
 MAX_RUN_SECONDS = 3 * 60 * 60
+KVM = Path('/dev/kvm')
 
 
 def parse(raw):
@@ -12,9 +14,22 @@ def parse(raw):
     return int(raw)
 
 
-def host_factor(env=os.environ, has_kvm=Path('/dev/kvm').exists):
-    """Select once on the host, before entering namespaces that hide /dev/kvm."""
-    return parse(env[KEY]) if KEY in env else (1 if has_kvm() else 8)
+def kvm_rw():
+    try:
+        node = KVM.lstat()
+    except OSError:
+        return False
+    return (stat.S_ISCHR(node.st_mode) and node.st_rdev == os.makedev(10, 232) and
+            os.access(KVM, os.R_OK | os.W_OK))
+
+
+def host_accel():
+    """Select once, before entering the sandbox with its private /dev."""
+    return 'kvm' if kvm_rw() else 'tcg'
+
+
+def host_factor(env=os.environ, *, accel):
+    return 1 if accel == 'kvm' else parse(env.get(KEY, '8'))
 
 
 def factor():

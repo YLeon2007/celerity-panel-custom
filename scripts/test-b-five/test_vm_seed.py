@@ -66,7 +66,7 @@ class VMSeedTests(unittest.TestCase):
             harness = {n: l.digest(staged/n) for n in names}
             outer = l.ns(fields=vm.VM_NS)
             args = vm.sandbox_args(work, out, {'vmHostNamespaces': outer, 'boot': l.boot()},
-                                  {'archiveSha256': l.digest(archive), 'harness': harness})
+                                  {'archiveSha256': l.digest(archive), 'harness': harness}, accel='tcg')
             # Run the real builder with the VM's mount and route guards but never
             # enter inner(), whose only purpose is to dispatch QEMU guests.
             script = '''import sys,json
@@ -74,7 +74,7 @@ sys.path.insert(0,'/staged/harness')
 import vm, vm_prepare as p
 assert all(vm.l.ns(fields=vm.VM_NS)[k] != v for k,v in json.loads(sys.argv[1]).items())
 vm.host_routes()
-vm.check_sandbox_mounts()
+vm.check_sandbox_mounts('tcg')
 vm.l.verify(vm.Path(p.ARCHIVE),sys.argv[2])
 vm.l.verify(vm.Path(p.XRAY_ZIP), vm.PINS[p.XRAY_ZIP][1])
 harness=json.loads(sys.argv[3])

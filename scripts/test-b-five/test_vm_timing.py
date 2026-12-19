@@ -13,13 +13,24 @@ import vm_timing as timing
 
 
 class TcgTiming(unittest.TestCase):
+    def test_host_accel_requires_read_write_device_and_kvm_overrides_slowdown(self):
+        kvm = Path('/dev/kvm')
+        with patch.object(Path, 'lstat', return_value=type('Stat', (), {'st_mode': 0o20660, 'st_rdev': os.makedev(10, 232)})()), \
+             patch.object(os, 'access', return_value=True) as access:
+            self.assertEqual(timing.host_accel(), 'kvm')
+            access.assert_called_once_with(kvm, os.R_OK | os.W_OK)
+        with patch.object(timing, 'kvm_rw', return_value=False):
+            self.assertEqual(timing.host_accel(), 'tcg')
+        self.assertEqual(timing.host_factor({'TCG_SLOWDOWN': '8'}, accel='kvm'), 1)
+        self.assertEqual(timing.host_factor({'TCG_SLOWDOWN': '2'}, accel='tcg'), 2)
+
     def test_host_selection_and_strict_override(self):
-        self.assertEqual(timing.host_factor({}, lambda: True), 1)
-        self.assertEqual(timing.host_factor({}, lambda: False), 8)
-        self.assertEqual(timing.host_factor({'TCG_SLOWDOWN': '2'}, lambda: False), 2)
+        self.assertEqual(timing.host_factor({}, accel='kvm'), 1)
+        self.assertEqual(timing.host_factor({}, accel='tcg'), 8)
+        self.assertEqual(timing.host_factor({'TCG_SLOWDOWN': '2'}, accel='tcg'), 2)
         for bad in ('0', '-1', '08', 'True', '9', '1.5'):
             with self.assertRaises(ValueError):
-                timing.host_factor({'TCG_SLOWDOWN': bad}, lambda: False)
+                timing.host_factor({'TCG_SLOWDOWN': bad}, accel='tcg')
 
     def test_controller_watchdog_scope_include_cleanup_inside_three_hours(self):
         for factor in (1, 8):
