@@ -473,36 +473,64 @@ def _lac_start_diagnostic(unit, reason, deadline, private, retain):
     retain(stock.sha(raw),raw)
 
 
-def _sa_ready(raw):
+def _esp_transport(line):
+    info = re.fullmatch(rb'proto esp spi 0x([0-9a-f]{1,8}) reqid ([1-9][0-9]{0,9}) mode transport',line.strip())
+    if info is not None:
+        spi,reqid = int(info[1],16),int(info[2])
+        if spi > 0 and reqid <= 0xffffffff:
+            return spi,reqid
+    return None
+
+
+def _transport_sas(raw):
     """Both exact fabric endpoints have an installed ESP transport SA; no key output."""
-    blocks = re.split(rb'(?m)(?=^src )', raw)
-    good = []
-    for block in filter(None, blocks):
-        pair = re.match(rb'^src (\S+) dst (\S+)[ \t]*\n', block)
-        if (pair is None or not re.search(rb'(?m)^\s*proto esp spi 0x[0-9a-f]+ reqid [1-9][0-9]* mode transport\s*$', block)):
-            return False
-        good.append(pair.groups())
-    return sorted(good) == sorted([(P.encode(), R1.encode()), (R1.encode(), P.encode())])
+    states = {}
+    for block in filter(None, re.split(rb'(?m)(?=^src )', raw)):
+        lines = block.splitlines()
+        pair = re.fullmatch(rb'src (\S+) dst (\S+)',lines[0].strip())
+        sa = _esp_transport(lines[1]) if len(lines)>1 else None
+        if pair is None or sa is None or pair.groups() in states:
+            return None
+        states[pair.groups()] = sa
+    if set(states) != {(P.encode(),R1.encode()),(R1.encode(),P.encode())}:
+        return None
+    return states
 
 
-def _policy_ready(raw):
+def _sa_ready(raw):
+    return _transport_sas(raw) is not None
+
+
+def _policy_ready(raw, outbound):
     def host(value, expected):
         return value in (expected, expected+b'/32')
+    matches = []
     for line, *attrs in (part.splitlines() for part in re.split(rb'(?m)(?=^src )', raw) if part):
         words = line.split()
-        if (len(words) == 10 and words[0] == b'src' and words[2] == b'dst' and
+        if not (len(words) == 10 and words[0] == b'src' and words[2] == b'dst' and
                 host(words[1], P.encode()) and host(words[3], R1.encode()) and
-                words[4:] == b'proto udp sport 1701 dport 1701'.split() and
-                any(re.match(rb'^\s*dir out\b', item) for item in attrs) and
-                any(item.strip() == f'tmpl src {P} dst {R1}'.encode() for item in attrs) and
-                any(re.match(rb'^\s*proto esp reqid [1-9][0-9]* mode transport\b', item) for item in attrs)):
-            return True
-    return False
+                words[4:] == b'proto udp sport 1701 dport 1701'.split()):
+            continue
+        attrs = [line.strip() for line in attrs]
+        dirs = [row for row in attrs if re.match(rb'^dir out\b',row)]
+        if not dirs:
+            continue
+        tmpls = [i for i,row in enumerate(attrs) if row.startswith(b'tmpl ')]
+        if (len(dirs) != 1 or re.search(rb'\baction (?!allow\b)\S+',dirs[0]) or len(tmpls) != 1 or
+                any(row.startswith(b'level ') and row.split()[:2] != [b'level',b'required'] for row in attrs)):
+            return False
+        i, = tmpls
+        # kernel-netlink leaves the endpoint fields unset in a transport
+        # template. The exact selector plus SPI and reqid prove its outbound SA.
+        matches.append(attrs[i] in (f'tmpl src {P} dst {R1}'.encode(),b'tmpl src 0.0.0.0 dst 0.0.0.0') and
+                       i+1 < len(attrs) and _esp_transport(attrs[i+1]) == outbound)
+    return matches == [True]
 
 
 def _ipsec_ready(deadline):
-    return (_sa_ready(_native(deadline, 3, IP, 'xfrm', 'state', 'list', 'nokeys')) and
-            _policy_ready(_native(deadline, 3, IP, 'xfrm', 'policy', 'list')))
+    states = _transport_sas(_native(deadline, 3, IP, 'xfrm', 'state', 'list', 'nokeys'))
+    return states is not None and _policy_ready(_native(deadline, 3, IP, 'xfrm', 'policy', 'list', 'nosock'),
+                                                states[P.encode(),R1.encode()])
 
 
 def _p_routes(deadline):
@@ -803,13 +831,13 @@ options = json.loads(sys.stdin.buffer.read(4096))
 private = options.get('private',[])
 base = options.get('nftRoot')
 assert role == 'P' or not (private or base)
-assert base is None or re.fullmatch(r'/run/c3-testb/ike-nft-[a-z0-9_]+',base)
+assert base is None or re.fullmatch(r'/var/lib/c3-testb-panel/ike-nft-[a-z0-9_]+',base)
 journal = ('/usr/bin/journalctl','-b','--no-pager','-q','-o','short-monotonic','-n','120')
 argvs = dict(statusall=('/usr/sbin/ipsec','statusall'),
              journal=(*journal,'-u','strongswan-starter.service','-u','c3-testb-lac-ipsec.service'),
              nft=((base or '')+'/usr/sbin/nft','-a','list','ruleset'),
-             xfrmState=('/usr/sbin/ip','-s','xfrm','state','list','nokeys'),
-             xfrmPolicy=('/usr/sbin/ip','-s','xfrm','policy','list'),
+             xfrmState=('/usr/sbin/ip','xfrm','state','list','nokeys'),
+             xfrmPolicy=('/usr/sbin/ip','xfrm','policy','list','nosock'),
              ssUdp=('/usr/bin/ss','-uanp','( sport = :500 or sport = :4500 or dport = :500 or dport = :4500 )'),
              kernelDenied=(*journal,'-k','--grep=DENIED'))
 
@@ -856,7 +884,7 @@ def _p_nft_reader(prep, deadline):
         yield None
         return
     from tempfile import TemporaryDirectory
-    with TemporaryDirectory(prefix='ike-nft-', dir=stock.RUN) as tmp:
+    with TemporaryDirectory(prefix='ike-nft-', dir=vm_guest.PANEL_RUNTIME) as tmp:
         try:
             raw = stock.read_owned(LAC_ARCHIVE, 0o400, stock.MAX_ARCHIVE)
             debs = stock.verified_debs(raw, prep.archive_sha256)

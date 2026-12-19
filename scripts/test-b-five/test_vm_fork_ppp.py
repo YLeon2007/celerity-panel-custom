@@ -135,17 +135,20 @@ class CompileTest(unittest.TestCase):
                 ppp._p_active_routes(before, (after[0], [*after[1], bad], *after[2:]), '10.255.40.11', '10.255.40.1')
 
     def test_ike_ack_is_not_sas_and_policies(self):
-        block = 'src {} dst {}\n\tproto esp spi 0x4 reqid 1 mode transport\n\treplay-window 32 flag af-unspec\n'
-        state = (block.format(ppp.P, ppp.R1)+block.format(ppp.R1, ppp.P)).encode()
+        block = 'src {} dst {}\n\tproto esp spi 0x{:x} reqid 1 mode transport\n\treplay-window 32 flag af-unspec\n'
+        state = (block.format(ppp.P, ppp.R1,4)+block.format(ppp.R1, ppp.P,9)).encode()
         policy = (f'src {ppp.P}/32 dst {ppp.R1}/32 proto udp sport 1701 dport 1701\n'
-                  f'\tdir out priority 355711\n\ttmpl src {ppp.P} dst {ppp.R1}\n'
-                  '\t\tproto esp reqid 1 mode transport\n').encode()
+                  '\tdir out priority 355711\n\ttmpl src 0.0.0.0 dst 0.0.0.0\n'
+                  '\t\tproto esp spi 0x00000004 reqid 1 mode transport\n').encode()
         self.assertTrue(ppp._sa_ready(state))
-        self.assertFalse(ppp._sa_ready(block.format(ppp.P, ppp.R1).encode()))
+        self.assertFalse(ppp._sa_ready(block.format(ppp.P, ppp.R1,4).encode()))
         self.assertFalse(ppp._sa_ready(state.replace(b'transport', b'tunnel')))
-        self.assertTrue(ppp._policy_ready(policy))
-        self.assertFalse(ppp._policy_ready(policy.replace(b'dir out', b'dir in')))
-        self.assertFalse(ppp._policy_ready(policy.replace(b'dport 1701', b'dport 0')))
+        self.assertTrue(ppp._policy_ready(policy, (4,1)))
+        for old,new in ((b'dir out',b'dir in'),(b'dport 1701',b'dport 0'),(b'spi 0x00000004',b'spi 0x00000009'),
+                        (b'reqid 1',b'reqid 2'),(b'spi 0x00000004 ',b''),(b'dir out',b'dir out action block'),
+                        (b'mode transport\n', b'mode transport\n\t\tlevel use\n')):
+            with self.subTest(new=new):
+                self.assertFalse(ppp._policy_ready(policy.replace(old,new), (4,1)))
 
 
 class NativeBoundaryTest(unittest.TestCase):
@@ -160,7 +163,8 @@ class NativeBoundaryTest(unittest.TestCase):
                   [],0,f'value {private}\n    enc cbc(aes) 0xdeadbeef\n'.encode(),b'')) as native):
             exec(ppp._IKE_PROBE, {})
         commands = [c.args[0] for c in native.call_args_list]
-        self.assertIn(('/usr/sbin/ip','-s','xfrm','state','list','nokeys'), commands)
+        self.assertIn(('/usr/sbin/ip','xfrm','state','list','nokeys'), commands)
+        self.assertIn(('/usr/sbin/ip','xfrm','policy','list','nosock'), commands)
         self.assertIn(('/usr/sbin/nft','-a','list','ruleset'), commands)
         self.assertIn(('--no-pager','-q','-o','short-monotonic','-n','120','-k','--grep=DENIED'), [c[2:] for c in commands])
         payload = json.loads(out.getvalue())
