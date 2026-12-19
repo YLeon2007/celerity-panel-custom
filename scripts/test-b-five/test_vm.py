@@ -22,6 +22,10 @@ from vm_fabric import mac
 
 
 class VMTests(unittest.TestCase):
+    def test_only_panel_and_package_install_guest_get_large_qemu_files(self):
+        self.assertEqual(vm.VM_FILE_CAP, {k: mib << 20 for k, mib in
+                         {'P': 1024, 'R1': 1024, 'R2': 96, 'A': 96, 'B': 96}.items()})
+
     def test_kvm_uses_host_cpu_with_same_vcpu_roster(self):
         for role in l.ROLES:
             self.assertEqual(vm.compute_args(role, 'kvm'),

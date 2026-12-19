@@ -62,6 +62,9 @@ PANEL_PHASES = ('ACCEPTED', 'NETWORK', 'WORKER', 'PAYLOAD', 'UNPACK', 'EXTRACTED
 ACTIVATION_PHASES = (*PANEL_PHASES[:PANEL_PHASES.index('CLEANUP')], 'EXERCISE',
                      *PANEL_PHASES[PANEL_PHASES.index('CLEANUP'):])
 QEMU_SECCOMP = ['-sandbox', 'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny']
+# P writes panel state; R1 installs DEBs, Xray and cc-agent before Preview.
+# Their disposable COW images need separate headroom, not a higher global cap.
+VM_FILE_CAP = {role: (1024 if role in ('P', 'R1') else 96) << 20 for role in l.ROLES}
 SANDBOX_PASSWD = b'c3-test-b:x:1000:1000:TEST B fixture:/work:/usr/sbin/nologin\n'
 
 
@@ -470,8 +473,7 @@ def start_guest(role, overlays, seed, fabric, accel):
         args += [*fabric.backend(endpoint), '-device', f'virtio-net-pci,id=fixture-nic,netdev=fixture,addr=0x8,romfile=,mac={mac(role)}']
         limits = resource.getrlimit(resource.RLIMIT_FSIZE)
         try:
-            if role == 'P':  # only P's disposable overlay contains database and app state
-                resource.setrlimit(resource.RLIMIT_FSIZE, (1024*1024**2, limits[1]))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (VM_FILE_CAP[role], limits[1]))
             proc = sp.Popen(vm_exec_argv(role, args), stdin=sp.DEVNULL, stdout=log, stderr=log,
                             pass_fds=(endpoint.fileno(),))
         finally:
@@ -1060,13 +1062,17 @@ def dispose(vms, overlays, seeds, attested):
             down = b'reboot: Power down' in console.read(262144)
         waits[vm['role']].update(exit=rc, kernelPoweredDown=down,
                                  qemuSocketsRemoved=not any(os.path.lexists(vm[k]) for k in ('serial', 'qmp')))
+    overlay_sizes = {}
     with l.directory_fd(WORK) as fd:
         for path, identity in (*overlays.items(), *seeds.items()):
             st = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
             l.need(stat.S_ISREG(st.st_mode) and l.ident(st) == identity, 'VM_MEDIA_REPLACED:' + path.name)
+            if path in overlays:
+                overlay_sizes[path.stem] = st.st_size
             os.unlink(path.name, dir_fd=fd)
         os.fsync(fd)
-    result = {'waits': waits, 'powerdownAcknowledgedByAll': acknowledged == set(l.ROLES) and not errors,
+    result = {'waits': waits, 'overlayBytesBeforeDisposal': overlay_sizes,
+              'powerdownAcknowledgedByAll': acknowledged == set(l.ROLES) and not errors,
               'powerdownError': next(iter(errors.values()), None), 'powerdownErrors': errors,
               'allOverlaysRemoved': not any(os.path.lexists(path) for path in overlays),
               'allSeedsRemoved': not any(os.path.lexists(path) for path in seeds),
@@ -1134,6 +1140,7 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
     l.save(WORK/'inputs.json', {'pins': PINS, 'partUUID': PARTUUID, 'release': RELEASE, 'privateNamespaces': private,
                                'links': opening[0], 'routes': opening[1], 'hostMountsInGuest': False, 'hostDevicesInGuest': False,
                                'nic': 'one explicit virtio per guest; default NIC disabled', 'accel': accel,
+                               'qemuFileLimitBytes': VM_FILE_CAP,
                                'compute': {role: compute_args(role, accel) for role in l.ROLES}})
     vms, overlays, media = [], {}, {}
     attested = False
