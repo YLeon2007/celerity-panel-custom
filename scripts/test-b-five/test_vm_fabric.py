@@ -1,0 +1,168 @@
+"""Finite tests: no guest kernel, host route, or product dispatch."""
+
+import os
+import socket
+import struct
+import subprocess as sp
+import time
+import unittest
+
+import launcher as l
+import vm
+from vm_fabric import Fabric, mac
+
+
+def frame(source, target, protocol=b'\x08\x00'):
+    pack = lambda role: bytes.fromhex(mac(role).replace(':', ''))
+    return (pack(target) if target else b'\xff'*6) + pack(source) + protocol + bytes(46)
+
+
+def ipv4(source, target, sport, dport, proto=6, fragment=0, source_ip=None):
+    head = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 40, 7, fragment, 64, proto, 0,
+                       socket.inet_aton(source_ip or l.ROLES[source]), socket.inet_aton(l.ROLES[target]))
+    return frame(source, target)[:14] + head + struct.pack('!HH8xB7x', sport, dport, 0x50)
+
+
+class FabricTests(unittest.TestCase):
+    def test_three_independent_tcp_carrier_cuts_leave_control_paths_and_restore(self):
+        with Fabric() as fabric:
+            ends = {r: fabric.take(r) for r in l.ROLES}
+            try:
+                for sock in ends.values():
+                    sock.settimeout(.12)
+
+                def deliver(source, target, packet):
+                    ends[source].send(packet)
+                    self.assertEqual(ends[target].recv(2048), packet)
+
+                # Exercise both physical dial directions independently of
+                # the logical graph arrows.
+                for pair in (('P', 'R1'), ('A', 'R1'), ('R1', 'B')):
+                    dial, listen = pair
+                    target, source = 25103, 43103
+                    tx, rx = ipv4(dial, listen, source, target), ipv4(listen, dial, target, source)
+                    deliver(dial, listen, tx)
+                    deliver(listen, dial, rx)
+                    with fabric.cut_carrier(dial, listen, target, seconds=5) as observe:
+                        start = observe()
+                        self.assertTrue(start['active'])
+                        self.assertEqual(start['drops'], {'dialerToListener': 0, 'listenerToDialer': 0})
+                        for a, b, packet in ((dial, listen, tx), (listen, dial, rx)):
+                            ends[a].send(packet)
+                            with self.assertRaises(TimeoutError):
+                                ends[b].recv(2048)
+                        deliver('P', 'R1', ipv4('P', 'R1', source, 22))
+                        deliver(dial, listen, ipv4(dial, listen, source, target, proto=17))
+                        deliver('R2', listen, ipv4('R2', listen, source, target))
+                        deliver(dial, listen, ipv4(dial, listen, source, target, source_ip='10.77.57.7'))
+                        deliver(dial, listen, ipv4(dial, listen, source, target, fragment=0x2000))
+                        with self.assertRaisesRegex(l.Hold, 'FABRIC_CUT_ACTIVE'):
+                            with fabric.cut_carrier('R1', 'B', target, seconds=5):
+                                self.fail('overlapping cut')
+                    end = observe()
+                    self.assertFalse(end['active'])
+                    self.assertTrue(end['activatedNs'] < end['releaseRequestedNs'] < end['expiresNs'])
+                    self.assertEqual(end['drops'], {'dialerToListener': 1, 'listenerToDialer': 1})
+                    # Ambiguous IPv4 fragments are forwarded, but explicitly
+                    # invalidate this capture as exact-port fault evidence.
+                    self.assertEqual(end['ambiguousTCP'], 1)
+                    deliver(dial, listen, tx)
+                    deliver(listen, dial, rx)
+                    with self.assertRaisesRegex(l.Hold, 'FABRIC_CUT_SPENT'):
+                        with fabric.cut_carrier(listen, dial, target+1, seconds=1):
+                            self.fail('replayed role pair')
+                for dial, listen, port in (('R2', 'B', 25103), ('P', 'R1', 22), ('P', 'R1', True)):
+                    with self.assertRaisesRegex(l.Hold, 'FABRIC_CUT_SCOPE'):
+                        with fabric.cut_carrier(dial, listen, port, seconds=1):
+                            self.fail('unexpected role pair or port')
+            finally:
+                for sock in ends.values():
+                    sock.close()
+
+    def test_tcp_cut_expires_and_restores_when_caller_raises(self):
+        with Fabric() as fabric, fabric.take('P') as p, fabric.take('R1') as r, fabric.take('A') as a:
+            packet = ipv4('P', 'R1', 43000, 25001)
+            r.settimeout(.5)
+            with self.assertRaisesRegex(ValueError, 'caller error'):
+                with fabric.cut_carrier('P', 'R1', 25001, seconds=.02) as observe:
+                    while time.monotonic_ns() < observe()['expiresNs']:
+                        time.sleep(.01)
+                    self.assertFalse(observe()['active'])
+                    p.send(packet)
+                    self.assertEqual(r.recv(2048), packet)
+                    raise ValueError('caller error')
+            self.assertIsNotNone(observe()['releaseRequestedNs'])
+            packet = ipv4('R1', 'A', 43000, 25002)
+            a.settimeout(.5)
+            with self.assertRaisesRegex(ValueError, 'early abort'):
+                with fabric.cut_carrier('R1', 'A', 25002, seconds=5) as aborted:
+                    raise ValueError('early abort')
+            self.assertLess(aborted()['releaseRequestedNs'], aborted()['expiresNs'])
+            r.send(packet)
+            self.assertEqual(a.recv(2048), packet)
+
+    def test_private_pairs_unicast_broadcast_and_drop(self):
+        with Fabric() as fabric:
+            ends = {r: fabric.take(r) for r in l.ROLES}
+            try:
+                for sock in ends.values():
+                    self.assertEqual(sock.family, socket.AF_UNIX)
+                    self.assertEqual(sock.type, socket.SOCK_DGRAM)
+                    self.assertFalse(sock.get_inheritable())
+                    sock.settimeout(.1)
+                packet = frame('P', 'R2')
+                ends['P'].send(packet)
+                self.assertEqual(ends['R2'].recv(2048), packet)
+                for role in ('P', 'R1', 'A', 'B'):
+                    with self.assertRaises(TimeoutError):
+                        ends[role].recv(2048)
+                for bad in (frame('A', 'R2'), frame('P', 'R2', b'\x86\xdd'), b'x'*2048):
+                    ends['P'].send(bad)
+                    with self.assertRaises(TimeoutError):
+                        ends['R2'].recv(2048)
+                packet = frame('P', None, b'\x08\x06')
+                ends['P'].send(packet)
+                for role in ('R1', 'R2', 'A', 'B'):
+                    self.assertEqual(ends[role].recv(2048), packet)
+                self.assertEqual(fabric.snapshot()['P']['rejected'], 3)
+                with self.assertRaisesRegex(l.Hold, 'FABRIC_ENDPOINT'):
+                    fabric.take('P')
+            finally:
+                for sock in ends.values():
+                    sock.close()
+
+    @unittest.skipUnless(os.environ.get('TESTB_ALLOW_QEMU_MACHINE_NONE') == '1' and
+                         (vm.TOOLS/'bin/qemu-system-x86_64').is_file(), 'QEMU process not explicitly enabled')
+    def test_native_qemu_backend_bidirectional_without_machine_or_kernel(self):
+        binary = vm.TOOLS/'bin/qemu-system-x86_64'
+        l.verify(binary, vm.PINS['/tools/bin/qemu-system-x86_64'][1])
+        env = {'LD_LIBRARY_PATH': str(vm.TOOLS/'lib/x86_64-linux-gnu'),
+               'QEMU_MODULE_DIR': str(vm.TOOLS/'lib/x86_64-linux-gnu/qemu')}
+        with Fabric() as fabric, fabric.take('R1') as end, fabric.take('P') as p, fabric.take('B') as b:
+            raw, witness = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            with raw, witness:
+                test_args = [str(binary), '-no-user-config', '-nodefaults', '-machine', 'none', '-display', 'none',
+                             '-nic', 'none', '-monitor', 'none', '-qmp', 'stdio', *fabric.backend(end),
+                             '-netdev', 'hubport,id=h0,hubid=0,netdev=fixture',
+                             '-netdev', f'socket,id=witness,fd={witness.fileno()}',
+                             '-netdev', 'hubport,id=h1,hubid=0,netdev=witness', *vm.QEMU_SECCOMP]
+                with sp.Popen(test_args, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, env=env,
+                              pass_fds=(end.fileno(), witness.fileno())) as qemu:
+                    end.close()
+                    witness.close()
+                    try:
+                        raw.settimeout(4)
+                        b.settimeout(4)
+                        sent = frame('P', 'R1')
+                        p.send(sent)
+                        self.assertEqual(raw.recv(2048), sent)
+                        reply = frame('R1', 'B')
+                        raw.send(reply)
+                        self.assertEqual(b.recv(2048), reply)
+                        out, _ = qemu.communicate(b'{"execute":"qmp_capabilities"}\n{"execute":"quit"}\n', timeout=4)
+                        self.assertIn(b'"event": "SHUTDOWN"', out)
+                        self.assertEqual(qemu.returncode, 0)
+                    finally:
+                        if qemu.poll() is None:
+                            qemu.kill()
+                            qemu.wait(timeout=3)

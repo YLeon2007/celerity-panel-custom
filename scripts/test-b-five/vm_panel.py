@@ -1,0 +1,505 @@
+"""P-only seed reader, stock panel probe and in-worker TEST B session."""
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import secrets
+import shutil
+import socket
+import stat
+import subprocess as sp
+from threading import get_ident
+import time
+import zipfile
+
+READY = 'P_STOCK_PANEL_READINESS'
+MAX_PAYLOAD = 180 * 1024**2
+MAX_EXPANDED = 480 * 1024**2
+TOOLS = {'bin/node', 'bin/mongod', 'bin/redis-server', 'lib/libjemalloc.so.2', 'lib/liblzf.so.1'}
+META = {'plan.json', 'bootstrap.cjs', 'opening.cjs'}
+LO = '127.0.0.1'
+PORTS = {'mongo': 27157, 'redis': 16357, 'panel': 3000}
+MODE = '/api/cascade/rebuild/mode'
+BOOT_STAGES = {'DRIVER', 'CONNECT', 'EMPTY_REPLICA', 'INITIATE', 'INITIATE_TIMEOUT', 'PRIMARY', 'MODELS', 'MAJORITY'}
+MAX_PANEL_SECONDS = 370
+# Include cold driver/model startup, the one-shot replica initiation, and
+# primary/majority verification independent of the later health window.
+BOOTSTRAP_SECONDS = 125
+HEALTH_SECONDS = 90
+POST_HEALTH_RESERVE_SECONDS = 25
+OPENING_SECONDS = 20
+OPENING_COLLECTIONS = ('servergroups', 'hynodes', 'cascadelinks', 'hyusers', 'c3_rebuild_locks',
+                       'rebuild_operations', 'c3_rebuild_membership_operations', 'c3_rebuild_main_recovery',
+                       'c3_rebuild_applied_profile_snapshots', 'c3_rebuild_l2tp_relay_grants',
+                       'relayl2tpstates', 'l2tpusers')
+PROBE_PHASES = ('STATE', 'SERVICES', 'REDIS', 'MONGO', 'BOOTSTRAP', 'APP', 'HEALTH', 'AUTH_HTTP',
+                'OPENING_MAJORITY', 'CLEANUP')
+HTTP_CHECKS = {'health': 200, 'loginPage': 200, 'anonymousMode': 401, 'badLogin': 401,
+               'login': 200, 'authenticatedMode': 200, 'csrf': 200}
+HTTP_LIMIT = 1024**2
+EXERCISE_CLEANUP_RESERVE = 15
+OBJECT_ID = '[a-f0-9]{24}'
+OPERATION_ID = r'[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
+CASCADE = '/api/cascade'
+LINK = f'{CASCADE}/links/{OBJECT_ID}'
+RESERVE = f'{CASCADE}/rebuild/relay-reserve/{OBJECT_ID}'
+PUBLICATION = f'{CASCADE}/rebuild/portals/{OBJECT_ID}/publication'
+JOURNALED = {'POST': (f'{CASCADE}/rebuild/preview', f'{CASCADE}/topology/deploy', f'{LINK}/deploy'),
+             'DELETE': (LINK,)}
+EXERCISE_ROUTES = {
+    'GET': (MODE, f'{CASCADE}/topology', f'{CASCADE}/links', LINK, f'{LINK}/path-status', RESERVE, PUBLICATION,
+            f'{CASCADE}/rebuild/lock', f'{CASCADE}/rebuild/operations/{OPERATION_ID}(?:/journal|/delete)?',
+            '/api/nodes', f'/api/nodes/{OBJECT_ID}'),
+    'POST': (*JOURNALED['POST'], f'{CASCADE}/links', f'{CASCADE}/topology/positions', '/api/nodes',
+             f'/panel/rebuild/relays/{OBJECT_ID}/l2tp/install'),
+    'PUT': (LINK, RESERVE, PUBLICATION, f'/api/nodes/{OBJECT_ID}'),
+    'DELETE': JOURNALED['DELETE'],
+}
+
+
+def need(ok, code):
+    if not ok:
+        raise RuntimeError(code)
+
+
+def health_deadline(now, end):
+    # This clock starts after the original bootstrap wait, not at guest
+    # challenge receipt. Leave time for auth and independent majority reads.
+    deadline = min(now + HEALTH_SECONDS, end - POST_HEALTH_RESERVE_SECONDS)
+    need(now < deadline, 'PANEL_TIMEOUT_HEALTH')
+    return deadline
+
+
+def opening_empty(census):
+    return (isinstance(census, dict) and set(census) == set(OPENING_COLLECTIONS) and
+            all(type(row) is int and row == 0 for row in census.values()))
+
+
+def observe_opening(runtime, app, env, uid, *, uri, db, replica, timeout):
+    result = sp.run([runtime/'bin/node', runtime/'opening.cjs'], cwd=app, env=env,
+                    user=uid, group=uid, extra_groups=() if uid is not None else None,
+                    input=json.dumps({'uri': uri, 'dbName': db, 'replica': replica}).encode(),
+                    capture_output=True, timeout=timeout, umask=0o077)
+    need(result.returncode == 0 and not result.stderr and len(result.stdout) <= 2048, 'PANEL_OPENING_READ_FAILED')
+    census = json.loads(result.stdout)
+    need(opening_empty(census), 'PANEL_OPENING_NOT_EMPTY')
+    return census
+
+
+def safe_name(name):
+    p = PurePosixPath(name)
+    return (0 < len(name) < 512 and p.as_posix() == name and not p.is_absolute() and '..' not in p.parts and
+            not any(ord(c) < 32 or c == '\\' for c in name) and
+            (name.startswith('app/') or name in TOOLS | META))
+
+
+def digest(path, check):
+    sha = hashlib.sha256()
+    with path.open('rb') as f:
+        while data := f.read(1 << 20):
+            check()
+            sha.update(data)
+    return sha.hexdigest()
+
+
+def unpack(media, runtime, app=None, *, check=lambda: None, progress=lambda _: None):
+    app = runtime/'app' if app is None else app
+    with zipfile.ZipFile(media, 'r') as z:
+        items = z.infolist()
+        roster = {item.filename for item in items}
+        # Check the full table before touching any destination. Only plain files
+        # with canonical relative names; no symlink, devices or overwrite.
+        need(len(items) <= 20000 and len(items) == len(roster) and
+             all(item.orig_filename == item.filename and safe_name(item.filename) and
+                 (item.external_attr >> 16) in (0o100644, 0o100755) and
+                 0 <= item.file_size <= 240*1024**2 for item in items) and
+             sum(item.file_size for item in items) <= MAX_EXPANDED, 'PANEL_ZIP_LAYOUT')
+        need(TOOLS | META | {'app/index.js', 'app/package.json', 'app/package-lock.json'} <= roster and
+             z.getinfo('plan.json').file_size <= 4096, 'PANEL_ZIP_ROSTER')
+        plan = json.loads(z.read('plan.json'))
+        need(set(plan) == {'candidateSha256', 'indexSha256', 'dependenciesSha256', 'version', 'tools'} and
+             all(re.fullmatch(r'[0-9a-f]{64}', plan[k]) for k in ('candidateSha256', 'indexSha256', 'dependenciesSha256')) and
+             re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', plan['version']) and set(plan['tools']) == TOOLS and
+             all(re.fullmatch(r'[0-9a-f]{64}', p) for p in plan['tools'].values()), 'PANEL_ZIP_PLAN')
+        runtime.mkdir(mode=0o755)
+        runtime.chmod(0o755)
+        app.mkdir(mode=0o755, exist_ok=True)
+        need(app.resolve() == app and app.lstat().st_uid == os.geteuid() and not any(app.iterdir()), 'PANEL_APP_NOT_FRESH')
+        app.chmod(0o755)
+        for item in items:
+            check()
+            name = item.filename
+            target = app/name[4:] if name.startswith('app/') else runtime/name
+            for parent in reversed(target.parents):
+                if not parent.exists():
+                    parent.mkdir(mode=0o755)
+                    parent.chmod(0o755)
+            with z.open(item) as inp, target.open('xb') as out:
+                while data := inp.read(1 << 20):
+                    check()
+                    out.write(data)
+                os.fchmod(out.fileno(), (item.external_attr >> 16) & 0o777)
+        progress('EXTRACTED_PINS')
+        need(digest(app/'index.js', check) == plan['indexSha256'] and all(digest(runtime/name, check) == pin
+             for name, pin in plan['tools'].items()), 'PANEL_EXTRACTED_PIN')
+        return plan
+
+
+def listeners(ports):
+    out = {port: [] for port in ports}
+    for table in ('tcp', 'tcp6'):
+        for row in Path('/proc/net', table).read_text().splitlines()[1:]:
+            fields = row.split()
+            addr, hexport = fields[1].split(':')
+            port = int(hexport, 16)
+            if fields[3] == '0A' and port in out:
+                out[port].append((addr, fields[9]))
+    return out
+
+
+def owned(proc, name):
+    need(proc.poll() is None, 'PANEL_CHILD_EXIT_'+name.upper())
+    rows = listeners([PORTS[name]])[PORTS[name]]
+    sockets = set()
+    for path in Path(f'/proc/{proc.pid}/fd').iterdir():
+        try:
+            sockets.add(os.readlink(path))
+        except FileNotFoundError:
+            pass
+    addresses = {'00000000', '0'*32} if name == 'panel' else {'0100007F'}
+    need(len(rows) == 1 and rows[0][0] in addresses and f'socket:[{rows[0][1]}]' in sockets and
+         proc.poll() is None, 'PANEL_LISTENER_'+name.upper())
+
+
+def _http_request(method, path, timeout, headers, body=None):
+    conn = http.client.HTTPConnection(LO, PORTS['panel'], timeout=timeout)
+    try:
+        conn.request(method, path, body, headers)
+        with conn.getresponse() as reply:
+            body = reply.read(HTTP_LIMIT + 1)
+            need(len(body) <= HTTP_LIMIT, 'PANEL_HTTP_SIZE')
+            return reply.status, reply.headers.get_all('Set-Cookie', []), body
+    finally:
+        conn.close()
+
+
+def request(path, timeout, login=None, cookie=None):
+    headers = {'Connection': 'close'}
+    if login is not None:
+        headers.update({'Content-Type': 'application/json', 'Origin': f"http://{LO}:{PORTS['panel']}"})
+    if cookie:
+        headers['Cookie'] = cookie
+    return _http_request('POST' if login is not None else 'GET', path, timeout, headers,
+                         json.dumps(login) if login is not None else None)
+
+
+class _ExerciseRefusal(RuntimeError):
+    pass
+
+
+def exercise_need(ok, code):
+    if not ok:
+        raise _ExerciseRefusal('PANEL_EXERCISE_' + code)
+
+
+class PanelSession:
+    """Scoped JSON wire for the original operator. No credentials or raw headers in receipts."""
+
+    def __init__(self, verify, cookie, csrf):
+        self._verify, self._cookie, self._csrf = verify, cookie, csrf
+        self._thread = get_ident()
+        self._spent, self._operations = set(), set()
+        self._unknown = False
+
+    def _close(self):
+        self._verify = self._cookie = self._csrf = None
+
+    def check(self):
+        """Check cancellation, deadline and original ownership; return seconds left."""
+        verify = self._verify
+        if verify is None or self._thread != get_ident():
+            raise _ExerciseRefusal('PANEL_EXERCISE_CLOSED')
+        return verify()
+
+    def request(self, method, path, *, expect, json_body=None, operation_id=None, timeout=8):
+        """No redirects or retries. Caller must check exact product reply and independent readback."""
+        self.check()
+        exercise_need(type(method) is str and type(path) is str and len(path) <= 180 and
+                      any(re.fullmatch(p, path) for p in EXERCISE_ROUTES.get(method, ())), 'ROUTE')
+        exercise_need(type(expect) is int and 200 <= expect < 600 and not 300 <= expect < 400 and
+                      type(timeout) in (int, float) and 0 < timeout <= 180, 'REQUEST')
+        write = method != 'GET'
+        journal = any(re.fullmatch(p, path) for p in JOURNALED.get(method, ()))
+        exercise_need((type(operation_id) is str and re.fullmatch(OPERATION_ID, operation_id))
+                      if journal else operation_id is None, 'OPERATION_ID')
+        exercise_need(json_body is None or write and type(json_body) is dict and '_csrf' not in json_body,
+                      'BODY')
+        try:
+            body = (json.dumps(json_body, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+                    if json_body is not None else None)
+        except (TypeError, ValueError, RecursionError):
+            raise _ExerciseRefusal('PANEL_EXERCISE_BODY') from None
+        exercise_need(body is None or len(body) <= HTTP_LIMIT, 'BODY')
+        headers = {'Connection': 'close', 'Accept': 'application/json', 'Cookie': self._cookie,
+                   'Sec-Fetch-Site': 'same-origin', 'Origin': f'http://{LO}:{PORTS["panel"]}'}
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+        if operation_id is not None:
+            headers.update({'X-Rebuild-Operation-Id': operation_id, 'X-Rebuild-Operation-Journal': '1'})
+        budget = min(timeout, self.check())
+        if write:
+            exercise_need(not self._unknown, 'WRITE_UNKNOWN')
+            sent = method, path, hashlib.sha256(body or b'').digest()
+            exercise_need(sent not in self._spent and operation_id not in self._operations, 'REPLAY')
+            self._spent.add(sent)
+            if operation_id is not None:
+                self._operations.add(operation_id)
+            headers['X-CSRF-Token'] = self._csrf
+        # Consume intent before sending. A lost or unexpected reply never
+        # permits another mutation on this session; read-only checks may follow.
+        try:
+            status, _, raw = _http_request(method, path, budget, headers, body)
+            self.check()
+            exercise_need(status == expect, 'HTTP_STATUS')
+            payload = json.loads(raw) if raw else None
+        except _ExerciseRefusal:
+            self._unknown |= write
+            raise
+        except (OSError, http.client.HTTPException, ValueError, RecursionError, RuntimeError):
+            self._unknown |= write
+            raise _ExerciseRefusal('PANEL_EXERCISE_HTTP_REPLY') from None
+        if write:
+            error = payload.get('error') if isinstance(payload, dict) else None
+            self._unknown |= (status >= 500 or isinstance(error, dict) and error.get('outcome') == 'unknown' or
+                              isinstance(payload, dict) and payload.get('applyOutcome') == 'unknown')
+        return payload
+
+
+class Refusal(RuntimeError):
+    def __init__(self, code, waits, disposed):
+        super().__init__(code)
+        self.waits, self.disposed = waits, disposed
+
+
+def probe(runtime, plan, nonce, timeout=45, app=None, *, progress=lambda _: None, cancelled=lambda: False,
+          exercise=None):
+    """After exact opening checks, optionally run a trusted synchronous ``exercise(PanelSession)``.
+
+    Only the fenced P worker (or the isolated offline TEST) may opt in. No
+    callback return value is exported. Cooperate with ``session.check()`` during
+    non-HTTP work; the original caller still owns the outer worker watchdog.
+    """
+    app = runtime/'app' if app is None else app
+    need(re.fullmatch(r'[0-9a-f]{32}', nonce) and 1 <= timeout <= MAX_PANEL_SECONDS, 'PANEL_CHALLENGE')
+    need(exercise is None or callable(exercise), 'PANEL_EXERCISE_CALLBACK')
+    progress('STATE')
+    need(not cancelled(), 'PANEL_CANCELLED')
+    need(not any(listeners(PORTS.values()).values()), 'PANEL_PORT_OCCUPIED')
+    state = runtime/'state'
+    state.mkdir(mode=0o700)
+    children, waits, writable = {}, {}, []
+    end = time.monotonic() + timeout
+    phase_end = end
+    stage = 'STATE'
+    run_uid = 65534 if os.geteuid() == 0 else None
+
+    def directory(path):
+        path.mkdir(mode=0o700)
+        if run_uid is not None:
+            os.chown(path, run_uid, run_uid)
+        return path
+
+    def budget(cap):
+        need(not cancelled(), 'PANEL_CANCELLED')
+        left = min(cap, phase_end - time.monotonic())
+        need(left > 0, 'PANEL_TIMEOUT_'+stage)
+        return left
+
+    def enter(label):
+        nonlocal stage
+        stage = label
+        progress(label)
+        budget(1)
+
+    def live():
+        for name, child in children.items():
+            need(child.poll() is None, 'PANEL_CHILD_EXIT_'+name.upper())
+        budget(1)
+
+    def start(name, path, args, env, data=None):
+        live()
+        log = state/(name+'.log')
+        with log.open('xb') as out:
+            child = sp.Popen([runtime/path, *args], cwd=app, env=env, umask=0o077,
+                             user=run_uid, group=run_uid, extra_groups=() if run_uid is not None else None,
+                             stdin=sp.PIPE if data is not None else sp.DEVNULL, stdout=out, stderr=out)
+        children[name] = child
+        if data is not None:
+            assert child.stdin is not None
+            with child.stdin as wire:
+                wire.write(json.dumps(data).encode())
+        return child
+
+    def await_respond(test):
+        while True:
+            live()
+            try:
+                if test():
+                    return
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(min(.15, budget(.15)))
+
+    def redis_ping():
+        with socket.create_connection((LO, PORTS['redis']), timeout=budget(1)) as sock:
+            sock.sendall(b'*1\r\n$4\r\nPING\r\n')
+            with sock.makefile('rb') as stream:
+                return stream.readline(64) == b'+PONG\r\n'
+
+    def call(*args, **kwargs):
+        return request(*args, timeout=budget(8), **kwargs)
+
+    code, result = None, None
+    try:
+        # The service account may traverse, but cannot replace runtime input or
+        # supervisor logs. Only these private directories are writable to it.
+        state.chmod(0o711)
+        mongo_dir, redis_dir, home, tmp = [directory(state/key) for key in ('mongo', 'redis', 'home', 'tmp')]
+        for path in (app/'data', app/'logs', app/'backups'):
+            directory(path)
+            writable.append(path)
+        env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': str(home), 'TMPDIR': str(tmp)}
+        member, identity = f"{LO}:{PORTS['mongo']}", secrets.token_hex(12)
+        rs, db = 'testb_'+identity, 'c3_testb_'+identity
+        uri = f'mongodb://{member}/{db}?replicaSet={rs}&w=majority'
+        login = {'username': 'testb-admin', 'password': secrets.token_urlsafe(32)}
+        enter('SERVICES')
+        start('mongo', 'bin/mongod', ['--bind_ip', LO, '--port', str(PORTS['mongo']), '--dbpath', mongo_dir,
+              '--replSet', rs, '--nounixsocket', '--wiredTigerCacheSizeGB', '0.25', '--oplogSize', '64',
+              '--setParameter', 'diagnosticDataCollectionEnabled=false', '--setParameter', 'ttlMonitorEnabled=false'], env)
+        start('redis', 'bin/redis-server', ['--bind', LO, '--port', str(PORTS['redis']), '--dir', redis_dir,
+              '--save', '', '--appendonly', 'no', '--protected-mode', 'yes', '--daemonize', 'no'],
+              {**env, 'LD_LIBRARY_PATH': str(runtime/'lib')})
+        enter('REDIS')
+        await_respond(redis_ping)
+        owned(children['redis'], 'redis')
+        enter('MONGO')
+        # Read the daemon's listener without consuming a probe connection. Keep
+        # checking the original children rather than letting driver retries mask exit.
+        await_respond(lambda: bool(listeners([PORTS['mongo']])[PORTS['mongo']]))
+        owned(children['mongo'], 'mongo')
+        enter('BOOTSTRAP')
+        bootstrap = sp.run([runtime/'bin/node', runtime/'bootstrap.cjs', 'bootstrap'], cwd=app, env=env,
+                           user=run_uid, group=run_uid, extra_groups=() if run_uid is not None else None,
+                           input=json.dumps({'member': member, 'set': rs, 'uri': uri, 'login': login}).encode(),
+                           capture_output=True, timeout=budget(BOOTSTRAP_SECONDS), umask=0o077)
+        label = bootstrap.stderr.decode('ascii', errors='ignore').strip()
+        need(bootstrap.returncode == 0, 'PANEL_BOOTSTRAP_'+(label if label in BOOT_STAGES else 'EXIT'))
+        replica = json.loads(bootstrap.stdout)['replicaId']
+        need(re.fullmatch(r'[0-9a-f]{24}', replica), 'PANEL_REPLICA_ID')
+        enter('APP')
+        start('panel', 'bin/node', [runtime/'bootstrap.cjs', 'serve'],
+              {**env, 'NODE_ENV': 'production', 'PORT': str(PORTS['panel']), 'USE_CADDY': 'true',
+               'PANEL_DOMAIN': 'panel.testb.invalid', 'PANEL_IP': LO, 'ACME_EMAIL': 'testb@panel.testb.invalid',
+               'SESSION_COOKIE_SECURE': 'false', 'C3_REBUILD_ENABLED': 'true', 'C3_REBUILD_L2TP_RELAYS_JSON': '[]',
+               'MONGO_URI': uri, 'REDIS_URL': f"redis://{LO}:{PORTS['redis']}/0", 'LOG_LEVEL': 'warn',
+               'AWS_EC2_METADATA_DISABLED': 'true',
+               **({'C3_REBUILD_RELAY_RESERVE': '1'} if exercise is not None else {})},
+              {'encryptionKey': secrets.token_hex(32), 'sessionSecret': secrets.token_hex(32)})
+        enter('HEALTH')
+        phase_end = health_deadline(time.monotonic(), end)
+        def health():
+            status, _, body = call('/health')
+            if status != 200:
+                return False
+            report = json.loads(body)
+            return report.get('status') == 'ok' and report.get('cache', {}).get('connected') is True
+        await_respond(health)
+        budget(1)
+        phase_end = end
+        enter('AUTH_HTTP')
+        status, _, body = call('/panel/login')
+        need(status == 200 and f'class="login-footer">v{plan["version"]}</a>'.encode() in body, 'PANEL_RENDERED_VERSION')
+        need(call(MODE)[0] == 401, 'PANEL_ANONYMOUS_MODE')
+        need(call('/api/login', login={**login, 'password': secrets.token_urlsafe(32)})[0] == 401, 'PANEL_BAD_LOGIN')
+        status, headers, body = call('/api/login', login=login)
+        cookies = [cookie.split(';', 1)[0] for cookie in headers if cookie.startswith('connect.sid=')]
+        need(status == 200 and json.loads(body).get('success') is True and len(cookies) == 1, 'PANEL_REAL_LOGIN')
+        status, _, body = call(MODE, cookie=cookies[0])
+        need(status == 200 and json.loads(body) == {'mode': 'rebuild'}, 'PANEL_STOCK_MODE')
+        status, _, body = call('/api/cascade/rebuild/csrf-token', cookie=cookies[0])
+        token = json.loads(body).get('csrfToken') if status == 200 else None
+        need(isinstance(token, str) and token, 'PANEL_STOCK_CSRF')
+        enter('OPENING_MAJORITY')
+        owned(children['mongo'], 'mongo')
+        census = observe_opening(runtime, app, env, run_uid, uri=uri, db=db, replica=replica,
+                                 timeout=budget(OPENING_SECONDS))
+        live()
+        for name, child in children.items():
+            owned(child, name)
+        result = {'status': READY, 'nonce': nonce, 'candidateSha256': plan['candidateSha256'], 'version': plan['version'],
+                  'indexSha256': plan['indexSha256'], 'replicaSetId': replica, 'majoritySeedVerified': True,
+                  'checks': HTTP_CHECKS, 'openingCensus': census}
+        if exercise is not None:
+            # This is not a new serial phase or CLI mode. The original process
+            # remains sole owner of the app, stores, authenticated session and wait.
+            stage = 'EXERCISE'
+            phase_end = end - EXERCISE_CLEANUP_RESERVE
+
+            def verify_session():
+                live()
+                owned(children['panel'], 'panel')
+                return budget(MAX_PANEL_SECONDS)
+
+            session = PanelSession(verify_session, cookies[0], token)
+            try:
+                session.check()
+                try:
+                    exercise(session)
+                except _ExerciseRefusal:
+                    raise
+                except Exception:
+                    raise _ExerciseRefusal('PANEL_EXERCISE_FAILED') from None
+                session.check()
+                exercise_need(not session._unknown, 'WRITE_UNKNOWN')
+            except _ExerciseRefusal as exc:
+                code = str(exc) if re.fullmatch(r'PANEL_EXERCISE_[A-Z_]+', str(exc)) else 'PANEL_EXERCISE_FAILED'
+            finally:
+                session._close()
+    except Exception as exc:
+        # Never serialize URLs, cookies, error payloads or process logs.
+        code = (str(exc) if type(exc) is RuntimeError and re.fullmatch(r'PANEL_[A-Z0-9_]+', str(exc))
+                else f'PANEL_{stage}_{type(exc).__name__.upper()}')
+    finally:
+        progress('CLEANUP')
+        # Stop the app before its stores, but give the stores one shared
+        # grace rather than stacking identical waits against the serial cutoff.
+        for names in (('panel',), ('mongo', 'redis')):
+            batch = {name: children[name] for name in names if name in children}
+            for name, child in batch.items():
+                if child.poll() is None:
+                    child.terminate()
+                elif code is None:
+                    code = 'PANEL_CHILD_EXIT_'+name.upper()
+            cutoff = time.monotonic() + 5
+            while time.monotonic() < cutoff and any(child.poll() is None for child in batch.values()):
+                time.sleep(.05)
+            for child in batch.values():
+                if child.poll() is None:
+                    child.kill()
+            cutoff = time.monotonic() + 2
+            for name, child in batch.items():
+                waits[name] = child.wait(timeout=max(0, cutoff-time.monotonic()))
+        closed = not any(listeners(PORTS.values()).values())
+        for path in (*writable, state):
+            try:
+                shutil.rmtree(path)
+            except OSError:
+                closed = False
+        disposed = closed and not any(path.exists() for path in (*writable, state))
+    if code or not disposed or any(waits.values()):
+        raise Refusal(code or 'PANEL_DISPOSAL', waits, disposed)
+    assert result is not None
+    return {**result, 'waits': waits, 'disposed': disposed}

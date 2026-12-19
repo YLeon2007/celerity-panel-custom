@@ -1,0 +1,233 @@
+"""Real seed archive/keys and stock client configuration; no boot or product service."""
+import ast
+from hashlib import sha256
+import json
+from pathlib import Path
+import shlex
+import stat
+import subprocess as sp
+import tarfile
+import tempfile
+import unittest
+
+import launcher as l
+import native
+import vm
+import vm_guest as g
+import vm_prepare as prep
+from vm_fabric import mac
+
+DONOR = Path('/home/leon/c3-1661-pinned-link-testb/stock-vms.py')
+DONOR_SHA = 'c90dff96c30f692d6aa939569071ff7092642b9bbaeecc7d80a8a58a28646a7d'
+
+
+class VMSeedTests(unittest.TestCase):
+    @unittest.skipUnless(DONOR.is_file(), 'pinned stock SSH donor absent')
+    def test_native_ssh_argv_matches_pinned_stock_on_exact_role_addresses(self):
+        l.verify(DONOR, DONOR_SHA)
+        donor_src = DONOR.read_text()
+        definition, = (node for node in ast.parse(donor_src).body if isinstance(node, ast.FunctionDef) and node.name == 'ssh_argv')
+        ns: dict = {'Path': Path, 'HOSTS': l.ROLES, '_require': l.need, 'GUEST_USER': 'root'}
+        text = ast.get_source_segment(donor_src, definition)
+        assert text is not None
+        exec(compile(text, '<pinned donor ssh_argv>', 'exec'), ns)
+        for role, address in l.ROLES.items():
+            argv = g.ssh_argv(role)
+            self.assertEqual(argv, ns['ssh_argv'](g.RUN/'client', g.RUN/'known_hosts', address))
+            out = sp.check_output([argv[0], '-G', *argv[1:]], env=l.ENV, stderr=sp.PIPE, text=True, timeout=3)
+            config = dict(row.split(' ', 1) for row in out.splitlines())
+            for name, value in {'hostname': address, 'stricthostkeychecking': 'true', 'hostkeyalgorithms': 'ssh-ed25519',
+                                'controlmaster': 'false', 'proxyusefdpass': 'no', 'user': 'root',
+                                'userknownhostsfile': str(g.RUN/'known_hosts')}.items():
+                self.assertEqual(config[name], value)
+            self.assertNotIn('proxycommand', config)
+        with self.assertRaisesRegex(RuntimeError, 'SSH_ROLE'):
+            g.ssh_argv('127.0.0.1')
+
+    @unittest.skipUnless(l.INPUTS['xray'][0].is_file(), 'pinned Xray archive absent')
+    def test_real_five_seed_media_and_guest_installer(self):
+        zip_path, pin = l.INPUTS['xray']
+        l.verify(zip_path, pin)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            archive = work/'candidate.tar'
+            with archive.open('wb') as f:
+                sp.run([*l.GIT, 'archive', 'HEAD'], stdout=f,
+                       env=l.GIT_ENV, check=True, timeout=6)
+            source = native.read_candidate_units(archive)
+            staged, out = work/'harness', work/'vm'
+            staged.mkdir()
+            out.mkdir()
+            (work/'vm-passwd').write_bytes(vm.SANDBOX_PASSWD)
+            for name in l.VM_HARNESS:
+                (staged/name).write_bytes((l.HERE/name).read_bytes())
+            outer = l.ns(fields=vm.VM_NS)
+            args = vm.sandbox_args(work, out, {'vmHostNamespaces': outer, 'boot': l.boot()},
+                                  {'archiveSha256': l.digest(archive), 'harness': {n: l.digest(staged/n) for n in l.VM_HARNESS}})
+            # Run the real builder with the VM's mount and route guards but never
+            # enter inner(), whose only purpose is to dispatch QEMU guests.
+            script = '''import sys,json
+sys.path.insert(0,'/staged/harness')
+import vm, vm_prepare as p
+assert all(vm.l.ns(fields=vm.VM_NS)[k] != v for k,v in json.loads(sys.argv[1]).items())
+vm.host_routes()
+vm.check_sandbox_mounts()
+vm.l.verify(vm.Path(p.ARCHIVE),sys.argv[2])
+vm.l.verify(vm.Path(p.XRAY_ZIP), vm.PINS[p.XRAY_ZIP][1])
+tracked={}
+payload=vm.WORK/'panel.zip'
+plan=vm.panel_seed.build(payload,vm.Path(p.ARCHIVE),
+     {name: vm.Path('/panel-input')/name for name in vm.panel_seed.INPUTS}, vm.l.HERE,vm.gate)
+relay=vm.WORK/'relay.tar'
+relay_plan=p.relay_debs(relay, {name: p.RELAY_ROOT/name for name in p.RELAY_PINS},vm.gate)
+data=p.prepare(vm.WORK,vm.Path(p.ARCHIVE),vm.Path(p.XRAY_ZIP),tracked,vm.gate,panel=payload,relay=relay)
+payload.unlink()
+relay.unlink()
+for seed in data.values(): seed['disk']=seed['disk'].name
+vm.l.save(vm.WORK/'fixture-seeds.json', {'data':data, 'inodes':list(tracked.values()), 'panel':plan, 'relay':relay_plan})
+'''
+            result = sp.run([*args[:args.index('--')+1], vm.PY, '-Bs', '-c', script, json.dumps(outer), l.digest(archive)],
+                            capture_output=True, timeout=60, env=l.ENV)
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+            receipt = l.load(out/'fixture-seeds.json')
+            seeds = receipt['data']
+            self.assertEqual(set(seeds), set(l.ROLES))
+            self.assertEqual(len(set(map(tuple, receipt['inodes']))), 5)
+            self.assertEqual(list(out.glob('seed-keygen-*')), [])
+            known, presented = {}, {}
+            for role, seed in seeds.items():
+                path = out/seed['disk']
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o400)
+                self.assertEqual(l.digest(path), seed['diskSha256'])
+                self.assertEqual(path.stat().st_size % 512, 0)
+                self.assertIn('systemd.mask=ssh.socket', vm.guest_cmdline(seed['boot']))
+                self.assertNotIn('systemd.mask=ssh.service', vm.guest_cmdline(seed['boot']))
+                root = work/('guest-'+role)
+                (root/'run').mkdir(parents=True)
+                with path.open('rb') as f, tarfile.open(fileobj=f, mode='r|') as t:
+                    worker = g.member(t, 'worker.py', 65535).read()
+                    raw_manifest = g.member(t, 'manifest', 65535).read()
+                    self.assertEqual(shlex.split(seed['boot'])[-3:], [role, prep.sha(worker), prep.sha(raw_manifest)])
+                    manifest = json.loads(raw_manifest)
+                    self.assertEqual((manifest['role'], manifest['mac']), (role, mac(role)))
+                    g.install(t, manifest, worker, root)
+                private = root/'run/c3-testb'
+                for name in ('xray', 'geoip.dat', 'geosite.dat'):
+                    filename = root/'usr/local'/('bin' if name == 'xray' else 'share/xray')/name
+                    self.assertEqual(l.digest(filename), native.ASSETS[name])
+                    self.assertEqual(stat.S_IMODE(filename.parent.stat().st_mode), 0o755)
+                self.assertEqual((root/'etc/systemd/system'/f'{g.slot(role)}.service').read_bytes(), source[g.slot(role)])
+                self.assertEqual(stat.S_IMODE(private.stat().st_mode), 0o700)
+                # Ask stock ssh-keygen for the actually installed host key's public half.
+                self.assertEqual(stat.S_IMODE((private/'host_key').stat().st_mode), 0o600)
+                presented[l.ROLES[role]] = sp.check_output([prep.XKEYGEN, '-y', '-f', private/'host_key'],
+                                                           env=l.ENV, timeout=4).decode().split()[:2]
+                if role == 'P':
+                    known = dict(line.split(' ', 1) for line in (private/'known_hosts').read_text().splitlines())
+                    self.assertEqual(l.digest(root/str(g.PANEL_PAYLOAD).lstrip('/')), receipt['panel']['payloadSha256'])
+                    self.assertEqual(l.digest(root/str(g.PANEL_WORKER).lstrip('/')), l.digest(staged/'vm_panel.py'))
+                else:
+                    self.assertFalse((private/'known_hosts').exists() or (private/'client').exists())
+                    self.assertNotIn('panel_payload', manifest['files'])
+                relay = root/str(g.RELAY_DEBS).lstrip('/')
+                if role == 'R1':
+                    self.assertEqual(l.digest(relay), manifest['files']['relay_debs'][1])
+                    self.assertEqual(l.digest(relay), receipt['relay']['archiveSha256'])
+                    with tarfile.open(relay, mode='r:') as cohort:
+                        observed = {}
+                        for item in cohort:
+                            self.assertTrue(item.isfile())
+                            self.assertEqual(item.mode, 0o400)
+                            member = cohort.extractfile(item)
+                            assert member is not None
+                            with member:
+                                observed[item.name] = sha256(member.read()).hexdigest()
+                        self.assertEqual(observed, {Path(k).name: v for k,v in prep.RELAY_PINS.items()})
+                else:
+                    self.assertFalse(relay.exists())
+                    self.assertNotIn('relay_debs', manifest['files'])
+            self.assertEqual({k: v.split() for k, v in known.items()}, presented)
+
+    def test_relay_deb_roster_and_role_refuse_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            donor = Path('/home/leon/c3-1661-pinned-link-testb/l2tp-packages.json')
+            l.verify(donor, '4d7f0b9fe5e082817c60a2c9c895274f1dd24b67df0537f6fefdf0e7cf84e60b')
+            self.assertEqual(l.load(donor), prep.RELAY_PINS)
+            paths = {k: prep.RELAY_DONOR/k for k in prep.RELAY_PINS}
+            old, = [k for k in paths if k.startswith('guest-debs/ppp_')]
+            corrupt = root/Path(old).name
+            corrupt.write_bytes(paths[old].read_bytes()+b'changed')
+            with self.assertRaisesRegex(l.Hold, 'RELAY_DEB_PIN'):
+                prep.relay_debs(root/'bundle.tar', {**paths, old: corrupt}, lambda: None)
+            self.assertFalse((root/'bundle.tar').exists())
+            with self.assertRaisesRegex(l.Hold, 'RELAY_DEB_ROSTER'):
+                prep.relay_debs(root/'bundle.tar', {}, lambda: None)
+            for role in set(l.ROLES)-{'R1'}:
+                with self.assertRaisesRegex(RuntimeError, 'SEED_RELAY_ROLE'):
+                    g.destinations(role, relay=True)
+
+    def test_native_systemd_generator_carries_bounded_seed_command_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dirs = [Path(tmp)/name for name in ('normal', 'early', 'late')]
+            for d in dirs:
+                d.mkdir()
+            boot = prep.boot_command('R2', '0'*64, '1'*64)
+            sp.run(['/usr/lib/systemd/system-generators/systemd-run-generator', *dirs],
+                   env={'SYSTEMD_PROC_CMDLINE': vm.guest_cmdline(boot)}, check=True, timeout=4)
+            unit = (dirs[0]/'kernel-command-line.service').read_text()
+            self.assertEqual([line for line in unit.splitlines() if line.startswith('ExecStart=')], ['ExecStart='+boot])
+            self.assertIn('SuccessAction=poweroff\nFailureAction=poweroff\n', unit)
+
+    def test_native_seed_loader_refuses_wrong_pin_and_writable_media(self):
+        # No guest/VM or write-enabled provisioning. Run the exact loader and
+        # a marker worker behind a synthetic sysfs/block node in private bwrap.
+        worker = b'def main(t,c,w):\n assert t.next().name=="bin" and c["role"]=="R2"; print("SEED LOADER OK")\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            node, disk = root/'vdb', root/'R2.seed'
+            node.mkdir()
+            (node/'serial').write_text('c3-testb-R2\n')
+            (node/'ro').write_text('1\n')
+            row = prep.put_seed(disk, worker, 'R2', dict.fromkeys(g.destinations('R2'), b'fixture'), {})
+            argv = shlex.split(row['boot'])
+            sandbox = ['/usr/bin/bwrap', '--unshare-all', '--unshare-user', '--disable-userns', '--clearenv',
+                       '--dev', '/dev', '--proc', '/proc', '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib',
+                       '--symlink', 'usr/lib64', '/lib64', '--ro-bind', node, '/sys/block/vdb', '--ro-bind', disk, '/dev/vdb', '--']
+            good = sp.run([*sandbox, *argv], capture_output=True, timeout=4)
+            self.assertEqual((good.returncode, good.stdout), (0, b'SEED LOADER OK\n'), good.stderr)
+            bad = sp.run([*sandbox, *argv[:-1], 'f'*64], capture_output=True, timeout=4)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(b'seed pin', bad.stderr)
+            self.assertEqual(bad.stdout, b'')
+            (node/'ro').write_text('0\n')
+            bad = sp.run([*sandbox, *argv], capture_output=True, timeout=4)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(b'seed writable', bad.stderr)
+            self.assertEqual(bad.stdout, b'')
+
+    def test_guest_installer_rejects_changed_seed_before_runtime_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root/'R2.seed'
+            prep.put_seed(target, b'worker', 'R2', dict.fromkeys(g.destinations('R2'), b'fixture'), {})
+            (root/'run').mkdir()
+            with target.open('rb') as f, tarfile.open(fileobj=f, mode='r|') as t:
+                worker = g.member(t, 'worker.py', 65535).read()
+                cfg = json.loads(g.member(t, 'manifest', 65535).read())
+                cfg['files']['geoip'][1] = '0'*64
+                with self.assertRaisesRegex(RuntimeError, 'SEED_DIGEST:geoip'):
+                    g.install(t, cfg, worker, root)
+            self.assertFalse((root/'run/c3-testb/worker.py').exists())
+
+    def test_guest_network_checks_all_tables_and_exact_role_link(self):
+        links = [{'ifname': 'lo'}, {'ifname': 'test0', 'address': mac('R1'), 'flags': ['UP'],
+                                  'addr_info': [{'family': 'inet', 'local': l.ROLES['R1'], 'prefixlen': 24}]}]
+        v4 = [{'dst': '10.77.57.0/24', 'dev': 'test0', 'protocol': 'kernel'},
+              {'table': 'local', 'type': 'local', 'dst': l.ROLES['R1'], 'dev': 'test0', 'protocol': 'kernel'}]
+        g.network_ok('R1', mac('R1'), links, v4, [])
+        for bad in ({'dst': 'default', 'dev': 'test0'}, {**v4[0], 'gateway': l.ROLES['P']}, {**v4[0], 'table': '246'}):
+            with self.assertRaisesRegex(RuntimeError, 'GUEST_ROUTES'):
+                g.network_ok('R1', mac('R1'), links, [*v4, bad], [])
+        with self.assertRaisesRegex(RuntimeError, 'GUEST_ADDRESS'):
+            g.network_ok('R2', mac('R2'), links, v4, [])

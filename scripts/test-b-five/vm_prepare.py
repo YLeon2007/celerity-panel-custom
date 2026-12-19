@@ -1,0 +1,161 @@
+"""Build per-role read-only boot media from enrolled source, keys and runtime bytes."""
+import base64
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess as sp
+import tarfile
+import tempfile
+import zipfile
+import zlib
+
+import launcher as l
+import native
+import vm_guest as guest
+from vm_fabric import mac
+
+XKEYGEN = '/usr/bin/ssh-keygen'
+KEYGEN_SHA = '4a16f170f7c80d6643d3ffada36d396c9d7b1d63238a218628e37af38d6107c0'
+XRAY_ZIP = '/input/xray.zip'
+ARCHIVE = '/input/candidate.tar'
+RELAY_DONOR = Path('/home/leon/c3-rebuild-pp16-20261118/pkgs')
+RELAY_ROOT = Path('/relay-input')
+# Exact retained relay_vm.provision cohort, not a package resolution or apt fetch.
+RELAY_PINS = {
+    'guest-debs/libstrongswan_6.0.1-6+deb13u7_amd64.deb': '647b6591db08aa37bc95b849717e82279260419a368cc6902ad6c769ef4d6e24',
+    'guest-debs/strongswan_6.0.1-6+deb13u7_all.deb': '40c5a40bdb95f71dc412222aaa061d16cd943bc46b796aa0714e5732cfe1462a',
+    'guest-debs/strongswan-libcharon_6.0.1-6+deb13u7_amd64.deb': '6285c01d7288018610b2c2a88975a67a50b8de590705c687ea05db3fad9bbf18',
+    'guest-debs/ppp_2.5.2-1+1_amd64.deb': '571ec978a4958e04da89779864b56faceb274081805973b18b43f551864fcd4b',
+    'guest-debs/xl2tpd_1.3.18-1+b1_amd64.deb': 'dd6fdf32b90f9f7d516f5251e1abdb65851156c80163a41aab60cf94dcff16da',
+    'guest-debs/libpcap0.8t64_1.10.5-2_amd64.deb': '6a756d536a5b0cd3ef92f19ff9f22ed80c66baadbc0fe55d599f4aa0c27d3f86',
+    'starter/strongswan-charon_6.0.1-6+deb13u7_amd64.deb': '732e382c607023e782fe985298dc2b676619566b5c05c51cfc1a4fccaeab2c46',
+    'starter/strongswan-starter_6.0.1-6+deb13u7_amd64.deb': '48e56ab137c1a5197115c4195576cd0333725f594e96c65938a0bdf9d175cd3d',
+}
+# The disk is a raw TAR, not a filesystem mount or a writable host share.
+# Wait for the serial-numbered read-only block device; authenticate the fixed
+# worker and role manifest before the latter can write to the disposable root.
+LOADER = '''import hashlib,json,os,pathlib,sys,tarfile,time
+for _ in range(100):
+ for p in pathlib.Path('/sys/block').glob('vd*'):
+  if (p/'serial').exists() and (p/'serial').read_text().strip()=='c3-testb-'+sys.argv[2]:
+   if (p/'ro').read_text().strip()!='1': raise RuntimeError('seed writable')
+   with open('/dev/'+p.name,'rb') as d,tarfile.open(fileobj=d,mode='r|') as t:
+    def read(n,sha):
+     m=t.next()
+     if m is None or m.name!=n or not m.isfile() or not 0<m.size<65536: raise RuntimeError('seed member')
+     b=t.extractfile(m).read()
+     if hashlib.sha256(b).hexdigest()!=sha: raise RuntimeError('seed pin')
+     return b
+    w=read('worker.py',sys.argv[3]); cfg=json.loads(read('manifest',sys.argv[4])); ns={'__name__':'vm_seed_worker'}
+    if cfg['role']!=sys.argv[2]: raise RuntimeError('seed role')
+    exec(compile(w,'vm_seed_worker','exec'),ns);ns['main'](t,cfg,w)
+   sys.exit(0)
+ time.sleep(.1)
+raise RuntimeError('seed disk absent')
+'''
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def boot_command(role, worker_sha, manifest_sha):
+    l.need(role in l.ROLES, 'SEED_ROLE')
+    loader = base64.b64encode(zlib.compress(LOADER.encode(), 9)).decode()
+    return ("/usr/bin/python3 -IB -c 'import sys,base64,zlib;exec(zlib.decompress(base64.b64decode(sys.argv[1])))' "
+            f'{loader} {role} {worker_sha} {manifest_sha}')
+
+
+def keygen(path):
+    sp.run([XKEYGEN, '-q', '-t', 'ed25519', '-N', '', '-C', 'c3-testb-vm-ephemeral', '-f', path],
+           env={'PATH': '/usr/bin', 'LC_ALL': 'C'}, stdin=sp.DEVNULL, capture_output=True, timeout=5, check=True)
+    fields = path.with_suffix('.pub').read_bytes().split()
+    l.need(len(fields) == 3 and fields[0] == b'ssh-ed25519' and
+           len(base64.b64decode(fields[1], validate=True)) == 51, 'SEED_PUBLIC_KEY')
+    return path.read_bytes(), b' '.join(fields[:2])
+
+
+def assets(zip_path):
+    names = {'bin': 'xray', 'geoip': 'geoip.dat', 'geosite': 'geosite.dat'}
+    with zipfile.ZipFile(zip_path) as z:
+        l.need(len(set(z.namelist())) == len(z.namelist()), 'SEED_XRAY_DUPLICATES')
+        out = {}
+        for alias, name in names.items():
+            l.need(0 < z.getinfo(name).file_size < 48*1024**2, 'SEED_XRAY_SIZE')
+            out[alias] = z.read(name)
+            l.need(sha(out[alias]) == native.ASSETS[name], 'SEED_XRAY_MEMBER')
+        return out
+
+
+def relay_debs(output, sources, gate):
+    l.need(set(sources) == set(RELAY_PINS), 'RELAY_DEB_ROSTER')
+    debs = {}
+    for name, pin in sorted(RELAY_PINS.items()):
+        gate()
+        path = sources[name]
+        l.need(path.resolve() == path and stat.S_ISREG(path.lstat().st_mode), 'RELAY_DEB_PATH')
+        with path.open('rb') as f:
+            data = f.read(1 << 20)
+        l.need(0 < len(data) < 1 << 20 and sha(data) == pin, 'RELAY_DEB_PIN:'+Path(name).name)
+        debs[Path(name).name] = data
+    l.need(len(debs) == len(RELAY_PINS), 'RELAY_DEB_NAMES')
+    with output.open('xb') as f, tarfile.open(fileobj=f, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+        for name, data in debs.items():
+            entry = tarfile.TarInfo(name)
+            entry.size, entry.mode = len(data), 0o400
+            archive.addfile(entry, io.BytesIO(data))
+    return {'role': 'R1', 'packagePins': RELAY_PINS.copy(), 'archiveSha256': l.digest(output)}
+
+
+def put_seed(path, worker, role, files, tracked):
+    destinations = guest.destinations(role, panel='panel_payload' in files, relay='relay_debs' in files)
+    l.need(set(files) == set(destinations) and guest.ROLES == l.ROLES, 'SEED_ROLE_ROSTER')
+    meta = {k: [v.stat().st_size, l.digest(v)] if isinstance(v, Path) else [len(v), sha(v)] for k, v in files.items()}
+    manifest = json.dumps({'role': role, 'mac': mac(role), 'files': meta}, sort_keys=True).encode()
+    with path.open('xb') as disk:
+        tracked[path] = l.ident(os.fstat(disk.fileno()))
+        with tarfile.open(fileobj=disk, mode='w', format=tarfile.USTAR_FORMAT) as t:
+            for name, data in (('worker.py', worker), ('manifest', manifest),
+                               *((k, files[k]) for k in destinations)):
+                entry = tarfile.TarInfo(name)
+                entry.size, entry.mode = meta[name][0] if name in meta else len(data), 0o400
+                if isinstance(data, Path):
+                    with data.open('rb') as payload:
+                        t.addfile(entry, payload)
+                else:
+                    t.addfile(entry, io.BytesIO(data))
+        os.fchmod(disk.fileno(), 0o400)
+        disk.flush()
+        os.fsync(disk.fileno())
+    l.need(stat.S_IMODE(path.lstat().st_mode) == 0o400 and path.stat().st_size % 512 == 0, 'SEED_DISK')
+    return {'disk': path, 'boot': boot_command(role, sha(worker), sha(manifest)), 'diskSha256': l.digest(path),
+            'slot': guest.slot(role), 'filesSha256': sha(json.dumps({k: v[1] for k, v in meta.items()}, sort_keys=True).encode())}
+
+
+def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None):
+    gate()
+    l.verify(Path(XKEYGEN), KEYGEN_SHA)
+    worker = Path(__file__).with_name('vm_guest.py').read_bytes()
+    stock = native.read_candidate_units(archive)
+    assets_bytes = assets(zip_path)
+    with tempfile.TemporaryDirectory(prefix='seed-keygen-', dir=work) as path:
+        keydir = Path(path)
+        client, client_public = keygen(keydir/'client')
+        host_keys = {role: keygen(keydir/role) for role in l.ROLES}
+        l.need(len({pub for _, pub in host_keys.values()} | {client_public}) == 6, 'SEED_KEY_REUSED')
+        known = b''.join(l.ROLES[role].encode() + b' ' + host_keys[role][1] + b'\n' for role in l.ROLES)
+        seeds = {}
+        for role in l.ROLES:
+            gate()
+            extra = ({'panel_worker': Path(__file__).with_name('vm_panel.py').read_bytes(), 'panel_payload': panel}
+                     if role == 'P' and panel is not None else {})
+            if role == 'R1' and relay is not None:
+                extra['relay_debs'] = relay
+            seeds[role] = put_seed(work/(role+'.seed'), worker, role,
+                                   {**assets_bytes, 'unit': stock[guest.slot(role)], 'host_key': host_keys[role][0],
+                                    'authorized': client_public+b'\n', **extra,
+                                    **({'client': client, 'known_hosts': known} if role == 'P' else {})}, tracked)
+    return seeds

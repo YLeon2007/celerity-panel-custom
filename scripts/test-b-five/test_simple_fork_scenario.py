@@ -1,0 +1,365 @@
+"""Offline exercise of the exact TEST B book (no guest/native traffic claims)."""
+from contextlib import contextmanager
+from dataclasses import replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import socket
+import subprocess
+import unittest
+from unittest.mock import patch
+from uuid import UUID
+
+import simple_fork_scenario as sf
+import vm_panel
+
+
+def obj(n):
+    return f'{n:024x}'
+
+
+def pin(data):
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+class Clock:
+    ns = 8 * sf.NS
+
+    def time_ns(self):
+        return 5_000 * sf.NS + self.ns
+
+    def monotonic_ns(self):
+        return self.ns
+
+    def sleep(self, seconds):
+        self.ns += round(seconds * sf.NS)
+
+
+class Lab:
+    """Injected evidence only. Actual PanelSession issues every wire request."""
+
+    def __init__(self, testcase, fault=None):
+        self.t, self.fault, self.clock = testcase, fault, Clock()
+        self.plan = sf.Plan(obj(1), obj(2), obj(3), obj(4), obj(5), obj(6), sf.Target('geo.test', '1' * 64),
+                            sf.Target('default.test', '2' * 64), 3,
+                            sf.Limits(add=10, remove=10, cut=8, recover=8, read=2, apply_wire=3))
+        self.desired = self.applied = None
+        self.events, self.wire, self.notes, self.journals, self.journal_reads = [], [], [], {}, set()
+        self.labels = ['opening']
+        self.active_cut, self.restored_ns, self.reserve_switched = None, None, None
+        self.switch_ns = self.clock.time_ns() - sf.NS
+        self.panel = vm_panel.PanelSession(lambda: 260, 'fixture-cookie', 'fixture-csrf')
+        self.joined = False
+
+    def draft(self):
+        p = self.plan
+        return dict(linkId=p.anchor, gatewayId=p.default, geoGatewayId=p.geo, reserveNodeId=self.desired,
+                    appliedReserveNodeId=self.applied, options=[dict(nodeId=p.reserve)])
+
+    def http(self, method, path, timeout, headers, raw):
+        t, p = self.t, self.plan
+        self.clock.sleep(.01)
+        t.assertGreater(timeout, 0)
+        t.assertEqual(headers['Cookie'], 'fixture-cookie')
+        t.assertEqual(headers['Origin'], 'http://127.0.0.1:3000')
+        t.assertEqual(headers['Sec-Fetch-Site'], 'same-origin')
+        if method != 'GET':
+            t.assertEqual(headers['X-CSRF-Token'], 'fixture-csrf')
+            t.assertEqual(headers['Content-Type'], 'application/json')
+        else:
+            t.assertNotIn('X-CSRF-Token', headers)
+            t.assertIsNone(raw)
+        op = headers.get('X-Rebuild-Operation-Id')
+        if op:
+            t.assertEqual(UUID(op).version, 4)
+            t.assertEqual(headers['X-Rebuild-Operation-Journal'], '1')
+        body = json.loads(raw) if raw else None
+        self.wire.append((method, path, body, op))
+        if method == 'GET' and path == sf.RESERVE + p.primary:
+            row = {'chains': [self.draft()]}
+        elif method == 'PUT' and path == sf.RESERVE + p.anchor:
+            t.assertIsNone(op)
+            t.assertEqual(body, {'nodeId': p.reserve if self.applied is None else None})
+            assert body is not None
+            self.desired = body['nodeId']
+            self.events.append(('draft', self.desired is not None))
+            row = self.draft()
+        elif method == 'POST' and path == sf.PREVIEW:
+            adding = self.desired is not None
+            if self.fault == 'apply-budget':
+                self.clock.sleep(2)
+            self.events.append(('preview', adding))
+            t.assertEqual(body, {'linkId': p.anchor} if adding else {'linkId': p.anchor, 'remove': False})
+            order = p.add_order if adding else p.add_order[::-1]
+            profiles = [{'nodeId': node, 'profiles': [dict(profile=profile, change='replace', protectedChanged=False)]}
+                        for node, profile in order]
+            consent = ('b' if adding or self.fault == 'reused-consent' else 'c') * 64
+            restart = [dict(nodeId=node, profile=profile, estimatedSeconds=[5, 10],
+                            ppp=self.fault == 'ppp-restart' and node == p.portal)
+                       for node, profile in order if p.portal_restart or node != p.portal]
+            row = dict(allowed=True, previewId=('d' if adding else 'e') * 128, nodes=profiles,
+                       reserveRestart=dict(consentToken=consent, nodes=restart))
+            self.journals[op] = 'preview'
+        elif method == 'POST' and path == sf.DEPLOY:
+            adding = self.desired is not None
+            self.events.append(('apply', adding))
+            t.assertEqual(body, {'linkId': p.anchor, 'expectedPreview': ('d' if adding else 'e') * 128,
+                                 'acceptPortalRestart': ('b' if adding else 'c') * 64})
+            self.journals[op] = 'apply'
+            self.applied = self.desired
+            if self.fault == 'lost-apply' and adding:
+                raise EOFErrorAsWire()
+            assert body is not None
+            row = dict(executionMode='rebuild', status='succeeded', operationId=op, allowed=True,
+                       previewId=body['expectedPreview'])
+        elif method == 'GET' and path.startswith(sf.OPERATIONS):
+            t.assertIsNone(op)
+            op, _, tail = path.removeprefix(sf.OPERATIONS).partition('/')
+            kind = self.journals[op]
+            row = dict(operationId=op, status='succeeded')
+            if tail == 'journal':
+                row['kind'] = kind
+                if self.fault == 'wrong-journal' and kind == 'apply':
+                    row['operationId'] = 'another'
+                elif op not in self.journal_reads:
+                    row['status'] = 'running'
+                    self.journal_reads.add(op)
+            else:
+                t.assertEqual(tail, '')
+                t.assertEqual(kind, 'apply')
+        else:
+            t.fail(f'unexpected scoped call {(method, path)}')
+        return 200, [], json.dumps(row).encode()
+
+    def enroll(self, plan, challenge, timeout):
+        self.events.append(('enroll',))
+        carriers = tuple(sf.Carrier(a, b, 25010 + i, plan.anchor if i == 0 else obj(10+i), pin(a+b))
+                         for i, (a, b) in enumerate((('R1', 'P'), ('A', 'R1'), ('B', 'R1'))))
+        if self.fault == 'foreign-carrier':
+            carriers = carriers[:2] + (replace(carriers[2], listener='R2'),)
+        return sf.Enrollment(challenge, (carriers[0], carriers[1], carriers[2]), plan.dwell_seconds, pin(challenge),
+                             plan.portal_restart)
+
+    def flow(self, request, timeout):
+        self.clock.sleep(.03)
+        self.events.append(('flow', request.phase, request.lane))
+        relay = 'R2' if self.active_cut else 'R1'
+        bridge = 'A' if request.lane == 'geo' else 'B'
+        if self.fault == 'wrong-cut-exit' and self.active_cut is not None:
+            bridge = 'B'
+        if self.fault == 'wrong-baseline-nonce' and request.phase == 'baseline':
+            return sf.Flow('stale', request.target.host, request.target.tls_sha256, ('P', relay, bridge), pin(request.nonce))
+        return sf.Flow(request.nonce, request.target.host, request.target.tls_sha256, ('P', relay, bridge), pin(request.nonce))
+
+    def route(self, group_id, dwell_seconds, timeout):
+        self.clock.sleep(.02)
+        now = self.clock.time_ns()
+        switch = self.switch_ns
+        if self.active_cut is not None:
+            active, good, switch = 'reserve', False, self.reserve_switched
+        elif self.restored_ns is not None:
+            elapsed = now - self.restored_ns
+            switch = self.reserve_switched
+            return_at = (1 if self.fault == 'early-return' else dwell_seconds + 1) * sf.NS
+            if self.fault == 'dwell-only-since-release':
+                return_at = dwell_seconds * sf.NS + sf.NS // 10
+            if elapsed >= return_at:
+                active, good, switch = 'primary', True, self.restored_ns + return_at
+                self.switch_ns = switch
+            else:
+                active, good = 'reserve', elapsed >= sf.NS // 2
+        else:
+            active, good = 'primary', True
+        assert switch is not None
+        return sf.RouteSample(group_id, pin('controller'), now, switch, active, good, True)
+
+    def snapshot(self):
+        return {role: dict(rx=1, tx=1, rejected=0, undelivered=0) for role in ('P', 'R1', 'R2', 'A', 'B')
+                if role != 'R2' or self.fault != 'fabric-missing-role'}
+
+    @contextmanager
+    def cut_carrier(self, dialer, listener, port, *, seconds):
+        self.t.assertIsNone(self.active_cut)
+        self.active_cut = (dialer, listener)
+        self.clock.sleep(.02)
+        opened = self.clock.monotonic_ns()
+        expiry = opened + round(seconds * sf.NS)
+        self.reserve_switched = self.clock.time_ns()
+        released = None
+        self.events.append(('cut', dialer, listener, port))
+
+        def read():
+            return dict(dialer=dialer, listener=listener, port=port, activatedNs=opened, expiresNs=expiry,
+                        releaseRequestedNs=released, active=released is None, ambiguousTCP=0,
+                        drops={'dialerToListener': 0 if self.fault == 'zero-drops' else 1, 'listenerToDialer': 0})
+
+        try:
+            yield read
+        finally:
+            released = self.clock.monotonic_ns()
+            self.active_cut = None
+            self.restored_ns = self.clock.time_ns()
+            self.events.append(('release', dialer, listener))
+
+    @contextmanager
+    def ppp(self, gate):
+        self.events.append(('ppp', 'opening'))
+        yield self
+        gate()
+        self.labels.append('closing')
+        self.events.append(('ppp', 'closing'))
+        self.joined = True
+
+    def checkpoint(self, label):
+        self.labels.append(label)
+        self.events.append(('ppp', label))
+        if self.fault == 'ppp-lost' and label == 'r1-a-reserve':
+            raise RuntimeError('modeled PPP loss')
+
+    def receipt(self):
+        self.t.assertTrue(self.joined)
+        return {'sshExit': 0, 'checkpoints': [{'label': value} for value in self.labels]}
+
+    def run(self):
+        with patch.object(vm_panel, '_http_request', self.http):
+            return sf._run(self.panel, self.plan, self, self, self.ppp, self.notes.append, clock=self.clock)
+
+
+class EOFErrorAsWire(OSError):
+    pass
+
+
+class BookTests(unittest.TestCase):
+    def test_missing_witness_refuses_before_panel_mutation(self):
+        panel = vm_panel.PanelSession(lambda: 300, 'fixture-cookie', 'fixture-csrf')
+        with self.assertRaisesRegex(sf.Hold, 'INPUTS'):
+            sf.run(panel, None, witness=None, faults=None, ppp=None)
+        self.assertFalse(panel._spent)
+
+    def test_exact_stock_writes_and_ordered_controls(self):
+        lab = Lab(self)
+        result = lab.run()
+        phases = ['baseline', 'added', 'p-r1-cut', 'p-r1-returned', 'r1-a-cut', 'r1-a-returned',
+                  'r1-b-cut', 'r1-b-returned', 'removed']
+        self.assertEqual([e for e in lab.events if e[0] == 'flow'],
+                         [('flow', phase, lane) for phase in phases for lane in ('geo', 'default')])
+        self.assertEqual([e for e in lab.events if e[0] in ('draft', 'preview', 'apply', 'cut', 'release')], [
+            ('draft', True), ('preview', True), ('apply', True),
+            ('cut', 'R1', 'P', 25010), ('release', 'R1', 'P'),
+            ('cut', 'A', 'R1', 25011), ('release', 'A', 'R1'),
+            ('cut', 'B', 'R1', 25012), ('release', 'B', 'R1'),
+            ('draft', False), ('preview', False), ('apply', False)])
+        for label, (dialer, listener) in zip(sf.FAULT_LABELS, sf.PAIRS):
+            i = lab.events.index(('release', dialer, listener))
+            self.assertLess(lab.events.index(('flow', label + '-cut', 'default')), i)
+            self.assertGreater(lab.events.index(('flow', label + '-returned', 'geo')), i)
+        self.assertEqual(lab.labels, ['opening', *sf.PPP_LABELS, 'closing'])
+        self.assertEqual(len(lab.journals), 4)
+        self.assertEqual(lab.journals[result['addOperationId']], 'apply')
+        self.assertEqual(lab.journals[result['removeOperationId']], 'apply')
+        emitted = json.dumps(lab.notes)
+        for secret in ('fixture-cookie', 'fixture-csrf', 'b' * 64, 'c' * 64, 'd' * 128, 'e' * 128):
+            self.assertNotIn(secret, emitted)
+
+    def test_hot_portal_preview_accepts_only_the_other_three_restarts(self):
+        lab = Lab(self)
+        lab.plan = replace(lab.plan, portal_restart=False)
+        self.assertEqual(lab.run()['faults'], ('p-r1', 'r1-a', 'r1-b'))
+
+    def test_foreign_carrier_or_synthetic_replayed_flow_blocks_before_add(self):
+        for fault, reason in [('foreign-carrier', 'CARRIER'), ('wrong-baseline-nonce', 'FLOW'),
+                              ('fabric-missing-role', 'FABRIC_OPENING')]:
+            with self.subTest(fault=fault):
+                lab = Lab(self, fault)
+                with self.assertRaisesRegex(sf.Hold, reason):
+                    lab.run()
+                self.assertFalse(lab.wire)
+
+    def test_preview_cannot_authorize_ppp_restart_or_reused_consent(self):
+        for fault, reason, writes in [('ppp-restart', 'RESTART_SCOPE', []),
+                                      ('reused-consent', 'RESTART_CONSENT', [('apply', True)])]:
+            with self.subTest(fault=fault):
+                lab = Lab(self, fault)
+                with self.assertRaisesRegex(sf.Hold, reason):
+                    lab.run()
+                self.assertEqual([e for e in lab.events if e[0] == 'apply'], writes)
+
+    def test_wrong_terminal_receipt_blocks_first_fault(self):
+        lab = Lab(self, 'wrong-journal')
+        with self.assertRaisesRegex(sf.Hold, 'JOURNAL'):
+            lab.run()
+        self.assertFalse(any(e[0] == 'cut' for e in lab.events))
+        self.assertFalse(lab.joined)
+
+    def test_insufficient_settlement_budget_does_not_spend_apply(self):
+        lab = Lab(self, 'apply-budget')
+        with self.assertRaisesRegex(sf.Hold, 'APPLY_BUDGET'):
+            lab.run()
+        self.assertNotIn(('apply', True), lab.events)
+
+    def test_lost_apply_is_not_replayed_or_followed_by_remove(self):
+        lab = Lab(self, 'lost-apply')
+        with self.assertRaisesRegex(vm_panel._ExerciseRefusal, 'HTTP_REPLY'):
+            lab.run()
+        self.assertTrue(lab.panel._unknown)
+        self.assertEqual(lab.events[-1], ('apply', True))
+        self.assertTrue(any(r['kind'] == 'intent' and r['phase'] == 'add-apply' for r in lab.notes))
+
+    def test_wrong_exit_no_drops_early_return_or_ppp_loss_unwinds_fault(self):
+        cases = [('wrong-cut-exit', sf.Hold, 'FLOW', 1), ('zero-drops', sf.Hold, 'FABRIC_NO_DROPS', 1),
+                 ('early-return', sf.Hold, 'EARLY_RETURN', 1), ('dwell-only-since-release', sf.Hold, 'EARLY_RETURN', 1),
+                 ('ppp-lost', RuntimeError, 'modeled PPP loss', 2)]
+        for fault, exception, reason, cuts in cases:
+            with self.subTest(fault=fault):
+                lab = Lab(self, fault)
+                with self.assertRaisesRegex(exception, reason):
+                    lab.run()
+                self.assertIsNone(lab.active_cut)
+                self.assertEqual(len([e for e in lab.events if e[0] == 'release']), cuts)
+                self.assertFalse(lab.joined)
+                self.assertNotIn(('draft', False), lab.events)
+
+    @unittest.skipUnless(os.getenv('C3_FORK_HTTP_PARENT_NS'), 'requires opt-in private loopback namespace')
+    def test_real_loopback_stock_preview_apply_and_status_routes(self):
+        namespace = os.environ['C3_FORK_HTTP_PARENT_NS']
+        self.assertNotEqual(namespace, os.readlink('/proc/self/ns/net'))
+        self.assertEqual(socket.if_nameindex(), [(1, 'lo')])
+        repo = Path(__file__).resolve().parents[2]
+        node = shutil.which('node')
+        self.assertIsNotNone(node)
+        assert node is not None
+        cmd = ['bwrap', '--unshare-user', '--unshare-pid', '--die-with-parent', '--clearenv',
+               '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
+               '--proc', '/proc', '--dev', '/dev', '--ro-bind', str(repo), '/checkout',
+               '--ro-bind', str(Path(node).resolve()), '/node', '--tmpfs', '/checkout/logs', '--chdir', '/',
+               '--setenv', 'C3_FORK_HTTP_PARENT_NS', namespace, '--setenv', 'NODE_ENV', 'test',
+               '--setenv', 'PANEL_DOMAIN', 'fixture.test', '--setenv', 'ACME_EMAIL', 'fixture@fixture.test',
+               '--setenv', 'ENCRYPTION_KEY', 'x' * 32, '--setenv', 'SESSION_SECRET', 't' * 32,
+               '/node', '/checkout/scripts/test-b-five/test_simple_fork_loopback.cjs']
+        lab = Lab(self)
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as worker:
+            assert worker.stdout is not None
+            try:
+                self.assertTrue(select.select([worker.stdout], [], [], 10)[0], 'stock HTTP fixture did not start')
+                address = worker.stdout.readline().strip()
+                if not address.isdecimal():
+                    _, stderr = worker.communicate(timeout=4)
+                    self.fail(f'stock HTTP fixture startup: {address!r}; {stderr}')
+                with patch.dict(vm_panel.PORTS, panel=int(address)):
+                    receipt = sf._run(lab.panel, lab.plan, lab, lab, lab.ppp, lab.notes.append, clock=lab.clock)
+                stdout, stderr = worker.communicate(timeout=8)
+                self.assertEqual(worker.returncode, 0, stderr)
+                self.assertEqual(stdout.strip(), 'stock preview/apply/status routes: two confirmed operations')
+                self.assertNotEqual(receipt['addOperationId'], receipt['removeOperationId'])
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+                    worker.wait(timeout=4)
+
+
+if __name__ == '__main__':
+    unittest.main()

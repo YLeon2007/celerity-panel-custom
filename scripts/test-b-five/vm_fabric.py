@@ -1,0 +1,181 @@
+"""The fixed five-port TEST B Ethernet segment. No IP, TAP or pathname sockets."""
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+import selectors
+import socket
+import threading
+import time
+
+import launcher as l
+
+PRIMARY_PAIRS = {frozenset(('R1', other)) for other in ('P', 'A', 'B')}
+# Dedicated test tunnel range; stock management/store/HTTPS control listeners
+# must be kept out of it by the enrolling runner.
+TEST_TUNNEL_PORTS = range(25000, 25200)
+MAX_CUT_SECONDS = 90
+
+
+@dataclass(slots=True)
+class _CarrierCut:
+    dialer: str
+    listener: str
+    port: int
+    activated_ns: int
+    expires_ns: int
+    released_ns: int | None = None
+    ambiguous: int = 0
+    drops: dict[str, int] = field(default_factory=lambda: {'dialerToListener': 0, 'listenerToDialer': 0})
+
+
+def mac(role):
+    l.need(role in l.ROLES, 'FABRIC_ROLE')
+    return '52:54:00:77:57:%02x' % int(l.ROLES[role].rsplit('.', 1)[1])
+
+
+class Fabric:
+    def __init__(self):
+        self._ports, self._guest = {}, {}
+        self._mac = {r: bytes.fromhex(mac(r).replace(':', '')) for r in l.ROLES}
+        self._by_mac = {m: r for r, m in self._mac.items()}
+        self._ip = {r: socket.inet_aton(ip) for r, ip in l.ROLES.items()}
+        self._counts = {r: dict(rx=0, tx=0, rejected=0, undelivered=0) for r in l.ROLES}
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._error = None
+        self._cut: _CarrierCut | None = None
+        self._spent: set[frozenset[str]] = set()
+        self._thread = threading.Thread(target=self._switch, name='testb-vm-ethernet', daemon=True)
+
+    def __enter__(self):
+        l.need(not self._thread.ident, 'FABRIC_ALREADY_USED')
+        try:
+            for role in l.ROLES:
+                host, guest = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+                self._ports[role], self._guest[role] = host, guest
+                host.setblocking(False)
+            self._thread.start()
+            return self
+        except BaseException:
+            self.close()
+            raise
+
+    def take(self, role):
+        l.need(role in self._guest and self._thread.is_alive() and not self._stop.is_set(), 'FABRIC_ENDPOINT')
+        return self._guest.pop(role)  # caller owns only this child's peer; close after spawn
+
+    @staticmethod
+    def backend(end):
+        l.need(end.family == socket.AF_UNIX and end.type == socket.SOCK_DGRAM and end.fileno() >= 0,
+               'FABRIC_BACKEND')
+        return ['-netdev', f'socket,id=fixture,fd={end.fileno()}']
+
+    def _switch(self):
+        try:
+            with selectors.DefaultSelector() as sel:
+                for role, sock in self._ports.items():
+                    sel.register(sock, selectors.EVENT_READ, role)
+                while not self._stop.is_set():
+                    for key, _ in sel.select(.1):
+                        self._forward(key.data, self._ports[key.data].recv(1515))
+        except Exception as exc:
+            self._error = type(exc).__name__
+
+    @contextmanager
+    def cut_carrier(self, dialer, listener, port, *, seconds):
+        """One finite cut of an independently enrolled IPv4/TCP listener.
+
+        This acts only on this fixture's AF_UNIX peer traffic. The caller
+        supplies the physical listener orientation and must attest the live
+        tuple separately. These counters measure discarded Ethernet frames,
+        not Xray failover, TCP payload, PPP, or production state.
+        """
+        pair = frozenset((dialer, listener))
+        l.need(pair in PRIMARY_PAIRS and type(port) is int and port in TEST_TUNNEL_PORTS and
+               type(seconds) in (int, float) and 0.01 <= seconds <= MAX_CUT_SECONDS, 'FABRIC_CUT_SCOPE')
+        with self._lock:
+            self._check_switch()
+            l.need(self._cut is None, 'FABRIC_CUT_ACTIVE')
+            l.need(pair not in self._spent, 'FABRIC_CUT_SPENT')
+            start = time.monotonic_ns()
+            cut = _CarrierCut(dialer, listener, port, start, start + int(seconds*1_000_000_000))
+            self._spent.add(pair)
+            self._cut = cut
+
+        def observe():
+            with self._lock:
+                self._check_switch()
+                return {'dialer': cut.dialer, 'listener': cut.listener, 'port': cut.port, 'activatedNs': cut.activated_ns,
+                        'expiresNs': cut.expires_ns, 'releaseRequestedNs': cut.released_ns, 'drops': dict(cut.drops),
+                        'ambiguousTCP': cut.ambiguous, 'active': self._cut is cut and time.monotonic_ns() < cut.expires_ns}
+        try:
+            yield observe
+        finally:
+            with self._lock:
+                self._cut = None
+                cut.released_ns = time.monotonic_ns()
+
+    def _cut_packet(self, source, target, packet):
+        cut = self._cut
+        if cut is None or time.monotonic_ns() >= cut.expires_ns or packet[12:14] != b'\x08\x00':
+            return False
+        dialer, listener = cut.dialer, cut.listener
+        forward = (source, target) == (dialer, listener)
+        if not forward and (source, target) != (listener, dialer):
+            return False
+        ip = packet[14:]
+        if len(ip) < 20 or ip[0] >> 4 != 4 or ip[9] != 6 or ip[12:20] != self._ip[source]+self._ip[target]:
+            return False
+        header = (ip[0] & 15)*4
+        total = int.from_bytes(ip[2:4], 'big')
+        if (int.from_bytes(ip[6:8], 'big') & 0x3fff or not 20 <= header <= total-20 or total > len(ip) or
+                not 20 <= (ip[header+12] >> 4)*4 <= total-header):
+            # Do not blackhole unclassifiable segments that might carry a
+            # different port. The run must reject ambiguous fault evidence.
+            cut.ambiguous += 1
+            return False
+        start = header + (2 if forward else 0)
+        if int.from_bytes(ip[start:start+2], 'big') != cut.port:
+            return False
+        cut.drops['dialerToListener' if forward else 'listenerToDialer'] += 1
+        return True
+
+    def _forward(self, src, packet):
+        with self._lock:
+            dst = packet[:6]
+            if (not 14 <= len(packet) <= 1514 or packet[6:12] != self._mac[src] or
+                    packet[12:14] not in (b'\x08\x00', b'\x08\x06') or
+                    (dst != b'\xff'*6 and (dst not in self._by_mac or dst == self._mac[src]))):
+                self._counts[src]['rejected'] += 1
+                return
+            self._counts[src]['rx'] += 1
+            targets = (r for r in self._ports if r != src) if dst == b'\xff'*6 else (self._by_mac[dst],)
+            for role in targets:
+                if dst != b'\xff'*6 and self._cut_packet(src, role, packet):
+                    continue
+                try:
+                    self._ports[role].send(packet)
+                except (BlockingIOError, ConnectionRefusedError):
+                    self._counts[role]['undelivered'] += 1
+                else:
+                    self._counts[role]['tx'] += 1
+
+    def _check_switch(self):
+        l.need(self._error is None and self._thread.is_alive() and not self._stop.is_set(), 'FABRIC_SWITCH_STOPPED')
+
+    def snapshot(self):
+        with self._lock:
+            self._check_switch()
+            return {r: dict(c) for r, c in self._counts.items()}
+
+    def close(self):
+        self._stop.set()
+        if self._thread.ident is not None:
+            self._thread.join(2)
+        try:
+            l.need(not self._thread.is_alive(), 'FABRIC_SWITCH_DID_NOT_REAP')
+        finally:
+            for end in (*self._guest.values(), *self._ports.values()):
+                end.close()
+
+    def __exit__(self, *_):
+        self.close()
