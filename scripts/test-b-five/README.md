@@ -30,6 +30,8 @@ The exercise leaves `vm/activation-progress.jsonl` and the typed native receipts
 
 If the local P-side LAC unit fails its start/readback, `vm/fork-ppp-unit.json` retains the unit name, selected `systemctl show` fields, bounded and redacted journal tails (the LAC unit and stock VPN units), `ip link`, the stock xl2tpd runtime directory, and PPP/module/pid-cap observations. The report crosses the original nonce-bound evidence channel before cleanup and never includes config or credentials.
 
+The P-side IPsec service imports its configuration and PSK from sealed memfds with `LoadCredential=`. Starter and charon open the service's own files under `/run/credentials/c3-testb-lac-ipsec.service`, so neither reads another process's descriptors. Configuration and PSK values do not enter the unit argv, environment, or seed image.
+
 The generated boot oneshot only queues `c3-testb-seed.service` and then exits without powering the guest off. The transient `Type=exec` service owns the original serial exchange through POWEROFF, with no retained start job or added ordering. Immediately before Install, P records a nonce-bound `r1-unit-snapshot` via pinned SSH: the live seed service, closed status fields for both VPN services, refusal locations from the unmodified read-only native check, and the exact empty queue result. A failed or nonempty `systemctl list-jobs --no-legend --plain` is retained and blocks Install at the fixture boundary.
 
 The `fork-ppp-r1-baseline-main` event joins the confirmed Apply ID, both panel-published R1 MAIN pins (one per reverse leg) and the exact R1 MAIN file SHA-256. Each read is bracketed in Unix nanoseconds on P's clock. The comparison is recorded before it can reject a byte mismatch and before PPP admission.

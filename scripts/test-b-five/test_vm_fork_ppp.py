@@ -24,8 +24,7 @@ import vm_prepare
 
 class CompileTest(unittest.TestCase):
     def test_fixed_stock_lac(self):
-        plan = ppp.compile_lac('/run/c3-testb/lac', '/proc/12/fd/3', '/proc/12/fd/4',
-                               'a'*32, 'b'*32)
+        plan = ppp.compile_lac('/run/c3-testb/lac', '/proc/12/fd/3', 'a'*32, 'b'*32)
         self.assertIn(b'right=10.77.57.3\n', plan.ike)
         self.assertIn(b'left=10.77.57.2\n', plan.ike)
         self.assertIn(b'type=transport\n', plan.ike)
@@ -39,9 +38,9 @@ class CompileTest(unittest.TestCase):
         self.assertNotIn('b'*32, repr(plan))
 
     def test_rejects_mutable_or_injected_input(self):
-        for args in [('/tmp/lac', '/proc/12/fd/3', '/proc/12/fd/4', 'a'*32, 'b'*32),
-                     ('/run/c3-testb/lac', '/tmp/options', '/proc/12/fd/4', 'a'*32, 'b'*32),
-                     ('/run/c3-testb/lac', '/proc/12/fd/3', '/proc/12/fd/4', 'a'*31+'\n', 'b'*32)]:
+        for args in [('/tmp/lac', '/proc/12/fd/3', 'a'*32, 'b'*32),
+                     ('/run/c3-testb/lac', '/tmp/options', 'a'*32, 'b'*32),
+                     ('/run/c3-testb/lac', '/proc/12/fd/3', 'a'*31+'\n', 'b'*32)]:
             with self.subTest(args=args), self.assertRaises(ppp.Hold):
                 ppp.compile_lac(*args)
 
@@ -55,7 +54,12 @@ class CompileTest(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 os.pwrite(fd, b'overwrite', 0)
             ike, xl = [ppp._systemd_argv(unit, 30, paths) for unit in ppp.SERVICES]
-            self.assertEqual(ike[-6:], ('/usr/lib/ipsec/starter','--daemon','charon','--nofork','--conf',paths['ike']))
+            cred = f'/run/credentials/{ppp.IPSEC_UNIT}'
+            self.assertEqual(ike[-6:], ('/usr/lib/ipsec/starter','--daemon','charon','--nofork','--conf',f'{cred}/ipsec.conf'))
+            self.assertIn(f'--setenv=STRONGSWAN_CONF={cred}/strongswan.conf', ike)
+            for key, filename in (('ike','ipsec.conf'),('strongswan','strongswan.conf'),('secrets','ipsec.secrets')):
+                self.assertIn(f'LoadCredential={filename}:{paths[key]}', ike)
+            self.assertIn(f'secrets_file = {cred}/ipsec.secrets'.encode(), Path(paths['strongswan']).read_bytes())
             self.assertEqual(xl[-8:], ('/usr/sbin/xl2tpd','-D','-c',paths['xl2tp'],'-p',str(ppp.WORK/'pid'),'-C',str(ppp.WORK/'control')))
             for argv in (ike, xl):
                 self.assertIn('KillMode=control-group', argv)
@@ -83,7 +87,7 @@ class CompileTest(unittest.TestCase):
             with self.assertRaises(ppp.stock.Hold):
                 ppp.stock.verified_debs(raw[:-1]+b'X', pin)
             ike = work/'test-only-ipsec.conf'
-            ike.write_bytes(ppp.compile_lac(str(ppp.WORK), '/proc/12/fd/3','/proc/12/fd/4', 'a'*32, 'b'*32).ike)
+            ike.write_bytes(ppp.compile_lac(str(ppp.WORK), '/proc/12/fd/3', 'a'*32, 'b'*32).ike)
             # Native parser-only path (no daemon, /dev/ppp, key or network).
             env = {**ppp.stock.ENV, 'LD_LIBRARY_PATH':str(dest/'usr/lib/ipsec')}
             result = subprocess.run([dest/'usr/lib/ipsec/starter','--conftest','--conf',ike],

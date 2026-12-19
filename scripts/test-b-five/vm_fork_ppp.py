@@ -42,6 +42,8 @@ CLAIM = stock.RUN/'lac-packages.claim'
 LOGIN = 'testb-fork-lac'
 IPSEC_UNIT, XL_UNIT = vm_guest.LAC_DIAG_UNITS
 SERVICES = (IPSEC_UNIT, XL_UNIT)
+IPSEC_CREDS = Path('/run/credentials') / IPSEC_UNIT
+IPSEC_CREDENTIAL_FILES = (('ike','ipsec.conf'), ('strongswan','strongswan.conf'), ('secrets','ipsec.secrets'))
 R1_UNITS = ('xray.service', 'strongswan-starter.service', 'xl2tpd.service',
             'celerity-rebuild-l2tp-network.service')
 IP = '/usr/sbin/ip'
@@ -78,11 +80,10 @@ class Config:
     secrets: bytes
 
 
-def compile_lac(directory, options_fd, secrets_fd, password, psk):
+def compile_lac(directory, options_fd, password, psk):
     """Pure fixed-role renderer. Only the last two operands are credentials."""
     path = r'/proc/[1-9][0-9]{0,9}/fd/[1-9][0-9]{0,8}'
-    need(directory == str(WORK) and stock.literal(path, options_fd) and stock.literal(path, secrets_fd)
-         and options_fd != secrets_fd and options_fd.split('/')[2] == secrets_fd.split('/')[2]
+    need(directory == str(WORK) and stock.literal(path, options_fd)
          and stock.literal(SECRET, password) and stock.literal(SECRET, psk), 'CONFIG_INPUT')
     # A single compatible stock suite, literal fabric addresses, no route install,
     # and no other selectors. No cleartext dial before both SAs are observed.
@@ -112,7 +113,7 @@ charon {{
     interfaces_use = test0
     plugins {{
         stroke {{
-            secrets_file = {secrets_fd}
+            secrets_file = {IPSEC_CREDS/'ipsec.secrets'}
         }}
     }}
 }}
@@ -295,7 +296,7 @@ def _memconfigs(password, psk):
             fd = os.memfd_create('testb-lac-' + name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
             stack.callback(os.close, fd)
             files[name] = (fd, f'/proc/{os.getpid()}/fd/{fd}')
-        cfg = compile_lac(str(WORK), files['ppp'][1], files['secrets'][1], password, psk)
+        cfg = compile_lac(str(WORK), files['ppp'][1], password, psk)
         for name, (fd, _) in files.items():
             _seal(fd, getattr(cfg, name))
         del cfg, password, psk
@@ -309,8 +310,11 @@ def _systemd_argv(unit, seconds, paths):
               '-p', f'RuntimeMaxSec={seconds}s', '-p', f'TimeoutStopSec={scaled(4)}s', '-p', 'KillMode=control-group',
               '-p', 'LimitCORE=0', '-p', 'UMask=0077', '-p', 'StandardOutput=journal', '-p', 'StandardError=journal')
     if unit == IPSEC_UNIT:
-        return (*common, '--setenv=STRONGSWAN_CONF='+paths['strongswan'], '/usr/lib/ipsec/starter',
-                '--daemon', 'charon', '--nofork', '--conf', paths['ike'])
+        # The manager imports the sealed inputs before exec. Charon opens only
+        # its unit-local credentials, never the fixture worker's /proc/fd paths.
+        credentials = tuple(item for key,name in IPSEC_CREDENTIAL_FILES for item in ('-p', f'LoadCredential={name}:{paths[key]}'))
+        return (*common, *credentials, f'--setenv=STRONGSWAN_CONF={IPSEC_CREDS/"strongswan.conf"}', '/usr/lib/ipsec/starter',
+                '--daemon', 'charon', '--nofork', '--conf', str(IPSEC_CREDS/'ipsec.conf'))
     return (*common, '/usr/sbin/xl2tpd', '-D', '-c', paths['xl2tp'], '-p', str(WORK/'pid'), '-C', str(WORK/'control'))
 
 
