@@ -24,6 +24,47 @@ import vm_prepare as prep
 
 
 class PanelHttpDiagnostics(unittest.TestCase):
+    def test_stage_trace_keeps_exit_and_caps_xray_stderr(self):
+        src = (l.REPO/'src/services/rebuildTransport.js').read_bytes()
+        trace = getattr(panel, 'stage_trace_source', lambda raw: raw)(src)
+        self.assertTrue(b'[TESTB_REBUILD_STAGE]' in trace)
+        code = trace.split(b'    async function check(',1)[1].split(b'    let membershipPhase=',1)[0]
+        stage = trace.split(b'    async function stagePair(',1)[1].split(b'    let networkProof;',1)[0]
+        # Keep the real check, stagePair and its shell. Substitute only the
+        # remote command transport and Xray executable with isolated controls.
+        script = b'''const fs=require('node:fs');const cp=require('node:child_process');
+const root=process.argv[2], paths={main:root+'/config.json'}, services={main:'xray'};
+const file=root+'/staged', temp=()=>file, authority=undefined, node={name:'A'};
+const staged=new Map(), profileBytes=JSON.stringify, profileSha256=()=> 'fixture';
+const fail=code=>Object.assign(new Error(code),{code}),writerFenceDetail=()=>undefined;
+let kind,attemptedStage;
+async function run(command, options, write, onExec) {
+  onExec(false);
+  if(command.startsWith('systemctl show -p LoadState'))return {code:0,stderr:'',stdout:'loaded'};
+  if(command.startsWith('systemctl show -p ExecStart'))return {code:0,stderr:'',stdout:'path=/usr/local/bin/xray ; -config '+paths.main+' ;'};
+  const native=command.replace('/usr/local/bin/xray run -test -config '+file,
+     kind==='bad' ? "node -e 'process.stderr.write(\\\"x\\\".repeat(2200));process.exit(7)'" : '/bin/true');
+  const result=cp.spawnSync('/bin/sh',['-c',native],{input:options.stdin,encoding:'utf8'});
+  return {code:result.status,stderr:result.stderr,stdout:result.stdout};
+}
+async function check(''' + code + b'async function stagePair(' + stage + b'''
+(async()=>{const pair=[{profile:'main',config:{inbounds:[],outbounds:[]}}];
+for (kind of ['bad','collision','good']) {
+  if (kind==='good') fs.unlinkSync(file);
+  try {await stagePair(pair); console.log('ok');} catch(e) {console.log(e.code);}
+}})().catch(e=>{console.error(e);process.exitCode=1;});
+'''
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'stage.cjs'
+            path.write_bytes(script)
+            result=sp.run([seed.INPUTS['bin/node'],path,d],capture_output=True,check=True,timeout=6)
+        self.assertEqual(result.stdout.splitlines(), [b'REBUILD_NODE_COMMAND_FAILED',b'REBUILD_NODE_COMMAND_FAILED',b'ok'])
+        rows=[json.loads(x.split(b'[TESTB_REBUILD_STAGE] ',1)[1]) for x in result.stderr.splitlines()]
+        self.assertEqual([(r['role'],r['profile'],r['step'],r['exit']) for r in rows],
+                         [('A','main','xray-test',7),('A','main','write',2),('A','main','xray-test',0)])
+        self.assertEqual(len(rows[0]['stderr'].encode()), 2048)
+        self.assertTrue(rows[0]['stderrTruncated']); self.assertIsNone(rows[1]['stderr'])
+
     def test_disposable_rebuild_trace_preserves_the_reply_and_source_line_numbers(self):
         with tempfile.TemporaryDirectory() as d:
             app = Path(d)

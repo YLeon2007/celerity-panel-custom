@@ -654,6 +654,7 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
                     need(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and stat.S_IMODE(st.st_mode) == 0o444 and
                          [st.st_size, digest(path)] == manifest['files'][name], 'PANEL_ACTIVATION_AGENT_KIT')
                 panel.install_rebuild_trace(Path('/app'))
+                panel.install_stage_trace(Path('/app'))
                 options['exercise'] = exercise
                 options['exercise_environment'] = {'CC_AGENT_OFFLINE_KIT_DIR': str(AGENT_KIT_ROOT),
                     'C3_REBUILD_L2TP_INSTALL_ENABLED': 'true', 'C3_REBUILD_SIMPLE_FORK_PROBES':

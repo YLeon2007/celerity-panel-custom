@@ -54,7 +54,10 @@ HTTP_ERROR_PRIVATE = re.compile(
     r'cookie|csrf(?:Token)?|connect\.sid|token)\s*["\']?\s*[:=]\s*\S', re.I)
 HTTP_ERRORS: ContextVar[tuple[Callable[[bytes], None], list[str]] | None] = ContextVar('panel_http_errors', default=None)
 REBUILD_TRACE_MARKER = b'[WARN] [TESTB_REBUILD_REFUSAL] '
+STAGE_TRACE_MARKER = b'[WARN] [TESTB_REBUILD_STAGE] '
+TRACE_MARKERS = (REBUILD_TRACE_MARKER, STAGE_TRACE_MARKER)
 REBUILD_TRACE_ROUTE = 'src/routes/cascadeRebuild.js'
+STAGE_TRACE_ROUTE = 'src/services/rebuildTransport.js'
 REBUILD_TRACE_ANCHOR = b"        const rawCode=errorField(e,'code');"
 # Inject into the disposable P export only, after the stock archive checks.
 # Keep the original line number and avoid the product's WebSocket log stream.
@@ -73,6 +76,31 @@ REBUILD_TRACE = rb'''
             routeSha256: '__TESTB_ROUTE_SHA256__',
         }));
     } catch { /* Diagnostics cannot change the stock refusal or reply. */ }
+'''
+STAGE_CALL = b'''            await check(`set -eu; umask 077; test ! -L ${dir}; test ! -L ${path}; ${layout}; (set -C; cat > ${file}); /usr/local/bin/xray run -test -config ${file} >/dev/null 2>&1`,bytes,true,account);'''
+STAGE_TRACE = rb'''
+    let gotStageResult=false;
+    const reportStage = result => {
+        gotStageResult=true;
+        try {
+            const raw = typeof result?.stderr==='string' ? result.stderr : '';
+            const match = /\nTESTB_STAGE:(paths|layout|write|xray-test):([0-9]{1,3})\n$/.exec(raw);
+            const exit = Number.isInteger(result?.code) ? result.code : null;
+            const step = match && Number(match[2])===exit ? match[1] : 'ssh-or-guard';
+            const text = step==='xray-test' ? raw.slice(0,match.index) : null;
+            const sensitive = /-----BEGIN [^-\n]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+\S|\b(?:password|psk|privateKey|secret|cookie|token|authorization)\s*["']?\s*[:=]\s*\S|\b(?:vless|vmess|trojan|ss):\/\//i;
+            const payload = text===null ? null : Buffer.from(sensitive.test(text) ? '[redacted]' : text);
+            const stderr = payload===null ? null : new TextDecoder().decode(payload.subarray(0,2048),{stream:true});
+            console.warn('[WARN] [TESTB_REBUILD_STAGE] '+JSON.stringify({
+                role: ({'10.77.57.2':'P','10.77.57.3':'R1','10.77.57.4':'R2','10.77.57.5':'A','10.77.57.6':'B'})[node.ip]
+                   ?? (/^(P|R1|R2|A|B)$/.test(node.name) ? node.name : null),
+                profile,account,step,exit,stderr,stderrTruncated:payload!==null && payload.length>2048,
+            }));
+        } catch { /* A diagnostic never changes the staging result. */ }
+    };
+    try {
+        await check(`set -eu; umask 077; step=paths; trap 'rc=$?; printf "\\nTESTB_STAGE:%s:%s\\n" "$step" "$rc" >&2; exit "$rc"' 0; test ! -L ${dir}; test ! -L ${path}; step=layout; ${layout}; step=write; (set -C; cat > ${file}); step=xray-test; /usr/local/bin/xray run -test -config ${file} >/dev/null`,bytes,true,account,undefined,reportStage);
+    } catch (error) { if(!gotStageResult)reportStage(null); throw error; }
 '''
 LOG_LINES = 200
 LOG_LIMIT = 64 * 1024
@@ -185,16 +213,39 @@ def unpack(media, runtime, app=None, *, check=lambda: None, progress=lambda _: N
         return plan
 
 
-def install_rebuild_trace(app):
-    route = app / REBUILD_TRACE_ROUTE
+def read_trace_source(app, relative):
+    route = app / relative
     st = route.lstat()
     need(route.resolve() == route and stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and
          0 < st.st_size <= 256*1024, 'PANEL_TEST_TRACE_ROUTE')
-    raw = route.read_bytes()
+    return route, route.read_bytes()
+
+
+def stage_trace_source(raw):
+    replace = (
+        (b'    async function check(command,stdin,write=false,account=false,onExec) {',
+         b'    async function check(command,stdin,write=false,account=false,onExec,testbResult) {'),
+        (b'        // This refusal only describes this command, not earlier Apply effects.',
+         b'        testbResult?.(result); // This refusal only describes this command, not earlier Apply effects.'),
+        (STAGE_CALL, b'            '+b' '.join(line.strip() for line in STAGE_TRACE.splitlines()).strip()),
+    )
+    for before, after in replace:
+        need(raw.count(before) == 1, 'PANEL_TEST_STAGE_ANCHOR')
+        raw = raw.replace(before, after, 1)
+    return raw
+
+
+def install_rebuild_trace(app):
+    route, raw = read_trace_source(app, REBUILD_TRACE_ROUTE)
     need(raw.count(REBUILD_TRACE_ANCHOR) == 1 and REBUILD_TRACE_MARKER not in raw, 'PANEL_TEST_TRACE_ANCHOR')
     code = b' '.join(line.strip() for line in REBUILD_TRACE.splitlines()).strip()
     code = code.replace(b'__TESTB_ROUTE_SHA256__', hashlib.sha256(raw).hexdigest().encode('ascii'))
     route.write_bytes(raw.replace(REBUILD_TRACE_ANCHOR, REBUILD_TRACE_ANCHOR+b' '+code, 1))
+
+
+def install_stage_trace(app):
+    route, raw = read_trace_source(app, STAGE_TRACE_ROUTE)
+    route.write_bytes(stage_trace_source(raw))
 
 
 def listeners(ports):
@@ -682,9 +733,9 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
                 except (OSError, RuntimeError, ValueError):
                     # Log export must never erase the original refusal or skip reaping.
                     pass
-        if code and not cancelled() and stage == 'EXERCISE' and report_log is not None:
+        if not cancelled() and stage == 'EXERCISE' and report_log is not None:
             try:
-                report_log('panel', log_tail(state/'panel.log', private, prefix=REBUILD_TRACE_MARKER))
+                report_log('panel', log_tail(state/'panel.log', private, prefix=TRACE_MARKERS))
             except (OSError, RuntimeError, ValueError):
                 pass
         progress('CLEANUP')

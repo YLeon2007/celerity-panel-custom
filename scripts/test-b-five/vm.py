@@ -825,6 +825,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
     proof_count = 0
     http_seq = 0
     exported_logs = set()
+    exercise_log = False
     evidence_root = WORK/'native-evidence'
     if activation is not None:
         evidence_root.mkdir(mode=0o700)
@@ -867,7 +868,8 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                 l.need(name != 'health-ps' or progress['phase'] == 'HEALTH', 'VM_PANEL_PS_PHASE')
                 if progress['phase'] == 'EXERCISE':
                     l.need(activation is not None and name == 'panel' and
-                           all(row.startswith(panel_runtime.REBUILD_TRACE_MARKER) for row in raw.splitlines()), 'VM_PANEL_TRACE_LOG')
+                           all(row.startswith(panel_runtime.TRACE_MARKERS) for row in raw.splitlines()), 'VM_PANEL_TRACE_LOG')
+                    exercise_log = True
                 l.need(name not in exported_logs, 'VM_PANEL_LOG_REPLAY')
                 exported_logs.add(name)
                 fd = os.open(name+'.log', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
@@ -924,7 +926,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
     progress['pending'] = False
     reply = decode_panel(line)
     check_panel(reply, plan, rows['P']['boot'], nonce)
-    l.need(not exported_logs or reply['status'] == 'HOLD', 'VM_PANEL_LOG_WITH_READY')
+    l.need(not exported_logs or exercise_log or reply['status'] == 'HOLD', 'VM_PANEL_LOG_WITH_READY')
     l.need(reply['status'] != panel_runtime.READY or tuple(phases) == catalogue, 'VM_PANEL_PHASE_ROSTER')
     if activation is not None:
         l.save(WORK/'activation-receipt.json', {**joined, 'atNs': time.monotonic_ns()})
