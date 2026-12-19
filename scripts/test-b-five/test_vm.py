@@ -210,6 +210,10 @@ wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payl
           'commands':{name:{'exit':0,'stdout':'fixture','stderr':'','truncated':False}
                       for name in ('show','kernelDenied','journalUnit','journalStock','ipLink','xl2tpdRunDir')},
           'kernel':{'pppDevice':True,'modules':{'l2tp_ppp':True},'pidsEvents':{'root':0}}})
+    from vm_guest import IKE_SNAPSHOT_COMMANDS
+    keep({'kind':'fork-ppp-ike','reason':'FORK_PPP_DEADLINE','sides':{role:{'boot':context.roles[role]['boot'],
+          'error':None,'commands':{name:{'exit':0,'stdout':'a'*cap,'stderr':'','truncated':False}
+                                  for name,cap in IKE_SNAPSHOT_COMMANDS.items()}} for role in ('P','R1')}})
     raise RuntimeError('SIMPLE_FORK_BASELINE_TEST_WITHOUT_NATIVE')
 '''
         child_source = '''import json, os, pathlib, sys, types
@@ -271,6 +275,11 @@ emit(g.serial_frame('PANEL',{'nonce':nonce,'boot':data['roles']['P']['boot'],
                     failure_receipt = root/'fork-ppp-unit.json'
                     self.assertEqual(l.load(failure_receipt)['unit'], 'c3-testb-lac-ipsec.service')
                     self.assertEqual(failure_receipt.stat().st_mode & 0o777, 0o600)
+                    ike_file = root/'fork-ppp-ike.json'
+                    self.assertGreater(ike_file.stat().st_size, guest.SERIAL_LIMIT)
+                    self.assertEqual(l.load(root/'fork-ppp-ike-fabric.json')['snapshotSha256'], l.digest(ike_file))
+                    self.assertEqual({k:v['boot'] for k,v in l.load(ike_file)['sides'].items()},
+                                     {k:rows[k]['boot'] for k in ('P','R1')})
                     with self.assertRaisesRegex(l.Hold, 'VM_FAULT_LISTENER_EVIDENCE'):
                         vm.check_listener_evidence({**bridge.spent[0], 'listenerProofSha256':bridge.spent[1]['listenerProofSha256']},
                                                    root/'native-evidence')

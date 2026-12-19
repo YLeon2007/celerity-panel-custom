@@ -23,7 +23,7 @@ import launcher as l
 from vm_timing import KVM, environment as timing_env, kvm_rw, scaled
 from vm_fabric import Fabric, MAX_CUT_SECONDS, TEST_TUNNEL_PORTS, mac
 from vm_guest import (EVIDENCE_COUNT, LOG_CHUNK, MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT, SEED_SERVICE,
-                      evidence_bytes, r1_baseline_fields, serial_frame, timing_fields)
+                      check_evidence, evidence_bytes, r1_baseline_fields, serial_frame, timing_fields)
 import vm_panel as panel_runtime
 import vm_panel_seed as panel_seed
 import vm_prepare as prep
@@ -596,7 +596,7 @@ def receive_panel_log(first, nonce, next_line, *, http_seq=None):
     tag = 'PANEL_LOG' if http_seq is None else 'PANEL_HTTP_ERROR'
     name, count, sha = (first.get(k) for k in ('name', 'count', 'sha256'))
     limit = panel_runtime.LOG_LIMIT if http_seq is None else panel_runtime.HTTP_ERROR_LIMIT
-    l.need((name in ('panel', 'bootstrap', 'health-ps') if http_seq is None else name == str(http_seq)) and
+    l.need((name in ('panel', 'bootstrap', 'health-ps', 'fork-ppp-ike') if http_seq is None else name == str(http_seq)) and
            type(count) is int and 1 <= count <= (limit + LOG_CHUNK - 1) // LOG_CHUNK and
            type(sha) is str and re.fullmatch(r'[a-f0-9]{64}', sha), 'VM_PANEL_LOG_HEADER')
     raw = bytearray()
@@ -870,13 +870,23 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                 l.need(progress['phase'] in ('BOOTSTRAP', 'HEALTH', 'EXERCISE'), 'VM_PANEL_LOG_PHASE')
                 name, raw = receive_panel_log(decode_frame(line, 'PANEL_LOG'), nonce, lambda: serial_line(portal, deadline))
                 l.need(name != 'health-ps' or progress['phase'] == 'HEALTH', 'VM_PANEL_PS_PHASE')
-                if progress['phase'] == 'EXERCISE':
+                l.need(name not in exported_logs, 'VM_PANEL_LOG_REPLAY')
+                if name == 'fork-ppp-ike':
+                    l.need(activation is not None and bridge is not None and progress['phase'] == 'EXERCISE' and
+                           check_evidence(hashlib.sha256(raw).hexdigest(), raw) == name, 'VM_IKE_SNAPSHOT')
+                    assert bridge is not None
+                    data = json.loads(raw)
+                    l.need(all(data['sides'][role]['boot'] == rows[role]['boot'] for role in ('P','R1')),
+                           'VM_IKE_SNAPSHOT_BOOT')
+                    l.save(WORK/'fork-ppp-ike-fabric.json', {'nonce':nonce, 'snapshotSha256':hashlib.sha256(raw).hexdigest(),
+                         'atNs':time.monotonic_ns(), 'udp':bridge.fabric.ike_snapshot()})
+                elif progress['phase'] == 'EXERCISE':
                     l.need(activation is not None and name == 'panel' and
                            all(row.startswith(panel_runtime.TRACE_MARKERS) for row in raw.splitlines()), 'VM_PANEL_TRACE_LOG')
                     exercise_log = True
-                l.need(name not in exported_logs, 'VM_PANEL_LOG_REPLAY')
                 exported_logs.add(name)
-                fd = os.open(name+'.log', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+                fd = os.open(name+('.json' if name == 'fork-ppp-ike' else '.log'),
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
                 with os.fdopen(fd, 'wb') as out:
                     out.write(raw)
                     out.flush()

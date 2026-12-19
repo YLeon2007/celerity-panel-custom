@@ -12,6 +12,7 @@ R1 continuity window. On HOLD do not replay or send panel recovery/cleanup;
 the original owner disposes the guests. No CLI or host dispatch entry point.
 """
 from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import base64
 import errno
@@ -601,6 +602,11 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
             try:
                 _wait(ike_end, gate, lambda: _ipsec_ready(ike_end), bool)
             except Hold as fault:
+                if retain is not None and str(fault) == 'FORK_PPP_DEADLINE':
+                    try:
+                        _ike_timeout_snapshot(prep, min(deadline,time.monotonic()+scaled(23)), private, retain)
+                    except (RuntimeError,OSError,ValueError,sp.SubprocessError):
+                        record({'kind':'fork-ppp-ike-diagnostic-unavailable'})
                 diagnose(IPSEC_UNIT, fault)
                 raise
             start(XL_UNIT)
@@ -785,6 +791,116 @@ print(json.dumps(dict(nonce=nonce,units=units,pending=pending,ikeNative=ike_nati
                       ensureUnitSha256=hashlib.sha256(ensure.UNIT).hexdigest(), seedService=seed, managerJobs=manager_jobs)))
 ''')
 _R1_UNIT_DIAG = _R1_IDENTITY + _R1_DIAG_BODY
+
+
+_IKE_PROBE = f'caps = {vm_guest.IKE_SNAPSHOT_COMMANDS!r}\n' + r'''
+import json, os, re, subprocess, sys
+from pathlib import Path
+from vm_timing import scaled
+role, expected_boot = sys.argv[1:3]
+assert role in ('P','R1') and Path('/proc/sys/kernel/random/boot_id').read_text().strip() == expected_boot
+options = json.loads(sys.stdin.buffer.read(4096))
+private = options.get('private',[])
+base = options.get('nftRoot')
+assert role == 'P' or not (private or base)
+assert base is None or re.fullmatch(r'/run/c3-testb/ike-nft-[a-z0-9_]+',base)
+journal = ('/usr/bin/journalctl','-b','--no-pager','-q','-o','short-monotonic','-n','120')
+argvs = dict(statusall=('/usr/sbin/ipsec','statusall'),
+             journal=(*journal,'-u','strongswan-starter.service','-u','c3-testb-lac-ipsec.service'),
+             nft=((base or '')+'/usr/sbin/nft','-a','list','ruleset'),
+             xfrmState=('/usr/sbin/ip','-s','xfrm','state','list','nokeys'),
+             xfrmPolicy=('/usr/sbin/ip','-s','xfrm','policy','list'),
+             ssUdp=('/usr/bin/ss','-uanp','( sport = :500 or sport = :4500 or dport = :500 or dport = :4500 )'),
+             kernelDenied=(*journal,'-k','--grep=DENIED'))
+
+def sanitize(raw, cap):
+    text = raw.decode('utf-8','replace')
+    for secret in private:
+        if secret:
+            text = text.replace(secret, '[redacted]')
+    text = re.sub(r'[^\x20-\x7e\n]', '?', text)
+    lines = []
+    for line in text.split('\n'):
+        if re.search(r'(?i)\b(?:password|psk|authorization|cookie|private key)\s*(?:[=:]|literal\b)|-----BEGIN', line):
+            line = '[redacted]'
+        elif re.match(r'^\s*(?:auth(?:-trunc)?|enc|aead)\s', line):
+            line = re.sub(r'(?i)\b0x[0-9a-f]+\b','[redacted]',line)
+        lines.append(line)
+    text = '\n'.join(lines)
+    return text[-cap:], len(text)>cap
+
+commands = {}
+for key, argv in argvs.items():
+    env = {'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C','HOME':'/root'}
+    if key == 'nft' and base:
+        env['LD_LIBRARY_PATH'] = base+'/usr/lib/x86_64-linux-gnu'
+    try:
+        p = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(1.75))
+        out, a = sanitize(p.stdout, caps[key]); err, b = sanitize(p.stderr, 256)
+        commands[key] = {'exit':p.returncode,'stdout':out,'stderr':err,'truncated':a or b}
+    except (OSError, subprocess.SubprocessError):
+        commands[key] = {'exit':None,'stdout':'','stderr':'','truncated':False}
+print(json.dumps(dict(boot=expected_boot, commands=commands, error=None), separators=(',',':')))
+'''
+_R1_IKE_PROBE = _R1_IDENTITY + r'''
+assert len(sys.argv) == 4
+sys.argv[1:] = ['R1',boot]
+''' + _IKE_PROBE
+
+
+@contextmanager
+def _p_nft_reader(prep, deadline):
+    # P deliberately does not install or start nftables. Reopen pinned
+    # Debian payloads only in private guest scratch to read the live ruleset.
+    if Path('/usr/sbin/nft').is_file():
+        yield None
+        return
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory(prefix='ike-nft-', dir=stock.RUN) as tmp:
+        try:
+            raw = stock.read_owned(LAC_ARCHIVE, 0o400, stock.MAX_ARCHIVE)
+            debs = stock.verified_debs(raw, prep.archive_sha256)
+            pins = {k:v for k,v in stock.PINS.items() if k not in stock.LAC_PINS}
+            files = stock.stage({k:debs[k] for k in pins}, Path(tmp), pins=pins)
+            for path in files:
+                _native(deadline, 2, '/usr/bin/dpkg-deb', '-x', path, tmp)
+        except (Hold, stock.Hold, OSError):
+            yield None  # still collect every other diagnostic independently
+        else:
+            yield tmp
+
+
+def _ike_timeout_snapshot(prep, deadline, private, retain):
+    def sample(role, boot):
+        try:
+            if role == 'P':
+                with _p_nft_reader(prep, deadline) as base:
+                    data = json.dumps({'private':private,'nftRoot':base}).encode()
+                    raw = _native(deadline, 18, '/usr/bin/python3', '-IBu', '-c', embed(_IKE_PROBE.encode()).decode(), role, boot,
+                                  data=data, env={**stock.ENV, **timing_env()})
+            else:
+                args = ['/usr/bin/env', f'TCG_SLOWDOWN={scaled(1)}','/usr/bin/python3','-IBu','-c',
+                        embed(_R1_IKE_PROBE.encode()).decode(),uuid4().hex,boot,prep.r_dmi]
+                raw = _native(deadline, 18, *vm_guest.ssh_argv('R1'), 'exec '+shlex.join(args), env=vm_guest.ENV, data=b'{}')
+            result = json.loads(raw)
+            need(type(result) is dict and result.get('boot') == boot, 'IKE_OBSERVER')
+            return result
+        except (Hold, OSError, ValueError, TypeError):
+            return {'boot':boot,'commands':{},'error':'OBSERVER_UNAVAILABLE'}
+
+    with ThreadPoolExecutor(max_workers=2) as tasks:
+        p = tasks.submit(sample,'P',prep.p_boot)
+        r = tasks.submit(sample,'R1',prep.r_boot)
+        receipt = {'kind':'fork-ppp-ike','reason':'FORK_PPP_DEADLINE','sides':{'P':p.result(),'R1':r.result()}}
+    raw = json.dumps(receipt,sort_keys=True,separators=(',',':')).encode()
+    if len(raw) > vm_guest.EVIDENCE_MAX:
+        for side in receipt['sides'].values():
+            for command in side['commands'].values():
+                if len(command['stdout']) > 768:
+                    command['stdout'] = command['stdout'][-768:]
+                    command['truncated'] = True
+        raw = json.dumps(receipt,sort_keys=True,separators=(',',':')).encode()
+    retain(stock.sha(raw),raw)
 
 
 def _direct_unit_sources(app=Path('/app')):

@@ -149,6 +149,25 @@ class CompileTest(unittest.TestCase):
 
 
 class NativeBoundaryTest(unittest.TestCase):
+    def test_ike_observer_keeps_nokeys_and_redacts_snapshots(self):
+        from io import TextIOWrapper, BytesIO, StringIO
+        private = 'b'*32
+        boot = '12345678-1234-4234-8234-123456789abc'
+        out = StringIO()
+        with (patch.object(sys,'argv',['collector','P',boot]), patch.object(Path,'read_text',return_value=boot),
+              patch.object(sys,'stdin',TextIOWrapper(BytesIO(json.dumps({'private':[private]}).encode()))),
+              patch.object(sys,'stdout',out), patch.object(subprocess,'run',return_value=subprocess.CompletedProcess(
+                  [],0,f'value {private}\n    enc cbc(aes) 0xdeadbeef\n'.encode(),b'')) as native):
+            exec(ppp._IKE_PROBE, {})
+        commands = [c.args[0] for c in native.call_args_list]
+        self.assertIn(('/usr/sbin/ip','-s','xfrm','state','list','nokeys'), commands)
+        self.assertIn(('/usr/sbin/nft','-a','list','ruleset'), commands)
+        self.assertIn(('--no-pager','-q','-o','short-monotonic','-n','120','-k','--grep=DENIED'), [c[2:] for c in commands])
+        payload = json.loads(out.getvalue())
+        self.assertEqual(set(payload['commands']),set(vm_guest.IKE_SNAPSHOT_COMMANDS))
+        self.assertNotIn(private,out.getvalue())
+        self.assertNotIn('0xdeadbeef',out.getvalue())
+
     def test_lac_start_refusal_retains_fixed_local_diagnostics_without_credentials(self):
         private = ('e'*32, 'f'*32)
         retained = []
@@ -243,6 +262,7 @@ class NativeBoundaryTest(unittest.TestCase):
             patch.object(ppp,'_native',side_effect=native), patch.object(ppp,'_service',return_value=identity),
             patch.object(ppp,'_wait',side_effect=wait),
             patch.object(ppp,'_lac_start_diagnostic',capture),
+            patch.object(ppp,'_ike_timeout_snapshot') as ike_capture,
         ):
             with self.assertRaisesRegex(ppp.Hold,'DEADLINE'):
                 with ppp._dial(SimpleNamespace(p_boot='p',p_dmi='p'),lambda:None,time.monotonic()+80,
@@ -253,6 +273,7 @@ class NativeBoundaryTest(unittest.TestCase):
         self.assertIn('--unit='+ppp.IPSEC_UNIT, systemd[0])
         self.assertIn((ppp.SYSTEMCTL,'--no-ask-password','stop',ppp.IPSEC_UNIT), calls)
         capture.assert_called_once()
+        ike_capture.assert_called_once()
         self.assertEqual(capture.call_args.args[:2], (ppp.IPSEC_UNIT,'FORK_PPP_DEADLINE'))
         self.assertLess(calls.index(('diagnostic',)), calls.index((ppp.SYSTEMCTL,'--no-ask-password','stop',ppp.IPSEC_UNIT)))
         self.assertFalse(any('connect-lac' in argv for argv in calls))

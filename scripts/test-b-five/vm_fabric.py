@@ -40,6 +40,8 @@ class Fabric:
         self._by_mac = {m: r for r, m in self._mac.items()}
         self._ip = {r: socket.inet_aton(ip) for r, ip in l.ROLES.items()}
         self._counts = {r: dict(rx=0, tx=0, rejected=0, undelivered=0) for r in l.ROLES}
+        self._ike = {f'{a}>{b}': {str(p): {'forwarded':0, 'undelivered':0} for p in (500,4500)}
+                     for a,b in (('P','R1'),('R1','P'))}
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._error = None
@@ -153,12 +155,35 @@ class Fabric:
             for role in targets:
                 if dst != b'\xff'*6 and self._cut_packet(src, role, packet):
                     continue
+                ike = self._ike_counter(src, role, packet) if dst != b'\xff'*6 else None
                 try:
                     self._ports[role].send(packet)
                 except (BlockingIOError, ConnectionRefusedError):
                     self._counts[role]['undelivered'] += 1
+                    if ike is not None:
+                        ike['undelivered'] += 1
                 else:
                     self._counts[role]['tx'] += 1
+                    if ike is not None:
+                        ike['forwarded'] += 1
+
+    def _ike_counter(self, src, dst, packet):
+        counters = self._ike.get(f'{src}>{dst}')
+        ip = packet[14:]
+        if (counters is None or packet[12:14] != b'\x08\x00' or len(ip) < 28 or ip[0] >> 4 != 4 or
+                ip[9] != 17 or ip[12:20] != self._ip[src]+self._ip[dst] or int.from_bytes(ip[6:8],'big') & 0x3fff):
+            return None
+        offset, total = (ip[0] & 15)*4, int.from_bytes(ip[2:4], 'big')
+        if not 20 <= offset <= total-8 or total > len(ip):
+            return None
+        if not 8 <= int.from_bytes(ip[offset+4:offset+6],'big') <= total-offset:
+            return None
+        return counters.get(str(int.from_bytes(ip[offset+2:offset+4],'big')))
+
+    def ike_snapshot(self):
+        with self._lock:
+            self._check_switch()
+            return {way:{port:dict(row) for port,row in ports.items()} for way,ports in self._ike.items()}
 
     def _check_switch(self):
         l.need(self._error is None and self._thread.is_alive() and not self._stop.is_set(), 'FABRIC_SWITCH_STOPPED')

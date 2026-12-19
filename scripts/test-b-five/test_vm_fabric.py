@@ -20,10 +20,27 @@ def frame(source, target, protocol=b'\x08\x00'):
 def ipv4(source, target, sport, dport, proto=6, fragment=0, source_ip=None):
     head = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 40, 7, fragment, 64, proto, 0,
                        socket.inet_aton(source_ip or l.ROLES[source]), socket.inet_aton(l.ROLES[target]))
-    return frame(source, target)[:14] + head + struct.pack('!HH8xB7x', sport, dport, 0x50)
+    payload = struct.pack('!HHHH12x', sport, dport, 20, 0) if proto == 17 else struct.pack('!HH8xB7x', sport, dport, 0x50)
+    return frame(source, target)[:14] + head + payload
 
 
 class FabricTests(unittest.TestCase):
+    def test_ike_udp_crosses_fixed_pair_and_is_counted_separately(self):
+        with Fabric() as fabric, fabric.take('P') as p, fabric.take('R1') as r, fabric.take('A') as a:
+            for endpoint in (p,r,a):
+                endpoint.settimeout(.5)
+            for a_end,b_end,source,target,port in ((p,r,'P','R1',500),(r,p,'R1','P',4500),(p,a,'P','A',500)):
+                pkt = ipv4(source,target,port,port,proto=17)
+                a_end.send(pkt)
+                self.assertEqual(b_end.recv(2048),pkt)
+            tcp = ipv4('P','R1',500,500,proto=6)
+            p.send(tcp)
+            self.assertEqual(r.recv(2048),tcp)
+            self.assertEqual(fabric.ike_snapshot(),{
+                'P>R1':{'500':{'forwarded':1,'undelivered':0},'4500':{'forwarded':0,'undelivered':0}},
+                'R1>P':{'500':{'forwarded':0,'undelivered':0},'4500':{'forwarded':1,'undelivered':0}},
+            })
+
     def test_three_independent_tcp_carrier_cuts_leave_control_paths_and_restore(self):
         with Fabric() as fabric:
             ends = {r: fabric.take(r) for r in l.ROLES}
