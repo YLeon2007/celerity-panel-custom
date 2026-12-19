@@ -214,6 +214,14 @@ wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payl
     keep({'kind':'fork-ppp-ike','reason':'FORK_PPP_DEADLINE','sides':{role:{'boot':context.roles[role]['boot'],
           'error':None,'commands':{name:{'exit':0,'stdout':'a'*cap,'stderr':'','truncated':False}
                                   for name,cap in IKE_SNAPSHOT_COMMANDS.items()}} for role in ('P','R1')}})
+    from vm_guest import PPP_SNAPSHOT_COMMANDS
+    keep({'kind':'fork-ppp-ppp','reason':'FORK_PPP_CONTROL_FIFO','sides':{role:{'boot':context.roles[role]['boot'],
+          'error':None,'commands':{name:{'exit':0,'stdout':'b'*cap,'stderr':'','truncated':False}
+                                  for name,cap in PPP_SNAPSHOT_COMMANDS.items()}} for role in ('P','R1')}})
+    frame = {'file':'vm_fork_ppp.py','function':'fifo','line':7}
+    keep({'kind':'fork-ppp-failure','primary':{'code':'FORK_PPP_CONTROL_FIFO','frame':frame,'unit':None,'state':None},
+          'cleanup':[{'code':'FORK_PPP_UNIT_STOP_UNVERIFIED','frame':dict(frame,function='stop'),
+                      'unit':'c3-testb-lac-xl2tpd.service','state':{'ActiveState':'failed','Job':''}}]})
     raise RuntimeError('SIMPLE_FORK_BASELINE_TEST_WITHOUT_NATIVE')
 '''
         child_source = '''import json, os, pathlib, sys, types
@@ -272,7 +280,7 @@ emit(g.serial_frame('PANEL',{'nonce':nonce,'boot':data['roles']['P']['boot'],
                     self.assertEqual(len(bridge.receipts), 3)
                     self.assertIsNone(fabric._cut)
                     self.assertEqual(len(list((root/'native-evidence').iterdir())), 4)
-                    failure_receipt = root/'fork-ppp-unit.json'
+                    failure_receipt = root/'fork-ppp-start-unit.json'
                     self.assertEqual(l.load(failure_receipt)['unit'], 'c3-testb-lac-ipsec.service')
                     self.assertEqual(failure_receipt.stat().st_mode & 0o777, 0o600)
                     ike_file = root/'fork-ppp-ike.json'
@@ -280,6 +288,16 @@ emit(g.serial_frame('PANEL',{'nonce':nonce,'boot':data['roles']['P']['boot'],
                     self.assertEqual(l.load(root/'fork-ppp-ike-fabric.json')['snapshotSha256'], l.digest(ike_file))
                     self.assertEqual({k:v['boot'] for k,v in l.load(ike_file)['sides'].items()},
                                      {k:rows[k]['boot'] for k in ('P','R1')})
+                    ppp_file = root/'fork-ppp-unit.json'
+                    self.assertGreater(ppp_file.stat().st_size, guest.SERIAL_LIMIT)
+                    self.assertEqual(l.load(ppp_file)['reason'], 'FORK_PPP_CONTROL_FIFO')
+                    self.assertEqual(l.load(root/'fork-ppp-failure.json')['cleanup'][0]['state']['Job'], '')
+                    caller = root/'fake-outer'
+                    (caller/'vm').mkdir(parents=True)
+                    (caller/'vm'/'fork-ppp-failure.json').write_bytes((root/'fork-ppp-failure.json').read_bytes())
+                    joined_failure = vm.failure_receipt(caller,'FORK_PPP_UNIT_STOP_UNVERIFIED',[])
+                    self.assertEqual(joined_failure['error'], 'FORK_PPP_CONTROL_FIFO')
+                    self.assertEqual([err['code'] for err in joined_failure['cleanup']], ['FORK_PPP_UNIT_STOP_UNVERIFIED'])
                     with self.assertRaisesRegex(l.Hold, 'VM_FAULT_LISTENER_EVIDENCE'):
                         vm.check_listener_evidence({**bridge.spent[0], 'listenerProofSha256':bridge.spent[1]['listenerProofSha256']},
                                                    root/'native-evidence')

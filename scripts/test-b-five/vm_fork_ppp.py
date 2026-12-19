@@ -28,6 +28,7 @@ import shlex
 import stat
 import subprocess as sp
 import time
+import traceback
 from uuid import uuid4
 
 import r1_ppp as observer
@@ -575,6 +576,67 @@ def _read_p_link():
         return None
 
 
+def _lac_failure_item(exc, unit=None, state=None):
+    code = str(exc)
+    if re.fullmatch(r'PPP_[A-Z0-9_]{1,70}',code):
+        code = 'FORK_'+code
+    if not re.fullmatch(r'(?:FORK_PPP|SIMPLE_FORK|SUBSCRIBER|FORK_TRAFFIC|PANEL_ACTIVATION|R1)_[A-Z0-9_]+',code) or len(code)>80:
+        code = 'FORK_PPP_LOCAL_OR_OBSERVATION'
+    frames = traceback.extract_tb(exc.__traceback__)
+    f = next((f for f in reversed(frames) if f.name != 'need'), None)
+    frame = {'file':Path(f.filename).name,'function':f.name,'line':f.lineno} if f else {
+        'file':'vm_fork_ppp.py','function':'_lac_unwind','line':0}
+    return {'code':code,'frame':frame,'unit':unit,'state':state}
+
+
+@contextmanager
+def _lac_unwind(stop, snapshot, stop_state, retain):
+    """Snapshot the primary fault before stopping any of the owned units."""
+    owned, cleanup = [], []
+    cause = None
+    primary = None
+    try:
+        yield lambda unit,identity: owned.append((unit,identity))
+    except BaseException as fault:
+        cause = fault
+        primary = _lac_failure_item(fault)
+        try:
+            snapshot(primary)
+        except Exception as diagnostic:
+            cleanup.append(_lac_failure_item(diagnostic))
+    finally:
+        for unit,identity in reversed(owned):
+            try:
+                stop(unit,identity)
+            except Exception as fault:
+                state = None
+                try:
+                    state = stop_state(unit)
+                except Exception:
+                    pass
+                item = _lac_failure_item(fault,unit,state)
+                if primary is None:
+                    primary, cause = item, fault
+                else:
+                    cleanup.append(item)
+        if primary is not None and retain is not None:
+            try:
+                raw = json.dumps({'kind':'fork-ppp-failure','primary':primary,'cleanup':cleanup},
+                                 separators=(',',':'),sort_keys=True).encode()
+                retain(stock.sha(raw),raw)
+            except Exception:
+                pass  # evidence transfer failure cannot replace the original refusal
+    if cause is not None:
+        raise cause.with_traceback(cause.__traceback__)
+
+
+def _lac_stop_state(unit):
+    raw = _native(time.monotonic()+scaled(3), 3, SYSTEMCTL, 'show','--no-pager','--all',
+                  '-p',','.join(vm_guest.LAC_STOP_KEYS),unit)
+    rows = dict(line.split('=',1) for line in raw.decode('ascii').splitlines() if '=' in line)
+    return {k:v for k,v in rows.items() if k in vm_guest.LAC_STOP_KEYS and re.fullmatch(r'[A-Za-z0-9_.,/@: -]{0,170}',v)}
+
+
 @contextmanager
 def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None):
     gate()
@@ -593,16 +655,21 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
     owned = {}
     private = (password, psk)
     ipsec_files = {}
+    in_ppp = False
+    def stop(unit, identity):
+        cutoff = time.monotonic()+scaled(9)
+        row = _service(cutoff, unit)
+        need(row['InvocationID'] == identity[0] and row['ControlGroup'] == identity[2], 'UNIT_OWNER_LOST')
+        _native(cutoff, 6, SYSTEMCTL, '--no-ask-password', 'stop', unit)
+        need(_inactive(cutoff, unit), 'UNIT_STOP_UNVERIFIED')
+
+    def primary_snapshot(item):
+        if in_ppp and retain is not None:
+            _ppp_failure_snapshot(prep, time.monotonic()+scaled(17), private, item['code'], retain)
+
     with _memconfigs(password, psk, stage=lambda cfg: ipsec_files.update(_stage_lac_ipsec(cfg))) as paths:
         del password, psk
-        with ExitStack() as running:
-            def stop(unit, identity):
-                cutoff = time.monotonic()+scaled(9)
-                row = _service(cutoff, unit)
-                need(row['InvocationID'] == identity[0] and row['ControlGroup'] == identity[2], 'UNIT_OWNER_LOST')
-                _native(cutoff, 6, SYSTEMCTL, '--no-ask-password', 'stop', unit)
-                need(_inactive(cutoff, unit), 'UNIT_STOP_UNVERIFIED')
-
+        with _lac_unwind(stop, primary_snapshot, _lac_stop_state, retain) as own:
             def diagnose(unit, fault):
                 if retain is not None:
                     try:
@@ -621,7 +688,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
                 except Hold as fault:
                     diagnose(unit, fault)
                     raise
-                running.callback(stop, unit, identity)
+                own(unit, identity)
                 owned[unit] = identity
                 record({'kind':'fork-ppp-lac-unit-ready','phase':phase})
 
@@ -637,6 +704,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
                         record({'kind':'fork-ppp-ike-diagnostic-unavailable'})
                 diagnose(IPSEC_UNIT, fault)
                 raise
+            in_ppp = True
             start(XL_UNIT)
             link_end = min(deadline, time.monotonic()+scaled(25))
             def fifo():
@@ -821,7 +889,8 @@ print(json.dumps(dict(nonce=nonce,units=units,pending=pending,ikeNative=ike_nati
 _R1_UNIT_DIAG = _R1_IDENTITY + _R1_DIAG_BODY
 
 
-_IKE_PROBE = f'caps = {vm_guest.IKE_SNAPSHOT_COMMANDS!r}\n' + r'''
+_IKE_PROBE = (f'caps = {vm_guest.IKE_SNAPSHOT_COMMANDS!r}\n'
+              f'ppp_caps = {vm_guest.PPP_SNAPSHOT_COMMANDS!r}\n' + r'''
 import json, os, re, subprocess, sys
 from pathlib import Path
 from vm_timing import scaled
@@ -840,6 +909,17 @@ argvs = dict(statusall=('/usr/sbin/ipsec','statusall'),
              xfrmPolicy=('/usr/sbin/ip','xfrm','policy','list','nosock'),
              ssUdp=('/usr/bin/ss','-uanp','( sport = :500 or sport = :4500 or dport = :500 or dport = :4500 )'),
              kernelDenied=(*journal,'-k','--grep=DENIED'))
+if options.get('ppp') is True:
+    assert base is None
+    caps = ppp_caps
+    j = (*journal[:-1],'150')
+    units = ('-u','xl2tpd.service','-u','c3-testb-lac-*.service') if role == 'P' else ('-u','xl2tpd.service')
+    control = ('/var/run/xl2tpd/l2tp-control', '/run/c3-testb/lac/control') if role == 'P' else ('/var/run/xl2tpd/l2tp-control',)
+    argvs = dict(journal=(*j,*units), pppdJournal=(*j,'-t','pppd'), pppLinks=('/usr/sbin/ip','-d','link','show','type','ppp'),
+                 ipAddr=('/usr/sbin/ip','addr'), control=('/usr/bin/stat','-c','%n %F mode=%a uid=%u gid=%g','--',*control),
+                 ssUdp=('/usr/bin/ss','-uanp','( sport = :1701 or dport = :1701 )'),
+                 xfrmState=('/usr/sbin/ip','-s','xfrm','state','list','nokeys'),
+                 kernelJournal=(*j,'-k','--grep=DENIED|ppp|l2tp'))
 
 def sanitize(raw, cap):
     text = raw.decode('utf-8','replace')
@@ -849,7 +929,8 @@ def sanitize(raw, cap):
     text = re.sub(r'[^\x20-\x7e\n]', '?', text)
     lines = []
     for line in text.split('\n'):
-        if re.search(r'(?i)\b(?:password|psk|authorization|cookie|private key)\s*(?:[=:]|literal\b)|-----BEGIN', line):
+        if re.search(r'(?i)\b(?:password|psk|authorization|cookie|private key)\s*(?:[=:]|literal\b)|'
+                     r'\b(?:chap response|pap authreq)\b|-----BEGIN', line):
             line = '[redacted]'
         elif re.match(r'^\s*(?:auth(?:-trunc)?|enc|aead)\s', line):
             line = re.sub(r'(?i)\b0x[0-9a-f]+\b','[redacted]',line)
@@ -869,7 +950,7 @@ for key, argv in argvs.items():
     except (OSError, subprocess.SubprocessError):
         commands[key] = {'exit':None,'stdout':'','stderr':'','truncated':False}
 print(json.dumps(dict(boot=expected_boot, commands=commands, error=None), separators=(',',':')))
-'''
+''')
 _R1_IKE_PROBE = _R1_IDENTITY + r'''
 assert len(sys.argv) == 4
 sys.argv[1:] = ['R1',boot]
@@ -898,18 +979,21 @@ def _p_nft_reader(prep, deadline):
             yield tmp
 
 
-def _ike_timeout_snapshot(prep, deadline, private, retain):
+def _peer_failure_snapshot(prep, deadline, private, retain, *, kind, reason):
+    from contextlib import nullcontext
+    ppp_snapshot = kind == 'fork-ppp-ppp'
     def sample(role, boot):
         try:
             if role == 'P':
-                with _p_nft_reader(prep, deadline) as base:
-                    data = json.dumps({'private':private,'nftRoot':base}).encode()
+                with (nullcontext(None) if ppp_snapshot else _p_nft_reader(prep, deadline)) as base:
+                    data = json.dumps({'private':private,'nftRoot':base,'ppp':ppp_snapshot}).encode()
                     raw = _native(deadline, 18, '/usr/bin/python3', '-IBu', '-c', embed(_IKE_PROBE.encode()).decode(), role, boot,
                                   data=data, env={**stock.ENV, **timing_env()})
             else:
                 args = ['/usr/bin/env', f'TCG_SLOWDOWN={scaled(1)}','/usr/bin/python3','-IBu','-c',
                         embed(_R1_IKE_PROBE.encode()).decode(),uuid4().hex,boot,prep.r_dmi]
-                raw = _native(deadline, 18, *vm_guest.ssh_argv('R1'), 'exec '+shlex.join(args), env=vm_guest.ENV, data=b'{}')
+                data = json.dumps({'ppp':ppp_snapshot}).encode()
+                raw = _native(deadline, 18, *vm_guest.ssh_argv('R1'), 'exec '+shlex.join(args), env=vm_guest.ENV, data=data)
             result = json.loads(raw)
             need(type(result) is dict and result.get('boot') == boot, 'IKE_OBSERVER')
             return result
@@ -919,7 +1003,7 @@ def _ike_timeout_snapshot(prep, deadline, private, retain):
     with ThreadPoolExecutor(max_workers=2) as tasks:
         p = tasks.submit(sample,'P',prep.p_boot)
         r = tasks.submit(sample,'R1',prep.r_boot)
-        receipt = {'kind':'fork-ppp-ike','reason':'FORK_PPP_DEADLINE','sides':{'P':p.result(),'R1':r.result()}}
+        receipt = {'kind':kind,'reason':reason,'sides':{'P':p.result(),'R1':r.result()}}
     raw = json.dumps(receipt,sort_keys=True,separators=(',',':')).encode()
     if len(raw) > vm_guest.EVIDENCE_MAX:
         for side in receipt['sides'].values():
@@ -929,6 +1013,14 @@ def _ike_timeout_snapshot(prep, deadline, private, retain):
                     command['truncated'] = True
         raw = json.dumps(receipt,sort_keys=True,separators=(',',':')).encode()
     retain(stock.sha(raw),raw)
+
+
+def _ike_timeout_snapshot(prep, deadline, private, retain):
+    _peer_failure_snapshot(prep, deadline, private, retain, kind='fork-ppp-ike', reason='FORK_PPP_DEADLINE')
+
+
+def _ppp_failure_snapshot(prep, deadline, private, reason, retain):
+    _peer_failure_snapshot(prep, deadline, private, retain, kind='fork-ppp-ppp', reason=reason)
 
 
 def _direct_unit_sources(app=Path('/app')):

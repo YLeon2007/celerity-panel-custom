@@ -152,6 +152,35 @@ class CompileTest(unittest.TestCase):
 
 
 class NativeBoundaryTest(unittest.TestCase):
+    def test_failed_stop_does_not_replace_primary_and_both_are_serialized(self):
+        trace, reports = [], []
+
+        def snapshot(item):
+            trace.append(item['code'])
+
+        def stop(unit, identity):
+            trace.append(unit)
+            raise ppp.Hold('FORK_PPP_UNIT_STOP_UNVERIFIED')
+
+        def stop_state(unit):
+            return {'ActiveState':'failed','Job':'','MainPID':'0'}
+
+        def retain(pin, raw):
+            self.assertEqual(vm_guest.check_evidence(pin, raw), 'fork-ppp-failure')
+            reports.append(json.loads(raw))
+
+        with self.assertRaisesRegex(ppp.Hold, '^FORK_PPP_CONTROL_FIFO$'):
+            with ppp._lac_unwind(stop, snapshot, stop_state, retain) as own:
+                own(ppp.IPSEC_UNIT, ('a'*32, 42, '/system.slice/'+ppp.IPSEC_UNIT))
+                own(ppp.XL_UNIT, ('b'*32, 44, '/system.slice/'+ppp.XL_UNIT))
+                raise ppp.Hold('FORK_PPP_CONTROL_FIFO')
+        self.assertEqual(trace, ['FORK_PPP_CONTROL_FIFO',ppp.XL_UNIT,ppp.IPSEC_UNIT])
+        ledger, = reports
+        self.assertEqual(ledger['primary']['code'], 'FORK_PPP_CONTROL_FIFO')
+        self.assertEqual(ledger['primary']['frame']['file'], 'test_vm_fork_ppp.py')
+        self.assertEqual([x['code'] for x in ledger['cleanup']], ['FORK_PPP_UNIT_STOP_UNVERIFIED']*2)
+        self.assertEqual([x['state']['Job'] for x in ledger['cleanup']], ['',''])
+
     def test_ike_observer_keeps_nokeys_and_redacts_snapshots(self):
         from io import TextIOWrapper, BytesIO, StringIO
         private = 'b'*32

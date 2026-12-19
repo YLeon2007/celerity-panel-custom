@@ -51,6 +51,8 @@ EVIDENCE_KEYS = {
                          'managerJobs','seedService'},
     'fork-ppp-unit': {'kind','role','unit','reason','commands','kernel'},
     'fork-ppp-ike': {'kind','reason','sides'},
+    'fork-ppp-ppp': {'kind','reason','sides'},
+    'fork-ppp-failure': {'kind','primary','cleanup'},
 }
 BOOT_ID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
 NONCE = r'[a-f0-9]{32}'
@@ -61,6 +63,9 @@ LAC_DIAG_UNITS = ('c3-testb-lac-ipsec.service','c3-testb-lac-xl2tpd.service')
 LAC_DIAG_COMMANDS = ('show','kernelDenied','journalUnit','journalStock','ipLink','xl2tpdRunDir')
 IKE_SNAPSHOT_COMMANDS = {'statusall':1500, 'journal':2800, 'nft':2200, 'xfrmState':1300, 'xfrmPolicy':1400,
                          'ssUdp':1100, 'kernelDenied':1300}
+PPP_SNAPSHOT_COMMANDS = {'journal':2800, 'pppdJournal':2100, 'pppLinks':1000, 'ipAddr':1600, 'control':700,
+                         'ssUdp':1000, 'xfrmState':2000, 'kernelJournal':1800}
+LAC_STOP_KEYS = ('LoadState','ActiveState','SubState','Result','MainPID','Job','InvocationID','ControlGroup')
 R1_UNIT_LABELS = ('LoadState', 'ActiveState', 'SubState', 'UnitFileState', 'MainPID', 'NeedDaemonReload',
                   'User', 'Group', 'PrivateNetwork', 'KillMode', 'FragmentPath', 'SourcePath')
 R1_UNIT_PRESENCE = ('Job', 'DropInPaths', 'ExecCondition', 'PassEnvironment', 'Environment', 'EnvironmentFiles',
@@ -129,6 +134,20 @@ def literal(pattern, value):
     return type(value) is str and re.fullmatch(pattern, value) is not None
 
 
+def check_lac_failure(proof):
+    cleanup = proof['cleanup']
+    need(type(cleanup) is list and len(cleanup) <= 6, 'PANEL_LAC_FAILURE')
+    for item in [proof['primary'], *cleanup]:
+        need(type(item) is dict and item.keys() == {'code','frame','unit','state'} and
+             literal(r'[A-Z0-9_]{1,80}',item['code']) and item['unit'] in (None,*LAC_DIAG_UNITS), 'PANEL_LAC_FAILURE')
+        frame, state = item['frame'], item['state']
+        need(type(frame) is dict and frame.keys() == {'file','function','line'} and
+             literal(r'[A-Za-z0-9_.<>-]{1,90}',frame['file']) and literal(r'[A-Za-z0-9_<>-]{1,80}',frame['function']) and
+             type(frame['line']) is int and 0 <= frame['line'] <= 20000, 'PANEL_LAC_FAILURE_FRAME')
+        need(state is None or (item['unit'] is not None and type(state) is dict and state.keys() <= set(LAC_STOP_KEYS) and
+             all(literal(r'[A-Za-z0-9_.,/@: -]{0,170}',v) for v in state.values())), 'PANEL_LAC_STOP_STATE')
+
+
 def check_evidence(pin, raw):
     need(literal(SHA, pin) and type(raw) is bytes and 0 < len(raw) <= EVIDENCE_MAX and
          hashlib.sha256(raw).hexdigest() == pin, 'PANEL_ACTIVATION_EVIDENCE_PIN')
@@ -137,18 +156,24 @@ def check_evidence(pin, raw):
          proof.keys() == EVIDENCE_KEYS[proof['kind']], 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
     if proof['kind'] == 'route':
         need(literal(SHA, proof['nativeRpcSha256']), 'PANEL_ACTIVATION_NATIVE_RPC_PIN')
-    if proof['kind'] == 'fork-ppp-ike':
+    if proof['kind'] == 'fork-ppp-failure':
+        check_lac_failure(proof)
+        return proof['kind']
+    if proof['kind'] in ('fork-ppp-ike','fork-ppp-ppp'):
         sides = proof['sides']
-        need(proof['reason'] == 'FORK_PPP_DEADLINE' and type(sides) is dict and sides.keys() == {'P','R1'}, 'PANEL_IKE_SNAPSHOT')
+        ike = proof['kind'] == 'fork-ppp-ike'
+        caps = IKE_SNAPSHOT_COMMANDS if ike else PPP_SNAPSHOT_COMMANDS
+        need((proof['reason'] == 'FORK_PPP_DEADLINE' if ike else literal(r'[A-Z0-9_]{1,80}',proof['reason'])) and
+             type(sides) is dict and sides.keys() == {'P','R1'}, 'PANEL_IKE_SNAPSHOT')
         for side in sides.values():
             need(type(side) is dict and side.keys() == {'boot','commands','error'} and literal(BOOT_ID,side['boot']) and
                  (side['error'] is None or side['error'] == 'OBSERVER_UNAVAILABLE') and type(side['commands']) is dict and
-                 side['commands'].keys() == (IKE_SNAPSHOT_COMMANDS.keys() if side['error'] is None else set()), 'PANEL_IKE_SNAPSHOT')
+                 side['commands'].keys() == (caps.keys() if side['error'] is None else set()), 'PANEL_IKE_SNAPSHOT')
             for name,result in side['commands'].items():
                 need(type(result) is dict and result.keys() == {'exit','stdout','stderr','truncated'} and
                      (result['exit'] is None or type(result['exit']) is int and -255 <= result['exit'] <= 255) and
                      type(result['truncated']) is bool and type(result['stdout']) is str and
-                     len(result['stdout'].encode()) <= IKE_SNAPSHOT_COMMANDS[name] and type(result['stderr']) is str and
+                     len(result['stdout'].encode()) <= caps[name] and type(result['stderr']) is str and
                      len(result['stderr'].encode()) <= 256, 'PANEL_IKE_SNAPSHOT')
         return proof['kind']
     if proof['kind'] == 'fork-ppp-unit':
@@ -515,7 +540,7 @@ class ActivationContext:
         self._spent = set()
         self._record_count = 0
         self._evidence = {}
-        self._ike_snapshot_retained = False
+        self._peer_snapshots = set()
         self.faults = self  # implements simple_fork_scenario.Faults, without creating a fabric
 
     def remaining(self):
@@ -541,9 +566,9 @@ class ActivationContext:
     def retain(self, pin, raw):
         self.remaining()
         kind = check_evidence(pin, raw)
-        if kind == 'fork-ppp-ike':
-            need(not self._ike_snapshot_retained, 'PANEL_IKE_SNAPSHOT_REPLAY')
-            self._ike_snapshot_retained = True
+        if kind in ('fork-ppp-ike','fork-ppp-ppp'):
+            need(kind not in self._peer_snapshots, 'PANEL_IKE_SNAPSHOT_REPLAY')
+            self._peer_snapshots.add(kind)
             for frame in panel_log_frames(self.nonce, kind, raw):
                 self._emit(frame)
             return

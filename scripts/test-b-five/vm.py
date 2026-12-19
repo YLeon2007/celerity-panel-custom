@@ -596,7 +596,7 @@ def receive_panel_log(first, nonce, next_line, *, http_seq=None):
     tag = 'PANEL_LOG' if http_seq is None else 'PANEL_HTTP_ERROR'
     name, count, sha = (first.get(k) for k in ('name', 'count', 'sha256'))
     limit = panel_runtime.LOG_LIMIT if http_seq is None else panel_runtime.HTTP_ERROR_LIMIT
-    l.need((name in ('panel', 'bootstrap', 'health-ps', 'fork-ppp-ike') if http_seq is None else name == str(http_seq)) and
+    l.need((name in ('panel', 'bootstrap', 'health-ps', 'fork-ppp-ike', 'fork-ppp-ppp') if http_seq is None else name == str(http_seq)) and
            type(count) is int and 1 <= count <= (limit + LOG_CHUNK - 1) // LOG_CHUNK and
            type(sha) is str and re.fullmatch(r'[a-f0-9]{64}', sha), 'VM_PANEL_LOG_HEADER')
     raw = bytearray()
@@ -871,21 +871,23 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                 name, raw = receive_panel_log(decode_frame(line, 'PANEL_LOG'), nonce, lambda: serial_line(portal, deadline))
                 l.need(name != 'health-ps' or progress['phase'] == 'HEALTH', 'VM_PANEL_PS_PHASE')
                 l.need(name not in exported_logs, 'VM_PANEL_LOG_REPLAY')
-                if name == 'fork-ppp-ike':
+                if name in ('fork-ppp-ike','fork-ppp-ppp'):
                     l.need(activation is not None and bridge is not None and progress['phase'] == 'EXERCISE' and
                            check_evidence(hashlib.sha256(raw).hexdigest(), raw) == name, 'VM_IKE_SNAPSHOT')
                     assert bridge is not None
                     data = json.loads(raw)
                     l.need(all(data['sides'][role]['boot'] == rows[role]['boot'] for role in ('P','R1')),
                            'VM_IKE_SNAPSHOT_BOOT')
-                    l.save(WORK/'fork-ppp-ike-fabric.json', {'nonce':nonce, 'snapshotSha256':hashlib.sha256(raw).hexdigest(),
-                         'atNs':time.monotonic_ns(), 'udp':bridge.fabric.ike_snapshot()})
+                    if name == 'fork-ppp-ike':
+                        l.save(WORK/'fork-ppp-ike-fabric.json', {'nonce':nonce, 'snapshotSha256':hashlib.sha256(raw).hexdigest(),
+                             'atNs':time.monotonic_ns(), 'udp':bridge.fabric.ike_snapshot()})
                 elif progress['phase'] == 'EXERCISE':
                     l.need(activation is not None and name == 'panel' and
                            all(row.startswith(panel_runtime.TRACE_MARKERS) for row in raw.splitlines()), 'VM_PANEL_TRACE_LOG')
                     exercise_log = True
                 exported_logs.add(name)
-                fd = os.open(name+('.json' if name == 'fork-ppp-ike' else '.log'),
+                filename = {'fork-ppp-ike':'fork-ppp-ike.json','fork-ppp-ppp':'fork-ppp-unit.json'}.get(name,name+'.log')
+                fd = os.open(filename,
                              os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
                 with os.fdopen(fd, 'wb') as out:
                     out.write(raw)
@@ -911,7 +913,8 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                 except Exception:
                     raise l.Hold('VM_NATIVE_EVIDENCE_REFUSED') from None
                 l.need(kind == row['kind'], 'VM_NATIVE_EVIDENCE_KIND')
-                target = WORK/'fork-ppp-unit.json' if kind == 'fork-ppp-unit' else evidence_root/(row['sha256']+'.json')
+                fixed = {'fork-ppp-unit':'fork-ppp-start-unit.json','fork-ppp-failure':'fork-ppp-failure.json'}.get(kind)
+                target = WORK/fixed if fixed else evidence_root/(row['sha256']+'.json')
                 with open(target, 'xb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW, 0o600)) as out:
                     out.write(raw)
                     out.flush()
@@ -1231,6 +1234,24 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
     l.need(clean_disposal(receipt), 'VM_ORIGINAL_WAITS_NOT_CLEAN')
 
 
+def failure_receipt(work, code, frames):
+    outer = {'code':code,'frame':frames[-1] if frames else {'file':'vm.py','function':'controller','line':0},
+             'unit':None,'state':None}
+    path = work/'vm'/'fork-ppp-failure.json'
+    if not path.is_file():
+        return {'error':code,'frames':frames,'primary':outer,'cleanup':[]}
+    try:
+        raw = path.read_bytes()
+        l.need(check_evidence(hashlib.sha256(raw).hexdigest(), raw) == 'fork-ppp-failure', 'VM_LAC_FAILURE')
+        ledger = json.loads(raw)
+    except (RuntimeError,OSError,ValueError,KeyError,TypeError):
+        return {'error':code,'frames':frames,'primary':outer,'cleanup':[]}
+    primary, cleanup = ledger['primary'], ledger['cleanup']
+    if code != primary['code'] and not any(row['code'] == code for row in cleanup):
+        cleanup.append(outer)
+    return {'error':primary['code'],'frames':[primary['frame']],'primary':primary,'cleanup':cleanup}
+
+
 def controller(work, mode):
     l.need(mode == 'test-b', 'VM_TEST_B_ONLY')
     l.need(work.parent == l.SCRATCH and work.resolve() == work and re.fullmatch(r'test-b-five-[a-z0-9_]{8}', work.name), 'WORK_PATH')
@@ -1244,8 +1265,9 @@ def controller(work, mode):
     except Exception as exc:
         code = str(exc) if isinstance(exc, l.Hold) else f'{type(exc).__name__}:{getattr(exc, "errno", None)}'
         frames = [{'file': Path(f.filename).name, 'function': f.name, 'line': f.lineno} for f in traceback.extract_tb(exc.__traceback__)]
-        l.save(work/'failure.json', {'error': code, 'frames': frames})
-        print('HOLD', code, frames, flush=True)
+        receipt = failure_receipt(work, code, frames)
+        l.save(work/'failure.json', receipt)
+        print('HOLD', receipt['error'], receipt['frames'], flush=True)
         return 78
     l.need(owner.get('exercise') == l.VM_EXERCISE, 'VM_CONTROLLER_UNEXPECTED_SUCCESS')
     return 0
