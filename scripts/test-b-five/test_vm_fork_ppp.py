@@ -236,6 +236,8 @@ class UnitSnapshotTest(unittest.TestCase):
                                               FragmentPath='/usr/lib/systemd/system/strongswan-starter.service',
                                               ExecStart='{ path=/usr/sbin/ipsec ; argv[]=/usr/sbin/ipsec start --nofork ; }',
                                               PrivateNetwork='no', KillMode='control-group', User='root', Group=''),
+            vm_guest.SEED_SERVICE: dict(LoadState='loaded', ActiveState='active', SubState='running', MainPID='80',
+                                        Job='', Type='exec'),
         }
 
         def run_case(override=None):
@@ -248,6 +250,9 @@ class UnitSnapshotTest(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, raw, None)
 
             def stock_query(*args):
+                if args[0] == '/usr/bin/systemctl':
+                    self.assertEqual(args[-3:], ('list-jobs','--no-legend','--plain'))
+                    return subprocess.CompletedProcess(args, 0, '', '')
                 self.assertEqual(args[0], '/usr/bin/dpkg-query')
                 return subprocess.CompletedProcess(args, 0, 'wrong package version\n', '')
 
@@ -269,6 +274,8 @@ class UnitSnapshotTest(unittest.TestCase):
 
         inactive, _ = run_case()
         self.assertTrue(inactive['ikeNative'])
+        self.assertEqual(inactive['managerJobs'], {'exit':0,'stdoutBytes':0,'stderrBytes':0,'empty':True})
+        self.assertEqual(inactive['seedService'], {'Type':'exec','ActiveState':'active','SubState':'running','MainPID':'80','Job':False})
         self.assertEqual([e['code'] for e in inactive['refusals']], ['RUNTIME_NATIVE_UNIT_REQUIRED', 'PACKAGE_FACTS'])
         self.assertIn('verify_package', [f[2] for f in inactive['refusals'][1]['frames']])
         active, raw = run_case(('xl2tpd.service', {'ActiveState':'active', 'DropInPaths':'some hidden argument'}))

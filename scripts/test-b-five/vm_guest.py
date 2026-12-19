@@ -47,12 +47,14 @@ EVIDENCE_KEYS = {
     'route': {'kind','group','generation','status','nativeRpcSha256','boot'},
     'subscriber': {'kind','request','origin','tlsSha256','path','target','epoch','access','rawWindowSha256'},
     'r1-provision': {'kind','reason','postimage','diagnostic'},
-    'r1-unit-snapshot': {'kind','nodeId','bootId','units','pending','ikeNative','outcome','refusals','ensureUnitSha256'},
+    'r1-unit-snapshot': {'kind','nodeId','bootId','units','pending','ikeNative','outcome','refusals','ensureUnitSha256',
+                         'managerJobs','seedService'},
 }
 BOOT_ID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
 NONCE = r'[a-f0-9]{32}'
 SHA = r'[a-f0-9]{64}'
 R1_SNAPSHOT_UNITS = ('xl2tpd.service', 'strongswan-starter.service')
+SEED_SERVICE = 'c3-testb-seed.service'
 R1_UNIT_LABELS = ('LoadState', 'ActiveState', 'SubState', 'UnitFileState', 'MainPID', 'NeedDaemonReload',
                   'User', 'Group', 'PrivateNetwork', 'KillMode', 'FragmentPath', 'SourcePath')
 R1_UNIT_PRESENCE = ('Job', 'DropInPaths', 'ExecCondition', 'PassEnvironment', 'Environment', 'EnvironmentFiles',
@@ -131,12 +133,21 @@ def check_evidence(pin, raw):
         need(literal(SHA, proof['nativeRpcSha256']), 'PANEL_ACTIVATION_NATIVE_RPC_PIN')
     if proof['kind'] == 'r1-unit-snapshot':
         units, refusals = proof['units'], proof['refusals']
+        manager, seed = proof['managerJobs'], proof['seedService']
         need(literal(r'[a-f0-9]{24}', proof['nodeId']) and literal(BOOT_ID, proof['bootId']) and
              literal(SHA, proof['ensureUnitSha256']) and proof['pending'] in ('generated','missing','native','unobserved') and
              (proof['ikeNative'] is None or type(proof['ikeNative']) is bool) and
              proof['outcome'] in ('accepted','not-needed','refused') and type(units) is dict and
              set(units) == set(R1_SNAPSHOT_UNITS) and type(refusals) is list and len(refusals) <= 3,
              'PANEL_R1_UNIT_SNAPSHOT')
+        need(manager is None or (type(manager) is dict and manager.keys() == {'exit','stdoutBytes','stderrBytes','empty'} and
+             type(manager['exit']) is int and 0 <= manager['exit'] <= 255 and
+             all(type(manager[k]) is int and 0 <= manager[k] <= 128*1024 for k in ('stdoutBytes','stderrBytes')) and
+             type(manager['empty']) is bool and manager['empty'] == (manager['exit'] == manager['stdoutBytes'] == manager['stderrBytes'] == 0)),
+             'PANEL_R1_MANAGER_JOBS')
+        need(seed is None or (type(seed) is dict and seed.keys() == {'Type','ActiveState','SubState','MainPID','Job'} and
+             all(seed[k] in (None, '[nonstandard]') or literal(r'[a-z0-9-]{0,40}', seed[k])
+                 for k in ('Type','ActiveState','SubState','MainPID')) and type(seed['Job']) is bool), 'PANEL_R1_SEED_SERVICE')
         for row in units.values():
             need(row is None or (type(row) is dict and set(row) == set(R1_UNIT_LABELS) | set(R1_UNIT_PRESENCE) and
                  all(row[k] in (None, '[nonstandard]') or literal(r'[-/a-zA-Z0-9_.:@]{0,170}', row[k]) for k in R1_UNIT_LABELS) and

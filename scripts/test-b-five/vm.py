@@ -22,7 +22,7 @@ import uuid
 import launcher as l
 from vm_timing import KVM, environment as timing_env, kvm_rw, scaled
 from vm_fabric import Fabric, MAX_CUT_SECONDS, TEST_TUNNEL_PORTS, mac
-from vm_guest import (EVIDENCE_COUNT, LOG_CHUNK, MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT,
+from vm_guest import (EVIDENCE_COUNT, LOG_CHUNK, MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT, SEED_SERVICE,
                       evidence_bytes, r1_baseline_fields, serial_frame, timing_fields)
 import vm_panel as panel_runtime
 import vm_panel_seed as panel_seed
@@ -425,12 +425,16 @@ def serial_line(vm, deadline, *, exiting=False):
 
 
 def guest_cmdline(command):
-    # Direct boot of the pinned cloud disk, with the fixture seed installer.
+    # systemd-run-generator creates a oneshot. Its only job is to queue the
+    # exec service; the serial worker owns POWEROFF and its exit actions.
+    starter = ('/usr/bin/systemd-run --system --quiet --no-block '
+               f'--unit={SEED_SERVICE} --service-type=exec --property=DefaultDependencies=no '
+               '--property=SuccessAction=poweroff --property=FailureAction=poweroff -- ')
     line = (f'root=PARTUUID={PARTUUID} rw console=ttyS0,115200n8 loglevel=5 panic=-1 '
             'fstab=no cloud-init=disabled ip=none systemd.mask=ssh.socket '
             'systemd.mask=systemd-resolved.service systemd.mask=systemd-timesyncd.service '
             'systemd.mask=apparmor.service systemd.mask=apt-daily.timer systemd.mask=apt-daily-upgrade.timer '
-            f'systemd.run_success_action=poweroff systemd.run_failure_action=poweroff systemd.run="{command}"')
+            f'systemd.run_success_action=none systemd.run_failure_action=poweroff systemd.run="{starter}{command}"')
     l.need(len(line) < 2000, 'VM_CMDLINE_BOUND')
     return line
 

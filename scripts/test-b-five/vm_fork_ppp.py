@@ -546,7 +546,8 @@ _DIRECT_NAMES = ('rebuildRelayDirectHost.py', 'rebuildRelayStockRuntime.py',
                  '../modules/relay-l2tp/node-artifacts/l2tp/ensure-xl2tpd-unit.py')
 _R1_DIAG_BODY = (
     f'unit_names = {vm_guest.R1_SNAPSHOT_UNITS!r}\nlabels = {vm_guest.R1_UNIT_LABELS!r}\n'
-    f'presence = {vm_guest.R1_UNIT_PRESENCE!r}\nfiles = {vm_guest.R1_DIAGNOSTIC_FILES!r}\n' + r'''
+    f'presence = {vm_guest.R1_UNIT_PRESENCE!r}\nfiles = {vm_guest.R1_DIAGNOSTIC_FILES!r}\n'
+    f'seed_unit = {vm_guest.SEED_SERVICE!r}\n' + r'''
 import base64,re,time,traceback,types
 wire = sys.stdin.buffer.read((1<<20)+1)
 assert 0 < len(wire) <= 1<<20 and hashlib.sha256(wire).hexdigest() == sys.argv[4]
@@ -606,8 +607,18 @@ except Exception as err:
         refusals.append({'code': code if re.fullmatch(r'[A-Z0-9_]{1,70}', code) else 'NATIVE_OBSERVER_FAILED',
                          'frames':frames[-8:]})
         err = err.__context__
+seed,manager_jobs = None,None
+try:
+    boot_service = host.unit(seed_unit)
+    seed = {**{k:safe(boot_service.get(k)) for k in ('Type','ActiveState','SubState','MainPID')},
+            'Job':bool(boot_service.get('Job'))}
+    jobs = runtime.ctl(host.stock_runtime_command, 'list-jobs', '--no-legend', '--plain')
+    manager_jobs = dict(exit=jobs.returncode,stdoutBytes=len(jobs.stdout.encode()),stderrBytes=len(jobs.stderr.encode()),
+                        empty=jobs.returncode == 0 and jobs.stdout == '' and jobs.stderr == '')
+except (host.Refusal, subprocess.SubprocessError, OSError, ValueError):
+    pass  # an unavailable query is evidence distinct from an empty queue
 print(json.dumps(dict(nonce=nonce,units=units,pending=pending,ikeNative=ike_native,outcome=outcome,refusals=refusals,
-                      ensureUnitSha256=hashlib.sha256(ensure.UNIT).hexdigest())))
+                      ensureUnitSha256=hashlib.sha256(ensure.UNIT).hexdigest(), seedService=seed, managerJobs=manager_jobs)))
 ''')
 _R1_UNIT_DIAG = _R1_IDENTITY + _R1_DIAG_BODY
 
@@ -642,6 +653,9 @@ def _r1_unit_snapshot(prep, deadline, binding, retain, record):
     pin = stock.sha(raw)
     retain(pin, raw)
     record({'kind':'fork-ppp-r1-units-before-install', 'evidenceSha256':pin})
+    # Keep the non-empty/unavailable observation, but never dispatch Install
+    # on anything other than the exact successful empty query.
+    need(row.get('managerJobs') == {'exit':0,'stdoutBytes':0,'stderrBytes':0,'empty':True}, 'R1_MANAGER_JOBS')
 
 
 def _host_pin():

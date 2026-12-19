@@ -8,11 +8,15 @@ import stat
 import subprocess as sp
 import tarfile
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import launcher as l
 import native
 import vm
+import vm_fork_ppp as ppp
 import vm_guest as g
 import vm_prepare as prep
 from vm_fabric import mac
@@ -208,7 +212,7 @@ vm.l.save(vm.WORK/'fixture-seeds.json', {'data':data, 'inodes':list(tracked.valu
                 with self.assertRaisesRegex(RuntimeError, 'SEED_RELAY_ROLE'):
                     g.destinations(role, relay=True)
 
-    def test_native_systemd_generator_carries_bounded_seed_command_unchanged(self):
+    def test_native_systemd_generator_only_queues_exec_seed_service(self):
         with tempfile.TemporaryDirectory() as tmp:
             dirs = [Path(tmp)/name for name in ('normal', 'early', 'late')]
             for d in dirs:
@@ -217,8 +221,50 @@ vm.l.save(vm.WORK/'fixture-seeds.json', {'data':data, 'inodes':list(tracked.valu
             sp.run(['/usr/lib/systemd/system-generators/systemd-run-generator', *dirs],
                    env={'SYSTEMD_PROC_CMDLINE': vm.guest_cmdline(boot)}, check=True, timeout=4)
             unit = (dirs[0]/'kernel-command-line.service').read_text()
-            self.assertEqual([line for line in unit.splitlines() if line.startswith('ExecStart=')], ['ExecStart='+boot])
-            self.assertIn('SuccessAction=poweroff\nFailureAction=poweroff\n', unit)
+            line, = [line for line in unit.splitlines() if line.startswith('ExecStart=')]
+            argv = shlex.split(line.removeprefix('ExecStart='))
+            launcher, end = argv[0], argv.index('--')
+            self.assertEqual(launcher, '/usr/bin/systemd-run')
+            self.assertEqual(set(argv[1:end]), {'--system','--quiet','--no-block','--unit=c3-testb-seed.service',
+                '--service-type=exec','--property=DefaultDependencies=no','--property=SuccessAction=poweroff',
+                '--property=FailureAction=poweroff'})
+            self.assertEqual(argv[end+1:], shlex.split(boot))
+            self.assertFalse(any(row.startswith('SuccessAction=') for row in unit.splitlines()))
+            self.assertIn('\nFailureAction=poweroff\n', unit)
+
+    def test_r1_install_gate_keeps_exact_empty_or_nonempty_job_receipt(self):
+        boot = '12345678-1234-4234-8234-123456789abc'
+        guest = SimpleNamespace(r_boot=boot, r_dmi=boot)
+        binding = {'nodeId':'a'*24, 'machineId':'b'*32}
+        for empty, size in ((True, 0), (False, 1)):
+            with self.subTest(empty=empty):
+                proofs, events = [], []
+                jobs = {'exit':0, 'stdoutBytes':size, 'stderrBytes':0, 'empty':empty}
+
+                def ssh(_deadline, _cap, *argv, **kw):
+                    self.assertEqual(argv[-2], 'root@10.77.57.3')
+                    self.assertEqual(kw['data'], b'modeled sources')
+                    nonce = shlex.split(argv[-1])[-5]
+                    return json.dumps(dict(nonce=nonce, units=dict.fromkeys(g.R1_SNAPSHOT_UNITS),
+                        seedService={'Type':'exec','ActiveState':'active','SubState':'running','MainPID':'88','Job':False},
+                        pending='generated', ikeNative=True, outcome='accepted', refusals=[],
+                        ensureUnitSha256='b'*64, managerJobs=jobs)).encode()
+
+                def retain(pin, raw):
+                    self.assertEqual(g.check_evidence(pin, raw), 'r1-unit-snapshot')
+                    proofs.append(json.loads(raw))
+
+                def gate():
+                    ppp._r1_unit_snapshot(guest, time.monotonic()+30, binding, retain, events.append)
+
+                with patch.object(ppp, '_direct_unit_sources', return_value=b'modeled sources'), patch.object(ppp, '_native', side_effect=ssh):
+                    if empty:
+                        gate()
+                    else:
+                        with self.assertRaisesRegex(ppp.Hold, 'FORK_PPP_R1_MANAGER_JOBS'):
+                            gate()
+                self.assertEqual([p['managerJobs'] for p in proofs], [jobs])
+                self.assertEqual([e['kind'] for e in events], ['fork-ppp-r1-units-before-install'])
 
     def test_native_seed_loader_refuses_wrong_pin_and_writable_media(self):
         # No guest/VM or write-enabled provisioning. Run the exact loader and
