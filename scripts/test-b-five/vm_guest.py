@@ -227,6 +227,19 @@ def install(tar, manifest, worker, root=Path('/')):
         link = root/'usr/local/bin'/name
         need(link.parent.resolve() == link.parent, 'SEED_ASSET_LINK_PARENT')
         link.symlink_to(target)
+    if 'bridge_main' in metadata:
+        # Fresh bridge Setup does not start MAIN, so systemd has not created
+        # LogsDirectory yet. The root-owned syntax probe opens the access log
+        # before the first start. Leave file creation and runtime ownership to
+        # the real Xray probe and stock systemd unit respectively.
+        logdir = root/'var/log/xray'
+        need(logdir.parent.resolve() == logdir.parent, 'SEED_XRAY_LOG_PARENT')
+        for parent in reversed(logdir.parents):
+            if not parent.exists():
+                parent.mkdir(mode=0o755)
+                parent.chmod(0o755)
+        logdir.mkdir(mode=0o755)
+        logdir.chmod(0o755)
     put(root/str(RUN/'worker.py').lstrip('/'), (worker,), 0o600)
     put(root/str(RUN/'manifest.json').lstrip('/'), (json.dumps(manifest).encode(),), 0o600)
 
