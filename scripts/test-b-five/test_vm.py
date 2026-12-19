@@ -208,7 +208,7 @@ wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payl
                     'panelReadUnixNs':[1,2],'nativeReadUnixNs':[3,4],'private':'not exported'})
     keep({'kind':'fork-ppp-unit','role':'P','unit':'c3-testb-lac-ipsec.service','reason':'FORK_PPP_UNIT_NOT_RUNNING',
           'commands':{name:{'exit':0,'stdout':'fixture','stderr':'','truncated':False}
-                      for name in ('show','journalUnit','journalStock','ipLink','xl2tpdRunDir')},
+                      for name in ('show','kernelDenied','journalUnit','journalStock','ipLink','xl2tpdRunDir')},
           'kernel':{'pppDevice':True,'modules':{'l2tp_ppp':True},'pidsEvents':{'root':0}}})
     raise RuntimeError('SIMPLE_FORK_BASELINE_TEST_WITHOUT_NATIVE')
 '''

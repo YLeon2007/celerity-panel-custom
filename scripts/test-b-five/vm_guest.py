@@ -57,7 +57,7 @@ SHA = r'[a-f0-9]{64}'
 R1_SNAPSHOT_UNITS = ('xl2tpd.service', 'strongswan-starter.service')
 SEED_SERVICE = 'c3-testb-seed.service'
 LAC_DIAG_UNITS = ('c3-testb-lac-ipsec.service','c3-testb-lac-xl2tpd.service')
-LAC_DIAG_COMMANDS = ('show','journalUnit','journalStock','ipLink','xl2tpdRunDir')
+LAC_DIAG_COMMANDS = ('show','kernelDenied','journalUnit','journalStock','ipLink','xl2tpdRunDir')
 R1_UNIT_LABELS = ('LoadState', 'ActiveState', 'SubState', 'UnitFileState', 'MainPID', 'NeedDaemonReload',
                   'User', 'Group', 'PrivateNetwork', 'KillMode', 'FragmentPath', 'SourcePath')
 R1_UNIT_PRESENCE = ('Job', 'DropInPaths', 'ExecCondition', 'PassEnvironment', 'Environment', 'EnvironmentFiles',

@@ -46,20 +46,22 @@ class CompileTest(unittest.TestCase):
 
     def test_memory_config_and_exact_transient_argv(self):
         password, psk = 'e'*32, 'f'*32
-        with ppp._memconfigs(password, psk) as paths:
+        configs = []
+        with ppp._memconfigs(password, psk, stage=configs.append) as paths:
             self.assertIn(password.encode(), Path(paths['ppp']).read_bytes())
-            self.assertIn(psk.encode(), Path(paths['secrets']).read_bytes())
+            self.assertEqual(set(paths), {'ppp','xl2tp'})
+            self.assertIn(psk.encode(), configs[0].secrets)
             self.assertEqual(Path(paths['ppp']).stat().st_mode & 0o777, 0o400)
             fd = int(paths['ppp'].rsplit('/', 1)[1])
             with self.assertRaises(PermissionError):
                 os.pwrite(fd, b'overwrite', 0)
             ike, xl = [ppp._systemd_argv(unit, 30, paths) for unit in ppp.SERVICES]
-            cred = f'/run/credentials/{ppp.IPSEC_UNIT}'
-            self.assertEqual(ike[-6:], ('/usr/lib/ipsec/starter','--daemon','charon','--nofork','--conf',f'{cred}/ipsec.conf'))
-            self.assertIn(f'--setenv=STRONGSWAN_CONF={cred}/strongswan.conf', ike)
-            for key, filename in (('ike','ipsec.conf'),('strongswan','strongswan.conf'),('secrets','ipsec.secrets')):
-                self.assertIn(f'LoadCredential={filename}:{paths[key]}', ike)
-            self.assertIn(f'secrets_file = {cred}/ipsec.secrets'.encode(), Path(paths['strongswan']).read_bytes())
+            self.assertIn('--service-type=notify', ike)
+            self.assertIn('NotifyAccess=main', ike)
+            self.assertIn('--setenv=STRONGSWAN_CONF=/etc/strongswan.conf', ike)
+            self.assertFalse(any('LoadCredential' in token for token in ike))
+            self.assertIn(b'secrets_file = /etc/ipsec.d/c3-testb-lac.secrets', configs[0].strongswan)
+            self.assertNotIn(b'include /etc/strongswan.conf', configs[0].strongswan)
             self.assertEqual(xl[-8:], ('/usr/sbin/xl2tpd','-D','-c',paths['xl2tp'],'-p',str(ppp.WORK/'pid'),'-C',str(ppp.WORK/'control')))
             for argv in (ike, xl):
                 self.assertIn('KillMode=control-group', argv)
@@ -67,6 +69,32 @@ class CompileTest(unittest.TestCase):
                 self.assertNotIn(password, repr(argv))
                 self.assertNotIn(psk, repr(argv))
         self.assertFalse(any(Path(name).exists() for name in paths.values()))
+
+    def test_zero_exit_starter_is_a_failed_service_without_charon(self):
+        outcome = []
+        child = SimpleNamespace(poll=lambda: 0, returncode=0)
+        with (patch.object(sys,'argv',['supervisor','1']), patch.object(subprocess,'Popen',return_value=child),
+              patch.object(subprocess,'run') as status, patch('signal.signal'),
+              patch('builtins.print',side_effect=lambda line, **_: outcome.append(line))):
+            with self.assertRaises(SystemExit) as ended:
+                exec(ppp._LAC_IPSEC_SUPERVISOR, {'__name__':'__main__'})
+        self.assertEqual(ended.exception.code, 1)
+        self.assertIn('starter exited before shutdown', outcome[0])
+        status.assert_not_called()
+
+    def test_statusall_zero_without_charon_reply_does_not_report_ready(self):
+        child = unittest.mock.Mock()
+        child.poll.return_value = None
+        with (patch.object(sys,'argv',['supervisor','1']), patch.object(subprocess,'Popen',return_value=child),
+              patch.object(subprocess,'run',return_value=subprocess.CompletedProcess([],0,b'',b'')) as status,
+              patch('signal.signal'), patch('time.monotonic',side_effect=(0,.1,1.1)), patch('time.sleep'),
+              patch('socket.socket') as notify, patch('builtins.print')):
+            with self.assertRaises(SystemExit) as ended:
+                exec(ppp._LAC_IPSEC_SUPERVISOR, {'__name__':'__main__'})
+        self.assertEqual(ended.exception.code, 1)
+        self.assertEqual(status.call_args.args[0], ['/usr/sbin/ipsec','statusall'])
+        notify.assert_not_called()
+        child.terminate.assert_called_once()
 
     def test_exact_donor_native_extraction_and_ike_config_parser(self):
         donor = vm_prepare.RELAY_DONOR
@@ -133,7 +161,11 @@ class NativeBoundaryTest(unittest.TestCase):
                 raw = state
             elif argv[0] == '/usr/bin/journalctl':
                 self.assertEqual(argv[argv.index('-n')+1], '80')
-                raw = f'IKE bootstrap error; value={private[0]}\nsecret PSK literal {private[1]}\n'.encode()
+                if '-k' in argv:
+                    self.assertIn('--grep=DENIED', argv)
+                    raw = b'apparmor="DENIED" operation="open"\n'
+                else:
+                    raw = f'IKE bootstrap error; value={private[0]}\nsecret PSK literal {private[1]}\n'.encode()
             elif argv[0] == '/usr/sbin/ip':
                 self.assertEqual(argv[1:], ('link',))
                 raw = b'1: lo: <LOOPBACK>\n'
@@ -157,6 +189,7 @@ class NativeBoundaryTest(unittest.TestCase):
         self.assertEqual(got['commands']['show']['stdout'], state.decode())
         self.assertIn('IKE bootstrap error', got['commands']['journalUnit']['stdout'])
         self.assertIn('[redacted]', got['commands']['journalUnit']['stdout'])
+        self.assertIn('DENIED', got['commands']['kernelDenied']['stdout'])
 
     def test_unenrolled_p_archive_is_not_opened_and_dpkg_cannot_dispatch(self):
         runtime = {'challenge':'f'*32}
@@ -175,6 +208,7 @@ class NativeBoundaryTest(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(ppp,'WORK',Path(tmp)/'lac'), patch.object(ppp.stock,'guest_identity'),
               patch.object(ppp,'_p_device'), patch.object(ppp,'_lac_pins'), patch.object(ppp,'_p_routes'),
+              patch.object(ppp,'_stage_lac_ipsec',return_value={}),
               patch.object(ppp,'_inactive',return_value=True), patch.object(ppp.os.path,'lexists',return_value=False),
               patch.object(ppp,'_native',return_value=b'') as native, patch.object(ppp,'_service',return_value=down),
               patch.object(ppp,'_lac_start_diagnostic') as capture, patch.object(ppp,'_wait') as wait):
@@ -203,6 +237,7 @@ class NativeBoundaryTest(unittest.TestCase):
             patch.object(ppp,'WORK',Path(tmp)/'lac'),
             patch.object(ppp.stock,'guest_identity'),
             patch.object(ppp,'_p_device'), patch.object(ppp,'_lac_pins'), patch.object(ppp,'_p_routes'),
+            patch.object(ppp,'_stage_lac_ipsec',return_value={}),
             patch.object(ppp,'_inactive',return_value=True), patch.object(ppp.os.path,'lexists',return_value=False),
             patch.object(ppp,'_native',side_effect=native), patch.object(ppp,'_service',return_value=identity),
             patch.object(ppp,'_wait',side_effect=wait),

@@ -42,8 +42,9 @@ CLAIM = stock.RUN/'lac-packages.claim'
 LOGIN = 'testb-fork-lac'
 IPSEC_UNIT, XL_UNIT = vm_guest.LAC_DIAG_UNITS
 SERVICES = (IPSEC_UNIT, XL_UNIT)
-IPSEC_CREDS = Path('/run/credentials') / IPSEC_UNIT
-IPSEC_CREDENTIAL_FILES = (('ike','ipsec.conf'), ('strongswan','strongswan.conf'), ('secrets','ipsec.secrets'))
+LAC_IPSEC_CONF = Path('/etc/ipsec.d/c3-testb-lac.conf')
+LAC_IPSEC_PSK = Path('/etc/ipsec.d/c3-testb-lac.secrets')
+LAC_SWAN_DROPIN = Path('/etc/strongswan.d/zz-c3-testb-lac.conf')
 R1_UNITS = ('xray.service', 'strongswan-starter.service', 'xl2tpd.service',
             'celerity-rebuild-l2tp-network.service')
 IP = '/usr/sbin/ip'
@@ -59,6 +60,9 @@ LAC_PINS = {
     'usr/sbin/xl2tpd-control': 'e5abc3798b12b839d800cb48de5225e59c40bb9ce5f2c5d79d54f5db1e4fe881',
     'usr/lib/ipsec/starter': '8111327ec6f670d4c17db45a9dc7665d3efec1a9f2ae55fefd523d29bbb3f90d',
     'usr/lib/ipsec/charon': '34a53a308cb45f563612bf006bb2ec913a1bee99a5a8a5128c78f5eedbbc5978',
+    'usr/sbin/ipsec': '39fdba93a7adbd86a55a3e7f3c94867ee206b687574dd8dbeb00a67687aa915e',
+    'usr/lib/ipsec/stroke': '8319bcbeecae0166cb0e48bef73e9203ed36b648b6936adfdf885687ba2e204c',
+    'etc/strongswan.conf': '0a043e77911c7e831b4f5e155c5265749fbffaeef9e2f91c6115955d27fb62fd',
 }
 
 
@@ -106,14 +110,13 @@ conn testb-fork-lac
     reauth=no
     auto=start
 '''
-    strongswan = f'''include /etc/strongswan.conf
-charon {{
+    strongswan = f'''charon {{
     install_routes = no
     install_virtual_ip = no
     interfaces_use = test0
     plugins {{
         stroke {{
-            secrets_file = {IPSEC_CREDS/'ipsec.secrets'}
+            secrets_file = {LAC_IPSEC_PSK}
         }}
     }}
 }}
@@ -289,33 +292,113 @@ def _seal(fd, contents):
 
 
 @contextmanager
-def _memconfigs(password, psk):
+def _memconfigs(password, psk, *, stage=None):
     with ExitStack() as stack:
         files = {}
-        for name in ('ppp', 'secrets', 'ike', 'strongswan', 'xl2tp'):
+        for name in ('ppp', 'xl2tp'):
             fd = os.memfd_create('testb-lac-' + name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
             stack.callback(os.close, fd)
             files[name] = (fd, f'/proc/{os.getpid()}/fd/{fd}')
         cfg = compile_lac(str(WORK), files['ppp'][1], password, psk)
+        if stage is not None:
+            stage(cfg)
         for name, (fd, _) in files.items():
             _seal(fd, getattr(cfg, name))
         del cfg, password, psk
         yield {name: path for name, (_, path) in files.items()}
 
 
+def _remove_lac_ipsec(owned):
+    for path,before in reversed(tuple(owned.items())):
+        current = path.lstat()
+        need(os.path.samestat(before,current) and stat.S_ISREG(current.st_mode) and current.st_nlink == 1 and
+             (current.st_uid,current.st_gid,stat.S_IMODE(current.st_mode)) == (0,0,0o600), 'P_IPSEC_FILE_OWNER')
+        path.unlink()
+
+
+def _stage_lac_ipsec(cfg):
+    """Called only after P's boot/device/fabric fence and inactive-service check."""
+    owned = {}
+    try:
+        for path,data in ((LAC_IPSEC_CONF,cfg.ike),(LAC_IPSEC_PSK,cfg.secrets),(LAC_SWAN_DROPIN,cfg.strongswan)):
+            parent = path.parent.lstat()
+            need(stat.S_ISDIR(parent.st_mode) and parent.st_uid == parent.st_gid == 0 and
+                 not parent.st_mode & 0o022, 'P_IPSEC_FILES')
+            owned[path] = stock.owned_new(path,data,0o600)
+    except BaseException:
+        _remove_lac_ipsec(owned)
+        raise
+    return owned
+
+
+_LAC_IPSEC_SUPERVISOR = 'config = '+repr(str(LAC_IPSEC_CONF))+'\n'+r'''
+import os, re, signal, socket, subprocess, sys, time
+
+def main():
+    stopping = False
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    deadline = time.monotonic()+float(sys.argv[1])
+    child = subprocess.Popen(['/usr/lib/ipsec/starter','--daemon','charon','--nofork','--conf',config],
+                             stdin=subprocess.DEVNULL, env={k:v for k,v in os.environ.items() if k != 'NOTIFY_SOCKET'})
+    ready = False
+    try:
+        while not stopping:
+            if child.poll() is not None:
+                print(f'LAC IPsec: starter exited before shutdown (status {child.returncode})', flush=True)
+                return 1
+            if not ready:
+                left = deadline-time.monotonic()
+                if left <= 0:
+                    print('LAC IPsec: ipsec statusall did not confirm charon and the fixture connection', flush=True)
+                    return 1
+                try:
+                    status = subprocess.run(['/usr/sbin/ipsec','statusall'], stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=min(1,left))
+                except subprocess.TimeoutExpired:
+                    status = None
+                # Debian ipsec's status exit may only reflect the starter PID.
+                # The actual stroke reply must name charon and the loaded config.
+                if (not stopping and status is not None and status.returncode == 0 and child.poll() is None and
+                        b'Status of IKE charon daemon' in status.stdout and
+                        re.search(rb'(?m)^[ \t]*testb-fork-lac:',status.stdout)):
+                    addr = os.environ['NOTIFY_SOCKET']
+                    if addr.startswith('@'):
+                        addr = '\0'+addr[1:]
+                    with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as notify:
+                        notify.sendto(b'READY=1',addr)
+                    ready = True
+            time.sleep(.15)
+        return 0
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=1)
+
+if __name__ == '__main__':
+    sys.exit(main())
+'''
+
+
 def _systemd_argv(unit, seconds, paths):
     need(unit in SERVICES and type(seconds) is int and 5 <= seconds <= scaled(900), 'UNIT_INPUT')
     # Preserve failed unit state and its journal until the original P guest is reaped.
-    common = ('/usr/bin/systemd-run', '--quiet', '--service-type=exec', '--unit='+unit,
+    common = ('/usr/bin/systemd-run', '--quiet', '--unit='+unit,
               '-p', f'RuntimeMaxSec={seconds}s', '-p', f'TimeoutStopSec={scaled(4)}s', '-p', 'KillMode=control-group',
               '-p', 'LimitCORE=0', '-p', 'UMask=0077', '-p', 'StandardOutput=journal', '-p', 'StandardError=journal')
     if unit == IPSEC_UNIT:
-        # The manager imports the sealed inputs before exec. Charon opens only
-        # its unit-local credentials, never the fixture worker's /proc/fd paths.
-        credentials = tuple(item for key,name in IPSEC_CREDENTIAL_FILES for item in ('-p', f'LoadCredential={name}:{paths[key]}'))
-        return (*common, *credentials, f'--setenv=STRONGSWAN_CONF={IPSEC_CREDS/"strongswan.conf"}', '/usr/lib/ipsec/starter',
-                '--daemon', 'charon', '--nofork', '--conf', str(IPSEC_CREDS/'ipsec.conf'))
-    return (*common, '/usr/sbin/xl2tpd', '-D', '-c', paths['xl2tp'], '-p', str(WORK/'pid'), '-C', str(WORK/'control'))
+        return (*common, '--service-type=notify', '-p', 'NotifyAccess=main', '-p', f'TimeoutStartSec={scaled(15)}s',
+                '--setenv=STRONGSWAN_CONF=/etc/strongswan.conf', '/usr/bin/python3', '-IBu', '-c',
+                _LAC_IPSEC_SUPERVISOR, str(scaled(12)))
+    return (*common, '--service-type=exec', '/usr/sbin/xl2tpd', '-D', '-c', paths['xl2tp'],
+            '-p', str(WORK/'pid'), '-C', str(WORK/'control'))
 
 
 def _service(deadline, unit):
@@ -360,6 +443,7 @@ def _lac_start_diagnostic(unit, reason, deadline, private, retain):
     commands = (
         (SYSTEMCTL,'show','--no-pager','--all', '-p',
          'LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,Type,MainPID,InvocationID,ControlGroup,Job',unit),
+        (*journal,'-k','--grep=DENIED'),
         (*journal,'-u',unit), (*journal,'-u','xl2tpd.service','-u','strongswan*.service'),
         (IP,'link'), ('/usr/bin/ls','-la','--','/var/run/xl2tpd'),
     )
@@ -479,7 +563,8 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
     work_id = WORK.lstat()
     owned = {}
     private = (password, psk)
-    with _memconfigs(password, psk) as paths:
+    ipsec_files = {}
+    with _memconfigs(password, psk, stage=lambda cfg: ipsec_files.update(_stage_lac_ipsec(cfg))) as paths:
         del password, psk
         with ExitStack() as running:
             def stop(unit, identity):
@@ -494,7 +579,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
                 remaining = int(_remaining(deadline, 900))
                 record({'kind':'fork-ppp-lac-unit-intent','phase':'ipsec' if unit == IPSEC_UNIT else 'xl2tpd'})
                 try:
-                    _native(deadline, 5, *_systemd_argv(unit, remaining, paths))
+                    _native(deadline, 18 if unit == IPSEC_UNIT else 5, *_systemd_argv(unit, remaining, paths))
                     identity = _invocation(_service(deadline, unit), unit)
                 except Hold as fault:
                     if retain is not None:
@@ -543,6 +628,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
     need(os.path.samestat(WORK.lstat(), work_id) and
          _native(cutoff, 3, IP, 'xfrm', 'state', 'list', 'nokeys') == b'' and
          _native(cutoff, 3, IP, 'xfrm', 'policy', 'list') == b'' and _p_routes(cutoff) == before, 'P_TEARDOWN')
+    _remove_lac_ipsec(ipsec_files)
     for name in ('control', 'pid'):
         try:
             st = (WORK/name).lstat()
