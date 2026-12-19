@@ -99,6 +99,7 @@ class Baseline:
     apply_operation_id: str
     batch_id: str
     snapshot_verified: bool = False
+    settled_read_unix_ns: tuple[int, int] | None = None
 
     def enrollment(self, challenge, listeners, evidence_sha256, *, dwell_seconds, portal_restart):
         """Build Enrollment only after native observation; invoke on each Witness.enroll challenge."""
@@ -395,12 +396,16 @@ class _Book:
              'geoGatewayId':self.cards['A'], 'reserveNodeId':None, 'appliedReserveNodeId':None}.items())
              and type(row.get('options')) is list and len(row['options']) == 1 and type(row['options'][0]) is dict
              and row['options'][0].get('nodeId') == self.cards['R2'], 'RESERVE_OPENING')
+        # Bracket the majority observation on P's clock, after Apply status and journal.
+        read_start = time.time_ns()
         settled = self.snapshot()
+        settled_read_unix_ns = read_start, time.time_ns()
         self._cards(settled, inputs)
         links = self._links(settled, draft, ids, True)
         result = Baseline(scenario.Plan(ids[0], *(self.cards[r] for r in ROLES), *targets, dw, limits, portal_restart),
             tuple((dst, src, port, lid, links[lid]['mainSha256']) for (src,dst,port), lid in
-                  ((EDGES[i], ids[i]) for i in (0,2,1))), preview_op, apply_op, self.batch)
+                  ((EDGES[i], ids[i]) for i in (0,2,1))), preview_op, apply_op, self.batch,
+            settled_read_unix_ns=settled_read_unix_ns)
         self.note('baseline-settled', operationId=apply_op, previewOperationId=preview_op, batchId=self.batch, linkIds=ids.copy())
         return result
 

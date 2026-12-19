@@ -202,6 +202,9 @@ wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payl
             assert read()['active'] and read()['active']
         assert not read()['active']
     context.record({'kind':'hold','phase':'no-native-case','private':'not exported'})
+    context.record({'kind':'fork-ppp-r1-baseline-main','operationId':'12345678-1234-4234-8234-123456789abc',
+                    'panelMainSha256ByDialer':{'A':'a'*64,'B':'a'*64},'nativeMainSha256':'b'*64,
+                    'panelReadUnixNs':[1,2],'nativeReadUnixNs':[3,4],'private':'not exported'})
     raise RuntimeError('SIMPLE_FORK_BASELINE_TEST_WITHOUT_NATIVE')
 '''
         child_source = '''import json, os, pathlib, sys, types
@@ -263,7 +266,12 @@ emit(g.serial_frame('PANEL',{'nonce':nonce,'boot':data['roles']['P']['boot'],
                     with self.assertRaisesRegex(l.Hold, 'VM_FAULT_LISTENER_EVIDENCE'):
                         vm.check_listener_evidence({**bridge.spent[0], 'listenerProofSha256':bridge.spent[1]['listenerProofSha256']},
                                                    root/'native-evidence')
-                    self.assertNotIn('not exported', (root/'activation-progress.jsonl').read_text())
+                    log = (root/'activation-progress.jsonl').read_text()
+                    self.assertNotIn('not exported', log)
+                    comparison, = (r for r in map(json.loads, log.splitlines()) if r['kind'] == 'fork-ppp-r1-baseline-main')
+                    self.assertEqual(comparison['panelMainSha256ByDialer'], {'A':'a'*64, 'B':'a'*64})
+                    self.assertEqual(comparison['nativeMainSha256'], 'b'*64)
+                    self.assertEqual((comparison['panelReadUnixNs'], comparison['nativeReadUnixNs']), ([1,2], [3,4]))
                     peer.sendall(b'POWEROFF\n')
                     vm.powerdown_ack(vms[0], time.monotonic()+3)
                     future.result(timeout=3)

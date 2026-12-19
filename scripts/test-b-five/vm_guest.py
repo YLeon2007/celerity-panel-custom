@@ -417,6 +417,18 @@ def timing_fields(row):
     return fields
 
 
+def r1_baseline_fields(row):
+    if row.get('kind') != 'fork-ppp-r1-baseline-main':
+        return {}
+    names = ('panelMainSha256ByDialer', 'nativeMainSha256', 'panelReadUnixNs', 'nativeReadUnixNs')
+    pins, native, panel_read, native_read = (row.get(k) for k in names)
+    need(literal(BOOT_ID, row.get('operationId')) and type(pins) is dict and pins.keys() == {'A', 'B'} and
+         all(literal(SHA, p) for p in (*pins.values(), native)) and
+         all(type(pair) is list and len(pair) == 2 and all(type(t) is int for t in pair) and
+             0 < pair[0] <= pair[1] < 2**63 for pair in (panel_read, native_read)), 'PANEL_R1_BASELINE_MAIN')
+    return {k: row[k] for k in names}
+
+
 class ActivationContext:
     """Bound to the single P exercise and its original, synchronous controller."""
 
@@ -437,8 +449,8 @@ class ActivationContext:
         return self._session.check()
 
     def record(self, row):
-        # Keep every bounded event's digest, but only export closed labels and
-        # operation IDs. No adapter body, SSH transcript or credentials.
+        # Keep every bounded event's digest, but only export closed labels,
+        # operation IDs and typed observations. No transcripts or credentials.
         self.remaining()
         need(type(row) is dict and self._record_count < 384, 'PANEL_ACTIVATION_EVENT_BOUND')
         raw = json.dumps(row, sort_keys=True, separators=(',', ':')).encode()
@@ -447,6 +459,7 @@ class ActivationContext:
         public = {k: row[k] for k in ('kind', 'phase') if literal(r'[a-z][a-z0-9-]{0,62}', row.get(k))}
         if timing_fields(row):
             public.update(timing_fields(row))
+        public.update(r1_baseline_fields(row))
         if literal(BOOT_ID, row.get('operationId')):
             public['operationId'] = row['operationId']
         self._emit(serial_frame('PANEL_EVENT', {'nonce': self.nonce, 'seq': self._record_count, **public,

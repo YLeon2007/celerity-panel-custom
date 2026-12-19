@@ -12,6 +12,9 @@ import unittest
 from unittest.mock import patch
 
 import vm_fork_ppp as ppp
+import simple_fork_baseline as baseline
+import simple_fork_scenario as scenario
+import vm_guest
 import vm_panel
 import vm_prepare
 
@@ -150,6 +153,70 @@ class NativeBoundaryTest(unittest.TestCase):
         self.assertIn('--unit='+ppp.IPSEC_UNIT, systemd[0])
         self.assertIn((ppp.SYSTEMCTL,'--no-ask-password','stop',ppp.IPSEC_UNIT), calls)
         self.assertFalse(any('connect-lac' in argv for argv in calls))
+
+
+class BaselineMainTest(unittest.TestCase):
+    def setUp(self):
+        ids = [f'{n:024x}' for n in range(1, 9)]
+        self.portal = ppp.stock.sha(b'{"x":"portal"}\n')
+        self.raw = b'{"z":1,"a":2}\n'
+        self.relay = ppp.stock.sha(self.raw)
+        self.links = (('R1', 'P', 25101, ids[0], self.portal),
+                      ('A', 'R1', 25103, ids[6], self.relay),
+                      ('B', 'R1', 25102, ids[7], self.relay))
+        targets = scenario.Target('geo.testb.invalid', 'e'*64), scenario.Target('else.testb.invalid', 'f'*64)
+        self.plan = scenario.Plan(ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], targets[0], targets[1], 10)
+        self.preview, self.apply, self.batch = (f'11111111-1111-4111-8111-{n:012x}' for n in range(1, 4))
+        self.times = (1797709500123456789, 1797709501123456789, 1797709502123456789, 1797709503123456789)
+
+    def observe_gate(self, native_sha, reason, links=None, expect_receipt=True):
+        events = []
+        session = vm_panel.PanelSession(lambda: 180, 'synthetic-session', 'z'*43)
+        book = baseline.Baseline(self.plan, self.links if links is None else links, self.preview, self.apply, self.batch,
+                                 settled_read_unix_ns=self.times[:2])
+        setattr(session, '_simple_fork_baseline_ack', book)
+        prep = ppp.PreparedLac({}, 'host-boot', 'a'*64, 'p-boot', 'p-dmi', 'r-boot', 'r-dmi', (1, 2))
+        with (patch.object(ppp.stock, 'guest_identity'), patch.object(ppp, '_claim_identity', return_value=prep.claim),
+              patch.object(ppp, '_r1_receipt'), patch.object(ppp, '_host_pin', return_value='c'*64),
+              patch.object(ppp.time, 'time_ns', side_effect=self.times[2:]),
+              patch.object(ppp, '_r1_read', return_value={'main': native_sha, 'machine': 'b'*32}),
+              patch.object(ppp, '_stock_calls', side_effect=ppp.Hold('REACHED_INSTALL_GATE')) as install):
+            with self.assertRaisesRegex(ppp.Hold, '^'+reason+'$'):
+                with ppp.active(session, book, prep, {}, readback=self.fail, r1_source=b'x',
+                                r1_source_sha256=ppp.stock.sha(b'x'), deadline=time.monotonic()+160,
+                                record=events.append):
+                    self.fail('PPP may not dispatch in this test')
+        self.assertEqual(install.call_count, int(reason == 'REACHED_INSTALL_GATE'))
+        if expect_receipt:
+            row, = events
+            self.assertEqual(row['operationId'], self.apply)
+            self.assertEqual(row['panelMainSha256ByDialer'], {'A': book.links[1][4], 'B': book.links[2][4]})
+            self.assertEqual(row['nativeMainSha256'], native_sha)
+            self.assertEqual(row['panelReadUnixNs'], list(self.times[:2]))
+            self.assertEqual(row['nativeReadUnixNs'], list(self.times[2:]))
+            frames = []
+            ctx = vm_guest.ActivationContext(dict(nonce='a'*32, roles={}, seeds={}, relay={}, hostBoot='', sshChallenge=''),
+                                             {}, session, None, frames.append)
+            ctx.record(row)
+            token, frame = frames[0].split(maxsplit=1)
+            self.assertEqual(token, b'PANEL_EVENT')
+            projected = json.loads(frame)
+            self.assertEqual({k: projected[k] for k in row}, row)
+        else:
+            self.assertEqual(events, [])
+
+    def test_source_main_is_on_listener_not_reverse_dialer(self):
+        self.observe_gate(self.relay, 'REACHED_INSTALL_GATE')
+
+    def test_wrong_source_and_byte_mismatches_hold_with_receipt(self):
+        for wrong in (self.portal, ppp.stock.sha(self.raw.rstrip(b'\n')), ppp.stock.sha(b'{"a":2,"z":1}\n')):
+            with self.subTest(wrong=wrong):
+                self.observe_gate(wrong, 'FORK_PPP_R1_BASELINE_MAIN')
+        changed = (*self.links[:2], (*self.links[2][:4], self.portal))
+        self.observe_gate(self.relay, 'FORK_PPP_R1_BASELINE_MAIN', changed)
+
+    def test_missing_relay_leg_holds(self):
+        self.observe_gate(self.relay, 'FORK_PPP_R1_BASELINE_MAIN', self.links[:2], expect_receipt=False)
 
 
 class WireTest(unittest.TestCase):

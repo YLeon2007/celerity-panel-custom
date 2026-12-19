@@ -23,7 +23,7 @@ import launcher as l
 from vm_timing import KVM, environment as timing_env, kvm_rw, scaled
 from vm_fabric import Fabric, MAX_CUT_SECONDS, TEST_TUNNEL_PORTS, mac
 from vm_guest import (EVIDENCE_COUNT, LOG_CHUNK, MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT,
-                      evidence_bytes, serial_frame, timing_fields)
+                      evidence_bytes, r1_baseline_fields, serial_frame, timing_fields)
 import vm_panel as panel_runtime
 import vm_panel_seed as panel_seed
 import vm_prepare as prep
@@ -906,7 +906,8 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
             elif tag == 'PANEL_EVENT':
                 assert event_log is not None
                 events += 1
-                l.need({'nonce','seq','sha256'} <= row.keys() <= {'nonce','seq','sha256','kind','phase','operationId'} | timing_fields(row).keys() and
+                allowed = {'nonce','seq','sha256','kind','phase','operationId'} | timing_fields(row).keys() | r1_baseline_fields(row).keys()
+                l.need({'nonce','seq','sha256'} <= row.keys() <= allowed and
                        row['nonce'] == nonce and type(row['seq']) is int and row['seq'] == events <= 384 and
                        all(type(row[k]) is str and re.fullmatch(pattern, row[k]) for k,pattern in
                            (('sha256', r'[a-f0-9]{64}'), ('kind', r'[a-z][a-z0-9-]{0,62}'),

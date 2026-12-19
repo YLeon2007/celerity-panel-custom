@@ -676,10 +676,23 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
         stock.guest_identity('P', prep.p_boot, prep.p_dmi)
         need(_claim_identity() == prep.claim, 'PACKAGE_CLAIM')
         _r1_receipt(r1_preparation, prep)
+        native_start = time.time_ns()
         opening = _r1_read(prep, deadline, installed=False)
+        native_read = [native_start, time.time_ns()]
         node = baseline.plan.primary
-        need(stock.literal(OID, node) and {row[4] for row in baseline.links if row[0] == 'R1'} == {opening['main']},
-             'R1_BASELINE_MAIN')
+        # Link pins are for the panel's logical source (wire listener on reverse links).
+        # R1 dialing P is the anchor, whose pin belongs to P, not to R1.
+        relay_links = [(dialer, lid, sha) for dialer, listener, _, lid, sha in baseline.links if listener == 'R1']
+        panel_read = baseline.settled_read_unix_ns
+        need(stock.literal(OID, node) and panel_read is not None and len(relay_links) == 2 and
+             {dialer for dialer, _, _ in relay_links} == {'A', 'B'} and
+             len({lid for _, lid, _ in relay_links}) == 2, 'R1_BASELINE_MAIN')
+        assert panel_read is not None
+        panel_pins = {dialer: sha for dialer, _, sha in relay_links}
+        record({'kind': 'fork-ppp-r1-baseline-main', 'operationId': baseline.apply_operation_id,
+                'panelMainSha256ByDialer': panel_pins, 'nativeMainSha256': opening['main'],
+                'panelReadUnixNs': list(panel_read), 'nativeReadUnixNs': native_read})
+        need(set(panel_pins.values()) == {opening['main']}, 'R1_BASELINE_MAIN')
         binding = {'nodeId':node, 'host':R1, 'port':22, 'username':'root',
                    'sshHostKeySha256':_host_pin(), 'machineId':opening['machine']}
         password = secrets.token_urlsafe(24)

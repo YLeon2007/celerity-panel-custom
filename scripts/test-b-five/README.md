@@ -26,6 +26,8 @@ The P worker records nonce-bound phases, requires `/health`, Redis, the rendered
 
 The exercise leaves `vm/activation-progress.jsonl` and the typed native receipts in `vm/native-evidence/`. Original waits and data-plane evidence remain separate. Never promote readiness, a synthetic fixture, or the HOLD receipt into full A/B admission.
 
+The `fork-ppp-r1-baseline-main` event joins the confirmed Apply ID, both panel-published R1 MAIN pins (one per reverse leg) and the exact R1 MAIN file SHA-256. Each read is bracketed in Unix nanoseconds on P's clock. The comparison is recorded before it can reject a byte mismatch and before PPP admission.
+
 ## Offline regression
 
 ```sh
