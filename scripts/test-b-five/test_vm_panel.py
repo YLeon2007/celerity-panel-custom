@@ -24,6 +24,42 @@ import vm_prepare as prep
 
 
 class PanelHttpDiagnostics(unittest.TestCase):
+    def test_disposable_rebuild_trace_preserves_the_reply_and_source_line_numbers(self):
+        with tempfile.TemporaryDirectory() as d:
+            app = Path(d)
+            route = app/panel.REBUILD_TRACE_ROUTE
+            route.parent.mkdir(parents=True)
+            raw = b'''const errorField=(error,key)=>error?.[key];
+const req={get:()=>"10000000-0000-4000-8000-000000000001"};
+function wrap() {
+    try { throw Object.assign(Error('fixture predicate'), {code:'REBUILD_INTERNAL_FIXTURE'}); }
+    catch(e) {
+        const rawCode=errorField(e,'code');
+        return {error:{code:'REBUILD_FAILED'}};
+    }
+}
+process.stdout.write(JSON.stringify(wrap()));
+'''
+            route.write_bytes(raw)
+            node = seed.INPUTS['bin/node']
+            l.verify(node, seed.INPUT_PINS['bin/node'])
+            first = sp.run([node, str(route)], capture_output=True, check=True, timeout=5)
+            panel.install_rebuild_trace(app)
+            self.assertEqual(len(route.read_bytes().splitlines()), len(raw.splitlines()))
+            run = sp.run([node, str(route)], capture_output=True, check=True, timeout=5)
+            self.assertEqual((first.stdout, first.stderr), (run.stdout, b''))
+            self.assertTrue(run.stderr.startswith(panel.REBUILD_TRACE_MARKER))
+            warning = json.loads(run.stderr.removeprefix(panel.REBUILD_TRACE_MARKER))
+            self.assertEqual(warning['rawCode'], 'REBUILD_INTERNAL_FIXTURE')
+            self.assertEqual(warning['message'], 'fixture predicate')
+            self.assertIn('at wrap', warning['stack'][0])
+            self.assertEqual(warning['routeSha256'], sha256(raw).hexdigest())
+            with self.assertRaisesRegex(RuntimeError, 'PANEL_TEST_TRACE_ANCHOR'):
+                panel.install_rebuild_trace(app)
+            route.write_bytes(b'other log\n'+run.stderr)
+            self.assertEqual(panel.log_tail(route, ['fixture predicate'], prefix=panel.REBUILD_TRACE_MARKER),
+                             run.stderr.replace(b'fixture predicate', b'[redacted]'))
+
     def test_stock_connector_records_only_bounded_non_2xx_error_fields(self):
         from contextlib import nullcontext
         from types import SimpleNamespace

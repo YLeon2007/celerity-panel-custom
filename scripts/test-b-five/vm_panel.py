@@ -53,6 +53,27 @@ HTTP_ERROR_PRIVATE = re.compile(
     r'\b(?:password|passphrase|psk|privateKey|credential|secret|authorization|'
     r'cookie|csrf(?:Token)?|connect\.sid|token)\s*["\']?\s*[:=]\s*\S', re.I)
 HTTP_ERRORS: ContextVar[tuple[Callable[[bytes], None], list[str]] | None] = ContextVar('panel_http_errors', default=None)
+REBUILD_TRACE_MARKER = b'[WARN] [TESTB_REBUILD_REFUSAL] '
+REBUILD_TRACE_ROUTE = 'src/routes/cascadeRebuild.js'
+REBUILD_TRACE_ANCHOR = b"        const rawCode=errorField(e,'code');"
+# Inject into the disposable P export only, after the stock archive checks.
+# Keep the original line number and avoid the product's WebSocket log stream.
+REBUILD_TRACE = rb'''
+    try {
+        const op = req.get('X-Rebuild-Operation-Id');
+        const text = errorField(e, 'message');
+        const frames = errorField(e, 'stack');
+        const secret = /-----BEGIN [^-\n]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+\S|:\/\/|\b(?:password|psk|privateKey|secret|cookie|csrf(?:Token)?|token|authorization)\s*["']?\s*[:=]\s*\S/i;
+        const clean = value => secret.test(value) ? '[redacted]' : value.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 384);
+        console.warn('[WARN] [TESTB_REBUILD_REFUSAL] ' + JSON.stringify({
+            operationId: typeof op === 'string' && /^[0-9a-f-]{36}$/.test(op) ? op : null,
+            rawCode: typeof rawCode === 'string' && /^[A-Za-z][A-Za-z0-9_.:-]{0,95}$/.test(rawCode) || Number.isSafeInteger(rawCode) ? rawCode : null,
+            message: typeof text === 'string' ? clean(text) : null,
+            stack: typeof frames === 'string' ? frames.split('\n').filter(line => /^\s+at\s/.test(line)).slice(0, 4).map(clean) : [],
+            routeSha256: '__TESTB_ROUTE_SHA256__',
+        }));
+    } catch { /* Diagnostics cannot change the stock refusal or reply. */ }
+'''
 LOG_LINES = 200
 LOG_LIMIT = 64 * 1024
 EXERCISE_CLEANUP_RESERVE = 15
@@ -162,6 +183,18 @@ def unpack(media, runtime, app=None, *, check=lambda: None, progress=lambda _: N
         need(digest(app/'index.js', check) == plan['indexSha256'] and all(digest(runtime/name, check) == pin
              for name, pin in plan['tools'].items()), 'PANEL_EXTRACTED_PIN')
         return plan
+
+
+def install_rebuild_trace(app):
+    route = app / REBUILD_TRACE_ROUTE
+    st = route.lstat()
+    need(route.resolve() == route and stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and
+         0 < st.st_size <= 256*1024, 'PANEL_TEST_TRACE_ROUTE')
+    raw = route.read_bytes()
+    need(raw.count(REBUILD_TRACE_ANCHOR) == 1 and REBUILD_TRACE_MARKER not in raw, 'PANEL_TEST_TRACE_ANCHOR')
+    code = b' '.join(line.strip() for line in REBUILD_TRACE.splitlines()).strip()
+    code = code.replace(b'__TESTB_ROUTE_SHA256__', hashlib.sha256(raw).hexdigest().encode('ascii'))
+    route.write_bytes(raw.replace(REBUILD_TRACE_ANCHOR, REBUILD_TRACE_ANCHOR+b' '+code, 1))
 
 
 def listeners(ports):
@@ -361,7 +394,7 @@ class Refusal(RuntimeError):
         self.waits, self.disposed = waits, disposed
 
 
-def log_tail(path, private):
+def log_tail(path, private, *, prefix=None):
     # Set a byte bound as well as a line bound. Do not export a partial
     # leading line (it could contain the suffix of a fixture secret).
     try:
@@ -378,7 +411,10 @@ def log_tail(path, private):
         data = data.partition(b'\n')[2]
     for secret in private:
         data = data.replace(secret.encode(), b'[redacted]')
-    return b''.join(data.splitlines(keepends=True)[-LOG_LINES:])
+    lines = data.splitlines(keepends=True)
+    if prefix is not None:
+        lines = [line for line in lines if line.startswith(prefix)]
+    return b''.join(lines[-LOG_LINES:])
 
 
 def health_ps(children):
@@ -646,6 +682,11 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
                 except (OSError, RuntimeError, ValueError):
                     # Log export must never erase the original refusal or skip reaping.
                     pass
+        if code and not cancelled() and stage == 'EXERCISE' and report_log is not None:
+            try:
+                report_log('panel', log_tail(state/'panel.log', private, prefix=REBUILD_TRACE_MARKER))
+            except (OSError, RuntimeError, ValueError):
+                pass
         progress('CLEANUP')
         # Stop the app before its stores, but give the stores one shared
         # grace rather than stacking identical waits against the serial cutoff.

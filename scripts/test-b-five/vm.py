@@ -860,9 +860,12 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                 os.fsync(http_log.fileno())
                 continue
             if line.startswith('PANEL_LOG '):
-                l.need(progress['phase'] in ('BOOTSTRAP', 'HEALTH'), 'VM_PANEL_LOG_PHASE')
+                l.need(progress['phase'] in ('BOOTSTRAP', 'HEALTH', 'EXERCISE'), 'VM_PANEL_LOG_PHASE')
                 name, raw = receive_panel_log(decode_frame(line, 'PANEL_LOG'), nonce, lambda: serial_line(portal, deadline))
                 l.need(name != 'health-ps' or progress['phase'] == 'HEALTH', 'VM_PANEL_PS_PHASE')
+                if progress['phase'] == 'EXERCISE':
+                    l.need(activation is not None and name == 'panel' and
+                           all(row.startswith(panel_runtime.REBUILD_TRACE_MARKER) for row in raw.splitlines()), 'VM_PANEL_TRACE_LOG')
                 l.need(name not in exported_logs, 'VM_PANEL_LOG_REPLAY')
                 exported_logs.add(name)
                 fd = os.open(name+'.log', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
