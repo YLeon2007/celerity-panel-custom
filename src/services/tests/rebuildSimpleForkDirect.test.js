@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const test = require('node:test');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/tests/helpers/rebuildComposerFixture');
@@ -88,7 +89,7 @@ test('stock DIRECT accepts the exact managed simple fork and inverse, but reject
 
     const result = spawnSync('/usr/bin/python3', ['-B', join(__dirname, 'rebuildSimpleForkDirectHost.py')], {
         input: JSON.stringify({ detached, ordinary, exact, simple, foreign: { ...ordinary, main: JSON.stringify(foreign) } }),
-        encoding: 'utf8', timeout: 15000,
+        encoding: 'utf8', timeout: 15000, cwd: tmpdir(),
     });
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);

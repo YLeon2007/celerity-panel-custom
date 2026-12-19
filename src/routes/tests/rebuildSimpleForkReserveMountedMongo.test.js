@@ -22,6 +22,8 @@ const { CONTROLLER_RELEASE } = require('../../services/rebuildPathController');
 const { createAppliedLinkScopeSnapshot, COLLECTION } = require('../../services/rebuildShortLinkScope');
 const { createRebuildService } = require('../../services/rebuildService');
 const NodeSSH = require('../../services/nodeSSH');
+const { unframeDirectStdin } = require('../../services/tests/helpers/unframeDirectStdin');
+const { rebuildApplyMachineGuard } = require('../../services/tests/helpers/rebuildApplyMachineGuard');
 
 const id = n => n.toString(16).padStart(24, '0');
 const [P, R1, R2, A, B, ANCHOR, PA, PB] = [1, 2, 3, 4, 5, 10, 11, 12].map(id);
@@ -36,11 +38,16 @@ const bootId = '12345678-1234-4321-abcd-123456789abc';
 const root = resolve(__dirname, '../../..');
 const okay = stdout => ({ code: 0, stdout, stderr: '' });
 const line = value => JSON.stringify(value) + '\n';
+const managedState = { node: new ObjectId(R2), status: 'installed', desiredState: 'installed',
+    routingMode: 'follow-relay', routingVersion: 1, tproxyPort: 12456, secretRevision: 1,
+    clientCidr: '10.66.0.0/24', fwmark: 12345, routeTable: 123,
+    installedAt: new Date('2026-11-01T00:00:00Z'), backupId: 'c'.repeat(32), rebuildMachineId: '3'.repeat(32),
+    rebuildInstallToken: '129a0000-0000-4000-8000-000000000003' };
 
 // Model only the pinned SSH executor. Production transport factories, stale
 // guards, byte codecs and controller handoffs stay in the request path. None
 // of the generated host commands is executed by this integration fixture.
-function hostFixture(t, { simple, coldPortal, cards, runtime, locks }) {
+function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed }) {
     const contacts = [], reads = [], attempts = [], effects = [], unexpected = [];
     const allowed = new Set(simple ? [P, R2, A, B] : [P, R2, B]);
     let nextGeneration = 100;
@@ -56,22 +63,28 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks }) {
     const opened = new WeakMap();
     const deny = label => { unexpected.push(label); assert.fail(label); };
     t.mock.method(NodeSSH.prototype, 'connect', () => deny('ordinary SSH connector'));
-    t.mock.method(NodeSSH.prototype, 'connectDirectOnce', () => deny('DIRECT SSH connector'));
     t.mock.method(NodeSSH.prototype, 'disconnect', function () { active.delete(opened.get(this)); });
-    t.mock.method(NodeSSH.prototype, 'connectApplyOnce', async function () {
+    let fault, revision = 1;
+    const direct = [], proof = () => sha(`settled ${revision}`);
+    async function connect(useDirect) {
         const nodeId = String(this.node._id);
         contacts.push(nodeId);
         if (!allowed.has(nodeId)) return deny(`unselected host ${nodeId}`);
+        assert.equal(useDirect, Boolean(managed && nodeId === R2));
         assert.ok(nodeLockVerifier(nodeId)());
         assert.ok(await locks.findOne({ _id: 'apply' }, majority));
         const connection = {};
         active.add(connection);
         opened.set(this, connection);
         const verify = () => active.has(connection);
-        return Object.assign(async (command, options, handoff) => {
+        const staged = new Map();
+        let pending;
+        return Object.assign(async (rawCommand, options, handoff) => {
             assert.ok(verify());
             assert.ok(nodeLockVerifier(nodeId)());
             const machineId = peer(nodeId).machineId;
+            const { command, accepts } = useDirect ? rebuildApplyMachineGuard(rawCommand) : { command: rawCommand };
+            if (accepts) assert.ok(accepts(machineId));
             if (command === '/usr/bin/head -c 34 /etc/machine-id') return okay(machineId + '\n');
             if (command === '/usr/local/bin/xray version') return okay(`Xray ${nodeId === P && coldPortal ? '26.3.27' : '26.5.9'} (fixture)\n`);
             if (command.includes('profile-pins-open')) {
@@ -87,6 +100,66 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks }) {
                 const profile = Object.keys(paths).find(key => command.endsWith(` ${paths[key]}`));
                 assert.ok(profile);
                 return okay(state(nodeId, profile).bytes.toString('base64') + '\n');
+            }
+            if (useDirect) {
+                for (const [profile, path] of Object.entries(paths)) {
+                    const unit = profile === 'main' ? 'xray' : 'xray-bridge';
+                    if (command.startsWith(`if test -f ${path}; then cat ${path};`)) return okay(state(nodeId, profile).bytes.toString());
+                    if (command === `systemctl show -p LoadState --value ${unit}.service`) return okay(profile === 'main' ? 'loaded\n' : 'not-found\n');
+                    if (command === `systemctl show -p ExecStart --value ${unit}.service`) return okay(`path=/usr/local/bin/xray ; argv[]=/usr/local/bin/xray run -config ${path} ;`);
+                    if (command.includes(`cat > ${path}.rebuild-`)) {
+                        assert.equal((await locks.findOne({ _id: 'apply' }, majority)).allowStaleUnlock, false);
+                        direct.push(`stage:${profile}`);
+                        staged.set(profile, Buffer.from(options.stdin));
+                        return okay('');
+                    }
+                }
+                if (command.startsWith('rm -f -- ') || command === 'systemctl enable xray.service') return okay('');
+                if (command.startsWith('/usr/bin/timeout -k 4s 125s ')) {
+                    const request = JSON.parse(unframeDirectStdin(command, options.stdin));
+                    const { action, machineId: machine, backupId, network } = request;
+                    assert.equal(machine, managedState.rebuildMachineId);
+                    assert.equal(backupId, managedState.backupId);
+                    assert.deepEqual(network, { clientCidr: managedState.clientCidr, tproxyPort: managedState.tproxyPort,
+                        fwmark: managedState.fwmark, routeTable: managedState.routeTable });
+                    const reply = value => okay(line({ ok: true, backupId, proof: value }));
+                    if (action === 'observe-ordinary-scoped-authority') {
+                        assert.equal(request.nodeId, R2);
+                        assert.equal(pending, undefined);
+                        return okay(line({ authority: sha('owned runtime'), receipt: proof(), generation: `1:3:${revision}` }));
+                    }
+                    direct.push(action);
+                    if (action === 'check-apply-network' || action === 'prepare-apply-network') {
+                        assert.equal(pending, undefined);
+                        if (fault === 'network-refused' && action === 'check-apply-network') {
+                            return { code: 70, stdout: '', stderr: 'DIRECT_RUNTIME_UNPROVED\n' };
+                        }
+                        return reply(proof());
+                    }
+                    if (action === 'verify-apply-network') {
+                        assert.equal(request.proof, proof());
+                        return reply(proof());
+                    }
+                    if (action === 'publish-apply-profiles') {
+                        assert.equal(request.proof, proof());
+                        assert.equal(request.nodeId, R2);
+                        assert.deepEqual(request.profiles, Object.fromEntries([...staged].map(([key, bytes]) => [key, sha(bytes)])));
+                        assert.deepEqual(staged.get('bridge'), state(R2, 'bridge').bytes);
+                        const add = JSON.parse(staged.get('main')).routing.rules.some(row => row.ruleTag?.startsWith('rebuild-simple-fork-classify-'));
+                        attempts.push(slot(R2, 'main'));
+                        effects.push([add ? 'add' : 'remove', slot(R2, 'main')]);
+                        for (const [profile, bytes] of staged) runtime.set(slot(R2, profile), { bytes, generation: `1:2:${++nextGeneration}` });
+                        pending = sha(`publication ${++revision}`);
+                        if (fault === 'publish-lost') return { code: undefined, stdout: '', stderr: '' };
+                        return reply(pending);
+                    }
+                    assert.equal(request.proof, pending);
+                    assert.ok(['restart-apply-network', 'finalize-apply-profiles'].includes(action), action);
+                    const result = reply(pending);
+                    if (action === 'finalize-apply-profiles') pending = undefined;
+                    return result;
+                }
+                return deny(`unexpected modeled DIRECT command: ${command.slice(0, 120)}`);
             }
             const family = / '(main|bridge)' '([a-f0-9]{32})' '(\d+:\d+:\d+)' '([a-f0-9]{64})' '([a-f0-9]{64}|-)'(?: '([a-z0-9:-]+)')? '(inspect|\d+)'$/.exec(command);
             if (family && command.startsWith('exec /usr/bin/timeout -k 1s 55s ')) {
@@ -155,8 +228,10 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks }) {
             }
             return deny(`unexpected modeled command: ${command.slice(0, 105)} … ${command.slice(-80)}`);
         }, { verifyConnection: verify, verifyAttestationConnection: verify, async dispose() { active.delete(connection); } });
-    });
-    return { contacts, reads, attempts, effects, unexpected, active, setMarker(value) { marker = value; },
+    }
+    t.mock.method(NodeSSH.prototype, 'connectApplyOnce', function () { return connect.call(this, false); });
+    t.mock.method(NodeSSH.prototype, 'connectDirectOnce', function () { return connect.call(this, true); });
+    return { contacts, reads, attempts, effects, unexpected, active, direct, setFault(value) { fault = value; }, setMarker(value) { marker = value; },
         controller: () => structuredClone(controller) };
 }
 
@@ -191,7 +266,7 @@ async function mount(t, models, env, service) {
     };
 }
 
-async function estate(t, { simple, coldPortal }) {
+async function estate(t, { simple, coldPortal, managed }) {
     assert.deepEqual(Object.keys(require('node:os').networkInterfaces()), ['lo']);
     const mongo = fixture();
     t.after(() => mongo.stop());
@@ -205,17 +280,27 @@ async function estate(t, { simple, coldPortal }) {
             xray: { inboundTag: `client-${n}`, apiPort: 19000 + n, security: 'none', transport: 'tcp' } };
     });
     if (simple) cards[0].xray.extraInbounds = [{ port: 18100, inboundTag: 'portal-extra', security: 'none' }];
+    if (managed) cards.find(row => String(row._id) === R2).ssh = { port: 22, username: 'root' };
     const edge = (linkId, portalNode, bridgeNode, extra) => ({ _id: new ObjectId(linkId), name: `Fixture edge ${linkId}`, active: true,
         portalNode: new ObjectId(portalNode), bridgeNode: new ObjectId(bridgeNode), status: 'deployed', mode: 'reverse',
         tunnelPort: 17000 + Number.parseInt(linkId, 16), tunnelProtocol: 'vless', tunnelSecurity: 'none', tunnelEncryption: 'none',
         tunnelTransport: 'tcp', priority: 10, tunnelUuid: `129a0000-0000-4000-8000-${linkId.slice(-12)}`, ...extra });
     const stock = [edge(ANCHOR, P, R1), edge(PB, R1, B), ...(simple ? [edge(PA, R1, A, {
-        geoRouting: { enabled: true, domains: [`full:${probeTargets.geo.host}`], geoip: ['198.51.100.42/32'] },
+        geoRouting: { enabled: true, domains: [`full:${probeTargets.geo.host}`], ...(!managed && { geoip: ['198.51.100.42/32'] }) },
     })] : [])];
     const env = { NODE_ENV: 'production', C3_REBUILD_ENABLED: 'true', C3_REBUILD_RELAY_RESERVE: '1',
         ENCRYPTION_KEY: 'x'.repeat(32), ...(simple && { C3_REBUILD_SIMPLE_FORK_PROBES: JSON.stringify(probeTargets) }) };
     const composition = { nodes: cards, links: stock, controlPlaneAddresses: cards.map(row => row.ip) };
     const candidates = composeRebuildProfiles(composition);
+    if (managed) {
+        const relay = cards.find(row => String(row._id) === R2);
+        env.C3_REBUILD_L2TP_INSTALL_ENABLED = 'true';
+        env.C3_REBUILD_L2TP_RELAYS_JSON = JSON.stringify([{ nodeId: R2, host: relay.ip, port: 22, username: 'root',
+            machineId: relay.machineId, sshHostKeySha256: relay.sshHostKeySha256 }]);
+        const owned = composeRebuildProfiles({ ...composition, followRelayStates: [managedState] });
+        for (const row of candidates) if (row.nodeId === R2) row.config = owned.find(x => x.nodeId === R2 && x.profile === row.profile).config;
+        await State.collection.insertOne({ ...managedState }, write);
+    }
     const runtime = new Map(candidates.map(({ nodeId, profile, config }) => [slot(nodeId, profile),
         { bytes: Buffer.from(JSON.stringify(config)), generation: '1:2:3' }]));
     const pins = candidates.map(({ nodeId, profile }) => ({ nodeId, profile, sha256: sha(runtime.get(slot(nodeId, profile)).bytes) }));
@@ -228,12 +313,13 @@ async function estate(t, { simple, coldPortal }) {
     const snapshots = db.collection(COLLECTION), locks = db.collection(REBUILD_LOCK_COLLECTION);
     await snapshots.insertOne(createAppliedLinkScopeSnapshot({ nodes: installed, links: edges, composition: { ...composition, nodes: installed },
         observed: pins.filter(row => row.nodeId !== R2), candidates: candidates.filter(row => row.nodeId !== R2) }), write);
-    const host = hostFixture(t, { simple, coldPortal, cards, runtime, locks });
+    const host = hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed });
     const publications = [];
     t.mock.method(require('../../services/cascadeService'), '_invalidateTopologyCache', () => publications.push('topology'));
     t.mock.method(require('../../services/configGenerator'), 'buildPanelInlineCertificate', () => null);
     const models = { Link, Node, State };
-    const service = createRebuildService({ ...models, env, L2tpUser, sync: { async _getUsersForNode() { return []; } },
+    const service = createRebuildService({ ...models, env, L2tpUser, ...(managed && { grantDb: mongo.connection }),
+        sync: { async _getUsersForNode() { return []; } },
         cache: { async invalidateAllSubscriptions() { publications.push('subscriptions'); } } });
     const send = await mount(t, models, env, service);
     const normalApply = (expectedPreview, operation, consent) => send('/topology/deploy', { method: 'POST', operation,
@@ -270,7 +356,8 @@ async function confirmInShippedDialog(report) {
     const dialog = get(''), questions = [];
     dialog.showModal = () => {
         dialog.open = true;
-        questions.push({ title: get('Title').textContent, applyHidden: get('Apply').hidden });
+        questions.push({ title: get('Title').textContent, applyHidden: get('Apply').hidden,
+            warning: get('Warning').textContent });
         queueMicrotask(() => get(get('Apply').hidden ? 'Cancel' : 'Apply').onclick({ detail: 1 }));
     };
     dialog.close = () => { dialog.open = false; dialog.onclose(); };
@@ -474,4 +561,104 @@ test('real Mongo mounted legacy reserve still settles a three-key Add and Remove
     assert.deepEqual(f.host.unexpected, []);
     assert.equal(f.host.active.size, 0);
     assert.equal(f.mongo.commands.filter(row => row.name === 'commitTransaction' && row.writeConcern?.w === 'majority').length, 4);
+});
+
+test('real Mongo mounted managed R2 requires PPP consent and settles DIRECT Add and exact Remove', labels, async t => {
+    const f = await estate(t, { simple: true, coldPortal: true, managed: true });
+    const original = await f.readback();
+    assertReply(await f.save(R2), 'managed reserve draft Save');
+    f.host.setMarker(markerIds(getAnchor(await f.rows()).rebuildRelayReserve));
+    f.host.setFault('network-refused');
+    const unproved = await f.preview();
+    assertReply(unproved, 'read-only DIRECT network refusal', 409);
+    assert.equal(unproved.body.allowed, undefined);
+    assert.deepEqual(f.host.effects, []);
+    assert.deepEqual(f.host.direct, ['check-apply-network']);
+    f.host.setFault(undefined);
+    let consent;
+    for (const direction of ['add', 'remove']) {
+        if (direction === 'remove') {
+            assertReply(await f.save(null), 'managed draft clear');
+            const key = slot(R2, 'bridge'), settledBridge = f.runtime.get(key);
+            // Identical JSON and bytes do not admit a replacement generation.
+            f.runtime.set(key, { ...settledBridge, generation: '1:9:999' });
+            const drifted = await f.preview();
+            assertReply(drifted, 'Remove must refuse changed BRIDGE generation', 409);
+            assert.equal(drifted.body.error.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+            f.runtime.set(key, settledBridge);
+        }
+        const start = await f.readback();
+        const directStart = f.host.direct.length;
+        const p = await f.preview();
+        assertReply(p, `${direction} Preview`);
+        assert.equal(p.body.allowed, true);
+        const restarted = p.body.reserveRestart.nodes.filter(row => row.ppp);
+        assert.deepEqual(restarted, [{ nodeId: R2, profile: 'main', estimatedSeconds: [5, 10], ppp: true }]);
+        const dialog = await confirmInShippedDialog(p.body);
+        assert.deepEqual(dialog.result, { expectedPreview: p.body.previewId, acceptPortalRestart: p.body.reserveRestart.consentToken });
+        assert.equal(dialog.questions.length, 2);
+        assert.ok(dialog.questions.every(question => question.warning.includes('PPP')));
+        for (const wrong of [undefined, consent ?? 'f'.repeat(64)]) {
+            const operation = randomUUID();
+            const refused = await f.normalApply(p.body.previewId, operation, wrong);
+            assertReply(refused, `${direction} without PPP consent`, 409);
+            assert.equal(refused.body.applyOutcome, 'not-dispatched');
+            assert.deepEqual(await f.status(operation), { status: 200, body: { operationId: operation, status: 'not-dispatched' } });
+        }
+        assert.deepEqual(await f.readback(), start);
+        assert.ok(f.host.direct.length > directStart);
+        assert.ok(f.host.direct.slice(directStart).every(item => item === 'check-apply-network'));
+        consent = p.body.reserveRestart.consentToken;
+        const operation = randomUUID();
+        assertReply(await f.normalApply(p.body.previewId, operation, consent), `${direction} DIRECT Apply`);
+        assert.deepEqual(await f.status(operation), { status: 200, body: { operationId: operation, status: 'succeeded' } });
+        assert.deepEqual(f.host.direct.slice(directStart).filter(item => item !== 'check-apply-network'), ['stage:main', 'stage:bridge',
+            'prepare-apply-network', 'verify-apply-network', 'publish-apply-profiles', 'restart-apply-network', 'finalize-apply-profiles']);
+        for (const profile of ['main', 'bridge']) {
+            assert.notEqual(f.runtime.get(slot(R2, profile)).generation, start.runtime.get(slot(R2, profile)).generation);
+        }
+        if (direction === 'add') {
+            const [snapshot] = await f.snapshot();
+            assert.equal(snapshot.simpleForkDirect.nodeId, R2);
+            assert.deepEqual(snapshot.simpleForkDirect.attached, ['main', 'bridge'].map(profile => {
+                const { bytes, generation } = f.runtime.get(slot(R2, profile));
+                return { nodeId: R2, profile, sha256: sha(bytes), generation: generation.split(':') };
+            }));
+        }
+    }
+    const end = await f.readback();
+    assert.deepEqual(end.states, original.states);
+    assert.deepEqual(end.cards, original.cards);
+    for (const [key, row] of end.runtime) assert.deepEqual(row.bytes, original.runtime.get(key).bytes);
+    assert.equal(end.rows.length, original.rows.length);
+    assert.equal(end.snapshots[0].simpleForkDirect, undefined);
+    assert.ok(!f.host.contacts.includes(R1));
+    assert.deepEqual(f.host.unexpected, []);
+});
+
+test('real Mongo mounted managed R2 retains the original Apply owner after an unknown DIRECT publication', labels, async t => {
+    const f = await estate(t, { simple: true, coldPortal: true, managed: true });
+    assertReply(await f.save(R2), 'managed reserve draft Save');
+    f.host.setMarker(markerIds(getAnchor(await f.rows()).rebuildRelayReserve));
+    const p = await f.preview();
+    assertReply(p, 'Add Preview');
+    const original = await f.readback();
+    const operation = randomUUID();
+    f.host.setFault('publish-lost');
+    const failed = await f.normalApply(p.body.previewId, operation, p.body.reserveRestart.consentToken);
+    assertReply(failed, 'lost DIRECT publication acknowledgement', 409);
+    assert.equal(failed.body.error.code, 'REBUILD_MAIN_CUTOVER_UNRESOLVED');
+    assert.equal(failed.body.applyOutcome, 'unknown');
+    const outcome = await f.status(operation);
+    assert.equal(outcome.body.status, 'unknown');
+    const retained = await f.locks.findOne({ _id: 'apply' }, majority);
+    assert.equal(retained.allowStaleUnlock, false);
+    assert.deepEqual(f.host.effects, [['add', slot(R2, 'main')]]);
+    assert.equal(f.host.direct.at(-1), 'publish-apply-profiles');
+    assert.ok(!f.host.contacts.includes(R1));
+    const after = await f.readback();
+    assert.deepEqual(after.rows, original.rows);
+    assert.deepEqual(after.snapshots, original.snapshots);
+    assert.deepEqual(after.states, original.states);
+    assert.deepEqual(after.publications, []);
 });

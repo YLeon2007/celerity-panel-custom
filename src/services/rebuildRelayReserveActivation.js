@@ -32,11 +32,29 @@ async function readReserveProfilePins(transports, roles, { needsIdlePins = false
     return result;
 }
 
-async function prepareRelayReserveActivation({ plan, pins, roles, transports, portalVersion, verify, recheck, retain, settle, preview, progress }) {
+async function prepareRelayReserveActivation({ plan, pins, roles, transports, portalVersion, verify, recheck, retain, settle, preview, progress, directAuthority }) {
     const expected = new Map(pins.map(pin => [key(pin), pin]));
     const originals = new Map();
     const changed = [];
     let location, controllerDiff, portalRestart;
+    const directNodeId = plan.directNodeId;
+    const directTransport = directNodeId && transports.get(directNodeId);
+    const directPins = () => ['main', 'bridge'].map(profile => expected.get(key({ nodeId: directNodeId, profile })));
+    const observeDirect = async () => {
+        await verify();
+        const authority = await directTransport.readOrdinaryScopedDirectAuthority();
+        // No runtime re-attestation, network migration, or writes in Preview.
+        const proof = await directTransport.checkActivation({ readOnly: true });
+        need([authority, proof].every(value => typeof value === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(value)));
+        await verify();
+        return { authority, proof };
+    };
+    let originalDirect, settledDirect;
+    if (directNodeId) {
+        need(plan.simple && roles.get(directNodeId) === 'reserve' && directPins().every(Boolean));
+        originalDirect = await observeDirect();
+        need(originalDirect.authority === directAuthority, 'REBUILD_PREVIEW_CHANGED');
+    }
     const inverseDirection = plan.direction === 'add' ? 'remove' : 'add';
     const replacementScope = (role, direction, nodeId) => {
         const scope = plan.replacementScope(role, direction, nodeId);
@@ -88,8 +106,14 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
     for (const step of plan.startup) {
         const slot = key(step), pin = expected.get(slot);
         const transport = transports.get(step.nodeId);
-        need(pin?.sha256 === step.beforeSha256 && typeof transport.replaceFamilyProfile === 'function');
+        need(pin?.sha256 === step.beforeSha256);
         const bytes = plan.changedProfileBytes(step.nodeId, step.profile);
+        if (step.nodeId === directNodeId) {
+            need(step.profile === 'main' && ['stagePair', 'prepareActivation', 'putPair'].every(name => typeof transport[name] === 'function'));
+            originals.set(slot, bytes);
+            continue;
+        }
+        need(typeof transport.replaceFamilyProfile === 'function');
         try {
             originals.set(slot, { before: await inspect(step, pin.sha256, bytes.before, true), after: bytes.after });
         } catch (cause) {
@@ -114,7 +138,8 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
     };
     await attest();
     await confirmController();
-    const binding = digest(linkSnapshotBytes({ scope: plan.binding, pins, controllerPlan, ...(portalRestart && { portalRestart }) }));
+    const binding = digest(linkSnapshotBytes({ scope: plan.binding, pins, controllerPlan, ...(portalRestart && { portalRestart }),
+        ...(originalDirect && { direct: originalDirect }) }));
 
     let coldAddPrimary;
     if (portalRestart && plan.direction === 'add' && !plan.simple) {
@@ -166,7 +191,45 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         need(waitForReady || performance.now() - startedAt <= 4000, 'REBUILD_PATHS_UNAVAILABLE');
         need(checks.every(check => check.status === 'fulfilled' && check.value === true), 'REBUILD_PATHS_UNAVAILABLE');
     };
-    let uncertain = false, committing = false, submitted = false, primaryProbeRefused = false;
+    let uncertain = false, committing = false, submitted = false, primaryProbeRefused = false, directEntered = false;
+    const replaceDirect = async step => {
+        phase('direct-attest-before', step);
+        await attest();
+        need(equal(await observeDirect(), originalDirect), 'REBUILD_PREVIEW_CHANGED');
+        const [main, bridge] = directPins();
+        const image = originals.get(key(step));
+        const bridgeBytes = await directTransport.readOrdinaryScopedProfile('bridge', bridge.sha256);
+        const pair = [
+            { profile: 'main', config: JSON.parse(image.after) },
+            { profile: 'bridge', config: JSON.parse(bridgeBytes) },
+        ];
+        need(Buffer.from(JSON.stringify(pair[0].config)).equals(image.after) &&
+            Buffer.from(JSON.stringify(pair[1].config)).equals(bridgeBytes));
+        // Coordinator only calls activate after exact Preview + PPP consent.
+        // stagePair writes private temporary files, not the installed pair.
+        phase('direct-stage', step);
+        await directTransport.stagePair(pair);
+        await attest();
+        need(equal(await observeDirect(), originalDirect), 'REBUILD_PREVIEW_CHANGED');
+        // No ordinary compensation can infer the outcome of this step. The
+        // original DIRECT manifest owns publication, restart and finalization.
+        phase('direct-publish', step);
+        directEntered = submitted = true;
+        await directTransport.prepareActivation();
+        need(equal(await observeDirect(), originalDirect), 'REBUILD_PREVIEW_CHANGED');
+        await directTransport.putPair(pair);
+        phase('direct-readback', step);
+        const fresh = await readReserveProfilePins(transports, new Map([[directNodeId, 'reserve']]));
+        need(fresh.length === 2 && fresh[0].sha256 === step.afterSha256 && !equal(fresh[0].generation, main.generation) &&
+            fresh[1].sha256 === bridge.sha256, 'REBUILD_READBACK_MISMATCH');
+        need((await directTransport.readOrdinaryScopedProfile('main', fresh[0].sha256)).equals(image.after) &&
+            (await directTransport.readOrdinaryScopedProfile('bridge', fresh[1].sha256)).equals(bridgeBytes), 'REBUILD_READBACK_MISMATCH');
+        settledDirect = await observeDirect();
+        need(settledDirect.proof !== originalDirect.proof, 'REBUILD_READBACK_MISMATCH');
+        // BRIDGE can rotate even when its exact octets and role did not change.
+        for (const pin of fresh) expected.set(key(pin), pin);
+        await attest();
+    };
     const replace = async (step, inverse = false) => {
         const slot = key(step);
         const image = originals.get(slot);
@@ -250,7 +313,10 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             await confirmController();
             phase('sibling-before');
             if (plan.siblingCarrier) await requireCarriers([plan.siblingCarrier], false);
-            for (const step of plan.startup) await replace(step);
+            for (const step of plan.startup) {
+                if (step.nodeId === directNodeId) await replaceDirect(step);
+                else await replace(step);
+            }
             phase('profiles-attest');
             await attest();
             for (const step of changed) await inspect(step, step.afterSha256, originals.get(key(step)).after);
@@ -286,11 +352,13 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             phase('final-attest');
             await attest();
             const observed = plan.profiles.map(pin => ({ nodeId: pin.nodeId, profile: pin.profile,
-                sha256: expected.get(key(pin))?.sha256 ?? pin.beforeSha256 }));
+                sha256: expected.get(key(pin))?.sha256 ?? pin.beforeSha256,
+                ...(pin.nodeId === directNodeId && { generation: expected.get(key(pin)).generation }) }));
             phase('settle');
             await settle(observed, () => { committing = true; }, carriers.length || coldAddPrimary || plan.simple
                 ? async () => {
                     await attest();
+                    if (directNodeId) need(equal(await observeDirect(), settledDirect), 'REBUILD_READBACK_MISMATCH');
                     if (carriers.length) await requireCarriers(carriers, false);
                     if (coldAddPrimary || plan.simple) await ready(plan.controller.desired, 'primary', 0);
                 }
@@ -298,11 +366,11 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             return { status: 'applied' };
         } catch (cause) {
             recordFailure(cause);
-            if (!uncertain && !committing && changed.length) {
+            if (!directEntered && !uncertain && !committing && changed.length) {
                 try { await compensate(); }
                 catch { uncertain = true; }
             }
-            if (uncertain || committing || cause?.remoteOutcomeUncertain === true) {
+            if (directEntered || uncertain || committing || cause?.remoteOutcomeUncertain === true) {
                 retain();
                 throw Object.assign(fail('REBUILD_MAIN_CUTOVER_UNRESOLVED'), { remoteOutcomeUncertain: true, retryAllowed: false });
             }

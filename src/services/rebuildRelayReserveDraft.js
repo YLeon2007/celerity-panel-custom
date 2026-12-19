@@ -11,7 +11,7 @@ const { componentFor } = require('./rebuildCoordinator');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { appliedLink } = require('./rebuildAppliedLink');
 const { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, linkScopeCompositionHints } = require('./rebuildShortLinkScope');
-const { reserveSnapshotPins } = require('./rebuildRelayReserveScope');
+const { reserveSnapshotPins, isSimpleForkDirectState } = require('./rebuildRelayReserveScope');
 const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 const { sanitizeSubscriptionLabel } = require('../utils/cascadePublish');
 
@@ -144,7 +144,7 @@ function absentState(row) {
         && row.rebuildInstallToken === undefined && row.rebuildMachineId === undefined && row.rebuildAppliedAccountMap === undefined;
 }
 
-function available(store, card, owned) {
+function available(store, card, owned, allowDirect = false) {
     const nodeId = id(card._id);
     if (!managed(card, 'relay') || typeof card.ip !== 'string' || !card.ip || card.ip.trim() !== card.ip
         || !emptyList(card.xray?.extraInbounds) || !emptyList(card.rebuildExtraInboundRelayExitPins)) return false;
@@ -156,7 +156,8 @@ function available(store, card, owned) {
     if (store.links.some(row => !owned.includes(row) && (incident(row, nodeId)
         || id(row[desiredField]?.nodeId) === nodeId || id(row[appliedField]?.nodeId) === nodeId))) return false;
     const states = store.states.filter(row => same(row.node, nodeId));
-    return states.length <= 1 && states.every(absentState);
+    return states.length <= 1 && states.every(row => absentState(row) ||
+        allowDirect && isSimpleForkDirectState(row) && row.rebuildMachineId === identity.machineId);
 }
 
 // Candidate only: no reserve markers or links are written by the chain draft.
@@ -173,7 +174,8 @@ async function requireAvailableReserveRelay(models, { nodeId, portalId, gatewayI
 function choices(store, chain, { desired, applied, owned }) {
     if (applied && !desired) return [];
     return store.nodes.filter(card => ![chain.portalId, chain.relayId, chain.gatewayId, chain.geoGatewayId].includes(id(card._id))
-        && (desired ? id(card._id) === desired.nodeId && available(store, card, owned.concat(chain.anchor)) : available(store, card, [])))
+        && (desired ? id(card._id) === desired.nodeId && available(store, card, owned.concat(chain.anchor), !!chain.geoExit)
+            : available(store, card, [], !!chain.geoExit)))
         .sort(byId).map(card => ({ nodeId: id(card._id), name: sanitizeSubscriptionLabel(card.name) }));
 }
 

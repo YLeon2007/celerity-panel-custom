@@ -323,7 +323,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         return legacyMembershipTarget({card,change,candidates,users:composition.usersByNode.get(nodeId),
             accessLogs,transports,links:desired,coreIdentities,verify:requireFence});
     }
-    async function openTransports(nodes,states,transports,bindings,verifyLock,preflight=(_,fn)=>fn(),mainApply=false,admission,reuseScopedAttestation=false,{ boundRelayRefusal }={}){
+    async function openTransports(nodes,states,transports,bindings,verifyLock,preflight=(_,fn)=>fn(),mainApply=false,admission,reuseScopedAttestation=false,{ boundRelayRefusal, allowOnlyBoundRelay }={}){
         await verifyLock();
         const cards=mainApply?require('./rebuildMainAuthority'):undefined;
         const readMainCard=id=>Node.findOne({_id:id,active:true,type:'xray'}).select(cards.MAIN_CARD_SELECT)
@@ -357,7 +357,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             }
             bindings.set(id,binding);
         }
-        if(boundRelayRefusal && bindings.size)throw fail(boundRelayRefusal);
+        if(boundRelayRefusal && (allowOnlyBoundRelay === undefined ? bindings.size !== 0 :
+            bindings.size !== 1 || !bindings.has(allowOnlyBoundRelay) || !states.has(allowOnlyBoundRelay)))throw fail(boundRelayRefusal);
         const verifyBinding=async(id,binding,snapshot)=>{
             if(!binding.merged)return binding.check();
             const node=await Node.findOne({_id:id,active:true,type:'xray'}).select('ip ssh useCustomConfig cascadeRole').lean();
@@ -983,7 +984,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 require('./rebuildChainDraft').protectChainDraftsFromCancellation(Link, rows)}),
             ...(captureAppliedProfileScope && { captureAppliedProfileScope: check => captureSnapshot(check) }),
             ...(reserveEnabled && { async relayReserve({rows, ids, req, verify}) {
-                const { relayReserveOpening, planRelayReserveScope } = require('./rebuildRelayReserveScope');
+                const { relayReserveOpening, planRelayReserveScope, isSimpleForkDirectState } = require('./rebuildRelayReserveScope');
                 const { requireReserveAddress } = require('./rebuildRelayReserveTopology');
                 const { readReserveProfilePins, prepareRelayReserveActivation } = require('./rebuildRelayReserveActivation');
                 const { settleRelayReserve, sameReserveLinkRows } = require('./rebuildRelayReserveSettlement');
@@ -1056,10 +1057,15 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     .sort((a,b)=>String(a.node).localeCompare(String(b.node)));
                 const rawStates = await readStates();
                 const activeStates = await installedStates(ids, {});
+                const rawR2 = rawStates.find(row=>String(row.node)===opening.reserveId);
+                const directState = opening.simple && isSimpleForkDirectState(rawR2) ? activeStates.get(opening.reserveId) : undefined;
                 requireProof(rawStates.length === new Set(rawStates.map(row=>String(row.node))).size && rawStates.every(row=>
                     row.status==='not_installed' && row.desiredState==='absent' && !row.operationId && !row.routeGroup &&
                     !row.installedAt && !row.backupId && !row.activePathKey && row.rebuildInstallToken===undefined &&
                     row.rebuildMachineId===undefined && row[accountMapField]===undefined ||
+                    row===rawR2 && directState && isSimpleForkDirectState(directState) &&
+                    Object.keys(directState).every(field=>isDeepStrictEqual(directState[field],rawR2[field])) &&
+                    directState.rebuildMachineId===machineId(liveCards.find(card=>String(card._id)===opening.reserveId)) ||
                     !opening.roles.has(String(row.node)) && row.status==='installed' && row.desiredState==='installed' &&
                     row.routingMode==='follow-relay' && row.routingVersion===1 && row.routeGroup==null && row.activePathKey==null &&
                     row[accountMapField]===undefined));
@@ -1076,9 +1082,23 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     await uniquePhysicalHosts(session);
                     return readScope(session);
                 };
-                verifyBinding = await openTransports(liveCards,new Map(),transports,bindings,verifyOwner,preflight,true,undefined,false,
-                    { boundRelayRefusal:req.preview?'REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT':UNPROVED });
+                // Do not register these grants with the ordinary coordinator's
+                // verifyApply callback: their transport already uses this lane's
+                // verifyOwner, and the parent callback would recurse into it.
+                const reserveBindings = new Map();
+                const directStates = directState ? new Map([[opening.reserveId,directState]]) : new Map();
+                const checkReserveBinding = await openTransports(liveCards,directStates,transports,reserveBindings,verifyOwner,preflight,true,undefined,false,
+                    { boundRelayRefusal:req.preview?'REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT':UNPROVED,
+                        ...(directState && { allowOnlyBoundRelay:opening.reserveId }) });
                 requireProof(transports.size===opening.roles.size);
+                const directBinding = directState && reserveBindings.get(opening.reserveId);
+                const recheckReserveBindings = async () => {
+                    if(!directBinding)return;
+                    const evidence = await readRelayAuthority(env,relayGrantStore);
+                    await checkReserveBinding(opening.reserveId,directBinding,evidence);
+                    for(const card of liveCards)if(String(card._id)!==opening.reserveId)
+                        requireProof(!captureRelayEffect(env,relayGrantStore,evidence,String(card._id),card,{optional:true}),'REBUILD_PREVIEW_CHANGED');
+                };
                 const readCores = async () => {
                     const observed = [];
                     for(const id of liveIds){
@@ -1092,6 +1112,22 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const cores = await readCores();
                 const pins = await readReserveProfilePins(transports,opening.roles,{needsIdlePins:opening.needsIdlePins,preview:req.preview});
                 const idlePins = opening.needsIdlePins ? pins.filter(pin=>pin.nodeId===opening.reserveId) : undefined;
+                const readDirect = async () => {
+                    if(!directBinding)return;
+                    await recheckReserveBindings();
+                    const transport = transports.get(opening.reserveId);
+                    const paired = await readReserveProfilePins(transports,new Map([[opening.reserveId,'reserve']]));
+                    const bytes = {};
+                    for(const pin of paired){
+                        bytes[pin.profile] = await transport.readOrdinaryScopedProfile(pin.profile,pin.sha256);
+                        // Keep the existing installed-profile reader in the
+                        // path, including its stock decoder and exact hash.
+                        requireProof(isDeepStrictEqual(await transport.readExact(pin.profile,pin.sha256),JSON.parse(bytes[pin.profile])));
+                    }
+                    const authority = await transport.readOrdinaryScopedDirectAuthority();
+                    requireProof(isDeepStrictEqual(paired,pins.filter(pin=>pin.nodeId===opening.reserveId)),'REBUILD_PREVIEW_CHANGED');
+                    return {state:directState,bytes,pins:paired,authority};
+                };
                 const readProbeTargets = () => {
                     if (!opening.simple || !opening.needsIdlePins) return undefined;
                     const raw = env.C3_REBUILD_SIMPLE_FORK_PROBES;
@@ -1103,7 +1139,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         return {[opening.geoGatewayId]:value.geo,[opening.gatewayId]:value.default};
                     } catch { throw fail('REBUILD_SIMPLE_FORK_PROBE_UNPROVED'); }
                 };
-                const planInput = {...input,snapshot,idlePins,probeTargets:readProbeTargets(),
+                const direct = await readDirect();
+                const planInput = {...input,snapshot,idlePins,direct,probeTargets:readProbeTargets(),
                     controlPlaneWithoutReserve:controlPlaneFor(nodes.filter(row=>String(row._id)!==opening.reserveId))};
                 const plan = planRelayReserveScope({...planInput,composition});
                 requireProof(pins.every(pin=>plan.profiles.some(row=>row.nodeId===pin.nodeId && row.profile===pin.profile &&
@@ -1126,20 +1163,24 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     requireProof(sameReserveLinkRows(await checkedRows(),rows) && isDeepStrictEqual(await linkSnapshots.read({
                         nodes:opening.snapshotNodes,links:opening.snapshotLinks}),snapshot),'REBUILD_PREVIEW_CHANGED');
                     const next = await prepareComposition(compositionInput);
-                    requireProof(planRelayReserveScope({...planInput,probeTargets:readProbeTargets(),composition:next}).binding===plan.binding &&
+                    const freshDirect = await readDirect();
+                    requireProof(freshDirect?.authority===direct?.authority &&
+                        planRelayReserveScope({...planInput,direct:freshDirect,probeTargets:readProbeTargets(),composition:next}).binding===plan.binding &&
                         isDeepStrictEqual(await readCores(),cores) && !await hasStoredAccountExit(L2tpUser,activeStates,verifyOwner),
                     'REBUILD_PREVIEW_CHANGED');
                 };
                 const portalVersion = cores.find(([id]) => id === plan.controller.nodeId)?.[1];
                 const lane = await prepareRelayReserveActivation({plan,pins,roles:opening.roles,transports,portalVersion,verify:verifyOwner,
-                    preview:req.preview,retain:retainApply,recheck,progress:req.progress,async settle(observed,beforeCommit,checkBeforeCommit){
+                    directAuthority:direct?.authority, preview:req.preview,retain:retainApply,recheck,progress:req.progress,async settle(observed,beforeCommit,checkBeforeCommit){
                         await settleRelayReserve({Link,Node,plan,snapshot,rows,observed,verify:verifyOwner,readScope:checkedRows,
-                            beforeCommit,checkBeforeCommit});
+                            beforeCommit,checkBeforeCommit:directBinding
+                                ? async()=>{await recheckReserveBindings();await checkBeforeCommit?.();} : checkBeforeCommit});
                     }});
                 await recheck();
                 const reserveRestart = plan.simple ? { nodes:plan.startup.filter(row=>row.nodeId!==plan.controller.nodeId||lane.portalRestart)
-                    .map(({nodeId,profile})=>({nodeId,profile,estimatedSeconds:[5,10],ppp:false})) } : undefined;
-                return {binding:scopedDigest(linkSnapshotBytes({wire:lane.binding,cores,states:rawStates,reserveRestart})),
+                    .map(({nodeId,profile})=>({nodeId,profile,estimatedSeconds:[5,10],ppp:nodeId===plan.directNodeId})) } : undefined;
+                return {binding:scopedDigest(linkSnapshotBytes({wire:lane.binding,cores,states:rawStates,reserveRestart,
+                    ...(directBinding && { directBinding:relayBindingIdentity(directBinding) })})),
                     portalRestart:plan.simple?undefined:lane.portalRestart,reserveRestart,
                     nodes:plan.startup.map(step=>{
                         const {before,after}=plan.changedProfileBytes(step.nodeId,step.profile);

@@ -13,9 +13,14 @@ def exercise(f, images):
     f.stage_pinned_network()
     f.boot = f.old_boot
     f.manifest['runtime']['invocations'] = [f.units[n]['InvocationID'] for n in f.watch]
+    f.manifest['runtime']['boot'] = f.boot
+    f.manifest['runtime']['pids'] = [f.units[n]['MainPID'] for n in f.watch]
     f.save_manifest()
     x, *vpn = f.watch
     f.units[h['B']].update(UnitFileState='', FragmentPath='', ControlGroup='', ExecStart='', InvocationID='')
+    for name in (x, h['IKE']):
+        f.put(f.units[name]['FragmentPath'], b'# modeled fixture unit\n', 0o644)
+    f.put(h['XRAY'], b'modeled fixture executable', 0o755)
     # Use the stock fixture's pinned Install-shaped opening and bridge unit wire.
     seed, _ = f.apply_fixture()
     profiles = {'main': h['MAIN'], 'bridge': h['BRIDGE']}
@@ -54,7 +59,9 @@ def exercise(f, images):
                 f.rows.append((protocol, row.get('listen', '0.0.0.0'), row['port'], [pid]))
         restarts.append(pid)
 
-    h.update(command=modeled_command, sc=modeled_sc, xray_users=f.xray_users)
+    in_cgroup = h['in_cgroup']
+    h.update(command=modeled_command, sc=modeled_sc, xray_users=f.xray_users,
+             in_cgroup=lambda pid, u: str(pid) == u['MainPID'] if u.get('ControlGroup') == '/xray' else in_cgroup(pid, u))
 
     def reply(action, **kwargs):
         status, out, err = f.call(action, **kwargs)
@@ -74,7 +81,14 @@ def exercise(f, images):
             f.physical(path + '.rebuild-' + params['stageId'] + '.json').unlink()
 
     def settle(params):
+        owned = 'currentApply' in h['read_manifest'](f.token)[2]
+        if owned:
+            before = reply('observe-ordinary-scoped-authority', nodeId=f.node)
+            before_check = reply('check-apply-network')['proof']
         prepared = reply('prepare-apply-network')['proof']
+        if owned:
+            f.assertEqual(prepared, before_check)
+            f.assertEqual(reply('observe-ordinary-scoped-authority', nodeId=f.node), before)
         f.assertEqual(reply('verify-apply-network', proof=prepared)['proof'], prepared)
         proof = reply('publish-apply-profiles', **{**params, 'proof': prepared})['proof']
         f.assertNotEqual(prepared, proof)
@@ -95,6 +109,11 @@ def exercise(f, images):
             observed = h['file_pin'](*h['apply_profile_read'](path))
             f.assertEqual(settled['currentApply']['files'][profile], observed)
             f.assertEqual(observed[0]['data'], params['profiles'][profile])
+        if owned:
+            after = reply('observe-ordinary-scoped-authority', nodeId=f.node)
+            f.assertNotEqual(after['receipt'], before['receipt'])
+            f.assertNotEqual(after['generation'], before['generation'])
+            f.assertNotEqual(reply('check-apply-network')['proof'], prepared)
         clean(params)
         return settled['currentApply']['files']
 

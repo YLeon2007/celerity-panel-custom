@@ -5,10 +5,8 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { isDeepStrictEqual: same } = require('node:util');
 const { deflateSync } = require('node:zlib');
-const { version: panelRelease } = require('../../package.json');
+const { version: CONTROLLER_RELEASE } = require('../../package.json');
 const compatibility = require('./rebuildPathControllerCompat/releases.json');
-// The grouped runtime is a new artifact even while the candidate's package is 1.6.76.
-const CONTROLLER_RELEASE = panelRelease === '1.6.76' ? '1.6.77' : panelRelease;
 
 const asset = (...parts) => readFileSync(join(__dirname, ...parts));
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
