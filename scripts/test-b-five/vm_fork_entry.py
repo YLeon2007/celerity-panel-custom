@@ -145,7 +145,7 @@ def run(session, context):
         need(len(clients) == 1, 'SUBSCRIBER_ROSTER')
         relay_readback = session.bind_observer(ppp.majority_reader,node_id=settled.plan.primary)
         with ppp.active(session,settled,lac,r1,readback=relay_readback,r1_source=observer,
-                        r1_source_sha256=observer_sha,deadline=deadline(650),record=record) as link:
+                        r1_source_sha256=observer_sha,deadline=deadline(650),record=record,retain=context.retain) as link:
             captured = baseline.capture_snapshot(session,settled,readback,timeout=min(scaled(110),gate()-scaled(15)),record=record)
             witness = EnrolledWitness(fixture.bind(captured,clients[0]),context,link)
             return scenario.run(session,captured.plan,witness=witness,faults=context.faults,

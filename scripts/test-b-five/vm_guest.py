@@ -47,10 +47,17 @@ EVIDENCE_KEYS = {
     'route': {'kind','group','generation','status','nativeRpcSha256','boot'},
     'subscriber': {'kind','request','origin','tlsSha256','path','target','epoch','access','rawWindowSha256'},
     'r1-provision': {'kind','reason','postimage','diagnostic'},
+    'r1-unit-snapshot': {'kind','nodeId','bootId','units','pending','ikeNative','outcome','refusals','ensureUnitSha256'},
 }
 BOOT_ID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
 NONCE = r'[a-f0-9]{32}'
 SHA = r'[a-f0-9]{64}'
+R1_SNAPSHOT_UNITS = ('xl2tpd.service', 'strongswan-starter.service')
+R1_UNIT_LABELS = ('LoadState', 'ActiveState', 'SubState', 'UnitFileState', 'MainPID', 'NeedDaemonReload',
+                  'User', 'Group', 'PrivateNetwork', 'KillMode', 'FragmentPath', 'SourcePath')
+R1_UNIT_PRESENCE = ('Job', 'DropInPaths', 'ExecCondition', 'PassEnvironment', 'Environment', 'EnvironmentFiles',
+                    'RootDirectory', 'RootImage', 'ExecStartPre', 'ExecStartPost', 'ExecStop', 'ExecStopPost')
+R1_DIAGNOSTIC_FILES = ('rebuildRelayDirectHost.py', 'rebuildRelayStockRuntime.py', 'ensure-xl2tpd-unit.py')
 RELAY_DEBS = Path('/var/lib/c3-testb-relay-debs.tar')
 LAC_DEBS = Path('/var/lib/c3-testb-lac-debs.tar')
 MAX_PANEL_SECONDS = 880  # Also bounded by the pinned panel worker.
@@ -122,6 +129,25 @@ def check_evidence(pin, raw):
          proof.keys() == EVIDENCE_KEYS[proof['kind']], 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
     if proof['kind'] == 'route':
         need(literal(SHA, proof['nativeRpcSha256']), 'PANEL_ACTIVATION_NATIVE_RPC_PIN')
+    if proof['kind'] == 'r1-unit-snapshot':
+        units, refusals = proof['units'], proof['refusals']
+        need(literal(r'[a-f0-9]{24}', proof['nodeId']) and literal(BOOT_ID, proof['bootId']) and
+             literal(SHA, proof['ensureUnitSha256']) and proof['pending'] in ('generated','missing','native','unobserved') and
+             (proof['ikeNative'] is None or type(proof['ikeNative']) is bool) and
+             proof['outcome'] in ('accepted','not-needed','refused') and type(units) is dict and
+             set(units) == set(R1_SNAPSHOT_UNITS) and type(refusals) is list and len(refusals) <= 3,
+             'PANEL_R1_UNIT_SNAPSHOT')
+        for row in units.values():
+            need(row is None or (type(row) is dict and set(row) == set(R1_UNIT_LABELS) | set(R1_UNIT_PRESENCE) and
+                 all(row[k] in (None, '[nonstandard]') or literal(r'[-/a-zA-Z0-9_.:@]{0,170}', row[k]) for k in R1_UNIT_LABELS) and
+                 all(type(row[k]) is bool for k in R1_UNIT_PRESENCE)), 'PANEL_R1_UNIT_SNAPSHOT')
+        for item in refusals:
+            need(type(item) is dict and item.keys() == {'code','frames'} and literal(r'[A-Z0-9_]{1,70}', item['code']) and
+                 type(item['frames']) is list and len(item['frames']) <= 8 and all(
+                 type(f) is list and len(f) == 3 and f[0] in R1_DIAGNOSTIC_FILES and
+                 type(f[1]) is int and 1 <= f[1] <= 20000 and literal(r'[a-zA-Z_][a-zA-Z0-9_]{0,63}', f[2])
+                 for f in item['frames']), 'PANEL_R1_UNIT_SNAPSHOT')
+        return proof['kind']
     if proof['kind'] == 'r1-provision':
         # Native dpkg/systemctl/ip output, captured before panel enrollment.
         # Bound decoded bytes as well as the surrounding compressed frame.

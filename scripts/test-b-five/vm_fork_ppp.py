@@ -164,10 +164,11 @@ def _remaining(deadline, cap):
     return left
 
 
-def _native(deadline, cap, *argv, ok=(0,), env=stock.ENV):
+def _native(deadline, cap, *argv, ok=(0,), env=stock.ENV, data=None):
     """Fixed argv; never return stderr, exception operands, or command output to receipts."""
     try:
-        out = sp.run(argv, env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL,
+        input_args = {'stdin': sp.DEVNULL} if data is None else {'input': data}
+        out = sp.run(argv, env=env, **input_args, stdout=sp.PIPE, stderr=sp.DEVNULL,
                      timeout=_remaining(deadline, cap))
     except (sp.SubprocessError, OSError):
         raise Hold('FORK_PPP_NATIVE_WAIT') from None
@@ -486,11 +487,11 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record):
 
 # Executed only over the fixture's pinned OpenSSH handle to the exact R1.
 # No credential files, shell-built operands, or mutation commands.
-_R1_READ = r'''
+_R1_IDENTITY = r'''
 import hashlib,json,os,stat,subprocess,sys
 from pathlib import Path
 from vm_timing import scaled
-nonce,boot,dmi = sys.argv[1:]
+nonce,boot,dmi = sys.argv[1:4]
 assert os.geteuid() == 0 and Path('/proc/1/comm').read_bytes() == b'systemd\n'
 root = Path('/dev/vda1').lstat()
 assert stat.S_ISBLK(root.st_mode) and root.st_rdev == Path('/').stat().st_dev
@@ -499,6 +500,9 @@ assert Path('/sys/class/dmi/id/product_uuid').read_text().strip().lower() == dmi
 cfg = json.loads(Path('/run/c3-testb/manifest.json').read_bytes())
 assert cfg['role'] == 'R1' and cfg['mac'] == '52:54:00:77:57:03' and 'relay_debs' in cfg['files']
 assert Path('/sys/class/net/test0/address').read_text().strip() == cfg['mac']
+'''
+_R1_READ = _R1_IDENTITY + r'''
+assert len(sys.argv) == 4
 units = ['xray.service','strongswan-starter.service','xl2tpd.service','celerity-rebuild-l2tp-network.service']
 props = 'LoadState,ActiveState,SubState,MainPID,InvocationID,ControlGroup'
 rows = []
@@ -536,6 +540,108 @@ def _r1_read(prep, deadline, *, installed):
         else:
             need((status['ActiveState'], status['SubState'], status['MainPID']) == ('inactive','dead','0'), 'R1_NATIVE_PREIMAGE')
     return row
+
+
+_DIRECT_NAMES = ('rebuildRelayDirectHost.py', 'rebuildRelayStockRuntime.py',
+                 '../modules/relay-l2tp/node-artifacts/l2tp/ensure-xl2tpd-unit.py')
+_R1_DIAG_BODY = (
+    f'unit_names = {vm_guest.R1_SNAPSHOT_UNITS!r}\nlabels = {vm_guest.R1_UNIT_LABELS!r}\n'
+    f'presence = {vm_guest.R1_UNIT_PRESENCE!r}\nfiles = {vm_guest.R1_DIAGNOSTIC_FILES!r}\n' + r'''
+import base64,re,time,traceback,types
+wire = sys.stdin.buffer.read((1<<20)+1)
+assert 0 < len(wire) <= 1<<20 and hashlib.sha256(wire).hexdigest() == sys.argv[4]
+assert Path('/etc/machine-id').read_text().strip() == sys.argv[5]
+sources = json.loads(wire)
+assert len(sources) == len(files)
+modules = []
+for name, source in zip(files, sources):
+    module = types.ModuleType('testb_observe_'+name.removesuffix('.py').replace('-','_'))
+    module.__file__ = name
+    sys.modules[module.__name__] = module
+    exec(compile(base64.b64decode(source, validate=True), name, 'exec'), module.__dict__)
+    modules.append(module)
+host,runtime,ensure = modules
+host.C3_STOCK_RUNTIME,host.C3_STOCK_ENSURE = runtime.__dict__,ensure.__dict__
+host.DEADLINE = time.monotonic()+scaled(14)
+
+# Call only the same read-only observations used by pending_native. Reject
+# manager writers and any dpkg command outside the fixed query vocabulary.
+def read_only(fn):
+    def check(*argv, **kwargs):
+        binary,*args = argv
+        if binary == '/usr/bin/systemctl':
+            verb = next((s for s in args if not s.startswith('-')), None)
+            assert verb in ('show','list-jobs')
+        else:
+            assert (binary == '/usr/bin/dpkg-query' and args[0] in ('-W','-S') or
+                    binary == '/usr/bin/dpkg-divert' and args[0] == '--truename')
+        return fn(*argv, **kwargs)
+    return check
+host.command = read_only(host.command)
+host.stock_runtime_command = read_only(host.stock_runtime_command)
+
+def safe(value):
+    return value if value is None or re.fullmatch(r'[-/a-zA-Z0-9_.:@]{0,170}', value) else '[nonstandard]'
+
+units = dict.fromkeys(unit_names)
+pending,ike_native,outcome,refusals = 'unobserved',None,'refused',[]
+try:
+    observed = {}
+    for name in unit_names:
+        props = host.unit(name)
+        observed[name] = props
+        units[name] = {**{k:safe(props.get(k)) for k in labels}, **{k:bool(props.get(k)) for k in presence}}
+    xl,ike = (observed[name] for name in unit_names)
+    pending = host.pending_xl(xl) or 'native'
+    ike_native = bool(host.removal_native(ike, host.IKE, {'units': {host.IKE: ike}}, installed=False))
+    if pending == 'native':
+        outcome = 'not-needed'
+    else:
+        host.pending_native(xl, ike, pending)
+        outcome = 'accepted'
+except Exception as err:
+    while err is not None and len(refusals) < 3:
+        code = str(err) if isinstance(err, (host.Refusal,runtime.Refusal)) else 'NATIVE_OBSERVER_FAILED'
+        frames = [[f.filename,f.lineno,f.name] for f in traceback.extract_tb(err.__traceback__) if f.filename in files]
+        refusals.append({'code': code if re.fullmatch(r'[A-Z0-9_]{1,70}', code) else 'NATIVE_OBSERVER_FAILED',
+                         'frames':frames[-8:]})
+        err = err.__context__
+print(json.dumps(dict(nonce=nonce,units=units,pending=pending,ikeNative=ike_native,outcome=outcome,refusals=refusals,
+                      ensureUnitSha256=hashlib.sha256(ensure.UNIT).hexdigest())))
+''')
+_R1_UNIT_DIAG = _R1_IDENTITY + _R1_DIAG_BODY
+
+
+def _direct_unit_sources(app=Path('/app')):
+    services = app/'src/services'
+    manifest = json.loads((services/'rebuildRelayDirectPayload.json').read_bytes())
+    named = {row['path']: row for row in manifest['sources']}
+    need(len(named) == len(manifest['sources']), 'R1_UNIT_SOURCE')
+    sources = []
+    for path in _DIRECT_NAMES:
+        enrolled = named[path]
+        source = (services/path).read_bytes()
+        need(len(source) == enrolled['size'] and stock.sha(source) == enrolled['sha256'], 'R1_UNIT_SOURCE')
+        sources.append(base64.b64encode(source).decode('ascii'))
+    raw = json.dumps(sources, separators=(',', ':')).encode()
+    need(0 < len(raw) <= 1 << 20, 'R1_UNIT_SOURCE')
+    return raw
+
+
+def _r1_unit_snapshot(prep, deadline, binding, retain, record):
+    nonce = uuid4().hex
+    raw = _direct_unit_sources()
+    payload = shlex.join(['/usr/bin/env', f'TCG_SLOWDOWN={scaled(1)}', '/usr/bin/python3', '-IBu', '-c',
+                          embed(_R1_UNIT_DIAG.encode()).decode(), nonce, prep.r_boot, prep.r_dmi,
+                          stock.sha(raw), binding['machineId']])
+    row = json.loads(_native(deadline, 22, *vm_guest.ssh_argv('R1'), 'exec '+payload, env=vm_guest.ENV, data=raw))
+    need(type(row) is dict and row.pop('nonce', None) == nonce and
+         not row.keys() & {'kind','bootId','nodeId'}, 'R1_UNIT_SNAPSHOT')
+    raw = json.dumps({**row, 'kind':'r1-unit-snapshot', 'nodeId':binding['nodeId'], 'bootId':prep.r_boot},
+                     sort_keys=True, separators=(',', ':')).encode()
+    pin = stock.sha(raw)
+    retain(pin, raw)
+    record({'kind':'fork-ppp-r1-units-before-install', 'evidenceSha256':pin})
 
 
 def _host_pin():
@@ -585,7 +691,7 @@ def _account(row, login, binding, network):
     return str(ip)
 
 
-def _stock_calls(session, readback, binding, deadline, gate, native, record, password):
+def _stock_calls(session, readback, binding, deadline, gate, native, record, password, *, before_install):
     """Execute stock wire and compare independently read opening/grant/install/account stages."""
     base = RELAY_ROUTE.format(node=binding['nodeId'])
     discovery = {k:v for k,v in binding.items() if k != 'machineId'}
@@ -623,6 +729,7 @@ def _stock_calls(session, readback, binding, deadline, gate, native, record, pas
     need(grant['grants'] == [binding] and not (grant['states'] or grant['accounts']), 'GRANT_MAJORITY')
     record({'kind': 'fork-ppp-grant-verified', 'nodeId': binding['nodeId']})
     node = binding['nodeId']
+    before_install()
     need(post('install', base+'/install', {}, cap=150) ==
          {'executionMode':'rebuild','status':'installed','nodeId':node}, 'INSTALL_ACK')
     installed = read()
@@ -649,7 +756,7 @@ def _stock_calls(session, readback, binding, deadline, gate, native, record, pas
 
 
 @contextmanager
-def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_source_sha256, deadline, record):
+def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_source_sha256, deadline, record, retain):
     """Use the same acknowledged baseline session; hold LAC across the caller's work.
 
     readback must be the independent majority_reader below (separate original
@@ -663,7 +770,7 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
          getattr(session, '_simple_fork_baseline_ack', None) is baseline and not baseline.snapshot_verified and
          not getattr(session, '_fork_ppp_spent', False) and not session._unknown and
          type(r1_source) is bytes and 0 < len(r1_source) <= 32768 and stock.literal(HEX64, r1_source_sha256) and
-         stock.sha(r1_source) == r1_source_sha256 and callable(readback) and callable(record), 'OPERATOR_INPUT')
+         stock.sha(r1_source) == r1_source_sha256 and callable(readback) and callable(record) and callable(retain), 'OPERATOR_INPUT')
     session._fork_ppp_spent = True
     caller_failure = None
     try:
@@ -697,7 +804,8 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
                    'sshHostKeySha256':_host_pin(), 'machineId':opening['machine']}
         password = secrets.token_urlsafe(24)
         local, peer, psk = _stock_calls(session, readback, binding, deadline, gate,
-                                        lambda: _r1_read(prep, deadline, installed=True), record, password)
+                                        lambda: _r1_read(prep, deadline, installed=True), record, password,
+                                        before_install=lambda: _r1_unit_snapshot(prep, deadline, binding, retain, record))
         with ExitStack() as cleanup:
             check = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record))
             del password, psk

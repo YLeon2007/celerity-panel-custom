@@ -1,9 +1,12 @@
 import copy
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -184,7 +187,7 @@ class BaselineMainTest(unittest.TestCase):
             with self.assertRaisesRegex(ppp.Hold, '^'+reason+'$'):
                 with ppp.active(session, book, prep, {}, readback=self.fail, r1_source=b'x',
                                 r1_source_sha256=ppp.stock.sha(b'x'), deadline=time.monotonic()+160,
-                                record=events.append):
+                                record=events.append, retain=self.fail):
                     self.fail('PPP may not dispatch in this test')
         self.assertEqual(install.call_count, int(reason == 'REACHED_INSTALL_GATE'))
         if expect_receipt:
@@ -217,6 +220,62 @@ class BaselineMainTest(unittest.TestCase):
 
     def test_missing_relay_leg_holds(self):
         self.observe_gate(self.relay, 'FORK_PPP_R1_BASELINE_MAIN', self.links[:2], expect_receipt=False)
+
+
+class UnitSnapshotTest(unittest.TestCase):
+    def test_stock_pending_predicates_and_private_projection(self):
+        root = Path(__file__).resolve().parents[2]
+        payload = ppp._direct_unit_sources(root)
+        nonce, boot, machine = 'a'*32, '12345678-1234-4234-8234-123456789abc', 'b'*32
+        rows = {
+            'xl2tpd.service': dict(LoadState='loaded', ActiveState='inactive', SubState='dead', MainPID='0',
+                                   Job='', NeedDaemonReload='no', DropInPaths='', UnitFileState='generated',
+                                   FragmentPath='/run/systemd/generator.late/xl2tpd.service', SourcePath='/etc/init.d/xl2tpd'),
+            'strongswan-starter.service': dict(LoadState='loaded', ActiveState='inactive', SubState='dead', MainPID='0',
+                                              Job='', NeedDaemonReload='no', DropInPaths='', UnitFileState='disabled',
+                                              FragmentPath='/usr/lib/systemd/system/strongswan-starter.service',
+                                              ExecStart='{ path=/usr/sbin/ipsec ; argv[]=/usr/sbin/ipsec start --nofork ; }',
+                                              PrivateNetwork='no', KillMode='control-group', User='root', Group=''),
+        }
+
+        def run_case(override=None):
+            def query(argv, **_):
+                self.assertEqual(argv[:3], ('/usr/bin/systemctl', '--no-pager', 'show'))
+                vals = dict(rows[argv[-1]])
+                if override and argv[-1] == override[0]:
+                    vals.update(override[1])
+                raw = ''.join(f'{k}={v}\n' for k, v in vals.items()).encode()
+                return subprocess.CompletedProcess(argv, 0, raw, None)
+
+            def stock_query(*args):
+                self.assertEqual(args[0], '/usr/bin/dpkg-query')
+                return subprocess.CompletedProcess(args, 0, 'wrong package version\n', '')
+
+            text = ppp._R1_DIAG_BODY.replace('host,runtime,ensure = modules\n',
+                'host,runtime,ensure = modules\nhost.stock_runtime_command = stock_query\n'
+                'runtime.directory = lambda *a, **k: Path("/usr/lib")\n'
+                'runtime.regular_bytes = lambda *a, **k: b"ID=debian\\nVERSION_CODENAME=trixie\\n"\n')
+            out = io.StringIO()
+            with (patch.object(sys, 'argv', ['-c', nonce, boot, boot, ppp.stock.sha(payload), machine]),
+                  patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(payload))), patch.object(sys, 'stdout', out),
+                  patch.object(Path, 'read_text', return_value=machine), patch.object(subprocess, 'run', side_effect=query)):
+                exec(compile(text, '<fixture diagnostic>', 'exec'), dict(sys=sys, hashlib=hashlib, json=json,
+                     Path=Path, scaled=lambda x: x, nonce=nonce, stock_query=stock_query))
+            reply = json.loads(out.getvalue())
+            self.assertEqual(reply.pop('nonce'), nonce)
+            raw = json.dumps(dict(reply, kind='r1-unit-snapshot', nodeId='a'*24, bootId=boot)).encode()
+            self.assertEqual(vm_guest.check_evidence(ppp.stock.sha(raw), raw), 'r1-unit-snapshot')
+            return reply, raw
+
+        inactive, _ = run_case()
+        self.assertTrue(inactive['ikeNative'])
+        self.assertEqual([e['code'] for e in inactive['refusals']], ['RUNTIME_NATIVE_UNIT_REQUIRED', 'PACKAGE_FACTS'])
+        self.assertIn('verify_package', [f[2] for f in inactive['refusals'][1]['frames']])
+        active, raw = run_case(('xl2tpd.service', {'ActiveState':'active', 'DropInPaths':'some hidden argument'}))
+        self.assertEqual([e['code'] for e in active['refusals']], ['RUNTIME_NATIVE_UNIT_REQUIRED'])
+        self.assertEqual(active['units']['xl2tpd.service']['ActiveState'], 'active')
+        self.assertTrue(active['units']['xl2tpd.service']['DropInPaths'])
+        self.assertNotIn(b'some hidden argument', raw)
 
 
 class WireTest(unittest.TestCase):
@@ -271,12 +330,12 @@ class WireTest(unittest.TestCase):
             return {'machine':self.binding['machineId'],'main':'9'*64}
         with patch.object(vm_panel,'EXERCISE_ROUTES',post), patch.object(vm_panel,'_http_request',wire):
             return ppp._stock_calls(self.session,read,self.binding,time.monotonic()+180,lambda:None,native,
-                                    self.intents.append,self.password)
+                                    self.intents.append,self.password, before_install=lambda: self.events.append('unit-snapshot'))
 
     def test_actual_panel_session_uses_fresh_challenges_and_reads_each_boundary(self):
         self.assertEqual(self.stock(), ('10.255.40.11','10.255.40.1',self.psk))
         probe, verify, confirm, install, create, reveal = (row[0] for row in self.calls)
-        self.assertEqual(self.events, ['majority',probe,verify,confirm,'majority',install,'majority',
+        self.assertEqual(self.events, ['majority',probe,verify,confirm,'majority','unit-snapshot',install,'majority',
                                        'native-r1',create,'majority',reveal])
         blob = json.dumps(self.intents)
         for secret in (self.password,self.psk,'d'*64,'e'*64):
@@ -287,11 +346,13 @@ class WireTest(unittest.TestCase):
         with self.assertRaisesRegex(ppp.Hold, 'GRANT_MAJORITY'):
             self.stock()
         self.assertNotIn(self.base+'/install', self.events)
+        self.assertNotIn('unit-snapshot', self.events)
 
     def test_lost_install_ack_never_reveals_or_retries(self):
         install = self.base+'/install'
         with self.assertRaisesRegex(ppp.Hold, '^FORK_PPP_INSTALL_NO_ACK$'):
             self.stock(drops=install)
+        self.assertEqual(self.events[-2:], ['unit-snapshot',install])
         self.assertEqual(self.events.count(install), 1)
         self.assertNotIn(ppp.ACCOUNT,self.events)
         self.assertTrue(self.session._unknown)

@@ -28,6 +28,8 @@ The exercise leaves `vm/activation-progress.jsonl` and the typed native receipts
 
 `vm/panel-http-errors.jsonl` preserves only the bounded public error projection, including `error.code`, `error.check` and a redacted `message` when the panel sends one. The stock L2TP Install error DTO does not send a message.
 
+Immediately before the Install request, the P worker records a nonce-bound `r1-unit-snapshot` via pinned SSH. It retains closed `systemctl show` fields for `xl2tpd` and `strongswan-starter`, presence flags instead of environment or argv, and refusal locations from the unmodified, read-only `pending_native` check. This observation does not change the seed, service state, or the stock Install verdict.
+
 The `fork-ppp-r1-baseline-main` event joins the confirmed Apply ID, both panel-published R1 MAIN pins (one per reverse leg) and the exact R1 MAIN file SHA-256. Each read is bracketed in Unix nanoseconds on P's clock. The comparison is recorded before it can reject a byte mismatch and before PPP admission.
 
 ## Offline regression
