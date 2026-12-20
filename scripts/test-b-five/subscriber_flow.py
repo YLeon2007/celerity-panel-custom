@@ -17,7 +17,7 @@ and have visibility into the local, independently enrolled BRIDGE process.
 can instead use a separately qualified stock VLESS client of the runner.
 """
 from vm_timing import scaled
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 import fcntl
 import hashlib
@@ -54,6 +54,38 @@ class Refused(RuntimeError):
 STAGES = ('socks-connect','socks-reply','tls','http')
 DIAGNOSTIC_ERRORS = (OSError, RuntimeError, subprocess.SubprocessError)
 ERROR_CODE = re.compile(r'(?:TEST_SUBSCRIBER|SIMPLE_FORK_TRAFFIC)_[A-Z0-9_]{1,52}')
+SOCKS_ATTEMPTS = 3
+SS_ROWS = 4
+SS_USER = r'\("[A-Za-z0-9_.+/@ :\-]{1,15}",pid=[1-9][0-9]{0,9},fd=[0-9]+\)'
+SS_LINE = re.compile(r'[ \t]*LISTEN[ \t]+[0-9]+[ \t]+[0-9]+[ \t]+[0-9A-Za-z.:%\[\]*_\-]+[ \t]+'
+                     r'[0-9A-Za-z.:%\[\]*_\-]+(?:[ \t]+users:\('+SS_USER+r'(?:,'+SS_USER+r')*\))?[ \t]*')
+SOCKS_OWNER_REASONS = ('foreign-owner','bind-in-use','unexpected-listener','owner-unreported','child-exit')
+
+
+def socks_row(row,port):
+    return type(row) is str and len(row)<=1024 and matches(SS_LINE,row) and row.split()[3].endswith(':'+str(port))
+
+
+class SocksOwnerHold(Refused):
+    def __init__(self,reason,attempt,port,rows):
+        self.detail = {'reason':reason,'attempt':attempt,'port':port,'rowCount':len(rows),
+                       'ss':[r for r in rows[:SS_ROWS] if socks_row(r,port)]}
+        super().__init__('TEST_SUBSCRIBER_XRAY_EXIT' if reason=='child-exit' else 'TEST_SUBSCRIBER_SOCKS_OWNER')
+
+    @property
+    def retryable(self):
+        return self.detail['reason'] in ('foreign-owner','bind-in-use')
+
+
+def valid_socks_owner(detail):
+    if (type(detail) is not dict or detail.keys() != {'reason','attempt','port','ss','rowCount'} or
+            detail['reason'] not in SOCKS_OWNER_REASONS or
+            type(detail['attempt']) is not int or not 1 <= detail['attempt'] <= SOCKS_ATTEMPTS or
+            type(detail['port']) is not int or not 1024 <= detail['port'] <= 65535 or
+            type(detail['rowCount']) is not int or detail['rowCount'] < 0 or
+            type(detail['ss']) is not list or len(detail['ss']) > min(SS_ROWS,detail['rowCount'])):
+        return False
+    return all(socks_row(line,detail['port']) for line in detail['ss'])
 
 
 def error_receipt(exc, *, refusal=Refused):
@@ -66,9 +98,12 @@ def error_receipt(exc, *, refusal=Refused):
     errno = getattr(exc,'errno',None) if isinstance(exc,OSError) else None
     frames = traceback.extract_tb(exc.__traceback__)
     frame = next((f for f in reversed(frames) if f.name not in ('require','need')),None)
-    return {'code':code,'errno':errno if type(errno) is int and 0 <= errno <= 65535 else None,
+    info = {'code':code,'errno':errno if type(errno) is int and 0 <= errno <= 65535 else None,
             'frame':{'file':os.path.basename(frame.filename),'function':frame.name,'line':frame.lineno}
             if frame else {'file':'subscriber_flow.py','function':'error_receipt','line':0}}
+    if isinstance(exc,SocksOwnerHold):
+        info['socksOwner'] = exc.detail
+    return info
 
 
 class ClientTrace:
@@ -442,34 +477,55 @@ def subscriber(xray, settings, deadline, *, ss='/usr/bin/ss', trace=None):
 @contextmanager
 def _subscriber_process(xray,settings,deadline,ss):
     """Run and reap a pinned stock VLESS/TCP+TLS client; config stays in memfd."""
-    with open(xray, 'rb') as binary, socket.socket() as reserved:
+    with open(xray, 'rb') as binary:
         require(stat.S_ISREG(os.fstat(binary.fileno()).st_mode) and
                 hashlib.file_digest(binary, 'sha256').hexdigest() == XRAY_SHA256, 'XRAY_PIN')
-        reserved.bind(('127.0.0.1', 0))
-        port = reserved.getsockname()[1]
-        cfg = json.dumps(settings.config(port), separators=(',', ':')).encode('ascii')
-        with os.fdopen(os.memfd_create('test-subscriber', os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC), 'w+b') as sealed:
-            sealed.write(cfg)
-            sealed.flush()
-            sealed.seek(0)
-            fcntl.fcntl(sealed, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW |
-                        fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
-            reserved.close()
-            child = subprocess.Popen([f'/proc/self/fd/{binary.fileno()}', 'run', '-c', 'stdin:', '-format', 'json'],
-                                     stdin=sealed, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, pass_fds=(binary.fileno(),),
-                                     env={'GOMAXPROCS': '2'})
+        spent = set()
+        last = None
+        for attempt in range(1,SOCKS_ATTEMPTS+1):
+            if deadline <= time.monotonic() and last is not None:
+                raise last
+            with ExitStack() as attempt_scope:
+                with ExitStack() as duplicates:
+                    while True:
+                        sec_left(deadline)
+                        reserved = attempt_scope.enter_context(socket.socket())
+                        reserved.bind(('127.0.0.1', 0))
+                        port = reserved.getsockname()[1]
+                        if port not in spent:
+                            break
+                        duplicates.callback(reserved.close)  # keep the previous port unavailable until selected
+                spent.add(port)
+                cfg = json.dumps(settings.config(port), separators=(',', ':')).encode('ascii')
+                child = attempt_scope.enter_context(_stock_socks_child(binary,cfg,reserved))
+                try:
+                    _wait_socks(child,ss,port,attempt,deadline)
+                except SocksOwnerHold as exc:
+                    if not exc.retryable or attempt == SOCKS_ATTEMPTS:
+                        raise
+                    last = exc
+                    continue  # exact child is reaped by attempt_scope before the next bind
+                yield port  # never retry once the caller can send traffic
+                return
+
+
+@contextmanager
+def _stock_socks_child(binary,cfg,reserved):
+    with os.fdopen(os.memfd_create('test-subscriber', os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC), 'w+b') as sealed:
+        sealed.write(cfg)
+        sealed.flush()
+        sealed.seek(0)
+        fcntl.fcntl(sealed, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW |
+                    fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+        reserved.close()
+        child = subprocess.Popen([f'/proc/self/fd/{binary.fileno()}', 'run', '-c', 'stdin:', '-format', 'json'],
+                                 stdin=sealed, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 pass_fds=(binary.fileno(),), env={'GOMAXPROCS': '2'})
+        assert child.stdout is not None
+        with child.stdout:
             try:
-                while True:
-                    require(child.poll() is None, 'XRAY_EXIT')
-                    out = subprocess.run([ss, '-Hltnp', f'sport = :{port}'], check=True, capture_output=True,
-                                         text=True, timeout=sec_left(deadline))
-                    if out.stdout:
-                        require(len(out.stdout.splitlines()) == 1 and f'127.0.0.1:{port} ' in out.stdout and
-                                re.findall(r'\bpid=(\d+),fd=\d+', out.stdout) == [str(child.pid)], 'SOCKS_OWNER')
-                        break
-                    time.sleep(min(.02, sec_left(deadline)))
-                yield port
+                os.set_blocking(child.stdout.fileno(),False)
+                yield child
             finally:
                 if child.poll() is None:
                     child.terminate()
@@ -478,6 +534,44 @@ def _subscriber_process(xray,settings,deadline,ss):
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=scaled(1))
+
+
+def _wait_socks(child,ss,port,attempt,deadline):
+    """Admit exactly one loopback LISTEN row with a nonempty exclusive PID set."""
+    rows, startup = [], b''
+    reason = None
+    bind_suffix = f'listen tcp 127.0.0.1:{port}: bind: address already in use'.encode('ascii')
+    assert child.stdout is not None
+    while time.monotonic() < deadline:
+        out = subprocess.run([ss, '-Hltnp', f'sport = :{port}'], check=True, capture_output=True,
+                             text=True, timeout=sec_left(deadline), env={'LC_ALL':'C'})
+        rows = out.stdout.splitlines()
+        shaped = [r for r in rows if socks_row(r,port)]
+        pids = {int(pid) for r in shaped for pid in re.findall(r'\bpid=(\d+),fd=\d+',r)}
+        if pids - {child.pid}:
+            raise SocksOwnerHold('foreign-owner',attempt,port,rows)
+        status = child.poll()
+        try:
+            startup = (startup + os.read(child.stdout.fileno(),16384))[-16384:]
+        except BlockingIOError:
+            pass
+        if status is not None:
+            # Read stock startup output only to classify this exact port's bind
+            # conflict. No stdout/stderr bytes are attached to any receipt.
+            conflict = status != 0 and any(line.startswith(b'Failed to start: ') and line.endswith(bind_suffix)
+                                           for line in startup.splitlines())
+            raise SocksOwnerHold('bind-in-use' if conflict else 'child-exit',attempt,port,rows)
+        if rows:
+            if len(rows)!=1 or len(shaped)!=1 or shaped[0].split()[3] != f'127.0.0.1:{port}':
+                raise SocksOwnerHold('unexpected-listener',attempt,port,rows)
+            if pids == {child.pid}:
+                sec_left(deadline)
+                return
+            reason = SocksOwnerHold('owner-unreported',attempt,port,rows)
+        time.sleep(min(.02,max(0,deadline-time.monotonic())))
+    if reason is not None:
+        raise reason
+    require(False,'DEADLINE')
 
 
 def sample(request, dest, hops, sources, dial, origin, retain, timeout):

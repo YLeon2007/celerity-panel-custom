@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import subscriber_flow as sf
 
@@ -83,6 +83,102 @@ class SubscriberTests(unittest.TestCase):
                 assert trace.error is not None
                 self.assertEqual(trace.error['code'],'TEST_SUBSCRIBER_'+code)
                 self.assertNotIn('raw cert text',str(trace.error))
+
+    def socks_start(self, outcomes):
+        from contextlib import ExitStack
+        ports = [24601,24602,24603]
+        events = []
+        trace = sf.ClientTrace()
+        start = time.monotonic()+2
+        with ExitStack() as stack:
+            binary = stack.enter_context(tempfile.NamedTemporaryFile())
+            stack.enter_context(patch.object(sf,'XRAY_SHA256',hashlib.sha256(b'').hexdigest()))
+            reserve = []
+            for port in ports:
+                sock = MagicMock()
+                sock.__enter__.return_value = sock
+                sock.getsockname.return_value = ('127.0.0.1',port)
+                reserve.append(sock)
+            stack.enter_context(patch.object(sf.socket,'socket',side_effect=reserve))
+            settings = Mock()
+            settings.config.side_effect = lambda n: {'fixturePort':n}
+            children = []
+            rows = []
+            def spawn(*a,**kw):
+                i = len(children)
+                port,mode = ports[i],outcomes[i]
+                pid = 320+i
+                out = stack.enter_context(tempfile.TemporaryFile())
+                if mode == 'bind':
+                    out.write(f'Failed to start: listen tcp 127.0.0.1:{port}: bind: address already in use\n'.encode())
+                    out.seek(0)
+                kid=Mock(pid=pid,stdout=out)
+                kid.poll.return_value = 255 if mode in ('bind','unknown-exit') else None
+                kid.wait.side_effect = lambda **_: events.append(('wait',port)) or 0
+                kid.terminate.side_effect = lambda: events.append(('term',port))
+                children.append(kid)
+                events.append(('start',port))
+                return kid
+            def query(argv,**kw):
+                port = int(argv[-1].rsplit(':',1)[1]); i = ports.index(port)
+                mode=outcomes[i]; pid=children[i].pid
+                claim=f'("xray",pid={pid},fd=5)'
+                if mode == 'duplicate': claim+=f',("xray",pid={pid},fd=6)'
+                if mode == 'foreign': claim='("mongo",pid=912,fd=9)'
+                if mode == 'shared': claim+=',("mongo",pid=912,fd=9)'
+                row=f'LISTEN 0 4096 127.0.0.1:{port} 0.0.0.0:* users:({claim})'
+                if mode == 'two-rows': row+='\n'+row
+                if mode in ('bind','unknown-exit'): row=''
+                rows.append(row)
+                return Mock(stdout=row+'\n' if row else '')
+            stack.enter_context(patch.object(sf.subprocess,'Popen',side_effect=spawn))
+            stack.enter_context(patch.object(sf.subprocess,'run',side_effect=query))
+            try:
+                with sf.subscriber(binary.name,settings,start,trace=trace) as port:
+                    events.append(('yield',port))
+            except sf.Refused as exc:
+                events.append(('hold',str(exc)))
+        return events,trace,rows
+
+    def test_socks_foreign_pid_reaps_child_and_retries_on_new_port(self):
+        events,trace,_ = self.socks_start(['foreign','own'])
+        self.assertEqual(events,[('start',24601),('term',24601),('wait',24601),('start',24602),
+                                 ('yield',24602),('term',24602),('wait',24602)])
+        self.assertIsNone(trace.error)
+
+    def test_socks_duplicate_pid_for_one_listener_is_allowed(self):
+        events,trace,_ = self.socks_start(['duplicate'])
+        self.assertIn(('yield',24601),events)
+        self.assertIsNone(trace.error)
+
+    def test_socks_three_foreign_pids_retains_only_last_full_ss_row(self):
+        import vm_fork_traffic as traffic
+        events,trace,rows = self.socks_start(['foreign']*3)
+        self.assertEqual([e for e in events if e[0]=='start'],[('start',24601),('start',24602),('start',24603)])
+        self.assertEqual(events[-2:],[('wait',24603),('hold','TEST_SUBSCRIBER_SOCKS_OWNER')])
+        assert trace.error is not None
+        self.assertEqual(trace.error['socksOwner']['ss'],rows[-1:])
+        self.assertEqual(trace.error['socksOwner']['attempt'],3)
+        self.assertTrue(traffic.valid_error(traffic.decode(traffic.encode(trace.error))))
+        trace.error['socksOwner']['ss'][0] += ' config={}'
+        self.assertFalse(traffic.valid_error(trace.error))
+
+    def test_socks_never_accepts_shared_owner_or_two_rows(self):
+        events,trace,_ = self.socks_start(['shared','duplicate'])
+        self.assertNotIn(('yield',24601),events)
+        self.assertIn(('yield',24602),events)
+        self.assertIsNone(trace.error)
+        events,trace,_ = self.socks_start(['two-rows'])
+        self.assertEqual(events[-1],('hold','TEST_SUBSCRIBER_SOCKS_OWNER'))
+        assert trace.error is not None
+        self.assertEqual(trace.error['socksOwner']['rowCount'],2)
+
+    def test_socks_retries_only_exact_bind_conflict_on_child_exit(self):
+        events,trace,_ = self.socks_start(['bind','own'])
+        self.assertEqual(events[:4],[('start',24601),('wait',24601),('start',24602),('yield',24602)])
+        self.assertIsNone(trace.error)
+        events,trace,_ = self.socks_start(['unknown-exit'])
+        self.assertEqual(events,[('start',24601),('wait',24601),('hold','TEST_SUBSCRIBER_XRAY_EXIT')])
 
     def test_path_is_observed_and_lane_is_not_a_path_hint(self):
         self.assertEqual(attributed_path(self.hops, self.rows, self.accepted), ('P', 'R1', 'A'))

@@ -113,10 +113,13 @@ LOG_PROBE_REASONS = ('api-listener','api-reply','log-generation','unit-epoch','r
 
 
 def valid_error(row):
-    if (type(row) is not dict or row.keys() != {'code','errno','frame'} or
+    if (type(row) is not dict or not {'code','errno','frame'} <= row.keys() <= {'code','errno','frame','socksOwner'} or
             not (sf.matches(sf.ERROR_CODE,row['code']) or row['code'] in
                  ('TIMEOUT','OS_ERROR','SUBPROCESS_ERROR','OBSERVATION_ERROR')) or
             not (row['errno'] is None or type(row['errno']) is int and 0 <= row['errno'] <= 65535)):
+        return False
+    if 'socksOwner' in row and not (row['code'] in ('TEST_SUBSCRIBER_SOCKS_OWNER','TEST_SUBSCRIBER_XRAY_EXIT') and
+                                   sf.valid_socks_owner(row['socksOwner'])):
         return False
     frame = row['frame']
     return (type(frame) is dict and frame.keys() == {'file','function','line'} and
