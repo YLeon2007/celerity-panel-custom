@@ -11,8 +11,9 @@ import socket
 import subprocess
 import unittest
 from unittest.mock import patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
+import simple_fork_baseline as baseline
 import simple_fork_scenario as sf
 import vm_panel
 
@@ -92,7 +93,7 @@ class Lab:
             if self.fault == 'apply-budget':
                 self.clock.sleep(2)
             self.events.append(('preview', adding))
-            t.assertEqual(body, {'linkId': p.anchor} if adding else {'linkId': p.anchor, 'remove': False})
+            t.assertEqual(body, {'domainLinkId': p.anchor} if adding else {'linkId': p.anchor, 'remove': False})
             order = p.add_order if adding else p.add_order[::-1]
             profiles = [{'nodeId': node, 'profiles': [dict(profile=profile, change='replace', protectedChanged=False)]}
                         for node, profile in order]
@@ -233,6 +234,27 @@ class EOFErrorAsWire(OSError):
 
 
 class BookTests(unittest.TestCase):
+    def test_baseline_add_remove_share_session_without_weakening_replay_guard(self):
+        lab = Lab(self)
+        op = str(uuid4())
+        body = {'linkId': lab.plan.anchor}
+        opened = baseline._Book(lab.panel, 90, self.fail, lab.notes.append)
+        with patch.object(vm_panel, '_http_request', return_value=(200, [], b'{"allowed":true}')) as http:
+            self.assertEqual(opened._wire('preview', 'POST', sf.PREVIEW, body=body, operation=op), {'allowed': True})
+            with self.assertRaisesRegex(vm_panel._ExerciseRefusal, '^PANEL_EXERCISE_REPLAY$'):
+                lab.panel.request('POST', sf.PREVIEW, expect=200, json_body=body, operation_id=str(uuid4()))
+            with self.assertRaisesRegex(vm_panel._ExerciseRefusal, '^PANEL_EXERCISE_REPLAY$'):
+                lab.panel.request('POST', sf.PREVIEW, expect=200,
+                                  json_body={'domainLinkId': lab.plan.anchor}, operation_id=op)
+            http.assert_called_once()
+        lab.run()
+        previews = [(req, operation) for method, path, req, operation in lab.wire
+                    if method == 'POST' and path == sf.PREVIEW]
+        self.assertEqual([req for req, _ in previews],
+                         [{'domainLinkId': lab.plan.anchor}, {**body, 'remove': False}])
+        self.assertEqual(len({op, *(operation for _, operation in previews)}), 3)
+        self.assertFalse(lab.panel._unknown)
+
     def test_run_never_gives_ppp_observer_more_than_its_cap_or_panel_time_left(self):
         lab = Lab(self)
         ppp = sf.PppInput({}, b'fixture', 'b'*64)
@@ -363,10 +385,16 @@ class BookTests(unittest.TestCase):
                     _, stderr = worker.communicate(timeout=4)
                     self.fail(f'stock HTTP fixture startup: {address!r}; {stderr}')
                 with patch.dict(vm_panel.PORTS, panel=int(address)):
+                    opened = baseline._Book(lab.panel, 90, self.fail, lab.notes.append)
+                    body = {'linkId': lab.plan.anchor}
+                    op = str(uuid4())
+                    self.assertEqual(opened._wire('preview', 'POST', sf.PREVIEW, body=body, operation=op),
+                                     {'allowed': True, 'previewId': 'f'*128})
+                    opened.journal(op, 'preview')
                     receipt = sf._run(lab.panel, lab.plan, lab, lab, lab.ppp, lab.notes.append, clock=lab.clock)
                 stdout, stderr = worker.communicate(timeout=8)
                 self.assertEqual(worker.returncode, 0, stderr)
-                self.assertEqual(stdout.strip(), 'stock preview/apply/status routes: two confirmed operations')
+                self.assertEqual(stdout.strip(), 'stock preview/apply/status routes: baseline Preview and two confirmed changes')
                 self.assertNotEqual(receipt['addOperationId'], receipt['removeOperationId'])
             finally:
                 if worker.poll() is None:

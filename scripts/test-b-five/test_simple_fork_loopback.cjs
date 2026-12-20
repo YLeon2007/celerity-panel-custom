@@ -36,6 +36,10 @@ const service = {
     async execute(input) {
         assert.equal(input.linkId, anchor);
         assert.equal(input.remove, false, 'reserve removal must never preview deleting the anchor');
+        if (input.preview && calls.length === 0) {
+            calls.push(['baseline-preview']);
+            return {allowed: true, previewId: 'f'.repeat(128)};
+        }
         const adding = draft !== null;
         const response = report();
         if (input.preview) {
@@ -79,7 +83,9 @@ app.put(reservePath + anchor, auth, requirePanelCsrf, (req, res) => {
 });
 app.use((req, _res, next) => {
     if (req.path === prefix + '/rebuild/preview') {
-        assert.deepEqual(req.body, draft ? {linkId: anchor} : {linkId: anchor, remove: false});
+        const expected = calls.length === 0 ? {linkId: anchor}
+            : draft ? {domainLinkId: anchor} : {linkId: anchor, remove: false};
+        assert.deepEqual(req.body, expected);
     }
     if (req.path === prefix + '/topology/deploy') {
         const expected = report();
@@ -92,12 +98,13 @@ app.use(prefix, auth, routerForRebuild({env: {}, service, Link: {}, Node: {}, St
     operationSessionSecret: 'owned-fixture-session-store'}));
 const server = app.listen(0, '127.0.0.1', () => console.log(server.address().port));
 process.stdin.on('end', () => server.close(() => {
-    assert.deepEqual(calls, [['draft', true], ['preview', true], ['apply', true],
+    assert.deepEqual(calls, [['baseline-preview'], ['draft', true], ['preview', true], ['apply', true],
         ['draft', false], ['preview', false], ['apply', false]]);
     assert.equal(draft, null);
     assert.equal(applied, null);
     assert.deepEqual([...tracked.values()].map(({row}) => [row.kind, row.status]),
-        [['preview', 'succeeded'], ['apply', 'succeeded'], ['preview', 'succeeded'], ['apply', 'succeeded']]);
-    console.log('stock preview/apply/status routes: two confirmed operations');
+        [['preview', 'succeeded'], ['preview', 'succeeded'], ['apply', 'succeeded'],
+            ['preview', 'succeeded'], ['apply', 'succeeded']]);
+    console.log('stock preview/apply/status routes: baseline Preview and two confirmed changes');
 }));
 process.stdin.resume();

@@ -273,11 +273,11 @@ class _Book:
 
     def preview(self, adding, operation):
         p = self.plan
-        # Same stock reserve topology Preview for both directions. Explicit
-        # remove:false on the cleared-draft Preview is accepted by the stock
-        # route and distinguishes it in PanelSession's method/path/body ledger.
-        # remove:true here would preview deletion of the primary anchor.
-        body = {'linkId': p.anchor} if adding else {'linkId': p.anchor, 'remove': False}
+        # The stock route resolves linkId and domainLinkId to the same anchor.
+        # Baseline spent {linkId}; Add uses the stock alias after draft readback.
+        # Remove uses explicit remove:false, not deletion of the primary anchor.
+        # Keep all three intent bodies distinct without changing the replay guard.
+        body = {'domainLinkId': p.anchor} if adding else {'linkId': p.anchor, 'remove': False}
         reply = self.request('POST', PREVIEW, body=body, operation=operation, cap=180)
         need(type(reply) is dict and reply.get('allowed') is True and 'error' not in reply and
              hexstr(reply.get('previewId'), 128) and 'portalRestart' not in reply and
